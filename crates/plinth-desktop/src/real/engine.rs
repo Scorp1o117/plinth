@@ -212,6 +212,9 @@ fn on_new_host(app: &Arc<App>, handle: &AppHandle, h: &Arc<EngineHost>) {
     let inst = super::instances::bind(app, h, manager, &super::settings::data_dir());
     let (level, text) = inst.migration.log_line();
     app.log(handle, level, "instances", text);
+    if let Some(refused) = &inst.refused {
+        app.log(handle, "warn", "instances", format!("Instances: the library is another Plinth process's gateway ({}); this app keeps the single-model flow and lists the definitions only", refused.english()));
+    }
     app.log(
         handle,
         "info",

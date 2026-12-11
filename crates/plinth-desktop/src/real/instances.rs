@@ -41,7 +41,7 @@ use plinth_engines::{
     gateway::Gateway,
     host::EngineHost,
     instances::{
-        attach, migrate_default, Instance, InstanceLauncher, InstanceRegistry, InstanceStore, MigrationOutcome, RegistryInstance,
+        attach, migrate_default, GatewayLock, Instance, InstanceLauncher, InstanceRegistry, InstanceStore, MigrationOutcome, RegistryInstance,
     },
     library::{utc_iso, Library},
     manage::ManageError,
@@ -73,6 +73,13 @@ pub struct Instances {
     pub migration: Migration,
     /// Whether this host handed the registry to the gateway (the switch above). Off in this release.
     pub routing: bool,
+    /// The library's gateway lock (§8), held for as long as this host is the gateway that routes `/v1` by instance.
+    /// `None` when the switch is off or when another Plinth already holds it (then [`refused`](Self::refused) says
+    /// whose it is). Dropped with the layer, which is what lets the next gateway take the library.
+    pub lock: Option<GatewayLock>,
+    /// Why the switch could not be honoured (`gateway_locked`, §4.6): the refusal the screen shows, and the reason
+    /// the app keeps serving the 0.1.7 flow instead. `None` when nothing was refused.
+    pub refused: Option<Coded>,
     /// Turns a definition into a launch: the host's `HostManager` in the app, a fake engine in a test.
     launcher: Arc<dyn InstanceLauncher>,
 }
@@ -147,22 +154,46 @@ impl Instances {
     ///
     /// `no_hash` is `true` for the app: hashing a large model inside a start-up would take minutes with no screen to
     /// show it, and §1.3 fills a `null` hash in on the instance's first start, under the store's write lock.
-    pub fn build(library: &Library, gateway: Option<&Gateway>, launcher: Arc<dyn InstanceLauncher>, data_dir: &Path, no_hash: bool) -> Instances {
-        if let Some(gw) = gateway {
-            let attached = attach(gw, library, launcher.clone(), Some(data_dir), no_hash);
-            return Instances {
-                library: library.clone(),
-                store: attached.store,
-                registry: attached.registry,
-                migration: Migration::of(attached.migration),
-                routing: true,
-                launcher,
-            };
-        }
+    /// The refused case is the library's own lock: `Err(gateway_locked)` means another Plinth process is this
+    /// library's gateway (§8), and then nothing was migrated and no route was published — the caller builds the
+    /// layer without a gateway and keeps serving 0.1.7.
+    pub fn build(library: &Library, gateway: Option<&Gateway>, launcher: Arc<dyn InstanceLauncher>, data_dir: &Path, no_hash: bool) -> Result<Instances, ManageError> {
+        let Some(gw) = gateway else { return Ok(Instances::plain(library, launcher, data_dir, no_hash)) };
+        // Exactly what `plinth serve --instances` does, the library's gateway lock (§8) included: while this host
+        // holds it, it is the one writer of this library's definitions and the one gateway that serves them. The
+        // lock is taken by `attach` before it migrates, so this path must not migrate before the call.
+        let attached = attach(gw, library, launcher.clone(), Some(data_dir), no_hash)?;
+        Ok(Instances {
+            library: library.clone(),
+            store: attached.store,
+            registry: attached.registry,
+            migration: Migration::of(attached.migration),
+            routing: true,
+            // The lock lives exactly as long as this layer does (§8): a quit or a library change drops it, which is
+            // what lets the next gateway take the library. Never dropped inside a command.
+            lock: Some(attached.lock),
+            refused: None,
+            launcher,
+        })
+    }
+
+    /// The three steps the host takes with the switch off: the eager migration (§6.3), the store, the registry — and
+    /// the gateway is not touched, so `/v1` keeps the 0.1.7 route. Also what a refused [`build`](Self::build) falls
+    /// back to, with the migration's own idempotency making the second run a no-op.
+    fn plain(library: &Library, launcher: Arc<dyn InstanceLauncher>, data_dir: &Path, no_hash: bool) -> Instances {
         let migration = migrate_default(library, Some(data_dir), no_hash);
         let store = InstanceStore::new(library);
         let registry = InstanceRegistry::new(store.clone(), Arc::new(PortRegistry::new()));
-        Instances { library: library.clone(), store, registry, migration: Migration::of(migration), routing: false, launcher }
+        Instances {
+            library: library.clone(),
+            store,
+            registry,
+            migration: Migration::of(migration),
+            routing: false,
+            lock: None,
+            refused: None,
+            launcher,
+        }
     }
 }
 
@@ -174,7 +205,18 @@ pub fn bind(app: &Arc<App>, host: &Arc<EngineHost>, launcher: Arc<dyn InstanceLa
     detach(app, &host.gateway);
     let routing = host_instance_routing();
     let gateway = routing.then_some(&host.gateway);
-    let inst = Arc::new(Instances::build(&host.library, gateway, launcher, data_dir, true));
+    let built = Instances::build(&host.library, gateway, launcher.clone(), data_dir, true);
+    // A library another Plinth process is already the gateway of (§8) keeps the app serving 0.1.7: the definitions
+    // are still listed and the registry still runs, but `/v1` is not attached to it, and the refusal is reported.
+    let inst = match built {
+        Ok(i) => i,
+        Err(e) => {
+            let mut i = Instances::plain(&host.library, launcher, data_dir, true);
+            i.refused = Some(e.coded());
+            i
+        }
+    };
+    let inst = Arc::new(inst);
     *lock(app) = Some(inst.clone());
     inst
 }
@@ -263,6 +305,17 @@ pub async fn list(inst: &Instances) -> Result<Value, UiErr> {
         // Whether `/v1` routes these (the host's switch, module doc): false means the app still serves the 0.1.7
         // single-model flow, and the screen says so instead of pretending the instances are reachable.
         "routing": inst.routing,
+        // A gateway the library's lock refused (§8): the screen words it and says the app serves 0.1.7 instead.
+        "refused": inst.refused.as_ref().map(|c| c.to_json()),
+        // The library's gateway this host holds while it routes (§8), as the CLI prints it: the lock's own record,
+        // and the note a reclaimed lock carries. `null` with the switch off, when no lock was taken.
+        "gateway": inst.lock.as_ref().map(|l| json!({
+            "path": l.path().to_string_lossy().replace('\\', "/"),
+            "pid": l.holder().pid,
+            "port": l.holder().gateway_port,
+            "started_at": l.holder().started_at,
+            "reclaimed": l.reclaimed_note(),
+        })),
         "migration": migration_json(&inst.migration),
     }))
 }
@@ -584,7 +637,8 @@ mod tests {
                 std::fs::write(data.join("settings.json"), json!({ "active_library": lib.root() }).to_string()).unwrap();
                 std::fs::write(data.join("desktop-ui.json"), json!({ "current_model": { "repo": "owner/repo", "revision": "rev", "file": "model.gguf" } }).to_string()).unwrap();
             }
-            let inst = Instances::build(&lib, None, Arc::new(FakeLauncher { dir: dir.path().to_path_buf(), strict: false }), &data, true);
+            let inst = Instances::build(&lib, None, Arc::new(FakeLauncher { dir: dir.path().to_path_buf(), strict: false }), &data, true)
+                .expect("a build without a gateway takes no lock and cannot be refused");
             Rig { dir, data, lib, inst }
         }
 
@@ -592,6 +646,7 @@ mod tests {
         /// real host's own first refusal).
         fn strict(&self) -> Instances {
             Instances::build(&self.lib, None, Arc::new(FakeLauncher { dir: self.dir.path().to_path_buf(), strict: true }), &self.data, true)
+                .expect("a build without a gateway takes no lock and cannot be refused")
         }
 
         fn definition(&self, alias: &str) -> Instance {
@@ -749,8 +804,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ not json", "the file is kept exactly as it was");
     }
 
-    /// The switch (§4.6, module doc): with it on, the host hands the registry to the gateway — the CLI's own wiring
-    /// (`instances::attach`) — and with it off the gateway is left exactly as it was.
+    /// The switch (§4.6, §8 and the module doc): with it on, the host hands the registry to the gateway — the CLI's
+    /// own wiring (`instances::attach`, the library's gateway lock included) — and with it off the gateway is left
+    /// exactly as it was and no lock is taken. A library another process is the gateway of is refused, and the app
+    /// keeps serving 0.1.7 with the definitions listed.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_host_switch_decides_whether_the_gateway_serves_the_registry() {
         let dir = tempfile::tempdir().unwrap();
@@ -759,22 +816,43 @@ mod tests {
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
         let launcher: Arc<dyn InstanceLauncher> = Arc::new(FakeLauncher { dir: dir.path().to_path_buf(), strict: false });
-        let gw = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        // off: no registry on the gateway, nothing to clear.
-        let off = Instances::build(&lib, None, launcher.clone(), &data, true);
+        let gateway = |port: &'static str| plinth_engines::gateway::GatewayConfig { listen: port.parse().unwrap(), ..Default::default() };
+        let gw = plinth_engines::gateway::Gateway::start(gateway("127.0.0.1:0")).await.unwrap();
+        // off: no registry on the gateway, no lock file anywhere, nothing to clear.
+        let off = Instances::build(&lib, None, launcher.clone(), &data, true).unwrap();
         assert!(!off.routing);
+        assert!(off.lock.is_none());
         assert!(gw.registry().is_none());
-        // on: the same wiring the CLI's `plinth serve --instances` takes.
-        let on = Instances::build(&lib, Some(&gw), launcher, &data, true);
+        assert!(!plinth_engines::instances::gateway_lock::path(&lib).exists(), "the switch off takes no library lock");
+        // on: the same wiring the CLI's `plinth serve --instances` takes, lock and all.
+        let on = Instances::build(&lib, Some(&gw), launcher.clone(), &data, true).unwrap();
         assert!(on.routing);
+        assert!(on.lock.is_some(), "the host is this library's gateway while it routes by instance");
+        assert!(plinth_engines::instances::gateway_lock::path(&lib).is_file());
         assert!(gw.registry().is_some(), "the registry is the gateway's to serve");
         assert_eq!(gw.registry().unwrap().library().root(), lib.root());
+        // and the listing reports the lock this host holds, the same facts the CLI's `serve --instances` prints.
+        assert!(list(&off).await.unwrap()["gateway"].is_null(), "no lock, no gateway in the listing");
+        let listed = list(&on).await.unwrap();
+        assert_eq!(listed["gateway"]["pid"], std::process::id());
+        assert_eq!(listed["gateway"]["port"], gw.addr().port());
+        assert_eq!(listed["gateway"]["reclaimed"], Value::Null, "a first gateway reclaims nothing");
+        // A second gateway over the same library, on another port, is refused with `gateway_locked` (§8) — and a host
+        // that is refused falls back to the 0.1.7 flow with the refusal reported, never to a startup failure.
+        let gw2 = plinth_engines::gateway::Gateway::start(gateway("127.0.0.1:0")).await.unwrap();
+        let refused = Instances::build(&lib, Some(&gw2), launcher.clone(), &data, true).err().expect("one gateway per library");
+        assert_eq!(refused.coded().code, Code::GatewayLocked, "{}", refused.message);
+        assert!(gw2.registry().is_none(), "the refused gateway serves nothing of this library");
+        let fallback = Instances::plain(&lib, launcher.clone(), &data, true);
+        assert!(!fallback.routing);
+        // Dropping the layer releases the lock, and the next gateway takes the library (§8: a clean stop).
+        drop(on);
+        let again = Instances::build(&lib, Some(&gw2), launcher, &data, true).expect("the library is free again");
+        assert!(again.lock.is_some());
+        assert!(gw2.registry().is_some());
+        drop(again);
         gw.set_registry(None);
         gw.shutdown().await;
+        gw2.shutdown().await;
     }
 }
