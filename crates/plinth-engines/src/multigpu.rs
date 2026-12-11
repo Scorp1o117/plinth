@@ -588,25 +588,31 @@ fn cache() -> &'static Mutex<HashMap<Key, HelpFlags>> {
     C.get_or_init(Default::default)
 }
 
+/// Records a `--help` answer read through a [`crate::contract::ProbeRunner`], so that the preview path
+/// (which runs nothing) can use it. The answer is also written into the build folder; a read-only build
+/// folder only means the next process asks again.
+pub(crate) fn remember_help_answer(build_dir: &Path, exe: &Path, flags: HelpFlags) {
+    if let Ok(meta) = std::fs::metadata(exe) {
+        cache().lock().unwrap().insert((exe.to_path_buf(), meta.len(), meta.modified().ok()), flags);
+        let answer = Answer { exe: exe.to_path_buf(), bytes: meta.len(), modified_ns: modified_ns(&meta), flags };
+        if let Ok(text) = serde_json::to_string(&answer) {
+            let _ = std::fs::write(answer_path(build_dir, exe), text);
+        }
+    }
+}
+
 /// Runs `<exe> --help` (a fraction of a second; no model is loaded) and reads the flags it documents, writing the answer into the
 /// build's folder for a later preview.
 ///
 /// `None` when the engine could not be asked (it did not start, printed nothing, or did not answer in 30 seconds) — an unknown, never
 /// a "no". A good answer is remembered per file (path, size, modification time), so a start asks once per build.
 pub fn read_help_in(build_dir: &Path, exe: &Path) -> Option<HelpFlags> {
-    let meta = std::fs::metadata(exe).ok()?;
     if let Some(v) = known_help_in(build_dir, exe) {
         return Some(v);
     }
-    let key: Key = (exe.to_path_buf(), meta.len(), meta.modified().ok());
     let text = ask(exe, &["--help"], Duration::from_secs(30))?;
     let flags = parse_help(&text);
-    cache().lock().unwrap().insert(key, flags);
-    let answer = Answer { exe: exe.to_path_buf(), bytes: meta.len(), modified_ns: modified_ns(&meta), flags };
-    if let Ok(text) = serde_json::to_string(&answer) {
-        // best effort: a build folder that cannot be written (a read-only external install) only means the next preview asks again
-        let _ = std::fs::write(answer_path(build_dir, exe), text);
-    }
+    remember_help_answer(build_dir, exe, flags);
     Some(flags)
 }
 

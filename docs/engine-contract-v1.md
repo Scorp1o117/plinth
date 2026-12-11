@@ -640,6 +640,58 @@ Edges:
    build.
 4. No warm-up: `/health` is the whole answer.
 
+#### 13.1a The phase 2a bridge (`llama_cpp::bridge`)
+
+The first implementation of the contract for a real engine is an **additional** value beside the
+0.1.x adapter, not a rewrite. `LlamaCppEngine` owns a `LlamaCppAdapter`, a built-in
+`EngineManifest`, and optionally the registry's `ProbeRunner`. It calls these existing functions:
+
+| Contract answer | Existing code the bridge calls |
+| --- | --- |
+| `manifest` | `manifest_for(&InstalledBuild)`: `EngineBuild`-equivalent values, absolute build folder, executable relative to it, `trust = BuiltIn`, `min_core_version = core_version()` |
+| prepared conversion | `ModelRef` → `ModelFiles` (`gguf::read_facts` reads the header only), `EngineBuild` → `InstalledBuild` (`bin_dir` = executable's folder, `mode = Referenced`, no components), caller's `port` into the private `types::Prepared` |
+| `capabilities` | `EngineAdapter::probe_support`, `SideInputs::for_engine(LlamaCpp)`, a fixed `Gguf` format answer and `ExtraArgs::Accepted`; `Unsupported` becomes `RunOn::No`, every other level is `Yes` |
+| `device_set` | optional `ProbeRunner` runs `--help` and `--list-devices`; `multigpu::parse_help` and `devices::parse_list_devices` read them; `multigpu::remember_help_answer` / `devices::remember_devices_answer` write the same answer files a start writes; `LlamaCppAdapter::plan_with(..., false)` then builds the plan without running anything |
+| `device_set_readonly` | the same `plan_with(..., false)` against answers already on disk; no runner call |
+| `launch` | `EngineAdapter::launch_spec_preview` → `plan_with(..., false)` → `launch_spec_bound`; `build_args_on` and `device_args` are the 0.1.x argument and `CUDA_DEVICE_ORDER` code; the port is the caller's argument |
+| `health` | one GET of `/health`: 2xx `Ready`, 503 `Loading`, another status `Refused` with the body, connection error `Loading` |
+| `stop` | `None`; the pinned llama-server builds have no graceful request, so Plinth kills the job tree |
+
+The ignored `contract_llama.rs` test is the end-to-end proof: one `Prepared` value, two caller ports,
+two servers, one chat each, stop one and check the other still answers, then stop both and check the
+ports. It is gated on `PLINTH_LLAMA_BUILD` and `PLINTH_LLAMA_GGUF` and is ignored in CI.
+
+What does **not** fit cleanly, in today's code:
+
+1. **`launch` cannot use `launch_spec`.** `LlamaCppAdapter::launch_spec` calls `plan_with(..., true)`,
+   which runs `--help` and `--list-devices`. The contract allows a build program only through
+   `device_set`'s `ProbeRunner`, so the bridge uses the preview path. A `launch` that follows a
+   `device_set` in the same process/build folder gets the same `--device` line; a `launch` with no
+   probe behind it passes no `--device` and llama.cpp chooses every card it sees. That is honest
+   (`DeviceSet` says `Unknown`), but it is not the same device decision a 0.1.x start would make.
+2. **`Prepared.port` still exists in `types.rs`.** The bridge must construct a private
+   `types::Prepared` per `launch` call to reuse the adapter; the contract value itself stays port-free.
+   This is the projection the later migration removes.
+3. **`LaunchSpec` has no plan notes or probe list.** `launch_spec_preview` returns `probes` and the
+   `GpuPlan` carries `notes`/`assumed`; the bridge drops them. They are diagnostics, so they stay in
+   the adapter API (`explain_launch`, `gpu_plan`) and are not part of the minimal contract surface.
+4. **`EngineBuild` loses `bin_dir` and `components`.** The bridge reconstructs `bin_dir` from the
+   executable and leaves components empty, which is enough for llama-server. Strata/PolyStrata need
+   the Python/control components; their migration needs a richer projection or keeps the adapter's
+   own build value.
+5. **`capabilities.can_run_on` is a hardware answer, not an installed-build answer.**
+   `probe_support` comes from the hardware/catalog choice; a CPU-only installed build on a CUDA PC can
+   still get `RunOn::Yes`. The build's backend is carried in `manifest`/`launch`; a future capability
+   probe that names the installed build can tighten this without changing the tri-state rule (only
+   `No` blocks).
+6. **`device_set` writes probe answers into the build folder.** That is the existing preview cache
+   (`plinth-gpu-help-*.json`, `plinth-devices-*.json`), not a new format; a read-only build folder
+   only means the next process asks again. The in-process cache still serves the current launch.
+7. **Health's 503 is one meaning.** A 503 is `Loading`; a load that failed is observed by the
+   registry's job watcher (the process exits) or by a later status, not by a `Refused` invented from a
+   loading answer. This matches today's supervisor.
+
+
 ### 13.2 Strata — two processes, a pack, and a config file
 
 Fits the lifecycle, not the "one model file" intuition:
@@ -896,6 +948,15 @@ loading/refused states, two instances and stop plans, without a GPU or a model.
     for them. Before a third-party manifest can set env in 0.2.x, should the registry refuse `PATH`,
     `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_*` and similar loader/runtime variables? *v1: no deny-list;
     the trust rule already keeps third-party manifests out.*
+16. **Compiled CUDA architectures of a provided build**: an `EngineBuild` carries the backend
+    (`cuda12`/`cuda13`) but not the SM architectures the installed `ggml-cuda.dll` was compiled for.
+    A manually provided CUDA build can therefore pass `capabilities`, `device_set` and `launch` on a
+    card it has no kernels for; the first signal is the engine's own
+    `CUDA error: no kernel image is available for execution on the device`. Today `capabilities` is a
+    hardware answer, so it cannot say `No` for a proven build/card mismatch. A later version could
+    record the compiled CUDA architectures at import (from `cuobjdump` or the build metadata) and
+    answer `RunOn::No` only when the installed build is proven not to contain the card's SM; until
+    then this stays an engine-side error, never a Plinth guess.
 
 ---
 
