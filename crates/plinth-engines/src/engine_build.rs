@@ -273,6 +273,51 @@ fn collect_files(from: &Path, to: &Path, out: &mut Vec<(PathBuf, PathBuf)>) -> R
     Ok(())
 }
 
+/// The component key one runtime library of a build is recorded under: `runtime_dll:cudart64_13.dll` is the file itself
+/// (issue #124). A scan writes one entry per library it found, so a folder that holds three of the four CUDA 13 DLLs keeps
+/// the three instead of recording nothing, and whoever names what is missing can name it from disk.
+pub const RUNTIME_DLL_KEY: &str = "runtime_dll:";
+
+/// The folders a spawned engine process loads its own libraries from, in the order the loader tries them: the executable's
+/// own folder first (Windows searches it before anything else, and it is the one place the person's `PATH` cannot outvote),
+/// then the folders the build records for its runtime libraries (one per `runtime_dll:…` record, then `runtime_dir` itself),
+/// then the interpreter's folder. The person's own `PATH` is kept by the caller, after these entries — never instead of them.
+///
+/// This is the whole of a child process's loader search path that Plinth can set: `SetDefaultDllDirectories` and
+/// `AddDllDirectory` are per-process and are not inherited through `CreateProcess`, so a parent cannot add a directory to a
+/// program it starts. The folders here are what the child is given, and the build's own executable folder (the loader's first
+/// rule) is why an import puts the runtime DLLs beside the executable.
+pub fn dll_search_dirs(build: &InstalledBuild) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = vec![build.bin_dir.clone()];
+    let mut add = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    for (k, v) in &build.components {
+        if k.starts_with(RUNTIME_DLL_KEY) {
+            if let Some(d) = v.parent() {
+                add(d.to_path_buf());
+            }
+        }
+    }
+    if let Some(rt) = build.components.get("runtime_dir") {
+        add(rt.clone());
+    }
+    if let Some(py) = build.components.get("python").and_then(|p| p.parent()) {
+        add(py.to_path_buf());
+    }
+    out
+}
+
+/// The runtime files of `names` that are not reachable from `build`, by name, computed from disk at the folders
+/// [`dll_search_dirs`] gives the spawned process (issue #124). A message that names what is missing is built from this, so a
+/// build whose folder holds three of the four CUDA 13 DLLs is never told all four are absent.
+pub fn missing_runtime_dlls(build: &InstalledBuild, names: &[&str]) -> Vec<String> {
+    let dirs = dll_search_dirs(build);
+    names.iter().filter(|n| !dirs.iter().any(|d| d.join(n).is_file())).map(|n| n.to_string()).collect()
+}
+
 /// Size of all files below `dir`.
 pub fn tree_size(dir: &Path) -> u64 {
     let Ok(rd) = std::fs::read_dir(dir) else { return std::fs::metadata(dir).map(|m| m.len()).unwrap_or(0) };

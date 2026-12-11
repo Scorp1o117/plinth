@@ -418,6 +418,47 @@ pub const CONVERTER_FILES: [&str; 15] = [
 ];
 const CUDA_DLLS: [&str; 4] = ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll", "nvblas64_13.dll"];
 
+/// Records where a build's CUDA 13 runtime is and exactly which of [`CUDA_DLLS`] were found there, and returns the names that
+/// are absent from that folder (issue #124).
+///
+/// The build's own folders are offered first (its `runtime\` and the executable's own `bin\`), then the runtime Plinth
+/// installed; the folder with the most of the four wins, so a complete folder of the person's is never beaten by a partial
+/// one. A partial set is accepted: three of the four DLLs is a build the engine can start (its own folder proves that), and
+/// naming the fourth is what a person needs, so one absent name no longer drops the whole runtime record.
+fn record_runtime(components: &mut BTreeMap<String, PathBuf>, candidates: Vec<PathBuf>) -> Vec<String> {
+    let mut best: Option<(PathBuf, Vec<&'static str>)> = None;
+    for dir in candidates {
+        let found: Vec<&'static str> = CUDA_DLLS.iter().copied().filter(|n| dir.join(n).is_file()).collect();
+        if found.is_empty() {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(_, b)| found.len() > b.len()) {
+            best = Some((dir, found));
+        }
+    }
+    let Some((dir, found)) = best else { return CUDA_DLLS.map(str::to_string).to_vec() };
+    for name in &found {
+        components.insert(format!("{}{name}", engine_build::RUNTIME_DLL_KEY), dir.join(name));
+    }
+    components.insert("runtime_dir".into(), dir);
+    CUDA_DLLS.iter().filter(|n| !found.contains(n)).map(|n| n.to_string()).collect()
+}
+
+/// The sentence a scan shows for the CUDA 13 libraries a folder does not have: each one by name, and the folder it belongs in
+/// (the executable's own, which is where Windows' loader looks first). `None` when nothing is absent.
+fn missing_runtime_sentence(exe: &Path, absent: &[String]) -> Option<String> {
+    if absent.is_empty() {
+        return None;
+    }
+    let dir = exe.parent().map(|p| p.display().to_string()).unwrap_or_default();
+    let them = if absent.len() == 1 { "it" } else { "them" };
+    Some(format!(
+        "CUDA 13 runtime libraries not in {dir} beside {}: {}. Basalt loads them from that folder, so put {them} there (or install all four with `plinth engine install --engine basalt --only basalt-cuda`) and import the folder again.",
+        exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        absent.join(", ")
+    ))
+}
+
 pub struct BasaltAdapter {
     library: Library,
     scan_dirs: Vec<(PathBuf, String)>,
@@ -559,16 +600,21 @@ fn missing_serve_tree(root: &Path, exe_rel: &Path) -> Vec<String> {
 }
 
 /// What a Basalt build's folder does not have, as plan warnings and never as a refusal (issue #124). Python and the converter are
-/// inputs of a *conversion* only, and the CUDA runtime is only needed when the engine's loader does not find the DLLs elsewhere;
-/// an official release zip carries none of the three. The pinned parts install with one command, and a start that cannot load
-/// reports the engine's own loader message.
+/// inputs of a *conversion* only, and the CUDA libraries are only needed when the engine's loader does not find the DLLs
+/// elsewhere; an official release zip carries none of the three. The pinned parts install with one command, and a start that cannot
+/// load reports the engine's own loader message plus the names actually absent (see `update::other::probe_failure`).
 fn missing_part_warnings(build: &InstalledBuild) -> Vec<String> {
     let mut out = Vec::new();
     let has = |k: &str| build.components.contains_key(k);
-    if !has("runtime_dir") {
+    // computed from disk, by name: a build whose folder holds three of the four DLLs is told about the fourth, never about all four
+    let absent = engine_build::missing_runtime_dlls(build, &CUDA_DLLS);
+    if !absent.is_empty() {
         out.push(format!(
-            "Basalt {} records no CUDA 13 runtime folder, and its release zip carries no runtime DLLs: if Windows cannot start it (an error naming cudart64_13.dll, cublas64_13.dll, cublasLt64_13.dll or nvblas64_13.dll), install the pinned runtime with `plinth engine install --engine basalt --only basalt-cuda`, or put those DLLs beside basalt.exe.",
-            build.build.version
+            "Basalt {} does not have {} beside its executable ({}): Basalt loads its CUDA 13 libraries from that folder, so a start without them fails with a Windows error naming one. Put {} there (or install all four with `plinth engine install --engine basalt --only basalt-cuda`) and import the folder again.",
+            build.build.version,
+            absent.join(", "),
+            build.bin_dir.display(),
+            if absent.len() == 1 { "it" } else { "them" }
         ));
     }
     let (py, conv) = (has("python"), has("converter_dir"));
@@ -1404,9 +1450,28 @@ impl BasaltAdapter {
                 }
             }
         }
+        // The CUDA 13 libraries the scan found, one record per name (issue #124). Each is linked beside the executable it
+        // loads from — `<build>/bin` or `<build>/src/bin` — because Windows searches a program's own folder first: the engine
+        // then starts with nothing on `PATH`, and no copy of the runtime is made for it (a hard link is the same bytes).
+        let exe_dir_rel = exe_rel.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut dll_dirs: Vec<PathBuf> = Vec::new();
+        let found_dlls: Vec<(String, PathBuf)> =
+            found.components.iter().filter_map(|(k, v)| k.strip_prefix(engine_build::RUNTIME_DLL_KEY).map(|n| (n.to_string(), v.clone()))).collect();
+        for (name, src) in &found_dlls {
+            let to = exe_dir_rel.join(name);
+            items.push(LinkItem { from: src.clone(), to: to.clone() });
+            if let Some(d) = src.parent().filter(|d| !dll_dirs.contains(&d.to_path_buf())) {
+                dll_dirs.push(d.to_path_buf());
+            }
+            linked.push((format!("{}{name}", engine_build::RUNTIME_DLL_KEY), to));
+        }
         if let Some(rt) = comp("runtime_dir") {
+            // The DLLs were either beside the executable already or somewhere else; in the first case the runtime folder the
+            // build records is the executable's own (the files are linked above), and no second copy of it is made.
+            let beside_the_exe = !found_dlls.is_empty() && (rt == r.join(&exe_dir_rel) || dll_dirs.contains(&rt));
             match &lib_runtime {
                 Some(_) => library_components.push(("runtime_dir".into(), PathBuf::from(components_rel(&root, &rt)))),
+                None if beside_the_exe => linked.push(("runtime_dir".into(), exe_dir_rel.clone())),
                 None => {
                     items.push(LinkItem { from: rt, to: "runtime".into() });
                     linked.push(("runtime_dir".into(), "runtime".into()));
@@ -1823,16 +1888,18 @@ impl BasaltAdapter {
                     components.insert("converter_dir".into(), c);
                 }
                 let rt = build_root.join("cuda").join("root").join("bin").join("x64");
-                if CUDA_DLLS.iter().all(|d| rt.join(d).is_file()) {
-                    components.insert("runtime_dir".into(), rt);
-                }
+                let mut runtime_candidates = vec![rt];
+                runtime_candidates.extend(exe.parent().map(Path::to_path_buf));
+                runtime_candidates.extend(crate::install::basalt_runtime_dir(&self.library));
+                let absent = record_runtime(&mut components, runtime_candidates);
                 let mut missing: Vec<String> = Vec::new();
-                for (k, what) in [("python", "Python interpreter (--python)"), ("converter_dir", "converter folder (--converter)"), ("runtime_dir", "CUDA runtime folder (the pinned CUDA 13 libraries)")] {
+                for (k, what) in [("python", "Python interpreter (--python)"), ("converter_dir", "converter folder (--converter)")] {
                     if !components.contains_key(k) {
                         missing.push(what.to_string());
                     }
                 }
-                let size = engine_build::tree_size(&build_root.join("src").join("bin")) + components.get("runtime_dir").map_or(0, |r| engine_build::tree_size(r)) + engine_build::tree_size(&build_root.join("src").join("serve")) + engine_build::tree_size(&build_root.join("src").join("tools")) + engine_build::tree_size(&build_root.join("src").join("data"));
+                missing.extend(missing_runtime_sentence(exe, &absent));
+                let size = engine_build::tree_size(&build_root.join("src").join("bin")) + components.iter().filter(|(k, _)| k.starts_with(engine_build::RUNTIME_DLL_KEY)).map(|(_, p)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum::<u64>() + engine_build::tree_size(&build_root.join("src").join("serve")) + engine_build::tree_size(&build_root.join("src").join("tools")) + engine_build::tree_size(&build_root.join("src").join("data"));
                 return Some(Scanned {
                     version: VERSION.into(),
                     commit: Some(COMMIT.into()),
@@ -1846,10 +1913,16 @@ impl BasaltAdapter {
             }
         }
         // Official release folder: <root>/bin/basalt.exe (the release zip's layout, no receipt).
+        self.scan_release(root, exe, run_version, RELEASE_EXE_PINS)
+    }
+
+    /// The official-release route of the scan (its own method so a test can give it a fixture pin, exactly as `import_with_pins`
+    /// takes one): `<root>/bin/basalt.exe` whose size and SHA-256 are a pinned release exe, beside the serve tree and the profile.
+    fn scan_release(&self, root: &Path, exe: &Path, run_version: bool, pins: &[(&str, u64, &str)]) -> Option<Scanned> {
         let bin = exe.parent()?;
         if bin.file_name()?.to_string_lossy().eq_ignore_ascii_case("bin") {
             let rel_root = bin.parent()?.to_path_buf();
-            let found = detect_release_at(&rel_root, exe)?;
+            let found = detect_release_with(&rel_root, exe, pins)?;
             let mut recognition = found.recognition;
             if run_version {
                 let said = basalt_version_of(exe)?;
@@ -1859,19 +1932,11 @@ impl BasaltAdapter {
                 recognition = format!("{recognition}; `basalt --version` answers {}", found.version);
             }
             let mut components = BTreeMap::new();
-            let mut runtime: Option<PathBuf> = None;
-            for cand in [rel_root.join("runtime"), bin.to_path_buf()] {
-                if CUDA_DLLS.iter().all(|d| cand.join(d).is_file()) {
-                    runtime = Some(cand);
-                    break;
-                }
-            }
-            if runtime.is_none() {
-                runtime = crate::install::basalt_runtime_dir(&self.library);
-            }
-            if let Some(rt) = runtime {
-                components.insert("runtime_dir".into(), rt);
-            }
+            // the build's own `runtime\` folder, then the DLLs beside the executable (the layout the reporter of issue #124 has),
+            // then the runtime Plinth installed
+            let mut runtime_candidates = vec![rel_root.join("runtime"), bin.to_path_buf()];
+            runtime_candidates.extend(crate::install::basalt_runtime_dir(&self.library));
+            let absent = record_runtime(&mut components, runtime_candidates);
             let mut python: Option<PathBuf> = None;
             for cand_root in [root.to_path_buf(), rel_root.clone(), rel_root.parent().map(Path::to_path_buf)?] {
                 if let Some(py) = control::discover_python(&cand_root, self.python.as_deref()) {
@@ -1900,12 +1965,13 @@ impl BasaltAdapter {
                 components.insert("converter_dir".into(), c);
             }
             let mut missing: Vec<String> = Vec::new();
-            for (k, what) in [("python", "Python interpreter (--python)"), ("converter_dir", "converter folder (--converter; an official release zip carries none)"), ("runtime_dir", "CUDA 13 runtime libraries (cudart64_13.dll, cublas64_13.dll, cublasLt64_13.dll, nvblas64_13.dll beside basalt.exe)")] {
+            for (k, what) in [("python", "Python interpreter (--python)"), ("converter_dir", "converter folder (--converter; an official release zip carries none)")] {
                 if !components.contains_key(k) {
                     missing.push(what.to_string());
                 }
             }
-            let size = engine_build::tree_size(&rel_root.join("bin")) + engine_build::tree_size(&rel_root.join("serve")) + engine_build::tree_size(&rel_root.join("tools")) + engine_build::tree_size(&rel_root.join("data")) + components.get("runtime_dir").map_or(0, |r| engine_build::tree_size(r));
+            missing.extend(missing_runtime_sentence(exe, &absent));
+            let size = engine_build::tree_size(&rel_root.join("bin")) + engine_build::tree_size(&rel_root.join("serve")) + engine_build::tree_size(&rel_root.join("tools")) + engine_build::tree_size(&rel_root.join("data")) + components.iter().filter(|(k, _)| k.starts_with(engine_build::RUNTIME_DLL_KEY)).map(|(_, p)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum::<u64>();
             return Some(Scanned { version: found.version, commit: None, root: rel_root, exe: exe.to_path_buf(), recognition, components, missing, size });
         }
         None
@@ -1979,29 +2045,22 @@ impl BasaltAdapter {
     fn spec_with_budget(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, budget_gib: Option<f64>) -> LaunchSpec {
         let ctx = control::context_for(preset.id, &prepared.options, 2048);
         let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
-        // Python's folder (the service imports from it) and the CUDA runtime go in front of the
-        // loader's search variable: `PATH` on Windows (where the exe's own DLLs ride it), and on
-        // Linux `LD_LIBRARY_PATH` for the runtime `.so`s plus `PATH` has no library role there.
+        // The folders the engine loads its own libraries from, in front of the loader's search variable — `PATH` on Windows
+        // (where a program's own folder is the loader's first rule and `PATH` the last), `LD_LIBRARY_PATH` on Linux. These are
+        // the build's folders, computed by `engine_build::dll_search_dirs`, so the person's own `PATH` is kept *after* them and
+        // a stray copy of a DLL elsewhere can never win (issue #124).
         // The config path separator follows the platform too (`{run_dir}\…` is a Windows spelling;
         // a Linux path with a backslash in it names a different file).
-        let mut path: Vec<PathBuf> = Vec::new();
-        if let Some(py) = prepared.build.components.get("python").and_then(|p| p.parent()) {
-            path.push(py.to_path_buf());
-        }
-        if let Some(rt) = prepared.build.components.get("runtime_dir") {
-            path.push(rt.clone());
-        }
+        let lib_dirs = engine_build::dll_search_dirs(&prepared.build);
         let linux = crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux;
         let (var, sep) = if linux { ("LD_LIBRARY_PATH", "/") } else { ("PATH", "\\") };
+        let mut path: Vec<PathBuf> = lib_dirs.clone();
         path.extend(std::env::split_paths(&std::env::var_os(var).unwrap_or_default()));
         let path = std::env::join_paths(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let mut env = BTreeMap::from([(var.to_string(), path)]);
         if linux {
             // Python's folder also on PATH, so a helper the service spawns by name is found.
-            let mut dirs: Vec<PathBuf> = Vec::new();
-            if let Some(py) = prepared.build.components.get("python").and_then(|p| p.parent()) {
-                dirs.push(py.to_path_buf());
-            }
+            let mut dirs: Vec<PathBuf> = lib_dirs;
             dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
             if let Ok(v) = std::env::join_paths(dirs) {
                 env.insert("PATH".into(), v.to_string_lossy().into_owned());
@@ -3198,7 +3257,9 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         std::fs::create_dir_all(&conv).unwrap();
         std::fs::create_dir_all(&rt).unwrap();
         std::fs::write(conv.join("convert.py"), b"x").unwrap();
-        std::fs::write(rt.join("cudart64_13.dll"), b"dll").unwrap();
+        for dll in CUDA_DLLS {
+            std::fs::write(rt.join(dll), b"dll").unwrap();
+        }
         let py = t.path().join("python").join("python.exe");
         std::fs::create_dir_all(py.parent().unwrap()).unwrap();
         std::fs::write(&py, b"py").unwrap();
@@ -3212,6 +3273,149 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         assert!(b.components["runtime_dir"].join("cudart64_13.dll").is_file(), "{:?}", b.components);
         assert_eq!(b.components["python"], py, "a Python is used where it is: it cannot be linked");
         assert!(missing_part_warnings(&b).is_empty(), "{:?}", missing_part_warnings(&b));
+    }
+
+    /// Issue #124, the reporter's own folder: an official-release folder whose CUDA 13 DLLs sit in `bin\` beside `basalt.exe`,
+    /// with one of the four absent (`nvblas64_13.dll` may not be in such a folder at all, and it is not something the loader needs
+    /// to start). The scan must still report the build and name only the DLL that is really absent, and the import must keep the
+    /// three it does have reachable for the spawned process — beside the executable, which is the first folder Windows' loader
+    /// searches, without anything on `PATH` and without a copy of the runtime in every build.
+    #[test]
+    fn a_release_with_cuda_dlls_in_bin_is_found_and_imports_with_them_beside_the_exe() {
+        let t = tempfile::tempdir().unwrap();
+        let rel = t.path().join("basalt-v0.7.1-windows-x64");
+        release_layout(&rel, FIXTURE_EXE);
+        let present = ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"];
+        for dll in present {
+            std::fs::write(rel.join("bin").join(dll), format!("{dll} bytes")).unwrap();
+        }
+        std::fs::write(rel.join("bin").join("basalt-vision.exe"), b"other file").unwrap();
+        let ad = BasaltAdapter::new(Library::new(t.path().join("lib")));
+        let exe = rel.join("bin").join("basalt.exe");
+        let scanned = ad.scan_release(&rel, &exe, false, &[FIXTURE_PIN]).expect("a build with three of the four DLLs is still a build");
+        assert_eq!(scanned.version, FIXTURE_PIN.0);
+        assert_eq!(scanned.components["runtime_dir"], rel.join("bin"));
+        for dll in present {
+            assert_eq!(scanned.components[&format!("{}{dll}", engine_build::RUNTIME_DLL_KEY)], rel.join("bin").join(dll), "the scan records each DLL it found, by name");
+        }
+        // nothing is invented for the one that is not there, and the sentence names it and where it belongs
+        assert!(!scanned.components.contains_key(&format!("{}nvblas64_13.dll", engine_build::RUNTIME_DLL_KEY)));
+        let said = scanned.missing.join("\n");
+        assert!(said.contains("nvblas64_13.dll"), "{said}");
+        assert!(!said.contains("cudart64_13.dll") && !said.contains("cublas64_13.dll"), "only the absent name is said: {said}");
+        assert!(said.contains("bin") && said.contains("--only basalt-cuda"), "where it belongs, and the pinned part: {said}");
+
+        let found = FoundBuild {
+            engine: EngineId::Basalt,
+            version: scanned.version.clone(),
+            backend: Backend::Cuda13,
+            root: scanned.root.clone(),
+            server_exe: scanned.exe.clone(),
+            commit: None,
+            origin: "a folder you added".into(),
+            size_bytes: 0,
+            components: scanned.components.clone(),
+            recognition: Some(scanned.recognition.clone()),
+            missing: scanned.missing.clone(),
+        };
+        let b = ad.import_with_pins(&found, &[FIXTURE_PIN], &crate::adapter::NoProgress).unwrap();
+        // the three DLLs are beside the imported executable (hardlinks: the same bytes, no copy of the runtime)
+        for dll in present {
+            let beside = b.bin_dir.join(dll);
+            assert!(beside.is_file(), "{dll} is not beside {}: {:?}", b.server_exe.display(), b.components);
+            assert_eq!(std::fs::read(&beside).unwrap(), format!("{dll} bytes").into_bytes());
+            assert_eq!(b.components[&format!("{}{dll}", engine_build::RUNTIME_DLL_KEY)], beside);
+        }
+        assert_eq!(b.components["runtime_dir"], b.bin_dir, "the executable's own folder is the runtime the build records");
+        assert!(!b.root.join("runtime").exists(), "nothing is linked into a second runtime folder when the DLLs are beside the exe");
+        // ... and the search path a spawned process is given starts with that folder, so the loader's first rule finds them
+        let dirs = engine_build::dll_search_dirs(&b);
+        assert_eq!(dirs.first(), Some(&b.bin_dir), "{dirs:?}");
+        for dll in present {
+            assert!(dirs.iter().any(|d| d.join(dll).is_file()), "{dll} is on no folder the child is given: {dirs:?}");
+        }
+        assert_eq!(engine_build::missing_runtime_dlls(&b, &CUDA_DLLS), ["nvblas64_13.dll"], "only the absent one is reported, from disk");
+        let warnings = missing_part_warnings(&b).join("\n");
+        assert!(warnings.contains("nvblas64_13.dll") && !warnings.contains("cudart64_13.dll"), "{warnings}");
+    }
+
+    /// The other place a build keeps its runtime: a `runtime\` folder beside `bin\`. The DLLs are recorded there, and the import
+    /// puts them beside the executable as well, so the loader's first rule holds even though the folder is also linked.
+    #[test]
+    fn a_release_with_a_runtime_folder_gets_its_dlls_beside_the_exe_too() {
+        let t = tempfile::tempdir().unwrap();
+        let rel = t.path().join("basalt-v0.7.2-windows-x64");
+        release_layout(&rel, FIXTURE_EXE);
+        for dll in CUDA_DLLS {
+            std::fs::create_dir_all(rel.join("runtime")).unwrap();
+            std::fs::write(rel.join("runtime").join(dll), b"dll").unwrap();
+        }
+        let ad = BasaltAdapter::new(Library::new(t.path().join("lib")));
+        let exe = rel.join("bin").join("basalt.exe");
+        let scanned = ad.scan_release(&rel, &exe, false, &[FIXTURE_PIN]).unwrap();
+        assert_eq!(scanned.components["runtime_dir"], rel.join("runtime"));
+        assert!(scanned.missing.iter().all(|m| !m.contains("cudart64_13.dll")), "a complete runtime folder is complete: {:?}", scanned.missing);
+        let found = FoundBuild {
+            engine: EngineId::Basalt,
+            version: scanned.version.clone(),
+            backend: Backend::Cuda13,
+            root: scanned.root.clone(),
+            server_exe: scanned.exe.clone(),
+            commit: None,
+            origin: "a folder you added".into(),
+            size_bytes: 0,
+            components: scanned.components.clone(),
+            recognition: None,
+            missing: scanned.missing.clone(),
+        };
+        let b = ad.import_with_pins(&found, &[FIXTURE_PIN], &crate::adapter::NoProgress).unwrap();
+        for dll in CUDA_DLLS {
+            assert!(b.bin_dir.join(dll).is_file(), "{dll} is not beside the executable: {:?}", b.components);
+        }
+        assert!(b.components["runtime_dir"].join("cudart64_13.dll").is_file(), "the folder is recorded as well");
+        assert!(engine_build::missing_runtime_dlls(&b, &CUDA_DLLS).is_empty());
+        let warnings = missing_part_warnings(&b).join("\n");
+        assert!(!CUDA_DLLS.iter().any(|d| warnings.contains(d)), "a complete runtime folder says nothing about the DLLs: {warnings}");
+    }
+
+    /// A build Plinth's own runtime component supplies: the DLLs come from the library, and they are still linked beside the
+    /// imported executable, so the build starts without the component folder having to be on the loader's path.
+    #[test]
+    fn dlls_recorded_from_plinth_own_runtime_are_linked_beside_the_exe() {
+        let t = tempfile::tempdir().unwrap();
+        let rel = t.path().join("basalt-v0.7.2-windows-x64");
+        release_layout(&rel, FIXTURE_EXE);
+        let lib = Library::new(t.path().join("lib"));
+        let runtime = crate::install::component_dir(&lib, crate::install::Component::BasaltCuda);
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::write(runtime.join("component.json"), b"{}").unwrap();
+        for dll in CUDA_DLLS {
+            std::fs::write(runtime.join(dll), b"dll").unwrap();
+        }
+        let ad = BasaltAdapter::new(lib.clone());
+        let exe = rel.join("bin").join("basalt.exe");
+        let scanned = ad.scan_release(&rel, &exe, false, &[FIXTURE_PIN]).unwrap();
+        assert_eq!(scanned.components["runtime_dir"], runtime, "Plinth's own runtime is the folder reported when the build carries none");
+        let found = FoundBuild {
+            engine: EngineId::Basalt,
+            version: scanned.version.clone(),
+            backend: Backend::Cuda13,
+            root: scanned.root.clone(),
+            server_exe: scanned.exe.clone(),
+            commit: None,
+            origin: "a folder you added".into(),
+            size_bytes: 0,
+            components: scanned.components.clone(),
+            recognition: None,
+            missing: scanned.missing.clone(),
+        };
+        let b = ad.import_with_pins(&found, &[FIXTURE_PIN], &crate::adapter::NoProgress).unwrap();
+        for dll in CUDA_DLLS {
+            assert!(b.bin_dir.join(dll).is_file(), "{dll} is not beside the executable: {:?}", b.components);
+        }
+        // the runtime folder itself is still recorded where it lives in the library, so a moved library still finds it
+        assert_eq!(b.components["runtime_dir"], runtime);
+        assert!(engine_build::dll_search_dirs(&b).contains(&b.bin_dir));
     }
 
     #[test]

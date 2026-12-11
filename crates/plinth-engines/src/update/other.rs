@@ -1113,7 +1113,8 @@ impl Updater {
         crate::platform::make_executable(&staging.join("bin").join(exe_name));
         let missing = |what: &str| OFail::new("unpack", Coded::new(Code::UpdateUnpackFailed).with("name", name.clone()).with("detail", format!("the installed Basalt build has no {what} to reuse")), format!("The installed Basalt build has no {what} to reuse. Install Basalt again with `plinth engine install` first."));
         let runtime = current.components.get("runtime_dir").filter(|p| p.is_dir()).cloned().ok_or_else(|| missing("CUDA runtime folder"))?;
-        link_tree(&runtime, &staging.join("runtime")).map_err(|e| Self::unpack_error("runtime", e))?;
+        let exe_dir = Path::new("bin");
+        let runtime_rel = link_runtime(current, &runtime, staging, exe_dir).map_err(|e| Self::unpack_error("runtime", e))?;
         // The converter is the new release's own: its pinned source zip was downloaded and checked with the engine, in this same
         // update. The old build's converter is never carried over (it makes packs the new build refuses), and when the zip is
         // missing or does not unpack, there is no new build.
@@ -1128,7 +1129,7 @@ impl Updater {
             build: BuildRef { engine: EngineId::Basalt, version: t.version.clone(), backend: Backend::Cuda13 },
             commit: None,
             server_exe_rel: PathBuf::from("bin").join(assets::basalt_exe_name()),
-            linked_components: vec![("runtime_dir".into(), "runtime".into()), ("converter_dir".into(), "converter".into())],
+            linked_components: vec![("runtime_dir".into(), runtime_rel), ("converter_dir".into(), "converter".into())],
             external_components,
             library_components,
             imported_from: PathBuf::new(),
@@ -1471,6 +1472,37 @@ pub(crate) fn link_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The old build's CUDA runtime, linked into a new build under `staging`, and the folder (relative to it) that now holds it.
+///
+/// The DLLs the old build records by name go beside the new build's executable (`exe_dir_rel`), which is the first folder
+/// Windows' loader searches, so the new build starts without anything on `PATH` (issue #124). The whole runtime folder is linked
+/// into `<new>/runtime` when it is more than those files — a `runtime\` folder of its own, or Plinth's runtime component. A build
+/// that keeps its DLLs beside its executable records that folder as `runtime_dir`, and only its DLLs belong in the new build:
+/// linking the folder itself would carry the old executable along.
+fn link_runtime(current: &InstalledBuild, runtime: &Path, staging: &Path, exe_dir_rel: &Path) -> std::io::Result<PathBuf> {
+    let named: Vec<PathBuf> = current
+        .components
+        .iter()
+        .filter(|(k, _)| k.starts_with(crate::engine_build::RUNTIME_DLL_KEY))
+        .map(|(_, v)| v.clone())
+        .filter(|p| p.is_file())
+        .collect();
+    if !named.is_empty() {
+        let exe_dir = staging.join(exe_dir_rel);
+        std::fs::create_dir_all(&exe_dir)?;
+        for f in &named {
+            if let Some(n) = f.file_name() {
+                link_or_copy(f, &exe_dir.join(n))?;
+            }
+        }
+    }
+    if runtime != current.bin_dir || named.is_empty() {
+        link_tree(runtime, &staging.join("runtime"))?;
+        return Ok(PathBuf::from("runtime"));
+    }
+    Ok(exe_dir_rel.to_path_buf())
+}
+
 fn sha256_hex(b: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(b))
@@ -1502,9 +1534,10 @@ fn probe_failure(engine: EngineId, build: &InstalledBuild, code: i32, out: &str,
 }
 
 /// What Windows' loader said, in words. A program it refused reports only an exit code (`0xC0000135` a missing library,
-/// `0xC0000139` a missing entry point) and no name, so Plinth lists the runtime files the engine is known to load that are
-/// neither beside the executable, in the build's runtime folder, nor on `PATH` (which the start-up test puts the runtime folder
-/// in front of).
+/// `0xC0000139` a missing entry point) and no name, so Plinth says which of the engine's known runtime files are not on the search
+/// path the spawned process is given (the executable's folder, the folders of the `runtime_dll:…` records, the `runtime_dir` and
+/// the interpreter's folder — see [`crate::engine_build::dll_search_dirs`]). Those names are read from disk now, so a folder that
+/// holds three of the four CUDA libraries is told about the fourth and never about all four (issue #124).
 #[cfg(windows)]
 fn loader_note(engine: EngineId, build: &InstalledBuild, code: i32) -> Option<String> {
     let (what, status) = match code as u32 {
@@ -1517,21 +1550,26 @@ fn loader_note(engine: EngineId, build: &InstalledBuild, code: i32) -> Option<St
         EngineId::Strata | EngineId::Polystrata => &["cudart64_13.dll", "cudart64_12.dll", "cublas64_13.dll", "cublasLt64_13.dll"],
         EngineId::LlamaCpp => &[],
     };
-    let mut dirs: Vec<PathBuf> = vec![build.bin_dir.clone()];
-    if let Some(rt) = build.components.get("runtime_dir") {
-        dirs.push(rt.clone());
-    }
-    dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
-    let missing: Vec<&str> = known.iter().copied().filter(|dll| !dirs.iter().any(|d| d.join(dll).is_file())).collect();
+    let missing = crate::engine_build::missing_runtime_dlls(build, known);
+    let dirs: Vec<String> = crate::engine_build::dll_search_dirs(build).iter().map(|d| d.display().to_string()).collect();
     let hint = match engine {
-        EngineId::Basalt => " Install the pinned CUDA 13 runtime with `plinth engine install --engine basalt --only basalt-cuda`, or put those DLLs beside basalt.exe.",
-        EngineId::Strata | EngineId::Polystrata => " These are the CUDA libraries of the engine package: install the engine again so its package is whole, or put the DLLs beside the executable.",
-        EngineId::LlamaCpp => " Install the build again, or put the libraries it needs beside the executable.",
+        EngineId::Basalt => "Install the pinned CUDA 13 runtime with `plinth engine install --engine basalt --only basalt-cuda`, which provides all four, or put the named file beside basalt.exe.",
+        EngineId::Strata | EngineId::Polystrata => "These are the CUDA libraries of the engine package: install the engine again so its package is whole, or put the DLLs beside the executable.",
+        EngineId::LlamaCpp => "Install the build again, or put the libraries it needs beside the executable.",
     };
     Some(if missing.is_empty() {
-        format!("Windows could not start it because {what} is missing (the loader's {status}), and the loader does not say which one.{hint}")
+        format!(
+            "Windows could not start it because {what} is missing (the loader's {status}), and the loader does not say which one: every runtime file Plinth knows of for this engine is in {}. {hint}",
+            dirs.join(", ")
+        )
     } else {
-        format!("Windows could not start it because {what} is missing (the loader's {status}): {} is not beside {} nor on PATH.{hint}", missing.join(", "), build.server_exe.display())
+        format!(
+            "Windows could not start it because {what} is missing (the loader's {status}): {} not found in the folders the engine is started with ({}). Put {} there, beside {}. {hint}",
+            missing.join(", "),
+            dirs.join(", "),
+            if missing.len() == 1 { "it" } else { "them" },
+            build.server_exe.display()
+        )
     })
 }
 
@@ -1552,14 +1590,15 @@ fn run_probe(exe: &Path, args: &[&str], extra: &[PathBuf], log_dir: &Path, name:
     if !exe.is_file() {
         return Err(format!("{} is missing", exe.display()));
     }
-    let mut path: Vec<PathBuf> = extra.to_vec();
-    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
-    let path = std::env::join_paths(path).map_err(|e| e.to_string())?;
+    // The folders the probe loads its libraries from, ahead of this process's own value of the loader's variable: `PATH` on
+    // Windows, `LD_LIBRARY_PATH` on Linux (issue #124: the build's runtime was put on `PATH` only, which is no library path there).
+    let lib_dirs = extra.to_vec();
+    let lib_path = crate::platform::join_lib_path(&lib_dirs);
     let (so, se) = (log_dir.join(format!("{name}.stdout.log")), log_dir.join(format!("{name}.stderr.log")));
     plinth_runtime::dialogs::no_system_error_dialogs();
     let mut cmd = Command::new(exe);
     cmd.args(args)
-        .env("PATH", path)
+        .env(crate::platform::lib_path_var(), lib_path)
         .current_dir(exe.parent().unwrap_or(Path::new(".")))
         .stdin(Stdio::null())
         .stdout(std::fs::File::create(&so).map_err(|e| e.to_string())?)
@@ -1750,7 +1789,13 @@ mod tests {
             std::fs::write(t.path().join(dll), b"dll").unwrap();
         }
         let note = loader_note(EngineId::Basalt, &b, code).expect("a loader failure");
-        assert!(note.contains("does not say which one") && !note.contains("not beside"), "{note}");
+        assert!(note.contains("does not say which one") && !note.contains("not found in"), "{note}");
+        // three of the four is what the reporter's folder holds: only the one that is really absent is named, and where it belongs
+        std::fs::remove_file(t.path().join("nvblas64_13.dll")).unwrap();
+        let note = loader_note(EngineId::Basalt, &b, code).expect("a loader failure");
+        assert!(note.contains("nvblas64_13.dll"), "{note}");
+        assert!(!note.contains("cudart64_13.dll") && !note.contains("cublas64_13.dll"), "a fixed list of four is never printed: {note}");
+        assert!(note.contains(&t.path().display().to_string()) && note.contains("basalt.exe"), "it names the folder the missing DLL belongs in: {note}");
     }
 
     #[test]
@@ -1915,13 +1960,10 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path, on_step:
     let mut steps: Vec<SmokeStep> = Vec::new();
     let mut version_line = None;
     let mut failure: Option<String> = None;
-    let mut path_extra: Vec<PathBuf> = vec![b.bin_dir.clone()];
-    if let Some(py) = b.components.get("python").and_then(|p| p.parent()) {
-        path_extra.push(py.to_path_buf());
-    }
-    if let Some(rt) = b.components.get("runtime_dir") {
-        path_extra.push(rt.clone());
-    }
+    // The folders the probe is given: the executable's own folder, the build's recorded runtime folders (the CUDA DLLs it named),
+    // the runtime folder itself and the interpreter's — the same list the launch gives the engine, so a start-up test that fails
+    // cannot be a folder the real launch would have had (issue #124).
+    let path_extra: Vec<PathBuf> = crate::engine_build::dll_search_dirs(b);
     let mut run = |name: &str, exe: &Path, args: &[&str], expect: &dyn Fn(i32, &str) -> std::result::Result<(), String>| {
         let r = run_probe(exe, args, &path_extra, log_dir, name);
         let (ok, detail) = match r {
