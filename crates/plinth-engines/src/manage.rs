@@ -228,7 +228,9 @@ fn collect(root: &Path, out: &mut Vec<LibraryModel>) {
         for file in here.iter().copied() {
             let name = file.path.as_str();
             let lower = name.to_ascii_lowercase();
-            if !(lower.ends_with(".gguf") || lower.ends_with(".basalt")) || is_projector_file(&lower) {
+            // A family's companions are never models of their own (issues #75, #94, #163): a GGUF projector, a
+            // `*-MTP.gguf` draft layer, a native pack's `Vision`/`MTP` companion.
+            if !(lower.ends_with(".gguf") || lower.ends_with(".basalt")) || is_projector_file(&lower) || plinth_core::native::is_companion(&lower) {
                 continue;
             }
             let (shards, size) = match shard_of(name) {
@@ -666,7 +668,13 @@ impl Management for HostManager {
             let side = adapter.side_inputs();
             // The saved draft model is looked up only for an engine that reads one: a profile that names a draft for llama.cpp can be
             // started with Strata, and a draft that was removed since the profile was saved must not refuse that start.
-            launch.options.draft_model = crate::modelmeta::resolve_draft(&me.library, launch.draft.as_deref(), side)?;
+            // the saved draft, or the MTP draft layer beside the model when drafting is Auto (issue #163); Off reads none
+            launch.options.draft_model = crate::modelmeta::resolve_draft_with(
+                &me.library, launch.draft.as_deref(), side, &launch.model_path, launch.options.tuning.drafting,
+            )?;
+            if launch.options.tuning.drafting == Some(crate::types::Drafting::Off) {
+                launch.options.mtp = false;
+            }
             if me.flight.lock().unwrap().is_some() {
                 return Err(ManageError::new(409, Code::AlreadyLoading, "a model is being loaded for a request; wait for it or stop it first").with("model", ""));
             }

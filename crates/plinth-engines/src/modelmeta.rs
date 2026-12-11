@@ -516,6 +516,32 @@ pub fn resolve_draft(lib: &Library, draft: Option<&str>, side: crate::adapter::S
     resolve_model_file(lib, id).map(Some).map_err(|m| ManageError::new(404, Code::DraftNotFound, m))
 }
 
+/// The draft model a launch reads (issue #163): the file a saved profile names (as [`resolve_draft`]), or, when it names
+/// none and drafting is not explicitly off, the MTP draft layer beside the model file
+/// ([`crate::draft::sibling`]). `Auto` (unset) is Plinth's default: a family that carries a draft file drafts with it,
+/// and a family that does not simply starts without one — never an error, and never silently forced off.
+///
+/// Only an engine whose side inputs include a draft model ([`crate::adapter::SideInputs::draft`]) resolves one: a
+/// file saved for llama.cpp does not refuse a Strata start, and a Strata model never pairs a GGUF draft.
+pub fn resolve_draft_with(
+    lib: &Library,
+    draft: Option<&str>,
+    side: crate::adapter::SideInputs,
+    model_path: &Path,
+    drafting: Option<crate::types::Drafting>,
+) -> Result<Option<PathBuf>, ManageError> {
+    if !side.draft {
+        return Ok(None);
+    }
+    if drafting == Some(crate::types::Drafting::Off) {
+        return Ok(None);
+    }
+    if draft.is_some() {
+        return resolve_draft(lib, draft, side);
+    }
+    Ok(crate::draft::sibling(model_path))
+}
+
 /// The PLE table file a launch uses (issue #62): the model's own chosen file (`meta.ple_gguf`), else
 /// the profile's, looked up only for an engine whose side inputs include a PLE table
 /// ([`crate::adapter::SideInputs::ple`]). For every other engine the reference is dropped without a
@@ -877,5 +903,26 @@ mod tests {
         // no saved draft at all: nothing to look up for either engine
         assert_eq!(resolve_draft(&lib, None, SideInputs::for_engine(EngineId::LlamaCpp)).unwrap(), None);
         assert_eq!(resolve_draft(&lib, None, SideInputs::NONE).unwrap(), None);
+    }
+
+    /// Issue #163: with no saved draft and Auto (unset) drafting, llama.cpp pairs the MTP draft layer beside the model.
+    /// Off reads none, an engine that reads no draft resolves none, and a family without a draft file simply starts
+    /// without one — a missing file is never an error.
+    #[test]
+    fn auto_pairs_the_mtp_draft_layer_beside_the_model_and_off_never_does() {
+        use crate::adapter::SideInputs;
+        use crate::types::Drafting;
+        let (_d, lib) = lib_with(&[M, "o/r/main/m-MTP-Q8_0.gguf"]);
+        let model = lib.root().join("models").join(M);
+        let mtp = lib.root().join("models").join("o/r/main/m-MTP-Q8_0.gguf");
+        let side = SideInputs::for_engine(EngineId::LlamaCpp);
+        assert_eq!(resolve_draft_with(&lib, None, side, &model, None).unwrap(), Some(mtp.clone()), "Auto is the default");
+        assert_eq!(resolve_draft_with(&lib, None, side, &model, Some(Drafting::Auto)).unwrap(), Some(mtp.clone()));
+        assert_eq!(resolve_draft_with(&lib, None, side, &model, Some(Drafting::Off)).unwrap(), None, "Off never pairs the file");
+        assert_eq!(resolve_draft_with(&lib, None, SideInputs::NONE, &model, None).unwrap(), None, "an engine that reads no draft gets none");
+        // no draft file in the family: Auto degrades to no drafter, cleanly
+        let (_d2, lib2) = lib_with(&[M]);
+        let plain = lib2.root().join("models").join(M);
+        assert_eq!(resolve_draft_with(&lib2, None, side, &plain, Some(Drafting::Auto)).unwrap(), None);
     }
 }

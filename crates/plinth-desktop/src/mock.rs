@@ -52,6 +52,8 @@ pub struct LibFile {
     pub name: String,
     pub size_gb: f64,
     pub hash_state: &'static str, // ok | unchecked
+    /// `model`, `mmproj`, `draft` or `ple`: the file's role in its family (issue #163), the same words the real backend sends.
+    pub kind: &'static str,
 }
 
 #[derive(Clone, Serialize)]

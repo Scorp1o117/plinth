@@ -631,7 +631,13 @@ fn fit_cmd(lib_args: LibraryArgs, model: &str, profile: Option<&str>, context: O
         Ok(a) => {
             // a saved draft model is looked up only when this engine reads one: the same profile fits on a native engine without it
             let side = a.dynamic().side_inputs();
-            launch.options.draft_model = modelmeta::resolve_draft(&lib, launch.draft.as_deref(), side).map_err(err)?;
+            launch.options.draft_model = modelmeta::resolve_draft_with(
+                &lib, launch.draft.as_deref(), side, &launch.model_path, launch.options.tuning.drafting,
+            )
+            .map_err(err)?;
+            if launch.options.tuning.drafting == Some(plinth_engines::Drafting::Off) {
+                launch.options.mtp = false;
+            }
             match ModelFiles::from_gguf(&launch.model_path) {
                 Ok(m) => fit::check(&*a.dynamic(), &m, &launch.options, launch.preset, &hw),
                 Err(e) => refused(launch.engine, Code::EstimateUnavailable, e.to_string()),

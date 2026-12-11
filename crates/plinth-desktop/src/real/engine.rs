@@ -10,7 +10,7 @@ use super::{
 };
 use plinth_engines::{
     adapter::{EngineAdapter, Progress, ProgressEvent},
-    modelmeta::{resolve_draft, resolve_launch, resolve_model_file, resolve_ple, MmprojSetting, ModelStore},
+    modelmeta::{resolve_draft_with, resolve_launch, resolve_model_file, resolve_ple, MmprojSetting, ModelStore},
     download::RuntimeDownloader,
     host::EngineHost,
     llama_cpp::{catalog as lcat, LlamaCppAdapter},
@@ -469,7 +469,7 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     let lib = EngLibrary::new(&root);
     let model_id = super::hub::split_model_path(&root, &path).map(|t| t.2);
     let wanted = profile.as_deref().map(str::trim).filter(|p| !p.is_empty());
-    let (preset_id, opts, profile_used) = match (model_id.as_deref(), wanted) {
+    let (preset_id, mut opts, profile_used) = match (model_id.as_deref(), wanted) {
         // A saved launch profile (the model's own folder keeps it): engine, preset and options come from it.
         (Some(id), Some(name)) => {
             let l = resolve_launch(&lib, id, Some(name), false).map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
@@ -479,7 +479,8 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
             // A saved draft model is looked up only when this engine reads one: a draft saved for llama.cpp that is gone must not
             // refuse a native engine's start of the same profile.
             let mut o = l.options;
-            o.draft_model = resolve_draft(&lib, l.draft.as_deref(), adapter_dyn.side_inputs())
+            // the profile's draft, or the MTP draft layer beside the model when drafting is Auto (issue #163)
+            o.draft_model = resolve_draft_with(&lib, l.draft.as_deref(), adapter_dyn.side_inputs(), &path, o.tuning.drafting)
                 .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
             // the chosen PLE table (issue #62), looked up only when this engine reads one
             o.ple_gguf = ple_choice(&lib, id, l.ple.as_deref(), adapter_dyn.side_inputs()).map_err(fail)?;
@@ -497,12 +498,19 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
                 o.mmproj = mmproj_choice(&lib, id);
                 o.ple_gguf = ple_choice(&lib, id, None, adapter_dyn.side_inputs()).map_err(fail)?;
             }
+            // Auto (the default) pairs the MTP draft layer next to the model; Off leaves it out (issue #163)
+            o.draft_model = resolve_draft_with(&lib, None, adapter_dyn.side_inputs(), &path, o.tuning.drafting)
+                .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
             // what the engine does not take is refused whole, before anything is stopped or started
             plinth_engines::check_extra_args_for(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), qeng::is_strata_native_engine(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), &path), &o.extra_args)
                 .map_err(|e| fail(ui(Code::InvalidPreset, &[("detail", json!(e))], &[GO_PARAMS])))?;
             (p, o, None)
         }
     };
+    // An explicit Off is the one choice that stops every drafter: the model's own MTP blocks and the paired draft file.
+    if opts.tuning.drafting == Some(plinth_engines::Drafting::Off) {
+        opts.mtp = false;
+    }
     let facts = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.unwrap_or_default();
     // A **measurement**, not an estimate: the free video memory of the whole PC before the start and after it, so the difference is
     // what this start (on any number of cards) took. Which cards it will use, and every figure the plan shows, comes from the
@@ -636,6 +644,66 @@ pub async fn stop_instance(app: &Arc<App>, handle: &AppHandle) {
     *app.launch_spec.lock().unwrap() = None;
     let _ = was_error;
     set_instance(app, handle, |i| *i = Instance::stopped());
+}
+
+/// What an explicit model switch does from the state the instance is in (issue #163). `Start` is the plain start of a
+/// page with nothing loaded (or a failed start, which leaves no process); `StopThenStart` stops what runs first, under the
+/// one switch this action may hold at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchAction {
+    Start,
+    StopThenStart,
+}
+
+/// The switch's state machine: a live engine is stopped first, a free page starts the new model, and a page that is
+/// already starting or stopping is busy (`Err` carries the state, for the sentence the caller words).
+pub fn switch_action(state: &str) -> Result<SwitchAction, &'static str> {
+    match state {
+        "running" => Ok(SwitchAction::StopThenStart),
+        "stopped" | "error" => Ok(SwitchAction::Start),
+        "starting" => Err("starting"),
+        "stopping" => Err("stopping"),
+        _ => Ok(SwitchAction::Start),
+    }
+}
+
+/// Switch models while a model runs (issue #163): stop the current engine, then load the chosen one, both under the
+/// single switch gate and the Host's own one-at-a-time operation lock. Progress reaches the page as the usual
+/// `instance://state` events (`stopping`, then `starting`, then `running` or `error`); the answer is the start's own
+/// result, so a failed load is the same coded error a manual start reports. A switch while one is running is refused
+/// with `already_loading`, the 409 the `/v1` route uses for the same state.
+#[allow(clippy::too_many_arguments)]
+pub async fn switch_instance(
+    app: &Arc<App>,
+    handle: &AppHandle,
+    repo: &str,
+    file: &str,
+    engine: &str,
+    preset: Value,
+    profile: Option<String>,
+    revision: Option<&str>,
+) -> Result<(), UiErr> {
+    let busy = |name: &str| UiErr::of(errors::coded(Code::AlreadyLoading, &[("model", json!(name))]));
+    let _gate = match app.switch_gate.try_lock() {
+        Ok(g) => g,
+        Err(_) => {
+            let name = app.instance.lock().unwrap().name.clone();
+            return Err(busy(if name.is_empty() { repo } else { &name }));
+        }
+    };
+    let (state, name) = {
+        let i = app.instance.lock().unwrap();
+        (i.state, if i.name.is_empty() { repo.to_string() } else { i.name.clone() })
+    };
+    match switch_action(state) {
+        Err(_) => return Err(busy(&name)),
+        Ok(SwitchAction::StopThenStart) => {
+            app.log(handle, "info", "engines", format!("Switching models: stopping {name}, then loading {repo} ({file})"));
+            stop_instance(app, handle).await;
+        }
+        Ok(SwitchAction::Start) => {}
+    }
+    start_instance_approved(app, handle, repo, file, engine, preset, profile, None, revision).await
 }
 
 /// Quit: stop the engine and close the gateway before the process goes.
@@ -955,6 +1023,17 @@ mod tests {
         assert_eq!(preset_from(&json!({"devices": [0, 1]})).1.tuning.devices, Some(plinth_engines::Devices::Cards(vec![0, 1])));
         assert_eq!(preset_from(&json!({"devices": "0,1"})).1.tuning.devices, Some(plinth_engines::Devices::Cards(vec![0, 1])));
         assert_eq!(preset_from(&json!({"devices": "cpu"})).1.tuning.devices, Some(plinth_engines::Devices::Cpu));
+    }
+
+    /// Issue #163: an explicit switch stops a live engine, starts on a free page, and is busy while another start or
+    /// stop is in flight. A failed start leaves no process, so the next switch starts without a stop as well.
+    #[test]
+    fn a_switch_stops_a_live_engine_starts_a_free_page_and_is_busy_while_loading() {
+        assert_eq!(switch_action("running"), Ok(SwitchAction::StopThenStart));
+        assert_eq!(switch_action("stopped"), Ok(SwitchAction::Start));
+        assert_eq!(switch_action("error"), Ok(SwitchAction::Start), "a failed start holds no process");
+        assert_eq!(switch_action("starting"), Err("starting"), "a load in flight is busy");
+        assert_eq!(switch_action("stopping"), Err("stopping"), "a stop in flight is busy");
     }
 
     #[test]

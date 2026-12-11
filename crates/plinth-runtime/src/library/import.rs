@@ -739,14 +739,14 @@ pub fn is_projector_file(name: &str) -> bool {
     plinth_core::projector::is_projector(name)
 }
 
-/// Whether a file is model weights on its own: a GGUF (a split shard included) that is not a projector, a
-/// safetensors file, or a `.strata`/`.basalt` pack.
+/// Whether a file is model weights on its own: a GGUF (a split shard included) that is not a projector or a draft
+/// layer, a safetensors file, or a `.strata`/`.basalt` pack.
 ///
-/// A companion of a native package is not weights of its own (issues #75 and #94): the `Vision.strata` picture file
-/// and an `MTP/` draft layer belong to the pack beside them, so a folder that holds one of those is a support folder
-/// of the model above it, never a second model of 0.38 GB.
+/// A companion of a model family is not weights of its own (issues #75, #94 and #163): the `Vision.strata` picture
+/// file, an `MTP/` draft layer, a GGUF `mmproj` and a GGUF `*-MTP.gguf` draft belong to the model beside them, so a
+/// folder that holds one of those is a support folder of the model above it, never a second model.
 pub fn is_weight_file(name: &str) -> bool {
-    ModelFormat::of(name).is_some() && !plinth_core::native::is_sidecar(name)
+    ModelFormat::of(name).is_some() && !plinth_core::native::is_companion(name)
 }
 
 /// What a native Strata package still lacks before it can run, as coded warnings for the import preview (issues #75
@@ -1224,6 +1224,38 @@ mod tests {
         assert_eq!(scan.candidates[0].warnings[0].code, Code::ImportStrataCompanions);
         assert_eq!(pack_companions(&src.join("MTP")), vec!["draft.strata".to_string()], "the folder alone holds no model");
         assert!(pack_companions(&d.path().join("nothing")).is_empty());
+    }
+
+    /// Issue #163: a GGUF draft layer is a companion of its model family, never a model of its own. A folder with a
+    /// model, a sibling `*-MTP.gguf` and an `MTP/` subfolder of draft layers is one candidate; a folder that holds only
+    /// companion files holds no model and names them instead.
+    #[test]
+    fn gguf_draft_layers_stay_with_their_model_family() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Qwen3.8-27B");
+        write(&src.join("Qwen3.8-27B-Q4_K_M-00001-of-00002.gguf"), &[0u8; 100]);
+        write(&src.join("Qwen3.8-27B-Q4_K_M-00002-of-00002.gguf"), &[0u8; 50]);
+        write(&src.join("Qwen3.8-27B-Q4_K_M-MTP-Q8_0.gguf"), &[0u8; 20]);
+        write(&src.join("mmproj-Qwen3.8-27B-F16.gguf"), &[0u8; 10]);
+        write(&src.join("MTP/draft-Qwen3.8-27B-Q8_0.gguf"), &[0u8; 30]);
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(ids(&scan), ["local/Qwen3.8-27B"], "the draft layer and the projector are companions, not models");
+        let c = &scan.candidates[0];
+        assert_eq!(c.format, ModelFormat::Gguf);
+        assert_eq!(
+            c.files,
+            ["MTP/draft-Qwen3.8-27B-Q8_0.gguf", "Qwen3.8-27B-Q4_K_M-00001-of-00002.gguf", "Qwen3.8-27B-Q4_K_M-00002-of-00002.gguf", "Qwen3.8-27B-Q4_K_M-MTP-Q8_0.gguf", "mmproj-Qwen3.8-27B-F16.gguf"]
+        );
+        assert_eq!(c.bytes, 210, "every companion byte belongs to the family");
+        // a folder of companions alone: no candidate, and the screen can name what the files are
+        let only = d.path().join("MTP");
+        write(&only.join("draft-Qwen3.8-27B-Q8_0.gguf"), &[0u8; 30]);
+        write(&only.join("mmproj-F16.gguf"), &[0u8; 10]);
+        assert!(scan_import(&only).unwrap().candidates.is_empty());
+        assert_eq!(
+            pack_companions(&only),
+            vec!["draft-Qwen3.8-27B-Q8_0.gguf".to_string(), "mmproj-F16.gguf".to_string()]
+        );
     }
 
     /// Two folders with the same name stay apart: the parent's name goes in front, in the same way every time.

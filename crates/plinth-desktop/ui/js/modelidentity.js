@@ -70,7 +70,8 @@ export function modelNameOf(name) {
  * Never throws on a partial entry.
  */
 export function libraryIdentity(row = {}, cardName = '') {
-  const files = (Array.isArray(row.files) ? row.files : []).filter((f) => f && f.name && f.kind !== 'mmproj');
+  // Only the model's own files name it: a projector (mmproj) and a draft layer (MTP) are companions (issue #163).
+  const files = (Array.isArray(row.files) ? row.files : []).filter((f) => f && f.name && (!f.kind || f.kind === 'model'));
   const fileNames = files.map((f) => f.name);
   const repoName = lastPart(row.repo);
   const folder = String(row.name || repoName || '').trim();

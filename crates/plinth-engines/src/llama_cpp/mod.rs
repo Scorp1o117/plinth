@@ -222,6 +222,14 @@ impl EngineAdapter for LlamaCppAdapter {
         if opts.mtp {
             steps.push("Use the model's own multi-token-prediction blocks for speculative decoding.".into());
         }
+        // Auto (unset) drafting: the MTP draft layer next to the model is used when there is one (issue #163)
+        if opts.tuning.drafting != Some(crate::types::Drafting::Off) {
+            if let Some(d) = &opts.draft_model {
+                if crate::draft::is_mtp_file(&d.to_string_lossy()) && !steps.iter().any(|s| s.contains("multi-token-prediction")) {
+                    steps.push(format!("Use {} as the MTP draft layer for speculative decoding.", d.display()));
+                }
+            }
+        }
         Ok(PrepPlan {
             engine: EngineId::LlamaCpp,
             model: model.clone(),
@@ -875,9 +883,12 @@ fn build_args_on(p: &Prepared, preset: PresetId, hw: &HardwareFacts, plan: Optio
         } else if forced_cpu {
             a.extend(["-ngld".into(), "0".into()]);
         }
-        spec.push("draft-simple");
+        // The MTP draft layer of a model family is read with its own speculative type (issue #163); any other
+        // draft model keeps llama.cpp's plain draft path.
+        let name = d.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        spec.push(if crate::draft::is_mtp_file(name) { "draft-mtp" } else { "draft-simple" });
     }
-    if p.options.mtp {
+    if p.options.mtp && !spec.contains(&"draft-mtp") {
         spec.push("draft-mtp");
     }
     if !spec.is_empty() {
@@ -1346,6 +1357,13 @@ mod tests {
         assert!(s.contains("--spec-type draft-mtp") && !s.contains("-ngld"), "{s}");
         p.options.mtp = true;
         assert!(build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ").contains("--spec-type draft-simple,draft-mtp"));
+        // issue #163: a GGUF MTP draft layer beside the model is read as `draft-mtp`, not as the plain draft path
+        let mut mtp = prepared(GgufFacts { architecture: Some("llama".into()), block_count: Some(32), ..Default::default() }, 4_000 * MIB, Backend::Cuda12, LaunchOptions::default());
+        mtp.artifacts.insert("draft".into(), PathBuf::from(r"D:\m\mtp-Qwen3-8B-Q8_0.gguf"));
+        let s = build_args(&mtp, PresetId::Balanced, &hw(13_700)).join(" ");
+        assert!(s.contains(r"-md D:\m\mtp-Qwen3-8B-Q8_0.gguf") && s.contains("--spec-type draft-mtp") && !s.contains("draft-simple"), "{s}");
+        // Auto drafting is a real tuning field for llama.cpp, and Off is the only choice that stops it
+        assert!(crate::types::Tuning { drafting: Some(crate::types::Drafting::Off), ..Default::default() }.ignored_warning(EngineId::LlamaCpp, false).is_none());
     }
 
     #[test]

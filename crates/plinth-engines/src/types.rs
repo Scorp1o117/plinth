@@ -639,10 +639,11 @@ pub struct Tuning {
     /// go to the card with the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projector_on_cpu: Option<bool>,
-    /// Speculative decoding (PolyStrata's `"drafting"`, issue #135). Unset is Plinth's default, [`Drafting::Auto`]: the engine's
-    /// own behaviour, which drafts with the model's own MTP layer where the file has one. Only an explicit [`Drafting::Off`]
-    /// makes Plinth tell the engine not to draft. Only PolyStrata has the option; every other engine says so in
-    /// [`Tuning::ignored_warning`] and keeps its run config as it was.
+    /// Speculative decoding (PolyStrata's `"drafting"`, issue #135; llama.cpp's own MTP draft layer, issue #163). Unset is
+    /// Plinth's default, [`Drafting::Auto`]: PolyStrata keeps its own behaviour (the model's own MTP layer where the file has
+    /// one), and llama.cpp pairs the MTP draft file beside the model when the family carries one. Only an explicit
+    /// [`Drafting::Off`] turns drafting off: PolyStrata is told `--no-draft`, llama.cpp reads no draft layer and no MTP blocks.
+    /// An engine without a drafter (Strata, Basalt) says so in [`Tuning::ignored_warning`] and keeps its run config as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafting: Option<Drafting>,
     /// Which graphics cards this launch may use ([`crate::hardware::Devices`]): unset is `auto`, every card that suits the engine,
@@ -735,7 +736,7 @@ impl Tuning {
     /// picks all of these itself; only the graphics cards are a choice there (its config's one card key).
     pub fn supported(engine: EngineId, strata_native: bool) -> &'static [&'static str] {
         match (engine, strata_native) {
-            (EngineId::LlamaCpp, _) => &["cache_type", "flash_attn", "batch", "threads", "parallel", "projector_on_cpu", "devices"],
+            (EngineId::LlamaCpp, _) => &["cache_type", "flash_attn", "batch", "threads", "parallel", "projector_on_cpu", "drafting", "devices"],
             (EngineId::Strata, true) => &["cache_type", "vram_reserve_mib", "devices"],
             (EngineId::Strata, false) => &["cache_type", "vram_reserve_mib", "ram_keep_gib", "pool_workers", "prefill", "conversation_cache_mib", "devices"],
             (EngineId::Polystrata, _) => &["cache_type", "threads", "vram_reserve_mib", "conversation_cache_mib", "drafting", "devices"],

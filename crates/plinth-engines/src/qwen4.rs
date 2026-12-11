@@ -799,6 +799,7 @@ pub fn sidecar_kind(role: plinth_core::native::PackRole) -> &'static str {
     match role {
         plinth_core::native::PackRole::Vision => "Vision",
         plinth_core::native::PackRole::Draft => "MTP",
+        plinth_core::native::PackRole::Ple => "PLE",
         plinth_core::native::PackRole::Main => "main",
     }
 }
