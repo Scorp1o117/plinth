@@ -8,8 +8,9 @@ versions visible, so work that slips does not quietly disappear.
 version's scope at the top of "Planned". A deferred item moves to "Backlog" with the reason it waits; it is
 not deleted.
 
-- Current main: 0.1.7 features merged (`8d6f376`); release notes prepared, tag and release follow the merge
-- Next version: **0.1.7**
+- Current main: the 0.1.9 instance work is merged (`31f30be`), and the 0.1.8 object-first shell (`10451ac`)
+  is in main with no release notes and no tag yet
+- Next version: **0.1.9** (in progress, then **0.2.0**)
 - Release notes: [0.1.0](release-notes-0.1.0.md) · [0.1.1](release-notes-0.1.1.md) · [0.1.2](release-notes-0.1.2.md) · [0.1.5](release-notes-0.1.5.md) · [0.1.6](release-notes-0.1.6.md) · [0.1.7](release-notes-0.1.7.md)
 
 ## Shipped
@@ -140,8 +141,63 @@ models switched by a request, and LAN access without a key.
 
 ## Planned
 
-Nothing is scoped beyond 0.1.7 yet. The China no-VPN audit (#141) names the 0.1.8 work; its scope is
-written here when it is agreed.
+### 0.1.9 — Nexus, phase 1: two instances at once (in progress)
+
+Two engine instances run behind one gateway at the same time, each on its own port, and `/v1` is routed by the
+request's `model` field. The instance called `default` keeps the 0.1.7 behaviour, so a request or page written for
+0.1.7 still means the same thing.
+
+- **Engine contract v1 (`plinth.engine/v1`).** `docs/engine-contract-v1.md` and
+  `crates/plinth-engines/src/contract/`: the `Engine` trait, its values, and the manifest and version rules; a
+  fake engine (`contract/fake.rs`) with its own helper process (`src/bin/plinth_fake_engine.rs`); and a contract
+  suite (`tests/contract_v1.rs`) that runs on Windows and Linux in CI. The contract is passive: it never spawns or
+  kills a process.
+- **llama.cpp is the reference adapter.** `llama_cpp/bridge.rs` implements the contract over the 0.1.x adapter, and
+  `manage.rs` builds every instance start on it; an instance of any other engine is refused with
+  `engine_unavailable` in this release. Verified on 2 × RTX 4080 SUPER, one instance bound to each card: one chat
+  on each, and stopping the first left the second answering (`tests/contract_llama.rs`, ignored in CI).
+- **Per-library instance store.** One file per alias, `<library>/instances/<alias>.json`, `schema: 1`; the alias,
+  the model reference (a `sha256`, not a path), the launch parameters, `auto_load`, `keep_warm`, `restart` and
+  `queue`. The 0.1.x settings, `autoload.json` and the model's `plinth.model.json` are read once to write
+  `default.json`, after a backup copy of the files it read; a corrupt file disables that one alias and nothing else.
+- **Per-instance runner.** Owns one alias end to end: the port reservation, the child in its own Windows Job Object
+  (kill-on-close) or Linux process group, its stdin kept open as a pipe, the log file and run folder, and the
+  model's locks until the whole tree is gone. It publishes `starting → running` only in order — the engine's health
+  answer, then port ownership read from the kernel (`GetExtendedTcpTable`, `/proc/net/tcp*`), then the warm-up the
+  engine declares. A start that cannot publish takes the tree down, releases the port and keeps the engine's own
+  words. A crash restarts the **same** launch with backoff, attempts capped, and never with changed parameters.
+- **Instance registry and multi-backend gateway.** One runner per alias and one routing map; routing by the request's
+  `model` and by the `/i/<alias>/` path, `/v1/models` lists every ID, and one execution slot with four waiters per
+  instance (a fifth is `429 instance_busy` with `Retry-After`). The access log records the row that routed the
+  request (`id`, `default`, `compat`, `path`).
+- **`plinth instance`, management routes and model identity.** `plinth instance
+  list|show|create|remove|start|stop|restart|logs|migrate`, the §4.6 routes under `/plinth/v1/instances`, and a
+  start that hands the engine the file the record hashes: a file whose content is not the recorded `sha256` is
+  `instance_model_mismatch` before any child exists.
+  Auto-load is a field of each instance, the 0.1.7 routes (`/plinth/v1/models/load`, `/plinth/v1/stop`) drive
+  `default` and nothing else, and a second gateway on one library is refused with `gateway_locked`.
+- **Desktop shell.** The 0.1.8 object-first shell starts and stops through the instance commands; the
+  运行管理 (runs) page is not built.
+- **Not in 0.1.9.** N-instance scheduling (two is the cap), a new UI beyond the shell, and ASR/TTS in the installer.
+
+### 0.2.0 — Nexus
+
+The owner's decision of 2026-12-11: the first Nexus release includes a minimal ASR/TTS.
+
+- **Minimal ASR/TTS, in the installer.** File transcription and speech synthesis through `sherpa-onnx`, wired into
+  the installer and into the gateway's `/v1/audio/transcriptions` and `/v1/audio/speech`. `crates/plinth-audio-host`
+  is the prototype the contract was written against: it serves `/v1/audio/transcriptions` and `/health` today. Real-
+  time voice conversation is not in 0.2.0.
+- **N instances.** The two-instance cap of 0.1.9 goes away; scheduling decides what the machine holds, and no start
+  is refused on an estimate.
+- **PEC v1 for the other three engines.** Strata, PolyStrata and Basalt launch through the contract too, so an
+  instance can start any engine; 0.1.9 starts llama.cpp only (`engine_unavailable` for the others).
+- **Resource use shown, not enforced.** Memory and card use are reported per instance; nothing is refused, resized
+  or unloaded on that number.
+- **运行管理 (running instances) page.** Every instance with its state, port, pid, last exit and log tail, and the
+  start and stop buttons the commands already have.
+
+Nothing else is scoped. The China no-VPN audit (#141) is still unassigned and is not part of 0.1.9 or 0.2.0.
 
 ## Backlog (deferred; must not be forgotten)
 
@@ -155,6 +211,9 @@ written here when it is agreed.
   build ships.
 - **Download speed limit** is not supported yet (0.1.0 known limits); Settings says so.
 - **Remote-access firewall elevation** was verified only up to the UAC confirmation dialog.
+- **CUDA architecture mismatch on manually imported builds**: a build compiled for `sm_120a` cannot run on an
+  `sm_89` card, and Plinth shows nothing before the engine fails. Read the architectures from the build at import
+  when it can be done, warn when they are Unknown, and block only on a proven mismatch.
 - **Platform coverage**: AMD (HIP), Intel Arc (SYCL) and Pascal (CUDA 12) engine packs are verified for
   download, checksum and unpack only, not run on the matching cards; PolyStrata has no desktop run at its
   real free-RAM floor; llama.cpp's Vulkan build was never run; the English installer pages were checked on
