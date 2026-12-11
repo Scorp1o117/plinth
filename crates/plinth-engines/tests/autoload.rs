@@ -1179,7 +1179,12 @@ async fn the_speed_test_measures_stores_and_can_be_cancelled() {
     assert_eq!((cases[0]["target_prompt_tokens"].as_u64(), cases[1]["target_prompt_tokens"].as_u64()), (Some(512), Some(2048)));
     for case in cases {
         assert_eq!(case["generated_tokens"], 128, "{case}");
-        assert!(case["ttft_ms"].as_f64().unwrap() > 0.0 && case["decode_tps"].as_f64().unwrap() > 0.0 && case["prefill_tps"].as_f64().unwrap() > 0.0, "{case}");
+        // Strata is benchmarked through chat (its control server has no /v1/completions): the reply arrives
+        // whole, so there is no first-token time, and without per-reply `timings` decode is left unset rather
+        // than guessed from a request that arrived in one piece. Prefill is derived from the total.
+        assert!(case["ttft_ms"].is_null(), "{case}");
+        assert!(case["decode_tps"].is_null(), "{case}");
+        assert!(case["prefill_tps"].as_f64().unwrap() > 0.0, "{case}");
         let p = case["prompt_tokens"].as_u64().unwrap();
         let want = case["target_prompt_tokens"].as_u64().unwrap();
         assert!(p * 10 >= want * 8 && p * 10 <= want * 12, "about the asked prompt size: {case}");

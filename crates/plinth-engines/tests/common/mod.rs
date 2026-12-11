@@ -218,6 +218,25 @@ async fn fake_handler(req: Request, name: &str, messages: bool, started: std::ti
                 (0, "data: [DONE]\n\n".to_string()),
             ])
         }
+        ("POST", "/v1/chat/completions") if v.get("ignore_eos").and_then(|b| b.as_bool()).unwrap_or(false) => {
+            // A bench request (the one marker it writes): the engine ignores EOS and generates
+            // `max_tokens`. Answer as a cooperative engine does — that many words, usage counted from
+            // the prompt — and take a moment, so a test can cancel a run that is still going. No
+            // `timings`: the Strata family's chat replies do not carry them, which is why the bench
+            // measures the whole reply and leaves decode unset without them.
+            let n = v.get("max_tokens").and_then(|m| m.as_u64()).unwrap_or(3);
+            let prompt_tokens = v.pointer("/messages/0/content").and_then(|p| p.as_str()).map_or(4, |p| p.split_whitespace().count() as u64);
+            tokio::time::sleep(Duration::from_millis(40 + n)).await;
+            json(
+                200,
+                serde_json::json!({
+                    "id": "chatcmpl-f1", "object": "chat.completion", "model": name,
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "w ".repeat(n as usize)}, "finish_reason": "length"}],
+                    "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": n},
+                    "seen_model": v.get("model"),
+                }),
+            )
+        }
         ("POST", "/v1/chat/completions") => json(
             200,
             serde_json::json!({

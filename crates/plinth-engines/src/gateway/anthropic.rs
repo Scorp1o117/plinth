@@ -1,5 +1,6 @@
 //! Anthropic Messages API <-> OpenAI chat completions, for engines without a native
-//! `/v1/messages`. Thinking blocks are not produced (reasoning text is dropped).
+//! `/v1/messages`. Upstream `reasoning_content` becomes an Anthropic `thinking` block, before the
+//! answer text, in both the non-streaming message and the streamed events.
 
 use bytes::Bytes;
 use serde_json::{json, Map, Value};
@@ -201,6 +202,13 @@ pub fn to_message(resp: &Value, requested_model: &str) -> Value {
     let choice = resp.pointer("/choices/0");
     let msg = choice.and_then(|c| c.get("message"));
     let mut content: Vec<Value> = Vec::new();
+    // An engine that thinks before it answers (llama.cpp running a reasoning model, for one) sends that
+    // thinking beside the answer. It is an Anthropic `thinking` block, before the text block.
+    if let Some(r) = msg.and_then(|m| m.get("reasoning_content")).and_then(Value::as_str) {
+        if !r.is_empty() {
+            content.push(json!({"type": "thinking", "thinking": r}));
+        }
+    }
     if let Some(t) = msg.and_then(|m| m.get("content")).and_then(Value::as_str) {
         if !t.is_empty() {
             content.push(json!({"type": "text", "text": t}));
@@ -249,6 +257,9 @@ pub struct StreamTranslator {
     next_index: u64,
     /// Index of the open text block, if any.
     text_block: Option<u64>,
+    /// Index of the open thinking block, if any. Only one of `thinking_block`, `text_block` and `tool_block` is open:
+    /// switching closes the one before it, so a block never receives another block's deltas.
+    thinking_block: Option<u64>,
     /// (OpenAI tool index, Anthropic block index) of the open tool block, if any.
     tool_block: Option<(u64, u64)>,
     finish_reason: Option<String>,
@@ -266,6 +277,7 @@ impl StreamTranslator {
             finished: false,
             next_index: 0,
             text_block: None,
+            thinking_block: None,
             tool_block: None,
             finish_reason: None,
             input_tokens: 0,
@@ -326,6 +338,12 @@ impl StreamTranslator {
         }
     }
 
+    fn close_thinking(&mut self, out: &mut Vec<Bytes>) {
+        if let Some(i) = self.thinking_block.take() {
+            out.push(sse("content_block_stop", json!({"type": "content_block_stop", "index": i})));
+        }
+    }
+
     fn close_tool(&mut self, out: &mut Vec<Bytes>) {
         if let Some((_, i)) = self.tool_block.take() {
             out.push(sse("content_block_stop", json!({"type": "content_block_stop", "index": i})));
@@ -353,8 +371,26 @@ impl StreamTranslator {
             self.finish_reason = Some(f.to_string());
         }
         let Some(delta) = choice.and_then(|c| c.get("delta")) else { return };
+        // A reasoning model's thinking: a `thinking` block with `thinking_delta` events, before (or instead of) text.
+        if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str).filter(|r| !r.is_empty()) {
+            self.start(out);
+            self.close_text(out);
+            self.close_tool(out);
+            let i = match self.thinking_block {
+                Some(i) => i,
+                None => {
+                    let i = self.next_index;
+                    self.next_index += 1;
+                    self.thinking_block = Some(i);
+                    out.push(sse("content_block_start", json!({"type": "content_block_start", "index": i, "content_block": {"type": "thinking", "thinking": ""}})));
+                    i
+                }
+            };
+            out.push(sse("content_block_delta", json!({"type": "content_block_delta", "index": i, "delta": {"type": "thinking_delta", "thinking": r}})));
+        }
         if let Some(t) = delta.get("content").and_then(Value::as_str).filter(|t| !t.is_empty()) {
             self.start(out);
+            self.close_thinking(out);
             self.close_tool(out);
             let i = match self.text_block {
                 Some(i) => i,
@@ -373,6 +409,7 @@ impl StreamTranslator {
                 let oi = c.get("index").and_then(Value::as_u64).unwrap_or(0);
                 self.start(out);
                 if self.tool_block.map(|(o, _)| o) != Some(oi) {
+                    self.close_thinking(out);
                     self.close_text(out);
                     self.close_tool(out);
                     let i = self.next_index;
@@ -403,6 +440,7 @@ impl StreamTranslator {
         }
         self.finished = true;
         self.start(out);
+        self.close_thinking(out);
         self.close_text(out);
         self.close_tool(out);
         out.push(sse("message_delta", json!({
@@ -493,6 +531,31 @@ mod tests {
         assert_eq!(to_message(&len, "m")["stop_reason"], "max_tokens");
     }
 
+    #[test]
+    fn response_maps_reasoning_to_a_thinking_block_before_the_text() {
+        let r = json!({"id": "chatcmpl-2", "choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": "The answer.", "reasoning_content": "Let me think."
+        }}], "usage": {"prompt_tokens": 4, "completion_tokens": 9}});
+        let m = to_message(&r, "claude-x");
+        assert_eq!(m["content"], json!([
+            {"type": "thinking", "thinking": "Let me think."},
+            {"type": "text", "text": "The answer."}
+        ]), "{m}");
+        // reasoning only: the thinking block is the content; no empty text block is invented
+        let r = json!({"choices": [{"message": {"content": "", "reasoning_content": "thinking..."}}]});
+        let m = to_message(&r, "m");
+        assert_eq!(m["content"], json!([{"type": "thinking", "thinking": "thinking..."}]), "{m}");
+        // and tool calls are never dropped because reasoning came with them
+        let r = json!({"choices": [{"message": {"content": "ok", "reasoning_content": "hm",
+            "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}]}}]});
+        let m = to_message(&r, "m");
+        let kinds: Vec<&str> = m["content"].as_array().unwrap().iter().filter_map(|b| b["type"].as_str()).collect();
+        assert_eq!(kinds, ["thinking", "text", "tool_use"], "{m}");
+        // no reasoning at all: the answer is exactly what it was before
+        let r = json!({"choices": [{"message": {"content": "ok"}}]});
+        assert_eq!(to_message(&r, "m")["content"], json!([{"type": "text", "text": "ok"}]));
+    }
+
     fn events(chunks: &[&str]) -> Vec<(String, Value)> {
         let mut t = StreamTranslator::new("claude-x");
         let mut all: Vec<Bytes> = Vec::new();
@@ -541,6 +604,51 @@ mod tests {
         assert_eq!(d.1["delta"]["partial_json"], "{\"a\":1}");
         let md = ev.iter().find(|(n, _)| n == "message_delta").unwrap();
         assert_eq!(md.1["delta"]["stop_reason"], "tool_use");
+    }
+
+    #[test]
+    fn stream_reasoning_becomes_a_thinking_block_that_closes_before_the_text() {
+        let r1 = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Let me \"}}]}\n\n";
+        let r2 = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think.\"}}]}\n\n";
+        let t1 = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n";
+        let ev = events(&[r1, r2, t1, "data: [DONE]\n\n"]);
+        let names: Vec<&str> = ev.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "message_start", "ping",
+                "content_block_start", "content_block_delta", "content_block_delta", "content_block_stop",
+                "content_block_start", "content_block_delta", "content_block_stop",
+                "message_delta", "message_stop",
+            ],
+            "{names:?}"
+        );
+        // the thinking block is index 0 and is opened with `thinking`, the text block index 1 with `text`
+        assert_eq!(ev[2].1["index"], 0);
+        assert_eq!(ev[2].1["content_block"], json!({"type": "thinking", "thinking": ""}));
+        assert_eq!(ev[3].1["delta"], json!({"type": "thinking_delta", "thinking": "Let me "}));
+        assert_eq!(ev[4].1["delta"], json!({"type": "thinking_delta", "thinking": "think."}));
+        assert_eq!(ev[5].1, json!({"type": "content_block_stop", "index": 0}), "the thinking block is closed before the text opens");
+        assert_eq!(ev[6].1["index"], 1);
+        assert_eq!(ev[6].1["content_block"], json!({"type": "text", "text": ""}));
+        assert_eq!(ev[7].1["delta"], json!({"type": "text_delta", "text": "Hello"}));
+        assert_eq!(ev[8].1, json!({"type": "content_block_stop", "index": 1}));
+    }
+
+    #[test]
+    fn a_reasoning_only_stream_closes_cleanly() {
+        // no text ever arrives: the stream ends on the open thinking block, which still has to be stopped
+        let ev = events(&["data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"},\"finish_reason\":\"length\"}]}\n\n"]);
+        let names: Vec<&str> = ev.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["message_start", "ping", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"],
+            "{names:?}"
+        );
+        assert_eq!(ev[2].1["content_block"], json!({"type": "thinking", "thinking": ""}));
+        assert_eq!(ev[3].1["delta"], json!({"type": "thinking_delta", "thinking": "thinking"}));
+        assert_eq!(ev[4].1, json!({"type": "content_block_stop", "index": 0}));
+        assert_eq!(ev[5].1["delta"]["stop_reason"], "max_tokens");
     }
 
     #[test]
