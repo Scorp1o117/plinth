@@ -1093,9 +1093,8 @@ impl InstanceRegistry {
             entry.set_definition(stored.clone());
             definition = stored;
         }
-        let engine: &dyn Engine = &*args.engine;
         let mut req = LaunchRequest::new(
-            engine,
+            args.engine.clone(),
             args.prepared,
             args.preset,
             args.hw,

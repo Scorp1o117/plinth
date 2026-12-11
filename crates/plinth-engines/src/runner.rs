@@ -326,12 +326,13 @@ impl RunnerFailure {
     }
 }
 
-/// What a caller hands the runner to start one launch: the engine value, the port-free prepared
-/// plan, the preset and hardware facts PEC v1's `launch` reads, plus the per-instance policies the
-/// instance file carries (restart). The prepared value is borrowed and never mutated; one prepared
-/// value launches any number of times, at any port, on any runner.
+/// What a caller hands the runner to start one launch: the shared engine value, the port-free
+/// prepared plan, the preset and hardware facts PEC v1's `launch` reads, plus the per-instance
+/// policies the instance file carries (restart). The engine is an `Arc` because a crash relaunch
+/// and its publish gate can outlive the start call; the prepared value is borrowed and never
+/// mutated. One prepared value launches any number of times, at any port, on any runner.
 pub struct LaunchRequest<'a> {
-    pub engine: &'a (dyn Engine + 'a),
+    pub engine: Arc<dyn Engine>,
     pub prepared: &'a Prepared,
     pub preset: &'a Preset,
     pub hw: &'a HardwareFacts,
@@ -361,7 +362,7 @@ impl<'a> LaunchRequest<'a> {
     /// The request with today's defaults filled in (poll 250 ms; the health answer's own ready
     /// timeout; no restart), ready for a caller to override the fields it cares about.
     pub fn new(
-        engine: &'a (dyn Engine + 'a),
+        engine: Arc<dyn Engine>,
         prepared: &'a Prepared,
         preset: &'a Preset,
         hw: &'a HardwareFacts,
@@ -413,10 +414,10 @@ pub struct InstanceRunner {
     events: broadcast::Sender<RunnerEvent>,
     /// How long the publish gate polls health. Kept per runner so a test can shorten it without
     /// touching another runner.
-    poll_interval: StdMutex<Duration>,
+    poll_interval: Arc<StdMutex<Duration>>,
     /// How long a `Loading` answer may last when the request does not say. Per runner for the
     /// same reason as the poll interval.
-    ready_timeout: StdMutex<Option<Duration>>,
+    ready_timeout: Arc<StdMutex<Option<Duration>>>,
 }
 
 /// The runner's mutable present, behind one short-held std mutex (never held across an await that
@@ -457,6 +458,264 @@ struct Shared {
     stdin: Option<tokio::process::ChildStdin>,
 }
 
+/// The fields the publish gate needs. They are shared with restart watchers so a crash
+/// relaunch runs exactly the same health → ownership → warmup gate as the first launch.
+#[derive(Clone)]
+struct GateParts {
+    inner: Arc<StdMutex<Shared>>,
+    alias: String,
+    http: reqwest::Client,
+    poll_interval: Arc<StdMutex<Duration>>,
+    ready_timeout: Arc<StdMutex<Option<Duration>>>,
+}
+
+impl GateParts {
+    /// The current launch's claimed pids for the ownership proof: the child pid plus every pid in
+    /// its job (Windows) or its process-group leader (Linux), recorded at spawn and re-read now.
+    /// Never "a pid that looks alive".
+    fn claimed_pids(&self) -> Vec<u32> {
+        claims_of(&self.inner.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// The publish gate's three steps, in order. On success the runner is `Running` and published;
+    /// on any failure the caller tears the tree down and releases the port. The engine's own words
+    /// travel in every failure.
+    async fn run(
+        &self,
+        engine: &dyn Engine,
+        spec: &ContractLaunchSpec,
+        spawned: &Spawned,
+        ready_timeout: Option<Duration>,
+        poll_interval: Option<Duration>,
+    ) -> GateOutcome {
+        let poll = poll_interval
+            .unwrap_or_else(|| *self.poll_interval.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut deadline: Option<Instant> = None;
+        let health_path = spec.endpoint.health_path.clone();
+        loop {
+            // A crash recorded a moment earlier is never overwritten by a late answer.
+            {
+                let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if s.state == RunnerState::Failed || s.cleanup_stuck {
+                    let detail = s
+                        .last_exit_line
+                        .clone()
+                        .unwrap_or_else(|| log_tail(spawned.run_dir.as_path(), 40));
+                    let code = s.last_exit_code;
+                    return GateOutcome::Failed(RunnerFailure::EngineFailed {
+                        detail,
+                        exit_code: code,
+                        // A crash recorded this line itself (its own log tail); the line above is
+                        // already the engine's, so nothing here is added.
+                        engine_words: None,
+                    });
+                }
+                if s.state == RunnerState::Stopping {
+                    return GateOutcome::Failed(RunnerFailure::Refused {
+                        detail: format!(
+                            "instance {:?} was stopped while starting; nothing was published",
+                            self.alias
+                        ),
+                    });
+                }
+            }
+            if let Some(pid) = spawned.pid {
+                if !process_alive(pid) {
+                    // Give the watcher one poll to record the crash (it owns the log tail).
+                    tokio::time::sleep(poll).await;
+                    let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    let detail = s
+                        .last_exit_line
+                        .clone()
+                        .unwrap_or_else(|| log_tail(spawned.run_dir.as_path(), 40));
+                    return GateOutcome::Failed(RunnerFailure::EngineFailed {
+                        detail,
+                        exit_code: s.last_exit_code,
+                        engine_words: None,
+                    });
+                }
+            }
+            let health: Health = engine.health(spec).await;
+            if deadline.is_none() {
+                let timeout = ready_timeout
+                    .or_else(|| *self.ready_timeout.lock().unwrap_or_else(|p| p.into_inner()))
+                    .unwrap_or(health.ready_timeout);
+                deadline = Some(Instant::now() + timeout);
+            }
+            match health.state.clone() {
+                Readiness::Ready => {
+                    // Step 2: port ownership, proven against this launch's claimed pids.
+                    let claimed = self.claimed_pids();
+                    let proof_port = spawned.port;
+                    let ownership = tokio::task::spawn_blocking(move || {
+                        prove_port_ownership(proof_port, &claimed)
+                    })
+                    .await
+                    .unwrap_or_else(|_| PortOwnership::Unproven {
+                        reason: "the ownership proof task did not finish".into(),
+                    });
+                    if !ownership.is_owned() {
+                        return GateOutcome::Unowned(RunnerFailure::PortUnowned {
+                            port: spawned.port,
+                            owner_pid: ownership.owner_pid(),
+                            detail: ownership.describe(spawned.port, &self.claimed_pids()),
+                        });
+                    }
+                    // Step 3: the warm-up the contract asks for, sent by the runner itself. A
+                    // refusal is never re-read as a pass: the engine's text is kept verbatim.
+                    if let Some(warmup) = &health.warmup {
+                        if let Err(failure) = self
+                            .perform_warmup(spec, warmup.path.as_str(), warmup.max_tokens)
+                            .await
+                        {
+                            return GateOutcome::Failed(failure);
+                        }
+                    }
+                    // Still alive? A crash in the last moment wins over publishing.
+                    if let Some(pid) = spawned.pid {
+                        if !process_alive(pid)
+                            || self.inner.lock().unwrap_or_else(|p| p.into_inner()).state
+                                == RunnerState::Failed
+                        {
+                            let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                            let detail = s
+                                .last_exit_line
+                                .clone()
+                                .unwrap_or_else(|| log_tail(spawned.run_dir.as_path(), 40));
+                            return GateOutcome::Failed(RunnerFailure::EngineFailed {
+                                detail,
+                                exit_code: s.last_exit_code,
+                                engine_words: None,
+                            });
+                        }
+                    }
+                    {
+                        let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                        if s.generation == spawned.generation && s.state == RunnerState::Starting {
+                            s.state = RunnerState::Running;
+                            s.published = true;
+                            s.running_since = Some(Instant::now());
+                            s.cleanup_stuck = false;
+                            s.cleanup_active = None;
+                            s.last_exit_line = None;
+                            s.last_exit_code = None;
+                        } else {
+                            return GateOutcome::Failed(RunnerFailure::Refused {
+                                detail: format!(
+                                    "instance {:?} changed state while its publish gate was running; nothing was published",
+                                    self.alias
+                                ),
+                            });
+                        }
+                    }
+                    self.log_note(
+                        spawned.run_dir.as_path(),
+                        &format!(
+                            "published: health {} answered, port {} ownership proven, warmup {} — instance {:?} is running\n",
+                            health_path,
+                            spawned.port,
+                            if health.warmup.is_some() { "passed" } else { "not declared" },
+                            self.alias
+                        ),
+                    );
+                    return GateOutcome::Published;
+                }
+                Readiness::Loading => {}
+                Readiness::Refused(err) => {
+                    // The refusal is the engine's own answer; when it carried the engine's sentence,
+                    // that sentence is also what `last_exit.line` keeps when the log has no line
+                    // of the engine's own (it answered over HTTP and wrote none).
+                    let engine_words =
+                        (!err.message.trim().is_empty()).then(|| err.message.clone());
+                    let detail = match &engine_words {
+                        Some(words) => words.clone(),
+                        None => log_tail(spawned.run_dir.as_path(), 40),
+                    };
+                    self.log_note(
+                        spawned.run_dir.as_path(),
+                        &format!("health refused: {detail}\n"),
+                    );
+                    return GateOutcome::Failed(RunnerFailure::EngineFailed {
+                        detail,
+                        exit_code: err.exit_code,
+                        engine_words,
+                    });
+                }
+            }
+            if Instant::now() >= deadline.expect("set on the first probe") {
+                let tail = log_tail(spawned.run_dir.as_path(), 40);
+                return GateOutcome::Failed(RunnerFailure::NotReady {
+                    detail: format!(
+                        "the engine did not become ready within {} seconds; its last log lines:\n{tail}",
+                        deadline
+                            .expect("set")
+                            .duration_since(Instant::now())
+                            .as_secs()
+                            .max(1)
+                    ),
+                });
+            }
+            tokio::time::sleep(poll).await;
+        }
+    }
+
+    /// Sends the declared warm-up request (the runner's step, after the ownership proof and before
+    /// publishing). A non-2xx answer is the engine's refusal, kept verbatim: the JSON error message
+    /// when the engine sends one (the fake helper's shape), else the body, else the status.
+    async fn perform_warmup(
+        &self,
+        spec: &ContractLaunchSpec,
+        path: &str,
+        max_tokens: u32,
+    ) -> std::result::Result<(), RunnerFailure> {
+        let model = spec.endpoint.alias.clone();
+        let body = serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": max_tokens,
+            "stream": false,
+        })
+        .to_string();
+        let url = format!("http://127.0.0.1:{}{path}", spec.endpoint.port);
+        let resp = self
+            .http
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await;
+        match resp {
+            Ok(r) if r.status().is_success() => Ok(()),
+            Ok(r) => {
+                let status = r.status();
+                let text = r.text().await.unwrap_or_default();
+                let (detail, engine_words) = warmup_refusal_text(status.as_u16(), &text);
+                Err(RunnerFailure::WarmupRefused {
+                    detail,
+                    engine_words,
+                })
+            }
+            Err(e) => Err(RunnerFailure::WarmupRefused {
+                detail: format!("the warm-up request to {url} could not be delivered: {e}"),
+                engine_words: None,
+            }),
+        }
+    }
+
+    /// Appends one runner note to this instance's own log (stderr.log tail, where the engine's
+    /// words are). Best effort: a note never fails a start.
+    fn log_note(&self, run_dir: &Path, note: &str) {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(run_dir.join("stderr.log"))
+        {
+            let _ = f.write_all(note.as_bytes());
+        }
+    }
+}
+
 /// One launch's worth of things the main task needs after spawning, while the watcher owns the
 /// child, the job and the locks.
 struct Spawned {
@@ -469,6 +728,14 @@ struct Spawned {
     generation: u64,
     cleanup_rx: watch::Receiver<CleanupPhase>,
     stop_tx: watch::Sender<bool>,
+}
+
+/// The synchronous relaunch spawn's result: the launch facts the publish gate needs, plus the
+/// one-shot job-assignment verdict the new watcher sends before the engine resumes.
+struct RelaunchSpawned {
+    spawned: Spawned,
+    spec: ContractLaunchSpec,
+    assign_rx: oneshot::Receiver<std::io::Result<()>>,
 }
 
 impl InstanceRunner {
@@ -500,8 +767,8 @@ impl InstanceRunner {
             inner: Arc::new(StdMutex::new(Shared::default())),
             op: Mutex::new(()),
             events,
-            poll_interval: StdMutex::new(Duration::from_millis(250)),
-            ready_timeout: StdMutex::new(None),
+            poll_interval: Arc::new(StdMutex::new(Duration::from_millis(250))),
+            ready_timeout: Arc::new(StdMutex::new(None)),
         })
     }
 
@@ -516,6 +783,16 @@ impl InstanceRunner {
 
     fn emit(&self, ev: RunnerEvent) {
         let _ = self.events.send(ev);
+    }
+
+    fn gate_parts(&self) -> GateParts {
+        GateParts {
+            inner: self.inner.clone(),
+            alias: self.alias.clone(),
+            http: self.http.clone(),
+            poll_interval: self.poll_interval.clone(),
+            ready_timeout: self.ready_timeout.clone(),
+        }
     }
 
     /// The runner's current view. Never blocks on the operation lock; the pid set is read from this
@@ -561,13 +838,6 @@ impl InstanceRunner {
             .job
             .clone();
         job.map(|j| j.pids()).unwrap_or_default()
-    }
-
-    /// The current launch's claimed pids for the ownership proof: the child pid plus every pid in
-    /// its job (Windows) or its process-group leader (Linux), recorded at spawn and re-read now.
-    /// Never "a pid that looks alive".
-    fn claimed_pids(&self) -> Vec<u32> {
-        claims_of(&self.inner.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// For tests: shorten the health poll and the ready deadline of this runner only.
@@ -674,7 +944,13 @@ impl InstanceRunner {
                 }
             };
             let outcome = self
-                .publish_gate(req.engine, &spec, &spawned, req.ready_timeout)
+                .publish_gate(
+                    &*req.engine,
+                    &spec,
+                    &spawned,
+                    req.ready_timeout,
+                    req.poll_interval,
+                )
                 .await;
             match outcome {
                 GateOutcome::Published => {
@@ -1127,10 +1403,13 @@ impl InstanceRunner {
             child,
             job: job.clone(),
             stop_rx,
-            locks: req.take_locks(),
+            locks: Arc::new(req.take_locks()),
             cleanup_tx,
             assign_tx: Some(assign_tx),
             spec: resolved.clone(),
+            engine: req.engine.clone(),
+            ready_timeout: req.ready_timeout,
+            poll_interval: req.poll_interval,
             restart: req.restart.clone(),
             reset_after: req.reset_after.unwrap_or(RESET_AFTER_DEFAULT),
         };
@@ -1164,6 +1443,22 @@ impl InstanceRunner {
         }
     }
 
+    /// The publish gate's three steps, in order. On success the runner is `Running` and published;
+    /// on any failure the caller tears the tree down and releases the port. The engine's own words
+    /// travel in every failure.
+    async fn publish_gate(
+        &self,
+        engine: &dyn Engine,
+        spec: &ContractLaunchSpec,
+        spawned: &Spawned,
+        ready_timeout: Option<Duration>,
+        poll_interval: Option<Duration>,
+    ) -> GateOutcome {
+        self.gate_parts()
+            .run(engine, spec, spawned, ready_timeout, poll_interval)
+            .await
+    }
+
     fn write_launch_record(&self, run_dir: &Path, spec: &ContractLaunchSpec, port: u16) {
         let record = serde_json::json!({
             "alias": self.alias,
@@ -1179,241 +1474,6 @@ impl InstanceRunner {
         let _ = std::fs::write(run_dir.join("launch.bat"), to_bat(spec));
     }
 
-    /// The publish gate's three steps, in order. On success the runner is `Running` and published;
-    /// on any failure the caller tears the tree down and releases the port. The engine's own words
-    /// travel in every failure.
-    async fn publish_gate(
-        &self,
-        engine: &dyn Engine,
-        spec: &ContractLaunchSpec,
-        spawned: &Spawned,
-        ready_timeout: Option<Duration>,
-    ) -> GateOutcome {
-        let poll = *self.poll_interval.lock().unwrap_or_else(|p| p.into_inner());
-        let mut deadline: Option<Instant> = None;
-        let health_path = spec.endpoint.health_path.clone();
-        loop {
-            // A crash recorded a moment earlier is never overwritten by a late answer.
-            {
-                let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                if s.state == RunnerState::Failed || s.cleanup_stuck {
-                    let detail = s
-                        .last_exit_line
-                        .clone()
-                        .unwrap_or_else(|| log_tail(spawned.run_dir.as_path(), 40));
-                    let code = s.last_exit_code;
-                    return GateOutcome::Failed(RunnerFailure::EngineFailed {
-                        detail,
-                        exit_code: code,
-                        // A crash recorded this line itself (its own log tail); the line above is
-                        // already the engine's, so nothing here is added.
-                        engine_words: None,
-                    });
-                }
-                if s.state == RunnerState::Stopping {
-                    return GateOutcome::Failed(RunnerFailure::Refused {
-                        detail: format!(
-                            "instance {:?} was stopped while starting; nothing was published",
-                            self.alias
-                        ),
-                    });
-                }
-            }
-            if let Some(pid) = spawned.pid {
-                if !process_alive(pid) {
-                    // Give the watcher one poll to record the crash (it owns the log tail).
-                    tokio::time::sleep(poll).await;
-                    let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                    let detail = s
-                        .last_exit_line
-                        .clone()
-                        .unwrap_or_else(|| log_tail(spawned.run_dir.as_path(), 40));
-                    return GateOutcome::Failed(RunnerFailure::EngineFailed {
-                        detail,
-                        exit_code: s.last_exit_code,
-                        engine_words: None,
-                    });
-                }
-            }
-            let health: Health = engine.health(spec).await;
-            if deadline.is_none() {
-                let timeout = ready_timeout
-                    .or_else(|| *self.ready_timeout.lock().unwrap_or_else(|p| p.into_inner()))
-                    .unwrap_or(health.ready_timeout);
-                deadline = Some(Instant::now() + timeout);
-            }
-            match health.state.clone() {
-                Readiness::Ready => {
-                    // Step 2: port ownership, proven against this launch's claimed pids.
-                    let claimed = self.claimed_pids();
-                    let proof_port = spawned.port;
-                    let ownership = tokio::task::spawn_blocking(move || {
-                        prove_port_ownership(proof_port, &claimed)
-                    })
-                    .await
-                    .unwrap_or_else(|_| PortOwnership::Unproven {
-                        reason: "the ownership proof task did not finish".into(),
-                    });
-                    if !ownership.is_owned() {
-                        return GateOutcome::Unowned(RunnerFailure::PortUnowned {
-                            port: spawned.port,
-                            owner_pid: ownership.owner_pid(),
-                            detail: ownership.describe(spawned.port, &self.claimed_pids()),
-                        });
-                    }
-                    // Step 3: the warm-up the contract asks for, sent by the runner itself. A
-                    // refusal is never re-read as a pass: the engine's text is kept verbatim.
-                    if let Some(warmup) = &health.warmup {
-                        if let Err(failure) = self
-                            .perform_warmup(spec, warmup.path.as_str(), warmup.max_tokens)
-                            .await
-                        {
-                            return GateOutcome::Failed(failure);
-                        }
-                    }
-                    // Still alive? A crash in the last moment wins over publishing.
-                    if let Some(pid) = spawned.pid {
-                        if !process_alive(pid)
-                            || self.inner.lock().unwrap_or_else(|p| p.into_inner()).state
-                                == RunnerState::Failed
-                        {
-                            let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                            let detail = s
-                                .last_exit_line
-                                .clone()
-                                .unwrap_or_else(|| log_tail(spawned.run_dir.as_path(), 40));
-                            return GateOutcome::Failed(RunnerFailure::EngineFailed {
-                                detail,
-                                exit_code: s.last_exit_code,
-                                engine_words: None,
-                            });
-                        }
-                    }
-                    {
-                        let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                        if s.generation == spawned.generation && s.state == RunnerState::Starting {
-                            s.state = RunnerState::Running;
-                            s.published = true;
-                            s.running_since = Some(Instant::now());
-                            s.cleanup_stuck = false;
-                            s.cleanup_active = None;
-                            s.last_exit_line = None;
-                            s.last_exit_code = None;
-                        } else {
-                            return GateOutcome::Failed(RunnerFailure::Refused {
-                                detail: format!(
-                                    "instance {:?} changed state while its publish gate was running; nothing was published",
-                                    self.alias
-                                ),
-                            });
-                        }
-                    }
-                    self.log_note(
-                        spawned.run_dir.as_path(),
-                        &format!(
-                            "published: health {} answered, port {} ownership proven, warmup {} — instance {:?} is running\n",
-                            health_path,
-                            spawned.port,
-                            if health.warmup.is_some() { "passed" } else { "not declared" },
-                            self.alias
-                        ),
-                    );
-                    return GateOutcome::Published;
-                }
-                Readiness::Loading => {}
-                Readiness::Refused(err) => {
-                    // The refusal is the engine's own answer; when it carried the engine's sentence,
-                    // that sentence is also what `last_exit.line` keeps when the log has no line
-                    // of the engine's own (it answered over HTTP and wrote none).
-                    let engine_words = (!err.message.trim().is_empty()).then(|| err.message.clone());
-                    let detail = match &engine_words {
-                        Some(words) => words.clone(),
-                        None => log_tail(spawned.run_dir.as_path(), 40),
-                    };
-                    self.log_note(
-                        spawned.run_dir.as_path(),
-                        &format!("health refused: {detail}\n"),
-                    );
-                    return GateOutcome::Failed(RunnerFailure::EngineFailed {
-                        detail,
-                        exit_code: err.exit_code,
-                        engine_words,
-                    });
-                }
-            }
-            if Instant::now() >= deadline.expect("set on the first probe") {
-                let tail = log_tail(spawned.run_dir.as_path(), 40);
-                return GateOutcome::Failed(RunnerFailure::NotReady {
-                    detail: format!(
-                        "the engine did not become ready within {} seconds; its last log lines:\n{tail}",
-                        deadline
-                            .expect("set")
-                            .duration_since(Instant::now())
-                            .as_secs()
-                            .max(1)
-                    ),
-                });
-            }
-            tokio::time::sleep(poll).await;
-        }
-    }
-
-    /// Sends the declared warm-up request (the runner's step, after the ownership proof and before
-    /// publishing). A non-2xx answer is the engine's refusal, kept verbatim: the JSON error message
-    /// when the engine sends one (the fake helper's shape), else the body, else the status.
-    async fn perform_warmup(
-        &self,
-        spec: &ContractLaunchSpec,
-        path: &str,
-        max_tokens: u32,
-    ) -> std::result::Result<(), RunnerFailure> {
-        let model = spec.endpoint.alias.clone();
-        let body = serde_json::json!({
-            "model": model,
-            "messages": [{"role": "user", "content": "Hi"}],
-            "max_tokens": max_tokens,
-            "stream": false,
-        })
-        .to_string();
-        let url = format!("http://127.0.0.1:{}{path}", spec.endpoint.port);
-        let resp = self
-            .http
-            .post(&url)
-            .header("content-type", "application/json")
-            .body(body)
-            .send()
-            .await;
-        match resp {
-            Ok(r) if r.status().is_success() => Ok(()),
-            Ok(r) => {
-                let status = r.status();
-                let text = r.text().await.unwrap_or_default();
-                let (detail, engine_words) = warmup_refusal_text(status.as_u16(), &text);
-                Err(RunnerFailure::WarmupRefused {
-                    detail,
-                    engine_words,
-                })
-            }
-            Err(e) => Err(RunnerFailure::WarmupRefused {
-                detail: format!("the warm-up request to {url} could not be delivered: {e}"),
-                engine_words: None,
-            }),
-        }
-    }
-
-    /// Appends one runner note to this instance's own log (stderr.log tail, where the engine's
-    /// words are). Best effort: a note never fails a start.
-    fn log_note(&self, run_dir: &Path, note: &str) {
-        use std::io::Write as _;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(run_dir.join("stderr.log"))
-        {
-            let _ = f.write_all(note.as_bytes());
-        }
-    }
-
     /// A handle the watcher task keeps: the watcher outlives any one start/stop call and must be
     /// able to record facts on the runner without a second strong owner cycle. The runner is held
     /// by the caller (the registry) for the host's lifetime; the watcher holds an `Arc` to the same
@@ -1426,6 +1486,7 @@ impl InstanceRunner {
             library: self.library.clone(),
             ports: self.ports.clone(),
             events: self.events.clone(),
+            gate: self.gate_parts(),
             run_dir_of: Arc::new(move |generation| {
                 let s = inner.lock().unwrap_or_else(|p| p.into_inner());
                 if s.generation == generation {
@@ -1457,6 +1518,7 @@ pub struct RunnerHandle {
     library: Library,
     ports: Arc<PortRegistry>,
     events: broadcast::Sender<RunnerEvent>,
+    gate: GateParts,
     run_dir_of: Arc<dyn Fn(u64) -> Option<PathBuf> + Send + Sync>,
 }
 
@@ -1466,11 +1528,17 @@ impl RunnerHandle {
     /// line apart from the port argument the runner allocated (the one thing a relaunch may
     /// change, because a port belongs to one launch). No parameter is changed and no
     /// `retry_launch` is consulted: that is the crash policy's non-negotiable (section 2.4).
-    /// The new launch is handed to a fresh watcher, which records `Starting`; the publish gate
-    /// for the relaunched engine runs when its owner next observes it through `view()`/`start`
-    /// (the restart proves the tree, the policy and the same-launch rule; re-publishing a route
-    /// is the gateway slice's step).
-    async fn relaunch_same(handle: RunnerHandle, spec: ContractLaunchSpec) -> Result<(), String> {
+    /// The new launch is handed to a fresh watcher, which records `Starting`; once the watcher
+    /// confirms the process entered its job, the same health → ownership → warmup publish gate as
+    /// the first launch runs before the instance can become `Running` again.
+    async fn relaunch_same(
+        handle: RunnerHandle,
+        spec: ContractLaunchSpec,
+        engine: Arc<dyn Engine>,
+        locks: Arc<Vec<FileLock>>,
+        ready_timeout: Option<Duration>,
+        poll_interval: Option<Duration>,
+    ) -> Result<(), String> {
         // Only the port reservation is awaited here; everything after it is the synchronous
         // `relaunch_spawn`, so no builder value is captured by this future across the await.
         let reservation = handle
@@ -1478,7 +1546,39 @@ impl RunnerHandle {
             .acquire(&handle.alias)
             .await
             .map_err(|e| format!("no port could be reserved for the restart: {e}"))?;
-        handle.relaunch_spawn(&spec, &reservation)
+        let relaunched = handle.relaunch_spawn(
+            &spec,
+            &reservation,
+            engine.clone(),
+            locks,
+            ready_timeout,
+            poll_interval,
+        )?;
+        let RelaunchSpawned {
+            spawned,
+            spec: resolved,
+            assign_rx,
+        } = relaunched;
+        match assign_rx.await {
+            Ok(Ok(())) => {
+                tokio::spawn(run_relaunch_publish_gate(
+                    handle.clone_parts(),
+                    engine,
+                    resolved,
+                    spawned,
+                    ready_timeout,
+                    poll_interval,
+                ));
+                Ok(())
+            }
+            Ok(Err(e)) => Err(format!(
+                "the relaunched engine could not be put into its job/process group before it ran: {e}"
+            )),
+            Err(_) => Err(
+                "the relaunched engine's watcher stopped before the process could be put into its job"
+                    .to_string(),
+            ),
+        }
     }
 
     /// The restart policy the current launch was started with, kept on the runner so a crash
@@ -1499,7 +1599,38 @@ impl RunnerHandle {
         &self,
         spec: &ContractLaunchSpec,
         reservation: &Reservation,
-    ) -> Result<(), String> {
+        engine: Arc<dyn Engine>,
+        locks: Arc<Vec<FileLock>>,
+        ready_timeout: Option<Duration>,
+        poll_interval: Option<Duration>,
+    ) -> Result<RelaunchSpawned, String> {
+        match self.relaunch_spawn_inner(
+            spec,
+            reservation,
+            engine,
+            locks,
+            ready_timeout,
+            poll_interval,
+        ) {
+            Ok(spawned) => Ok(spawned),
+            Err(why) => {
+                // A spawn error before the launch is recorded owns no watcher that could release
+                // this candidate later; the reservation goes back with the error.
+                self.ports.release(reservation);
+                Err(why)
+            }
+        }
+    }
+
+    fn relaunch_spawn_inner(
+        &self,
+        spec: &ContractLaunchSpec,
+        reservation: &Reservation,
+        engine: Arc<dyn Engine>,
+        locks: Arc<Vec<FileLock>>,
+        ready_timeout: Option<Duration>,
+        poll_interval: Option<Duration>,
+    ) -> Result<RelaunchSpawned, String> {
         let alias = self.alias.clone();
         let library = self.library.clone();
         let next_handle = self.clone_parts();
@@ -1551,18 +1682,17 @@ impl RunnerHandle {
         let pid = child.id();
         let (stop_tx, stop_rx) = watch::channel(false);
         let (cleanup_tx, cleanup_rx) = watch::channel(CleanupPhase::Running);
-        let (assign_tx, _assign_rx) = oneshot::channel::<std::io::Result<()>>();
-        // The crashed watcher's locks drop when it returns, after this spawn, so there is no
-        // window where a maintenance job can take a file the relaunched engine reads. (The spec
-        // carries the model path only inside its argv, which a generic relaunch cannot safely
-        // re-derive; the caller's next explicit start takes its own locks again.)
-        let locks = Vec::<FileLock>::new();
+        let (assign_tx, assign_rx) = oneshot::channel::<std::io::Result<()>>();
+        // The crashed watcher's locks move forward with the restart lineage: the relaunched
+        // engine reads the same model files, so the shared start locks are never dropped between
+        // the crashed process exiting and the replacement watcher taking ownership.
         let generation = {
             let mut s = next_handle.inner.lock().unwrap_or_else(|p| p.into_inner());
             s.generation += 1;
             s.generation
         };
         let job = Arc::new(job);
+        let started_at = utc_iso(SystemTime::now());
         // The crashed launch's reservation is done with: its port belongs to a dead launch, and
         // the new launch holds its own (just reserved). Release the old one here, by id, so the
         // registry never leaks a superseded launch's candidate — the old watcher cannot release
@@ -1583,7 +1713,7 @@ impl RunnerHandle {
             s.port = Some(reservation.port());
             s.pid = pid;
             s.run_dir = Some(run_dir.clone());
-            s.started_at = Some(utc_iso(SystemTime::now()));
+            s.started_at = Some(started_at.clone());
             s.running_since = None;
             s.published = false;
             s.cleanup_stuck = false;
@@ -1603,12 +1733,28 @@ impl RunnerHandle {
             locks,
             cleanup_tx,
             assign_tx: Some(assign_tx),
-            spec: resolved,
+            spec: resolved.clone(),
+            engine,
+            ready_timeout,
+            poll_interval,
             restart: self.restart_policy_snapshot(),
             reset_after: RESET_AFTER_DEFAULT,
         };
         tokio::spawn(run_watcher(args));
-        Ok(())
+        Ok(RelaunchSpawned {
+            spawned: Spawned {
+                port: reservation.port(),
+                reservation: reservation.clone(),
+                pid,
+                run_dir,
+                started_at,
+                generation,
+                cleanup_rx,
+                stop_tx,
+            },
+            spec: resolved,
+            assign_rx,
+        })
     }
 }
 
@@ -1906,16 +2052,128 @@ impl IntoRunnerFailure for crate::error::Error {
 // the exit watcher
 // ---------------------------------------------------------------------------------------------
 
+/// Runs the publish gate for one crash relaunch. Unlike the first start there is no caller left
+/// to await the result, so this task owns the success event and the failure teardown for that
+/// generation. A user stop already in progress stays a stop: the gate must not turn it into a
+/// launch failure or race its teardown.
+async fn run_relaunch_publish_gate(
+    handle: RunnerHandle,
+    engine: Arc<dyn Engine>,
+    spec: ContractLaunchSpec,
+    spawned: Spawned,
+    ready_timeout: Option<Duration>,
+    poll_interval: Option<Duration>,
+) {
+    let outcome = handle
+        .gate
+        .run(&*engine, &spec, &spawned, ready_timeout, poll_interval)
+        .await;
+    match outcome {
+        GateOutcome::Published => {
+            let publish = {
+                let s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+                s.generation == spawned.generation && s.state == RunnerState::Running
+            };
+            if publish {
+                let _ = handle.events.send(RunnerEvent::Running {
+                    view: view_of(&handle),
+                });
+            }
+        }
+        GateOutcome::Unowned(failure) | GateOutcome::Failed(failure) => {
+            let (stopped_by_user, crashed) = {
+                let s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+                (
+                    s.generation == spawned.generation && s.state == RunnerState::Stopping,
+                    s.generation == spawned.generation && s.state == RunnerState::Failed,
+                )
+            };
+            let process_gone = spawned.pid.is_some_and(|pid| !process_alive(pid));
+            if stopped_by_user && matches!(failure, RunnerFailure::Refused { .. }) {
+                return;
+            }
+            // A process crash is the watcher's restart-policy decision, not a failed gate teardown:
+            // sending this generation's stop fact here would look like a user stop and cancel the
+            // restart the watcher is entitled to attempt.
+            if crashed || process_gone {
+                return;
+            }
+            handle_log(
+                &handle,
+                spawned.generation,
+                &format!("relaunch publish gate failed: {}\n", failure.detail()),
+            );
+            teardown_failed_relaunch(&handle, &spawned, &failure).await;
+        }
+    }
+}
+
+/// Tears down one relaunched engine whose publish gate failed, using the same ordering as the
+/// first launch's gate teardown: stop the watcher, terminate the job, wait for cleanup, then
+/// release this launch's port reservation and leave the generation failed.
+async fn teardown_failed_relaunch(
+    handle: &RunnerHandle,
+    spawned: &Spawned,
+    failure: &RunnerFailure,
+) {
+    let current = {
+        let s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+        s.generation == spawned.generation
+    };
+    if !current {
+        return;
+    }
+    let _ = spawned.stop_tx.send(true);
+    if let Some(job) = handle
+        .inner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .job
+        .clone()
+    {
+        if let Err(e) = job.terminate() {
+            eprintln!(
+                "plinth: instance {:?} job could not be terminated: {e}",
+                handle.alias
+            );
+        }
+    }
+    let mut rx = spawned.cleanup_rx.clone();
+    let _ = await_cleanup(&mut rx, CLEANUP_WAIT_MARGIN + Duration::from_secs(30)).await;
+    handle.ports.release(&spawned.reservation);
+    {
+        let mut s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if s.generation == spawned.generation {
+            s.state = RunnerState::Failed;
+            s.published = false;
+            if s.last_exit_line.is_none() {
+                s.last_exit_line = gate_exit_line(&spawned.run_dir, failure);
+            }
+            if s.last_exit_code.is_none() {
+                s.last_exit_code = failure.exit_code();
+            }
+            s.port = None;
+            s.reservation = None;
+        }
+    }
+    let _ = handle.events.send(RunnerEvent::Crashed {
+        view: view_of(handle),
+    });
+}
+
 struct WatcherArgs {
     runner: RunnerHandle,
     generation: u64,
     child: Child,
     job: Arc<JobObject>,
     stop_rx: watch::Receiver<bool>,
-    locks: Vec<FileLock>,
+    locks: Arc<Vec<FileLock>>,
     cleanup_tx: watch::Sender<CleanupPhase>,
     assign_tx: Option<oneshot::Sender<std::io::Result<()>>>,
     spec: ContractLaunchSpec,
+    engine: Arc<dyn Engine>,
+    ready_timeout: Option<Duration>,
+    poll_interval: Option<Duration>,
     restart: crate::instances::RestartPolicy,
     #[allow(dead_code)]
     reset_after: Duration,
@@ -1930,9 +2188,9 @@ struct WatcherArgs {
 ///
 /// A crash with `restart.mode = on_failure` relaunches the *same* spec (fresh run folder, fresh
 /// port reservation through the registry, fresh job) at most `max_attempts` times with backoff,
-/// and records the reason in the per-instance log. The relaunch goes through a small self-contained
-/// path here (the watcher owns everything a launch needs except the engine value, which is a trait
-/// object the caller lent for the first launch only) — see `relaunch_same`.
+/// and records the reason in the per-instance log. The watcher lineage owns the engine value and
+/// the model's shared locks across that relaunch, so the replacement launch can run the same
+/// publish gate without a gap in the file-lock invariant — see `relaunch_same`.
 async fn run_watcher(mut args: WatcherArgs) {
     let handle = args.runner.clone_parts();
     let alias = handle.alias.clone();
@@ -2044,10 +2302,9 @@ async fn run_watcher(mut args: WatcherArgs) {
 
 /// After a crash with `on_failure`: waits for the crashed launch's tree to empty, then relaunches
 /// the *same* launch up to the cap with backoff, writing the reason into the per-instance log each
-/// time. The relaunch itself is the caller's `start` with the same request (the runner op lock is
-/// held by the watcher's owner path here through a fresh `start_same` call): this watcher only
-/// records the policy's facts and hands the relaunch to the runner's `relaunch` entry, which
-/// re-runs the whole spawn + publish gate on a fresh reserved port with the identical spec.
+/// time. A stop observed before or during that backoff cancels the pending relaunch and finishes
+/// as a deliberate stop. A successful spawn hands the replacement child to a fresh watcher and an
+/// asynchronous publish gate; the restart lineage never becomes routable before that gate passes.
 async fn restart_after_crash(
     handle: &RunnerHandle,
     args: &mut WatcherArgs,
@@ -2080,8 +2337,16 @@ async fn restart_after_crash(
         finalize_crash(handle, args, true).await;
         return used;
     }
+    if *args.stop_rx.borrow() {
+        finalize(handle, args, true).await;
+        return used;
+    }
     let max = args.restart.max_attempts;
     while used < max {
+        if *args.stop_rx.borrow() {
+            finalize(handle, args, true).await;
+            return used;
+        }
         used += 1;
         let backoff = backoff_for(&args.restart, used);
         handle_log(
@@ -2093,11 +2358,30 @@ async fn restart_after_crash(
             ),
         );
         if backoff.as_secs() > 0 || backoff.subsec_millis() > 0 {
-            tokio::time::sleep(backoff).await;
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                _ = args.stop_rx.changed() => {
+                    finalize(handle, args, true).await;
+                    return used;
+                }
+            }
+        }
+        if *args.stop_rx.borrow() {
+            finalize(handle, args, true).await;
+            return used;
         }
         mark_restarting(handle, args.generation, used);
         if std::env::var_os("PLINTH_RUNNER_DEBUG").is_some() {}
-        match RunnerHandle::relaunch_same(handle.clone_parts(), args.spec.clone()).await {
+        match RunnerHandle::relaunch_same(
+            handle.clone_parts(),
+            args.spec.clone(),
+            args.engine.clone(),
+            args.locks.clone(),
+            args.ready_timeout,
+            args.poll_interval,
+        )
+        .await
+        {
             Ok(()) => return used,
             Err(why) => {
                 handle_log(
@@ -2235,6 +2519,9 @@ async fn finalize_inner(
     if let Some(reservation) = my_reservation {
         handle.ports.release(&reservation);
     }
+    // Drop this watcher generation's share of the lineage's locks. When this is the last watcher
+    // of that lineage the `Arc` drop releases the underlying file locks; a crash relaunch instead
+    // already moved one share forward, so the invariant has no gap.
     drop(std::mem::take(&mut args.locks));
     let _ = args.cleanup_tx.send(CleanupPhase::Done);
     let view = view_of(handle);
@@ -2385,6 +2672,7 @@ impl RunnerHandle {
             library: self.library.clone(),
             ports: self.ports.clone(),
             events: self.events.clone(),
+            gate: self.gate.clone(),
             run_dir_of: self.run_dir_of.clone(),
         }
     }

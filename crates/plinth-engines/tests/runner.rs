@@ -7,11 +7,15 @@
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use plinth_engines::contract::fake::{FakeConfig, FakeEngine, FakeHealth};
-use plinth_engines::contract::{Engine, EngineBuild, LaunchSpec, ModelFormat, ModelRef, Prepared};
+use plinth_engines::contract::{
+    Capabilities, DeviceSet, Engine, EngineBuild, EngineManifest, Fut, Health, LaunchSpec,
+    ModelFormat, ModelRef, Prepared, Readiness, StopPlan, Warmup,
+};
 use plinth_engines::hardware::{Devices, HardwareFacts};
 use plinth_engines::instances::RestartPolicy;
 use plinth_engines::library::Library;
@@ -98,10 +102,73 @@ fn request<'a>(
     hw: &'a HardwareFacts,
     locks: Vec<plinth_engines::runner::FileLock>,
 ) -> LaunchRequest<'a> {
+    let engine: Arc<dyn Engine> = Arc::new(engine.clone());
     let mut req = LaunchRequest::new(engine, prepared, preset, hw, locks, "fake");
     req.poll_interval = Some(Duration::from_millis(25));
     req.ready_timeout = Some(Duration::from_secs(20));
     req
+}
+
+/// A fake-engine wrapper whose first ready answer is ordinary, while every later ready answer
+/// declares a warm-up path the helper does not serve. The first launch can publish; its crash
+/// relaunch must run the publish gate again and must fail on that warm-up instead of staying
+/// starting-or-published without evidence.
+struct MissingWarmupAfterFirstReady {
+    inner: FakeEngine,
+    ready_answers: AtomicUsize,
+}
+
+impl MissingWarmupAfterFirstReady {
+    fn new(inner: FakeEngine) -> Self {
+        Self {
+            inner,
+            ready_answers: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Engine for MissingWarmupAfterFirstReady {
+    fn manifest(&self) -> &EngineManifest {
+        self.inner.manifest()
+    }
+
+    fn capabilities(&self, build: &EngineBuild, hw: &HardwareFacts) -> Capabilities {
+        self.inner.capabilities(build, hw)
+    }
+
+    fn device_set(&self, prepared: &Prepared, hw: &HardwareFacts) -> DeviceSet {
+        self.inner.device_set(prepared, hw)
+    }
+
+    fn launch(
+        &self,
+        prepared: &Prepared,
+        preset: &Preset,
+        hw: &HardwareFacts,
+        port: u16,
+    ) -> plinth_engines::contract::ContractResult<LaunchSpec> {
+        self.inner.launch(prepared, preset, hw, port)
+    }
+
+    fn health<'a>(&'a self, spec: &'a LaunchSpec) -> Fut<'a, Health> {
+        Box::pin(async move {
+            let mut health = self.inner.health(spec).await;
+            if matches!(health.state, Readiness::Ready) {
+                let answer = self.ready_answers.fetch_add(1, Ordering::SeqCst) + 1;
+                if answer > 1 {
+                    health = health.with_warmup(Warmup {
+                        path: "/missing-warmup".into(),
+                        max_tokens: 1,
+                    });
+                }
+            }
+            health
+        })
+    }
+
+    fn stop(&self, spec: &LaunchSpec) -> Option<StopPlan> {
+        self.inner.stop(spec)
+    }
 }
 
 async fn chat(port: u16) -> std::result::Result<serde_json::Value, reqwest::Error> {
@@ -600,7 +667,13 @@ async fn wait_until(mut check: impl FnMut() -> bool, within: Duration, what: &st
 async fn crash_restart_relaunches_the_same_launch_and_caps_attempts() {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::new(dir.path().join("lib"));
-    let engine = FakeEngine::new(helper());
+    let engine = FakeEngine::with_config(
+        helper(),
+        FakeConfig {
+            warmup: true,
+            ..FakeConfig::default()
+        },
+    );
     let prepared = prepared_for(&engine, dir.path());
     let ports = Arc::new(PortRegistry::new());
     let r = runner("restartu", &lib, &ports);
@@ -626,9 +699,14 @@ async fn crash_restart_relaunches_the_same_launch_and_caps_attempts() {
     // any parameter change, and the reason must be in the per-instance log.
     kill_pid(pid1);
     wait_until(
-        || r.view().pid.is_some_and(|p| p != pid1),
+        || {
+            let view = r.view();
+            view.state == RunnerState::Running
+                && view.is_published()
+                && view.pid.is_some_and(|p| p != pid1)
+        },
         Duration::from_secs(20),
-        "the same launch to be relaunched after the crash",
+        "the same launch to be relaunched and published after the crash",
     )
     .await;
     let log = std::fs::read_to_string(run1.join("stderr.log")).unwrap_or_default();
@@ -641,8 +719,12 @@ async fn crash_restart_relaunches_the_same_launch_and_caps_attempts() {
         "the relaunch promise is in the log:\n{log}"
     );
     assert_eq!(r.view().restart_attempts, 1);
+    assert!(
+        plinth_engines::mtp::maintenance_lock(&dir.path().join("model.gguf")).is_err(),
+        "the crash relaunch dropped the model's start lock"
+    );
 
-    // The relaunched engine serves again.
+    // The relaunched engine serves again only after its publish gate passed.
     let port2 = r.view().port.expect("the relaunch reserved a port");
     let v = chat(port2).await.expect("the relaunched engine serves");
     assert_eq!(
@@ -680,6 +762,132 @@ async fn crash_restart_relaunches_the_same_launch_and_caps_attempts() {
         "the cap was honoured, never exceeded"
     );
     assert!(ports.is_empty(), "no reservation leaks after giving up");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_relaunch_reruns_warmup_and_a_warmup_failure_never_publishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::new(dir.path().join("lib"));
+    let base = FakeEngine::new(helper());
+    let prepared = prepared_for(&base, dir.path());
+    let engine = Arc::new(MissingWarmupAfterFirstReady::new(base));
+    let ports = Arc::new(PortRegistry::new());
+    let r = runner("restart-gate", &lib, &ports);
+
+    let preset = preset();
+    let hw = hardware();
+    let mut req = LaunchRequest::new(
+        engine.clone(),
+        &prepared,
+        &preset,
+        &hw,
+        model_locks(dir.path()),
+        "fake",
+    );
+    req.poll_interval = Some(Duration::from_millis(25));
+    req.ready_timeout = Some(Duration::from_secs(20));
+    req.restart = RestartPolicy {
+        mode: plinth_engines::instances::RestartMode::OnFailure,
+        max_attempts: 1,
+        backoff_secs: vec![0],
+    };
+    let out = r.start(req).await;
+    assert!(
+        out.published,
+        "the first launch publishes before the wrapper declares its missing warm-up: {:?}",
+        out.error.as_ref().map(|e| e.detail().to_string())
+    );
+    let pid = r.view().pid.expect("the first launch has a pid");
+
+    kill_pid(pid);
+    wait_until(
+        || {
+            let view = r.view();
+            view.state == RunnerState::Failed
+                && view.pid.is_none()
+                && view.port.is_none()
+                && !view.is_published()
+        },
+        Duration::from_secs(20),
+        "the relaunch publish gate to fail the missing warm-up unpublished",
+    )
+    .await;
+    let view = r.view();
+    assert_eq!(view.restart_attempts, 1);
+    assert!(ports.is_empty(), "the failed relaunch released its port");
+    let log = std::fs::read_to_string(view.run_dir.clone().unwrap().join("stderr.log"))
+        .unwrap_or_default();
+    assert!(
+        log.contains("relaunch publish gate failed"),
+        "the relaunch gate wrote its failure evidence:\n{log}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_restart_backoff_cancels_the_pending_relaunch() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::new(dir.path().join("lib"));
+    let engine = FakeEngine::new(helper());
+    let prepared = prepared_for(&engine, dir.path());
+    let ports = Arc::new(PortRegistry::new());
+    let r = runner("restart-stop", &lib, &ports);
+
+    let preset = preset();
+    let hw = hardware();
+    let mut req = request(&engine, &prepared, &preset, &hw, model_locks(dir.path()));
+    req.restart = RestartPolicy {
+        mode: plinth_engines::instances::RestartMode::OnFailure,
+        max_attempts: 1,
+        backoff_secs: vec![30],
+    };
+    let out = r.start(req).await;
+    assert!(
+        out.published,
+        "the first launch publishes: {:?}",
+        out.error.as_ref().map(|e| e.detail().to_string())
+    );
+    let port = out.port.expect("the first launch has a port");
+    let spec = engine
+        .launch(&prepared, &preset, &hw, port)
+        .expect("the first launch's spec");
+    let pid = r.view().pid.expect("a pid");
+    let run_dir = r.view().run_dir.clone().expect("a run folder");
+
+    kill_pid(pid);
+    wait_until(
+        || {
+            std::fs::read_to_string(run_dir.join("stderr.log"))
+                .unwrap_or_default()
+                .contains("restart attempt 1 of 1")
+        },
+        Duration::from_secs(10),
+        "the crash restart to enter its backoff",
+    )
+    .await;
+
+    // Before the fix this stop waited for the old launch's cleanup confirmation while the watcher
+    // slept through the whole backoff, then relaunched anyway. It must now cancel that pending
+    // relaunch and finish as an ordinary deliberate stop.
+    let stop = tokio::time::timeout(Duration::from_secs(8), r.stop(&engine, &spec))
+        .await
+        .expect("stop hung behind the restart backoff");
+    assert!(
+        stop.error.is_none(),
+        "stopping during restart backoff: {:?}",
+        stop.error.as_ref().map(|e| e.detail().to_string())
+    );
+    let view = r.view();
+    assert_eq!(view.state, RunnerState::Stopped);
+    assert_eq!(view.pid, None);
+    assert!(!view.is_published());
+    assert!(ports.is_empty(), "the cancelled restart released its port");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        r.view().state,
+        RunnerState::Stopped,
+        "the pending relaunch was not cancelled"
+    );
+    assert_eq!(r.view().pid, None, "a relaunched pid appeared after stop");
 }
 
 // ---------------------------------------------------------------------------------------------

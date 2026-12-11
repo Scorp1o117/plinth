@@ -93,6 +93,7 @@ pub enum FakeHealth {
 }
 
 /// The fake engine's value. It never owns a child and never has "current instance" state.
+#[derive(Clone)]
 pub struct FakeEngine {
     manifest: EngineManifest,
     config: FakeConfig,
