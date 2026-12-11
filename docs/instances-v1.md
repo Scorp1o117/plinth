@@ -181,8 +181,10 @@ replace a file two running instances read.
 ### 1.4 Writes stay atomic
 
 * One writer at a time: `File::create(<library>/instances/.lock)` once, `try_lock()` (the same platform lock the rest of
-  the crate uses — `plinth-runtime/src/filelock.rs:278`) held across read-modify-write. The desktop app and `plinth
-  instance ...` may both write; without the lock, last-writer-wins would silently drop an instance.
+  the crate uses — `plinth-runtime/src/filelock.rs:278`) held across read-modify-write. In 0.1.9 the running gateway is
+  the only writer while it exists (§4.1, §8); the lock still matters for the writes made with nothing to ask — a
+  `create|remove` on a library no gateway serves, and a person editing a file — because without it last-writer-wins
+  would silently drop an instance.
 * Write `<alias>.json.tmp` in the same directory, then replace the entry in one operation:
   `plinth_runtime::filelock::replace_file` is exactly this (`MoveFileExW` + `MOVEFILE_REPLACE_EXISTING` +
   `MOVEFILE_WRITE_THROUGH` on Windows, `rename` elsewhere) and is already the crate's "one operation" helper.
@@ -381,11 +383,30 @@ launch:
 | Platform | How the owner is read | Compared against |
 | --- | --- | --- |
 | Windows | `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` (`iphlpapi`; `windows_sys` is already a dependency): the `MIB_TCPROW_OWNER_PID` row whose `dwLocalAddr` is `127.0.0.1` and whose `dwLocalPort` is the assigned port, in `MIB_TCP_STATE_LISTEN` → `dwOwningPid` | the child's pid, or any pid in the child's Job Object (`JobObject::pids`, `job.rs:398`) |
-| Linux | the `LISTEN` entry for the port in `/proc/net/tcp` + `/proc/net/tcp6` → socket inode; the pid holding that inode found by reading `/proc/<pid>/fd` links for `socket:[<inode>]` (this launch's pids first, then the table) — or, where `INET_DIAG` is available, the `sock_diag` dump gives the same socket's `SO_COOKIE` without any fd scan | the child's pid, its process group (`set_leader`, `job.rs:693`), or any pid in that group |
+| Linux | the `LISTEN` entry for the port in `/proc/net/tcp` + `/proc/net/tcp6` → socket inode, or the same socket's inode from an `INET_DIAG` (`sock_diag`) dump, which saves the `/proc/net` scan and **nothing else**; the pid holding that inode is then found by reading `/proc/<pid>/fd` links for `socket:[<inode>]` (this launch's pids first, then the table) | the child's pid, its process group (`set_leader`, `job.rs:693`), or any pid in that group |
 | anything else | ownership cannot be read | the start fails with a sentence naming the platform; nothing is published |
+
+**The socket's identity is not its owner.** A `sock_diag` dump answers a different question than the table asks: it
+returns the listening socket's identity — its `SO_COOKIE`, its inode and the **UID** that created it — and **not the
+pid holding it**. `INET_DIAG` is therefore a faster way to enumerate the socket and no substitute for the ownership
+step, and the uid is no proof either: every engine Plinth starts runs under the same user as the gateway. Ownership is
+established by exactly one association, and no cookie provides it:
+
+* **Linux** — take the listening socket's inode (from `/proc/net/tcp*` or from the `sock_diag` dump) and look for
+  `socket:[<inode>]` among the `/proc/<pid>/fd` entries of the pids recorded at spawn: the child's own pid, or a pid in
+  its process group whose cgroup is the one the launch created. A match in a pid outside that set proves nothing.
+* **Windows** — `GetExtendedTcpTable` returns `dwOwningPid` in the row itself, so the row *is* the association; the
+  comparison against the job's pids is still the proof, and no handle, cookie or ETW substitute exists.
 
 The comparison is against the **job / process group recorded at spawn**, never against "a pid that looks alive", for
 the reason §2.6 gives: pids are reused, and "some process owns the port" is not "this launch owns it".
+
+**An association that cannot be made leaves the port unowned.** Unreadable `/proc` (a hardened kernel, `hidepid`, a
+container), no pid in the group holding the inode, an inode no fd links to, a `sock_diag` answer the kernel will not
+give this process: each of these is the **unverified** case, not a softer "probably ours", and it takes the path below
+without an exception — one re-allocation at most, then `failed` with `instance_port_unowned` and **no route
+published**. Nothing in 0.1.9 treats a cookie, an inode, a uid or a passing 200 as ownership: a cookie without the
+inode→pid association is an identity, and identity is not ownership.
 
 *When ownership cannot be proven: retry once, then fail.* The supervisor releases the reservation, allocates one new
 port and repeats spawn → ready → proof exactly once (`PORT_PROOF_RETRY = 1`). If the second proof fails as well the
@@ -463,9 +484,9 @@ The routing step happens after the body is read, where the code already reads `m
 (`gateway/mod.rs:1347`, `g.entry.model = v.get("model")…`).
 
 **One ID map, built from the definitions.** Each instance contributes exactly two IDs: its `alias` and its
-`model_alias`. The map is built from the records when the gateway starts and rebuilt whenever a record is written or
-removed — there is no second copy to go stale — keyed on the trimmed ID, case-insensitively, with each key pointing at
-exactly one alias. Three rules make it unambiguous:
+`model_alias`. The map is built from the records when the gateway starts and rebuilt by the gateway whenever a record
+is created, removed or validly changed ("One writer" below) — there is no second copy to go stale — keyed on the
+trimmed ID, case-insensitively, with each key pointing at exactly one alias. Three rules make it unambiguous:
 
 * no ID may appear twice, across aliases and `model_alias`es alike; the write-time check is `instance_alias_conflict`
   (§1.1);
@@ -474,6 +495,33 @@ exactly one alias. Three rules make it unambiguous:
   (§4.2), and routing ignores it, so an engine that answers `/v1/models` with `{"id":"model"}` or with the model file
   name cannot shadow an instance or invent one. Today's fallback to the running backend's alias
   (`gateway/mod.rs:1420`) is exactly the promotion this forbids.
+
+**One writer, one map, and when a change becomes visible.** The map is not rebuilt by whoever happens to write a file:
+while a gateway runs, **the gateway is the only writer**, because it is the process that holds the library lock (§8)
+and therefore the only one that can write the record and swap the map in the same act.
+
+* **The command goes to the gateway.** `plinth instance create|remove` (and the desktop UI's equivalents) send the
+  command to the running gateway's management API (`/plinth/v1/instances…`, §2.3) and return **only after the gateway
+  acknowledges that the routing map has been rebuilt** — not when the file was written. A second process writing a
+  record behind a live gateway's back is the two-owner situation §8 exists to forbid.
+* **With no gateway running, the CLI writes directly**, under the write lock of §1.4, and the next gateway start loads
+  that file before its first request. That is the only writer besides the gateway, and it exists only while there is no
+  gateway to ask.
+* **External edits are tolerated, not trusted.** A file written by hand (or by an older tool, or by a copy of the
+  library) is picked up by comparing **mtime + size + content hash** against the copy the map was built from, before it
+  could be used. A file caught mid-write, or one that does not parse, **keeps the previous map serving** and is reported
+  (§1.5): a half-written record is never turned into a map. A valid change rebuilds the map from all records and swaps
+  the whole object in **one step**, so no reader ever sees half of an edit.
+* **Visibility rule.** An **acknowledged** `create`/`remove` is visible to the **very next request** — read-your-writes:
+  a client that just created `coder` cannot be answered `model_not_found` for it, and a client that just removed it
+  cannot have one more request routed to it. An **external** edit is visible **before the next request that could use
+  it**: the guard runs at the start of every request that reads the map — one `stat` of `instances/` plus one `stat`
+  per record (one file per instance, so a handful of syscalls; no file is read unless a `stat` differs) — and the
+  content hash is computed only for a record whose `stat` changed. If the guard catches a valid change, that request is
+  answered from the rebuilt map, not the stale one.
+* **One map object.** `/v1/models` (§4.2) and rule 2 below read the **same** `Arc<RoutingMap>` snapshot, with one
+  version number, taken once per request. There is never a moment where the listing advertises an ID that routing
+  refuses, or routing serves an ID the listing omits.
 
 **A duplicate is refused, not resolved.** A duplicated ID can still reach the map from a hand-edited file or from a
 second machine's records. The map does not pick a winner — a deterministic pick is a silent pick: the ID is dropped from
@@ -817,14 +865,18 @@ plinth instance migrate [--no-hash]
 
 Design points:
 
-* **Definition commands and lifecycle commands are different animals.** `list|show|create|remove|migrate` read and
-  write files under `<library>/instances` (they take `--library`, `PLINTH_LIBRARY`, else the app's library — the
-  `LibraryArgs` convention, `crates/plinth-cli/src/engines.rs:32-34`). `start|stop|restart` **ask the gateway**
-  (`/plinth/v1/instances…`, signed with `instance::send_signed`), because the gateway process owns the processes
-  (§2.3). `list` merges both: the files, plus what the gateway reports, or `state: "stopped"` when nothing answers.
-  `logs` reads the record's `last_run.run_dir` from disk and only asks the gateway which run is current.
+* **Definition commands and lifecycle commands are different animals.** All of them take `--library`, `PLINTH_LIBRARY`,
+  else the app's library (the `LibraryArgs` convention, `crates/plinth-cli/src/engines.rs:32-34`). `list|show` read the
+  files under `<library>/instances`. `create|remove|migrate` **ask the running gateway** first — they are commands to
+  it, and they return only after it acknowledges that the routing map has been rebuilt (§4.1, §8) — and write the files
+  themselves only when no gateway answers, in which case the next gateway start loads them. `start|stop|restart`
+  **ask the gateway** (`/plinth/v1/instances…`, signed with `instance::send_signed`), because the gateway process owns
+  the processes (§2.3). `list` merges both: the files, plus what the gateway reports, or `state: "stopped"` when
+  nothing answers. `logs` reads the record's `last_run.run_dir` from disk and only asks the gateway which run is
+  current.
 * **`create` never starts anything.** It validates (alias syntax, conflict, model resolvable, engine build present) and
-  writes the file. Starting is a separate, explicit command — the same split as `models load` vs `models fit`.
+  writes the definition (through the gateway when one runs); starting is a separate, explicit command — the same split
+  as `models load` vs `models fit`.
 * **`--json` for every command.** One object on stdout with `"schema": 1` through `out::with_schema`
   (`crates/plinth-cli/src/out.rs:65`), errors as `{"schema":1,"error":{"code","params","message"}}` on stderr
   (`out.rs`), and a command that waits prints `{"event":"progress"|"note"}` lines. Same contract as every other command
@@ -905,8 +957,25 @@ lifetime:
   (`local_peer.rs`, `instance.rs` `send_signed`). §2.3 already said the gateway process owns the processes; this is the
   lock that makes it true instead of assumed;
 * it holds when the two ports differ, which is the case a port check misses, and it holds across the CLI, `plinth run`
-  and the desktop app, which is the case that matters. Definition commands (`create|remove|migrate`) still work in a
-  second process, under the write lock of §1.4 — the gateway lock is about who runs engines, not who edits records.
+  and the desktop app, which is the case that matters. **The lock also decides who writes a definition:** while a
+  gateway holds it, definitions are written only *through* that gateway — `plinth instance create|remove|migrate` are
+  commands sent to it over the management API, and each returns only after the gateway acknowledges that the routing map
+  has been rebuilt (§4.1), never after a bare file write. A second process that wants to change a record asks the
+  gateway; it does not write behind its back. The write lock of §1.4 is therefore not a second writer but the guard for
+  the two writes that happen when there is no gateway to ask — a `create|remove` on a library nothing serves, and a
+  person's hand edit — and those are exactly the "external edits" §4.1 tolerates by mtime + size + hash instead of
+  trusting.
+
+**Tests this needs** (new, `crates/plinth-gateway/tests/instances_cross_process.rs`: a real CLI process against a real
+gateway on a temporary library, no engine started — `create` writes a definition, so nothing has to run):
+
+| Test | What it proves |
+| --- | --- |
+| `create_and_remove_through_gateway` | with the gateway running, `plinth instance create coder` then `plinth instance remove coder`: at **every** step `/v1/models` and the routing result agree — after the create the listing contains `coder` and a request with `"model":"coder"` reaches `coder`'s slot (503 `instance_not_running` before any start, never `404 model_not_found`), after the remove neither holds and the same request is `404 model_not_found`, and `default` answers throughout; both commands exit only after the acknowledgement, and a request issued immediately afterwards never sees the previous map |
+| `cli_write_without_gateway_is_loaded_by_next_start` | with nothing running, the CLI writes the record; the next gateway start lists and routes it before its first request |
+| `external_edit_visible_before_next_request` | hand-editing a record's `model_alias` under a running gateway: the ID the file now declares is listed and routable on the **next** request, and the ID it no longer declares is neither |
+| `mid_write_file_keeps_old_map` | a record truncated to half its JSON, or caught between the `.tmp` write and the `replace_file`: the previous map keeps serving, `/v1/models` and routing still agree on the old content, the file is reported as unreadable (§1.5), no request is answered from the half-written record, and completing the write swaps the new map in one step |
+| `unparsable_record_leaves_others_routable` | one unparsable file keeps every other alias listed and routable, and the map version does not change until that file parses |
 
 **Failure containment, stated as behaviour:**
 
@@ -1064,8 +1133,9 @@ recommendation. None of them blocks writing the code for the parts that do not d
 
 7. **Port allocation: `free_port()` + a bind-failure heuristic, or something stronger?** *Decided: something stronger.*
    Readiness is not proof that we own the port, so the supervisor proves the listening socket belongs to this launch
-   (Windows `GetExtendedTcpTable`, Linux `/proc/net/tcp*` inode → pid or `SO_COOKIE`), allocates under a reservation
-   lock so concurrent starts never get the same candidate, retries once, and otherwise fails with
+   (Windows `GetExtendedTcpTable`; on Linux the `/proc/net/tcp*` or `sock_diag` inode, then the `/proc/<pid>/fd`
+   association with the launch's pids — a cookie or a uid names the socket, never its owner, §3), allocates under a
+   reservation lock so concurrent starts never get the same candidate, retries once, and otherwise fails with
    `instance_port_unowned` without publishing a route (§3). The heuristic that read "address in use" out of the
    engine's text is dropped with it.
 
@@ -1115,7 +1185,8 @@ constrains new message codes.
   the shared-lock path (`LockKind::Start` → `try_lock_shared`) is read, not exercised;
 * the actual behaviour of two engines on one GPU beyond what the estimate predicts (that is the point of §9, invariant 1, but the
   numbers were not measured here);
-* **port ownership**: `GetExtendedTcpTable`, the `/proc/net/tcp*` inode → pid walk and the `SO_COOKIE` path are all new
+* **port ownership**: `GetExtendedTcpTable`, the `/proc/net/tcp*`/`sock_diag` inode lookup and the `/proc/<pid>/fd`
+  association walk are all new
   code (`crates/plinth-engines/src/port.rs`), so neither the proof's latency (it runs once per start, inside the publish
   gate) nor its behaviour when a listening socket belongs to a child that has already forked once is measured; nor is
   whether every engine tolerates a port that was taken between `free_port()` and its bind — the ownership proof of §3
