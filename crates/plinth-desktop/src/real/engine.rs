@@ -196,13 +196,22 @@ pub async fn ensure_host(app: &Arc<App>, handle: &AppHandle, root: &Path) -> Res
 fn on_new_host(app: &Arc<App>, handle: &AppHandle, h: &Arc<EngineHost>) {
     spawn_event_pump(app.clone(), handle.clone(), h.events());
     super::monitor::spawn_pump(app.clone(), handle.clone(), h.metrics.subscribe(), h.running_watch());
-    let weak = Arc::downgrade(app);
-    let root = h.library.root().to_path_buf();
-    let factory: plinth_engines::manage::AdapterFactory = Arc::new(move |id| match (id, weak.upgrade()) {
-        (plinth_engines::EngineId::LlamaCpp, Some(app)) => Ok(Arc::new(adapter(&app, &root)) as Arc<dyn EngineAdapter>),
-        (other, _) => Err(plinth_engines::Error::Unsupported(format!("{} cannot be loaded through the management API in this version; use llama_cpp", other.label()))),
-    });
+    let factory = management_factory(app.clone(), h.library.root().to_path_buf());
     plinth_engines::manage::HostManager::attach(h, factory);
+}
+
+/// The factory the management API and auto-load build adapters through: every engine, built the way a person's own
+/// start builds it (llama.cpp with the app's scan folders, the three Strata-family engines through `qeng::make` with
+/// the settings downloader). Split out of [`on_new_host`] so a test can ask it for each engine without a host.
+fn management_factory(app: Arc<App>, root: PathBuf) -> plinth_engines::manage::AdapterFactory {
+    let weak = Arc::downgrade(&app);
+    Arc::new(move |id| {
+        let app = weak.upgrade().ok_or_else(|| plinth_engines::Error::Unsupported("Plinth is shutting down".into()))?;
+        Ok(match id {
+            plinth_engines::EngineId::LlamaCpp => Arc::new(adapter(&app, &root)) as Arc<dyn EngineAdapter>,
+            other => qeng::make(&app, &root, other).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?,
+        })
+    })
 }
 
 pub(super) fn proc_mem_mb(pid: u32) -> u32 {
@@ -1099,6 +1108,29 @@ mod tests {
         let now = plinth_engines::active::read(&lib, EngineId::LlamaCpp).unwrap();
         assert_eq!(now.active, "b200-cuda");
         assert_eq!(now.previous.as_deref(), Some("b100-cuda"), "the build replaced is remembered for a rollback");
+    }
+
+    /// Issue #179: the factory behind the management API builds an adapter for every engine (the person's own scan
+    /// folders and downloader), and refuses every engine alike once the app is gone.
+    #[test]
+    fn the_management_factory_builds_every_engine_and_refuses_them_all_when_the_app_is_gone() {
+        let t = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(t.path()));
+        let factory = management_factory(app.clone(), t.path().to_path_buf());
+        for id in EngineId::ALL {
+            let a = factory(id).unwrap_or_else(|e| panic!("{id} must build through the management factory: {e}"));
+            assert_eq!(a.id(), id);
+        }
+        drop(factory);
+        drop(app);
+        // a fresh factory whose weak reference has no strong one left behind it
+        let factory = {
+            let app = Arc::new(App::for_test(t.path()));
+            management_factory(app, t.path().to_path_buf())
+        };
+        for id in EngineId::ALL {
+            matches!(factory(id), Err(plinth_engines::Error::Unsupported(_)));
+        }
     }
 
 }

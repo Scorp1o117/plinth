@@ -363,12 +363,18 @@ async fn wait_for_manual_load(me: &Arc<Inner>, id: &str, wait: Duration) -> Auto
 /// The engine a request-driven start uses when no saved profile names one: the recommendation order's first entry that has
 /// nothing left to convert (a request never converts), so llama.cpp when nothing better can start right now. `None` when the
 /// order has no such entry, and the caller keeps the saved default.
+/// [`recommended_start_engine`] with the one exclusion a request must keep even when the engine is allowed here: a
+/// native Basalt pack (`is_basalt_pack`) is never *chosen* by a request. Its fit cannot be measured (the estimator
+/// reports `estimated: false`), so auto-load would refuse it with `estimate_unavailable` in any case, and silently
+/// picking Basalt for a pack nobody measured could start a 15 GB pack on a guess. A saved profile that names Basalt
+/// is not affected: it is the person's own choice, made with the pack known, and the estimate check still applies.
 pub(crate) async fn recommended_start_engine(factory: AdapterFactory, hw: crate::hardware::HardwareFacts, model: ModelFiles, opts: LaunchOptions) -> Option<EngineId> {
+    let is_pack = crate::fit::is_basalt_pack(&model);
     tokio::task::spawn_blocking(move || {
         let of = |engine: EngineId| factory(engine).ok();
         let order = recommend::engine_order_with(&hw, &model, &of);
         let startable = recommend::startable_now(&order, &model, &opts, &hw, &of);
-        recommend::first_ready(&order, |engine| startable.contains(&engine)).map(|c| c.engine)
+        recommend::first_ready(&order, |engine| startable.contains(&engine) && !(is_pack && engine == EngineId::Basalt)).map(|c| c.engine)
     })
     .await
     .ok()

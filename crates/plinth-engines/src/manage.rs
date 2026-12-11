@@ -111,7 +111,7 @@ pub struct LibraryModel {
 pub struct LoadRequest {
     /// A [`LibraryModel::id`].
     pub model: String,
-    /// `llama_cpp` (default).
+    /// `llama_cpp` (default), `strata`, `polystrata` or `basalt`; a saved profile's engine wins when this is left out.
     pub engine: Option<String>,
     /// `balanced` (default), `long_context` or `low_vram`.
     pub preset: Option<String>,
@@ -454,15 +454,27 @@ pub fn resolve_model(lib: &Library, id: &str) -> Result<PathBuf, ManageError> {
 /// Builds the adapter for an engine. The desktop gives its own (with its settings and downloader).
 pub type AdapterFactory = Arc<dyn Fn(EngineId) -> crate::Result<Arc<dyn EngineAdapter>> + Send + Sync>;
 
-/// llama.cpp only, built from the library (what a remote device may load in this version).
-pub fn llama_cpp_factory(lib: Library) -> AdapterFactory {
-    Arc::new(move |id| match id {
-        EngineId::LlamaCpp => {
-            let dl = crate::download::RuntimeDownloader::new(lib.root())?;
-            Ok(Arc::new(crate::llama_cpp::LlamaCppAdapter::new(lib.clone(), Arc::new(dl))))
-        }
-        other => Err(Error::Unsupported(format!("{} cannot be loaded through the management API in this version; use llama_cpp", other.label()))),
+/// Every engine, built from the library alone (what the CLI's served gateway may load): llama.cpp with the
+/// runtime downloader, the three Strata-family adapters with their downloader attached. Nothing here installs or
+/// converts anything at load time: a build that is not installed is refused by the plan, and derived files that are
+/// not ready are refused by the Host (see [`EngineHost::switch_to_ready`](crate::host::EngineHost::switch_to_ready)).
+/// The desktop attaches its own factory instead, with its scan folders and settings (`real/engine.rs`).
+pub fn library_factory(lib: Library) -> AdapterFactory {
+    Arc::new(move |id| {
+        let dl = crate::download::RuntimeDownloader::new(lib.root())?;
+        let dl: Arc<dyn crate::download::Downloader> = Arc::new(dl);
+        Ok(match id {
+            EngineId::LlamaCpp => Arc::new(crate::llama_cpp::LlamaCppAdapter::new(lib.clone(), dl)) as Arc<dyn EngineAdapter>,
+            EngineId::Strata => Arc::new(crate::strata::StrataAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,
+            EngineId::Polystrata => Arc::new(crate::polystrata::PolyStrataAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,
+            EngineId::Basalt => Arc::new(crate::basalt::BasaltAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,
+        })
     })
+}
+
+/// [`library_factory`], kept for callers and tests that named the llama.cpp-only factory. It builds every engine now.
+pub fn llama_cpp_factory(lib: Library) -> AdapterFactory {
+    library_factory(lib)
 }
 
 #[derive(Debug, Clone)]
@@ -522,9 +534,14 @@ impl HostManager {
         m
     }
 
-    /// `attach` with the llama.cpp-from-library factory.
+    /// `attach` with the from-the-library factory (every engine).
     pub fn attach_llama_cpp(host: &Arc<EngineHost>) -> Arc<Self> {
-        Self::attach(host, llama_cpp_factory(host.library.clone()))
+        Self::attach(host, library_factory(host.library.clone()))
+    }
+
+    /// [`attach_llama_cpp`](Self::attach_llama_cpp) under the name that says what it builds now.
+    pub fn attach_library(host: &Arc<EngineHost>) -> Arc<Self> {
+        Self::attach_llama_cpp(host)
     }
 
     /// Makes the idle timer look every `tick` and count one "minute" of the setting as `minute`. For tests.
@@ -700,9 +717,9 @@ impl Management for HostManager {
                         let (model, estimates) = tokio::task::spawn_blocking(move || ResolvedInputs::open(&p, &o, side)).await.map_err(|e| load_failed(e.to_string()))?.map_err(|e| load_failed(plain(&e)))?;
                         (hw, model, estimates)
                     };
-                    // a refusal (the engine's RAM floor, another model) keeps its own code
+                    // a refusal (the engine's RAM floor, another model, unprepared files) keeps its own code; nothing is installed or converted for a request
                     let rep = host
-                        .switch_to_checked(adapter, &model, &opts, preset, &hw, &StartOptions::configured(), &NoProgress, Some(&estimates))
+                        .switch_to_ready(adapter, &model, &opts, preset, &hw, &StartOptions::configured(), &NoProgress, crate::host::LoadOrigin::Manual, Some(&estimates))
                         .await
                         .map_err(|e| manage_error(&e, 500, Code::LoadFailed))?;
                     Ok((Some(rep.spec.endpoint.alias.clone()), rep.notes))

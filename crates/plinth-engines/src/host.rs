@@ -132,10 +132,14 @@ impl Gate {
 /// Which conversions a start may run. A person's own start has approved what the plan said; the restart that follows an engine
 /// update has not approved anything, so it runs no conversion at all, except the one the documentation names: PolyStrata's
 /// tokenizer (about 14 MB, a few seconds), which that engine makes again at its first start after an update by itself.
+/// A request-driven start (management load, auto-load) has approved nothing either, but for a stronger reason: it must never
+/// convert or install anything, so it runs only when the derived files are already ready ([`Conversions::ReadyOnly`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Conversions {
     Approved,
     SmallRebuildOnly,
+    /// Nothing left to make: refuse a plan whose derived files are not ready instead of converting them.
+    ReadyOnly,
 }
 
 struct Restart {
@@ -456,6 +460,10 @@ impl EngineHost {
     /// files opened before the Host took its locks: `estimated` are those files' identities. Under its shared locks the Host compares
     /// them with the files the locks hold and refuses with [`Code::PlanInputChanged`](plinth_core::msg::Code) if a same-name
     /// replacement happened in between, instead of starting the new file on the old estimate.
+    ///
+    /// This entry point is a person's own start (the CLI's `plinth run`): conversion is allowed, under the plan's write cap,
+    /// because the person asked for this engine on this model. A start nobody watched goes through
+    /// [`switch_to_ready`](Self::switch_to_ready) instead.
     #[allow(clippy::too_many_arguments)]
     pub async fn switch_to_checked(
         &self,
@@ -469,6 +477,30 @@ impl EngineHost {
         estimated: Option<&ResolvedInputs>,
     ) -> Result<RunReport> {
         self.switch_to_with(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual, estimated).await
+    }
+
+    /// [`switch_to_with`](Self::switch_to_with) for a start nobody watched (the management API's load, auto-load): like
+    /// a checked start, but nothing is converted or installed for it. The plan is re-made under the operation lock and
+    /// refused with [`Code::NeedsPreparation`] when its derived files are not ready, so a request can never grow the library,
+    /// hold the lock for a conversion, or replace the running model with a conversion that then fails. `origin` is recorded
+    /// as with `switch_to_with` (the idle timer only ever stops [`LoadOrigin::Auto`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn switch_to_ready(
+        &self,
+        adapter: Arc<dyn EngineAdapter>,
+        model: &ModelFiles,
+        opts: &LaunchOptions,
+        preset: PresetId,
+        hw: &HardwareFacts,
+        start: &StartOptions,
+        sink: &dyn Progress,
+        origin: LoadOrigin,
+        estimated: Option<&ResolvedInputs>,
+    ) -> Result<RunReport> {
+        self.sync_point("switch.requested").await;
+        let _op = self.op.lock().await;
+        self.sync_point("switch.locked").await;
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::ReadyOnly, None, estimated).await
     }
 
     /// [`switch_to`](Self::switch_to) for a start whose plan a person approved: `approved` is the identity of the model files the
@@ -544,7 +576,7 @@ impl EngineHost {
                 return Err(crate::error::Error::another_model_running(&s.alias));
             }
         }
-        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::Approved, None, estimated).await
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::ReadyOnly, None, estimated).await
     }
 
     /// [`switch_to`](Self::switch_to) for the one start a *request* may make at the expense of the model that runs: a
@@ -556,6 +588,8 @@ impl EngineHost {
     /// Nothing here looks at the gateway's request counters. The caller (the manager, [`crate::autoload`]) has already
     /// answered `409 switch_busy` when another request was in flight, and refuses every request that names another model
     /// for as long as this load is pending, so the only request that can be waiting is one for this very model.
+    ///
+    /// Like every request-driven start it converts nothing: a model that is not ready is refused before anything is stopped.
     #[allow(clippy::too_many_arguments)]
     pub async fn switch_to_on_request(
         &self,
@@ -569,7 +603,7 @@ impl EngineHost {
         origin: LoadOrigin,
         estimated: Option<&ResolvedInputs>,
     ) -> Result<RunReport> {
-        self.switch_to_with(adapter, model, opts, preset, hw, start, sink, origin, estimated).await
+        self.switch_to_ready(adapter, model, opts, preset, hw, start, sink, origin, estimated).await
     }
 
     /// The body of a start. The operation lock is held by the caller.
@@ -854,6 +888,40 @@ impl EngineHost {
         // desktop's prepare passes the amount the person confirmed on the page; this is the same bound for every other start.
         if plan.write_cap.is_none() {
             plan.write_cap = plan.derived.as_ref().filter(|d| d.state == "missing").map(|d| d.needs_bytes.saturating_add(d.written_bytes).saturating_add(crate::convert::CAP_SLACK));
+        }
+        // A start nobody watched (management load, auto-load) converts nothing and installs nothing: a plan whose derived files
+        // are not ready is refused here, under the operation lock and before anything is stopped, with the same code the fit
+        // check reports. The derived state is read from files that are already there, so nothing is written by asking.
+        if conversions == Conversions::ReadyOnly {
+            if let Some(d) = &plan.derived {
+                if d.work_left() {
+                    let mut params = serde_json::Map::new();
+                    params.insert("model".into(), model.name.clone().into());
+                    return Err(crate::error::Error::refused(
+                        Code::NeedsPreparation,
+                        format!(
+                            "{} needs its converted files (about {:.1} GB in {}) before it can be loaded by a request; nothing was converted or started. Load it once from the models page to prepare it.",
+                            adapter.id().label(),
+                            d.needs_bytes as f64 / 1e9,
+                            d.dir.display()
+                        ),
+                        params,
+                    ));
+                }
+            }
+            if plan.extra_disk_bytes > 0 {
+                let mut params = serde_json::Map::new();
+                params.insert("model".into(), model.name.clone().into());
+                return Err(crate::error::Error::refused(
+                    Code::NeedsPreparation,
+                    format!(
+                        "{} needs about {:.1} GB of prepared files before it can be loaded by a request; nothing was converted or started. Load it once from the models page to prepare it.",
+                        adapter.id().label(),
+                        plan.extra_disk_bytes as f64 / 1e9
+                    ),
+                    params,
+                ));
+            }
         }
         // A restart after an update never starts a conversion nobody approved (the model that ran is not stopped for it either).
         if conversions == Conversions::SmallRebuildOnly && plan.derived.is_some() && adapter.id() != EngineId::Polystrata {

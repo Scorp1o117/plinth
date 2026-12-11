@@ -305,6 +305,11 @@ pub struct FakeAdapter {
     pub retry_input_change: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// Counts `warm_up` calls (for `fail_first_warm_up`).
     pub warm_ups: std::sync::atomic::AtomicUsize,
+    /// The derived-files state the plan reports (`missing`/`stale` = not prepared, `ready` = prepared).
+    /// `None`: the plan has no derived files at all, like the engines that read the model in place.
+    pub derived_state: Option<String>,
+    /// Counts `prepare` calls, so a test can prove a request-driven start converted nothing.
+    pub prepares: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl FakeAdapter {
@@ -334,6 +339,8 @@ impl FakeAdapter {
             exit_on_first_chat: false,
             retry_input_change: None,
             warm_ups: std::sync::atomic::AtomicUsize::new(0),
+            derived_state: None,
+            prepares: None,
         }
     }
 }
@@ -429,7 +436,16 @@ impl EngineAdapter for FakeAdapter {
             steps: vec!["use the fake engine".into()],
             extra_disk_bytes: 0,
             warnings: vec![],
-            derived: None,
+            derived: self.derived_state.as_ref().map(|state| DerivedPlan {
+                dir: self.library.root().join("derived"),
+                fingerprint: "fake".into(),
+                state: state.clone(),
+                needs_bytes: 0,
+                write_exact: true,
+                written_bytes: 0,
+                free_bytes: None,
+                conversion_steps: vec![],
+            }),
             write_cap: None,
             input_identity: match &self.retry_input_change {
                 Some(n) => Some(InputIdentity { id: format!("fake-content-{}", n.load(std::sync::atomic::Ordering::SeqCst)), hashed: true }),
@@ -439,6 +455,9 @@ impl EngineAdapter for FakeAdapter {
         })
     }
     fn prepare(&self, plan: &PrepPlan, _: &dyn Progress) -> Result<Prepared> {
+        if let Some(n) = &self.prepares {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         self.prepared_readonly(plan)
     }
 
