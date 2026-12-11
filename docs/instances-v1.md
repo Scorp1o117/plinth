@@ -256,7 +256,8 @@ Rules:
 
 * `starting → running` only when **three** things hold, and this is stricter than 0.1.7: the health endpoint answered,
   the process is still alive, and the listening socket on the assigned port is **proven** to belong to this launch
-  (§3, "Ownership"). The existing publish check (`Supervisor::publish_if_alive`, `supervisor.rs:225-236`) plus
+  (§3, "Proof of ownership, then publish"; the association the proof rests on is "The socket's identity is not its
+  owner"). The existing publish check (`Supervisor::publish_if_alive`, `supervisor.rs:225-236`) plus
   `job::process_alive` (`crates/plinth-engines/src/job.rs:749`) covers the first two; ownership is new and runs inside
   the same publish gate, so not one request is forwarded before the proof. A crash recorded a moment earlier is never
   overwritten by a late 200.
@@ -584,6 +585,12 @@ Lists **every ID in the routing map** — each instance's `alias` and its `model
   added to the map even when it looks like a name a client would use. Today's `models_listing` (`gateway/mod.rs:1420`)
   asks the engine and falls back to the backend's alias; 0.1.9 asks each running instance and merges the answers into
   this field only.
+* **Liveness is an annotation, never a source of IDs.** `loaded`, `engine_model` and the other liveness fields are
+  obtained by **probing** each running instance, and a probe can fail, time out, or answer something unexpected. Each
+  of those outcomes yields `unknown` (or omits the annotation) for that field and nothing more: it can never **add,
+  drop or rename an ID**. The listing's IDs come from the routing map and from nowhere else (§4.1), so an instance that
+  is slow, `starting`, `failed` or unreachable makes its own entry less informative — `"loaded": "unknown"`, no
+  `engine_model` — never absent, never renamed, and never joined by an ID a probe invented.
 * A duplicated ID is not listed at all (§4.1), rather than listed twice or resolved to a winner.
 * The extra `auto_load` entries of `autoload::api_models` (library models a request may start) are **not** listed in
   0.1.9 unless an instance declares them: with an explicit unknown `model` answered by 404 (rule 5), advertising a
@@ -645,6 +652,26 @@ The management status view (`status_view`, `gateway/mod.rs:1579`) keeps `"model"
 | `POST /plinth/v1/instances/<alias>/stop` | Stop it (waits for `CleanupPhase::Done`, like `Supervisor::stop`). |
 | `POST /plinth/v1/instances/<alias>/restart` | Stop then start, reported as two operations. |
 | `GET /plinth/v1/instances/<alias>/logs?lines=80` | The tail from `last_run.run_dir`, `log_tail`'s own reader. |
+| `POST /plinth/v1/instances` | Create a definition: `201` with the created record, sent only after the routing map has been rebuilt (§4.1). `409 instance_alias_conflict`, `400 instance_invalid`. |
+| `DELETE /plinth/v1/instances/<alias>` | Remove a stopped definition: `200` `{"removed": true}`. `409 instance_running`, `404 instance_unknown`. |
+
+**Create and remove: two routes, one acknowledgement.** The single-writer rule of §4.1 makes the gateway the only
+writer while it runs, so the management API needs exactly these two definition routes, with these answers:
+
+* `POST /plinth/v1/instances` → `201` with the created record. `409 instance_alias_conflict` when the `alias` or the
+  `model_alias` is already claimed (§4.1); `400 instance_invalid` for a definition that cannot be accepted (bad alias
+  syntax, a model id that does not resolve, an unknown field). The `201` is sent **only after the routing map has been
+  rebuilt**, which is exactly the read-your-writes acknowledgement point: a request naming the new ID, issued after
+  the `201`, cannot be answered `model_not_found`.
+* `DELETE /plinth/v1/instances/<alias>` → `200` with `{"removed": true}` when the instance is stopped and its record,
+  with the IDs it claimed, is gone from the map. `409 instance_running` when it is `running` or `starting`: Plinth
+  never stops an instance in order to delete it — the person stops it first (`POST …/stop`), then removes it.
+  `404 instance_unknown` when no record declares that alias.
+* **Editing an existing definition (`PUT`/`PATCH`) is out of scope for 0.1.9.** No route accepts a changed definition:
+  a change is a `remove` followed by a `create`, and nobody should assume an edit path that would have to be
+  acknowledged against a live instance.
+* `plinth instance create|remove` uses **exactly** these two routes and waits for the same acknowledgement (§7). It
+  never reports success at the moment the file was written.
 
 Every state-changing route needs the local management proof from another task on this PC, exactly like
 `/plinth/v1/models/load` (`crates/plinth-runtime/src/local_peer.rs`; the CLI already signs with `send_signed`).
@@ -665,6 +692,8 @@ New message codes (the table is `crates/plinth-core/src/msg.rs`, macro at `msg.r
 | `instance_port_unowned` | 409 | The listening socket on the assigned port is not this launch's, after one re-allocation (§3); carries `port` and `pid`. |
 | `instance_unreadable` | 409 | The definition file cannot be used (§1.5); carries `detail`. |
 | `instance_alias_conflict` | 409 | Alias or `model_alias` already taken — at create time, and again by the routing map when two records claim one ID (§4.1). |
+| `instance_invalid` | 400 | The definition cannot be accepted on `POST /plinth/v1/instances` (bad alias syntax, unresolvable model id, unknown field); carries `detail`. |
+| `instance_running` | 409 | `DELETE /plinth/v1/instances/<alias>` on a `running` or `starting` instance: it is never stopped to be deleted; carries `alias` and `state`. |
 | `instance_model_mismatch` | 422 | The file's content is not the recorded `sha256` (§1.3). |
 | `instance_restart_exhausted` | 503 | The crash policy gave up (§2.4). |
 | `instance_orphaned` | 409 | The record says it was running, no process here owns it (§2.6). |
