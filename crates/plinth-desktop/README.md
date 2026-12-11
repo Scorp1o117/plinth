@@ -27,6 +27,10 @@ npx tauri build --debug --no-bundle             # target\debug\plinth-desktop.ex
 npx tauri build --debug                         # + target\debug\bundle\nsis\Plinth_0.1.9_x64-setup.exe
 ```
 
+On a machine without the project-local MSVC/SDK root (the maintainers' portable toolchain), `scripts-env.ps1` says so
+on one line and uses the cargo, Visual Studio and Windows SDK already on PATH, so these commands also work with a normal
+Rust and Build Tools install.
+
 `build.rs` copies the shared design assets into `ui/vendor/` (git-ignored): `tokens.css`, the icon sprite, the
 brand marks, and `design/mockups/app.css` as `mockup.css`. The single sources stay in `design/`.
 The sprite is loaded as an external file, so `build.rs` also gives its knock-out strokes
