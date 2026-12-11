@@ -228,8 +228,8 @@ The public state of an instance is one of five values. Internally the supervisor
 | Instance state | From the supervisor | Meaning |
 | --- | --- | --- |
 | `stopped` | no `Instance` in `current` | Nothing of this instance runs; the model's file locks are released (`CleanupPhase::Done`). |
-| `starting` | `InstanceState::Starting` | The process exists, the job is assigned, the health endpoint has not answered yet. |
-| `running` | `InstanceState::Ready` | Health answered; the gateway forwards to it. |
+| `starting` | `InstanceState::Starting` | The process exists, the job is assigned, and the publish gate of §2.2 has not passed yet: the health probe, the ownership proof or the warmup is still outstanding. |
+| `running` | `InstanceState::Ready` | The publish gate passed (health, ownership, warmup — §2.2); the gateway forwards to it. |
 | `stopping` | `InstanceState::Stopping` | A stop was asked for; the job is being taken down. |
 | `failed` | `InstanceState::Crashed { exit_code, log_tail }` and `InstanceState::CleanupStuck { active, since }` | The process ended without being asked to, **or** ended and left processes behind. |
 
@@ -254,13 +254,19 @@ any ──Plinth exits──▶ stopped (the job object takes the processes down
 
 Rules:
 
-* `starting → running` only when **three** things hold, and this is stricter than 0.1.7: the health endpoint answered,
-  the process is still alive, and the listening socket on the assigned port is **proven** to belong to this launch
+* `starting → running` only when **four** things hold, and this is stricter than 0.1.7: the health endpoint answered,
+  the process is still alive, the listening socket on the assigned port is **proven** to belong to this launch
   (§3, "Proof of ownership, then publish"; the association the proof rests on is "The socket's identity is not its
-  owner"). The existing publish check (`Supervisor::publish_if_alive`, `supervisor.rs:225-236`) plus
-  `job::process_alive` (`crates/plinth-engines/src/job.rs:749`) covers the first two; ownership is new and runs inside
-  the same publish gate, so not one request is forwarded before the proof. A crash recorded a moment earlier is never
-  overwritten by a late 200.
+  owner"), and the warmup the engine asked for — if it asked for one — has been completed. The existing publish check
+  (`Supervisor::publish_if_alive`, `supervisor.rs:225-236`) plus `job::process_alive`
+  (`crates/plinth-engines/src/job.rs:749`) covers the first two; ownership is new and runs inside the same publish
+  gate, so not one request is forwarded before the proof. A crash recorded a moment earlier is never overwritten by a
+  late 200.
+* **`Readiness::Ready` is the engine's answer, not the whole gate.** It means "the engine says it is ready"; it does
+  **not** promise that warmup passed. The **Supervisor** owns the rest: it verifies port ownership (§3), sends the
+  warmup when the engine asks for one (§10.1 #3), and only then publishes the route. A `/health` that answers while
+  the warmup is refused is a start that never publishes a route: the instance does not become `running`, and the
+  refusal reaches a person in the engine's own words (§3, "Warmup comes after the proof and before the route").
 * **A 200 on the port is not proof of readiness.** With the child alive and something else answering on that port, the
   answer is indistinguishable from the engine's own — the port may have been taken between `free_port()` and the
   engine's `bind` (§3). Only the kernel's answer about the socket's owner distinguishes them.
@@ -373,7 +379,11 @@ keeps the call and puts two rules around it.
 `tokio::sync::Mutex`, and every allocation happens while holding it: two starts that race — two instances, or a retry
 racing a first attempt — cannot be handed the same candidate, because a candidate the registry holds is never handed
 out again. A reservation is released when the start fails, when the instance stops, and when the route is published; it
-is not persisted, because a port belongs to one launch and `port` in the record is diagnostics (§1.2).
+is not persisted, because a port belongs to one launch and `port` in the record is diagnostics (§1.2). **A launch that
+cannot be constructed is such a failure:** `launch(prepared, preset, hw, port) -> ContractResult<LaunchSpec>` (§10.1
+#2) returning an error means **no child process is started** at all, so the supervisor releases the reservation in the
+same step and the engine's error text is preserved verbatim — it is not re-worded, and it is not turned into a Plinth
+sentence (§9, invariant 6).
 
 *Proof of ownership, then publish.* The kernel never hands out a port that is bound at the moment of the call, so the
 only hole is the window between `free_port()` and the engine's own `bind` — and that window is exactly why a 200 proves
@@ -419,6 +429,14 @@ this refuses is the tempting alternative: forward to whatever answered, or leave
 `Error::StartFailed { reason, log_tail, run_dir }`; the proof adds a verdict only in the one case the engine cannot
 report, because it may not know it lost the race.
 
+**Warmup comes after the proof and before the route.** `health` answers only the probe's question (§10.1 #3), and an
+engine may answer `/health` while refusing the warmup request it asks for before it can serve inference. The supervisor
+sends that warmup itself, inside the same publish gate and only once ownership is proven, so the order is spawn → the
+probe's answer → ownership proof → warmup → publish. A warmup the engine refuses ends the start: no route is published,
+the child is taken down like any other stop, the reservation goes back to the registry, and the refusal is kept in the
+engine's own words. `Ready` is never re-read as a warmup pass — it is the engine saying "I am up", not "the warmup
+succeeded".
+
 **Release.** Nothing holds the port, so "release" is just "nothing points at it any more". The gateway drops the alias →
 port mapping the moment the instance stops or fails (`BackendHandle::clear_if_port`'s job today,
 `gateway/mod.rs:179-190`), the reservation goes back to the registry, and a later request to that alias is answered from
@@ -441,8 +459,8 @@ instance.
    Plinth does not take over an instance list either — and even on a **different** port it does not become a gateway
    for the same library, which is the library lock of §8, not a port check.
 
-**Tests this needs** (new, `crates/plinth-engines/tests/port_ownership.rs` plus the fake adapter §10 asks for; none of
-them needs a real engine):
+**Tests this needs** (new, `crates/plinth-engines/tests/port_ownership.rs` and `publish_gate.rs` plus the fake adapter
+§10 asks for; none of them needs a real engine):
 
 | Test | What it proves |
 | --- | --- |
@@ -452,6 +470,7 @@ them needs a real engine):
 | `retry_exhausted_is_isolated` | both proofs fail for `coder` while `default` runs: `coder` is `failed`, `default` keeps answering, the gateway keeps its listener and `default`'s port is untouched |
 | `concurrent_starts_get_distinct_ports` | two starts that race the registry never receive the same candidate port |
 | `reservation_released_on_failure` | a failed start's port is available again, and a stop releases its reservation |
+| `health_ok_warmup_refused_never_publishes` | the probe answers `/health` but the engine refuses the warmup: no route is ever published (nothing reaches `/v1` or `/i/<alias>/…`), the instance never becomes `running`, the child is taken down, the reservation is released, and the failure carries the engine's own refusal text unchanged |
 
 **The per-alias direct route.** For clients that cannot or will not set `model`:
 
@@ -931,13 +950,23 @@ Design points:
 | Situation | Code |
 | --- | --- |
 | done (including "already running") | 0 (`OK`) |
-| the start failed: the engine refused, crashed, the port's owner could not be proven (§3), or the gateway could not be asked | 1 (`ERROR`) |
-| Plinth refused before starting anything: unreadable definition, digest mismatch, missing build, alias conflict | 2 (`CHECK_FAILED`) |
+| the start failed: the launch answered `Failed`, the engine crashed, the port's owner could not be proven (§3), or the gateway could not be asked | 1 (`ERROR`) |
+| the start was blocked before anything started — by Plinth's own pre-spawn checks (unreadable definition, digest mismatch, missing build, alias conflict) or by `Blocked` from the launch (a format or hardware the build proves it cannot take, §9 invariant 5) | 2 (`CHECK_FAILED`) |
 | no such alias, no instance file, nothing answers at the gateway | 3 (`MISSING`) |
 | the alias is running/starting and the operation needs it stopped (a `create` over a running alias) | 4 (`BUSY`) |
 | Ctrl+C while waiting for `running` | 5 (`CANCELLED`) |
 | bad flag or value | 64 (`USAGE`) |
 
+* **The exit code names the category of the error, not where it was noticed.**
+  `launch(…) -> ContractResult<LaunchSpec>` (§10.1 #2) answers `Ok`, `Blocked` or `Failed`, and each keeps its own
+  code even when the answer came from inside an engine adapter. `Blocked` is a structural refusal — the build saying
+  it cannot read this format, or that it cannot run on this hardware (§9, invariant 5) — and it is exit code 2
+  (`CHECK_FAILED`), the same code as Plinth's own pre-spawn checks (unreadable definition, digest mismatch, missing
+  build, alias conflict), because in both cases the alias was never started and the reason is what a person reads.
+  `Failed` is a launch that could not be constructed — an error, not a refusal — and it is exit code 1 (`ERROR`),
+  carrying the engine's own text. In both branches no child process is started and the supervisor released the port
+  reservation (§3), so `plinth instance start <alias>` can be retried at once, and the engine's text is shown
+  verbatim, never re-worded (§9, invariant 6).
 * **`plinth run` keeps working, unchanged.** It becomes "create-or-update `default` from these flags, then start it":
   the same flags (`--alias`, `--context`, `--devices`, `--extra-arg`, `--preset`, `--build`, `--engine`), the same
   `{"event":"ready",…}` line, the same foreground behaviour (Ctrl+C or `plinth stop`), the same gateway address. One
@@ -1054,7 +1083,8 @@ These are stated as invariants because every one of them was, at some point, the
    person asked for, with the approved write cap (`PrepPlan::write_cap`), and stays visible; `cas gc --delete` and
    `library remove` stay explicit commands with their own flags (`crates/plinth-cli/src/main.rs`).
 5. **Only structural blocks may refuse a start.** Exhaustive list: the model file is missing; its content is not the
-   recorded hash; the format is not one the chosen engine reads (a `.basalt` pack given to llama.cpp); no installed
+   recorded hash; the format is not one the chosen engine reads (a `.basalt` pack given to llama.cpp — a **proven**
+   `No` from the capability answer, never an `Unknown`, §10.1 #6); no installed
    build matches the engine and the hardware; the definition file cannot be read (§1.5); the alias or ID is taken (§4.1);
    the previous cleanup is stuck (the model's files are still locked by processes Plinth cannot kill — a structural
    fact, not a memory judgement); an engine that would have to convert files first *and* a conversion is not part of
@@ -1095,12 +1125,28 @@ so the two documents can be checked against each other without guessing.
 | # | Capability | Exact shape this design needs | Why 0.1.9 needs it | Today's code it replaces |
 | --- | --- | --- | --- | --- |
 | 1 | **Describe** | `describe(build) -> { engine_id, version, backend, commit, build_dir }`, no program run, no side effects | The instance file records the build; a start resolves the folder and must fail structurally when it is gone (§1.2; §9, invariant 5) | `BuildRef` + `InstalledBuild` (`types.rs:246-290`) read from `engine.json` (`engine_build.rs:77-130`) |
-| 2 | **Launch with the port as an argument** | `launch(prepared, preset, hw, port) -> LaunchSpec` — the port is a **parameter**, not a field of the prepared value | An instance is `(build, model, params, port)`. Today the port is baked into `Prepared` at prepare time (`types.rs:927-940`, chosen at `llama_cpp/mod.rs:254`, stored into the endpoint at `llama_cpp/mod.rs:465`), so one prepared plan cannot be launched twice and a port retry forces a re-prepare | `Prepared.port` + `EngineAdapter::launch_spec` |
-| 3 | **Health / readiness** | `health(spec) -> Ready \| Loading \| Refused(engine text)` with the health path and a timeout, plus the "answered /health but refuses the first request" case | Two instances become ready independently; the queue of §4.4 is keyed on exactly this answer; the readiness timeout stays `DEFAULT_READY_TIMEOUT` 1800 s (`supervisor.rs:123`) | `Endpoint.health_path` + the 250 ms poll in `Supervisor::start` + `EngineAdapter::warm_up` (`adapter.rs:249-259`) |
+| 2 | **Launch with the port as an argument** | `launch(prepared, preset, hw, port) -> ContractResult<LaunchSpec>` — the port is a **parameter**, not a field of the prepared value; on `Err` **no child process is started**, the supervisor releases the port reservation (§3) and the error is preserved verbatim (§9, invariant 6) | An instance is `(build, model, params, port)`. Today the port is baked into `Prepared` at prepare time (`types.rs:927-940`, chosen at `llama_cpp/mod.rs:254`, stored into the endpoint at `llama_cpp/mod.rs:465`), so one prepared plan cannot be launched twice and a port retry forces a re-prepare | `Prepared.port` + `EngineAdapter::launch_spec` |
+| 3 | **Health / readiness** | `health(spec) -> Ready \| Loading \| Refused(engine text)` with the health path and a timeout, the warmup request the build asks for reported **separately** (the probe's answer alone is never the publish decision), plus the "answered /health but refuses the first request" case | Two instances become ready independently; the queue of §4.4 is keyed on exactly this answer; the readiness timeout stays `DEFAULT_READY_TIMEOUT` 1800 s (`supervisor.rs:123`) | `Endpoint.health_path` + the 250 ms poll in `Supervisor::start` + `EngineAdapter::warm_up` (`adapter.rs:249-259`) |
 | 4 | **Stop** | `stop(spec) -> Option<StopPlan { request, deadline }>`: optionally a graceful request (a route or a control command) and how long to wait before the kill. `None` means "kill the process tree", which is what happens today | Plinth must be able to stop one instance without touching the other, and must say in the log which of the two ways it used | none: `child.start_kill()` + `JobObject::terminate` (`supervisor.rs`, `watch`; `job.rs:404`) |
 | 5 | **Device set** | `device_set(prepared, hw) -> { requested, effective: Vec<index> \| Unknown, why }`, read-only variant included | Diagnostics and warnings **only** (§9, invariant 1). The instance file records `devices`; the effective set is what a UI shows and what a warning names. Never a gate | `EngineAdapter::gpu_plan` → `gpuplan::GpuPlan` (`adapter.rs:144`) |
-| 6 | **Capabilities** | `capabilities(build) -> { side_inputs, extra_args: Accepted\|Refused, model_formats, can_run_on(hw) }`, with `Unknown` never refusing | §9's structural list (invariant 5) needs two answers the contract alone can give: does this build read this format, and can it run on this hardware. Everything else (features, inference quality) is a warning | `crates/plinth-engines/src/caps` (`Cap`, `plinth-caps.json`, `Evidence`), `adapter.rs::side_inputs`, `types::extra_args` |
+| 6 | **Capabilities** | `capabilities(build) -> { side_inputs, extra_args: Accepted\|Refused, model_formats: Yes \| No(reason) \| Unknown, can_run_on(hw) }`, with `Unknown` never refusing | §9's structural list (invariant 5) needs two answers the contract alone can give: does this build read this format, and can it run on this hardware. Everything else (features, inference quality) is a warning | `crates/plinth-engines/src/caps` (`Cap`, `plinth-caps.json`, `Evidence`), `adapter.rs::side_inputs`, `types::extra_args` |
 | 7 | **Manifest** | The engine manifest must carry: engine id, version, backend, build dir, executable, health path, whether it takes extra arguments, and its toolchain/arch — the same fields the instance file and a build listing need | `plinth instance create` validates an engine before writing a definition; a missing/incompatible build is a structural block, resolved without starting the engine | `engine.json` + `plinth-build-manifest.json` (`build_manifest.rs`), `BuildRef` |
+
+**The publish gate is the Supervisor's, not the contract's.** `health(spec)` returns only the probe's answer (`Ready`,
+`Loading`, `Refused(engine text)`), and `Readiness::Ready` means exactly "the engine says it is ready". It is **not** a
+promise that warmup passed, and no code may read it as one. After the probe answers, the **Supervisor** verifies that
+the listening socket on the assigned port belongs to this launch (§3), sends the warmup if the engine's contract asks
+for one (row 3), and only then publishes the route. A `/health` that answers while the warmup is refused is therefore a
+start that publishes nothing, and the engine's own words are what a person reads (§3's test table).
+
+**Format support is three-state, not a boolean.** `model_formats` answers `Yes`, `No(reason)` or `Unknown` (row 6),
+and only a **proven** `No` — the build, or its manifest, saying it cannot read this format, with the reason it gives —
+may block a start (§9, invariant 5). `Unknown` warns in the log and the UI and the start proceeds. That "only a
+proven `No` blocks" rule is about **format support alone**: §9 already states that a proven hardware or build
+incompatibility may still block a start, and this paragraph neither widens nor narrows that list. A `reads()`-style
+boolean is **not** a blocking condition on its own: `false` from it is an absence of evidence, which is `Unknown`, never
+`No`. No estimate, and nothing else in the capability answer, refuses a start outside that structural list (§9,
+invariant 1).
 
 ### 10.2 Explicitly **not** needed in v1 (and must not creep in)
 
