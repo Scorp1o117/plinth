@@ -18,6 +18,7 @@ const keys = [
   'title', 'status', 'models', 'lan', 'lan_warn_title', 'lan_warn_body', 'lan_note_no_key', 'login_title', 'login_wrong',
   'settings', 'library', 'engine_section', 'secrets', 'save', 'audit', 'audit_empty', 'footer', 'gpu', 'f_engine', 'f_ctx',
   'invalid_port', 'invalid_proxy', 'invalid_path', 'invalid_key', 'session_expired', 'engine_update',
+  'settings_locked', 'settings_readonly', 'lan_pill_no_key', 'lan_pill_key', 'lan_pill_off',
 ];
 for (const k of keys) {
   assert.ok(t('zh-CN', k) !== k, `zh-CN has ${k}`);

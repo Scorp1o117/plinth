@@ -223,12 +223,20 @@ function fillSettingsForm() {
   $('s-hf-token-state').textContent = label(s.secrets.hfTokenSet ? 'secret_set' : 'secret_unset');
   $('s-ms-token-state').textContent = label(s.secrets.modelscopeTokenSet ? 'secret_set' : 'secret_unset');
   $('s-mgmt-key-state').textContent = label(s.secrets.managementKeySet ? 'secret_set' : 'secret_unset');
-  const enabled = s.editable && canChange(state.session);
+  setFormEnabled();
+  // The engine list is redrawn from the settings answer (builds, latest, why) and keeps its own buttons.
+  drawEngines();
+}
+
+/** The settings form is editable only for a signed-in page of a program that writes settings; otherwise it says why. */
+function setFormEnabled() {
+  const signedIn = canChange(state.session);
+  const enabled = !!state.settings?.editable && signedIn;
   for (const n of document.querySelectorAll('#settingsform input, #settingsform select, #settingsform textarea, #settingsform button')) {
     n.disabled = !enabled;
   }
-  // The engine list is redrawn from the settings answer (builds, latest, why) and keeps its own buttons.
-  drawEngines();
+  $('settings-locked').hidden = signedIn || !state.session;
+  $('settings-readonly').hidden = !state.settings || state.settings.editable || !signedIn;
 }
 
 function readForm() {
@@ -374,6 +382,7 @@ function render() {
   drawClients(state.net?.clients?.length ? state.net.clients : s.clients);
   drawModels();
   drawEngines();
+  setFormEnabled();
   const err = state.error ? $('models-error') : null;
   if (err) {
     err.hidden = false;
