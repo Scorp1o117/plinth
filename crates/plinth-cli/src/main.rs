@@ -2,6 +2,7 @@
 //! gateway, benchmark and monitor them. Every command can print JSON (`--json`), see `out.rs` and
 //! `docs/cli-for-agents.md`.
 
+mod cache_cmds;
 mod defaults;
 mod engine_caps;
 mod engine_update;
@@ -135,6 +136,11 @@ and only return once it has rebuilt its routing map; with no gateway they write 
     /// Probe a GGUF repository, download its recommended file, run it on llama.cpp, chat once and stop.
     #[command(after_long_help = "Example:\n  plinth quickstart Qwen/Qwen3-0.6B-GGUF --library . --dry-run --json")]
     Quickstart(hub::QuickstartArgs),
+    /// Leftovers in the library that can be deleted: installer archives in downloads/ and old run folders (scan; clean only with --confirm).
+    Cache {
+        #[command(subcommand)]
+        command: cache_cmds::CacheCommand,
+    },
     /// Judge Hugging Face models without downloading them.
     Hub {
         #[command(subcommand)]
@@ -280,6 +286,7 @@ fn run(cli: Cli) -> Res<u8> {
         Command::Download(a) => runtime_cmds::download(a),
         Command::Library { command } => runtime_cmds::library(command),
         Command::Quickstart(a) => hub::quickstart(a),
+        Command::Cache { command } => cache_cmds::run(command),
         Command::Hub { command } => hub::run(command),
     }
 }

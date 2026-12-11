@@ -231,6 +231,8 @@ pub fn exit_for(code: Code) -> u8 {
         AlreadyRunning | AnotherModelRunning | AnotherModelLoading | AlreadyLoading | EngineUpdateNeedsStop | EngineUpdateBusy | LibRemoveRunning => exit::BUSY,
         // an instance is running/starting and the operation needs it stopped, or a queue is full
         InstanceRunning | InstanceBusy | InstanceStopping => exit::BUSY,
+        // a cleanup of a library's leftovers refuses to delete without a confirmation
+        CacheNeedsConfirm => exit::CHECK_FAILED,
         StepCancelled | DownloadCancelled => exit::CANCELLED,
         CorruptBlob | CoreHashMismatch | EngineHashMismatch | DownloadHashMismatch | DownloadSizeMismatch | BudgetExceeded | DiskFull => exit::CHECK_FAILED,
         // a check refused before anything started: the definition is not usable, or the alias is claimed twice

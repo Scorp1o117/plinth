@@ -234,6 +234,7 @@ $plinth = Join-Path (Get-ItemProperty 'HKCU:\Software\SC117\Plinth').'(default)'
 & $plinth models fit <model> --json                        # exit 0 fits, 2 does not
 & $plinth download <repo> <file> --dry-run --json          # ask what a download would write, write nothing
 & $plinth download <repo> <file> --modelscope-endpoint https://modelscope.cn  # honour the settings source order
+& $plinth cache scan --json                               # the leftovers a cleanup could delete; writes nothing
 & $plinth run <model.gguf> --json                          # a ready line carries api_base and model
 ```
 
