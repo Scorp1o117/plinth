@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plinth 0.1.8 UI 重构原型</title>
+<link rel="icon" type="image/svg+xml" href="../../brand/icons/favicon.svg">
+<link rel="stylesheet" href="../../tokens/tokens.css">
+<link rel="stylesheet" href="../../mockups/fonts.css">
+<link rel="stylesheet" href="../../mockups/app.css">
+<link rel="stylesheet" href="prototype.css">
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+<symbol id="i-studio" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="11.5" height="17" rx="4"/><rect x="17" y="12" width="3.5" height="8.5" rx="1.75"/><path d="M7.5 8.5h3.5" fill="none" class="k"/></symbol>
+<symbol id="i-prepare" viewBox="0 0 24 24"><path d="M3.5 14.5h17v3A2.5 2.5 0 0 1 18 20H6a2.5 2.5 0 0 1-2.5-2.5Z"/><path d="M12 3.5v8" fill="none"/><path d="M8.5 8.5 12 12l3.5-3.5" fill="none"/></symbol>
+<symbol id="i-tuning" viewBox="0 0 24 24"><circle cx="12" cy="7" r="2.75"/><circle cx="16" cy="17" r="2.75"/><path d="M4 7h5.25" fill="none"/><path d="M14.75 7H20" fill="none"/><path d="M4 17h9.25" fill="none"/><path d="M18.75 17H20" fill="none"/></symbol>
+<symbol id="i-assets" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="5" rx="2"/><path d="M5 9v8.5A2.5 2.5 0 0 0 7.5 20h9a2.5 2.5 0 0 0 2.5-2.5V9Z"/><path d="M10 13.25h4" fill="none" class="k"/></symbol>
+<symbol id="i-logs" viewBox="0 0 24 24"><path d="M7 3h7l5.5 5.5V18a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3Z"/><path d="M14 3.2v3.3a2 2 0 0 0 2 2h3.3" fill="none" class="k"/><path d="M8 13h8" fill="none" class="k"/><path d="M8 16.75h5" fill="none" class="k"/></symbol>
+<symbol id="i-discover" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M15.6 8.4 13.6 13.6 8.4 15.6 10.4 10.4Z" fill="none" class="k"/></symbol>
+<symbol id="i-chat" viewBox="0 0 24 24"><path d="M6 4h12a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3h-6.5L7 20.5V17H6a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3Z"/><path d="M8 9.25h8" fill="none" class="k"/><path d="M8 12.75h4.5" fill="none" class="k"/></symbol>
+<symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.6a2.4 2.4 0 1 1 3.6 2.05c-.8.5-1.2.95-1.2 1.85" fill="none" class="k"/><path d="M12 16.4v.01" fill="none" class="k"/></symbol>
+<symbol id="i-settings" viewBox="0 0 24 24"><path d="M10.23 5.12L10.77 2.83L13.23 2.83L13.77 5.12L15.61 5.89L17.61 4.65L19.35 6.39L18.11 8.39L18.88 10.23L21.17 10.77L21.17 13.23L18.88 13.77L18.11 15.61L19.35 17.61L17.61 19.35L15.61 18.11L13.77 18.88L13.23 21.17L10.77 21.17L10.23 18.88L8.39 18.11L6.39 19.35L4.65 17.61L5.89 15.61L5.12 13.77L2.83 13.23L2.83 10.77L5.12 10.23L5.89 8.39L4.65 6.39L6.39 4.65L8.39 5.89Z"/><circle cx="12" cy="12" r="2.75" fill="none" class="k"/></symbol>
+<symbol id="i-feedback" viewBox="0 0 24 24"><path d="M6 4h12a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3h-3.5L12 20.5 9.5 17H6a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3Z"/><path d="M12 14.2 8.9 11.1a2 2 0 0 1 3.1-2.5 2 2 0 0 1 3.1 2.5Z" fill="none" class="k"/></symbol>
+<symbol id="i-pulse" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><path d="M7 12.5h2.25L11 8l2.5 8 1.75-3.5H17" fill="none" class="k"/></symbol>
+<symbol id="i-gauge" viewBox="0 0 24 24"><path d="M12 3.5a8.5 8.5 0 0 1 8.5 8.5 8.5 8.5 0 0 1-2.5 6H6a8.5 8.5 0 0 1-2.5-6A8.5 8.5 0 0 1 12 3.5Z"/><path d="M12 13.5 15.25 9.25" fill="none" class="k"/><path d="M12 13.5v.01" fill="none" class="k"/></symbol>
+<symbol id="i-thermo" viewBox="0 0 24 24"><path d="M10 4.5a2 2 0 0 1 4 0v8.1a4.25 4.25 0 1 1-4 0Z"/><path d="M12 9v7.5" fill="none" class="k"/></symbol>
+<symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13.5 3 6 13.5h5l-1 7.5 7.5-10.5h-5Z"/></symbol>
+<symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="12" r="4.5"/><path d="M12.5 12H20.5" fill="none"/><path d="M17.5 12v3" fill="none"/><path d="M8 12v.01" fill="none" class="k"/></symbol>
+<symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.75 12C5 8 8.2 5.75 12 5.75S19 8 21.25 12C19 16 15.8 18.25 12 18.25S5 16 2.75 12Z"/><circle cx="12" cy="12" r="2.75" fill="none" class="k"/></symbol>
+<symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M4.5 4.5 19.5 19.5" fill="none"/><path d="M9.6 6.1A9 9 0 0 1 12 5.75C15.8 5.75 19 8 21.25 12a13.7 13.7 0 0 1-2.7 3.4" fill="none"/><path d="M6.3 8.3A13.6 13.6 0 0 0 2.75 12C5 16 8.2 18.25 12 18.25c1.1 0 2.1-.2 3.1-.6" fill="none"/></symbol>
+<symbol id="i-engine-llama" viewBox="0 0 24 24"><path d="M6.5 11a5.5 5.5 0 0 1 11 0v6a3 3 0 0 1-3 3h-5a3 3 0 0 1-3-3Z"/><path d="M8.75 6.5V3" fill="none"/><path d="M15.25 6.5V3" fill="none"/><path d="M10.5 12v.5" fill="none" class="k"/><path d="M13.5 12v.5" fill="none" class="k"/><path d="M10.5 16.25h3" fill="none" class="k"/></symbol>
+<symbol id="i-engine-strata" viewBox="0 0 24 24"><path d="M12 3.5 20.5 8 12 12.5 3.5 8Z"/><path d="M3.5 12 12 16.5l8.5-4.5" fill="none"/><path d="M3.5 16 12 20.5l8.5-4.5" fill="none"/></symbol>
+<symbol id="i-engine-polystrata" viewBox="0 0 24 24"><path d="M3.5 8 10.5 4.5V17L3.5 20.5Z"/><path d="M13.5 7 20.5 3.5V16l-7 3.5Z"/></symbol>
+<symbol id="i-engine-basalt" viewBox="0 0 24 24"><path d="M12 2.8 19.5 7.1v9.8L12 21.2 4.5 16.9V7.1Z"/><path d="M12 8.6 15 10.3v3.4L12 15.4 9 13.7v-3.4Z" fill="none" class="k"/></symbol>
+<symbol id="i-attach" viewBox="0 0 24 24"><path d="M19.5 11.5 11.7 19.3a4.4 4.4 0 0 1-6.2-6.2l8.1-8.1a3 3 0 0 1 4.2 4.2l-8.1 8.1a1.7 1.7 0 0 1-2.4-2.4l7.3-7.3" fill="none"/></symbol>
+<symbol id="i-file" viewBox="0 0 24 24"><path d="M6.5 3.5h6.6l4.9 4.9v11.1a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 19.5v-14a1.5 1.5 0 0 1 1.5-1.5Z"/><path d="M13 3.6V9h5.4" fill="none"/></symbol>
+<symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11" fill="none"/><path d="M7.5 10.5 12 15l4.5-4.5" fill="none"/><path d="M5 19.5h14" fill="none"/></symbol>
+<symbol id="i-mirror-switch" viewBox="0 0 24 24"><path d="M4 7h15.5" fill="none"/><path d="M16.5 4 19.5 7l-3 3" fill="none"/><path d="M20 17H4.5" fill="none"/><path d="M7.5 14 4.5 17l3 3" fill="none"/></symbol>
+<symbol id="i-resume" viewBox="0 0 24 24"><path d="M10.5 6.8v10.4a1 1 0 0 0 1.5.85l8-5.2a1 1 0 0 0 0-1.7l-8-5.2a1 1 0 0 0-1.5.85Z"/><path d="M5 5.5v13" fill="none"/></symbol>
+<symbol id="i-convert" viewBox="0 0 24 24"><rect x="3" y="9" width="6" height="6" rx="1.75"/><circle cx="18.5" cy="12" r="3.25" fill="none"/><path d="M10.5 12h2.75" fill="none"/><path d="M12 10.75 13.25 12 12 13.25" fill="none"/></symbol>
+<symbol id="i-verify" viewBox="0 0 24 24"><path d="M12 3 19.5 6v5.5c0 4.4-3 8-7.5 9.5-4.5-1.5-7.5-5.1-7.5-9.5V6Z"/><path d="M8.5 12l2.5 2.5 4.5-5" fill="none" class="k"/></symbol>
+<symbol id="i-start" viewBox="0 0 24 24"><path d="M8 5.8v12.4a1 1 0 0 0 1.5.85l9.6-6.2a1 1 0 0 0 0-1.7L9.5 4.95A1 1 0 0 0 8 5.8Z"/></symbol>
+<symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.5"/></symbol>
+<symbol id="i-pause" viewBox="0 0 24 24"><rect x="6.5" y="5.5" width="3.5" height="13" rx="1.5"/><rect x="14" y="5.5" width="3.5" height="13" rx="1.5"/></symbol>
+<symbol id="i-restart" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3" fill="none"/><path d="M19.5 4.5v4h-4" fill="none"/></symbol>
+<symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19 8.5a8 8 0 0 0-14 1" fill="none"/><path d="M5 4.5V9.5h4.5" fill="none"/><path d="M5 15.5a8 8 0 0 0 14-1" fill="none"/><path d="M19 19.5v-5h-4.5" fill="none"/></symbol>
+<symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="3"/><path d="M7.5 10l3 2.5-3 2.5" fill="none" class="k"/><path d="M12.5 15h4" fill="none" class="k"/></symbol>
+<symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11.5" height="11.5" rx="3"/><path d="M15.5 9V6.5A2.5 2.5 0 0 0 13 4H6.5A2.5 2.5 0 0 0 4 6.5V13a2.5 2.5 0 0 0 2.5 2.5H9" fill="none"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none"/></symbol>
+<symbol id="i-api" viewBox="0 0 24 24"><path d="M8.5 8 4.5 12l4 4" fill="none"/><path d="M15.5 8l4 4-4 4" fill="none"/><path d="M13.5 6l-3 12" fill="none"/></symbol>
+<symbol id="i-send" viewBox="0 0 24 24"><path d="M20.5 3.5 3.5 10.5l6.5 3 3 6.5Z"/><path d="M10 13.5 20.5 3.5" fill="none" class="k"/></symbol>
+<symbol id="i-save" viewBox="0 0 24 24"><path d="M6 3.5h10.2l4.3 4.3V18a2.5 2.5 0 0 1-2.5 2.5H6A2.5 2.5 0 0 1 3.5 18V6A2.5 2.5 0 0 1 6 3.5Z"/><path d="M8 3.7v4h7v-4" fill="none" class="k"/><path d="M7.5 20.3v-5.8h9v5.8" fill="none" class="k"/></symbol>
+<symbol id="i-reset" viewBox="0 0 24 24"><path d="M4.5 9.5h9a5 5 0 0 1 0 10H9" fill="none"/><path d="M8 5.5 4.5 9.5l3.5 4" fill="none"/></symbol>
+<symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6" fill="none"/><path d="M20 4 11 13" fill="none"/><path d="M18 14v3.5a2.5 2.5 0 0 1-2.5 2.5h-9A2.5 2.5 0 0 1 4 17.5v-9A2.5 2.5 0 0 1 6.5 6H10" fill="none"/></symbol>
+<symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1" fill="none"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" fill="none"/></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7.5A2.5 2.5 0 0 1 6 5h3.8l2 2.2H18a2.5 2.5 0 0 1 2.5 2.5V17.5A2.5 2.5 0 0 1 18 20H6a2.5 2.5 0 0 1-2.5-2.5Z"/><path d="M3.8 10.5h16.4" fill="none" class="k"/></symbol>
+<symbol id="i-gpu" viewBox="0 0 24 24"><rect x="3" y="5.5" width="18" height="11" rx="2.5"/><path d="M7.5 19.5h9" fill="none"/><circle cx="9.5" cy="11" r="2.5" fill="none" class="k"/><path d="M15.5 9.5h2.5" fill="none" class="k"/><path d="M15.5 12.5h2.5" fill="none" class="k"/></symbol>
+<symbol id="i-ram" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="11" rx="2.5"/><path d="M7 17v3" fill="none"/><path d="M12 17v3" fill="none"/><path d="M17 17v3" fill="none"/><path d="M7.5 10v3" fill="none" class="k"/><path d="M12 10v3" fill="none" class="k"/><path d="M16.5 10v3" fill="none" class="k"/></symbol>
+<symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="3"/><path d="M9.5 3v3" fill="none"/><path d="M14.5 3v3" fill="none"/><path d="M9.5 18v3" fill="none"/><path d="M14.5 18v3" fill="none"/><path d="M3 9.5h3" fill="none"/><path d="M3 14.5h3" fill="none"/><path d="M18 9.5h3" fill="none"/><path d="M18 14.5h3" fill="none"/><rect x="10" y="10" width="4" height="4" rx="0.75" fill="none" class="k"/></symbol>
+<symbol id="i-disk" viewBox="0 0 24 24"><path d="M4 14.5 6.4 6.6a2.5 2.5 0 0 1 2.4-1.8h6.4a2.5 2.5 0 0 1 2.4 1.8l2.4 7.9v3A2.5 2.5 0 0 1 17.5 20h-11A2.5 2.5 0 0 1 4 17.5Z"/><path d="M4 14.5h16" fill="none" class="k"/><path d="M8 17.25h.01" fill="none" class="k"/></symbol>
+<symbol id="i-dedup" viewBox="0 0 24 24"><rect x="9.5" y="9.5" width="11" height="11" rx="3.5"/><path d="M13.5 3.5H7A3.5 3.5 0 0 0 3.5 7v6.5A3.5 3.5 0 0 0 7 17h2.5" fill="none"/><path d="M13.5 15h4" fill="none" class="k"/></symbol>
+<symbol id="i-cache" viewBox="0 0 24 24"><path d="M4.5 6.5v11c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-11c0-1.7-3.4-3-7.5-3s-7.5 1.3-7.5 3Z"/><path d="M4.5 6.5c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3" fill="none" class="k"/><path d="M4.5 12c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3" fill="none" class="k"/></symbol>
+<symbol id="i-stale-cache" viewBox="0 0 24 24"><path d="M4.5 6.5v11c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-11c0-1.7-3.4-3-7.5-3s-7.5 1.3-7.5 3Z"/><path d="M4.5 6.5c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3" fill="none" class="k"/><path d="M12 11.5v2.5l2 1.2" fill="none" class="k"/></symbol>
+<symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18" fill="none" class="k"/><path d="M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3Z" fill="none" class="k"/></symbol>
+<symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5V12l3 2" fill="none" class="k"/></symbol>
+<symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" fill="none"/><path d="M12 14.5v2" fill="none" class="k"/></symbol>
+<symbol id="i-flask" viewBox="0 0 24 24"><path d="M10 3.5h4v5.2l5.3 8.8a2.2 2.2 0 0 1-1.9 3.3H6.6a2.2 2.2 0 0 1-1.9-3.3L10 8.7Z"/><path d="M7.5 14.5h9" fill="none" class="k"/></symbol>
+<symbol id="i-warning" viewBox="0 0 24 24"><path d="M12 3.8 21 19.2H3Z"/><path d="M12 10v4.2" fill="none" class="k"/><path d="M12 17v.01" fill="none" class="k"/></symbol>
+<symbol id="i-error" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9l6 6" fill="none" class="k"/><path d="M15 9l-6 6" fill="none" class="k"/></symbol>
+<symbol id="i-success" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12.3l2.8 2.8 5-5.6" fill="none" class="k"/></symbol>
+<symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5" fill="none" class="k"/><path d="M12 7.8v.01" fill="none" class="k"/></symbol>
+<symbol id="i-loader" viewBox="0 0 24 24"><path d="M12 3.5a8.5 8.5 0 1 0 8.5 8.5" fill="none"/></symbol>
+<symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.75" fill="none"/><path d="M12 3v1.8" fill="none"/><path d="M12 19.2V21" fill="none"/><path d="M3 12h1.8" fill="none"/><path d="M19.2 12H21" fill="none"/><path d="M5.6 5.6l1.3 1.3" fill="none"/><path d="M17.1 17.1l1.3 1.3" fill="none"/><path d="M18.4 5.6l-1.3 1.3" fill="none"/><path d="M6.9 17.1l-1.3 1.3" fill="none"/></symbol>
+<symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.2A8.2 8.2 0 0 1 9.8 4 8.2 8.2 0 1 0 20 14.2Z"/></symbol>
+<symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2.5"/><path d="M9 20h6" fill="none"/><path d="M12 16.5V20" fill="none"/></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5" fill="none"/><path d="M15.5 15.5 20 20" fill="none"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14" fill="none"/><path d="M5 12h14" fill="none"/></symbol>
+<symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14" fill="none"/></symbol>
+<symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12" fill="none"/><path d="M18 6 6 18" fill="none"/></symbol>
+<symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="M6.5 9.5 12 15l5.5-5.5" fill="none"/></symbol>
+<symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="M9.5 6.5 15 12l-5.5 5.5" fill="none"/></symbol>
+</svg>
+
+<a class="skip" href="#main">跳到主要内容</a>
+<div class="app">
+  <nav class="rail" aria-label="主导航">
+    <div class="brand" aria-hidden="true">
+      <svg viewBox="0 0 32 32" class="emblem-sm"><defs><linearGradient id="brand-slab" x1="1" y1="0" x2="0" y2="1"><stop offset="0" style="stop-color:var(--color-slab-top)"/><stop offset=".45" style="stop-color:var(--color-slab-mid)"/><stop offset="1" style="stop-color:var(--color-slab-low)"/></linearGradient></defs><rect width="32" height="32" rx="7.25" fill="url(#brand-slab)"/><rect class="edge" x=".5" y=".5" width="31" height="31" rx="6.8"/><path class="p" fill-rule="evenodd" transform="translate(-.5 0)" d="M10 5H17A6.5 6.5 0 0 1 17 18H14V21H10Z M14 9H17A2.5 2.5 0 0 1 17 14H14Z"/><rect class="base" x="6" y="22" width="20" height="4" rx="1"/></svg>
+    </div>
+    <a class="rail-item" href="#/workspace" data-nav="workspace"><svg class="icon" aria-hidden="true"><use href="#i-studio"/></svg><span>工作台</span></a>
+    <a class="rail-item" href="#/models" data-nav="models"><svg class="icon" aria-hidden="true"><use href="#i-assets"/></svg><span>模型</span></a>
+    <a class="rail-item" href="#/engines" data-nav="engines"><svg class="icon" aria-hidden="true"><use href="#i-bolt"/></svg><span>引擎</span></a>
+    <a class="rail-item" href="#/chat" data-nav="chat"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg><span>对话</span></a>
+    <a class="rail-item" href="#/monitor" data-nav="monitor"><svg class="icon" aria-hidden="true"><use href="#i-pulse"/></svg><span>监控</span></a>
+    <a class="rail-item" href="#/settings" data-nav="settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span>设置</span></a>
+    <a class="rail-item rail-help" href="#/help" data-nav="help"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg><span>帮助</span></a>
+    <div class="rail-foot"><span>桌面版</span><span>v0.1.8</span></div>
+  </nav>
+
+  <div class="main-col">
+    <header class="topbar">
+      <a class="status-pill" href="#/monitor" aria-label="查看运行状态"><span class="dot ok" aria-hidden="true"></span><span>运行中 · Qwen4-35B-A3B · API 就绪</span></a>
+      <div class="top-actions">
+        <a class="btn btn-pebble sm" href="#/prepare"><svg class="icon sm" aria-hidden="true"><use href="#i-download"/></svg><span>任务 1 · 62%</span></a>
+        <div class="guide-wrap">
+          <button class="icon-btn" id="guide-button" aria-expanded="false" aria-controls="guide-menu" aria-label="打开教程与引导"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg></button>
+          <div class="guide-menu" id="guide-menu" hidden>
+            <button type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-discover"/></svg><span>本页引导<small>只讲当前页面，可重播</small></span></button>
+            <button type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-resume"/></svg><span>完整新手教程<small>从选择模型到接入 API</small></span></button>
+            <button type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-file"/></svg><span>术语与故障排查<small>GGUF、MTP、有效显卡</small></span></button>
+          </div>
+        </div>
+        <button class="icon-btn" id="theme-button" aria-label="切换主题"><svg class="icon" aria-hidden="true"><use id="theme-icon" href="#i-moon"/></svg></button>
+        <button class="icon-btn" aria-label="刷新状态"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+      </div>
+    </header>
+
+    <main id="main" data-scroll tabindex="-1">
+
+      <section class="view" data-view="workspace" hidden aria-labelledby="h-workspace">
+        <div class="page-head">
+          <div>
+            <p class="t-eyebrow">HOME · CURRENT STATE</p>
+            <div class="page-title-row"><h1 class="t-display" id="h-workspace" tabindex="-1">工作台</h1><span class="badge sage plain">已就绪</span></div>
+            <p class="t-meta object-desc">这里只回答两件事：现在跑的是什么，以及下一步做什么；模型和引擎分别在自己的页面管理</p>
+          </div>
+          <div class="chips"><span class="chip"><svg class="icon sm" aria-hidden="true"><use href="#i-lock"/></svg>本机</span><span class="chip"><svg class="icon sm" aria-hidden="true"><use href="#i-gpu"/></svg>GPU 0+1</span><span class="chip line">abliterated</span></div>
+        </div>
+
+        <div class="hero-grid">
+          <section class="slab compact-slab" data-state="running" aria-label="当前运行状态">
+            <svg class="emblem" viewBox="88 88 336 336" aria-hidden="true"><path class="e1" fill-rule="evenodd" d="M158 96H254A100 100 0 0 1 254 296H222V352H158Z M222 156H254A40 40 0 0 1 254 236H222Z"/><rect class="e2" x="112" y="360" width="288" height="56" rx="16"/></svg>
+            <p class="t-eyebrow">READY · POLYSTRATA</p>
+            <h2>你的 AI 已就绪</h2>
+            <div class="meta"><span><b>Qwen4-35B-A3B</b> · UD Q4_K_XL</span><span>有效显卡 <b>GPU 0+1</b></span><span>端口 <b>17870</b></span></div>
+            <div class="acts">
+              <a class="btn btn-slab" href="#/chat"><svg class="icon sm" aria-hidden="true"><use href="#i-chat"/></svg><span>开始聊天</span></a>
+              <button class="btn btn-slab-ghost btn" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-stop"/></svg>停止模型</button>
+            </div>
+            <p class="proof"><svg class="icon sm" aria-hidden="true"><use href="#i-verify"/></svg>双卡分片已实测 · 估算值会标记为估算</p>
+          </section>
+
+          <section class="card next-card" aria-labelledby="h-next">
+            <header><h2 class="t-card" id="h-next">下一步</h2><span class="badge mist plain">3 个常用动作</span></header>
+            <div class="next-step"><b>1</b><div><strong>先试着问一句</strong><p>不需要配置客户端，直接验证模型能不能回答</p></div><a class="btn btn-pebble sm" href="#/chat">打开对话</a></div>
+            <div class="next-step"><b>2</b><div><strong>接入自己的聊天软件</strong><p>复制固定 /v1 地址，客户端不用关心引擎细节</p></div><button class="btn btn-pebble sm" type="button" data-copy="http://127.0.0.1:17870/v1">复制地址</button></div>
+            <div class="next-step"><b>3</b><div><strong>看速度和显存</strong><p>需要排查或调参时再进入监控，不堆在工作台</p></div><a class="btn btn-pebble sm" href="#/monitor">查看监控</a></div>
+            <div class="inline-info"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>切换模型从「模型」页发起；界面会明确说明将停止当前模型并加载新模型</span></div>
+          </section>
+        </div>
+
+        <div class="api-strip">
+          <svg class="icon" aria-hidden="true"><use href="#i-api"/></svg>
+          <div><span class="t-meta">统一 API · 仅回环地址</span><br><code>http://127.0.0.1:17870/v1</code></div>
+          <button class="btn btn-pebble sm" type="button" data-copy="http://127.0.0.1:17870/v1"><svg class="icon sm" aria-hidden="true"><use href="#i-copy"/></svg><span>复制回环地址</span></button>
+        </div>
+
+        <div class="three-col">
+          <section class="card compact" aria-labelledby="h-hardware">
+            <header><h2 class="t-card" id="h-hardware">硬件概况</h2><span class="badge mist plain">实测</span></header>
+            <div class="mini-row"><div class="grow"><strong>GPU 0 · RTX 4080 SUPER</strong><span class="t-meta">权重与 KV · 12.4 / 16 GB</span></div><span class="badge sage plain">有效</span></div>
+            <div class="mini-row"><div class="grow"><strong>GPU 1 · RTX 4080 SUPER</strong><span class="t-meta">权重与 KV · 12.1 / 16 GB</span></div><span class="badge sage plain">有效</span></div>
+            <details class="fold"><summary>为什么显示 GPU 0+1</summary><div class="fold-body">启动配置选择了两张卡，引擎实际也使用了两张卡；若选择与实际不一致，这里会分别显示「所选」和「有效」</div></details>
+          </section>
+          <section class="card compact" aria-labelledby="h-recent">
+            <header><h2 class="t-card" id="h-recent">最近使用</h2><a class="btn btn-ghost sm" href="#/models">全部模型</a></header>
+            <div class="mini-row"><div class="grow truncate"><strong>Qwen4-35B-A3B</strong><span class="t-meta">当前运行 · 12 分钟前启动</span></div><span class="badge ink">RUNNING</span></div>
+            <div class="mini-row"><div class="grow truncate"><strong>Qwen3.8-27B Heretic</strong><span class="t-meta">昨天使用 · 已停止</span></div><a class="btn btn-pebble sm" href="#/models">切换</a></div>
+          </section>
+          <section class="card compact" aria-labelledby="h-attention">
+            <header><h2 class="t-card" id="h-attention">需要注意</h2><span class="badge sand">1</span></header>
+            <div class="inline-warning"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span>有一个模型下载仍在进行；可离开本页，任务会在后台继续</span></div>
+            <a class="btn btn-outline sm" href="#/prepare"><svg class="icon sm" aria-hidden="true"><use href="#i-download"/></svg>查看任务进度</a>
+          </section>
+        </div>
+      </section>
+
+      <section class="view" data-view="models" hidden aria-labelledby="h-models" data-tab-scope>
+        <div class="page-head">
+          <div>
+            <p class="t-eyebrow">MODELS · FILES AND VARIANTS</p>
+            <div class="page-title-row"><h1 class="t-display" id="h-models" tabindex="-1">模型</h1><span class="badge mist plain">3 个已入库</span></div>
+            <p class="t-meta object-desc">模型是要下载或导入的文件；一个模型可以包含主文件和可选组件，Plinth 会把它们归在一起，不让组件散成一排「假模型」</p>
+          </div>
+          <div class="chips"><span class="chip">为你的电脑推荐</span><span class="chip line">本地导入可用</span></div>
+        </div>
+
+        <div class="object-toolbar">
+          <div class="input-row"><input class="input" type="search" placeholder="搜索模型，或粘贴 Hugging Face / ModelScope 链接" aria-label="搜索模型"><button class="btn btn-primary"><svg class="icon sm" aria-hidden="true"><use href="#i-search"/></svg>搜索</button></div>
+          <button class="btn btn-outline" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-folder"/></svg>导入本地模型</button>
+        </div>
+
+        <div class="subtabs" role="tablist" aria-label="模型内容">
+          <button class="subtab" type="button" role="tab" data-tab="downloaded" aria-selected="true">我的模型</button>
+          <button class="subtab" type="button" role="tab" data-tab="discover" aria-selected="false">发现模型</button>
+        </div>
+
+        <div data-panel="downloaded">
+          <div class="inline-info"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>这里优先显示「能做什么」：启动、切换、配置；文件明细只在展开后出现</span></div>
+          <div class="model-list" style="margin-top: var(--space-12)">
+            <details class="object-row" open>
+              <summary>
+                <span class="thumb sage"><svg class="icon" aria-hidden="true"><use href="#i-assets"/></svg></span>
+                <span class="grow"><strong>Qwen4-35B-A3B · UD Q4_K_XL</strong><br><span class="t-meta">MoE · 文本 · 2 个权重分片 + MTP 组件 · 23.9 GB</span></span>
+                <span class="row-actions"><span class="badge ink">RUNNING</span><span class="badge sage plain">完整</span></span>
+              </summary>
+              <div class="object-body">
+                <div class="mini-row"><div class="grow"><strong>当前版本</strong><span class="t-meta">推荐用于双 16 GB 显卡；MTP 是加速组件，不是另一个模型</span></div><div class="engine-actions"><a class="btn btn-outline sm" href="#/prepare">重新部署</a><button class="btn btn-pebble sm" type="button">配置</button></div></div>
+                <div class="variant-picker" aria-label="选择模型版本">
+                  <button class="variant" type="button" aria-pressed="true"><b>Q4_K_XL · 推荐</b><small>23.9 GB · 质量与占用平衡</small></button>
+                  <button class="variant" type="button" aria-pressed="false"><b>Q5_K_XL</b><small>28.4 GB · 更高质量</small></button>
+                  <button class="variant" type="button" aria-pressed="false"><b>Q3_K_XL</b><small>18.7 GB · 更低占用</small></button>
+                </div>
+                <div class="file-table" aria-label="模型文件与组件">
+                  <div class="file-row"><div><span class="file-kind t-meta">权重</span><div class="mono">Qwen4-35B-A3B-UD-Q4_K_XL · 2 个分片</div></div><span>22.8 GB</span><span class="badge sage plain">已校验</span><button class="btn btn-ghost sm" type="button">文件明细</button></div>
+                  <div class="file-row"><div><span class="file-kind t-meta">MTP 草稿头</span><div class="mono">MTP/qwen4-mtp-Q4_0.gguf</div></div><span>1.1 GB</span><span class="badge mist plain">可选</span><label class="switch"><input type="checkbox" checked><span class="track"></span><span class="sr">启用 MTP</span></label></div>
+                </div>
+                <div class="inline-info"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>启用 MTP 可能提升生成速度；它随主模型一起加载，不会出现在模型列表里冒充独立模型</span></div>
+              </div>
+            </details>
+
+            <details class="object-row">
+              <summary>
+                <span class="thumb mist"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg></span>
+                <span class="grow"><strong>Qwen3.8-27B Heretic Abliterated</strong><br><span class="t-meta">文本 · 单文件 GGUF · 17.2 GB · 本地导入</span></span>
+                <span class="row-actions"><a class="btn btn-primary sm" href="#/prepare">停止当前并切换</a></span>
+              </summary>
+              <div class="object-body">
+                <div class="inline-warning"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span>切换会先停止 Qwen4-35B-A3B，再加载这个模型；会话记录保留，首个回答会慢一些</span></div>
+                <div class="file-table"><div class="file-row"><div><span class="file-kind t-meta">权重</span><div class="mono">Qwen3.8-27B-Heretic-Q4_K_M.gguf</div></div><span>17.2 GB</span><span class="badge sage plain">已校验</span><button class="btn btn-ghost sm" type="button">打开文件夹</button></div></div>
+              </div>
+            </details>
+
+            <details class="object-row">
+              <summary>
+                <span class="thumb lavender"><svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg></span>
+                <span class="grow"><strong>Qwen3.8-VL-12B Instruct</strong><br><span class="t-meta">视觉 · 主权重 + mmproj · 9.8 GB · 已下载</span></span>
+                <span class="row-actions"><a class="btn btn-outline sm" href="#/prepare">准备启动</a></span>
+              </summary>
+              <div class="object-body">
+                <div class="file-table">
+                  <div class="file-row"><div><span class="file-kind t-meta">权重</span><div class="mono">Qwen3.8-VL-12B-Q5_K_M.gguf</div></div><span>8.9 GB</span><span class="badge sage plain">已校验</span><button class="btn btn-ghost sm" type="button">文件明细</button></div>
+                  <div class="file-row"><div><span class="file-kind t-meta">视觉投影</span><div class="mono">mmproj-F16.gguf</div></div><span>0.9 GB</span><span class="badge mist plain">随模型加载</span><label class="switch"><input type="checkbox" checked><span class="track"></span><span class="sr">启用视觉投影</span></label></div>
+                </div>
+              </div>
+            </details>
+          </div>
+        </div>
+
+        <div data-panel="discover" hidden>
+          <div class="two-col" style="margin-top: var(--space-12)">
+            <section class="card compact">
+              <header><h2 class="t-card">Qwen4-4B Instruct</h2><span class="badge sage">推荐</span></header>
+              <p class="t-meta">适合第一次使用 · 日常对话 · 约 3.9 GB · 在这台电脑上预计可运行</p>
+              <div class="chips"><span class="chip">下载量高</span><span class="chip">已验证组合</span></div>
+              <div class="mini-row"><span class="t-meta">默认策略：推荐 · 自动引擎</span><a class="btn btn-primary sm" href="#/prepare">下载并部署</a></div>
+              <details class="fold"><summary>查看技术细节</summary><div class="fold-body">仓库、具体 GGUF 文件、量化、许可证、校验和与兼容性说明在详情中展示；未验证内容不会标成已验证</div></details>
+            </section>
+            <section class="card compact">
+              <header><h2 class="t-card">Qwen3.8-VL-12B</h2><span class="badge mist">视觉</span></header>
+              <p class="t-meta">可理解图片 · 约 9.8 GB · 需要同时下载视觉投影组件</p>
+              <div class="chips"><span class="chip">图像理解</span><span class="chip">mmproj 自动匹配</span></div>
+              <div class="mini-row"><span class="t-meta">默认策略：推荐 · 可改质量/占用</span><a class="btn btn-outline sm" href="#/prepare">查看部署</a></div>
+              <details class="fold"><summary>版本策略</summary><div class="fold-body">推荐 / 更高质量 / 更低占用必须映射到真实文件；没有可靠依据时只给推荐和自定义</div></details>
+            </section>
+          </div>
+          <div class="inline-info" style="margin-top: var(--space-12)"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>搜索或下载失败不会影响已经下载的模型；网络来源和回退顺序在设置中修改</span></div>
+        </div>
+      </section>
+
+      <section class="view" data-view="engines" hidden aria-labelledby="h-engines">
+        <div class="page-head">
+          <div>
+            <p class="t-eyebrow">ENGINES · RUNTIME PROGRAMS</p>
+            <div class="page-title-row"><h1 class="t-display" id="h-engines" tabindex="-1">引擎</h1><span class="badge mist plain">3 个已安装</span></div>
+            <p class="t-meta object-desc">引擎是运行模型文件的程序；模型文件不动，换引擎只是换运行方式、性能和兼容能力</p>
+          </div>
+          <div class="chips"><span class="chip">不锁版本</span><span class="chip line">已验证 ≠ 唯一可用</span></div>
+        </div>
+
+        <section class="card compact" aria-labelledby="h-current-engine">
+          <div class="engine-hero">
+            <div class="mini-row"><span class="thumb lavender"><svg class="icon" aria-hidden="true"><use href="#i-engine-polystrata"/></svg></span><div class="grow"><h2 class="t-card" id="h-current-engine">PolyStrata · 当前引擎</h2><span class="t-meta">双分片直读 · 正在运行 Qwen4-35B-A3B · 已验证这个模型组合</span></div></div>
+            <div class="engine-actions"><button class="btn btn-pebble" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-verify"/></svg>测试启动</button><a class="btn btn-outline" href="#/monitor">看运行数据</a></div>
+          </div>
+        </section>
+
+        <div class="object-note"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>「已验证」表示这个版本和模型组合实测过；「未验证」表示可以按允许路径尝试，不代表禁用。引擎更新不会把用户锁死在某个旧版本</span></div>
+
+        <div class="engine-list">
+          <details class="engine-row" open>
+            <summary><span class="thumb lavender"><svg class="icon" aria-hidden="true"><use href="#i-engine-polystrata"/></svg></span><span class="grow"><strong>PolyStrata</strong><br><span class="t-meta">双分片直读 · 适合多卡大模型</span></span><span class="engine-state"><span class="badge lavender">BETA</span><span class="badge ink">CURRENT</span></span><span class="row-actions"><button class="btn btn-pebble sm" type="button">详情</button></span></summary>
+            <div class="engine-detail-body">
+              <div class="kv"><div><span class="kv-k">安装版本</span><span class="kv-v">p0.4.2 · 已验证</span></div><div><span class="kv-k">安装位置</span><span class="kv-v mono">D:\AI\engines\polystrata\p0.4.2</span></div><div><span class="kv-k">设备</span><span class="kv-v">GPU 0+1 · Effective Set</span></div><div><span class="kv-k">来源</span><span class="kv-v">官方发布 · 签名校验通过</span></div></div>
+              <div class="engine-actions"><button class="btn btn-outline sm" type="button">打开目录</button><button class="btn btn-outline sm" type="button">检查更新</button><button class="btn btn-ghost sm" type="button">诊断</button></div>
+            </div>
+          </details>
+          <details class="engine-row">
+            <summary><span class="thumb sage"><svg class="icon" aria-hidden="true"><use href="#i-engine-strata"/></svg></span><span class="grow"><strong>Strata</strong><br><span class="t-meta">原生 pack · 单实例常驻 · 适合已转换模型</span></span><span class="engine-state"><span class="badge sage">已验证</span><span class="t-meta">已停止</span></span><span class="row-actions"><a class="btn btn-primary sm" href="#/prepare">使用</a></span></summary>
+            <div class="engine-detail-body"><div class="kv"><div><span class="kv-k">安装版本</span><span class="kv-v">s0.9.1 · 已验证</span></div><div><span class="kv-k">说明</span><span class="kv-v">转换 pack 后启动快，可复用已有缓存</span></div></div></div>
+          </details>
+          <details class="engine-row">
+            <summary><span class="thumb mist"><svg class="icon" aria-hidden="true"><use href="#i-engine-llama"/></svg></span><span class="grow"><strong>llama.cpp</strong><br><span class="t-meta">直接读 GGUF · 兼容面广 · 适合保守回退</span></span><span class="engine-state"><span class="badge sage">已验证</span><span class="t-meta">已停止</span></span><span class="row-actions"><a class="btn btn-primary sm" href="#/prepare">使用</a></span></summary>
+            <div class="engine-detail-body"><div class="kv"><div><span class="kv-k">安装版本</span><span class="kv-v">b12971 · 已验证</span></div><div><span class="kv-k">说明</span><span class="kv-v">不需要转换；部分新模型能力取决于上游支持</span></div></div></div>
+          </details>
+          <details class="engine-row">
+            <summary><span class="thumb sand"><svg class="icon" aria-hidden="true"><use href="#i-engine-basalt"/></svg></span><span class="grow"><strong>Basalt 引擎 · 实验</strong><br><span class="t-meta">MXFP8 / 新格式实验路径 · 需要转换</span></span><span class="engine-state"><span class="badge lavender">EXPERIMENTAL</span><span class="t-meta">未安装</span></span><span class="row-actions"><button class="btn btn-primary sm" type="button">安装</button></span></summary>
+            <div class="engine-detail-body"><div class="inline-warning"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span>实验引擎只标注真实验证结果；40 系列显卡兼容性仍按后端检测结果展示，不靠界面猜</span></div></div>
+          </details>
+        </div>
+      </section>
+
+      <section class="view" data-view="prepare" hidden aria-labelledby="h-prepare">
+        <div class="page-head">
+          <div>
+            <p class="t-eyebrow">DEPLOY · CONTEXTUAL</p>
+            <div class="page-title-row"><h1 class="t-display" id="h-prepare" tabindex="-1">准备并启动</h1><span class="badge sand plain">下载中</span></div>
+            <p class="t-meta object-desc">这是选择模型后的确认页，不占一级导航；任务开始后可以离开，顶栏的任务入口会带你回来</p>
+          </div>
+          <div class="chips"><a class="btn btn-ghost sm" href="#/models">返回模型</a><span class="chip">自动配置</span><span class="chip line">可自定义</span></div>
+        </div>
+
+        <div class="plan-layout">
+          <section class="card plan-summary" aria-labelledby="h-plan">
+            <header><h2 class="t-card" id="h-plan">部署确认</h2><span class="badge sage plain">推荐</span></header>
+            <div class="kv">
+              <div><span class="kv-k">模型</span><span class="kv-v">Qwen4-4B Instruct · Q4_K_M</span></div>
+              <div><span class="kv-k">运行方式</span><span class="kv-v">llama.cpp · 兼容面广，适合首次使用</span></div>
+              <div><span class="kv-k">设备</span><span class="kv-v">自动 · Effective GPU 0</span></div>
+              <div><span class="kv-k">下载与存储</span><span class="kv-v">新下载 3.9 GB · 复用 0 · 可用 421 GB</span></div>
+              <div><span class="kv-k">安装位置</span><span class="kv-v mono">D:\AI\Plinth\library</span></div>
+              <div><span class="kv-k">兼容性</span><span class="kv-v">已验证组合 · 签名与 SHA-256 会校验</span></div>
+            </div>
+            <div class="plan-actions"><button class="btn btn-primary" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-start"/></svg>下载并启动</button><button class="btn btn-pebble" type="button">仅下载</button><button class="btn btn-outline" type="button">自定义运行配置</button></div>
+            <ol class="stepper" aria-label="部署步骤"><li class="done">检查硬件与空间</li><li class="current">下载模型与组件</li><li>校验文件</li><li>安装引擎</li><li>启动并验证 API</li></ol>
+          </section>
+
+          <aside class="card compact" aria-labelledby="h-task">
+            <header><h2 class="t-card" id="h-task">当前任务</h2><span class="badge mist">62%</span></header>
+            <div class="progress" aria-label="下载进度 62%"><i></i></div>
+            <div class="dl-grid"><div class="dl-stat"><span class="t-meta">速度</span><b>38.2 MB/s</b></div><div class="dl-stat"><span class="t-meta">剩余</span><b>约 1 分 12 秒</b></div><div class="dl-stat"><span class="t-meta">来源</span><b>ModelScope</b></div></div>
+            <div class="engine-actions"><button class="btn btn-pebble sm" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-pause"/></svg>暂停</button><button class="btn btn-outline sm" type="button">切换来源</button><button class="btn btn-ghost sm" type="button">取消</button></div>
+            <div class="inline-info"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>官方源连接失败时已自动回退到 ModelScope；回退原因会记录在任务详情里</span></div>
+            <details class="fold"><summary>下载哪些文件</summary><div class="fold-body">主权重、分片清单、tokenizer 与必要组件逐项列出；重复文件通过内容寻址复用，不重新下载</div></details>
+          </aside>
+        </div>
+
+        <div class="two-col">
+          <section class="card compact"><header><h2 class="t-card">失败时怎么恢复</h2></header><div class="mini-row"><div class="grow"><strong>已下载部分会保留</strong><span class="t-meta">网络失败后可继续，不让用户重复下载</span></div><button class="btn btn-pebble sm" type="button">重试</button></div><div class="mini-row"><div class="grow"><strong>校验失败不能跳过</strong><span class="t-meta">只能换可信来源或重新下载，保护模型文件完整性</span></div><button class="btn btn-outline sm" type="button">查看详情</button></div></section>
+          <section class="card compact"><header><h2 class="t-card">高级配置入口</h2><span class="badge mist plain">渐进披露</span></header><p class="t-meta">基础部署不强迫理解 GPU Layers、KV Cache、MTP 或启动参数；需要控制时，从同一个部署计划展开，不维护另一套专业界面</p><button class="btn btn-outline sm" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>自定义运行配置</button></section>
+        </div>
+      </section>
+
+      <section class="view" data-view="chat" hidden aria-labelledby="h-chat">
+        <div class="page-head">
+          <div>
+            <p class="t-eyebrow">CHAT · LOCAL</p>
+            <div class="page-title-row"><h1 class="t-display" id="h-chat" tabindex="-1">对话</h1><span class="badge ink">RUNNING</span></div>
+            <p class="t-meta object-desc">先用最简单的对话验证模型；每轮关键指标固定在对话下方，生成控制按需展开，不挡输入区</p>
+          </div>
+          <div class="chips"><span class="chip">Qwen4-35B-A3B</span><span class="chip"><svg class="icon sm" aria-hidden="true"><use href="#i-lock"/></svg>本地处理</span></div>
+        </div>
+
+        <div class="chat-layout">
+          <section class="card chat-card" aria-label="对话正文">
+            <div class="mini-row"><div class="grow"><strong>新会话</strong><span class="t-meta">模型运行中 · 会话保存在本机</span></div><a class="btn btn-pebble sm" href="#/models">切换模型</a></div>
+            <div class="chat-log">
+              <div class="msg user">帮我用一句话解释什么是本地大模型</div>
+              <div class="msg assistant">本地大模型是在你自己的电脑上运行的 AI 模型，输入内容不必发送到云端服务器</div>
+            </div>
+            <div class="chat-stats" aria-live="polite" aria-label="本轮请求详细统计"><span class="badge sage plain">本轮</span><span>首字延迟 <strong>493.344 ms</strong></span><span class="sep" aria-hidden="true">｜</span><span>累计 <strong>394 token</strong></span><span class="sep" aria-hidden="true">｜</span><span>输入速度 <strong>31.98 token/s</strong></span><span class="sep" aria-hidden="true">｜</span><span>输出速度 <strong>31.98 token/s</strong></span><span class="sep" aria-hidden="true">｜</span><span>生成 <strong>292 token</strong></span></div>
+            <div class="composer"><button class="icon-btn" type="button" aria-label="添加附件，当前模型未声明视觉能力" disabled><svg class="icon" aria-hidden="true"><use href="#i-attach"/></svg></button><textarea class="input" placeholder="问点什么…" aria-label="输入消息"></textarea><button class="btn btn-primary" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-send"/></svg>发送</button></div>
+          </section>
+          <aside class="side-stack">
+            <section class="card compact"><header><h2 class="t-card">生成控制</h2><span class="badge mist plain">少量默认项</span></header><div class="mini-row"><div class="grow"><strong>思考过程</strong><span class="t-meta">模型支持时才显示</span></div><label class="switch"><input type="checkbox"><span class="track"></span><span class="sr">显示思考过程</span></label></div><div class="mini-row"><div class="grow"><strong>最长回答</strong><span class="t-meta">自动 · 跟随当前上下文</span></div><button class="btn btn-pebble sm" type="button">调整</button></div><details class="fold"><summary>上下文与会话控制</summary><div class="fold-body">上下文占用、停止/重新生成等低频控制在这里展开；本轮详细统计固定显示在对话下方，不被折叠</div></details></section>
+            <section class="card compact"><header><h2 class="t-card">能力</h2></header><div class="mini-row"><div class="grow"><strong>文本</strong><span class="t-meta">当前模型支持</span></div><span class="badge sage plain">可用</span></div><div class="mini-row"><div class="grow"><strong>图片输入</strong><span class="t-meta">当前模型未声明视觉能力，所以附件入口禁用并说明原因</span></div><span class="badge mist plain">不可用</span></div></section>
+            <section class="card compact"><header><h2 class="t-card">示例问题</h2></header><div class="example-prompts"><button class="btn btn-pebble sm" type="button">写一段产品介绍</button><button class="btn btn-pebble sm" type="button">解释这段代码</button><button class="btn btn-pebble sm" type="button">翻译为英文</button></div></section>
+          </aside>
+        </div>
+      </section>
+
+      <section class="view" data-view="monitor" hidden aria-labelledby="h-monitor" data-tab-scope>
+        <div class="page-head">
+          <div>
+            <p class="t-eyebrow">RUNTIME · OBSERVE AND DIAGNOSE</p>
+            <div class="page-title-row"><h1 class="t-display" id="h-monitor" tabindex="-1">监控</h1><span class="badge ink">RUNNING</span></div>
+            <p class="t-meta object-desc">集中放运行数据、API、性能测试和日志；实时数据与历史结果分开标记，未知就显示未知</p>
+          </div>
+          <div class="chips"><span class="chip">局部刷新</span><span class="chip line">敏感信息脱敏</span></div>
+        </div>
+
+        <div class="subtabs" role="tablist" aria-label="监控内容">
+          <button class="subtab" type="button" role="tab" data-tab="overview" aria-selected="true">概览</button>
+          <button class="subtab" type="button" role="tab" data-tab="api" aria-selected="false">API</button>
+          <button class="subtab" type="button" role="tab" data-tab="bench" aria-selected="false">性能测试</button>
+          <button class="subtab" type="button" role="tab" data-tab="logs" aria-selected="false">日志</button>
+        </div>
+
+        <div data-panel="overview">
+          <div class="metric-grid">
+            <section class="card compact metric-card"><span class="t-meta">生成速度 · 实测</span><div class="metric-line"><strong class="t-num">41.8</strong><svg class="sparkline" viewBox="0 0 96 34" aria-hidden="true"><polyline class="base" points="0,28 96,28"/><polyline points="0,25 14,22 28,24 42,15 56,18 70,10 84,12 96,7"/></svg></div><span class="metric-trend">tok/s · 最近 30 秒</span></section>
+            <section class="card compact metric-card"><span class="t-meta">首 token · TTFT</span><div class="metric-line"><strong class="t-num">0.82</strong><svg class="sparkline" viewBox="0 0 96 34" aria-hidden="true"><polyline class="base" points="0,28 96,28"/><polyline points="0,12 14,18 28,15 42,20 56,14 70,17 84,13 96,15"/></svg></div><span class="metric-trend">秒 · 最近一次请求</span></section>
+            <section class="card compact metric-card"><span class="t-meta">上下文</span><div class="metric-line"><strong class="t-num">18k</strong><svg class="sparkline" viewBox="0 0 96 34" aria-hidden="true"><polyline class="base" points="0,28 96,28"/><polyline points="0,26 14,25 28,23 42,21 56,22 70,18 84,16 96,14"/></svg></div><span class="metric-trend">/ 32k tokens · 估算</span></section>
+            <section class="card compact metric-card"><span class="t-meta">显存</span><div class="metric-line"><strong class="t-num">24.5</strong><svg class="sparkline" viewBox="0 0 96 34" aria-hidden="true"><polyline class="base" points="0,28 96,28"/><polyline points="0,17 14,16 28,18 42,15 56,16 70,13 84,14 96,12"/></svg></div><span class="metric-trend">GB · GPU 0+1 合计</span></section>
+          </div>
+          <div class="wide-2-1" style="margin-top: var(--layout-card-gap)">
+            <section class="card" aria-labelledby="h-chart"><header><h2 class="t-card" id="h-chart">请求与速度</h2><span class="badge mist plain">最近 2 小时</span></header><div class="chart-wrap"><div class="line-chart" role="img" aria-label="最近两小时生成速度折线图，范围约 24 到 68 tokens 每秒"><svg viewBox="0 0 720 220" preserveAspectRatio="none" aria-hidden="true"><line class="grid" x1="0" y1="50" x2="720" y2="50"/><line class="grid" x1="0" y1="105" x2="720" y2="105"/><line class="grid" x1="0" y1="160" x2="720" y2="160"/><line class="grid" x1="0" y1="210" x2="720" y2="210"/><text class="axis-label" x="4" y="44">80</text><text class="axis-label" x="4" y="99">40</text><text class="axis-label" x="4" y="207">0</text><path class="area" d="M20 150L135 132L250 92L365 112L480 62L595 96L700 140L700 210L20 210Z"/><polyline class="trend" points="20,150 135,132 250,92 365,112 480,62 595,96 700,140"/><circle class="point" cx="20" cy="150" r="5"/><circle class="point" cx="135" cy="132" r="5"/><circle class="point" cx="250" cy="92" r="5"/><circle class="point" cx="365" cy="112" r="5"/><circle class="point" cx="480" cy="62" r="5"/><circle class="point" cx="595" cy="96" r="5"/><circle class="point" cx="700" cy="140" r="5"/></svg><div class="chart-labels"><span>10:00</span><span>10:20</span><span>10:40</span><span>11:00</span><span>11:20</span><span>11:40</span><span>12:00</span></div></div></div><details class="fold"><summary>图表口径</summary><div class="fold-body">实时速度来自运行实例；历史数据只标注实际记录到的请求，不把经验比例当作实测</div></details></section>
+            <aside class="side-stack">
+              <section class="card compact"><header><h2 class="t-card">逐卡资源</h2><span class="badge mist plain">实测</span></header><div class="process-list"><div class="process-row"><svg class="icon" aria-hidden="true"><use href="#i-gpu"/></svg><div><strong>GPU 0</strong><br><span class="t-meta">12.4 / 16 GB · 78% 利用</span></div><span class="badge sage plain">有效</span></div><div class="process-row"><svg class="icon" aria-hidden="true"><use href="#i-gpu"/></svg><div><strong>GPU 1</strong><br><span class="t-meta">12.1 / 16 GB · 75% 利用</span></div><span class="badge sage plain">有效</span></div><div class="process-row"><svg class="icon" aria-hidden="true"><use href="#i-ram"/></svg><div><strong>RAM</strong><br><span class="t-meta">21.4 / 64 GB</span></div><span class="badge mist plain">正常</span></div></div></section>
+              <section class="card compact"><header><h2 class="t-card">运行进程</h2></header><div class="process-list"><div class="process-row"><svg class="icon" aria-hidden="true"><use href="#i-engine-polystrata"/></svg><div><strong>polystrata-server</strong><br><span class="t-meta">PID 18432 · 端口 18082</span></div><span class="badge ink">RUNNING</span></div></div><div class="engine-actions"><button class="btn btn-pebble sm" type="button">重启</button><button class="btn btn-outline sm" type="button">停止</button></div></section>
+            </aside>
+          </div>
+        </div>
+
+        <div data-panel="api" hidden>
+          <div class="two-col" style="margin-top: var(--space-12)">
+            <section class="card compact"><header><h2 class="t-card">本地 API</h2><span class="badge sage plain">已就绪</span></header><div class="kv"><div><span class="kv-k">OpenAI 兼容地址</span><span class="kv-v mono">http://127.0.0.1:17870/v1</span></div><div><span class="kv-k">当前模型名</span><span class="kv-v mono">qwen4-35b-a3b-ud-q4-k-xl</span></div><div><span class="kv-k">鉴权</span><span class="kv-v">本机默认不需要密钥</span></div></div><div class="engine-actions"><button class="btn btn-primary sm" type="button" data-copy="http://127.0.0.1:17870/v1">复制地址</button><button class="btn btn-outline sm" type="button">客户端接入示例</button></div></section>
+            <section class="card compact"><header><h2 class="t-card">局域网与 Web UI</h2><span class="badge sand plain">需要密钥</span></header><p class="t-meta">/admin 由管理密钥保护；访问密钥和管理密钥用途不同，界面分开解释</p><div class="engine-actions"><a class="btn btn-primary sm" href="#/settings">打开设置</a><button class="btn btn-outline sm" type="button" data-copy="http://192.168.1.20:17870/admin">复制 /admin 地址</button></div></section>
+          </div>
+        </div>
+
+        <div data-panel="bench" hidden>
+          <section class="card compact" style="margin-top: var(--space-12)"><header><h2 class="t-card">性能测试</h2><span class="badge mist plain">历史结果</span></header><p class="t-meta">在当前硬件和运行配置上测一次标准提示词；结果标记测试条件，不与实时速度混为一谈</p><div class="dl-grid"><div class="dl-stat"><span class="t-meta">Decode</span><b>42.1 tok/s</b></div><div class="dl-stat"><span class="t-meta">Prefill</span><b>318 tok/s</b></div><div class="dl-stat"><span class="t-meta">TTFT</span><b>0.79 s</b></div></div><div class="engine-actions"><button class="btn btn-primary" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-gauge"/></svg>开始测试</button><button class="btn btn-outline" type="button">导出 CSV</button></div></section>
+        </div>
+
+        <div data-panel="logs" hidden>
+          <section class="card compact" style="margin-top: var(--space-12)"><header><h2 class="t-card">日志与请求历史</h2><span class="badge mist plain">脱敏</span></header><div class="process-list"><div class="process-row"><span class="badge sage plain">200</span><div><strong>POST /v1/chat/completions</strong><br><span class="t-meta">12:04:18 · 1.9 s · qwen4-35b-a3b</span></div><button class="btn btn-ghost sm" type="button">详情</button></div><div class="process-row"><span class="badge sand plain">WARN</span><div><strong>下载源回退</strong><br><span class="t-meta">官方源超时，已使用 ModelScope</span></div><button class="btn btn-ghost sm" type="button">诊断</button></div></div><details class="fold"><summary>原始日志</summary><div class="fold-body mono">12:04:18 gateway request completed · tokens=482 · key=sk-••••</div></details></section>
+        </div>
+      </section>
+
+      <section class="view" data-view="settings" hidden aria-labelledby="h-settings">
+        <div class="page-head">
+          <div>
+            <p class="t-eyebrow">SETTINGS · BY TASK</p>
+            <div class="page-title-row"><h1 class="t-display" id="h-settings" tabindex="-1">设置</h1><span class="badge mist plain">分组折叠</span></div>
+            <p class="t-meta object-desc">按任务分组，低频和危险操作收进详情；网络、更新、Web UI 和存储的一眼能看到当前状态</p>
+          </div>
+          <div class="chips"><span class="chip">zh-CN</span><span class="chip">跟随系统</span></div>
+        </div>
+
+        <div class="settings-layout">
+          <nav class="settings-nav" aria-label="设置分组">
+            <a class="active" data-scroll-target="settings-updates"><svg class="icon sm" aria-hidden="true"><use href="#i-download"/></svg>更新</a>
+            <a data-scroll-target="settings-network"><svg class="icon sm" aria-hidden="true"><use href="#i-globe"/></svg>网络与下载</a>
+            <a data-scroll-target="settings-remote"><svg class="icon sm" aria-hidden="true"><use href="#i-key"/></svg>远程与 Web UI</a>
+            <a data-scroll-target="settings-storage"><svg class="icon sm" aria-hidden="true"><use href="#i-disk"/></svg>存储</a>
+            <a data-scroll-target="settings-general"><svg class="icon sm" aria-hidden="true"><use href="#i-settings"/></svg>常规与高级</a>
+          </nav>
+
+          <div class="settings-stack">
+            <details class="settings-section" id="settings-updates" open>
+              <summary><span><strong>更新</strong><br><span class="t-meta">应用与引擎更新 · 签名元数据 · 多源回退</span></span><svg class="icon chev" aria-hidden="true"><use href="#i-chevron-down"/></svg></summary>
+              <div class="settings-body">
+                <div class="mini-row"><div class="grow"><strong>当前版本 0.1.8</strong><span class="t-meta">已检查更新 · 元数据签名校验通过</span></div><button class="btn btn-primary sm" type="button">检查更新</button></div>
+                <div class="source-order"><div class="source-row"><span class="rank">1</span><div><strong>官方更新源</strong><br><span class="t-meta">plinth.sc117.org · 无需代理</span></div><span class="badge sage plain">可用</span></div><div class="source-row"><span class="rank">2</span><div><strong>GitHub Release</strong><br><span class="t-meta">仅在官方源失败时回退</span></div><span class="badge mist plain">备用</span></div></div>
+              </div>
+            </details>
+
+            <details class="settings-section" id="settings-network" open>
+              <summary><span><strong>网络与下载</strong><br><span class="t-meta">模型来源、镜像、代理、Token、连接诊断</span></span><svg class="icon chev" aria-hidden="true"><use href="#i-chevron-down"/></svg></summary>
+              <div class="settings-body">
+                <div class="settings-grid">
+                  <div class="field"><label>模型来源顺序</label><div class="seg"><label><input type="radio" name="source" checked><span>自动回退</span></label><label><input type="radio" name="source"><span>ModelScope 优先</span></label><label><input type="radio" name="source"><span>Hugging Face 优先</span></label></div><p class="hint">失败回退会写明原因；本地已有模型不受网络影响</p></div>
+                  <div class="field"><label>代理</label><input class="input" placeholder="不使用代理" value="不使用代理"><p class="hint">国内网络默认可走官方源与 ModelScope；需要代理时仍可配置</p></div>
+                </div>
+                <div class="mini-row"><div class="grow"><strong>连接诊断</strong><span class="t-meta">分别测试更新源、Hugging Face、ModelScope 与 DNS/TLS</span></div><button class="btn btn-outline sm" type="button">开始诊断</button></div>
+                <details class="fold"><summary>Token 与并行下载</summary><div class="fold-body">Token 只保存在本机并脱敏显示；并行下载和分块请求保留现有高级控制</div></details>
+              </div>
+            </details>
+
+            <details class="settings-section" id="settings-remote" open>
+              <summary><span><strong>远程访问与 Web UI</strong><br><span class="t-meta">局域网 /admin、访问密钥、管理密钥、防火墙</span></span><svg class="icon chev" aria-hidden="true"><use href="#i-chevron-down"/></svg></summary>
+              <div class="settings-body">
+                <div class="mini-row"><div class="grow"><strong>局域网访问</strong><span class="t-meta">关闭时可仅本机使用；开启后仍要求密钥</span></div><label class="switch"><input type="checkbox" checked><span class="track"></span><span class="sr">开启局域网访问</span></label></div>
+                <div class="kv"><div><span class="kv-k">Web UI 地址</span><span class="kv-v mono">http://192.168.1.20:17870/admin</span></div><div><span class="kv-k">访问密钥</span><span class="kv-v">用于普通 API 与查看 · sk-live-••••</span></div><div><span class="kv-k">管理密钥</span><span class="kv-v">用于启动/停止/设置 · 不显示完整值</span></div></div>
+                <div class="engine-actions"><button class="btn btn-primary sm" type="button" data-copy="http://192.168.1.20:17870/admin">复制 Web UI 地址</button><button class="btn btn-outline sm" type="button">重新生成管理密钥</button><button class="btn btn-ghost sm" type="button">防火墙检查</button></div>
+              </div>
+            </details>
+
+            <details class="settings-section" id="settings-storage">
+              <summary><span><strong>存储</strong><br><span class="t-meta">模型库位置、缓存、文件复用、磁盘清理</span></span><svg class="icon chev" aria-hidden="true"><use href="#i-chevron-down"/></svg></summary>
+              <div class="settings-body"><div class="mini-row"><div class="grow"><strong>模型库位置</strong><span class="t-meta mono">D:\AI\Plinth\library</span></div><button class="btn btn-outline sm" type="button">移动</button></div><div class="mini-row"><div class="grow"><strong>缓存与去重</strong><span class="t-meta">已复用 11.52 GB · 可清理过期缓存</span></div><button class="btn btn-pebble sm" type="button">查看</button></div></div>
+            </details>
+
+            <details class="settings-section" id="settings-general">
+              <summary><span><strong>常规与高级</strong><br><span class="t-meta">语言、主题、启动、托盘、CLI、实验选项、诊断</span></span><svg class="icon chev" aria-hidden="true"><use href="#i-chevron-down"/></svg></summary>
+              <div class="settings-body"><div class="settings-grid"><div class="field"><label>主题</label><div class="seg"><label><input type="radio" name="theme" checked><span>跟随系统</span></label><label><input type="radio" name="theme"><span>浅色</span></label><label><input type="radio" name="theme"><span>深色</span></label></div></div><div class="field"><label>语言</label><input class="input" value="简体中文"></div></div><details class="fold"><summary>诊断与实验选项</summary><div class="fold-body">日志导出、CLI 路径、引擎超时、转换内存上限和实验开关保留在这里；危险操作继续要求确认</div></details></div>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" data-view="help" hidden aria-labelledby="h-help">
+        <div class="page-head">
+          <div>
+            <p class="t-eyebrow">HELP · REPLAYABLE</p>
+            <div class="page-title-row"><h1 class="t-display" id="h-help" tabindex="-1">帮助</h1><span class="badge mist plain">可重播</span></div>
+            <p class="t-meta object-desc">快速上手、术语、故障排查和反馈；教程入口仍在右上角，这里存放完整说明</p>
+          </div>
+        </div>
+        <div class="three-col">
+          <section class="card compact"><header><h2 class="t-card">快速上手</h2></header><p class="t-meta">选择模型 → 确认部署 → 一键启动 → 聊天或接入 API</p><button class="btn btn-primary sm" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-resume"/></svg>重播完整教程</button></section>
+          <section class="card compact"><header><h2 class="t-card">常见术语</h2></header><div class="mini-row"><div class="grow"><strong>GGUF</strong><span class="t-meta">一种常见模型文件格式</span></div><button class="btn btn-ghost sm" type="button">解释</button></div><div class="mini-row"><div class="grow"><strong>MTP</strong><span class="t-meta">可选加速组件，不是独立模型</span></div><button class="btn btn-ghost sm" type="button">解释</button></div><div class="mini-row"><div class="grow"><strong>有效显卡</strong><span class="t-meta">引擎实际使用的 GPU，可能不同于用户所选</span></div><button class="btn btn-ghost sm" type="button">解释</button></div></section>
+          <section class="card compact"><header><h2 class="t-card">故障排查</h2></header><p class="t-meta">按「发生了什么 → 为什么 → 下一步」组织错误，不隐藏原始日志</p><button class="btn btn-outline sm" type="button">打开排查向导</button></section>
+        </div>
+      </section>
+
+    </main>
+  </div>
+</div>
+<div class="prototype-mark">Plinth 0.1.8 UI 方向原型 · 静态示例</div>
+<div class="toast" id="toast" hidden>已复制</div>
+<script src="prototype.js"></script>
+</body>
+</html>
