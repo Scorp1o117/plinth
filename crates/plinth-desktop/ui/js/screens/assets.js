@@ -63,6 +63,15 @@ function runningRow(l) {
   return S.instance?.state === 'running' && S.instance.repo === l.repo && (l.files || []).some((f) => f.name === S.instance.file);
 }
 
+/** Whether `sel` IS the model the engine has loaded now, revision included (issue #163). "Use" on it must not switch:
+ *  there is nothing to stop, and stopping only to reload the same file pauses the model for nothing. Another file or
+ *  another engine is a real switch. */
+function isRunningSelection(sel) {
+  const i = S.instance;
+  if (!sel || i?.state !== 'running') return false;
+  return i.repo === sel.repo && i.file === sel.file && i.engine === sel.engine && (S.current?.revision || null) === (sel.revision || null);
+}
+
 /** One library row: the model's own name first, the file or folder it is stored under second, and the
  *  quantization as a tag (issue #84). A folder named only after its quantization is not a model name. */
 function libraryRow(l) {
@@ -237,6 +246,13 @@ export function chooseFiles(l, switching) {
   drawFiles();
 }
 
+/** Closes the picker and forgets the row: a late `instance://state` event must not redraw a picker that was dismissed
+ *  (or already used), which would leave it open over the page it just navigated to. */
+function closeFiles() {
+  FP.lib = null;
+  closeDlg($('#dlg-file'));
+}
+
 /** Persists the row's chosen file in the desktop settings, so the next "use" or switch opens with the same file. */
 async function rememberFile(l, name) {
   const map = { ...(S.settings?.library_files || {}), [l.id]: name };
@@ -255,6 +271,12 @@ async function useFile(l, w, switching) {
   const remembered = S.current?.repo === l.repo && S.current.file === w.name && S.current.revision === revision ? S.current.engine : null;
   const engine = l.engine || remembered || (S.current?.repo === l.repo ? S.current.engine : null) || 'llama_cpp';
   const sel = { repo: l.repo, file: w.name, engine, ...(revision ? { revision } : {}) };
+  // The running row and the running file of the picker land here too: go to the Studio and start nothing.
+  if (isRunningSelection(sel)) {
+    closeFiles();
+    go('workspace');
+    return;
+  }
   if (switching) {
     FP.busy = true;
     FP.error = null;
@@ -264,7 +286,7 @@ async function useFile(l, w, switching) {
       const profile = await defaultProfileFor(l.repo, w.name, engine, revision);
       await setCurrent(sel);
       await api.switchTo(l.repo, w.name, engine, preset, profile, revision);
-      closeDlg($('#dlg-file'));
+      closeFiles();
       go('workspace');
       toast(t('assets.switched_to', { name: w.name }), 'success');
     } catch (e) {
@@ -274,7 +296,7 @@ async function useFile(l, w, switching) {
     }
     return;
   }
-  closeDlg($('#dlg-file'));
+  closeFiles();
   if (revision) {
     await setCurrent(sel);
     go('workspace');
@@ -308,7 +330,7 @@ export const actions = {
     drawFiles();
     $(`#dlg-file [data-file="${CSS.escape(f.name)}"]`)?.focus();
   },
-  'fp-close'() { if (!FP.busy) closeDlg($('#dlg-file')); },
+  'fp-close'() { if (!FP.busy) closeFiles(); },
   async 'fp-go'() {
     if (FP.busy || !FP.lib || !FP.file) return;
     await useFile(FP.lib, FP.file, FP.switching);

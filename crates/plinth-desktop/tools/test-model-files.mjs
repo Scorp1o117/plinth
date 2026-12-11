@@ -210,6 +210,63 @@ test('a row with one model file uses it directly; a draft is never the selected 
   assert.ok(!calls.some(([c]) => c === 'instance_switch'), 'nothing runs, so nothing is switched');
 });
 
+test('use on the model already running only opens the Studio, it does not switch', async () => {
+  setup({ state: 'running', repo: REPO, name: 'Qwen3-8B', file: 'Qwen3-8B-Q8_0.gguf', engine: 'llama_cpp' });
+  S.current = { repo: REPO, file: 'Qwen3-8B-Q8_0.gguf', engine: 'llama_cpp', revision: 'main' };
+  S.library[0].files = S.library[0].files.filter((f) => f.name !== 'Qwen3-8B-Q4_K_M.gguf');
+  globalThis.location.hash = '#/models/downloaded';
+  await assets.actions['asset-use'](button({ id: ROW.id }));
+  assert.equal(dialog('dlg-file').open, false, 'a single model file needs no picker');
+  const names = calls.map(([c]) => c);
+  assert.ok(!names.includes('instance_switch'), `the running model is not stopped and reloaded: ${JSON.stringify(names)}`);
+  assert.ok(!names.includes('instance_stop'), 'nothing is stopped');
+  assert.equal(location.hash, '#/workspace', 'the click lands on the Studio');
+});
+
+test('the running file chosen in the picker only opens the Studio too, and another file still switches', async () => {
+  setup({ state: 'running', repo: REPO, name: 'Qwen3-8B', file: 'Qwen3-8B-Q4_K_M.gguf', engine: 'llama_cpp' });
+  S.current = { repo: REPO, file: 'Qwen3-8B-Q4_K_M.gguf', engine: 'llama_cpp', revision: 'main' };
+  globalThis.location.hash = '#/models/downloaded';
+  await assets.actions['asset-use'](button({ id: ROW.id }));
+  const dlg = dialog('dlg-file');
+  assert.equal(dlg.open, true, 'the row has two model files, so the picker opens');
+  assert.match(dlg.innerHTML, /class="row sel"[^>]*data-file="Qwen3-8B-Q4_K_M\.gguf"/, 'the running file is the one selected');
+  await assets.actions['fp-go']();
+  assert.ok(!calls.some(([c]) => c === 'instance_switch'), 'the running file is not switched');
+  assert.equal(dlg.open, false, 'the picker closed');
+  assert.equal(location.hash, '#/workspace', 'the running file lands on the Studio');
+  // another file of the same row is a real switch
+  calls.length = 0;
+  globalThis.location.hash = '#/models/downloaded';
+  await assets.actions['asset-use'](button({ id: ROW.id }));
+  assets.actions['fp-file'](button({ file: 'Qwen3-8B-Q8_0.gguf' }));
+  await assets.actions['fp-go']();
+  const sw = calls.find(([c]) => c === 'instance_switch');
+  assert.ok(sw, `another file of the running family switches: ${JSON.stringify(calls.map((c) => c[0]))}`);
+  assert.equal(sw[1].file, 'Qwen3-8B-Q8_0.gguf');
+});
+
+test('the same file on another engine is still a switch', async () => {
+  setup({ state: 'running', repo: REPO, name: 'Qwen3-8B', file: 'Qwen3-8B-Q8_0.gguf', engine: 'polystrata' });
+  S.current = { repo: REPO, file: 'Qwen3-8B-Q8_0.gguf', engine: 'llama_cpp', revision: 'main' };
+  S.library[0].files = S.library[0].files.filter((f) => f.name !== 'Qwen3-8B-Q4_K_M.gguf');
+  await assets.actions['asset-use'](button({ id: ROW.id }));
+  const sw = calls.find(([c]) => c === 'instance_switch');
+  assert.ok(sw, 'a different engine stops the running one and starts the file on the chosen engine');
+  assert.equal(sw[1].engine, 'llama_cpp');
+});
+
+test('a dismissed picker is not redrawn by a late instance event', async () => {
+  setup();
+  await assets.actions['asset-use'](button({ id: ROW.id }));
+  const dlg = dialog('dlg-file');
+  assert.equal(dlg.open, true, 'the picker opened');
+  assets.actions['fp-close']();
+  assert.equal(dlg.open, false, 'Cancel closes it');
+  assets.update('instance');
+  assert.equal(dlg.open, false, 'an instance event arriving while the close animates does not reopen it');
+});
+
 test('the saved file of a row wins when the picker opens again', async () => {
   setup();
   S.settings.library_files = { [ROW.id]: 'Qwen3-8B-Q8_0.gguf' };
