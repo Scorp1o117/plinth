@@ -81,16 +81,12 @@ async fn clients_of(app: &Arc<App>) -> Value {
     }
 }
 
-/// Whether any build of `engine` is installed in `lib`. llama.cpp builds are listed by
-/// [`plinth_engines::llama_cpp::builds::installed`]; the generic
-/// [`plinth_engines::engine_build::installed_builds`] covers the other engines and is always
-/// empty for llama.cpp, so asking it there reported an installed llama.cpp as missing.
+/// Whether any build of `engine` is installed in `lib`. One list for every engine: `engine_build::installed_builds`
+/// asks llama.cpp for its own builds, because the release record its installer writes is not the multi-part one the
+/// other engines use. This used to dispatch here instead, and before that asked the generic list for every engine and
+/// reported an installed llama.cpp as missing (issue #179).
 fn engine_installed(lib: &plinth_engines::library::Library, engine: EngineId) -> bool {
-    if engine == EngineId::LlamaCpp {
-        !plinth_engines::llama_cpp::builds::installed(lib).is_empty()
-    } else {
-        !plinth_engines::engine_build::installed_builds(lib, engine).is_empty()
-    }
+    !plinth_engines::engine_build::installed_builds(lib, engine).is_empty()
 }
 
 /// The program settings the `/admin` page shows read-only: no key, token or password is ever part of it.
@@ -1048,9 +1044,13 @@ mod tests {
         let lib = plinth_engines::library::Library::new(d.path());
         assert!(!engine_installed(&lib, EngineId::LlamaCpp), "nothing installed yet");
         fake_llama_build(&lib);
-        // regression (issue #179): the generic installed_builds is empty for llama.cpp, so the
-        // /admin page and `status --json` said installed:false for a build that is there
-        assert!(plinth_engines::engine_build::installed_builds(&lib, EngineId::LlamaCpp).is_empty(), "the generic list never holds llama.cpp");
+        // regression (issue #179): the list that says whether an engine is installed has to name a llama.cpp build too;
+        // asking the generic reader alone said installed:false for a build that is there, and `instance create` said no_build
+        assert_eq!(
+            plinth_engines::engine_build::installed_builds(&lib, EngineId::LlamaCpp).len(),
+            1,
+            "one list for every engine, llama.cpp included"
+        );
         assert!(engine_installed(&lib, EngineId::LlamaCpp));
         for e in [EngineId::Strata, EngineId::Polystrata, EngineId::Basalt] {
             assert!(!engine_installed(&lib, e), "{e} has no build in this library");

@@ -123,20 +123,16 @@ impl Rig {
         let model = lib.join("models").join("owner").join("repo").join("rev").join("model.gguf");
         std::fs::create_dir_all(model.parent().unwrap()).unwrap();
         std::fs::write(&model, b"GGUF").unwrap();
-        // an installed build, as `plinth engine import` leaves one: engine.json + the program
-        let build = lib.join("engines").join("llama_cpp").join("b1-cpu");
-        std::fs::create_dir_all(&build).unwrap();
-        std::fs::write(build.join("llama-server.exe"), b"not a program").unwrap();
-        std::fs::write(
-            build.join("engine.json"),
-            json!({
-                "engine": "llama_cpp", "version": "b1", "backend": "cpu", "commit": null, "mode": "downloaded",
-                "server_exe": "llama-server.exe", "bin_dir": "", "components": {},
-                "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
-            })
-            .to_string(),
-        )
-        .unwrap();
+        // an installed llama.cpp build, made the way `plinth engine import` makes one: a source folder is hashed and
+        // hardlinked into the library and the record is written by the engine's own writer. Never by hand: this fixture
+        // used to invent a record no install leaves, which is how `create` came to refuse a real library (the create
+        // tests below now fail on such a record, `created["build"]` being the build's own folder name).
+        let source = tmp.path().join("found-builds").join("b1000-cpu");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join(plinth_engines::llama_cpp::builds::server_exe_name()), b"not a program").unwrap();
+        let found = plinth_engines::llama_cpp::builds::detect_static(&source, "a folder this test made").expect("the source folder holds a build");
+        plinth_engines::llama_cpp::builds::import(&library, &found, &plinth_engines::NoProgress).expect("the library takes the build");
+        assert!(lib.join("engines").join("llama_cpp").join("b1000-cpu").is_dir(), "the build is in the library");
         let data = tmp.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
         let port = free_port();
@@ -321,7 +317,7 @@ fn create_list_start_route_stop_remove_through_the_gateway() {
     assert_eq!(created["schema"], 1);
     assert_eq!((created["alias"].as_str(), created["state"].as_str()), (Some("coder"), Some("stopped")), "{created}");
     assert_eq!(created["engine"], "llama_cpp", "{created}");
-    assert_eq!(created["build"], "b1-cpu", "{created}");
+    assert_eq!(created["build"], "b1000-cpu", "{created}");
     assert_eq!(created["model"], "owner/repo/rev/model.gguf", "{created}");
     assert_eq!(created["model_alias"], "coder-1.7B", "{created}");
     assert_eq!(created["created"], true, "{created}");
@@ -474,7 +470,7 @@ fn with_no_gateway_the_commands_work_on_the_store_and_say_nothing_is_running() {
     // show reads the file
     let shown = instance(&rig, &["show", "coder"]);
     assert_eq!(shown.code, 0, "{}{}", shown.stdout, shown.stderr);
-    assert_eq!(shown.json()["build"], "b1-cpu", "{}", shown.stdout);
+    assert_eq!(shown.json()["build"], "b1000-cpu", "{}", shown.stdout);
 
     // start/stop/restart: nothing is running, and they say so
     for verb in ["start", "stop", "restart"] {
