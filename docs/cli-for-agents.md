@@ -100,6 +100,15 @@ operating system reports it as already in use). Pass
 
 The table is also in `plinth --help`. Numbers are never reused for two meanings.
 
+`plinth instance …` (`docs/instances-v1.md` §7) uses the same numbers, so a script reads the category: **0** done
+(including "already running"), **1** the start failed (the launch answered `Failed`, the engine crashed, the port's
+owner could not be proven, the gateway could not be asked), **2** a check refused before anything started
+(`instance_invalid`, `instance_alias_conflict`, `instance_unreadable`, no installed build of the engine), **3** no such
+alias or nothing answers at the gateway, **4** the alias is running/starting and the operation needs it stopped
+(`instance_running`, `instance_busy`, `instance_stopping`), **5** Ctrl+C while waiting, **64** a bad flag or value. A
+start that is `Blocked` by the engine's own contract is 2 — the alias was never started and the reason is what a person
+reads; `Failed` is 1 and carries the engine's text verbatim.
+
 **Changes from the earlier CLI** (scripts that checked the old numbers must follow):
 
 | Case | Before | Now |
@@ -170,6 +179,13 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `models auto-load / vision / profile save,delete,default` | `{model,...}` | the model's settings file (KBs) | no | |
 | `models projectors`, `models profile list` | `{projectors:[...]}`, `{model,profiles,...}` | nothing | no | |
 | `models fit M` (before) | `{report,profile,fits,engine,engine_order}` | nothing | no | exit 0 fits, 2 does not |
+| `instance list` | `{instances:[{alias,model_alias,state,port,pid,engine,build,model,model_sha256,since,run_dir,queue,last_exit,error,notes}]}` | nothing | no | the files under `<library>/instances` merged with what a gateway reports; without one every row is `state:"stopped"`, and a file that cannot be read is a row with `state:"unknown"` and `error` |
+| `instance show ALIAS` | one row of that shape, plus `ready_ms` | nothing | no | exit 3 when no record declares the alias |
+| `instance create ALIAS --model ID [--engine E] [--preset P] [--context N] [--devices D] [--extra-arg A]… [--autoload allow\|deny] [--model-alias NAME] [--keep-warm]`, or `--definition FILE` | the created row, plus `created`,`written_by` (`gateway`\|`cli`) | through a running gateway (it answers only after its routing map names the alias); with none, `<library>/instances/<alias>.json` | hashes nothing (a start fills the SHA-256 in) | never starts anything. Exit 2 for a taken alias or `model_alias` (`instance_alias_conflict`, the same words as the route), an invalid record, or an engine with no installed build; 3 for a model the library does not hold |
+| `instance remove ALIAS [--yes]` | `{alias,removed,written_by}` | deletes the record (gateway, else the file) | no | exit 4 `instance_running`: Plinth never stops an instance to delete it; 3 no such alias. `--yes` is accepted for scripts; it never asks |
+| `instance start\|stop\|restart ALIAS [--wait-secs N]` | the row, plus `ready_ms` and `operation`; a restart also carries `stop` and `start` | nothing (the gateway owns the run folders) | waits for the publish gate (`start`, `restart`) or the cleanup (`stop`) | exit 3 nothing answers at the gateway (it says so plainly: the gateway process owns the instances), 1 the start failed, 2 a check refused, 5 cancelled |
+| `instance logs ALIAS [--lines N]` | `{alias,lines,run_dir,tail,source}` (`source` `gateway` or `disk`) | nothing | no | with a gateway: the current run's tail, read by the gateway; without one: the record's `last_run.run_dir` on disk and a note that nothing is running |
+| `instance migrate [--no-hash]` | `{created,alias,state,backup_dir,notes,reason,written_by}` | `instances/default.json` and, first, the copies in `instances/backup-<stamp>/` | hashes the model once unless `--no-hash` | idempotent (the presence of `default.json` is the whole test); nothing to migrate is exit 0 with `reason` set |
 | `models mtp-check [M] [--hash]` | `{models:[{path,state,...}]}` | nothing; `--hash` reads a candidate once and records its SHA-256 | a 12.9-40.5 GB read with `--hash` (the pinned tiers' shards), otherwise seconds | `state`: `old`, `up_to_date`, `unknown` (no digest yet) or `not_ours`; the pinned table holds the 11 verified tiers (9 UD, 2 GSQ-RCO, pinned to their repository HEADs); without `M` it searches the library's model folders, including a model imported from another volume (its folder holds the manifest and `plinth.import.json`, its bytes stay where the user keeps them, and `path` is that file) |
 | `models mtp-upgrade M [--in-place]` | `{dry_run,plan}` | nothing (the plan); with `--yes` the patch download and the patched shard | minutes | downloads the patch (charged to `PLINTH_MAX_NEW_BYTES`), verifies it and the result, and replaces the shard atomically (or patches in place with a journal; `--in-place` is refused for a file with more than one hard link - a model linked to the content store - which may only take the safe route; the upgrade holds the model's lock file - named after the file's volume and file number, in the user's local app-data `Plinth\locks`, so the same file through another library still has one lock; a lock file nobody holds is removed by the sweep on the next start, and a held one is never touched - and a model that is loading or running refuses it and it refuses a start, in this CLI and in the app); without `--yes` nothing is written |
 | `autoload show / set` | `{timeout_secs,idle_unload_minutes,allow_remote}` | `autoload.json` (KBs) | no | |
@@ -189,6 +205,22 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 
 Each recipe uses `--json`; read the exit code first. The example paths are Windows (`D:\Plinth`); on Linux the same
 flags take a `/`-style folder, for example `--library ~/Plinth`.
+
+**Instances: several models on one gateway (0.1.9).**
+
+    plinth instance create coder --model Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf --json   # a definition; starts nothing
+    plinth instance list --json                       # "stopped" until something starts it
+    plinth instance start coder --json                 # through the gateway, which owns the processes
+    curl -s localhost:17870/v1/chat/completions -H 'Content-Type: application/json' \
+      -d '{"model":"coder","messages":[{"role":"user","content":"hi"}]}'
+    plinth instance stop coder --json
+    plinth instance remove coder --json                # a running one is refused (exit 4): stop it first
+
+While a gateway answers, `create`, `remove` and `migrate` are commands to it and return only after it has rebuilt its
+routing map (`docs/instances-v1.md` §4.1), so a request naming the new id issued afterwards is routed, never
+`model_not_found`. With no gateway they write the files under `<library>/instances` and say that nothing routes until
+the next gateway start; `start`, `stop`, `restart` then answer "nothing is running" (exit 3) instead of starting an
+engine themselves, and `logs` reads the last run's folder.
 
 **Probe this PC.**
 

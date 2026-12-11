@@ -43,6 +43,9 @@ alone does not close the app and says so. With no `--library` and no `PLINTH_LIB
     # "chat_template_kwargs":{"enable_thinking":false}; Anthropic /v1/messages: "thinking":{"type":"disabled"})
     plinth bench run --json                                       # about a minute, needs the running gateway
     plinth metrics live --count 3 --json
+    plinth instance create coder --model OWNER/REPO/REV/FILE.gguf --library LIB --json   # a definition; starts nothing
+    plinth instance start coder --json                            # through the gateway, which owns the processes
+    plinth instance stop coder --json                             # then `instance remove coder`
     plinth status --json                                          # exit 3 when nothing runs
     plinth stop --json                                            # shuts the gateway and its engine down
 

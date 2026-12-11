@@ -226,12 +226,19 @@ pub fn exit_for(code: Code) -> u8 {
     use Code::*;
     match code {
         HubNotFound | BlobMissing | NoBuild | ShardMissing | NotRunning | NoModelRunning | NoBenchRunning | ModelNotFound | ProfileNotFound | MmprojNotFound | DraftNotFound => exit::MISSING,
+        // instances (docs/instances-v1.md section 7): no such alias, and an instance that is not running, are "not there"
+        InstanceUnknown | InstanceNotRunning => exit::MISSING,
         AlreadyRunning | AnotherModelRunning | AnotherModelLoading | AlreadyLoading | EngineUpdateNeedsStop | EngineUpdateBusy | LibRemoveRunning => exit::BUSY,
+        // an instance is running/starting and the operation needs it stopped, or a queue is full
+        InstanceRunning | InstanceBusy | InstanceStopping => exit::BUSY,
         StepCancelled | DownloadCancelled => exit::CANCELLED,
         CorruptBlob | CoreHashMismatch | EngineHashMismatch | DownloadHashMismatch | DownloadSizeMismatch | BudgetExceeded | DiskFull => exit::CHECK_FAILED,
+        // a check refused before anything started: the definition is not usable, or the alias is claimed twice
+        InstanceUnreadable | InstanceInvalid | InstanceAliasConflict => exit::CHECK_FAILED,
         _ => exit::ERROR,
     }
 }
+
 
 /// The message code, the exit code and the English message of an error. The first error in the chain that
 /// carries a code decides; an error that carries none (a plain message from the CLI) is `invalid_request`.
