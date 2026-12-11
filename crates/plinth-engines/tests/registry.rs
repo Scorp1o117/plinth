@@ -103,6 +103,11 @@ fn definition(alias: &str, model_alias: Option<&str>) -> Instance {
 
 fn registry(dir: &Path, ports: Arc<PortRegistry>) -> InstanceRegistry {
     let lib = Library::new(dir.join("lib"));
+    // The model the definitions name (`owner/repo/rev/model.gguf`): section 1.3 resolves every
+    // start's identity from it, so a library without it starts nothing.
+    let model = lib.root().join("models/owner/repo/rev/model.gguf");
+    std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+    std::fs::write(&model, b"GGUF").unwrap();
     let store = InstanceStore::new(&lib);
     // Two definitions on disk before the registry opens: it must load both (stopped).
     for def in [
@@ -112,6 +117,25 @@ fn registry(dir: &Path, ports: Arc<PortRegistry>) -> InstanceRegistry {
         store.put(&def).expect("a valid definition");
     }
     InstanceRegistry::new(store, ports)
+}
+
+async fn start_alias_with<'a>(
+    reg: &InstanceRegistry,
+    engine: &Arc<dyn Engine>,
+    prepared: &Prepared,
+    dir: &Path,
+    alias: &str,
+) -> plinth_engines::runner::RunnerOutcome {
+    let args = InstanceStart {
+        engine: engine.clone(),
+        prepared,
+        preset: &preset(),
+        hw: &hardware(),
+        locks: model_locks(dir, alias),
+        ready_timeout: Some(Duration::from_secs(20)),
+        poll_interval: Some(Duration::from_millis(25)),
+    };
+    reg.start(alias, args).await.expect("the start publishes")
 }
 
 async fn start_alias(
@@ -438,4 +462,126 @@ async fn a_definition_for_a_new_alias_appears_on_refresh() {
     );
     assert!(reg.runner_handle("scribe").await.is_some());
     let _ = QueueParams::default();
+}
+
+// ---------------------------------------------------------------------------------------------
+// The model reference is a hash, not a path (docs/instances-v1.md section 1.3): a start resolves
+// the record's `model.sha256` to a file and refuses, before anything starts, when the content is
+// not that hash. Fake engine only: no GPU, no model.
+// ---------------------------------------------------------------------------------------------
+
+fn sha256_of(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// A library with the model every definition here names, written from `bytes`.
+fn library_with_model(dir: &Path, bytes: &[u8]) -> Library {
+    let lib = Library::new(dir.join("lib"));
+    let model = lib.root().join("models/owner/repo/rev/model.gguf");
+    std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+    std::fs::write(&model, bytes).unwrap();
+    lib
+}
+
+fn fake_engine() -> Arc<dyn Engine> {
+    Arc::new(FakeEngine::with_config(helper(), FakeConfig::default()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_whose_content_is_not_the_recorded_hash_is_a_structural_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = library_with_model(dir.path(), b"GGUF");
+    let store = InstanceStore::new(&lib);
+    let mut def = definition("default", Some("Qwen3-0.6B-Q8_0"));
+    let wrong = "0".repeat(64);
+    def.model.sha256 = Some(wrong.clone());
+    store.put(&def).expect("a valid definition");
+    let reg = InstanceRegistry::new(store.clone(), Arc::new(PortRegistry::new()));
+    let before = std::fs::read(store.path("default").unwrap()).unwrap();
+
+    let engine = fake_engine();
+    let concrete = FakeEngine::new(helper());
+    let prepared = prepared_for(&concrete, dir.path(), "default");
+    let hw = hardware();
+    let preset = preset();
+    let args = InstanceStart {
+        engine: engine.clone(),
+        prepared: &prepared,
+        preset: &preset,
+        hw: &hw,
+        locks: model_locks(dir.path(), "default"),
+        ready_timeout: Some(Duration::from_secs(20)),
+        poll_interval: Some(Duration::from_millis(25)),
+    };
+    let e = reg.start("default", args).await.expect_err("the start must be refused");
+    assert_eq!(e.status, 422, "{e:?}");
+    assert_eq!(e.code, "instance_model_mismatch", "{e:?}");
+    // Both digests are shown, so a person can see which file changed.
+    assert_eq!(e.params["expected"], serde_json::json!(wrong), "{e:?}");
+    assert_eq!(e.params["found"], serde_json::json!(sha256_of(b"GGUF")), "{e:?}");
+    assert!(e.message.contains(&wrong), "expected in the sentence: {}", e.message);
+    assert!(e.message.contains("rev/model.gguf"), "the file is named: {}", e.message);
+
+    // Nothing was started: no published route, no child, the state is the one it was.
+    let view = reg.get("default").await.expect("the entry").view;
+    assert_eq!(view.state, RunnerState::Stopped, "{view:?}");
+    assert!(!view.is_published());
+    assert!(view.pid.is_none());
+    assert!(reg.published_port("default").await.is_none());
+    // Nothing was rewritten: the record is byte for byte what it was, and the hash is not "repaired".
+    assert_eq!(std::fs::read(store.path("default").unwrap()).unwrap(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_without_a_hash_is_hashed_once_written_back_and_enforced_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = library_with_model(dir.path(), b"GGUF");
+    let store = InstanceStore::new(&lib);
+    store.put(&definition("default", Some("Qwen3-0.6B-Q8_0"))).expect("a valid definition");
+    let reg = InstanceRegistry::new(store.clone(), Arc::new(PortRegistry::new()));
+
+    let engine = fake_engine();
+    let concrete = FakeEngine::new(helper());
+    let prepared = prepared_for(&concrete, dir.path(), "default");
+    // The first start hashes the file it resolves and writes that hash into the record (section
+    // 1.3's one exception), because the migration was asked for `--no-hash`.
+    start_alias_with(&reg, &engine, &prepared, dir.path(), "default").await;
+    let stored = store.get("default").unwrap();
+    assert_eq!(stored.model.sha256.as_deref(), Some(sha256_of(b"GGUF").as_str()), "the first hash is written back");
+
+    // The digest record is the marker of a hashing pass: a second start must not rewrite it.
+    let record_path = plinth_engines::model_digest::cache_path(&lib);
+    let record_before = std::fs::read(&record_path).expect("the first start recorded the digest");
+    let _ = reg.stop("default").await.expect("stop");
+    start_alias_with(&reg, &engine, &prepared, dir.path(), "default").await;
+    let record_after = std::fs::read(&record_path).unwrap();
+    assert_eq!(record_before, record_after, "the second start hashed the file again");
+    assert_eq!(
+        reg.get("default").await.unwrap().definition.model.sha256.as_deref(),
+        Some(sha256_of(b"GGUF").as_str()),
+        "the record still carries the hash it was given"
+    );
+
+    // From then on the rule applies with no exception: a replaced file is a mismatch, not a new model.
+    let _ = reg.stop("default").await.expect("stop");
+    let model = lib.root().join("models/owner/repo/rev/model.gguf");
+    std::fs::write(&model, b"OTHER").unwrap();
+    let hw = hardware();
+    let preset = preset();
+    let args = InstanceStart {
+        engine: engine.clone(),
+        prepared: &prepared,
+        preset: &preset,
+        hw: &hw,
+        locks: model_locks(dir.path(), "default"),
+        ready_timeout: Some(Duration::from_secs(20)),
+        poll_interval: Some(Duration::from_millis(25)),
+    };
+    let e = reg.start("default", args).await.expect_err("the replaced file must be refused");
+    assert_eq!(e.code, "instance_model_mismatch", "{e:?}");
+    assert_eq!(e.params["expected"], serde_json::json!(sha256_of(b"GGUF")), "{e:?}");
+    assert_eq!(e.params["found"], serde_json::json!(sha256_of(b"OTHER")), "{e:?}");
+    let stored = store.get("default").unwrap();
+    assert_eq!(stored.model.sha256.as_deref(), Some(sha256_of(b"GGUF").as_str()), "the record is never repaired to the new file");
 }

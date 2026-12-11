@@ -227,6 +227,10 @@ codes! {
     InstanceStopping = "instance_stopping" ["alias"] Text;
     InstanceBusy = "instance_busy" ["alias"] Text;
     InstanceRunning = "instance_running" ["alias", "state"] Text;
+    // ---- the model reference is a hash, not a path (docs/instances-v1.md section 1.3): the file a
+    // definition resolves does not hold the content its `model.sha256` records, so nothing is started
+    // and nothing is rewritten. Both digests are shown, so a person can see which file changed.
+    InstanceModelMismatch = "instance_model_mismatch" ["path", "expected", "found"] Text;
     MmprojNotFound = "mmproj_not_found" ["detail"] Text;
     ProfileNotFound = "profile_not_found" ["name"] Text;
     DraftNotFound = "draft_not_found" ["detail"] Text;

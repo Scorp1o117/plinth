@@ -672,6 +672,11 @@ impl crate::instances::InstanceLauncher for HostManager {
 /// `model.library_id` names, the adapter for its engine, this PC's hardware, and the model's own
 /// locks. A record that cannot be prepared is refused before any child process exists.
 ///
+/// Which file the engine is given is decided by section 1.3's identity, never by the id alone: the
+/// content store's blob for the recorded `model.sha256`, else the library file checked against the
+/// digest record, else one hashing pass. A file whose content is not the recorded hash is the
+/// structural block `instance_model_mismatch` and is answered here, before any child process.
+///
 /// The registry's runner speaks the engine contract; this release has one bridge over the existing
 /// adapters (llama.cpp, `llama_cpp::bridge`), so an instance of another engine is refused with
 /// `engine_unavailable` rather than started through a second, older path.
@@ -680,7 +685,7 @@ fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<cra
     if !def.engine.has_build_selected() {
         return Err(ManageError::new(400, Code::InstanceInvalid, format!("instance {:?} names no installed {} build yet; select one before starting it", def.alias, engine_id.label())).with("alias", def.alias.clone()).with("engine", engine_id.as_str()));
     }
-    let path = resolve_model(&inner.library, &def.model.library_id)?;
+    let path = crate::instances::model::resolve(&inner.library, &def.model, &NoProgress)?.path;
     let options = instance_options(def)?;
     let adapter = (inner.factory)(engine_id).map_err(|e| ManageError::new(400, Code::EngineUnavailable, plain(&e)))?;
     let hw = match inner.hw_override.lock().unwrap_or_else(|p| p.into_inner()).clone() {

@@ -756,6 +756,10 @@ impl Entry {
                         });
                         q.fail_all(QueueRefusal::Failed(line));
                     }
+                    // A start lifts the wall a previous stop put up: requests that arrive while the
+                    // instance is `starting` queue behind that start (section 4.4), they are not
+                    // answered with the state of the launch that ended before it.
+                    Ok(RunnerEvent::Starting { .. }) => q.reset(),
                     Ok(RunnerEvent::Running { .. }) => q.reset(),
                     Ok(RunnerEvent::Stopped { .. }) => q.fail_all(QueueRefusal::Stopping),
                     Ok(_) => {}
@@ -1005,6 +1009,15 @@ impl InstanceRegistry {
     /// not held across the launch. On success the engine value and spec are kept for `stop`,
     /// the queue's wall is lifted, and the definition's diagnostics (`port`, `last_run`) are
     /// written back best-effort. On failure the queue is failed fast with the engine's words.
+    ///
+    /// **Before anything is started**, section 1.3's identity check runs: the record's
+    /// `model.sha256` decides which file this instance may run (the store blob, else the library
+    /// file checked against the digest record, else one hashing pass). A file whose content is not
+    /// that hash is the structural block `instance_model_mismatch`, shown with both digests
+    /// (section 9, invariant 5) — nothing is started and nothing is rewritten. A record written
+    /// with `--no-hash` (`model.sha256: null`) has its first hash written back here, under the
+    /// store's write lock, and is enforced from then on. The hashing pass is off the async
+    /// threads: a 30 GB file is read on a blocking thread, never on a worker that answers requests.
     pub async fn start(
         &self,
         alias: &str,
@@ -1018,7 +1031,20 @@ impl InstanceRegistry {
             )
             .with("alias", alias.to_string()));
         };
-        let definition = entry.definition();
+        let mut definition = entry.definition();
+        // Section 1.3 before anything else: which file may this instance run, and is its content
+        // the recorded hash? A mismatch is answered here, with both digests, and nothing starts.
+        let identity = self.model_identity(&definition).await?;
+        if identity.needs_record {
+            // The one exception of section 1.3: a `--no-hash` record gets the hash of the file it
+            // resolved, written into the record under the store's write lock. From then on a
+            // replaced file is a mismatch, not a new model.
+            definition.model.sha256 = Some(identity.sha256.clone());
+            self.inner.store.put(&definition)?;
+            let stored = self.inner.store.get(&definition.alias)?;
+            entry.set_definition(stored.clone());
+            definition = stored;
+        }
         let engine: &dyn Engine = &*args.engine;
         let mut req = LaunchRequest::new(
             engine,
@@ -1256,6 +1282,29 @@ impl InstanceRegistry {
             version,
         ));
         *self.inner.map.write().await = map;
+    }
+
+    /// Section 1.3's model identity for one definition, resolved off the async threads (a first
+    /// hash reads the whole file). The refusals keep their own code and parameters: `model_not_found`
+    /// for a model the library does not hold, `422 instance_model_mismatch` with both digests for a
+    /// file whose content is not the recorded hash.
+    async fn model_identity(
+        &self,
+        definition: &Instance,
+    ) -> Result<crate::instances::ModelIdentity, ManageError> {
+        let library = self.inner.library.clone();
+        let model = definition.model.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::instances::model::resolve(&library, &model, &crate::adapter::NoProgress)
+        })
+        .await
+        .map_err(|e| {
+            mem_err(
+                500,
+                Code::Internal,
+                format!("the model of instance {:?} could not be resolved: {e}", definition.alias),
+            )
+        })?
     }
 
     /// Best-effort diagnostics write-back after a publish (section 1.2): the port and the run

@@ -115,6 +115,11 @@ async fn rig(defs: &[Instance]) -> Rig {
     plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::new(dir.path().join("lib"));
+    // The model every definition here names (`owner/repo/rev/model.gguf`): section 1.3 resolves a
+    // start's identity from it, so a library without it would start nothing.
+    let model = lib.root().join("models/owner/repo/rev/model.gguf");
+    std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+    std::fs::write(&model, b"GGUF").unwrap();
     let store = InstanceStore::new(&lib);
     for d in defs {
         store.put(d).expect("a valid definition");

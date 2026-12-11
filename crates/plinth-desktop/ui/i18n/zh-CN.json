@@ -1042,6 +1042,7 @@
   "msg.invalid_model_settings": "这个模型的设置不对：{detail}",
   "msg.instance_alias_conflict": "名字 {alias} 已被实例 {other} 使用，请换一个名字",
   "msg.instance_invalid": "这个实例定义不对：{detail}",
+  "msg.instance_model_mismatch": "模型文件 {path} 的内容不是这个实例记录的模型：实际内容是 {found}，实例记录的是 {expected}。没有启动任何东西，文件也没有被改写",
   "msg.instance_migration_skipped": "没有迁移任何内容：{detail}",
   "msg.instance_busy": "实例 {alias} 正忙，队列已满；几秒后再试",
   "msg.instance_failed": "实例 {alias} 启动失败：{detail}",

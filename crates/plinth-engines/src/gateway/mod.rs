@@ -56,16 +56,19 @@ use crate::error::{Error, Result};
 use crate::instances::registry::{
     IdResolution, InstanceRegistry, QueuePermit, QueueRefusal, RegistryInstance, RouteOutcome, RoutingMap,
 };
-use crate::instances::{Instance, InstanceLauncher};
+use crate::instances::{AutoLoad, Instance, InstanceLauncher};
 use crate::library::utc_iso;
 use crate::manage::{Management, ManageError};
-use crate::runner::RunnerState;
+use crate::runner::{InstanceView, RunnerEvent, RunnerState};
 use crate::metrics::usage::{self, UsageTap};
 use crate::metrics::{self, InFlight, MetricsService, RequestRecord, RequestResult};
 use crate::thinking;
 use crate::types::EngineId;
 
 pub const DEFAULT_ADDR: &str = "127.0.0.1:17870";
+/// The instance the 0.1.7 routes drive (section 6.4): `/plinth/v1/models/load` and
+/// `/plinth/v1/stop` mean the migrated instance, and nothing else.
+const DEFAULT_ALIAS: &str = "default";
 /// Largest body of a management request (a model name and a few settings).
 const MAX_MANAGEMENT_BODY: usize = 64 << 10;
 
@@ -75,6 +78,29 @@ pub enum MessagesMode {
     Auto,
     /// Always translate to chat completions (used to test the translation on a native engine).
     Translate,
+}
+
+/// The gateway-side auto-load values (`docs/instances-v1.md` sections 5.3 and 6.2): who may start an
+/// instance from a request, and how long one request waits for it.
+///
+/// The values live in the data folder's `settings.json` under `gateway`, and are resolved as the
+/// new key, else the library's `autoload.json`, else the 0.1.7 default — [`crate::instances::attach`]
+/// does that resolution and hands the answer to [`Gateway::set_auto_load`]. A gateway built without
+/// one has exactly 0.1.7's behaviour: no remote start (`allow_remote` false), and a request waits
+/// 120 seconds (`timeout_secs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatewayAutoLoad {
+    /// A request from another device may start an instance. Both this and the instance's own
+    /// `auto_load: allow` must agree, as `remote_allowed` does in 0.1.7's auto-load.
+    pub remote: bool,
+    /// How long a request waits for the instance it started to become ready, in seconds.
+    pub wait_secs: u64,
+}
+
+impl Default for GatewayAutoLoad {
+    fn default() -> Self {
+        Self { remote: false, wait_secs: crate::autoload::AutoLoadConfig::default().timeout_secs }
+    }
 }
 
 #[derive(Clone)]
@@ -241,6 +267,21 @@ struct GwState {
     /// `start`/`restart` routes answer "not available in this mode"; routing, listing, `stop` and
     /// `logs` need no launcher.
     launcher: RwLock<Option<Arc<dyn InstanceLauncher>>>,
+    /// Who may start an instance from a request, and how long that request waits (sections 5.3,
+    /// 6.2); see [`GatewayAutoLoad`].
+    auto_load: RwLock<GatewayAutoLoad>,
+    /// One start in progress per alias (section 5.3's single flight): the request that first named
+    /// a stopped instance starts it in a detached task, and every request that arrives while it
+    /// starts waits on the same value instead of starting a second one.
+    start_flights: Mutex<HashMap<String, StartFlight>>,
+}
+
+/// One instance start in progress, shared by the requests that named that alias while it ran
+/// (section 5.3). The value is `None` until the start finishes; `Err` is the refusal it ended with,
+/// verbatim, so every request that waited reads the same answer.
+#[derive(Clone)]
+struct StartFlight {
+    rx: tokio::sync::watch::Receiver<Option<std::result::Result<(), ManageError>>>,
 }
 
 /// One client address that has used the gateway.
@@ -283,6 +324,11 @@ impl GwState {
         e.requests += 1;
         e.last_seen = Instant::now();
         e.last_path = path.to_string();
+    }
+
+    /// The gateway-side auto-load values in force now (sections 5.3, 6.2).
+    fn auto_load(&self) -> GatewayAutoLoad {
+        *self.auto_load.read().unwrap()
     }
 
     fn push_line(&self, line: String) {
@@ -405,6 +451,8 @@ impl Gateway {
             registry: RwLock::new(None),
             native_messages: Mutex::new(HashMap::new()),
             launcher: RwLock::new(None),
+            auto_load: RwLock::new(GatewayAutoLoad::default()),
+            start_flights: Mutex::new(HashMap::new()),
         });
         let app = Router::new().fallback(handle).with_state(state.clone());
         let serving = spawn_serving(listener, app.clone())?;
@@ -636,6 +684,17 @@ impl Gateway {
     /// The launcher the host attached, if any.
     pub fn launcher(&self) -> Option<Arc<dyn InstanceLauncher>> {
         self.state.launcher.read().unwrap().clone()
+    }
+
+    /// The gateway-side auto-load values (sections 5.3, 6.2). Without one, 0.1.7's defaults apply:
+    /// a request from another device starts nothing, and a request waits 120 seconds.
+    pub fn set_auto_load(&self, cfg: GatewayAutoLoad) {
+        *self.state.auto_load.write().unwrap() = cfg;
+    }
+
+    /// The auto-load values this gateway answers by now.
+    pub fn auto_load(&self) -> GatewayAutoLoad {
+        *self.state.auto_load.read().unwrap()
     }
 
     /// Requests in flight and the time since the last one. The idle unload of an auto-loaded model reads this.
@@ -1344,7 +1403,7 @@ async fn route(
     // path below runs unchanged.
     let registry = { st.registry.read().unwrap().clone() };
     if let Some(reg) = &registry {
-        return route_instances(st, reg.clone(), g, method, path, query, headers, body, max_body).await;
+        return route_instances(st, reg.clone(), g, method, path, query, headers, body, max_body, admitted).await;
     }
     let mut backend = st.backend.read().unwrap().clone();
     g.entry.backend_port = backend.as_ref().map(|b| b.port);
@@ -1576,6 +1635,7 @@ async fn route_instances(
     headers: &HeaderMap,
     body: Body,
     max_body: usize,
+    admitted: Option<security::Auth>,
 ) -> Response {
     // Section 4.1's visibility guard: an external definition edit is visible before the next
     // request that could use it (a stat-only check when nothing changed).
@@ -1706,27 +1766,77 @@ async fn route_instances(
     let Some(inst) = reg.get(&alias).await else {
         return err(&mut g, 404, Coded::new(Code::InstanceUnknown).with("alias", alias.as_str()), &format!("there is no instance called {alias:?}"), "instance_unknown");
     };
-    let view = inst.view.clone();
-    g.entry.backend_port = view.port;
-    // State answers come from the runner's live view, never a stale port (section 3): a request
-    // naming an instance that is not published is answered from its state, never forwarded. A
-    // `starting` instance is answered at once with `instance_starting` + `Retry-After` (section
-    // 4.4's third bullet) rather than queued behind its own start: nothing starts an instance on
-    // request in this slice (that is section 5.3's auto-load, which is not wired here), so there
-    // is no start for a waiter to join and no port to forward to yet.
+    g.entry.backend_port = inst.view.port;
+    // Section 5.3: a request may start the instance it named, but only when the definition
+    // authorises exactly that (`auto_load: allow`; `deny` never starts anything), and — for a
+    // request from another device — when the gateway's own switch agrees (`gateway.auto_load_remote`,
+    // which a management-authenticated request also satisfies). Nothing else starts an instance,
+    // and nothing here ever stops one (section 9, invariant 2).
+    let auto_load_ok = is_post_api
+        && inst.definition.auto_load == AutoLoad::Allow
+        && (!g.entry.remote || st.auto_load().remote || admitted.is_some_and(|a| a.is_management()));
+    let Some(q) = reg.queue_handle(&alias).await else {
+        return err(&mut g, 404, Coded::new(Code::InstanceUnknown).with("alias", alias.as_str()), &format!("there is no instance called {alias:?}"), "instance_unknown");
+    };
+    let mut pending: Option<QueuePermit> = None;
+    let mut view = inst.view.clone();
     if !view.is_published() {
-        let detail = view.last_exit_line.clone().unwrap_or_default();
-        let (status, code, msg, kind_str) = match view.state {
-            RunnerState::Stopped => (503, Coded::new(Code::InstanceNotRunning).with("alias", alias.as_str()), format!("instance {alias:?} is not running; start it first"), "instance_not_running"),
-            RunnerState::Stopping => (503, Coded::new(Code::InstanceStopping).with("alias", alias.as_str()), format!("instance {alias:?} is stopping; no new request is admitted to it"), "instance_stopping"),
-            RunnerState::Failed => (503, Coded::new(Code::InstanceFailed).with("alias", alias.as_str()).with("detail", detail.clone()), if detail.is_empty() { format!("instance {alias:?} failed") } else { format!("instance {alias:?} failed: {detail}") }, "instance_failed"),
-            RunnerState::Starting => (503, Coded::new(Code::InstanceStarting).with("alias", alias.as_str()), format!("instance {alias:?} is still starting; try again in a few seconds"), "instance_starting"),
-            RunnerState::Running => (503, Coded::new(Code::InstanceStarting).with("alias", alias.as_str()), format!("instance {alias:?} is still starting; try again in a few seconds"), "instance_starting"),
-        };
-        let mut r = err(&mut g, status, code, &msg, kind_str);
-        retry_after(&mut r, Some(crate::autoload::RETRY_AFTER_SECS));
-        return r;
+        // State answers come from the runner's live view, never a stale port (section 3).
+        match view.state {
+            RunnerState::Stopping => return state_answer(&alias, &view).answer(&mut g, messages),
+            RunnerState::Stopped | RunnerState::Failed => {
+                if !auto_load_ok {
+                    return state_answer(&alias, &view).answer(&mut g, messages);
+                }
+                // Section 5.3: the first request starts it (one flight per alias, never a second
+                // start) and waits up to `gateway.auto_load_wait_secs`; at the timeout the answer
+                // is `504 load_timeout` and the start goes on in the background (section 4.4).
+                match start_flight(st, &reg, &alias).await {
+                    Ok(()) => {}
+                    Err(StartWait::Waiting) => return load_timeout_answer(&alias, st.auto_load().wait_secs).answer(&mut g, messages),
+                    Err(StartWait::Refused(e)) => {
+                        let refusal = NotPublished { status: e.status, code: e.coded(), message: e.message.clone(), kind: e.code.clone(), retry_after: e.retry_after() };
+                        return refusal.answer(&mut g, messages);
+                    }
+                }
+                view = match current_view(&reg, &alias).await {
+                    Ok(v) => v,
+                    Err(r) => return r.answer(&mut g, messages),
+                };
+                if !view.is_published() {
+                    // A start that ended without publishing: its own state, in its own words.
+                    return state_answer(&alias, &view).answer(&mut g, messages);
+                }
+            }
+            RunnerState::Starting | RunnerState::Running => {
+                // Section 4.4: a request that arrives while the instance is `starting` queues
+                // behind that start instead of being answered `instance_starting` at once. It takes
+                // a queue place first — so a fifth waiter is still refused with `429 instance_busy`
+                // (section 5.1) — and holds it while the publish gate finishes; the queue's own
+                // `wait_secs` bounds the whole wait.
+                let deadline = Instant::now() + Duration::from_secs(inst.definition.queue.wait_secs.max(1));
+                let permit = match q.acquire().await {
+                    Ok(p) => p,
+                    Err(refusal) => return queue_refusal_answer(&reg, &alias, refusal).await.answer(&mut g, messages),
+                };
+                let left = deadline.saturating_duration_since(Instant::now());
+                if !wait_for_publish(&reg, &alias, left).await {
+                    drop(permit);
+                    return state_answer(&alias, &view).answer(&mut g, messages);
+                }
+                view = match current_view(&reg, &alias).await {
+                    Ok(v) => v,
+                    Err(r) => return r.answer(&mut g, messages),
+                };
+                if !view.is_published() {
+                    drop(permit);
+                    return state_answer(&alias, &view).answer(&mut g, messages);
+                }
+                pending = Some(permit);
+            }
+        }
     }
+    g.entry.backend_port = view.port;
     let port = view.port.expect("a published instance carries its port");
     let engine = Some(inst.definition.engine.id);
     g.entry.engine = engine;
@@ -1743,49 +1853,14 @@ async fn route_instances(
     };
 
     // Section 5's per-instance queue: admission is per alias, so a busy `default` never delays
-    // `coder`. The permit rides the streamed body to its end (see [`Guarded`]).
-    let Some(q) = reg.queue_handle(&alias).await else {
-        return err(&mut g, 404, Coded::new(Code::InstanceUnknown).with("alias", alias.as_str()), &format!("there is no instance called {alias:?}"), "instance_unknown");
-    };
-    let permit = match q.acquire().await {
-        Ok(p) => p,
-        Err(refusal) => {
-            // Section 5.2: the reason maps to one answer each.
-            match &refusal {
-                QueueRefusal::Stopping => {
-                    let mut r = err(&mut g, 503, Coded::new(Code::InstanceStopping).with("alias", alias.as_str()), &format!("instance {alias:?} is stopping; no new request is admitted to it"), "instance_stopping");
-                    retry_after(&mut r, Some(crate::autoload::RETRY_AFTER_SECS));
-                    return r;
-                }
-                QueueRefusal::Failed(line) => {
-                    let msg = if line.is_empty() { format!("instance {alias:?} failed") } else { format!("instance {alias:?} failed: {line}") };
-                    let mut r = err(&mut g, 503, Coded::new(Code::InstanceFailed).with("alias", alias.as_str()).with("detail", line.clone()), &msg, "instance_failed");
-                    retry_after(&mut r, Some(crate::autoload::RETRY_AFTER_SECS));
-                    return r;
-                }
-                QueueRefusal::Busy | QueueRefusal::WaitTimeout => {}
-            }
-            // A refusal that raced a stop or a crash is answered from the state the runner now
-            // reports (`instance_stopping`/`instance_failed`), not from the generic busy.
-            if let Some(now) = reg.get(&alias).await {
-                let v = &now.view;
-                if matches!(v.state, RunnerState::Stopping | RunnerState::Stopped) {
-                    let mut r = err(&mut g, 503, Coded::new(Code::InstanceStopping).with("alias", alias.as_str()), &format!("instance {alias:?} is stopping; no new request is admitted to it"), "instance_stopping");
-                    retry_after(&mut r, Some(crate::autoload::RETRY_AFTER_SECS));
-                    return r;
-                }
-                if v.state == RunnerState::Failed {
-                    let detail = v.last_exit_line.clone().unwrap_or_default();
-                    let msg = if detail.is_empty() { format!("instance {alias:?} failed") } else { format!("instance {alias:?} failed: {detail}") };
-                    let mut r = err(&mut g, 503, Coded::new(Code::InstanceFailed).with("alias", alias.as_str()).with("detail", detail), &msg, "instance_failed");
-                    retry_after(&mut r, Some(crate::autoload::RETRY_AFTER_SECS));
-                    return r;
-                }
-            }
-            let mut r = err(&mut g, 429, Coded::new(Code::InstanceBusy).with("alias", alias.as_str()), &format!("instance {alias:?} is busy and its queue is full; try again in a few seconds"), "instance_busy");
-            retry_after(&mut r, Some(crate::autoload::RETRY_AFTER_SECS));
-            return r;
-        }
+    // `coder`. The permit rides the streamed body to its end (see [`Guarded`]). A request that
+    // queued behind a start already holds its place.
+    let permit = match pending {
+        Some(p) => p,
+        None => match q.acquire().await {
+            Ok(p) => p,
+            Err(refusal) => return queue_refusal_answer(&reg, &alias, refusal).await.answer(&mut g, messages),
+        },
     };
     // A stop that landed while this request waited must not be forwarded to a dead port (the
     // queue's wall normally answers that first; this is the belt to its suspenders).
@@ -1816,6 +1891,179 @@ async fn route_instances(
         bytes
     };
     proxy_instance(st, g, &target, &method, &format!("{inner_path}{query}"), headers, fwd_body, messages, permit).await
+}
+
+/// One answer about an instance that has not published a route yet (sections 4.4, 5.2, 5.3),
+/// built without a response so the caller keeps the route's own error shape (OpenAI or Anthropic)
+/// and can add `Retry-After` where the design asks for it.
+struct NotPublished {
+    status: u16,
+    code: plinth_core::msg::Coded,
+    message: String,
+    kind: String,
+    retry_after: Option<u64>,
+}
+
+impl NotPublished {
+    fn answer(self, g: &mut LogGuard, messages: bool) -> Response {
+        let mut r = if messages {
+            anthropic_error(self.status, self.code, &self.message, g)
+        } else {
+            openai_error(self.status, self.code, &self.message, &self.kind, g)
+        };
+        retry_after(&mut r, self.retry_after);
+        r
+    }
+}
+
+/// A refusal with `Retry-After: 5`, the number every temporary refusal uses
+/// (`crate::autoload::RETRY_AFTER_SECS`).
+fn not_published(status: u16, code: plinth_core::msg::Coded, message: impl Into<String>, kind: &str) -> NotPublished {
+    NotPublished {
+        status,
+        code,
+        message: message.into(),
+        kind: kind.to_string(),
+        retry_after: Some(crate::autoload::RETRY_AFTER_SECS),
+    }
+}
+
+/// `504 load_timeout` for a start that outlived the gateway's own wait (sections 4.4, 5.3): the
+/// start is still running in the background, and the next request finds the instance ready.
+fn load_timeout_answer(alias: &str, wait_secs: u64) -> NotPublished {
+    NotPublished {
+        status: 504,
+        code: Coded::new(Code::LoadTimeout).with("seconds", wait_secs),
+        message: format!("instance {alias:?} is still starting after {wait_secs} seconds. It keeps starting; the next request finds it ready."),
+        kind: "load_timeout".to_string(),
+        retry_after: None,
+    }
+}
+
+/// The answer for a queue refusal (section 5.2). A stop or a crash that raced the wait is answered
+/// from the state the runner reports now (`instance_stopping` / `instance_failed`); everything else
+/// is `429 instance_busy` with `Retry-After`.
+async fn queue_refusal_answer(reg: &InstanceRegistry, alias: &str, refusal: QueueRefusal) -> NotPublished {
+    if let Some(now) = reg.get(alias).await {
+        if matches!(now.view.state, RunnerState::Stopping | RunnerState::Stopped) {
+            return not_published(503, Coded::new(Code::InstanceStopping).with("alias", alias), format!("instance {alias:?} is stopping; no new request is admitted to it"), "instance_stopping");
+        }
+        if now.view.state == RunnerState::Failed {
+            return state_answer(alias, &now.view);
+        }
+    }
+    match refusal {
+        QueueRefusal::Stopping => not_published(503, Coded::new(Code::InstanceStopping).with("alias", alias), format!("instance {alias:?} is stopping; no new request is admitted to it"), "instance_stopping"),
+        QueueRefusal::Failed(line) => {
+            let msg = if line.is_empty() { format!("instance {alias:?} failed") } else { format!("instance {alias:?} failed: {line}") };
+            not_published(503, Coded::new(Code::InstanceFailed).with("alias", alias).with("detail", line), msg, "instance_failed")
+        }
+        QueueRefusal::Busy | QueueRefusal::WaitTimeout => {
+            not_published(429, Coded::new(Code::InstanceBusy).with("alias", alias), format!("instance {alias:?} is busy and its queue is full; try again in a few seconds"), "instance_busy")
+        }
+    }
+}
+
+/// The answer for the state the runner reports right now (sections 3, 4.4, 5.2): a state answer
+/// comes from the live view, never from a stale port.
+fn state_answer(alias: &str, view: &InstanceView) -> NotPublished {
+    let detail = view.last_exit_line.clone().unwrap_or_default();
+    match view.state {
+        RunnerState::Stopped => not_published(503, Coded::new(Code::InstanceNotRunning).with("alias", alias), format!("instance {alias:?} is not running; start it first"), "instance_not_running"),
+        RunnerState::Stopping => not_published(503, Coded::new(Code::InstanceStopping).with("alias", alias), format!("instance {alias:?} is stopping; no new request is admitted to it"), "instance_stopping"),
+        RunnerState::Failed => not_published(
+            503,
+            Coded::new(Code::InstanceFailed).with("alias", alias).with("detail", detail.clone()),
+            if detail.is_empty() { format!("instance {alias:?} failed") } else { format!("instance {alias:?} failed: {detail}") },
+            "instance_failed",
+        ),
+        RunnerState::Starting | RunnerState::Running => not_published(503, Coded::new(Code::InstanceStarting).with("alias", alias), format!("instance {alias:?} is still starting; try again in a few seconds"), "instance_starting"),
+    }
+}
+
+/// The live view of one alias, or `instance_unknown` when nothing declares it.
+async fn current_view(reg: &InstanceRegistry, alias: &str) -> std::result::Result<InstanceView, NotPublished> {
+    reg.get(alias).await.map(|i| i.view).ok_or_else(|| {
+        not_published(404, Coded::new(Code::InstanceUnknown).with("alias", alias), format!("there is no instance called {alias:?}"), "instance_unknown")
+    })
+}
+
+/// Why an auto-load wait ended without the start succeeding (see [`start_flight`]).
+enum StartWait {
+    /// The gateway's own wait ran out: `504 load_timeout`, and the start goes on.
+    Waiting,
+    /// The start refused, verbatim: the engine's or the supervisor's words, never a verdict.
+    Refused(ManageError),
+}
+
+/// One start per alias (section 5.3's single flight). The first request that names a stopped
+/// instance starts it in a detached task, so its own wait can end (`504 load_timeout`) while the
+/// start goes on; every request that arrives meanwhile waits on the same value instead of starting
+/// a second one. Nothing here stops another instance: an auto-load may only start the one the
+/// request named (section 9, invariant 2).
+async fn start_flight(st: &Arc<GwState>, reg: &InstanceRegistry, alias: &str) -> std::result::Result<(), StartWait> {
+    let key = alias.to_ascii_lowercase();
+    let mut rx = {
+        let mut flights = st.start_flights.lock().unwrap();
+        match flights.get(&key) {
+            Some(f) => f.rx.clone(),
+            None => {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                flights.insert(key.clone(), StartFlight { rx: rx.clone() });
+                let state = st.clone();
+                let registry = reg.clone();
+                let named = alias.to_string();
+                tokio::spawn(async move {
+                    let out = start_instance(&state, &registry, &named).await.map(|_| ());
+                    let _ = tx.send(Some(out.clone()));
+                    state.start_flights.lock().unwrap().remove(&named.to_ascii_lowercase());
+                });
+                rx
+            }
+        }
+    };
+    let wait = Duration::from_secs(st.auto_load().wait_secs.max(1));
+    let waited = tokio::time::timeout(wait, rx.wait_for(|v| v.is_some())).await;
+    let out = match waited {
+        Ok(Ok(seen)) => match seen.as_ref() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(e)) => Err(StartWait::Refused(e.clone())),
+            // `wait_for` only resolves on the predicate, so there is always a value here.
+            None => Ok(()),
+        },
+        // The sender is gone (the task ended without an answer): the next request starts it again.
+        Ok(Err(_)) => Err(StartWait::Waiting),
+        Err(_) => Err(StartWait::Waiting),
+    };
+    out
+}
+
+/// Waits up to `wait_secs` (the queue's own clock, `queue.wait_secs`) for `alias` to publish a
+/// route. A crash, a stop or a stuck cleanup ends the wait at once; a timeout is `false`. Nothing
+/// is answered here: the caller answers from the state the runner reports afterwards.
+async fn wait_for_publish(reg: &InstanceRegistry, alias: &str, within: Duration) -> bool {
+    let Some(runner) = reg.runner_handle(alias).await else {
+        return false;
+    };
+    let mut events = runner.subscribe();
+    let deadline = Instant::now() + within;
+    loop {
+        if runner.view().is_published() {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        match tokio::time::timeout(left, events.recv()).await {
+            Ok(Ok(RunnerEvent::Running { .. })) => return runner.view().is_published(),
+            Ok(Ok(RunnerEvent::Crashed { .. })) | Ok(Ok(RunnerEvent::Stopped { .. })) | Ok(Ok(RunnerEvent::CleanupStuck { .. })) => return false,
+            Ok(Ok(_)) => {}
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return false,
+            Err(_elapsed) => return false,
+        }
+    }
 }
 
 /// `GET /i/<alias>/health` (section 3): this instance's own state, answered by the gateway and
@@ -2234,6 +2482,107 @@ fn net_view(st: &Arc<GwState>, admitted: Option<security::Auth>, from_this_pc: b
     })
 }
 
+/// Whether a 0.1.7 load request names the model this instance records (section 6.4): the library
+/// id it was saved under, its file name, the name without `.gguf`, or an id clients route by
+/// (`model_alias`, `alias`). Anything else names a model no instance declares.
+fn names_the_model(definition: &Instance, asked: &str) -> bool {
+    let asked = asked.trim();
+    if asked.is_empty() {
+        return false;
+    }
+    let name = definition.model.name.as_str();
+    let stem = name.strip_suffix(".gguf").unwrap_or(name);
+    asked.eq_ignore_ascii_case(&definition.model.library_id)
+        || asked.eq_ignore_ascii_case(name)
+        || asked.eq_ignore_ascii_case(stem)
+        || asked.eq_ignore_ascii_case(&definition.alias)
+        || definition.model_alias.as_deref().is_some_and(|m| asked.eq_ignore_ascii_case(m))
+}
+
+/// The 503 0.1.7 answered with when no model was running (`no_model_running`), used by the two
+/// legacy routes when the library has no `default` instance: an old client cannot tell that
+/// anything changed (section 6.4).
+fn no_model_running(g: &mut LogGuard) -> Response {
+    openai_error(503, Coded::new(Code::NoModelRunning), "No model is running yet. Start one in Plinth, then try again.", "no_model_running", g)
+}
+
+/// `POST /plinth/v1/models/load` in multi-instance mode (section 6.4): 0.1.7's request and answer
+/// shapes, driving the `default` instance. 0.1.7 stopped the model it had and loaded the one the
+/// request named; here that is one stop and one start of `default` — through the same single
+/// flight a request-driven start uses (section 5.3), and never a stop of any other instance.
+///
+/// The definition, not the request, decides which model `default` runs: a request that names
+/// another model has no instance to start, because 0.1.9 has no model switch on request (section
+/// 5.3) — it is answered `model_not_found` with the routed ids, exactly as a request naming an
+/// unknown model is.
+async fn legacy_load(st: &Arc<GwState>, registry: &InstanceRegistry, g: &mut LogGuard, body: Body, max_body: usize) -> Response {
+    let bytes = match axum::body::to_bytes(body, max_body).await {
+        Ok(b) => b,
+        Err(_) => return openai_error(413, Coded::new(Code::RequestTooLarge), "the request is too large", "request_too_large", g),
+    };
+    let req: crate::manage::LoadRequest = match serde_json::from_slice(&bytes) {
+        Ok(r) => r,
+        Err(e) => return openai_error(400, Coded::new(Code::InvalidLoadRequest).with("detail", e.to_string()), &format!("the request body is not a valid load request: {e}"), "invalid_request", g),
+    };
+    let asked = req.model.clone();
+    g.entry.model = Some(asked.clone());
+    let Some(inst) = registry.get(DEFAULT_ALIAS).await else {
+        return no_model_running(g);
+    };
+    if !names_the_model(&inst.definition, &asked) {
+        let known = registry.snapshot().await.known_ids();
+        let list = known.join(", ");
+        let c = Coded::new(Code::ModelNotFound)
+            .with("id", asked.clone())
+            .with("known", Value::Array(known.into_iter().map(Value::String).collect()));
+        return openai_error(404, c, &format!("no instance declares {asked:?}; known ids: {list}"), "model_not_found", g);
+    }
+    // 0.1.7's load replaced what ran: stop `default` first, through the registry's own stop so the
+    // queue and the run folder follow (section 5.2), then start it.
+    if matches!(inst.view.state, RunnerState::Running | RunnerState::Starting | RunnerState::Stopping) {
+        if let Err(e) = stop_instance(registry, DEFAULT_ALIAS).await {
+            return manage_error(g, e);
+        }
+    }
+    let started = start_flight(st, registry, DEFAULT_ALIAS).await;
+    let now = registry.get(DEFAULT_ALIAS).await;
+    // A start that refused answers in its own words, never as a verdict of Plinth's (section 9,
+    // invariant 6); a start that did not publish yet is 0.1.7's `202 loading`.
+    if let Err(StartWait::Refused(e)) = &started {
+        return manage_error(g, e.clone());
+    }
+    if let Some(i) = &now {
+        if i.view.state == RunnerState::Failed && !i.view.is_published() {
+            let detail = i.view.last_exit_line.clone().unwrap_or_default();
+            let msg = if detail.is_empty() { "the default instance failed".to_string() } else { format!("the default instance failed: {detail}") };
+            return openai_error(503, Coded::new(Code::InstanceFailed).with("alias", DEFAULT_ALIAS).with("detail", detail), &msg, "instance_failed", g);
+        }
+    }
+    let ready = now.as_ref().is_some_and(|i| i.view.is_published());
+    let alias = now.as_ref().map(|i| i.definition.model_alias.clone().unwrap_or_else(|| i.definition.alias.clone()));
+    let body = json!({
+        "model": asked,
+        "accepted": true,
+        "ready": ready,
+        "state": if ready { "ready" } else { "loading" },
+        "alias": alias,
+        "notes": Vec::<String>::new(),
+    });
+    json_response(if ready { 200 } else { 202 }, body, g)
+}
+
+/// `POST /plinth/v1/stop` in multi-instance mode (section 6.4): 0.1.7's answer, driving the
+/// `default` instance and nothing else.
+async fn legacy_stop(registry: &InstanceRegistry, g: &mut LogGuard) -> Response {
+    if registry.get(DEFAULT_ALIAS).await.is_none() {
+        return no_model_running(g);
+    }
+    match stop_instance(registry, DEFAULT_ALIAS).await {
+        Ok(_) => json_response(200, json!({"stopped": true}), g),
+        Err(e) => manage_error(g, e),
+    }
+}
+
 /// The instance definition and lifecycle routes (docs/instances-v1.md section 4.6):
 ///
 /// * `GET  /plinth/v1/instances` — every instance: definition + state + port + pid + last exit.
@@ -2552,6 +2901,13 @@ async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &
             None => unavailable(&mut g, "listing the library"),
         },
         ("POST", "/models/load") => {
+            // Section 6.4: with a registry attached these two routes keep their 0.1.7 request and
+            // answer shapes and drive the `default` instance. A library with no `default` answers
+            // exactly as 0.1.7 did with nothing running, so no old client can notice.
+            let registry = { st.registry.read().unwrap().clone() };
+            if let Some(registry) = registry {
+                return legacy_load(st, &registry, &mut g, body, max_body).await;
+            }
             let Some(m) = mg else { return unavailable(&mut g, "loading models") };
             let bytes = match axum::body::to_bytes(body, max_body).await {
                 Ok(b) => b,
@@ -2582,12 +2938,18 @@ async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &
                 None => unavailable(&mut g, "stopping the program"),
             }
         }
-        ("POST", "/stop") => match mg {
-            Some(m) => match m.stop().await {
-                Ok(()) => json_response(200, json!({"stopped": true}), &mut g),
-                Err(e) => manage_error(&mut g, e),
-            },
-            None => unavailable(&mut g, "stopping the model"),
+        ("POST", "/stop") => {
+            let registry = { st.registry.read().unwrap().clone() };
+            if let Some(registry) = registry {
+                return legacy_stop(&registry, &mut g).await;
+            }
+            match mg {
+                Some(m) => match m.stop().await {
+                    Ok(()) => json_response(200, json!({"stopped": true}), &mut g),
+                    Err(e) => manage_error(&mut g, e),
+                },
+                None => unavailable(&mut g, "stopping the model"),
+            }
         },
         ("GET", "/metrics") => match svc {
             Some(m) => json_response(200, json!({"sample": m.latest(), "model": m.model_status(), "status": m.status()}), &mut g),
