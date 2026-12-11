@@ -40,6 +40,12 @@ impl Library {
         self.root.join("runs")
     }
 
+    /// `<library>/instances`: one definition file per engine instance
+    /// (`<alias>.json`, see [`crate::instances`]).
+    pub fn instances_dir(&self) -> PathBuf {
+        self.root.join("instances")
+    }
+
     pub fn downloads_dir(&self) -> PathBuf {
         self.root.join("downloads")
     }

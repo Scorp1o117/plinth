@@ -200,6 +200,16 @@ codes! {
     AlreadyLoading = "already_loading" ["model"] Text;
     StopFailed = "stop_failed" ["detail"] Text;
     InvalidModelSettings = "invalid_model_settings" ["detail"] Text;
+    // ---- instance definitions (docs/instances-v1.md section 1, 6): the store's own refusals. `instance_invalid`
+    // is the bad-definition answer (bad alias, unresolvable model id, unknown field, out-of-range value);
+    // `instance_unreadable` is a file that cannot be used at all (including a newer `schema`);
+    // `instance_alias_conflict` names the id claimed twice; `instance_unknown` is no such alias;
+    // `instance_migration_skipped` is a normal migration outcome with its reason in `detail`.
+    InstanceUnknown = "instance_unknown" ["alias"] Text;
+    InstanceUnreadable = "instance_unreadable" ["detail"] Text;
+    InstanceInvalid = "instance_invalid" ["detail"] Text;
+    InstanceAliasConflict = "instance_alias_conflict" ["alias", "other"] Text;
+    InstanceMigrationSkipped = "instance_migration_skipped" ["detail"] Text;
     MmprojNotFound = "mmproj_not_found" ["detail"] Text;
     ProfileNotFound = "profile_not_found" ["name"] Text;
     DraftNotFound = "draft_not_found" ["detail"] Text;
