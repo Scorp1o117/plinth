@@ -103,10 +103,10 @@ bytes, a mirror cannot change the bytes.**
 - **Downgrade, replay and stale manifests are refused.** The manifest cannot move a client backwards, an older
   `sequence`/`version` is not a replacement, and an unsigned or unverifiable manifest installs nothing on a client that
   embeds a key.
-- **Migration window (this build).** `PLINTH_UPDATE_MANIFEST_KEYS` is **empty** in this release, so the 0.1.8 client
-  still accepts the manifest the 0.1.5–0.1.7 clients read and says in the update card that it was not signed; a build
-  with a key embedded requires the signature. No real release key was generated or published — see "What is not in this
-  version".
+- **A real key is embedded in this build.** `PLINTH_UPDATE_MANIFEST_KEYS` carries the 0.1.8 metadata public key
+  (key id `37BE07FC`), so this client requires a valid `latest.json.minisig` before it uses any URL or checksum. The
+  0.1.5–0.1.7 clients do not know this key and still read the unsigned manifest; they are the migration window, not this
+  build. The secret seed stays on the release machine and is never in the repository.
 - **The update card renders the notes.** The notes are a small Markdown subset now, not raw markers: headings, bullets,
   bold and inline code render, everything is escaped first (the manifest is fetched over HTTPS but is not necessarily
   signed), and a link is shown as its text, never as an `href`.
@@ -285,11 +285,9 @@ desktop window in front of it, with a signed-in session instead of a key in the 
   Plinth says "the signed engine list could not be fetched" and falls back to `api.github.com` exactly as before — no
   regression, and no new failure. Strata, PolyStrata and Basalt get their checksums from the list when release
   information came through a mirror, but they have no signed-list-only resolution path yet.
-- **App updates are still in the migration window.** No real update-manifest key was generated or configured, so this
-  build accepts the unsigned manifest older clients read and says in the update card that it was not signed. Before the
-  first signed release the owner must generate the metadata key, set `PLINTH_UPDATE_MANIFEST_KEYS` for the build, sign
-  and publish `latest.json` plus `latest.json.minisig` on the release and on Pages, and decide whether the first signed
-  release raises the migration mode to "required".
+- **The old clients are the migration window.** The 0.1.8 build embeds the new metadata key and refuses an unsigned
+  manifest; 0.1.5–0.1.7 do not know signatures and keep reading the unsigned form until they update. `latest.json` must
+  be published together with `latest.json.minisig` on the release and on Pages for the new channel to work.
 - **Strata's context can still exceed the model's trained window.** The two-card sizing from 0.1.7 is unchanged: the
   GGUF's own maximum is what Plinth caps at, while the engine treats a smaller window as trained unless rope scaling is
   passed, and it warns. Capping the context or passing `--rope-scaling yarn --rope-scale 2.15` is still a follow-up; this
@@ -384,8 +382,9 @@ desktop window in front of it, with a signed-in session instead of a key in the 
   清单里的 SHA-256 和大小。安装包永远不从 Pages 来：`update_package_base` 拒绝 Pages 主机，Pages 只送元数据。
 - **降级、重放和过期清单都会被拒绝。** 清单不能让客户端倒退，更旧的 `sequence`/`version` 不是替代品，而嵌了公钥的客户端不会安装任何
   未签名或无法校验的清单。
-- **迁移窗口（这个构建）。** 这个版本里 `PLINTH_UPDATE_MANIFEST_KEYS` 是**空的**，所以 0.1.8 客户端仍然接受 0.1.5–0.1.7 客户端读的
-  清单，并在更新卡上说明它没有签名；嵌了公钥的构建则要求签名。没有生成或发布真正的发布密钥——见下面的「这个版本没有的」。
+- **这个构建嵌入了真正的公钥。** `PLINTH_UPDATE_MANIFEST_KEYS` 带的是 0.1.8 的元数据公钥（key id `37BE07FC`），所以本客户端在使用任何
+  URL 或校验值之前都要求有效的 `latest.json.minisig`。0.1.5–0.1.7 客户端不认识这把钥匙，仍然读未签名清单；迁移窗口是它们，不是这个构建。
+  私钥只留在发布机上，绝不进仓库。
 - **更新卡会渲染发布说明。** 发布说明现在是一个小的 Markdown 子集，而不再是原始标记：标题、列表、加粗和行内代码会渲染，所有内容先转义
   （清单经 HTTPS 取来但不一定有签名），链接显示为它的文字，绝不作为 `href`。
 - **旧客户端仍然读得懂 Linux 项。** `latest.json` 的 `linux-x86_64` 对象带上 Tauri 更新器要求的 `url` 和 `signature` 字段——
@@ -509,9 +508,8 @@ ModelScope（`modelscope.cn`）现在是 Hugging Face 旁边的完整模型来�
   `engine-manifest` 标签下还没有发布 `engine-manifest.json`。在它发布之前，Plinth 会说「取不到签名引擎清单」并按原样退回
   `api.github.com`——没有退步，也没有新的失败。Strata、PolyStrata 和 Basalt 在发布信息经镜像到达时会从清单里取校验值，但它们还没有
   「只靠签名清单」的解析路径。
-- **应用更新仍然处在迁移窗口。** 没有生成或配置真正的更新清单密钥，所以这个构建接受旧客户端读的未签名清单，并在更新卡上说明它没有签名。
-  在第一次签名发布之前，主人必须生成元数据密钥、为构建设置 `PLINTH_UPDATE_MANIFEST_KEYS`、签名并把 `latest.json` 和
-  `latest.json.minisig` 同时发布到发布页和 Pages 上，并决定第一次签名发布是否把迁移模式升到「必须」。
+- **迁移窗口在旧客户端那一侧。** 0.1.8 构建嵌入新的元数据公钥，拒绝未签名清单；0.1.5–0.1.7 不认识签名，会继续读未签名形式直到更新。
+  `latest.json` 必须和 `latest.json.minisig` 一起发布到发布页和 Pages，新的更新通道才会工作。
 - **Strata 的上下文仍然可能超过模型的训练窗口。** 0.1.7 的双卡取值方式没有变：Plinth 上限取 GGUF 自己声明的最大值，而引擎在没有传 rope
   缩放时把更小的窗口当作训练窗口，并给出警告。把上下文收进训练窗口或传 `--rope-scaling yarn --rope-scale 2.15` 仍然是后续工作；这个版本
   两件都不做。
