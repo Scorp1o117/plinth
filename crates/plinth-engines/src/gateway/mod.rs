@@ -56,8 +56,9 @@ use crate::error::{Error, Result};
 use crate::instances::registry::{
     IdResolution, InstanceRegistry, QueuePermit, QueueRefusal, RegistryInstance, RouteOutcome, RoutingMap,
 };
+use crate::instances::{Instance, InstanceLauncher};
 use crate::library::utc_iso;
-use crate::manage::Management;
+use crate::manage::{Management, ManageError};
 use crate::runner::RunnerState;
 use crate::metrics::usage::{self, UsageTap};
 use crate::metrics::{self, InFlight, MetricsService, RequestRecord, RequestResult};
@@ -235,6 +236,11 @@ struct GwState {
     /// result is a **field of the instance**, so two instances may differ. Probed once per
     /// (alias, port) and kept — a relaunch lands on a new port and is probed again.
     native_messages: Mutex<HashMap<(String, u16), bool>>,
+    /// How a definition becomes a launch (docs/instances-v1.md sections 2.3, 4.6): the host's own
+    /// engine preparation, handed over with [`Gateway::set_launcher`]. Without one the registry's
+    /// `start`/`restart` routes answer "not available in this mode"; routing, listing, `stop` and
+    /// `logs` need no launcher.
+    launcher: RwLock<Option<Arc<dyn InstanceLauncher>>>,
 }
 
 /// One client address that has used the gateway.
@@ -398,6 +404,7 @@ impl Gateway {
             admin: RwLock::new(cfg.admin.clone()),
             registry: RwLock::new(None),
             native_messages: Mutex::new(HashMap::new()),
+            launcher: RwLock::new(None),
         });
         let app = Router::new().fallback(handle).with_state(state.clone());
         let serving = spawn_serving(listener, app.clone())?;
@@ -616,6 +623,19 @@ impl Gateway {
     /// The registry this gateway routes through, if the host attached one.
     pub fn registry(&self) -> Option<InstanceRegistry> {
         self.state.registry.read().unwrap().clone()
+    }
+
+    /// Hands the gateway the way a definition becomes a launch (docs/instances-v1.md sections 2.3
+    /// and 4.6). The gateway itself has no adapter and no build, so the per-alias `start` and
+    /// `restart` management routes ask this value and never prepare anything themselves. Without
+    /// one those two routes answer `not_implemented_here`; every other instance route works.
+    pub fn set_launcher(&self, l: Option<Arc<dyn InstanceLauncher>>) {
+        *self.state.launcher.write().unwrap() = l;
+    }
+
+    /// The launcher the host attached, if any.
+    pub fn launcher(&self) -> Option<Arc<dyn InstanceLauncher>> {
+        self.state.launcher.read().unwrap().clone()
     }
 
     /// Requests in flight and the time since the last one. The idle unload of an auto-loaded model reads this.
@@ -2214,8 +2234,223 @@ fn net_view(st: &Arc<GwState>, admitted: Option<security::Auth>, from_this_pc: b
     })
 }
 
+/// The instance definition and lifecycle routes (docs/instances-v1.md section 4.6):
+///
+/// * `GET  /plinth/v1/instances` — every instance: definition + state + port + pid + last exit.
+/// * `POST /plinth/v1/instances` — create a definition (`201`, `409 instance_alias_conflict`,
+///   `400 instance_invalid`); answered only after the routing map has been rebuilt, which the
+///   registry does before `create` returns (section 4.1's read-your-writes point).
+/// * `DELETE /plinth/v1/instances/<alias>` — remove a stopped definition (`200 {"removed":true}`,
+///   `409 instance_running` while running/starting, `404 instance_unknown`).
+/// * `POST /plinth/v1/instances/<alias>/start|stop|restart` — drive the registry's own runner.
+/// * `GET  /plinth/v1/instances/<alias>/logs?lines=80` — the tail of `last_run.run_dir`.
+///
+/// A gateway the host gave no registry serves 0.1.7 exactly, and `/plinth/v1/instances` is a 404
+/// there as it always was.
+async fn instances_management(
+    st: &Arc<GwState>,
+    g: &mut LogGuard,
+    method: &Method,
+    path: &str,
+    rest: &str,
+    query: &str,
+    body: Body,
+    max_body: usize,
+) -> Response {
+    let not_found = |g: &mut LogGuard| {
+        openai_error(
+            404,
+            Coded::new(Code::RouteNotFound).with("method", method.as_str()).with("path", path),
+            &format!("{method} {path} is not a Plinth management route"),
+            "not_found",
+            g,
+        )
+    };
+    let Some(registry) = ({ st.registry.read().unwrap().clone() }) else {
+        return not_found(g);
+    };
+    let parts: Vec<&str> = rest.trim_matches('/').split('/').filter(|p| !p.is_empty()).collect();
+    match (parts.len(), method.as_str()) {
+        // The collection: list, or create one definition.
+        (0, "GET") => {
+            let listed = registry.list().await;
+            let rows: Vec<Value> = listed.iter().map(instance_json).collect();
+            json_response(200, json!({"schema": crate::instances::SCHEMA, "instances": rows}), g)
+        }
+        (0, "POST") => {
+            let bytes = match axum::body::to_bytes(body, max_body).await {
+                Ok(b) => b,
+                Err(_) => return openai_error(413, Coded::new(Code::RequestTooLarge), "the request is too large", "request_too_large", g),
+            };
+            let definition = match instance_from_body(&bytes) {
+                Ok(d) => d,
+                Err(e) => return manage_error(g, invalid_definition(e)),
+            };
+            match registry.create(definition).await {
+                // The registry rebuilt the routing map before answering (section 4.1): a request
+                // naming the new id, issued after this 201, cannot be answered `model_not_found`.
+                Ok(created) => json_response(201, json!(created), g),
+                Err(e) => manage_error(g, e),
+            }
+        }
+        (1, "DELETE") => {
+            let alias = parts[0];
+            match registry.remove(alias).await {
+                Ok(()) => json_response(200, json!({"removed": true, "alias": alias}), g),
+                Err(e) => manage_error(g, e),
+            }
+        }
+        (2, "POST") => {
+            let alias = parts[0];
+            let answer = match parts[1] {
+                "start" => start_instance(st, &registry, alias).await,
+                "stop" => stop_instance(&registry, alias).await,
+                // Section 4.6: stop then start, reported as two operations.
+                "restart" => match stop_instance(&registry, alias).await {
+                    Ok(stopped) => start_instance(st, &registry, alias).await.map(|started| {
+                        json!({
+                            "schema": crate::instances::SCHEMA,
+                            "alias": alias,
+                            "state": started["state"].clone(),
+                            "stop": stopped,
+                            "start": started,
+                        })
+                    }),
+                    Err(e) => Err(e),
+                },
+                _ => return not_found(g),
+            };
+            match answer {
+                Ok(v) => json_response(200, v, g),
+                Err(e) => manage_error(g, e),
+            }
+        }
+        (2, "GET") if parts[1] == "logs" => {
+            let lines: usize = query_param(query, "lines").and_then(|v| v.parse().ok()).unwrap_or(80).min(10_000);
+            match logs_instance(&registry, parts[0], lines).await {
+                Ok(v) => json_response(200, v, g),
+                Err(e) => manage_error(g, e),
+            }
+        }
+        _ => not_found(g),
+    }
+}
+
+/// One listing row (section 4.6): the record itself plus the runner's live state, the port and pid
+/// of the current launch, and the last exit as the engine worded it.
+fn instance_json(i: &RegistryInstance) -> Value {
+    json!({
+        "alias": i.definition.alias,
+        "state": i.view.state.as_str(),
+        "port": i.view.port,
+        "pid": i.view.pid,
+        "run_dir": i.view.run_dir.as_ref().map(|p| p.to_string_lossy().replace('\\', "/")),
+        "started_at": i.view.started_at,
+        "published": i.view.is_published(),
+        "cleanup_stuck": i.view.cleanup_stuck,
+        "last_exit": { "line": i.view.last_exit_line, "code": i.view.last_exit_code },
+        "queue": i.queue,
+        "definition": i.definition,
+    })
+}
+
+/// `POST /plinth/v1/instances/<alias>/start` (section 4.6): idempotent when it already runs, and
+/// never prepared by the gateway itself — the host's [`InstanceLauncher`] turns the definition into
+/// a launch and the registry's runner starts it. The answer is the instance's state after the
+/// publish gate, so a caller that reads `running` can send a request at once.
+async fn start_instance(st: &Arc<GwState>, registry: &InstanceRegistry, alias: &str) -> std::result::Result<Value, ManageError> {
+    let Some(inst) = registry.get(alias).await else {
+        return Err(ManageError::new(404, Code::InstanceUnknown, format!("there is no instance called {alias:?}")).with("alias", alias));
+    };
+    if inst.view.is_published() {
+        // Section 4.6: starting one that already runs answers 200 with the state; nothing is started twice.
+        return Ok(instance_json(&inst));
+    }
+    let launcher = { st.launcher.read().unwrap().clone() };
+    let Some(launcher) = launcher else {
+        return Err(ManageError::new(
+            501,
+            Code::NotImplementedHere,
+            "starting an instance is not available in this mode: the program hosting the gateway did not attach an instance launcher".to_string(),
+        ).with("what", "starting an instance"));
+    };
+    let launch = launcher.prepare(&inst.definition).await?;
+    let outcome = launch.start(registry, &inst.definition.alias).await?;
+    if !outcome.published {
+        let detail = outcome.error.as_ref().map(|f| f.detail().to_string()).unwrap_or_default();
+        return Err(ManageError::new(503, Code::InstanceFailed, format!("instance {:?} did not publish; nothing is listening for it", inst.definition.alias)).with("alias", inst.definition.alias).with("detail", detail));
+    }
+    match registry.get(&inst.definition.alias).await {
+        Some(now) => Ok(instance_json(&now)),
+        None => Ok(json!({"alias": inst.definition.alias, "state": "running", "port": outcome.port})),
+    }
+}
+
+/// `POST /plinth/v1/instances/<alias>/stop` (section 4.6): waits for the runner's cleanup, like
+/// `Supervisor::stop`, and answers the state afterwards. Stopping one that is already stopped is
+/// not an error; an alias nothing declares is `404 instance_unknown`.
+async fn stop_instance(registry: &InstanceRegistry, alias: &str) -> std::result::Result<Value, ManageError> {
+    let outcome = registry.stop(alias).await?;
+    if let Some(f) = &outcome.error {
+        return Err(f.manage_error());
+    }
+    match registry.get(alias).await {
+        Some(now) => Ok(instance_json(&now)),
+        None => Ok(json!({"alias": alias, "state": "stopped"})),
+    }
+}
+
+/// `GET /plinth/v1/instances/<alias>/logs?lines=80` (section 4.6): the tail of the record's
+/// `last_run.run_dir`, read by the supervisor's own reader (`stderr.log` then `stdout.log`).
+async fn logs_instance(registry: &InstanceRegistry, alias: &str, lines: usize) -> std::result::Result<Value, ManageError> {
+    let Some(inst) = registry.get(alias).await else {
+        return Err(ManageError::new(404, Code::InstanceUnknown, format!("there is no instance called {alias:?}")).with("alias", alias));
+    };
+    let run_dir = inst.definition.last_run.as_ref().map(|lr| registry.library().root().join(&lr.run_dir));
+    let tail = match &run_dir {
+        Some(dir) => crate::supervisor::log_tail(dir, lines),
+        None => String::new(),
+    };
+    Ok(json!({
+        "schema": crate::instances::SCHEMA,
+        "alias": inst.definition.alias,
+        "run_dir": run_dir.as_ref().map(|p| p.to_string_lossy().replace('\\', "/")),
+        "lines": lines,
+        "tail": tail,
+    }))
+}
+
+/// The 400 of a create body that is not an instance definition (section 4.6: `400
+/// instance_invalid` for a bad alias, an unresolvable model id or an unknown field). The record is
+/// read exactly as the store reads it, so a field this version does not know is reported here
+/// rather than dropped. `created_at`/`updated_at` are the server's (now, when the body omits them),
+/// and `port`/`last_run`/`last_exit` are diagnostics the server owns: a create body cannot claim them.
+fn instance_from_body(bytes: &[u8]) -> std::result::Result<Instance, String> {
+    let mut v: Value = serde_json::from_slice(bytes).map_err(|e| format!("the request body is not valid JSON: {e}"))?;
+    let Some(obj) = v.as_object_mut() else {
+        return Err("the request body must be one instance record".to_string());
+    };
+    let now = utc_iso(SystemTime::now());
+    obj.entry("created_at").or_insert_with(|| json!(now));
+    obj.entry("updated_at").or_insert_with(|| json!(now));
+    obj.remove("port");
+    obj.remove("last_run");
+    obj.remove("last_exit");
+    serde_json::from_value::<Instance>(v).map_err(|e| e.to_string())
+}
+
+fn invalid_definition(detail: String) -> ManageError {
+    ManageError::new(400, Code::InstanceInvalid, format!("this is not an instance definition this version accepts: {detail}")).with("detail", detail)
+}
+
 async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &str, query: &str, body: Body, max_body: usize, admitted: Option<security::Auth>, from_this_pc: bool) -> Response {
     let sub = path.strip_prefix("/plinth/v1").unwrap_or("").trim_end_matches('/');
+    // The instance definitions and lifecycle (docs/instances-v1.md section 4.6). Handled before the
+    // model manager because these routes drive the registry, never the old single backend; a gateway
+    // with no registry answers them as 0.1.7 did (no such route).
+    if let Some(rest) = sub.strip_prefix("/instances") {
+        return instances_management(st, &mut g, &method, path, rest, query, body, max_body).await;
+    }
     let mg = st.management.read().unwrap().clone();
     let svc = st.metrics.read().unwrap().clone();
     let unavailable = |g: &mut LogGuard, what: &str| {

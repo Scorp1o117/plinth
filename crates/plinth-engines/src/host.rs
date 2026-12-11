@@ -1111,6 +1111,12 @@ impl EngineHost {
     }
 
     pub async fn shutdown(self) {
+        // Section 2.3 of docs/instances-v1.md: Plinth exiting stops every instance. A host that attached the
+        // registry stops all of them in parallel, each with its own wait for its tree to empty; without one this
+        // is a no-op and the single backend below is all there is.
+        if let Some(registry) = self.gateway.registry() {
+            registry.shutdown().await;
+        }
         let _ = self.stop().await;
         self.gateway.shutdown().await;
         self.metrics.shutdown(); // writes the minute in progress

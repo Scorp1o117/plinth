@@ -81,9 +81,11 @@ use crate::library::{utc_iso, Library};
 use crate::manage::ManageError;
 use crate::types::{Backend, EngineId, PresetId};
 
+pub mod launch;
 pub mod migrate;
 pub mod registry;
 
+pub use launch::{attach, AttachedInstances, InstanceLaunch, InstanceLauncher, LaunchFut};
 pub use migrate::{migrate_default, MigrationOutcome};
 pub use registry::{
     InstanceQueue, InstanceRegistry, InstanceStart, MapEntry, QueuePermit, QueueRefusal,

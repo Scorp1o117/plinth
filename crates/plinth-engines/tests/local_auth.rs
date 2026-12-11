@@ -77,6 +77,12 @@ const WRITES: &[(&str, &str)] = &[
     ("PUT", "/plinth/v1/models/settings"),
     ("DELETE", "/plinth/v1/models/profiles"),
     ("PATCH", "/plinth/v1/autoload"),
+    // The instance definitions and lifecycle (docs/instances-v1.md section 4.6): the same class and the same proof.
+    ("POST", "/plinth/v1/instances"),
+    ("DELETE", "/plinth/v1/instances/coder"),
+    ("POST", "/plinth/v1/instances/coder/start"),
+    ("POST", "/plinth/v1/instances/coder/stop"),
+    ("POST", "/plinth/v1/instances/coder/restart"),
 ];
 
 fn req(c: &reqwest::Client, method: &str, url: String) -> reqwest::RequestBuilder {
