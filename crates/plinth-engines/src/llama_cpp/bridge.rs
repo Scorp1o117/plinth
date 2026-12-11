@@ -211,11 +211,19 @@ impl LlamaCppEngine {
         runner: &dyn ProbeRunner,
         args: &[&str],
     ) -> Option<(String, bool)> {
+        let mut env = BTreeMap::new();
+        if matches!(prepared.build.backend, Backend::Cuda12 | Backend::Cuda13) {
+            // The device list a start reads is the one CUDA numbers the way the card probe does.
+            env.insert(
+                crate::devices::CUDA_ORDER.0.to_string(),
+                crate::devices::CUDA_ORDER.1.to_string(),
+            );
+        }
         let request = ProbeRequest {
             build_dir: prepared.build.build_dir.clone(),
             executable: prepared.build.executable.clone(),
             args: args.iter().map(|a| (*a).to_string()).collect(),
-            env: BTreeMap::new(),
+            env,
             cwd: Some(prepared.build.build_dir.clone()),
             timeout: PROBE_TIMEOUT,
         };
