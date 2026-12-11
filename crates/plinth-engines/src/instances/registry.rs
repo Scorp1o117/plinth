@@ -722,6 +722,11 @@ struct Entry {
     runner: Arc<InstanceRunner>,
     queue: InstanceQueue,
     started: std::sync::Mutex<Option<Started>>,
+    /// Serializes a start with removal. The runner only says `starting` after its own launch
+    /// work begins, while the registry can spend a long time hashing the model before that; a
+    /// remove answered in that window would otherwise delete the record and leave the launch
+    /// running with no registry entry through which to stop it.
+    lifecycle: Mutex<()>,
 }
 
 struct Started {
@@ -773,6 +778,7 @@ impl Entry {
             runner,
             queue,
             started: std::sync::Mutex::new(None),
+            lifecycle: Mutex::new(()),
         })
     }
 
@@ -980,6 +986,25 @@ impl InstanceRegistry {
             )
             .with("alias", alias.to_string()));
         };
+        // A start owns the lifecycle from the registry's identity check until the publish gate
+        // has answered. During most of that time the runner can still say `stopped` (nothing has
+        // been spawned yet), so the state check alone is not enough: refusing here is what keeps
+        // a remove from deleting the record underneath that start.
+        let _lifecycle = match entry.lifecycle.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err(mem_err(
+                    409,
+                    Code::InstanceRunning,
+                    format!(
+                        "instance {:?} is starting; wait for the start to finish or fail before removing it",
+                        entry.definition().alias,
+                    ),
+                )
+                .with("alias", entry.definition().alias)
+                .with("state", "starting".to_string()));
+            }
+        };
         let state = entry.runner.view().state;
         if matches!(
             state,
@@ -1031,6 +1056,22 @@ impl InstanceRegistry {
             )
             .with("alias", alias.to_string()));
         };
+        // Removal takes the same lock non-blocking. Whoever gets it first wins: a start already
+        // inside this section is reported as `starting` to remove, and a start that loses the race
+        // re-checks below that its entry is still the registry's entry before touching the model.
+        let _lifecycle = entry.lifecycle.lock().await;
+        if !self
+            .entry(alias)
+            .await
+            .is_some_and(|current| Arc::ptr_eq(&current, &entry))
+        {
+            return Err(mem_err(
+                404,
+                Code::InstanceUnknown,
+                format!("there is no instance called {alias:?}"),
+            )
+            .with("alias", alias.to_string()));
+        }
         let mut definition = entry.definition();
         // Section 1.3 before anything else: which file may this instance run, and is its content
         // the recorded hash? A mismatch is answered here, with both digests, and nothing starts.
@@ -1230,7 +1271,17 @@ impl InstanceRegistry {
             .cloned()
             .collect();
         for k in drop_keys {
-            entries.remove(&k);
+            let Some(entry) = entries.get(&k).cloned() else {
+                continue;
+            };
+            // The runner state can still say `stopped` while a start is hashing or building its
+            // launch. Such a start holds the entry's lifecycle lock, so it is busy for this guard
+            // too; deleting the file must not detach that launch from the registry.
+            let lifecycle = entry.lifecycle.try_lock();
+            if lifecycle.is_ok() {
+                entries.remove(&k);
+            }
+            drop(lifecycle);
         }
         self.rebuild_map_locked(&entries).await;
         *self

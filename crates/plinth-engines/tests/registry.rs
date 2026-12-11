@@ -8,11 +8,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use plinth_engines::contract::fake::{FakeConfig, FakeEngine, FakeHealth};
-use plinth_engines::contract::{Engine, EngineBuild, ModelFormat, ModelRef, Prepared};
+use plinth_engines::contract::{
+    Capabilities, ContractResult, DeviceSet, Engine, EngineBuild, EngineManifest, Fut, Health,
+    LaunchSpec, ModelFormat, ModelRef, Prepared, StopPlan,
+};
 use plinth_engines::hardware::{Devices, HardwareFacts};
 use plinth_engines::instances::registry::{InstanceStart, RouteKind, RouteOutcome};
 use plinth_engines::instances::{
@@ -31,6 +34,56 @@ fn helper() -> PathBuf {
     option_env!("CARGO_BIN_EXE_plinth_fake_engine")
         .map(PathBuf::from)
         .unwrap_or_else(plinth_engines::contract::fake::helper_executable)
+}
+
+/// A fake engine whose launch can be held at one exact point, so a test can make a start race a
+/// remove without depending on filesystem timing.
+struct BlockingLaunchEngine {
+    inner: FakeEngine,
+    entered: mpsc::Sender<()>,
+    release: StdMutex<mpsc::Receiver<()>>,
+    first_launch: std::sync::atomic::AtomicBool,
+}
+
+impl Engine for BlockingLaunchEngine {
+    fn manifest(&self) -> &EngineManifest {
+        self.inner.manifest()
+    }
+
+    fn capabilities(&self, build: &EngineBuild, hw: &HardwareFacts) -> Capabilities {
+        self.inner.capabilities(build, hw)
+    }
+
+    fn device_set(&self, prepared: &Prepared, hw: &HardwareFacts) -> DeviceSet {
+        self.inner.device_set(prepared, hw)
+    }
+
+    fn device_set_readonly(&self, prepared: &Prepared, hw: &HardwareFacts) -> DeviceSet {
+        self.inner.device_set_readonly(prepared, hw)
+    }
+
+    fn launch(
+        &self,
+        prepared: &Prepared,
+        preset: &Preset,
+        hw: &HardwareFacts,
+        port: u16,
+    ) -> ContractResult<LaunchSpec> {
+        if self.first_launch.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let _ = self.entered.send(());
+            let release = self.release.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = release.recv();
+        }
+        self.inner.launch(prepared, preset, hw, port)
+    }
+
+    fn health<'a>(&'a self, spec: &'a LaunchSpec) -> Fut<'a, Health> {
+        self.inner.health(spec)
+    }
+
+    fn stop(&self, spec: &LaunchSpec) -> Option<StopPlan> {
+        self.inner.stop(spec)
+    }
 }
 
 fn hardware() -> HardwareFacts {
@@ -302,6 +355,88 @@ async fn create_refuses_duplicates_and_remove_refuses_a_running_instance() {
     assert_eq!(reg.snapshot().await.len(), 1);
     assert!(!reg.store().exists("coder"), "the definition file is gone");
     let _ = Backend::Cpu;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_is_refused_while_a_start_is_inside_launch_preparation() {
+    let dir = tempfile::tempdir().unwrap();
+    let ports = Arc::new(PortRegistry::new());
+    let reg = registry(dir.path(), ports);
+
+    let concrete = FakeEngine::new(helper());
+    let prepared = prepared_for(&concrete, dir.path(), "coder");
+    let locks = model_locks(dir.path(), "coder");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let engine: Arc<dyn Engine> = Arc::new(BlockingLaunchEngine {
+        inner: FakeEngine::new(helper()),
+        entered: entered_tx,
+        release: StdMutex::new(release_rx),
+        first_launch: std::sync::atomic::AtomicBool::new(true),
+    });
+
+    let start_reg = reg.clone();
+    let start_task = tokio::spawn(async move {
+        let hw = hardware();
+        let preset = preset();
+        start_reg
+            .start(
+                "coder",
+                InstanceStart {
+                    engine,
+                    prepared: &prepared,
+                    preset: &preset,
+                    hw: &hw,
+                    locks,
+                    ready_timeout: Some(Duration::from_secs(20)),
+                    poll_interval: Some(Duration::from_millis(25)),
+                },
+            )
+            .await
+    });
+
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .expect("the entered wait joins")
+        .expect("the start reached the engine's launch construction");
+    assert_eq!(
+        reg.runner_handle("coder").await.expect("coder's runner").view().state,
+        RunnerState::Stopped,
+        "the child has not been spawned yet, so the runner still reports stopped"
+    );
+
+    let removal = reg.remove("coder").await;
+    release_tx.send(()).expect("let the launch continue");
+    let started = start_task
+        .await
+        .expect("the start task joins")
+        .expect("the start publishes");
+    assert!(started.published, "{:?}", started.error);
+
+    if removal.is_ok() {
+        // If this regression fails, the removed entry leaves no route through which to stop the
+        // child. Ask the fake helper itself to exit so the failure does not leak it either.
+        if let Some(port) = started.port {
+            let _ = reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .no_proxy()
+                .build()
+                .expect("client")
+                .post(format!("http://127.0.0.1:{port}/shutdown"))
+                .send()
+                .await;
+        }
+    } else {
+        let stopped = reg.stop("coder").await.expect("stop coder");
+        assert!(stopped.error.is_none(), "{:?}", stopped.error);
+    }
+
+    let removal = removal.expect_err("remove must refuse while a start is in progress");
+    assert_eq!(removal.status, 409);
+    assert_eq!(removal.code, "instance_running");
+    assert_eq!(removal.params["state"], serde_json::json!("starting"));
+    assert!(reg.runner_handle("coder").await.is_some(), "the entry was not removed");
+    assert!(reg.store().exists("coder"), "the definition file was not removed");
 }
 
 #[tokio::test(flavor = "multi_thread")]
