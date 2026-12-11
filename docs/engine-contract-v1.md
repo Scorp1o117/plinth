@@ -948,6 +948,15 @@ loading/refused states, two instances and stop plans, without a GPU or a model.
     for them. Before a third-party manifest can set env in 0.2.x, should the registry refuse `PATH`,
     `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_*` and similar loader/runtime variables? *v1: no deny-list;
     the trust rule already keeps third-party manifests out.*
+16. **Compiled CUDA architectures of a provided build**: an `EngineBuild` carries the backend
+    (`cuda12`/`cuda13`) but not the SM architectures the installed `ggml-cuda.dll` was compiled for.
+    A manually provided CUDA build can therefore pass `capabilities`, `device_set` and `launch` on a
+    card it has no kernels for; the first signal is the engine's own
+    `CUDA error: no kernel image is available for execution on the device`. Today `capabilities` is a
+    hardware answer, so it cannot say `No` for a proven build/card mismatch. A later version could
+    record the compiled CUDA architectures at import (from `cuobjdump` or the build metadata) and
+    answer `RunOn::No` only when the installed build is proven not to contain the card's SM; until
+    then this stays an engine-side error, never a Plinth guess.
 
 ---
 

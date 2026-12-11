@@ -283,6 +283,11 @@ fn binding(spec: &plinth_engines::contract::LaunchSpec) -> String {
         .iter()
         .position(|a| a == "--device")
         .and_then(|i| spec.args.get(i + 1));
+    let visible = spec
+        .env
+        .get("CUDA_VISIBLE_DEVICES")
+        .map(String::as_str)
+        .unwrap_or("unset");
     let env = spec
         .env
         .iter()
@@ -290,11 +295,11 @@ fn binding(spec: &plinth_engines::contract::LaunchSpec) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     match device {
-        Some(device) => format!("--device {device}; env [{env}]"),
+        Some(device) => format!("--device {device}; CUDA_VISIBLE_DEVICES={visible}; env [{env}]"),
         None if spec.args.windows(2).any(|w| w[0] == "-ngl" && w[1] == "0") => {
             "CPU only (-ngl 0; no --device)".into()
         }
-        None => format!("engine-chosen (no --device); env [{env}]"),
+        None => format!("engine-chosen (no --device); CUDA_VISIBLE_DEVICES={visible}; env [{env}]"),
     }
 }
 
@@ -308,6 +313,19 @@ fn gpu_memory() -> String {
     {
         Ok(output) => String::from_utf8_lossy(&output.stdout).trim().to_string(),
         Err(e) => format!("nvidia-smi could not be read: {e}"),
+    }
+}
+
+fn gpu_compute_apps() -> String {
+    match Command::new("nvidia-smi")
+        .args([
+            "--query-compute-apps=pid,process_name,used_memory",
+            "--format=csv,noheader",
+        ])
+        .output()
+    {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        Err(e) => format!("nvidia-smi compute apps could not be read: {e}"),
     }
 }
 
@@ -609,7 +627,14 @@ async fn pec_v1_llama_cpp_reference_adapter() {
     let ready_b = wait_ready(&engine, &spec_b, &running_b, Duration::from_secs(300)).await;
 
     if backend != Backend::Cpu {
-        eprintln!("nvidia-smi while both run: {}", gpu_memory());
+        eprintln!(
+            "nvidia-smi while both run:
+{}
+compute apps:
+{}",
+            gpu_memory(),
+            gpu_compute_apps()
+        );
     }
 
     let reply_a = chat(port_a, &spec_a.endpoint.alias).await;
