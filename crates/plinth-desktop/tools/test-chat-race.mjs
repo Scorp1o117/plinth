@@ -78,7 +78,7 @@ const emit = (p) => listeners['chat://delta'](p);
 
 // --- load the real modules from a temp copy (relative imports intact) ---------------------------
 const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-chat-'));
-for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'attachments.js']) {
+for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'attachments.js']) {
   writeFileSync(path.join(dir, f), readFileSync(path.join(js, f), 'utf8'));
 }
 cpSync(path.join(js, 'screens'), path.join(dir, 'screens'), { recursive: true });

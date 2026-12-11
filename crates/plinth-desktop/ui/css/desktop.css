@@ -490,3 +490,129 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   .ins-act { grid-column: 2; justify-items: start; }
   .ins-act .chips { justify-content: flex-start; }
 }
+
+
+/* ---- Models as one object space (0.1.9, screens/assets.js): 模型服务器 above 模型库 on the left, the selected object's
+   context on the right, and the disk and reuse facts under it. A server card only exists for the instance the engine has
+   loaded now; every other model — stopped, never started, imported — stays exactly one library row. ---- */
+.page-title-row { display: flex; align-items: center; gap: var(--space-10); flex-wrap: wrap; min-width: 0; }
+.model-space { display: grid; grid-template-columns: minmax(340px, .94fr) minmax(420px, 1.06fr); gap: var(--layout-card-gap); align-items: start; }
+.model-index { display: grid; gap: var(--layout-card-gap); min-width: 0; align-content: start; }
+.model-index-section { display: grid; gap: var(--space-8); min-width: 0; }
+.section-rule { display: flex; align-items: center; gap: var(--space-8); flex-wrap: wrap; padding: 0 var(--space-4); }
+.section-rule > strong { color: var(--color-ink); }
+.section-rule > .t-meta { margin-left: auto; }
+.object-note { display: flex; gap: var(--space-8); align-items: flex-start; padding: 0 var(--space-4); color: var(--color-secondary); font: var(--type-meta); }
+.object-note .icon { width: var(--size-icon-sm); height: var(--size-icon-sm); flex: none; margin-top: 1px; }
+.server-card, .library-row { background: var(--color-pebble); border-radius: var(--radius-card); overflow: clip; transition: background-color var(--t-base), box-shadow var(--t-base); }
+.library-row { list-style: none; }
+/* one row is one card: the .items list styles a line, not a column of buttons, actions and a fold */
+.lib-list > li.library-row, .server-card { display: grid; gap: 0; align-items: stretch; padding: 0; border-top: 0; }
+.lib-list > li.library-row + li { border-top: 0; }
+.lib-list { gap: var(--space-8); }
+.lib-list > li + li { border-top: 0; }
+.server-card.is-selected, .library-row.is-selected { box-shadow: inset 0 0 0 var(--layout-focus-w) var(--color-ink); }
+.object-select { width: 100%; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--space-12); padding: var(--space-12) var(--space-14); border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.object-select:hover { background: var(--color-hover); }
+.object-select:focus-visible { outline: var(--layout-focus-w) solid var(--color-focus); outline-offset: calc(var(--layout-focus-offset) * -1); }
+.object-copy { display: grid; gap: 2px; min-width: 0; }
+.object-copy strong { color: var(--color-ink); overflow-wrap: anywhere; }
+.row-badges { display: flex; align-items: center; gap: var(--space-6); flex-wrap: wrap; justify-content: flex-end; }
+.object-actions { display: flex; gap: var(--space-8); align-items: center; flex-wrap: wrap; padding: 0 var(--space-14) var(--space-12) calc(var(--space-14) + var(--layout-thumb) + var(--space-12)); }
+.row-fold { padding: 0 var(--space-14) var(--space-10) calc(var(--space-14) + var(--layout-thumb) + var(--space-12)); }
+.restart-note { display: flex; align-items: center; gap: var(--space-8); margin: 0 var(--space-14) var(--space-12) calc(var(--space-14) + var(--layout-thumb) + var(--space-12)); padding: var(--space-8) var(--space-10); border-radius: var(--radius-row); background: var(--color-badge-sand); color: var(--color-badge-ink); font: var(--type-meta); }
+.restart-note .icon { width: var(--size-icon-sm); height: var(--size-icon-sm); flex: none; }
+.model-detail { position: sticky; top: 0; display: grid; gap: var(--space-12); background: var(--color-pebble); border-radius: var(--radius-card); padding: var(--space-16); min-width: 0; }
+.model-space-side { min-width: 0; }
+.model-detail .kv { grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }
+.model-detail .kv > div { display: grid; grid-template-columns: 8.5rem minmax(0, 1fr); align-items: baseline; gap: var(--space-8); }
+.model-detail .kv-k { color: var(--color-secondary); }
+.model-detail .kv-v { color: var(--color-ink); overflow-wrap: anywhere; }
+.detail-head { display: flex; align-items: center; gap: var(--space-12); min-width: 0; }
+.detail-head .grow { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.detail-actions { display: flex; align-items: center; gap: var(--space-8); flex-wrap: wrap; }
+@media (max-width: 1100px) {
+  .model-space { grid-template-columns: minmax(0, 1fr); }
+  .model-detail { position: static; }
+}
+@media (max-width: 860px) {
+  .object-select { grid-template-columns: auto minmax(0, 1fr); }
+  .object-select .row-badges { grid-column: 1 / -1; justify-content: flex-start; margin-left: calc(var(--layout-thumb) + var(--space-12)); }
+  .object-actions, .row-fold, .restart-note { padding-left: var(--space-14); margin-left: 0; }
+}
+
+/* ---- The persistent 下载 entry in the top bar (0.1.9, #235): always there, one count and, when a total is really known,
+   one aggregate bar. It is a link to #/downloads, not a pill that only appears while something downloads. ---- */
+.download-entry { display: inline-flex; flex: none; align-items: center; gap: var(--space-8); min-height: var(--layout-control-h-sm); padding: 0 var(--space-10) 0 var(--space-12); border: var(--layout-outline-w) solid var(--color-outline); border-radius: var(--radius-full); background: var(--color-pebble); color: var(--color-ink); font: var(--type-meta); font-weight: 700; transition: background-color var(--t-fast), border-color var(--t-fast), color var(--t-fast); }
+.download-entry:hover { background: var(--color-hover); border-color: var(--color-ink); }
+.download-entry[aria-current="page"] { background: var(--color-action); color: var(--color-on-action); border-color: transparent; }
+.download-entry:focus-visible { outline: var(--layout-focus-w) solid var(--color-focus); outline-offset: var(--layout-focus-offset); }
+.download-entry > span, .download-entry > svg { flex: none; white-space: nowrap; }
+.download-count { display: inline-grid; place-items: center; min-width: 24px; height: 24px; padding: 0 var(--space-6); border-radius: var(--radius-full); background: var(--color-badge-sand); color: var(--color-badge-ink); font: var(--type-badge-plain); font-weight: 800; font-variant-numeric: tabular-nums; }
+.download-count[hidden], .download-meter[hidden] { display: none; }
+.download-meter { width: 34px; height: 5px; overflow: hidden; border-radius: var(--radius-full); background: var(--color-bar-rest); }
+.download-meter > i { display: block; width: var(--w, 0%); height: 100%; border-radius: inherit; background: currentColor; transition: width var(--t-base); }
+
+/* ---- Downloads page (0.1.9, screens/downloads.js): 进行中 and 最近记录 as object rows, every action scoped to its row ---- */
+.download-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--layout-card-gap); margin-top: var(--space-12); }
+.download-fact { display: flex; align-items: flex-start; gap: var(--space-10); min-width: 0; padding: var(--space-12) var(--space-14); border-radius: var(--radius-card); background: var(--color-pebble); }
+.download-fact .icon { width: var(--size-icon-sm); height: var(--size-icon-sm); flex: none; margin-top: 1px; }
+.download-fact > div { display: grid; gap: 3px; min-width: 0; }
+.download-fact strong { color: var(--color-ink); }
+.download-fact span { color: var(--color-secondary); font: var(--type-meta); line-height: 1.5; }
+.duplicate-note { display: flex; align-items: flex-start; gap: var(--space-10); margin-top: var(--space-12); padding: var(--space-10) var(--space-12); border-radius: var(--radius-row); background: var(--color-badge-mist); color: var(--color-badge-ink); font: var(--type-meta); line-height: 1.5; }
+.duplicate-note .icon { width: var(--size-icon-sm); height: var(--size-icon-sm); flex: none; }
+.duplicate-note > span { flex: 1; min-width: 0; }
+.download-section { display: grid; gap: var(--space-12); margin-top: var(--space-24); }
+.download-section-head { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--space-12); padding: 0 var(--space-4); flex-wrap: wrap; }
+.download-section-head > div { display: grid; gap: 2px; min-width: 0; }
+.engine-actions { display: flex; align-items: center; gap: var(--space-8); flex-wrap: wrap; }
+.download-list { display: grid; gap: var(--space-12); }
+.download-row { --row-tone: var(--color-badge-mist); position: relative; display: grid; gap: var(--space-10); min-width: 0; overflow: clip; padding: var(--space-12) var(--space-14) var(--space-10); border-radius: var(--radius-card); background: var(--color-pebble); transition: box-shadow var(--t-select), background-color var(--t-base); }
+.download-row::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 5px; background: var(--row-tone); }
+.download-row.is-downloading { --row-tone: var(--color-badge-sand); }
+.download-row.is-paused { --row-tone: var(--color-badge-mist); }
+.download-row.is-verifying { --row-tone: var(--color-badge-lavender); }
+.download-row.is-failed, .download-row.is-startup-failed { --row-tone: var(--color-badge-rose); }
+.download-row.is-cancelled { --row-tone: var(--color-badge-mist); }
+.download-row.is-complete { --row-tone: var(--color-badge-sage); }
+.download-row.is-highlighted { box-shadow: inset 0 0 0 var(--layout-focus-w) var(--color-ink); }
+.download-row-main { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--space-12); min-width: 0; padding-left: var(--space-6); }
+.download-copy { display: grid; gap: 3px; min-width: 0; }
+.download-titleline { display: flex; align-items: center; gap: var(--space-8); flex-wrap: wrap; min-width: 0; }
+.download-titleline strong { color: var(--color-ink); font: var(--type-item-title); overflow-wrap: anywhere; }
+.download-file { color: var(--color-secondary); overflow-wrap: anywhere; }
+.download-percent { display: grid; justify-items: end; gap: 1px; color: var(--color-secondary); font: var(--type-meta); white-space: nowrap; }
+.download-percent strong { color: var(--color-ink); font: var(--type-greeting); font-variant-numeric: tabular-nums; }
+.download-percent span { font-variant-numeric: tabular-nums; }
+.download-progress-block { display: grid; grid-template-columns: minmax(150px, .6fr) minmax(0, 1fr); align-items: center; gap: var(--space-12); margin-left: calc(var(--layout-thumb) + var(--space-12)); }
+.download-progress { height: 9px; }
+.download-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-8); }
+.download-metrics > span { display: grid; gap: 1px; min-width: 0; padding: var(--space-6) var(--space-10); border-radius: var(--radius-row); background: var(--color-chip); }
+.download-metrics b { color: var(--color-ink); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.download-metrics small { color: var(--color-secondary); font: var(--type-tab-label); }
+.download-reason, .download-note-line, .in-use-guard { display: flex; align-items: flex-start; gap: var(--space-8); margin-left: calc(var(--layout-thumb) + var(--space-12)); padding: var(--space-8) var(--space-10); border-radius: var(--radius-row); font: var(--type-meta); line-height: 1.5; }
+.download-reason { background: var(--color-badge-rose); color: var(--color-badge-ink); }
+.download-reason.startup { background: var(--color-badge-sand); }
+.download-note-line { background: var(--color-chip); color: var(--color-text); }
+.in-use-guard { background: var(--color-badge-mist); color: var(--color-badge-ink); }
+.download-reason .icon, .download-note-line .icon, .in-use-guard .icon { width: var(--size-icon-sm); height: var(--size-icon-sm); flex: none; margin-top: 1px; }
+.download-actions { display: flex; align-items: center; justify-content: space-between; gap: var(--space-10); flex-wrap: wrap; margin-left: calc(var(--layout-thumb) + var(--space-12)); padding-top: var(--space-8); border-top: var(--layout-hairline) solid var(--color-hairline); }
+.row-scope { flex: none; display: inline-flex; align-items: center; min-height: 24px; padding: 0 var(--space-8); border-radius: var(--radius-full); background: var(--color-chip); color: var(--color-secondary); font: var(--type-tab-label); }
+.row-action-buttons { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-8); flex-wrap: wrap; }
+@media (max-width: 1100px) {
+  .download-facts { grid-template-columns: minmax(0, 1fr); }
+  .download-progress-block { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 860px) {
+  .download-section-head, .download-actions { align-items: flex-start; flex-direction: column; }
+  .download-row-main { grid-template-columns: auto minmax(0, 1fr); }
+  .download-percent { grid-column: 2; justify-items: start; display: flex; align-items: baseline; gap: var(--space-8); white-space: normal; }
+  .download-progress-block, .download-reason, .download-note-line, .in-use-guard, .download-actions { margin-left: 0; }
+  .download-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .row-action-buttons { justify-content: flex-start; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .download-entry, .download-row { transition-property: background-color, color, border-color, box-shadow; }
+  .download-meter > i { transition: none; }
+}

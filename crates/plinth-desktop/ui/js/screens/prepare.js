@@ -3,6 +3,7 @@ import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, 
 import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
 import { downloadLinks, huggingFaceLinks, linksText, planFileSource, planFirstSource, planSource } from '../links.js';
 import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify } from '../store.js';
+import { duplicateOf } from '../downloadreg.js';
 import { idOf } from '../hub.js';
 import { api } from '../api.js';
 import { libraryIdentity } from '../modelidentity.js';
@@ -364,6 +365,14 @@ export async function start(mode = 'prepare_and_start') {
   const nativeStart = mode === 'prepare_and_start' && plan.native_download;
   if (nativeStart?.start_problems?.length) throw new Error(msgText(nativeStart.start_problems[0]));
   const confirm = nativeStart?.start_confirm || plan.confirm;
+  // The same model file is already downloading. A second task would download the same bytes twice and leave two rows
+  // that disagree (#235): the downloads page is shown at the row that is already going, and nothing new is started.
+  const dup = duplicateOf([S.run], plan.repo, plan.file);
+  if (dup) {
+    const downloads = await import('./downloads.js');
+    downloads.jumpToDuplicate(dup);
+    return 'duplicate';
+  }
   let confirmed = false;
   if (confirm?.required) {
     const yes = await confirmBig(confirm, { title: mode === 'download_only' ? t('prepare.there_is_a_lot_to') : t('prepare.this_preparation_is_large'), intro: confirm.reasons?.map(msgText).join(t('prepare.text_2')), ok: t('common.confirm_and_start') });
@@ -527,7 +536,7 @@ export function update(what) {
 
 export const actions = {
   async 'prep-run'(b) {
-    try { await start(b.dataset.mode); update('run'); } catch (e) { bad(b, e.message); if (e.plan) render(); }
+    try { const r = await start(b.dataset.mode); if (r === 'duplicate') return; update('run'); } catch (e) { bad(b, e.message); if (e.plan) render(); }
   },
   async 'prep-retry'() { try { await start(S.run?.mode || 'prepare_and_start'); } catch (e) { toast(e.message, 'error'); } },
   async 'prep-pause'() { const d = S.run.steps.download; await api.downloadPause(S.run.task_id, d.state !== 'paused'); },

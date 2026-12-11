@@ -25,8 +25,15 @@
     <header class="topbar">
       <a class="status-pill" id="status-pill" href="#/monitor" data-i18n-title="shell.open_monitor"><span class="dot" id="status-dot" data-s="stopped"></span><span id="status-text" role="status" aria-live="polite" data-i18n="shell.connecting"></span><span id="status-live"></span></a>
       <div class="top-actions">
+        <!-- the persistent Downloads entry (js/downloadbadge.js `downloadEntryView`): always there, count and one
+             aggregate bar for the totals the backend really reported -->
+        <a class="download-entry" id="download-entry" href="#/downloads" data-nav="downloads">
+          <svg class="icon sm" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#i-download"/></svg>
+          <span data-i18n="shell.downloads_label"></span>
+          <span class="download-count" id="download-count" aria-hidden="true" hidden></span>
+          <span class="download-meter" id="download-meter" aria-hidden="true" hidden><i></i></span>
+        </a>
         <div class="upd-badge-wrap">
-          <button class="chip sand upd-badge" id="download-badge" type="button" data-action="goto" data-to="prepare" hidden></button>
           <button class="chip sand upd-badge" id="update-badge" type="button" data-action="upd-badge" aria-haspopup="dialog" aria-expanded="false" aria-controls="dlg-update" hidden></button>
           <span class="chip line" id="mock-chip" hidden data-i18n="shell.demo_backend"></span>
         </div>
@@ -41,6 +48,7 @@
       <section class="view" data-view="models" hidden aria-labelledby="h-models"></section>
       <section class="view" data-view="engines" hidden aria-labelledby="h-engines"></section>
       <section class="view" data-view="prepare" hidden aria-labelledby="h-prepare"></section>
+      <section class="view" data-view="downloads" hidden aria-labelledby="h-downloads"></section>
       <section class="view" data-view="chat" hidden aria-labelledby="h-chat"></section>
       <section class="view" data-view="tuning" hidden aria-labelledby="h-tuning"></section>
       <section class="view" data-view="assets" hidden aria-labelledby="h-assets"></section>
@@ -69,6 +77,8 @@
 <dialog id="dlg-file" class="wide" aria-labelledby="df-t"></dialog>
 
 <dialog id="dlg-remove" aria-labelledby="dr-t"></dialog>
+
+<dialog id="dlg-download" aria-labelledby="dd-t"></dialog>
 
 <dialog id="dlg-confirm" aria-labelledby="dc-t">
   <div class="in">
