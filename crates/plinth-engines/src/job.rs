@@ -205,9 +205,12 @@ mod imp {
         watcher: Option<std::thread::JoinHandle<()>>,
         /// For tests: the next assignment waits this long and fails.
         fail_assign: Option<std::time::Duration>,
-        /// For tests: the query (and the terminate) fail until these instants.
-        query_failure_until: Option<std::time::Instant>,
-        terminate_failure_until: Option<std::time::Instant>,
+        /// For tests: the query (and the terminate) fail for this long after the cleanup starts (see [`Self::start_failure_windows`]).
+        fail_query: Option<std::time::Duration>,
+        fail_terminate: Option<std::time::Duration>,
+        /// When the cleanup started (the engine's root process exited). The test windows above are measured from here, so seconds spent
+        /// getting the engine into its job and running cannot eat the window a test meant to see.
+        fail_since: std::sync::Mutex<Option<std::time::Instant>>,
     }
 
     // SAFETY: a job handle is a kernel object handle, usable from any thread.
@@ -248,7 +251,16 @@ mod imp {
                     return Err(e);
                 }
                 let shared = Arc::new(Shared { limits, failure: Default::default() });
-                let mut me = Self { h, shared, port: std::ptr::null_mut(), watcher: None, fail_assign: None, query_failure_until: None, terminate_failure_until: None };
+                let mut me = Self {
+                    h,
+                    shared,
+                    port: std::ptr::null_mut(),
+                    watcher: None,
+                    fail_assign: None,
+                    fail_query: None,
+                    fail_terminate: None,
+                    fail_since: std::sync::Mutex::new(None),
+                };
                 if limits.is_some() {
                     // a failure here drops `me`, which closes the job
                     me.start_watcher()?;
@@ -409,7 +421,7 @@ mod imp {
         /// Kills every process in the job now. A failure is returned, never hidden: the caller keeps the model's locks and tries
         /// again instead of taking "nothing was killed" for "nothing is running".
         pub fn terminate(&self) -> std::io::Result<()> {
-            if self.terminate_failure_until.is_some_and(|until| std::time::Instant::now() < until) {
+            if self.failing(self.fail_terminate) {
                 return Err(std::io::Error::other("TerminateJobObject was made to fail for a test"));
             }
             // SAFETY: valid job handle.
@@ -420,16 +432,35 @@ mod imp {
             Ok(())
         }
 
-        /// For tests: every query call fails until this time has passed.
+        /// For tests: every query call fails for `age`, counted from [`Self::start_failure_windows`] (until that is called it fails at
+        /// once: a job that was made to fail did not answer before anything ran either).
         #[doc(hidden)]
         pub fn fail_query_for_tests(&mut self, age: std::time::Duration) {
-            self.query_failure_until = Some(std::time::Instant::now() + age);
+            self.fail_query = Some(age);
         }
 
-        /// For tests: every terminate call fails until this time has passed.
+        /// For tests: every terminate call fails for `age`, counted from [`Self::start_failure_windows`].
         #[doc(hidden)]
         pub fn fail_terminate_for_tests(&mut self, age: std::time::Duration) {
-            self.terminate_failure_until = Some(std::time::Instant::now() + age);
+            self.fail_terminate = Some(age);
+        }
+
+        /// For tests: starts the two windows above now. The supervisor calls this when the engine's root process has exited and the
+        /// cleanup begins, so a window means "the job fails for this long of the cleanup" and not "... of a start that may have spent
+        /// seconds getting the engine into its job and resumed": a window measured from the job's creation expires before the engine
+        /// even runs on a machine with many threads, and then a test sees a cleanup that had already legitimately finished.
+        #[doc(hidden)]
+        pub fn start_failure_windows(&self) {
+            *self.fail_since.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
+        }
+
+        /// Whether a test window makes this call fail right now.
+        fn failing(&self, window: Option<std::time::Duration>) -> bool {
+            let Some(age) = window else { return false };
+            match *self.fail_since.lock().unwrap_or_else(|p| p.into_inner()) {
+                Some(since) => since.elapsed() < age,
+                None => true,
+            }
         }
 
         /// For tests: the next [`assign`](Self::assign) waits `delay` and fails, as if the process could not be joined to its job.
@@ -441,7 +472,7 @@ mod imp {
         /// How many processes the job holds right now, as the kernel accounts for them: 0 when every engine process - the root and
         /// any helper it spawned - has gone. The supervisor holds a model's locks until this is 0.
         pub fn active_processes(&self) -> std::io::Result<u32> {
-            if self.query_failure_until.is_some_and(|until| std::time::Instant::now() < until) {
+            if self.failing(self.fail_query) {
                 return Err(std::io::Error::other("QueryInformationJobObject was made to fail for a test"));
             }
             let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
@@ -537,13 +568,24 @@ mod imp {
         failure: Arc<Mutex<Option<String>>>,
         /// For tests: the next assignment waits this long and fails.
         fail_assign: Option<std::time::Duration>,
-        /// For tests: the query (and the terminate) fail until these instants.
-        query_failure_until: Option<std::time::Instant>,
-        terminate_failure_until: Option<std::time::Instant>,
+        /// For tests: the query (and the terminate) fail for this long after the cleanup starts (see [`Self::start_failure_windows`]).
+        fail_query: Option<std::time::Duration>,
+        fail_terminate: Option<std::time::Duration>,
+        /// When the cleanup started (the engine's root process exited). The test windows above are measured from here, so seconds spent
+        /// getting the engine into its job and running cannot eat the window a test meant to see.
+        fail_since: Mutex<Option<std::time::Instant>>,
     }
     impl JobObject {
         fn blank(limits: Option<super::MemoryLimits>) -> Self {
-            Self { leader: Mutex::new(None), limits, failure: Arc::new(Mutex::new(None)), fail_assign: None, query_failure_until: None, terminate_failure_until: None }
+            Self {
+                leader: Mutex::new(None),
+                limits,
+                failure: Arc::new(Mutex::new(None)),
+                fail_assign: None,
+                fail_query: None,
+                fail_terminate: None,
+                fail_since: Mutex::new(None),
+            }
         }
         pub fn new() -> std::io::Result<Self> {
             Ok(Self::blank(None))
@@ -637,18 +679,32 @@ mod imp {
             }
             Ok(child)
         }
-        /// For tests: every query call fails until this time has passed.
+        /// For tests: every query call fails for `age`, counted from [`Self::start_failure_windows`].
         #[doc(hidden)]
         pub fn fail_query_for_tests(&mut self, age: std::time::Duration) {
-            self.query_failure_until = Some(std::time::Instant::now() + age);
+            self.fail_query = Some(age);
         }
-        /// For tests: every terminate call fails until this time has passed.
+        /// For tests: every terminate call fails for `age`, counted from [`Self::start_failure_windows`].
         #[doc(hidden)]
         pub fn fail_terminate_for_tests(&mut self, age: std::time::Duration) {
-            self.terminate_failure_until = Some(std::time::Instant::now() + age);
+            self.fail_terminate = Some(age);
+        }
+        /// For tests: starts the two windows above now; the supervisor calls it when the cleanup begins (the engine's root process has
+        /// exited), so a window never expires during a start that took seconds on a loaded machine.
+        #[doc(hidden)]
+        pub fn start_failure_windows(&self) {
+            *self.fail_since.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
+        }
+        /// Whether a test window makes this call fail right now.
+        fn failing(&self, window: Option<std::time::Duration>) -> bool {
+            let Some(age) = window else { return false };
+            match *self.fail_since.lock().unwrap_or_else(|p| p.into_inner()) {
+                Some(since) => since.elapsed() < age,
+                None => true,
+            }
         }
         pub fn terminate(&self) -> std::io::Result<()> {
-            if self.terminate_failure_until.is_some_and(|until| std::time::Instant::now() < until) {
+            if self.failing(self.fail_terminate) {
                 return Err(std::io::Error::other("TerminateJobObject was made to fail for a test"));
             }
             #[cfg(unix)]
@@ -668,7 +724,7 @@ mod imp {
         /// How many processes the group holds right now, counted through `/proc` on Linux (the leader counts
         /// itself). With no leader this is 0, which is the supervisor's "nothing is running" answer.
         pub fn active_processes(&self) -> std::io::Result<u32> {
-            if self.query_failure_until.is_some_and(|until| std::time::Instant::now() < until) {
+            if self.failing(self.fail_query) {
                 return Err(std::io::Error::other("QueryInformationJobObject was made to fail for a test"));
             }
             #[cfg(target_os = "linux")]
