@@ -64,6 +64,7 @@ function readKey() {
   let keyIdHex;
   if (keyEnv) {
     seedText = process.env[keyEnv];
+    keyIdHex = process.env.PLINTH_UPDATE_KEY_ID;
     if (!seedText) fail(`the environment variable ${keyEnv} is empty`);
   } else if (keyFile) {
     if (!existsSync(keyFile)) fail(`the key file ${keyFile} does not exist`);
