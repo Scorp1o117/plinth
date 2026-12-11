@@ -97,10 +97,10 @@ test('the screens patch in place on a tick instead of rebuilding (issue #70)', (
   assert.match(prepare, /id="prep-cv-bar"/, 'the conversion bar has a stable id to patch');
   assert.match(prepare, /id="prep-read-bar"/, 'the plan-read bar has a stable id to patch');
 
-  // The workspace engine-install list: a tick patches its row's bar and message.
-  const workspace = readFileSync(path.join(ui, 'js/screens/workspace.js'), 'utf8');
-  assert.match(workspace, /eng-bar-\$\{e\.id\}/, 'each install row bar is addressable');
-  assert.match(workspace, /patchBar\(bar, et\.pct\)/, 'an install tick patches in place');
+  // The engines page install list: a tick patches its row's bar and message.
+  const engines = readFileSync(path.join(ui, 'js/screens/engines.js'), 'utf8');
+  assert.match(engines, /eng-bar-\$\{e\.id\}/, 'each install row bar is addressable');
+  assert.match(engines, /patchBar\(bar, et\.pct\)/, 'an install tick patches in place');
 
   // The tutorial reuses the same patcher for its run block.
   const onboarding = readFileSync(path.join(ui, 'js/onboarding.js'), 'utf8');
@@ -118,7 +118,10 @@ test('the screens patch in place on a tick instead of rebuilding (issue #70)', (
   const hub = readFileSync(path.join(ui, 'js/hub.js'), 'utf8');
   assert.match(hub, /export function patchBench/, 'hub exports the bench patcher');
   const monitor = readFileSync(path.join(ui, 'js/screens/monitor.js'), 'utf8');
-  assert.match(monitor, /patchBench\(document, 'mon-bench'\)/, 'the monitor patches its bench bar in place');
+  assert.match(monitor, /M\.tab === 'bench' \? 'mon-bench-full' : 'mon-bench'/, 'the monitor chooses the visible benchmark surface');
+  assert.match(monitor, /patchBench\(document, id\)/, 'the monitor patches its bench bar in place');
+  assert.match(monitor, /benchPanel\('mon-bench', true\)/, 'the overview keeps its compact benchmark copy');
+  assert.match(monitor, /benchPanel\('mon-bench-full'\)/, 'the benchmark tab uses a distinct id prefix');
   const models = readFileSync(path.join(ui, 'js/screens/models.js'), 'utf8');
   assert.match(models, /patchBar\(bar, M\.mtpTask\.pct\)/, 'an MTP tick patches in place');
 });

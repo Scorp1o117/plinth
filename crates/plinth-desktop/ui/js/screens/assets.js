@@ -1,5 +1,5 @@
 // Downloaded models: what is on disk, where, whether its fingerprint is checked, and how much space is left.
-import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock } from '../util.js';
+import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock, redrawKeepFocus, later } from '../util.js';
 import { S, setCurrent, card } from '../store.js';
 import { api } from '../api.js';
 import { pick } from './models.js';
@@ -115,7 +115,7 @@ export function render() {
       <header><h2 class="t-card" id="h-lib">${t('assets.model_library')}</h2><span class="badge mist">${S.libraryIndexing ? t('assets.indexing_the_library') : t('assets.other', { library: S.library.length, total: fmtGb(total) })}</span><button class="btn btn-ghost sm" data-action="hf-check">${ico('refresh', true)}${t('assets.check_for_new_model_versions')}</button></header>
       ${S.library.length ? `<ul class="items lib-list">${S.library.map(libraryRow).join('')}</ul>`
       : S.libraryIndexing ? `<div class="loading-row" role="status">${ico('loader').replace('class="icon', 'class="icon spin')}<span class="t-item">${t('assets.indexing_the_library')}</span></div>`
-      : `<div class="empty"><p class="t-item">${t('assets.the_library_is_empty')}</p><p class="t-meta">${t('assets.download_one_on_the_models')}</p><div class="chips"><button class="btn btn-primary sm" data-action="goto" data-to="models">${ico('discover', true)}${t('common.choose_a_model')}</button></div></div>`}
+      : `<div class="empty"><p class="t-item">${t('assets.the_library_is_empty')}</p><p class="t-meta">${t('assets.download_one_on_the_models')}</p><div class="chips"><button class="btn btn-primary sm" data-action="goto" data-to="models/find">${ico('discover', true)}${t('common.choose_a_model')}</button><button class="btn btn-outline sm" data-action="import-open">${ico('folder', true)}${t('common.i_already_have_model_files')}</button></div></div>`}
     </section>
     <div class="stack">
       <section class="card" aria-labelledby="h-vol">
@@ -134,7 +134,7 @@ export function render() {
 }
 
 export function update(what) {
-  if (what === 'refresh' || what === 'current' || what === 'hub' || what === 'library' || what === 'instance') render();
+  if (what === 'refresh' || what === 'current' || what === 'hub' || what === 'library' || what === 'instance') redrawKeepFocus(el(), render);
   // A switch in flight (the picker is open while the backend stops and loads): keep its busy line and the page behind
   // it current, so progress and the eventual error are seen where the choice was made (issue #163).
   if (what === 'instance' && FP.lib && $('#dlg-file')?.open) drawFiles();
@@ -305,10 +305,22 @@ async function useFile(l, w, switching) {
   try {
     await card(l.repo);
     await pick(l.repo, w.name, 'workspace');
-  } catch { toast(t('assets.plinth_couldnt_tell_which_model'), 'info'); go('models'); }
+  } catch { toast(t('assets.plinth_couldnt_tell_which_model'), 'info'); go('models/downloaded'); }
 }
 
 export const actions = {
+  'import-open'() {
+    go('models/find');
+    const started = Date.now();
+    const focusWhenReady = () => {
+      const input = document.getElementById('imp-path');
+      if (input) {
+        document.getElementById('h-imp')?.scrollIntoView({ block: 'center' });
+        input.focus({ preventScroll: true });
+      } else if (Date.now() - started < 2000) later(focusWhenReady, 50);
+    };
+    later(focusWhenReady, 0);
+  },
   async 'hf-check'(b) {
     try { await api.hfCheck(); S.settings = await api.settings(); render(); toast((S.settings.hf_updates || []).length ? t('assets.some_models_have_been_updated') : t('assets.all_downloaded_models_are_up')); } catch (e) { toast(e.message, 'error'); }
   },

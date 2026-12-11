@@ -50,7 +50,7 @@ try {
   let info = await inv('feedback_info');
   check('default build: the repository is Scorp1o117/plinth, and there is no GitHub sign-in', info.repo === 'Scorp1o117/plinth' && info.repo_published === true && info.can_sign_in === false, JSON.stringify({ repo: info.repo, repo_published: info.repo_published, can_sign_in: info.can_sign_in }));
   check('default build: the links point at that repository, the model-discussion link still works', info.links.repo === 'https://github.com/Scorp1o117/plinth' && info.links.issues === 'https://github.com/Scorp1o117/plinth/issues' && info.links.discussions === 'https://github.com/Scorp1o117/plinth/discussions' && info.links.bug.startsWith('https://github.com/Scorp1o117/plinth/issues/new') && info.links.hf_discussions.startsWith('https://huggingface.co/'), JSON.stringify(info.links));
-  await go('#/feedback');
+  await go('#/help/feedback');
   check('the Help page does not say the repository is unpublished', (await page.locator('[data-role=not-published]').count()) === 0);
   check('without a sign-in the Star card shows one Star button, no sign-in badge and no second "repository page only" button', (await page.locator('[data-action=fb-star]').count()) === 1 && (await page.locator('[data-action=fb-star-page]').count()) === 0 && (await page.locator('#h-star + .badge').count()) === 0);
   await page.screenshot({ path: `${shots}/feedback-default.png` });
@@ -63,7 +63,7 @@ try {
   info = await inv('feedback_info');
   check('a repository in Settings takes the place of the built-in one', info.repo === 'test-owner/test-repo' && info.repo_published === true, info.repo);
   check('links: bug and feature templates, discussions, HF discussion page', info.links.bug.endsWith('/issues/new?template=bug.yml') && info.links.feature.endsWith('template=feature.yml') && info.links.discussions.endsWith('/discussions') && info.links.hf_discussions.startsWith('https://huggingface.co/') && info.links.hf_discussions.endsWith('/discussions'), JSON.stringify(info.links));
-  await go('#/feedback');
+  await go('#/help/feedback');
   await page.screenshot({ path: `${shots}/feedback-page.png` });
 
   // ---- Star without sign-in: opens the repository page
@@ -80,7 +80,7 @@ try {
   await page.evaluate(() => { window.__gh = []; window.__TAURI_INTERNALS__.invoke('plugin:event|listen', { event: 'github://state', target: { kind: 'Any' }, handler: window.__TAURI_INTERNALS__.transformCallback((e) => window.__gh.push(e.payload)) }); });
   r = await inv('github_star', { req: {} });
   check('Star with a client id starts the device flow and shows the code', r.action === 'signin' && r.device?.user_code === 'WDJB-MJHT', JSON.stringify(r.device));
-  await go('#/feedback');
+  await go('#/help/feedback');
   await page.waitForTimeout(600);
   await page.screenshot({ path: `${shots}/device-code.png` });
   check('the browser was sent to the verification page (not a real star yet)', opened().some((u) => u.startsWith(`http://127.0.0.1:${PORT}/login/device`)), opened().at(-1));
@@ -90,7 +90,7 @@ try {
   check('the token is in Windows Credential Manager', credExists());
   const ghText = existsSync(ghLog) ? readFileSync(ghLog, 'utf8') : '';
   check('the star went to the (fake) GitHub API with the token', /PUT \/user\/starred\/test-owner\/test-repo .*token=gho_/.test(ghText));
-  await go('#/feedback');
+  await go('#/help/feedback');
   await page.screenshot({ path: `${shots}/signed-in.png` });
 
   // ---- issue prefill: short

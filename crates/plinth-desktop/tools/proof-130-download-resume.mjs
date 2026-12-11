@@ -37,11 +37,11 @@ const badge = () => page.evaluate(() => {
 try {
   await page.setViewportSize({ width: 1400, height: 900 });
   await page.waitForTimeout(2500);
-  await page.click('#onb-skip, #onb button:has-text("稍后再说")').catch(() => {});
+  await page.click('#onb [data-action="onb-skip"]').catch(() => {});
   await page.waitForTimeout(500);
 
   // The demo model, as the prepare screen's own flow picks it.
-  await page.evaluate(() => { location.hash = '#/models'; });
+  await page.evaluate(() => { location.hash = '#/models/find'; });
   await page.waitForTimeout(1200);
   await page.fill('#q', 'SC117/Qwen4-35B-A3B-abliterated').catch(() => {});
   await page.click('[data-action="models-search"]').catch(() => {});

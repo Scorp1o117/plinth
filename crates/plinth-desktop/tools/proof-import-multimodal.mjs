@@ -61,7 +61,7 @@ const { page } = app;
 const inv = (c, r) => page.evaluate(([c2, r2]) => window.__TAURI_INTERNALS__.invoke(c2, r2), [c, r]);
 try {
   await page.waitForTimeout(3000);
-  await page.evaluate(() => { location.hash = '#/models'; });
+  await page.evaluate(() => { location.hash = '#/models/find'; });
   await page.waitForTimeout(1500);
   await page.locator('#imp-path').scrollIntoViewIfNeeded();
   await page.fill('#imp-path', models);
@@ -78,7 +78,7 @@ try {
   check('each model landed as its own library entry', JSON.stringify(repos) === JSON.stringify(['local/NVFP4', 'local/PackedVision', 'local/Qwen4-35B-A3B-abliterated-Basalt', 'local/VisionModel']), JSON.stringify(repos));
 
   // The library row of the vision model without a projector: the warning is there, in the settings block.
-  await page.evaluate(() => { location.hash = '#/assets'; });
+  await page.evaluate(() => { location.hash = '#/models/downloaded'; });
   await page.waitForTimeout(1500);
   await page.screenshot({ path: `${shots}/assets-multimodal-zh-dark.png` });
   const assetText = await page.locator('[data-view=assets]').innerText();
@@ -88,7 +88,7 @@ try {
   // then says 图文 and warns that the projector is missing, with the fetch offer.
   await page.evaluate(() => { location.hash = '#/prepare'; });
   await page.waitForTimeout(800);
-  await page.evaluate(() => { location.hash = '#/assets'; });
+  await page.evaluate(() => { location.hash = '#/models/downloaded'; });
   await page.waitForTimeout(800);
   const useBtn = page.locator('.lib-list li', { hasText: 'VisionModel' }).locator('[data-action="asset-use"]').first();
   await useBtn.scrollIntoViewIfNeeded();

@@ -29,7 +29,7 @@ const inv = (c, r) => page.evaluate(([c2, r2]) => window.__TAURI_INTERNALS__.inv
 const click = (action, sel = '') => page.locator(`[data-action="${action}"]${sel}`).first().click();
 try {
   await page.waitForTimeout(2500);
-  await page.evaluate(() => { location.hash = '#/models'; });
+  await page.evaluate(() => { location.hash = '#/models/find'; });
   await page.waitForSelector('#imp-path', { timeout: 20000 });
   await page.fill('#imp-path', model);
   await click('imp-scan');

@@ -68,17 +68,17 @@ try {
   // workspace empty
   await go('workspace'); uneven += await audit('workspace-empty'); await shotT('workspace-empty');
   // pick a model so prepare, workspace, tuning and chat have content
-  await go('models');
+  await go('models/find');
   uneven += await audit('models'); await shotT('models-find');
   await page.fill('#q', 'Qwen2.5-7B'); await click('[data-action="models-search"]'); await page.waitForTimeout(700);
   await click('[data-action="model-use"] >> nth=0'); await page.waitForTimeout(700);
   await go('prepare'); uneven += await audit('prepare-plan'); await shotT('prepare-plan');
-  await go('models'); await page.fill('#q', ''); await click('[data-action="models-search"]'); await page.waitForTimeout(500);
+  await go('models/find'); await page.fill('#q', ''); await click('[data-action="models-search"]'); await page.waitForTimeout(500);
   await click('[data-action="model-detail"] >> nth=0'); await page.waitForTimeout(600);
   uneven += await audit('model-detail'); await shotT('model-detail');
   await page.keyboard.press('Escape');
-  // each tab of each view: workspace (概览, 参数), models (已下载), chat, monitor (实时, 日志); the history tab is shot on the real backend
-  for (const [n, name] of [['workspace', 'workspace'], ['workspace/tuning', 'workspace-tuning'], ['chat', 'chat'], ['models/downloaded', 'models-downloaded'], ['monitor', 'monitor-live'], ['monitor/logs', 'monitor-logs']]) { await go(n); uneven += await audit(name); await shotT(name); }
+  // object-first shell coverage: workspace, prepare configuration, chat, downloaded models, monitor live and logs; a real backend covers the request history
+  for (const [n, name] of [['workspace', 'workspace'], ['prepare/config', 'prepare-config'], ['chat', 'chat'], ['models/downloaded', 'models-downloaded'], ['monitor', 'monitor-live'], ['monitor/logs', 'monitor-logs']]) { await go(n); uneven += await audit(name); await shotT(name); }
   // the context length's typed field above its slider (issue #53) at the CSS viewport each display scaling leaves: 1280x800
   // at 100%, 853x533 at 150% and the app's own 720x400 floor at 200% (a 1440x800 desktop). The pair is shot on its own, in
   // both themes, so the field and the slider are readable at the sizes the row audit would otherwise bury in a full page.
@@ -89,7 +89,7 @@ try {
   console.log(`CTX bounds: ${JSON.stringify(bounds)}`);
   for (const [w, h, name] of [[1280, 800, 'ctx-field-100'], [853, 533, 'ctx-field-150'], [720, 400, 'ctx-field-200']]) {
     await page.setViewportSize({ width: w, height: h }); await page.waitForTimeout(400);
-    await go('workspace/tuning'); uneven += await audit(name);
+    await go('prepare/config'); uneven += await audit(name);
     if (auditOnly) continue;
     const pair = page.locator('[data-view=tuning] .param[data-k=ctx]');
     // the top of the scroll area, not just "visible": the save bar is sticky over the bottom of it
