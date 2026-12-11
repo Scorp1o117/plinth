@@ -1,5 +1,5 @@
 // Downloaded models: what is on disk, where, whether its fingerprint is checked, and how much space is left.
-import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock, redrawKeepFocus, later } from '../util.js';
+import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock, redrawKeepFocus, later, confirmDialog, ENGINE_NAME } from '../util.js';
 import { S, setCurrent, card } from '../store.js';
 import { api } from '../api.js';
 import { pick } from './models.js';
@@ -7,7 +7,8 @@ import { hfNotices } from './workspace.js';
 import { ensureModels, rowOf, visionBadge, multimodalBadge, modelSettingsBlock, defaultProfileFor } from '../hub.js';
 import { libraryFamilyIcon } from '../modelfamily.js';
 import { libraryIdentity, quantOf } from '../modelidentity.js';
-import { t, th, ta, raw, msgText } from '../i18n.js';
+import { t, th, ta, raw } from '../i18n.js';
+import { runActive } from '../downloadbadge.js';
 
 const el = () => $('[data-view=assets]');
 
@@ -72,63 +73,202 @@ function isRunningSelection(sel) {
   return i.repo === sel.repo && i.file === sel.file && i.engine === sel.engine && (S.current?.revision || null) === (sel.revision || null);
 }
 
-/** One library row: the model's own name first, the file or folder it is stored under second, and the
- *  quantization as a tag (issue #84). A folder named only after its quantization is not a model name. */
-function libraryRow(l) {
+/** The object the right-hand context panel is about: the row picked last (kept across redraws and updates), else the
+ *  running model's row, else the first row of the library. A stopped model is never a second server object: the server
+ *  card is only what the engine has loaded right now, and it points at this same library row. */
+const SEL = { id: null };
+
+/** The instance states in which an engine really holds a model: a server card exists then (`error` holds no process). */
+const SERVER_STATES = ['running', 'starting', 'stopping'];
+
+/** The library row whose file the engine has loaded now (any of its files, a companion included). */
+function serverLibraryRow() {
+  const i = S.instance;
+  if (!SERVER_STATES.includes(i?.state) || !i.repo) return null;
+  return S.library.find((l) => l.repo === i.repo && (l.files || []).some((f) => f.name === i.file))
+    || S.library.find((l) => l.repo === i.repo) || null;
+}
+
+/** Which row the page shows in its context panel. `S.modelsFocus` is a repo another screen asked the page to open
+ *  (the downloads rows' "open model"); it is read once and then dropped. */
+function selectedRow() {
+  if (S.modelsFocus) {
+    const focused = S.library.find((l) => l.repo === S.modelsFocus);
+    S.modelsFocus = null;
+    if (focused) SEL.id = focused.id;
+  }
+  const picked = S.library.find((l) => l.id === SEL.id);
+  if (picked) return picked;
+  const running = serverLibraryRow();
+  const row = running || S.library[0] || null;
+  SEL.id = row?.id || null;
+  return row;
+}
+
+/** One library row: the model's own name first, the file or folder it is stored under second, and the quantization as a
+ *  tag (issue #84). A folder named only after its quantization is not a model name. The row selects the object on the
+ *  left and carries the one primary action at its end; the right-hand panel holds the full context. */
+function libraryRow(l, selected) {
   const id = libraryIdentity(l, S.cards.get(l.repo)?.name || '');
   const quant = id.quant ? `<span class="badge mist plain" title="${ta('glossary.quant.name')}">${esc(id.quant)}</span>` : '';
-  const files = l.files.map((f) => {
+  const here = runningRow(l);
+  // A running engine makes every row a switch, the running model's own row included: another file of the same family (a
+  // different quant) is a switch too, and the picker says what will be stopped (issue #163).
+  const live = SERVER_STATES.includes(S.instance?.state);
+  const roles = l.files.map((f) => `<span class="badge mist plain">${esc(roleLabel(f))}</span>`).join('');
+  return `<li class="library-row${selected ? ' is-selected' : ''}" data-lib-id="${esc(l.id)}">
+    <button class="object-select" type="button" data-action="asset-select" data-id="${esc(l.id)}" aria-pressed="${selected}">
+      <span class="thumb th-sand fam-thumb">${libraryFamilyIcon(l)}</span>
+      <span class="object-copy"><strong class="model-name" title="${esc(id.name)}">${esc(id.name)}</strong><span class="t-meta mono model-sub" title="${esc(l.path)}">${esc(id.secondary)}</span></span>
+      <span class="row-badges">${here ? `<span class="badge ink">${ico('check', true)}${t('assets.running_this')}</span>` : ''}<span class="badge mist plain">${fmtGb(id.sizeGb || l.size_gb)}</span>${quant}${mainEntries(l).length > 1 ? `<span class="badge mist plain">${th('assets.file_count', { n: raw(mainEntries(l).length) })}</span>` : ''}</span>
+    </button>
+    <div class="object-actions">
+      <button class="btn btn-outline sm" data-action="asset-use" data-id="${esc(l.id)}">${ico(live ? 'refresh' : 'start', true)}${live ? t('assets.switch_to_this') : t('common.use_it')}</button>
+      <button class="btn btn-ghost sm" data-action="asset-params" data-id="${esc(l.id)}" title="${ta('assets.launch_params_hint')}">${ico('tuning', true)}${t('assets.launch_params')}</button>
+      <button class="btn btn-ghost sm" data-action="asset-remove" data-id="${esc(l.id)}" aria-label="${ta('assets.remove_model')}">${ico('minus', true)}${t('common.remove')}</button>
+    </div>
+    <div class="row-fold"><details class="model-set" data-id="${esc(l.id)}"><summary class="t-meta">${esc(roleLabel(l.files[0] || {}))} · ${th('assets.file_roles', { n: raw(l.files.length) })}${roles ? '' : ''}</summary>
+      <ul class="items file-roles">${fileLines(l)}</ul>
+      ${perFileTags(l)}
+    </details></div>
+  </li>`;
+}
+
+/** The files of one row, each with its role, size and fingerprint state (the same facts the right-hand panel lists). */
+function fileLines(l) {
+  return l.files.map((f) => {
     const q = quantOf(f.name);
     const role = roleLabel(f);
     return `<li>${ico(roleIcon(f), true)}<span class="grow"><span class="t-item mono">${esc(f.name)}</span><span class="t-meta">${esc(role)}${q ? ` · ${esc(q)}` : ''} · ${fmtGb(f.size_gb)} · ${f.hash_state === 'ok' ? t('assets.fingerprint_verified') : t('assets.fingerprint_pending')}</span></span></li>`;
   }).join('');
-  const perFile = l.files.filter(isMain).map((f) => {
+}
+
+/** Per-file badges and the per-model gateway settings (auto-load, vision projector); unchanged behaviour, now inside the
+ *  row's fold so the object line stays one line (issue #163 / #73). */
+function perFileTags(l) {
+  return l.files.filter(isMain).map((f) => {
     const row = rowOf(f.id);
-    return `<span class="file-tags">${l.files.length > 1 ? `<span class="t-meta mono model-sub" title="${esc(f.name)}">${esc(f.name)}</span>` : ''}${multimodalBadge(row?.multimodal, null)}${visionBadge(row)}${row?.auto_load === 'allow' ? `<span class="badge mist plain">${ico('bolt', true)}${t('common.allow_auto_load')}</span>` : ''}</span>${modelSettingsBlock(f.id)}`;
+    return `<div class="file-tags">${l.files.length > 1 ? `<span class="t-meta mono model-sub" title="${esc(f.name)}">${esc(f.name)}</span>` : ''}${multimodalBadge(row?.multimodal, null)}${visionBadge(row)}${row?.auto_load === 'allow' ? `<span class="badge mist plain">${ico('bolt', true)}${t('common.allow_auto_load')}</span>` : ''}</div>${modelSettingsBlock(f.id)}`;
   }).join('');
+}
+
+/** The server card: only the instance the engine has loaded right now. Its facts come from the instance and the row it
+ *  belongs to; stopping it removes the card, not the model (that stays in 模型库). */
+function serverCardHtml(l, selected) {
+  const i = S.instance;
+  const id = l ? libraryIdentity(l, S.cards.get(l.repo)?.name || '') : null;
+  const name = i.name || l?.name || i.repo || '';
+  const engine = ENGINE_NAME[i.engine || l?.engine] || i.engine || '';
+  const stateWord = t(i.state === 'starting' ? 'downloads.server_starting' : i.state === 'stopping' ? 'downloads.server_stopping' : 'downloads.server_running');
+  const quant = id?.quant ? `<span class="badge mist plain">${esc(id.quant)}</span>` : '';
+  return `<article class="server-card${selected ? ' is-selected' : ''}" data-server-id="${esc(i.repo || '')}">
+    <button class="object-select" type="button" data-action="asset-select" data-id="${esc(l?.id || '')}" aria-pressed="${selected}" ${l ? '' : 'aria-disabled="true"'}>
+      <span class="thumb th-sage">${ico('pulse')}</span>
+      <span class="object-copy"><strong class="model-name" title="${esc(name)}">${esc(name)}</strong><span class="t-meta mono model-sub">${esc(i.file || '')}</span></span>
+      <span class="row-badges"><span class="badge ink">${esc(stateWord)}</span>${i.port ? `<span class="badge mist plain">:${esc(i.port)}</span>` : ''}</span>
+    </button>
+    <div class="object-actions">
+      <button class="btn btn-primary sm" data-action="goto" data-to="chat">${ico('chat', true)}${t('common.go_to_chat')}</button>
+      ${l ? `<button class="btn btn-outline sm" data-action="asset-params" data-id="${esc(l.id)}" title="${ta('assets.launch_params_hint')}">${ico('tuning', true)}${t('assets.launch_params')}</button>` : ''}
+      <button class="btn btn-pebble sm" data-action="asset-stop">${ico('stop', true)}${t('common.stop')}</button>
+    </div>
+    <div class="restart-note">${ico('info')}<span>${th('assets.server_params_note', { engine })}</span>${quant}</div>
+  </article>`;
+}
+
+/** The right-hand context of the selected object: what it is, its files, its state, and the actions that belong to it. */
+function detailHtml(l) {
+  if (!l) {
+    return `<aside class="model-detail" id="model-detail" aria-live="polite" aria-label="${ta('assets.selected_model')}">
+      <div class="detail-head"><span class="thumb th-mist">${ico('assets')}</span><div class="grow"><p class="t-eyebrow">${t('assets.selected_empty_eyebrow')}</p><h2 class="t-section">${t('assets.selected_empty_title')}</h2></div></div>
+      <p class="t-meta">${t('assets.selected_empty_body')}</p>
+      <div class="detail-actions"><button class="btn btn-primary" data-action="goto" data-to="models/find">${ico('discover', true)}${t('common.choose_a_model')}</button><button class="btn btn-outline" data-action="import-open">${ico('folder', true)}${t('common.i_already_have_model_files')}</button></div>
+    </aside>`;
+  }
+  const id = libraryIdentity(l, S.cards.get(l.repo)?.name || '');
+  const i = S.instance;
   const here = runningRow(l);
-  // A running engine makes every row a switch, the running model's own row included: another file of the same family (a
-  // different quant) is a switch too, and the picker says what will be stopped (issue #163).
-  const live = S.instance?.state === 'running';
-  return `<li><span class="thumb th-sand fam-thumb">${libraryFamilyIcon(l)}</span>
-    <span class="grow"><span class="t-item model-name" title="${esc(id.name)}">${esc(id.name)}</span><span class="t-meta mono model-sub" title="${esc(l.path)}">${esc(id.secondary)}</span>
-    <span class="file-tags">${quant}<span class="badge mist plain">${fmtGb(id.sizeGb || l.size_gb)}</span>${mainEntries(l).length > 1 ? `<span class="badge mist plain">${th('assets.file_count', { n: raw(mainEntries(l).length) })}</span>` : ''}</span>
-    <ul class="items file-roles">${files}</ul>
-    ${perFile}</span>
-    <span class="tail"><span class="badge mist">${l.source === 'import' ? t('assets.import_in_place') : t('common.downloaded')}</span>${here ? `<span class="badge sage">${ico('check', true)}${t('assets.running_this')}</span>` : ''}<button class="btn btn-outline sm" data-action="asset-use" data-id="${esc(l.id)}">${ico(live ? 'refresh' : 'start', true)}${live ? t('assets.switch_to_this') : t('common.use_it')}</button><button class="btn btn-ghost sm" data-action="asset-remove" data-id="${esc(l.id)}" aria-label="${ta('assets.remove_model')}">${ico('minus', true)}${t('common.remove')}</button></span></li>`;
+  const server = here && l.id === (serverLibraryRow()?.id || '');
+  const engine = ENGINE_NAME[i.engine || l.engine] || i.engine || '';
+  const quant = id.quant ? `<span class="badge mist plain" title="${ta('glossary.quant.name')}">${esc(id.quant)}</span>` : '';
+  const total = (l.files || []).reduce((a, f) => a + (Number(f.size_gb) || 0), 0);
+  const rows = [
+    ['assets.detail_state', here ? th('assets.detail_running', { port: raw(esc(i.port || '')), engine: raw(esc(engine)) }) : t(l.source === 'import' ? 'assets.import_in_place' : 'assets.detail_stopped')],
+    ['assets.detail_size', fmtGb(total || l.size_gb)],
+    ['assets.detail_location', l.path || ''],
+    ['assets.detail_source', l.source === 'import' ? t('assets.import_in_place') : t('common.downloaded')],
+  ];
+  if (l.revision) rows.push(['assets.detail_revision', l.revision]);
+  if (here) rows.push(['assets.detail_file', i.file || '']);
+  return `<aside class="model-detail" id="model-detail" aria-live="polite" aria-label="${ta('assets.selected_model')}">
+    <div class="detail-head">
+      <span class="thumb th-sand fam-thumb">${libraryFamilyIcon(l)}</span>
+      <div class="grow"><p class="t-eyebrow">${server ? t('assets.selected_server') : t('assets.selected_model')}</p><h2 class="t-section model-name" title="${esc(id.name)}">${esc(id.name)}</h2><p class="t-meta">${esc(id.secondary)}</p></div>
+      ${here ? `<span class="badge ink">${t('assets.running_this')}</span>` : ''}
+    </div>
+    <div class="file-tags">${quant}<span class="badge mist plain">${fmtGb(id.sizeGb || l.size_gb)}</span>${mainEntries(l).length > 1 ? `<span class="badge mist plain">${th('assets.file_count', { n: raw(mainEntries(l).length) })}</span>` : ''}</div>
+    <div class="kv">${rows.map(([k, v]) => `<div><span class="kv-k">${t(k)}</span><span class="kv-v mono">${esc(v)}</span></div>`).join('')}</div>
+    ${here ? `<div class="notice"><span class="grow">${t('assets.detail_next_start_note')}</span></div>` : ''}
+    <div class="detail-actions">
+      <button class="btn btn-primary" data-action="asset-use" data-id="${esc(l.id)}">${ico(SERVER_STATES.includes(i?.state) ? 'refresh' : 'start', true)}${SERVER_STATES.includes(i?.state) ? t('assets.switch_to_this') : t('common.use_it')}</button>
+      <button class="btn btn-outline" data-action="asset-params" data-id="${esc(l.id)}">${ico('tuning', true)}${t('assets.launch_params')}</button>
+      ${here ? `<button class="btn btn-pebble" data-action="goto" data-to="chat">${ico('chat', true)}${t('common.go_to_chat')}</button>` : ''}
+    </div>
+    <details class="fold" open><summary>${t('assets.detail_files')}</summary><div class="fold-body"><ul class="items file-roles">${fileLines(l)}</ul></div></details>
+  </aside>`;
+}
+
+/** The disk card and the reuse card that used to sit beside the library: the physical facts behind every row. */
+function storageCards() {
+  const vols = S.hw?.volumes || [], root = S.settings?.library_root || '';
+  return `<section class="card" aria-labelledby="h-vol">
+    <header><h2 class="t-card" id="h-vol">${t('assets.disk')}</h2>${ico('disk')}</header>
+    <ul class="items">${vols.map((v) => { const used = 1 - v.free_gb / v.total_gb; const here = root.toUpperCase().startsWith(v.mount.toUpperCase().slice(0, 2)); return `<li><span class="grow"><span class="t-item">${esc(v.mount)} ${here ? t('assets.the_model_library_is_here') : ''}</span><div class="bar" data-p="${used.toFixed(3)}" role="img" aria-label="${ta('assets.used', { used: Math.round(used * 100) })}"><i></i></div><span class="t-meta">${th('common.free', { free_gb: raw(fmtGb(v.free_gb)), total_gb: raw(fmtGb(v.total_gb)), media: mediaLabel(v.media) })}</span></span></li>`; }).join('')}</ul>
+    <p class="t-meta">${th('assets.library_location_you_can_change', { root })}</p>
+  </section>
+  <section class="card" aria-labelledby="h-dd">
+    <header><h2 class="t-card" id="h-dd">${t('assets.why_does_this_save_space')}</h2><span class="badge sage">${t('common.reuse')}</span></header>
+    <p class="t-meta">${t('assets.plinth_decides_whether_two_files')}${hint('hardlink', t('common.what_is_a_hard_link'))}</p>
+    <p class="t-num">${fmtGb(S.savedGb || 0)}</p><p class="t-meta">${t('assets.space_saved_by_reuse_in')}</p>
+  </section>`;
 }
 
 export function render() {
   ensureModels();
-  const vols = S.hw?.volumes || [], root = S.settings?.library_root || '';
   const total = S.library.reduce((a, l) => a + l.size_gb, 0);
+  const sel = selectedRow();
+  const server = serverLibraryRow();
+  const live = SERVER_STATES.includes(S.instance?.state);
   el().innerHTML = `
   <div class="page-head">
-    <div><p class="t-eyebrow">Files · Library</p><h1 class="t-display" id="h-assets" tabindex="-1">${t('common.models')}</h1></div>
-    <p class="t-meta">${t('assets.models_youve_downloaded_or_imported')}${hint('hash', t('common.what_is_a_fingerprint'))}</p>
+    <div>
+      <p class="t-eyebrow">Models · ${t('assets.eyebrow_objects')}</p>
+      <div class="page-title-row"><h1 class="t-display" id="h-assets" tabindex="-1">${t('common.models')}</h1>
+        ${server ? `<span class="badge ink plain">${th('assets.server_count', { n: raw(1) })}</span>` : ''}
+        <span class="badge mist plain">${th('assets.library_count', { n: raw(S.library.length) })}</span></div>
+      <p class="t-meta">${t('assets.object_page_intro')}${hint('hash', t('common.what_is_a_fingerprint'))}</p>
+    </div>
+    <div class="chips"><button class="btn btn-outline sm" data-action="import-open">${ico('folder', true)}${t('common.i_already_have_model_files')}</button><button class="btn btn-ghost sm" data-action="goto" data-to="models/find">${ico('discover', true)}${t('nav.find_models')}</button></div>
   </div>
   ${tabBar('models')}
   ${hfNotices()}
-  ${S.instance?.state === 'running' ? `<div class="notice" id="lib-switch-note">${ico('refresh')}<span class="grow">${th('assets.choose_another_model_to_switch', { name: S.instance.name || S.instance.repo })}</span></div>` : ''}
-  <div class="grid g-7-5">
-    <section class="card" aria-labelledby="h-lib">
-      <header><h2 class="t-card" id="h-lib">${t('assets.model_library')}</h2><span class="badge mist">${S.libraryIndexing ? t('assets.indexing_the_library') : t('assets.other', { library: S.library.length, total: fmtGb(total) })}</span><button class="btn btn-ghost sm" data-action="hf-check">${ico('refresh', true)}${t('assets.check_for_new_model_versions')}</button></header>
-      ${S.library.length ? `<ul class="items lib-list">${S.library.map(libraryRow).join('')}</ul>`
+  ${live ? `<div class="notice" id="lib-switch-note">${ico('refresh')}<span class="grow">${th('assets.choose_another_model_to_switch', { name: S.instance.name || S.instance.repo })}</span></div>` : ''}
+  <div class="model-space">
+    <div class="model-index" aria-label="${ta('assets.object_list')}">
+      <section class="model-index-section" aria-labelledby="h-model-servers">
+        <div class="section-rule"><strong id="h-model-servers">${t('assets.model_servers')}</strong><span class="t-meta">${server ? th('assets.server_count_note', { n: raw(1) }) : t('assets.no_server_note')}</span></div>
+        ${server ? serverCardHtml(server, sel?.id === server.id) : `<div class="empty"><p class="t-meta">${t('assets.no_server')}</p></div>`}
+        <div class="object-note">${ico('info')}<span>${t('assets.model_servers_note')}</span></div>
+      </section>
+      <section class="model-index-section" aria-labelledby="h-model-library">
+        <div class="section-rule"><strong id="h-model-library">${t('assets.model_library')}</strong><span class="t-meta">${S.libraryIndexing ? t('assets.indexing_the_library') : th('assets.library_rule_note', { total: raw(fmtGb(total)) })}</span><button class="btn btn-ghost sm" data-action="hf-check">${ico('refresh', true)}${t('assets.check_for_new_model_versions')}</button></div>
+        ${S.library.length ? `<ul class="items lib-list">${S.library.map((l) => libraryRow(l, l.id === sel?.id)).join('')}</ul>`
       : S.libraryIndexing ? `<div class="loading-row" role="status">${ico('loader').replace('class="icon', 'class="icon spin')}<span class="t-item">${t('assets.indexing_the_library')}</span></div>`
       : `<div class="empty"><p class="t-item">${t('assets.the_library_is_empty')}</p><p class="t-meta">${t('assets.download_one_on_the_models')}</p><div class="chips"><button class="btn btn-primary sm" data-action="goto" data-to="models/find">${ico('discover', true)}${t('common.choose_a_model')}</button><button class="btn btn-outline sm" data-action="import-open">${ico('folder', true)}${t('common.i_already_have_model_files')}</button></div></div>`}
-    </section>
-    <div class="stack">
-      <section class="card" aria-labelledby="h-vol">
-        <header><h2 class="t-card" id="h-vol">${t('assets.disk')}</h2>${ico('disk')}</header>
-        <ul class="items">${vols.map((v) => { const used = 1 - v.free_gb / v.total_gb; const here = root.toUpperCase().startsWith(v.mount.toUpperCase().slice(0, 2)); return `<li><span class="grow"><span class="t-item">${esc(v.mount)} ${here ? t('assets.the_model_library_is_here') : ''}</span><div class="bar" data-p="${used.toFixed(3)}" role="img" aria-label="${ta('assets.used', { used: Math.round(used * 100) })}"><i></i></div><span class="t-meta">${th('common.free', { free_gb: raw(fmtGb(v.free_gb)), total_gb: raw(fmtGb(v.total_gb)), media: mediaLabel(v.media) })}</span></span></li>`; }).join('')}</ul>
-        <p class="t-meta">${th('assets.library_location_you_can_change', { root })}</p>
-      </section>
-      <section class="card" aria-labelledby="h-dd">
-        <header><h2 class="t-card" id="h-dd">${t('assets.why_does_this_save_space')}</h2><span class="badge sage">${t('common.reuse')}</span></header>
-        <p class="t-meta">${t('assets.plinth_decides_whether_two_files')}${hint('hardlink', t('common.what_is_a_hard_link'))}</p>
-        <p class="t-num">${fmtGb(S.savedGb || 0)}</p><p class="t-meta">${t('assets.space_saved_by_reuse_in')}</p>
+        <div class="object-note">${ico('info')}<span>${t('assets.model_library_note')}</span></div>
       </section>
     </div>
+    <div class="stack"><div class="model-space-side">${detailHtml(sel)}</div>${storageCards()}</div>
   </div>`;
   applyVars(el());
 }
@@ -308,7 +448,42 @@ async function useFile(l, w, switching) {
   } catch { toast(t('assets.plinth_couldnt_tell_which_model'), 'info'); go('models/downloaded'); }
 }
 
+/** Opens the one launch-parameter surface (`#/prepare/config`) for a library row. The selection is changed first, because
+ *  that surface always draws the model that is selected. Changing it while a download is still going cancels that task
+ *  (store.js `abandonRun`), so that case asks — never silently. */
+async function openParamsFor(l) {
+  const f = preferredFile(l);
+  const revision = l.revision;
+  const sel = f ? { repo: l.repo, file: f.name, engine: l.engine || S.current?.engine || 'llama_cpp', ...(revision ? { revision } : {}) } : null;
+  const same = !sel || (S.current?.repo === sel.repo && S.current.file === sel.file && (S.current.revision || null) === (sel.revision || null));
+  if (!same) {
+    if (S.run && runActive(S.run)) {
+      const yes = await confirmDialog({ title: t('assets.params_stops_download'), body: t('assets.params_stops_download_body'), ok: t('assets.params_stops_download_ok') });
+      if (!yes) return;
+    }
+    await setCurrent(sel);
+  }
+  go('prepare/config');
+}
+
 export const actions = {
+  // The object on the left is what the right-hand panel describes. A row that is still there keeps the selection when
+  // the library is redrawn, so an update does not jump the panel to another model.
+  'asset-select'(b) {
+    const row = S.library.find((x) => x.id === b.dataset.id);
+    if (!row) return;
+    SEL.id = row.id;
+    render();
+    $(`[data-lib-id="${CSS.escape(row.id)}"] [data-action="asset-select"]`)?.focus();
+  },
+  // The one launch-parameter surface (0.1.9): `#/prepare/config`. It shows the selection the row stands for; switching
+  // the selection away from a download that is still going cancels it, so that asks first (a deliberate, visible stop).
+  async 'asset-params'(b) {
+    const row = S.library.find((x) => x.id === b.dataset.id);
+    if (row) await openParamsFor(row);
+    else go('prepare/config');
+  },
+  'asset-stop'() { api.stop(); },
   'import-open'() {
     go('models/find');
     const started = Date.now();

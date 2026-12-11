@@ -6,8 +6,8 @@ import { launch } from './drive.mjs';
 // --lang en | zh-CN: the same checks with the interface in that language (default zh-CN). The labels are the ones in the glossary.
 const lang = process.argv.includes('--lang') ? process.argv[process.argv.indexOf('--lang') + 1] : 'zh-CN';
 const L = lang === 'en'
-  ? { rail: 'Studio,Instances,Models,Engines,Chat,Monitor,Settings,Help', studio: 'Studio', instances: 'Instances', models: 'Models', engines: 'Engines', monitor: 'Monitor', help: 'Help', runOptions: 'Run options', prepare: 'Prepare', stale: ['“Parameters” page', '“Assets” page', '“Logs” page', '“Feedback” page', 'Assets page', 'Logs page', 'Feedback page'] }
-  : { rail: '工作台,运行管理,模型,引擎,对话,监控,设置,帮助与反馈', studio: '工作台', instances: '运行管理', models: '模型', engines: '引擎', monitor: '监控', help: '帮助与反馈', runOptions: '运行选项', prepare: '准备', stale: ['“参数”页', '参数页', '“资产”页', '资产页', '“日志”页', '日志页', '“反馈”页', '反馈页'] };
+  ? { rail: 'Studio,Instances,Models,Engines,Chat,Monitor,Settings,Help', studio: 'Studio', instances: 'Instances', models: 'Models', engines: 'Engines', monitor: 'Monitor', help: 'Help', runOptions: 'Run options', prepare: 'Prepare', downloads: 'Downloads', servers: 'Model servers', library: 'Model library', stale: ['“Parameters” page', '“Assets” page', '“Logs” page', '“Feedback” page', 'Assets page', 'Logs page', 'Feedback page'] }
+  : { rail: '工作台,运行管理,模型,引擎,对话,监控,设置,帮助与反馈', studio: '工作台', instances: '运行管理', models: '模型', engines: '引擎', monitor: '监控', help: '帮助与反馈', runOptions: '运行选项', prepare: '准备', downloads: '下载', servers: '模型服务器', library: '模型库', stale: ['“参数”页', '参数页', '“资产”页', '资产页', '“日志”页', '日志页', '“反馈”页', '反馈页'] };
 const app = await launch({ port: 9295 });
 const { page } = app;
 const results = [];
@@ -104,6 +104,71 @@ try {
   await expect('#/prepare is deep-linkable but not a rail page', '#/prepare', { nav: '', panels: 'prepare', tab: '', h1: L.prepare, viewTabs: 0 });
   await expect('#/prepare/confirm canonicalizes', '#/prepare/confirm', { hash: '#/prepare', nav: '', panels: 'prepare', tab: '', h1: L.prepare, viewTabs: 0 });
   await expect('#/prepare/config opens custom configuration', '#/prepare/config', { nav: '', panels: 'tuning', tab: '', h1: L.runOptions, viewTabs: 0 });
+  // The persistent Downloads entry (#235): a page under the top bar, not a rail object, reachable from every screen.
+  await expect('#/downloads is one page behind the top bar', '#/downloads', { hash: '#/downloads', nav: '', panels: 'downloads', tab: '', h1: L.downloads, viewTabs: 0 });
+  await expect('#/downloads/active canonicalizes', '#/downloads/active', { hash: '#/downloads', panels: 'downloads', h1: L.downloads, viewTabs: 0 });
+  {
+    const entry = await page.evaluate(() => {
+      const a = document.getElementById('download-entry');
+      const count = document.getElementById('download-count');
+      return { href: a?.getAttribute('href') || '', label: a?.querySelector('[data-i18n]')?.textContent || '', aria: a?.getAttribute('aria-label') || '', countHidden: !!count?.hidden, meterHidden: !!document.getElementById('download-meter')?.hidden, onTopBar: !!a?.closest('.topbar'), current: a?.getAttribute('aria-current') };
+    });
+    check('the top bar always shows the downloads entry', entry.href === '#/downloads' && entry.label === L.downloads && entry.onTopBar, JSON.stringify(entry));
+    check('...with no fake count or bar while nothing downloads', entry.countHidden && entry.meterHidden && entry.aria === (lang === 'en' ? 'Open downloads' : '打开下载管理'), JSON.stringify(entry));
+    check('...marked as the current page when its page is open', entry.current === 'page', entry.current);
+  }
+  {
+    // The models page is an object space: running servers above the library, one library row per model, and the
+    // selected object's context beside it. No second server object for a stopped model.
+    const objects = await page.evaluate(() => {
+      const view = document.querySelector('[data-view=assets]');
+      return {
+        servers: document.getElementById('h-model-servers')?.textContent || '',
+        library: document.getElementById('h-model-library')?.textContent || '',
+        detail: !!document.getElementById('model-detail'),
+        rows: view?.querySelectorAll('.lib-list > li').length || 0,
+        serverRows: view?.querySelectorAll('.server-card').length || 0,
+        params: view?.querySelectorAll('[data-action="asset-params"]').length || 0,
+      };
+    });
+    check('models keeps 模型服务器 and 模型库 apart', objects.servers === L.servers && objects.library === L.library, JSON.stringify(objects));
+    check('...with the selected object context beside the list', objects.detail, JSON.stringify(objects));
+    check('...no server card while nothing runs, and every library row reaches the parameter surface', objects.serverRows === 0 && objects.params === objects.rows, JSON.stringify(objects));
+  }
+  {
+    // A repeated download (#235): the same file while it is still downloading does not create a second task — the entry
+    // counts it, the page holds the row, and the duplicate lands on that row with a sentence instead of a second row.
+    const dup = await page.evaluate(async () => {
+      const { S, notify } = await import('./js/store.js');
+      const dl = await import('./js/screens/downloads.js');
+      S.run = {
+        task_id: 'task-dup', mode: 'prepare_and_start',
+        plan: { repo: 'o/dup', file: 'dup.gguf', engine: 'llama_cpp', name: 'Duplicate fixture' },
+        steps: { check: { state: 'done' }, download: { state: 'running', phase: 'downloading', bytes_done: 5e8, bytes_total: 1e9, pct: 0.5, rate_bps: 2e7, rate_ts: Date.now(), bytes_ts: Date.now() }, convert: { state: 'todo' }, launch: { state: 'todo' } },
+        error: null, finished: false, cancelled: false, started: Date.now(),
+      };
+      notify('run'); // what the store does when a run arrives: the shell's entry and count are drawn from that
+      location.hash = '#/workspace';
+      await new Promise((r) => setTimeout(r, 500));
+      dl.jumpToDuplicate(S.run);
+      await new Promise((r) => setTimeout(r, 900));
+      const row = document.getElementById('download-task-dup');
+      const res = {
+        hash: location.hash,
+        note: !!document.getElementById('dl-dup-note'),
+        row: !!row,
+        highlighted: !!row?.classList.contains('is-highlighted'),
+        count: document.getElementById('download-count')?.textContent || '',
+        countShown: !document.getElementById('download-count')?.hidden,
+        meterShown: !document.getElementById('download-meter')?.hidden,
+        pause: !!row?.querySelector('[data-action="dl-pause"]'),
+      };
+      S.run = null;
+      return res;
+    });
+    check('a repeated download lands on the row that is already going', dup.hash === '#/downloads' && dup.note && dup.row && dup.highlighted, JSON.stringify(dup));
+    check('...the top-bar entry counts it, with a real total and this row\'s own pause', dup.countShown && dup.count === '1' && dup.meterShown && dup.pause, JSON.stringify(dup));
+  }
   await expect('an unknown tab shows the first tab', '#/models/nope', { nav: 'models', panels: 'assets', tab: 'vt-models-downloaded' });
   await expect('an unknown view shows the workspace', '#/nope', { nav: 'workspace', panels: 'workspace' });
   for (const v of ['chat', 'settings']) await expect(`#/${v}`, `#/${v}`, { nav: v, panels: v, tab: '' });
@@ -181,7 +246,7 @@ try {
   // no stale text pointing at pages that no longer exist
   const stale = await page.evaluate(async (words) => {
     const bad = [];
-    for (const h of ['#/workspace', '#/models', '#/models/find', '#/engines', '#/prepare', '#/prepare/config', '#/chat', '#/monitor', '#/monitor/api', '#/monitor/bench', '#/monitor/logs', '#/settings', '#/help', '#/help/feedback']) {
+    for (const h of ['#/workspace', '#/models', '#/models/find', '#/engines', '#/prepare', '#/prepare/config', '#/downloads', '#/chat', '#/monitor', '#/monitor/api', '#/monitor/bench', '#/monitor/logs', '#/settings', '#/help', '#/help/feedback']) {
       location.hash = h; await new Promise((r) => setTimeout(r, 450));
       const t = document.querySelector('[data-view]:not([hidden])')?.innerText || '';
       for (const w of words) if (t.includes(w)) bad.push(`${h}: ${w}`);

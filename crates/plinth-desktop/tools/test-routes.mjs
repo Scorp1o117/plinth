@@ -89,3 +89,51 @@ test('a coded gateway failure renders as words in both monitor API surfaces', ()
   i18n.setLanguage('en');
   assert.match(i18n.msgText({ code: 'gateway_port_taken', params: { port: 17870 } }), /Port 17870/);
 });
+
+test('the persistent downloads page is one view behind the top bar, and its old tab-shaped addresses canonicalize', () => {
+  assert.ok(TITLES.downloads, 'downloads has a page title');
+  assert.equal(TABS.downloads, undefined, 'one page, no tab strip');
+  assert.deepEqual(route('#/downloads'), { view: 'downloads', tab: undefined, panel: 'downloads', moved: false, canonical: '#/downloads' });
+  assert.deepEqual(route('#/downloads/active'), { view: 'downloads', tab: undefined, panel: 'downloads', moved: true, canonical: '#/downloads' });
+  // The shell has the panel, the module and the top-bar entry, in that order (a route without them is a blank page).
+  const html = readFileSync(path.join(ui, 'index.html'), 'utf8');
+  assert.match(html, /<section class="view" data-view="downloads" hidden aria-labelledby="h-downloads"><\/section>/, 'index.html has the panel');
+  assert.match(html, /<a class="download-entry" id="download-entry" href="#\/downloads" data-nav="downloads">/, 'the top bar has the persistent entry');
+  const main = readFileSync(path.join(js, 'main.js'), 'utf8');
+  assert.match(main, /import \* as downloads from '\.\/screens\/downloads\.js'/, 'main.js imports the panel');
+  assert.match(main, /const SCREENS = \{ workspace, instances, models, engines, prepare, downloads, /, 'main.js registers it by name');
+  assert.match(main, /downloadEntryView\(\[S\.run\]\)/, 'the entry is drawn from the real run state');
+});
+
+test('the rail and the old addresses are unchanged by the downloads entry, and the model page keeps its object tabs', () => {
+  const rail = readFileSync(path.join(js, 'rail.js'), 'utf8');
+  const ids = [...rail.matchAll(/\{ id: '(\w+)'/g)].map((m) => m[1]);
+  assert.deepEqual(ids, ['workspace', 'instances', 'models', 'engines', 'chat', 'monitor', 'settings', 'help'], 'downloads is not a rail object');
+  for (const [hash, canonical] of [['#/tuning', '#/prepare/config'], ['#/assets', '#/models/downloaded'], ['#/logs', '#/monitor/logs'], ['#/feedback', '#/help/feedback'], ['#/prepare/confirm', '#/prepare'], ['#/monitor/hist', '#/monitor/logs']]) {
+    assert.equal(route(hash).canonical, canonical, `${hash} still lands on ${canonical}`);
+  }
+  assert.deepEqual(route('#/models').canonical, '#/models/downloaded', 'the model page opens on my models');
+  assert.deepEqual(route('#/models/find'), { view: 'models', tab: 'find', panel: 'models', moved: false, canonical: '#/models/find' });
+  // The object page is one view; the model-level parameter route belongs to the parameter-editor work and is not invented here.
+  assert.equal(route('#/models/params/qwen4').view, 'models');
+  assert.equal(route('#/models/params/qwen4').tab, 'downloaded');
+});
+
+test('every launch-parameter entry point lands on the one existing surface', () => {
+  const assets = readFileSync(path.join(js, 'screens/assets.js'), 'utf8');
+  const prepare = readFileSync(path.join(js, 'screens/prepare.js'), 'utf8');
+  const workspace = readFileSync(path.join(js, 'screens/workspace.js'), 'utf8');
+  const tuning = readFileSync(path.join(js, 'screens/tuning.js'), 'utf8');
+  // The model library row, the running server card and the right-hand context all go through the same action.
+  assert.match(assets, /data-action="asset-params"/, 'library rows and the server card carry the parameter entry');
+  assert.match(assets, /async 'asset-params'\(b\)/, 'the entry changes the selection, then opens the shared page');
+  assert.match(assets, /go\('prepare\/config'\)/, 'it lands on the existing custom run configuration');
+  // A download in flight is cancelled by a selection change, so that case asks first instead of doing it silently.
+  assert.match(assets, /params_stops_download/, 'switching the selection away from a live download asks');
+  // Prepare's own custom-run-configuration button, and the workspace's entry to it.
+  assert.match(prepare, /data-action="goto" data-to="prepare\/config"/, 'Prepare opens it for the selected model');
+  assert.match(workspace, /data-action="goto" data-to="prepare\/config"/, 'the workspace current model opens it too');
+  // One editor: the page says so, and no second page/JSON path exists in this release.
+  assert.match(tuning, /shared_surface_note/, 'the shared page says it is the one surface');
+  assert.ok(!assets.includes('#/models/params'), 'no model-level parameter route is invented here, it belongs to the parameter-editor work');
+});

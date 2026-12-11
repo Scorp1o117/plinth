@@ -8,10 +8,30 @@
 // tools/test-download-badge.mjs can pin it without a webview.
 
 import { phaseOf, transferView, fmtBps } from './downloadphase.js';
+import { ended } from './downloadreg.js';
 
 /** Whether a run is still going: the same test the prepare screen and the top bar use for `busy`, plus the id of the
  *  task behind it (a run without one is not something the backend has). */
-export const runActive = (run) => !!run?.task_id && !run.finished && !run.error && !run.cancelled;
+export const runActive = (run) => !!run?.task_id && !ended(run);
+
+/**
+ * The persistent top-bar `Downloads` entry (0.1.9, #235): always there, and never a percent pill that only exists while
+ * something downloads. `count` is how many tasks are still going; `pct` is the aggregate share of the bytes of every
+ * active task that reported a total (`null` when none did: there is no honest total to draw, so no bar is drawn).
+ * `state` says whether the entry is only showing a count (`idle`), is transferring (`active`) or is held by the person
+ * (`paused`). A finished task is not "active", it stays in the page's recent records instead.
+ */
+export function downloadEntryView(runs, now = Date.now()) {
+  const active = (Array.isArray(runs) ? runs : [runs]).filter(runActive);
+  const views = active.map((r) => transferView(r.steps?.download, now));
+  const known = views.filter((v) => v.hasTotal && v.total > 0);
+  const done = known.reduce((a, v) => a + v.done, 0);
+  const total = known.reduce((a, v) => a + v.total, 0);
+  const pct = total > 0 ? Math.max(0, Math.min(1, done / total)) : null;
+  const paused = active.length > 0 && views.every((v) => v.phase === 'paused');
+  const state = !active.length ? 'idle' : paused ? 'paused' : 'active';
+  return { count: active.length, state, pct, percent: pct == null ? null : Math.round(pct * 100) };
+}
 
 /** The catalog entries of each phase: with a percent first, the bare words when the total is not known yet. The
  *  transfer phases keep "downloading" and add the speed sample, `—` while there is none. */

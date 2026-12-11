@@ -18,10 +18,14 @@ export const PANEL = {
 };
 
 /** Page titles, one per view. */
-export const TITLES = { workspace: lz('common.studio'), instances: lz('common.instances'), models: lz('common.models'), engines: lz('common.engines'), prepare: lz('common.prepare'), chat: lz('common.chat'), monitor: lz('common.monitor'), settings: lz('common.settings'), help: lz('common.help') };
+export const TITLES = { workspace: lz('common.studio'), instances: lz('common.instances'), models: lz('common.models'), engines: lz('common.engines'), prepare: lz('common.prepare'), downloads: lz('common.downloads'), chat: lz('common.chat'), monitor: lz('common.monitor'), settings: lz('common.settings'), help: lz('common.help') };
 
 /** Pages that used to have their own rail entry, and where they live now. Old links and bookmarks keep working. */
 export const MOVED = { tuning: 'prepare/config', assets: 'models/downloaded', logs: 'monitor/logs', feedback: 'help/feedback' };
+
+// The model-level parameter editor (`#/models/params/<model-id>`) and its per-model `params/<model-id>.launch.json` are the
+// parameter-editor work's own route and file (see that branch); until it lands, every parameter entry point in 0.1.9 lands on
+// the one existing surface, `#/prepare/config` (and `#/tuning` for old bookmarks), so there is never a second editor.
 
 /** { view, tab, panel, moved } for a location hash. Unknown views fall back to the workspace, unknown tabs to the first tab. */
 export function parse(hash) {
@@ -37,6 +41,10 @@ export function parse(hash) {
     if (tab) moved = true;
     tab = undefined;
   }
+
+  // The downloads manager (#235) is one page under the persistent top-bar entry, not a tab strip: a tab in the address
+  // is replaced by the canonical `#/downloads`.
+  if (view === 'downloads' && tab) { tab = undefined; moved = true; }
 
   // Request history belongs with the activity log in the object-first monitor. `#/monitor/hist` remains a deep link.
   if (view === 'monitor' && tab === 'hist') { tab = 'logs'; moved = true; }

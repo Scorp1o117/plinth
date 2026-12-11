@@ -1,5 +1,6 @@
 // App state, filled from Rust commands and kept fresh by Rust events.
 import { api, listen } from './api.js';
+import { recordRun } from './downloadreg.js';
 
 export const S = {
   hw: null, settings: null, instance: { state: 'stopped' }, launchSpec: null, gateway: null,
@@ -7,6 +8,7 @@ export const S = {
   engineScan: { folders: [], env: [] }, // the engine folders the person added, and the builds found in them
   current: null,          // { repo, file, engine, revision? }
   run: null,              // active prepare: { task_id, plan, steps, error, mode, finished }
+  modelsFocus: null,      // a repo another screen asked the model page to open (the downloads rows' open model)
   partials: [],           // `.part.json` leftovers of runs that no longer exist (task_active, issue #130); files only
   planRead: null,         // a plan is reading a large model file: { file, part, parts, bytes_done, bytes_total, pct, message }
   // `attachments` is what the composer has staged (see screens/chat.js), `caps` the running model's vision facts.
@@ -240,7 +242,12 @@ export function selectedCard(cur) {
 export async function abandonRun() {
   const r = S.run;
   S.run = null;
-  if (r && !r.finished && !r.error && !r.cancelled) await api.downloadCancel(r.task_id).catch(() => {});
+  if (r && !r.finished && !r.error && !r.cancelled) {
+    // The run is cancelled here rather than by its own terminal event (the page drops it first): the downloads page keeps
+    // it as a cancelled record, so leaving it does not look as if the download never happened (issue #235).
+    recordRun({ ...r, cancelled: true });
+    await api.downloadCancel(r.task_id).catch(() => {});
+  }
   notify('run');
 }
 
@@ -409,6 +416,8 @@ export async function wire() {
     if (p.step === 'download' && p.state === 'running') r.error = null;
     if (p.finished) { r.finished = true; S.savedGb = (S.savedGb || 0) + (r.plan.reuse_gb || 0); refresh(['library', 'engines', 'instance']); }
     if (p.state === 'cancelled') r.cancelled = true;
+    // An ended run becomes a record the downloads page keeps: the backend forgets finished tasks, the page does not (#235).
+    if (r.finished || r.error || r.cancelled) recordRun(r);
     notify('run');
   });
   await listen('update://state', (p) => { S.update = { ...S.update, ...p }; if (p.state !== 'downloading') delete S.update.pct; api.updateStatus().then((s) => { S.update = s; notify('update'); }).catch(() => {}); notify('update'); });

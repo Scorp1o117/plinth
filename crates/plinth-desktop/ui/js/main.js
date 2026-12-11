@@ -9,6 +9,7 @@ import * as instances from './screens/instances.js';
 import * as models from './screens/models.js';
 import * as engines from './screens/engines.js';
 import * as prepare from './screens/prepare.js';
+import * as downloads from './screens/downloads.js';
 import * as chat from './screens/chat.js';
 import * as tuning from './screens/tuning.js';
 import * as assets from './screens/assets.js';
@@ -24,10 +25,10 @@ import { t, th, ta, lz, raw, loadCatalogs, resolve, applyStatic, msgText } from 
 import { watchInput } from './compose.js';
 import { notesHtml, notesView, releaseUrl } from './updatenotes.js';
 import { badgeView } from './updatebadge.js';
-import { downloadBadgeView } from './downloadbadge.js';
+import { downloadEntryView } from './downloadbadge.js';
 
 // Panels, by name. Which view and tab shows which panel is in js/routes.js.
-const SCREENS = { workspace, instances, models, engines, prepare, chat, tuning, assets, monitor, settings, feedback, help };
+const SCREENS = { workspace, instances, models, engines, prepare, downloads, chat, tuning, assets, monitor, settings, feedback, help };
 const q = new URLSearchParams(location.search);
 export const STILL = q.has('still');
 let current = null; // the panel on screen (see js/routes.js): a screen module's name
@@ -109,26 +110,33 @@ function renderStatus() {
   if (lv && lv.textContent !== live) { lv.textContent = live; lv.hidden = !live; }
   $('#mock-chip').hidden = !S.gateway?.mock;
   renderUpdateBadge();
-  renderDownloadBadge();
+  renderDownloadEntry();
 }
 
-/* ---------- download badge (issue #130) ----------
-// The same pill shape as the update badge (#79), for the prepare run: a run keeps downloading in the backend while the
-// page can be on any screen, and a reloaded page binds to it again (store.js `resumeRun`). The pill shows only while a
-// run is going, says how far its download is, and goes to the prepare page, which holds the details and the pause,
-// resume and cancel buttons. The pure mapping (which run shows, which words, which percent) is js/downloadbadge.js. */
-function renderDownloadBadge() {
-  const btn = $('#download-badge');
-  if (!btn) return;
-  const v = downloadBadgeView(S.run);
-  btn.hidden = !v.visible;
-  if (btn.hidden) return;
-  const label = Object.keys(v.labelParams).length ? th(v.labelKey, v.labelParams) : t(v.labelKey);
-  if (btn.dataset.label !== label) {
-    btn.dataset.label = label;
-    btn.innerHTML = ico('download', true) + '<span>' + esc(label) + '</span>';
+/* ---------- downloads entry (issue #235 v1) ----------
+// The top bar's persistent `Downloads` entry: always there, never a percent pill that only appears while something
+// downloads. It carries the number of tasks still going and one aggregate bar over the totals the backend really
+// reported (no total, no bar). The pure mapping is js/downloadbadge.js `downloadEntryView`; the page behind the entry is
+// js/screens/downloads.js. */
+function renderDownloadEntry() {
+  const entry = $('#download-entry');
+  if (!entry) return;
+  const v = downloadEntryView([S.run]);
+  const count = $('#download-count'), meter = $('#download-meter');
+  if (count) {
+    count.hidden = v.count === 0;
+    count.textContent = String(v.count);
   }
-  btn.setAttribute('aria-label', label);
+  if (meter) {
+    meter.hidden = v.pct == null;
+    meter.style.setProperty('--w', v.pct == null ? '0%' : `${Math.round(v.pct * 100)}%`);
+  }
+  entry.dataset.state = v.state;
+  const label = v.count === 0 ? t('shell.open_downloads')
+    : v.pct == null ? th('shell.open_downloads_count', { count: raw(v.count) })
+    : th('shell.open_downloads_pct', { count: raw(v.count), pct: raw(v.percent) });
+  entry.setAttribute('aria-label', label);
+  entry.setAttribute('title', label);
 }
 
 /* ---------- update badge (issue #79) ----------

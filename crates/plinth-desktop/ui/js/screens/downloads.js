@@ -1,0 +1,337 @@
+// Downloads (0.1.9, issue #235 v1): the page behind the persistent top-bar entry.
+//
+// It is a model download manager, not a task centre: the rows are model files (and the parts that arrive with them),
+// one row per task, and every action belongs to its own row. `进行中` is the live view of the run the backend still has
+// (`task_active` -> S.run); `最近记录` is the small registry of ended runs (js/downloadreg.js), because the backend
+// forgets a task the moment it ends. v1 deliberately leaves out a global queue and priority, engine installs, app
+// updates, MTP upgrades and library moves (see docs/ui-018-implementation-breakdown.md §7.3).
+import { $, esc, ico, toast, go, later, fmtEta, fmtTime, openDlg, confirmDialog, applyVars, hint, errorBlock, ENGINE_NAME } from '../util.js';
+import { S, setCurrent } from '../store.js';
+import { api } from '../api.js';
+import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
+import { runActive } from '../downloadbadge.js';
+import { clearRecords, loadRecords, RECENT_MAX } from '../downloadreg.js';
+import { t, th, ta, raw, msgText } from '../i18n.js';
+
+const el = () => $('[data-view=downloads]');
+
+/** What the page knows besides the state: the duplicate note of a repeated download, and the row to point at. */
+const D = { dup: null, highlight: null };
+
+/** The ended task whose row the page must point at, and the sentence that says why (`prepare` calls this when the same
+ *  file is asked for twice: no second task is created, the existing row is shown instead — the rule of #235). */
+export function jumpToDuplicate(run) {
+  const p = run?.plan || {};
+  D.dup = { id: String(run?.task_id || ''), name: p.name || String(p.repo || '').split('/').pop() || p.file || '' };
+  D.highlight = D.dup.id;
+  go('downloads');
+  later(() => {
+    const row = document.getElementById(`download-${D.highlight}`);
+    row?.scrollIntoView({ block: 'center' });
+    row?.classList.add('is-highlighted');
+    later(() => row?.classList.remove('is-highlighted'), 3200);
+  }, 260);
+}
+
+/** The phases of a transfer, worded. Same phase names the backend sends (js/downloadphase.js). */
+const PHASE = {
+  preparing: 'downloads.phase_preparing',
+  queued: 'downloads.phase_queued',
+  connecting: 'downloads.phase_connecting',
+  engine: 'downloads.phase_engine',
+  downloading: 'downloads.phase_downloading',
+  verifying: 'downloads.phase_verifying',
+  importing: 'downloads.phase_importing',
+  retrying: 'downloads.phase_retrying',
+  paused: 'downloads.phase_paused',
+  done: 'downloads.phase_done',
+  error: 'downloads.outcome_failed',
+};
+const phaseText = (phase) => t(PHASE[phase] || PHASE.downloading);
+/** The tone of a phase: the row's stripe and the badge beside its name. */
+const PHASE_BADGE = { preparing: 'mist', queued: 'mist', connecting: 'sand', engine: 'sand', downloading: 'sand', verifying: 'lavender', importing: 'lavender', retrying: 'sand', paused: 'mist' };
+const PHASE_CLASS = { preparing: 'is-verifying', queued: 'is-paused', connecting: 'is-downloading', engine: 'is-downloading', downloading: 'is-downloading', verifying: 'is-verifying', importing: 'is-verifying', retrying: 'is-downloading', paused: 'is-paused' };
+
+const OUTCOME = {
+  done: { badge: 'sage', key: 'downloads.outcome_done', tone: 'is-complete', icon: 'success' },
+  failed: { badge: 'rose', key: 'downloads.outcome_failed', tone: 'is-failed', icon: 'error' },
+  cancelled: { badge: 'mist', key: 'downloads.outcome_cancelled', tone: 'is-cancelled', icon: 'stop' },
+  startup_failed: { badge: 'rose', key: 'downloads.outcome_startup_failed', tone: 'is-startup-failed', icon: 'warning' },
+};
+
+/** The mode a run was started with, in words. */
+const modeText = (mode) => t(mode === 'prepare_and_start' ? 'downloads.mode_prepare_and_start' : mode === 'pack_only' ? 'downloads.mode_pack_only' : 'downloads.mode_download_only');
+
+/** Bytes and percent of a row, only from what was reported: a total of zero is "not known", not "0 GB". */
+function amountText(done, total, pct) {
+  const d = Number(done) || 0, tot = Number(total) || 0;
+  if (tot > 0) return `${fmtBytes(d)} / ${fmtBytes(tot)}`;
+  return d > 0 ? fmtBytes(d) : `—`;
+}
+
+/** The bar of a row: a percent if there is one, nothing when the total is unknown (never a fake fill). */
+function barHtml(pct, label) {
+  if (pct == null) return '';
+  const p = Math.max(0, Math.min(1, Number(pct) || 0));
+  return `<div class="bar download-progress" data-p="${p.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(p * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${label}"><i></i></div>`;
+}
+
+/** One live run's row: phase, file, bytes, speed, ETA and the actions that act on this task only. */
+function activeRow(run) {
+  const dl = run.steps?.download || {};
+  const v = transferView(dl);
+  const phase = phaseOf(run);
+  const name = (run.plan?.name || String(run.plan?.repo || '').split('/').pop() || dl.file || t('downloads.this_download'));
+  const source = dl.endpoint ? esc(dl.endpoint) : esc(dl.source === 'modelscope' ? t('prepare.source_modelscope') : t('prepare.source_huggingface'));
+  const speed = v.speed.state === 'ok' ? fmtBps(v.speed.bps) : v.speed.state === 'stalled' ? t('downloads.speed_stalled') : v.speed.state === 'calculating' ? t('downloads.speed_calculating') : '—';
+  const eta = v.eta.state === 'ok' ? fmtEta(v.eta.seconds) : v.eta.state === 'calculating' ? t('downloads.speed_calculating') : '—';
+  const paused = phase === 'paused' || dl.state === 'paused';
+  const verifying = phase === 'verifying' || phase === 'importing';
+  return `<article class="download-row ${PHASE_CLASS[phase] || 'is-downloading'}" id="download-${esc(run.task_id)}" data-download-row="${esc(run.task_id)}">
+    <div class="download-row-main">
+      <span class="thumb ${PHASE_BADGE[phase] || 'mist'}">${ico(PHASE_BADGE[phase] === 'lavender' ? 'verify' : paused ? 'pause' : verifying ? 'cache' : 'download')}</span>
+      <div class="download-copy">
+        <div class="download-titleline"><strong>${esc(name)}</strong><span class="badge ${PHASE_BADGE[phase] || 'mist'} plain">${phaseText(phase)}</span>${run.mode ? `<span class="badge mist plain">${esc(modeText(run.mode))}</span>` : ''}</div>
+        <span class="download-file mono">${esc(dl.file || (run.plan?.file || '') || '')}</span>
+        <span class="t-meta">${th('downloads.active_meta', { source: raw(source) })}${dl.source ? ` · ${esc(t(dl.source === 'modelscope' ? 'prepare.source_modelscope' : 'prepare.source_huggingface'))}` : ''}</span>
+      </div>
+      <div class="download-percent"><strong>${v.percent == null ? '—' : `${v.percent}%`}</strong><span>${esc(amountText(v.done, v.total, v.percent))}</span></div>
+    </div>
+    <div class="download-progress-block">
+      ${barHtml(v.pct, ta('downloads.row_progress', { name }))}
+      <div class="download-metrics">
+        <span><b>${esc(speed)}</b><small>${t('downloads.metric_speed')}</small></span>
+        <span><b>${esc(eta)}</b><small>${t('downloads.metric_eta')}</small></span>
+        <span><b>${esc(phaseText(phase))}</b><small>${t('downloads.metric_stage')}</small></span>
+      </div>
+    </div>
+    ${verifying ? `<div class="download-note-line">${ico('info')}<span>${t('downloads.verifying_note')}</span></div>` : ''}
+    <footer class="download-actions">
+      <span class="row-scope">${t('downloads.row_scope')}</span>
+      <div class="row-action-buttons" role="group" aria-label="${ta('downloads.row_actions', { name })}">
+        ${paused ? `<button class="btn btn-primary sm" data-action="dl-resume" data-task="${esc(run.task_id)}">${ico('resume', true)}${t('downloads.resume')}</button>`
+    : `<button class="btn btn-pebble sm" data-action="dl-pause" data-task="${esc(run.task_id)}">${ico('pause', true)}${t('downloads.pause')}</button>`}
+        <button class="btn btn-outline sm" data-action="dl-cancel" data-task="${esc(run.task_id)}">${t('downloads.cancel')}</button>
+        <button class="btn btn-ghost sm" data-action="dl-details" data-task="${esc(run.task_id)}">${t('downloads.details')}</button>
+      </div>
+    </footer>
+  </article>`;
+}
+
+/** One ended record's row: what happened, why, and the one next step that is real on today's backend. */
+function recentRow(rec) {
+  const o = OUTCOME[rec.outcome] || OUTCOME.failed;
+  const name = rec.name || String(rec.repo || '').split('/').pop() || rec.file || t('downloads.this_download');
+  const pct = rec.pct == null ? null : rec.pct;
+  const failed = rec.outcome === 'failed' || rec.outcome === 'startup_failed';
+  const startup = rec.outcome === 'startup_failed';
+  const bytes = amountText(rec.bytes_done, rec.bytes_total, pct);
+  const kept = rec.outcome === 'done' || startup ? t('downloads.metric_imported') : t('downloads.metric_partial_saved');
+  const when = rec.ended_ms ? fmtTime(rec.ended_ms) : '';
+  return `<article class="download-row ${o.tone}" id="download-${esc(rec.id)}" data-record-id="${esc(rec.id)}">
+    <div class="download-row-main">
+      <span class="thumb ${o.badge === 'rose' ? 'sand' : o.badge}">${ico(o.icon)}</span>
+      <div class="download-copy">
+        <div class="download-titleline"><strong>${esc(name)}</strong><span class="badge ${o.badge} plain">${t(o.key)}</span>${startup ? `<span class="badge sage plain">${t('downloads.outcome_download_finished')}</span>` : ''}</div>
+        <span class="download-file mono">${esc(rec.file || '')}</span>
+        <span class="t-meta">${th('downloads.recent_meta', { mode: raw(esc(modeText(rec.mode))), time: raw(esc(when)) })}</span>
+      </div>
+      <div class="download-percent"><strong>${pct == null ? '—' : `${Math.round(pct * 100)}%`}</strong><span>${esc(bytes)}</span></div>
+    </div>
+    <div class="download-progress-block">
+      ${barHtml(pct, ta('downloads.row_progress', { name }))}
+      <div class="download-metrics">
+        <span><b>${esc(bytes)}</b><small>${kept}</small></span>
+        <span><b>${esc(rec.engine ? (ENGINE_NAME[rec.engine] || rec.engine) : '—')}</b><small>${t('downloads.metric_engine')}</small></span>
+        <span><b>${esc(rec.phase ? phaseText(rec.phase) : t(o.key))}</b><small>${t('downloads.metric_last_stage')}</small></span>
+      </div>
+    </div>
+    ${failed ? `<div class="download-reason${startup ? ' startup' : ''}">${ico('warning')}<span><strong>${startup ? t('downloads.startup_reason_lead') : t('downloads.failed_reason_lead')}</strong>${esc(msgText(rec.error || { code: '' }))}</span></div>` : ''}
+    ${rec.outcome === 'cancelled' ? `<div class="download-note-line">${ico('info')}<span>${t('downloads.cancelled_note')}</span></div>` : ''}
+    <footer class="download-actions">
+      <span class="row-scope">${t('downloads.row_scope')}</span>
+      <div class="row-action-buttons" role="group" aria-label="${ta('downloads.row_actions', { name })}">
+        ${failed ? `<button class="btn btn-primary sm" data-action="dl-retry" data-record="${esc(rec.id)}">${ico('restart', true)}${startup ? t('downloads.retry_start') : t('downloads.retry')}</button>`
+    : rec.outcome === 'cancelled' ? `<button class="btn btn-primary sm" data-action="dl-retry" data-record="${esc(rec.id)}">${ico('resume', true)}${t('downloads.resume_download')}</button>` : ''}
+        ${rec.outcome === 'done' || rec.outcome === 'startup_failed' ? `<button class="btn btn-outline sm" data-action="dl-open-model" data-record="${esc(rec.id)}">${ico('assets', true)}${t('downloads.open_model')}</button>` : ''}
+        <button class="btn btn-ghost sm" data-action="dl-details" data-record="${esc(rec.id)}">${t('downloads.details')}</button>
+      </div>
+    </footer>
+    ${startup ? `<div class="in-use-guard">${ico('lock')}<span>${t('downloads.startup_guard')}</span></div>` : ''}
+  </article>`;
+}
+
+/** The three facts under the page head: what a person can expect after leaving this page (each one is true here). */
+function factsHtml() {
+  const facts = [
+    ['refresh', 'downloads.fact_recover_title', 'downloads.fact_recover'],
+    ['clock', 'downloads.fact_recent_title', 'downloads.fact_recent'],
+    ['resume', 'downloads.fact_resume_title', 'downloads.fact_resume'],
+  ];
+  return `<div class="download-facts" aria-label="${ta('downloads.facts_label')}">${facts.map(([icon, title, body]) => `<div class="download-fact">${ico(icon)}<div><strong>${t(title)}</strong><span>${t(body)}</span></div></div>`).join('')}</div>`;
+}
+
+export function render() {
+  const run = S.run;
+  const active = run && runActive(run) ? run : null;
+  const recent = loadRecords();
+  const view = active ? transferView(active.steps?.download) : null;
+  const phase = active ? phaseOf(active) : '';
+  // The head counts what the page holds right now: only the states that are on screen get a badge.
+  const count = { downloading: 0, paused: 0, verifying: 0 };
+  if (active) {
+    if (phase === 'paused') count.paused = 1;
+    else if (phase === 'verifying' || phase === 'importing') count.verifying = 1;
+    else count.downloading = 1;
+  }
+  const dup = D.dup;
+  el().innerHTML = `
+  <div class="page-head">
+    <div>
+      <p class="t-eyebrow">Downloads · ${t('downloads.eyebrow_scope')}</p>
+      <div class="page-title-row"><h1 class="t-display" id="h-downloads" tabindex="-1">${t('common.downloads')}</h1>
+      ${count.downloading ? `<span class="badge sand plain">${th('downloads.count_downloading', { n: raw(count.downloading) })}</span>` : ''}
+      ${count.paused ? `<span class="badge mist plain">${th('downloads.count_paused', { n: raw(count.paused) })}</span>` : ''}
+      ${count.verifying ? `<span class="badge lavender plain">${th('downloads.count_verifying', { n: raw(count.verifying) })}</span>` : ''}</div>
+      <p class="t-meta">${t('downloads.intro')}${hint('mirror', '?')}</p>
+    </div>
+    <div class="chips"><span class="chip">${t('downloads.scope_chip')}</span><span class="chip line">${t('downloads.scope_out')}</span></div>
+  </div>
+  ${factsHtml()}
+  ${dup ? `<div class="duplicate-note" id="dl-dup-note" role="status">${ico('info')}<span>${th('downloads.duplicate_note', { name: raw(esc(dup.name || '')) })}</span><button class="btn btn-ghost sm" data-action="dl-dup-close">${t('downloads.duplicate_dismiss')}</button></div>` : ''}
+  <section class="download-section" aria-labelledby="h-download-active">
+    <div class="download-section-head">
+      <div><h2 class="t-section" id="h-download-active">${t('downloads.active')}</h2><p class="t-meta">${t('downloads.active_hint')}</p></div>
+      ${active ? `<span class="badge mist plain">${th('downloads.count_active', { n: raw(1) })}</span>` : ''}
+    </div>
+    ${active ? `<div class="download-list">${activeRow(active)}</div>`
+    : `<div class="empty"><p class="t-item">${t('downloads.no_active')}</p><p class="t-meta">${t('downloads.no_active_hint')}</p><div class="chips"><button class="btn btn-primary sm" data-action="goto" data-to="prepare">${ico('start', true)}${t('common.prepare_and_start')}</button><button class="btn btn-outline sm" data-action="goto" data-to="models/downloaded">${ico('assets', true)}${t('downloads.open_models_page')}</button></div></div>`}
+  </section>
+  <section class="download-section" aria-labelledby="h-download-recent">
+    <div class="download-section-head">
+      <div><h2 class="t-section" id="h-download-recent">${t('downloads.recent')}</h2><p class="t-meta">${t('downloads.recent_hint')}</p></div>
+      <div class="engine-actions">${recent.length ? `<span class="badge mist plain">${th('downloads.count_recent', { n: raw(recent.length) })}</span><button class="btn btn-ghost sm" data-action="dl-clear-history">${ico('close', true)}${t('downloads.clear_history')}</button>` : ''}</div>
+    </div>
+    ${recent.length ? `<div class="download-list recent">${recent.map(recentRow).join('')}</div>`
+    : `<div class="empty"><p class="t-item">${t('downloads.no_recent')}</p><p class="t-meta">${t('downloads.no_recent_hint', { max: RECENT_MAX })}</p></div>`}
+  </section>`;
+  applyVars(el());
+  // A row the page was asked to point at (a repeated download) is marked once, on the draw that shows it.
+  const row = document.getElementById(`download-${D.highlight}`);
+  if (row && !row.classList.contains('is-highlighted')) {
+    row.classList.add('is-highlighted');
+    later(() => row.classList.remove('is-highlighted'), 3200);
+  }
+}
+
+export function update(what) {
+  if (what === 'run' || what === 'refresh' || what === 'library') render();
+}
+
+/** The row the person acted on: a live task by its id, or an ended record out of the registry. */
+function taskOf(btn) {
+  const id = btn.dataset.task;
+  if (id) return S.run && S.run.task_id === id ? { kind: 'run', run: S.run } : null;
+  const rec = loadRecords().find((r) => r.id === btn.dataset.record);
+  return rec ? { kind: 'record', rec } : null;
+}
+
+/** The details dialog of one row: what it is, where it came from, and what really happened. */
+function detailHtml(row) {
+  const live = row.kind === 'run';
+  const x = live ? row.run : row.rec;
+  const plan = live ? x.plan || {} : {};
+  const dl = live ? x.steps?.download || {} : {};
+  const outcome = live ? (x.error ? 'error' : undefined) : x.outcome;
+  const o = outcome ? OUTCOME[outcome] : null;
+  const rows = [
+    ['downloads.detail_id', live ? String(x.task_id) : String(x.id)],
+    ['downloads.detail_model', plan.repo || x.repo || ''],
+    ['downloads.detail_file', live ? (dl.file || plan.file || '') : x.file || ''],
+    ['downloads.detail_engine', live ? ENGINE_NAME[plan.engine] || plan.engine || '' : ENGINE_NAME[x.engine] || x.engine || ''],
+    ['downloads.detail_mode', modeText(live ? x.mode : x.mode)],
+    ['downloads.detail_state', live ? phaseText(phaseOf(x)) : `${t(o?.key || 'downloads.outcome_failed')}${x.phase ? ` · ${phaseText(x.phase === 'starting' ? 'connecting' : x.phase)}` : ''}`],
+    ['downloads.detail_bytes', amountText(live ? dl.bytes_done : x.bytes_done, live ? dl.bytes_total : x.bytes_total, live ? dl.pct : x.pct)],
+    ['downloads.detail_source', (live ? dl.endpoint : x.endpoint) || (live ? dl.source : x.source) || ''],
+    ['downloads.detail_time', live ? (Number(x.started) ? fmtTime(x.started) : '') : (x.started_ms ? `${fmtTime(x.started_ms)} → ${fmtTime(x.ended_ms)}` : fmtTime(x.ended_ms))],
+  ].filter(([, v]) => v !== '' && v != null);
+  const error = live ? x.error : x.error;
+  return `<div class="in">
+    <header class="dm-head"><div class="grow"><p class="t-eyebrow">Downloads</p><h2 class="t-section" id="dd-t">${t('downloads.detail_title')}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-download" aria-label="${ta('common.close')}">${ico('close')}</button></header>
+    <div class="kv">${rows.map(([k, v]) => `<div><span class="kv-k">${t(k)}</span><span class="kv-v mono">${esc(v)}</span></div>`).join('')}</div>
+    ${error ? errorBlock(error, {}) : ''}
+    <p class="t-meta">${t('downloads.detail_note')}</p>
+    <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-download">${t('common.close')}</button></div>
+  </div>`;
+}
+
+function drawDetails(row) {
+  const dlg = $('#dlg-download');
+  if (!dlg) return;
+  dlg.innerHTML = detailHtml(row);
+  applyVars(dlg);
+  openDlg(dlg);
+}
+
+/** Selects the model of a row for the prepare page, so a retry continues the same plan (and the partial file it left). */
+async function selectRowModel(x) {
+  if (!x?.repo || !x?.file) return false;
+  await setCurrent({ repo: x.repo, file: x.file, engine: x.engine || S.current?.engine || 'llama_cpp', ...(x.revision ? { revision: x.revision } : {}) });
+  return true;
+}
+
+/** Opens the model of a row in the library, with that row selected (the page reads `S.modelsFocus` once). */
+function openModel(x) {
+  if (!x?.repo) { go('models/downloaded'); return; }
+  S.modelsFocus = x.repo;
+  go('models/downloaded');
+}
+
+export const actions = {
+  async 'dl-pause'(b) {
+    const row = taskOf(b);
+    if (!row || !row.run) return;
+    try { await api.downloadPause(row.run.task_id, true); } catch (e) { toast(e.message, 'error'); }
+  },
+  async 'dl-resume'(b) {
+    const row = taskOf(b);
+    if (!row || !row.run) return;
+    try { await api.downloadPause(row.run.task_id, false); } catch (e) { toast(e.message, 'error'); }
+  },
+  async 'dl-cancel'(b) {
+    const row = taskOf(b);
+    if (!row || !row.run) return;
+    try { await api.downloadCancel(row.run.task_id); } catch (e) { toast(e.message, 'error'); }
+  },
+  'dl-details'(b) {
+    const row = taskOf(b);
+    if (row) drawDetails(row);
+  },
+  'dl-open-model'(b) {
+    const row = taskOf(b);
+    if (!row) return;
+    openModel(row.kind === 'run' ? row.run.plan : row.rec);
+  },
+  async 'dl-retry'(b) {
+    const row = taskOf(b);
+    if (!row || row.kind !== 'record') return;
+    const rec = row.rec;
+    if (!(await selectRowModel(rec))) { go('prepare'); return; }
+    // A retry is a new run through the ordinary prepare page, not a hidden queue entry: the plan is made again from the
+    // same selection, the downloader reuses the partial file it kept, and the person sees the sizes again before starting.
+    toast(t('downloads.retry_hint'));
+    go('prepare');
+  },
+  async 'dl-clear-history'() {
+    const yes = await confirmDialog({ title: t('downloads.clear_history_title'), body: t('downloads.clear_history_body'), ok: t('downloads.clear_history') });
+    if (!yes) return;
+    clearRecords();
+    D.dup = null;
+    render();
+    toast(t('downloads.history_cleared'));
+  },
+  'dl-dup-close'() {
+    D.dup = null;
+    render();
+  },
+};

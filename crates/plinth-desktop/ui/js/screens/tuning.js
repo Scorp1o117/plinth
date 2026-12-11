@@ -310,6 +310,7 @@ export async function render() {
     <div class="chips"><button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button><span class="badge ${dirty() ? 'sand' : 'sage'}" id="dirty">${dirty() ? t('tuning.unsaved_changes') : t('common.saved')}</span></div>
   </div>
   <p class="t-meta">${t('prepare.custom_intro')}</p>
+  <div class="inline-info" id="params-seam">${ico('info')}<span>${t('tuning.shared_surface_note')}</span></div>
   ${lock ? `<div class="lock-banner"><div class="hl-row">${ico('lock')}<div><p class="t-item">${t('tuning.the_model_is_running_so')}</p><p class="t-meta">${t('tuning.stop_it_first_change_them')}</p></div></div><button class="btn btn-outline sm" data-action="tune-stop">${ico('stop', true)}${t('tuning.stop_instance')}</button></div>` : ''}
   <div class="grid g-7-5">
     <section class="card" aria-labelledby="h-par">
