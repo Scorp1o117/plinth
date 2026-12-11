@@ -655,10 +655,11 @@ pub fn validate_ple_file(path: &Path) -> crate::Result<std::path::PathBuf> {
     Ok(path.to_path_buf())
 }
 
-/// The GGUF file that holds the PLE table of a GGUF model: what the Strata GGUF route passes as `--ple-gguf`.
+/// The GGUF file that holds the PLE table of a GGUF model: what the Strata GGUF route passes as `--ple-gguf`. `None` when this
+/// model has no table to pass and does not need one (see the last paragraph).
 ///
 /// The PLE source comes first: a shard that holds the tensor, else the caller's chosen file
-/// ([`validate_ple_file`], issue #62) when one is given, else the coded refusal. A chosen file
+/// ([`validate_ple_file`], issue #62) when one is given. A chosen file
 /// that does not hold the tensor is refused, never silently replaced by a shard guess.
 ///
 /// What the pinned engine says (`strata.exe --help`, 0.1.77): `--ple-gguf PATH` is the n-gram/PLE shard, "the model's shard that
@@ -667,21 +668,28 @@ pub fn validate_ple_file(path: &Path) -> crate::Result<std::path::PathBuf> {
 /// of a multi-part set the part whose header lists the tensor is passed (the second part of the verified set). The converted
 /// trunk leaves the table out (`qwen4_split_gguf.py`), so it always comes from the original file.
 ///
-/// A set none of whose files holds the tensor has no PLE source: that is an error that names the file expected, returned before
-/// anything is converted.
-pub fn gguf_ple_source(model: &ModelFiles) -> crate::Result<std::path::PathBuf> {
+/// A set none of whose files holds the tensor has no PLE source. Whether that is a refusal depends on the model itself (issue
+/// #165): a header that declares [`ARCH`] says its first layer really has a per-layer token table, so a set without one is an
+/// error that names the file expected, returned before anything is converted. A header that declares another architecture (the
+/// reporter's file says `qwen35`, for example) has no such tensor at all — nothing is missing, there is simply nothing to pass
+/// — so the model is handed to Strata as it is and the engine's own error is what a user sees if it cannot run it.
+pub fn gguf_ple_source(model: &ModelFiles) -> crate::Result<Option<std::path::PathBuf>> {
     gguf_ple_source_with(model, None)
 }
 
 /// [`gguf_ple_source`] with the caller's chosen PLE file (issue #62): a shard that holds the
-/// tensor wins; otherwise the chosen file, validated by [`validate_ple_file`]; otherwise the
-/// coded refusal that names where the table usually is and that another engine can be used.
-pub fn gguf_ple_source_with(model: &ModelFiles, chosen: Option<&Path>) -> crate::Result<std::path::PathBuf> {
+/// tensor wins; otherwise the chosen file, validated by [`validate_ple_file`]; otherwise `None`
+/// for a model that has no table, or the coded refusal that names where the table usually is and
+/// that another engine can be used (for a model whose header says it should have one).
+pub fn gguf_ple_source_with(model: &ModelFiles, chosen: Option<&Path>) -> crate::Result<Option<std::path::PathBuf>> {
     if let Some(p) = model.shards.iter().find(|p| crate::gguf::read_facts(p).is_ok_and(|f| f.has_per_layer_token_embd)) {
-        return Ok(p.clone());
+        return Ok(Some(p.clone()));
     }
     if let Some(p) = chosen {
-        return validate_ple_file(p);
+        return validate_ple_file(p).map(Some);
+    }
+    if !declares_ple(model) {
+        return Ok(None);
     }
     // A renamed copy of the expected part standing next to the model is not a missing PLE (issue
     // #81): the shard pairing tolerates downloader suffixes, and what is left is told plainly.
@@ -713,6 +721,13 @@ pub fn gguf_ple_source_with(model: &ModelFiles, chosen: Option<&Path>) -> crate:
         ),
         params,
     ))
+}
+
+/// Whether the model's own header says its first layer has a per-layer token table, which is what makes a missing one a refusal
+/// (issue #165). Only the family Plinth was verified with ([`ARCH`]) declares one; a file whose header says another architecture
+/// (or no architecture at all) has no such tensor, so Strata is given the model without a table and the engine decides.
+pub fn declares_ple(model: &ModelFiles) -> bool {
+    model.facts.architecture.as_deref() == Some(ARCH)
 }
 
 /// The folder a pack's record lives in: the library model folder that holds the pack — a download's

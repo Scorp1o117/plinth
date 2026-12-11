@@ -514,8 +514,9 @@ fn absolute(p: &Path) -> PathBuf {
 /// for one card. `t` as there. `vision` appends the bare `--vision` - the flag the control server adds when the run config has a
 /// picture reader - and it is appended **last** on purpose: the control server removes it with a walker that eats the following
 /// token when it does not start with `--` (`serve/qwen4_kind.py::_without`), so nothing may follow it. That is what
-/// [`caps_shim::bare_vision_last`] says for every engine Plinth pins.
-pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Path, ctx: u32, device_args: &[String], t: &control::EngineTuning, vision: bool, extra: &[String]) -> Vec<String> {
+/// [`caps_shim::bare_vision_last`] says for every engine Plinth pins. `ple` is the model's per-layer table file when it has one
+/// (issues #62, #165): `None` adds no `--ple-gguf`, and the engine is left to report for itself.
+pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: Option<&Path>, profile: &Path, ctx: u32, device_args: &[String], t: &control::EngineTuning, vision: bool, extra: &[String]) -> Vec<String> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let mut a: Vec<String> = vec![
         "--pack".into(),
@@ -524,8 +525,13 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Pat
         s(trunk),
         "--native-dense-gguf".into(),
         s(trunk),
-        "--ple-gguf".into(),
-        s(ple),
+    ];
+    // `--ple-gguf` only when this model really has a per-layer token table to read (issue #165): a model without one is handed
+    // to Strata as it is, and the engine's own error is what a user sees if it cannot run it
+    if let Some(ple) = ple {
+        a.extend(["--ple-gguf".to_string(), s(ple)]);
+    }
+    a.extend([
         "--expert-profile".into(),
         s(profile),
         "--expert-cache".into(),
@@ -534,7 +540,7 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Pat
         "2".into(),
         "--max-context".into(),
         ctx.to_string(),
-    ];
+    ]);
     a.extend(device_args.iter().cloned());
     a.extend(
         [
@@ -1093,11 +1099,12 @@ impl EngineAdapter for StrataAdapter {
                 qwen4::gguf_warnings("Strata", model)
             }
         };
-        // The PLE source comes first: with none there is nothing to convert for, and the answer names the file.
+        // The PLE source comes first: a model whose header declares the per-layer table and has none is refused here, naming the
+        // file; a model without one (issue #165) needs no table and goes on to the build and the conversion.
         // A file the person chose themselves (issue #62) is validated here, before any build is picked.
         let ple = match route {
             Route::Gguf => qwen4::gguf_ple_source_with(model, opts.ple_gguf.as_deref())?,
-            Route::Native => qwen4::native_ple(model),
+            Route::Native => Some(qwen4::native_ple(model)),
         };
         let (build, other_build) = self.pick_build_for(route, model, opts)?;
         PyEnv::from_build(&build)?;
@@ -1140,7 +1147,15 @@ impl EngineAdapter for StrataAdapter {
             }
             Route::Gguf => {
                 steps.push("Use the GGUF files where they are stored; nothing is copied or moved.".to_string());
-                steps.push(format!("Give Strata {} as its PLE table (--ple-gguf): it holds {}.", ple.display(), qwen4::PLE_TENSOR));
+                match &ple {
+                    Some(ple) => steps.push(format!("Give Strata {} as its PLE table (--ple-gguf): it holds {}.", ple.display(), qwen4::PLE_TENSOR)),
+                    // no per-layer table in this model at all: Plinth passes none and lets the engine answer (issue #165)
+                    None => steps.push(format!(
+                        "Strata is given the model without a per-layer token table: this file's header ({}) declares no {}, so there is no table to read. Plinth starts it anyway and shows the engine's own error if it cannot run this model.",
+                        model.facts.architecture.as_deref().unwrap_or("no architecture"),
+                        qwen4::PLE_TENSOR
+                    )),
+                }
                 let (dir, st) = self.gguf_status_for(&build, model)?;
                 if st.usable() {
                     steps.push(format!("Use the converted trunk, pack and expert profile in {} (stamp checked).", dir.display()));
@@ -1184,10 +1199,10 @@ impl EngineAdapter for StrataAdapter {
 
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
         let route = if qwen4::is_strata_native(plan.model.first()) { Route::Native } else { Route::Gguf };
-        // the PLE source first, so a model without one is refused before anything is read or converted;
-        // a chosen file (issue #62) is re-validated here — it may have been replaced since the plan
+        // the PLE source first, so a chosen file that was replaced since the plan is refused before anything is read or converted;
+        // a model that has no table needs none (issue #165), so `None` is a normal answer here
         if route == Route::Gguf {
-            qwen4::gguf_ple_source_with(&plan.model, plan.options.ple_gguf.as_deref())?;
+            let _ = qwen4::gguf_ple_source_with(&plan.model, plan.options.ple_gguf.as_deref())?;
         }
         // the files must be the ones the plan was approved for (a native pack by its pack, its PLE table and its tokenizer files),
         // before anything is looked up, reused, read or converted
@@ -1217,17 +1232,20 @@ impl EngineAdapter for StrataAdapter {
     fn prepared_readonly(&self, plan: &PrepPlan) -> Result<Prepared> {
         let route = if qwen4::is_strata_native(plan.model.first()) { Route::Native } else { Route::Gguf };
         let mut artifacts = std::collections::BTreeMap::new();
-        // the PLE source first, so a model without one is refused before anything is read
+        // the PLE source first, so a chosen file that is no longer usable is refused before anything is read; a model with no table
+        // of its own gets no `ple` artifact at all, and the launch passes no `--ple-gguf` (issue #165)
         let ple = match route {
             Route::Gguf => qwen4::gguf_ple_source_with(&plan.model, plan.options.ple_gguf.as_deref())?,
-            Route::Native => qwen4::native_ple(&plan.model),
+            Route::Native => Some(qwen4::native_ple(&plan.model)),
         };
         // the files must be the ones the plan was approved for, before anything is looked up or read
         match route {
             Route::Gguf => qwen4::check_approved_inputs(&self.library, plan)?,
             Route::Native => qwen4::check_identity(plan, || qwen4::native_input_identity(&self.library, &plan.model))?,
         }
-        artifacts.insert("ple".to_string(), ple);
+        if let Some(ple) = ple {
+            artifacts.insert("ple".to_string(), ple);
+        }
         let fingerprint = match route {
             Route::Native => {
                 let inputs = Self::tokenizer_inputs_for(&plan.build, Some(&plan.model))?;
@@ -1379,9 +1397,11 @@ impl StrataAdapter {
             false => None,
         };
         let cfg = if native {
+            // the native route always has its table: the pack's second file, or the one next to it
+            let ple = prepared.artifacts.get("ple").cloned().unwrap_or_else(|| qwen4::native_ple(&prepared.model));
             ControlConfig {
                 exe: prepared.build.server_exe.clone(),
-                args: native_args(&prepared.model.shards[0], &ple_of(prepared), ctx, device_args, &t, vision_file.as_deref(), &prepared.options.extra_args),
+                args: native_args(&prepared.model.shards[0], &ple, ctx, device_args, &t, vision_file.as_deref(), &prepared.options.extra_args),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
                 model_name: alias.clone(),
                 // with pictures on, the control reads the pack by its own build name (the alias goes in `aliases`) and sees the engine
@@ -1414,7 +1434,7 @@ impl StrataAdapter {
             let vision_flag = section.is_some() && caps_shim::bare_vision_last(&prepared.build.build);
             ControlConfig {
                 exe: gguf_exe,
-                args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], &ple_of(prepared), &prepared.artifacts["profile"], ctx, device_args, &t, vision_flag, &prepared.options.extra_args),
+                args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], ple_of(prepared).as_deref(), &prepared.artifacts["profile"], ctx, device_args, &t, vision_flag, &prepared.options.extra_args),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
                 model_name: alias.clone(),
                 family_model_name: section.as_ref().and(qwen4::gguf_family_model_name(&prepared.model)).map(String::from),
@@ -1656,14 +1676,16 @@ fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFac
     plan.with_user_args(hw, &user)
 }
 
-/// The file passed as `--ple-gguf`: what `prepare` resolved (`artifacts["ple"]`), else resolved again from the model files
-/// and the launch's chosen file (issue #62). It is never an index into the parts: a model has exactly the parts it has.
-fn ple_of(prepared: &Prepared) -> PathBuf {
-    prepared.artifacts.get("ple").cloned().unwrap_or_else(|| {
+/// The file passed as `--ple-gguf`, when this start has one: what `prepare` resolved (`artifacts["ple"]`), else resolved again
+/// from the model files and the launch's chosen file (issue #62). `None` for a model whose header declares no per-layer token table
+/// (issue #165): nothing is passed, and the engine reports for itself. It is never an index into the parts: a model has exactly the
+/// parts it has.
+fn ple_of(prepared: &Prepared) -> Option<PathBuf> {
+    prepared.artifacts.get("ple").cloned().or_else(|| {
         if qwen4::is_strata_native(prepared.model.first()) {
-            qwen4::native_ple(&prepared.model)
+            Some(qwen4::native_ple(&prepared.model))
         } else {
-            qwen4::gguf_ple_source_with(&prepared.model, prepared.options.ple_gguf.as_deref()).unwrap_or_else(|_| prepared.model.first().to_path_buf())
+            qwen4::gguf_ple_source_with(&prepared.model, prepared.options.ple_gguf.as_deref()).ok().flatten()
         }
     })
 }
@@ -1715,7 +1737,7 @@ mod tests {
         let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(0), &verified(), None, &extra);
         assert_eq!(&n[n.len() - 2..], ["--seed", "7"], "{}", n.join(" "));
         // GGUF route with pictures: the bare `--vision` stays last (the control server's walker eats what follows it)
-        let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, &gpu(0), &verified(), true, &extra);
+        let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 1024, &gpu(0), &verified(), true, &extra);
         assert_eq!(g.last().map(String::as_str), Some("--vision"), "{}", g.join(" "));
         assert_eq!(&g[g.len() - 3..g.len() - 1], ["--seed", "7"], "{}", g.join(" "));
     }
@@ -1733,7 +1755,7 @@ mod tests {
         assert_eq!(numbers, [1]);
         let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(1), &verified(), None, &[]).join(" ");
         assert!(n.contains("--device 1 "), "{n}");
-        let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, &gpu(1), &verified(), false, &[]).join(" ");
+        let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 1024, &gpu(1), &verified(), false, &[]).join(" ");
         assert!(g.contains("--gpu 1 "), "{g}");
         // the default is every card, and the estimate's figures are the set's total
         let all = hw.launch_gpus(&Devices::Auto, Some(GpuVendor::Nvidia), false, true).0;
@@ -1817,7 +1839,7 @@ mod tests {
         assert_eq!(plan.estimate_set(&hw).indices, [0, 1], "the estimate is the pair's, never one card's: {plan:?}");
         assert!(plan.notes.iter().any(|n| n.contains("--layer-split auto") && n.contains("CUDA_VISIBLE_DEVICES")), "{:?}", plan.notes);
         // the command line the plan hands the engine carries both, so an `--gpu 0,1` on its own can never be the launch again
-        let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, &plan.args, &verified(), false, &[]).join(" ");
+        let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 1024, &plan.args, &verified(), false, &[]).join(" ");
         assert!(j.contains("--layer-split auto --gpu 0,1 --kv"), "{j}");
         // a preview and a start read the same written-down answers and decide the same two-card launch
         let launch = device_plan(&b, &LaunchOptions::default(), &hw, false, true);
@@ -1911,7 +1933,7 @@ mod tests {
         assert_eq!(plan.estimate_set(&hw).indices, [1], "the estimate is that card's, never the pair's");
         assert!(plan.notes.iter().any(|n| n.contains("0.1.77") && n.contains("card 0 alone")), "{:?}", plan.notes);
         // the command line the plan hands the engine carries that one card
-        let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, &plan.args, &verified(), false, &[]).join(" ");
+        let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 1024, &plan.args, &verified(), false, &[]).join(" ");
         assert!(j.contains("--gpu 1 ") && !j.contains("--gpu 1,0"), "{j}");
         // a pair chosen by hand is still one card: the best of the chosen pair, and nothing from the third card of the PC
         let chosen = LaunchOptions { tuning: Tuning { devices: Some(Devices::Cards(vec![0, 1])), ..Default::default() }, ..Default::default() };
@@ -2066,7 +2088,7 @@ mod tests {
 
     #[test]
     fn gguf_arguments_are_the_verified_ones() {
-        let a = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, &gpu(0), &verified(), false, &[]);
+        let a = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 1024, &gpu(0), &verified(), false, &[]);
         let j = a.join(" ");
         assert!(j.contains("--gpu 0 --kv int8"), "{j}");
         assert!(j.starts_with("--pack pk --native t.gguf --native-dense-gguf t.gguf --ple-gguf s2.gguf --expert-profile prof.bin --expert-cache auto --spec 2 --max-context 1024"), "{j}");
@@ -2084,7 +2106,7 @@ mod tests {
         t.prefill = 512;
         t.conversation_cache_mib = 4096;
         t.kv = "fp16";
-        let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 2048, &gpu(0), &t, false, &[]).join(" ");
+        let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 2048, &gpu(0), &t, false, &[]).join(" ");
         for want in ["--kv fp16", "--vram-reserve-mib 512", "--ram-keep-gib 3", "--pool-workers 2", "--prefill 512", "--conversation-cache-mib 4096"] {
             assert!(j.contains(want), "{want} missing: {j}");
         }
@@ -2363,9 +2385,9 @@ mod tests {
 
     #[test]
     fn the_vision_flag_is_bare_last_and_not_there_without_pictures() {
-        let plain = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, &gpu(0), &verified(), false, &[]);
+        let plain = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 1024, &gpu(0), &verified(), false, &[]);
         assert!(!plain.iter().any(|a| a == "--vision"), "{plain:?}");
-        let on = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, &gpu(0), &verified(), true, &[]);
+        let on = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 1024, &gpu(0), &verified(), true, &[]);
         // the whole line is the one without pictures plus the bare flag at the very end: nothing else moved, and nothing follows it
         // (the control server's own removal of `--vision` eats the next token when it does not start with `--`)
         assert_eq!(on, [plain.clone(), vec!["--vision".to_string()]].concat());

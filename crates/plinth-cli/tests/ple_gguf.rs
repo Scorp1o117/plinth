@@ -9,6 +9,10 @@
 //!
 //! Downloader-renamed shards (issue #81) pair the same way: a model whose second shard is
 //! `...-00002-of-00002-2.gguf` opens whole, renames and all.
+//!
+//! A model that has no per-layer table at all (issue #165: a `qwen35` header) is planned and
+//! previewed without a `--ple-gguf` input instead of being refused; only a `qwen4exp` file, whose
+//! first layer really has the table, is still refused when no part of it holds one.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -39,6 +43,11 @@ impl Out {
 
 /// A minimal GGUF header: architecture, a block count, the given tensors, and padding.
 fn gguf(path: &Path, tensors: &[&str]) {
+    gguf_arch(path, "qwen4exp", tensors)
+}
+
+/// [`gguf`] with the architecture the header declares (issue #165 uses `qwen35`).
+fn gguf_arch(path: &Path, arch: &str, tensors: &[&str]) {
     fn s(out: &mut Vec<u8>, v: &str) {
         out.extend((v.len() as u64).to_le_bytes());
         out.extend(v.as_bytes());
@@ -49,8 +58,8 @@ fn gguf(path: &Path, tensors: &[&str]) {
     b.extend(2u64.to_le_bytes());
     s(&mut b, "general.architecture");
     b.extend(8u32.to_le_bytes());
-    s(&mut b, "qwen4exp");
-    s(&mut b, "qwen4exp.block_count");
+    s(&mut b, arch);
+    s(&mut b, &format!("{arch}.block_count"));
     b.extend(4u32.to_le_bytes());
     b.extend(41u32.to_le_bytes());
     for t in tensors {
@@ -200,6 +209,44 @@ fn run_preview_with_a_chosen_ple_file_names_it_on_the_command_line() {
     let text = serde_json::to_string(&v).unwrap();
     assert!(text.contains("Qwen4-35B-A3B-PLE-Q4.gguf") && text.contains("--ple-gguf"), "the preview names the chosen table: {text}");
     assert!(!lib.join("derived").exists(), "a preview converts nothing");
+}
+
+#[test]
+fn a_qwen35_model_is_planned_and_previewed_without_a_ple_table() {
+    // issue #165: the reporter's file declares qwen35 and holds no per_layer_token_embd.weight, so there is nothing to pass
+    let r = root("qwen35");
+    let lib = library_with_build(&r);
+    let model = r.join("model");
+    std::fs::create_dir_all(&model).unwrap();
+    let single = model.join("Qwen3.8-27B-Heretic-Q4_K_M.gguf");
+    gguf_arch(&single, "qwen35", &["blk.0.attn_q.weight"]);
+    let single = single.to_str().unwrap();
+
+    // the plan: not refused, and it says the model is given to Strata without a table
+    let o = plinth(&["engine", "prepare", single, "--engine", "strata", "--plan-only", "--library", lib.to_str().unwrap()], &r);
+    assert_eq!(o.code, 0, "{:?}\n{}", o.stdout, o.stderr);
+    let steps = o.json()["steps"].as_array().unwrap().iter().map(|s| s.as_str().unwrap_or_default()).collect::<Vec<_>>().join("\n");
+    assert!(!steps.contains("--ple-gguf"), "the plan names no PLE table: {steps}");
+    assert!(steps.contains("qwen35"), "the plan says the header declares no table: {steps}");
+    assert!(!lib.join("derived").exists(), "a plan-only converts nothing");
+
+    // the preview: the same plan, and the engine's own arguments carry no --ple-gguf either
+    let o = plinth(&["run", single, "--engine", "strata", "--dry-run", "--library", lib.to_str().unwrap()], &r);
+    if o.code != 0 && o.stderr.contains("cannot be started on this PC") {
+        eprintln!("this PC cannot start Strata: the preview is covered by the engine-level tests instead");
+        return;
+    }
+    assert_eq!(o.code, 0, "{:?}\n{}", o.stdout, o.stderr);
+    let text = serde_json::to_string(&o.json()).unwrap();
+    assert!(!text.contains("--ple-gguf"), "the preview passes no table: {text}");
+    assert!(!lib.join("derived").exists(), "a preview converts nothing");
+
+    // the contrast: the same shape with a qwen4exp header and no table is still refused, naming the shard expected
+    let q4 = model.join("q4exp.gguf");
+    gguf(&q4, &["blk.0.attn_q.weight"]);
+    let o = plinth(&["engine", "prepare", q4.to_str().unwrap(), "--engine", "strata", "--plan-only", "--library", lib.to_str().unwrap()], &r);
+    assert_ne!(o.code, 0, "{:?}\n{}", o.stdout, o.stderr);
+    assert_eq!(o.error_code(), "strata_no_ple_source", "{}", o.stderr);
 }
 
 #[test]

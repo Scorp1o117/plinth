@@ -40,6 +40,16 @@ pub(crate) fn gguf_with(dir: &Path, name: &str, tensors: &[&str], fill: u8) -> P
     p
 }
 
+/// A GGUF header of another architecture, as the reporter's file has it (issue #165): `qwen35`, and no per-layer token table.
+pub(crate) fn qwen35(dir: &Path, name: &str) -> PathBuf {
+    let mut bytes = crate::gguf::testutil::Builder::new().str("general.architecture", "qwen35").u32("qwen35.block_count", 40).tensor("blk.0.attn_q.weight").build();
+    bytes.extend(vec![5u8; 32]);
+    std::fs::create_dir_all(dir).unwrap();
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
 /// A file of `len` bytes that holds nothing and takes no disk: marked sparse before it is given its size (on Windows an unmarked file
 /// of 36 GB reserves its space, and several tests at once would fill the drive).
 pub(crate) fn sparse_file(f: &Path, len: u64) {
@@ -470,7 +480,7 @@ fn the_plan_says_it_will_read_the_file_once_and_how_big_it_is() {
 fn run_args(spec: &LaunchSpec) -> Vec<String> {
     fn find(v: &serde_json::Value) -> Option<Vec<String>> {
         match v {
-            serde_json::Value::Array(a) if a.iter().any(|x| x == "--ple-gguf") => Some(a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()),
+            serde_json::Value::Array(a) if a.iter().any(|x| x == "--pack") => Some(a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()),
             serde_json::Value::Array(a) => a.iter().find_map(find),
             serde_json::Value::Object(o) => o.values().find_map(find),
             _ => None,
@@ -553,7 +563,7 @@ fn a_user_chosen_ple_file_is_validated_and_passed_as_ple_gguf() {
     let m = ModelFiles::from_gguf(&f).unwrap();
     // the chosen file: a standalone PLE table that really holds the tensor
     let ple = gguf_with(&t.path().join("chosen"), "Qwen4-35B-A3B-PLE-Q4.gguf", &[qwen4::PLE_TENSOR], 1);
-    assert_eq!(qwen4::gguf_ple_source_with(&m, Some(&ple)).unwrap(), ple);
+    assert_eq!(qwen4::gguf_ple_source_with(&m, Some(&ple)).unwrap(), Some(ple.clone()));
     assert_eq!(qwen4::validate_ple_file(&ple).unwrap(), ple);
     // plan + prepare + launch carry it as --ple-gguf, and the plan names it
     crate::qwen4_tests::stamp_strata_gguf(&lib, t.path(), &m);
@@ -581,7 +591,7 @@ fn a_user_chosen_ple_file_is_validated_and_passed_as_ple_gguf() {
     // a shard that holds the tensor still wins over the choice (the choice is not consulted)
     let holder = gguf(t.path(), "holder.gguf", true, 1);
     let m2 = ModelFiles::from_gguf(&holder).unwrap();
-    assert_eq!(qwen4::gguf_ple_source_with(&m2, Some(&bad)).unwrap(), holder);
+    assert_eq!(qwen4::gguf_ple_source_with(&m2, Some(&bad)).unwrap(), Some(holder));
     // without a choice the refusal names where the table usually is and the other-engine way out
     let e = strata.plan(&m, &LaunchOptions::default()).unwrap_err();
     let text = e.to_string();
@@ -594,7 +604,7 @@ fn a_single_file_gguf_that_holds_the_ple_table_is_passed_to_strata_as_its_ple_in
     let lib = Library::new(t.path().join("lib"));
     let f = gguf(t.path(), "single.gguf", true, 1);
     let m = ModelFiles::from_gguf(&f).unwrap();
-    assert_eq!(qwen4::gguf_ple_source(&m).unwrap(), f);
+    assert_eq!(qwen4::gguf_ple_source(&m).unwrap(), Some(f.clone()));
     let (_plan, spec) = plan_prepare_and_launch(&lib, t.path(), &m).unwrap();
     let args = run_args(&spec);
     assert_eq!(PathBuf::from(value_after(&args, "--ple-gguf")), f, "{args:?}");
@@ -610,7 +620,7 @@ fn of_a_multi_part_set_the_part_that_holds_the_ple_table_is_the_ple_input() {
     let p2 = gguf(&dir, "set-00002-of-00002.gguf", true, 1);
     let m = ModelFiles::from_gguf(&p1).unwrap();
     assert_eq!(m.shards, vec![p1.clone(), p2.clone()]);
-    assert_eq!(qwen4::gguf_ple_source(&m).unwrap(), p2);
+    assert_eq!(qwen4::gguf_ple_source(&m).unwrap(), Some(p2.clone()));
     let lib = Library::new(t.path().join("lib"));
     let (plan, spec) = plan_prepare_and_launch(&lib, t.path(), &m).unwrap();
     let args = run_args(&spec);
@@ -622,20 +632,80 @@ fn of_a_multi_part_set_the_part_that_holds_the_ple_table_is_the_ple_input() {
     let q1 = gguf(&dir, "set-00001-of-00002.gguf", true, 1);
     let _q2 = gguf(&dir, "set-00002-of-00002.gguf", false, 1);
     let m = ModelFiles::from_gguf(&q1).unwrap();
-    assert_eq!(qwen4::gguf_ple_source(&m).unwrap(), q1);
+    assert_eq!(qwen4::gguf_ple_source(&m).unwrap(), Some(q1));
     // three parts, the table in the third
     let dir = t.path().join("three");
     gguf(&dir, "set-00001-of-00003.gguf", false, 1);
     gguf(&dir, "set-00002-of-00003.gguf", false, 1);
     let r3 = gguf(&dir, "set-00003-of-00003.gguf", true, 1);
     let m = ModelFiles::from_gguf(&dir.join("set-00001-of-00003.gguf")).unwrap();
-    assert_eq!(qwen4::gguf_ple_source(&m).unwrap(), r3);
+    assert_eq!(qwen4::gguf_ple_source(&m).unwrap(), Some(r3));
     // none of the parts has it
     let dir = t.path().join("none");
     gguf(&dir, "set-00001-of-00002.gguf", false, 1);
     gguf(&dir, "set-00002-of-00002.gguf", false, 1);
     let m = ModelFiles::from_gguf(&dir.join("set-00001-of-00002.gguf")).unwrap();
     assert_eq!(qwen4::gguf_ple_source(&m).unwrap_err().coded().code, Code::StrataNoPleSource);
+}
+
+// ---- a model that has no per-layer table at all (issue #165) -----------------------------------------------------------------
+
+#[test]
+fn a_model_whose_header_declares_no_per_layer_table_needs_no_ple_source() {
+    let t = tempfile::tempdir().unwrap();
+    // the reporter's file: its header says qwen35 and it holds no per_layer_token_embd.weight at all
+    let f = qwen35(t.path(), "Qwen3.8-27B-Heretic-Q4_K_M.gguf");
+    let m = ModelFiles::from_gguf(&f).unwrap();
+    assert_eq!(m.facts.architecture.as_deref(), Some("qwen35"));
+    assert!(!m.facts.has_per_layer_token_embd);
+    assert!(!qwen4::declares_ple(&m));
+    // no table in any part and no chosen file: there is nothing to pass, and that is not a refusal
+    assert_eq!(qwen4::gguf_ple_source(&m).unwrap(), None);
+    // a chosen file is still used, and is still validated (issue #62 unchanged)
+    let ple = gguf_with(&t.path().join("chosen"), "PLE-Q4.gguf", &[qwen4::PLE_TENSOR], 1);
+    assert_eq!(qwen4::gguf_ple_source_with(&m, Some(&ple)).unwrap(), Some(ple));
+    let bad = gguf(t.path(), "not-a-ple.gguf", false, 1);
+    assert_eq!(qwen4::gguf_ple_source_with(&m, Some(&bad)).unwrap_err().coded().code, Code::StrataNoPleSource);
+    // the qwen4exp family really has the table, so a set of it without one is still refused
+    let q4 = gguf(t.path(), "q4exp.gguf", false, 1);
+    let m4 = ModelFiles::from_gguf(&q4).unwrap();
+    assert!(qwen4::declares_ple(&m4));
+    let e = qwen4::gguf_ple_source(&m4).unwrap_err();
+    assert_eq!(e.coded().code, Code::StrataNoPleSource, "{e}");
+}
+
+#[test]
+fn a_qwen35_model_is_planned_prepared_and_launched_without_a_ple_table() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let f = qwen35(t.path(), "Qwen3.8-27B-Heretic-Q4_K_M.gguf");
+    let m = ModelFiles::from_gguf(&f).unwrap();
+    // the converted files of a finished conversion are there, stamped for this model (nothing is converted here)
+    stamp_strata_gguf(&lib, t.path(), &m);
+    let strata = StrataAdapter::new(lib.clone());
+    let plan = strata.resolve_inputs(strata.plan(&m, &LaunchOptions::default()).unwrap(), &NoProgress).unwrap();
+    assert!(plan.derived.is_none(), "the stamped folder is used, nothing is converted");
+    assert!(!plan.steps.iter().any(|s| s.contains("--ple-gguf")), "{:?}", plan.steps);
+    assert!(plan.steps.iter().any(|s| s.contains("qwen35")), "the plan says the header declares no table: {:?}", plan.steps);
+    let prepared = strata.prepare(&plan, &NoProgress).unwrap();
+    assert!(!prepared.artifacts.contains_key("ple"), "{:?}", prepared.artifacts.keys().collect::<Vec<_>>());
+    let preset = strata.presets().remove(0);
+    let hw = HardwareFacts::default();
+    let args = run_args(&strata.launch_spec(&prepared, &preset, &hw));
+    assert!(!args.iter().any(|a| a == "--ple-gguf"), "the launch passes no table: {args:?}");
+    assert!(args.iter().any(|a| a == "--pack") && args.iter().any(|a| a == "--max-context"));
+    // the dry run shows the very arguments the launch uses
+    let preview = strata.launch_spec_preview(&prepared, &preset, &hw);
+    assert_eq!(run_args(&preview.spec), args, "the dry run shows the launch's own arguments");
+    // and a plan made again reads the same files: nothing about it depends on a table
+    let again = strata.prepared_readonly(&plan).unwrap();
+    assert_eq!(again.artifacts, prepared.artifacts);
+
+    // the contrast: the same shape with a qwen4exp header and no table is still refused at plan time
+    let q4 = gguf(t.path(), "q4exp.gguf", false, 1);
+    let m4 = ModelFiles::from_gguf(&q4).unwrap();
+    let e = strata.plan(&m4, &LaunchOptions::default()).unwrap_err();
+    assert_eq!(e.coded().code, Code::StrataNoPleSource, "{e}");
 }
 
 #[test]
@@ -840,7 +910,7 @@ fn an_earlier_part_with_only_a_same_prefix_tensor_does_not_hide_the_later_part_t
     assert!(crate::gguf::read_facts(&p2).unwrap().has_per_layer_token_embd);
     let m = ModelFiles::from_gguf(&p1).unwrap();
     assert_eq!(m.shards, vec![p1.clone(), p2.clone()]);
-    assert_eq!(qwen4::gguf_ple_source(&m).unwrap(), p2);
+    assert_eq!(qwen4::gguf_ple_source(&m).unwrap(), Some(p2));
     assert!(m.facts.has_per_layer_token_embd);
     // and a file that has only the look-alike has no PLE source at all
     let only = gguf_with(&t.path().join("only"), "only.gguf", &["per_layer_token_embd_scale.weight"], 1);
