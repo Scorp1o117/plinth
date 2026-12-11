@@ -1,0 +1,300 @@
+// 运行管理 (0.1.9): the instances screen over the records `instances_list` reports. One row per definition — alias, the
+// engine build and version it runs, its model, its state, its port and, for a stopped one, the last line its engine said
+// on the way out — with start / stop / restart / logs enabled only where they apply. Every refusal of
+// docs/instances-v1.md §4.6 is worded in both languages with the next step, never as a raw { code, params }.
+// Run: node --test tools/test-instances.mjs
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, writeFileSync, cpSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const ui = path.join(here, '..', 'ui');
+const js = path.join(ui, 'js');
+
+// The DOM the screen draws into: a fake element that keeps the markup, and the modules the page reads (no jsdom).
+const timers = [];
+globalThis.window = globalThis;
+globalThis.matchMedia = () => ({ matches: true });
+globalThis.addEventListener = () => {};
+globalThis.requestAnimationFrame = (fn) => { fn(0); return 1; };
+globalThis.cancelAnimationFrame = () => {};
+globalThis.setInterval = () => 1;
+globalThis.clearInterval = () => {};
+globalThis.setTimeout = (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms }); return id; };
+globalThis.clearTimeout = () => {};
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.getComputedStyle = () => ({ getPropertyValue: () => '' });
+globalThis.HTMLDialogElement = class {};
+const fakeEl = () => ({
+  classList: { add() {}, remove() {}, contains: () => false, toggle() {} },
+  style: { setProperty() {} }, dataset: {}, children: [], offsetWidth: 0,
+  append() {}, remove() {}, animate: () => ({ finished: Promise.resolve() }),
+  addEventListener() {}, setAttribute() {}, getAttribute: () => null, removeAttribute() {},
+  querySelector: () => null, querySelectorAll: () => [], closest: () => null, contains: () => false,
+  focus() {}, select() {}, matches: () => false, showPopover() {}, hidePopover() {},
+});
+const viewEl = { innerHTML: '', textContent: '', querySelector: () => null, querySelectorAll: () => [], contains: () => false, closest: () => null, focus() {} };
+globalThis.document = {
+  documentElement: { lang: 'en', style: { setProperty() {} } }, hidden: false, activeElement: null,
+  addEventListener() {},
+  querySelector: (s) => (s.startsWith('[data-view=') ? viewEl : fakeEl()),
+  querySelectorAll: () => [], createElement: () => fakeEl(), body: fakeEl(), getElementById: () => null,
+};
+globalThis.location = { hash: '#/instances' };
+globalThis.window.__TAURI__ = {
+  core: { invoke: async (cmd) => (cmd === 'settings_get' ? { presets: {}, current_model: null } : {}) },
+  event: { listen: async () => {} },
+};
+
+// the real modules, from a temp copy (relative imports stay intact), with both catalogs loaded
+const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-instances-'));
+cpSync(js, dir, { recursive: true });
+writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
+const file = (n) => new URL(`file:///${path.join(dir, n).replace(/\\/g, '/')}`);
+const i18n = await import(file('i18n.js'));
+const zh = JSON.parse(readFileSync(path.join(ui, 'i18n/zh-CN.json'), 'utf8'));
+const en = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
+i18n.setCatalogs({ 'zh-CN': zh, en });
+i18n.setLanguage('zh-CN');
+const { t, msgText } = i18n;
+const { S } = await import(file('store.js'));
+const screen = await import(file(path.join('screens', 'instances.js')));
+
+/** One instance record as `instances_list` reports it (§4.6), with an engine build the record selected. */
+function definition(alias, engine, version, model, build = true) {
+  return {
+    schema: 1,
+    alias,
+    model_alias: 'main',
+    created_at: '2026-12-11T00:00:00Z',
+    updated_at: '2026-12-11T00:00:00Z',
+    engine: {
+      id: engine,
+      version: build ? version : null,
+      backend: build ? 'cuda13' : null,
+      commit: null,
+      build_dir: build ? `engines/${engine}/${version}-cuda13` : null,
+    },
+    model: { sha256: null, library_id: `owner/repo/main/${model}`, name: model, size_bytes: 18_000_000_000, shards: 1 },
+  };
+}
+
+const CODER = {
+  alias: 'coder',
+  model_alias: 'main',
+  state: 'running',
+  published: true,
+  port: 17880,
+  pid: 4321,
+  started_at: '2026-12-11T00:00:00Z',
+  engine: 'polystrata',
+  model: 'Qwen4-35B-A3B-Q4_K_XL.gguf',
+  run_dir: 'runs/coder/2026-12-11T00-00-00',
+  queue: { in_flight: 1, queued: 0, waiters: 0, refused_total: 0, cancelled_total: 0 },
+  last_exit: null,
+  note: null,
+  error: null,
+  definition: definition('coder', 'polystrata', '0.7.1', 'Qwen4-35B-A3B-Q4_K_XL.gguf'),
+};
+const WRITER = {
+  ...CODER,
+  alias: 'writer',
+  state: 'stopped',
+  published: false,
+  port: null,
+  pid: null,
+  engine: 'llama_cpp',
+  model: 'Qwen3-0.6B-Q8_0.gguf',
+  run_dir: 'runs/writer/2026-12-11T00-00-00',
+  // the engine's own line on the way out: what a stopped instance shows instead of a port
+  last_exit: { line: 'llama_init_from_gpu: failed to allocate 12.4 GB of device memory', code: 1 },
+  definition: definition('writer', 'llama_cpp', 'b12971', 'Qwen3-0.6B-Q8_0.gguf'),
+};
+const DRAFT = {
+  ...WRITER,
+  alias: 'draft',
+  model_alias: null,
+  last_exit: null,
+  note: 'no build is installed for this instance yet',
+  definition: definition('draft', 'llama_cpp', '', 'Qwen3-0.6B-Q8_0.gguf', false),
+};
+/** A `<alias>.json` the store cannot use: listed in place, with the parse's own sentence (§1.5). */
+const BROKEN = { alias: 'broken', state: 'unknown', published: false, port: null, run_dir: null, last_exit: null, note: null, error: 'unknown field `launch_profile`, expected one of `preset`, `devices`', definition: null };
+
+function setup(state = {}) {
+  S.gateway = { listening: true, address: '127.0.0.1:17870', base_url: 'http://127.0.0.1:17870/v1' };
+  S.settings = { gateway_port: 17870 };
+  S.instances = {
+    rows: [CODER, WRITER],
+    routing: false,
+    refused: null,
+    migration: null,
+    loaded: true,
+    reading: false,
+    busy: null,
+    error: null,
+    opError: null,
+    logs: null,
+    ...state,
+  };
+  viewEl.innerHTML = '';
+}
+
+const html = () => { screen.render(); return viewEl.innerHTML; };
+/** The tag of one row action, so its aria-disabled can be read: `<button ... data-action="ins-stop" data-alias="coder" ...>`. */
+const button = (out, action, alias) => {
+  const m = out.match(new RegExp(`<button[^>]*data-action="${action}"[^>]*data-alias="${alias}"[^>]*>`));
+  return m ? m[0] : '';
+};
+const disabled = (out, action, alias) => /aria-disabled="true"/.test(button(out, action, alias));
+
+test('one row per definition: the alias, the engine build and version, the model and the state', () => {
+  setup();
+  const out = html();
+  assert.equal((out.match(/class="row ins-row"/g) || []).length, 2, 'one row per definition');
+  assert.match(out, /<span class="ins-alias">coder<\/span>/, 'the alias leads the row');
+  assert.match(out, /PolyStrata 0\.7\.1 · cuda13 · Qwen4-35B-A3B-Q4_K_XL\.gguf/, 'engine, its version, the backend and the model name');
+  assert.ok(out.includes(t('instances.state_running')), 'a running one says so, in the current language');
+  assert.ok(out.includes(t('instances.state_stopped')), 'and a stopped one says stopped');
+  assert.ok(out.includes(t('instances.port', { port: 17880 })), 'a running one shows the port it serves on');
+});
+
+test('a running instance shows what it serves; a stopped one shows its last exit', () => {
+  setup();
+  const out = html();
+  assert.ok(out.includes(t('instances.serves', { url: 'http://127.0.0.1:17880/v1' })), 'the /v1 address of the running alias');
+  assert.ok(!out.includes(t('instances.serves', { url: '' })), 'a stopped one serves nothing');
+  assert.ok(out.includes(t('instances.last_exit', { line: WRITER.last_exit.line })), 'the engine\'s own last line, verbatim');
+  // the port of the stopped record is not drawn as if it were live
+  assert.ok(!out.includes(t('instances.port', { port: 0 })), 'no port badge without a published port');
+});
+
+test('start and stop are enabled only where they apply; restart and logs stay available', () => {
+  setup();
+  const out = html();
+  // running: stop yes, start no
+  assert.ok(!disabled(out, 'ins-stop', 'coder'), 'stop is offered on a running instance');
+  assert.ok(disabled(out, 'ins-start', 'coder'), 'start is disabled while it runs');
+  // stopped: start yes, stop no
+  assert.ok(!disabled(out, 'ins-start', 'writer'), 'start is offered on a stopped instance');
+  assert.ok(disabled(out, 'ins-stop', 'writer'), 'stop is disabled on a stopped instance');
+  // restart works either way and logs are always readable
+  assert.ok(!disabled(out, 'ins-restart', 'coder') && !disabled(out, 'ins-restart', 'writer'), 'restart applies to both');
+  assert.ok(!disabled(out, 'ins-logs', 'writer'), 'the log of a stopped instance is still readable');
+
+  // starting/stopping settle on their own: no second start and no restart meanwhile, and a start can still be stopped
+  for (const state of ['starting', 'stopping']) {
+    setup({ rows: [{ ...CODER, state, published: false }] });
+    const mid = html();
+    assert.ok(disabled(mid, 'ins-start', 'coder') && disabled(mid, 'ins-restart', 'coder'), `${state} disables start and restart`);
+    assert.equal(disabled(mid, 'ins-stop', 'coder'), state === 'stopping', `${state}: stop ${state === 'stopping' ? 'is already happening' : 'is still offered'}`);
+  }
+
+  // one operation at a time on this page: every button waits while one is in flight
+  setup({ busy: { alias: 'coder', op: 'stop' } });
+  const busy = html();
+  assert.ok(disabled(busy, 'ins-stop', 'writer') && disabled(busy, 'ins-start', 'writer'), 'nothing else is offered mid-operation');
+});
+
+test('a record with no build selected says so, and offers the engine page instead of start', () => {
+  setup({ rows: [DRAFT] });
+  const out = html();
+  assert.ok(out.includes(t('instances.err_no_build')), 'the no-build sentence');
+  assert.ok(out.includes(t('instances.next_no_build')), 'and the next step');
+  assert.match(out, /data-action="choose-engine"/, 'the button reaches the engines page');
+  assert.ok(disabled(out, 'ins-start', 'draft'), 'there is nothing to start');
+});
+
+test('a file that cannot be used is listed in place, with its own sentence', () => {
+  setup({ rows: [BROKEN] });
+  const out = html();
+  assert.ok(out.includes(msgText({ code: 'instance_unreadable', params: { detail: BROKEN.error } })), 'the parse\'s sentence, not a raw error');
+  assert.ok(disabled(out, 'ins-logs', 'broken'), 'there is no record to name a run folder by');
+});
+
+test('every refusal of §4.6 is one message with the next step, in both languages, and never a raw object', () => {
+  const cases = [
+    ['instance_alias_conflict', { alias: 'coder', other: 'writer' }, 'instances.next_alias_conflict'],
+    ['instance_running', { alias: 'coder', state: 'running' }, 'instances.next_running'],
+    ['instance_unknown', { alias: 'coder' }, 'instances.next_unknown'],
+    ['instance_unreadable', { detail: 'unknown field `x`' }, 'instances.next_unreadable'],
+    ['instance_model_mismatch', { path: 'C:/models/a.gguf', expected: 'aa', found: 'bb' }, 'instances.next_model_mismatch'],
+    // a start that ended without publishing: the runner's own refusal, and the log it left
+    ['instance_failed', { alias: 'coder', detail: 'exit code 1' }, 'instances.next_failed'],
+  ];
+  for (const [code, params, next] of cases) {
+    for (const lang of ['zh-CN', 'en']) {
+      i18n.setLanguage(lang);
+      setup({ opError: { code, params } });
+      const out = html();
+      assert.ok(out.includes(msgText({ code, params })), `${lang} ${code}: the sentence the backend's code stands for`);
+      assert.ok(out.includes(t(next)), `${lang} ${code}: the next step`);
+      assert.doesNotMatch(out, /"code"\s*:/, `${lang} ${code}: no JSON object on the page`);
+      assert.doesNotMatch(out, /\{"code"/, `${lang} ${code}: no raw coded error`);
+      assert.match(out, /class="err-block ins-err"[^>]*data-code="/, `${lang} ${code}: drawn as the shell's error block`);
+    }
+  }
+  i18n.setLanguage('zh-CN');
+  // A code this page does not know and no catalog words reads as the page's own sentence, never as an identifier.
+  setup({ opError: { code: 'instance_something_new', params: {} } });
+  const unknown = html();
+  assert.ok(unknown.includes(t('instances.unavailable')), 'an unknown code falls back to plain words');
+  assert.ok(!unknown.includes('>instance_something_new<'), 'and its identifier is never shown as the message');
+});
+
+test('an unreadable list is a state with a next step, not a thrown error or an English message', async () => {
+  i18n.setLanguage('en');
+  setup({ rows: [], loaded: false, error: { code: null } });
+  const out = html();
+  assert.ok(out.includes(t('instances.unavailable')), 'the page words a failure with no code');
+  assert.ok(out.includes(t('instances.next_unavailable')), 'and points at the command line that still lists them');
+  assert.match(out, /data-action="ins-reload"/, 'reading the list again is offered');
+  assert.ok(!out.includes(t('instances.empty_title')), 'a list that could not be read is not an empty library');
+  assert.equal(S.instances.error.code, null, 'the failure stays on the state, so the page can word it');
+  i18n.setLanguage('zh-CN');
+});
+
+test('no instances yet: one sentence about the single-model flow and the CLI, and no create form', () => {
+  setup({ rows: [] });
+  const out = html();
+  assert.ok(out.includes(t('instances.empty_title')), 'the empty state has a title');
+  assert.ok(out.includes(t('instances.empty_note')), 'and says the Studio flow still works and instances come from the CLI');
+  assert.doesNotMatch(out, /data-action="ins-create"|data-action="ins-remove"/, 'create and remove are the next slice, not a fake form');
+  assert.match(out, /data-copy="plinth instance list"/, 'the command line that writes them is one copy away');
+});
+
+test('the header card names the unified API address and every alias', () => {
+  setup();
+  const out = html();
+  assert.ok(out.includes('http://127.0.0.1:17870/v1'), 'the address the gateway serves');
+  // an alias keeps its own case: it is the model name a request has to send, not a tag
+  assert.match(out, /<span class="ins-alias-chip mono" data-alias="coder">coder<\/span>/, 'the aliases that answer on it');
+  assert.ok(out.includes(t('instances.routing_off')), 'this release says /v1 still serves the Studio\'s one model');
+  setup({ routing: true });
+  assert.ok(html().includes(t('instances.routing_on')), 'and says so when the routing is on');
+});
+
+test('the log panel shows the tail, the run folder, and nothing when the run wrote none', () => {
+  setup({ logs: { alias: 'writer', loading: false, tail: '[stderr.log]\nllama_init_from_gpu: failed to allocate 12.4 GB', run_dir: 'C:/lib/runs/writer/1', lines: 80, error: null } });
+  const out = html();
+  assert.ok(out.includes(t('instances.logs_title', { alias: 'writer' })), 'the panel names the alias');
+  assert.match(out, /<pre class="code ins-log" tabindex="0">/, 'the tail is drawn as code, one line each');
+  assert.ok(out.includes('llama_init_from_gpu: failed to allocate 12.4 GB'), 'with the engine\'s own words');
+  assert.ok(out.includes('C:/lib/runs/writer/1'), 'and the run folder path');
+  assert.match(out, /data-action="ins-reveal" data-path="C:\/lib\/runs\/writer\/1"/, 'the folder opens from here');
+  assert.match(out, /data-action="ins-logs-close"/, 'and the panel closes');
+
+  setup({ logs: { alias: 'writer', loading: false, tail: '', run_dir: null, lines: 80, error: null } });
+  const empty = html();
+  assert.ok(empty.includes(t('instances.logs_empty')), 'a run with no log says so');
+  assert.ok(empty.includes(t('instances.no_run_dir')), 'and has no folder to open yet');
+});
+
+test('the migration note explains where a `default` instance came from', () => {
+  setup({ migration: { created: true, alias: 'default', backup_dir: 'C:/lib/instances/backup-20261211', notes: [], reason: null, error: null } });
+  const out = html();
+  assert.ok(out.includes('C:/lib/instances/backup-20261211'), 'the folder the 0.1.x files were copied to');
+});

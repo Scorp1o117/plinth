@@ -20,10 +20,28 @@ const route = (hash) => ({ ...parse(hash), canonical: hashOf(parse(hash)) });
 
 test('the object-first rail model and engines exist, and prepare is not a tabbed view', () => {
   assert.ok(TITLES.engines, 'engines has a page title');
+  assert.ok(TITLES.instances, 'instances has a page title');
   assert.equal(TABS.workspace, undefined, 'workspace has no visible tab strip');
   assert.equal(TABS.prepare, undefined, 'prepare has no visible tab strip');
+  assert.equal(TABS.instances, undefined, 'instances is one page, not a tabbed view');
   assert.deepEqual(TABS.models.map(([k]) => k), ['downloaded', 'find']);
   assert.deepEqual(TABS.monitor.map(([k]) => k), ['live', 'api', 'bench', 'logs']);
+});
+
+test('the instances screen is a rail entry between workspace and models, and the shell has its panel', () => {
+  const rail = readFileSync(path.join(js, 'rail.js'), 'utf8');
+  const ids = [...rail.matchAll(/\{ id: '(\w+)'/g)].map((m) => m[1]);
+  assert.deepEqual(ids, ['workspace', 'instances', 'models', 'engines', 'chat', 'monitor', 'settings', 'help'], '运行管理 sits second, right after the workspace');
+  assert.match(rail, /\{ id: 'instances', icon: 'terminal', label: lz\('common\.instances'\) \}/, 'the entry has an icon and a catalog label (no CJK in code)');
+  // The panel, its page head target and the module the router calls are the three places a view has to exist in.
+  const html = readFileSync(path.join(ui, 'index.html'), 'utf8');
+  assert.match(html, /<section class="view" data-view="instances" hidden aria-labelledby="h-instances"><\/section>/, 'index.html has the panel');
+  const main = readFileSync(path.join(js, 'main.js'), 'utf8');
+  assert.match(main, /import \* as instances from '\.\/screens\/instances\.js'/, 'main.js imports the panel');
+  assert.match(main, /const SCREENS = \{ workspace, instances, /, 'main.js registers it by name');
+  // The icon is a literal name here, and design/mockups/tools/check-icons.mjs only sees literals.
+  const sprite = readFileSync(path.join(here, '..', '..', '..', 'design', 'icons', 'sprite.svg'), 'utf8');
+  assert.ok(sprite.includes('<symbol id="i-terminal"'), 'the rail icon is in the committed sprite');
 });
 
 test('legacy first-level routes land in their object-first homes', () => {
@@ -44,6 +62,7 @@ test('defaults and direct object routes resolve to the right panels', () => {
   assert.deepEqual(route('#/models'), { view: 'models', tab: 'downloaded', panel: 'assets', moved: false, canonical: '#/models/downloaded' });
   assert.deepEqual(route('#/models/find'), { view: 'models', tab: 'find', panel: 'models', moved: false, canonical: '#/models/find' });
   assert.deepEqual(route('#/engines'), { view: 'engines', tab: undefined, panel: 'engines', moved: false, canonical: '#/engines' });
+  assert.deepEqual(route('#/instances'), { view: 'instances', tab: undefined, panel: 'instances', moved: false, canonical: '#/instances' });
   assert.deepEqual(route('#/prepare'), { view: 'prepare', tab: undefined, panel: 'prepare', moved: false, canonical: '#/prepare' });
   assert.deepEqual(route('#/monitor/api'), { view: 'monitor', tab: 'api', panel: 'monitor', moved: false, canonical: '#/monitor/api' });
   assert.deepEqual(route('#/monitor/bench'), { view: 'monitor', tab: 'bench', panel: 'monitor', moved: false, canonical: '#/monitor/bench' });

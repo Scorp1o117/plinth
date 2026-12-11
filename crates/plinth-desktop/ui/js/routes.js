@@ -18,7 +18,7 @@ export const PANEL = {
 };
 
 /** Page titles, one per view. */
-export const TITLES = { workspace: lz('common.studio'), models: lz('common.models'), engines: lz('common.engines'), prepare: lz('common.prepare'), chat: lz('common.chat'), monitor: lz('common.monitor'), settings: lz('common.settings'), help: lz('common.help') };
+export const TITLES = { workspace: lz('common.studio'), instances: lz('common.instances'), models: lz('common.models'), engines: lz('common.engines'), prepare: lz('common.prepare'), chat: lz('common.chat'), monitor: lz('common.monitor'), settings: lz('common.settings'), help: lz('common.help') };
 
 /** Pages that used to have their own rail entry, and where they live now. Old links and bookmarks keep working. */
 export const MOVED = { tuning: 'prepare/config', assets: 'models/downloaded', logs: 'monitor/logs', feedback: 'help/feedback' };

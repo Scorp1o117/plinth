@@ -459,3 +459,32 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   .engine-list .eng-card .eng-act { justify-content: flex-start; }
   .engine-list .eng-badges { justify-content: flex-start; }
 }
+
+/* ---- 运行管理 (screens/instances.js, 0.1.9): the unified API band under the page head, then one row per instance
+   definition — alias, the build and model it runs, its state and the port it serves — with start / stop / restart /
+   logs on the right, and the log panel of one alias at the bottom. The three bands are one column, not a list beside
+   an aside: the rows are wide (an engine build, a model name and four buttons), and a card that shares a row with a
+   taller one would either leave a column of empty space or end at a different height. ---- */
+.ins-list { display: grid; gap: var(--space-8); }
+.ins-list .ins-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: var(--space-2) var(--space-12); padding: var(--space-8) var(--space-12); }
+.ins-list .ins-row .thumb { margin-top: var(--space-2); }
+.ins-list .ins-row .grow { display: grid; gap: var(--space-2); min-width: 0; }
+.ins-title { display: flex; align-items: center; gap: var(--space-8); flex-wrap: wrap; min-width: 0; }
+.ins-list .ins-title .t-item { display: flex; align-items: center; gap: var(--space-8); flex-wrap: wrap; }
+.ins-alias { font-weight: 600; color: var(--color-ink); overflow-wrap: anywhere; }
+.ins-what, .ins-serves, .ins-exit, .ins-migrated { overflow-wrap: anywhere; }
+.ins-act { justify-items: end; }
+.ins-act .chips { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-4); }
+.ins-list .ins-row .ins-nobuild, .ins-list .ins-row .ins-err { margin-top: var(--space-4); }
+.ins-err { padding: var(--space-8) var(--space-12); }
+.ins-api .ins-kv, .ins-logs .ins-run { display: grid; gap: var(--space-4); }
+.ins-api .ins-aliases { display: flex; flex-wrap: wrap; gap: var(--space-4); }
+/* An alias is an identifier, never a tag: it keeps the case it was written with (a badge would uppercase it) */
+.ins-alias-chip { padding: 0 var(--space-8); border-radius: var(--radius-tile); background: var(--color-chip); color: var(--color-ink); }
+.ins-logs > header { align-items: center; }
+/* Below 1100px the row's four buttons go under the text instead of narrowing the model name beside them. */
+@media (max-width: 1100px) {
+  .ins-list .ins-row { grid-template-columns: auto minmax(0, 1fr); }
+  .ins-act { grid-column: 2; justify-items: start; }
+  .ins-act .chips { justify-content: flex-start; }
+}
