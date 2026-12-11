@@ -55,6 +55,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PLINTH_UPDATE_SIGN_KEY: ${{ secrets.PLINTH_UPDATE_SIGN_KEY }}
+          PLINTH_UPDATE_KEY_ID: ${{ secrets.PLINTH_UPDATE_KEY_ID }}
         run: |
           set -euo pipefail
           if [ -z "${PLINTH_UPDATE_SIGN_KEY:-}" ]; then

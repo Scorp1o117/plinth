@@ -70,7 +70,7 @@ function readKey() {
     const text = readFileSync(keyFile, 'utf8');
     const line = (name) => (text.match(new RegExp(`^${name}:\\s*(\\S+)\\s*$`, 'm')) || [])[1];
     seedText = line('seed');
-    keyIdHex = line('key-id');
+    keyIdHex = line('key-id') ?? process.env.PLINTH_UPDATE_KEY_ID;
     if (!seedText) fail(`${keyFile} has no seed: line (make it with tools/make-update-key.mjs)`);
   } else {
     fail(`no signing key: give --key <file> or --key-env <VAR> (or set PLINTH_UPDATE_SIGN_KEY_FILE)\n${usage}`);
