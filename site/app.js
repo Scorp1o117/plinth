@@ -188,7 +188,7 @@ const I18N = {
     "limits.l4.meta": "欢迎 Star 与反馈",
     "limits.l5.badge": "应用控制策略",
     "limits.l5.title": "智能应用控制会拦下未签名的引擎",
-    "limits.l5.body": "引擎二进制没有 Authenticode 签名，Windows 的安全策略（智能应用控制开着或在评估模式里、WDAC 或 AppLocker 策略，或把下载当成病毒的杀毒软件）会拒绝为它创建进程，日志里的「应用程序控制策略已阻止此文件」和 os error 4551 说的就是这件事：被拦的是引擎文件，不是模型、下载或者 Plinth。Plinth 现在会在报错里直接说明并给出被拦的路径，启动前也在引擎卡片和准备页提示。处理方式任选一种：到「Windows 安全中心 → 应用和浏览器控制 → 智能应用控制」关掉它（关掉后不重装 Windows 就打不开，评估模式是中间的选项）、在拦截它的策略里给引擎目录加一条允许规则，或者把模型库换到策略不覆盖的盘上。",
+    "limits.l5.body": "引擎二进制没有 Authenticode 签名，Windows 的安全策略（智能应用控制开着或在评估模式里、WDAC 或 AppLocker 策略，或把下载当成病毒的杀毒软件）会拒绝为它创建进程，日志里的「应用程序控制策略已阻止此文件」和 os error 4551 说的就是这件事：被拦的是引擎文件，不是模型、下载或者 Plinth。Plinth 现在会在报错里直接说明并给出被拦的路径，启动前也在引擎卡片和准备页提示。处理方式任选一种：到「Windows 安全中心 → 应用和浏览器控制 → 智能应用控制」关掉它（关掉后不重装 Windows 就打不开，评估模式是中间的选项）；如果你管理 WDAC（App Control for Business）或 AppLocker 策略，在那条策略里给引擎目录加一条允许规则——智能应用控制本身没有允许列表，只有开、评估、关三种状态，家庭版 Windows 也没有策略编辑器，所以对它没有可以加规则的地方；或者把模型库换到策略不覆盖的盘上。",
     "limits.l5.meta": "报错会直接说明原因",
 
     "cta.badge": "v0.1.7 已发布",
@@ -355,7 +355,7 @@ const I18N = {
     "limits.l4.meta": "Star or open an issue",
     "limits.l5.badge": "APP CONTROL POLICY",
     "limits.l5.title": "Smart App Control blocks unsigned engines",
-    "limits.l5.body": "The engine binaries carry no Authenticode signature, so Windows' security policy (Smart App Control on or in evaluation mode, a WDAC or AppLocker policy, or an antivirus that quarantined the download) refuses to create the process: \"this file has been blocked by your application control policy\" and os error 4551 are about the engine file, not about the model, the download or Plinth. Plinth now says that in the error and names the blocked path, and warns on the engine card and the prepare page before a start. Fix it with any one of: turn Smart App Control off in Windows Security, App & browser control (Windows cannot turn it back on without reinstalling; evaluation mode is the middle setting); allow the engine folder in the policy that blocks it; or move the model library to a drive that policy does not cover.",
+    "limits.l5.body": "The engine binaries carry no Authenticode signature, so Windows' security policy (Smart App Control on or in evaluation mode, a WDAC or AppLocker policy, or an antivirus that quarantined the download) refuses to create the process: \"this file has been blocked by your application control policy\" and os error 4551 are about the engine file, not about the model, the download or Plinth. Plinth now says that in the error and names the blocked path, and warns on the engine card and the prepare page before a start. Fix it with any one of: turn Smart App Control off in Windows Security, App & browser control (Windows cannot turn it back on without reinstalling; evaluation mode is the middle setting); if you administer a WDAC (App Control for Business) or AppLocker policy, add an allow rule for the engine folder in that policy; Smart App Control has no allowlist (only on, evaluation and off) and family editions of Windows have no policy editor, so no such rule applies to it; or move the model library to a drive that policy does not cover.",
     "limits.l5.meta": "The error names the cause",
 
     "cta.badge": "v0.1.7 released",
