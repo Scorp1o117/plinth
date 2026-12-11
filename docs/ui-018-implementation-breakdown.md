@@ -1,6 +1,6 @@
 # Plinth 0.1.8 UI 页面映射与实现拆解
 
-- 状态：**待主人评审的实施拆解**
+- 状态：**待 GPT酱评审的实施拆解（主人已委托 GPT酱审核批准）**
 - 基准代码：`origin/main` `7726641`（`Studio: use on the running model opens it instead of reloading (#163) (#171)`）
 - 配套原型：`design/prototypes/ui-018/index.html`；可直接打开的单文件版本：`design/prototypes/ui-018/plinth-ui-018-prototype.html`
 - 范围：本阶段只交付映射与拆解，**不改生产 UI / Rust**。下文中的“目标”都是实施时的约束，不表示当前 main 已经实现。
@@ -15,7 +15,7 @@
 - `准备` 不再占固定一级导航；它是“选择模型后的部署确认 + 当前部署任务”的上下文页面，仍可通过 `#/prepare`、任务入口和流程按钮直达。
 - GPT《Plinth UI/UX 重构任务规范》作为约束输入采用，但其中“Runtime 合并”不采用：主人明确要求 **引擎独立成一级**。
 - 教程/每页引导（item 270）先只保留右上角入口和锚点位置；本拆解不要求同时实现教程内容。
-- 入库原型已按主人后续反馈补上两处示例：监控保留线条图表 + 数字；对话页在对话下方展示本轮详细统计。
+- 入库原型已按主人后续反馈补上示例：监控保留线条图表 + 数字；对话页把详细统计放在每条模型回答底部；设置页增加“关于与项目”；导航/页面切换保留 Basalt Period 动效方向。
 
 ### 1.2 最新 main 上已有的关键事实
 
@@ -84,19 +84,36 @@
 - 主趋势图采用线条趋势，而不是改成纯条形或纯数字；
 - 请求速度、上下文、显存/内存、GPU 利用率、温度、功耗等图表与数字同时存在。
 
-### 2.4 对话下方必须有真实详细统计
+### 2.4 每条模型回答底部必须有真实详细统计
 
-目标形式（在对话区域下方、最新一轮回答的上下文里）：
+目标形式（跟随每一条模型/assistant 回答，而不是只显示最新一轮）：
 
 `首字延迟 493.344 ms｜累计 394 token｜输入速度 31.98 token/s｜输出速度 31.98 token/s｜生成 292 token`
 
-真实性要求：
+归属与真实性要求：
 
-- 必须属于当前这一次请求，不得沿用上一轮的数字冒充当前请求。
+- 统计挂在产生该回答的请求/消息上；用户滚回历史消息时，仍能看见那条回答当时的统计。
+- 流式期间可以在当前正在生成的回答底部显示 live/实测中状态；请求结束时定稿并随该消息保留。
+- 新一轮请求只初始化自己的统计，不得清空或覆盖历史回答的统计，也不得沿用上一轮数字冒充当前请求。
 - token 数优先采用引擎/gateway 报出的 usage/timings；估算值必须标“估算”；不知道就显示“未知”。
-- “累计”按示例解释为**本轮请求总 token（输入 + 输出）**，不是聊天历史累计；若主人另有口径，需要在实现前确认。
+- “累计”按示例解释为**该次请求总 token（输入 + 输出）**，不是聊天历史累计；若评审另有口径，需要在实现前确认。
 - 生成 token 包含引擎报告的 completion tokens；对 thinking 模型，若引擎把 thinking 计入 completion，tooltip/说明必须说清，不得假装能拆分。
 - TTFT 优先用引擎时间；没有引擎时间时可用桌面测到的首个 thinking/content token 时间，并标为“实测”。完全缺失则未知。
+- 功能上线前的旧消息没有这些字段时，显示未知或不显示统计；不得回填假数据。
+
+### 2.5 项目说明、链接与 Star 归入设置
+
+- 设置新增/保留一个明确的 **关于与项目** 分组：Plinth 是做什么的、版本、发布者、许可证、第三方 notices、官网、仓库、release notes、GitHub sign-in 与 Star。
+- 帮助继续负责教程、术语、FAQ、故障排查和反馈；问题反馈表、日志/诊断附件说明可以留在帮助/反馈。
+- 项目宣传式说明、官网/仓库/release notes、Star 与 GitHub sign-in 的主归属不再放在帮助/反馈，避免用户为了了解项目或支持项目必须去帮助页找。
+- 现有 feedback repo、HF discussion repo、GitHub OAuth client id 高级配置仍在设置中，并与 Star/sign-in 的用途在同一组或明确互链。
+
+### 2.6 保留或改进既有动效
+
+- 重构不得把现有 Basalt Period 动效做没：rail selection glide、view slide、列表 FLIP、segmented control pill、卡片/消息进入、dialog 进出、数字 tween、badge/value swap、progress/ring/meter transition 都必须保留或变得更好。
+- 新页面、新导航和新组件必须接入同一套 motion tokens 与 `js/motion.js` 方向；不得另造一套时长、曲线或浮夸装饰动效。
+- 动效用于表达空间连续性和状态变化：导航从哪里来、列表怎么重排、任务/数值怎么变化。不得为了“生动”增加分散注意力的循环动画。
+- `prefers-reduced-motion` 下必须按现有 token/逻辑降级为短 opacity 或即时状态变化；焦点管理、Esc、键盘操作不能因为动效而退化。
 
 ---
 
@@ -109,10 +126,10 @@
 1. `工作台` — 当前运行状态、下一步、注意力事项；
 2. `模型` — 我的模型、发现模型、导入本地模型；
 3. `引擎` — 引擎安装、选择、验证、更新、回滚、扫描；
-4. `对话` — 内置试聊与本轮详细统计；
+4. `对话` — 内置试聊与逐条请求统计；
 5. `监控` — 资源/API/性能/日志事实；
-6. `设置` — 底部固定；
-7. `帮助` — 底部固定，反馈仍在其中。
+6. `设置` — 底部固定，包含应用设置与“关于与项目”；
+7. `帮助` — 底部固定，承担教程/术语/排查/反馈，不再承担项目说明与 Star 的主归属。
 
 `准备` 不在 rail，但仍是可深链页面：`#/prepare`。顶部任务入口（原 download badge 的演进）指向当前部署或任务中心。
 
@@ -124,10 +141,10 @@
 | 模型 | 模型对象管理：发现、详情、文件/变体、组件、导入、已下载、切换 | 使用/部署/停止并切换 | `models.js`、`assets.js`、model file picker |
 | 引擎 | 引擎对象管理：安装、选择、验证、版本、更新、回滚、扫描目录、测试结果 | 安装/选择/更新/重试（按行状态唯一） | `workspace.js` 引擎卡、`engupd.js`、scan/found 逻辑 |
 | 准备（上下文页） | 一次部署确认 + 当前部署任务进度；不是独立工序入口 | `下载并启动` | `prepare.js`、部分 `models.js` detail、`tuning.js` |
-| 对话 | 试聊、附件、思考流、停止、清空、真实本轮统计 | 发送/停止 | `chat.js`、attachments、chat backend |
+| 对话 | 试聊、附件、思考流、停止、清空、每条模型回答底部的真实请求统计 | 发送/停止 | `chat.js`、attachments、chat backend |
 | 监控 | 线条图 + 数字的资源趋势；API 状态与接入；性能测试；请求/日志 | 查看/导出/跑 benchmark | `monitor.js`、`logs.js`、`hub.js` benchmark、settings snippets |
-| 设置 | 折叠分组管理应用级设置与安全确认 | 保存/启用/禁用按组 | `settings.js`、update/remote/storage/diagnostics |
-| 帮助 | 可搜索帮助、术语、反馈、教程重播入口 | 搜索/重播/反馈 | `help.js`、`feedback.js`、future item 270 |
+| 设置 | 折叠分组管理应用级设置、安全确认、项目说明/链接/Star | 保存/启用/禁用按组 | `settings.js`、update/remote/storage/diagnostics、about/feedback metadata |
+| 帮助 | 可搜索帮助、术语、FAQ/故障排查、反馈、教程重播入口 | 搜索/重播/反馈 | `help.js`、`feedback.js`、future item 270 |
 
 ---
 
@@ -198,7 +215,7 @@
 | dialog Escape/focus/close 行为 | 全局 shell | 保留并纳入可访问性验收。 |
 | onboarding open/resume | 帮助 + 右上角教程入口 | item 270 对齐；当前兼容出口不能在重构中坏掉。 |
 | 全局 `goto/open-logs/choose-location/choose-file/open-workspace` | 路由 action 映射 | 按 §4 改目标地址并全量测试。 |
-| rail 动效、view slide、tab focus、document title | 全局 shell | 保留；新增 engines 后重测方向、焦点和标题。 |
+| rail 动效、view slide、tab focus、document title | 全局 shell | 保留并纳入验收；新增 engines 后重测方向、焦点、标题和 reduced-motion，不得退化为无反馈跳转。 |
 
 ### 5.1 当前 `workspace.js` / Studio
 
@@ -279,7 +296,7 @@
 | streaming chat、thinking 分离、stop/clear/suggestions | 对话 | 保留。 |
 | max tokens、thinking settings | 对话 composer 选项 | 保留，作为轻量本页设置。 |
 | 图片/文本附件 picker/drop/paste、vision capability detection | 对话 | 保留；无视觉能力时明确说明。 |
-| 当前简单 stats strip（tok/s、VRAM、tokens） | 对话详细统计条 | 扩展为本轮 TTFT/累计/输入速度/输出速度/生成 token；真实性规则见 §2.4。 |
+| 当前简单 stats strip（tok/s、VRAM、tokens） | 当前正在生成回答的 live 状态 + 每条模型回答底部统计 | 不再作为唯一统计归宿；详细字段、真实性和历史归属规则见 §2.4 与 §8.7。 |
 | 切换模型入口 | 对话顶部 | 指向 `models/downloaded`；运行中切换仍显式确认。 |
 
 ### 5.7 当前 `monitor.js` / `logs.js`
@@ -308,16 +325,18 @@
 | API snippets/guides（`snippetCard`） | 监控/API | 迁出设置；设置只保留“查看接入方式”链接。 |
 | autoload timeout/idle/switch-on-request/allow-remote | 设置/服务行为 | 保留；与远程安全说明关联。 |
 | engine memory limits / conversion caps / ready timeout | 设置/高级与诊断 | 保留为全局安全/资源上限，不搬到每模型参数。 |
-| theme/language/feedback repos/GitHub OAuth client id/experimental | 设置/常规与高级 | 分组折叠；统计永远关闭的事实保留。 |
+| theme/language/experimental | 设置/常规与高级 | 分组折叠；统计永远关闭的事实保留。 |
+| feedback repos/HF discussion repo/GitHub OAuth client id | 设置/关于与项目（高级子区） | 保留现有校验；与 Star/sign-in 的用途在同一处说明，不拆散。 |
+| about_info 版本/发布者/许可证/第三方 notices | 设置/关于与项目 | 从帮助迁入；帮助可链接，不复制第二套项目事实。 |
 | engine update card（`engupd.js`） | 引擎页 | 迁出设置。 |
 
 ### 5.9 当前 `help.js` / `feedback.js`
 
 | 现有功能 | 目标归属 | 处理 |
 |---|---|---|
-| searchable help、glossary、about | 帮助 | 保留；右上角教程入口只作统一入口，不复制帮助内容。 |
-| feedback issue prefill/report、optional logs、diagnostics attach提示 | 帮助/反馈 | 保留。 |
-| GitHub sign-in/star/links | 帮助/反馈 + 设置高级中的 repo 配置 | 保留。 |
+| searchable help、glossary、FAQ | 帮助 | 保留；右上角教程入口只作统一入口，不复制帮助内容。 |
+| feedback issue prefill/report、optional logs、diagnostics attach提示 | 帮助/反馈 | 保留；这是问题反馈，不是项目宣传/说明。 |
+| about/version/publisher/license/third-party notices、官网/仓库/release notes、GitHub sign-in/star | 设置/关于与项目 | 主归属迁入设置；帮助/反馈只保留通向反馈动作的上下文链接，不维护第二套 Star/项目信息卡。 |
 
 ---
 
@@ -369,8 +388,11 @@
 ### 6.5 对话
 
 - 保持现有轻量聊天，不变成监控页。
-- 详细统计以一行或紧凑 chips 放在对话区域下方/最新回答之后；流式期间可以显示“首字延迟已测、生成中”，最终数字只在请求结束时定稿。
-- 新一轮请求开始时清空上一轮 stats 或标记“上一轮”；不得让旧数字看似属于新请求。
+- 每条 assistant/model 回答底部都展示该次请求统计：TTFT、累计 token、输入速度、输出速度、生成 token；形式可以是一行紧凑 chips 或 bubble 底部 meta row。
+- 流式期间，当前正在生成的回答底部可以显示“首字延迟已测/生成中”等 live 状态；请求结束后定稿并随这条消息保留。
+- composer 附近可以保留极简 live 状态（例如当前生成中速度/VRAM），但它不能替代逐条消息统计，也不能让旧数字看似属于新请求。
+- 新一轮请求只给自己的 assistant placeholder 初始化统计；历史消息统计不清空、不覆盖、不复用。
+- 功能上线前的旧消息没有统计数据时按 unknown/无统计说明处理，不回填假数据。
 - 保留附件、thinking、stop/clear、max tokens/thinking。
 
 ### 6.6 监控
@@ -394,15 +416,21 @@
 4. 存储；
 5. 启动与系统；
 6. 服务行为；
-7. 常规与高级/诊断。
+7. 常规与高级/诊断；
+8. 关于与项目。
+
+“关于与项目”至少承担：Plinth 项目简介、版本、发布者、许可证、第三方 notices、官网、仓库、release notes、GitHub sign-in 与 Star。feedback repo/HF discussion repo/GitHub OAuth client id 等高级配置可以放在该组高级子区，或从常规高级明确链接过去。
 
 危险/安全确认保持现状或更强：远程开启、关闭 LAN key、远程管理、重新生成 key、防火墙、清理缓存、删除/迁移存储、覆盖冲突。
 
 ### 6.8 帮助
 
 - 保留帮助/反馈两个 tab。
+- 帮助主责是教程、术语、FAQ、故障排查和反馈；不再承担项目说明、官网/仓库/Star 的主归属。
+- 反馈页继续保留预填 issue、日志/诊断附件说明和讨论入口；它可以链接到设置/关于与项目，但不复制第二套项目事实或 Star 卡。
 - 教程与每页引导入口在全局右上角，不占主导航。
 - item 270 实施时使用统一 `data-guide` 锚点；本 UI 重构只预留稳定锚点，不写教程文案。
+
 
 ---
 
@@ -522,11 +550,12 @@
 
 ### 8.7 对话详细统计流
 
-1. `chat_send` 发起请求时记录本地 start time 和 request id。
+1. `chat_send` 发起请求时记录本地 start time；backend 返回 request id 后，把该 id 绑定到当前 assistant placeholder。现有 early-event buffer 语义保留。
 2. SSE 中第一个 thinking/content chunk 记录 measured TTFT。
 3. 最终 chunk 解析 `usage.prompt_tokens/completion_tokens/total_tokens` 与 `timings.prompt_per_second/predicted_per_second/prompt_ms/predicted_ms`。
 4. `chat://delta` done payload 增加字段：`ttft_ms`、`ttft_source`、`prompt_tokens`、`completion_tokens`、`total_tokens`、`tokens_estimated`、`prefill_tps`、`decode_tps`、`speed_source`。
-5. `S.chat.stats` 按 request id 原子替换；UI 格式化 unknown/estimated/measured。
+5. 前端按 request id 把最终统计写入对应 `message.stats`；不要把历史统计只放在单一 `S.chat.stats` 里。`S.chat.stats` 若保留，只能作为当前 live 兼容层或派生缓存。
+6. `msgHtml` 在每条 assistant 消息底部渲染自己的 stats；流式期间渲染 live/未知状态，done 后定稿。旧消息无 stats 时显示 unknown/无统计说明，不估算回填。
 
 ### 8.8 远程与 `/admin`
 
@@ -544,7 +573,7 @@
 | 统一任务模型 | `task_active` 只恢复 prepare；engine/MTP 明确缺失 | 扩展 task registry/snapshot，前端 `S.tasks` 归一化。 |
 | 六阶段进度 | 后端真实顺序大部分存在，但 engine install/API validation 不独立可见 | 新增稳定 stage/substep 字段或事件；UI adapter 兼容旧四步。 |
 | `S.run.steps` 固定四步 | UI 只能画 check/download/convert/launch | 改为由 plan/run 的 stage list 驱动；老事件映射到新视觉。 |
-| chat detailed stats | 只传 completion count 派生的 tok/s | 扩展 `chat://delta` done payload 和 `S.chat.stats`。 |
+| chat detailed stats | 只传 completion count 派生的 tok/s | 扩展 `chat://delta` done payload；消息模型按 request id 存 `message.stats`，`S.chat.stats` 最多保留为 active live 兼容层。 |
 | 多 GPU series | `pushSample` 当前只取 `gpus[0]` | series 改为 per-GPU，UI 按 effective set/卡片展示；未知不明示求和。 |
 | 参数页所有权 | tuning 是 workspace tab | 抽成 `RunConfigPanel` 组件，嵌入 prepare/config；保留 profiles/preset 存储。 |
 | onboarding 依赖 | onboarding 复用 prepare/chat/tuning exports | 重构时保持兼容 export 或同步改造；不能让现有首次教程坏掉。 |
@@ -560,7 +589,7 @@
 - `design/tokens/tokens.css`、Basalt Period tokens、`design/mockups/app.css` 的卡片/按钮/表单/网格语言。
 - `design/icons/sprite.svg` 与现有 icon 命名；新增 nav engines 只使用已审过的图标体系。
 - `js/util.js`：`confirmDialog`、`confirmBig`、`infoDialog`、`errorBlock`、`tabBar`、`copyButton`、formatters。
-- `js/motion.js`：`flip`、`slideView`、`glideRail`、`syncSegs`、`tweenText`；遵守 reduced-motion。
+- `js/motion.js`：`flip`、`slideView`、`glideRail`、`syncSegs`、`tweenText`、`closeDlg/cancelClose/clearDialogMotion`、`fadeIn/swapIn`；遵守 tokens 与 reduced-motion。新增页面必须接入这些既有运动语言，不得回退成无反馈跳变。
 - `js/charts.js`：`sparkHtml/sparkUpdate/lineHtml/barsHtml`；监控继续使用 SVG line/sparkline。
 - `js/engupd.js`：smoke test/derived/version/trust row 可拆成引擎页组件。
 - `js/hub.js`：running/models/meta/bench/resource estimate/gateway management allow-list。
@@ -573,7 +602,7 @@
 
 ### P0-A — 审计与拆解（本文件）
 
-产出：本文件 + 原型入库 + 主人确认。不改生产 UI/Rust。
+产出：本文件 + 原型入库 + GPT酱评审批准。不改生产 UI/Rust。
 
 ### P0-B — Shell、路由与对象页骨架
 
@@ -628,9 +657,9 @@
 - benchmark ownership 迁移；
 - request history/log 合并；
 - 多 GPU series；
-- chat detailed stats backend/frontend。
+- per-message chat detailed stats backend/frontend。
 
-验收：线条图+数字保留；mock 无 usage 时显示 unknown/估算标记；stats 属于当前 request。
+验收：线条图+数字保留；每条 assistant 回答底部保留自己 request 的统计；mock 无 usage 时显示 unknown/估算标记；新请求不覆盖历史消息统计。
 
 ### P0-G — 设置、远程、PR164/167 对齐
 
@@ -640,9 +669,10 @@
 - snippets/guides 迁监控/API；
 - engine updates 迁引擎页；
 - signed update sources/package mirror；
-- `/admin` 入口、密钥区别与 session 管理说明。
+- `/admin` 入口、密钥区别与 session 管理说明；
+- “关于与项目”分组：about/version/notices、官网/仓库/release notes、GitHub sign-in/Star。
 
-验收：安全确认不减少；PR164/167 merge 后无重复/矛盾入口。
+验收：安全确认不减少；PR164/167 merge 后无重复/矛盾入口；项目说明/Star 只在设置中有主归属，帮助/反馈不复制第二套。
 
 ### P1 — 教程锚点、响应式与强化
 
@@ -650,7 +680,7 @@
 
 - `data-guide` 锚点稳定化；
 - item 270 教程/spotlight 对齐；
-- 窄窗口、DPI、键盘、screen reader、reduced motion；
+- 窄窗口、DPI、键盘、screen reader、reduced motion、既有动效回归；
 - 真实硬件/真实网络验收与截图证据。
 
 ---
@@ -663,7 +693,8 @@
 | 任务中心夸大恢复能力 | 用户以为 partial/engine task 可恢复 | 合同显式 `recoverable`；未知就只读/未知。 |
 | 集成部署被误解为绕过确认 | 安全/存储风险 | big/destructive/security confirmation 保留；backend guard 不弱化。 |
 | 参数渐进披露丢失专业控制 | 老用户能力退化 | RunConfigPanel 全量映射表逐项验收，命令行预览保留。 |
-| chat stats 来源不统一 | 假数据/旧数据 | request id 原子绑定；usage/timings/estimated/unknown 明确。 |
+| chat stats 来源不统一 | 假数据/旧数据 | request id 原子绑定到每条消息；usage/timings/estimated/unknown 明确。 |
+| 动效在重构中丢失或各自为政 | 界面反馈退化、导航空间感消失 | shell 第一阶段把 rail/view/dialog/seg/list/number motion 纳入截图与交互验收；reduced-motion 同步测。 |
 | 多 GPU 数字错误 | 双卡用户被误导 | per-GPU/effective set；无法确定时未知，不求和。 |
 | PR164/167 并行改动 settings/remote | merge conflict/重复 UI | 实施前 rebase；设置组按 PR 后合同设计，不复制 `/admin`。 |
 | onboarding 依赖旧页面 export | 首次教程坏掉 | 拆组件时保持兼容层，item 270 再重写。 |
@@ -683,6 +714,7 @@
 
 - 本文 §5 的每一行都有目标归属；无“未映射”。
 - launch profiles、extra args、命令行预览、device selection、MTP Auto/Off、PLE/mmproj/native pack、导入冲突、删除二次确认、engine rollback/smoke、远程密钥、防火墙、库迁移、诊断、反馈都可用。
+- 项目说明、官网/仓库/release notes、GitHub sign-in/Star 都在设置/关于与项目可用；帮助不再承担其主归属。
 
 ### 13.3 路由与恢复
 
@@ -693,7 +725,7 @@
 ### 13.4 真实性
 
 - 无 fake data；估算标估算，未知标未知。
-- chat stats 与当前 request id 绑定。
+- 每条模型回答的 stats 与产生它的 request id 绑定，历史消息回看仍保留。
 - effective GPU set 不确定时不求和。
 - verified/unverified、来源、签名、镜像、engine version pinning 文案准确。
 
@@ -703,6 +735,7 @@
 - 参数高级区最多两层；关键解释有图形或图形+文字。
 - zh-CN/en、light/dark、1600×900、窄窗口、125%/150%/200% DPI 截图验收。
 - 键盘 tab/Enter/Esc、焦点管理、dialog focus、reduced motion 通过。
+- rail/view/dialog/list/segmented/number tween 等既有动效不回退；reduced-motion 下降级为 opacity 或即时反馈。
 - Windows 与 Linux CI 的 cargo/node tests 绿；必要时更新 mock backend。
 
 ### 13.6 安全与兼容
@@ -713,9 +746,9 @@
 
 ---
 
-## 14. 需要主人在评审中确认的少少数口径
+## 14. 需要 GPT酱在评审中确认的少数口径
 
-其余拆解按上述推荐执行；以下点只需要主人确认或纠正：
+主人已委托 GPT酱审核和批准；其余拆解按上述推荐执行，以下点由 GPT酱拍板，必要时再上升主人确认：
 
 1. **进入聊天**：推荐“用户仍在部署页则自动进入；已主动离开则不拽回，只显示一个进入聊天按钮”。
 2. **`#/models` 默认页**：推荐默认“我的模型”，空库空态引导去发现；`#/models/find` 仍可直达。

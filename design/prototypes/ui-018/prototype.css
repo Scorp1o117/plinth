@@ -140,9 +140,14 @@ details.engine-row[open] > summary { border-bottom: var(--layout-hairline) solid
 .msg { max-width: 78%; padding: var(--space-12) var(--space-14); border-radius: var(--radius-row); }
 .msg.user { justify-self: end; background: var(--color-action); color: var(--color-on-action); }
 .msg.assistant { justify-self: start; background: var(--color-chip); color: var(--color-text); }
-.chat-stats { display: flex; align-items: center; gap: var(--space-8); flex-wrap: wrap; margin-bottom: var(--space-10); padding: var(--space-8) var(--space-10); border-radius: var(--radius-row); background: var(--color-chip); color: var(--color-secondary); font: var(--type-meta); }
-.chat-stats strong { color: var(--color-text); font-weight: 600; }
-.chat-stats .sep { opacity: .55; }
+.msg-block.assistant { justify-self: start; display: grid; gap: var(--space-4); width: 100%; max-width: none; }
+.msg-block.assistant .msg { max-width: 78%; width: fit-content; }
+.msg-body { line-height: 1.65; }
+.msg-stats { display: flex; align-items: center; gap: var(--space-6); flex-wrap: wrap; padding: 0 var(--space-4); color: var(--color-secondary); font: var(--type-meta); line-height: 1.5; }
+.msg-stats strong { color: var(--color-text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.msg-stats > span:not(.badge) { display: inline-flex; align-items: baseline; column-gap: 3px; white-space: nowrap; }
+.msg-stats .with-sep::before { content: "｜"; margin-right: var(--space-6); opacity: .55; }
+.msg-stats .badge { flex: none; }
 .composer { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--space-8); align-items: end; border-top: var(--layout-hairline) solid var(--color-hairline); padding-top: var(--space-12); }
 .composer textarea { min-height: 48px; max-height: 130px; padding-top: var(--space-12); resize: vertical; }
 .side-stack { display: grid; gap: var(--layout-card-gap); }
@@ -221,6 +226,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
   .t-display { font-size: 38px; }
   .slab.compact-slab { min-height: 290px; }
   .three-col, .metric-grid, .two-col, .settings-grid, .dl-grid { grid-template-columns: 1fr; }
+  .msg, .msg-block.assistant .msg { max-width: 92%; }
   .object-toolbar { display: grid; }
   .object-toolbar .input-row { max-width: none; width: 100%; }
   .file-row { grid-template-columns: minmax(0,1fr) auto; }

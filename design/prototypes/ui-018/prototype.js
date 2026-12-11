@@ -16,23 +16,130 @@
     return routes.has(raw) ? raw : 'workspace';
   };
 
+  const reduceMotion = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const tok = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const ms = (name) => parseFloat(tok(name)) || 0;
+  const px = (name) => parseFloat(tok(name)) || 0;
+  const curve = (name) => tok(name);
+  const routeOrder = ['workspace', 'models', 'engines', 'prepare', 'chat', 'monitor', 'settings', 'help'];
+  let currentView = null;
+  let viewAnim = null;
+
+  function slideView(el, dir) {
+    if (!el) return;
+    viewAnim?.cancel();
+    viewAnim = null;
+    if (!dir || reduceMotion()) return;
+    const x = (dir > 0 ? 1 : -1) * px('--motion-shift-lg');
+    viewAnim = el.animate([
+      { opacity: 0, transform: 'translate3d(' + x + 'px, 0, 0)' },
+      { opacity: 1, transform: 'none' },
+    ], { duration: ms('--motion-base'), easing: curve('--motion-ease-enter') });
+  }
+
+  function glideRail(animate = true) {
+    const rail = document.querySelector('.rail');
+    if (!rail) return;
+    let ind = rail.querySelector(':scope > .rail-ind');
+    if (!ind) {
+      ind = document.createElement('span');
+      ind.className = 'rail-ind';
+      ind.setAttribute('aria-hidden', 'true');
+      rail.append(ind);
+    }
+    const cur = rail.querySelector('.rail-item[aria-current="page"]');
+    if (!cur) { ind.dataset.on = 'false'; return; }
+    const r = rail.getBoundingClientRect();
+    const b = cur.getBoundingClientRect();
+    ind.style.height = b.height + 'px';
+    const y = b.top - r.top + rail.scrollTop;
+    if (!animate || reduceMotion()) {
+      const was = ind.style.transition;
+      ind.style.transition = 'none';
+      ind.style.transform = 'translate3d(0, ' + y + 'px, 0)';
+      void ind.offsetWidth;
+      ind.style.transition = was;
+    } else {
+      ind.style.transform = 'translate3d(0, ' + y + 'px, 0)';
+    }
+    ind.dataset.on = 'true';
+  }
+
+  function syncSeg(seg) {
+    if (!seg) return;
+    let pill = seg.querySelector(':scope > .seg-pill');
+    const fresh = !pill;
+    if (!pill) {
+      pill = document.createElement('i');
+      pill.className = 'seg-pill';
+      pill.setAttribute('aria-hidden', 'true');
+      seg.prepend(pill);
+    }
+    const input = seg.querySelector('input:checked');
+    const label = input?.closest('label');
+    const box = seg.getBoundingClientRect();
+    if (!label || !box.width) { pill.dataset.on = 'false'; return; }
+    const labels = [...seg.querySelectorAll('label')];
+    const key = input.value && input.value !== 'on' ? input.value : String(labels.indexOf(label));
+    const travel = !fresh && seg.dataset.segOn != null && seg.dataset.segOn !== key;
+    const lb = label.getBoundingClientRect();
+    const full = seg.clientWidth;
+    const x = lb.left - box.left;
+    const y = lb.top - box.top;
+    const sx = lb.width / full;
+    const sy = lb.height / Math.max(1, seg.clientHeight);
+    pill.style.width = full + 'px';
+    pill.style.transform = 'translate3d(' + x + 'px, ' + y + 'px, 0) scale(' + sx + ', ' + sy + ')';
+    if (travel && !reduceMotion()) pill.dataset.on = 'true';
+    else {
+      const was = pill.style.transition;
+      pill.style.transition = 'none';
+      pill.dataset.on = 'true';
+      void pill.offsetWidth;
+      pill.style.transition = was;
+    }
+    seg.dataset.segOn = key;
+  }
+  const syncSegs = () => document.querySelectorAll('.seg').forEach(syncSeg);
+  let segQueued = false;
+  const queueSegs = () => {
+    if (segQueued) return;
+    segQueued = true;
+    requestAnimationFrame(() => { segQueued = false; syncSegs(); });
+  };
+  window.addEventListener('resize', () => { glideRail(false); queueSegs(); }, { passive: true });
+  document.addEventListener('change', (event) => { if (event.target.closest?.('.seg')) queueSegs(); }, true);
+  document.addEventListener('toggle', (event) => { if (event.target.open) queueSegs(); }, true);
+
   function route() {
     const name = routeName();
+    const previous = currentView;
+    let active = null;
     document.querySelectorAll('[data-view]').forEach((view) => {
       view.hidden = view.dataset.view !== name;
+      if (view.dataset.view === name) active = view;
     });
     document.querySelectorAll('[data-nav]').forEach((item) => {
       if (item.dataset.nav === name) item.setAttribute('aria-current', 'page');
       else item.removeAttribute('aria-current');
     });
-    document.title = `${titles[name]} · Plinth 0.1.8 UI 重构原型`;
-    const heading = document.querySelector(`[data-view="${name}"] h1[tabindex="-1"]`);
+    document.title = titles[name] + ' · Plinth 0.1.8 UI 重构原型';
+    const heading = document.querySelector('[data-view="' + name + '"] h1[tabindex="-1"]');
     if (heading) heading.focus({ preventScroll: true });
     document.getElementById('main')?.scrollTo({ top: 0 });
+    if (previous && previous !== name) {
+      const dir = Math.sign(routeOrder.indexOf(name) - routeOrder.indexOf(previous));
+      slideView(active, dir);
+    }
+    currentView = name;
+    glideRail(!!previous);
+    queueSegs();
   }
 
   window.addEventListener('hashchange', route);
   route();
+  glideRail(false);
+  syncSegs();
 
   document.querySelectorAll('[data-tab-scope]').forEach((scope) => {
     const buttons = [...scope.querySelectorAll('[data-tab]')];
@@ -99,15 +206,20 @@
   let theme = params.get('theme') || localStorage.getItem('plinth-prototype-theme') || 'system';
   if (!modes.includes(theme)) theme = 'system';
 
-  function applyTheme(mode) {
+  function paintTheme(mode) {
     theme = mode;
     if (mode === 'system') document.documentElement.removeAttribute('data-theme');
     else document.documentElement.dataset.theme = mode;
     if (themeIcon) themeIcon.setAttribute('href', mode === 'dark' ? '#i-moon' : mode === 'light' ? '#i-sun' : '#i-monitor');
-    themeButton?.setAttribute('aria-label', `切换主题：${mode === 'system' ? '跟随系统' : mode === 'light' ? '浅色' : '深色'}`);
+    const label = mode === 'system' ? '跟随系统' : mode === 'light' ? '浅色' : '深色';
+    themeButton?.setAttribute('aria-label', '切换主题：' + label);
     localStorage.setItem('plinth-prototype-theme', mode);
   }
-  applyTheme(theme);
+  function applyTheme(mode, animate = true) {
+    if (animate && document.startViewTransition && !reduceMotion()) document.startViewTransition(() => paintTheme(mode));
+    else paintTheme(mode);
+  }
+  applyTheme(theme, false);
   themeButton?.addEventListener('click', () => {
     applyTheme(modes[(modes.indexOf(theme) + 1) % modes.length]);
   });

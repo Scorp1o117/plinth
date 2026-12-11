@@ -341,7 +341,6 @@
     --motion-spring-selection: cubic-bezier(0.2, 0, 0, 1);
   }
 }
-
 </style>
 <style data-source="../../mockups/fonts.css">
 /* Resource Han Rounded CN 0.990 (SIL OFL 1.1), subset to the characters the UI uses. See fonts/FONTS.md.
@@ -551,12 +550,12 @@ textarea.input { padding: var(--space-12) var(--space-16); min-height: 96px; res
 .seg-pill[data-on="true"] { opacity: 1; }
 .seg label { position: relative; display: block; z-index: 1; }
 .seg input { position: absolute; appearance: none; background: transparent; border: 0; inset: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; z-index: 1; }
-.seg span { display: inline-flex; align-items: center; gap: var(--space-8); min-height: 32px; padding: 0 var(--space-14); border-radius: var(--radius-full); font: var(--type-meta); color: var(--color-text); transition: background-color var(--t-select), color var(--t-select), transform var(--t-release); }
+.seg span { display: inline-flex; align-items: center; gap: var(--space-8); min-height: 32px; padding: 0 var(--space-14); border-radius: var(--radius-full); font: var(--type-meta); color: var(--color-text); }
 .seg label:hover span { background: var(--color-hover); }
 .seg input:checked + span { background: var(--color-pebble); color: var(--color-ink); font-weight: 700; }
 .seg:has(> .seg-pill) input:checked + span { background: transparent; }
 .seg input:focus-visible + span { outline: var(--layout-focus-w) solid var(--color-focus); outline-offset: var(--layout-focus-offset); }
-.seg input:active + span { opacity: var(--motion-press-opacity); transform: scale(var(--motion-press-scale)); transition-duration: var(--motion-instant); transition-timing-function: var(--motion-ease-exit); }
+.seg input:active + span { opacity: var(--motion-press-opacity); transform: scale(var(--motion-press-scale)); transition: opacity var(--motion-instant) var(--motion-ease-exit), transform var(--motion-instant) var(--motion-ease-exit); }
 .seg input:disabled + span { opacity: 0.4; }
 .seg input:hover + span { background: var(--color-hover); }
 .switch { display: inline-flex; align-items: center; gap: var(--space-12); cursor: pointer; position: relative; min-height: var(--layout-control-h-sm); }
@@ -778,17 +777,6 @@ dialog .foot { display: flex; gap: var(--space-8); justify-content: flex-end; fl
   .btn.copied .icon, .btn.done .icon, .draw .icon { animation: fade-in var(--motion-draw) var(--motion-ease-standard); }
   .slab .emblem.bump .e1, .slab[data-state="error"] .emblem.bump { animation: fade-in var(--motion-base) var(--motion-ease-standard); }
 }
-
-
-
-
-
-
-
-
-
-
-
 </style>
 <style data-source="prototype.css">
 /* Plinth 0.1.8 object-first UI prototype. Uses the design tokens and base components from design/mockups/app.css. */
@@ -933,9 +921,14 @@ details.engine-row[open] > summary { border-bottom: var(--layout-hairline) solid
 .msg { max-width: 78%; padding: var(--space-12) var(--space-14); border-radius: var(--radius-row); }
 .msg.user { justify-self: end; background: var(--color-action); color: var(--color-on-action); }
 .msg.assistant { justify-self: start; background: var(--color-chip); color: var(--color-text); }
-.chat-stats { display: flex; align-items: center; gap: var(--space-8); flex-wrap: wrap; margin-bottom: var(--space-10); padding: var(--space-8) var(--space-10); border-radius: var(--radius-row); background: var(--color-chip); color: var(--color-secondary); font: var(--type-meta); }
-.chat-stats strong { color: var(--color-text); font-weight: 600; }
-.chat-stats .sep { opacity: .55; }
+.msg-block.assistant { justify-self: start; display: grid; gap: var(--space-4); width: 100%; max-width: none; }
+.msg-block.assistant .msg { max-width: 78%; width: fit-content; }
+.msg-body { line-height: 1.65; }
+.msg-stats { display: flex; align-items: center; gap: var(--space-6); flex-wrap: wrap; padding: 0 var(--space-4); color: var(--color-secondary); font: var(--type-meta); line-height: 1.5; }
+.msg-stats strong { color: var(--color-text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.msg-stats > span:not(.badge) { display: inline-flex; align-items: baseline; column-gap: 3px; white-space: nowrap; }
+.msg-stats .with-sep::before { content: "｜"; margin-right: var(--space-6); opacity: .55; }
+.msg-stats .badge { flex: none; }
 .composer { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--space-8); align-items: end; border-top: var(--layout-hairline) solid var(--color-hairline); padding-top: var(--space-12); }
 .composer textarea { min-height: 48px; max-height: 130px; padding-top: var(--space-12); resize: vertical; }
 .side-stack { display: grid; gap: var(--layout-card-gap); }
@@ -1014,6 +1007,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
   .t-display { font-size: 38px; }
   .slab.compact-slab { min-height: 290px; }
   .three-col, .metric-grid, .two-col, .settings-grid, .dl-grid { grid-template-columns: 1fr; }
+  .msg, .msg-block.assistant .msg { max-width: 92%; }
   .object-toolbar { display: grid; }
   .object-toolbar .input-row { max-width: none; width: 100%; }
   .file-row { grid-template-columns: minmax(0,1fr) auto; }
@@ -1026,7 +1020,6 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
   .api-strip { grid-template-columns: auto minmax(0,1fr); border-radius: var(--radius-row); }
   .api-strip button { grid-column: 1 / -1; justify-self: start; }
 }
-
 </style>
 </head>
 <body>
@@ -1376,7 +1369,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
           <div>
             <p class="t-eyebrow">CHAT · LOCAL</p>
             <div class="page-title-row"><h1 class="t-display" id="h-chat" tabindex="-1">对话</h1><span class="badge ink">RUNNING</span></div>
-            <p class="t-meta object-desc">先用最简单的对话验证模型；每轮关键指标固定在对话下方，生成控制按需展开，不挡输入区</p>
+            <p class="t-meta object-desc">先用最简单的对话验证模型；每条模型回答底部保留它那次请求的详细统计，生成控制按需展开，不挡输入区</p>
           </div>
           <div class="chips"><span class="chip">Qwen4-35B-A3B</span><span class="chip"><svg class="icon sm" aria-hidden="true"><use href="#i-lock"/></svg>本地处理</span></div>
         </div>
@@ -1386,13 +1379,20 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
             <div class="mini-row"><div class="grow"><strong>新会话</strong><span class="t-meta">模型运行中 · 会话保存在本机</span></div><a class="btn btn-pebble sm" href="#/models">切换模型</a></div>
             <div class="chat-log">
               <div class="msg user">帮我用一句话解释什么是本地大模型</div>
-              <div class="msg assistant">本地大模型是在你自己的电脑上运行的 AI 模型，输入内容不必发送到云端服务器</div>
+              <div class="msg-block assistant">
+                <div class="msg assistant"><div class="msg-body">本地大模型是在你自己的电脑上运行的 AI 模型，输入内容不必发送到云端服务器</div></div>
+                <div class="msg-stats" aria-label="本条回答详细统计"><span class="badge sage plain">实测</span><span>首字延迟 <strong>512.087 ms</strong></span><span class="with-sep">累计 <strong>188 token</strong></span><span class="with-sep">输入速度 <strong>29.64 token/s</strong></span><span class="with-sep">输出速度 <strong>35.20 token/s</strong></span><span class="with-sep">生成 <strong>122 token</strong></span></div>
+              </div>
+              <div class="msg user">那聊天内容会发到云端吗</div>
+              <div class="msg-block assistant">
+                <div class="msg assistant"><div class="msg-body">默认不会。对话只发给本机 Plinth 网关和正在运行的本地引擎；如果开启局域网访问，只有知道密钥的设备才能连进来</div></div>
+                <div class="msg-stats" aria-label="本条回答详细统计"><span class="badge sage plain">实测</span><span>首字延迟 <strong>493.344 ms</strong></span><span class="with-sep">累计 <strong>394 token</strong></span><span class="with-sep">输入速度 <strong>31.98 token/s</strong></span><span class="with-sep">输出速度 <strong>31.98 token/s</strong></span><span class="with-sep">生成 <strong>292 token</strong></span></div>
+              </div>
             </div>
-            <div class="chat-stats" aria-live="polite" aria-label="本轮请求详细统计"><span class="badge sage plain">本轮</span><span>首字延迟 <strong>493.344 ms</strong></span><span class="sep" aria-hidden="true">｜</span><span>累计 <strong>394 token</strong></span><span class="sep" aria-hidden="true">｜</span><span>输入速度 <strong>31.98 token/s</strong></span><span class="sep" aria-hidden="true">｜</span><span>输出速度 <strong>31.98 token/s</strong></span><span class="sep" aria-hidden="true">｜</span><span>生成 <strong>292 token</strong></span></div>
             <div class="composer"><button class="icon-btn" type="button" aria-label="添加附件，当前模型未声明视觉能力" disabled><svg class="icon" aria-hidden="true"><use href="#i-attach"/></svg></button><textarea class="input" placeholder="问点什么…" aria-label="输入消息"></textarea><button class="btn btn-primary" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-send"/></svg>发送</button></div>
           </section>
           <aside class="side-stack">
-            <section class="card compact"><header><h2 class="t-card">生成控制</h2><span class="badge mist plain">少量默认项</span></header><div class="mini-row"><div class="grow"><strong>思考过程</strong><span class="t-meta">模型支持时才显示</span></div><label class="switch"><input type="checkbox"><span class="track"></span><span class="sr">显示思考过程</span></label></div><div class="mini-row"><div class="grow"><strong>最长回答</strong><span class="t-meta">自动 · 跟随当前上下文</span></div><button class="btn btn-pebble sm" type="button">调整</button></div><details class="fold"><summary>上下文与会话控制</summary><div class="fold-body">上下文占用、停止/重新生成等低频控制在这里展开；本轮详细统计固定显示在对话下方，不被折叠</div></details></section>
+            <section class="card compact"><header><h2 class="t-card">生成控制</h2><span class="badge mist plain">少量默认项</span></header><div class="mini-row"><div class="grow"><strong>思考过程</strong><span class="t-meta">模型支持时才显示</span></div><label class="switch"><input type="checkbox"><span class="track"></span><span class="sr">显示思考过程</span></label></div><div class="mini-row"><div class="grow"><strong>最长回答</strong><span class="t-meta">自动 · 跟随当前上下文</span></div><button class="btn btn-pebble sm" type="button">调整</button></div><details class="fold"><summary>上下文与会话控制</summary><div class="fold-body">上下文占用、停止/重新生成等低频控制在这里展开；每条回答自己的详细统计保留在回答底部，不被折叠，也不会被新一轮覆盖</div></details></section>
             <section class="card compact"><header><h2 class="t-card">能力</h2></header><div class="mini-row"><div class="grow"><strong>文本</strong><span class="t-meta">当前模型支持</span></div><span class="badge sage plain">可用</span></div><div class="mini-row"><div class="grow"><strong>图片输入</strong><span class="t-meta">当前模型未声明视觉能力，所以附件入口禁用并说明原因</span></div><span class="badge mist plain">不可用</span></div></section>
             <section class="card compact"><header><h2 class="t-card">示例问题</h2></header><div class="example-prompts"><button class="btn btn-pebble sm" type="button">写一段产品介绍</button><button class="btn btn-pebble sm" type="button">解释这段代码</button><button class="btn btn-pebble sm" type="button">翻译为英文</button></div></section>
           </aside>
@@ -1465,6 +1465,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
             <a data-scroll-target="settings-remote"><svg class="icon sm" aria-hidden="true"><use href="#i-key"/></svg>远程与 Web UI</a>
             <a data-scroll-target="settings-storage"><svg class="icon sm" aria-hidden="true"><use href="#i-disk"/></svg>存储</a>
             <a data-scroll-target="settings-general"><svg class="icon sm" aria-hidden="true"><use href="#i-settings"/></svg>常规与高级</a>
+            <a data-scroll-target="settings-about"><svg class="icon sm" aria-hidden="true"><use href="#i-info"/></svg>关于与项目</a>
           </nav>
 
           <div class="settings-stack">
@@ -1505,6 +1506,17 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
             <details class="settings-section" id="settings-general">
               <summary><span><strong>常规与高级</strong><br><span class="t-meta">语言、主题、启动、托盘、CLI、实验选项、诊断</span></span><svg class="icon chev" aria-hidden="true"><use href="#i-chevron-down"/></svg></summary>
               <div class="settings-body"><div class="settings-grid"><div class="field"><label>主题</label><div class="seg"><label><input type="radio" name="theme" checked><span>跟随系统</span></label><label><input type="radio" name="theme"><span>浅色</span></label><label><input type="radio" name="theme"><span>深色</span></label></div></div><div class="field"><label>语言</label><input class="input" value="简体中文"></div></div><details class="fold"><summary>诊断与实验选项</summary><div class="fold-body">日志导出、CLI 路径、引擎超时、转换内存上限和实验开关保留在这里；危险操作继续要求确认</div></details></div>
+            </details>
+
+            <details class="settings-section" id="settings-about">
+              <summary><span><strong>关于与项目</strong><br><span class="t-meta">Plinth 说明、版本、许可证、项目链接、Star</span></span><svg class="icon chev" aria-hidden="true"><use href="#i-chevron-down"/></svg></summary>
+              <div class="settings-body">
+                <div class="mini-row"><div class="grow"><strong>Plinth</strong><span class="t-meta">把找模型、下载校验、选择引擎、启动和固定 /v1 地址串起来的本地大模型启动器</span></div><span class="badge mist plain">v0.1.8</span></div>
+                <div class="kv"><div><span class="kv-k">发布者</span><span class="kv-v">SC117</span></div><div><span class="kv-k">许可证</span><span class="kv-v">Apache-2.0</span></div><div><span class="kv-k">数据</span><span class="kv-v">设置、模型和聊天记录保存在本机；匿名统计始终关闭</span></div></div>
+                <div class="mini-row"><div class="grow"><strong>项目链接</strong><span class="t-meta">官网、仓库和发布说明集中在设置里；帮助页只保留教程与反馈</span></div><div class="engine-actions"><a class="btn btn-outline sm" href="https://plinth.sc117.org" target="_blank" rel="noreferrer">官网</a><a class="btn btn-outline sm" href="https://github.com/Scorp1o117/plinth" target="_blank" rel="noreferrer">仓库</a><a class="btn btn-ghost sm" href="https://github.com/Scorp1o117/plinth/releases" target="_blank" rel="noreferrer">发布说明</a></div></div>
+                <div class="mini-row"><div class="grow"><strong>支持 Plinth</strong><span class="t-meta">Star 主入口在设置；未登录 GitHub 时打开仓库页手动 Star</span></div><span class="badge mist plain">未登录 GitHub</span><a class="btn btn-primary sm" href="https://github.com/Scorp1o117/plinth" target="_blank" rel="noreferrer">Star</a></div>
+                <details class="fold"><summary>第三方组件与项目高级配置</summary><div class="fold-body">第三方 notices 在这里展开；feedback repo、HF discussion repo 和 GitHub OAuth client id 的高级配置与 Star/sign-in 用途在同一组说明，不拆散到帮助页</div></details>
+              </div>
             </details>
           </div>
         </div>
@@ -1549,23 +1561,130 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
     return routes.has(raw) ? raw : 'workspace';
   };
 
+  const reduceMotion = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const tok = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const ms = (name) => parseFloat(tok(name)) || 0;
+  const px = (name) => parseFloat(tok(name)) || 0;
+  const curve = (name) => tok(name);
+  const routeOrder = ['workspace', 'models', 'engines', 'prepare', 'chat', 'monitor', 'settings', 'help'];
+  let currentView = null;
+  let viewAnim = null;
+
+  function slideView(el, dir) {
+    if (!el) return;
+    viewAnim?.cancel();
+    viewAnim = null;
+    if (!dir || reduceMotion()) return;
+    const x = (dir > 0 ? 1 : -1) * px('--motion-shift-lg');
+    viewAnim = el.animate([
+      { opacity: 0, transform: 'translate3d(' + x + 'px, 0, 0)' },
+      { opacity: 1, transform: 'none' },
+    ], { duration: ms('--motion-base'), easing: curve('--motion-ease-enter') });
+  }
+
+  function glideRail(animate = true) {
+    const rail = document.querySelector('.rail');
+    if (!rail) return;
+    let ind = rail.querySelector(':scope > .rail-ind');
+    if (!ind) {
+      ind = document.createElement('span');
+      ind.className = 'rail-ind';
+      ind.setAttribute('aria-hidden', 'true');
+      rail.append(ind);
+    }
+    const cur = rail.querySelector('.rail-item[aria-current="page"]');
+    if (!cur) { ind.dataset.on = 'false'; return; }
+    const r = rail.getBoundingClientRect();
+    const b = cur.getBoundingClientRect();
+    ind.style.height = b.height + 'px';
+    const y = b.top - r.top + rail.scrollTop;
+    if (!animate || reduceMotion()) {
+      const was = ind.style.transition;
+      ind.style.transition = 'none';
+      ind.style.transform = 'translate3d(0, ' + y + 'px, 0)';
+      void ind.offsetWidth;
+      ind.style.transition = was;
+    } else {
+      ind.style.transform = 'translate3d(0, ' + y + 'px, 0)';
+    }
+    ind.dataset.on = 'true';
+  }
+
+  function syncSeg(seg) {
+    if (!seg) return;
+    let pill = seg.querySelector(':scope > .seg-pill');
+    const fresh = !pill;
+    if (!pill) {
+      pill = document.createElement('i');
+      pill.className = 'seg-pill';
+      pill.setAttribute('aria-hidden', 'true');
+      seg.prepend(pill);
+    }
+    const input = seg.querySelector('input:checked');
+    const label = input?.closest('label');
+    const box = seg.getBoundingClientRect();
+    if (!label || !box.width) { pill.dataset.on = 'false'; return; }
+    const labels = [...seg.querySelectorAll('label')];
+    const key = input.value && input.value !== 'on' ? input.value : String(labels.indexOf(label));
+    const travel = !fresh && seg.dataset.segOn != null && seg.dataset.segOn !== key;
+    const lb = label.getBoundingClientRect();
+    const full = seg.clientWidth;
+    const x = lb.left - box.left;
+    const y = lb.top - box.top;
+    const sx = lb.width / full;
+    const sy = lb.height / Math.max(1, seg.clientHeight);
+    pill.style.width = full + 'px';
+    pill.style.transform = 'translate3d(' + x + 'px, ' + y + 'px, 0) scale(' + sx + ', ' + sy + ')';
+    if (travel && !reduceMotion()) pill.dataset.on = 'true';
+    else {
+      const was = pill.style.transition;
+      pill.style.transition = 'none';
+      pill.dataset.on = 'true';
+      void pill.offsetWidth;
+      pill.style.transition = was;
+    }
+    seg.dataset.segOn = key;
+  }
+  const syncSegs = () => document.querySelectorAll('.seg').forEach(syncSeg);
+  let segQueued = false;
+  const queueSegs = () => {
+    if (segQueued) return;
+    segQueued = true;
+    requestAnimationFrame(() => { segQueued = false; syncSegs(); });
+  };
+  window.addEventListener('resize', () => { glideRail(false); queueSegs(); }, { passive: true });
+  document.addEventListener('change', (event) => { if (event.target.closest?.('.seg')) queueSegs(); }, true);
+  document.addEventListener('toggle', (event) => { if (event.target.open) queueSegs(); }, true);
+
   function route() {
     const name = routeName();
+    const previous = currentView;
+    let active = null;
     document.querySelectorAll('[data-view]').forEach((view) => {
       view.hidden = view.dataset.view !== name;
+      if (view.dataset.view === name) active = view;
     });
     document.querySelectorAll('[data-nav]').forEach((item) => {
       if (item.dataset.nav === name) item.setAttribute('aria-current', 'page');
       else item.removeAttribute('aria-current');
     });
-    document.title = `${titles[name]} · Plinth 0.1.8 UI 重构原型`;
-    const heading = document.querySelector(`[data-view="${name}"] h1[tabindex="-1"]`);
+    document.title = titles[name] + ' · Plinth 0.1.8 UI 重构原型';
+    const heading = document.querySelector('[data-view="' + name + '"] h1[tabindex="-1"]');
     if (heading) heading.focus({ preventScroll: true });
     document.getElementById('main')?.scrollTo({ top: 0 });
+    if (previous && previous !== name) {
+      const dir = Math.sign(routeOrder.indexOf(name) - routeOrder.indexOf(previous));
+      slideView(active, dir);
+    }
+    currentView = name;
+    glideRail(!!previous);
+    queueSegs();
   }
 
   window.addEventListener('hashchange', route);
   route();
+  glideRail(false);
+  syncSegs();
 
   document.querySelectorAll('[data-tab-scope]').forEach((scope) => {
     const buttons = [...scope.querySelectorAll('[data-tab]')];
@@ -1632,15 +1751,20 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
   let theme = params.get('theme') || localStorage.getItem('plinth-prototype-theme') || 'system';
   if (!modes.includes(theme)) theme = 'system';
 
-  function applyTheme(mode) {
+  function paintTheme(mode) {
     theme = mode;
     if (mode === 'system') document.documentElement.removeAttribute('data-theme');
     else document.documentElement.dataset.theme = mode;
     if (themeIcon) themeIcon.setAttribute('href', mode === 'dark' ? '#i-moon' : mode === 'light' ? '#i-sun' : '#i-monitor');
-    themeButton?.setAttribute('aria-label', `切换主题：${mode === 'system' ? '跟随系统' : mode === 'light' ? '浅色' : '深色'}`);
+    const label = mode === 'system' ? '跟随系统' : mode === 'light' ? '浅色' : '深色';
+    themeButton?.setAttribute('aria-label', '切换主题：' + label);
     localStorage.setItem('plinth-prototype-theme', mode);
   }
-  applyTheme(theme);
+  function applyTheme(mode, animate = true) {
+    if (animate && document.startViewTransition && !reduceMotion()) document.startViewTransition(() => paintTheme(mode));
+    else paintTheme(mode);
+  }
+  applyTheme(theme, false);
   themeButton?.addEventListener('click', () => {
     applyTheme(modes[(modes.indexOf(theme) + 1) % modes.length]);
   });
@@ -1655,7 +1779,6 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
     });
   });
 })();
-
 </script>
 </body>
 </html>

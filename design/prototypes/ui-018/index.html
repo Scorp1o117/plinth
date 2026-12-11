@@ -357,7 +357,7 @@
           <div>
             <p class="t-eyebrow">CHAT · LOCAL</p>
             <div class="page-title-row"><h1 class="t-display" id="h-chat" tabindex="-1">对话</h1><span class="badge ink">RUNNING</span></div>
-            <p class="t-meta object-desc">先用最简单的对话验证模型；每轮关键指标固定在对话下方，生成控制按需展开，不挡输入区</p>
+            <p class="t-meta object-desc">先用最简单的对话验证模型；每条模型回答底部保留它那次请求的详细统计，生成控制按需展开，不挡输入区</p>
           </div>
           <div class="chips"><span class="chip">Qwen4-35B-A3B</span><span class="chip"><svg class="icon sm" aria-hidden="true"><use href="#i-lock"/></svg>本地处理</span></div>
         </div>
@@ -367,13 +367,20 @@
             <div class="mini-row"><div class="grow"><strong>新会话</strong><span class="t-meta">模型运行中 · 会话保存在本机</span></div><a class="btn btn-pebble sm" href="#/models">切换模型</a></div>
             <div class="chat-log">
               <div class="msg user">帮我用一句话解释什么是本地大模型</div>
-              <div class="msg assistant">本地大模型是在你自己的电脑上运行的 AI 模型，输入内容不必发送到云端服务器</div>
+              <div class="msg-block assistant">
+                <div class="msg assistant"><div class="msg-body">本地大模型是在你自己的电脑上运行的 AI 模型，输入内容不必发送到云端服务器</div></div>
+                <div class="msg-stats" aria-label="本条回答详细统计"><span class="badge sage plain">实测</span><span>首字延迟 <strong>512.087 ms</strong></span><span class="with-sep">累计 <strong>188 token</strong></span><span class="with-sep">输入速度 <strong>29.64 token/s</strong></span><span class="with-sep">输出速度 <strong>35.20 token/s</strong></span><span class="with-sep">生成 <strong>122 token</strong></span></div>
+              </div>
+              <div class="msg user">那聊天内容会发到云端吗</div>
+              <div class="msg-block assistant">
+                <div class="msg assistant"><div class="msg-body">默认不会。对话只发给本机 Plinth 网关和正在运行的本地引擎；如果开启局域网访问，只有知道密钥的设备才能连进来</div></div>
+                <div class="msg-stats" aria-label="本条回答详细统计"><span class="badge sage plain">实测</span><span>首字延迟 <strong>493.344 ms</strong></span><span class="with-sep">累计 <strong>394 token</strong></span><span class="with-sep">输入速度 <strong>31.98 token/s</strong></span><span class="with-sep">输出速度 <strong>31.98 token/s</strong></span><span class="with-sep">生成 <strong>292 token</strong></span></div>
+              </div>
             </div>
-            <div class="chat-stats" aria-live="polite" aria-label="本轮请求详细统计"><span class="badge sage plain">本轮</span><span>首字延迟 <strong>493.344 ms</strong></span><span class="sep" aria-hidden="true">｜</span><span>累计 <strong>394 token</strong></span><span class="sep" aria-hidden="true">｜</span><span>输入速度 <strong>31.98 token/s</strong></span><span class="sep" aria-hidden="true">｜</span><span>输出速度 <strong>31.98 token/s</strong></span><span class="sep" aria-hidden="true">｜</span><span>生成 <strong>292 token</strong></span></div>
             <div class="composer"><button class="icon-btn" type="button" aria-label="添加附件，当前模型未声明视觉能力" disabled><svg class="icon" aria-hidden="true"><use href="#i-attach"/></svg></button><textarea class="input" placeholder="问点什么…" aria-label="输入消息"></textarea><button class="btn btn-primary" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-send"/></svg>发送</button></div>
           </section>
           <aside class="side-stack">
-            <section class="card compact"><header><h2 class="t-card">生成控制</h2><span class="badge mist plain">少量默认项</span></header><div class="mini-row"><div class="grow"><strong>思考过程</strong><span class="t-meta">模型支持时才显示</span></div><label class="switch"><input type="checkbox"><span class="track"></span><span class="sr">显示思考过程</span></label></div><div class="mini-row"><div class="grow"><strong>最长回答</strong><span class="t-meta">自动 · 跟随当前上下文</span></div><button class="btn btn-pebble sm" type="button">调整</button></div><details class="fold"><summary>上下文与会话控制</summary><div class="fold-body">上下文占用、停止/重新生成等低频控制在这里展开；本轮详细统计固定显示在对话下方，不被折叠</div></details></section>
+            <section class="card compact"><header><h2 class="t-card">生成控制</h2><span class="badge mist plain">少量默认项</span></header><div class="mini-row"><div class="grow"><strong>思考过程</strong><span class="t-meta">模型支持时才显示</span></div><label class="switch"><input type="checkbox"><span class="track"></span><span class="sr">显示思考过程</span></label></div><div class="mini-row"><div class="grow"><strong>最长回答</strong><span class="t-meta">自动 · 跟随当前上下文</span></div><button class="btn btn-pebble sm" type="button">调整</button></div><details class="fold"><summary>上下文与会话控制</summary><div class="fold-body">上下文占用、停止/重新生成等低频控制在这里展开；每条回答自己的详细统计保留在回答底部，不被折叠，也不会被新一轮覆盖</div></details></section>
             <section class="card compact"><header><h2 class="t-card">能力</h2></header><div class="mini-row"><div class="grow"><strong>文本</strong><span class="t-meta">当前模型支持</span></div><span class="badge sage plain">可用</span></div><div class="mini-row"><div class="grow"><strong>图片输入</strong><span class="t-meta">当前模型未声明视觉能力，所以附件入口禁用并说明原因</span></div><span class="badge mist plain">不可用</span></div></section>
             <section class="card compact"><header><h2 class="t-card">示例问题</h2></header><div class="example-prompts"><button class="btn btn-pebble sm" type="button">写一段产品介绍</button><button class="btn btn-pebble sm" type="button">解释这段代码</button><button class="btn btn-pebble sm" type="button">翻译为英文</button></div></section>
           </aside>
@@ -446,6 +453,7 @@
             <a data-scroll-target="settings-remote"><svg class="icon sm" aria-hidden="true"><use href="#i-key"/></svg>远程与 Web UI</a>
             <a data-scroll-target="settings-storage"><svg class="icon sm" aria-hidden="true"><use href="#i-disk"/></svg>存储</a>
             <a data-scroll-target="settings-general"><svg class="icon sm" aria-hidden="true"><use href="#i-settings"/></svg>常规与高级</a>
+            <a data-scroll-target="settings-about"><svg class="icon sm" aria-hidden="true"><use href="#i-info"/></svg>关于与项目</a>
           </nav>
 
           <div class="settings-stack">
@@ -486,6 +494,17 @@
             <details class="settings-section" id="settings-general">
               <summary><span><strong>常规与高级</strong><br><span class="t-meta">语言、主题、启动、托盘、CLI、实验选项、诊断</span></span><svg class="icon chev" aria-hidden="true"><use href="#i-chevron-down"/></svg></summary>
               <div class="settings-body"><div class="settings-grid"><div class="field"><label>主题</label><div class="seg"><label><input type="radio" name="theme" checked><span>跟随系统</span></label><label><input type="radio" name="theme"><span>浅色</span></label><label><input type="radio" name="theme"><span>深色</span></label></div></div><div class="field"><label>语言</label><input class="input" value="简体中文"></div></div><details class="fold"><summary>诊断与实验选项</summary><div class="fold-body">日志导出、CLI 路径、引擎超时、转换内存上限和实验开关保留在这里；危险操作继续要求确认</div></details></div>
+            </details>
+
+            <details class="settings-section" id="settings-about">
+              <summary><span><strong>关于与项目</strong><br><span class="t-meta">Plinth 说明、版本、许可证、项目链接、Star</span></span><svg class="icon chev" aria-hidden="true"><use href="#i-chevron-down"/></svg></summary>
+              <div class="settings-body">
+                <div class="mini-row"><div class="grow"><strong>Plinth</strong><span class="t-meta">把找模型、下载校验、选择引擎、启动和固定 /v1 地址串起来的本地大模型启动器</span></div><span class="badge mist plain">v0.1.8</span></div>
+                <div class="kv"><div><span class="kv-k">发布者</span><span class="kv-v">SC117</span></div><div><span class="kv-k">许可证</span><span class="kv-v">Apache-2.0</span></div><div><span class="kv-k">数据</span><span class="kv-v">设置、模型和聊天记录保存在本机；匿名统计始终关闭</span></div></div>
+                <div class="mini-row"><div class="grow"><strong>项目链接</strong><span class="t-meta">官网、仓库和发布说明集中在设置里；帮助页只保留教程与反馈</span></div><div class="engine-actions"><a class="btn btn-outline sm" href="https://plinth.sc117.org" target="_blank" rel="noreferrer">官网</a><a class="btn btn-outline sm" href="https://github.com/Scorp1o117/plinth" target="_blank" rel="noreferrer">仓库</a><a class="btn btn-ghost sm" href="https://github.com/Scorp1o117/plinth/releases" target="_blank" rel="noreferrer">发布说明</a></div></div>
+                <div class="mini-row"><div class="grow"><strong>支持 Plinth</strong><span class="t-meta">Star 主入口在设置；未登录 GitHub 时打开仓库页手动 Star</span></div><span class="badge mist plain">未登录 GitHub</span><a class="btn btn-primary sm" href="https://github.com/Scorp1o117/plinth" target="_blank" rel="noreferrer">Star</a></div>
+                <details class="fold"><summary>第三方组件与项目高级配置</summary><div class="fold-body">第三方 notices 在这里展开；feedback repo、HF discussion repo 和 GitHub OAuth client id 的高级配置与 Star/sign-in 用途在同一组说明，不拆散到帮助页</div></details>
+              </div>
             </details>
           </div>
         </div>
