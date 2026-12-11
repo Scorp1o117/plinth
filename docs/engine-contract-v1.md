@@ -669,6 +669,14 @@ What does **not** fit cleanly, in today's code:
    `device_set` in the same process/build folder gets the same `--device` line; a `launch` with no
    probe behind it passes no `--device` and llama.cpp chooses every card it sees. That is honest
    (`DeviceSet` says `Unknown`), but it is not the same device decision a 0.1.x start would make.
+   The instance start path (`manage::prepare_launch`) therefore builds the bridge with
+   [`contract::runner::ProcessProbeRunner`](../crates/plinth-engines/src/contract/runner.rs), and a
+   definition that names its own cards (`launch.devices: "0"`, never `auto`) has the build asked
+   **before** its spec is built: the answers are written into the same per-build cache a start writes
+   (`plinth-gpu-help-*.json`, `plinth-devices-*.json`), so the argv carries `--device CUDA<n>` for the
+   card the record names. The build is asked once per build file, also when it answers nothing; a build
+   that cannot answer still starts (no `--device`, and the log line names the unknown answer and the
+   argv it used), and the requested cards are never quietly replaced by `auto`.
 2. **`Prepared.port` still exists in `types.rs`.** The bridge must construct a private
    `types::Prepared` per `launch` call to reuse the adapter; the contract value itself stays port-free.
    This is the projection the later migration removes.

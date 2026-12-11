@@ -700,7 +700,14 @@ fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<cra
     let prepared = adapter.prepare(&plan, &NoProgress).map_err(|e| manage_error(&e, 400, Code::InstanceInvalid))?;
     let build = prepared.build.clone();
     let engine: Arc<dyn crate::contract::Engine> = match engine_id {
-        EngineId::LlamaCpp => Arc::new(crate::llama_cpp::bridge::LlamaCppEngine::for_build_shared(adapter.clone(), &build, None)),
+        // The registry's probe runner belongs to the start path: a record that names its cards itself is only honoured
+        // when this build's own device answer is known, and asking for it is the one thing the contract lets a build's
+        // program do. A build that cannot answer stays an unknown and the start proceeds.
+        EngineId::LlamaCpp => Arc::new(crate::llama_cpp::bridge::LlamaCppEngine::for_build_shared(
+            adapter.clone(),
+            &build,
+            Some(Arc::new(crate::contract::runner::ProcessProbeRunner::new())),
+        )),
         other => {
             return Err(ManageError::new(400, Code::EngineUnavailable, format!("{} has no launch bridge yet: in this release an instance can start llama.cpp only", other.label())).with("engine", other.as_str()));
         }

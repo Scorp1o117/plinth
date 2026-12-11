@@ -6,10 +6,12 @@
 //!
 //! * a [`contract::Prepared`](crate::contract::Prepared) carries no port, so `launch(.., port)` fills a
 //!   private `types::Prepared` with the caller's port before asking the existing preview path;
-//! * `launch` runs nothing. It uses `launch_spec_preview`, which reads only what a previous
+//! * `launch` starts nothing. It uses `launch_spec_preview`, which reads only what a previous
 //!   `device_set` wrote down; `device_set` is the one place a build program (its `--help` and
 //!   `--list-devices`) may run, through the [`ProbeRunner`](crate::contract::ProbeRunner) Plinth
-//!   supplies;
+//!   supplies. A launch whose definition names its own cards (`launch.devices: "0"`) asks that
+//!   answer first — once per build file, never once per start — so its argv carries the build's own
+//!   `--device`; a build that cannot answer still starts, without the flag.
 //! * the adapter's own `llama-server --help`/`--list-devices` answers are parsed by the existing
 //!   `multigpu`/`devices` code and written with the existing answer helpers, so the preview that
 //!   `launch` uses names the same `--device CUDA<n>` a real start would;
@@ -19,10 +21,10 @@
 //! The bridge owns no process, no port and no "current instance". Two values for the same build can
 //! exist in one process; the only shared state is the existing per-executable probe cache.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use crate::adapter::{EngineAdapter, SideInputs};
 use crate::contract::{
@@ -242,24 +244,71 @@ impl LlamaCppEngine {
 
     /// Ask the build's own `--help` and `--list-devices` through `runner`, then write the answers with
     /// the existing helpers. A failed or empty answer is not written: an unknown stays an unknown.
+    ///
+    /// A build this process already asked and that answered nothing is not asked again: the probe
+    /// timeout is paid once per build file, not once per start, which is the same rule the answer
+    /// caches' files apply to a build that does answer.
     fn probe_build(&self, prepared: &Prepared, runner: &dyn ProbeRunner) {
         if prepared.build.backend == Backend::Cpu || prepared.options.force_cpu {
             return;
         }
         let dir = &prepared.build.build_dir;
         let exe = &prepared.build.executable;
+        if asked_without_answer(exe) {
+            return;
+        }
+        let mut wrote = false;
         if crate::multigpu::known_help_in(dir, exe).is_none() {
             if let Some((text, _)) = self.probe_text(prepared, runner, &["--help"]) {
                 let flags = crate::multigpu::parse_help(&text);
                 crate::multigpu::remember_help_answer(dir, exe, flags);
+                wrote = true;
             }
         }
         if crate::devices::known_devices_in(dir, exe).is_none() {
             if let Some((text, true)) = self.probe_text(prepared, runner, &["--list-devices"]) {
                 let devices = crate::devices::parse_list_devices(&text);
                 crate::devices::remember_devices_answer(dir, exe, devices);
+                wrote = true;
             }
         }
+        if !wrote
+            && crate::multigpu::known_help_in(dir, exe).is_none()
+            && crate::devices::known_devices_in(dir, exe).is_none()
+        {
+            // Nothing at all: this build cannot answer device questions. That fact is kept for this
+            // process only (the build file may change), so a later start does not wait out the probe
+            // timeout again.
+            remember_asked_without_answer(exe);
+        }
+    }
+
+    /// The line a start writes when the definition named its cards itself but the argv carries no
+    /// `--device`.
+    ///
+    /// The start still proceeds — an unknown device answer is never an admission refusal, and the cards
+    /// are never quietly replaced by `auto`. What it says is which cards were asked for, that this
+    /// build could not name them, and the exact argv the child gets, so the engine's own card choice is
+    /// visible in the log instead of being a silent fallback.
+    fn no_device_line(prepared: &Prepared, command: &Path, args: &[String]) -> String {
+        let requested = prepared.options.tuning.devices.clone().unwrap_or(Devices::Auto);
+        let one = requested.chosen().is_some_and(|c| c.len() == 1);
+        format!(
+            "plinth: {} cannot say which of its devices card{} {} {}: its device answer is unknown (it did not answer `--help`/`--list-devices`, or its answer names other devices than Plinth read), so this start passes no `--device` and the engine chooses the cards it sees. The launch still starts with: {} {}",
+            prepared.build.executable.display(),
+            if one { "" } else { "s" },
+            requested,
+            if one { "is" } else { "are" },
+            command.display(),
+            args.join(" "),
+        )
+    }
+
+    /// Whether the definition names its cards itself (`launch.devices: "0"`, `"0,1"`) rather than asking
+    /// for `auto` or the processor. Such a set is never quietly replaced by `auto`: the cards have to be
+    /// passed by the numbers this build uses, which only its own device answer can say.
+    fn names_cards(prepared: &Prepared) -> bool {
+        matches!(prepared.options.tuning.devices.as_ref(), Some(Devices::Cards(_)))
     }
 
     /// One probe, joined streams and whether the build exited successfully. `None` when the runner
@@ -370,6 +419,17 @@ impl Engine for LlamaCppEngine {
         port: u16,
     ) -> ContractResult<LaunchSpec> {
         let types_prepared = self.types_prepared(prepared, port)?;
+        // A definition that names its cards itself (`launch.devices: "0"`) is only honoured when this
+        // build's own device answer is known: llama.cpp takes `--device CUDA<n>` with the numbers its
+        // own `--list-devices` prints, and the preview path below runs nothing. So the answer is asked
+        // for here, before the spec is built, through the same per-build cache every other probe uses:
+        // a second start of the same build reads what the first one wrote and runs nothing.
+        let named = Self::names_cards(prepared);
+        if named {
+            if let Some(runner) = &self.probe {
+                self.probe_build(prepared, runner.as_ref());
+            }
+        }
         // The preview path is the passive one: it reads the answers a `device_set` wrote down and
         // runs nothing. A start built from it is the same child the 0.1.x adapter would start once
         // its probes are known; with no answers yet it passes no `--device` and the engine chooses.
@@ -378,6 +438,11 @@ impl Engine for LlamaCppEngine {
             .as_adapter()
             .launch_spec_preview(&types_prepared, preset, hw);
         let spec = preview.spec;
+        // An explicit set that could not be named is never replaced by `auto`, and it is never a reason
+        // to refuse: the start proceeds with no `--device`, and the log says so and prints the argv.
+        if named && !spec.args.iter().any(|a| a == "--device") {
+            eprintln!("{}", Self::no_device_line(prepared, &spec.command, &spec.args));
+        }
         Ok(LaunchSpec {
             engine_id: EngineKey::from(EngineId::LlamaCpp),
             executable: spec.command,
@@ -438,6 +503,31 @@ impl Engine for LlamaCppEngine {
     }
 }
 
+/// The build files this process already asked and that answered nothing, keyed the way the answer
+/// caches are keyed (path, size, modification time): a build whose file changed is asked again.
+fn asked_without_answer(exe: &Path) -> bool {
+    match exe_key(exe) {
+        Some(key) => asked().lock().unwrap().contains(&key),
+        None => false,
+    }
+}
+
+fn remember_asked_without_answer(exe: &Path) {
+    if let Some(key) = exe_key(exe) {
+        asked().lock().unwrap().insert(key);
+    }
+}
+
+fn asked() -> &'static Mutex<HashSet<(PathBuf, u64, Option<SystemTime>)>> {
+    static A: OnceLock<Mutex<HashSet<(PathBuf, u64, Option<SystemTime>)>>> = OnceLock::new();
+    A.get_or_init(Default::default)
+}
+
+fn exe_key(exe: &Path) -> Option<(PathBuf, u64, Option<SystemTime>)> {
+    let meta = std::fs::metadata(exe).ok()?;
+    Some((exe.to_path_buf(), meta.len(), meta.modified().ok()))
+}
+
 /// The built-in manifest of one llama.cpp build folder. Built from the build record, never from a
 /// file: the `trust` value is [`ManifestTrust::BuiltIn`] because the loader compiled this in.
 pub fn manifest_for(build: &InstalledBuild) -> EngineManifest {
@@ -482,4 +572,190 @@ pub fn cpu_options() -> LaunchOptions {
     options.tuning.devices = Some(Devices::Cpu);
     options.tuning.parallel = Some(1);
     options
+}
+
+#[cfg(test)]
+mod tests {
+    //! The start path's device answer, without a GPU and without a real engine: the build's program is
+    //! a stand-in runner that answers `--help`/`--list-devices`, and the argv is what a start would get.
+
+    use super::*;
+
+    use crate::hardware::{GpuFacts, GpuVendor};
+    use crate::library::Library;
+    use crate::types::{PresetId, Tuning};
+
+    /// What a CUDA build's `--help` documents (the flag the device binding reads).
+    const HELP: &str = "-dev,  --device <dev1,dev2,..>          comma-separated list of devices to use for offloading (none = don't\n";
+    /// What the same build's `--list-devices` prints, in the order the card probe uses.
+    const DEVICES: &str = "Available devices:\n  CUDA0: RTX 5070 Ti (16275 MiB, 15037 MiB free)\n  CUDA1: RTX 5070 Ti (16275 MiB, 15037 MiB free)\n";
+
+    /// The stand-in for the registry's runner: it counts what it was asked, and can be made to answer
+    /// nothing at all (a build that cannot say which devices it has).
+    struct StubProbe {
+        answered: bool,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl StubProbe {
+        fn answering() -> Arc<Self> {
+            Arc::new(Self { answered: true, asked: Mutex::new(Vec::new()) })
+        }
+
+        fn silent() -> Arc<Self> {
+            Arc::new(Self { answered: false, asked: Mutex::new(Vec::new()) })
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl ProbeRunner for StubProbe {
+        fn run(&self, request: &ProbeRequest) -> ProbeResult {
+            let arg = request.args.first().cloned().unwrap_or_default();
+            self.asked.lock().unwrap().push(arg.clone());
+            if !self.answered {
+                return ProbeResult::Failed { message: "the build did not answer".into() };
+            }
+            let text = if arg == "--help" { HELP } else { DEVICES };
+            ProbeResult::Output { stdout: text.into(), stderr: String::new(), exit_code: Some(0) }
+        }
+    }
+
+    /// One CUDA build, one model file and two identical cards: an empty device cache for this build
+    /// (the answer files are written into a fresh folder), and the launch a definition describes.
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        engine: LlamaCppEngine,
+        prepared: Prepared,
+        preset: Preset,
+        hw: HardwareFacts,
+    }
+
+    fn fixture(devices: Devices, probe: Option<Arc<dyn ProbeRunner>>) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let build_dir = dir.path().join("engines/llama_cpp/b12971-cuda12");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        let exe = build_dir.join("llama-server.exe");
+        std::fs::write(&exe, b"exe").unwrap();
+        let model_dir = dir.path().join("models/o/m/main");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let model = model_dir.join("m-Q4_K_M.gguf");
+        std::fs::write(
+            &model,
+            crate::gguf::testutil::Builder::new()
+                .str("general.architecture", "qwen3")
+                .u32("llama.block_count", 28)
+                .tensor("t")
+                .build(),
+        )
+        .unwrap();
+        let library = Library::new(dir.path());
+        let downloader: Arc<dyn crate::download::Downloader> =
+            Arc::new(crate::download::RuntimeDownloader::new(library.root()).unwrap());
+        let adapter = LlamaCppAdapter::new(library, downloader);
+        let build = InstalledBuild {
+            build: BuildRef { engine: EngineId::LlamaCpp, version: "b12971".into(), backend: Backend::Cuda12 },
+            root: build_dir.clone(),
+            bin_dir: build_dir.clone(),
+            server_exe: exe,
+            mode: InstallMode::Referenced,
+            commit: None,
+            components: BTreeMap::new(),
+        };
+        let engine = LlamaCppEngine::new(adapter, manifest_for(&build), probe);
+        let prepared = Prepared {
+            build: EngineBuild::of(&build),
+            model: ModelRef::of_model_files(&ModelFiles::from_gguf(&model).unwrap(), ModelFormat::Gguf),
+            options: LaunchOptions {
+                context: Some(512),
+                tuning: Tuning { devices: Some(devices), parallel: Some(1), ..Default::default() },
+                ..Default::default()
+            },
+            artifacts: BTreeMap::new(),
+            fingerprint: "test".into(),
+        };
+        let preset = Preset { id: PresetId::Balanced, label: "Balanced".into(), summary: String::new() };
+        let card = || GpuFacts {
+            name: "RTX 5070 Ti".into(),
+            vendor: GpuVendor::Nvidia,
+            vram_total_mib: 16_275,
+            vram_free_mib: Some(15_037),
+            compute_capability: Some((12, 0)),
+            driver_version: Some("621.40".into()),
+        };
+        let hw = HardwareFacts { gpus: vec![card(), card()], ram_total_bytes: 32 << 30, ram_free_bytes: Some(20 << 30) };
+        Fixture { _dir: dir, engine, prepared, preset, hw }
+    }
+
+    /// The engine's own device argument, when the argv names one.
+    fn device_arg(args: &[String]) -> Option<&str> {
+        let i = args.iter().position(|a| a == "--device")?;
+        args.get(i + 1).map(String::as_str)
+    }
+
+    /// `launch.devices: "0"` and `"1"` are two launches of one build, each with the card the record
+    /// names in its own argv — both from the same code path (the start path asks the device set first).
+    #[test]
+    fn a_definition_that_names_a_card_names_it_in_its_own_argv() {
+        for (card, want) in [(0usize, "CUDA0"), (1usize, "CUDA1")] {
+            let f = fixture(Devices::Cards(vec![card]), Some(StubProbe::answering()));
+            let spec = f.engine.launch(&f.prepared, &f.preset, &f.hw, 18_080).unwrap();
+            assert_eq!(device_arg(&spec.args), Some(want), "card {card}: {:?}", spec.args);
+            assert_eq!(spec.env.get(crate::devices::CUDA_ORDER.0).map(String::as_str), Some(crate::devices::CUDA_ORDER.1), "the build numbers the cards the way the probe does");
+        }
+    }
+
+    /// The build is asked once per build, not once per start: the second launch of the same folder
+    /// reads the answers the first one wrote down (the same per-build cache every other probe uses).
+    #[test]
+    fn the_device_answer_is_asked_once_per_build_not_once_per_start() {
+        let probe = StubProbe::answering();
+        let f = fixture(Devices::Cards(vec![1]), Some(probe.clone()));
+        let first = f.engine.launch(&f.prepared, &f.preset, &f.hw, 18_080).unwrap();
+        let second = f.engine.launch(&f.prepared, &f.preset, &f.hw, 18_081).unwrap();
+        assert_eq!(device_arg(&first.args), Some("CUDA1"));
+        // the same launch apart from its port
+        let without_port = |args: &[String]| {
+            let mut a = args.to_vec();
+            if let Some(i) = a.iter().position(|x| x == "--port") {
+                a.remove(i + 1);
+            }
+            a
+        };
+        assert_eq!(without_port(&first.args), without_port(&second.args));
+        assert_eq!(probe.asked(), ["--help", "--list-devices"], "one `--help` and one `--list-devices` for the build, not per start");
+    }
+
+    /// A build that cannot answer is never a refusal: the start proceeds, the argv carries no
+    /// `--device`, the requested cards are not replaced by `auto`, and the log line says both.
+    #[test]
+    fn a_build_that_cannot_answer_the_device_question_still_starts() {
+        let probe = StubProbe::silent();
+        let f = fixture(Devices::Cards(vec![1]), Some(probe.clone()));
+        let spec = f.engine.launch(&f.prepared, &f.preset, &f.hw, 18_080).unwrap();
+        assert_eq!(device_arg(&spec.args), None, "{:?}", spec.args);
+        assert_eq!(probe.asked(), ["--help", "--list-devices"], "the build was asked and did not answer");
+        // A build that cannot answer is not asked again on every start: the next launch of the same
+        // build spends no probe timeout at all.
+        let again = f.engine.launch(&f.prepared, &f.preset, &f.hw, 18_081).unwrap();
+        assert_eq!(device_arg(&again.args), None, "{:?}", again.args);
+        assert_eq!(probe.asked(), ["--help", "--list-devices"], "asked once per build, not once per start");
+        assert_eq!(f.prepared.options.tuning.devices, Some(Devices::Cards(vec![1])), "an explicit set is never quietly replaced by `auto`");
+        let line = LlamaCppEngine::no_device_line(&f.prepared, &spec.executable, &spec.args);
+        for want in ["device answer is unknown", "no `--device`", "card 1", "--port 18080", "m-Q4_K_M.gguf"] {
+            assert!(line.contains(want), "{want:?} missing from the log line: {line}");
+        }
+    }
+
+    /// A launch with no runner behind it (a read-only value) runs nothing and passes no `--device`,
+    /// exactly as before: the fix adds an answer, it never adds a program.
+    #[test]
+    fn a_launch_without_a_runner_runs_nothing() {
+        let f = fixture(Devices::Cards(vec![0]), None);
+        let spec = f.engine.launch(&f.prepared, &f.preset, &f.hw, 18_080).unwrap();
+        assert_eq!(device_arg(&spec.args), None, "{:?}", spec.args);
+        assert!(crate::devices::known_devices_in(&f.prepared.build.build_dir, &f.prepared.build.executable).is_none());
+    }
 }
