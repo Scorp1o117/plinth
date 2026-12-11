@@ -13,9 +13,9 @@
 
 [![最新版本](https://img.shields.io/github/v/release/Scorp1o117/plinth?label=%E7%89%88%E6%9C%AC&color=1C1D1E)](https://github.com/Scorp1o117/plinth/releases/latest) [![总下载量](https://img.shields.io/github/downloads/Scorp1o117/plinth/total?label=%E4%B8%8B%E8%BD%BD&color=1C1D1E)](https://github.com/Scorp1o117/plinth/releases) [![许可证](https://img.shields.io/github/license/Scorp1o117/plinth?label=%E8%AE%B8%E5%8F%AF%E8%AF%81&color=1C1D1E)](LICENSE) [![平台](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%20%7C%20Linux-1C1D1E)](#系统要求与现阶段说明) [![主页](https://img.shields.io/badge/%E4%B8%BB%E9%A1%B5-plinth.sc117.org-1C1D1E)](https://plinth.sc117.org/)
 
-### [下载 v0.1.7（Windows x64）](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_x64-setup.exe) · [Linux x86_64：.deb](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.deb) · [Linux x86_64：AppImage](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.AppImage)
+### [下载 v0.1.8（Windows x64）](https://github.com/Scorp1o117/plinth/releases/download/v0.1.8/Plinth_0.1.8_x64-setup.exe) · [Linux x86_64：.deb](https://github.com/Scorp1o117/plinth/releases/download/v0.1.8/Plinth_0.1.8_amd64.deb) · [Linux x86_64：AppImage](https://github.com/Scorp1o117/plinth/releases/download/v0.1.8/Plinth_0.1.8_amd64.AppImage)
 
-Windows x64 安装包 · Linux x86_64（Ubuntu 24.04+、Debian 13+；AppImage 直接运行需要 FUSE） · [发布页](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.7) · <sub>SHA-256 在发布页里</sub>
+Windows x64 安装包 · Linux x86_64（Ubuntu 24.04+、Debian 13+；AppImage 直接运行需要 FUSE） · [发布页](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.8) · <sub>SHA-256 在发布页里</sub>
 
 [主页](https://plinth.sc117.org/) · [Releases](https://github.com/Scorp1o117/plinth/releases) · [报告问题](https://github.com/Scorp1o117/plinth/issues/new/choose)
 
@@ -28,16 +28,19 @@ Windows x64 安装包 · Linux x86_64（Ubuntu 24.04+、Debian 13+；AppImage �
 
 Plinth 是一个桌面应用加命令行，同时支持 Windows 10/11 x64 与 Linux x86_64（Ubuntu 24.04+、Debian 13+）：检测你的硬件，不用先下载整个模型就能判断 Hugging Face 上的模型能不能跑，下载文件，启动推理引擎，并给所有软件一个固定的本地地址 `http://127.0.0.1:17870/v1`（兼容 OpenAI，也兼容 Anthropic Messages，Claude Code 这类工具可以直接用）。Windows 安装包按当前用户安装，不需要管理员权限；Linux 的 deb 用 `apt` 系统级安装。界面支持简体中文和英文。
 
-## 0.1.7 新增内容
+## 0.1.8 新增内容
 
-0.1.7 是五件事：引擎真正能用的显卡、你自己选并且能搬动的模型库、重新加载页面也不会丢的下载、由请求来切换模型，以及不用密钥的局域网访问。完整的发布说明（含量过的数字和限制）在 [docs/release-notes-0.1.7.md](docs/release-notes-0.1.7.md)。
+0.1.8 是六件事：围绕要管理的对象重排的桌面外壳、带显式切换的模型家族、跨镜像走签名通道的更新、引擎文件全部走镜像加签名引擎清单、作为完整模型来源的 ModelScope，以及网络检查与可管理的 `/admin`。发布说明在 [v0.1.8 发布页](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.8)。
 
-- **引擎真正能用的每一张显卡（#142）。** 一次启动现在分请求的、支持的和有效的三个集合，上下文、llama.cpp 的卸载、显存估算和适配检查都跟着有效集合走。llama.cpp 会铺到给它的每一张卡；PolyStrata 在自选集合覆盖所有合适的卡时拿到 `--layer-split auto`，真正只选一部分时用 `CUDA_VISIBLE_DEVICES` 绑定；Strata 0.1.77 的 GGUF 构建由 Plinth 直接问它接不接受 `--layer-split auto`（`--serve --layer-split bogus`，不打开模型、不启动服务，因为它的 `--help` 从不打印这个参数），答案是「有」就用 `--layer-split auto` 把选中的卡铺开并用同样的方式绑定，运行配置里写下 `"gpu"` 和 `"layer_split"`。原生 `.strata` 路线和 Basalt 仍只用一张卡；单卡启动是写明了的退路，会写清哪张卡在跑，绝不因此拒绝。双卡验收是在 llama.cpp、Strata GGUF 路线和 PolyStrata 上跑的，之后又在那里重跑了 Strata 路线，两张卡真的铺开了。
-- **自己选的模型库，还能搬（#125）。** 设置 › 存储里能看到当前模型库和所有已知根目录、添加新文件夹，并且把两种含义摆清楚：只改路径，或者搬动模型——同一个卷上直接改名，换卷时按 SHA-256 复制且硬链接仍保持为链接，失败从暂存目录整个回滚；有下载、转换、引擎安装或 MTP 任务在跑、或者还剩没下完的 `.part` 文件时会拦下搬动。
-- **重新加载也不会丢的下载（#130）。** 正在跑的下载会带着每次运行的快照回来，顶栏有「正在下载 NN%」入口；残留的半截文件只读列出。
-- **一次一个模型，由请求来切换（#240）。** `/v1` 可以点名另一个模型：先停掉正在跑的、再加载被点名的，一次只切一个；在飞的请求拿到 `409 switch_busy`，不会被杀掉。
-- **不用密钥的局域网访问与 `/admin`（#134）。** 一个开关，默认关闭，打开后私有局域网地址不需要密钥就能用 `/v1` 和 `/plinth/v1`；打开「要求密钥」回到 0.1.6 的规则。网关自带 `/admin` 管理页面。这是便利模式，不是安全功能。
-- **0.1.7 里还有：** 重新导入模型库已经持有的文件夹就是同一个模型、文件不同时可以替换（#145）；PolyStrata 的投机解码默认自动，文件自带 MTP 就走 MTP；自选或已经装好的引擎文件夹会被找到并写明原因；聊天可以附加图片和文本文件（#131）；ModelScope 放在设置里按顺序尝试（#80 第二阶段）；Linux 安装可以在应用内更新（#133）。
+- **围绕对象的外壳（#196）。** 引擎管理、部署状态和监控从原来混在一起的「工作台」分到模型、引擎和运行实例各自的页面，原有的动效语言和旧路由都保留。引擎列表是一张引擎一张紧凑卡片，分段控件只移动自己的滑块。
+- **模型家族、显式切换、MTP Auto/Off（#163）。** 同一个文件夹里的模型、分片、视觉投影器、逐层表和 MTP 草稿层是一行，各自标出角色；一行里有多个模型文件时弹出选择器并记住选择；切换模型是一个显式动作（`instance_switch`，忙时 `409 already_loading`），不用先手动停掉引擎；投机解码是 Auto（配对模型自己文件夹里的 MTP 文件，`-md … --spec-type draft-mtp`）或 Off，现在 llama.cpp 和 PolyStrata 都适用。
+- **签名更新通道、按顺序的来源、镜像安全的下载地址（#205）。** `latest.json` 旁边带一个独立的 `latest.json.minisig`；更新器在读 URL、SHA-256 或大小之前先校签名，按顺序尝试来源（镜像只能搬字节，不能改字节），签名不对就停下，记住已接受的版本，并拒绝降级、重放和过期的文档。清单结构与 0.1.5+ 兼容。发布密钥还没公布，所以 0.1.8 构建仍接受未签名清单，更新卡片会说明（见 [docs/update-channel.md](docs/update-channel.md)）。
+- **引擎的每个文件都走镜像，以及签名引擎清单（#214）。** 四套引擎的每个文件现在都走已配置的 GitHub 镜像（默认 `gh-proxy.com`，支持 `PLINTH_NO_MIRROR`），每个来源只试一次并有上限，失败时写明是哪个来源、什么原因。`engine-manifest.json`（Plinth 验证过的版本，每个文件的精确大小与 SHA-256，用 minisign 签名）在 `api.github.com` 到不了时提供校验值；内置 pin 仍然优先，镜像自己的答复仍然装不了任何东西，签名不对就停住整条链路。内置的是测试密钥、文档尚未发布，所以目前仍按原来的方式回落到 `api.github.com`（见 [docs/engine-manifest.md](docs/engine-manifest.md)）。
+- **ModelScope 成为完整的模型来源（#215）。** 不只是拿字节，还能搜索、探测和计划：接受 `modelscope:` / `modelrepo:` 地址和 `modelscope.cn` 页面，Hugging Face 能回答时仍是身份权威（只有路径、大小和 SHA-256 都对上才用 ModelScope 的文件），显式给 ModelScope 地址就把计划锁在它上面，计划里写明每个文件的来源（见 [docs/modelscope-source.md](docs/modelscope-source.md)）。
+- **网络检查（#221）与可管理的 `/admin`（#207）。** 设置 › 网络会同时探测每个模型端点、ModelScope 地址、`api.github.com`、`github.com`、配置的镜像和更新清单，每个来源一行，写明谁回答了、可以试什么，并给出一个由你确认后才生效的建议顺序（第一次启动会安静地跑同一个检查）；不会静默收窄任何东西，界面语言也不参与决定（见 [docs/network-check.md](docs/network-check.md)）。网关的 `/admin` 页面现在用管理密钥登录（服务端会话 Cookie、CSRF 令牌、按地址限流、每个动作一条审计），能改设置、列出模型和引擎，并通过桌面应用检查 / 更新 / 回滚引擎；0.1.7 的无需密钥局域网模式仍然不用登录。
+- **0.1.8 里还有：** 启动失败后不再锁住引擎选择（#144）；找到的 Basalt 构建保留自己的 CUDA DLL，Strata 桌面安装会被列出（#124）；没有逐层表的模型在 Strata 的 GGUF 路线上不再被拒绝（#165）；引擎被拦时的报错点名 Windows 策略，常见问题里写明智能应用控制没有允许列表（#172、#175）；同一个数据目录只跑一个 Plinth，第二次启动会把第一个窗口叫到前面（#179）；「默认不思考」开关真正进入启动并在保存后保留（#194、#211）；`plinth hw` 先问存储栈再问 PowerShell，`plinth net` 写明桌面程序（#208）；PolyStrata 可以用 `--kv nvfp4`，并把对话缓存交给引擎自己定大小（#216）。
+
+0.1.8 的已知限制：双卡的 Strata 启动仍可能把上下文算到模型的训练窗口之外（rope 缩放是后续工作）；`nvfp4` 只给 PolyStrata，也没有 MXFP8 缓存选项；#216 只做了代码测试、没有在真机上运行；单实例锁只在 Windows 生效，Linux 上第二次启动仍是 0.1.7 的行为；签名引擎清单和应用更新清单的发布密钥都还没公布。
 
 ## 为什么用 Plinth
 
@@ -80,25 +83,25 @@ Plinth 是一个桌面应用加命令行，同时支持 Windows 10/11 x64 与 Li
 
 ## 快速开始
 
-1. **安装。** 下载 [Plinth_0.1.7_x64-setup.exe](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_x64-setup.exe) 并运行。它装在当前用户的 `%LOCALAPPDATA%\Plinth`，不会弹管理员权限。安装包还没有 Windows 代码签名，SmartScreen 会提示：先核对发布页上的 SHA-256，再点「更多信息 → 仍要运行」。
+1. **安装。** 下载 [Plinth_0.1.8_x64-setup.exe](https://github.com/Scorp1o117/plinth/releases/download/v0.1.8/Plinth_0.1.8_x64-setup.exe) 并运行。它装在当前用户的 `%LOCALAPPDATA%\Plinth`，不会弹管理员权限。安装包还没有 Windows 代码签名，SmartScreen 会提示：先核对发布页上的 SHA-256，再点「更多信息 → 仍要运行」。
 2. **挑模型。** 打开「模型」搜索 Hugging Face，或者指着已有的模型文件夹导入。Plinth 只读文件头就会告诉你这台电脑能不能跑，再决定下不下；第一次打开时向导也会按这台电脑的档位推荐一个入门模型。
 3. **启动并接入。** 在「工作台」按启动。Plinth 会下载这张显卡对应的引擎包、校验、启动，然后给出固定地址。把这个地址填进任何软件，或者直接用下面的片段。
 
 ### 在 Linux 上（x86_64）
 
-0.1.7 的 Linux 包在固定的 `ubuntu-24.04` runner 上构建：**.deb** 面向 Debian / Ubuntu 及其衍生发行版，**AppImage** 面向其他发行版。直达下载：[`Plinth_0.1.7_amd64.deb`](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.deb) · [`Plinth_0.1.7_amd64.AppImage`](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.AppImage)。
+0.1.8 的 Linux 包在固定的 `ubuntu-24.04` runner 上构建：**.deb** 面向 Debian / Ubuntu 及其衍生发行版，**AppImage** 面向其他发行版。直达下载：[`Plinth_0.1.8_amd64.deb`](https://github.com/Scorp1o117/plinth/releases/download/v0.1.8/Plinth_0.1.8_amd64.deb) · [`Plinth_0.1.8_amd64.AppImage`](https://github.com/Scorp1o117/plinth/releases/download/v0.1.8/Plinth_0.1.8_amd64.AppImage)。
 
 ```bash
-sudo apt install ./Plinth_0.1.7_amd64.deb   # 会装上运行时依赖，包括 WebKitGTK
+sudo apt install ./Plinth_0.1.8_amd64.deb   # 会装上运行时依赖，包括 WebKitGTK
 ```
 
 ```bash
-chmod +x Plinth_0.1.7_amd64.AppImage && ./Plinth_0.1.7_amd64.AppImage
+chmod +x Plinth_0.1.8_amd64.AppImage && ./Plinth_0.1.8_amd64.AppImage
 ```
 
-两个包都要求 glibc 2.39 或更新——Ubuntu 24.04+ 或 Debian 13+；Debian 12 及更早跑不了这个构建。deb 里声明了 WebKitGTK 4.1 的运行时库（`libwebkit2gtk-4.1-0`，以及 GTK 3 与 libsoup 3），GTK 3 写成 `libgtk-3-0t64 | libgtk-3-0`，所以 Ubuntu 24.04（那里的包名是 `libgtk-3-0t64`）和老名字的发行版 `apt` 都能解析；AppImage 自带所需库，包括与显卡厂商无关的 GL/EGL 分发库 `libEGL.so.1`、`libGL.so.1`、`libGLX.so.0`、`libGLdispatch.so.0`，所以 host 没装 `libegl1` 也能启动，但在系统库版本差得远的发行版上仍可能起不来。AppImage 也把命令行放在 `usr/bin/plinth`，在应用及其子进程看到的 PATH 里排在最前，所以在它的环境里 `plinth --version` 可以直接用；deb 把同一个命令装在 `/usr/bin/plinth`。系统没有 FUSE 时 AppImage 没法直接挂载运行：用 `./Plinth_0.1.7_amd64.AppImage --appimage-extract-and-run`，或者 `--appimage-extract` 后跑 `squashfs-root/AppRun`。引擎目录带 Linux 包了（llama.cpp、Strata、PolyStrata 和 Basalt 的 CUDA 版），显卡从 `/sys/class/drm` 读。
+两个包都要求 glibc 2.39 或更新——Ubuntu 24.04+ 或 Debian 13+；Debian 12 及更早跑不了这个构建。deb 里声明了 WebKitGTK 4.1 的运行时库（`libwebkit2gtk-4.1-0`，以及 GTK 3 与 libsoup 3），GTK 3 写成 `libgtk-3-0t64 | libgtk-3-0`，所以 Ubuntu 24.04（那里的包名是 `libgtk-3-0t64`）和老名字的发行版 `apt` 都能解析；AppImage 自带所需库，包括与显卡厂商无关的 GL/EGL 分发库 `libEGL.so.1`、`libGL.so.1`、`libGLX.so.0`、`libGLdispatch.so.0`，所以 host 没装 `libegl1` 也能启动，但在系统库版本差得远的发行版上仍可能起不来。AppImage 也把命令行放在 `usr/bin/plinth`，在应用及其子进程看到的 PATH 里排在最前，所以在它的环境里 `plinth --version` 可以直接用；deb 把同一个命令装在 `/usr/bin/plinth`。系统没有 FUSE 时 AppImage 没法直接挂载运行：用 `./Plinth_0.1.8_amd64.AppImage --appimage-extract-and-run`，或者 `--appimage-extract` 后跑 `squashfs-root/AppRun`。引擎目录带 Linux 包了（llama.cpp、Strata、PolyStrata 和 Basalt 的 CUDA 版），显卡从 `/sys/class/drm` 读。
 
-已经验证过的：在 WSL2 的 Ubuntu 24.04 + RTX 4080 SUPER 上——release 构建、`plinth hw` 硬件识别、llama.cpp CUDA 冒烟（6/6）、deb 安装加桌面首屏、AppImage 解包加桌面。其他发行版和裸机 Linux 还没跑过，Strata/Basalt 在 Linux 上启动仍按「新功能」看待。这些包没有签名。从 0.1.7 起应用自己更新它们：AppImage 下载新版本、核对 `latest.json` 里的 SHA-256 和文件大小后替换自身，不需要 root；deb 安装会下载新包并显示 `sudo apt install ./Plinth_<version>_amd64.deb` 命令给你执行（Plinth 不会运行 `sudo`）。Windows 上仍以安装包为正式支持的路径。细节与限制见 [docs/linux-updates.md](docs/linux-updates.md)。
+已经验证过的：在 WSL2 的 Ubuntu 24.04 + RTX 4080 SUPER 上——release 构建、`plinth hw` 硬件识别、llama.cpp CUDA 冒烟（6/6）、deb 安装加桌面首屏、AppImage 解包加桌面。其他发行版和裸机 Linux 还没跑过，Strata/Basalt 在 Linux 上启动仍按「新功能」看待。这些包没有签名。从 0.1.7 起应用自己更新它们：AppImage 下载新版本、核对 `latest.json` 里的 SHA-256 和文件大小后替换自身，不需要 root；deb 安装会下载新包并显示 `sudo apt install ./Plinth_<version>_amd64.deb` 命令给你执行（Plinth 不会运行 `sudo`）。0.1.8 起清单也可以经镜像到达，旁边带一个独立的 `latest.json.minisig`，来源按顺序尝试；发布密钥还没公布，所以签名会被核对但还不是必需条件，清单未经签名时更新卡片会说明（见 [docs/update-channel.md](docs/update-channel.md)）。Windows 上仍以安装包为正式支持的路径。细节与限制见 [docs/linux-updates.md](docs/linux-updates.md)。
 
 ### 接入你的软件
 
@@ -131,7 +134,7 @@ curl http://127.0.0.1:17870/v1/chat/completions -H "Content-Type: application/js
 网关会把它们转成当前引擎读的字段（llama.cpp 的聊天模板）；Strata、PolyStrata 和 Basalt 在启动时决定是否思考，
 请求改不了。`GET /health` 会说明是哪种。详见 [`docs/cli-for-agents.md`](docs/cli-for-agents.md)。
 
-## 局域网访问与管理页面（0.1.7）
+## 局域网访问与管理页面（0.1.7，0.1.8 起可管理）
 
 局域网访问仍然默认关闭，现在只有一个开关，而且**默认不需要密钥**：这是负责人为 0.1.7 定的方向——在自己的局域网里管理和调用 Plinth 应该像打开一个网址一样简单。这是有意为之的便利模式，不是遗漏，应用在开关旁边会明确写出来。
 
@@ -154,7 +157,7 @@ curl http://127.0.0.1:17870/v1/chat/completions -H "Content-Type: application/js
 
 **风险，直说**：不需要密钥时，局域网里任何能打开这个地址的人都能调用接口、加载 / 切换 / 停止模型，也能在 `/admin` 里改局域网开关。只在信任的网络里用（家里、自己的办公室），不要在公共 Wi-Fi 上用。需要限制时打开“要求密钥”就回到 0.1.6 的行为；访问密钥仍然只存在操作系统的凭据库里。
 
-`/admin` 页面由网关自己提供，中英双语，无需密钥模式下打开就能用；要求密钥时会提示输入，并且只记在那个浏览器标签页里。页面显示状态（运行中的模型、端口、运行时间、连过的设备、最近的请求行）、模型列表和加载 / 切换 / 停止、局域网开关，以及只读的模型库路径、引擎和代理（这些在桌面应用里改）。页面不显示任何密钥，不能浏览文件，也不能执行命令。局域网模式**关闭**时，页面在这台电脑上可以看，但两个开关是禁用状态：这台电脑上的程序改东西仍然需要本机管理令牌，而令牌只有桌面应用有。
+`/admin` 页面由网关自己提供，中英双语，无需密钥模式下打开就能用；要求密钥时会提示输入管理密钥。0.1.8 起它是完整的管理面，不只是状态页（[#207](https://github.com/Scorp1o117/plinth/pull/207)）：登录会把管理密钥换成服务端会话 Cookie（HttpOnly、SameSite=Strict、HTTPS 下 Secure）和 CSRF 令牌，密钥本身从不进浏览器；按地址限流，5 分钟内错 5 次就锁定；每个动作追加一条审计（时间、动作、模型、客户端地址、调用方是怎么被放行的）。页面显示状态（运行中的模型、端口、运行时间、连过的设备、每张卡的显存、上下文占用、prefill/decode 速度、最近请求与审计日志）、模型列表和切换 / 停止动作，能改应用也管的设置（模型库文件夹、新加载的默认引擎、代理、来源顺序与地址、GitHub 镜像、局域网开关与端口、更新模式与地址，以及只写不读的密钥，由网关逐项校验、读出时脱敏），并列出已装的引擎构建，可检查 / 更新 / 回滚。页面不显示任何密钥，不能浏览文件，也不能执行命令。局域网模式**关闭**时，页面在这台电脑上可以看，但要等到有能写设置的程序的会话才能用：这台电脑上的程序改东西仍然需要本机管理令牌，而令牌只有桌面应用有。
 
 ## 推理引擎
 
@@ -241,10 +244,12 @@ cargo build -p plinth-desktop --features custom-protocol # 带界面的调试版
 ## 系统要求与现阶段说明
 
 - **Windows 10/11 x64 与 Ubuntu 24.04 x86_64 是经测试的平台；其他发行版和裸机 Linux 还没跑过**，没有 macOS 构建。Linux 要求 glibc 2.39 或更新（Ubuntu 24.04+、Debian 13+；Debian 12 及更早跑不了这个构建）。推荐 NVIDIA CUDA 显卡；AMD、Intel 和只用 CPU 的机器通过 llama.cpp 和各引擎自己的包运行。
-- **安装包没有代码签名。** 第一次运行时 SmartScreen 会提示，请先核对 SHA-256 再继续。Linux 包同样没有签名。应用自更新在 Windows 上另有一套签名；Linux 包没有签名，应用内更新靠 `latest.json` 经 HTTPS 提供的 SHA-256 加 GitHub 发布资源地址来校验（见 [docs/linux-updates.md](docs/linux-updates.md)）。引擎更新会装 Plinth 有校验值的构建（内置在 Plinth 里，或由 GitHub 官方接口发布）；你导入的其他版本或自行构建的引擎同样能启动，只校核来源与完整性，不兼容时展示引擎自己的报错。
+- **安装包没有代码签名。** 第一次运行时 SmartScreen 会提示，请先核对 SHA-256 再继续。Linux 包同样没有签名。Windows 上的应用更新另有一套更新包签名；从 0.1.7 起 Linux 安装也能在应用内更新——AppImage 核对 `latest.json` 里的 SHA-256 和大小后替换自身，deb 只下载新包并给出 `sudo apt install` 命令（Plinth 不会运行 `sudo`）。从 0.1.8 起更新清单还会用独立的 `latest.json.minisig` 核对，并且可以来自镜像，但发布密钥还没公布，所以未签名的清单仍会被接受，更新卡片会说明。引擎更新会装 Plinth 有校验值的构建（内置在 Plinth 里、由签名引擎清单提供，或由 GitHub 官方接口发布），而且引擎的每个文件现在都走已配置的 GitHub 镜像；你导入的其他版本或自行构建的引擎同样能启动，只校核来源与完整性，不兼容时展示引擎自己的报错。签名引擎清单尚未发布、内置的是测试密钥，所以镜像无法为一个文件担保时，引擎更新仍回落到 `api.github.com`。
 - **引擎按需下载，不随安装包分发。** 三套专用引擎只在一个模型家族、一台电脑上真跑过；其他模型会先警告，由引擎决定。Basalt 上的 GGUF 要先转换（约 37 GB，你确认后才会开始，比原生包慢），Strata 目前的一次转换约 25 GB、约 60 分钟。
 - **PolyStrata 会把约 11.5 GB 的逐层表映射进内存。** 空闲内存比验证时少时它会从磁盘分页，加载会变慢；Plinth 只提示不拦启动。
-- **双卡的 Strata 启动可能把上下文算到模型的训练窗口之外。** 验证用的 Qwen4-35B-A3B GGUF 自己声明 1,048,576 token，Plinth 也只封顶到这里，而 Strata 在不传 rope 缩放时把 262144 当作训练窗口，所以两张卡算出的 `--max-context 563456` 会让引擎警告；把上下文收进训练窗口，或者传 `--rope-scaling yarn --rope-scale 2.15`，是 Strata 的后续工作，0.1.7 还没做。
+- **双卡的 Strata 启动可能把上下文算到模型的训练窗口之外。** 验证用的 Qwen4-35B-A3B GGUF 自己声明 1,048,576 token，Plinth 也只封顶到这里，而 Strata 在不传 rope 缩放时把 262144 当作训练窗口，所以两张卡算出的 `--max-context 563456` 会让引擎警告；把上下文收进训练窗口，或者传 `--rope-scaling yarn --rope-scale 2.15`，是 Strata 的后续工作，0.1.8 还没做。
+- **`nvfp4` 对话缓存只给 PolyStrata，也没有 MXFP8 缓存选项。** 缓存列表现在是 `f16`、`q8_0`、`q4_0` 和 `nvfp4`；计划会按名字拒绝 Strata 和 llama.cpp 用 `nvfp4`，而且能不能用由有这种格式的引擎结合模型和显卡决定。`nvfp4`（#216）只做了代码测试、没在真机上运行，0.1.8 也不提供 MXFP8 缓存。
+- **单实例锁只在 Windows 生效。** Windows 上第二次启动会把第一个窗口叫到前面，而不是在 17870 端口上报错；Linux 上第二次启动仍是 0.1.7 的行为。
 - **估算就是估算。** 显存、加载进度和非实时速度都是从这台电脑和文件头算出来的，界面上会标明。下载暂不支持限速。
 
 ## 常见问题
@@ -256,7 +261,7 @@ Plinth 的引擎都是未签名的构建，而 Windows 的安全策略会拒绝�
 ## 隐私与安全
 
 - **零遥测。** 没有埋点、没有账号、没有崩溃上报。Plinth 只为模型访问 Hugging Face、为更新访问 GitHub，其余不连。
-- **远程访问默认关闭。** 打开后通过局域网明文 HTTP 提供服务。0.1.7 默认对私有局域网地址**不需要密钥**（就是上面的便利模式）；打开“要求密钥”就回到 0.1.6 的访问密钥 + 管理密钥。两种方式都只接受私有来源地址，改东西的请求都会检查 `Host`/`Origin`。跨不可信网络仍然建议用 VPN 或其他加密链路。远程自动加载仍然单独默认关闭。
+- **远程访问默认关闭。** 打开后通过局域网明文 HTTP 提供服务。0.1.7 带来的便利模式 0.1.8 继续保留：私有局域网地址**默认不需要密钥**（就是上面的便利模式）；打开“要求密钥”就回到 0.1.6 的访问密钥 + 管理密钥。两种方式都只接受私有来源地址，改东西的请求都会检查 `Host`/`Origin`。跨不可信网络仍然建议用 VPN 或其他加密链路。远程自动加载仍然单独默认关闭。
 - **密钥只留在操作系统的凭据库里，不写进设置文件。** Windows 上 Hugging Face Token 和网关密钥存在 Windows 凭据管理器；Linux 上存在数据目录下只有当前用户可读的文件里（0600，目录 0700）。旧版本留下的明文值在两个平台都会迁移并清除。
 - **反馈先给你看预览。** 诊断包会按你的密钥和用户文件夹脱敏，引擎原始日志默认不附带，你确认之后才会打开浏览器。
 
