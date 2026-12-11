@@ -15,7 +15,7 @@ use plinth_engines::{
     host::EngineHost,
     llama_cpp::{catalog as lcat, LlamaCppAdapter},
     supervisor::{EngineEvent, InstanceState, StartOptions},
-    update::SmokeStep, Backend, BuildRef, EngineId, FoundBuild, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, MmprojChoice, ModelFiles, PresetId, Tuning,
+    update::SmokeStep, Backend, BuildRef, ConversationCache, EngineId, FoundBuild, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, MmprojChoice, ModelFiles, PresetId, Tuning,
 };
 use plinth_core::msg::{Code, Coded};
 use serde_json::{json, Value};
@@ -320,12 +320,19 @@ fn tuning_from(preset: &Value) -> Tuning {
     t.parallel = n("parallel");
     t.ram_keep_gib = n("ram_keep_gib");
     t.prefill = n("prefill");
-    // 0 is a real value for these three (leave nothing free / no worker pool / cache off), so only an absent or empty control
-    // is Plinth's default; the screen sends '' for an empty box.
+    // 0 is a real value for these two (leave nothing free / no worker pool), so only an absent or empty control is Plinth's default;
+    // the screen sends '' for an empty box.
     let zero = |k: &str| preset.get(k).and_then(|v| v.as_u64()).and_then(|x| u32::try_from(x).ok());
     t.vram_reserve_mib = zero("vram_reserve_mib");
     t.pool_workers = zero("pool_workers");
-    t.conversation_cache_mib = zero("conversation_cache_mib");
+    // the conversation cache: a number of MiB (0 is off), or `auto` for the engine to size it from the free RAM itself. The field
+    // is a text box so `auto` can be shown as itself; a box holding a number still means that number. Empty is Plinth's default.
+    t.conversation_cache_mib = match preset.get("conversation_cache_mib") {
+        Some(Value::Number(n)) => n.as_u64().and_then(|x| u32::try_from(x).ok()).map(ConversationCache::Mib),
+        Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("auto") => Some(ConversationCache::Auto),
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().parse::<u32>().ok().map(ConversationCache::Mib),
+        _ => None,
+    };
     // speculative decoding (issue #135): PolyStrata's own words only. An empty control is Plinth's default, which is auto (the
     // engine uses the model's MTP when it has one); "off" is a real choice and is passed on as such, so only an explicit off
     // makes a start without a drafter
@@ -1007,8 +1014,13 @@ mod tests {
         let (_, o) = preset_from(&json!({"vram_reserve_mib": 0, "conversation_cache_mib": 4096, "pool_workers": 0, "prefill": 512, "ram_keep_gib": 3}));
         assert_eq!(
             (o.tuning.vram_reserve_mib, o.tuning.conversation_cache_mib, o.tuning.pool_workers, o.tuning.prefill, o.tuning.ram_keep_gib),
-            (Some(0), Some(4096), Some(0), Some(512), Some(3))
+            (Some(0), Some(ConversationCache::Mib(4096)), Some(0), Some(512), Some(3))
         );
+        // the conversation cache also takes `auto`, saved by hand or typed into the text box, and a box holding a number still
+        // means that number (the field is text so that `auto` renders as itself)
+        assert_eq!(preset_from(&json!({"conversation_cache_mib": "auto"})).1.tuning.conversation_cache_mib, Some(ConversationCache::Auto));
+        assert_eq!(preset_from(&json!({"conversation_cache_mib": "2048"})).1.tuning.conversation_cache_mib, Some(ConversationCache::Mib(2048)));
+        assert_eq!(preset_from(&json!({"conversation_cache_mib": ""})).1.tuning.conversation_cache_mib, None);
         // the projector's own choice is a switch of its own: on, off, or nothing at all (never "off because it is empty")
         let (_, o) = preset_from(&json!({"projector_on_cpu": "on"}));
         assert_eq!(o.tuning.projector_on_cpu, Some(true));

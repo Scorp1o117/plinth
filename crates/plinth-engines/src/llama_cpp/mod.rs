@@ -183,6 +183,10 @@ impl EngineAdapter for LlamaCppAdapter {
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
         // extra arguments are one argv list after Plinth's own; what this engine does not take stops the plan here, before any build is picked
         check_extra_args_for(EngineId::LlamaCpp, false, &opts.extra_args).map_err(Error::Unsupported)?;
+        // a conversation-memory format llama.cpp has no `--cache-type-k/-v` for (`nvfp4` is PolyStrata's) is refused here, in one sentence
+        if let Some(c) = opts.tuning.cache_type {
+            c.check_for(EngineId::LlamaCpp).map_err(Error::Unsupported)?;
+        }
         let installed = self.installed();
         let build = match &opts.build {
             Some(want) => installed.into_iter().find(|b| &b.build == want),

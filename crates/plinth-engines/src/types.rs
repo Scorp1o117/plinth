@@ -490,6 +490,10 @@ pub struct LaunchOptions {
 
 /// The precision of the conversation memory (the KV cache). llama.cpp takes it as `--cache-type-k/v`, the Strata engines as
 /// `--kv` (`f16` is `fp16`, `q8_0` is `int8`).
+///
+/// `nvfp4` is PolyStrata's own format (`--kv nvfp4`, also spelled `fp4`): the unrotated NVFP4-G16 cache of Qwen4, E2M1 nibbles
+/// with one UE4M3 scale per 16 values, which the engine keeps natively. The engine accepts it only for a Qwen4 model on an NVIDIA
+/// CUDA SM80+ card and refuses everything else at load with its own message; Plinth makes no such decision itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CacheType {
     #[serde(rename = "f16")]
@@ -498,6 +502,8 @@ pub enum CacheType {
     Q8_0,
     #[serde(rename = "q4_0")]
     Q4_0,
+    #[serde(rename = "nvfp4")]
+    Nvfp4,
 }
 
 impl CacheType {
@@ -506,15 +512,19 @@ impl CacheType {
             CacheType::F16 => "f16",
             CacheType::Q8_0 => "q8_0",
             CacheType::Q4_0 => "q4_0",
+            CacheType::Nvfp4 => "nvfp4",
         }
     }
 
-    /// Bytes per cached element (the same figures the hub estimator uses).
+    /// Bytes per cached element (the same figures the hub estimator uses). `nvfp4` is 0.5625: half a byte per element for the
+    /// E2M1 nibbles plus one byte of UE4M3 scale per 16 values (`kv_nvfp4_bytes_per_head` of the engine: `head_dim / 2 +
+    /// head_dim / 16`, i.e. 144 bytes for a 256-wide head, for K and for V).
     pub fn bytes_per_element(self) -> f64 {
         match self {
             CacheType::F16 => 2.0,
             CacheType::Q8_0 => 34.0 / 32.0,
             CacheType::Q4_0 => 18.0 / 32.0,
+            CacheType::Nvfp4 => 9.0 / 16.0,
         }
     }
 
@@ -524,6 +534,23 @@ impl CacheType {
             CacheType::F16 => "fp16",
             CacheType::Q8_0 => "int8",
             CacheType::Q4_0 => "q4_0",
+            CacheType::Nvfp4 => "nvfp4",
+        }
+    }
+
+    /// Whether this engine has this format at all. `nvfp4` is PolyStrata's: its engine decides for itself whether the model and
+    /// the card can take it (Qwen4 on an NVIDIA CUDA SM80+ GPU) and says so clearly at load. The other engines' argument lines
+    /// have no such format, so a saved profile that asks for it is refused in the plan, with a sentence that names the format
+    /// rather than a launch that fails later.
+    pub fn check_for(self, engine: EngineId) -> std::result::Result<(), String> {
+        match (self, engine) {
+            (CacheType::Nvfp4, EngineId::Polystrata) => Ok(()),
+            (CacheType::Nvfp4, _) => Err(format!(
+                "{} has no nvfp4 conversation memory: `nvfp4` is PolyStrata's own cache format (its `--kv nvfp4`, Qwen4 on an NVIDIA CUDA SM80+ GPU, which the engine checks itself). Choose f16, q8_0 or q4_0 for {}.",
+                engine.label(),
+                engine.label()
+            )),
+            _ => Ok(()),
         }
     }
 }
@@ -535,8 +562,93 @@ impl FromStr for CacheType {
             "f16" | "fp16" => Ok(CacheType::F16),
             "q8_0" | "int8" => Ok(CacheType::Q8_0),
             "q4_0" => Ok(CacheType::Q4_0),
-            other => Err(format!("unknown cache type {other:?}; use f16, q8_0 or q4_0")),
+            "nvfp4" | "fp4" => Ok(CacheType::Nvfp4),
+            other => Err(format!("unknown cache type {other:?}; use f16, q8_0, q4_0 or nvfp4 (PolyStrata only)")),
         }
+    }
+}
+
+/// The conversation cache (`--conversation-cache-mib` of the Strata engines): a number of MiB, or the engine's own `auto`.
+///
+/// PolyStrata sizes the cache itself when the flag is absent: 40 % of the RAM that is still free once the model is loaded, above
+/// `--conversation-cache-min-free-mib`, at most 8192 MiB in steps of 256, and off when less than 1024 MiB would be left. `auto`
+/// asks for exactly that explicitly. `0` turns the cache off; a saved `0` (the Strata default, as the verified run passed it) still
+/// does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConversationCache {
+    /// The engine sizes it (`--conversation-cache-mib auto`).
+    Auto,
+    /// A fixed number of MiB; `0` is off.
+    Mib(u32),
+}
+
+impl ConversationCache {
+    /// The word the flag takes: `auto`, or the number.
+    pub fn word(self) -> String {
+        match self {
+            ConversationCache::Auto => "auto".to_string(),
+            ConversationCache::Mib(n) => n.to_string(),
+        }
+    }
+
+    /// The MiB figure, when this is one (`None` for `auto`).
+    pub fn mib(self) -> Option<u32> {
+        match self {
+            ConversationCache::Auto => None,
+            ConversationCache::Mib(n) => Some(n),
+        }
+    }
+}
+
+impl Serialize for ConversationCache {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            ConversationCache::Auto => s.serialize_str("auto"),
+            ConversationCache::Mib(n) => s.serialize_u32(*n),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ConversationCache {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error;
+        struct Word;
+        impl serde::de::Visitor<'_> for Word {
+            type Value = ConversationCache;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a number of MiB or \"auto\"")
+            }
+            fn visit_u64<E: Error>(self, n: u64) -> std::result::Result<Self::Value, E> {
+                u32::try_from(n).map(ConversationCache::Mib).map_err(|_| E::invalid_value(serde::de::Unexpected::Unsigned(n), &self))
+            }
+            fn visit_i64<E: Error>(self, n: i64) -> std::result::Result<Self::Value, E> {
+                u32::try_from(n).map(ConversationCache::Mib).map_err(|_| E::invalid_value(serde::de::Unexpected::Signed(n), &self))
+            }
+            fn visit_str<E: Error>(self, s: &str) -> std::result::Result<Self::Value, E> {
+                let word = s.trim();
+                // an empty control is Plinth's default, never a value: it leaves the field unset
+                if word.is_empty() {
+                    return Err(E::invalid_value(serde::de::Unexpected::Str(s), &self));
+                }
+                if word.eq_ignore_ascii_case("auto") {
+                    return Ok(ConversationCache::Auto);
+                }
+                word.parse::<u32>().map(ConversationCache::Mib).map_err(|_| E::invalid_value(serde::de::Unexpected::Str(s), &self))
+            }
+        }
+        // a saved profile may hold a number (the number field) or the word `auto`
+        d.deserialize_any(Word)
+    }
+}
+
+impl FromStr for ConversationCache {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        let word = s.trim();
+        if word.eq_ignore_ascii_case("auto") {
+            return Ok(ConversationCache::Auto);
+        }
+        word.parse::<u32>().map(ConversationCache::Mib).map_err(|_| format!("conversation cache {word:?}: use a number of MiB or auto"))
     }
 }
 
@@ -603,7 +715,8 @@ impl FromStr for Drafting {
 /// Which fields an engine takes is [`Tuning::supported`]; a field the engine has no option for is ignored with a plan warning.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tuning {
-    /// Precision of the conversation memory (llama.cpp `--cache-type-k/v`, Strata and PolyStrata `--kv`).
+    /// Precision of the conversation memory (llama.cpp `--cache-type-k/v`, Strata and PolyStrata `--kv`). PolyStrata's own `nvfp4`
+    /// is offered for PolyStrata only: [`CacheType::check_for`] refuses it for the other engines in the plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_type: Option<CacheType>,
     /// Flash Attention on or off (llama.cpp `-fa`). Unset leaves it to llama.cpp (auto).
@@ -630,9 +743,11 @@ pub struct Tuning {
     /// Strata GGUF route `--prefill`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill: Option<u32>,
-    /// MiB of RAM for the conversation cache (`--conversation-cache-mib`, Strata GGUF route and PolyStrata).
+    /// MiB of RAM for the conversation cache (`--conversation-cache-mib`, Strata GGUF route and PolyStrata): a number, or `auto`
+    /// for the engine to size it from the free RAM itself. Unset leaves the flag out for PolyStrata, which then sizes the cache
+    /// itself (its own default); Strata keeps the verified `0` instead (its control server has no `auto` proven for it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversation_cache_mib: Option<u32>,
+    pub conversation_cache_mib: Option<ConversationCache>,
     /// Keep the vision projector in system memory (llama.cpp `--no-mmproj-offload`), on its own: the model's own layers may still
     /// go to the card (`-ngl`), so this is a different choice from [`LaunchOptions::force_cpu`]. Unset leaves it to Plinth's own
     /// rule: a launch that has to stay on the processor keeps the projector there too, and every other launch lets the projector
@@ -758,7 +873,7 @@ impl Tuning {
 
     /// The rules a saved profile's tuning must meet; the message names the field.
     pub fn validate(&self) -> std::result::Result<(), String> {
-        let ranges: [(&str, Option<u32>, u32, u32); 8] = [
+        let ranges: [(&str, Option<u32>, u32, u32); 7] = [
             ("batch", self.batch, 1, 65_536),
             ("threads", self.threads, 1, 1024),
             ("parallel", self.parallel, 1, 64),
@@ -766,13 +881,17 @@ impl Tuning {
             ("vram_reserve_mib", self.vram_reserve_mib, 0, 1_048_576),
             ("pool_workers", self.pool_workers, 0, 1024),
             ("prefill", self.prefill, 1, 1_048_576),
-            ("conversation_cache_mib", self.conversation_cache_mib, 0, 1_048_576),
         ];
         for (name, value, lo, hi) in ranges {
             if let Some(n) = value {
                 if n < lo || n > hi {
                     return Err(format!("{name} must be between {lo} and {hi}"));
                 }
+            }
+        }
+        if let Some(n) = self.conversation_cache_mib.and_then(ConversationCache::mib) {
+            if n > 1_048_576 {
+                return Err("conversation_cache_mib must be between 0 and 1048576, or auto".into());
             }
         }
         Ok(())
@@ -1202,7 +1321,9 @@ pub mod extra_args {
         "--model", "--pack", "--native", "--native-dense-gguf", "--ple-gguf", "--expert-profile", "--max-ctx",
         "--max-context", "--device", "--gpu", "--kv", "--vram-reserve", "--vram-reserve-mib", "--vision",
     ];
-    /// The flags the PolyStrata engine program itself takes (`polystrata::engine_args`).
+    /// The flags the PolyStrata engine program itself takes (`polystrata::engine_args`). `--kv` and `--conversation-cache-mib`
+    /// are **not** here: a person may name either in their extra arguments, and it then wins over Plinth's own value (Plinth
+    /// writes no second copy, and their word is what the estimate uses too).
     const POLYSTRATA_OWNED: &[&str] = &["--model", "--max-context", "--max-ctx", "--device", "--gpu"];
 
     /// `flag` in `owned`'s sense: an `--flag=value` element counts as the flag.
@@ -1333,8 +1454,29 @@ mod tests {
         t.merge_from(&Tuning::default());
         assert_eq!(t, Tuning { cache_type: Some(CacheType::Q8_0), ..saved });
         // and every field can be replaced
-        t.merge_from(&Tuning { flash_attn: Some(false), batch: Some(1024), threads: Some(6), parallel: Some(2), ram_keep_gib: Some(3), vram_reserve_mib: Some(0), pool_workers: Some(1), prefill: Some(512), conversation_cache_mib: Some(2048), ..Default::default() });
-        assert_eq!((t.flash_attn, t.batch, t.threads, t.parallel, t.ram_keep_gib, t.vram_reserve_mib, t.pool_workers, t.prefill, t.conversation_cache_mib), (Some(false), Some(1024), Some(6), Some(2), Some(3), Some(0), Some(1), Some(512), Some(2048)));
+        t.merge_from(&Tuning { flash_attn: Some(false), batch: Some(1024), threads: Some(6), parallel: Some(2), ram_keep_gib: Some(3), vram_reserve_mib: Some(0), pool_workers: Some(1), prefill: Some(512), conversation_cache_mib: Some(ConversationCache::Mib(2048)), ..Default::default() });
+        assert_eq!((t.flash_attn, t.batch, t.threads, t.parallel, t.ram_keep_gib, t.vram_reserve_mib, t.pool_workers, t.prefill, t.conversation_cache_mib), (Some(false), Some(1024), Some(6), Some(2), Some(3), Some(0), Some(1), Some(512), Some(ConversationCache::Mib(2048))));
+    }
+
+    #[test]
+    fn the_conversation_cache_takes_a_number_of_mib_or_auto() {
+        let n: ConversationCache = serde_json::from_str("2048").unwrap();
+        assert_eq!(n, ConversationCache::Mib(2048));
+        assert_eq!(serde_json::to_string(&n).unwrap(), "2048");
+        let a: ConversationCache = serde_json::from_str("\"auto\"").unwrap();
+        assert_eq!(a, ConversationCache::Auto);
+        assert_eq!(serde_json::to_string(&a).unwrap(), "\"auto\"");
+        assert_eq!((ConversationCache::Auto.word(), ConversationCache::Mib(0).word()), ("auto".to_string(), "0".to_string()));
+        // a saved profile's tuning holds either, and the number it was given is the number it keeps
+        let t: Tuning = serde_json::from_str(r#"{"conversation_cache_mib": "auto"}"#).unwrap();
+        assert_eq!(t.conversation_cache_mib, Some(ConversationCache::Auto));
+        let t: Tuning = serde_json::from_str(r#"{"conversation_cache_mib": 4096}"#).unwrap();
+        assert_eq!(t.conversation_cache_mib, Some(ConversationCache::Mib(4096)));
+        assert_eq!(serde_json::to_string(&t).unwrap(), r#"{"conversation_cache_mib":4096}"#);
+        // a word that is neither a number nor auto is refused, never read as 0 (which would turn the cache off)
+        assert!("lots".parse::<ConversationCache>().is_err());
+        assert_eq!("AUTO".parse::<ConversationCache>().unwrap(), ConversationCache::Auto);
+        assert!(Tuning { conversation_cache_mib: Some(ConversationCache::Mib(2_000_000)), ..Default::default() }.validate().is_err());
     }
 
     #[test]

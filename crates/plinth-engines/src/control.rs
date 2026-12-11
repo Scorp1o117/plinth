@@ -423,17 +423,21 @@ pub fn os_ram_reserve_bytes(total_ram_bytes: u64) -> u64 {
 /// missing setting is never a fixed number from a past test run: the default is worked out from this PC.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EngineTuning {
-    /// The `--kv` word (`int8` for Strata, `fp16` for PolyStrata when nothing is set).
-    pub kv: &'static str,
-    /// Bytes per cached element for that word, the input of the context arithmetic.
+    /// The `--kv` word Plinth passes (`int8` for Strata, `fp16` for PolyStrata when nothing is set), or `None` when the person's
+    /// own extra arguments already name `--kv`: theirs is on the command line, last, and Plinth writes no second copy.
+    pub kv: Option<&'static str>,
+    /// Bytes per cached element of the **effective** format (the person's own `--kv` word included), the input of the context
+    /// arithmetic and of the fit estimate.
     pub kv_bytes: f64,
     /// `--threads` (PolyStrata): all physical cores unless set.
     pub threads: u32,
     /// `--vram-reserve` / `--vram-reserve-mib`.
     pub vram_reserve_mib: u32,
-    /// `--conversation-cache-mib`: 0 keeps the conversation cache off, as the verified run passed it. The engine can size the
-    /// cache itself when the flag is absent, but nothing documents that for this build on Windows, so Plinth keeps it off.
-    pub conversation_cache_mib: u32,
+    /// `--conversation-cache-mib`: `None` writes no flag at all (PolyStrata's own default, which sizes the cache from the RAM
+    /// left once the model is loaded, or the person's own flag in their extra arguments, which is the one that runs). Strata
+    /// keeps the verified `Some(ConversationCache::Mib(0))`: neither omitting the flag nor `auto` is proven for its control
+    /// server, so Plinth keeps its conversation cache off exactly as before.
+    pub conversation_cache: Option<ConversationCache>,
     /// `--ram-keep-gib` (Strata GGUF route): the loose share of the free RAM that still leaves the OS its room.
     pub ram_keep_gib: u32,
     /// `--pool-workers` and `--prefill` (Strata GGUF route), the verified values unless set.
@@ -442,23 +446,38 @@ pub struct EngineTuning {
 }
 
 impl EngineTuning {
-    /// The values for one engine. `strata_native` is only needed to say what "Plinth's default" is for the cache type; the
-    /// Strata engines take `--kv fp16|int8`, llama.cpp and Basalt take their own numbers and never call this.
+    /// The values for one engine: its own default `--kv` word and its own conversation-cache default (PolyStrata writes no
+    /// `--conversation-cache-mib` at all when nothing is set, Strata keeps the verified `0`). llama.cpp and Basalt take their own
+    /// numbers and never call this.
     pub fn for_engine(engine: EngineId, opts: &LaunchOptions, hw: &HardwareFacts) -> EngineTuning {
-        let default_kv = if engine == EngineId::Polystrata { "fp16" } else { "int8" };
-        Self::of(opts, hw, default_kv)
+        Self::of(engine, opts, hw, default_kv(engine))
     }
 
-    /// [`EngineTuning::for_engine`] with the engine's own default cache word.
-    pub fn of(opts: &LaunchOptions, hw: &HardwareFacts, default_kv: &'static str) -> EngineTuning {
+    /// [`EngineTuning::for_engine`] with a cache word of the caller's choosing as the fallback.
+    pub fn of(engine: EngineId, opts: &LaunchOptions, hw: &HardwareFacts, fallback_kv: &'static str) -> EngineTuning {
         let t = &opts.tuning;
-        let kv = t.cache_type.map_or(default_kv, |c| c.strata_word());
+        // The person's own arguments come last on the command line and are the effective ones: a `--kv` of theirs is not written a
+        // second time, and its word is what the context arithmetic and the estimate are made with. The same goes for the
+        // conversation cache below. Nothing else is overridden this way.
+        let kv = if extra_flag_word(&opts.extra_args, "--kv").is_some() { None } else { Some(t.cache_type.map_or(fallback_kv, |c| c.strata_word())) };
+        let conversation_cache = if extra_flag_word(&opts.extra_args, "--conversation-cache-mib").is_some() {
+            None
+        } else {
+            match engine {
+                // PolyStrata sizes the conversation cache itself when the flag is absent (that is its own default, and the fix for
+                // a start that had it turned off): only a value the person set is passed.
+                EngineId::Polystrata => t.conversation_cache_mib,
+                // Strata keeps the verified `0`: its control server has no `auto` proven for it, and nothing documents what an absent
+                // flag does there, so omission is not used in its place.
+                _ => Some(t.conversation_cache_mib.unwrap_or(ConversationCache::Mib(0))),
+            }
+        };
         EngineTuning {
             kv,
-            kv_bytes: kv_word_bytes(kv),
+            kv_bytes: kv_word_bytes(effective_kv_word(engine, opts)),
             threads: t.threads.filter(|n| *n > 0).unwrap_or_else(crate::hardware::physical_cores),
             vram_reserve_mib: t.vram_reserve_mib.unwrap_or(DEFAULT_VRAM_RESERVE_MIB),
-            conversation_cache_mib: t.conversation_cache_mib.unwrap_or(0),
+            conversation_cache,
             ram_keep_gib: t.ram_keep_gib.map_or_else(|| ram_keep_gib(hw), |n| n),
             pool_workers: t.pool_workers.unwrap_or(0),
             prefill: t.prefill.unwrap_or(256),
@@ -469,6 +488,41 @@ impl EngineTuning {
     pub fn kv_word(opts: &LaunchOptions, default: &'static str) -> &'static str {
         opts.tuning.cache_type.map_or(default, |c| c.strata_word())
     }
+}
+
+/// The Strata or PolyStrata engine's own `--kv` word when nothing is set (Strata passes `int8`, PolyStrata `fp16`).
+fn default_kv(engine: EngineId) -> &'static str {
+    if engine == EngineId::Polystrata { "fp16" } else { "int8" }
+}
+
+/// The `--kv` word a Strata-family launch really uses: the person's own extra argument (last on the command line, so it is the one
+/// that runs), else the cache type, else the engine's own default. The context arithmetic is sized with it, and fit reads the same
+/// word so a `--kv nvfp4` in the person's arguments is not estimated as f16.
+pub fn effective_kv_word<'a>(engine: EngineId, opts: &'a LaunchOptions) -> &'a str {
+    extra_flag_word(&opts.extra_args, "--kv").unwrap_or_else(|| opts.tuning.cache_type.map_or(default_kv(engine), |c| c.strata_word()))
+}
+
+/// The value `flag` has in a person's own extra arguments, read the way the engine's own parser reads it: `--flag value`, or
+/// `--flag=value`, with the last one given being the one that counts. `None` when their list does not name it (or names it with no
+/// value at all, which the engine would refuse by itself).
+pub fn extra_flag_word<'a>(extra: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut out = None;
+    let mut i = 0;
+    while i < extra.len() {
+        let arg = extra[i].as_str();
+        match arg.split_once('=') {
+            Some((name, value)) if name == flag => out = Some(value),
+            _ if arg == flag => {
+                if let Some(value) = extra.get(i + 1) {
+                    out = Some(value.as_str());
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
 }
 
 /// `--ram-keep-gib` when nothing is set: the free RAM less the room the OS keeps, in whole GiB, never below
@@ -484,12 +538,15 @@ pub fn ram_keep_gib(hw: &HardwareFacts) -> u32 {
     }
 }
 
-/// Bytes per cached element for a `--kv` word (the KV estimate's input).
+/// Bytes per cached element for a `--kv` word (the KV estimate's input). The words whose size is known are listed; any other word
+/// keeps the f16 figure, which never makes a start look smaller than it is.
 pub fn kv_word_bytes(word: &str) -> f64 {
     match word {
         "fp16" => CacheType::F16.bytes_per_element(),
-        "int8" => CacheType::Q8_0.bytes_per_element(),
+        "int8" | "q8_0" => CacheType::Q8_0.bytes_per_element(),
         "q4_0" => CacheType::Q4_0.bytes_per_element(),
+        // `kv_nvfp4_bytes_per_head`: head_dim/2 E2M1 bytes plus head_dim/16 UE4M3 scales, 0.5625 bytes per element per plane
+        "nvfp4" | "fp4" => CacheType::Nvfp4.bytes_per_element(),
         _ => CacheType::F16.bytes_per_element(),
     }
 }
@@ -848,7 +905,7 @@ mod tests {
     }
 
     fn tuning() -> EngineTuning {
-        EngineTuning { kv: "int8", kv_bytes: kv_word_bytes("int8"), threads: 8, vram_reserve_mib: DEFAULT_VRAM_RESERVE_MIB, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 }
+        EngineTuning { kv: Some("int8"), kv_bytes: kv_word_bytes("int8"), threads: 8, vram_reserve_mib: DEFAULT_VRAM_RESERVE_MIB, conversation_cache: Some(ConversationCache::Mib(0)), ram_keep_gib: 8, pool_workers: 0, prefill: 256 }
     }
 
     /// The context is `--max-ctx` for the whole engine, so it is sized from the video memory the launch will really have: one card
@@ -893,9 +950,9 @@ mod tests {
         assert_eq!(engine_context(PresetId::Balanced, &o, &long, &card(Some(14_000), 20), &tuning(), Some(GpuVendor::Nvidia)), 2_048);
         // a q8_0 cache holds more tokens than f16 for the same video memory
         let mut q8 = tuning();
-        q8.kv = "int8";
+        q8.kv = Some("int8");
         let mut f16 = tuning();
-        f16.kv = "fp16";
+        f16.kv = Some("fp16");
         f16.kv_bytes = 2.0;
         let tight = card(Some(2_000), 20);
         assert!(engine_context(PresetId::Balanced, &o, &model, &tight, &q8, Some(GpuVendor::Nvidia)) >= engine_context(PresetId::Balanced, &o, &model, &tight, &f16, Some(GpuVendor::Nvidia)));
@@ -906,20 +963,31 @@ mod tests {
         // the reserve, the RAM kept and the threads a person can set; empty is Plinth's default
         let hw = card(Some(14_000), 14);
         let t = EngineTuning::for_engine(EngineId::Strata, &LaunchOptions::default(), &hw);
-        assert_eq!((t.vram_reserve_mib, t.conversation_cache_mib, t.pool_workers, t.prefill), (512, 0, 0, 256));
+        assert_eq!((t.vram_reserve_mib, t.conversation_cache, t.pool_workers, t.prefill), (512, Some(ConversationCache::Mib(0)), 0, 256));
         assert_eq!(t.threads, crate::hardware::physical_cores());
         // 32 GB installed, 14 GB free: the OS keeps 4.8 GiB, so 9 GiB of the model may stay
         assert_eq!(t.ram_keep_gib, 9);
         // the engine's own default cache type, and the person's wins
-        assert_eq!(t.kv, "int8");
-        assert_eq!(EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &hw).kv, "fp16");
-        let set = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q4_0), vram_reserve_mib: Some(0), conversation_cache_mib: Some(2048), ram_keep_gib: Some(2), pool_workers: Some(1), prefill: Some(512), threads: Some(4), ..Default::default() }, ..Default::default() };
+        assert_eq!(t.kv, Some("int8"));
+        assert_eq!(EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &hw).kv, Some("fp16"));
+        // Strata keeps the verified `0`; PolyStrata writes no flag at all, so its engine sizes the cache itself
+        assert_eq!(EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &hw).conversation_cache, None);
+        let set = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q4_0), vram_reserve_mib: Some(0), conversation_cache_mib: Some(ConversationCache::Mib(2048)), ram_keep_gib: Some(2), pool_workers: Some(1), prefill: Some(512), threads: Some(4), ..Default::default() }, ..Default::default() };
         let t = EngineTuning::for_engine(EngineId::Strata, &set, &hw);
-        assert_eq!((t.kv, t.vram_reserve_mib, t.conversation_cache_mib, t.ram_keep_gib, t.pool_workers, t.prefill, t.threads), ("q4_0", 0, 2048, 2, 1, 512, 4));
+        assert_eq!((t.kv, t.vram_reserve_mib, t.conversation_cache, t.ram_keep_gib, t.pool_workers, t.prefill, t.threads), (Some("q4_0"), 0, Some(ConversationCache::Mib(2048)), 2, 1, 512, 4));
         assert_eq!(t.kv_bytes, CacheType::Q4_0.bytes_per_element());
-        // the cache type words: llama.cpp's and the Strata engines' spelling of the same three
+        // `auto` is a value of its own, passed on as the engine's own word (never written as 0)
+        let auto = LaunchOptions { tuning: Tuning { conversation_cache_mib: Some(ConversationCache::Auto), ..Default::default() }, ..Default::default() };
+        assert_eq!(EngineTuning::for_engine(EngineId::Polystrata, &auto, &hw).conversation_cache, Some(ConversationCache::Auto));
+        assert_eq!(ConversationCache::Auto.word(), "auto");
+        assert_eq!(EngineTuning::for_engine(EngineId::Strata, &auto, &hw).conversation_cache, Some(ConversationCache::Auto));
+        // the cache type words: llama.cpp's and the Strata engines' spelling of the same formats
         assert_eq!(("q8_0".parse::<CacheType>().unwrap().as_str(), "q8_0".parse::<CacheType>().unwrap().strata_word()), ("q8_0", "int8"));
         assert_eq!(("fp16".parse::<CacheType>().unwrap().as_str(), "F16".parse::<CacheType>().unwrap().strata_word()), ("f16", "fp16"));
+        assert_eq!("fp4".parse::<CacheType>().unwrap(), CacheType::Nvfp4);
+        assert_eq!((CacheType::Nvfp4.as_str(), CacheType::Nvfp4.strata_word()), ("nvfp4", "nvfp4"));
+        assert_eq!(CacheType::Nvfp4.bytes_per_element(), 0.5625);
+        assert_eq!(kv_word_bytes("nvfp4"), 0.5625);
         assert!("q5_1".parse::<CacheType>().is_err());
         // and which fields an engine takes, so the screen can hide the rest with a reason
         assert!(Tuning::supported(EngineId::Polystrata, false).contains(&"threads"));
@@ -931,5 +999,49 @@ mod tests {
         assert!(t.ignored_warning(EngineId::Strata, false).unwrap().contains("batch"));
         assert!(Tuning { threads: Some(4), ..Default::default() }.ignored_warning(EngineId::Strata, true).is_some());
         assert!(Tuning::default().ignored_warning(EngineId::Basalt, false).is_none());
+    }
+
+    #[test]
+    fn nvfp4_is_polystratas_format_and_the_other_engines_say_so() {
+        assert!(CacheType::Nvfp4.check_for(EngineId::Polystrata).is_ok());
+        let e = CacheType::Nvfp4.check_for(EngineId::Strata).unwrap_err();
+        assert!(e.contains("nvfp4") && e.contains("PolyStrata") && e.contains("q4_0"), "{e}");
+        let e = CacheType::Nvfp4.check_for(EngineId::LlamaCpp).unwrap_err();
+        assert!(e.contains("llama.cpp") && e.contains("nvfp4"), "{e}");
+        // the formats every engine has are never refused
+        for c in [CacheType::F16, CacheType::Q8_0, CacheType::Q4_0] {
+            for e in EngineId::ALL {
+                assert!(c.check_for(e).is_ok(), "{c:?} for {e:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_persons_own_kv_and_conversation_cache_arguments_are_the_ones_that_run() {
+        let hw = card(Some(14_000), 14);
+        let extra = |words: &[&str]| LaunchOptions { extra_args: words.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        // `--kv nvfp4` in their own arguments: Plinth writes no `--kv` of its own, and the estimate uses 0.5625
+        let o = extra(&["--kv", "nvfp4"]);
+        let t = EngineTuning::for_engine(EngineId::Polystrata, &o, &hw);
+        assert_eq!((t.kv, t.kv_bytes), (None, 0.5625));
+        assert_eq!(effective_kv_word(EngineId::Polystrata, &o), "nvfp4");
+        // the same in `--kv=word` form
+        let o = extra(&["--kv=fp4"]);
+        assert_eq!(EngineTuning::for_engine(EngineId::Polystrata, &o, &hw).kv, None);
+        assert_eq!(EngineTuning::for_engine(EngineId::Polystrata, &o, &hw).kv_bytes, 0.5625);
+        // a conversation cache of theirs: no flag from Plinth either
+        let o = extra(&["--conversation-cache-mib", "4096"]);
+        assert_eq!(EngineTuning::for_engine(EngineId::Polystrata, &o, &hw).conversation_cache, None);
+        assert_eq!(EngineTuning::for_engine(EngineId::Strata, &o, &hw).conversation_cache, None);
+        // other arguments change nothing
+        let o = extra(&["--seed", "7"]);
+        let t = EngineTuning::for_engine(EngineId::Polystrata, &o, &hw);
+        assert_eq!((t.kv, t.conversation_cache), (Some("fp16"), None));
+        // the last word given is the one the engine keeps
+        let o = extra(&["--kv", "q4_0", "--kv", "nvfp4"]);
+        assert_eq!(effective_kv_word(EngineId::Polystrata, &o), "nvfp4");
+        // a `--kv` with no value at all is left to the engine to refuse
+        let o = extra(&["--kv"]);
+        assert_eq!(effective_kv_word(EngineId::Polystrata, &o), "fp16");
     }
 }

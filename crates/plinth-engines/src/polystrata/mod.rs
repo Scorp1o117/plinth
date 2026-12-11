@@ -336,7 +336,16 @@ pub(crate) fn engine_args(shard1: &Path, ctx: u32, device_args: &[String], t: &c
     // the graphics cards, only when this build's own help documents the flag (see `crate::multigpu`): an engine without it picks
     // the cards itself, and Plinth does not name a card a build might refuse
     a.extend(device_args.iter().cloned());
-    a.extend(["--threads", &t.threads.to_string(), "--vram-reserve-mib", &t.vram_reserve_mib.to_string(), "--kv", t.kv, "--conversation-cache-mib", &t.conversation_cache_mib.to_string()].map(String::from));
+    a.extend(["--threads", &t.threads.to_string(), "--vram-reserve-mib", &t.vram_reserve_mib.to_string()].map(String::from));
+    // `--kv` and `--conversation-cache-mib` only when Plinth's value is the one that runs: a person's own copy in their extra
+    // arguments is passed once, theirs, and Plinth writes none (the conversation cache is otherwise left to the engine, which
+    // sizes it from the free RAM itself)
+    if let Some(kv) = t.kv {
+        a.extend(["--kv".to_string(), kv.to_string()]);
+    }
+    if let Some(cache) = t.conversation_cache {
+        a.extend(["--conversation-cache-mib".to_string(), cache.word()]);
+    }
     // the MTP draft head's token subset and 4-bit head (issue #135), only when the control folder ships the vocabulary: the flags
     // are Plinth's own, so they come before the person's arguments
     if let Some(vocab) = draft_vocab {
@@ -1012,21 +1021,53 @@ mod tests {
 
     #[test]
     fn engine_arguments_are_the_verified_ones_when_nothing_is_tuned() {
-        let t = control::EngineTuning { kv: "fp16", kv_bytes: 2.0, threads: 8, vram_reserve_mib: 1536, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
+        // no `--conversation-cache-mib` when the person set nothing: the flag is absent, so the engine sizes the conversation cache
+        // from the free RAM itself (the fix for a start that had it turned off)
+        let t = control::EngineTuning { kv: Some("fp16"), kv_bytes: 2.0, threads: 8, vram_reserve_mib: 1536, conversation_cache: None, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
         let j = engine_args(Path::new("s1.gguf"), 1536, &[], &t, None, &[]).join(" ");
-        assert_eq!(j, "--model s1.gguf --max-context 1536 --threads 8 --vram-reserve-mib 1536 --kv fp16 --conversation-cache-mib 0");
+        assert_eq!(j, "--model s1.gguf --max-context 1536 --threads 8 --vram-reserve-mib 1536 --kv fp16");
+        // a value the person set is passed, and `auto` is passed as the engine's own word
+        let set = control::EngineTuning { conversation_cache: Some(ConversationCache::Mib(4096)), ..t };
+        assert!(engine_args(Path::new("s1.gguf"), 1536, &[], &set, None, &[]).join(" ").ends_with("--kv fp16 --conversation-cache-mib 4096"));
+        let auto = control::EngineTuning { conversation_cache: Some(ConversationCache::Auto), ..t };
+        assert!(engine_args(Path::new("s1.gguf"), 1536, &[], &auto, None, &[]).join(" ").ends_with("--conversation-cache-mib auto"));
+    }
+
+    #[test]
+    fn nvfp4_is_one_flag_and_the_persons_own_kv_is_not_written_twice() {
+        // the native format: exactly one `--kv nvfp4`, at 0.5625 bytes per element (the engine's kv_nvfp4_bytes_per_head)
+        let hw = HardwareFacts { ram_total_bytes: 32 << 30, ram_free_bytes: Some(14 << 30), ..Default::default() };
+        let o = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Nvfp4), ..Default::default() }, ..Default::default() };
+        let t = control::EngineTuning::for_engine(EngineId::Polystrata, &o, &hw);
+        assert_eq!((t.kv, t.kv_bytes), (Some("nvfp4"), 0.5625));
+        let args = engine_args(Path::new("s1.gguf"), 1536, &[], &t, None, &[]);
+        assert_eq!(args.iter().filter(|a| *a == "--kv").count(), 1, "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["--kv", "nvfp4"]), "{args:?}");
+        // their own `--kv q4_0` in the extra arguments: one `--kv`, theirs, last and only once
+        let o = LaunchOptions { extra_args: ["--kv", "q4_0"].map(String::from).to_vec(), ..Default::default() };
+        let t = control::EngineTuning::for_engine(EngineId::Polystrata, &o, &hw);
+        let args = engine_args(Path::new("s1.gguf"), 1536, &[], &t, None, &o.extra_args);
+        assert_eq!(args.iter().filter(|a| *a == "--kv").count(), 1, "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["--kv", "q4_0"]), "{args:?}");
+        assert_eq!(t.kv_bytes, CacheType::Q4_0.bytes_per_element(), "the estimate uses their word");
+        // and the same for the conversation cache: one flag, theirs
+        let o = LaunchOptions { extra_args: ["--conversation-cache-mib", "2048"].map(String::from).to_vec(), ..Default::default() };
+        let t = control::EngineTuning::for_engine(EngineId::Polystrata, &o, &hw);
+        let args = engine_args(Path::new("s1.gguf"), 1536, &[], &t, None, &o.extra_args);
+        assert_eq!(args.iter().filter(|a| *a == "--conversation-cache-mib").count(), 1, "{args:?}");
+        assert!(args.ends_with(&["--conversation-cache-mib".to_string(), "2048".to_string()]), "{args:?}");
     }
 
     #[test]
     fn extra_arguments_are_appended_after_plinths_own() {
-        let t = control::EngineTuning { kv: "fp16", kv_bytes: 2.0, threads: 8, vram_reserve_mib: 1536, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
+        let t = control::EngineTuning { kv: Some("fp16"), kv_bytes: 2.0, threads: 8, vram_reserve_mib: 1536, conversation_cache: None, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
         let j = engine_args(Path::new("s1.gguf"), 1536, &[], &t, None, &["--seed".into(), "7".into()]).join(" ");
-        assert!(j.ends_with("--conversation-cache-mib 0 --seed 7"), "{j}");
+        assert!(j.ends_with("--kv fp16 --seed 7"), "{j}");
     }
 
     #[test]
     fn an_mtp_start_adds_the_draft_vocabulary_and_the_q4_head_before_the_persons_arguments() {
-        let t = control::EngineTuning { kv: "fp16", kv_bytes: 2.0, threads: 8, vram_reserve_mib: 512, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
+        let t = control::EngineTuning { kv: Some("fp16"), kv_bytes: 2.0, threads: 8, vram_reserve_mib: 512, conversation_cache: None, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
         let vocab = Path::new(r"D:\ctl\data\draft_vocab.bin");
         let j = engine_args(Path::new("s1.gguf"), 1536, &[], &t, Some(vocab), &["--seed".into(), "7".into()]).join(" ");
         assert!(j.contains(r"--draft-vocab-file D:\ctl\data\draft_vocab.bin --draft-head-q4"), "{j}");
@@ -1083,15 +1124,15 @@ mod tests {
         let t = control::EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &hw);
         assert_eq!(t.threads, crate::hardware::physical_cores(), "all physical cores unless set");
         assert!(t.threads >= 2);
-        assert_eq!((t.vram_reserve_mib, t.conversation_cache_mib, t.kv, t.kv_bytes), (512, 0, "fp16", 2.0));
+        assert_eq!((t.vram_reserve_mib, t.conversation_cache, t.kv, t.kv_bytes), (512, None, Some("fp16"), 2.0));
         assert_eq!(t.ram_keep_gib, 9);
         // a PC that will not say how much RAM is free keeps the value the verified run used
         let blind = HardwareFacts { ram_total_bytes: 32 << 30, ..Default::default() };
         assert_eq!(control::EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &blind).ram_keep_gib, 8);
         // every value a person set wins, and the cache type is the engine's own word for it
-        let o = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q8_0), threads: Some(6), vram_reserve_mib: Some(1024), conversation_cache_mib: Some(4096), ram_keep_gib: Some(3), ..Default::default() }, ..Default::default() };
+        let o = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q8_0), threads: Some(6), vram_reserve_mib: Some(1024), conversation_cache_mib: Some(ConversationCache::Mib(4096)), ram_keep_gib: Some(3), ..Default::default() }, ..Default::default() };
         let t = control::EngineTuning::for_engine(EngineId::Polystrata, &o, &hw);
-        assert_eq!((t.kv, t.threads, t.vram_reserve_mib, t.conversation_cache_mib, t.ram_keep_gib), ("int8", 6, 1024, 4096, 3));
+        assert_eq!((t.kv, t.threads, t.vram_reserve_mib, t.conversation_cache, t.ram_keep_gib), (Some("int8"), 6, 1024, Some(ConversationCache::Mib(4096)), 3));
         assert_eq!(t.kv_bytes, CacheType::Q8_0.bytes_per_element());
     }
 
@@ -1218,6 +1259,57 @@ mod tests {
         // and the engine's own arguments say nothing about pictures
         let args = engine_args(m.first(), 1536, &[], &control::EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &HardwareFacts::default()), None, &[]);
         assert!(!args.iter().any(|a| a.starts_with("--vision")), "{args:?}");
+    }
+
+    #[test]
+    fn the_preview_and_the_launch_pass_the_same_cache_flags() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let build = crate::qwen4_tests::poly_build(&lib, t.path());
+        let a = PolyStrataAdapter::new(lib.clone());
+        let m = set(t.path());
+        let tokenizer = t.path().join("tokenizer");
+        std::fs::create_dir_all(&tokenizer).unwrap();
+        std::fs::write(tokenizer.join("tokenizer.json"), b"{}").unwrap();
+        let preset = a.presets().remove(0);
+        let hw = HardwareFacts::default();
+        // the arguments the run config carries, for a start (`launch_spec`) and for a preview of the same start
+        let run = |o: LaunchOptions| -> Vec<String> {
+            let prepared = Prepared {
+                engine: EngineId::Polystrata,
+                model: m.clone(),
+                options: o,
+                build: build.clone(),
+                port: 4242,
+                fingerprint: "f".into(),
+                artifacts: BTreeMap::from([("tokenizer".to_string(), tokenizer.clone())]),
+            };
+            let args = |spec: &LaunchSpec| -> Vec<String> {
+                let cfg: serde_json::Value = serde_json::from_str(&spec.files.iter().find(|f| f.name == "strata-run.json").expect("the run config").contents).unwrap();
+                cfg["args"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect()
+            };
+            let start = args(&a.launch_spec(&prepared, &preset, &hw));
+            let shown = args(&a.launch_spec_preview(&prepared, &preset, &hw).spec);
+            assert_eq!(shown, start, "the preview shows the launch's own arguments");
+            start
+        };
+        // nvfp4 with nothing set for the conversation cache: one `--kv nvfp4`, and no `--conversation-cache-mib` at all (the engine
+        // sizes the cache itself)
+        let args = run(LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Nvfp4), ..Default::default() }, ..Default::default() });
+        assert_eq!(args.iter().filter(|a| *a == "--kv").count(), 1, "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["--kv", "nvfp4"]), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--conversation-cache-mib"), "the engine sizes it: {args:?}");
+        // their own `--kv` and cache figure: each exactly once, theirs, and last
+        let extra = LaunchOptions { extra_args: ["--kv", "q4_0", "--conversation-cache-mib", "2048"].map(String::from).to_vec(), ..Default::default() };
+        let args = run(extra);
+        assert_eq!(args.iter().filter(|a| *a == "--kv").count(), 1, "{args:?}");
+        assert_eq!(args.iter().filter(|a| *a == "--conversation-cache-mib").count(), 1, "{args:?}");
+        assert!(args.ends_with(&["--kv".to_string(), "q4_0".into(), "--conversation-cache-mib".into(), "2048".into()]), "{args:?}");
+        // a value the person set is passed, and `auto` as the engine's own word
+        let set = LaunchOptions { tuning: Tuning { conversation_cache_mib: Some(ConversationCache::Mib(4096)), ..Default::default() }, ..Default::default() };
+        assert!(run(set).windows(2).any(|w| w == ["--conversation-cache-mib", "4096"]));
+        let auto = LaunchOptions { tuning: Tuning { conversation_cache_mib: Some(ConversationCache::Auto), ..Default::default() }, ..Default::default() };
+        assert!(run(auto).windows(2).any(|w| w == ["--conversation-cache-mib", "auto"]));
     }
 
     #[test]

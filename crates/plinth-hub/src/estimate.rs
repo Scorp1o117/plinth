@@ -67,6 +67,9 @@ pub enum KvType {
     F16,
     Q8_0,
     Q4_0,
+    /// PolyStrata's native NVFP4-G16 cache (`--kv nvfp4`): E2M1 nibbles plus one UE4M3 scale per 16 values, half a byte per
+    /// element and a sixteenth of a byte of scale, so 0.5625 bytes per element per K or V plane.
+    Nvfp4,
 }
 
 impl KvType {
@@ -75,6 +78,7 @@ impl KvType {
             KvType::F16 => 2.0,
             KvType::Q8_0 => 34.0 / 32.0,
             KvType::Q4_0 => 18.0 / 32.0,
+            KvType::Nvfp4 => 9.0 / 16.0,
         }
     }
 }
