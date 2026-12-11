@@ -21,16 +21,18 @@
 //!   `/proc/meminfo` (Linux) / `sysctl` (macOS) and `statvfs` on the root volume on Unix.
 //! * CPU: registry `CentralProcessor\0` and `GetLogicalProcessorInformationEx` on Windows; `/proc/cpuinfo`
 //!   (Linux) / `sysctl machdep.cpu` (macOS) on Unix. OS build: registry on Windows, `/etc/os-release` on Unix.
-//! * Volume media type: `Get-PhysicalDisk` joined to volumes through the disk number of each
-//!   volume (`IOCTL_STORAGE_GET_DEVICE_NUMBER`); without PowerShell the storage stack answers
-//!   directly (bus type NVMe, seek-penalty flag). Windows only for P0: on Unix the media type stays
-//!   `Unknown` (P1).
+//! * Volume media type: the storage stack answers first and directly (bus type NVMe, seek-penalty
+//!   flag, model), one native call per fixed volume. Only a fixed volume the stack cannot name sends
+//!   the probe to `Get-PhysicalDisk`, joined through the disk number of each volume
+//!   (`IOCTL_STORAGE_GET_DEVICE_NUMBER`); when every volume is already named, no PowerShell runs at
+//!   all (issue #201). Windows only for P0: on Unix the media type stays `Unknown` (P1).
 //!
 //! On Unix the display-adapter registry list does not exist: NVIDIA cards come from `nvidia-smi` and
 //! `/sys/class/drm`, and the two are merged into one entry per card.
 //!
-//! The slow sources (PowerShell and two `nvidia-smi` calls) run in parallel threads and each is
-//! killed after a deadline, so the whole probe stays under about two seconds.
+//! The slow sources (the two `nvidia-smi` calls, plus PowerShell only when it is needed) run in
+//! parallel threads and each is killed after a deadline, so the whole probe stays under about two
+//! seconds.
 
 pub mod linux;
 pub mod parse;
@@ -192,18 +194,24 @@ impl HardwareProfile {
         let started = Instant::now();
         let mut notes = Vec::new();
 
-        // Slow external sources start first and run while the native calls below execute.
-        let raw = std::thread::scope(|s| {
+        // Slow external sources start first and run while the native calls below execute. The storage probe is the
+        // exception: it is only started when the native storage stack could not name a fixed volume, and by then the
+        // `nvidia-smi` calls above are still running, so the two deadlines overlap instead of adding up.
+        #[allow(unused_variables)]
+        let (native, media_first, storage, raw) = std::thread::scope(|s| {
             let smi = s.spawn(query_nvidia_smi);
             let header = s.spawn(|| run_nvidia_smi(&[]));
-            let storage = s.spawn(|| run_powershell(parse::STORAGE_SCRIPT));
             fn join<T>(h: std::thread::ScopedJoinHandle<'_, Result<T, String>>) -> Result<T, String> {
                 h.join().unwrap_or_else(|_| Err("probe thread panicked".into()))
             }
-            let native = native_system(&mut notes);
-            (native, Raw { smi: join(smi), smi_header: join(header), storage: join(storage) })
+            let mut native = native_system(&mut notes);
+            // The storage stack first, per fixed volume (issue #201): it answers in milliseconds, and a machine whose
+            // disks it knows never pays for a PowerShell process (1.7 s on the reporting Windows 11 box).
+            let media_first = media_ioctl_pass(&mut native.volumes);
+            let storage = if needs_physical_disks(media_first) { Some(s.spawn(|| run_powershell(parse::STORAGE_SCRIPT))) } else { None };
+            let storage = storage.map(join);
+            (native, media_first, storage, Raw { smi: join(smi), smi_header: join(header) })
         });
-        let (native, raw) = raw;
         let NativeSystem { cpu, memory, os, adapters, mut volumes } = native;
 
         // GPUs: nvidia-smi first, sysfs/registry adapters for the rest. An adapter another source already described is
@@ -260,48 +268,19 @@ impl HardwareProfile {
             }
         };
 
-        // Volume media type: Get-PhysicalDisk joined through the disk number of each volume.
+        // Volume media type: the storage stack answered above; `Get-PhysicalDisk` is asked about what it left unknown.
         #[cfg(windows)]
         {
-            let disks = match &raw.storage {
-                Ok(json) => match parse::parse_storage(json) {
-                    Ok(m) => Some(m),
-                    Err(e) => {
-                        notes.push(note("volumes.media_type", NoteLevel::Degraded, &format!("Get-PhysicalDisk output not understood: {e}")));
-                        None
-                    }
+            let (media_second, why) = match storage {
+                None => (MediaPass::default(), None),
+                Some(Ok(json)) => match parse::parse_storage(&json) {
+                    Ok(disks) => (media_from_physical_disks(&mut volumes, &disks, native_disk_number), None),
+                    Err(e) => (MediaPass::default(), Some(format!("Get-PhysicalDisk output not understood: {e}"))),
                 },
-                Err(e) => {
-                    notes.push(note("volumes.media_type", NoteLevel::Degraded, &format!("Get-PhysicalDisk unavailable: {e}")));
-                    None
-                }
+                Some(Err(e)) => (MediaPass::default(), Some(format!("Get-PhysicalDisk unavailable: {e}"))),
             };
-            let (mut via_ps, mut via_ioctl) = (0, 0);
-            for v in &mut volumes {
-                let Some(letter) = v.mount.chars().next() else { continue };
-                if !v.fixed {
-                    continue;
-                }
-                let from_ps = disks
-                    .as_ref()
-                    .and_then(|m| native_disk_number(letter).and_then(|n| m.get(&n)));
-                if let Some(d) = from_ps {
-                    v.media_type = d.media_type;
-                    v.disk_model = d.model.clone();
-                    via_ps += 1;
-                } else if let Some((media, model)) = native_media(letter) {
-                    v.media_type = media;
-                    v.disk_model = model;
-                    via_ioctl += 1;
-                }
-            }
             if !volumes.is_empty() {
-                let level = if via_ioctl > 0 { NoteLevel::Degraded } else if via_ps > 0 { NoteLevel::Ok } else { NoteLevel::Missing };
-                notes.push(note(
-                    "volumes.media_type",
-                    level,
-                    &format!("Get-PhysicalDisk for {via_ps} volume(s), storage IOCTL fallback for {via_ioctl}"),
-                ));
+                notes.push(media_note(media_first, media_second, why.as_deref()));
             }
         }
         // Unix has no Get-PhysicalDisk or storage IOCTL: the media type stays honestly unknown rather than guessed.
@@ -470,7 +449,6 @@ fn note(field: &str, level: NoteLevel, detail: &str) -> ProbeNote {
 struct Raw {
     smi: Result<(String, bool), String>,
     smi_header: Result<String, String>,
-    storage: Result<String, String>,
 }
 
 struct NativeSystem {
@@ -703,9 +681,118 @@ fn native_disk_number(_letter: char) -> Option<u32> {
 fn native_media(letter: char) -> Option<(MediaType, Option<String>)> {
     win::media_of_volume(letter)
 }
+
+/// How many fixed volumes one media source answered for.
+///
+/// A fixed volume's media type has two possible sources on Windows, and they are asked in a fixed order: the storage
+/// stack itself (`IOCTL_STORAGE_QUERY_PROPERTY`: bus type, seek penalty, model) and `Get-PhysicalDisk`. A pass reports
+/// how many fixed volumes it looked at and how many of them it could name, which is what
+/// [`needs_physical_disks`] and [`media_note`] work from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MediaPass {
+    /// Fixed volumes with a drive letter: the ones a media type is read for.
+    fixed: usize,
+    /// Of those, the ones this pass named.
+    resolved: usize,
+}
+
+impl MediaPass {
+    /// The fixed volumes this pass left for the other source.
+    fn unresolved(self) -> usize {
+        self.fixed.saturating_sub(self.resolved)
+    }
+}
+
+/// Whether `Get-PhysicalDisk` is worth a process at all: only a fixed volume the storage stack could not name needs
+/// it (issue #201). A profile where the storage stack answered everything starts no PowerShell.
+fn needs_physical_disks(first: MediaPass) -> bool {
+    first.unresolved() > 0
+}
+
+#[cfg(windows)]
+fn media_ioctl_pass(volumes: &mut [VolumeInfo]) -> MediaPass {
+    media_from_storage_stack(volumes, native_media)
+}
+
+/// Unix has no storage-stack source for the media type yet (P1), so nothing is read and nothing is claimed: the pass
+/// looks at no volume and the note says the field is missing rather than degraded.
 #[cfg(not(windows))]
-fn native_media(_letter: char) -> Option<(MediaType, Option<String>)> {
-    None
+fn media_ioctl_pass(_volumes: &mut [VolumeInfo]) -> MediaPass {
+    MediaPass::default()
+}
+
+/// First pass: ask the storage stack about every fixed volume. A driver that cannot name its media (no bus type, no
+/// seek-penalty answer, an empty model) leaves the volume unresolved for the second pass; the model is kept either
+/// way, since it is a fact about the disk and not a guess at its media.
+#[cfg(any(windows, test))]
+fn media_from_storage_stack(volumes: &mut [VolumeInfo], ioctl: impl Fn(char) -> Option<(MediaType, Option<String>)>) -> MediaPass {
+    let mut pass = MediaPass::default();
+    for v in volumes.iter_mut().filter(|v| v.fixed) {
+        let Some(letter) = v.mount.chars().next() else { continue };
+        pass.fixed += 1;
+        let Some((media, model)) = ioctl(letter) else { continue };
+        if let Some(model) = model.filter(|m| !m.trim().is_empty()) {
+            v.disk_model = Some(model);
+        }
+        if media != MediaType::Unknown {
+            v.media_type = media;
+            pass.resolved += 1;
+        }
+    }
+    pass
+}
+
+/// Second pass, and only over the volumes the first one left unknown: fill the media type from `Get-PhysicalDisk`,
+/// joined through the disk number of the volume. A volume the storage stack already named keeps that answer, so the
+/// two sources can never disagree and the slower one never overrides the faster one.
+#[cfg(any(windows, test))]
+fn media_from_physical_disks(
+    volumes: &mut [VolumeInfo],
+    disks: &std::collections::HashMap<u32, parse::DiskInfo>,
+    disk_number: impl Fn(char) -> Option<u32>,
+) -> MediaPass {
+    let mut pass = MediaPass::default();
+    for v in volumes.iter_mut().filter(|v| v.fixed) {
+        let Some(letter) = v.mount.chars().next() else { continue };
+        pass.fixed += 1;
+        if v.media_type != MediaType::Unknown {
+            continue;
+        }
+        let Some(disk) = disk_number(letter).and_then(|n| disks.get(&n)) else { continue };
+        if let Some(model) = disk.model.clone().filter(|m| !m.trim().is_empty()) {
+            v.disk_model = Some(model);
+        }
+        if disk.media_type != MediaType::Unknown {
+            v.media_type = disk.media_type;
+            pass.resolved += 1;
+        }
+    }
+    pass
+}
+
+/// The `volumes.media_type` note. The storage stack answering is not a degradation: the note is `ok` when every fixed
+/// volume got a media type, whichever source named it, and it names the source(s) that answered. It is `degraded` only
+/// when a fixed volume really is still unknown, and `missing` when no fixed volume could be named at all. `why` is the
+/// reason `Get-PhysicalDisk` could not be used, when it was started and could not help.
+#[cfg(any(windows, test))]
+fn media_note(first: MediaPass, second: MediaPass, why: Option<&str>) -> ProbeNote {
+    let fixed = first.fixed.max(second.fixed);
+    let named = first.resolved + second.resolved;
+    let unknown = fixed.saturating_sub(named);
+    if fixed == 0 {
+        return note("volumes.media_type", NoteLevel::Ok, "no fixed volume to name; removable and network drives are not probed");
+    }
+    let level = if unknown == 0 { NoteLevel::Ok } else if named == 0 { NoteLevel::Missing } else { NoteLevel::Degraded };
+    let mut detail = format!("the storage stack named {}/{fixed} fixed volume(s)", first.resolved);
+    match why {
+        Some(why) => detail.push_str(&format!("; {why}")),
+        None if second.fixed == 0 => detail.push_str("; Get-PhysicalDisk was not needed"),
+        None => detail.push_str(&format!(", Get-PhysicalDisk another {}", second.resolved)),
+    }
+    if unknown > 0 {
+        detail.push_str(&format!("; {unknown} of them stay unknown"));
+    }
+    note("volumes.media_type", level, &detail)
 }
 fn nvidia_smi_candidates() -> Vec<String> {
     // Explicit override, also used by tests to simulate a machine without nvidia-smi.
@@ -1154,6 +1241,87 @@ mod tests {
         assert!(!g.virtual_display);
         let round = serde_json::to_string(&g).unwrap();
         assert!(round.contains("\"virtual_display\":false"));
+    }
+
+    fn volume(mount: &str, media: MediaType, fixed: bool) -> VolumeInfo {
+        VolumeInfo { mount: mount.into(), label: None, filesystem: Some("NTFS".into()), total_bytes: 1, free_bytes: 1, media_type: media, disk_model: None, fixed }
+    }
+
+    #[test]
+    fn the_storage_stack_answers_first_and_nothing_else_starts_powershell() {
+        // issue #201: on a machine whose disks the storage stack knows, `Get-PhysicalDisk` must not run at all
+        let mut volumes = vec![
+            volume("C:\\", MediaType::Unknown, true),
+            volume("D:\\", MediaType::Unknown, true),
+            volume("E:\\", MediaType::Unknown, false),
+        ];
+        let asked = std::cell::RefCell::new(Vec::new());
+        let first = media_from_storage_stack(&mut volumes, |letter| {
+            asked.borrow_mut().push(letter);
+            Some((MediaType::Nvme, Some(format!("SN850X {letter}"))))
+        });
+        assert_eq!(asked.borrow().as_slice(), ['C', 'D'], "one fixed volume each; the removable one is not probed");
+        assert_eq!(first, MediaPass { fixed: 2, resolved: 2 });
+        assert!(!needs_physical_disks(first), "every fixed volume is named, so the PowerShell probe is skipped");
+        assert_eq!(volumes[0].media_type, MediaType::Nvme);
+        assert_eq!(volumes[0].disk_model.as_deref(), Some("SN850X C"));
+        assert_eq!(volumes[2].media_type, MediaType::Unknown, "a removable drive is left alone");
+        // and the note says the data came from the storage stack without calling that a degradation
+        let n = media_note(first, MediaPass::default(), None);
+        assert_eq!((n.field.as_str(), n.level), ("volumes.media_type", NoteLevel::Ok), "{}", n.detail);
+        assert!(n.detail.contains("named 2/2"), "{}", n.detail);
+        assert!(n.detail.contains("Get-PhysicalDisk was not needed"), "{}", n.detail);
+    }
+
+    #[test]
+    fn powershell_is_asked_only_about_the_volume_the_storage_stack_could_not_name() {
+        let mut volumes = vec![volume("C:\\", MediaType::Unknown, true), volume("D:\\", MediaType::Unknown, true)];
+        // C answers through its bus type; D's driver says nothing at all
+        let first = media_from_storage_stack(&mut volumes, |l| (l == 'C').then(|| (MediaType::Nvme, Some("WD SN740".into()))));
+        assert_eq!(first, MediaPass { fixed: 2, resolved: 1 });
+        assert!(needs_physical_disks(first), "one volume is left for Get-PhysicalDisk");
+        // Get-PhysicalDisk knows both disks; only the unresolved one may be filled from it
+        let mut disks = std::collections::HashMap::new();
+        disks.insert(0u32, parse::DiskInfo { media_type: MediaType::Hdd, model: Some("from powershell".into()) });
+        disks.insert(1u32, parse::DiskInfo { media_type: MediaType::Ssd, model: Some("ST2000DM008".into()) });
+        let second = media_from_physical_disks(&mut volumes, &disks, |l| Some(if l == 'C' { 0 } else { 1 }));
+        assert_eq!(second, MediaPass { fixed: 2, resolved: 1 });
+        assert_eq!(volumes[0].media_type, MediaType::Nvme, "the first source's answer stands");
+        assert_eq!(volumes[0].disk_model.as_deref(), Some("WD SN740"));
+        assert_eq!(volumes[1].media_type, MediaType::Ssd);
+        assert_eq!(volumes[1].disk_model.as_deref(), Some("ST2000DM008"));
+        // two sources, every volume named: still `ok`, and the note names both
+        let n = media_note(first, second, None);
+        assert_eq!(n.level, NoteLevel::Ok, "{}", n.detail);
+        assert!(n.detail.contains("named 1/2"), "{}", n.detail);
+        assert!(n.detail.contains("Get-PhysicalDisk another 1"), "{}", n.detail);
+    }
+
+    #[test]
+    fn a_driver_that_reports_no_media_leaves_the_volume_for_powershell() {
+        let mut volumes = vec![volume("C:\\", MediaType::Unknown, true)];
+        let first = media_from_storage_stack(&mut volumes, |_| Some((MediaType::Unknown, Some("USB enclosure".into()))));
+        assert_eq!(first, MediaPass { fixed: 1, resolved: 0 });
+        assert!(needs_physical_disks(first), "an unnamed media type is not an answer");
+        assert_eq!(volumes[0].disk_model.as_deref(), Some("USB enclosure"), "the model is still a fact worth keeping");
+        assert_eq!(volumes[0].media_type, MediaType::Unknown, "no media type is invented");
+    }
+
+    #[test]
+    fn a_volume_no_source_can_name_is_reported_honestly() {
+        let mut volumes = vec![volume("C:\\", MediaType::Unknown, true), volume("D:\\", MediaType::Unknown, true)];
+        let first = media_from_storage_stack(&mut volumes, |l| (l == 'C').then(|| (MediaType::Nvme, None)));
+        let why = "Get-PhysicalDisk unavailable: powershell.exe timed out after 1700 ms";
+        let n = media_note(first, MediaPass::default(), Some(why));
+        assert_eq!(n.level, NoteLevel::Degraded, "one fixed volume is still unknown: {}", n.detail);
+        assert!(n.detail.contains("timed out"), "{}", n.detail);
+        assert!(n.detail.contains("1 of them stay unknown"), "{}", n.detail);
+        // nothing named at all: the field is missing, not merely degraded
+        let n = media_note(MediaPass { fixed: 2, resolved: 0 }, MediaPass::default(), Some(why));
+        assert_eq!(n.level, NoteLevel::Missing, "{}", n.detail);
+        // and a machine with no fixed volume (card readers, shares) does not claim a missing media type
+        let n = media_note(MediaPass::default(), MediaPass::default(), None);
+        assert_eq!(n.level, NoteLevel::Ok, "{}", n.detail);
     }
 
     #[cfg(not(windows))]
