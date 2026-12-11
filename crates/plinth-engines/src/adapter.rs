@@ -39,7 +39,7 @@ impl Progress for NoProgress {
 /// Every engine but llama.cpp reads the projector itself (llama.cpp's `--mmproj`): Strata's GGUF route and PolyStrata hand it to
 /// `strata-vision.exe` through the control server's run config, and a Basalt pack is converted from it. So the projector is a
 /// resolved, locked input for all four; only llama.cpp also reads a draft model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct SideInputs {
     /// A vision projector: `--mmproj` for llama.cpp, the run config's `"vision"` section for Strata and PolyStrata, a
     /// conversion input for Basalt.

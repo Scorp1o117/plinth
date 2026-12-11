@@ -80,6 +80,12 @@ jobs:
       - name: Engine order integration test (in-process, no engine or model)
         run: cargo test -p plinth-engines --test engine_order
 
+      # The contract suite starts the fake helper (a real loopback process, fixed bytes) and checks
+      # launch -> health -> one streaming chat -> one audio request -> stop -> the port is free. No
+      # GPU, no model, no engine build. `--lib` above does not select it because it lives in `tests/`.
+      - name: Engine contract integration test (fake engine, no GPU or model)
+        run: cargo test -p plinth-engines --test contract_v1
+
       # A check, not a build: it makes sure the desktop crate still compiles against the library
       # crates (a dependency bump or an API change in them can break it without breaking their tests).
       - name: Check that plinth-desktop compiles

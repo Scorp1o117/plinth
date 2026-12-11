@@ -3132,6 +3132,7 @@ dependencies = [
  "plinth-hub",
  "plinth-runtime",
  "reqwest",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
