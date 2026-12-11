@@ -350,6 +350,7 @@ function render() {
   if (!state.status) {
     $('model-pill').dataset.state = 'wait';
     $('model-pill').textContent = '—';
+    setFormEnabled();
     drawAudit();
     return;
   }
