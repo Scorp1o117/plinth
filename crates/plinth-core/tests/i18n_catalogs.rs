@@ -38,6 +38,8 @@ const DATA_ONLY: &[(&str, &str)] = &[
     ("download_hash_mismatch", "expected"),
     ("all_endpoints_failed", "attempts"),
     ("file_not_found", "file"),
+    // The gateway's 404 lists the routed ids as data for the API client; the library sentence does not name them.
+    ("model_not_found", "known"),
 ];
 
 const ZH: &str = include_str!("../../plinth-desktop/ui/i18n/zh-CN.json");

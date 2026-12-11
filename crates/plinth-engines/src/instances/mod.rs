@@ -82,8 +82,13 @@ use crate::manage::ManageError;
 use crate::types::{Backend, EngineId, PresetId};
 
 pub mod migrate;
+pub mod registry;
 
 pub use migrate::{migrate_default, MigrationOutcome};
+pub use registry::{
+    InstanceQueue, InstanceRegistry, InstanceStart, MapEntry, QueuePermit, QueueRefusal,
+    QueueSnapshot, RegistryInstance, RouteKind, RouteOutcome, RoutingMap,
+};
 
 /// This module's results: a typed, actionable refusal ([`ManageError`]) or the value.
 pub type StoreResult<T> = std::result::Result<T, ManageError>;

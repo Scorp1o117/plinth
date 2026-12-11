@@ -192,7 +192,7 @@ codes! {
     BenchRunning = "bench_running" ["step"] Text;
     NoBenchRunning = "no_bench_running" [] Text;
     InvalidModel = "invalid_model" [] Text;
-    ModelNotFound = "model_not_found" ["id"] Text;
+    ModelNotFound = "model_not_found" ["id", "known"] Text;
     InvalidAutoloadSettings = "invalid_autoload_settings" ["detail"] Text;
     SettingsNotSaved = "settings_not_saved" ["detail"] Text;
     InvalidEngine = "invalid_engine" ["detail"] Text;
@@ -216,6 +216,17 @@ codes! {
     // crashed engine's own last line verbatim in `detail`, never a Plinth reading of it.
     InstancePortUnowned = "instance_port_unowned" ["port", "pid"] Text;
     InstanceRestartExhausted = "instance_restart_exhausted" ["detail"] Text;
+    // ---- gateway routing and queueing (docs/instances-v1.md sections 4, 5): the answer a request
+    // gets when the instance it names is stopped, failed, starting, stopping or busy. `model_not_found`
+    // above also carries `known` (every routed id) from the gateway's 404; `known` is display-only here
+    // and is not named by the library template's sentence, so it is listed as data-only in the catalog
+    // test. `instance_running` is the `DELETE` refusal: an instance is never stopped to be removed.
+    InstanceNotRunning = "instance_not_running" ["alias"] Text;
+    InstanceFailed = "instance_failed" ["alias", "detail"] Text;
+    InstanceStarting = "instance_starting" ["alias"] Text;
+    InstanceStopping = "instance_stopping" ["alias"] Text;
+    InstanceBusy = "instance_busy" ["alias"] Text;
+    InstanceRunning = "instance_running" ["alias", "state"] Text;
     MmprojNotFound = "mmproj_not_found" ["detail"] Text;
     ProfileNotFound = "profile_not_found" ["name"] Text;
     DraftNotFound = "draft_not_found" ["detail"] Text;
