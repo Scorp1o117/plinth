@@ -62,11 +62,13 @@ pub mod net;
 pub mod nvml;
 pub mod platform;
 pub mod polystrata;
+pub mod port;
 pub mod qwen4;
 #[cfg(test)]
 mod qwen4_tests;
 pub mod recommend;
 pub mod routes;
+pub mod runner;
 pub mod strata;
 pub mod supervisor;
 pub mod thinking;

@@ -53,15 +53,23 @@ impl Library {
     /// Creates `<library>/runs/<yyyymmdd-hhmmss>-<engine>/` (UTC). A numeric suffix is added if
     /// two runs start in the same second.
     pub fn new_run_dir(&self, engine: EngineId) -> Result<PathBuf> {
+        self.new_run_dir_named(engine.as_str(), None)
+    }
+
+    /// Creates `<library>/runs/<yyyymmdd-hhmmss>-<engine>[-<alias>]/` (UTC): with `alias`, the run
+    /// folder names its instance, so two runs of the same engine are told apart in a listing
+    /// (`docs/instances-v1.md` section 2.5). A numeric suffix is still added when two runs start in
+    /// the same second. The caller's alias is already validated by the instance store.
+    pub fn new_run_dir_named(&self, engine: &str, alias: Option<&str>) -> Result<PathBuf> {
         let stamp = utc_compact(SystemTime::now());
         let runs = self.runs_dir();
         std::fs::create_dir_all(&runs).at(&runs)?;
+        let base = match alias {
+            Some(alias) => format!("{stamp}-{engine}-{alias}"),
+            None => format!("{stamp}-{engine}"),
+        };
         for n in 0u32.. {
-            let name = if n == 0 {
-                format!("{stamp}-{}", engine.as_str())
-            } else {
-                format!("{stamp}-{}-{n}", engine.as_str())
-            };
+            let name = if n == 0 { base.clone() } else { format!("{base}-{n}") };
             let dir = runs.join(name);
             match std::fs::create_dir(&dir) {
                 Ok(()) => return Ok(dir),

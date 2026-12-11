@@ -1043,6 +1043,8 @@
   "msg.instance_alias_conflict": "The name {alias} is already used by instance {other}; choose a different name.",
   "msg.instance_invalid": "This instance definition is not valid: {detail}",
   "msg.instance_migration_skipped": "Nothing was migrated: {detail}",
+  "msg.instance_port_unowned": "The listening socket on port {port} is not this instance's (owned by pid {pid}), so nothing was published on it.",
+  "msg.instance_restart_exhausted": "The restart policy gave up: {detail}",
   "msg.instance_unknown": "There is no instance called {alias}.",
   "msg.instance_unreadable": "This instance file cannot be used: {detail}",
   "msg.invalid_preset": "Unknown preset: {detail}",

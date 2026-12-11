@@ -78,6 +78,12 @@ jobs:
       - name: Engine contract integration test (fake engine, no GPU or model, Linux)
         run: cargo test -p plinth-engines --test contract_v1
 
+      # The per-instance runner suite on Linux: the same publish-gate and isolation cases, with
+      # the ownership proof reading /proc/net/tcp and /proc/<pid>/fd and the process group in
+      # place of the job object.
+      - name: Instance runner integration test (fake engine, no GPU or model, Linux)
+        run: cargo test -p plinth-engines --test runner
+
   ui-tests:
     name: UI tests (node, Linux)
     runs-on: ubuntu-latest

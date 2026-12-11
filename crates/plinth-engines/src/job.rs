@@ -399,6 +399,13 @@ mod imp {
             job_pids(self.h)
         }
 
+        /// The process-group leader this job tracks. Windows jobs have no leader concept (the kernel
+        /// tracks membership), so this is always `None` there; the runner's port-ownership proof
+        /// reads a Windows launch's claimed pids from [`JobObject::pids`] instead.
+        pub fn leader_pid(&self) -> Option<u32> {
+            None
+        }
+
         /// Kills every process in the job now. A failure is returned, never hidden: the caller keeps the model's locks and tries
         /// again instead of taking "nothing was killed" for "nothing is running".
         pub fn terminate(&self) -> std::io::Result<()> {
@@ -687,6 +694,11 @@ mod imp {
         }
         fn leader(&self) -> Option<u32> {
             self.leader.lock().ok().and_then(|g| *g)
+        }
+        /// The process-group leader's pid, recorded at spawn: the launch's claimed root pid for the
+        /// runner's port-ownership proof (the child, or any member of its group, may hold the socket).
+        pub fn leader_pid(&self) -> Option<u32> {
+            self.leader()
         }
         /// Supervisor hook: registers the direct child's pid as the group leader. Called by the supervisor
         /// after it spawns (the child was created in its own group there).
