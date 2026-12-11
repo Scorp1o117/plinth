@@ -16,6 +16,7 @@ mod guard;
 mod hfupd;
 mod hub;
 mod hubmap;
+mod instances;
 mod native_hub;
 mod hw;
 mod migrate;
@@ -102,6 +103,7 @@ fn build_app() -> Arc<App> {
         library_writers: AtomicUsize::new(0),
         library_writer_gate: Mutex::new(()),
         eng_update: Mutex::new(engupd::Status::default()),
+        instances: Mutex::new(None),
     });
     if let Some(text) = remote_note {
         eprintln!("{text}");
@@ -220,6 +222,16 @@ pub fn run() {
             cmds::instance_switch,
             cmds::instance_stop,
             cmds::instance_status,
+            // The 0.1.9 instance definitions (`docs/instances-v1.md` sections 2.3, 4.6 and 6.3): the commands the
+            // instances screen calls. The lifecycle three carry the plural prefix because the 0.1.7 workspace above
+            // owns `instance_start` and `instance_stop`, and a Tauri command name is one global string.
+            cmds::instances_list,
+            cmds::instance_create,
+            cmds::instance_remove,
+            cmds::instances_start,
+            cmds::instances_stop,
+            cmds::instances_restart,
+            cmds::instance_logs,
             cmds::gateway_status,
             cmds::settings_get,
             cmds::settings_set,

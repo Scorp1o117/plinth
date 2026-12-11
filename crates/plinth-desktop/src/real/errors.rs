@@ -77,6 +77,13 @@ pub fn default_next(code: Code) -> Vec<Next> {
     v.to_vec()
 }
 
+/// A test (and a log) can print a `UiErr` as the coded JSON it answers with, rather than only through `.plain()`.
+impl std::fmt::Debug for UiErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UiErr").field("coded", &self.coded.to_json()).field("next", &self.next).finish()
+    }
+}
+
 impl UiErr {
     pub fn new(coded: Coded, next: &[Next]) -> UiErr {
         UiErr { coded, next: next.to_vec() }

@@ -125,12 +125,15 @@ Commands (`src/real/cmds.rs`): `hardware_profile`, `hub_search`, `hub_probe`, `h
 `catalog_refresh`, `library_list`, `library_import_folder`, `pick_folder`, `download_start`, `download_pause`,
 `download_cancel`, `task_active` (the prepare and download runs still going, for a page that reloaded; issue #130), `engine_list`, `engine_install`, `prepare_plan`, `prepare_run`, `instance_start`, `instance_stop`,
 `instance_status`, `gateway_status`, `settings_get`, `settings_set`, `logs_tail`, `chat_send`, `chat_cancel`,
+and for the 0.1.9 instance definitions (`docs/instances-v1.md`; `src/real/instances.rs`): `instances_list`,
+`instance_create`, `instance_remove`, `instances_start`, `instances_stop`, `instances_restart`, `instance_logs`,
 `quit_app`, and for the monitor and remote access (`src/real/monitor.rs`, `remote.rs`): `metrics_snapshot`, `metrics_history`, `metrics_export_csv`, `remote_status`, `remote_keys`, `remote_enable`, `remote_disable`, `remote_management`, `remote_regenerate`, `firewall_check`, `firewall_open`. Events: `task://progress` (kinds `prepare`, `engine`, `import`), `instance://state`, `log://line`,
 `chat://delta`, `metrics://sample` (not sent while the window is hidden or minimised), `metrics://state`, `metrics://request`. Keys are returned only by `remote_keys`; they are not in `settings_get`, logs, or the diagnostics zip. Every command takes one `req` object (`invoke(cmd, { req })`).
 
 | Module | Job |
 | --- | --- |
-| `state.rs` | `App` state, the instance the UI sees, log ring buffer, gateway start (a busy port is reported, not fatal) |
+| `state.rs` | `App` state, the instance the UI sees, log ring buffer, gateway start (a busy port is reported, not fatal), the 0.1.9 instance host of the chosen library |
+| `instances.rs` | the 0.1.9 instance host: `<library>/instances` definitions, the eager 0.1.x migration (backup first, `default` only when nothing exists), the registry that owns the instance processes, and the commands the instances screen calls |
 | `hubmap.rs` | probe/catalog results to the UI card shape; Chinese verdict texts; 15 min probe cache; offline fallback to the bundled catalog |
 | `prepare.rs` | plan (live probe: exact files, sizes, SHA-256, reuse) and run (check, engine, download with pause/cancel, launch) |
 | `engine.rs` | llama.cpp build (installed, hardlinked from `PLINTH_ENGINE_SCAN`, or the pinned download), `EngineHost`, start/stop, crash watcher, quit |
@@ -141,6 +144,15 @@ Commands (`src/real/cmds.rs`): `hardware_profile`, `hub_search`, `hub_probe`, `h
 | `errors.rs` | backend errors to `{what, why, next:[{label, action}]}` (task events, chat) or one plain sentence (command errors) |
 
 Behaviour worth knowing:
+
+- The instance host (`instances.rs`) is built with the engine host of a library: the definitions, the eager migration
+  (§6.3) and the registry. The lifecycle commands carry the plural prefix (`instances_start|stop|restart`) because the
+  0.1.7 workspace above owns `instance_start` and `instance_stop`, and a Tauri command name is one global string. Its
+  `instances_list` answer carries `routing`, which is **false** in this release: the gateway keeps serving the 0.1.7
+  single-model flow (`/v1/models`, `/models/load`, `/stop`) because it is the workspace start, not the registry, that
+  publishes the model the app's own chat reaches — an attached registry would replace that route (§4.1) and answer
+  `503 instance_not_running`. The instances screen turns the switch on (`instances::host_instance_routing`, or
+  `PLINTH_INSTANCE_ROUTING=1` for a proof) once the workspace start itself goes through the registry.
 
 - Closing the window hides it; the tray keeps the app and a running model alive. The tray's 退出 (and `quit_app`)
   stops the instance, closes the gateway, then exits. The tray icon follows `instance://state` (running = solid base).

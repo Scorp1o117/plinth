@@ -273,6 +273,11 @@ pub struct App {
     pub library_writer_gate: Mutex<()>,
     /// The engine update screen: whether an update is running, its progress and the last result.
     pub eng_update: Mutex<super::engupd::Status>,
+    /// The 0.1.9 instance host of the library this app serves (`docs/instances-v1.md` sections 2.3, 4.6 and 6.3):
+    /// the definitions under `<library>/instances`, the eager 0.1.x migration and the registry. Built with the first
+    /// engine host of a library and dropped when that library changes; never a `static`, so two libraries' definitions
+    /// can never be served by one app.
+    pub instances: Mutex<Option<Arc<super::instances::Instances>>>,
 }
 
 /// The gate a library move holds until it ends, however it ends: while it lives no new task may start.
@@ -618,6 +623,7 @@ impl App {
             library_writers: AtomicUsize::new(0),
             library_writer_gate: Mutex::new(()),
             eng_update: Mutex::new(super::engupd::Status::default()),
+            instances: Mutex::new(None),
         }
     }
 }
