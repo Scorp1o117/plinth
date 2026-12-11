@@ -599,6 +599,11 @@ async fn pec_v1_audio_sidecar_follows_the_same_lifecycle() {
 /// Phase 2: the registry's runner. The contract only describes the child; Plinth's job object (Windows)
 /// or process group (Linux) starts it and takes the whole tree down. This case is the proof of the
 /// isolation rule: two instances of the same model, one stopped or killed, the other untouched.
+///
+/// It is also the real acceptance case for a refused warm-up: the route is never published, the
+/// engine and its resources are released, and the other instance keeps serving. The fake test
+/// `pec_v1_readiness_does_not_promise_the_warmup` only checks the 503 and the engine's text, with a
+/// local `published` flag; it does not own a route or a runner.
 #[tokio::test]
 #[ignore = "phase 2: the Instance Registry owns this case"]
 async fn pec_v1_registry_dual_instance_isolation() {

@@ -501,6 +501,23 @@ fn is_plain_relative(p: &Path) -> bool {
     !p.as_os_str().is_empty() && p.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
+/// A run-folder file name: exactly one `Component::Normal`, no separator, and no Windows drive or
+/// alternate-data-stream prefix (refused on every platform, so a spec behaves the same on both).
+fn is_plain_file_name(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
 fn arch_matches(arch: &str) -> bool {
     let a = arch.trim().to_ascii_lowercase().replace('-', "_");
     let host = std::env::consts::ARCH;
@@ -1123,7 +1140,7 @@ impl LaunchSpec {
             ));
         }
         for f in &self.files {
-            if Path::new(&f.name).components().count() != 1 || f.name.contains("..") {
+            if !is_plain_file_name(&f.name) {
                 return Err(StructuralBlock::new(
                     BlockCode::InvalidLaunchSpec,
                     format!("The launch of {} writes the file {:?}, which is not a plain file name in the run folder. Nothing was started.", self.engine_id, f.name),
@@ -1140,8 +1157,8 @@ impl LaunchSpec {
 
 /// What a start does after the readiness path answers and before the instance is usable. Basalt
 /// answers `/health` before the model is loaded and refuses its first real request with its own
-/// message; the registry sends this tiny request, and a refusal becomes [`Readiness::Refused`] with
-/// the engine's text.
+/// message; **the supervisor** sends this tiny request before it publishes the route, and a refusal
+/// becomes [`Readiness::Refused`] with the engine's text. `health` only declares it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Warmup {
     /// The path to request (for example `/v1/chat/completions`).
@@ -1172,7 +1189,8 @@ pub struct Health {
     pub path: String,
     /// How long `Loading` may last before the registry calls the start a failure.
     pub ready_timeout: Duration,
-    /// The tiny request to send once the path answers, before declaring `Ready`.
+    /// The tiny request the **supervisor** sends after the path answers, before it publishes the
+    /// route. `Health` declares it; `health` does not send it.
     pub warmup: Option<Warmup>,
 }
 
@@ -1354,13 +1372,14 @@ pub trait Engine: Send + Sync {
         port: u16,
     ) -> ContractResult<LaunchSpec>;
 
-    /// One readiness read against the running child. `Loading` means keep waiting; `Ready` means the
-    /// engine's own readiness path answered and nothing more; `Refused` carries the engine's own text.
+    /// **One probe per call.** Each call asks the assigned loopback endpoint exactly once and returns
+    /// what it saw; it does not loop, wait or retry. `Loading` means the supervisor may call again;
+    /// `Ready` means the engine's own readiness path answered and nothing more; `Refused` carries the
+    /// engine's own text.
     ///
-    /// The supervisor owns the rest of the start: it checks that the port belongs to this instance,
-    /// sends `warmup` (when declared), turns a warm-up refusal into [`Readiness::Refused`] with the
-    /// engine's words, and only then publishes the route. `health` itself starts nothing and publishes
-    /// nothing.
+    /// The supervisor repeats the calls and owns the overall timeout, the port ownership check, the
+    /// `warmup` request, the refusal handling and publishing. `health` itself starts nothing, waits for
+    /// nothing and publishes nothing.
     fn health<'a>(&'a self, spec: &'a LaunchSpec) -> Fut<'a, Health>;
 
     /// The optional graceful stop. `None` means Plinth kills the process tree directly; the contract
@@ -1671,12 +1690,17 @@ mod tests {
             BlockCode::ExecutableOutsideBuild
         );
 
-        let mut bad_file = spec.clone();
-        bad_file.files[0].name = "../escape.json".into();
-        assert_eq!(
-            bad_file.validate(&build_dir, 12345).unwrap_err().code,
-            BlockCode::InvalidLaunchSpec
-        );
+        // One normal component only: a root, a prefix, the current/parent dir, a separator and an
+        // empty name are all refused, on every platform.
+        for bad in ["", "/", "\\", "C:", ".", "..", "a/b", "../escape.json"] {
+            let mut with_bad_file = spec.clone();
+            with_bad_file.files[0].name = bad.into();
+            assert_eq!(
+                with_bad_file.validate(&build_dir, 12345).unwrap_err().code,
+                BlockCode::InvalidLaunchSpec,
+                "the file name {bad:?} was accepted"
+            );
+        }
 
         let mut bad_health = spec;
         bad_health.endpoint.health_path = "health".into();

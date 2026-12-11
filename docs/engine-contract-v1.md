@@ -408,6 +408,9 @@ struct Health {
 }
 ```
 
+* **One probe per call.** Each `health(spec)` asks the assigned loopback endpoint exactly once and
+  returns what it saw; it does not loop, wait or retry. The supervisor repeats the calls and owns the
+  overall `ready_timeout`, the port ownership check, the warm-up and publishing.
 * `Ready` and `Loading` are the poll's two answers; `Refused` carries the engine's own text
   (`EngineError { message, exit_code, log }`). A 503 while the model loads is `Loading`; a 503 with
   the engine's refusal sentence is `Refused`.
@@ -836,9 +839,12 @@ Outlined `#[ignore]` cases for phase 2:
 
 What the fake deliberately does not prove: real GPU binding, real model loading, real engine error
 wording, and process-tree cleanup (the test emulates Plinth's kill; the registry's runner proves the
-job object/process group). DeepSeek's registry tests can use `FakeEngine` and
-`plinth_fake_engine`/`PLINTH_FAKE_ENGINE` for routing, capability gating, loading/refused states, two
-instances and stop plans, without a GPU or a model.
+job object/process group). The fake warm-up test checks the 503 and the engine's text with a local
+`published` flag; the real "route never published, resources released, the other instance keeps
+serving" check is the registry's acceptance case, next to the ignored
+`pec_v1_registry_dual_instance_isolation` outline (DeepSeek酱). DeepSeek's registry tests can use
+`FakeEngine` and `plinth_fake_engine`/`PLINTH_FAKE_ENGINE` for routing, capability gating,
+loading/refused states, two instances and stop plans, without a GPU or a model.
 
 ---
 
@@ -852,8 +858,15 @@ instances and stop plans, without a GPU or a model.
 3. **Route capabilities**: §10.1 #6 has no chat/embeddings/audio field. For 0.1.9 the registry knows
    the engine kind and the audio sidecar is the only non-chat engine. Should a later `Capabilities`
    addition declare routes, or should the gateway probe `/v1/models`/404? *v1: no field; Q for 0.2.0.*
-4. **Port allocation**: §11 Q7 recommends `free_port()` + a bind-failure heuristic for 0.1.9; the engine
-   binds its own port. Confirm the registry reserves and retries, and no engine chooses.
+4. **Port allocation (closed in round 2).** Main today: `supervisor::free_port()` binds
+   `127.0.0.1:0`, reads the port and drops the listener (`supervisor.rs:33-36`); the engine binds that
+   port itself. A bind failure is the engine's exit, and `classify_start_failure` maps
+   "address already in use" to `StartPortInUse` (`error.rs:198-205`); the start fails and the host
+   retries only when `retry_launch` returns a new spec (`host.rs:678-712`), which does not change the
+   port. `Supervisor::stop` waits up to 5 s for the listener to stop accepting (`supervisor.rs:521-528`).
+   0.1.9 adds the registry's `PortRegistry` reservation and the OS ownership proof before publishing
+   (`instances-v1.md` §3), releases the reservation on a failed launch or a stop, and retries a fresh
+   candidate on `StartPortInUse`; engines never choose a port. This is the rule, not an open question.
 5. **`StrataPack` vs the derived GGUF route**: does `ModelRef` need a `route` field, or is the format
    plus the adapter's own state enough? *v1: format only.*
 6. **Folder-shaped models**: `ModelRef.files[0]` may be a directory (audio). Does the registry's model
@@ -863,10 +876,10 @@ instances and stop plans, without a GPU or a model.
    reads, or keep the full value for the bridge?
 8. **`health` timeout ownership**: the registry's `ready_timeout` is today's 1800 s setting; should the
    manifest carry a suggested value, or is it always the registry's policy?
-9. **`health` transport**: the contract's `health` future performs an HTTP probe today. Should it instead
-   return the probe declaration only, and the registry perform it, so the contract has no network? *v1:
-   the fake performs the probe; the real adapter can return the declaration and the registry can poll.
-   This is the one open boundary.*
+9. **`health` transport (closed in round 2).** `health(spec)` makes exactly one probe of the assigned
+   loopback endpoint and returns what it saw; the supervisor repeats the calls and owns the timeout,
+   port ownership, warm-up and publishing. The contract keeps the network read; there is no
+   declaration-only variant.
 10. **`stop` request vocabulary**: HTTP and stdin are enough for the four + audio. A future engine that
    needs a signal or a control socket adds a variant; no process spawning.
 11. **Access log and run folders**: one gateway-wide log with `alias` (§11 Q8) and per-instance run
