@@ -132,28 +132,46 @@ function listHtml() {
   return `<div class="ins-list">${i.rows.map(rowHtml).join('')}</div>${migrated}`;
 }
 
-/** The header card: the unified API address the gateway serves, and every alias that answers on it. */
+/** The gateway's per-instance path as the hint spells it: the shape (`/i/<alias>/v1`), not one alias — the i18n
+ *  catalogs carry `{alias}` for it because plain text there may not hold a tag-like `<alias>`. */
+const ALIAS_PATH = '<alias>';
+
+/** The header card: the address the gateway serves. With the host's routing on, every alias that answers on it; with it
+ *  off (this release's default), what that one address actually serves and where the instances are reached instead —
+ *  the line is never drawn as a route to these aliases. */
 function apiCard() {
   const i = S.instances;
   const base = S.gateway?.base_url || (S.gateway?.address ? `http://${S.gateway.address}/v1` : '');
-  const aliases = i.rows.map((r) => r.alias);
   const address = base
     ? `<span class="keybox mono">${esc(base)}</span><button class="btn btn-ghost sm" type="button" data-action="copy" data-copy="${esc(base)}" data-done="${esc(t('common.copied'))}">${ico('copy', true)}${esc(t('common.copy_address'))}</button>`
     : `<span class="keybox mono" data-none="true">${esc(t('instances.api_no_gateway'))}</span>`;
-  const list = aliases.length
-    ? `<span class="chips ins-aliases">${aliases.map((a) => `<span class="ins-alias-chip mono" data-alias="${esc(a)}">${esc(a)}</span>`).join('')}</span>`
-    : `<span class="t-meta">${t('instances.api_no_aliases')}</span>`;
   // `/v1` answers for the instances only while the host handed its registry to the gateway (the host's switch, off in
-  // this release). The page says which of the two is true instead of implying the aliases are already reachable.
-  const routing = i.routing ? t('instances.routing_on') : t('instances.routing_off');
+  // this release). The page says which of the two it is instead of implying the aliases are already reachable: with the
+  // switch off, the alias names, the aliases' chips and the "one gateway answers for every instance" sentence are not
+  // drawn beside the unified address (they would read as routing to these aliases), and the way to reach an instance
+  // now — its own port — is said in one plain sentence with a hint, and no button.
+  const route = i.routing
+    ? `<div class="ins-kv"><p class="t-meta">${t('instances.api_aliases')}</p>${aliasList(i.rows)}</div>
+    <p class="t-meta ins-routing" data-routing="on" data-routing-source="${esc(i.routingSource || 'desktop')}">${esc(t('instances.routing_on'))}</p>
+    <p class="t-meta">${t('instances.api_note')}</p>`
+    : `<div class="ins-routing" data-routing="off" data-routing-source="${esc(i.routingSource || 'desktop')}">
+      ${base ? `<p class="t-meta ins-api-note">${esc(t('instances.api_note_off'))}</p>` : ''}
+      <p class="t-item">${esc(t('instances.routing_off'))}</p>
+      <p class="t-meta">${esc(t('instances.routing_off_hint', { alias: ALIAS_PATH }))}</p>
+    </div>`;
   return `<section class="card ins-api" aria-labelledby="h-insapi">
     <header><h2 class="t-card" id="h-insapi">${t('instances.api_title')}</h2>${hint('api')}</header>
     ${i.refused ? refusalBlock(i.refused) : ''}
     <div class="key-row">${address}</div>
-    <div class="ins-kv"><p class="t-meta">${t('instances.api_aliases')}</p>${list}</div>
-    <p class="t-meta ins-routing" data-routing="${i.routing ? 'on' : 'off'}">${esc(routing)}</p>
-    <p class="t-meta">${t('instances.api_note')}</p>
+    ${route}
   </section>`;
+}
+
+/** Every alias that answers on the unified address, as identifiers (an alias keeps the case it was written with). */
+function aliasList(rows) {
+  return rows.length
+    ? `<span class="chips ins-aliases">${rows.map((r) => `<span class="ins-alias-chip mono" data-alias="${esc(r.alias)}">${esc(r.alias)}</span>`).join('')}</span>`
+    : `<span class="t-meta">${t('instances.api_no_aliases')}</span>`;
 }
 
 /** The log panel of one alias: the tail of its run folder's own log, and where that folder is. */

@@ -23,7 +23,8 @@
 //! serving the single-model flow byte for byte. The instances screen (the next slice) turns it on — and that slice
 //! must first take the workspace start through the registry, which needs the record to carry the projector file, the
 //! PLE table, the saved profile and an approved input identity. `PLINTH_INSTANCE_ROUTING=1` runs the app in the
-//! CLI's mode, for a proof of the routing.
+//! CLI's mode, for a proof of the routing; the page reads the switch as `routing: {enabled, source}`, so a proof run
+//! is never reported as the app's own choice.
 //!
 //! ## The commands
 //!
@@ -73,6 +74,9 @@ pub struct Instances {
     pub migration: Migration,
     /// Whether this host handed the registry to the gateway (the switch above). Off in this release.
     pub routing: bool,
+    /// Which switch decided [`routing`](Self::routing): [`routing_source`]'s answer at the moment the layer was
+    /// built, kept so the answer the screen reads is the decision that was taken, not the environment it reads now.
+    pub routing_source: &'static str,
     /// The library's gateway lock (§8), held for as long as this host is the gateway that routes `/v1` by instance.
     /// `None` when the switch is off or when another Plinth already holds it (then [`refused`](Self::refused) says
     /// whose it is). Dropped with the layer, which is what lets the next gateway take the library.
@@ -147,6 +151,20 @@ pub fn host_instance_routing() -> bool {
         .unwrap_or(false)
 }
 
+/// Which switch decided the host's routing, as the instances screen reports it next to the flag.
+///
+/// `"desktop"` when the host's own answer decided it — the release's default, which is off — and `"cli"` when the
+/// CLI's spelling of the same switch, `PLINTH_INSTANCE_ROUTING` (the `plinth serve --instances` mode), was set in
+/// this process's environment. Nothing reads this to decide anything: it tells the page who turned routing on, so a
+/// proof run with the variable is never reported as the app's own choice.
+pub fn routing_source() -> &'static str {
+    if std::env::var_os("PLINTH_INSTANCE_ROUTING").is_some() {
+        "cli"
+    } else {
+        "desktop"
+    }
+}
+
 impl Instances {
     /// Builds the layer for `library`: the eager migration (§6.3), the store, then the registry — and, when
     /// `gateway` is given, hands the registry and the launcher to it exactly as `instances::attach` does for the
@@ -169,6 +187,7 @@ impl Instances {
             registry: attached.registry,
             migration: Migration::of(attached.migration),
             routing: true,
+            routing_source: routing_source(),
             // The lock lives exactly as long as this layer does (§8): a quit or a library change drops it, which is
             // what lets the next gateway take the library. Never dropped inside a command.
             lock: Some(attached.lock),
@@ -190,6 +209,7 @@ impl Instances {
             registry,
             migration: Migration::of(migration),
             routing: false,
+            routing_source: routing_source(),
             lock: None,
             refused: None,
             launcher,
@@ -302,9 +322,13 @@ pub async fn list(inst: &Instances) -> Result<Value, UiErr> {
         "schema": plinth_engines::instances::SCHEMA,
         "library": inst.library.root().display().to_string(),
         "instances": rows,
-        // Whether `/v1` routes these (the host's switch, module doc): false means the app still serves the 0.1.7
-        // single-model flow, and the screen says so instead of pretending the instances are reachable.
-        "routing": inst.routing,
+        // Whether `/v1` routes these (the host's switch, module doc), and which switch decided it: `enabled: false`
+        // means the app still serves the 0.1.7 single-model flow, and the screen says so instead of pretending the
+        // instances are reachable. `source` is `routing_source`'s answer, taken when the layer was built.
+        "routing": {
+            "enabled": inst.routing,
+            "source": inst.routing_source,
+        },
         // A gateway the library's lock refused (§8): the screen words it and says the app serves 0.1.7 instead.
         "refused": inst.refused.as_ref().map(|c| c.to_json()),
         // The library's gateway this host holds while it routes (§8), as the CLI prints it: the lock's own record,
@@ -683,7 +707,14 @@ mod tests {
         assert_eq!(rig.aliases(&listed), vec!["default".to_string()]);
         assert_eq!(listed["instances"][0]["state"], "stopped");
         assert_eq!(listed["instances"][0]["model"], "owner/repo/rev/model.gguf");
-        assert_eq!(listed["routing"], false, "the host's switch is off in this release");
+        // The switch the screen reads: the flag and who decided it (`desktop` unless this test process set the
+        // CLI's `PLINTH_INSTANCE_ROUTING`).
+        assert_eq!(listed["routing"]["enabled"], false, "the host's switch is off in this release");
+        assert!(
+            matches!(listed["routing"]["source"].as_str(), Some("desktop") | Some("cli")),
+            "the source names the switch that decided it: {}",
+            listed["routing"]["source"]
+        );
         assert!(listed["instances"][0]["definition"]["schema"].as_u64().is_some(), "the row carries the record itself");
 
         // 2. A second definition, created through the command layer with the §4.6 body.
@@ -832,8 +863,11 @@ mod tests {
         assert!(gw.registry().is_some(), "the registry is the gateway's to serve");
         assert_eq!(gw.registry().unwrap().library().root(), lib.root());
         // and the listing reports the lock this host holds, the same facts the CLI's `serve --instances` prints.
-        assert!(list(&off).await.unwrap()["gateway"].is_null(), "no lock, no gateway in the listing");
+        let plain = list(&off).await.unwrap();
+        assert!(plain["gateway"].is_null(), "no lock, no gateway in the listing");
+        assert_eq!(plain["routing"]["enabled"], false, "the switch off is reported as off");
         let listed = list(&on).await.unwrap();
+        assert_eq!(listed["routing"]["enabled"], true, "the switch on is reported as on");
         assert_eq!(listed["gateway"]["pid"], std::process::id());
         assert_eq!(listed["gateway"]["port"], gw.addr().port());
         assert_eq!(listed["gateway"]["reclaimed"], Value::Null, "a first gateway reclaims nothing");

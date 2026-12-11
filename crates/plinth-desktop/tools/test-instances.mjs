@@ -60,7 +60,9 @@ const en = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
 i18n.setCatalogs({ 'zh-CN': zh, en });
 i18n.setLanguage('zh-CN');
 const { t, msgText } = i18n;
-const { S } = await import(file('store.js'));
+const { esc } = await import(file('util.js'));
+const store = await import(file('store.js'));
+const { S } = store;
 const screen = await import(file(path.join('screens', 'instances.js')));
 
 /** One instance record as `instances_list` reports it (§4.6), with an engine build the record selected. */
@@ -130,6 +132,7 @@ function setup(state = {}) {
   S.instances = {
     rows: [CODER, WRITER],
     routing: false,
+    routingSource: 'desktop',
     refused: null,
     migration: null,
     loaded: true,
@@ -266,15 +269,62 @@ test('no instances yet: one sentence about the single-model flow and the CLI, an
   assert.match(out, /data-copy="plinth instance list"/, 'the command line that writes them is one copy away');
 });
 
-test('the header card names the unified API address and every alias', () => {
+test('routing off: the unified address is not drawn as a route to the aliases, and the page says where they are reached', () => {
   setup();
+  const out = html();
+  assert.ok(out.includes('http://127.0.0.1:17870/v1'), 'the address the gateway serves');
+  assert.match(out, /data-routing="off"/, 'the card says which of the two routing states this is');
+  assert.match(out, /data-routing-source="desktop"/, 'and whose switch decided it');
+  // one plain sentence and a hint, neither of them a button or a link
+  assert.ok(out.includes(esc(t('instances.routing_off')), out), 'desktop chat keeps the workspace model; the instances are reached on their own ports');
+  assert.ok(out.includes(esc(t('instances.routing_off_hint', { alias: '<alias>' }))), 'and /i/<alias>/v1 on the gateway arrives with the next slice');
+  const banner = out.match(/<div class="ins-routing"[^>]*>([\s\S]*?)<\/div>/)?.[1] || '';
+  assert.ok(banner.includes(esc(t('instances.routing_off'))), 'the sentence is in the one banner');
+  assert.ok(banner.includes(esc(t('instances.routing_off_hint', { alias: '<alias>' }))), 'with its hint');
+  assert.doesNotMatch(banner, /<button|<a |data-action/, 'link-free: nothing to click asks the person to act');
+  // the address says what it does not route, and no alias chip sits beside it
+  assert.ok(out.includes(esc(t('instances.api_note_off')), out), 'the unified address serves the workspace model');
+  assert.doesNotMatch(out, /ins-alias-chip mono/, 'the aliases are not drawn as answering on that address');
+  assert.ok(!out.includes(t('instances.api_note')), 'not the routing-on "one gateway answers for every instance"');
+  assert.ok(!out.includes(t('instances.routing_on')));
+  // a row keeps its own port: that is the address for now
+  assert.ok(out.includes(t('instances.serves', { url: 'http://127.0.0.1:17880/v1' })), 'the row names the port it serves');
+  // plain, not a refusal: no error block and no dialog
+  assert.doesNotMatch(out, /class="err-block ins-err"/);
+  assert.doesNotMatch(out, /<dialog/);
+});
+
+test('routing on: the current presentation, every alias on the unified address', () => {
+  setup({ routing: true, routingSource: 'cli' });
   const out = html();
   assert.ok(out.includes('http://127.0.0.1:17870/v1'), 'the address the gateway serves');
   // an alias keeps its own case: it is the model name a request has to send, not a tag
   assert.match(out, /<span class="ins-alias-chip mono" data-alias="coder">coder<\/span>/, 'the aliases that answer on it');
-  assert.ok(out.includes(t('instances.routing_off')), 'this release says /v1 still serves the Studio\'s one model');
-  setup({ routing: true });
-  assert.ok(html().includes(t('instances.routing_on')), 'and says so when the routing is on');
+  assert.match(out, /data-routing="on" data-routing-source="cli"/, 'the card says routing is on, and that the CLI switch turned it on');
+  assert.ok(out.includes(t('instances.routing_on')), 'and says each alias answers on /v1 under its own name');
+  assert.ok(out.includes(t('instances.api_note')), 'with the one-gateway sentence');
+  assert.ok(!out.includes(t('instances.routing_off')) && !out.includes(esc(t('instances.api_note_off'))), 'the off sentences are gone');
+});
+
+test('the backend answer carries the switch as {enabled, source}, and the state reads it that way', async () => {
+  const real = globalThis.window.__TAURI__.core.invoke;
+  const answerWith = (routing) => async (cmd) => (cmd === 'instances_list'
+    ? { instances: [CODER], library: 'C:/lib', routing, refused: null, migration: null }
+    : real(cmd));
+  try {
+    globalThis.window.__TAURI__.core.invoke = answerWith({ enabled: false, source: 'desktop' });
+    await store.loadInstances();
+    assert.equal(S.instances.routing, false, 'the host\'s default is off');
+    assert.equal(S.instances.routingSource, 'desktop', 'and it is the desktop switch that decided it');
+    assert.ok(html().includes(esc(t('instances.routing_off')), html()), 'so the page words the off state');
+    globalThis.window.__TAURI__.core.invoke = answerWith({ enabled: true, source: 'cli' });
+    await store.loadInstances();
+    assert.equal(S.instances.routing, true, 'an opt-in run is on');
+    assert.equal(S.instances.routingSource, 'cli', 'and named as the CLI spelling it was');
+    assert.ok(html().includes(t('instances.routing_on')), 'so the page words the on state');
+  } finally {
+    globalThis.window.__TAURI__.core.invoke = real;
+  }
 });
 
 test('the log panel shows the tail, the run folder, and nothing when the run wrote none', () => {
