@@ -6,12 +6,13 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::task::JoinSet;
 
 use crate::client::{HfClient, Usage};
+use crate::registry::{RepoApi, RepoInfo, RepoMeta};
+use crate::source::RepoSource;
 use crate::compat::{self, EngineCompat, EngineId, LlamaCppBuild, ModelKind, Verdict};
-use crate::discovery::{self, QuantizedVariants};
+use crate::discovery::QuantizedVariants;
 use crate::error::{HubError, Result};
 use crate::estimate::{
     bits_per_weight, Estimator, Hardware, KvType, ModelShape, Offload, ParamSplit, Plan, ProfileBasis, Recommendation, WeightProfile,
@@ -109,42 +110,6 @@ pub enum RepoKind {
     /// Native packs without standalone GGUF weights.
     NativePacks,
     NoWeights,
-}
-
-#[derive(Debug, Clone, Serialize, Default)]
-pub struct RepoInfo {
-    pub downloads: Option<u64>,
-    pub likes: Option<u64>,
-    pub pipeline_tag: Option<String>,
-    pub library_name: Option<String>,
-    /// `false`, or the gating mode (`auto` / `manual`).
-    pub gated: Option<String>,
-    pub private: Option<bool>,
-    pub last_modified: Option<String>,
-    pub base_models: Vec<String>,
-    pub tags: Vec<String>,
-}
-
-fn repo_info(v: &Value) -> (Option<String>, RepoInfo) {
-    let tags: Vec<String> = v.get("tags").and_then(Value::as_array).map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect()).unwrap_or_default();
-    let base_models = tags.iter().filter_map(|t| t.strip_prefix("base_model:").map(|r| r.rsplit(':').next().unwrap_or(r).to_string())).collect();
-    let gated = match v.get("gated") {
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(Value::Bool(false)) | None => None,
-        Some(other) => Some(other.to_string()),
-    };
-    let info = RepoInfo {
-        downloads: v.get("downloads").and_then(Value::as_u64),
-        likes: v.get("likes").and_then(Value::as_u64),
-        pipeline_tag: v.get("pipeline_tag").and_then(Value::as_str).map(str::to_string),
-        library_name: v.get("library_name").and_then(Value::as_str).map(str::to_string),
-        gated,
-        private: v.get("private").and_then(Value::as_bool),
-        last_modified: v.get("lastModified").and_then(Value::as_str).map(str::to_string),
-        base_models,
-        tags: tags.into_iter().filter(|t| !t.starts_with("base_model:") && !t.starts_with("region:")).take(24).collect(),
-    };
-    (v.get("sha").and_then(Value::as_str).map(str::to_string), info)
 }
 
 /// Condensed `Plan` for tables.
@@ -284,7 +249,10 @@ pub struct ProbeReport {
     pub label: &'static str,
     pub repo: String,
     pub revision: String,
+    /// The registry whose file list supplied the sizes and hashes (`huggingface` / `modelscope`).
+    pub source: RepoSource,
     pub resolved_sha: Option<String>,
+    /// The base URL of that registry that answered.
     pub endpoint: String,
     pub kind: RepoKind,
     pub info: RepoInfo,
@@ -357,7 +325,7 @@ fn pick_representative<'a>(groups: &[&'a GgufGroup], want: Option<&str>) -> Opti
     usable.iter().min_by_key(|g| g.total_bytes).copied()
 }
 
-async fn read_group(client: &HfClient, repo: &str, rev: &str, g: &GgufGroup, opts: &ProbeOptions) -> Result<GroupRead> {
+async fn read_group(client: &std::sync::Arc<dyn RepoApi>, repo: &str, rev: &str, g: &GgufGroup, opts: &ProbeOptions) -> Result<GroupRead> {
     let first = g.first();
     if opts.depth == ReadDepth::Quick {
         // Early stop: the shape keys only. No tensor infos, so the other shards are not read either.
@@ -485,6 +453,12 @@ fn variant_score(plan: &Plan, bpw: f64) -> Option<(u8, i64)> {
 }
 
 pub async fn probe(client: &HfClient, repo_id: &str, rev: &str, opts: &ProbeOptions) -> Result<ProbeReport> {
+    let c: std::sync::Arc<dyn RepoApi> = std::sync::Arc::new(client.clone());
+    probe_with(&c, repo_id, rev, opts).await
+}
+
+/// The registry-neutral probe: `client` is a [`HfClient`] or a [`crate::modelscope::MsClient`].
+pub async fn probe_with(client: &std::sync::Arc<dyn RepoApi>, repo_id: &str, rev: &str, opts: &ProbeOptions) -> Result<ProbeReport> {
     let u0 = client.usage();
     let (files_res, info_res) = tokio::join!(client.list_files(repo_id, rev), client.model_info(repo_id, rev));
     probe_files(client, repo_id, rev, opts, u0, files_res?, info_res).await
@@ -493,11 +467,23 @@ pub async fn probe(client: &HfClient, repo_id: &str, rev: &str, opts: &ProbeOpti
 /// Resolve the reference before listing files or reading headers, so the report's file identity
 /// and the revision used to download it cannot disagree if a branch moves during discovery.
 pub async fn probe_pinned(client: &HfClient, repo_id: &str, rev: &str, opts: &ProbeOptions) -> Result<ProbeReport> {
+    let c: std::sync::Arc<dyn RepoApi> = std::sync::Arc::new(client.clone());
+    probe_pinned_with(&c, repo_id, rev, opts).await
+}
+
+/// [`probe_pinned`] over either registry. A commit the registry names is used as the file-list
+/// revision, so a branch move cannot make the report and the download disagree.
+pub async fn probe_pinned_with(client: &std::sync::Arc<dyn RepoApi>, repo_id: &str, rev: &str, opts: &ProbeOptions) -> Result<ProbeReport> {
     let u0 = client.usage();
     let info = client.model_info(repo_id, rev).await;
     // A mirror without model info can still supply existing GGUF listings. Native selection
     // requires a commit, so its eligibility check refuses symbolic refs in that case.
-    let resolved = if is_commit(rev) { rev } else { info.as_ref().ok().and_then(|v| v["sha"].as_str()).filter(|s| is_commit(s)).unwrap_or(rev) }.to_string();
+    let resolved = if is_commit(rev) {
+        rev
+    } else {
+        info.as_ref().ok().and_then(|m| m.resolved_sha.as_deref()).filter(|s| is_commit(s)).unwrap_or(rev)
+    }
+    .to_string();
     let files = client.list_files(repo_id, &resolved).await?;
     probe_files(client, repo_id, &resolved, opts, u0, files, info).await
 }
@@ -506,17 +492,24 @@ pub fn is_commit(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-async fn probe_files(client: &HfClient, repo_id: &str, rev: &str, opts: &ProbeOptions, u0: Usage, (files, endpoint): (Vec<RepoFile>, String), info_res: Result<Value>) -> Result<ProbeReport> {
+async fn probe_files(client: &std::sync::Arc<dyn RepoApi>, repo_id: &str, rev: &str, opts: &ProbeOptions, u0: Usage, (files, endpoint): (Vec<RepoFile>, String), info_res: Result<RepoMeta>) -> Result<ProbeReport> {
     let mut notes: Vec<String> = Vec::new();
     let (resolved_sha, info) = match info_res {
-        Ok(v) => repo_info(&v),
+        Ok(meta) => (meta.resolved_sha, meta.info),
         Err(e) => {
             notes.push(format!("Model info unavailable ({e}); the file list is still complete."));
             (None, RepoInfo::default())
         }
     };
+    let source = client.source();
+    if source == RepoSource::ModelScope {
+        notes.push(format!(
+            "Files, sizes and SHA-256 come from ModelScope ({endpoint}); ModelScope publishes a digest for plain files too, so this list is an identity the download can be verified against."
+        ));
+    }
     if let Some(g) = &info.gated {
-        notes.push(format!("This repository is gated ({g}): downloading needs a Hugging Face login that accepted its terms. Headers were read anyway."));
+        let registry = if source == RepoSource::ModelScope { "ModelScope" } else { "Hugging Face" };
+        notes.push(format!("This repository is gated ({g}): downloading needs a {registry} login that accepted its terms. Headers were read anyway."));
     }
     let layout = repo::layout(&files, &opts.ple_files);
     let build = LlamaCppBuild::pinned();
@@ -528,6 +521,7 @@ async fn probe_files(client: &HfClient, repo_id: &str, rev: &str, opts: &ProbeOp
         label: "estimate",
         repo: repo_id.to_string(),
         revision: rev.to_string(),
+        source,
         resolved_sha,
         endpoint,
         kind: RepoKind::NoWeights,
@@ -595,7 +589,7 @@ async fn probe_files(client: &HfClient, repo_id: &str, rev: &str, opts: &ProbeOp
 }
 
 async fn probe_gguf(
-    client: &HfClient,
+    client: &std::sync::Arc<dyn RepoApi>,
     repo: &str,
     rev: &str,
     opts: &ProbeOptions,
@@ -862,7 +856,7 @@ async fn probe_gguf(
 }
 
 async fn probe_safetensors(
-    client: &HfClient,
+    client: &std::sync::Arc<dyn RepoApi>,
     repo: &str,
     rev: &str,
     opts: &ProbeOptions,
@@ -920,7 +914,7 @@ async fn probe_safetensors(
         report.notes.push(format!("Read {headers} of {} shard headers; parameter counts are scaled by file size.", set.shards.len()));
     }
 
-    let quantized = if opts.discover_quantized { discovery::quantized_variants(client, repo, 30).await.ok() } else { None };
+    let quantized = if opts.discover_quantized { client.quantized_variants(repo, 30).await.ok() } else { None };
     let n_gguf = quantized.as_ref().map(|q| q.gguf.len()).unwrap_or(0);
 
     let mut if_converted = Vec::new();

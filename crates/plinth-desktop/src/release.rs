@@ -7,6 +7,7 @@
 const REPO: &str = env!("PLINTH_CFG_REPO");
 const CLIENT_ID: &str = env!("PLINTH_CFG_CLIENT_ID");
 const ENDPOINT: &str = env!("PLINTH_CFG_UPDATE_ENDPOINT");
+const MANIFEST_KEYS: &str = env!("PLINTH_CFG_UPDATE_MANIFEST_KEYS");
 
 /// `owner/name` of the GitHub repository, if the build was configured with one.
 pub fn repo() -> Option<&'static str> {
@@ -27,6 +28,30 @@ pub fn endpoint_for(repo: &str, explicit: &str) -> Option<String> {
         return Some(explicit.to_string());
     }
     (!repo.is_empty()).then(|| format!("https://github.com/{repo}/releases/latest/download/latest.json"))
+}
+
+/// The minisign keys this build embeds for the detached `latest.json.minisig` signature. Empty means the migration
+/// mode: no key is known, so the unsigned manifest the 0.1.5–0.1.7 clients read is accepted and the card says so.
+pub fn manifest_keys() -> Vec<plinth_core::appupdate::trust::ManifestKey> {
+    manifest_keys_from(MANIFEST_KEYS)
+}
+
+pub fn manifest_keys_from(raw: &str) -> Vec<plinth_core::appupdate::trust::ManifestKey> {
+    raw.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| plinth_core::appupdate::trust::ManifestKey::parse(s).ok())
+        .collect()
+}
+
+/// The trust settings for the manifest channel: a key in this build makes the signature mandatory.
+pub fn update_trust() -> plinth_core::appupdate::trust::Trust {
+    plinth_core::appupdate::trust::Trust::required(manifest_keys())
+}
+
+/// The two sources a build knows without a setting: the GitHub release asset (what 0.1.5–0.1.7 reads) and the signed
+/// copy on Pages. User mirrors are prepended by the desktop channel builder.
+pub fn default_update_sources() -> Vec<plinth_core::appupdate::trust::SourceSpec> {
+    plinth_core::appupdate::trust::default_sources(REPO)
 }
 
 /// The page of the release that carries `version`: where the full notes are, also when the manifest notes say nothing.
@@ -55,6 +80,26 @@ mod tests {
         if std::env::var_os("PLINTH_GITHUB_CLIENT_ID").is_none() {
             assert_eq!(client_id(), "");
         }
+    }
+
+    #[test]
+    fn the_embedded_manifest_keys_are_parsed_and_the_checked_in_build_has_none_yet() {
+        // The checked-in file leaves the key empty until the release key is generated: that is the migration mode, and
+        // the build must still work. A real release passes PLINTH_UPDATE_MANIFEST_KEYS at build time.
+        if std::env::var_os("PLINTH_UPDATE_MANIFEST_KEYS").is_none() {
+            assert!(manifest_keys().is_empty());
+        }
+        let k = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+        assert_eq!(manifest_keys_from(k).len(), 1);
+        assert_eq!(manifest_keys_from(&format!("{k}, {k}")).len(), 2);
+        assert!(manifest_keys_from("not a key").is_empty());
+    }
+
+    #[test]
+    fn the_default_sources_are_the_release_asset_and_pages() {
+        let s = default_update_sources();
+        assert!(s.iter().any(|s| s.label == "github" && s.manifest_url.contains("/releases/latest/download/latest.json")));
+        assert!(s.iter().any(|s| s.label == "pages" && s.manifest_url == plinth_core::appupdate::trust::PAGES_MANIFEST_URL));
     }
 
     #[test]

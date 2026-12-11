@@ -21,7 +21,10 @@ pub fn ui_defaults() -> Value {
         "theme": "system", "ui_language": "system", "onboarding": { "done": false, "step": 0, "choices": {} },
         // updates and feedback (release plan items 4, 6 and 7)
         // The repository, update address and client id are empty here: empty falls back to the build configuration (crate::release).
-        "update_mode": "auto", "update_endpoint": "",
+        "update_mode": "auto", "update_endpoint": "", "update_package_base": "",
+        // Ordered user mirrors, before the GitHub release asset and the signed Pages copy. An entry is a manifest URL or
+        // `{ "label", "manifest", "package_base" }`; the package base is the explicit `<base>/<official url>` mirror shape.
+        "update_sources": [],
         "feedback_repo": "", "hf_discussion_repo": super::feedback::DEFAULT_HF_REPO,
         "github_client_id": "", "github_api_base": "https://api.github.com", "github_login_base": "https://github.com",
         // everyday behaviour
@@ -77,6 +80,11 @@ pub async fn get(app: &Arc<App>) -> Value {
     out.insert("library_move".into(), storage::move_status());
     out.insert("data_dir_env".into(), json!(std::env::var_os("PLINTH_DATA_DIR").is_some()));
     out.insert("endpoints".into(), json!(s.endpoints));
+    // The engine mirrors (0.1.8 network UX): the list the installer and the update check really use, so the settings
+    // screen can show and reorder it instead of leaving it to a hand-edited settings.json (audit U2).
+    out.insert("github_mirrors".into(), json!(s.github_mirrors));
+    // Where the order above came from: the build's defaults, a suggestion the person applied, or a hand edit.
+    out.insert("network_source".into(), json!(s.network_source.as_str()));
     // The download source order and the ModelScope bases (issue #80): the plan the downloader will
     // walk, named base by base, so the settings screen and the prepare page show the same order the
     // download will try. `modelscope_token_set` is a flag only — the value never leaves the store.
@@ -140,6 +148,10 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
     let mut s = app.settings();
     let mut ui_patch = Map::new();
     let mut net_changed = false;
+    // A change to the order itself marks it as the person's own, unless this same patch also says where it came
+    // from (the network check's "use the suggested order" sends `network_source: detected` in one patch).
+    let mut source_changed = false;
+    let mut source_given = false;
     for (k, v) in map {
         match k.as_str() {
             "library_root" => {
@@ -158,6 +170,30 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
                     _ => return Err(err(Code::SettingsBadSources, &[])),
                 };
                 net_changed = true;
+                source_changed = true;
+            }
+            // The engine mirrors, in the order they are tried (0.1.8, audit U2). Same shapes as the model endpoints;
+            // an empty list is "no mirror", which `PLINTH_NO_MIRROR` also means. `Settings::validate` checks the
+            // addresses, so a typo is refused here rather than at the first install.
+            "github_mirrors" => {
+                s.github_mirrors = match &v {
+                    Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(|t| t.trim().to_string())).filter(|t| !t.is_empty()).collect(),
+                    Value::String(t) => t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
+                    _ => return Err(err(Code::SettingsBadSources, &[])),
+                };
+                net_changed = true;
+                source_changed = true;
+            }
+            // Where the order came from. Only the three words are accepted, so a typo cannot turn into "manual"
+            // silently; an explicit word here is what keeps a recommended order from being relabelled as hand-typed.
+            "network_source" => {
+                let word = v.as_str().unwrap_or("").trim();
+                let source = plinth_runtime::netdiag::NetworkSource::parse(word);
+                if source.as_str() != word {
+                    return Err(err(Code::SettingsBadFormat, &[]));
+                }
+                s.network_source = source;
+                source_given = true;
             }
             // ModelScope bases (issue #80): same shapes as `endpoints`. An empty list is "no base
             // configured" — `validate`/`source_plan` stand the official base in when the chosen order
@@ -169,6 +205,7 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
                     _ => return Err(err(Code::SettingsBadSources, &[])),
                 };
                 net_changed = true;
+                source_changed = true;
             }
             // Which sources a download may use, in which order (issue #80). Anything unrecognised is
             // refused here rather than stored: a typo must not quietly become "Hugging Face only" when
@@ -181,6 +218,7 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
                 }
                 s.source_order = order;
                 net_changed = true;
+                source_changed = true;
             }
             "proxy" => {
                 s.proxy = v.as_str().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
@@ -231,6 +269,15 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
                 ui_patch.insert(k, v);
             }
             "autostart" => super::lifecycle::autostart_set(v.as_bool().unwrap_or(false))?,
+            // The engine a load starts with when the request or the model names none (the `/admin` page's engine picker
+            // offers it). It is a preference, not a per-model binding: a model's own profile still decides.
+            "default_engine" => {
+                let id = v.as_str().unwrap_or("");
+                if !plinth_engines::types::EngineId::ALL.iter().any(|e| e.as_str() == id) {
+                    return Err(err(Code::SettingsBadFormat, &[]));
+                }
+                ui_patch.insert(k, v);
+            }
             "update_mode" => {
                 if !matches!(v.as_str(), Some("auto" | "remind")) {
                     return Err(err(Code::SettingsBadUpdateMode, &[]));
@@ -240,6 +287,32 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
             "update_endpoint" => {
                 super::updater::validate_endpoint(v.as_str().unwrap_or(""))?;
                 ui_patch.insert(k, json!(v.as_str().unwrap_or("").trim()));
+            }
+            // The ordered mirrors (a URL or `{ manifest, package_base, label }`). Parsed and validated here, then stored
+            // canonically so a hand-edited settings file and the UI agree on the shape.
+            "update_sources" => {
+                let sources = plinth_core::appupdate::trust::sources_from_json(&v).map_err(|_| err(Code::SettingsBadSources, &[]))?;
+                for s in &sources {
+                    if !super::urlcheck::https_or_loopback_http(&s.manifest_url) {
+                        return Err(err(Code::SettingsBadSources, &[]));
+                    }
+                }
+                let stored: Vec<Value> = sources
+                    .iter()
+                    .map(|s| json!({ "label": s.label, "manifest": s.manifest_url, "package_base": s.package_base }))
+                    .collect();
+                ui_patch.insert(k, Value::Array(stored));
+            }
+            // One package mirror applied to whichever source served the manifest. The explicit `<base>/<official url>`
+            // shape; empty means "download from the GitHub release asset".
+            "update_package_base" => {
+                let b = v.as_str().unwrap_or("").trim();
+                if b.is_empty() {
+                    ui_patch.insert(k, json!(""));
+                } else {
+                    let normalized = plinth_core::appupdate::trust::parse_package_base(b).map_err(|_| err(Code::SettingsBadSources, &[]))?;
+                    ui_patch.insert(k, json!(normalized));
+                }
             }
             // The sign-in token is sent to these addresses: https anywhere, plain http only to this machine (tests).
             "github_api_base" | "github_login_base" => {
@@ -263,6 +336,11 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
                 ui_patch.insert(k, v);
             }
         }
+    }
+    if source_changed && !source_given {
+        // A reordered or retyped list is the person's own choice from here on; a later check may suggest something
+        // else, but it is never applied over this.
+        s.network_source = plinth_runtime::netdiag::NetworkSource::Manual;
     }
     s.validate().map_err(|e| from_runtime(&e).plain())?;
     super::diag::track_secrets(&s);

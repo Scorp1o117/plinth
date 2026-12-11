@@ -5,6 +5,7 @@ import { S, setCurrent, card, live, refresh, running } from './store.js';
 import { api } from './api.js';
 import { stagesHtml, runBlock, stepNotes, patchRun, start, volumeOptions } from './screens/prepare.js';
 import { send, stopChat, msgHtml, statsHtml } from './screens/chat.js';
+import { NET, diagnose, shortLine, suggestion, firstRunPending, remember, patchOf, markApplied } from './netdiag.js';
 import { t, th, ta, lz, raw, msgText } from './i18n.js';
 
 const dlg = () => $('#onb');
@@ -40,6 +41,8 @@ export async function open(step = 0, replay = false) {
   if (!dlg().open) dlg().showModal();
   dlg().querySelector('#onb-t')?.focus({ preventScroll: true });
   dlg().addEventListener('close', onClose, { once: true });
+  // The first-run network check: started here, after the dialog is on screen, so the wizard paints at once.
+  if (O.step === 0 && firstRunPending() && !NET.report && !NET.busy) runFirstCheck();
 }
 function onClose() { if (S.settings?.onboarding?.done) return; save({ step: O.step, skipped: true }); }
 
@@ -66,7 +69,28 @@ function sWelcome() {
   <p class="t-item" id="onb-d">${t('onb.plinth_runs_ai_models_on')}</p>
   <ol class="onb-list"><li>${ico('gpu')}<span><b>${th('onb.look_at_your_pc_to')}</span></li><li>${ico('discover')}<span><b>${th('onb.pick_a_model_and_plinth')}</span></li><li>${ico('download')}<span><b>${th('onb.prepare_and_start_in_one')}</span></li><li>${ico('chat')}<span><b>${th('onb.try_a_chat_then_connect')}</span></li></ol>
   <p class="t-meta">${t('onb.about_5_minutes_terms_you')}</p>
-  ${S.gateway?.mock ? `<p class="t-meta">${ico('info', true)} ${t('onb.connected_to_the_demo_backend')}</p>` : ''}${migrationLine()}`;
+  ${S.gateway?.mock ? `<p class="t-meta">${ico('info', true)} ${t('onb.connected_to_the_demo_backend')}</p>` : ''}${migrationLine()}${firstRunNet()}`;
+}
+/* First start only (0.1.8 network UX): one short check of the sources this PC can reach, with the order the check
+   would use. It runs beside the wizard, never in front of it: the buttons below work whether it has answered or not,
+   and the result is kept so a later start does not ask again. */
+const showFirstNet = () => NET.busy || !!NET.report || firstRunPending();
+function firstRunNet() {
+  if (!showFirstNet()) return '';
+  const rep = NET.report, sug = suggestion();
+  const body = NET.busy
+    ? `<p class="t-meta" id="onb-net-state">${ico('loader').replace('class="icon', 'class="icon spin')} ${t('netdiag.first.running')}</p>`
+    : rep
+      ? `<p class="t-meta" id="onb-net-state" data-offline="${!!rep.recommendation.offline}">${esc(shortLine(rep))}</p>`
+        + (sug && !NET.kept ? `<div class="chips"><button class="btn btn-outline sm" data-action="onb-net-use">${ico('check', true)}${t('netdiag.first.use')}</button><button class="btn btn-ghost sm" data-action="onb-net-keep">${t('netdiag.first.keep')}</button></div>` : '')
+        + `<p class="t-meta">${t('netdiag.first.detail')}</p>`
+      : `<p class="t-meta" id="onb-net-state">${esc(NET.error || t('netdiag.first.skipped'))}</p><div class="chips"><button class="btn btn-ghost sm" data-action="onb-net-run">${ico('refresh', true)}${t('netdiag.run')}</button></div>`;
+  return `<div class="notice" id="onb-net" role="status">${ico('globe')}<div class="grow"><p class="t-item">${t('netdiag.first.title')}</p>${body}</div></div>`;
+}
+async function runFirstCheck() {
+  await diagnose({ timeout_ms: 2500 });
+  if (dlg()?.open && O.step === 0) render();
+  if (NET.report) await remember(NET.report);
 }
 function sHardware() {
   const g = S.hw?.gpus?.[0], ram = S.hw?.ram, vols = S.hw?.volumes || [];
@@ -230,6 +254,18 @@ async function pickRepo(repo) {
 }
 
 export const actions = {
+  // The first-run network line: use the suggested order, keep the current one, or run the check again.
+  async 'onb-net-use'() {
+    const rec = suggestion();
+    if (!rec) return;
+    markApplied();
+    try { S.settings = await api.setSettings(patchOf(rec)); toast(t('netdiag.suggest.applied')); }
+    catch (e) { toast(e.message, 'error'); }
+    if (NET.report) await remember(NET.report);
+    render();
+  },
+  async 'onb-net-keep'() { NET.kept = true; if (NET.report) await remember(NET.report); render(); },
+  async 'onb-net-run'() { NET.busy = true; NET.error = null; render(); await runFirstCheck(); },
   'onb-next'(b) { if (!canNext()) return bad(b, O.step === 2 ? t('common.pick_a_model_first') : O.step === 4 ? t('onb.wait_for_preparation_to_finish') : O.step === 5 ? t('onb.the_model_isnt_running_yet_2') : t('onb.this_step_isnt_finished_yet')); goStep(O.step + 1); },
   'onb-back'() { if (O.step > 0) goStep(O.step - 1); },
   'onb-skip'() { closeDlg(dlg()); toast(t('onb.the_tutorial_is_paused_you'), 'info'); },

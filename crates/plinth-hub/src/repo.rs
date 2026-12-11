@@ -27,7 +27,7 @@ pub struct LfsPointer {
 
 /// A file of the repository. `sha256` is the LFS object id (the SHA-256 of the content); small files that
 /// are stored in git directly have none.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct RepoFile {
     pub path: String,
     pub size: u64,

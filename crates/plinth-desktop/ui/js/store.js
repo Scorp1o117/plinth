@@ -241,7 +241,13 @@ export async function abandonRun() {
 }
 
 export async function setCurrent(sel) {
-  const same = S.current && sel && S.current.repo === sel.repo && S.current.file === sel.file && S.current.engine === sel.engine && S.current.revision === sel.revision;
+  // A selection from an older build (or a card without a registry) has no source; keep the stored
+  // object free of a null field, so it reads the same as it was saved.
+  if (sel && sel.source == null) {
+    sel = { ...sel };
+    delete sel.source;
+  }
+  const same = S.current && sel && S.current.repo === sel.repo && S.current.file === sel.file && S.current.engine === sel.engine && S.current.revision === sel.revision && (S.current.source || null) === (sel.source || null);
   if (!same) await abandonRun();
   S.current = sel;
   if (sel?.repo && !sel.revision) await card(sel.repo).catch(() => {});

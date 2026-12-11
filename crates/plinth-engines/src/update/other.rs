@@ -88,7 +88,7 @@ impl EngineTarget {
     }
     pub fn checksum_trust(&self) -> ChecksumTrust {
         let rank = |t: ChecksumTrust| match t {
-            ChecksumTrust::Pinned => 3,
+            ChecksumTrust::Pinned | ChecksumTrust::SignedManifest => 3,
             ChecksumTrust::GithubOfficial => 2,
             ChecksumTrust::MirrorOnly => 1,
             ChecksumTrust::Missing => 0,
@@ -186,6 +186,15 @@ fn release_of(b: &InstalledBuild) -> Option<String> {
     }
 }
 
+/// `note` with `more` added in one sentence, or `more` alone.
+fn join_note(note: Option<String>, more: String) -> String {
+    match note {
+        Some(n) if !n.is_empty() && !more.is_empty() => format!("{n} {more}"),
+        Some(n) if !n.is_empty() => n,
+        _ => more,
+    }
+}
+
 fn name_of(url: &str) -> String {
     url.rsplit('/').next().unwrap_or(url).to_string()
 }
@@ -209,12 +218,25 @@ impl Updater {
     /// Without an installed build the question is "what could be installed", and the CUDA 13 package is the answer.
     pub fn resolve_target(&self, engine: EngineId, current: Option<&InstalledBuild>, force: bool) -> Result<EngineTarget> {
         let backend = current.map(|b| b.build.backend).unwrap_or(Backend::Cuda13);
-        match engine {
+        let mut t = match engine {
             EngineId::Strata => self.strata_target(force, backend),
             EngineId::Polystrata => self.poly_target(force, backend),
             EngineId::Basalt => self.basalt_target(force),
             EngineId::LlamaCpp => Err(Error::Unsupported("llama.cpp is resolved by its own lookup.".into())),
+        }?;
+        // The signed engine list is a source of the checksums too, and the one that works where `api.github.com` does
+        // not (see `super::trust`). A file it disagrees about stops the update right here, before anything is
+        // downloaded; a file it lists needs no API at all.
+        if t.files.iter().any(|f| !f.trust.is_trusted()) {
+            let signed = self.signed_manifest();
+            if signed.stops_the_walk() {
+                return Err(Error::Unsupported(signed.summary()));
+            }
+            if let Some(doc) = &signed.doc {
+                super::trust::apply_to_files(&mut t.files, engine, doc).map_err(Error::Unsupported)?;
+            }
         }
+        Ok(t)
     }
 
     fn file_from_asset(&self, rel: &github::GhRelease, a: &github::GhAsset, repo: &str, official: bool) -> TargetFile {
@@ -400,13 +422,30 @@ impl Updater {
         })
     }
 
-    /// Settles where the checksums come from: a pin or api.github.com itself. A mirror's word does not count.
+    /// Settles where the checksums come from, strongest first (see `super::trust`): a pin, the signed engine list, and
+    /// then api.github.com itself. A mirror's word does not count, and a signature that does not verify ends the walk.
     fn establish_other_trust(&self, t: &mut EngineTarget) -> std::result::Result<(), OFail> {
         if t.files.iter().all(|f| f.trust.is_trusted()) {
             return Ok(());
         }
-        if t.files.iter().any(|f| f.sha256.is_none()) {
-            return Err(OFail::new("lookup", Coded::new(Code::UpdateNoChecksum), "Neither Plinth's own data nor GitHub gave a checksum for the new files, and Plinth does not install files it cannot check."));
+        let mut notes: Vec<String> = Vec::new();
+        let signed = self.signed_manifest();
+        if signed.stops_the_walk() {
+            let why = signed.summary();
+            return Err(OFail::new("verify", Coded::new(Code::UpdateManifestRejected).with("detail", why.clone()), format!("{why} Plinth did not ask any other source, and nothing was downloaded.")));
+        }
+        match &signed.doc {
+            Some(doc) => match super::trust::apply_to_files(&mut t.files, t.engine, doc) {
+                Ok(0) => notes.push(format!("{} does not list {}", signed.summary(), t.files.iter().filter(|f| !f.trust.is_trusted()).map(|f| f.name.as_str()).collect::<Vec<_>>().join(", "))),
+                Ok(_) => notes.push(format!("{} lists {}", signed.summary(), t.files.iter().filter(|f| f.trust == ChecksumTrust::SignedManifest).map(|f| f.name.as_str()).collect::<Vec<_>>().join(", "))),
+                Err(why) => return Err(OFail::new("verify", Coded::new(Code::UpdateChecksumConflict).with("detail", why.clone()), format!("{why} Nothing was downloaded."))),
+            },
+            None => notes.push(signed.summary()),
+        }
+        notes.extend(signed.notes.iter().cloned());
+        if t.files.iter().all(|f| f.trust.is_trusted()) {
+            t.note = Some(join_note(t.note.clone(), notes.join("; ")));
+            return Ok(());
         }
         let path = format!("/repos/{}/releases/tags/{}", t.repo, t.release_tag);
         if let Some(body) = self.gh.official_get(&path) {
@@ -429,11 +468,22 @@ impl Updater {
         if t.files.iter().all(|f| f.trust.is_trusted()) {
             return Ok(());
         }
-        let hint = if self.gh.has_token() { "GitHub did not answer with the checksum even with your token." } else { "GitHub's own API did not answer (it limits requests without a token; setting GITHUB_TOKEN to your own GitHub token raises the limit)." };
+        let names: Vec<&str> = t.files.iter().filter(|f| !f.trust.is_trusted()).map(|f| f.name.as_str()).collect();
+        notes.push(if self.gh.has_token() {
+            "api.github.com did not answer, even with your token".to_string()
+        } else {
+            "api.github.com did not answer (it limits requests without a token; setting GITHUB_TOKEN to your own GitHub token raises the limit)".to_string()
+        });
+        let sources = notes.join("; ");
         Err(OFail::new(
             "verify",
-            Coded::new(Code::UpdateUnverified).with("build", t.version.clone()).with("via", t.metadata_via.clone()).with("has_token", self.gh.has_token()),
-            format!("Can't verify {} {}: its checksum came only from a download mirror ({}). {hint} Nothing was downloaded.", t.engine.label(), t.version, t.metadata_via),
+            Coded::new(Code::UpdateNoSource).with("build", t.version.clone()).with("sources", sources.clone()),
+            format!(
+                "Plinth could not check the files of {} {} ({}), so nothing was downloaded. Sources asked: {sources}.",
+                t.engine.label(),
+                t.version,
+                names.join(", ")
+            ),
         ))
     }
 

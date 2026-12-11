@@ -21,14 +21,14 @@ const pathOf = (p) => String(p).trim().split('/').filter(Boolean).map(seg).join(
  * link to: a missing repo, revision or file, or a repository that only exists on this machine (an imported
  * folder, `local/...`). The shape is the one the downloader requests: `{repo}/resolve/{revision}/{file}`.
  */
-export function resolveUrl(repo, revision, file) {
+export function resolveUrl(repo, revision, file, base = BASE) {
   const r = typeof repo === 'string' ? repo.trim() : '';
   const rev = typeof revision === 'string' ? revision.trim() : '';
   const f = typeof file === 'string' ? file.trim() : '';
   if (!r || !rev || !f || r.startsWith('local/')) return null;
   const repoPath = r.split('/').filter(Boolean).map(seg).join('/');
   if (!repoPath) return null;
-  return `${BASE}/${repoPath}/resolve/${seg(rev)}/${pathOf(f)}`;
+  return `${String(base || BASE).replace(/\/+$/, '')}/${repoPath}/resolve/${seg(rev)}/${pathOf(f)}`;
 }
 
 /**
@@ -36,14 +36,28 @@ export function resolveUrl(repo, revision, file) {
  * (issue #80, second stage; the same shape the downloader requests). The revision stays as written:
  * ModelScope answers `main` on this address even though its files listing wants `master`.
  */
-export function modelscopeResolveUrl(repo, revision, file) {
+export function modelscopeResolveUrl(repo, revision, file, base = MS_BASE) {
   const r = typeof repo === 'string' ? repo.trim() : '';
   const rev = typeof revision === 'string' ? revision.trim() : '';
   const f = typeof file === 'string' ? file.trim() : '';
   if (!r || !rev || !f || r.startsWith('local/')) return null;
   const repoPath = r.split('/').filter(Boolean).map(seg).join('/');
   if (!repoPath) return null;
-  return `${MS_BASE}/models/${repoPath}/resolve/${seg(rev)}/${pathOf(f)}`;
+  return `${String(base || MS_BASE).replace(/\/+$/, '')}/models/${repoPath}/resolve/${seg(rev)}/${pathOf(f)}`;
+}
+
+/** The registry a plan chose for one file: its own `downloads[i].source` when the plan carries one
+ *  (a fallback is per file), else the plan's overall source. */
+export function planFileSource(plan, name) {
+  const d = (Array.isArray(plan?.downloads) ? plan.downloads : []).find((x) => x && x.name === name);
+  if (d && (d.source === 'modelscope' || d.source === 'huggingface')) return d.source;
+  return planSource(plan);
+}
+
+/** The base a plan chose for one file: the endpoint that served its listing, else the registry default. */
+function planFileBase(plan, name, kind) {
+  const d = (Array.isArray(plan?.downloads) ? plan.downloads : []).find((x) => x && x.name === name);
+  return d && typeof d.source_endpoint === 'string' && d.source_endpoint.trim() ? d.source_endpoint.trim() : (kind === 'modelscope' ? MS_BASE : BASE);
 }
 
 /**
@@ -103,8 +117,11 @@ export function planFiles(plan) {
  * address is left out.
  */
 export function downloadLinks(plan) {
-  const build = planSource(plan) === 'modelscope' ? modelscopeResolveUrl : resolveUrl;
-  const urls = planFiles(plan).map((f) => build(plan?.repo, plan?.revision, f)).filter(Boolean);
+  const urls = planFiles(plan).map((f) => {
+    const kind = planFileSource(plan, f);
+    const base = planFileBase(plan, f, kind);
+    return kind === 'modelscope' ? modelscopeResolveUrl(plan?.repo, plan?.revision, f, base) : resolveUrl(plan?.repo, plan?.revision, f, base);
+  }).filter(Boolean);
   return [...new Set(urls)];
 }
 

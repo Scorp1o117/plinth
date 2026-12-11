@@ -240,9 +240,20 @@ on it — it verifies the digest the GitHub API reports.
 
 This is the exact point where "no VPN" and "no checksum from a mirror" collide.
 
+> **0.1.8, P0-B:** the signed list now exists — `crates/plinth-engines/src/engine_manifest.rs` (a minisign-signed
+> document of verified versions with each file's SHA-256 and size) and `docs/engine-manifest.md`. It is fetched through
+> the mirrors like every other engine file and is the second source of a checksum after Plinth's own pins, ahead of
+> `api.github.com`. Every engine asset, not only the `github.com` ones, is fetched through `github_mirrors` (see §4.1).
+
 ---
 
 ## 5. Network UX
+
+> **0.1.8 update.** This section's findings were addressed by the P0-D change: a first-start reachability check, a
+> per-source network check in Settings with a suggested order, the GitHub mirror list in Settings, and the manual
+> paths when nothing answers. What it probes, what it suggests and what it never writes is in
+> [`network-check.md`](network-check.md); the pictures and the limits of the proof are in
+> `docs/evidence/network-ux-018/README.md`. The text below is the state of `a296942`, kept as written.
 
 - **First start.** Onboarding is eight steps (`crates/plinth-desktop/ui/js/onboarding.js`); step 2 asks for a model
   from the catalog. There is no reachability check, no "which sources can this PC reach", and no offer to switch the
@@ -480,7 +491,8 @@ None of the following can be settled by reading code. Each is stated with the te
 | Discovery/probe/search | `crates/plinth-desktop/src/real/hubmap.rs` : `parse_link()` 52, `probe_with_depth()` 411, `search()` 446, `starters()` 568, `refresh_catalog()` 622 |
 | Native packs | `crates/plinth-desktop/src/real/native_hub.rs` : `inspect_strata()` 51, `candidate()` 59 |
 | Plan source fields | `crates/plinth-desktop/src/real/prepare.rs` : `source_fields()` 242, download 554, progress source 550 |
-| Pinned engine assets | `crates/plinth-engines/src/assets.rs` : `MIRROR_PREFIX` 29, `urls_with()` 37, `STRATA_MAKE_PROFILE` 189, `POLY_CONTROL` 290, `BASALT_SOURCE` 317, `BASALT_SOURCE_071` 325 |
+| Pinned engine assets | `crates/plinth-engines/src/assets.rs` : `Asset::urls()` 43 (0.1.8: every host through `crates/plinth-engines/src/mirrors.rs`), `STRATA_MAKE_PROFILE` 189, `POLY_CONTROL` 290, `BASALT_SOURCE` 317, `BASALT_SOURCE_071` 325 |
+| Signed engine list | `crates/plinth-engines/src/engine_manifest.rs`, `crates/plinth-engines/src/update/trust.rs`; `docs/engine-manifest.md`; `scripts/engine-manifest.mjs` |
 | Pinned engine install | `crates/plinth-engines/src/install.rs` : `plan_install()` 268, `Ctx::fetch()` 404, `install_component()` 535 |
 | llama.cpp pins/install | `crates/plinth-engines/src/llama_cpp/catalog.rs` 16–17 and `Asset` 20; `crates/plinth-engines/src/llama_cpp/builds.rs` 422 |
 | Update trust | `crates/plinth-engines/src/update/mod.rs` : `ChecksumTrust` 79, `is_trusted()` 94, `Updater::new()` 319, `pinned_asset()` 811, `apply_pin()` 825 |

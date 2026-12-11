@@ -47,7 +47,7 @@ pub fn adapter(app: &App, root: &Path) -> LlamaCppAdapter {
 fn scan_adapter(app: &App, root: &Path, include_saved: bool) -> LlamaCppAdapter {
     // RuntimeDownloader::new only stores its arguments; it cannot fail today.
     let dl = RuntimeDownloader::new(root).expect("RuntimeDownloader::new is infallible");
-    let mut a = LlamaCppAdapter::new(EngLibrary::new(root), Arc::new(dl));
+    let mut a = LlamaCppAdapter::new(EngLibrary::new(root), Arc::new(dl)).with_mirrors(plinth_engines::mirrors::EngineMirrors::of_settings(&app.settings()));
     for d in scan_dirs(app, include_saved) {
         a = a.with_scan_dir(d, "a folder you specified");
     }

@@ -6,6 +6,7 @@
 //! Nothing is downloaded by a check.
 
 use super::{hubmap, state::{now_ms, App}};
+use plinth_hub::RepoSource;
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap, sync::Arc};
 use tauri::AppHandle;
@@ -96,7 +97,7 @@ pub async fn check(app: &Arc<App>, h: Option<&AppHandle>) -> Result<Value, Strin
             continue;
         }
         app.probes.lock().unwrap().remove(&repo.to_ascii_lowercase());
-        let (rep, _) = hubmap::probe_cached(app, &repo).await?;
+        let (rep, _) = hubmap::probe_cached_source(app, &repo, "main", Some(RepoSource::HuggingFace)).await?;
         let now: Vec<(String, Option<String>)> = rep.variants.iter().flat_map(|v| v.files.iter().map(|f| (f.path.clone(), f.sha256.clone()))).collect();
         let changed = changed_files(&old_files, &now);
         if changed.is_empty() {
@@ -134,7 +135,7 @@ pub async fn check(app: &Arc<App>, h: Option<&AppHandle>) -> Result<Value, Strin
 /// "Got it": the remembered state becomes the current one and the notice goes away.
 pub async fn dismiss(app: &Arc<App>, repo: &str) -> Value {
     let latest = commit_of(app, repo).await;
-    let files: Option<BTreeMap<String, String>> = match hubmap::probe_cached(app, repo).await {
+    let files: Option<BTreeMap<String, String>> = match hubmap::probe_cached_source(app, repo, "main", Some(RepoSource::HuggingFace)).await {
         Ok((rep, _)) => {
             let now: Vec<(String, Option<String>)> = rep.variants.iter().flat_map(|v| v.files.iter().map(|f| (f.path.clone(), f.sha256.clone()))).collect();
             let old = seen_files(&app.ui.lock().unwrap()["hf_seen"][repo]);

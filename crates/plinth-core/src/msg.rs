@@ -164,6 +164,8 @@ codes! {
     UpdateMirrorMismatch = "update_mirror_mismatch" ["name"] Text;
     UpdateNoChecksum = "update_no_checksum" [] Text;
     UpdateUnverified = "update_unverified" ["build", "via", "has_token"] Text;
+    UpdateNoSource = "update_no_source" ["build", "sources"] Text;
+    UpdateManifestRejected = "update_manifest_rejected" ["detail"] Text;
     UpdateStillActive = "update_still_active" ["engine", "old"] Text;
     RollbackDone = "rollback_done" ["to", "from"] Text;
     UpdateRolledBack = "update_rolled_back" ["engine", "from", "to"] Text;
@@ -548,6 +550,12 @@ codes! {
     CacheCleanFailed = "cache_clean_failed" ["detail"] Text;
 
     AppUpdateSignature = "app_update_signature" ["detail"] Text;
+    // A build with the release key embedded asked for a signed manifest and no source served a signature.
+    AppUpdateSignatureMissing = "app_update_signature_missing" [] Text;
+    // A signed manifest older than the accepted one, or older than the channel's age bound.
+    AppUpdateStale = "app_update_stale" ["detail"] Text;
+    // A source offered a version below the installed one.
+    AppUpdateDowngrade = "app_update_downgrade" ["detail"] Text;
     AppUpdateUnreachable = "app_update_unreachable" ["detail"] Text;
     AppUpdateInsecure = "app_update_insecure" [] Text;
     AppUpdateOther = "app_update_other" ["detail"] Text;

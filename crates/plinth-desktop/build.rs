@@ -32,6 +32,7 @@ fn release_config() {
         }
     };
     let (repo, client, endpoint) = (get("PLINTH_REPO"), get("PLINTH_GITHUB_CLIENT_ID"), get("PLINTH_UPDATE_ENDPOINT"));
+    let manifest_keys = get("PLINTH_UPDATE_MANIFEST_KEYS");
     let name_ok = |s: &str| !s.is_empty() && s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
     if !repo.is_empty() {
         let mut p = repo.split('/');
@@ -47,9 +48,19 @@ fn release_config() {
         })
     };
     assert!(endpoint.is_empty() || https_with_host(&endpoint), "PLINTH_UPDATE_ENDPOINT must be an https:// address with a host, got {endpoint:?}");
+    // Each manifest key is the base64 of `Ed` + 8-byte key id + 32-byte Ed25519 key: 42 bytes. A typo here would make
+    // every update check refuse the signed channel, so it fails the build instead.
+    for key in manifest_keys.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()) {
+        assert!(base64_len(key) == Some(42), "PLINTH_UPDATE_MANIFEST_KEYS has a value that is not a 42-byte base64 minisign key");
+        let bytes = base64_decode(key).expect("base64");
+        assert!(&bytes[0..2] == b"Ed" || &bytes[0..2] == b"ED", "PLINTH_UPDATE_MANIFEST_KEYS must be Ed25519 minisign keys");
+    }
     println!("cargo:rustc-env=PLINTH_CFG_REPO={repo}");
     println!("cargo:rustc-env=PLINTH_CFG_CLIENT_ID={client}");
     println!("cargo:rustc-env=PLINTH_CFG_UPDATE_ENDPOINT={endpoint}");
+    // One cargo directive is one line: normalise any multi-line environment value to comma-separated keys.
+    let manifest_keys = manifest_keys.split_whitespace().collect::<Vec<_>>().join(",");
+    println!("cargo:rustc-env=PLINTH_CFG_UPDATE_MANIFEST_KEYS={manifest_keys}");
 }
 
 /// The app identifier from `tauri.conf.json`: the AppUserModelID Windows carries on the shortcuts and on the process,
@@ -69,6 +80,54 @@ fn app_identifier() {
         "tauri.conf.json: identifier {identifier:?} must be printable ASCII without quotes, $ or ;"
     );
     println!("cargo:rustc-env=PLINTH_APP_IDENTIFIER={identifier}");
+}
+
+/// The number of bytes a padded standard base64 value encodes, or `None` for a character outside the alphabet.
+fn base64_len(s: &str) -> Option<usize> {
+    if s.is_empty() || s.len() % 4 != 0 {
+        return None;
+    }
+    let pad = s.bytes().rev().take_while(|b| *b == b'=').count();
+    if pad > 2 {
+        return None;
+    }
+    if !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) {
+        return None;
+    }
+    Some(s.len() / 4 * 3 - pad)
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let v = |c: u8| -> Option<u8> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        })
+    };
+    let mut out = Vec::new();
+    for chunk in s.as_bytes().chunks(4) {
+        if chunk.len() != 4 {
+            return None;
+        }
+        let pad = chunk.iter().filter(|b| **b == b'=').count();
+        let a = u32::from(v(chunk[0])?);
+        let b = u32::from(v(chunk[1])?);
+        let c = if chunk[2] == b'=' { 0 } else { u32::from(v(chunk[2])?) };
+        let d = if chunk[3] == b'=' { 0 } else { u32::from(v(chunk[3])?) };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
 }
 
 fn main() {

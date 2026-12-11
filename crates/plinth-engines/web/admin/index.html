@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Plinth · 局域网管理 / LAN admin</title>
+<title>Plinth · 网关管理 / Gateway admin</title>
 <link rel="stylesheet" href="/admin/style.css">
 </head>
 <body>
@@ -13,26 +13,30 @@
   <div class="brand">
     <span class="mark" aria-hidden="true">P</span>
     <div>
-      <h1 data-i18n="title">局域网管理</h1>
-      <p class="meta" id="subtitle" data-i18n="subtitle">同一个 Plinth 网关，为局域网里的设备管理模型和设置</p>
+      <h1 data-i18n="title">网关管理</h1>
+      <p class="meta" id="subtitle" data-i18n="subtitle">同一个 Plinth 网关：模型、设置和访问记录，都能从这里管理</p>
     </div>
   </div>
   <div class="top-actions">
     <span id="conn" class="pill" data-state="wait" data-i18n="connecting">连接中…</span>
-    <button id="lang" class="btn ghost" type="button" title="切换语言 / Switch language">EN</button>
+    <span id="session-pill" class="pill" data-state="idle" hidden></span>
+    <button id="logout" class="btn ghost" type="button" hidden data-i18n="logout">退出登录</button>
+    <button id="lang" class="btn ghost" type="button" data-i18n-attr="title|lang_label" title="切换语言 / Switch language">EN</button>
   </div>
 </header>
 
-<div id="keybar" class="notice keybar" hidden>
-  <div class="grow">
-    <p class="t-item" data-i18n="key_title">这个网关要求访问密钥</p>
-    <p class="t-meta" data-i18n="key_body">管理员打开了“要求密钥”。密钥只保存在这个浏览器标签页里，关闭后就忘掉。</p>
+<section id="login" class="card login" aria-labelledby="h-login" hidden>
+  <div class="rule">
+    <h2 id="h-login" data-i18n="login_title">用管理密钥登录</h2>
   </div>
-  <form id="keyform" class="keyrow">
-    <input id="keyinput" type="password" autocomplete="off" spellcheck="false" data-i18n-attr="placeholder|key_placeholder" placeholder="访问密钥">
-    <button class="btn" type="submit" data-i18n="key_save">使用密钥</button>
+  <p class="t-meta" id="login-body" data-i18n="login_body">密钥只发送一次，换成浏览器里的会话；这个页面不会把它存起来。</p>
+  <form id="loginform" class="keyrow" autocomplete="off">
+    <input id="logininput" type="password" name="plinth-management-key" autocomplete="current-password" spellcheck="false" data-i18n-attr="placeholder|login_key" placeholder="管理密钥">
+    <button class="btn" type="submit" data-i18n="login_submit">登录</button>
   </form>
-</div>
+  <p id="login-note" class="t-meta"></p>
+  <p id="login-error" class="notice error" role="alert" hidden></p>
+</section>
 
 <main id="main">
   <section class="card" aria-labelledby="h-status">
@@ -42,22 +46,35 @@
     </div>
     <dl class="facts">
       <div><dt data-i18n="f_model">运行中的模型</dt><dd id="f-model">—</dd></div>
+      <div><dt data-i18n="f_engine">引擎</dt><dd id="f-engine">—</dd></div>
+      <div><dt data-i18n="f_ctx">上下文</dt><dd id="f-ctx">—</dd></div>
+      <div><dt data-i18n="f_tput">速度</dt><dd id="f-tput">—</dd></div>
       <div><dt data-i18n="f_port">端口</dt><dd id="f-port">—</dd></div>
       <div><dt data-i18n="f_uptime">运行时间</dt><dd id="f-uptime">—</dd></div>
-      <div><dt data-i18n="f_clients">连接的设备</dt><dd id="f-clients">—</dd></div>
-      <div><dt data-i18n="f_bind">监听地址</dt><dd id="f-bind">—</dd></div>
       <div><dt data-i18n="f_version">版本</dt><dd id="f-version">—</dd></div>
+      <div><dt data-i18n="f_bind">监听地址</dt><dd id="f-bind">—</dd></div>
     </dl>
+
+    <h3 data-i18n="gpu">显卡</h3>
+    <ul id="gpus" class="rows"></ul>
+    <p id="gpus-empty" class="empty" hidden data-i18n="gpu_none">没有读到显卡。</p>
+
     <h3 data-i18n="recent">最近的请求</h3>
     <pre id="log" class="log" aria-live="polite"></pre>
+    <p id="log-empty" class="empty" hidden data-i18n="recent_empty">还没有请求。</p>
   </section>
 
   <section class="card" aria-labelledby="h-models">
     <div class="rule">
       <h2 id="h-models" data-i18n="models">模型</h2>
-      <button id="refresh" class="btn ghost" type="button" data-i18n="refresh">刷新</button>
+      <button id="refresh" class="btn ghost" type="button" data-i18n="refresh_models">刷新模型</button>
     </div>
     <p class="t-meta" id="models-note" data-i18n="models_note">加载或切换会把当前模型换掉，正在生成的内容会被停止。</p>
+    <label class="field inline">
+      <span data-i18n="load_engine">用哪个引擎加载</span>
+      <select id="engine-select"></select>
+    </label>
+    <p class="t-meta" data-i18n="engine_note">引擎不同，速度和显存占用都不同；不确定就留“自动”。</p>
     <ul id="modellist" class="models"></ul>
     <p id="models-empty" class="empty" hidden data-i18n="models_empty">这个模型库里还没有模型。</p>
     <button id="stop" class="btn danger" type="button" data-i18n="stop">停止模型</button>
@@ -69,19 +86,9 @@
     <div id="lan-warning" class="notice caution" hidden>
       <div class="grow">
         <p class="t-item" data-i18n="lan_warn_title">局域网里的任何人都能控制模型和设置</p>
-        <p class="t-meta" data-i18n="lan_warn_body">当前是“无需密钥”模式：同一局域网内的设备只要能打开这个地址，就能加载、切换、停止模型和修改这里显示的设置。只在可信的局域网里使用；需要限制时打开“要求密钥”。</p>
+        <p class="t-meta" data-i18n="lan_warn_body">当前是“无需密钥”模式：同一局域网内的设备只要能打开这个地址，就能加载、切换、停止模型和修改设置。只在可信的局域网里使用；需要限制时打开“要求密钥”。</p>
       </div>
     </div>
-    <label class="switch">
-      <input id="lan-on" type="checkbox" disabled>
-      <span class="track" aria-hidden="true"></span>
-      <span data-i18n="lan_on">允许局域网里的设备使用</span>
-    </label>
-    <label class="switch">
-      <input id="lan-key" type="checkbox" disabled>
-      <span class="track" aria-hidden="true"></span>
-      <span data-i18n="lan_key">要求密钥（访问密钥 / 管理密钥）</span>
-    </label>
     <p id="lan-note" class="t-meta"></p>
     <h3 data-i18n="urls">地址</h3>
     <ul id="urls" class="urls"></ul>
@@ -90,20 +97,108 @@
     <p id="clients-empty" class="empty" data-i18n="clients_empty">还没有其他设备连接过。</p>
   </section>
 
-  <section class="card" aria-labelledby="h-settings">
-    <div class="rule"><h2 id="h-settings" data-i18n="program">程序设置</h2></div>
-    <dl class="facts">
-      <div><dt data-i18n="f_library">模型库</dt><dd id="f-library">—</dd></div>
-      <div><dt data-i18n="f_engines">引擎</dt><dd id="f-engines">—</dd></div>
-      <div><dt data-i18n="f_proxy">代理</dt><dd id="f-proxy">—</dd></div>
-    </dl>
-    <p class="t-meta" data-i18n="program_note">模型库位置、代理和更新检查在 Plinth 桌面应用的设置里修改；这个页面只读显示。这里改动的局域网开关会写回同一份设置。</p>
-    <p id="settings-error" class="notice error" hidden></p>
+  <section class="card wide" aria-labelledby="h-settings">
+    <div class="rule">
+      <h2 id="h-settings" data-i18n="settings">设置</h2>
+      <span id="settings-badge" class="pill" data-state="idle" hidden></span>
+    </div>
+    <p class="t-meta" id="settings-note" data-i18n="settings_note">这些设置写回 Plinth 自己的 settings.json；密钥只写不读，页面上永远不显示已有的密钥。</p>
+    <p id="settings-readonly" class="notice caution" hidden data-i18n="settings_readonly">这个程序没有接上可写的设置（命令行模式），这里只读显示。</p>
+    <p id="settings-locked" class="notice caution" hidden data-i18n="settings_locked">这些设置要登录后才能修改。在这台电脑上，也可以直接用 Plinth 桌面应用的设置页。</p>
+    <form id="settingsform" autocomplete="off">
+      <div class="grid2">
+        <fieldset>
+          <legend data-i18n="library">模型库位置</legend>
+          <input id="s-library" type="text" spellcheck="false" list="s-library-known">
+          <datalist id="s-library-known"></datalist>
+          <p class="t-meta" data-i18n="library_hint">填一个已存在的文件夹（不会移动或删除任何文件）。</p>
+        </fieldset>
+        <fieldset>
+          <legend data-i18n="engine_section">引擎</legend>
+          <label class="field"><span data-i18n="engine_load_default">新加载默认用哪个引擎</span><select id="s-engine-default"></select></label>
+          <ul id="engines" class="rows"></ul>
+        </fieldset>
+        <fieldset>
+          <legend data-i18n="proxy">网络代理</legend>
+          <input id="s-proxy" type="text" spellcheck="false" placeholder="http://127.0.0.1:7890">
+          <p class="t-meta" data-i18n="proxy_hint">例如 http://127.0.0.1:7890，留空表示用系统代理。</p>
+        </fieldset>
+        <fieldset>
+          <legend data-i18n="lan">局域网访问</legend>
+          <label class="switch"><input id="s-lan-on" type="checkbox"><span class="track" aria-hidden="true"></span><span data-i18n="lan_on">允许局域网里的设备使用</span></label>
+          <label class="switch"><input id="s-lan-key" type="checkbox"><span class="track" aria-hidden="true"></span><span data-i18n="lan_key">要求密钥（访问密钥 / 管理密钥）</span></label>
+          <label class="switch"><input id="s-lan-mgmt" type="checkbox"><span class="track" aria-hidden="true"></span><span data-i18n="lan_mgmt">允许其他设备管理（加载、切换、停止）</span></label>
+          <label class="field"><span data-i18n="lan_port">端口</span><input id="s-port" type="number" min="1024" max="65535" inputmode="numeric"></label>
+          <p class="t-meta" data-i18n="port_note">改端口会立刻重新监听，页面会短暂断开后自动重连。</p>
+        </fieldset>
+        <fieldset>
+          <legend data-i18n="sources">下载来源</legend>
+          <label class="field"><span data-i18n="order">模型来源顺序</span>
+            <select id="s-order">
+              <option value="hf_first" data-i18n="order_hf">先 Hugging Face</option>
+              <option value="modelscope_first" data-i18n="order_ms_first">先 ModelScope</option>
+              <option value="modelscope_only" data-i18n="order_ms_only">只用 ModelScope</option>
+            </select>
+          </label>
+          <label class="field"><span data-i18n="hf_endpoints">Hugging Face 地址（每行一个）</span><textarea id="s-hf-endpoints" rows="2" spellcheck="false"></textarea></label>
+          <label class="field"><span data-i18n="ms_endpoints">ModelScope 地址（每行一个）</span><textarea id="s-ms-endpoints" rows="2" spellcheck="false"></textarea></label>
+          <label class="field"><span data-i18n="gh_mirrors">GitHub 镜像（每行一个）</span><textarea id="s-gh-mirrors" rows="2" spellcheck="false"></textarea></label>
+        </fieldset>
+        <fieldset>
+          <legend data-i18n="updates">更新</legend>
+          <label class="field"><span data-i18n="update_mode">更新方式</span>
+            <select id="s-update-mode">
+              <option value="auto" data-i18n="update_auto">自动下载，下次启动安装</option>
+              <option value="remind" data-i18n="update_remind">只提醒</option>
+            </select>
+          </label>
+          <label class="field"><span data-i18n="update_endpoint">更新地址（留空用内置的）</span><input id="s-update-endpoint" type="text" spellcheck="false"></label>
+        </fieldset>
+        <fieldset class="secrets">
+          <legend data-i18n="secrets">密钥（只写）</legend>
+          <p class="t-meta" data-i18n="write_only">这些值只会写进设置，页面不会读回来。</p>
+          <label class="field"><span data-i18n="hf_token">Hugging Face 令牌</span><input id="s-hf-token" type="password" autocomplete="new-password" spellcheck="false"></label>
+          <p class="t-meta" id="s-hf-token-state"></p>
+          <label class="field"><span data-i18n="ms_token">ModelScope 令牌</span><input id="s-ms-token" type="password" autocomplete="new-password" spellcheck="false"></label>
+          <p class="t-meta" id="s-ms-token-state"></p>
+          <label class="field"><span data-i18n="mgmt_key">管理密钥</span><input id="s-mgmt-key" type="password" autocomplete="new-password" spellcheck="false"></label>
+          <p class="t-meta" id="s-mgmt-key-state"></p>
+        </fieldset>
+      </div>
+      <div class="savebar">
+        <button id="settings-save" class="btn" type="submit" data-i18n="save">保存设置</button>
+        <span id="settings-saved" class="pill" data-state="ok" hidden data-i18n="saved">已保存。</span>
+        <span id="settings-invalid" class="t-meta warn" hidden></span>
+      </div>
+      <p id="settings-error" class="notice error" role="alert" hidden></p>
+    </form>
+  </section>
+
+  <section class="card wide" aria-labelledby="h-audit">
+    <div class="rule">
+      <h2 id="h-audit" data-i18n="audit">操作记录</h2>
+      <button id="audit-refresh" class="btn ghost sm" type="button" data-i18n="refresh">刷新</button>
+    </div>
+    <p class="t-meta" data-i18n="audit_note">这里只记录通过网关做的动作，不含提示词和回答，也不含任何密钥。</p>
+    <table class="audit">
+      <thead>
+        <tr>
+          <th data-i18n="audit_time">时间</th>
+          <th data-i18n="audit_action">动作</th>
+          <th data-i18n="audit_model">模型</th>
+          <th data-i18n="audit_remote">来源</th>
+          <th data-i18n="audit_actor">身份</th>
+          <th data-i18n="audit_result">结果</th>
+        </tr>
+      </thead>
+      <tbody id="auditlist"></tbody>
+    </table>
+    <p id="audit-empty" class="empty" data-i18n="audit_empty">还没有动作。</p>
   </section>
 </main>
 
 <footer>
-  <p class="t-meta" data-i18n="footer">Plinth 网关 · 仅限自己的局域网 · 页面不包含任何密钥</p>
+  <p class="t-meta" data-i18n="footer">Plinth 网关 · 仅限自己的电脑或局域网 · 页面不保存任何密钥</p>
 </footer>
 <script type="module" src="/admin/app.js"></script>
 </body>

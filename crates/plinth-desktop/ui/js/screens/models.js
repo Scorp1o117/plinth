@@ -97,6 +97,7 @@ function cardHtml(c) {
       <span class="chip line">${c.verified ? `${ico('verify', true)}${t('common.verified')}` : `${ico('flask', true)}${t('common.not_verified')}`}</span>
       ${v.level !== 'unsupported' ? `${f.native_engine ? '' : `<span class="chip">${ico('gpu', true)}${t('models.vram_gb', { vram_gb: gb(v.vram_gb) })}${v.estimate ? t('common.estimate') : ''}</span>`}<span class="chip">${ico('disk', true)}${t('models.disk', { size_gb: fmtGb(f.size_gb) })}</span>` : ''}
       <span class="chip">${ico('download', true)}${fmtNum(c.downloads)}</span>
+      ${c.source === 'modelscope' ? `<span class="chip">${esc(t('prepare.source_modelscope'))}</span>` : ''}
       ${ownVision(c)}
     </div>
     ${f.native_engine ? '' : packHtml(c)}
@@ -353,7 +354,7 @@ async function useModel(repo, file, then = 'prepare', engine = null) {
   // The specialist prepare routes require local GGUF files before conversion.
   const firstDownload = revision && !f.native_engine && !librarySelection({ repo, file: fileName, revision });
   const selectedEngine = f.native_engine || engine || (firstDownload ? 'llama_cpp' : remembered || c.engine_default || f.verdict.engine || c.engines[0]) || 'llama_cpp';
-  await setCurrent({ repo, file: fileName, engine: selectedEngine, ...(revision ? { revision } : {}) });
+  await setCurrent({ repo, file: fileName, engine: selectedEngine, ...(revision ? { revision } : {}), ...(c.source ? { source: c.source } : {}) });
   toast(t('models.selected_2', { name: c.name, quant: quantLabel(f.quant) }), 'success');
   if (then) go(then);
   return true;
@@ -376,7 +377,7 @@ export const actions = {
     M.sel = c.selected_file || (S.current?.repo === M.detail ? S.current.file : null) || rec?.name || '';
     M.probe = null;
     drawDetail(); openDlg($('#dlg-model'));
-    api.probe(M.detail, c.revision).then((p) => { if (M.detail === b.dataset.repo && S.cards.get(M.detail) === c) { M.probe = p; const d = $('#dlg-model details'); const open = d?.open; drawDetail(); if (open) $('#dlg-model details').open = true; } }).catch(() => {});
+    api.probe(M.detail, c.revision, c.source).then((p) => { if (M.detail === b.dataset.repo && S.cards.get(M.detail) === c) { M.probe = p; const d = $('#dlg-model details'); const open = d?.open; drawDetail(); if (open) $('#dlg-model details').open = true; } }).catch(() => {});
   },
   // The entry of the native pack: choose the pack that is already in the library, or take this model to the prepare screen with
   // Basalt chosen, whose offer block holds the pack's size, its relation to this GGUF and the button that starts the download
@@ -454,7 +455,7 @@ export const actions = {
   async 'imp-use'() {
     let c = null;
     for (const repo of [M.imp.repo, M.imp.local_repo, M.imp.guess_repo]) { if (repo && (c = await live(repo).catch(() => null))) break; }
-    if (c) { const f = c.files[c.recommended]; await setCurrent({ repo: c.repo, file: f.name, engine: c.engine_default || f.verdict.engine || 'llama_cpp' }); go('prepare'); }
+    if (c) { const f = c.files[c.recommended]; await setCurrent({ repo: c.repo, file: f.name, engine: c.engine_default || f.verdict.engine || 'llama_cpp', ...(c.source ? { source: c.source } : {}) }); go('prepare'); }
     else { toast(t('models.this_model_wasnt_found_search'), 'info'); }
   },
 };

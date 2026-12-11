@@ -184,7 +184,7 @@ async fn staged_companions_publish_together_and_reopen_the_selected_native_model
         let pack = candidate(&report, &report.native_packs.iter().find(|p| p.file.path == file).unwrap().file).ok().unwrap();
         let mut outcomes = Vec::new();
         for r in pack.files {
-            let req = DownloadRequest { repo: repo.into(), revision: REV.into(), file: r.path.clone(), expected_size: Some(r.size), expected_sha256: r.sha256.clone() };
+            let req = DownloadRequest { repo: repo.into(), revision: REV.into(), file: r.path.clone(), expected_size: Some(r.size), expected_sha256: r.sha256.clone(), preferred_source: None };
             let handle = dl.start_staged(req.clone(), &stage).unwrap();
             assert!(parallel.start_staged(req, &stage).is_err());
             outcomes.push(handle.wait().await.unwrap());
@@ -224,7 +224,7 @@ async fn staged_companions_publish_together_and_reopen_the_selected_native_model
     let pack = candidate(&report, &report.native_packs.iter().find(|p| p.file.path == PACK).unwrap().file).ok().unwrap();
     let mut outcomes = Vec::new();
     for r in pack.files {
-        let req = DownloadRequest { repo: repo.into(), revision: REV.into(), file: r.path.clone(), expected_size: Some(r.size), expected_sha256: r.sha256.clone() };
+        let req = DownloadRequest { repo: repo.into(), revision: REV.into(), file: r.path.clone(), expected_size: Some(r.size), expected_sha256: r.sha256.clone(), preferred_source: None };
         outcomes.push(dl.start_staged(req, &stage).unwrap().wait().await.unwrap());
     }
     let id = format!("{repo}@{REV}:{PACK}");
@@ -294,6 +294,7 @@ async fn native_stage_watchdog_counts_growth_but_not_verified_cas_links() {
     let request = |revision: &str, file: &str, bytes: &[u8]| DownloadRequest {
         repo: "test/mixed".into(), revision: revision.into(), file: file.into(),
         expected_size: Some(bytes.len() as u64), expected_sha256: Some(sha256_bytes(bytes)),
+        preferred_source: None,
     };
     let hit = dl.start_staged(request(REV, GGUF, cached), &stage).unwrap().wait().await.unwrap();
     assert_eq!(hit.placement, DownloadPlacement::AlreadyInStore);
@@ -364,7 +365,7 @@ async fn historical_gguf_link_downloads_and_resolves_the_selected_commit() {
     let lib = Library::open(t.path()).unwrap();
     let dl = Downloader::new(lib, DownloaderConfig { endpoints: vec![url], space_reserve_bytes: 0, ..Default::default() }, Arc::new(NullSink)).unwrap();
     let first = &historic.files[0];
-    let historic_path = dl.download(download_request(repo, &pinned_revision, &first.path, first.size, first.sha256.clone())).await.unwrap().materialized;
+    let historic_path = dl.download(download_request(repo, &pinned_revision, &first.path, first.size, first.sha256.clone(), None)).await.unwrap().materialized;
     // A historical-only cache must not satisfy an unpinned launch, even through the name and default fallbacks.
     for selection in [file, "Q4_0", "missing.gguf", ""] {
         assert!(library::find_model_path(t.path(), repo, selection).is_none(), "historical-only lookup for {selection:?}");
@@ -373,7 +374,7 @@ async fn historical_gguf_link_downloads_and_resolves_the_selected_commit() {
     assert!(library::list(t.path()).iter().any(|row| row["revision"] == OLD_REV && row["files"][0]["name"] == file));
 
     let first = &ordinary.files[0];
-    let main_path = dl.download(download_request(repo, &ordinary_revision, &first.path, first.size, first.sha256.clone())).await.unwrap().materialized;
+    let main_path = dl.download(download_request(repo, &ordinary_revision, &first.path, first.size, first.sha256.clone(), None)).await.unwrap().materialized;
     let pinned = library::find_pinned_model_path(t.path(), repo, OLD_REV, file).unwrap();
     assert_eq!(pinned, historic_path);
     assert_eq!(std::fs::read(&pinned).unwrap(), payload(file, &fixture_files()[file], true).as_ref());

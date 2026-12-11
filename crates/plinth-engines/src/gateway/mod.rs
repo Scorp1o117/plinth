@@ -15,16 +15,20 @@
 //!   private LAN addresses. Without keys (the 0.1.7 default) they are admitted with no key at all; with keys the 0.1.6
 //!   rules apply and the management API stays loopback-only unless separately enabled with its own key. Public source
 //!   addresses are refused even when bound wide.
-//! * `/admin` is a small same-origin management page served by the gateway itself ([`admin`]). It needs no key in
-//!   no-key mode; in key mode it asks for one. Every request that changes something from a browser must also pass the
-//!   `Origin`/`Host` check below.
+//! * `/admin` is the same-origin management page served by the gateway itself ([`admin`]). Since 0.1.8 it signs in with the
+//!   management key and gets a server-side session (an `HttpOnly` cookie and a CSRF token, see [`session`]); the key is never
+//!   stored in the browser. Every request that changes something from a browser also passes the `Origin`/`Host` check below,
+//!   and one made with the session carries its CSRF token. Everything that changed through the management API is in the
+//!   audit log ([`session::Audit`]), served at `/plinth/v1/admin/audit`.
 //! * One JSONL access log line per request (client address, remote or local, how it was admitted),
 //!   without prompt or answer text, and one [`RequestRecord`](crate::metrics::RequestRecord) per
 //!   inference request for the performance monitor.
 
 pub mod admin;
+pub mod admin_settings;
 pub mod anthropic;
 pub mod security;
+pub mod session;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -120,6 +124,8 @@ pub struct GatewayConfig {
     /// What the `/admin` page may read and change about the program that hosts the gateway (the desktop app attaches
     /// one; the CLI leaves it out and the page then shows "not available here"). See [`AdminActions`].
     pub admin: Option<Arc<dyn AdminActions>>,
+    /// How long an `/admin` session lasts without use and at most. Tests make both short.
+    pub session_timings: Option<(Duration, Duration)>,
 }
 
 /// What the `/admin` page can ask the program that hosts the gateway. Only the desktop implements it; without one the
@@ -131,6 +137,29 @@ pub trait AdminActions: Send + Sync {
     }
     /// Turns the LAN mode on or off (persisting it and moving the listener) and answers what is live now.
     fn set_lan<'a>(&'a self, enabled: bool, require_key: bool) -> AdminFut<'a, std::result::Result<Value, String>>;
+
+    /// The editable settings, as the program's own view: library, engines, proxy, sources, LAN, updates, secrets
+    /// masked. `Value::Null` when this program has none to offer (the page then shows them read-only).
+    fn settings(&self) -> Value {
+        Value::Null
+    }
+
+    /// Applies a patch that [`admin_settings::validate_patch`] has already accepted, persists it and answers the new
+    /// settings view (the same shape as [`settings`](Self::settings)). The program validates again with its own rules;
+    /// `Err` is the sentence for the page, which never contains a secret.
+    fn set_settings<'a>(&'a self, _patch: Value) -> AdminFut<'a, std::result::Result<Value, String>> {
+        Box::pin(async { Err("changing the settings from the admin page is not available in this program".to_string()) })
+    }
+
+    /// The engines and their builds, with what the update check last found. `Value::Null` when there is none.
+    fn engines(&self) -> Value {
+        Value::Null
+    }
+
+    /// `check`, `update` or `rollback` for one engine, started in the background. `Err` is the sentence for the page.
+    fn engine_action<'a>(&'a self, _id: &'a str, _action: &'a str, _confirm: bool) -> AdminFut<'a, std::result::Result<Value, String>> {
+        Box::pin(async { Err("engine updates cannot be started from the admin page in this program".to_string()) })
+    }
 }
 
 pub type AdminFut<'a, T> = Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
@@ -146,13 +175,14 @@ impl std::fmt::Debug for GatewayConfig {
             .field("local_token", &self.local_token.as_ref().map(|_| "<hidden>"))
             .field("api_thinking_off", &self.api_thinking_off)
             .field("admin", &self.admin.as_ref().map(|_| "<attached>"))
+            .field("session_timings", &self.session_timings)
             .finish()
     }
 }
 
 impl Default for GatewayConfig {
     fn default() -> Self {
-        Self { listen: DEFAULT_ADDR.parse().unwrap(), access_log: None, messages_mode: MessagesMode::Auto, security: SecurityConfig::default(), local_token: None, api_thinking_off: false, admin: None }
+        Self { listen: DEFAULT_ADDR.parse().unwrap(), access_log: None, messages_mode: MessagesMode::Auto, security: SecurityConfig::default(), local_token: None, api_thinking_off: false, admin: None, session_timings: None }
     }
 }
 
@@ -274,6 +304,14 @@ struct GwState {
     /// a stopped instance starts it in a detached task, and every request that arrives while it
     /// starts waits on the same value instead of starting a second one.
     start_flights: Mutex<HashMap<String, StartFlight>>,
+    /// Logged-in `/admin` pages (0.1.8): the cookie, the CSRF token, the timeouts.
+    sessions: session::Sessions,
+    /// Wrong management keys per client address, for the login route.
+    login: session::LoginLimiter,
+    /// What changed through the management API, newest last.
+    audit: session::Audit,
+    /// The cards and their memory, probed at most every ten seconds and only when the metrics service has no sample.
+    gpu_cache: Mutex<Option<(Instant, Value)>>,
 }
 
 /// One instance start in progress, shared by the requests that named that alias while it ran
@@ -453,7 +491,14 @@ impl Gateway {
             launcher: RwLock::new(None),
             auto_load: RwLock::new(GatewayAutoLoad::default()),
             start_flights: Mutex::new(HashMap::new()),
+            sessions: session::Sessions::default(),
+            login: session::LoginLimiter::default(),
+            audit: session::Audit::default(),
+            gpu_cache: Mutex::new(None),
         });
+        if let Some((idle, life)) = cfg.session_timings {
+            state.sessions.set_timings(idle, life);
+        }
         let app = Router::new().fallback(handle).with_state(state.clone());
         let serving = spawn_serving(listener, app.clone())?;
         let gw = Self { state, app, serving: Mutex::new(serving), draining: Mutex::new(Vec::new()), rebinding: tokio::sync::Mutex::new(()), closed: AtomicBool::new(false), bind_fault: Mutex::new(None) };
@@ -755,6 +800,12 @@ impl Gateway {
     #[doc(hidden)]
     pub fn set_challenge_ttl(&self, ttl: Duration) {
         self.state.challenges.set_ttl(ttl);
+    }
+
+    /// How many wrong management keys lock an address, inside what window, for how long. Tests use a short policy.
+    #[doc(hidden)]
+    pub fn set_login_policy(&self, max: u32, window: Duration, lock: Duration) {
+        self.state.login.set_policy(max, window, lock);
     }
 
     /// Starts a new access log file (append mode). `None` turns logging off.
@@ -1271,6 +1322,18 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
     }
     let mut body = req.into_body();
 
+    // The admin page's own login (0.1.8): the management key becomes a server-side session cookie, so the browser never
+    // keeps a key. These three routes are answered before the key rules (they are how a browser gets past them).
+    if class == RouteClass::Management && path.starts_with("/plinth/v1/admin/") {
+        let sub = path.trim_start_matches("/plinth/v1/admin/").trim_end_matches('/');
+        if matches!(sub, "login" | "logout" | "session") && matches!(method, Method::GET | Method::POST) {
+            g.entry.auth = Some("admin_session");
+            return admin_auth_route(&st, g, &method, sub, &headers, &host_header, origin.as_deref(), from_this_pc, body, limit).await;
+        }
+    }
+    // A valid session cookie from `/admin` (checked here, used by the access decision below).
+    let active_session = st.sessions.check(session::cookie(&headers, session::COOKIE), Instant::now());
+
     // A request from this PC that proves it knows the Windows user's local management token (header `x-plinth-local-proof`,
     // answered from a challenge, single use, bound to method, path, query and body) needs no key, whatever the remote settings
     // are: the built-in clients (the command line and the app) never send a key to a local address, so a program in between
@@ -1300,7 +1363,19 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
 
     // access control (a CORS preflight carries no credentials and gets no data)
     if method != Method::OPTIONS && admitted.is_none() {
-        match security::decide(&sec, &st.limiter, peer.ip(), class, &headers, Instant::now()) {
+        let decision = security::decide(&sec, &st.limiter, peer.ip(), class, &headers, Instant::now());
+        match decision {
+            Decision::Allow(a) if !a.is_management() && active_session.is_some() && class == RouteClass::Management => {
+                // A logged-in `/admin` page is a management admission: the key was proved at login and is not in the browser
+                // any more. The session's CSRF token is required below for anything that changes something.
+                g.entry.auth = Some(security::Auth::AdminSession.as_str());
+                admitted = Some(security::Auth::AdminSession);
+            }
+            Decision::Unauthorized if active_session.is_some() && class == RouteClass::Management => {
+                // No key in the request, but a live session cookie: the same management admission.
+                g.entry.auth = Some(security::Auth::AdminSession.as_str());
+                admitted = Some(security::Auth::AdminSession);
+            }
             Decision::Allow(a) => {
                 g.entry.auth = Some(a.as_str());
                 admitted = Some(a);
@@ -1313,6 +1388,12 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
                 };
                 let c = Coded::new(if code == "management_remote_disabled" { Code::ManagementRemoteDisabled } else { Code::RemoteDisabled });
                 return openai_error(403, c, msg, code, &mut g);
+            }
+            Decision::Unauthorized if active_session.is_some() && class == RouteClass::Management => {
+                // A logged-in `/admin` page is a management admission: the key was proved at login and is not in the browser
+                // any more. The session's CSRF token is required below for anything that changes something.
+                g.entry.auth = Some(security::Auth::AdminSession.as_str());
+                admitted = Some(security::Auth::AdminSession);
             }
             Decision::Unauthorized => {
                 g.entry.auth = Some("failed");
@@ -1333,6 +1414,17 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
             }
         }
     }
+    // The CSRF token of a logged-in `/admin` page: every request that changes something must carry the token the login
+    // answer handed out. A page on another site cannot read that token, so the cookie alone drives nothing (the `Origin`
+    // check above also refuses such a page; this is the lock that holds when a browser sends no `Origin`).
+    if changes_state(&method) && admitted == Some(security::Auth::AdminSession) {
+        let presented = headers.get(session::CSRF_HEADER).and_then(|v| v.to_str().ok());
+        let ok = active_session.as_ref().is_some_and(|s| presented.is_some_and(|p| session::constant_eq(p.trim(), &s.csrf)));
+        if !ok {
+            g.entry.auth = Some("csrf_refused");
+            return openai_error(403, Coded::new(Code::OriginNotAllowed), "this request changes something and needs the page's CSRF token (send it as x-plinth-csrf)", "forbidden", &mut g);
+        }
+    }
     // Anything that changes something through the management API needs the proof above from this PC too (any program on
     // the PC can reach 127.0.0.1, only this user's programs can read the token); a key is not a substitute. Another device
     // uses the management key (checked above) and needs no proof. Reading status stays open on this PC.
@@ -1341,6 +1433,7 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
         && from_this_pc
         && changes_state(&method)
         && admitted != Some(security::Auth::LocalProof)
+        && admitted != Some(security::Auth::AdminSession)
         && !(from_admin_page && (admitted.is_some_and(|a| a.is_management()) || sec.lan_without_key() || sec.loopback_exempt))
     {
         if st.local_token.read().unwrap().is_none() {
@@ -1365,6 +1458,157 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
         }
     }
     resp
+}
+
+/// The `/admin` page's session routes: `GET admin/session`, `POST admin/login`, `POST admin/logout`.
+///
+/// They are answered before the key rules (they are how a browser gets past them) but after the `Host` and `Origin`
+/// checks, so only a page served by this gateway can log in. A `POST` must be same-origin: a browser sends its real
+/// `Origin`, so another site cannot make the browser of a logged-out user try keys. A wrong key is counted per address,
+/// and a correct one starts the count over. The key itself is never stored, echoed or logged; the audit line says only
+/// that a login happened and whether it worked.
+#[allow(clippy::too_many_arguments)]
+async fn admin_auth_route(
+    st: &Arc<GwState>,
+    mut g: LogGuard,
+    method: &Method,
+    sub: &str,
+    headers: &HeaderMap,
+    host_header: &str,
+    origin: Option<&str>,
+    from_this_pc: bool,
+    body: Body,
+    limit: usize,
+) -> Response {
+    let sec = st.security.read().unwrap().clone();
+    let now = Instant::now();
+    let peer = g.entry.client.unwrap_or(IpAddr::from([127, 0, 0, 1]));
+    let secure = session::is_https(headers, from_this_pc);
+    let same_orig = origin.is_some_and(|o| same_origin(o, host_header));
+    let no_store = |mut r: Response, cookie: Option<HeaderValue>| {
+        r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if let Some(c) = cookie {
+            r.headers_mut().insert(header::SET_COOKIE, c);
+        }
+        r
+    };
+    match (method.as_str(), sub) {
+        ("GET", "session") => {
+            st.sessions.sweep(now);
+            let active = st.sessions.check(session::cookie(headers, session::COOKIE), now);
+            let (idle, life) = st.sessions.timings();
+            let remaining = active.as_ref().map(|a| {
+                let idle_left = idle.saturating_sub(a.age);
+                let life_left = life.saturating_sub(a.age);
+                idle_left.min(life_left).as_secs()
+            });
+            let r = json_response(
+                200,
+                json!({
+                    "authenticated": active.is_some(),
+                    "method": if active.is_some() { "session" } else { "none" },
+                    // The token the page sends back with every request that changes something. It is in this body (and
+                    // nowhere else): another site cannot read this answer, and the cookie is SameSite=Strict.
+                    "csrf_token": active.as_ref().map(|a| a.csrf.clone()),
+                    "expires_in": remaining.unwrap_or(0),
+                    "idle_timeout_secs": idle.as_secs(),
+                    "max_lifetime_secs": life.as_secs(),
+                    // What the page needs to word the login form, never the keys themselves.
+                    "login_available": sec.management_key.is_some() || sec.access_key.is_some(),
+                    "key_required": sec.remote && sec.lan_require_key,
+                    "no_key_lan": sec.lan_without_key(),
+                    "management_key_set": sec.management_key.is_some(),
+                    "management_from_here": from_this_pc,
+                    "management_remote": sec.remote && sec.management_remote,
+                    "sessions": st.sessions.len(),
+                }),
+                &mut g,
+            );
+            no_store(r, None)
+        }
+        ("POST", "login") => {
+            if !same_orig {
+                g.entry.auth = Some("denied");
+                return openai_error(403, Coded::new(Code::OriginNotAllowed), "the admin page must log in from its own address (send its Origin)", "forbidden", &mut g);
+            }
+            if let Some(wait) = st.login.blocked(peer, now) {
+                g.entry.auth = Some("rate_limited");
+                let mut r = openai_error(429, Coded::new(Code::TooManyAttempts), "too many wrong management keys from this address; try again later", "rate_limited", &mut g);
+                if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
+                    r.headers_mut().insert(header::RETRY_AFTER, v);
+                }
+                return r;
+            }
+            let bytes = match axum::body::to_bytes(body, limit).await {
+                Ok(b) => b,
+                Err(_) => return openai_error(413, Coded::new(Code::RequestTooLarge), "the request is too large", "request_too_large", &mut g),
+            };
+            #[derive(serde::Deserialize)]
+            struct Ask {
+                #[serde(default)]
+                key: String,
+            }
+            let ask: Ask = match serde_json::from_slice(&bytes) {
+                Ok(a) => a,
+                Err(e) => return openai_error(400, Coded::new(Code::InvalidJson).with("detail", e.to_string()), &format!("the request body is not valid JSON: {e}"), "invalid_request", &mut g),
+            };
+            // The management key opens the page; a gateway that only ever had an access key accepts that one too, so the
+            // page works without the person generating a second secret.
+            let expected = sec.management_key.clone().or_else(|| sec.access_key.clone());
+            let Some(expected) = expected else {
+                g.entry.auth = Some("denied");
+                return openai_error(
+                    503,
+                    Coded::new(Code::KeyRequired),
+                    "this gateway has no management key yet, so there is nothing to log in with; generate one in the Plinth app (Settings, network)",
+                    "not_implemented",
+                    &mut g,
+                );
+            };
+            if !security::keys_equal(ask.key.trim(), &expected) {
+                let locked = st.login.record_failure(peer, now);
+                st.audit.record(session::Entry { action: "login", model: None, remote: Some(peer), actor: "none", ok: false, detail: Some("wrong_key") });
+                let mut r = openai_error(401, Coded::new(Code::KeyRequired), "that is not the management key", "unauthorized", &mut g);
+                if let Some(wait) = locked {
+                    if let Ok(v) = HeaderValue::from_str(&wait.to_string()) {
+                        r.headers_mut().insert(header::RETRY_AFTER, v);
+                    }
+                }
+                return r;
+            }
+            st.login.clear(peer);
+            let Some((id, csrf)) = st.sessions.create(peer, now) else {
+                g.entry.auth = Some("denied");
+                return openai_error(503, Coded::new(Code::InternalError), "the system random number generator failed, so no session could be made", "internal_error", &mut g);
+            };
+            st.audit.record(session::Entry { action: "login", model: None, remote: Some(peer), actor: "session", ok: true, detail: None });
+            let (idle, life) = st.sessions.timings();
+            let r = json_response(
+                200,
+                json!({
+                    "authenticated": true,
+                    "method": "session",
+                    "csrf_token": csrf,
+                    "expires_in": idle.as_secs().min(life.as_secs()),
+                    "idle_timeout_secs": idle.as_secs(),
+                    "max_lifetime_secs": life.as_secs(),
+                }),
+                &mut g,
+            );
+            no_store(r, Some(session::cookie_header(&id, idle, secure)))
+        }
+        ("POST", "logout") => {
+            if !same_orig {
+                g.entry.auth = Some("denied");
+                return openai_error(403, Coded::new(Code::OriginNotAllowed), "the admin page must log out from its own address (send its Origin)", "forbidden", &mut g);
+            }
+            let removed = session::cookie(headers, session::COOKIE).is_some_and(|id| st.sessions.remove(id));
+            st.audit.record(session::Entry { action: "logout", model: None, remote: Some(peer), actor: if removed { "session" } else { "none" }, ok: true, detail: None });
+            let r = json_response(200, json!({ "authenticated": false }), &mut g);
+            no_store(r, Some(session::clear_cookie(secure)))
+        }
+        _ => openai_error(404, Coded::new(Code::RouteNotFound).with("method", method.as_str()), "that admin route does not exist", "not_found", &mut g),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2425,10 +2669,14 @@ fn manage_error(g: &mut LogGuard, e: crate::manage::ManageError) -> Response {
 /// The gateway's own state for the app's Settings and the `/admin` status section. No key is ever part of it.
 /// In multi-backend mode it gains `instances` (section 4.5) and keeps `model` (the metrics model
 /// status of `default`) exactly as before, so the 0.1.7 Settings page shows the same thing.
-fn status_view(st: &Arc<GwState>, svc: Option<&MetricsService>, mg: Option<&dyn Management>, instances: Option<Vec<Value>>) -> Value {
+/// `gpu` is the cards-and-memory view: the monitor's sample, else a probe kept for ten seconds.
+fn status_view(st: &Arc<GwState>, svc: Option<&MetricsService>, mg: Option<&dyn Management>, instances: Option<Vec<Value>>, gpu: Value) -> Value {
     let sec = st.security.read().unwrap().clone();
+    let idle = st.sessions.timings().0.as_secs();
     json!({
         "gateway": "ok",
+        // The gateway's own version: the dashboard shows it beside the program's.
+        "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
         "port": st.listen.read().unwrap().port(),
         "uptime_secs": st.started.elapsed().as_secs(),
@@ -2437,12 +2685,76 @@ fn status_view(st: &Arc<GwState>, svc: Option<&MetricsService>, mg: Option<&dyn 
         "instances": instances,
         "remote": { "enabled": sec.remote, "management_remote": sec.management_remote, "loopback_exempt": sec.loopback_exempt },
         "lan": { "enabled": sec.remote, "require_key": sec.remote && sec.lan_require_key },
+        // How many `/admin` sessions are live (never which ones: no cookie is ever part of an answer).
+        "sessions": st.sessions.len(),
+        "session_idle_secs": idle,
         "clients": st.clients_json(),
         "recent_log": st.recent.lock().unwrap().iter().cloned().collect::<Vec<_>>(),
         "program": st.admin.read().unwrap().as_ref().map(|a| a.program_settings()).unwrap_or(Value::Null),
         "model": svc.map(|m| m.model_status()),
         "load": mg.map(|m| m.load_state()),
+        // Cards and their memory for the dashboard: the monitor's own sample when it runs, else a probe kept for a while.
+        "gpu": gpu,
+        "audit_entries": st.audit.len(),
     })
+}
+
+/// The cards and their memory, for the dashboard. The metrics service's newest sample when it is there (it is the same
+/// numbers the app's monitor shows); otherwise this PC is probed, and the answer kept for ten seconds, so a page that
+/// reads the status every few seconds does not start `nvidia-smi` every time.
+async fn gpu_view(st: &Arc<GwState>, svc: Option<&MetricsService>) -> Value {
+    if let Some(sample) = svc.and_then(|m| m.latest()) {
+        let gpus: Vec<Value> = sample
+            .gpus
+            .iter()
+            .map(|g| {
+                json!({
+                    "index": g.index,
+                    "name": g.name,
+                    "vram_used_mib": g.vram_used_mib,
+                    "vram_total_mib": g.vram_total_mib,
+                    "util_percent": g.gpu_util_percent,
+                    "temperature_c": g.temperature_c,
+                    "source": g.source,
+                })
+            })
+            .collect();
+        return json!({
+            "source": "monitor",
+            "gpus": gpus,
+            "ram": sample.ram.as_ref().map(|r| json!({ "used_bytes": r.used_bytes, "total_bytes": r.total_bytes })),
+        });
+    }
+    if let Some((at, v)) = st.gpu_cache.lock().unwrap().as_ref() {
+        if at.elapsed() < Duration::from_secs(10) {
+            return v.clone();
+        }
+    }
+    let facts = tokio::task::spawn_blocking(crate::hardware::HardwareFacts::probe_basic).await.unwrap_or_default();
+    let gpus: Vec<Value> = facts
+        .gpus
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            let total = g.vram_total_mib;
+            json!({
+                "index": i,
+                "name": g.name,
+                "vram_used_mib": g.vram_free_mib.zip(Some(total)).map(|(free, t)| t.saturating_sub(free)),
+                "vram_total_mib": total,
+                "util_percent": Value::Null,
+                "temperature_c": Value::Null,
+                "source": "probe",
+            })
+        })
+        .collect();
+    let v = json!({
+        "source": "probe",
+        "gpus": gpus,
+        "ram": if facts.ram_total_bytes > 0 { json!({ "used_bytes": facts.ram_total_bytes.saturating_sub(facts.ram_free_bytes.unwrap_or(facts.ram_total_bytes)), "total_bytes": facts.ram_total_bytes }) } else { Value::Null },
+    });
+    *st.gpu_cache.lock().unwrap() = Some((Instant::now(), v.clone()));
+    v
 }
 
 /// Addresses, clients and the LAN switches, for the `/admin` settings section and `POST /plinth/v1/net`.
@@ -2847,6 +3159,57 @@ fn invalid_definition(detail: String) -> ManageError {
     ManageError::new(400, Code::InstanceInvalid, format!("this is not an instance definition this version accepts: {detail}")).with("detail", detail)
 }
 
+/// The settings the `/admin` page may edit: what the program behind the gateway offers, masked, plus the gateway's own
+/// live facts (port, LAN state, addresses), which the page shows beside them and which no settings file decides.
+fn settings_view(st: &Arc<GwState>) -> Value {
+    let hook = st.admin.read().unwrap().clone();
+    let program = match hook.as_ref() {
+        Some(h) => {
+            let s = h.settings();
+            if s.is_null() {
+                h.program_settings()
+            } else {
+                s
+            }
+        }
+        None => Value::Null,
+    };
+    compose_settings_view(st, program, hook.is_some())
+}
+
+/// The same view as [`settings_view`], around a program answer that is already here (the one `set_settings` returned, so
+/// a save answers exactly what a reload would).
+fn compose_settings_view(st: &Arc<GwState>, program: Value, attached: bool) -> Value {
+    let mut program = program;
+    admin_settings::sanitize(&mut program);
+    let sec = st.security.read().unwrap().clone();
+    let port = st.listen.read().unwrap().port();
+    let lan: Vec<IpAddr> = crate::net::lan_ipv4_addresses().into_iter().map(|a| IpAddr::V4(a.ip)).filter(|ip| security::is_private_lan(*ip)).collect();
+    json!({
+        // True only when the program behind the gateway can write settings; the page then offers the form.
+        "editable": attached && !program.is_null(),
+        "program": program,
+        "gateway": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "port": port,
+            "listen": st.listen.read().unwrap().to_string(),
+        },
+        "lan": {
+            "enabled": sec.remote,
+            "require_key": sec.remote && sec.lan_require_key,
+            "management_remote": sec.remote && sec.management_remote,
+            "port": port,
+            "management_key_set": sec.management_key.is_some(),
+            "access_key_set": sec.access_key.is_some(),
+        },
+        "addresses": {
+            "lan": lan.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
+            "admin_urls": lan.iter().map(|ip| format!("http://{ip}:{port}/admin")).collect::<Vec<_>>(),
+        },
+        "session": { "idle_timeout_secs": st.sessions.timings().0.as_secs(), "sessions": st.sessions.len() },
+    })
+}
+
 async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &str, query: &str, body: Body, max_body: usize, admitted: Option<security::Auth>, from_this_pc: bool) -> Response {
     let sub = path.strip_prefix("/plinth/v1").unwrap_or("").trim_end_matches('/');
     // The instance definitions and lifecycle (docs/instances-v1.md section 4.6). Handled before the
@@ -2862,6 +3225,7 @@ async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &
     };
     match (method.as_str(), sub) {
         ("GET", "") | ("GET", "/status") => {
+            st.sessions.sweep(Instant::now());
             let registry = { st.registry.read().unwrap().clone() };
             // In multi-backend mode the status view gains `instances` and keeps `model` (the
             // metrics status of `default`), so the 0.1.7 Settings page shows what it showed.
@@ -2869,7 +3233,8 @@ async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &
                 Some(reg) => Some(reg.list().await.iter().map(instance_status_json).collect()),
                 None => None,
             };
-            let out = status_view(st, svc.as_ref(), mg.as_deref(), instances);
+            let gpu = gpu_view(st, svc.as_ref()).await;
+            let out = status_view(st, svc.as_ref(), mg.as_deref(), instances, gpu);
             json_response(200, out, &mut g)
         }
         // What the /admin page needs about the listener, its addresses, its clients and the program behind it.
@@ -2888,10 +3253,110 @@ async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &
             let Some(hook) = st.admin.read().unwrap().clone() else {
                 return openai_error(501, Coded::new(Code::NotImplementedHere).with("what", "switching the LAN mode from the admin page"), "switching the LAN mode from the admin page is not available in this mode; use the Plinth app", "not_implemented", &mut g);
             };
+            let actor = admitted.map(security::Auth::as_str).unwrap_or("none");
             match hook.set_lan(ask.enabled, ask.require_key).await {
-                Ok(v) => json_response(200, v, &mut g),
-                Err(e) => openai_error(400, Coded::new(Code::SettingsInvalid).with("detail", e.clone()), &e, "invalid_request", &mut g),
+                Ok(v) => {
+                    st.audit.record(session::Entry { action: "lan", model: None, remote: g.entry.client, actor, ok: true, detail: Some(if ask.enabled { "on" } else { "off" }) });
+                    json_response(200, v, &mut g)
+                }
+                Err(e) => {
+                    st.audit.record(session::Entry { action: "lan", model: None, remote: g.entry.client, actor, ok: false, detail: Some("refused") });
+                    openai_error(400, Coded::new(Code::SettingsInvalid).with("detail", e.clone()), &e, "invalid_request", &mut g)
+                }
             }
+        }
+        // The editable settings of the program behind the gateway (0.1.8). Secrets leave only masked (see
+        // `admin_settings::sanitize`), and a patch is validated here before the program sees it.
+        ("GET", "/admin/settings") => json_response(200, settings_view(st), &mut g),
+        ("POST", "/admin/settings") => {
+            let bytes = match axum::body::to_bytes(body, max_body).await {
+                Ok(b) => b,
+                Err(_) => return openai_error(413, Coded::new(Code::RequestTooLarge), "the request is too large", "request_too_large", &mut g),
+            };
+            let body: Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => return openai_error(400, Coded::new(Code::InvalidJson).with("detail", e.to_string()), &format!("the request body is not valid JSON: {e}"), "invalid_request", &mut g),
+            };
+            let actor = admitted.map(security::Auth::as_str).unwrap_or("none");
+            let patch = match admin_settings::validate_patch(&body) {
+                Ok(p) => p,
+                Err(e) => {
+                    st.audit.record(session::Entry { action: "settings", model: None, remote: g.entry.client, actor, ok: false, detail: Some(e.field) });
+                    return json_response(400, e.json(), &mut g);
+                }
+            };
+            let Some(hook) = st.admin.read().unwrap().clone() else {
+                return openai_error(501, Coded::new(Code::NotImplementedHere).with("what", "changing the settings from the admin page"), "changing the settings from the admin page is not available in this mode; use the Plinth app", "not_implemented", &mut g);
+            };
+            // A new management key invalidates every browser: whoever holds the old key must not keep a live session.
+            let key_changed = patch.pointer("/secrets/management_key").and_then(Value::as_str).is_some_and(|k| !k.is_empty());
+            match hook.set_settings(patch).await {
+                Ok(v) => {
+                    let v = compose_settings_view(st, v, true);
+                    if key_changed {
+                        st.sessions.clear();
+                    }
+                    st.audit.record(session::Entry { action: "settings", model: None, remote: g.entry.client, actor, ok: true, detail: None });
+                    json_response(200, v, &mut g)
+                }
+                Err(e) => {
+                    st.audit.record(session::Entry { action: "settings", model: None, remote: g.entry.client, actor, ok: false, detail: Some("refused") });
+                    openai_error(400, Coded::new(Code::SettingsInvalid).with("detail", e.clone()), &e, "invalid_request", &mut g)
+                }
+            }
+        }
+        // The engines and their builds, and the actions that install or roll one back. The program behind the gateway
+        // does the work; the page shows the versions and the state it reports.
+        ("GET", "/admin/engines") => {
+            let hook = st.admin.read().unwrap().clone();
+            let mut engines = hook.as_ref().map(|h| h.engines()).unwrap_or(Value::Null);
+            admin_settings::sanitize(&mut engines);
+            json_response(200, json!({ "editable": hook.is_some() && !engines.is_null(), "engines": engines }), &mut g)
+        }
+        ("POST", "/admin/engines") => {
+            let bytes = match axum::body::to_bytes(body, max_body).await {
+                Ok(b) => b,
+                Err(_) => return openai_error(413, Coded::new(Code::RequestTooLarge), "the request is too large", "request_too_large", &mut g),
+            };
+            #[derive(serde::Deserialize)]
+            struct Ask {
+                #[serde(default, alias = "engine")]
+                id: String,
+                action: String,
+                #[serde(default)]
+                confirm: bool,
+            }
+            let ask: Ask = match serde_json::from_slice(&bytes) {
+                Ok(a) => a,
+                Err(e) => return openai_error(400, Coded::new(Code::InvalidJson).with("detail", e.to_string()), &format!("the request body is not valid JSON: {e}"), "invalid_request", &mut g),
+            };
+            let actor = admitted.map(security::Auth::as_str).unwrap_or("none");
+            if !admin_settings::ENGINES.contains(&ask.id.as_str()) {
+                st.audit.record(session::Entry { action: "engine", model: None, remote: g.entry.client, actor, ok: false, detail: Some("unknown_engine") });
+                return openai_error(400, Coded::new(Code::InvalidEngine).with("detail", ask.id.clone()), "that is not an engine this program knows", "invalid_request", &mut g);
+            }
+            if !matches!(ask.action.as_str(), "check" | "update" | "rollback") {
+                st.audit.record(session::Entry { action: "engine", model: None, remote: g.entry.client, actor, ok: false, detail: Some("unknown_action") });
+                return openai_error(400, Coded::new(Code::InvalidRequest).with("detail", ask.action.clone()), "the action must be check, update or rollback", "invalid_request", &mut g);
+            }
+            let Some(hook) = st.admin.read().unwrap().clone() else {
+                return openai_error(501, Coded::new(Code::NotImplementedHere).with("what", "engine updates from the admin page"), "engine updates cannot be started from the admin page in this program", "not_implemented", &mut g);
+            };
+            match hook.engine_action(&ask.id, &ask.action, ask.confirm).await {
+                Ok(v) => {
+                    st.audit.record(session::Entry { action: "engine", model: None, remote: g.entry.client, actor, ok: true, detail: Some(if ask.action == "update" { "engine_update" } else if ask.action == "rollback" { "engine_rollback" } else { "engine_check" }) });
+                    json_response(200, v, &mut g)
+                }
+                Err(e) => {
+                    st.audit.record(session::Entry { action: "engine", model: None, remote: g.entry.client, actor, ok: false, detail: Some("refused") });
+                    openai_error(400, Coded::new(Code::EngineUnavailable).with("detail", e.clone()), &e, "invalid_request", &mut g)
+                }
+            }
+        }
+        // Every action the page took, newest first: time, action, model, remote address and how it was admitted.
+        ("GET", "/admin/audit") => {
+            let n = query_param(query, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(100).min(session::MAX_AUDIT);
+            json_response(200, json!({ "entries": st.audit.recent(n), "count": st.audit.len() }), &mut g)
         }
         ("GET", "/models") => match mg {
             Some(m) => match m.list_models().await {
@@ -2920,7 +3385,19 @@ async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &
                 }
             };
             g.entry.model = Some(req.model.clone());
-            match m.load(req).await {
+            let actor = admitted.map(security::Auth::as_str).unwrap_or("none");
+            let model = req.model.clone();
+            let engine = req.engine.clone();
+            let outcome = m.load(req).await;
+            st.audit.record(session::Entry {
+                action: "model_load",
+                model: Some(&model),
+                remote: g.entry.client,
+                actor,
+                ok: outcome.is_ok(),
+                detail: engine.as_deref(),
+            });
+            match outcome {
                 Ok(o) => json_response(if o.ready { 200 } else { 202 }, json!(o), &mut g),
                 Err(e) => manage_error(&mut g, e),
             }
@@ -2944,10 +3421,16 @@ async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &
                 return legacy_stop(&registry, &mut g).await;
             }
             match mg {
-                Some(m) => match m.stop().await {
-                    Ok(()) => json_response(200, json!({"stopped": true}), &mut g),
-                    Err(e) => manage_error(&mut g, e),
-                },
+                Some(m) => {
+                    let actor = admitted.map(security::Auth::as_str).unwrap_or("none");
+                    let rolling = st.backend.read().unwrap().as_ref().map(|b| b.alias.clone());
+                    let out = m.stop().await;
+                    st.audit.record(session::Entry { action: "model_stop", model: rolling.as_deref(), remote: g.entry.client, actor, ok: out.is_ok(), detail: None });
+                    match out {
+                        Ok(()) => json_response(200, json!({"stopped": true}), &mut g),
+                        Err(e) => manage_error(&mut g, e),
+                    }
+                }
                 None => unavailable(&mut g, "stopping the model"),
             }
         },

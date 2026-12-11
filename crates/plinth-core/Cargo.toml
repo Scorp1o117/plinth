@@ -17,8 +17,11 @@ hex.workspace = true
 thiserror.workspace = true
 same-file.workspace = true
 fs4.workspace = true
+minisign-verify.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Test-only signing: ring can make Ed25519 signatures (minisign legacy form) without a network or a real key.
+ring = "0.17"
 
 

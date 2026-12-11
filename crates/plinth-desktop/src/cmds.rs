@@ -569,7 +569,159 @@ pub fn settings_get(m: M<'_>) -> Value {
     s["ui_language_effective"] = json!(crate::i18n::lang());
     s["library_roots_info"] = roots_info(&s);
     s["library_move"] = Value::Null;
+    // The plan the download would walk, worked out from the order the screen shows, so a demo reorder reads back the
+    // way the real settings file's `source_plan` does (0.1.8 network card).
+    s["source_plan"] = source_plan_of(&s);
     s
+}
+
+/// The demo backend's `Settings::source_plan`: the chosen order over the two base lists, the official ModelScope base
+/// standing in when the order names ModelScope and none was configured.
+fn source_plan_of(s: &Value) -> Value {
+    let order = s["source_order"].as_str().unwrap_or("huggingface_only");
+    let kinds: &[&str] = match order {
+        "huggingface_first" => &["huggingface", "modelscope"],
+        "modelscope_first" => &["modelscope", "huggingface"],
+        "modelscope_only" => &["modelscope"],
+        _ => &["huggingface"],
+    };
+    let list = |k: &str| -> Vec<String> {
+        s[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default()
+    };
+    let hf = list("endpoints");
+    let mut ms = list("modelscope_endpoints");
+    if ms.is_empty() {
+        ms = vec!["https://modelscope.cn".into()];
+    }
+    let mut out = Vec::new();
+    for k in kinds {
+        let bases = if *k == "modelscope" { &ms } else { &hf };
+        for e in bases {
+            out.push(json!({ "kind": k, "endpoint": e }));
+        }
+    }
+    Value::Array(out)
+}
+
+/// The demo backend's settings as the real `Settings`, so the network check's recommendation is the real rule's.
+fn demo_settings(s: &Value) -> plinth_runtime::Settings {
+    let mut st = plinth_runtime::Settings::default();
+    let list = |k: &str| -> Option<Vec<String>> {
+        s[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+    };
+    if let Some(v) = list("endpoints") {
+        st.endpoints = v;
+    }
+    if let Some(v) = list("modelscope_endpoints") {
+        st.modelscope_endpoints = v;
+    }
+    if let Some(v) = list("github_mirrors") {
+        st.github_mirrors = v;
+    }
+    st.source_order = plinth_runtime::download::source::SourceOrder::parse(s["source_order"].as_str().unwrap_or(""));
+    st.network_source = plinth_runtime::netdiag::NetworkSource::parse(s["network_source"].as_str().unwrap_or(""));
+    st
+}
+
+/// The reachability profile the demo check answers with: `ok` (every source answers), `offline` (none does), else
+/// the China profile of `docs/network-audit-china-no-vpn.md` — Hugging Face direct, `github.com`, the checksum API and
+/// `latest.json` blocked, while hf-mirror, ModelScope, the GitHub mirror and the Pages download page answer. Fixture
+/// data, named as such on the screen: no request leaves the demo backend.
+fn demo_net_profile() -> &'static str {
+    match std::env::var("PLINTH_MOCK_NET").as_deref() {
+        Ok("ok") => "ok",
+        Ok("offline") => "offline",
+        Ok("modelscope") => "modelscope",
+        _ => "blocked_github",
+    }
+}
+
+/// A row's name: the host of an address (`https://gh-proxy.com` -> `gh-proxy.com`), as the real backend names it.
+fn net_host(url: &str) -> String {
+    url.trim().trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or(url).to_string()
+}
+
+fn demo_probe(group: &str, kind: Option<&str>, name: &str, url: &str, ok: bool, status: u16, ms: u64) -> plinth_runtime::netdiag::SourceProbe {
+    use plinth_runtime::netdiag::{ProbeState, SourceGroup, SourceProbe};
+    let g = match group {
+        "engine" => SourceGroup::Engine,
+        "update" => SourceGroup::Update,
+        _ => SourceGroup::Model,
+    };
+    let st = if ok { ProbeState::Ok } else { ProbeState::Blocked };
+    let mut row = SourceProbe::new(g, name, url, st);
+    if ok {
+        row = row.with_status(status, ms);
+    } else {
+        row.elapsed_ms = 4000;
+    }
+    match kind {
+        Some("modelscope") => row.with_kind(plinth_runtime::download::source::SourceKind::ModelScope),
+        Some("huggingface") => row.with_kind(plinth_runtime::download::source::SourceKind::HuggingFace),
+        _ => row,
+    }
+}
+
+/// `network_diagnose` of the demo backend (0.1.8 network UX): the same shape the real one answers, from fixtures. The
+/// profile is chosen by `PLINTH_MOCK_NET` (`ok`, `offline`, or the blocked-GitHub default) so the proof can walk all
+/// three states. Every number is fiction; the recommendation is the real rule (`plinth_runtime::netdiag::recommend`).
+#[tauri::command]
+pub fn network_diagnose(m: M<'_>, req: Option<Value>) -> Value {
+    use plinth_runtime::netdiag::ProbeReport;
+    let s = m.inner.lock().unwrap().settings.clone();
+    let settings = demo_settings(&s);
+    let profile = demo_net_profile();
+    let all_ok = profile == "ok";
+    let offline = profile == "offline";
+    // The modelscope profile is "both Hugging Face bases are out of reach, ModelScope answers": the one that makes the
+    // check suggest an order (`modelscope_first`) instead of keeping the default.
+    let ms_only = profile == "modelscope";
+    let timeout = req.as_ref().and_then(|r| r.get("timeout_ms")).and_then(|v| v.as_u64()).unwrap_or(4000).clamp(800, 15000);
+    let groups: Vec<String> = req
+        .as_ref()
+        .and_then(|r| r.get("groups"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let want = |g: &str| groups.is_empty() || groups.iter().any(|x| x == g);
+
+    let mut probes = Vec::new();
+    if want("model") {
+        for base in &settings.endpoints {
+            let direct = base.contains("huggingface.co");
+            let ok = all_ok || (!offline && !ms_only && !direct);
+            probes.push(demo_probe("model", Some("huggingface"), &net_host(base), base, ok, 200, 180));
+        }
+        let ms = if settings.modelscope_endpoints.is_empty() { vec!["https://modelscope.cn".to_string()] } else { settings.modelscope_endpoints.clone() };
+        for base in &ms {
+            probes.push(demo_probe("model", Some("modelscope"), &net_host(base), base, !offline, 200, 240));
+        }
+    }
+    if want("engine") {
+        if !offline {
+            probes.push(demo_probe("engine", None, "api.github.com", "https://api.github.com", all_ok, 200, 320));
+            probes.push(demo_probe("engine", None, "github.com", "https://github.com/Scorp1o117/plinth/releases/latest", all_ok, 200, 410));
+            for mirror in &settings.github_mirrors {
+                probes.push(demo_probe("engine", None, &net_host(mirror), mirror, true, 200, 900));
+            }
+        } else {
+            probes.push(demo_probe("engine", None, "api.github.com", "https://api.github.com", false, 0, 0));
+            probes.push(demo_probe("engine", None, "github.com", "https://github.com/Scorp1o117/plinth/releases/latest", false, 0, 0));
+            for mirror in &settings.github_mirrors {
+                probes.push(demo_probe("engine", None, &net_host(mirror), mirror, false, 0, 0));
+            }
+        }
+    }
+    if want("update") {
+        // The two manifest sources of the real channel (0.1.8 P0-A): the GitHub release asset and the signed copy on
+        // Pages. A manifest row is JSON-shaped in the real backend; the demo answers the same states either way.
+        probes.push(demo_probe("update", None, "github.com", "https://github.com/Scorp1o117/plinth/releases/latest/download/latest.json", all_ok, 200, 260));
+        probes.push(demo_probe("update", None, "plinth.sc117.org", "https://plinth.sc117.org/updates/latest.json", all_ok, 200, 210));
+    }
+
+    let recommendation = plinth_runtime::netdiag::recommend(&settings, &probes);
+    let report = ProbeReport { checked_at_ms: now_ms(), timeout_ms: timeout, probes, recommendation };
+    json!({ "report": report, "network_source": settings.network_source, "source": "mock" })
 }
 
 /// The known roots of the demo backend, shaped like the real `Settings → Storage` card reads them (issue #125).
@@ -713,6 +865,10 @@ pub fn model_settings_set(_app: AppHandle, _m: M<'_>, _req: ModelSettingsReq) ->
 #[tauri::command]
 pub fn settings_set(app: AppHandle, m: M<'_>, req: SettingsReq) -> Value {
     let lang_changed = req.patch.get("ui_language").is_some();
+    let source_touched = ["endpoints", "modelscope_endpoints", "github_mirrors", "source_order"]
+        .iter()
+        .any(|k| req.patch.get(*k).is_some());
+    let source_given = req.patch.get("network_source").is_some();
     let out = {
         let mut g = m.inner.lock().unwrap();
         let mut s = g.settings.clone();
@@ -729,6 +885,10 @@ pub fn settings_set(app: AppHandle, m: M<'_>, req: SettingsReq) -> Value {
             }
         }
         merge(&mut s, &patch);
+        // A reordered list is the person's own choice, as in the real backend (0.1.8 network card).
+        if source_touched && !source_given {
+            s["network_source"] = json!("manual");
+        }
         // A library path set from another screen (onboarding, Prepare) is the active root and one of the known roots,
         // exactly as the real settings file records it (issue #125).
         if let Some(root) = patch.get("library_root").and_then(|v| v.as_str()).map(str::to_string) {

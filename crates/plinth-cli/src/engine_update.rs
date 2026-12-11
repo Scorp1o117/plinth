@@ -126,8 +126,9 @@ fn print_info(i: &EngineUpdateInfo) {
     if let Some(b) = i.download_bytes {
         let src = match i.checksum_trust {
             Some(ChecksumTrust::Pinned) => "; SHA-256 pinned in Plinth",
+            Some(ChecksumTrust::SignedManifest) => "; SHA-256 from Plinth's signed engine list",
             Some(ChecksumTrust::GithubOfficial) => "; SHA-256 from github.com",
-            Some(ChecksumTrust::MirrorOnly) => "; SHA-256 seen via a mirror only, the update asks github.com itself and refuses without its answer",
+            Some(ChecksumTrust::MirrorOnly) => "; SHA-256 seen via a mirror only, the update asks the signed list and github.com itself and refuses without an answer",
             _ => "",
         };
         let published = if i.sha256_published { "GitHub publishes a SHA-256" } else { "no published SHA-256" };
@@ -176,12 +177,24 @@ pub fn check_updates(a: CheckArgs) -> Res<u8> {
         Some(e) => vec![u.check(parse_word::<EngineId>(e)?, a.refresh)],
         None => u.check_all(a.refresh),
     };
+    let signed = u.signed_manifest();
     if out::json() {
-        out::print_json(json!({ "engines": list }))?;
+        out::print_json(json!({
+            "engines": list,
+            // where a checksum may come from without api.github.com, and what the signed list said
+            "signed_manifest": { "via": signed.via, "sequence": signed.doc.as_ref().map(|d| d.sequence), "problem": signed.problem.as_ref().map(|p| p.sentence()) },
+        }))?;
     } else {
         for i in &list {
             print_info(i);
         }
+        // One line about the signed list: on a blocked network it is the source that decides whether an update is
+        // possible at all, so its state must not be a secret.
+        println!("signed engine list: {}", match (&signed.via, &signed.problem) {
+            (Some(via), _) => format!("accepted, from {via}"),
+            (None, Some(p)) => p.sentence(),
+            (None, None) => "not asked".into(),
+        });
     }
     Ok(exit::OK)
 }
@@ -282,6 +295,7 @@ pub fn update(a: UpdateArgs) -> Res<u8> {
         if let Some(t) = rep.checksum_trust {
             println!("  checksum source: {}", match t {
                 ChecksumTrust::Pinned => "pinned in Plinth",
+                ChecksumTrust::SignedManifest => "Plinth's signed engine list",
                 ChecksumTrust::GithubOfficial => "github.com (official API)",
                 ChecksumTrust::MirrorOnly => "a download mirror only (NOT verified against GitHub)",
                 ChecksumTrust::Missing => "none",
