@@ -47,6 +47,9 @@ pub fn default_next(code: Code) -> Vec<Next> {
         C::ConvertWriteCapReached => &[REPREPARE_RETRY, OPEN_LOGS],
         C::ConvertFreeSpaceUnreadable => &[CHOOSE_LOCATION, OPEN_LOGS],
         C::AllEndpointsFailed | C::HttpError | C::DownloadHashMismatch | C::DownloadSizeMismatch | C::RemoteChanged | C::EngineDownloadFailed | C::EngineHashMismatch | C::ArchiveUnreadable => RETRY_NET,
+        // A refused manifest: retry once the source is fixed, or point the update card at another source.
+        C::AppUpdateSignature | C::AppUpdateSignatureMissing => &[RETRY, OPEN_SETTINGS],
+        C::AppUpdateStale | C::AppUpdateDowngrade => &[RETRY, OPEN_LOGS],
         C::IoError => &[CHOOSE_LOCATION, OPEN_LOGS],
         C::SettingsInvalid => &[OPEN_SETTINGS],
         C::DownloadCancelled | C::StepCancelled | C::NotRunning => &[],

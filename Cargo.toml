@@ -24,6 +24,8 @@ hex = "0.4"
 thiserror = "2"
 same-file = "1"
 fs4 = { version = "1", features = ["sync"] }
+# Detached minisign signatures over the update manifest (the verification half of the updater key scheme).
+minisign-verify = "0.3"
 tempfile = "3"
 clap = { version = "4", features = ["derive", "env"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "time", "io-util", "fs", "signal", "sync"] }
