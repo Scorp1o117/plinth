@@ -493,7 +493,10 @@ impl StrataAdapter {
 pub(crate) fn native_args(pack: &Path, ple: &Path, ctx: u32, device_args: &[String], t: &control::EngineTuning, vision: Option<&Path>, extra: &[String]) -> Vec<String> {
     let mut a: Vec<String> = ["--model".to_string(), pack.to_string_lossy().into_owned(), "--ple-gguf".into(), ple.to_string_lossy().into_owned(), "--max-ctx".into(), ctx.to_string()].into();
     a.extend(device_args.iter().cloned());
-    a.extend(["--kv", t.kv, "--vram-reserve", &t.vram_reserve_mib.to_string()].map(String::from));
+    if let Some(kv) = t.kv {
+        a.extend(["--kv".to_string(), kv.to_string()]);
+    }
+    a.extend(["--vram-reserve", &t.vram_reserve_mib.to_string()].map(String::from));
     if let Some(file) = vision {
         // a value, not a switch: the engine opens the shard itself, so the control server keeps the pair as it is
         a.extend(["--vision".to_string(), absolute(file).to_string_lossy().into_owned()]);
@@ -546,10 +549,13 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: Option<&Path>, profi
         ctx.to_string(),
     ]);
     a.extend(device_args.iter().cloned());
+    // `--kv` and `--conversation-cache-mib` only when Plinth's value is the one that runs: a person's own copy in their extra
+    // arguments is passed once, theirs, and Plinth writes none
+    if let Some(kv) = t.kv {
+        a.extend(["--kv".to_string(), kv.to_string()]);
+    }
     a.extend(
         [
-            "--kv",
-            t.kv,
             "--vram-reserve-mib",
             &t.vram_reserve_mib.to_string(),
             "--pool-workers",
@@ -561,11 +567,12 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: Option<&Path>, profi
             "--ram-keep-gib",
             &t.ram_keep_gib.to_string(),
             "--mmap-experts",
-            "--conversation-cache-mib",
-            &t.conversation_cache_mib.to_string(),
         ]
         .map(String::from),
     );
+    if let Some(cache) = t.conversation_cache {
+        a.extend(["--conversation-cache-mib".to_string(), cache.word()]);
+    }
     // the person's own extra arguments go before the bare `--vision` below: the control server removes that flag with a
     // walker that eats the following token when it does not start with `--`, so nothing may follow it (see above)
     a.extend(extra.iter().cloned());
@@ -1120,6 +1127,19 @@ impl EngineAdapter for StrataAdapter {
         let route = if qwen4::is_strata_native(model.first()) { Route::Native } else { Route::Gguf };
         // extra arguments are one argv list after Plinth's own; what this engine does not take stops the plan here
         check_extra_args_for(EngineId::Strata, route == Route::Native, &opts.extra_args).map_err(Error::Unsupported)?;
+        // A conversation-memory format, or a conversation-cache word, this engine does not have is refused here, in one sentence that
+        // names it: `nvfp4` is PolyStrata's format, and `auto` is PolyStrata's own sizing of the conversation cache. A start that
+        // fails at load, or that quietly passes a word the engine parses as 0, is worse than the sentence.
+        if let Some(c) = opts.tuning.cache_type {
+            c.check_for(EngineId::Strata).map_err(Error::Unsupported)?;
+        }
+        if route == Route::Gguf && opts.tuning.conversation_cache_mib == Some(crate::types::ConversationCache::Auto) {
+            return Err(Error::Unsupported(
+                "`--conversation-cache-mib auto` is PolyStrata's: its engine sizes the conversation cache from the RAM free once the model is loaded. \
+                 Strata takes a number of MiB (Plinth passes 0, which keeps its conversation cache off, as the verified run did), so set a number or leave the field empty."
+                    .into(),
+            ));
+        }
         let model_warnings = match route {
             // a native pack's companions are a coded refusal that names the file and where it was looked for (issues #75, #94)
             Route::Native => {
@@ -1745,7 +1765,7 @@ mod tests {
 
     /// The values the verified run passed, as a person could set them (and as the audit's "old values" name them).
     fn verified() -> control::EngineTuning {
-        control::EngineTuning { kv: "int8", kv_bytes: control::kv_word_bytes("int8"), threads: 8, vram_reserve_mib: 1536, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 }
+        control::EngineTuning { kv: Some("int8"), kv_bytes: control::kv_word_bytes("int8"), threads: 8, vram_reserve_mib: 1536, conversation_cache: Some(ConversationCache::Mib(0)), ram_keep_gib: 8, pool_workers: 0, prefill: 256 }
     }
 
     #[test]
@@ -1759,7 +1779,7 @@ mod tests {
     fn the_reserve_and_the_cache_type_follow_the_setting() {
         let mut t = verified();
         t.vram_reserve_mib = 512;
-        t.kv = "q4_0";
+        t.kv = Some("q4_0");
         let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(0), &t, None, &[]).join(" ");
         assert!(a.ends_with("--kv q4_0 --vram-reserve 512"), "{a}");
     }
@@ -2138,12 +2158,36 @@ mod tests {
         t.ram_keep_gib = 3;
         t.pool_workers = 2;
         t.prefill = 512;
-        t.conversation_cache_mib = 4096;
-        t.kv = "fp16";
+        t.conversation_cache = Some(ConversationCache::Mib(4096));
+        t.kv = Some("fp16");
         let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 2048, &gpu(0), &t, false, &[]).join(" ");
         for want in ["--kv fp16", "--vram-reserve-mib 512", "--ram-keep-gib 3", "--pool-workers 2", "--prefill 512", "--conversation-cache-mib 4096"] {
             assert!(j.contains(want), "{want} missing: {j}");
         }
+    }
+
+    #[test]
+    fn a_cache_format_and_a_conversation_cache_word_strata_does_not_have_are_refused_in_the_plan() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        engine_with_reader(&lib, t.path());
+        let a = StrataAdapter::new(lib);
+        let m = qwen4_set(&t.path().join("model"), "UD-Q4_K_XL");
+        // nvfp4 is PolyStrata's format: the plan names it, before anything is prepared, converted or started (and it is a format
+        // decision, not a hardware one: the engine that has the format is the one that decides whether the card can take it)
+        let o = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Nvfp4), ..Default::default() }, ..Default::default() };
+        let e = a.plan(&m, &o).unwrap_err().to_string();
+        assert!(e.contains("nvfp4") && e.contains("PolyStrata") && e.contains("f16"), "{e}");
+        // `auto` is PolyStrata's own sizing of the conversation cache; Strata takes a number of MiB
+        let o = LaunchOptions { tuning: Tuning { conversation_cache_mib: Some(ConversationCache::Auto), ..Default::default() }, ..Default::default() };
+        let e = a.plan(&m, &o).unwrap_err().to_string();
+        assert!(e.contains("auto") && e.contains("PolyStrata") && e.contains("number of MiB"), "{e}");
+        // the formats and the numbers Strata does take are planned exactly as before
+        let o = LaunchOptions {
+            tuning: Tuning { cache_type: Some(CacheType::Q4_0), conversation_cache_mib: Some(ConversationCache::Mib(0)), ..Default::default() },
+            ..Default::default()
+        };
+        assert!(a.plan(&m, &o).is_ok());
     }
 
     #[test]
