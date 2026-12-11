@@ -39,6 +39,7 @@ pub mod families;
 pub mod fit;
 pub(crate) mod fsretry;
 pub mod install;
+pub mod instances;
 pub mod gateway;
 pub mod gguf;
 pub mod gpuplan;
