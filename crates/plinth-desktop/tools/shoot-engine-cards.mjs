@@ -1,4 +1,4 @@
-// The Studio engine list at the owner's window (1600 px) and at the smallest one: the compact card, its Details
+// The Engines page at the owner's window (1600 px) and at the smallest one: the compact card, its Details
 // disclosure, and the install plan line. The mock backend supplies the app; the engine rows are then filled with the
 // shapes the real backend sends (a full note, an unlisted reason, install packages, a RAM label) so every long text
 // the screen used to show is on the page, whichever build is measured.
@@ -37,14 +37,14 @@ try {
   await page.waitForTimeout(500);
   await page.evaluate(async (l) => { const m = await import('./js/main.js'); await m.changeLanguage(l); }, lang);
   await page.waitForTimeout(500);
-  await page.evaluate(() => { location.hash = '#/workspace'; });
+  await page.evaluate(() => { location.hash = '#/engines'; });
   await page.waitForTimeout(700);
 
   // The rows the real backend can send: the long note, the reason an engine is in the order, one package item per
   // part of the plan (some already here), and PolyStrata's RAM label.
   await page.evaluate(async () => {
     const { S } = await import('/js/store.js');
-    const workspace = await import('/js/screens/workspace.js');
+    const engines = await import('/js/screens/engines.js');
     const repo = 'demo/engine-cards';
     const file = 'Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf';
     S.instance = { state: 'stopped' };
@@ -85,17 +85,17 @@ try {
         install_note: 'Basalt ships its engine as the official release v0.7.1; another build can be used instead.',
       },
     ];
-    await workspace.render();
+    await engines.render();
   });
   await page.waitForTimeout(700);
-  await shot('studio', 1600, 900);
-  const cards = page.locator('section[aria-labelledby="h-eng"]');
+  await shot('engines', 1600, 900);
+  const cards = page.locator('section[aria-labelledby="h-englist"]');
   await page.setViewportSize({ width: 1600, height: 900 });
   await page.waitForTimeout(300);
   await cards.scrollIntoViewIfNeeded();
   await cards.screenshot({ path: `${out}/engine-cards-${tag}-cards-1600x900.png` });
   // The end of the list: on the older card every engine repeated its install block down here.
-  await page.evaluate(() => document.querySelector('section[aria-labelledby="h-eng"]')?.scrollIntoView({ block: 'end' }));
+  await page.evaluate(() => document.querySelector('section[aria-labelledby="h-englist"]')?.scrollIntoView({ block: 'end' }));
   await page.waitForTimeout(300);
   await page.screenshot({ path: `${out}/engine-cards-${tag}-cards-bottom-1600x900.png` });
   // the narrowest window the app allows, and a narrow one tall enough to show the whole list
@@ -103,7 +103,7 @@ try {
   await page.waitForTimeout(400);
   await cards.scrollIntoViewIfNeeded();
   await page.waitForTimeout(300);
-  await page.screenshot({ path: `${out}/engine-cards-${tag}-studio-narrow-720x400.png` });
+  await page.screenshot({ path: `${out}/engine-cards-${tag}-engines-narrow-720x400.png` });
   await page.setViewportSize({ width: 720, height: 900 });
   await page.waitForTimeout(400);
   await cards.scrollIntoViewIfNeeded();
@@ -116,12 +116,12 @@ try {
   if (await details.count()) {
     await details.first().locator('summary').click();
     await page.waitForTimeout(500);
-    await page.locator('.engine-list').screenshot({ path: `${out}/engine-cards-${tag}-studio-details-open-1600x900.png` });
+    await page.locator('.engine-list').screenshot({ path: `${out}/engine-cards-${tag}-engines-details-open-1600x900.png` });
   }
   if (await details.count() > 1) {
     await details.nth(1).locator('summary').click();
     await page.waitForTimeout(500);
-    await page.locator('.engine-list').screenshot({ path: `${out}/engine-cards-${tag}-studio-packages-open-1600x900.png` });
+    await page.locator('.engine-list').screenshot({ path: `${out}/engine-cards-${tag}-engines-packages-open-1600x900.png` });
   }
   console.log(`shots in ${out}`);
 } finally {

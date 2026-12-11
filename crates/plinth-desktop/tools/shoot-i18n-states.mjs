@@ -18,7 +18,7 @@ const lang = (l) => page.evaluate(async (l) => { const m = await import('./js/ma
 const setSetting = (p) => page.evaluate(async (p) => { const m = await import('./js/api.js'); await m.api.setSettings(p); const s = await import('./js/store.js'); await s.refresh(['settings']); }, p);
 const fit = async (label) => { const f = await page.evaluate(FIT); if (f.length) console.log(`FIT ${label}:\n  ${f.join('\n  ')}`); return f.length; };
 const resetRun = () => page.evaluate(async () => { const s = await import('./js/store.js'); s.S.run = null; s.notify('run'); });
-const useModel = async (q) => { await go('models'); await page.fill('#q', q); await click('[data-action="models-search"]'); await page.waitForTimeout(700); await click('[data-action="model-use"] >> nth=0'); await page.waitForTimeout(700); };
+const useModel = async (q) => { await go('models/find'); await page.fill('#q', q); await click('[data-action="models-search"]'); await page.waitForTimeout(700); await click('[data-action="model-use"] >> nth=0'); await page.waitForTimeout(700); };
 let problems = 0;
 const shot = async (name, l, themes = ['light']) => {
   for (const t of themes) {
@@ -82,7 +82,7 @@ try {
   await lang('en');
   await go('monitor'); await page.waitForTimeout(1500);
   await shot('monitor-running', 'en', ['light', 'dark']);
-  await go('monitor/hist'); await page.waitForTimeout(800); await shot('monitor-history', 'en');
+  await go('monitor/logs'); await page.waitForTimeout(800); await shot('monitor-history', 'en');
   // 4. a glossary term dialog and the model detail
   await go('help'); await page.waitForTimeout(500); await shot('help-glossary', 'en', ['light', 'dark']);
   await go('workspace');

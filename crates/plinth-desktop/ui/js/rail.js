@@ -6,7 +6,7 @@ import { glideRail } from './motion.js';
 export const RAIL = [
   { id: 'workspace', icon: 'studio', label: lz('common.studio') },
   { id: 'models', icon: 'discover', label: lz('common.models') },
-  { id: 'prepare', icon: 'prepare', label: lz('common.prepare') },
+  { id: 'engines', icon: 'cpu', label: lz('common.engines') },
   { id: 'chat', icon: 'chat', label: lz('common.chat') },
   { id: 'monitor', icon: 'pulse', label: lz('common.monitor') },
   { id: 'settings', icon: 'settings', label: lz('common.settings'), foot: true },

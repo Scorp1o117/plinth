@@ -35,6 +35,22 @@ export function enterOnce(root, selector = '.msg, .ll, .log p') {
   }
 }
 
+export function redrawKeepFocus(root, redraw) {
+  const active = document.activeElement;
+  const id = active?.id;
+  const inside = !!(id && root?.contains?.(active));
+  const selection = inside && typeof active.selectionStart === 'number' ? [active.selectionStart, active.selectionEnd] : null;
+  redraw();
+  if (!inside) return null;
+  const next = [...root.querySelectorAll('[id]')].find((n) => n.id === id);
+  if (!next) return null;
+  next.focus({ preventScroll: true });
+  if (selection && typeof next.setSelectionRange === 'function') {
+    try { next.setSelectionRange(selection[0], selection[1]); } catch {}
+  }
+  return next;
+}
+
 /* ---------- FLIP for keyed lists ---------- */
 /**
  * Runs `mutate` (which replaces a list's markup) and makes the surviving rows travel from where they were to where they
@@ -49,7 +65,7 @@ export function flip(root, selector, keyAttr, mutate) {
       if (k) before.set(k, el.getBoundingClientRect());
     }
   }
-  mutate();
+  redrawKeepFocus(root, mutate);
   if (!root || !before.size || reduceMotion()) return;
   const enter = curve('--motion-ease-enter'), move = curve('--motion-ease-move'), dur = ms('--motion-base');
   for (const el of root.querySelectorAll(selector)) {
@@ -166,6 +182,16 @@ document.addEventListener('change', (e) => { if (e.target.closest?.('.seg')) que
 
 /* ---------- dialogs ---------- */
 const closing = new WeakMap();
+const focusBack = new WeakMap();
+/** Remembers what opened a modal dialog, so Esc or a close can return focus there instead of dropping it on <body>. */
+export function rememberDialogFocus(el) {
+  if (el && !focusBack.has(el)) focusBack.set(el, document.activeElement);
+}
+function restoreDialogFocus(el) {
+  const back = focusBack.get(el);
+  focusBack.delete(el);
+  if (back?.isConnected && typeof back.focus === 'function') back.focus({ preventScroll: true });
+}
 /** A surface that covers most of the window travels down; a small one settles in place. */
 const moving = (el) => el.getBoundingClientRect().height > window.innerHeight * 0.8;
 /** Closes a dialog on the path it opened from; the state change still happens at once, only the surface travels.
@@ -174,9 +200,9 @@ const moving = (el) => el.getBoundingClientRect().height > window.innerHeight * 
  *  gone — that grey, stuck window is exactly what an animation that never settles used to leave (an interrupted exit,
  *  a Web Animations promise rejected by a cancel, a document the compositor stopped painting). */
 export function closeDlg(el, value) {
-  if (!el || !el.open) { if (el?.close) el.close(value); return; }
+  if (!el || !el.open) { if (el?.close) el.close(value); restoreDialogFocus(el); return; }
   cancelClose(el);
-  if (reduceMotion()) { el.close(value); return; }
+  if (reduceMotion()) { el.close(value); restoreDialogFocus(el); return; }
   // the exit continues from wherever the dialog is right now (it may still be arriving)
   const cs = getComputedStyle(el);
   const move = moving(el) ? `translateY(${px('--motion-shift-lg')}px)` : `scale(${num('--motion-scale-in')}) translateY(${px('--motion-shift-sm')}px)`;
@@ -191,6 +217,7 @@ export function closeDlg(el, value) {
     if (settled || closing.get(el) !== anim) return; settled = true;
     closing.delete(el);
     if (el.open) el.close(value);
+    restoreDialogFocus(el);
     // Nothing of the exit may outlive the close: the next open starts from the resting style (issue #104).
     clearDialogMotion(el);
   };

@@ -168,3 +168,57 @@ test('reopening an already-open dialog with fresh content keeps it open and visi
   const exit = d.anims[d.anims.length - 1];
   assert.equal(exit.cancelled, true, 'the superseded exit was cancelled');
 });
+
+test('closing a dialog returns focus to the control that opened it', async () => {
+  const opener = { isConnected: true, focus(arg) { this.focused = (this.focused || 0) + 1; this.arg = arg; } };
+  document.activeElement = opener;
+  const d = fakeDialog({ text: 'terms', animMode: 'resolve' });
+  util.openDlg(d);
+  document.activeElement = { isConnected: true, focus() {} }; // the modal's own cancel button, in a browser
+  motion.closeDlg(d);
+  await tick();
+  noDimLeft(d);
+  assert.equal(opener.focused, 1, 'focus did not drop back to <body>');
+  assert.deepEqual(opener.arg, { preventScroll: true }, 'the restore does not scroll the page behind the dialog');
+});
+
+test('a dismissal superseded by a reopen keeps the original focus return for the final close', async () => {
+  const opener = { isConnected: true, focus() { this.focused = (this.focused || 0) + 1; } };
+  document.activeElement = opener;
+  const d = fakeDialog({ text: 'terms', animMode: 'never' });
+  util.openDlg(d);
+  motion.closeDlg(d);
+  util.openDlg(d); // reopened before the first exit settled: the original opener is still the right return point
+  motion.closeDlg(d);
+  fireTimers();
+  await tick();
+  noDimLeft(d);
+  assert.equal(opener.focused, 1, 'the final close restored the opener once, not zero times or twice');
+});
+
+test('redrawKeepFocus restores the same control by id, without scrolling, and keeps its text selection', () => {
+  const before = { id: 'q', selectionStart: 2, selectionEnd: 5 };
+  const after = {
+    id: 'q',
+    focus(arg) { this.focused = (this.focused || 0) + 1; this.arg = arg; },
+    setSelectionRange(a, b) { this.selection = [a, b]; },
+  };
+  const root = { contains: (n) => n === before, querySelectorAll: (sel) => sel === '[id]' ? [after] : [] };
+  document.activeElement = before;
+  let redrawn = false;
+  util.redrawKeepFocus(root, () => { redrawn = true; });
+  assert.equal(redrawn, true);
+  assert.equal(after.focused, 1, 'the replacement control receives focus');
+  assert.deepEqual(after.arg, { preventScroll: true });
+  assert.deepEqual(after.selection, [2, 5], 'the caret/selection survives the redraw');
+  document.activeElement = null;
+});
+
+test('redrawKeepFocus leaves focus alone when the active control is outside the redrawn root', () => {
+  const outside = { id: 'q', focus() { this.focused = (this.focused || 0) + 1; } };
+  const root = { contains: () => false, querySelectorAll: () => [outside] };
+  document.activeElement = outside;
+  util.redrawKeepFocus(root, () => {});
+  assert.equal(outside.focused, undefined, 'an outside control is not refocused or stolen');
+  document.activeElement = null;
+});

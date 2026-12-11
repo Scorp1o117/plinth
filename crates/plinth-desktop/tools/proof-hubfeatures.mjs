@@ -154,7 +154,7 @@ try {
 
   /* ================= 1. profiles ================= */
   say('--- 1. saved launch profiles');
-  await go('workspace/tuning', 1500);
+  await go('prepare/config', 1500);
   await page.waitForSelector('#profile-bar #prof-name', { timeout: 15000 });
   const setCtx = (v) => page.evaluate((v) => { const r = document.getElementById('p-ctx'); r.value = String(v); r.dispatchEvent(new Event('input', { bubbles: true })); }, v);
   const saveProfileUi = async (name, ctx) => {
@@ -185,7 +185,7 @@ try {
   await page.fill('#prof-rename', '长对话 8k'); await page.click('[data-action=prof-rename-ok]'); await sleep(1500);
   const st3 = (await hubCall('GET', '/models/settings', null, `model=${encodeURIComponent(qid)}`)).body.settings;
   check('rename a profile', st3.profiles.some((p) => p.name === '长对话 8k') && !st3.profiles.some((p) => p.name === '长对话'), JSON.stringify(st3.profiles.map((p) => p.name)));
-  await go('workspace/tuning', 1200);
+  await go('prepare/config', 1200);
   await shot('hub-profiles', '#profile-bar');
   await audit('tuning with profiles');
   // launch with one
@@ -257,7 +257,7 @@ try {
   const reqs = hist.requests || [];
   const nCancel = reqs.filter((r) => r.result === 'cancelled').length, nErr = reqs.filter((r) => r.result === 'error').length;
   check('history has a cancelled and an error request', nCancel >= 1 && nErr >= 1, `cancelled ${nCancel}, error ${nErr}, summary cancelled ${hist.summary.cancelled}, errors ${hist.summary.errors}`);
-  await go('monitor/hist', 2200);
+  await go('monitor/logs', 2200);
   const pills = await page.locator('#m-hist .tbl .badge').allInnerTexts();
   check('history rows: sand cancelled pill and rose error pill', (await page.locator('#m-hist .tbl .badge.sand').count()) >= 1 && (await page.locator('#m-hist .tbl .badge.rose').count()) >= 1, pills.filter((t) => /取消|出错|请求|\d{3}/.test(t)).slice(0, 6).join(' | '));
   const sumTxt = await page.locator('.mon-sum').innerText();
@@ -276,11 +276,11 @@ try {
   const b3 = (await hubCall('GET', '/bench/results', null, 'limit=10')).body.data;
   const ctxs = new Set(b3.filter((r) => r.status === 'completed').map((r) => r.options?.context));
   check('two finished speed tests with different options on the same model', ctxs.size >= 2, [...ctxs].join(', '));
-  await go('monitor/hist', 2500);
+  await go('monitor/bench', 2500);
   const cmpN = await page.locator('#bench-compare .cmp').count();
   check('speed-test records list with a side-by-side comparison', cmpN >= 1 && (await page.locator('#bench-table tbody tr').count()) >= 2, `compare blocks ${cmpN}`);
   await shot('hub-bench-records', '#bench-card');
-  await audit('monitor history with speed-test records');
+  await audit('monitor benchmark records');
 
   /* ================= 7. remote switch without restart ================= */
   say('--- 7. remote on and off, same model process');
@@ -406,7 +406,7 @@ try {
   await shot('hub-vision-models');
   // memory estimate with the projector: make the demo model the current one
   await page.evaluate(async (m) => { const st = await import('./js/store.js'); await st.setCurrent({ repo: m.repo, file: m.file, engine: 'llama_cpp' }); }, VIS);
-  await go('workspace/tuning', 2500);
+  await go('prepare/config', 2500);
   const legend = await page.locator('section.card', { has: page.locator('#h-est') }).innerText();
   check('memory estimate lists the projector (mmproj)', /mmproj|视觉投影/.test(legend), legend.replace(/\s+/g, ' ').slice(0, 220));
   await shot('hub-estimate-extras', '#h-est');

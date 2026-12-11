@@ -57,7 +57,7 @@ globalThis.document = {
   body: fakeEl(),
   getElementById: () => null,
 };
-globalThis.location = { hash: '#/workspace/tuning' };
+globalThis.location = { hash: '#/prepare/config' };
 
 const calls = [];
 const hubCalls = [];

@@ -133,6 +133,8 @@ pub fn run() {
             cmds::instance_stop,
             cmds::instance_status,
             cmds::gateway_status,
+            cmds::remote_status,
+            cmds::metrics_history,
             cmds::settings_get,
             cmds::settings_set,
             cmds::library_root_add,

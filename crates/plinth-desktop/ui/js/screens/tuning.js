@@ -1,5 +1,5 @@
 // Parameters: launch options for the current model and engine, in plain words, with the command line shown.
-import { $, esc, ico, toast, bad, go, tabBar, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
+import { $, esc, ico, toast, bad, go, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
 import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
 import { S, cardOf, fileOf, setCurrent, instanceBusy, notify } from '../store.js';
@@ -239,7 +239,7 @@ const ctxCeiling = () => ctxMax(T.probe, T.vals?.ctx);
 export async function render() {
   const ok = await ensure();
   if (!ok) {
-    el().innerHTML = `<div class="page-head"><div><p class="t-eyebrow">Config · Parameters</p><h1 class="t-display" id="h-tuning" tabindex="-1">${t('common.studio')}</h1></div></div>${tabBar('workspace')}<section class="card"><p class="t-item">${t('common.no_model_chosen_yet')}</p><p class="t-meta">${t('tuning.parameters_follow_the_model_pick')}</p><div><button class="btn btn-primary" data-action="goto" data-to="models">${ico('discover', true)}${t('common.choose_a_model')}</button></div></section>`;
+    el().innerHTML = `<div class="page-head"><div><p class="t-eyebrow">${t('prepare.eyebrow')}</p><h1 class="t-display" id="h-tuning" tabindex="-1">${t('common.run_options')}</h1></div><p class="t-meta">${t('prepare.custom_intro')}</p></div><div class="chips"><button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button></div><section class="card"><p class="t-item">${t('common.no_model_chosen_yet')}</p><p class="t-meta">${t('tuning.parameters_follow_the_model_pick')}</p><div><button class="btn btn-primary" data-action="goto" data-to="models/find">${ico('discover', true)}${t('common.choose_a_model')}</button></div></section>`;
     return;
   }
   loadMeta();
@@ -284,10 +284,10 @@ export async function render() {
   const over = e.total != null && e.used > e.total;
   el().innerHTML = `
   <div class="page-head">
-    <div><p class="t-eyebrow">${esc(c.name)} · ${esc(f.quant)} · ${esc(ENGINE_NAME[cur.engine] || cur.engine)}</p><h1 class="t-display" id="h-tuning" tabindex="-1">${t('common.studio')}</h1></div>
-    <div class="chips"><span class="badge ${dirty() ? 'sand' : 'sage'}" id="dirty">${dirty() ? t('tuning.unsaved_changes') : t('common.saved')}</span></div>
+    <div><p class="t-eyebrow">${esc(c.name)} · ${esc(f.quant)} · ${esc(ENGINE_NAME[cur.engine] || cur.engine)}</p><h1 class="t-display" id="h-tuning" tabindex="-1">${t('common.run_options')}</h1></div>
+    <div class="chips"><button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button><span class="badge ${dirty() ? 'sand' : 'sage'}" id="dirty">${dirty() ? t('tuning.unsaved_changes') : t('common.saved')}</span></div>
   </div>
-  ${tabBar('workspace')}
+  <p class="t-meta">${t('prepare.custom_intro')}</p>
   ${lock ? `<div class="lock-banner"><div class="hl-row">${ico('lock')}<div><p class="t-item">${t('tuning.the_model_is_running_so')}</p><p class="t-meta">${t('tuning.stop_it_first_change_them')}</p></div></div><button class="btn btn-outline sm" data-action="tune-stop">${ico('stop', true)}${t('tuning.stop_instance')}</button></div>` : ''}
   <div class="grid g-7-5">
     <section class="card" aria-labelledby="h-par">

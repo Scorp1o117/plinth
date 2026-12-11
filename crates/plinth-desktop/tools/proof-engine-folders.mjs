@@ -74,7 +74,7 @@ try {
   const saved = JSON.parse(readFileSync(`${profile}/desktop-ui.json`, 'utf8'));
   check('the folder lives in the app setting (engine_scan) next to the theme', Array.isArray(saved.engine_scan) && saved.engine_scan.length === 1 && saved.theme === 'dark', JSON.stringify(saved));
   await refresh(['engines', 'engine_scan']);
-  await go('workspace');
+  await go('engines');
   await page.waitForTimeout(500);
 
   let t = await text();
@@ -135,7 +135,7 @@ try {
   check('no file in the removed folder was touched', existsSync(`${found}/llama-server.exe`) && existsSync(`${found}/README.txt`) && statSync(`${found}/README.txt`).size > 0, '');
   await refresh(['engines', 'engine_scan']);
   await go('settings');
-  await go('workspace');
+  await go('engines');
   t = await text();
   check('zh: the removed folder is gone from the page', !t.includes('llama-b9999-bin-win-cuda-x64') && t.includes('llama-b8888-bin-win-cuda-x64'), t.slice(0, 400));
 
@@ -143,7 +143,7 @@ try {
   await inv('settings_set', { patch: { ui_language: 'en' } });
   await page.evaluate(() => location.reload());
   await page.waitForTimeout(1800);
-  await go('workspace');
+  await go('engines');
   await refresh(['engines', 'engine_scan']);
   await page.waitForTimeout(500);
   t = await text();

@@ -36,7 +36,7 @@ try {
   await page.waitForTimeout(400);
   if (await page.$('#onb [data-action="onb-skip"]')) { await click('#onb [data-action="onb-skip"]'); await page.waitForTimeout(400); }
   // A running model is what the composer needs; the demo one is started the way the Studio page starts it.
-  await go('models');
+  await go('models/find');
   await page.fill('#q', 'Qwen2.5-0.5B');
   await click('[data-action="models-search"]');
   await page.waitForSelector('[data-action="model-use"]:not([aria-disabled="true"])', { timeout: 20000 });

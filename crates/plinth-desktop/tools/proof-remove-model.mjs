@@ -52,7 +52,7 @@ try {
   const listed = await inv('library_list');
   check('two models are in the library', listed.length === 2, JSON.stringify(listed.map((l) => l.repo)));
 
-  await go('#/assets');
+  await go('#/models/downloaded');
   const removeButtons = await page.locator('[data-action="asset-remove"]').count();
   check('each model in the library has a remove action', removeButtons === 2, `${removeButtons} buttons`);
   await page.screenshot({ path: `${shots}/assets-remove-actions-zh-dark.png` });
