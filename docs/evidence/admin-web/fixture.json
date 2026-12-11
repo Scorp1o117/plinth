@@ -1,0 +1,618 @@
+{
+  "/plinth/v1/admin/session": {
+    "authenticated": true,
+    "method": "session",
+    "csrf_token": "ccccccccccccccccccccccccccccccccccccccccccc",
+    "expires_in": 6820,
+    "idle_timeout_secs": 7200,
+    "max_lifetime_secs": 43200,
+    "login_available": true,
+    "key_required": false,
+    "no_key_lan": true,
+    "management_key_set": true,
+    "management_from_here": false,
+    "management_remote": true,
+    "sessions": 2
+  },
+  "/plinth/v1/status": {
+    "gateway": "ok",
+    "version": "0.1.8",
+    "pid": 2416,
+    "port": 17870,
+    "uptime_secs": 7384,
+    "listen": "0.0.0.0:17870",
+    "sessions": 2,
+    "audit_entries": 7,
+    "remote": {
+      "enabled": true,
+      "management_remote": true,
+      "loopback_exempt": false
+    },
+    "lan": {
+      "enabled": true,
+      "require_key": false
+    },
+    "backend": {
+      "port": 18080,
+      "alias": "qwen3-8b-q4",
+      "native_messages": false,
+      "engine": "llama_cpp"
+    },
+    "load": {
+      "state": "ready",
+      "model": "unsloth/Qwen3-8B-GGUF/main/qwen3-8b-Q4_K_M.gguf"
+    },
+    "model": {
+      "state": "ready",
+      "engine": "llama_cpp",
+      "alias": "qwen3-8b-q4",
+      "requests_in_flight": 1,
+      "requests_total": 143,
+      "ctx_used": 5120,
+      "ctx_max": 32768,
+      "live_decode_tps": 46.8,
+      "last_speed": {
+        "prefill_tps": 812.4,
+        "decode_tps": 45.1
+      }
+    },
+    "gpu": {
+      "source": "monitor",
+      "gpus": [
+        {
+          "index": 0,
+          "name": "NVIDIA GeForce RTX 4090",
+          "vram_used_mib": 19456,
+          "vram_total_mib": 24576,
+          "util_percent": 63,
+          "temperature_c": 61,
+          "source": "nvml"
+        }
+      ],
+      "ram": {
+        "used_bytes": 23622320128,
+        "total_bytes": 68719476736
+      }
+    },
+    "clients": [
+      {
+        "ip": "192.168.1.24",
+        "remote": true,
+        "requests": 37,
+        "last_seen_secs": 4,
+        "last_path": "/v1/chat/completions"
+      },
+      {
+        "ip": "192.168.1.31",
+        "remote": true,
+        "requests": 6,
+        "last_seen_secs": 95,
+        "last_path": "/v1/models"
+      },
+      {
+        "ip": "127.0.0.1",
+        "remote": false,
+        "requests": 12,
+        "last_seen_secs": 12,
+        "last_path": "/plinth/v1/status"
+      }
+    ],
+    "recent_log": [
+      "2026-01-05T09:41:12Z 192.168.1.24 200 2410ms /v1/chat/completions lan_no_key",
+      "2026-01-05T09:41:09Z 192.168.1.31 200 9ms /plinth/v1/models admin_session",
+      "2026-01-05T09:41:02Z 192.168.1.24 200 6ms /v1/models lan_no_key",
+      "2026-01-05T09:40:58Z 127.0.0.1 200 2ms /plinth/v1/status not_required",
+      "2026-01-05T09:40:55Z 192.168.1.24 200 1ms /health lan_no_key"
+    ],
+    "program": {
+      "version": "0.1.8",
+      "library": {
+        "active": "D:\\Plinth\\library",
+        "known": [
+          "D:\\Plinth\\library",
+          "E:\\models"
+        ]
+      },
+      "engines": [
+        {
+          "id": "llama_cpp",
+          "label": "llama.cpp",
+          "installed": true,
+          "builds": [
+            {
+              "version": "b12971",
+              "current": true
+            },
+            {
+              "version": "b12789",
+              "current": false
+            }
+          ],
+          "latest": "b12971",
+          "update_available": false,
+          "can_update": true
+        },
+        {
+          "id": "strata",
+          "label": "Strata",
+          "installed": true,
+          "builds": [
+            {
+              "version": "0.1.3",
+              "current": true
+            }
+          ],
+          "latest": "0.1.4",
+          "update_available": true,
+          "can_update": true
+        },
+        {
+          "id": "polystrata",
+          "label": "PolyStrata",
+          "installed": false,
+          "builds": [],
+          "latest": "0.1.1",
+          "update_available": true,
+          "can_update": false,
+          "why": "no checksum published"
+        },
+        {
+          "id": "basalt",
+          "label": "Basalt",
+          "installed": false,
+          "builds": [],
+          "latest": "v0.7.1",
+          "update_available": true,
+          "can_update": false,
+          "why": "no checksum published"
+        }
+      ],
+      "load_default": "llama_cpp",
+      "proxy": "http://127.0.0.1:7890",
+      "sources": {
+        "order": "hf_first",
+        "hf_endpoints": [
+          "https://huggingface.co"
+        ],
+        "modelscope_endpoints": [],
+        "github_mirrors": [
+          "https://ghproxy.example"
+        ]
+      },
+      "updates": {
+        "mode": "auto",
+        "endpoint": ""
+      },
+      "secrets": {
+        "hf_token": {
+          "set": true
+        },
+        "modelscope_token": {
+          "set": false
+        },
+        "management_key": {
+          "set": true
+        }
+      },
+      "language": "zh-CN"
+    }
+  },
+  "/plinth/v1/net": {
+    "bind": "0.0.0.0:17870",
+    "port": 17870,
+    "lan": {
+      "enabled": true,
+      "require_key": false
+    },
+    "can_switch": true,
+    "urls": [
+      "http://192.168.1.5:17870/v1",
+      "http://127.0.0.1:17870/v1"
+    ],
+    "admin_urls": [
+      "http://192.168.1.5:17870/admin",
+      "http://127.0.0.1:17870/admin"
+    ],
+    "clients": [
+      {
+        "ip": "192.168.1.24",
+        "remote": true,
+        "requests": 37,
+        "last_seen_secs": 4,
+        "last_path": "/v1/chat/completions"
+      },
+      {
+        "ip": "192.168.1.31",
+        "remote": true,
+        "requests": 6,
+        "last_seen_secs": 95,
+        "last_path": "/v1/models"
+      },
+      {
+        "ip": "127.0.0.1",
+        "remote": false,
+        "requests": 12,
+        "last_seen_secs": 12,
+        "last_path": "/plinth/v1/status"
+      }
+    ],
+    "program": {
+      "version": "0.1.8",
+      "library": {
+        "active": "D:\\Plinth\\library",
+        "known": [
+          "D:\\Plinth\\library",
+          "E:\\models"
+        ]
+      },
+      "engines": [
+        {
+          "id": "llama_cpp",
+          "label": "llama.cpp",
+          "installed": true,
+          "builds": [
+            {
+              "version": "b12971",
+              "current": true
+            },
+            {
+              "version": "b12789",
+              "current": false
+            }
+          ],
+          "latest": "b12971",
+          "update_available": false,
+          "can_update": true
+        },
+        {
+          "id": "strata",
+          "label": "Strata",
+          "installed": true,
+          "builds": [
+            {
+              "version": "0.1.3",
+              "current": true
+            }
+          ],
+          "latest": "0.1.4",
+          "update_available": true,
+          "can_update": true
+        },
+        {
+          "id": "polystrata",
+          "label": "PolyStrata",
+          "installed": false,
+          "builds": [],
+          "latest": "0.1.1",
+          "update_available": true,
+          "can_update": false,
+          "why": "no checksum published"
+        },
+        {
+          "id": "basalt",
+          "label": "Basalt",
+          "installed": false,
+          "builds": [],
+          "latest": "v0.7.1",
+          "update_available": true,
+          "can_update": false,
+          "why": "no checksum published"
+        }
+      ],
+      "load_default": "llama_cpp",
+      "proxy": "http://127.0.0.1:7890",
+      "sources": {
+        "order": "hf_first",
+        "hf_endpoints": [
+          "https://huggingface.co"
+        ],
+        "modelscope_endpoints": [],
+        "github_mirrors": [
+          "https://ghproxy.example"
+        ]
+      },
+      "updates": {
+        "mode": "auto",
+        "endpoint": ""
+      },
+      "secrets": {
+        "hf_token": {
+          "set": true
+        },
+        "modelscope_token": {
+          "set": false
+        },
+        "management_key": {
+          "set": true
+        }
+      },
+      "language": "zh-CN"
+    }
+  },
+  "/plinth/v1/models": {
+    "object": "list",
+    "data": [
+      {
+        "id": "unsloth/Qwen3-8B-GGUF/main/qwen3-8b-Q4_K_M.gguf",
+        "name": "qwen3-8b-Q4_K_M",
+        "api_name": "qwen3-8b-q4",
+        "size_bytes": 5027000000,
+        "shards": 1,
+        "loaded": true
+      },
+      {
+        "id": "unsloth/Qwen3-14B-GGUF/main/qwen3-14b-Q4_K_M.gguf",
+        "name": "qwen3-14b-Q4_K_M",
+        "size_bytes": 9011000000,
+        "shards": 1,
+        "loaded": false
+      },
+      {
+        "id": "big/split/main/big-00001-of-00002.gguf",
+        "name": "big",
+        "size_bytes": 22400000000,
+        "shards": 2,
+        "loaded": false
+      }
+    ]
+  },
+  "/plinth/v1/admin/settings": {
+    "editable": true,
+    "program": {
+      "version": "0.1.8",
+      "library": {
+        "active": "D:\\Plinth\\library",
+        "known": [
+          "D:\\Plinth\\library",
+          "E:\\models"
+        ]
+      },
+      "engines": [
+        {
+          "id": "llama_cpp",
+          "label": "llama.cpp",
+          "installed": true,
+          "builds": [
+            {
+              "version": "b12971",
+              "current": true
+            },
+            {
+              "version": "b12789",
+              "current": false
+            }
+          ],
+          "latest": "b12971",
+          "update_available": false,
+          "can_update": true
+        },
+        {
+          "id": "strata",
+          "label": "Strata",
+          "installed": true,
+          "builds": [
+            {
+              "version": "0.1.3",
+              "current": true
+            }
+          ],
+          "latest": "0.1.4",
+          "update_available": true,
+          "can_update": true
+        },
+        {
+          "id": "polystrata",
+          "label": "PolyStrata",
+          "installed": false,
+          "builds": [],
+          "latest": "0.1.1",
+          "update_available": true,
+          "can_update": false,
+          "why": "no checksum published"
+        },
+        {
+          "id": "basalt",
+          "label": "Basalt",
+          "installed": false,
+          "builds": [],
+          "latest": "v0.7.1",
+          "update_available": true,
+          "can_update": false,
+          "why": "no checksum published"
+        }
+      ],
+      "load_default": "llama_cpp",
+      "proxy": "http://127.0.0.1:7890",
+      "sources": {
+        "order": "hf_first",
+        "hf_endpoints": [
+          "https://huggingface.co"
+        ],
+        "modelscope_endpoints": [],
+        "github_mirrors": [
+          "https://ghproxy.example"
+        ]
+      },
+      "updates": {
+        "mode": "auto",
+        "endpoint": ""
+      },
+      "secrets": {
+        "hf_token": {
+          "set": true
+        },
+        "modelscope_token": {
+          "set": false
+        },
+        "management_key": {
+          "set": true
+        }
+      },
+      "language": "zh-CN"
+    },
+    "gateway": {
+      "version": "0.1.8",
+      "port": 17870,
+      "listen": "127.0.0.1:17870"
+    },
+    "lan": {
+      "enabled": true,
+      "require_key": false,
+      "management_remote": true,
+      "port": 17870,
+      "management_key_set": true,
+      "access_key_set": true
+    },
+    "addresses": {
+      "lan": [
+        "192.168.1.5"
+      ],
+      "admin_urls": [
+        "http://192.168.1.5:17870/admin"
+      ]
+    },
+    "session": {
+      "idle_timeout_secs": 7200,
+      "sessions": 2
+    }
+  },
+  "/plinth/v1/admin/audit": {
+    "entries": [
+      {
+        "id": 7,
+        "ts": "2026-01-05T09:41:12Z",
+        "ts_ms": 1767606072000,
+        "action": "model_load",
+        "model": "unsloth/Qwen3-8B-GGUF/main/qwen3-8b-Q4_K_M.gguf",
+        "remote": "192.168.1.24",
+        "actor": "admin_session",
+        "ok": true,
+        "detail": "llama_cpp"
+      },
+      {
+        "id": 6,
+        "ts": "2026-01-05T09:41:09Z",
+        "ts_ms": 1767606069000,
+        "action": "settings",
+        "model": null,
+        "remote": "192.168.1.24",
+        "actor": "admin_session",
+        "ok": false,
+        "detail": "lan.port"
+      },
+      {
+        "id": 5,
+        "ts": "2026-01-05T09:40:58Z",
+        "ts_ms": 1767606058000,
+        "action": "lan",
+        "model": null,
+        "remote": "127.0.0.1",
+        "actor": "local_proof",
+        "ok": true,
+        "detail": "on"
+      },
+      {
+        "id": 4,
+        "ts": "2026-01-05T09:40:55Z",
+        "ts_ms": 1767606055000,
+        "action": "model_stop",
+        "model": "qwen3-14b-Q4_K_M",
+        "remote": "192.168.1.24",
+        "actor": "admin_session",
+        "ok": true,
+        "detail": null
+      },
+      {
+        "id": 3,
+        "ts": "2026-01-05T09:40:51Z",
+        "ts_ms": 1767606051000,
+        "action": "login",
+        "model": null,
+        "remote": "192.168.1.24",
+        "actor": "session",
+        "ok": true,
+        "detail": null
+      },
+      {
+        "id": 2,
+        "ts": "2026-01-05T09:40:44Z",
+        "ts_ms": 1767606044000,
+        "action": "login",
+        "model": null,
+        "remote": "192.168.1.31",
+        "actor": "none",
+        "ok": false,
+        "detail": "wrong_key"
+      },
+      {
+        "id": 1,
+        "ts": "2026-01-05T09:40:31Z",
+        "ts_ms": 1767606031000,
+        "action": "engine",
+        "model": null,
+        "remote": "127.0.0.1",
+        "actor": "local_proof",
+        "ok": true,
+        "detail": "engine_check"
+      }
+    ],
+    "count": 7
+  },
+  "/plinth/v1/admin/engines": {
+    "editable": true,
+    "engines": [
+      {
+        "id": "llama_cpp",
+        "label": "llama.cpp",
+        "installed": true,
+        "builds": [
+          {
+            "version": "b12971",
+            "current": true
+          },
+          {
+            "version": "b12789",
+            "current": false
+          }
+        ],
+        "latest": "b12971",
+        "update_available": false,
+        "can_update": true
+      },
+      {
+        "id": "strata",
+        "label": "Strata",
+        "installed": true,
+        "builds": [
+          {
+            "version": "0.1.3",
+            "current": true
+          }
+        ],
+        "latest": "0.1.4",
+        "update_available": true,
+        "can_update": true
+      },
+      {
+        "id": "polystrata",
+        "label": "PolyStrata",
+        "installed": false,
+        "builds": [],
+        "latest": "0.1.1",
+        "update_available": true,
+        "can_update": false,
+        "why": "no checksum published"
+      },
+      {
+        "id": "basalt",
+        "label": "Basalt",
+        "installed": false,
+        "builds": [],
+        "latest": "v0.7.1",
+        "update_available": true,
+        "can_update": false,
+        "why": "no checksum published"
+      }
+    ]
+  }
+}

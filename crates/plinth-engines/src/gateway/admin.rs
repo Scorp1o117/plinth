@@ -1,12 +1,14 @@
-//! The gateway's own small management page at `/admin`.
+//! The gateway's own management page at `/admin`.
 //!
 //! Served from the same origin as the API, so the page's fetches are same-origin and the gateway's `Origin`/`Host` check
-//! (see the parent module) stops another site from driving it. It needs no key in no-key LAN mode, and asks for one when
-//! the LAN mode requires keys. The page is plain HTML, CSS and ES modules with no build step and no third-party code; it
-//! never shows a key or a token.
+//! (see the parent module) stops another site from driving it. Since 0.1.8 it signs in with the management key and gets a
+//! server-side session (an `HttpOnly` cookie plus a CSRF token; see [`super::session`]) — the key itself never enters the
+//! browser's storage. A no-key LAN mode needs no sign-in, exactly as before. The page is plain HTML, CSS and ES modules with
+//! no build step and no third-party code; it never shows a key or a token, and it does not read the session cookie (it
+//! cannot: `HttpOnly`).
 //!
 //! The files live in `crates/plinth-engines/web/admin`. The state mapping in `state.mjs` is DOM-free so a Node test can
-//! run it; the screenshots in `docs/` are made from these files too.
+//! run it; the screenshots in `docs/evidence/admin-web` are made from these files too (`shot.mjs`).
 
 use axum::body::Body;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -69,16 +71,35 @@ mod tests {
         assert!(!is_asset(&axum::http::Method::POST, "/admin"));
     }
 
-    /// Nothing that looks like a secret may be in the page: it is reachable without a key in no-key mode.
+    /// Nothing that looks like a secret may be in the page, and it keeps no key in the browser: the sign-in answer is a
+    /// session cookie with a CSRF token, and the key itself goes nowhere but the login request.
     #[test]
     fn the_page_holds_no_key_and_loads_nothing_from_elsewhere() {
         let page = format!("{}{}{}", include_str!("../../web/admin/index.html"), include_str!("../../web/admin/app.js"), include_str!("../../web/admin/state.mjs"));
-        // Key names are not secrets, so the check looks for the shapes a real secret has, not for the word "key".
-        for bad in ["hf_", "sk-", "PLINTH_", "token=", "password="] {
-            assert!(!page.contains(bad), "the page contains {bad}");
+        // Field *names* such as `hf_token` are not secrets; a secret is a token-shaped run of characters after the prefix.
+        for prefix in ["hf_", "sk-", "PLINTH_"] {
+            let mut from = 0;
+            while let Some(i) = page[from..].find(prefix) {
+                let at = from + i + prefix.len();
+                let tail: String = page[at..].chars().take(24).collect();
+                let looks_like_a_secret = tail.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').count() >= 20;
+                assert!(!looks_like_a_secret, "the page contains a {prefix}… token");
+                from = at;
+            }
         }
-        assert!(!page.contains("http://") || !page.contains("<script src=\"http"), "no external script");
-        assert!(!index_html().contains("https://"), "no external stylesheet, font or image");
+        // No storage of any kind holds a credential: the session lives in an HttpOnly cookie the script cannot read.
+        for forbidden in ["localStorage", "sessionStorage", "document.cookie"] {
+            assert!(!page.contains(forbidden), "the page uses {forbidden}");
+        }
+        // The CSRF token does travel with what changes something, from the page's own memory of the sign-in answer.
+        assert!(page.contains("x-plinth-csrf"), "state-changing requests carry the CSRF token");
+        assert!(page.contains("credentials: 'same-origin'"), "the cookie goes to this origin only");
+        // Nothing is loaded from another host (placeholder text such as `http://127.0.0.1:7890` is a hint, not a load).
+        let html = index_html();
+        for attr in ["src=\"http", "href=\"http"] {
+            assert!(!html.contains(attr), "the page loads something from another host: {attr}");
+        }
+        assert!(!html.contains("https://"), "no external stylesheet, font or image");
     }
 
     fn index_html() -> &'static str {
@@ -108,7 +129,7 @@ mod tests {
         for attr in ["href=\"", "src=\""] {
             for rest in html.split(attr).skip(1) {
                 let url = rest.split('"').next().unwrap_or("");
-                if url.is_empty() || url.starts_with('#') {
+                if url.is_empty() || url.starts_with('#') || url.starts_with("#") {
                     continue;
                 }
                 named += 1;
@@ -117,5 +138,8 @@ mod tests {
             }
         }
         assert_eq!(named, 2, "the stylesheet and the module");
+        // The module imports the state module from the same folder; both are served here.
+        assert!(include_str!("../../web/admin/app.js").contains("from './state.mjs'"));
+        assert!(asset("/admin/state.mjs").is_some());
     }
 }

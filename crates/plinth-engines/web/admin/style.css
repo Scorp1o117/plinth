@@ -210,3 +210,79 @@ footer { padding: 18px clamp(16px, 4vw, 40px) 30px; }
 @media print {
   .top-actions, .btn, .switch { display: none; }
 }
+
+/* ---------- 0.1.8: the sign-in, the settings form and the action log ---------- */
+
+.login { margin: 18px clamp(16px, 4vw, 40px) 0; }
+.login .keyrow { margin-top: 10px; }
+.login input { flex: 1 1 260px; }
+
+.card.wide, .login { grid-column: 1 / -1; }
+
+fieldset {
+  border: 1px solid var(--color-hairline); border-radius: var(--radius-sm);
+  padding: 12px 14px 14px; margin: 0; min-width: 0;
+}
+fieldset legend { padding: 0 6px; color: var(--color-ink); font-size: 13px; font-weight: 600; }
+.grid2 { columns: 2; column-gap: 14px; }
+.grid2 > fieldset { break-inside: avoid; margin: 0 0 14px; }
+.field { display: flex; flex-direction: column; gap: 5px; margin: 9px 0; min-width: 0; }
+.field > span { color: var(--color-secondary); font-size: 12px; }
+.field.inline { flex-direction: row; align-items: center; gap: 10px; margin: 10px 0; }
+.field.inline > span { font-size: 13px; color: var(--color-ink); }
+#settingsform input[type="text"], #settingsform input[type="password"], #settingsform input[type="number"],
+#settingsform select, #settingsform textarea, #engine-select {
+  border: 1px solid var(--color-outline); border-radius: var(--radius-sm); padding: 7px 10px;
+  font: inherit; font-size: 13px; background: var(--color-pebble); color: var(--color-ink);
+  min-width: 0; width: 100%;
+}
+#settingsform textarea { font-family: var(--font-mono); font-size: 12px; resize: vertical; }
+#settingsform input:disabled, #settingsform select:disabled, #settingsform textarea:disabled, #settingsform button:disabled { opacity: 0.6; }
+#engine-select { width: auto; max-width: 100%; }
+.switch { margin: 8px 0; }
+.rows { display: grid; gap: 6px; margin: 8px 0; }
+.rows li {
+  display: flex; align-items: center; gap: 10px; min-width: 0;
+  border: 1px solid var(--color-hairline); border-radius: var(--radius-sm); padding: 7px 10px;
+}
+.rows .name { color: var(--color-ink); font-weight: 600; font-size: 13px; }
+.rows .sub { color: var(--color-secondary); font-size: 12px; overflow-wrap: anywhere; }
+.rows .warn { color: var(--color-danger); }
+.row-actions { display: flex; gap: 6px; flex: none; }
+.savebar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 14px; }
+.t-meta.warn { color: var(--color-danger); }
+.secrets input { font-family: var(--font-mono); }
+
+table.audit { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
+table.audit th {
+  text-align: left; font-weight: 600; font-size: 12px; color: var(--color-secondary);
+  padding: 6px 8px; border-bottom: 1px solid var(--color-hairline); white-space: nowrap;
+}
+table.audit td { padding: 6px 8px; border-bottom: 1px solid var(--color-hairline); vertical-align: top; overflow-wrap: anywhere; }
+table.audit td.mono, table.audit .mono { font-family: var(--font-mono); font-size: 12px; }
+/* A table of facts does not break words: it scrolls sideways instead (the card does not). */
+table.audit td, table.audit th { white-space: nowrap; }
+table.audit td:nth-child(3) { white-space: normal; min-width: 10em; }
+table.audit tr.bad td { color: var(--color-danger); }
+table.audit { display: block; overflow-x: auto; }
+
+@media (max-width: 1100px) {
+  .grid2 { columns: 1; }
+}
+@media (max-width: 720px) {
+  .card.wide, .login { grid-column: auto; }
+  .rows li { flex-wrap: wrap; }
+  /* A phone shows the action log's four essentials — when, what, from where, and whether it worked. The model and the
+     identity are in the same rows on any wider screen (and in the JSON all along); a table squeezed to 390px that broke
+     every value mid-word was worse than fewer columns. */
+  table.audit th:nth-child(3), table.audit td:nth-child(3),
+  table.audit th:nth-child(5), table.audit td:nth-child(5) { display: none; }
+  table.audit { table-layout: fixed; width: 100%; }
+  table.audit th, table.audit td { padding: 6px 6px; }
+  table.audit th:nth-child(1) { width: 5.5em; }
+  table.audit th:nth-child(2) { width: 7em; }
+  table.audit th:nth-child(6) { width: 4em; }
+}
+@media print {
+  table.audit { display: table; }
+}

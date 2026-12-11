@@ -143,6 +143,9 @@ pub enum Auth {
     /// The gateway's own `/admin` page: a same-origin request from a browser, allowed to change things without the
     /// local management proof (the page cannot be another site's, since the browser sends its real `Origin`).
     AdminPage,
+    /// A logged-in `/admin` page (0.1.8): the server-side session cookie, with the session's CSRF token on every request
+    /// that changes something. Only the management routes accept it, and it carries management rights.
+    AdminSession,
     /// Remote mode, request from this PC, `loopback_exempt` is on.
     Exempt,
     /// A correct access key.
@@ -162,6 +165,7 @@ impl Auth {
             Auth::NotRequired => "not_required",
             Auth::LanNoKey => "lan_no_key",
             Auth::AdminPage => "admin_page",
+            Auth::AdminSession => "admin_session",
             Auth::Exempt => "loopback_exempt",
             Auth::Key => "key",
             Auth::ManagementKey => "management_key",
@@ -172,7 +176,7 @@ impl Auth {
     /// The request itself passed management authentication. What the global `management_remote` switch says
     /// does not matter here: a request that presented the ordinary access key never has management rights.
     pub fn is_management(self) -> bool {
-        matches!(self, Auth::ManagementKey | Auth::LocalProof | Auth::LanNoKey | Auth::AdminPage)
+        matches!(self, Auth::ManagementKey | Auth::LocalProof | Auth::LanNoKey | Auth::AdminPage | Auth::AdminSession)
     }
 }
 
