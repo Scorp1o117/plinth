@@ -28,8 +28,10 @@
 //!    "answered `/health` but refuses the first request" case) and only then publishes. A refusal
 //!    ends the start unpublished, tree down, reservation released, refusal kept verbatim.
 //!
-//! Any step failing leaves the instance un-published, takes the tree down, releases the port and
-//! keeps the engine's own words in the per-instance log and in [`RunnerOutcome`].
+//! Any step failing leaves the instance un-published, takes the tree down, releases the port, and
+//! keeps the engine's own words: in the per-instance log, in [`RunnerOutcome`], and in the same
+//! `last_exit` a crash leaves (`InstanceView::last_exit_line` / `last_exit_code`, which the registry
+//! writes onto the instance record) — the engine's line, never a sentence Plinth worded.
 //!
 //! ## Stop, crash, restart
 //!
@@ -218,10 +220,13 @@ pub enum RunnerFailure {
         code: Option<String>,
     },
     /// The engine exited (or was refused by its own health answer) before publishing; `detail` is
-    /// the engine's own line(s), `exit_code` its code.
+    /// the engine's own line(s), `exit_code` its code. `engine_words` is the sentence the engine
+    /// itself answered with, verbatim, when the refusal came over HTTP and its log carries no
+    /// `error:` line of its own; it is what `last_exit.line` keeps in that case.
     EngineFailed {
         detail: String,
         exit_code: Option<i32>,
+        engine_words: Option<String>,
     },
     /// The listening socket on the assigned port could not be proven to be this launch's, after
     /// the one permitted re-allocation. `detail` names the port, the owner pid when the kernel
@@ -232,8 +237,12 @@ pub enum RunnerFailure {
         owner_pid: Option<u32>,
     },
     /// The engine answered health but refused the warm-up; `detail` is the engine's refusal,
-    /// unchanged. Nothing was published.
-    WarmupRefused { detail: String },
+    /// unchanged. `engine_words` is that refusal when the engine wrote it in its own words (the
+    /// status-only sentence Plinth falls back to is not one of them). Nothing was published.
+    WarmupRefused {
+        detail: String,
+        engine_words: Option<String>,
+    },
     /// Ready timeout: the health probe never answered in time. `detail` keeps the engine's lines.
     NotReady { detail: String },
     /// The instance is not in a state that allows this operation (already running, still
@@ -265,12 +274,32 @@ impl RunnerFailure {
             RunnerFailure::LaunchRefused { detail, .. }
             | RunnerFailure::EngineFailed { detail, .. }
             | RunnerFailure::PortUnowned { detail, .. }
-            | RunnerFailure::WarmupRefused { detail }
+            | RunnerFailure::WarmupRefused { detail, .. }
             | RunnerFailure::NotReady { detail }
             | RunnerFailure::Refused { detail }
             | RunnerFailure::CleanupStuck { detail, .. }
             | RunnerFailure::BadFileName { detail }
             | RunnerFailure::Failed { detail } => detail,
+        }
+    }
+
+    /// The engine's own sentence for this failure, when the failure's text is the engine's, verbatim
+    /// (its health answer or its warm-up refusal). `None` for every sentence Plinth worded itself —
+    /// a timeout, an unproven port, a cleanup refusal — so never becomes `last_exit.line`.
+    pub fn engine_words(&self) -> Option<&str> {
+        match self {
+            RunnerFailure::EngineFailed { engine_words, .. }
+            | RunnerFailure::WarmupRefused { engine_words, .. } => engine_words.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The engine's exit code, when its own exit produced one (a crash, or a refused health answer
+    /// that carried the code). `None` for a refusal that no process exit backs.
+    pub fn exit_code(&self) -> Option<i32> {
+        match self {
+            RunnerFailure::EngineFailed { exit_code, .. } => *exit_code,
+            _ => None,
         }
     }
 
@@ -662,15 +691,15 @@ impl InstanceRunner {
                 GateOutcome::Unowned(failure) => {
                     // Unpublished, tree down (the gate already stopped it), port released by the
                     // gate's teardown or here: retry the allocation once with a fresh candidate.
-                    last_unowned = Some(failure);
-                    self.teardown_failed_launch(&spawned).await;
+                    last_unowned = Some(failure.clone());
+                    self.teardown_failed_launch(&spawned, &failure).await;
                     if attempts_left == 0 {
                         break;
                     }
                     // The teardown confirmed the tree is down; loop for the one re-allocation.
                 }
                 GateOutcome::Failed(failure) => {
-                    self.teardown_failed_launch(&spawned).await;
+                    self.teardown_failed_launch(&spawned, &failure).await;
                     return self.failed_outcome(failure);
                 }
             }
@@ -686,7 +715,12 @@ impl InstanceRunner {
     /// Tears a failed launch down in the order section 3 requires: the tree goes down first, the
     /// job empties, only then is the port reservation released. The watcher owns the child and the
     /// job; asking it to stop and waiting for its `CleanupPhase::Done` is what orders the release.
-    async fn teardown_failed_launch(&self, spawned: &Spawned) {
+    ///
+    /// The gate's failure is recorded exactly as a crash leaves its own: `state` failed, the
+    /// engine's own last line and the exit code when the engine's exit produced one. A line a crash
+    /// already recorded for this generation is never overwritten by the gate's (the watcher owns
+    /// the log tail); the gate writes only where nothing did.
+    async fn teardown_failed_launch(&self, spawned: &Spawned, failure: &RunnerFailure) {
         // A failed gate takes the tree down now (section 3): ask the watcher to stop, then kill
         // the job — a refused engine does not get a graceful deadline it never asked for here.
         let _ = spawned.stop_tx.send(true);
@@ -721,6 +755,15 @@ impl InstanceRunner {
             if s.generation == spawned.generation {
                 s.state = RunnerState::Failed;
                 s.published = false;
+                // The engine's own words, the same field and the same shape a crash leaves
+                // (`record_crash`): the last `error:` line of this attempt's log, else the sentence
+                // the engine itself answered with, never a sentence Plinth wrote.
+                if s.last_exit_line.is_none() {
+                    s.last_exit_line = gate_exit_line(&spawned.run_dir, failure);
+                }
+                if s.last_exit_code.is_none() {
+                    s.last_exit_code = failure.exit_code();
+                }
             }
         }
         self.clear_launch_fields(spawned.generation);
@@ -1162,6 +1205,9 @@ impl InstanceRunner {
                     return GateOutcome::Failed(RunnerFailure::EngineFailed {
                         detail,
                         exit_code: code,
+                        // A crash recorded this line itself (its own log tail); the line above is
+                        // already the engine's, so nothing here is added.
+                        engine_words: None,
                     });
                 }
                 if s.state == RunnerState::Stopping {
@@ -1185,6 +1231,7 @@ impl InstanceRunner {
                     return GateOutcome::Failed(RunnerFailure::EngineFailed {
                         detail,
                         exit_code: s.last_exit_code,
+                        engine_words: None,
                     });
                 }
             }
@@ -1238,6 +1285,7 @@ impl InstanceRunner {
                             return GateOutcome::Failed(RunnerFailure::EngineFailed {
                                 detail,
                                 exit_code: s.last_exit_code,
+                                engine_words: None,
                             });
                         }
                     }
@@ -1274,10 +1322,13 @@ impl InstanceRunner {
                 }
                 Readiness::Loading => {}
                 Readiness::Refused(err) => {
-                    let detail = if err.message.trim().is_empty() {
-                        log_tail(spawned.run_dir.as_path(), 40)
-                    } else {
-                        err.message.clone()
+                    // The refusal is the engine's own answer; when it carried the engine's sentence,
+                    // that sentence is also what `last_exit.line` keeps when the log has no line
+                    // of the engine's own (it answered over HTTP and wrote none).
+                    let engine_words = (!err.message.trim().is_empty()).then(|| err.message.clone());
+                    let detail = match &engine_words {
+                        Some(words) => words.clone(),
+                        None => log_tail(spawned.run_dir.as_path(), 40),
                     };
                     self.log_note(
                         spawned.run_dir.as_path(),
@@ -1286,6 +1337,7 @@ impl InstanceRunner {
                     return GateOutcome::Failed(RunnerFailure::EngineFailed {
                         detail,
                         exit_code: err.exit_code,
+                        engine_words,
                     });
                 }
             }
@@ -1336,11 +1388,15 @@ impl InstanceRunner {
             Ok(r) => {
                 let status = r.status();
                 let text = r.text().await.unwrap_or_default();
-                let detail = warmup_refusal_text(status.as_u16(), &text);
-                Err(RunnerFailure::WarmupRefused { detail })
+                let (detail, engine_words) = warmup_refusal_text(status.as_u16(), &text);
+                Err(RunnerFailure::WarmupRefused {
+                    detail,
+                    engine_words,
+                })
             }
             Err(e) => Err(RunnerFailure::WarmupRefused {
                 detail: format!("the warm-up request to {url} could not be delivered: {e}"),
+                engine_words: None,
             }),
         }
     }
@@ -1740,8 +1796,10 @@ fn quote(a: &str) -> String {
 
 /// The engine's refusal text out of a warm-up body: the JSON `error.message` (the fake helper's
 /// shape) when present, else `error` as a string, else the body trimmed, else the status. The
-/// engine's words, unchanged apart from the extraction.
-fn warmup_refusal_text(status: u16, body: &str) -> String {
+/// engine's words, unchanged apart from the extraction. The second half is the engine's own
+/// sentence alone — `None` when the body carried none and the status-only sentence is Plinth's —
+/// so `last_exit.line` never keeps Plinth's wording in its place.
+fn warmup_refusal_text(status: u16, body: &str) -> (String, Option<String>) {
     let text = body.trim();
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
         if let Some(m) = v
@@ -1750,26 +1808,60 @@ fn warmup_refusal_text(status: u16, body: &str) -> String {
             .and_then(|m| m.as_str())
         {
             if !m.trim().is_empty() {
-                return m.to_string();
+                return (m.to_string(), Some(m.to_string()));
             }
         }
         if let Some(m) = v.get("error").and_then(|e| e.as_str()) {
             if !m.trim().is_empty() {
-                return m.to_string();
+                return (m.to_string(), Some(m.to_string()));
             }
         }
         if let Some(m) = v.get("message").and_then(|m| m.as_str()) {
             if !m.trim().is_empty() {
-                return m.to_string();
+                return (m.to_string(), Some(m.to_string()));
             }
         }
     }
     // An empty JSON object carries no engine words either: keep the status-only sentence.
     if text.is_empty() || text == "{}" {
-        format!("the engine refused its first request (HTTP {status})")
+        (
+            format!("the engine refused its first request (HTTP {status})"),
+            None,
+        )
     } else {
-        format!("the engine refused its first request (HTTP {status}): {text}")
+        (
+            format!("the engine refused its first request (HTTP {status}): {text}"),
+            None,
+        )
     }
+}
+
+/// How much of the engine's own line `last_exit.line` keeps (docs/instances-v1.md section 1.2 and
+/// question 11): that line is evidence, not a log dump, and the instance record refuses a longer one.
+const LAST_EXIT_LINE_CAP: usize = 4096;
+
+/// `line` cut to what the instance record accepts (4 KiB), on a character boundary. The engine's
+/// own words are kept as they are; only a line too long for the record is shortened.
+pub fn capped_exit_line(line: &str) -> String {
+    if line.chars().count() <= LAST_EXIT_LINE_CAP {
+        return line.to_string();
+    }
+    line.chars()
+        .take(LAST_EXIT_LINE_CAP - 1)
+        .chain(std::iter::once('\u{2026}'))
+        .collect()
+}
+
+/// The engine's own last error line for a failed gate, selected the way `Ended::Crashed.detail`
+/// selects it (`crate::error::last_engine_error_line`). An engine that wrote no `error:` line of
+/// its own but answered with one (its health refusal, its warm-up refusal) keeps that sentence,
+/// verbatim. A failure without the engine's words leaves the line empty rather than filled in
+/// with Plinth's: a timeout, an unproven port or a cleanup refusal is never the engine's wording.
+fn gate_exit_line(run_dir: &Path, failure: &RunnerFailure) -> Option<String> {
+    let tail = log_tail(run_dir, 40);
+    let line = crate::error::last_engine_error_line(&tail)
+        .or_else(|| failure.engine_words().map(str::to_string))?;
+    Some(capped_exit_line(&line))
 }
 
 /// Observes a cleanup phase until `Done`, at most `within`. A channel that closes without `Done`
@@ -2352,13 +2444,41 @@ mod tests {
     #[test]
     fn the_warmup_refusal_keeps_the_engines_words() {
         let body = r#"{"error":{"message":"the model needs 9 GiB and 7.6 GiB is reserved"}}"#;
-        let text = warmup_refusal_text(503, body);
-        assert_eq!(text, "the model needs 9 GiB and 7.6 GiB is reserved");
+        let (detail, engine_words) = warmup_refusal_text(503, body);
+        assert_eq!(detail, "the model needs 9 GiB and 7.6 GiB is reserved");
         assert_eq!(
-            warmup_refusal_text(503, "{}"),
-            "the engine refused its first request (HTTP 503)"
+            engine_words.as_deref(),
+            Some("the model needs 9 GiB and 7.6 GiB is reserved"),
+            "the engine's own sentence is what `last_exit.line` may keep"
         );
-        assert!(warmup_refusal_text(500, "boom").contains("boom"));
+        // A body with no engine words keeps the status-only sentence, and that sentence is Plinth's:
+        // it must never become `last_exit.line` in place of the engine's own words.
+        let (detail, engine_words) = warmup_refusal_text(503, "{}");
+        assert_eq!(detail, "the engine refused its first request (HTTP 503)");
+        assert_eq!(engine_words, None);
+        let (detail, engine_words) = warmup_refusal_text(500, "boom");
+        assert!(detail.contains("boom"));
+        assert_eq!(engine_words, None);
+    }
+
+    #[test]
+    fn the_last_exit_line_is_capped_at_4_kib_without_splitting_a_character() {
+        let short = "error: the engine said no";
+        assert_eq!(capped_exit_line(short), short, "a short line is kept verbatim");
+        let exact: String = "错".repeat(LAST_EXIT_LINE_CAP);
+        assert_eq!(capped_exit_line(&exact), exact, "exactly 4 KiB fits");
+        let long: String = "错".repeat(LAST_EXIT_LINE_CAP + 50);
+        let cut = capped_exit_line(&long);
+        assert_eq!(
+            cut.chars().count(),
+            LAST_EXIT_LINE_CAP,
+            "one character over the cap is cut to the cap"
+        );
+        assert!(cut.ends_with('\u{2026}'), "the cut says it was cut: {cut}");
+        assert!(
+            cut.chars().take(LAST_EXIT_LINE_CAP - 1).all(|c| c == '错'),
+            "a cut line keeps whole characters only"
+        );
     }
 
     #[test]

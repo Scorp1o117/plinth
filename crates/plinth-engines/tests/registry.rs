@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use plinth_engines::contract::fake::{FakeConfig, FakeEngine};
+use plinth_engines::contract::fake::{FakeConfig, FakeEngine, FakeHealth};
 use plinth_engines::contract::{Engine, EngineBuild, ModelFormat, ModelRef, Prepared};
 use plinth_engines::hardware::{Devices, HardwareFacts};
 use plinth_engines::instances::registry::{InstanceStart, RouteKind, RouteOutcome};
@@ -584,4 +584,154 @@ async fn a_record_without_a_hash_is_hashed_once_written_back_and_enforced_after(
     assert_eq!(e.params["found"], serde_json::json!(sha256_of(b"OTHER")), "{e:?}");
     let stored = store.get("default").unwrap();
     assert_eq!(stored.model.sha256.as_deref(), Some(sha256_of(b"GGUF").as_str()), "the record is never repaired to the new file");
+}
+
+// ---------------------------------------------------------------------------------------------
+// A failed publish gate leaves the engine's own words on the instance record (sections 1.2 and
+// 2.5): `last_exit.line` is what `plinth instance show`/`list` print, so it must be the engine's
+// line — never a sentence Plinth worded — and `last_run.run_dir` must name the attempt whose log
+// still holds the whole story.
+// ---------------------------------------------------------------------------------------------
+
+/// Starts `alias` through the registry, expecting the gate to refuse it.
+async fn start_alias_refused(
+    reg: &InstanceRegistry,
+    engine: &Arc<dyn Engine>,
+    prepared: &Prepared,
+    dir: &Path,
+    alias: &str,
+) -> plinth_engines::manage::ManageError {
+    let hw = hardware();
+    let preset = preset();
+    reg.start(
+        alias,
+        InstanceStart {
+            engine: engine.clone(),
+            prepared,
+            preset: &preset,
+            hw: &hw,
+            locks: model_locks(dir, alias),
+            ready_timeout: Some(Duration::from_secs(20)),
+            poll_interval: Some(Duration::from_millis(25)),
+        },
+    )
+    .await
+    .expect_err("the failed gate fails the start")
+}
+
+/// The record after a failed gate, read the way a person reads it: `last_exit` failed with the
+/// engine's own line (no Plinth sentence in its place), and `last_run` naming an attempt whose
+/// folder is still on disk with its log.
+fn assert_failed_gate_on_record(reg: &InstanceRegistry, lib: &Library, what: &str, reason: &str) {
+    let stored = reg.store().get("default").expect("the record is still valid");
+    let exit = stored
+        .last_exit
+        .as_ref()
+        .unwrap_or_else(|| panic!("{what}: the failed gate wrote no last_exit"));
+    assert_eq!(exit.state, "failed", "{what}: last_exit.state");
+    assert_eq!(
+        exit.line.as_deref(),
+        Some(reason),
+        "{what}: last_exit.line must be the engine's own words"
+    );
+    assert!(
+        exit.exit_code.is_none(),
+        "{what}: no process exit backed this refusal"
+    );
+    assert!(stored.port.is_none(), "{what}: a failed gate publishes nothing");
+    let run = stored
+        .last_run
+        .as_ref()
+        .unwrap_or_else(|| panic!("{what}: the failed gate named no run folder"));
+    assert_eq!(run.state, "failed", "{what}: last_run.state");
+    let run_dir = lib.root().join(&run.run_dir);
+    assert!(
+        run_dir.is_dir(),
+        "{what}: the attempt's folder is on disk at {}",
+        run_dir.display()
+    );
+    assert!(
+        run_dir.join("stderr.log").is_file(),
+        "{what}: the engine's own log is kept in {}",
+        run_dir.display()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warmup_refusal_leaves_the_engines_message_as_the_last_exit_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let ports = Arc::new(PortRegistry::new());
+    let reg = registry(dir.path(), ports.clone());
+    let lib = Library::new(dir.path().join("lib"));
+    let reason = "the first request is refused: 9 GiB needed, 7.6 GiB reserved";
+    let concrete = FakeEngine::with_config(
+        helper(),
+        FakeConfig {
+            warmup: true,
+            refuse_warmup: Some(reason.into()),
+            ..FakeConfig::default()
+        },
+    );
+    let prepared = prepared_for(&concrete, dir.path(), "default");
+    let engine: Arc<dyn Engine> = Arc::new(concrete);
+
+    let e = start_alias_refused(&reg, &engine, &prepared, dir.path(), "default").await;
+    assert_eq!(e.status, 502, "{e:?}");
+    assert!(
+        e.message.contains(reason),
+        "the API answer keeps the engine's own words: {}",
+        e.message
+    );
+
+    // The runner's live record (what the gateway reports) carries it, and the record on disk —
+    // what `plinth instance show`/`list` read without a gateway — carries it too.
+    let live = reg.get("default").await.expect("the entry");
+    assert_eq!(
+        live.view.last_exit_line.as_deref(),
+        Some(reason),
+        "the runner kept the engine's refusal: {:?}",
+        live.view
+    );
+    assert_eq!(
+        live.definition.last_exit.as_ref().and_then(|x| x.line.as_deref()),
+        Some(reason),
+        "the registry wrote it back: {:?}",
+        live.definition.last_exit
+    );
+    assert_failed_gate_on_record(&reg, &lib, "warmup refused", reason);
+    assert!(
+        ports.is_empty(),
+        "the failed start's reservation went back to the registry"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_engine_that_never_becomes_healthy_leaves_its_words_and_the_run_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let ports = Arc::new(PortRegistry::new());
+    let reg = registry(dir.path(), ports.clone());
+    let lib = Library::new(dir.path().join("lib"));
+    let reason = "the fake engine is unhealthy";
+    let concrete = FakeEngine::with_config(
+        helper(),
+        FakeConfig {
+            health: FakeHealth::Unhealthy(reason.into()),
+            ..FakeConfig::default()
+        },
+    );
+    let prepared = prepared_for(&concrete, dir.path(), "default");
+    let engine: Arc<dyn Engine> = Arc::new(concrete);
+
+    let e = start_alias_refused(&reg, &engine, &prepared, dir.path(), "default").await;
+    assert_eq!(e.status, 502, "{e:?}");
+    assert!(
+        e.message.contains(reason),
+        "the API answer keeps the engine's own words: {}",
+        e.message
+    );
+    assert_failed_gate_on_record(&reg, &lib, "never healthy", reason);
+    assert!(
+        ports.is_empty(),
+        "the failed start's reservation went back to the registry"
+    );
 }
