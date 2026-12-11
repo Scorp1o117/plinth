@@ -505,6 +505,12 @@ codes! {
     CacheCleanFailed = "cache_clean_failed" ["detail"] Text;
 
     AppUpdateSignature = "app_update_signature" ["detail"] Text;
+    // A build with the release key embedded asked for a signed manifest and no source served a signature.
+    AppUpdateSignatureMissing = "app_update_signature_missing" [] Text;
+    // A signed manifest older than the accepted one, or older than the channel's age bound.
+    AppUpdateStale = "app_update_stale" ["detail"] Text;
+    // A source offered a version below the installed one.
+    AppUpdateDowngrade = "app_update_downgrade" ["detail"] Text;
     AppUpdateUnreachable = "app_update_unreachable" ["detail"] Text;
     AppUpdateInsecure = "app_update_insecure" [] Text;
     AppUpdateOther = "app_update_other" ["detail"] Text;

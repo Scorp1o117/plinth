@@ -12,15 +12,19 @@
 //!   person's downloads folder, checked the same way, and the page shows `sudo apt install ./Plinth_<ver>_amd64.deb`
 //!   next to an "open the folder" button. The app never runs `sudo` or `pkexec`.
 //!
-//! Both packages are unsigned. The integrity check is the sha256 that `latest.json` carries over HTTPS plus the GitHub
-//! release asset address: a download from any other host, or over plain http, is refused before a byte is written.
+//! Both packages are unsigned. The integrity check is the sha256 and size that the *signed* `latest.json` carries. The
+//! manifest is fetched from the ordered sources and its detached signature is verified before a URL or a digest is used
+//! (`updchannel`), so the package may come from a configured mirror in the explicit `<base>/<official url>` shape while a
+//! mirror still cannot change the bytes: it cannot change the signed manifest, and it cannot match its sha256. A
+//! download over plain http, or from a host that is neither this repository's release asset nor a configured mirror, is
+//! refused before a byte is written.
 
 use super::{
     errors::coded_string,
     state::{now_ms, App},
 };
 use futures_util::StreamExt;
-use plinth_core::appupdate::{self as core, Manifest, PackageKind, Plan, Refuse};
+use plinth_core::appupdate::{self as core, PackageKind, Plan, Refuse};
 use plinth_core::msg::Code;
 use serde_json::{json, Value};
 use std::{
@@ -98,9 +102,11 @@ pub fn status(app: &App, h: &AppHandle) -> Value {
     // `endpoint` is the name the shared address field of the card reads (js/updatesrc.js); it is the same manifest.
     s["manifest_url"] = json!(super::updater::endpoint(app).unwrap_or_default());
     s["endpoint"] = s["manifest_url"].clone();
-    // The honesty line the page shows: unsigned packages, sha256 from latest.json over HTTPS, GitHub release asset only.
+    // The honesty line the page shows: the packages are unsigned; the manifest is signed (when this build embeds the key)
+    // and the sha256/size come from those signed bytes. `signed` stays the package fact; `manifest_signed` is the channel.
     s["signed"] = json!(false);
-    s["integrity"] = json!("sha256");
+    s["manifest_signed"] = json!(super::updchannel::signed_channel());
+    s["integrity"] = json!("sha256+manifest-signature");
     s["repo"] = json!(release_repo().unwrap_or_default());
     s["folder"] = json!(download_folder(h).display().to_string());
     s["running_file"] = json!(match kind {
@@ -148,16 +154,17 @@ pub async fn check(app: &std::sync::Arc<App>, h: &AppHandle, manual: bool) -> Re
         set_state(h, json!({ "state": "refused", "reason": Refuse::Unmanaged.code(), "checked_ms": now_ms() }));
         return Ok(status(app, h));
     }
-    let Some(endpoint) = super::updater::endpoint(app) else {
-        set_state(h, json!({ "state": "no_source", "checked_ms": now_ms() }));
-        return Ok(status(app, h));
+    let channel = match super::updchannel::channel(app) {
+        Ok(c) => c,
+        Err(e) => {
+            if e.code == Code::AppUpdateNoSource {
+                set_state(h, json!({ "state": "no_source", "checked_ms": now_ms() }));
+                return Ok(status(app, h));
+            }
+            set_state(h, error_state(&coded_string(&e), "endpoint_https"));
+            return if manual { Err(coded_string(&e)) } else { Ok(status(app, h)) };
+        }
     };
-    // Same rule as the Windows flow: https, or plain http to this machine only (a test server).
-    if !super::urlcheck::https_or_loopback_http(&endpoint) {
-        let v = error_state(&endpoint, "endpoint_https");
-        set_state(h, v.clone());
-        return if manual { Err(format!("the update address is not https: {endpoint}")) } else { Ok(status(app, h)) };
-    }
     let Some(repo) = release_repo() else {
         let v = error_state("this build names no repository", "no_repo");
         set_state(h, v);
@@ -167,7 +174,7 @@ pub async fn check(app: &std::sync::Arc<App>, h: &AppHandle, manual: bool) -> Re
         return Ok(status(app, h));
     }
     set_state(h, json!({ "state": "checking" }));
-    let result = check_inner(app, h, &endpoint, &repo).await;
+    let result = check_inner(app, h, &channel, &repo).await;
     BUSY.store(false, Ordering::SeqCst);
     match result {
         Ok(()) => {
@@ -186,10 +193,17 @@ pub async fn check(app: &std::sync::Arc<App>, h: &AppHandle, manual: bool) -> Re
             Ok(status(app, h))
         }
         Err(e) => {
-            set_state(h, error_state(&e, "unreachable"));
+            // Name the cause: a bad signature, a stale/replayed manifest and a downgrade are not "the network was down".
+            let reason = match e.code {
+                Code::AppUpdateSignature | Code::AppUpdateSignatureMissing => "signature",
+                Code::AppUpdateStale => "stale",
+                Code::AppUpdateDowngrade => "downgrade",
+                _ => "unreachable",
+            };
+            set_state(h, json!({ "state": "error", "reason": reason, "detail": e.to_string(), "checked_ms": now_ms() }));
             app.log(h, "warn", "update", format!("The Linux update check did not succeed: {e}"));
             if manual {
-                Err(e)
+                Err(coded_string(&e))
             } else {
                 Ok(status(app, h))
             }
@@ -197,29 +211,20 @@ pub async fn check(app: &std::sync::Arc<App>, h: &AppHandle, manual: bool) -> Re
     }
 }
 
-async fn check_inner(app: &std::sync::Arc<App>, h: &AppHandle, endpoint: &str, repo: &str) -> Result<(), String> {
-    let c = client(app)?;
-    let resp = c.get(endpoint).send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("the manifest answered {}", resp.status()));
-    }
-    if resp.content_length().is_some_and(|n| n > 1024 * 1024) {
-        return Err("the manifest is larger than 1 MiB".into());
-    }
-    let body = resp.text().await.map_err(|e| e.to_string())?;
-    let manifest: Manifest = core::parse_manifest(&body).map_err(|e| e.to_string())?;
+async fn check_inner(app: &std::sync::Arc<App>, h: &AppHandle, channel: &super::updchannel::Channel, repo: &str) -> Result<(), plinth_core::msg::Coded> {
+    let verified = super::updchannel::fetch(app, h, channel).await?;
+    let manifest = verified.manifest().clone();
+    let package_base = verified.package_base.clone();
     let current = h.package_info().version.to_string();
-    let plan = core::plan(&manifest, kind(), &current, repo);
-    {
-        let mut ui = app.ui.lock().unwrap();
-        ui["update_last_check_ms"] = json!(now_ms());
-    }
+    // The plan applies the mirror base to the signed package URL and keeps the signed sha256/size.
+    let plan = plinth_core::appupdate::trust::plan_via(&manifest, kind(), &current, repo, package_base.as_deref());
+    super::updchannel::stamp_check(app);
     app.save_ui();
     let release_url = crate::release::tag_url(match &plan {
         Plan::UpToDate { version } => version,
         other => other.entry().map(|e| e.version.as_str()).unwrap_or(&manifest.version),
     });
-    let mut base = json!({ "version": manifest.version, "notes": manifest.notes, "checked_ms": now_ms() });
+    let mut base = json!({ "version": manifest.version, "notes": manifest.notes, "checked_ms": now_ms(), "manifest_signed": verified.signed(), "source": verified.source.label });
     if let Some(u) = release_url {
         base["release_url"] = json!(u);
     }
@@ -238,7 +243,7 @@ async fn check_inner(app: &std::sync::Arc<App>, h: &AppHandle, endpoint: &str, r
             set_state(h, base);
         }
         Plan::AppImage { entry, file } | Plan::Deb { entry, file, .. } => {
-            app.log(h, "info", "update", format!("Found version {} (current {current}): {file}", entry.version));
+            app.log(h, "info", "update", format!("Found version {} (current {current}) from {} (manifest signed: {})", entry.version, verified.source.label, verified.signed()));
             *OFFER.lock().unwrap() = Some(Offer { plan: plan.clone(), notes: manifest.notes.clone() });
             base["state"] = json!("available");
             base["version"] = json!(entry.version);
