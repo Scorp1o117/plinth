@@ -19,6 +19,7 @@ $watched = 'Cargo.toml', 'Cargo.lock', 'crates/plinth-desktop/tauri.conf.json', 
 function Get-State { (($watched | ForEach-Object { (Get-FileHash (Join-Path $root $_) -Algorithm SHA256).Hash }) -join ',') + '|' + (git -C $root status --porcelain | Out-String) }
 $before = Get-State
 $current = [string](Get-Content (Join-Path $root 'crates\plinth-desktop\tauri.conf.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version
+$plinthLockEntries = @(Get-Content (Join-Path $root 'Cargo.lock') -Encoding UTF8 | Where-Object { $_ -match '^name = "plinth-' }).Count
 $c = [regex]::Escape($current)
 
 # 1. no -Version: nothing is touched, the names are today's
@@ -39,8 +40,8 @@ Check '-Notes wins over docs/release-notes-<version>.md' (($r.Text -match 'lates
 $r = Invoke-Dry @('-Version', '0.1.0-rc.4')
 if ($Show) { "----- -DryRun -Version 0.1.0-rc.4`n$($r.Text)`n-----" }
 Check '-Version 0.1.0-rc.4: exit 0' ($r.Code -eq 0) "exit $($r.Code)"
-Check '-Version: Cargo.toml, Cargo.lock and tauri.conf.json are listed' (($r.Text -match '(?m)^  Cargo\.toml  \(1 line\)') -and ($r.Text -match '(?m)^  Cargo\.lock  \(6 lines\)') -and ($r.Text -match '(?m)^  crates/plinth-desktop/tauri\.conf\.json  \(1 line\)'))
-Check "-Version: each changed line is shown as $current -> 0.1.0-rc.4" (([regex]::Matches($r.Text, '"?version"?(?: = |: )"' + $c + '"[,]?  ->  "?version"?(?: = |: )"0\.1\.0-rc\.4"')).Count -eq 8)
+Check '-Version: Cargo.toml, Cargo.lock and tauri.conf.json are listed' (($r.Text -match '(?m)^  Cargo\.toml  \(1 line\)') -and ($r.Text -match "(?m)^  Cargo\.lock  \($plinthLockEntries lines\)") -and ($r.Text -match '(?m)^  crates/plinth-desktop/tauri\.conf\.json  \(1 line\)'))
+Check "-Version: each changed line is shown as $current -> 0.1.0-rc.4" (([regex]::Matches($r.Text, '"?version"?(?: = |: )"' + $c + '"[,]?  ->  "?version"?(?: = |: )"0\.1\.0-rc\.4"')).Count -eq ($plinthLockEntries + 2))
 Check '-Version: setup name, tag, asset url and update address' (($r.Text -match 'installer:\s+Plinth_0\.1\.0-rc\.4_x64-setup\.exe') -and ($r.Text -match 'git tag / release:\s+v0\.1\.0-rc\.4') -and ($r.Text -match 'releases/download/v0\.1\.0-rc\.4/Plinth_0\.1\.0-rc\.4_x64-setup\.exe') -and ($r.Text -match 'releases/latest/download/latest\.json'))
 Check '-Version without -TestRelease: no test wording, no release-notes.md' (($r.Text -notmatch 'TEST BUILD') -and ($r.Text -notmatch 'release-notes\.md') -and ($r.Text -match '\| Plinth 0\.1\.0-rc\.4'))
 Check '-Version with no notes file: placeholder notes, and the warning says the update card only names the version' (($r.Text -match 'no docs/release-notes-0\.1\.0-rc\.4\.md:') -and ($r.Text -match 'only names the version') -and ($r.Text -match 'latest\.json notes \(placeholder'))

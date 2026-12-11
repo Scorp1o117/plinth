@@ -147,11 +147,12 @@ describe('release-build.ps1 with fake cargo and fake tauri', () => {
   test('-Version 0.1.0-rc.4 -TestRelease: the tools see the override, the outputs carry it, the repo is back as it was', () => {
     const r = build(['-Version', '0.1.0-rc.4', '-TestRelease'], { FAKE_TAG: 'rc4' });
     assert.equal(r.code, 0, r.out);
-    // while cargo and tauri ran: exactly the version lines changed (1 in Cargo.toml, 6 plinth entries in Cargo.lock, 1 in tauri.conf.json)
+    // while cargo and tauri ran: exactly the version lines changed (1 in Cargo.toml, every plinth-* Cargo.lock entry, 1 in tauri.conf.json)
     for (const t of ['rc4-cargo', 'rc4-tauri']) {
       assert.deepEqual(changedLines(t, 'Cargo.toml', original['Cargo.toml']).map((l) => l.replace(/\r$/, '')), ['version = "0.1.0-rc.4"']);
       const lock = changedLines(t, 'Cargo.lock', original['Cargo.lock']);
-      assert.equal(lock.length, 6, `${t} Cargo.lock`);
+      const lockEntries = (original['Cargo.lock'].toString('utf8').match(/^name = "plinth-/gm) || []).length;
+      assert.equal(lock.length, lockEntries, `${t} Cargo.lock has ${lockEntries} plinth-* entries`);
       assert.ok(lock.every((l) => l.replace(/\r$/, '') === 'version = "0.1.0-rc.4"'));
       const cf = changedLines(t, 'tauri.conf.json', original['crates/plinth-desktop/tauri.conf.json']);
       assert.equal(cf.length, 1);

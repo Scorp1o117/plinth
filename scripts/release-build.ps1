@@ -9,8 +9,7 @@
 #
 # -Version 0.1.0-rc.5   Builds that version without leaving the repo changed. The version lives in three files, and the build
 #                       needs it in all of them: Cargo.toml ([workspace.package] version, which plinth-desktop, plinth-cli and
-#                       the other crates inherit; CARGO_PKG_VERSION: log line, About, user agents), Cargo.lock (the six plinth
-#                       entries, or cargo rewrites it) and crates\plinth-desktop\tauri.conf.json (the app's own version, the
+#                       the other crates inherit; CARGO_PKG_VERSION: log line, About, user agents), Cargo.lock (the plinth-* entries, or cargo rewrites it) and crates\plinth-desktop\tauri.conf.json (the app's own version, the
 #                       setup file name Plinth_<version>_x64-setup.exe, the signed trusted comment, latest.json). The script
 #                       refuses to start when any of the three has uncommitted changes, changes them, builds, and puts the
 #                       original bytes back in a finally block (also after an error or Ctrl+C), then checks git agrees.
