@@ -1,0 +1,146 @@
+// 0.1.8: the Studio engine list is one compact card per engine — name, state, one summary line and (when it is not
+// installed) its own install button with a one-line plan. The full note, the reason the engine is in the order and the
+// package list live behind the card's Details disclosure; there is no second "Install <engine>" block below the list.
+// Run: node --test tools/test-engine-cards.mjs
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, writeFileSync, cpSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const ui = path.join(here, '..', 'ui');
+const js = path.join(ui, 'js');
+
+const timers = [];
+globalThis.window = globalThis;
+globalThis.matchMedia = () => ({ matches: true });
+globalThis.addEventListener = () => {};
+globalThis.requestAnimationFrame = (fn) => { fn(0); return 1; };
+globalThis.cancelAnimationFrame = () => {};
+globalThis.setInterval = () => 1;
+globalThis.clearInterval = () => {};
+globalThis.setTimeout = (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms }); return id; };
+globalThis.clearTimeout = () => {};
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.getComputedStyle = () => ({ getPropertyValue: () => '' });
+globalThis.HTMLDialogElement = class {};
+const fakeEl = () => ({
+  classList: { add() {}, remove() {}, contains: () => false, toggle() {} },
+  style: { setProperty() {} }, dataset: {}, children: [], offsetWidth: 0,
+  append() {}, remove() {}, animate: () => ({ finished: Promise.resolve() }),
+  addEventListener() {}, setAttribute() {}, getAttribute: () => null, removeAttribute() {},
+  querySelector: () => null, querySelectorAll: () => [], closest: () => null, contains: () => false,
+  focus() {}, select() {}, matches: () => false, showPopover() {}, hidePopover() {},
+});
+const viewEl = { innerHTML: '', textContent: '', querySelector: () => null, querySelectorAll: () => [], contains: () => false, closest: () => null };
+globalThis.document = {
+  documentElement: { lang: 'en', style: { setProperty() {} } }, hidden: false, activeElement: null,
+  addEventListener() {},
+  querySelector: (s) => (s.startsWith('[data-view=') ? viewEl : fakeEl()),
+  querySelectorAll: () => [], createElement: () => fakeEl(), body: fakeEl(), getElementById: () => null,
+};
+globalThis.location = { hash: '#/workspace' };
+globalThis.window.__TAURI__ = {
+  core: { invoke: async (cmd) => (cmd === 'settings_get' ? { presets: {}, current_model: null } : {}) },
+  event: { listen: async () => {} },
+};
+
+// the real modules, from a temp copy (relative imports stay intact), with both catalogs loaded
+const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-engine-cards-'));
+cpSync(js, dir, { recursive: true });
+writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
+const file = (n) => new URL(`file:///${path.join(dir, n).replace(/\\/g, '/')}`);
+const i18n = await import(file('i18n.js'));
+const zh = JSON.parse(readFileSync(path.join(ui, 'i18n/zh-CN.json'), 'utf8'));
+const en = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
+i18n.setCatalogs({ 'zh-CN': zh, en });
+i18n.setLanguage('zh-CN');
+const { t } = i18n;
+const store = await import(file('store.js'));
+const hub = await import(file('hub.js'));
+const workspace = await import(file(path.join('screens', 'workspace.js')));
+const { S } = store;
+const { H } = hub;
+
+const REPO = 'demo/engine-cards';
+const FILE = 'Qwen4-35B-A3B-Q4_K_XL.gguf';
+const ENGINE = { id: 'llama_cpp', name: 'llama.cpp', note: { code: 'engine_note_llama' }, installed: true, size_mb: 0, support: { level: 'works', reasons: [] }, install_parts: [] };
+const STRATA = { id: 'strata', name: 'Strata', note: { code: 'engine_note_strata' }, installed: true, size_mb: 0, support: { level: 'recommended', reasons: [] }, install_parts: [] };
+const POLY = {
+  id: 'polystrata', name: 'PolyStrata', note: { code: 'engine_note_polystrata' }, installed: false, size_mb: 2410,
+  support: { level: 'works', reasons: [] }, ram: { need_gb: 12, free_gb: 24 },
+  install_parts: [
+    { name: 'control', label: 'shared control folder', bytes: 214000000, present: true },
+    { name: 'engine', label: 'PolyStrata engine, CUDA 13 package (polystrata-0.7.1-cuda13.zip)', bytes: 1930000000, present: false },
+    { name: 'runtime', label: 'NVIDIA runtime libraries', bytes: 480000000, present: false },
+  ],
+};
+
+function setup() {
+  S.instance = { state: 'stopped' };
+  S.current = { repo: REPO, file: FILE, engine: 'strata' };
+  S.library = [{ id: `${REPO}/${FILE}`, repo: REPO, files: [{ name: FILE, id: `${REPO}/${FILE}` }] }];
+  S.cards.clear();
+  S.cards.set(REPO, {
+    repo: REPO, name: 'Qwen4-35B-A3B', recommended: 0, engines: ['strata', 'polystrata', 'llama_cpp'], engine_default: 'strata',
+    engine_order: [
+      { engine: 'strata', reason: { code: 'engine_choice_strata' } },
+      { engine: 'polystrata', reason: { code: 'engine_choice_unlisted', params: { engine: 'PolyStrata' } } },
+      { engine: 'llama_cpp', reason: { code: 'engine_choice_fallback' }, fallback: true },
+    ],
+    files: [{ name: FILE, size_gb: 18, quant: 'Q4_K_XL', verdict: { ctx: 8192, gpu_layers: 99, cpu_moe: false, level: 'smooth', vram_gb: 14, ram_gb: 4, estimate: false } }],
+  });
+  S.engines = [ENGINE, STRATA, POLY];
+  S.engineScan = { folders: [], env: [] };
+  S.foundUse = null;
+  S.engineTask = null;
+  S.hw = { gpus: [{ name: 'GPU', vram_gb: 16 }], ram: { total_gb: 32 } };
+  S.savedGb = 0;
+  H.ready = true; H.loading = true; H.benchAsked = true; H.error = null;
+  viewEl.innerHTML = '';
+}
+
+/** The card markup with the disclosures taken out: what a person sees without opening Details. */
+const visiblePart = (html) => html.replace(/<details[\s\S]*?<\/details>/g, '');
+
+test('one card per engine: the name, state and one summary line; the note and the reason are behind Details', () => {
+  setup();
+  workspace.render();
+  const html = viewEl.innerHTML;
+  const seen = visiblePart(html);
+  assert.equal((html.match(/class="row eng-card/g) || []).length, 3, 'one card per engine, no second install block');
+  assert.ok(!html.includes('id="eng-install"'), 'the separate install list is gone');
+  assert.ok(html.includes(t('studio.engine_summary_strata')), 'each card carries its one-line summary');
+  assert.ok(!seen.includes(t('msg.engine_note_strata')), 'the full note is not on the card face');
+  assert.ok(!seen.includes(t('msg.engine_choice_unlisted', { engine: 'PolyStrata' })), 'the unlisted reason is not on the card face');
+  assert.ok(!seen.includes('NVIDIA runtime libraries'), 'the package list is not on the card face');
+  assert.ok(html.includes(t('msg.engine_note_strata')), 'the note is in the disclosure');
+  assert.ok(html.includes(t('msg.engine_choice_unlisted', { engine: 'PolyStrata' })), 'the reason is in the disclosure');
+  assert.ok(html.includes('NVIDIA runtime libraries'), 'the packages are in the disclosure');
+  assert.ok(html.includes(`<summary class="t-meta">${t('hub.details')}</summary>`), 'the disclosure says Details in the current language');
+  assert.ok(visiblePart(html).includes(t('studio.engine_recommended')), 'the first engine is marked recommended');
+});
+
+test('an uninstalled engine has its own install button and one plan line; installed ones do not repeat it', () => {
+  setup();
+  workspace.render();
+  const html = viewEl.innerHTML;
+  assert.equal((html.match(/data-action="eng-install"/g) || []).length, 1, 'only the uninstalled engine offers Install');
+  assert.match(visiblePart(html), /2 个安装包 · 2\.41 GB/, 'the plan is one line: package count and size');
+});
+
+test('the summaries stay one-liners in both languages; the notes keep the verified facts', () => {
+  const keys = ['llama', 'strata', 'polystrata', 'basalt'];
+  for (const k of keys) {
+    const key = `studio.engine_summary_${k}`;
+    assert.ok(en[key] && zh[key], `${key} exists in both catalogs`);
+    assert.ok(en[key].length <= 90, `en ${key} is at most 90 characters (${en[key].length})`);
+    assert.ok([...zh[key]].length <= 60, `zh ${key} is at most 60 characters (${[...zh[key]].length})`);
+    assert.doesNotMatch(en[key] + zh[key], /v0\.7\.1|no version lock|不锁版本/, `${key} leaves the version facts to the note`);
+  }
+  assert.match(zh['msg.engine_note_basalt'], /v0\.7\.1/, 'the Basalt note keeps the verified version');
+  assert.match(zh['msg.engine_note_basalt'], /不锁版本/, 'the Basalt note keeps "no version lock"');
+  assert.match(en['msg.engine_note_basalt'], /v0\.7\.1/, 'the English Basalt note keeps the verified version');
+});

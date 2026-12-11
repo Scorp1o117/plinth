@@ -7,7 +7,7 @@ import { foundTestView } from '../foundtest.js';
 import { api } from '../api.js';
 import { H, ensureModels, ensureRunning, ensureBench, rowOf, idOf, visionBadge, autoBadge, benchPanel, patchBench, loadInfo, liveTps, isLiveTps, fitNow, defaultProfileFor, extraRows, optionsText, engineName, buildText } from '../hub.js';
 import { flip, tweenText } from '../motion.js';
-import { t, th, ta, raw, msgText } from '../i18n.js';
+import { t, th, ta, raw, msgText, hasKey } from '../i18n.js';
 
 const el = () => $('[data-view=workspace]');
 let lastHead = '', lastState = '';
@@ -34,10 +34,54 @@ function meta(h) {
   return '';
 }
 
+/** The one-line summary under an engine's name; a note without one of these codes still reads, by its full note. */
+const ENGINE_SUMMARY = {
+  engine_note_llama: 'studio.engine_summary_llama',
+  engine_note_strata: 'studio.engine_summary_strata',
+  engine_note_polystrata: 'studio.engine_summary_polystrata',
+  engine_note_basalt: 'studio.engine_summary_basalt',
+};
+function engineSummary(e) {
+  const key = ENGINE_SUMMARY[e?.note?.code];
+  return key && hasKey(key) ? t(key) : msgText(e?.note);
+}
+
+/** The packages an install still has to fetch: the card's one plan line names only those, never the whole list. */
+const installPending = (e) => (e.install_parts || []).filter((p) => !p.present);
+function installPlanLine(e) {
+  const parts = installPending(e);
+  if (!parts.length) return '';
+  return th('studio.install_plan_line', { count: raw(parts.length), size: raw(fmtGb(parts.reduce((a, p) => a + (p.bytes || 0), 0) / 1e9)) });
+}
+/** Every package of the plan, which parts are here already and what the install note says: the disclosure shows this. */
+function installPackages(e) {
+  const parts = e.install_parts || [];
+  if (!parts.length) return '';
+  return `<p class="t-meta eng-plan-title">${t('studio.install_packages')}</p><ul class="items eng-plan">${parts.map((p) => `<li>${ico(p.present ? 'check' : 'download', true)}<span class="grow"><span class="t-item">${esc(p.label || p.name)}</span><span class="t-meta">${p.present ? t('studio.already_here') : fmtGb((p.bytes || 0) / 1e9)}</span></span></li>`).join('')}</ul>`;
+}
+
+/** A running install stays on the card (issue #70's in-place patch needs the bar and the message). */
+function installProgress(e) {
+  const et = S.engineTask, pct = et?.pct || 0;
+  return `<div class="eng-progress" role="status" aria-live="polite">
+    <div class="split t-meta"><span id="eng-msg-${e.id}">${esc(msgText(et.message) || t('studio.installing'))}</span><span class="tabular">${Math.round(pct * 100)}%</span></div>
+    <div class="bar" id="eng-bar-${e.id}" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('studio.install_progress')}"><i></i></div>
+    <div><button class="btn btn-ghost sm" type="button" data-action="eng-cancel">${t('studio.cancel')}</button></div>
+  </div>`;
+}
+function engineInstallError() {
+  const et = S.engineTask;
+  if (!et?.error) return '';
+  return `<div class="alert-row eng-install-error">${errorBlock({ ...et.error, step: 'engine-install' })}</div>`;
+}
+
 function engineRows() {
   const cur = S.current, c = selectedCard(cur);
   if (!c) return `<p class="t-meta">${t('studio.once_you_pick_a_model')}</p>`;
   const lock = instanceBusy();
+  const installing = S.engineTask?.state === 'running';
+  // The card the order put first is the one to try first; its summary is never folded away (it is every card's line).
+  const recommended = c.engine_default || c.engines[0];
   return c.engines.map((id) => {
     const e = S.engines.find((x) => x.id === id);
     if (!e) return '';
@@ -45,23 +89,43 @@ function engineRows() {
     // Why this engine is here, and whether it is the last fallback (the shared order in plinth-engines: the card class and the model
     // family decide, e.g. PolyStrata for a plain GGUF on an RTX 50 and Basalt for its native pack; llama.cpp is last).
     const o = (c.engine_order || []).find((x) => x.engine === id);
-    // The free-RAM figure is a label, never a refusal (audit row 22): the row stays usable, the note is shown and the engine decides.
+    // The free-RAM figure is a label, never a refusal (audit row 22): the row stays usable and the engine decides.
     const unsup = e.support?.level === 'unsupported';
-    const ramNote = e.ram ? th('studio.needs_about_gb_of_free', { need_gb: raw(e.ram.need_gb.toFixed(0)), GB: raw(e.ram.free_gb == null ? t('common.unknown') : `${e.ram.free_gb.toFixed(1)} GB`) }) : '';
-    const ramWarn = e.ram_note ? ` · ${msgText(e.ram_note)}` : '';
     const why = unsup ? (e.support.reasons?.[0] || t('studio.this_pc_cant_run_it')) : '';
+    const ramNote = e.ram ? th('studio.needs_about_gb_of_free', { need_gb: raw(e.ram.need_gb.toFixed(0)), GB: raw(e.ram.free_gb == null ? t('common.unknown') : `${e.ram.free_gb.toFixed(1)} GB`) }) : '';
     // A GGUF on Basalt is converted first and runs slower than a native pack; a native .basalt pack is read as it is, no notice.
     const gguf = id === 'basalt' && /\.gguf$/i.test(cur.file || '');
     const compat = gguf ? msgText({ code: 'basalt_gguf_compat' }) : '';
     const native = gguf ? msgText(nativePackMessage(e.native_pack)) : '';
-    return `<button class="row${sel ? ' sel' : ''}" role="radio" aria-checked="${sel}" data-action="select-engine" data-eng="${id}" ${lock || unsup ? 'aria-disabled="true"' : ''}>
-      <span class="thumb th-${ENGINE_BADGE[id]}">${ico(ENGINE_ICON[id])}</span>
-      <span class="grow"><span class="t-item">${esc(e.name)}</span><span class="t-meta">${esc(msgText(e.note))}${ramNote}${esc(ramWarn)}${why ? th('studio.cant_be_used_now', { why }) : ''}</span>
-      ${o ? `<span class="t-meta">${esc(msgText(o.reason))}</span>` : ''}
-      ${compat ? `<span class="t-meta">${esc(compat)} ${esc(native)}</span>` : ''}</span>
-      <span class="tail">${o?.fallback ? `<span class="badge mist">${t('studio.engine_fallback')}</span>` : ''}<span class="badge ${e.installed ? 'sage' : 'mist'}">${ico(e.installed ? 'check' : 'download', true)}${e.installed ? t('studio.installed') : t('studio.not_installed_mb', { size_mb: e.size_mb })}</span></span>
-    </button>`;
-  }).join('') + engineInstallPanel(c);
+    const busy = S.engineTask?.engine === id && installing;
+    const canInstall = !e.installed && id !== 'llama_cpp' && !unsup;
+    const plan = installPlanLine(e);
+    const detail = [
+      e.note ? `<p class="t-meta">${esc(msgText(e.note))}</p>` : '',
+      ramNote || e.ram_note ? `<p class="t-meta">${ramNote}${e.ram_note ? ` · ${esc(msgText(e.ram_note))}` : ''}</p>` : '',
+      why ? `<p class="t-meta">${th('studio.cant_be_used_now', { why: esc(why) })}</p>` : '',
+      o ? `<p class="t-meta"><b>${esc(t('studio.why_this_engine'))}</b> · ${esc(msgText(o.reason))}</p>` : '',
+      compat ? `<p class="t-meta">${esc(compat)} ${esc(native)}</p>` : '',
+      e.install_note ? `<p class="t-meta">${esc(e.install_note)}</p>` : '',
+      installPackages(e),
+    ].join('');
+    return `<div class="row eng-card${sel ? ' sel' : ''}" data-eng="${id}">
+      <button class="eng-pick" type="button" role="radio" aria-checked="${sel}" data-action="select-engine" data-eng="${id}" ${lock || unsup ? 'aria-disabled="true"' : ''}>
+        <span class="thumb th-${ENGINE_BADGE[id]}">${ico(ENGINE_ICON[id])}</span>
+        <span class="grow"><span class="t-item">${esc(e.name)}</span><span class="t-meta eng-sum">${esc(engineSummary(e))}</span></span>
+      </button>
+      <span class="eng-act">
+        <span class="eng-badges">
+          ${id === recommended && !unsup ? `<span class="badge sand">${t('studio.engine_recommended')}</span>` : ''}
+          ${o?.fallback ? `<span class="badge mist">${t('studio.engine_fallback')}</span>` : ''}
+          <span class="badge ${unsup ? 'rose' : e.installed ? 'sage' : 'mist'}">${ico(unsup ? 'warning' : e.installed ? 'check' : 'download', true)}${unsup ? t('studio.this_pc_cant_run_it') : e.installed ? t('studio.installed') : t('studio.not_installed')}</span>
+        </span>
+      </span>
+      ${busy ? '' : canInstall ? `<span class="eng-install">${plan ? `<span class="eng-plan-line">${plan}</span>` : ''}<button class="btn btn-outline sm" type="button" data-action="eng-install" data-eng="${id}" ${installing ? 'aria-disabled="true"' : ''}>${ico('download', true)}${t('studio.install')}</button></span>` : ''}
+      ${busy ? installProgress(e) : ''}
+      ${detail ? `<details class="eng-more" data-keep="eng-${id}"${H.open.has(`keep:eng-${id}`) ? ' open' : ''}><summary class="t-meta">${t('hub.details')}</summary><div class="eng-detail">${detail}</div></details>` : ''}
+    </div>`;
+  }).join('') + engineInstallError();
 }
 
 /** The native-pack half of the Basalt notice: a link once the pack is published, "being prepared" before that. */
@@ -128,21 +192,6 @@ function engineFolders() {
     <h3 class="t-item">${t('studio.found_on_this_pc')}</h3>
     ${rows ? `<ul class="items eng-found">${rows}</ul>` : `<p class="t-meta">${t('studio.no_found_builds')}</p>`}
   </div>`;
-}
-
-/** Install buttons for the specialist engines (Strata, PolyStrata, Basalt) with progress and cancel. */
-function engineInstallPanel(c) {
-  const et = S.engineTask;
-  const todo = c.engines.map((id) => S.engines.find((x) => x.id === id)).filter((e) => e && e.id !== 'llama_cpp' && !e.installed && e.support?.level !== 'unsupported');
-  if (!todo.length && !et) return '';
-  const parts = (e) => (e.install_parts || []).map((p) => `${p.label || p.name} ${p.present ? t('studio.already_here') : fmtGb(p.bytes / 1e9)}`).join(t('common.text_2')) || t('studio.needs_install');
-  const row = (e) => {
-    const busy = et && et.engine === e.id && et.state === 'running';
-    const pct = et?.pct || 0;
-    return `<li>${ico('download', true)}<span class="grow"><span class="t-item">${th('studio.install_2', { name: e.name })}</span><span class="t-meta">${busy ? `<span id="eng-msg-${e.id}">${esc(msgText(et.message) || t('studio.installing'))}</span>` : esc(parts(e))}</span>${busy ? `<div class="bar" id="eng-bar-${e.id}" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('studio.install_progress')}"><i></i></div>` : ''}</span>${busy ? `<button class="btn btn-ghost sm" data-action="eng-cancel">${t('studio.cancel')}</button>` : `<button class="btn btn-outline sm" data-action="eng-install" data-eng="${e.id}" ${et && et.state === 'running' ? 'aria-disabled="true"' : ''}>${t('studio.install')}</button>`}</li>`;
-  };
-  const err = et?.error ? `<div class="alert-row">${errorBlock({ ...et.error, step: 'engine-install' })}</div>` : '';
-  return `<ul class="items eng-install" id="eng-install">${todo.map(row).join('')}</ul>${err}`;
 }
 
 /** "This model has a newer version on Hugging Face" for models Plinth downloaded. */

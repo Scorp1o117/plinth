@@ -197,12 +197,12 @@ textarea.input { padding: var(--space-12) var(--space-16); min-height: 96px; res
 .seg-pill[data-on="true"] { opacity: 1; }
 .seg label { position: relative; display: block; z-index: 1; }
 .seg input { position: absolute; appearance: none; background: transparent; border: 0; inset: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; z-index: 1; }
-.seg span { display: inline-flex; align-items: center; gap: var(--space-8); min-height: 32px; padding: 0 var(--space-14); border-radius: var(--radius-full); font: var(--type-meta); color: var(--color-text); transition: background-color var(--t-select), color var(--t-select), transform var(--t-release); }
+.seg span { display: inline-flex; align-items: center; gap: var(--space-8); min-height: 32px; padding: 0 var(--space-14); border-radius: var(--radius-full); font: var(--type-meta); color: var(--color-text); }
 .seg label:hover span { background: var(--color-hover); }
 .seg input:checked + span { background: var(--color-pebble); color: var(--color-ink); font-weight: 700; }
 .seg:has(> .seg-pill) input:checked + span { background: transparent; }
 .seg input:focus-visible + span { outline: var(--layout-focus-w) solid var(--color-focus); outline-offset: var(--layout-focus-offset); }
-.seg input:active + span { opacity: var(--motion-press-opacity); transform: scale(var(--motion-press-scale)); transition-duration: var(--motion-instant); transition-timing-function: var(--motion-ease-exit); }
+.seg input:active + span { opacity: var(--motion-press-opacity); transform: scale(var(--motion-press-scale)); transition: opacity var(--motion-instant) var(--motion-ease-exit), transform var(--motion-instant) var(--motion-ease-exit); }
 .seg input:disabled + span { opacity: 0.4; }
 .seg input:hover + span { background: var(--color-hover); }
 .switch { display: inline-flex; align-items: center; gap: var(--space-12); cursor: pointer; position: relative; min-height: var(--layout-control-h-sm); }
