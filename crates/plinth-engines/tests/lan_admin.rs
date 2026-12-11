@@ -59,7 +59,7 @@ async fn the_admin_page_is_served_without_a_key_and_nothing_else_below_it_is() {
         ("/admin", "text/html", "<!doctype html>"),
         ("/admin/", "text/html", "Plinth"),
         ("/admin/style.css", "text/css", "--color-paper"),
-        ("/admin/app.js", "text/javascript", "plinth-admin-key"),
+        ("/admin/app.js", "text/javascript", "x-plinth-csrf"),
         ("/admin/state.mjs", "text/javascript", "export function mapStatus"),
     ] {
         let r = c.get(format!("{base}{path}")).send().await.unwrap();
