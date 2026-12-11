@@ -134,9 +134,9 @@ twice, whichever field it comes from, and both are routable and listed by `/v1/m
 | `model_alias` | string | What clients may put in `model` for this instance (today: `Endpoint.alias`, `types.rs:944-949`, defaulted from the model name or `--alias`, `llama_cpp/mod.rs:433`). Distinct from `alias` so that `plinth run --alias X` keeps meaning what it means today, and the **second ID** this instance contributes to the routing map (§4.1) — so it must not duplicate any other instance's `alias` or `model_alias`. |
 | `created_at`, `updated_at` | RFC 3339 UTC, ms | Same shape as `utc_iso` (`crates/plinth-engines/src/library.rs:109`). `updated_at` changes on every write. |
 | `engine.id` | `llama_cpp`\|`strata`\|`polystrata`\|`basalt` | `types::EngineId` (`types.rs:15`). |
-| `engine.version`, `engine.backend` | string | `types::BuildRef` (`types.rs:246`): the folder name is `<version>-<backend>` (`BuildRef::dir_name`). |
+| `engine.version`, `engine.backend` | string\|null | `types::BuildRef` (`types.rs:246`): the folder name is `<version>-<backend>` (`BuildRef::dir_name`). `null` together with `engine.build_dir` (= no build selected yet; see the `engine.build_dir` row). |
 | `engine.commit` | string\|null | Source commit when known (`InstalledBuild::commit`, `types.rs:271`). |
-| `engine.build_dir` | library-relative path | `Library::engines_dir`/`build_dir` (`crates/plinth-engines/src/library.rs:24-33`). Library-relative so a moved library keeps working; an absolute path would not survive `plinth library move` (`plinth-runtime/src/library/migrate.rs`). Missing folder = structural block (§9). |
+| `engine.build_dir` | library-relative path | `Library::engines_dir`/`build_dir` (`crates/plinth-engines/src/library.rs:24-33`). Library-relative so a moved library keeps working; an absolute path would not survive `plinth library move` (`plinth-runtime/src/library/migrate.rs`). `null` together with `engine.version` and `engine.backend` means **no build selected yet** (the recorded intent; §6.2 writes those nulls when no build is installed). |
 | `model.sha256` | 64 hex \| null | **The model's identity.** Content hash, never a path (§1.3). `null` only for a definition written without hashing (`instance migrate --no-hash`): the first start hashes the file, writes the hash into the record and enforces it from then on. |
 | `model.library_id` | string | A `LibraryModel::id` (`crates/plinth-engines/src/manage.rs`, `owner/repo/rev/file.gguf`): the locator used to *find* a candidate and for people and logs. Never sent to a remote device with an absolute path. |
 | `model.name`, `size_bytes`, `shards` | string, u64, u32 | Display and a cheap pre-check before hashing; `ModelFiles` (`types.rs`, `shards[0]` is what the engine is given). |
@@ -828,6 +828,7 @@ Exactly one file, and only if it does not exist yet:
   `auto_unload` from the migration, and there is no global idle timer left to seed it from;
 * `schema` = `1`, `restart.mode` = `no`, `queue` = `{"waiters": 4, "wait_secs": 30}` — the defaults of §1.2, spelled
   out in the file the migration writes rather than left implicit.
+* `engine.version` / `engine.backend` / `engine.build_dir` name the best installed build of the engine a plain 0.1.7 load would have used; when no build is installed, the migration writes all three as `null` (no build selected yet, §1.2) — never a sentinel version for a folder that does not exist.
 
 **Two old values are gateway settings, not instance fields, and the migration does not move them.** They describe who
 may ask and how long a request waits on the gateway, so they live in the data folder's `settings.json`

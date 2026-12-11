@@ -32,7 +32,11 @@
 //! * `auto_load` from the model's `plinth.model.json` (default `deny`);
 //! * `keep_warm` from the old global `idle_unload_minutes`, on `default` only: `0` or absent →
 //!   `manual` with 0; `> 0` → `auto_unload` with the old value;
-//! * `schema` 1, `restart.mode` `no`, `queue` `{waiters: 4, wait_secs: 30}` spelled out.
+//! * `schema` 1, `restart.mode` `no`, `queue` `{waiters: 4, wait_secs: 30}` spelled out;
+//! * `engine` = the best installed build of the engine a plain 0.1.7 load would have used,
+//!   library-relative; when the library has no build of it yet, `version`, `backend` and
+//!   `build_dir` are all `null` (section 1.2: no build selected yet, blocked structurally at
+//!   start, section 9 — never a sentinel for a folder that does not exist).
 //!
 //! Two old values are **not** migrated onto the instance, and neither is `switch_on_request`:
 //! `allow_remote` and `timeout_secs` become gateway settings (section 6.2) resolved from
@@ -324,8 +328,9 @@ pub fn migrate_default(
     notes.append(&mut notes_extra);
 
     // The engine build a plain 0.1.7 load would have used: the profile's engine, else the
-    // resolved one; the best installed build of it, else the first build the library knows
-    // nothing about yet (the record still names the build the 0.1.7 load chose if one exists).
+    // resolved one; its best installed build, else the all-null "no build selected yet"
+    // triple (section 1.2): the recorded intent, blocked structurally at start (section 9),
+    // never a sentinel version for a folder that does not exist.
     let engine_id = chosen_profile
         .as_ref()
         .map(|p| p.engine)
@@ -537,61 +542,17 @@ fn extra_notes(
 }
 
 /// The engine build the migrated record names: the best installed build of `engine`, recorded
-/// library-relative. When the library has no build of it yet, the record still names the build
-/// a 0.1.7 load would have chosen if it could: the folder is named from the engine and the
-/// build the 0.1.7 load resolved (`<version>-<backend>` is not knowable without a build, so
-/// the newest build folder on disk wins, else the engine's own folder name is left for the
-/// start to refuse structurally — the migration writes no placeholder that would lie).
+/// library-relative. When the library has no build of it yet there is no build to name, so the
+/// record carries the all-null triple (section 1.2): `version`, `backend` and `build_dir`
+/// `null`, meaning no installed build selected yet. The runner blocks that start structurally
+/// (section 9) — the migration writes no sentinel version and no `build_dir` for a folder that
+/// does not exist, and never invents a fallback build.
 fn engine_ref_for(lib: &Library, engine: EngineId) -> EngineRef {
     let builds = crate::engine_build::installed_builds(lib, engine);
     if let Some(b) = builds.first() {
         return EngineRef::from_build(b, lib);
     }
-    // No installed build: the record still has to name a build, and an empty version would
-    // fail the store's own validation and stop a migration that has a model to migrate.
-    // The version is the newest build folder on disk when there is one (a build that is not
-    // recognised as installed still names what a 0.1.7 load would have looked for); failing
-    // that the folder of the first build the engine ships under, so the start refuses it
-    // structurally until a build is installed there. The record never claims a build exists.
-    let newest = std::fs::read_dir(lib.engines_dir(engine))
-        .map(|rd| {
-            let mut names: Vec<String> = rd
-                .flatten()
-                .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-                .filter_map(|e| e.file_name().into_string().ok())
-                .collect();
-            names.sort();
-            names.dedup();
-            names
-        })
-        .unwrap_or_default();
-    if let Some(name) = newest.first() {
-        if let Some((version, backend_word)) = name.rsplit_once('-') {
-            // `Backend` has no `FromStr` in this crate; match on its `as_str` words.
-            const BACKENDS: &[crate::types::Backend] = &[
-                crate::types::Backend::Cpu,
-                crate::types::Backend::Vulkan,
-                crate::types::Backend::Cuda12,
-                crate::types::Backend::Cuda13,
-                crate::types::Backend::HipRdna1,
-                crate::types::Backend::HipRdna2,
-                crate::types::Backend::HipRdna3,
-                crate::types::Backend::HipRdna4,
-                crate::types::Backend::HipIgpu,
-                crate::types::Backend::Sycl,
-            ];
-            let backend = BACKENDS
-                .iter()
-                .copied()
-                .find(|b| b.as_str() == backend_word);
-            if let Some(backend) = backend {
-                if !version.trim().is_empty() {
-                    return EngineRef::new(engine, version, backend, None);
-                }
-            }
-        }
-    }
-    EngineRef::new(engine, "uninstalled", crate::types::Backend::Cpu, None)
+    EngineRef::no_build_selected(engine)
 }
 
 /// Copies the 0.1.x files into `<library>/instances/backup-<utc-compact>/` (section 6.3) and
@@ -977,8 +938,46 @@ mod tests {
         let out = migrate_default(&lib, Some(data.path()), false).unwrap();
         let inst = out.instance().unwrap();
         assert_eq!(inst.engine.id, EngineId::LlamaCpp);
-        assert_eq!(inst.engine.version, "b12971");
-        assert_eq!(inst.engine.build_dir, "engines/llama_cpp/b12971-cuda12");
-        assert!(!Path::new(&inst.engine.build_dir).is_absolute());
+        assert_eq!(inst.engine.version.as_deref(), Some("b12971"));
+        assert_eq!(
+            inst.engine.build_dir.as_deref(),
+            Some("engines/llama_cpp/b12971-cuda12")
+        );
+        assert!(inst.engine.has_build_selected());
+        assert!(!Path::new(inst.engine.build_dir.as_deref().unwrap()).is_absolute());
+    }
+
+    #[test]
+    fn migration_without_an_installed_build_writes_all_null() {
+        let (_l, data, lib) = fixture();
+        // no build of the engine exists in this library: installed_builds finds none
+        let out = migrate_default(&lib, Some(data.path()), false).unwrap();
+        let inst = out.instance().unwrap().clone();
+        // the migration records the intent, not a sentinel: all three are null, `id` is kept
+        assert_eq!(inst.engine.id, EngineId::LlamaCpp);
+        assert!(inst.engine.version.is_none(), "{:?}", inst.engine);
+        assert!(inst.engine.backend.is_none(), "{:?}", inst.engine);
+        assert!(inst.engine.build_dir.is_none(), "{:?}", inst.engine);
+        assert!(!inst.engine.has_build_selected());
+        assert_eq!(
+            inst.engine.no_build_note(),
+            Some("no build is installed for this instance yet")
+        );
+        // and the file on disk says the same, so `instance list` reports the record with the
+        // note rather than as a parse error
+        let raw: Value = serde_json::from_slice(
+            &std::fs::read(InstanceStore::new(&lib).path("default").unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw["engine"]["version"], Value::Null);
+        assert_eq!(raw["engine"]["backend"], Value::Null);
+        assert_eq!(raw["engine"]["build_dir"], Value::Null);
+        let stored = InstanceStore::new(&lib).get("default").unwrap();
+        // (the stored record's `updated_at` is the write's own stamp, so compare the engine)
+        assert_eq!(stored.engine, inst.engine);
+        assert_eq!(stored.model_alias, inst.model_alias);
+        assert_eq!(stored.model, inst.model);
+        // no build folder was claimed or created for the null triple
+        assert!(!lib.engines_dir(EngineId::LlamaCpp).exists());
     }
 }

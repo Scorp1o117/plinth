@@ -1,6 +1,7 @@
 //! Instance definitions: one JSON file per instance, `<library>/instances/<alias>.json`
 //! (`docs/instances-v1.md` section 1). This module is the store only: it reads, validates,
-//! writes, lists and removes definition files, and it quarantines a file it cannot read. It
+//! writes, lists and removes definition files. A file it cannot read is kept untouched and
+//! reported; nothing here rewrites it. It
 //! starts no engine, routes no request and knows nothing about the gateway; the launch and
 //! gateway slices build on the [`Instance`] record it hands them.
 //!
@@ -35,6 +36,10 @@
 //!   `--no-hash` migration): the first start hashes the file it resolves and writes the hash
 //!   back, and from then on the hash is enforced.
 //! * `engine.build_dir` is library-relative, so a moved library keeps working.
+//! * `engine.version`, `engine.backend` and `engine.build_dir` are either all present (an
+//!   installed build is selected) or all `null` (none selected yet: the recorded intent of a
+//!   migration that found no build, which the runner blocks structurally, section 9). A
+//!   half-null triple is invalid.
 //! * `port` is where the instance ran last time: diagnostics only, never reserved.
 //! * `keep_warm.mode` is `manual` (default), `keep_warm` or `auto_unload` (section 6.2).
 //! * `last_run` / `last_exit` are diagnostics and the last exit's own line, kept verbatim.
@@ -56,14 +61,11 @@
 //! never deleted), so two Plinth processes cannot interleave. The lock is held for one write,
 //! never across a launch, and it is not the gateway exclusion of section 8.
 //!
-//! A file that cannot be read or validated is **moved aside** to
-//! `<alias>.json.corrupt-<stamp>` and reported by [`InstanceStore::list`]; nothing is deleted,
-//! and the rest still load. Moving (rather than keeping in place) is what stops the same broken
-//! record from being re-reported on every read, and the moved file keeps all of its bytes for
-//! the person to fix. A file whose `alias` does not match its file name, or whose `schema` is
-//! newer than this build knows, is *not* quarantined by `list`: the design (section 1.5) says
-//! such a file is kept untouched and listed as unusable, so it stays where it is and is
-//! reported on every read until the person fixes or removes it.
+//! A file that cannot be read or validated is **kept untouched** (section 1.5): it is listed
+//! by [`InstanceStore::list`] as unusable with the parse error, `get` answers
+//! `instance_unreadable` for it, and every other alias still loads. Plinth never deletes or
+//! rewrites a file it could not parse; the only recovery is the person fixing or removing it.
+//! That holds for a newer `schema` and for an `alias` that does not match its file name too.
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -75,7 +77,7 @@ use plinth_core::msg::Code;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::library::{utc_compact, utc_iso, Library};
+use crate::library::{utc_iso, Library};
 use crate::manage::ManageError;
 use crate::types::{Backend, EngineId, PresetId};
 
@@ -93,7 +95,6 @@ pub const INSTANCES_DIR: &str = "instances";
 pub const LOCK_FILE: &str = ".lock";
 pub const GATEWAY_LOCK_FILE: &str = ".gateway.lock";
 pub const MIGRATION_BACKUP_PREFIX: &str = "backup-";
-pub const CORRUPT_SUFFIX: &str = ".corrupt-";
 
 /// The longest alias this store accepts: the pattern is
 /// `^[a-z0-9][a-z0-9_-]{0,31}$` (section 1.1), 32 characters in all.
@@ -135,16 +136,24 @@ fn io_err(path: &Path, e: std::io::Error) -> ManageError {
 
 /// Which engine build an instance runs. `build_dir` is library-relative
 /// (`engines/<engine>/<version>-<backend>`), never absolute.
+///
+/// `version`, `backend` and `build_dir` are either all present (an installed build is
+/// selected) or all `null` (none selected yet): that all-null triple is the recorded intent
+/// of a migration that found no build, and the runner blocks its start structurally
+/// (section 9) — there is no fallback build to invent. A half-null triple is invalid
+/// ([`Instance::validate`]); see [`EngineRef::no_build_selected`] and
+/// [`EngineRef::has_build_selected`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineRef {
     pub id: EngineId,
-    pub version: String,
-    pub backend: Backend,
+    pub version: Option<String>,
+    pub backend: Option<Backend>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
-    /// Library-relative path of the build folder, `/` separators.
-    pub build_dir: String,
+    /// Library-relative path of the build folder, `/` separators; `null` together with
+    /// `version` and `backend` when no build is selected yet.
+    pub build_dir: Option<String>,
 }
 
 impl EngineRef {
@@ -154,14 +163,46 @@ impl EngineRef {
         backend: Backend,
         commit: Option<String>,
     ) -> Self {
-        let version = version.into();
+        let version: String = version.into();
         let build_dir = format!("engines/{}/{}-{}", id.as_str(), version, backend.as_str());
         Self {
             id,
-            version,
-            backend,
+            version: Some(version),
+            backend: Some(backend),
             commit,
-            build_dir,
+            build_dir: Some(build_dir),
+        }
+    }
+
+    /// No installed build selected yet (the migration found none): `version`, `backend` and
+    /// `build_dir` are `null`. `id` still names the engine the record intends, so a build
+    /// installed later can be selected by editing the file. The runner treats this as the
+    /// structural "no installed build" block (section 9) and never invents a fallback.
+    pub fn no_build_selected(id: EngineId) -> Self {
+        Self {
+            id,
+            version: None,
+            backend: None,
+            commit: None,
+            build_dir: None,
+        }
+    }
+
+    /// Whether an installed build is selected: `version`, `backend` and `build_dir` are all
+    /// present. The all-null case is [`EngineRef::no_build_selected`]; a half-null triple
+    /// fails validation and never reaches here as a usable record.
+    pub fn has_build_selected(&self) -> bool {
+        self.version.is_some() && self.backend.is_some() && self.build_dir.is_some()
+    }
+
+    /// The note a listing carries for a record with no build selected yet, so
+    /// `instance list --json` reports the record as the valid intent it is — with this note,
+    /// not as a parse error.
+    pub fn no_build_note(&self) -> Option<&'static str> {
+        if self.has_build_selected() {
+            None
+        } else {
+            Some("no build is installed for this instance yet")
         }
     }
 
@@ -180,10 +221,10 @@ impl EngineRef {
             });
         Self {
             id: build.build.engine,
-            version: build.build.version.clone(),
-            backend: build.build.backend,
+            version: Some(build.build.version.clone()),
+            backend: Some(build.build.backend),
             commit: build.commit.clone(),
-            build_dir,
+            build_dir: Some(build_dir),
         }
     }
 }
@@ -568,10 +609,27 @@ impl Instance {
                 return Err(format!("the model alias {ma:?} is the instance's own alias; two names for one instance would claim one routing id twice"));
             }
         }
-        if self.engine.version.trim().is_empty() || has_control(&self.engine.version) {
-            return Err("the engine version is empty or has control characters".into());
+        // `engine.version` / `engine.backend` / `engine.build_dir`: all present (a build is
+        // selected) or all null (no build selected yet, the recorded intent the migration
+        // writes when the library has no build of the engine). Every half-null combination
+        // is invalid; the all-null case skips the version and build_dir rules below and is
+        // valid, leaving every other invariant of section 1.2 intact.
+        let e = &self.engine;
+        let any_null = e.version.is_none() || e.backend.is_none() || e.build_dir.is_none();
+        let all_null = e.version.is_none() && e.backend.is_none() && e.build_dir.is_none();
+        if any_null && !all_null {
+            return Err(
+                "engine.version, engine.backend and engine.build_dir must be either all present (an installed build is selected) or all null (no build selected yet); a half-null triple is invalid"
+                    .into(),
+            );
         }
-        validate_build_dir(&self.engine.build_dir)?;
+        if !all_null {
+            let version = e.version.as_deref().unwrap_or_default();
+            if version.trim().is_empty() || has_control(version) {
+                return Err("the engine version is empty or has control characters".into());
+            }
+            validate_build_dir(e.build_dir.as_deref().unwrap_or_default())?;
+        }
         validate_model_ref(&self.model)?;
         validate_launch(&self.launch)?;
         if self.queue.waiters > 4 {
@@ -793,13 +851,12 @@ pub enum ListedInstance {
     /// A definition that read and validated.
     Instance(Instance),
     /// A `<alias>.json` file that cannot be used. `detail` is the sentence (the same one the
-    /// `instance_unreadable` answer carries); `quarantined_to` is where the broken file was
-    /// moved aside, when it was (`list` quarantines unparsable files, see the module docs).
+    /// `instance_unreadable` answer carries). The file is kept untouched where it is
+    /// (section 1.5) — never moved aside, never rewritten.
     Unusable {
         alias: String,
         path: PathBuf,
         detail: String,
-        quarantined_to: Option<PathBuf>,
     },
 }
 
@@ -816,11 +873,14 @@ impl ListedInstance {
             ListedInstance::Unusable { detail, .. } => Some(detail),
         }
     }
-    /// Where an unusable file was moved aside, when it was.
-    pub fn quarantined_to(&self) -> Option<&Path> {
+    /// The note a listing carries when the record is valid but selects no installed build
+    /// yet ([`EngineRef::no_build_note`]): `instance list --json` reports the record with
+    /// this note, not as a parse error. `None` when a build is selected, or the entry is
+    /// unusable.
+    pub fn note(&self) -> Option<&str> {
         match self {
-            ListedInstance::Unusable { quarantined_to, .. } => quarantined_to.as_deref(),
-            ListedInstance::Instance(_) => None,
+            ListedInstance::Instance(inst) => inst.engine.no_build_note(),
+            ListedInstance::Unusable { .. } => None,
         }
     }
 }
@@ -842,14 +902,12 @@ impl InstanceList {
     }
 }
 
-/// Why one file could not be read, and whether `list` moves it aside. Unparsable files are
-/// quarantined; a newer `schema` and an alias that does not match its file name are kept in
-/// place and reported on every read (section 1.5).
+/// Why one file could not be read. Every case is the same to the caller (section 1.5):
+/// the file stays exactly where it is, untouched, and only this alias is unusable — a
+/// newer `schema`, an alias/file-name mismatch, not JSON, wrong types, or out-of-range
+/// values alike.
 enum Unreadable {
-    /// Not JSON, wrong types, or out-of-range values: move aside, then report.
-    Quarantine(String),
-    /// A newer `schema`, or an alias/file-name mismatch: keep the file untouched, report it.
-    Keep(String),
+    Detail(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -885,7 +943,8 @@ impl InstanceStore {
     }
 
     /// The definition of `alias`, or `instance_unknown` when there is none. A file that cannot
-    /// be read is moved aside (see the module docs) and answered with `instance_unreadable`.
+    /// be read is kept untouched (section 1.5) and answered with `instance_unreadable`
+    /// before anything starts (a `start`/`restart` resolves through here first).
     pub fn get(&self, alias: &str) -> StoreResult<Instance> {
         let path = self.path(alias)?;
         if !path.is_file() {
@@ -901,22 +960,19 @@ impl InstanceStore {
         }
         match self.read_file(&path) {
             Ok(inst) => Ok(inst),
-            Err(Unreadable::Quarantine(detail)) => {
-                let aside = quarantine(&path);
-                Err(mem_err(409, Code::InstanceUnreadable, format!("{detail} The file was moved to {} so the library can be used; fix it and move it back, or delete it.", aside.display())))
-            }
-            Err(Unreadable::Keep(detail)) => Err(mem_err(409, Code::InstanceUnreadable, detail)),
+            Err(Unreadable::Detail(detail)) => Err(mem_err(409, Code::InstanceUnreadable, detail)),
         }
     }
 
     /// Every valid instance in the library, and every file that could not be read.
     ///
-    /// A file that does not parse (not JSON, wrong types, out-of-range values) is moved aside
-    /// to `<alias>.json.corrupt-<stamp>` and reported in [`InstanceList::unusable`] with where
-    /// it went; nothing is deleted. A file with a newer `schema`, or whose `alias` does not
-    /// match its file name, is kept in place (section 1.5) and reported the same way. Two
-    /// instances claiming one routing id stay readable here; refusing the duplicated id is the
-    /// routing map's job (section 4.1), not the store's.
+    /// A file that cannot be read or validated (not JSON, wrong types, out-of-range values,
+    /// a newer `schema`, an `alias` that does not match its file name) is **kept untouched**
+    /// and reported in [`InstanceList::unusable`] with the parse error; every other alias
+    /// still loads (section 1.5). A record with no build selected yet is a valid instance
+    /// here, carrying [`ListedInstance::note`], not a parse error. Two instances claiming
+    /// one routing id stay readable here; refusing the duplicated id is the routing map's
+    /// job (section 4.1), not the store's.
     pub fn list(&self) -> InstanceList {
         let mut out = InstanceList::default();
         let Ok(rd) = std::fs::read_dir(self.dir()) else {
@@ -928,7 +984,6 @@ impl InstanceStore {
                 let name = e.file_name().to_string_lossy().into_owned();
                 name.to_ascii_lowercase().ends_with(".json")
                     && !name.starts_with('.')
-                    && !name.to_ascii_lowercase().contains(CORRUPT_SUFFIX)
                     && e.file_type().is_ok_and(|t| t.is_file())
             })
             .map(|e| e.path())
@@ -942,21 +997,13 @@ impl InstanceStore {
                 .to_string();
             match self.read_file(&path) {
                 Ok(inst) => out.instances.push(inst),
-                Err(Unreadable::Quarantine(detail)) => {
-                    let aside = quarantine(&path);
-                    out.unusable.push(ListedInstance::Unusable {
-                        alias: stem,
-                        path: path.clone(),
-                        detail: format!("{detail} The file was moved to {}.", aside.display()),
-                        quarantined_to: Some(aside),
-                    });
-                }
-                Err(Unreadable::Keep(detail)) => {
+                // Section 1.5: the file is kept untouched and listed as unusable with the
+                // parse error, on every read; nothing is moved aside or rewritten.
+                Err(Unreadable::Detail(detail)) => {
                     out.unusable.push(ListedInstance::Unusable {
                         alias: stem,
                         path,
                         detail,
-                        quarantined_to: None,
                     });
                 }
             }
@@ -1005,7 +1052,8 @@ impl InstanceStore {
     }
 
     /// The alias of every definition file in the folder, valid or not, sorted. Hidden files
-    /// (`.lock`, `.gateway.lock`) and quarantined ones are not instances.
+    /// (`.lock`, `.gateway.lock`) are not instances. A corrupt definition is still a
+    /// definition file: it is listed here, and `list` reports it unusable in place.
     pub fn aliases(&self) -> Vec<String> {
         let Ok(rd) = std::fs::read_dir(self.dir()) else {
             return Vec::new();
@@ -1014,9 +1062,7 @@ impl InstanceStore {
             .flatten()
             .filter(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
-                name.to_ascii_lowercase().ends_with(".json")
-                    && !name.starts_with('.')
-                    && !name.to_ascii_lowercase().contains(CORRUPT_SUFFIX)
+                name.to_ascii_lowercase().ends_with(".json") && !name.starts_with('.')
             })
             .filter_map(|e| {
                 e.path()
@@ -1075,7 +1121,8 @@ impl InstanceStore {
     /// Refuses an alias or model alias another instance already claims. Compares against the
     /// usable definitions and against the file names on disk (a broken file's alias is its
     /// file name, and claiming it would collide with the file the person still has to fix).
-    /// Caller holds the write lock and has not moved anything aside.
+    /// Caller holds the write lock. The check only reads: a broken file already on disk
+    /// stays exactly where it is (section 1.5), whatever the write decides.
     fn check_conflicts(&self, inst: &Instance) -> StoreResult<()> {
         let claimed = |id: &str, owner: &str| -> StoreResult<()> {
             Err(mem_err(
@@ -1086,8 +1133,8 @@ impl InstanceStore {
             .with("alias", id.to_string())
             .with("other", owner.to_string()))
         };
-        // A read-only scan, never `list`: the conflict check runs inside the write lock and
-        // must not move a broken file aside as a side effect of a write that may then be refused.
+        // A read-only scan, never `list`: the conflict check runs inside the write lock
+        // and must not touch a broken file as a side effect of a write that may be refused.
         let (others, unusable_stems) = self.scan_readonly();
         for other in &others {
             if other.alias.eq_ignore_ascii_case(&inst.alias) {
@@ -1122,7 +1169,8 @@ impl InstanceStore {
         Ok(())
     }
 
-    /// Every usable definition and every unusable file's stem, without moving anything aside.
+    /// Every usable definition and every unusable file's stem, read in place: nothing is
+    /// moved aside or rewritten here (section 1.5).
     fn scan_readonly(&self) -> (Vec<Instance>, Vec<String>) {
         let mut ok = Vec::new();
         let mut bad = Vec::new();
@@ -1135,7 +1183,6 @@ impl InstanceStore {
                 let name = e.file_name().to_string_lossy().into_owned();
                 name.to_ascii_lowercase().ends_with(".json")
                     && !name.starts_with('.')
-                    && !name.to_ascii_lowercase().contains(CORRUPT_SUFFIX)
                     && e.file_type().is_ok_and(|t| t.is_file())
             })
             .map(|e| e.path())
@@ -1198,20 +1245,21 @@ impl InstanceStore {
         Ok(())
     }
 
-    /// Reads and validates one file. The name rules (section 1.5): a `schema` newer than this
-    /// build, and an `alias` that does not match the file name, keep the file in place and are
-    /// reported as unusable; anything else that does not parse is quarantined by the caller.
+    /// Reads and validates one file, in place (section 1.5): a `schema` newer than this
+    /// build, an `alias` that does not match the file name, not JSON, wrong types, or
+    /// out-of-range values are all reported as unusable with the file left untouched — the
+    /// caller never moves it aside or rewrites it.
     fn read_file(&self, path: &Path) -> std::result::Result<Instance, Unreadable> {
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Unreadable::Keep(format!(
+                return Err(Unreadable::Detail(format!(
                     "{} cannot be read: {e}",
                     path.display()
                 )));
             }
             Err(e) => {
-                return Err(Unreadable::Quarantine(format!(
+                return Err(Unreadable::Detail(format!(
                     "{} cannot be read: {e}",
                     path.display()
                 )))
@@ -1220,7 +1268,7 @@ impl InstanceStore {
         let value: Value = match serde_json::from_slice(&bytes) {
             Ok(v) => v,
             Err(e) => {
-                return Err(Unreadable::Quarantine(format!(
+                return Err(Unreadable::Detail(format!(
                     "{} is not valid JSON: {e}",
                     path.display()
                 )))
@@ -1228,7 +1276,7 @@ impl InstanceStore {
         };
         let schema = value.get("schema").and_then(Value::as_u64).unwrap_or(1);
         if schema > SCHEMA as u64 {
-            return Err(Unreadable::Keep(format!(
+            return Err(Unreadable::Detail(format!(
                 "{} has format version {schema}, this version of Plinth reads up to {SCHEMA}; update Plinth or move the file away. It was left unchanged.",
                 path.display()
             )));
@@ -1236,7 +1284,7 @@ impl InstanceStore {
         let inst: Instance = match serde_json::from_value(value) {
             Ok(i) => i,
             Err(e) => {
-                return Err(Unreadable::Quarantine(format!(
+                return Err(Unreadable::Detail(format!(
                     "{} is not a valid instance definition: {e}",
                     path.display()
                 )))
@@ -1247,7 +1295,7 @@ impl InstanceStore {
             .and_then(|s| s.to_str())
             .unwrap_or_default();
         if !inst.alias.eq_ignore_ascii_case(stem) {
-            return Err(Unreadable::Keep(format!(
+            return Err(Unreadable::Detail(format!(
                 "{} declares the alias {:?}, which does not match its file name {:?}; rename one of them. The file was left unchanged.",
                 path.display(),
                 inst.alias,
@@ -1255,50 +1303,13 @@ impl InstanceStore {
             )));
         }
         if let Err(reason) = inst.validate() {
-            return Err(Unreadable::Quarantine(format!(
+            return Err(Unreadable::Detail(format!(
                 "{} is not a valid instance definition: {reason}",
                 path.display()
             )));
         }
         Ok(inst)
     }
-}
-
-/// Moves `path` aside to `<alias>.json.corrupt-<stamp>` (with a numeric suffix when that name is
-/// taken) and returns where it went. The broken file keeps all of its bytes; nothing is deleted.
-fn quarantine(path: &Path) -> PathBuf {
-    let stamp = utc_compact(SystemTime::now());
-    for n in 0u32.. {
-        let name = if n == 0 {
-            format!(
-                "{}{CORRUPT_SUFFIX}{stamp}",
-                path.file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("instance.json")
-            )
-        } else {
-            format!(
-                "{}{CORRUPT_SUFFIX}{stamp}-{n}",
-                path.file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("instance.json")
-            )
-        };
-        let aside = path.with_file_name(name);
-        if !aside.exists() {
-            if std::fs::rename(path, &aside).is_ok() {
-                return aside;
-            }
-            // A rename can fail for a sharing reason on Windows; fall back to a copy, then remove
-            // the original only when the copy is complete. The bytes are never simply dropped.
-            if std::fs::copy(path, &aside).is_ok_and(|n| n > 0) {
-                let _ = std::fs::remove_file(path);
-                return aside;
-            }
-            return path.to_path_buf();
-        }
-    }
-    unreachable!()
 }
 
 /// The set of routing ids an instance claims: its alias always, its model alias when it has one.
@@ -1368,7 +1379,14 @@ mod tests {
         let got = s.get("default").unwrap();
         assert_eq!(got.alias, "default");
         assert_eq!(got.model_alias.as_deref(), Some("default-model"));
-        assert_eq!(got.engine.build_dir, "engines/llama_cpp/b12971-cuda12");
+        assert_eq!(
+            got.engine.build_dir.as_deref(),
+            Some("engines/llama_cpp/b12971-cuda12")
+        );
+        assert_eq!(got.engine.version.as_deref(), Some("b12971"));
+        assert_eq!(got.engine.backend, Some(Backend::Cuda12));
+        assert!(got.engine.has_build_selected());
+        assert!(got.engine.no_build_note().is_none());
         assert_eq!(
             got.model.library_id,
             "Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf"
@@ -1403,20 +1421,24 @@ mod tests {
         let e = s.get("default").unwrap_err();
         assert_eq!(e.code, "instance_unreadable", "{e:?}");
         assert!(e.message.contains("unknown field"), "{}", e.message);
-        // moved aside with all its bytes, not deleted and not rewritten
-        assert!(!p.exists());
-        let aside: Vec<_> = std::fs::read_dir(s.dir())
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .collect();
-        let moved = aside
-            .iter()
-            .find(|p| p.to_string_lossy().contains(CORRUPT_SUFFIX))
-            .expect("a .corrupt- copy");
-        assert_eq!(std::fs::read_to_string(moved).unwrap(), text);
-        // and listing the library now reports nothing broken (the file is quarantined, not hidden)
-        assert!(s.list().unusable.is_empty());
+        // Section 1.5: the file is kept untouched — same bytes on disk, still at its own
+        // path, never moved aside or rewritten — and listing reports it unusable with the
+        // parse error; it is not hidden.
+        assert!(p.is_file(), "the corrupt file stays where it is");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            text,
+            "the bytes on disk are identical after a failed load"
+        );
+        let list = s.list();
+        assert!(list.instances.is_empty());
+        assert_eq!(list.unusable.len(), 1);
+        assert_eq!(list.unusable[0].alias(), "default");
+        assert!(
+            list.unusable[0].error().unwrap().contains("unknown field"),
+            "{}",
+            list.unusable[0].error().unwrap()
+        );
     }
 
     #[test]
@@ -1440,30 +1462,137 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_file_is_moved_aside_and_the_rest_still_load() {
+    fn a_corrupt_file_is_kept_untouched_and_the_rest_still_load() {
         let (_d, s) = store();
         s.put(&sample("default")).unwrap();
         s.put(&sample("coder")).unwrap();
-        std::fs::write(s.path("coder").unwrap(), "{ not json").unwrap();
+        let coder_path = s.path("coder").unwrap();
+        std::fs::write(&coder_path, "{ not json").unwrap();
+        let before = std::fs::read(&coder_path).unwrap();
         let list = s.list();
+        // (b) every other alias still loads; the corrupt one is listed unusable, in place.
         assert_eq!(list.instances.len(), 1);
         assert_eq!(list.instances[0].alias, "default");
+        assert_eq!(s.get("default").unwrap().alias, "default");
         assert_eq!(list.unusable.len(), 1);
         assert_eq!(list.unusable[0].alias(), "coder");
-        let aside = std::fs::read_dir(s.dir())
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| p.to_string_lossy().contains(CORRUPT_SUFFIX))
-            .expect("quarantined");
-        assert_eq!(list.unusable[0].quarantined_to(), Some(aside.as_path()));
-        assert_eq!(
-            std::fs::read_to_string(&aside).unwrap(),
-            "{ not json",
-            "nothing is deleted"
+        assert!(
+            list.unusable[0].error().unwrap().contains("not valid JSON"),
+            "the parse error is reported per alias: {}",
+            list.unusable[0].error().unwrap()
         );
-        // a second listing does not re-report the quarantined file
-        assert!(s.list().unusable.is_empty());
+        // (a) the bytes on disk are identical after the failed load: the file was kept
+        // untouched, at its own path, never moved aside or rewritten.
+        assert_eq!(std::fs::read(&coder_path).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(&coder_path).unwrap(), "{ not json");
+        // (c) `start` on it answers `instance_unreadable` before anything starts: a start
+        // resolves the record through `get` first (there is no runner in this slice), so the
+        // refusal is the store's answer and nothing is started.
+        let e = s.get("coder").unwrap_err();
+        assert_eq!(e.code, "instance_unreadable", "{e:?}");
+        assert!(e.message.contains("not valid JSON"), "{}", e.message);
+        // and the file is still exactly there afterwards, reported again on the next read
+        assert_eq!(std::fs::read(&coder_path).unwrap(), before);
+        assert_eq!(s.list().unusable.len(), 1);
+        assert_eq!(s.aliases(), vec!["coder", "default"]);
+    }
+
+    #[test]
+    fn a_no_build_selected_record_round_trips_as_all_null() {
+        let (_d, s) = store();
+        let mut inst = sample("default");
+        inst.engine = EngineRef::no_build_selected(EngineId::LlamaCpp);
+        s.put(&inst).unwrap();
+        let got = s.get("default").unwrap();
+        assert!(got.engine.version.is_none());
+        assert!(got.engine.backend.is_none());
+        assert!(got.engine.build_dir.is_none());
+        assert!(!got.engine.has_build_selected());
+        // the file serialises the triple as null, not as a sentinel folder
+        let raw: Value =
+            serde_json::from_slice(&std::fs::read(s.path("default").unwrap()).unwrap()).unwrap();
+        assert_eq!(raw["engine"]["version"], Value::Null);
+        assert_eq!(raw["engine"]["backend"], Value::Null);
+        assert_eq!(raw["engine"]["build_dir"], Value::Null);
+        assert_eq!(raw["engine"]["id"], "llama_cpp");
+        // listing reports the record with the no-build note, not as a parse error: the
+        // instance is valid recorded intent, so it appears among the instances.
+        let list = s.list();
+        assert_eq!(list.instances.len(), 1);
+        assert!(list.unusable.is_empty(), "{:?}", list.unusable);
+        assert_eq!(
+            ListedInstance::Instance(list.instances[0].clone()).note(),
+            Some("no build is installed for this instance yet")
+        );
+    }
+
+    #[test]
+    fn a_half_null_engine_triple_is_invalid() {
+        let (_d, s) = store();
+        // each single null, and each pair, is `instance_invalid` and named as such
+        let mutations: Vec<(&str, Box<dyn Fn(&mut EngineRef)>)> = vec![
+            ("version null only", Box::new(|e| e.version = None)),
+            ("backend null only", Box::new(|e| e.backend = None)),
+            ("build_dir null only", Box::new(|e| e.build_dir = None)),
+            (
+                "version and backend null",
+                Box::new(|e| {
+                    e.version = None;
+                    e.backend = None;
+                }),
+            ),
+            (
+                "backend and build_dir null",
+                Box::new(|e| {
+                    e.backend = None;
+                    e.build_dir = None;
+                }),
+            ),
+            (
+                "version and build_dir null",
+                Box::new(|e| {
+                    e.version = None;
+                    e.build_dir = None;
+                }),
+            ),
+        ];
+        for (why, mutate) in mutations {
+            let mut inst = sample("default");
+            mutate(&mut inst.engine);
+            assert!(
+                inst.validate().is_err(),
+                "a half-null triple must be invalid: {why}"
+            );
+            let e = s.put(&inst).unwrap_err();
+            assert_eq!(e.code, "instance_invalid", "{why}: {e:?}");
+            assert!(
+                e.message.contains("all null"),
+                "{why} must be named as the half-null case: {}",
+                e.message
+            );
+        }
+        // a hand-edited half-null file is likewise unusable, kept untouched (section 1.5)
+        let mut inst = sample("default");
+        inst.engine.backend = None;
+        s.put(&sample("coder")).unwrap();
+        std::fs::create_dir_all(s.dir()).unwrap();
+        std::fs::write(
+            s.path("default").unwrap(),
+            serde_json::to_vec_pretty(&inst).unwrap(),
+        )
+        .unwrap();
+        let before = std::fs::read(s.path("default").unwrap()).unwrap();
+        let list = s.list();
+        assert_eq!(list.instances.len(), 1);
+        assert_eq!(list.instances[0].alias, "coder");
+        assert_eq!(list.unusable.len(), 1);
+        assert_eq!(list.unusable[0].alias(), "default");
+        assert!(
+            list.unusable[0].error().unwrap().contains("all null"),
+            "{}",
+            list.unusable[0].error().unwrap()
+        );
+        assert_eq!(std::fs::read(s.path("default").unwrap()).unwrap(), before);
     }
 
     #[test]
@@ -1504,7 +1633,7 @@ mod tests {
     }
 
     #[test]
-    fn an_out_of_range_value_is_reported_and_quarantined() {
+    fn an_out_of_range_value_is_reported_and_the_file_is_kept() {
         let (_d, s) = store();
         s.put(&sample("default")).unwrap();
         let p = s.path("default").unwrap();
@@ -1541,9 +1670,10 @@ mod tests {
             "{}",
             list.unusable[0].error().unwrap()
         );
-        assert!(
-            list.unusable[0].quarantined_to().is_none(),
-            "a newer schema is kept in place (section 1.5)"
+        assert_eq!(
+            std::fs::read(&p).unwrap(),
+            before,
+            "a newer schema is kept in place, byte for byte (section 1.5)"
         );
         assert_eq!(
             std::fs::read(&p).unwrap(),
