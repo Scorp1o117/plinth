@@ -82,6 +82,7 @@ const file = (n) => new URL(`file:///${path.join(dir, n).replace(/\\/g, '/')}`);
 const store = await import(file('store.js'));
 const hub = await import(file('hub.js'));
 const workspace = await import(file(path.join('screens', 'workspace.js')));
+const engines = await import(file(path.join('screens', 'engines.js')));
 const tuning = await import(file(path.join('screens', 'tuning.js')));
 const { S, instanceBusy } = store;
 const { H } = hub;
@@ -132,7 +133,7 @@ test('instanceBusy() is true only while an engine really holds resources', () =>
 test('an error instance leaves the engine list and the add-folder button usable; a live one locks them', async () => {
   for (const state of ['starting', 'running', 'stopping']) {
     setup(state);
-    workspace.render();
+    engines.render();
     const rows = tags(viewEl.innerHTML, 'select-engine');
     assert.equal(rows.length, 2, `${state}: both engine rows are drawn`);
     assert.equal(lockedRows(viewEl.innerHTML).length, 2, `${state}: every row is locked`);
@@ -140,7 +141,7 @@ test('an error instance leaves the engine list and the add-folder button usable;
   }
   for (const state of ['stopped', 'error']) {
     setup(state);
-    workspace.render();
+    engines.render();
     assert.equal(tags(viewEl.innerHTML, 'select-engine').length, 2, `${state}: both engine rows are drawn`);
     assert.deepEqual(lockedRows(viewEl.innerHTML), [], `${state}: the engine rows are clickable`);
     assert.doesNotMatch(tags(viewEl.innerHTML, 'scan-add')[0], /aria-disabled="true"/, `${state}: an engine folder can be added`);
@@ -149,7 +150,7 @@ test('an error instance leaves the engine list and the add-folder button usable;
 
 test('after a failed start another engine can be picked and started without a stop', async () => {
   setup('error');
-  await workspace.actions['select-engine'](btn('strata'));
+  await engines.actions['select-engine'](btn('strata'));
   assert.equal(S.current.engine, 'strata', 'the pick was kept');
   await workspace.actions['ws-main'](btn('strata'));
   const starts = calls.filter(([c]) => c === 'instance_start');
@@ -158,7 +159,7 @@ test('after a failed start another engine can be picked and started without a st
 
   // still refused while an engine is live
   setup('running');
-  await workspace.actions['select-engine'](btn('strata'));
+  await engines.actions['select-engine'](btn('strata'));
   assert.equal(S.current.engine, 'llama_cpp', 'a running instance still refuses the switch');
 });
 

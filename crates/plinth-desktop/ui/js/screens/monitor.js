@@ -7,6 +7,7 @@ import { S, syncMonitor } from '../store.js';
 import { api } from '../api.js';
 import { H, ensureModels, ensureBench, loadResults, rowOf, idOf, visionBadge, autoBadge, benchPanel, patchBench, loadInfo, liveTps, isLiveTps, engineName, buildText, optionsText, benchStats } from '../hub.js';
 import { sparkHtml, sparkUpdate, barsHtml, lineHtml } from '../charts.js';
+import { logsPanelHtml, scrollLogBox, appendLogLine, setLogLevel, copyLogLines, refreshLogLines, gatewayErrorHtml } from './logs.js';
 import { t, th, ta, lz, raw, fmtTime } from '../i18n.js';
 
 const el = () => $('[data-view=monitor]');
@@ -42,7 +43,8 @@ const setChart = (id, html) => {
 
 /* ---------- page ---------- */
 export function render() {
-  M.tab = tabOf('monitor') === 'hist' ? 'hist' : 'live';
+  M.tab = tabOf('monitor');
+  if (!['live', 'api', 'bench', 'logs'].includes(M.tab)) M.tab = 'live';
   el().innerHTML = `
   <div class="page-head">
     <div><p class="t-eyebrow">${t('monitor.eyebrow')}</p><h1 class="t-display" id="h-monitor" tabindex="-1">${t('common.monitor')}</h1></div>
@@ -50,10 +52,14 @@ export function render() {
   </div>
   ${tabBar('monitor')}
   <div id="m-live" role="tabpanel" aria-labelledby="vt-monitor-live" ${M.tab === 'live' ? '' : 'hidden'}></div>
-  <div id="m-hist" role="tabpanel" aria-labelledby="vt-monitor-hist" ${M.tab === 'hist' ? '' : 'hidden'}></div>`;
+  <div id="m-api" role="tabpanel" aria-labelledby="vt-monitor-api" ${M.tab === 'api' ? '' : 'hidden'}></div>
+  <div id="m-benchtab" role="tabpanel" aria-labelledby="vt-monitor-bench" ${M.tab === 'bench' ? '' : 'hidden'}></div>
+  <div id="m-logs" role="tabpanel" aria-labelledby="vt-monitor-logs" ${M.tab === 'logs' ? '' : 'hidden'}></div>`;
   ensureModels(); ensureBench();
   buildLive();
-  if (M.tab === 'hist') { buildHist(); loadHist(); }
+  if (M.tab === 'api') buildApi();
+  if (M.tab === 'bench') buildBenchTab();
+  if (M.tab === 'logs') { buildLogs(); loadHist(); }
   syncMonitor();
 }
 
@@ -62,17 +68,88 @@ export function update(what) {
   if (['sample', 'mstate'].includes(what) && M.tab === 'live') paint();
   else if (what === 'mrequest') {
     if (M.tab === 'live') paint();
-    else { clearTimeout(M.timer); M.timer = later(() => loadHist(true), 800); }
+    else if (M.tab === 'logs') { clearTimeout(M.timer); M.timer = later(() => loadHist(true), 800); }
   } else if (what === 'refresh' && M.tab === 'live') paint();
+  else if (what === 'instance' && M.tab === 'live') paint();
+  else if (what === 'instance' && M.tab === 'bench') { paintBenchRun(); paintBenchList(); }
+  else if (['refresh', 'remote', 'instance'].includes(what) && M.tab === 'api') buildApi();
   else if (what === 'bench') {
-    // A running benchmark's tick moves only its bar (issue #70); a start/finish repaints the live page once.
-    if (M.tab === 'live' && document.getElementById('mon-bench-bar') && patchBench(document, 'mon-bench')) { /* patched in place */ }
+    // A running benchmark's tick moves only the visible tab's bar (issue #70). The compact overview copy and
+    // the benchmark tab copy have different id prefixes because both panels exist in the monitor's DOM.
+    const id = M.tab === 'bench' ? 'mon-bench-full' : 'mon-bench';
+    if ((M.tab === 'live' || M.tab === 'bench') && document.getElementById(`${id}-bar`) && patchBench(document, id)) { /* patched in place */ }
     else if (M.tab === 'live') paint();
-    else paintBenchList();
+    else if (M.tab === 'bench') paintBenchRun();
+    if (M.tab === 'bench') paintBenchList();
   } else if (what === 'hub') {
     if (M.tab === 'live') paint();
-    else paintBenchList();
-  }
+    else if (M.tab === 'bench') { paintBenchRun(); paintBenchList(); }
+  } else if (what === 'log' && M.tab === 'logs') appendLogLine();
+}
+
+/* ---------- API ---------- */
+function buildApi() {
+  const root = $('#m-api');
+  if (!root) return;
+  const g = S.gateway, r = S.remote;
+  const port = S.settings?.gateway_port || r?.port || 17870;
+  const base = g?.base_url || `http://127.0.0.1:${port}/v1`;
+  const adminUrl = r?.admin_url || r?.admin_urls?.[0] || `http://127.0.0.1:${port}/admin`;
+  const keyOn = !!(r?.lan ? r.lan.require_key : r?.require_key);
+  root.innerHTML = `<div class="grid g-7-5">
+    <section class="card" aria-labelledby="h-api-gw">
+      <header><h2 class="t-card" id="h-api-gw">${t('logs.unified_api')}</h2><span class="badge ${g?.listening ? 'sage' : 'mist'}">${g?.listening ? t('logs.on') : t('logs.off')}</span></header>
+      <dl class="kv"><dt>${t('logs.address')}</dt><dd class="mono">${esc(base)}</dd><dt>${t('common.requests_handled')}</dt><dd>${g?.requests ?? 0}</dd><dt>${t('logs.current_model')}</dt><dd>${esc(g?.active_model || t('common.none'))}</dd></dl>
+      ${g?.error ? `<div class="notice">${ico('warning')}<span>${gatewayErrorHtml(g.error)}</span></div>` : ''}
+      <div class="chips pin-end"><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(base)}">${ico('copy', true)}<span>${t('common.copy_address')}</span></button></div>
+    </section>
+    <section class="card" aria-labelledby="h-api-use">
+      <header><h2 class="t-card" id="h-api-use">${t('monitor.client_access')}</h2><span class="badge mist">/v1</span></header>
+      <p class="t-meta">${t('monitor.api_intro')}</p>
+      <ul class="items">
+        <li>${ico('api', true)}<span class="grow"><span class="t-item">${t('logs.address')}</span><span class="t-meta mono">${esc(base)}</span></span><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(base)}">${ico('copy', true)}<span>${t('common.copy')}</span></button></li>
+        <li>${ico('key', true)}<span class="grow"><span class="t-item">${t('monitor.keys_and_lan')}</span><span class="t-meta">${keyOn ? t('monitor.key_required_note') : t('monitor.key_settings_note')}</span></span><button class="btn btn-outline sm" data-action="goto" data-to="settings">${t('common.settings')}</button></li>
+      </ul>
+    </section>
+    <section class="card span-all" aria-labelledby="h-api-admin">
+      <header><h2 class="t-card" id="h-api-admin">${t('settings.admin_page')}</h2><span class="badge ${r?.enabled ? 'sage' : 'mist'}">${r?.enabled ? t('logs.on') : t('logs.off')}</span></header>
+      <p class="t-meta">${t('monitor.web_admin_note')}</p>
+      <div class="hl-row"><code class="mono grow">${esc(adminUrl)}</code><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(adminUrl)}">${ico('copy', true)}<span>${t('common.copy')}</span></button><button class="btn btn-ghost sm" data-action="goto" data-to="settings">${t('monitor.manage_remote_access')}</button></div>
+    </section>
+  </div>`;
+  applyVars(root);
+}
+
+/* ---------- benchmark tab ---------- */
+function buildBenchTab() {
+  const root = $('#m-benchtab');
+  if (!root) return;
+  root.innerHTML = `<div class="grid g-7-5">
+    <section class="card" aria-labelledby="h-benchrun"><header><h2 class="t-card" id="h-benchrun">${t('common.benchmark')}</h2><span class="badge mist" id="m-bench-model">${esc(S.instance.name || '')}</span></header><div id="m-bench-run">${benchPanel('mon-bench-full')}</div><p class="t-meta pin-end">${t('monitor.benchmark_note')}</p></section>
+    <section class="card" aria-labelledby="h-benchwhy"><header><h2 class="t-card" id="h-benchwhy">${t('monitor.what_benchmark_measures')}</h2></header><p class="t-meta">${t('monitor.benchmark_explainer')}</p><div class="chips pin-end"><button class="btn btn-ghost sm" data-action="goto" data-to="monitor/live">${t('nav.overview')}</button></div></section>
+  </div>
+  <div id="m-bench-list"></div>`;
+  applyVars(root);
+  paintBenchRun();
+  paintBenchList();
+}
+
+function paintBenchRun() {
+  const box = document.getElementById('m-bench-run');
+  if (!box || M.tab !== 'bench') return;
+  const model = document.getElementById('m-bench-model');
+  if (model && model.textContent !== (S.instance.name || '')) model.textContent = S.instance.name || '';
+  const html = benchPanel('mon-bench-full');
+  if (box.dataset.k !== html) { box.dataset.k = html; box.innerHTML = html; applyVars(box); }
+}
+
+/* ---------- request history + activity log ---------- */
+function buildLogs() {
+  const root = $('#m-logs');
+  if (!root) return;
+  root.innerHTML = `<div id="m-hist"></div><div class="monitor-logs">${logsPanelHtml()}</div>`;
+  buildHist();
+  scrollLogBox();
 }
 
 /* ---------- live ---------- */
@@ -271,7 +348,7 @@ async function loadHist(silent = false) {
     try { M.hist = await api.metricsHistory(M.range, ''); } catch (e) { M.error = e.message; }
   }
   M.loading = false;
-  if (M.tab === 'hist') buildHist();
+  if (M.tab === 'logs') buildHist();
 }
 
 const bucketLabel = (ts, b) => { const d = new Date(ts), p = (n) => String(n).padStart(2, '0'); return b === 'minute' ? `${p(d.getHours())}:${p(d.getMinutes())}` : b === 'hour' ? `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:00` : `${d.getMonth() + 1}/${d.getDate()}`; };
@@ -371,7 +448,7 @@ function benchListHtml() {
 }
 function paintBenchList() {
   const e = document.getElementById('m-bench-list');
-  if (!e || M.tab !== 'hist') return;
+  if (!e || M.tab !== 'bench') return;
   const html = benchListHtml();
   if (e.dataset.k !== html) { e.dataset.k = html; e.innerHTML = html; }
 }
@@ -402,14 +479,16 @@ function buildHist() {
     </div></section>${histCharts(h)}${histTable(h)}`;
   }
   const done = M.exported ? `<div class="notice ok-note" id="m-exported">${ico('success')}<div class="grow"><p class="t-item">${t('monitor.exported_other', { rows: M.exported.rows })}</p><p class="t-meta mono">${esc(M.exported.path)}</p></div><button class="btn btn-ghost sm" data-action="mon-reveal">${ico('folder', true)}${t('common.show_in_folder')}</button></div>` : '';
-  root.innerHTML = `${ctl}${done}${body}<div id="m-bench-list"></div>`;
+  root.innerHTML = `${ctl}${done}${body}`;
   applyVars(root);
-  paintBenchList();
 }
 
 export const actions = {
   'mon-refresh'() { loadHist(); },
   'mon-allmodels'() { M.model = ''; loadHist(); },
+  'log-level'(b) { setLogLevel(b.dataset.level); if (M.tab === 'logs') buildLogs(); },
+  'log-copy'(b) { copyLogLines(b); },
+  async 'log-refresh'() { await refreshLogLines(); if (M.tab === 'logs') buildLogs(); toast(t('logs.log_refreshed'), 'refresh'); },
   async 'mon-export'(b) {
     if (M.exporting) return;
     M.exporting = true; buildHist();
@@ -422,9 +501,10 @@ export const actions = {
   async 'mon-reveal'() { try { await api.reveal(M.exported.path); } catch (e) { toast(e.message, 'error'); } },
 };
 
-export function onChange(e) {
+export async function onChange(e) {
   const box = e.target;
   if (!el().contains(box)) return;
   if (box.name === 'mon_range') { M.range = box.value; M.exported = null; loadHist(); }
   else if (box.id === 'm-model') { M.model = box.value; M.exported = null; loadHist(); }
+  else if (box.name === 'mockfail') { S.settings = await api.setSettings({ mock_fail: box.value }); toast(box.value ? t('logs.a_simulated_failure_will_appear') : t('logs.simulated_failures_turned_off'), 'info'); }
 }

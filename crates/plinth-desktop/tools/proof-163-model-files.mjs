@@ -60,7 +60,7 @@ for (const lang of ['zh-CN', 'en']) {
     await page.click('#onb [data-action="onb-skip"], #onb button:has-text("稍后再说"), #onb button:has-text("Not now")').catch(() => {});
     await page.waitForTimeout(500);
     // 1. import the folder through the screen, so the library row is the real import result
-    await page.evaluate(() => { location.hash = '#/models'; });
+    await page.evaluate(() => { location.hash = '#/models/find'; });
     await page.waitForTimeout(1000);
     await page.locator('#imp-path').scrollIntoViewIfNeeded();
     await page.fill('#imp-path', `${data}/models/Qwen3-8B`);
@@ -130,7 +130,7 @@ for (const lang of ['zh-CN', 'en']) {
       await page.waitForTimeout(2500);
       const current = (await inv('settings_get')).current_model;
       check(`${lang}: the chosen file is the current model`, current?.repo === repo && current?.file === main, JSON.stringify(current));
-      await page.evaluate(() => { location.hash = '#/workspace/tuning'; });
+      await page.evaluate(() => { location.hash = '#/prepare/config'; });
       await page.waitForTimeout(1800);
       const tuning = (await page.locator('[data-view=tuning]').innerText()).replace(/\s+/g, ' ');
       check(`${lang}: Parameters has the speculative-decoding control`, /Speculative decoding|投机解码/.test(tuning), tuning.slice(0, 200));

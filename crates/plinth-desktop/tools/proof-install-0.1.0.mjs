@@ -373,10 +373,10 @@ try {
   check('engine order (RTX 50): the Qwen4 card names PolyStrata first and as its default, then Strata, Basalt, llama.cpp last', !!order && order.engine_default === 'polystrata' && order.engines?.[0] === 'polystrata' && (order.order || []).map((o) => o.engine).join(',') === 'polystrata,strata,basalt,llama_cpp' && order.order[0]?.reason?.code === 'engine_choice_polystrata' && order.order[2]?.reason?.code === 'engine_choice_basalt_converted' && order.order.at(-1)?.fallback === true, JSON.stringify((order?.order || []).map((o) => [o.engine, o.reason?.code])));
   if (order) saveEv('engine-order.json', JSON.stringify(order, null, 2));
   if (order) {
-    // the cards the person sees: the Qwen4 model card, then the Studio's engine cards for it, which list the shared order with reasons
+    // the cards the person sees: the Qwen4 model card, then the Engines page cards for it, which list the shared order with reasons
     await inv2('settings_set', { req: { patch: { ui_language: 'en' } } });
     await p2.reload(); await p2.waitForTimeout(2500);
-    await p2.evaluate(() => { location.hash = '#/models'; }); await p2.waitForTimeout(1500);
+    await p2.evaluate(() => { location.hash = '#/models/find'; }); await p2.waitForTimeout(1500);
     await p2.fill('#q', 'SC117/Qwen4-35B-A3B-abliterated-UD-GGUF');
     await p2.press('#q', 'Enter');
     await p2.waitForSelector('.mcard[data-repo="SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"]', { timeout: 120000 });
@@ -384,12 +384,12 @@ try {
     await p2.locator('.mcard[data-repo="SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"]').screenshot({ path: `${shots}/010-17-qwen4-card.png` });
     await p2.locator('.mcard[data-repo="SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"] [data-action="model-use"]').click();
     await p2.waitForTimeout(2500);
-    await p2.evaluate(() => { location.hash = '#/workspace'; });
+    await p2.evaluate(() => { location.hash = '#/engines'; });
     await p2.waitForTimeout(3000);
     const rows = await p2.evaluate(() => [...document.querySelectorAll('.engine-list [data-action="select-engine"]')].map((b) => ({ eng: b.dataset.eng, text: b.innerText.replace(/\s+/g, ' ') })));
-    check('engine cards (Studio): the Qwen4 engine cards list PolyStrata first, then Strata, Basalt, with llama.cpp last', rows.map((r) => r.eng).join(',') === 'polystrata,strata,basalt,llama_cpp', JSON.stringify(rows.map((r) => r.eng)));
-    check('engine cards (Studio): the PolyStrata card is the selected first one, and the Basalt card is still listed with the converted-pack warning', /PolyStrata/i.test(rows[0]?.text || '') && /convert|converted|pack/i.test(rows[2]?.text || ''), `${(rows[0]?.text || '').slice(0, 120)} | ${(rows[2]?.text || '').slice(0, 160)}`);
-    await p2.locator('.engine-list').screenshot({ path: `${shots}/010-18-studio-engine-cards.png` });
+    check('engine cards (Engines): the Qwen4 engine cards list PolyStrata first, then Strata, Basalt, with llama.cpp last', rows.map((r) => r.eng).join(',') === 'polystrata,strata,basalt,llama_cpp', JSON.stringify(rows.map((r) => r.eng)));
+    check('engine cards (Engines): the PolyStrata card is the selected first one, and the Basalt card is still listed with the converted-pack warning', /PolyStrata/i.test(rows[0]?.text || '') && /convert|converted|pack/i.test(rows[2]?.text || ''), `${(rows[0]?.text || '').slice(0, 120)} | ${(rows[2]?.text || '').slice(0, 160)}`);
+    await p2.locator('.engine-list').screenshot({ path: `${shots}/010-18-engines-engine-cards.png` });
   }
 } catch (e) { check('engine card proof ran to the end', false, String(e).slice(0, 300)); try { await app2.page.screenshot({ path: `${shots}/010-engine-failed.png` }); } catch { /* ignore */ } }
 await app2.close();

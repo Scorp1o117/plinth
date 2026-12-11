@@ -1,0 +1,322 @@
+// Engines: the programs that run model files — install state, the engine chosen for the current model,
+// update notes, extra engine folders and found builds. Studio keeps only the running state; this page owns engine management.
+import { $, esc, ico, toast, bad, go, fmtGb, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, patchBar, patchText, confirmBig, appControlNotice } from '../util.js';
+import { S, selectedCard, setCurrent, instanceBusy, notify, refresh } from '../store.js';
+import { engUpdNote, smokeHtml } from '../engupd.js';
+import { foundTestView } from '../foundtest.js';
+import { api } from '../api.js';
+import { H, buildText } from '../hub.js';
+import { flip } from '../motion.js';
+import { t, th, ta, raw, msgText, hasKey } from '../i18n.js';
+
+const el = () => $('[data-view=engines]');
+
+/** The one-line summary under an engine's name; a note without one of these codes still reads, by its full note. */
+const ENGINE_SUMMARY = {
+  engine_note_llama: 'studio.engine_summary_llama',
+  engine_note_strata: 'studio.engine_summary_strata',
+  engine_note_polystrata: 'studio.engine_summary_polystrata',
+  engine_note_basalt: 'studio.engine_summary_basalt',
+};
+function engineSummary(e) {
+  const key = ENGINE_SUMMARY[e?.note?.code];
+  return key && hasKey(key) ? t(key) : msgText(e?.note);
+}
+
+/** The packages an install still has to fetch: the card's one plan line names only those, never the whole list. */
+const installPending = (e) => (e.install_parts || []).filter((p) => !p.present);
+function installPlanLine(e) {
+  const parts = installPending(e);
+  if (!parts.length) return '';
+  return th('studio.install_plan_line', { count: raw(parts.length), size: raw(fmtGb(parts.reduce((a, p) => a + (p.bytes || 0), 0) / 1e9)) });
+}
+/** Every package of the plan, which parts are here already and what the install note says: the disclosure shows this. */
+function installPackages(e) {
+  const parts = e.install_parts || [];
+  if (!parts.length) return '';
+  return `<p class="t-meta eng-plan-title">${t('studio.install_packages')}</p><ul class="items eng-plan">${parts.map((p) => `<li>${ico(p.present ? 'check' : 'download', true)}<span class="grow"><span class="t-item">${esc(p.label || p.name)}</span><span class="t-meta">${p.present ? t('studio.already_here') : fmtGb((p.bytes || 0) / 1e9)}</span></span></li>`).join('')}</ul>`;
+}
+
+/** A running install stays on the card (issue #70's in-place patch needs the bar and the message). */
+function installProgress(e) {
+  const et = S.engineTask, pct = et?.pct || 0;
+  return `<div class="eng-progress" role="status" aria-live="polite">
+    <div class="split t-meta"><span id="eng-msg-${e.id}">${esc(msgText(et.message) || t('studio.installing'))}</span><span class="tabular">${Math.round(pct * 100)}%</span></div>
+    <div class="bar" id="eng-bar-${e.id}" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('studio.install_progress')}"><i></i></div>
+    <div><button class="btn btn-ghost sm" type="button" data-action="eng-cancel">${t('studio.cancel')}</button></div>
+  </div>`;
+}
+function engineInstallError() {
+  const et = S.engineTask;
+  if (!et?.error) return '';
+  return `<div class="alert-row eng-install-error">${errorBlock({ ...et.error, step: 'engine-install' })}</div>`;
+}
+
+/** The native-pack half of the Basalt notice: a link once the pack is published, "being prepared" before that. */
+function nativePackMessage(np) {
+  if (!np || !np.known) return { code: 'basalt_native_pack_soon' };
+  return { code: 'basalt_native_pack_link', params: { repo: np.repo, file: np.file, size: np.size_bytes, sha256: np.sha256 } };
+}
+
+function engineRows() {
+  const cur = S.current, c = selectedCard(cur);
+  if (!(S.engines || []).length) return `<p class="t-meta">${t('common.reading')}</p>`;
+  const lock = instanceBusy();
+  const installing = S.engineTask?.state === 'running';
+  // The card the order put first is the one to try first; its summary is never folded away (it is every card's line).
+  const recommended = c ? c.engine_default || c.engines[0] : null;
+  return S.engines.map((e) => {
+    const id = e.id;
+    const sel = cur?.engine === id;
+    // Why this engine is here, and whether it is the last fallback (the shared order in plinth-engines: the card class and the model
+    // family decide, e.g. PolyStrata for a plain GGUF on an RTX 50 and Basalt for its native pack; llama.cpp is last).
+    const o = (c?.engine_order || []).find((x) => x.engine === id);
+    const compatible = !c || c.engines.includes(id);
+    // The free-RAM figure is a label, never a refusal (audit row 22): the row stays usable and the engine decides.
+    const unsup = e.support?.level === 'unsupported' || !compatible;
+    const why = e.support?.level === 'unsupported' ? (e.support.reasons?.[0] || t('studio.this_pc_cant_run_it')) : !compatible ? t('engines.not_for_this_model') : '';
+    const ramNote = e.ram ? th('studio.needs_about_gb_of_free', { need_gb: raw(e.ram.need_gb.toFixed(0)), GB: raw(e.ram.free_gb == null ? t('common.unknown') : `${e.ram.free_gb.toFixed(1)} GB`) }) : '';
+    // A GGUF on Basalt is converted first and runs slower than a native pack; a native .basalt pack is read as it is, no notice.
+    const gguf = id === 'basalt' && /\.gguf$/i.test(cur?.file || '');
+    const compat = gguf ? msgText({ code: 'basalt_gguf_compat' }) : '';
+    const native = gguf ? msgText(nativePackMessage(e.native_pack)) : '';
+    const busy = S.engineTask?.engine === id && installing;
+    const canInstall = !e.installed && id !== 'llama_cpp' && e.support?.level !== 'unsupported';
+    const plan = installPlanLine(e);
+    const detail = [
+      e.note ? `<p class="t-meta">${esc(msgText(e.note))}</p>` : '',
+      ramNote || e.ram_note ? `<p class="t-meta">${ramNote}${e.ram_note ? ` · ${esc(msgText(e.ram_note))}` : ''}</p>` : '',
+      why ? `<p class="t-meta">${th('studio.cant_be_used_now', { why: esc(why) })}</p>` : '',
+      o ? `<p class="t-meta"><b>${esc(t('studio.why_this_engine'))}</b> · ${esc(msgText(o.reason))}</p>` : '',
+      compat ? `<p class="t-meta">${esc(compat)} ${esc(native)}</p>` : '',
+      e.install_note ? `<p class="t-meta">${esc(e.install_note)}</p>` : '',
+      installPackages(e),
+    ].join('');
+    const cannotPick = lock || unsup || !cur;
+    return `<div class="row eng-card${sel ? ' sel' : ''}" data-eng="${id}">
+      <button class="eng-pick" type="button" role="radio" aria-checked="${sel}" data-action="select-engine" data-eng="${id}" ${cannotPick ? 'aria-disabled="true"' : ''}>
+        <span class="thumb th-${ENGINE_BADGE[id]}">${ico(ENGINE_ICON[id])}</span>
+        <span class="grow"><span class="t-item">${esc(e.name)}</span><span class="t-meta eng-sum">${esc(engineSummary(e))}</span></span>
+      </button>
+      <span class="eng-act">
+        <span class="eng-badges">
+          ${id === recommended && compatible && e.support?.level !== 'unsupported' ? `<span class="badge sand">${t('studio.engine_recommended')}</span>` : ''}
+          ${o?.fallback ? `<span class="badge mist">${t('studio.engine_fallback')}</span>` : ''}
+          ${!compatible ? `<span class="badge mist">${t('engines.not_for_this_model_short')}</span>` : ''}
+          <span class="badge ${e.support?.level === 'unsupported' ? 'rose' : e.installed ? 'sage' : 'mist'}">${ico(e.support?.level === 'unsupported' ? 'warning' : e.installed ? 'check' : 'download', true)}${e.support?.level === 'unsupported' ? t('studio.this_pc_cant_run_it') : e.installed ? t('studio.installed') : t('studio.not_installed')}</span>
+        </span>
+      </span>
+      ${busy ? '' : canInstall ? `<span class="eng-install">${plan ? `<span class="eng-plan-line">${plan}</span>` : ''}<button class="btn btn-outline sm" type="button" data-action="eng-install" data-eng="${id}" ${installing ? 'aria-disabled="true"' : ''}>${ico('download', true)}${t('studio.install')}</button></span>` : ''}
+      ${busy ? installProgress(e) : ''}
+      ${detail ? `<details class="eng-more" data-keep="eng-${id}"${H.open.has(`keep:eng-${id}`) ? ' open' : ''}><summary class="t-meta">${t('hub.details')}</summary><div class="eng-detail">${detail}</div></details>` : ''}
+    </div>`;
+  }).join('') + engineInstallError();
+}
+
+/** The found build's test, where its row is: the elapsed time and the steps while it runs, then the result. */
+let foundClock = null;
+function stopFoundClock() { if (foundClock) { clearInterval(foundClock); foundClock = null; } }
+function startFoundClock() {
+  stopFoundClock();
+  foundClock = setInterval(() => {
+    const f = S.foundUse;
+    if (!f || f.state !== 'running') { stopFoundClock(); return; }
+    patchText(document.getElementById('found-elapsed'), t('studio.found_elapsed', { s: raw(foundTestView(f).elapsed_s) }));
+  }, 1000);
+}
+const foundStep = (x) => `<span class="badge ${x.ok ? 'sage' : 'rose'} plain" data-step="${esc(x.name)}" data-ok="${!!x.ok}">${ico(x.ok ? 'check' : 'close', true)}${esc(t(`engupd.smoke.step.${x.name}`))}</span>`;
+function foundTestPanel(root) {
+  const f = S.foundUse;
+  if (!f || f.root !== root) return '';
+  const v = foundTestView(f);
+  if (v.state === 'running') {
+    const stage = v.stage === 'import' ? t('studio.found_stage_import') : t('studio.found_stage_test');
+    const steps = v.determinate ? `<div class="chips" id="found-steps">${v.steps.map(foundStep).join('')}</div>` : '';
+    const bar = v.determinate ? '' : `<div class="bar indet" role="progressbar" aria-label="${ta('studio.found_test_progress')}"><i></i></div>`;
+    return `<div class="notice" id="found-test" data-state="running" data-stage="${esc(v.stage)}" role="status" aria-live="polite">${ico('loader').replace('class="icon', 'class="icon spin')}<div class="grow"><p class="t-item">${esc(t('studio.found_test_running'))} · <span id="found-elapsed">${esc(t('studio.found_elapsed', { s: raw(v.elapsed_s) }))}</span></p><p class="t-meta">${esc(stage)}</p>${steps}${bar}<p class="t-meta">${esc(t('studio.found_test_note'))}</p></div></div>`;
+  }
+  if (v.state === 'passed') {
+    return `<div class="notice ok-note" id="found-test" data-state="passed" role="status">${ico('success')}<div class="grow"><p class="t-item">${esc(t('studio.found_passed'))}</p><p class="t-meta">${esc(t('studio.found_passed_note'))}</p>${smokeHtml(v.smoke)}</div></div>`;
+  }
+  const title = v.smoke?.passed ? t('studio.found_activate_failed') : t('studio.found_failed');
+  const why = v.error ? `<p class="t-meta">${esc(msgText(v.error))}</p>` : '';
+  return `<div class="notice caution" id="found-test" data-state="failed" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${esc(title)}</p>${why}${smokeHtml(v.smoke)}</div></div>`;
+}
+
+/** The engine folders: where Plinth looks for engines that are already on this PC, read-only, and the builds it found. */
+function engineFolders() {
+  const sc = S.engineScan || { folders: [], env: [] };
+  const seen = new Set(), found = [];
+  for (const e of S.engines || []) {
+    for (const f of e.found || []) {
+      const k = f.engine + '|' + f.root.toLowerCase();
+      if (!seen.has(k)) { seen.add(k); found.push(f); }
+    }
+  }
+  const busy = S.foundUse?.state === 'running';
+  // A folder with an engine-shaped executable that Plinth does not accept as a build is listed with the reason instead of being
+  // hidden (issue #124): there is nothing to use, and the sentence says what to fix.
+  const row = (f) => {
+    if (f.usable === false) {
+      const exe = f.exe ? `<span class="t-meta mono">${esc(f.exe)}</span>` : '';
+      return `<li>${ico(ENGINE_ICON[f.engine] || 'engine-llama', true)}<span class="grow"><span class="t-item">${esc(f.name)} <span class="badge mist">${t('studio.found_not_usable')}</span></span><span class="t-meta mono">${esc(f.root)}</span>${exe}<span class="t-meta">${esc(f.reason || '')}</span></span></li>`;
+    }
+    return `<li>${ico(ENGINE_ICON[f.engine] || 'engine-llama', true)}<span class="grow"><span class="t-item">${esc(f.name)} ${esc(f.version)} <span class="badge mist">${esc(f.backend)}</span>${f.linked ? `<span class="badge sage">${t('studio.in_your_library')}</span>` : ''}</span><span class="t-meta mono">${esc(f.root)} · ${fmtGb(f.size_bytes / 1e9)}</span>${foundTestPanel(f.root)}</span>${f.linked ? '' : `<button class="btn btn-outline sm" data-action="found-use" data-eng="${f.engine}" data-root="${esc(f.root)}" ${busy ? 'aria-disabled="true"' : ''}>${busy && S.foundUse.root === f.root ? t('studio.found_testing') : t('studio.use_this_build')}</button>`}</li>`;
+  };
+  const rows = found.map(row).join('');
+  return `<div class="eng-folders">
+    ${sc.folders?.length ? `<ul class="items">${sc.folders.map((p) => `<li>${ico('folder', true)}<span class="grow"><span class="t-item mono">${esc(p)}</span></span><button class="btn btn-ghost sm" data-action="scan-remove" data-path="${esc(p)}">${ico('close', true)}${t('studio.remove_engine_folder')}</button></li>`).join('')}</ul>` : `<p class="t-meta">${t('studio.no_engine_folders')}</p>`}
+    ${sc.env?.length ? `<p class="t-meta">${t('studio.engine_folders_env')} ${sc.env.map(esc).join(' · ')}</p>` : ''}
+    <div><button class="btn btn-outline sm" data-action="scan-add" ${instanceBusy() ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('studio.add_engine_folder')}</button></div>
+    <h3 class="t-item">${t('studio.found_on_this_pc')}</h3>
+    ${rows ? `<ul class="items eng-found">${rows}</ul>` : `<p class="t-meta">${t('studio.no_found_builds')}</p>`}
+  </div>`;
+}
+
+function currentHero() {
+  const i = S.instance, cur = S.current;
+  const id = i.state !== 'stopped' ? i.engine : cur?.engine;
+  const e = S.engines.find((x) => x.id === id);
+  if (!(S.engines || []).length) {
+    return `<section class="card" aria-labelledby="h-engcur"><header><h2 class="t-card" id="h-engcur">${t('engines.current_engine')}</h2></header><p class="t-meta">${t('common.reading')}</p></section>`;
+  }
+  if (!id || !e) {
+    return `<section class="card" aria-labelledby="h-engcur"><header><h2 class="t-card" id="h-engcur">${t('engines.current_engine')}</h2></header>
+      <div class="empty"><p class="t-item">${t('common.pick_a_model_first')}</p><p class="t-meta">${t('engines.no_model_note')}</p><div class="chips"><button class="btn btn-primary sm" data-action="choose-file">${ico('discover', true)}${t('common.choose_a_model')}</button></div></div>
+    </section>`;
+  }
+  const active = ['starting', 'running', 'stopping'].includes(i.state) && i.engine === id;
+  const failed = i.state === 'error' && i.engine === id;
+  const build = typeof e.build === 'string' ? e.build : buildText(e.build);
+  return `<section class="card" aria-labelledby="h-engcur"><header><h2 class="t-card" id="h-engcur">${t('engines.current_engine')}</h2><span class="badge ${active ? 'sage' : failed ? 'rose' : 'mist'}">${active ? t('engines.running_now') : failed ? t('engines.state_error') : t('engines.selected_for_model')}</span></header>
+    <div class="hl-row"><span class="thumb th-${ENGINE_BADGE[id]}">${ico(ENGINE_ICON[id])}</span><div class="grow"><p class="t-item">${esc(e.name)}</p><p class="t-meta">${esc(build || engineSummary(e))}</p></div></div>
+    <dl class="stat-grid">
+      <div class="stat"><span class="t-meta">${t('common.engine')}</span><b>${esc(e.name)}</b></div>
+      <div class="stat"><span class="t-meta">${t('common.build')}</span><b>${esc(build || t('common.unknown'))}</b></div>
+      <div class="stat"><span class="t-meta">${t('engines.status')}</span><b>${active || failed ? esc(t(`engines.state_${i.state}`)) : esc(e.installed ? t('studio.installed') : t('studio.not_installed'))}</b></div>
+    </dl>
+    <p class="t-meta pin-end">${t('engines.no_version_lock_note')}</p>
+  </section>`;
+}
+
+export function render() {
+  const paint = () => {
+    el().innerHTML = `
+    <div class="page-head">
+      <div><p class="t-eyebrow">${t('engines.eyebrow')}</p><h1 class="t-display" id="h-engines" tabindex="-1">${t('common.engines')}</h1></div>
+      <p class="t-meta">${t('engines.intro')}</p>
+    </div>
+    <div class="grid g-7-5 engines-grid">
+      <section class="card" aria-labelledby="h-englist">
+        <header><h2 class="t-card" id="h-englist">${t('engines.engine_objects')}</h2><span class="t-meta">${t('studio.only_one_instance_stays_loaded')}</span></header>
+        ${appControlNotice(S.settings)}
+        ${S.current ? '' : `<p class="t-meta">${t('engines.no_model_note')}</p>`}
+        <div class="engine-list" role="radiogroup" aria-label="${ta('common.engine')}">${engineRows()}</div>${engUpdNote()}
+        <p class="t-meta pin-end">${hint('engine')}</p>
+      </section>
+      ${currentHero()}
+      <section class="card span-all" aria-labelledby="h-engfolders">
+        <header><h2 class="t-card" id="h-engfolders">${t('studio.engine_folders')}</h2><span class="t-meta">${t('studio.engine_folders_note')}</span></header>
+        ${engineFolders()}
+      </section>
+    </div>`;
+  };
+  // While an engine installs or a found build is tested, a re-render must not FLIP the rows: the progress line above
+  // them changes height and FLIP would replay the overlap of issue #88. The reorder swoop is for quiet redraws.
+  if (S.engineTask?.state === 'running' || S.foundUse?.state === 'running') paint();
+  else flip(el(), '.engine-list .row', 'data-eng', paint);
+  applyVars(el());
+}
+
+/** Anything else that changed: an install tick patches itself, other notices redraw the page. */
+export function update(what) {
+  if (what === 'found') { render(); return; }
+  if (what === 'engine') {
+    const et = S.engineTask;
+    if (et?.state === 'running') {
+      const bar = document.getElementById(`eng-bar-${et.engine}`);
+      if (bar && patchBar(bar, et.pct)) {
+        patchText(document.getElementById(`eng-msg-${et.engine}`), msgText(et.message) || t('studio.installing'));
+        return;
+      }
+    }
+    render();
+    return;
+  }
+  if (what === 'engupd' || what === 'refresh' || what === 'current' || what === 'instance') render();
+}
+
+export const actions = {
+  'engupd-go-settings'() { go('settings'); },
+  async 'eng-install'(b) {
+    const id = b.dataset.eng, e = S.engines.find((x) => x.id === id);
+    try {
+      const plan = await api.engineInstallPlan(id);
+      let confirm = false;
+      if (plan.confirm?.required) {
+        if (!(await confirmBig(plan.confirm, { title: `${t('studio.install')} ${e?.name || id}`, intro: t('studio.this_step_has_a_lot') }))) return;
+        confirm = true;
+      }
+      S.engineTask = { engine: id, state: 'running', pct: 0, message: t('studio.starting_the_install') };
+      notify('engine');
+      await api.engineInstall(id, confirm);
+    } catch (err) { S.engineTask = null; notify('engine'); bad(b, err.message); }
+  },
+  async 'eng-cancel'() { if (S.engineTask?.task_id) await api.downloadCancel(S.engineTask.task_id).catch(() => {}); },
+  async 'scan-add'(b) {
+    try {
+      const path = await api.pickFolder();
+      if (!path) return;
+      const r = await api.engineScanAdd(path);
+      S.engineScan = { folders: r.folders || [], env: S.engineScan?.env || [] };
+      toast(t('studio.engine_folder_added'), 'engine');
+      render();
+      await refresh(['engines']);
+      render();
+    } catch (e) { bad(b, e.message); }
+  },
+  async 'scan-remove'(b) {
+    try {
+      const r = await api.engineScanRemove(b.dataset.path);
+      S.engineScan = { folders: r.folders || [], env: S.engineScan?.env || [] };
+      toast(t('studio.engine_folder_removed'), 'engine');
+      render();
+      await refresh(['engines']);
+      render();
+    } catch (e) { bad(b, e.message); }
+  },
+  async 'found-use'(b) {
+    if (S.foundUse?.state === 'running') return; // one test at a time; the buttons already say so
+    const root = b.dataset.root, eng = b.dataset.eng;
+    S.foundUse = { root, engine: eng, state: 'running', stage: 'import', started: Date.now(), steps: [] };
+    render();
+    startFoundClock();
+    let r;
+    try { r = await api.engineUseFound(eng, root); }
+    catch (e) {
+      stopFoundClock();
+      S.foundUse = { ...S.foundUse, state: 'done', ended: Date.now(), error: e.coded || e.message };
+      render();
+      bad(b, e.message);
+      return;
+    }
+    stopFoundClock();
+    S.foundUse = { ...S.foundUse, state: 'done', ended: Date.now(), result: r };
+    if (r.ok) toast(t('studio.found_added'), 'engine');
+    else toast(t('studio.found_failed'), 'error');
+    // The list has changed either way (linked on a pass, unchanged on a failure); a failed refresh must not lose the result.
+    try { await refresh(['engines']); } catch { /* the result above stays on screen */ }
+    render();
+  },
+  async 'select-engine'(btn) {
+    if (!S.current) return bad(btn, t('common.pick_a_model_first'));
+    if (instanceBusy()) return bad(btn, t('studio.stop_the_current_instance_first'));
+    const id = btn.dataset.eng, e = S.engines.find((x) => x.id === id);
+    if (e?.support?.level === 'unsupported') return bad(btn, e.support.reasons?.[0] || t('studio.this_pc_cant_run_this'));
+    const c = selectedCard(S.current);
+    if (c && !c.engines.includes(id)) return bad(btn, t('engines.not_for_this_model'));
+    await setCurrent({ ...S.current, engine: id });
+    toast(t('studio.selected', { id: ENGINE_NAME[id] }), 'engine-llama');
+    render();
+  },
+};

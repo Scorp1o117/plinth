@@ -60,7 +60,7 @@ try {
   await shot('family-library-zh-dark');
 
   // The models screen: recommended cards carry the marks (Qwen, Llama, Gemma, GPT-OSS...).
-  await page.evaluate(() => { location.hash = '#/models'; });
+  await page.evaluate(() => { location.hash = '#/models/find'; });
   await page.waitForTimeout(1800);
   await shot('family-models-zh-dark');
 

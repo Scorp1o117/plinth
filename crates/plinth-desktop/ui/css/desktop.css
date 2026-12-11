@@ -305,8 +305,8 @@ button.upd-badge:active { transform: scale(var(--motion-press-scale)); transitio
 .mon-model { flex: 1 1 var(--size-ring); min-width: var(--size-ring); max-width: calc(var(--size-ring) * 2); }
 .mon-sum { grid-template-columns: repeat(auto-fit, minmax(var(--size-ring), 1fr)); }
 .mon-num { min-height: 1em; }
-#m-live, #m-hist { display: grid; gap: var(--layout-card-gap); }
-#m-live[hidden], #m-hist[hidden] { display: none; }
+#m-live, #m-api, #m-benchtab, #m-logs, #m-hist, .monitor-logs { display: grid; gap: var(--layout-card-gap); }
+#m-live[hidden], #m-api[hidden], #m-benchtab[hidden], #m-logs[hidden] { display: none; }
 #m-load { margin-top: var(--space-4); }
 .bar.indet > i { animation: breathe var(--motion-pulse) var(--motion-ease-standard) infinite alternate; }
 
@@ -433,8 +433,9 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .imp-cands .t-item { overflow-wrap: anywhere; }
 .imp-cands .t-meta { font-variant-numeric: tabular-nums; }
 
-/* ---- Studio engine cards (screens/workspace.js): name, state and one summary line; the note, the reason it is in
+/* ---- Engines page cards (screens/engines.js): name, state and one summary line; the note, the reason it is in
    the order and the install packages are behind Details, and one card holds its own install button (0.1.8) ---- */
+.engines-grid { align-items: start; }
 .engine-list .eng-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-4) var(--space-12); padding: var(--space-8) var(--space-12); }
 .engine-list .eng-card .eng-pick { display: flex; align-items: center; gap: var(--space-12); min-width: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .engine-list .eng-card .eng-pick[aria-disabled="true"] { cursor: default; }

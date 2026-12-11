@@ -50,7 +50,7 @@ const inv = (c, r) => page.evaluate(([c2, r2]) => window.__TAURI_INTERNALS__.inv
 try {
   check('the fixture starts without a legacy migration', !existsSync(path.join(data, 'migration-progress.json')) && !existsSync(path.join(data, 'backup-0.3')));
   await page.waitForTimeout(3000);
-  await page.evaluate(() => { location.hash = '#/models'; });
+  await page.evaluate(() => { location.hash = '#/models/find'; });
   await page.waitForTimeout(1500);
   await page.locator('#imp-path').scrollIntoViewIfNeeded();
   await page.fill('#imp-path', models);
@@ -85,7 +85,7 @@ try {
   check('the split shards and the projector stay with their model', files.some((f) => f.includes('llama-00002-of-00002.gguf') && f.includes('mmproj-llama-F16.gguf')), JSON.stringify(files));
   await page.locator('#h-imp').locator('xpath=ancestor::section[1]').screenshot({ path: `${shots}/models-import-done-zh-dark.png` });
 
-  await page.evaluate(() => { location.hash = '#/assets'; });
+  await page.evaluate(() => { location.hash = '#/models/downloaded'; });
   await page.waitForTimeout(1200);
   await page.screenshot({ path: `${shots}/assets-two-models-zh-dark.png` });
   check('the library page lists the two imported models', (await page.locator('.lib-list li').count()) === 2);

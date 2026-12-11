@@ -78,12 +78,12 @@ try {
   check('the prepare page shows the RAM need, a re-check button, and the start button is off', /需要的空闲内存/.test(shown.text) && /约 12 GB/.test(shown.text) && shown.recheck && shown.disabled === 'true', `recheck=${shown.recheck} disabled=${shown.disabled}`);
   await page.screenshot({ path: `${shots}/ram-01-prepare-low.png` });
 
-  // 2. the engine rows in the workspace
-  await page.evaluate(() => { location.hash = '#/workspace'; });
+  // 2. the engine rows on the Engines page
+  await page.evaluate(() => { location.hash = '#/engines'; });
   await page.waitForTimeout(1500);
   const row = await page.evaluate(() => [...document.querySelectorAll('[data-action="select-engine"]')].map((b) => ({ eng: b.dataset.eng, text: b.innerText.replace(/\s+/g, ' '), disabled: b.getAttribute('aria-disabled') })).find((r) => r.eng === 'polystrata') || null);
   check('the PolyStrata row names the RAM need and is switched off', !!row && /需要约 12 GB 空闲内存/.test(row.text) && row.disabled === 'true', row ? row.text.slice(0, 160) : 'row not found');
-  await page.screenshot({ path: `${shots}/ram-02-workspace-low.png` });
+  await page.screenshot({ path: `${shots}/ram-02-engines-low.png` });
 
   // 3. starting is refused in plain words and nothing is loaded
   await inv('instance_start', { req: { repo: current.repo, file: current.file, engine: 'polystrata', preset: {} } }).catch((e) => say('start error', String(e)));

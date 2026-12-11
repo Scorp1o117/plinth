@@ -1,11 +1,12 @@
 import { TABS, TITLES, parse } from './routes.js';
-import { cancelClose, closeDlg, clearDialogMotion, reduceMotion, ms, px, num, curve } from './motion.js';
-export { closeDlg };
+import { cancelClose, closeDlg, clearDialogMotion, rememberDialogFocus, redrawKeepFocus, reduceMotion, ms, px, num, curve } from './motion.js';
+export { closeDlg, redrawKeepFocus };
 import { t, th, ta, lz, raw, msgText, msgParts, parseCoded, isEn, fmtNum as groupNum, fmtTime as fmtClock } from './i18n.js';
 // Small DOM helpers and formatters shared by every screen.
 export const $ = (s, r = document) => r.querySelector(s);
 export const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
 export const ico = (n, sm) => `<svg class="icon${sm ? ' sm' : ''}" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#i-${n}"/></svg>`;
 
 export const gb = (n, d = 1) => (n >= 100 ? n.toFixed(0) : n.toFixed(d));
@@ -158,7 +159,11 @@ export function errParts(e) {
 /** Plain-words error block: what happened, why, and the button for the next step. */
 export function errorBlock(e, actions = {}) {
   const { what, why } = errParts(e);
-  const next = (e.next || []).map((n, i) => `<button class="btn ${i === 0 ? 'btn-primary' : 'btn-outline'} sm" data-action="${esc(actions[n.action] || n.action)}">${esc(n.key ? t(n.key) : n.label)}</button>`).join('');
+  const next = (e.next || []).map((n, i) => {
+    const canonical = String(n.action || '').replaceAll('_', '-');
+    const action = actions[n.action] || actions[canonical] || canonical;
+    return `<button class="btn ${i === 0 ? 'btn-primary' : 'btn-outline'} sm" data-action="${esc(action)}">${esc(n.key ? t(n.key) : n.label)}</button>`;
+  }).join('');
   // Every error can be reported in one click: the issue page opens pre-filled (see screens/feedback.js).
   const code = e.code ? JSON.stringify({ code: e.code, params: e.params || {} }) : '';
   const report = e.noReport ? '' : `<button class="btn btn-ghost sm" data-action="report-issue" data-what="${esc(what)}" data-why="${esc(why)}" data-code="${esc(code)}" data-step="${esc(e.step || '')}">${ico('feedback', true)}${t('common.report_this_problem')}</button>`;
@@ -174,6 +179,7 @@ export function openDlg(el) {
   // A dialog still travelling away from a close that is being superseded: cancel that dismissal first, so its
   // deadline cannot close the dialog again underneath the reopen (issue #78).
   cancelClose(el);
+  if (!el.open) rememberDialogFocus(el);
   if (el.open) {
     // Already open: the caller has just refilled it, so it only needs its resting visibility back — a
     // superseded exit or a held entrance animation may be keeping it at opacity 0 (issue #104).
