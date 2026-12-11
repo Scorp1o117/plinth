@@ -29,8 +29,10 @@ Nothing is written or deleted: `plinth cache clean --confirm` deletes exactly wh
     Scan(PlanArgs),
     /// Delete exactly what `cache scan` lists. Without --confirm nothing is deleted (exit 2).
     #[command(after_long_help = "Example:\n  plinth cache clean --confirm --json\n\
-The newest --keep run folders, anything an instance record says is running, a file another program has open, `.part`\n\
-files and quarantine/ are never deleted. Run `plinth cache scan` first to see the list.")]
+The newest --keep run folders, a run an instance record says is running, `.part` files and quarantine/ are never\n\
+deleted. On Windows a file another program has open is never deleted either (an install unpacking its archive, a live\n\
+run's log); on Linux and elsewhere that check cannot answer, so a run is protected by its instance record and by the\n\
+newest --keep rule alone. Run `plinth cache scan` first to see the list.")]
     Clean(CleanArgs),
 }
 

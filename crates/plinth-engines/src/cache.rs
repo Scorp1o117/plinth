@@ -6,16 +6,22 @@
 //!
 //! * a `.part` or `.part.json` file, or anything under `downloads/quarantine/` — an unfinished download is named by
 //!   [`plinth_runtime::library::partial_names`] and is only ever reported, never deleted;
-//! * a file another program has open ([`crate::mtp::open_by_another_program`]): a download is written to its `.part`
-//!   file and only renamed to the archive's own name when it is complete and verified, so a listed archive is one
-//!   nobody is fetching; while an install unpacks one it holds it open, and that is exactly what is skipped. (Between
-//!   that rename and the first read a few milliseconds are unguarded on every platform: an install caught there fails
-//!   at its unpack and its retry fetches the file again, and nothing is ever unpacked from a half-written archive.)
 //! * a run folder an instance record says is `running`, `starting` or `stopping` (a gateway that died without writing
-//!   `stopped` leaves the folder kept, which is the safe way to be wrong), or one whose `stdout.log`/`stderr.log`
-//!   another program still holds open — the engine of a live run writes to them for its whole life;
+//!   `stopped` leaves the folder kept, which is the safe way to be wrong);
 //! * the newest `keep` run folders, whatever else is true of them. `keep` is at least 1, so the newest run is never
 //!   listed.
+//!
+//! **The open-handle guard is Windows-only.** [`crate::mtp::open_by_another_program`] refuses a path another program has
+//! open, and only Windows can answer that question — the same platform limit [`crate::job::process_alive`] has. There it
+//! also keeps a run folder whose `stdout.log`/`stderr.log` an engine still writes to, and an installer archive an install
+//! is unpacking (a download itself is written to its `.part` file and only renamed when it is complete and verified, so a
+//! listed archive is one nobody is fetching). On Linux and elsewhere that check answers "not open":
+//!
+//! * a run is protected by the instance record above and by the newest-`keep` rule alone, so a run no record names can be
+//!   listed; the newest `--keep` guard still covers the run that started last;
+//! * an installer archive an install is using is not recognised either. Its retry fetches a missing archive again, which
+//!   is what lets such an install fail once instead of reading a half-written file;
+//! * between a download's rename and its first read, a few milliseconds are unguarded on every platform.
 //!
 //! Nothing here duplicates the desktop's cache page: that one deletes unreferenced store blobs and unfinished derived
 //! folders, and this one does not touch `store/` or `derived/` at all.

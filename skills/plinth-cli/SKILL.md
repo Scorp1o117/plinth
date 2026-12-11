@@ -51,6 +51,12 @@ alone does not close the app and says so. With no `--library` and no `PLINTH_LIB
     plinth cache scan --json                                      # leftovers a cleanup could delete; writes nothing
     plinth cache clean --confirm --json                           # deletes exactly the listed archives and old run folders
 
+`cache clean` never deletes `.part` files, `quarantine/`, a run an instance record says is running or the newest `--keep`
+runs. On Windows it also never deletes a file another program has open (an install unpacking its archive, a live run's
+log); that open-handle check is Windows-only, so on Linux a run is protected by its instance record and by the newest
+`--keep` rule alone, and an installer archive an install is using is not recognised (that install's retry fetches it
+again).
+
 `plinth quickstart OWNER/REPO --dry-run --json` shows what a one-shot probe, download, run and chat would write.
 
 ## Changed shapes

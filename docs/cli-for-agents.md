@@ -200,8 +200,8 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `hub probe REPO` | the probe report (`schema` 2) | nothing (or the `--out` file, KBs) | seconds | reads headers only |
 | `hub catalog` | `{out,entries,listed,failed,coverage,failures,...}` | `catalog.json` (about 300 KB) | minutes | reads headers only |
 | `hub starters CATALOG` | `{picks,notes}` | nothing | no | |
-| `cache scan [--keep N]` | `{library,keep,scan,writes_nothing,deletable_bytes,archives{count,bytes,items},runs{count,bytes,items},runs_in_use,unfinished_downloads}` | nothing | no | read-only: the installer archives an engine install or update left in `downloads/`, and the `runs/*` folders older than the newest `--keep` (default 20, the newest run is always kept). `unfinished_downloads` names the `*.part` files, which are never listed |
-| `cache clean [--keep N] --confirm` | `{deleted{archives,archive_bytes,runs,run_bytes},freed_bytes,failed}` | deletes the paths `cache scan` listed | no | without `--confirm` nothing is deleted (exit 2, `cache_needs_confirm`). Never a `.part`/`.part.json` file, never `quarantine/`, never a file another program has open (an install unpacking its archive, a live run's log), never a run an instance record says is `running`/`starting`/`stopping`, never the newest `--keep` runs. Exit 1 when a path could not be deleted (`failed` names it) |
+| `cache scan [--keep N]` | `{library,keep,scan,writes_nothing,deletable_bytes,archives{count,bytes,items},runs{count,bytes,items},runs_in_use,unfinished_downloads}` | nothing | no | read-only: the installer archives an engine install or update left in `downloads/`, and the `runs/*` folders older than the newest `--keep` (default 20, the newest run is always kept). `unfinished_downloads` names the `*.part` files, which are never listed. On Windows a file another program has open is not listed either (an install unpacking its archive, a live run's log); that check cannot answer on Linux, where only an instance record and the newest `--keep` runs protect a run |
+| `cache clean [--keep N] --confirm` | `{deleted{archives,archive_bytes,runs,run_bytes},freed_bytes,failed}` | deletes the paths `cache scan` listed | no | without `--confirm` nothing is deleted (exit 2, `cache_needs_confirm`). Never a `.part`/`.part.json` file, never `quarantine/`, never a run an instance record says is `running`/`starting`/`stopping`, never the newest `--keep` runs. On Windows not a file another program has open either; the open-handle check is Windows-only (`open_by_another_program`, the same limit as `process_alive`), so on Linux a run is protected by its instance record and by the newest `--keep` rule alone, and an installer archive an install is using is not recognised (its retry fetches the file again). Exit 1 when a path could not be deleted (`failed` names it) |
 
 ## Leftovers a cleanup may delete (0.1.9)
 
@@ -211,9 +211,12 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 
 A scan lists the installer archives in `<library>/downloads/` that nothing is using and the `runs/<stamp>-<engine>`
 folders older than the newest `--keep`. `clean` deletes exactly that list: an unfinished download (`*.part`),
-`quarantine/`, a file another program has open and a run an instance record says is running are never touched, and the
-newest run folders always stay. The app's Settings, Storage page keeps its own cleanup of store blobs and unfinished
-derived folders; neither is touched here.
+`quarantine/`, a run an instance record says is running and the newest `--keep` run folders are never touched, and on
+Windows neither is a file another program has open (an install unpacking its archive, a live run's log).
+**That open-handle check is Windows-only**, the same platform limit `process_alive` has: on Linux a run is protected by
+its instance record and by the newest `--keep` rule alone, so a run no record names can be listed, and an installer
+archive an install is using is not recognised (that install's retry fetches the file again). The app's Settings, Storage
+page keeps its own cleanup of store blobs and unfinished derived folders; neither is touched here.
 
 ## Recipes
 
