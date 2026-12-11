@@ -7,8 +7,9 @@
 //! registry's own runner. A gateway without a launcher answers those routes as "not available in
 //! this mode", and a gateway without a registry is 0.1.7 exactly.
 //!
-//! [`attach`] is the wiring itself: the store from the library, the 0.1.x migration run eagerly
-//! (once, before the first request), the registry, and both handed to the gateway.
+//! [`attach`] is the wiring itself: the library's gateway lock (one gateway per library, section 8), the
+//! store from the library, the 0.1.x migration run eagerly (once, before the first request), the registry,
+//! and all of it handed to the gateway.
 
 use std::future::Future;
 use std::path::Path;
@@ -19,6 +20,7 @@ use std::time::Duration;
 use crate::contract::{Engine, Prepared};
 use crate::gateway::Gateway;
 use crate::hardware::HardwareFacts;
+use crate::instances::gateway_lock::{self, GatewayLock};
 use crate::instances::migrate::migrate_default;
 use crate::instances::registry::{InstanceRegistry, InstanceStart};
 use crate::instances::{Instance, InstanceStore, MigrationOutcome};
@@ -72,31 +74,50 @@ pub trait InstanceLauncher: Send + Sync {
     fn prepare<'a>(&'a self, definition: &'a Instance) -> LaunchFut<'a, Result<InstanceLaunch, ManageError>>;
 }
 
-/// What [`attach`] handed over: the store it opened, the registry the gateway now serves, and what
-/// the eager migration did (section 6.3: nothing to migrate is a normal outcome, and it is reported
-/// here rather than swallowed).
+/// What [`attach`] handed over: the store it opened, the registry the gateway now serves, what the eager
+/// migration did (section 6.3: nothing to migrate is a normal outcome, and it is reported here rather
+/// than swallowed), and the library's gateway lock (section 8).
 pub struct AttachedInstances {
     pub store: InstanceStore,
     pub registry: InstanceRegistry,
     pub migration: Result<MigrationOutcome, ManageError>,
+    /// The library's gateway lock, held for as long as this value lives: **the host keeps it for the whole
+    /// time its gateway serves**, and dropping it (a clean stop) is what releases the library for the next
+    /// gateway. A second host that asks for the same library is refused with `gateway_locked` (409).
+    pub lock: GatewayLock,
 }
 
-/// Builds the instance store from `library`, runs the 0.1.x migration **eagerly**, builds the
-/// registry and hands it — with `launcher` — to `gateway` (sections 2.3, 4.6, 6.3).
+/// Builds the instance store from `library`, takes the library's gateway lock (section 8), runs the 0.1.x
+/// migration **eagerly**, builds the registry and hands it — with `launcher` — to `gateway` (sections 2.3,
+/// 4.6, 6.3).
+///
+/// The lock comes first, before the migration writes anything: while a process is this library's gateway,
+/// definitions are written only through it. `Err` is the refusal — another process is already the
+/// gateway for this library, on this port or on another one — and then nothing was migrated, no engine
+/// was started and no route was published.
 ///
 /// The migration runs once, here, before the first request: `default` is written only when no
 /// instance exists yet, the 0.1.x files are copied into `instances/backup-<stamp>/` first, and a
 /// second start writes nothing. Its failure never keeps the gateway from serving: a library with no
 /// instances answers `503 no_model_running` exactly as 0.1.7 did, so the error is returned to the
 /// caller (the CLI prints it) instead of being fatal.
-pub fn attach(gateway: &Gateway, library: &Library, launcher: Arc<dyn InstanceLauncher>, data_dir: Option<&Path>, no_hash: bool) -> AttachedInstances {
+pub fn attach(
+    gateway: &Gateway,
+    library: &Library,
+    launcher: Arc<dyn InstanceLauncher>,
+    data_dir: Option<&Path>,
+    no_hash: bool,
+) -> Result<AttachedInstances, ManageError> {
+    // Section 8, first: one gateway per library, even when two processes would listen on two ports. The
+    // lock, not the port and not the file's text, is the proof.
+    let lock = gateway_lock::try_acquire(library, gateway.addr().port())?;
     let migration = migrate_default(library, data_dir, no_hash);
     let store = InstanceStore::new(library);
     let registry = InstanceRegistry::new(store.clone(), Arc::new(PortRegistry::new()));
     gateway.set_launcher(Some(launcher));
     gateway.set_registry(Some(registry.clone()));
     gateway.set_auto_load(gateway_auto_load(data_dir, library));
-    AttachedInstances { store, registry, migration }
+    Ok(AttachedInstances { store, registry, migration, lock })
 }
 
 /// Who may start an instance from a request here, and how long that request waits (sections 5.3

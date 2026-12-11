@@ -964,6 +964,7 @@
   "msg.firewall_run_failed": "没能运行 netsh：{detail}",
   "msg.gateway_failed.what": "统一接口没能打开",
   "msg.gateway_failed.why": "{detail}",
+  "msg.gateway_locked": "另一个 Plinth 进程（pid {pid}）已经是这个模型库的网关，端口 {gateway_port}；本进程没有再启动第二个网关，请改用正在运行的那个（`plinth instance …` 系列命令就是这么做的）",
   "msg.gateway_not_open": "统一接口没有打开，这个功能暂时用不了",
   "msg.gateway_open_failed.what": "统一接口没有打开，不能启动模型",
   "msg.gateway_open_failed.why": "统一接口没能打开：{detail}。到“设置”里换一个端口，重启 Plinth 后再试",

@@ -108,6 +108,14 @@ jobs:
       - name: Multi-backend gateway integration test (fake engines, no GPU or model)
         run: cargo test -p plinth-engines --test gateway_instances
 
+      # One gateway per library (0.1.9 slice 7, docs/instances-v1.md section 8): the library-level
+      # `.gateway.lock` on its own — a second gateway on another port refused with `gateway_locked`,
+      # the holder's pid and port readable while the lock is held, a stale text from a crash
+      # reclaimed at once (never by guessing a pid alive), a clean release, and the store's own
+      # writes unaffected. One process, two handles of one file: no engine, no GPU, no model.
+      - name: Library gateway lock test (no engine, no GPU or model)
+        run: cargo test -p plinth-engines --test instances_gateway_lock
+
       # A check, not a build: it makes sure the desktop crate still compiles against the library
       # crates (a dependency bump or an API change in them can break it without breaking their tests).
       - name: Check that plinth-desktop compiles

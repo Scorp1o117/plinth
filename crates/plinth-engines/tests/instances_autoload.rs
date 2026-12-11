@@ -117,6 +117,8 @@ struct Rig {
     base: String,
     reg: InstanceRegistry,
     gw: Arc<Gateway>,
+    /// The library's gateway lock, held for as long as this rig's gateway serves it (section 8).
+    _lock: plinth_engines::instances::GatewayLock,
     _dir: tempfile::TempDir,
 }
 
@@ -142,10 +144,11 @@ async fn rig(defs: &[Instance], health: FakeHealth, settings: Option<Value>) -> 
         .await
         .unwrap();
     let gw = Arc::new(gw);
-    let attached = attach(&gw, &lib, Arc::new(FakeLauncher { dir: dir.path().to_path_buf(), health }), Some(&data), true);
+    let attached = attach(&gw, &lib, Arc::new(FakeLauncher { dir: dir.path().to_path_buf(), health }), Some(&data), true)
+        .expect("the library is not served by another gateway");
     assert!(matches!(&attached.migration, Ok(m) if !m.created()), "a library with no models migrates nothing");
     let base = format!("http://{}", gw.addr());
-    Rig { base, reg: attached.registry, gw, _dir: dir }
+    Rig { base, reg: attached.registry, gw, _lock: attached.lock, _dir: dir }
 }
 
 fn client() -> reqwest::Client {

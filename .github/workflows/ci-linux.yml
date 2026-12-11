@@ -94,6 +94,13 @@ jobs:
       - name: Multi-backend gateway integration test (fake engines, no GPU or model, Linux)
         run: cargo test -p plinth-engines --test gateway_instances
 
+      # One gateway per library on Linux (0.1.9 slice 7, docs/instances-v1.md section 8): the
+      # library-level `.gateway.lock` with `flock` in place of `LockFileEx` — a second gateway on
+      # another port refused, a stale text from a crash reclaimed at once, a clean release, and the
+      # store's own writes unaffected. One process, two handles of one file: no engine, no model.
+      - name: Library gateway lock test (no engine, no GPU or model, Linux)
+        run: cargo test -p plinth-engines --test instances_gateway_lock
+
   ui-tests:
     name: UI tests (node, Linux)
     runs-on: ubuntu-latest

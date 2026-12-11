@@ -81,11 +81,13 @@ use crate::library::{utc_iso, Library};
 use crate::manage::ManageError;
 use crate::types::{Backend, EngineId, PresetId};
 
+pub mod gateway_lock;
 pub mod launch;
 pub mod migrate;
 pub mod model;
 pub mod registry;
 
+pub use gateway_lock::{GatewayHolder, GatewayLock};
 pub use launch::{attach, gateway_auto_load, AttachedInstances, InstanceLaunch, InstanceLauncher, LaunchFut};
 pub use migrate::{migrate_default, MigrationOutcome};
 pub use model::{resolve as resolve_model_identity, IdentitySource, ModelIdentity};
@@ -101,7 +103,9 @@ pub type StoreResult<T> = std::result::Result<T, ManageError>;
 pub const SCHEMA: u32 = 1;
 
 pub const INSTANCES_DIR: &str = "instances";
+/// The write lock of section 1.4: held for one read-modify-write, never for the gateway's lifetime.
 pub const LOCK_FILE: &str = ".lock";
+/// The library's gateway lock of section 8: held by the one process that is this library's gateway.
 pub const GATEWAY_LOCK_FILE: &str = ".gateway.lock";
 pub const MIGRATION_BACKUP_PREFIX: &str = "backup-";
 
