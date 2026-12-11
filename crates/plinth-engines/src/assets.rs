@@ -1,10 +1,12 @@
 //! The pinned files Plinth downloads to install Strata, PolyStrata and Basalt, and where they come
 //! from. Every asset has an exact size and SHA-256; nothing is accepted on a name alone.
 //!
-//! URL order follows the prototype installer: for files on `github.com` a mirror
-//! (`https://gh-proxy.com/<official url>`) is tried first and the official URL last. NVIDIA and
-//! `codeload` / `raw.githubusercontent.com` files have no mirror. A mirror that serves different
-//! bytes fails the SHA-256 check and the download is retried once from the official URL.
+//! URL order comes from [`crate::mirrors::EngineMirrors`]: every configured mirror first (the
+//! shipped default is `https://gh-proxy.com`, the one `settings.json` carries), then the official
+//! URL last. Every host an asset comes from takes part — `github.com`, `codeload.github.com`,
+//! `raw.githubusercontent.com` and `developer.download.nvidia.com` — because a mainland network
+//! reaches none of them without one. A mirror is only a byte carrier: bytes that do not match the
+//! pinned size and SHA-256 are thrown away and the next URL is tried.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -12,7 +14,8 @@ use std::time::Duration;
 use plinth_runtime::download::remote::{head_url, HeadInfo, HttpConfig};
 use serde::Serialize;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
+use crate::mirrors::EngineMirrors;
 use crate::platform::HostPlatform;
 use crate::types::Backend;
 
@@ -26,21 +29,10 @@ pub struct Asset {
     pub sha256: &'static str,
 }
 
-const MIRROR_PREFIX: &str = "https://gh-proxy.com/";
-
 impl Asset {
-    /// URLs in the order they are tried. The mirror is left out when `PLINTH_NO_MIRROR` is set.
-    pub fn urls(&self) -> Vec<String> {
-        self.urls_with(std::env::var_os("PLINTH_NO_MIRROR").is_none())
-    }
-
-    pub fn urls_with(&self, mirror: bool) -> Vec<String> {
-        let mut v = Vec::new();
-        if mirror && self.url.starts_with("https://github.com/") {
-            v.push(format!("{MIRROR_PREFIX}{}", self.url));
-        }
-        v.push(self.url.to_string());
-        v
+    /// The URLs in the order they are tried: every mirror of `mirrors`, the official URL last.
+    pub fn urls(&self, mirrors: &EngineMirrors) -> Vec<String> {
+        mirrors.candidates(self.url)
     }
 }
 
@@ -393,7 +385,12 @@ pub const BASALT_EXE_SHA256: &str = "0604d8dcfee097aaad5fb2ec50314d21fec29ab12cf
 #[derive(Debug, Clone, Serialize)]
 pub struct UrlCheck {
     pub url: String,
-    pub head: HeadInfo,
+    /// The source as a person reads it in a message (`gh-proxy.com (github.com)`).
+    pub source: String,
+    /// Why this URL did not answer at all, when it did not.
+    pub error: Option<String>,
+    /// The server's answer; `None` when the request itself failed (see `error`).
+    pub head: Option<HeadInfo>,
     /// The server's size equals the pinned size.
     pub size_ok: bool,
     /// The server answered but does not state a size (GitHub source archives are generated and
@@ -412,6 +409,26 @@ impl AssetCheck {
     pub fn reachable(&self) -> bool {
         self.urls.iter().any(|u| u.size_ok || u.size_unknown)
     }
+
+    /// One sentence naming every source that failed and why; `None` when something answered.
+    /// This is what a person gets instead of "cannot verify": which mirror was asked, and what it
+    /// said.
+    pub fn problem(&self) -> Option<String> {
+        if self.reachable() {
+            return None;
+        }
+        let reasons: Vec<String> = self
+            .urls
+            .iter()
+            .map(|u| match (&u.error, u.head.as_ref().map(|h| h.status)) {
+                (Some(e), _) => format!("{} did not answer ({e})", u.source),
+                (None, Some(status)) if u.size_unknown => format!("{} answered HTTP {status}", u.source),
+                (None, Some(status)) => format!("{} answered HTTP {status} with {} bytes, not the pinned {}", u.source, u.head.as_ref().and_then(|h| h.size).map(|s| s.to_string()).unwrap_or_else(|| "no".into()), self.asset.size),
+                (None, None) => format!("{} did not answer", u.source),
+            })
+            .collect();
+        Some(format!("{} ({} bytes) could not be fetched from any source: {}.", self.asset.name, self.asset.size, reasons.join("; ")))
+    }
 }
 
 fn check_runtime() -> &'static tokio::runtime::Runtime {
@@ -421,18 +438,24 @@ fn check_runtime() -> &'static tokio::runtime::Runtime {
 
 /// Asks every URL of every asset for its size (HEAD, or a one-byte range request) and compares it
 /// with the pin. Downloads nothing. Blocking.
-pub fn check_assets(assets: &[Asset], mirror: bool) -> Result<Vec<AssetCheck>> {
-    let cfg = HttpConfig { connect_timeout: Duration::from_secs(10), ..HttpConfig::default() };
+///
+/// A source that does not answer is recorded, with its reason, and the walk goes on: one dead
+/// mirror must not end the check of the others.
+pub fn check_assets(assets: &[Asset], mirrors: &EngineMirrors) -> Result<Vec<AssetCheck>> {
+    let cfg = HttpConfig { connect_timeout: Duration::from_secs(10), read_timeout: crate::mirrors::SOURCE_READ_TIMEOUT, ..HttpConfig::default() };
     let mut out = Vec::new();
     for a in assets {
         let mut urls = Vec::new();
-        for u in a.urls_with(mirror) {
-            let head = check_runtime()
-                .block_on(head_url(&cfg, &u))
-                .map_err(|e| Error::Download { url: u.clone(), reason: e.to_string() })?;
-            let size_ok = head.size == Some(a.size);
-            let size_unknown = head.size.is_none() && (200..300).contains(&head.status);
-            urls.push(UrlCheck { url: u, head, size_ok, size_unknown });
+        for u in a.urls(mirrors) {
+            let source = crate::mirrors::source_label(&u);
+            match check_runtime().block_on(head_url(&cfg, &u)) {
+                Ok(head) => {
+                    let size_ok = head.size == Some(a.size);
+                    let size_unknown = head.size.is_none() && (200..300).contains(&head.status);
+                    urls.push(UrlCheck { url: u, source, error: None, head: Some(head), size_ok, size_unknown });
+                }
+                Err(e) => urls.push(UrlCheck { url: u, source, error: Some(e.to_string()), head: None, size_ok: false, size_unknown: false }),
+            }
         }
         out.push(AssetCheck { asset: *a, urls });
     }
@@ -467,16 +490,53 @@ mod tests {
         assert_eq!(basalt_release_asset().name.contains("linux").eq(&cfg!(target_os = "linux")), true);
     }
 
+    /// Every pinned asset of every engine takes the mirror first, whatever host it comes from: a mainland network
+    /// reaches none of `github.com`, `codeload.github.com`, `raw.githubusercontent.com` or NVIDIA without one.
     #[test]
-    fn github_files_get_a_mirror_first_and_others_do_not() {
-        let u = STRATA_CONTROL.urls_with(true);
-        assert_eq!(u.len(), 2);
-        assert!(u[0].starts_with("https://gh-proxy.com/https://github.com/Niko1221/Strata/releases/download/"));
-        assert_eq!(u[1], STRATA_CONTROL.url);
-        assert_eq!(STRATA_CONTROL.urls_with(false), vec![STRATA_CONTROL.url.to_string()]);
-        for a in [CUDART_13_0, CUBLAS_13_3, POLY_CONTROL, BASALT_SOURCE, BASALT_SOURCE_071, STRATA_MAKE_PROFILE] {
-            assert_eq!(a.urls_with(true), vec![a.url.to_string()], "{}", a.name);
+    fn every_pinned_asset_takes_the_mirror_first_whatever_its_host() {
+        let m = EngineMirrors::defaults();
+        let all = [
+            STRATA_ENGINE_CUDA13,
+            STRATA_ENGINE_LINUX_CUDA13,
+            STRATA_CONTROL,
+            STRATA_MAKE_PROFILE,
+            POLY_ENGINE,
+            POLY_CONTROL,
+            CUDART_13_0,
+            CUBLAS_13_3,
+            BASALT_SOURCE,
+            BASALT_SOURCE_071,
+        ];
+        for a in all {
+            let u = a.urls(&m);
+            assert_eq!(u.len(), 2, "{}", a.name);
+            assert_eq!(u[0], format!("https://gh-proxy.com/{}", a.url), "{}", a.name);
+            assert_eq!(u[1], a.url, "{}", a.name);
+            // and with no mirror, the official address alone
+            assert_eq!(a.urls(&EngineMirrors::none()), vec![a.url.to_string()], "{}", a.name);
         }
+        // two mirrors, in the order the person set them, the official address last
+        let two = EngineMirrors::new(["https://m1.example", "https://m2.example"]);
+        let u = BASALT_RELEASE.urls(&two);
+        assert_eq!(u, vec![format!("https://m1.example/{}", BASALT_RELEASE.url), format!("https://m2.example/{}", BASALT_RELEASE.url), BASALT_RELEASE.url.to_string()]);
+    }
+
+    #[test]
+    fn a_missing_source_is_reported_with_its_name_and_reason() {
+        let check = AssetCheck {
+            asset: POLY_CONTROL,
+            urls: vec![UrlCheck {
+                url: format!("https://gh-proxy.com/{}", POLY_CONTROL.url),
+                source: "gh-proxy.com (codeload.github.com)".into(),
+                error: Some("the connection was closed".into()),
+                head: None,
+                size_ok: false,
+                size_unknown: false,
+            }],
+        };
+        let p = check.problem().unwrap();
+        assert!(p.contains("gh-proxy.com (codeload.github.com)") && p.contains("did not answer"), "{p}");
+        assert!(!p.contains("cannot verify"), "{p}");
     }
 
     #[test]

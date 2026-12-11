@@ -1,0 +1,109 @@
+{
+  "schema": 1,
+  "sequence": 7,
+  "generated_at": "2026-02-01T00:00:00Z",
+  "expires_at": "2099-01-01T00:00:00Z",
+  "next_keys": [],
+  "engines": {
+    "llama_cpp": {
+      "versions": [
+        {
+          "version": "b12971",
+          "release": "v1.1.1",
+          "assets": [
+            {
+              "name": "llama-b12971-bin-win-cpu-x64.zip",
+              "size": 25598807,
+              "sha256": "d9daaf3bbfdcc69f6dfe10ec47f7eb25b5f525d72e12e365f0dcc82dd71ec832"
+            },
+            {
+              "name": "llama-b12971-bin-win-cuda-13.5-x64.zip",
+              "size": 234761050,
+              "sha256": "b206d114385cfbf14ed059cae5a8c40e861dc20f4000ff5e17c70364f65513b9"
+            },
+            {
+              "name": "cudart-llama-bin-win-cuda-13.5-x64.zip",
+              "size": 426314199,
+              "sha256": "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba"
+            },
+            {
+              "name": "llama-b12971-bin-ubuntu-cuda-12.8-x64.tar.gz",
+              "size": 229752950,
+              "sha256": "52d82ecaae1a12e834ed4f409d9017acfc99b7dd00e12da8798425bcca79a20f"
+            },
+            {
+              "name": "cudart-llama-b12971-bin-ubuntu-cuda-12.8-x64.tar.gz",
+              "size": 594379393,
+              "sha256": "ddcbe3667ccd92f1d518d4d67d6d5247e5dc5342c0df260bad10db5bd0abe238"
+            },
+            {
+              "name": "llama-b12971-bin-ubuntu-cuda-13.5-x64.tar.gz",
+              "size": 233663783,
+              "sha256": "567516668d98a7d4bc2590d1df0be4cc795414ffebabdb7e88bf5c59d7e89e1a"
+            },
+            {
+              "name": "cudart-llama-b12971-bin-ubuntu-cuda-13.5-x64.tar.gz",
+              "size": 444080248,
+              "sha256": "92400f2da22e8cb60f02f1ab6dfdb4ad3915e73832e5ec10eb370297934ad9bb"
+            },
+            {
+              "name": "llama-b12971-bin-ubuntu-x64.tar.gz",
+              "size": 23770820,
+              "sha256": "2a0c28bcf11fcd21335c6eac7d079e9072e40ca47e05bd67d7908cec28bdc1ab"
+            },
+            {
+              "name": "llama-b12971-bin-ubuntu-vulkan-x64.tar.gz",
+              "size": 36504629,
+              "sha256": "d9de39230b12ccd7b698302b7ff9846c2f0f5f8b72527463b07e067cf1dc44fc"
+            }
+          ]
+        }
+      ]
+    },
+    "strata": {
+      "versions": [
+        {
+          "version": "0.1.77",
+          "release": "v0.2.29",
+          "assets": [
+            {
+              "name": "strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda13.tar.gz",
+              "size": 694765674,
+              "sha256": "01fadbf3d2e33d00c9a1be936c80a99563525a59e82b1d6fd6141341fc52b808"
+            }
+          ]
+        }
+      ]
+    },
+    "polystrata": {
+      "versions": [
+        {
+          "version": "0.1.66",
+          "release": "v0.2.20-poly.12",
+          "assets": [
+            {
+              "name": "strata-poly-windows-x64-7c16e2d38bef8f3b.zip",
+              "size": 91904813,
+              "sha256": "6d48242b2ca251f280530652bbd434c41aba64530e72db07faa653bbf57d762c"
+            }
+          ]
+        }
+      ]
+    },
+    "basalt": {
+      "versions": [
+        {
+          "version": "v0.7.1",
+          "release": "v0.7.1",
+          "assets": [
+            {
+              "name": "basalt-v0.7.1-windows-x64.zip",
+              "size": 113947537,
+              "sha256": "bc39b60e2929ca274f693b7c7a76e988698a052a37c36f90765d9bac1aebe65c"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

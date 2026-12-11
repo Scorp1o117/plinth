@@ -2392,5 +2392,8 @@
   "monitor.keys_and_lan": "Keys and LAN",
   "monitor.manage_remote_access": "Manage remote access",
   "monitor.web_admin_note": "The Web admin page shows status and can load or stop a model. Remote-access settings control it, and no key is shown here.",
-  "monitor.what_benchmark_measures": "What a benchmark measures"
+  "monitor.what_benchmark_measures": "What a benchmark measures",
+  "msg.update_no_source": "Plinth could not check the files of build {build}, so nothing was downloaded. Sources asked: {sources}. A build you downloaded yourself can be installed by importing it from a local folder.",
+  "msg.update_manifest_rejected": "The signed engine list did not verify: {detail}. Plinth did not ask any other source, and nothing was installed.",
+  "engupd.trust.signed_manifest": "Checksum: in Plinth's signed engine list"
 }

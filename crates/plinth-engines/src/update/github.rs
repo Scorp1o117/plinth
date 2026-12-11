@@ -159,14 +159,22 @@ impl GithubClient {
         v
     }
 
-    /// Download URLs of a release file in the order they are tried.
-    pub fn download_urls(&self, official_url: &str) -> Vec<String> {
-        let mut v: Vec<String> = Vec::new();
-        if official_url.starts_with(&format!("{}/", self.web)) {
-            v.extend(self.mirrors.iter().map(|m| format!("{m}/{official_url}")));
+    /// The mirror list of this client as [`crate::mirrors::EngineMirrors`], with this client's own download host
+    /// added (the official one, or the local server a test points it at).
+    pub fn engine_mirrors(&self) -> crate::mirrors::EngineMirrors {
+        let m = crate::mirrors::EngineMirrors::new(self.mirrors.clone());
+        match crate::mirrors::host_of(&self.web) {
+            Some(h) => m.with_hosts(&[&h]),
+            None => m,
         }
-        v.push(official_url.to_string());
-        v
+    }
+
+    /// Download URLs of a release file in the order they are tried: every mirror, then the official address last.
+    /// Mirrors carry every host an engine file comes from (`github.com` release assets, `codeload.github.com` source
+    /// zips, `raw.githubusercontent.com` scripts and NVIDIA's CUDA archives), because none of them is reachable from a
+    /// mainland network without one.
+    pub fn download_urls(&self, official_url: &str) -> Vec<String> {
+        self.engine_mirrors().candidates(official_url)
     }
 
     fn cache_file(&self, path: &str) -> PathBuf {
@@ -511,7 +519,14 @@ mod tests {
         let u = g.download_urls("https://github.com/o/r/releases/download/b1/a.zip");
         assert_eq!(u.len(), 3);
         assert_eq!(u[2], "https://github.com/o/r/releases/download/b1/a.zip");
-        assert_eq!(g.download_urls("https://codeload.github.com/o/r/zip/abc").len(), 1);
+        // a source zip and an NVIDIA archive take the mirrors too: a mainland network reaches neither host directly
+        let c = g.download_urls("https://codeload.github.com/o/r/zip/abc");
+        assert_eq!(c.len(), 3, "{c:?}");
+        assert!(c[0].starts_with("https://m1.example/https://codeload.github.com/"));
+        let n = g.download_urls("https://developer.download.nvidia.com/compute/cuda/redist/x.zip");
+        assert_eq!(n.len(), 3, "{n:?}");
+        // another host (a model file) is fetched from itself
+        assert_eq!(g.download_urls("https://huggingface.co/a/b/x.gguf").len(), 1);
         assert_eq!(short("https://gh-proxy.com/https://api.github.com"), "gh-proxy.com");
     }
 }

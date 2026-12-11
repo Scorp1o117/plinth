@@ -164,6 +164,8 @@ codes! {
     UpdateMirrorMismatch = "update_mirror_mismatch" ["name"] Text;
     UpdateNoChecksum = "update_no_checksum" [] Text;
     UpdateUnverified = "update_unverified" ["build", "via", "has_token"] Text;
+    UpdateNoSource = "update_no_source" ["build", "sources"] Text;
+    UpdateManifestRejected = "update_manifest_rejected" ["detail"] Text;
     UpdateStillActive = "update_still_active" ["engine", "old"] Text;
     RollbackDone = "rollback_done" ["to", "from"] Text;
     UpdateRolledBack = "update_rolled_back" ["engine", "from", "to"] Text;

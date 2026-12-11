@@ -1,0 +1,4 @@
+# The signed engine manifest fixtures are signed over their exact bytes, and a Windows checkout with
+# `core.autocrlf=true` would add a CR to every line and make every signature fail. They are marked binary so no
+# conversion ever touches them (sign with `scripts/engine-manifest.mjs`, see docs/engine-manifest.md).
+crates/plinth-engines/tests/fixtures/engine-manifest/** -text

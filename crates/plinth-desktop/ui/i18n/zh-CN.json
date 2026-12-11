@@ -2392,5 +2392,8 @@
   "monitor.keys_and_lan": "密钥与局域网",
   "monitor.manage_remote_access": "管理远程访问",
   "monitor.web_admin_note": "Web 管理页可以查看状态、加载或停止模型。它由远程访问设置控制，不会在这里显示密钥",
-  "monitor.what_benchmark_measures": "性能测试测什么"
+  "monitor.what_benchmark_measures": "性能测试测什么",
+  "msg.update_no_source": "Plinth 无法核对构建 {build} 的文件，所以没有下载任何文件。已尝试的来源：{sources}。自己下载的构建可以从本地文件夹导入安装",
+  "msg.update_manifest_rejected": "已签名的引擎清单没有通过校验：{detail}。Plinth 没有再询问其他来源，也没有安装任何文件",
+  "engupd.trust.signed_manifest": "校验值：在 Plinth 已签名的引擎清单里"
 }

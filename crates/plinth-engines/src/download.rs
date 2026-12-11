@@ -71,7 +71,21 @@ pub fn gets_credentials(url: &str, extra: &[String]) -> bool {
     )
 }
 
-/// The `plinth-runtime` downloader behind the blocking [`Downloader`] trait.
+/// The downloader an engine install or update uses: the same resumable one, with the source budget an engine asset
+/// needs. Every candidate address of an asset gets one bounded attempt (10 s to connect, no byte for
+/// [`crate::mirrors::SOURCE_READ_TIMEOUT`] means the source failed), so a blocked or dead mirror is left quickly for
+/// the next one instead of holding the whole install. Bytes already transferred stay in the partial file, so the next
+/// source resumes where the last one stopped.
+pub fn engine_asset_config() -> plinth_runtime::DownloaderConfig {
+    let mut cfg = plinth_runtime::DownloaderConfig::default();
+    cfg.retries_per_endpoint = 1;
+    cfg.http.connect_timeout = Duration::from_secs(10);
+    cfg.http.read_timeout = crate::mirrors::SOURCE_READ_TIMEOUT;
+    cfg
+}
+
+/// [`RuntimeDownloader`] for engine files: one source at a time, bounded, as [`engine_asset_config`] describes (the
+/// method [`RuntimeDownloader::for_engine_assets`] is the usual entry).
 ///
 /// **Credentials.** `DownloaderConfig::http.token` (a Hugging Face token) is used for one URL at a time and only
 /// when that URL is on [`CREDENTIAL_ORIGIN`]; every other URL is fetched with a client that has no token, so a
@@ -93,6 +107,11 @@ impl RuntimeDownloader {
     /// so `dest` must be on the same drive.
     pub fn new(library_root: impl Into<PathBuf>) -> Result<Self> {
         Self::with_config(library_root, DownloaderConfig::default())
+    }
+
+    /// The downloader for engine files, with the per-source budget of [`engine_asset_config`].
+    pub fn for_engine_assets(library_root: impl Into<PathBuf>) -> Result<Self> {
+        Self::with_config(library_root, engine_asset_config())
     }
 
     pub fn with_config(library_root: impl Into<PathBuf>, cfg: DownloaderConfig) -> Result<Self> {
@@ -214,7 +233,8 @@ impl Downloader for RuntimeDownloader {
         // One URL at a time, in order: the credentials decision is made per URL (see the type's docs). Bytes already
         // written stay in the partial file, so the next URL resumes where the last one stopped.
         let mut attempts: Vec<String> = Vec::new();
-        let mut mismatch = None;
+        let mut mismatches = 0usize;
+        let mut last_mismatch: Option<Error> = None;
         for (i, url) in req.urls.iter().enumerate() {
             let last = i + 1 == req.urls.len();
             match self.run_once(&name, std::slice::from_ref(url), req, sink) {
@@ -223,24 +243,29 @@ impl Downloader for RuntimeDownloader {
                 // The source served different bytes than the pin. The file is quarantined by the downloader; the
                 // next URL (the official source is last) starts from nothing.
                 Err(e @ Error::HashMismatch { .. }) => {
-                    if last {
-                        return Err(e);
+                    mismatches += 1;
+                    attempts.push(format!("{}: the bytes did not match the published size and SHA-256", crate::mirrors::source_label(url)));
+                    last_mismatch = Some(e);
+                    if !last {
+                        sink.event(ProgressEvent {
+                            task: format!("download {name}"),
+                            done_bytes: 0,
+                            total_bytes: Some(req.expected_size),
+                            message: Some(format!(
+                                "{} gave bytes that do not match the published size and SHA-256; trying the next source",
+                                crate::mirrors::source_label(url)
+                            )),
+                        });
                     }
-                    sink.event(ProgressEvent {
-                        task: format!("download {name}"),
-                        done_bytes: 0,
-                        total_bytes: Some(req.expected_size),
-                        message: Some("the mirror's file did not match the published SHA-256; trying the next source".into()),
-                    });
-                    attempts.push(format!("{url}: {e}"));
-                    mismatch = Some(e);
                 }
-                Err(e) => attempts.push(format!("{url}: {e}")),
+                Err(e) => attempts.push(format!("{}: {e}", crate::mirrors::source_label(url))),
             }
         }
-        match mismatch {
-            // every URL failed and one of them served wrong bytes: that is the more useful thing to say
-            Some(m) if attempts.len() == req.urls.len() && req.urls.len() > 1 => Err(m),
+        match last_mismatch {
+            // Every source served bytes that do not match what was published. That is not a network problem, so it is
+            // said as the checksum failure it is (the caller words it for the file it wanted).
+            Some(m) if mismatches == req.urls.len() => Err(m),
+            // Otherwise every source that failed names itself and its cause, in the order they were tried.
             _ => Err(Error::Download { url: req.urls.first().cloned().unwrap_or_default(), reason: attempts.join("; ") }),
         }
     }
@@ -334,6 +359,50 @@ mod tests {
         let req = request(vec![mirror, official], dir.path(), &good);
         RuntimeDownloader::new(dir.path()).unwrap().download(&req, &NoProgress).unwrap();
         assert_eq!(std::fs::read(&req.dest).unwrap(), good);
+    }
+
+    // ---- engine assets: every mirror, then the official address -------------------------------
+
+    /// A mirror that fails does not end the walk, and a mirror that serves the wrong bytes is refused: the next source
+    /// is what installs the file. The bytes are the ones the pin (or the signed engine manifest) publishes, so no mirror
+    /// can put a different file in the library.
+    #[test]
+    fn an_engine_asset_walks_bad_then_good_mirror_and_never_trusts_a_tampered_one() {
+        let good = vec![4u8; 40_000];
+        let m1 = serve(b"a page saying 404, with a body".to_vec());
+        let m2 = serve(good.clone());
+        let official = serve(good.clone());
+        let mirrors = crate::mirrors::EngineMirrors::new([m1, m2]).with_hosts(&["127.0.0.1"]);
+        let urls = mirrors.candidates(&official);
+        assert_eq!(urls.len(), 3, "{urls:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let req = DownloadRequest { urls, dest: dir.path().join("a.bin"), expected_sha256: sha(&good), expected_size: good.len() as u64 };
+        RuntimeDownloader::for_engine_assets(dir.path()).unwrap().download(&req, &NoProgress).unwrap();
+        assert_eq!(std::fs::read(&req.dest).unwrap(), good);
+
+        // A mirror with different bytes, and an official address that does not answer: refused, and the message names
+        // every source and what it did. ("Cannot verify" is never the whole answer.)
+        let tampered = serve(vec![5u8; 40_000]);
+        let dead_official = "http://127.0.0.1:9/official.zip".to_string();
+        let mirrors = crate::mirrors::EngineMirrors::new([tampered]).with_hosts(&["127.0.0.1"]);
+        let urls = mirrors.candidates(&dead_official);
+        assert_eq!(urls.len(), 2, "{urls:?}");
+        let req = DownloadRequest { urls, dest: dir.path().join("b.bin"), expected_sha256: sha(&good), expected_size: good.len() as u64 };
+        let e = RuntimeDownloader::for_engine_assets(dir.path()).unwrap().download(&req, &NoProgress).unwrap_err();
+        let message = e.to_string();
+        assert!(!req.dest.exists(), "a file whose bytes were not verified is never left in place");
+        assert!(message.contains("127.0.0.1") && message.contains("did not match"), "{message}");
+        assert!(message.contains("official.zip"), "{message}");
+
+        // Every source serves the wrong bytes: the checksum failure itself, and still nothing written.
+        let one = serve(vec![5u8; 40_000]);
+        let two = serve(vec![6u8; 40_000]);
+        let mirrors = crate::mirrors::EngineMirrors::new([one]).with_hosts(&["127.0.0.1"]);
+        let urls = mirrors.candidates(&two);
+        let req = DownloadRequest { urls, dest: dir.path().join("c.bin"), expected_sha256: sha(&good), expected_size: good.len() as u64 };
+        let e = RuntimeDownloader::for_engine_assets(dir.path()).unwrap().download(&req, &NoProgress).unwrap_err();
+        assert!(matches!(e, Error::HashMismatch { .. }), "{e}");
+        assert!(!req.dest.exists());
     }
 
     #[test]
