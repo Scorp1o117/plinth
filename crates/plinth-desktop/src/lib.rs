@@ -8,6 +8,7 @@
 pub mod app_id;
 pub mod i18n;
 pub mod release;
+pub mod single_instance;
 pub mod window_fit;
 
 #[cfg(feature = "mock-backend")]
@@ -81,11 +82,15 @@ pub fn refresh_tray_menu(app: &AppHandle) {
     }
 }
 
-fn show_window_rt<R: tauri::Runtime>(app: &AppHandle<R>) {
+/// Brings the main window up from wherever it is: the tray, the taskbar's minimised state, or behind another window. Used by
+/// the tray (a click, or "open") and by a second start of the app (`single_instance`), which is why it asks the OS as well
+/// (`single_instance::raise`) and not only tauri.
+pub(crate) fn show_window_rt<R: tauri::Runtime>(app: &AppHandle<R>) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
+        single_instance::raise(&w);
     }
 }
 

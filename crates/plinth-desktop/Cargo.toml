@@ -41,7 +41,7 @@ futures-util = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 winreg = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_Security_Credentials", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Globalization"] }
+windows-sys = { workspace = true, features = ["Win32_Security_Credentials", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Globalization", "Win32_System_DataExchange", "Win32_Graphics_Gdi"] }
 
 [features]
 # The demo backend (fixtures, no network, no engine process) for UI tests. Release builds use the real backend.
