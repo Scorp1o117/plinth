@@ -8,6 +8,7 @@ mod engine_update;
 mod engines;
 mod hub;
 mod instance;
+mod instances_cmds;
 mod metrics_cmds;
 mod models_cmds;
 mod out;
@@ -93,6 +94,14 @@ Prints one {\"event\":\"ready\",...} line when the gateway answers, then runs un
     Models {
         #[command(subcommand)]
         command: models_cmds::ModelsCommand,
+    },
+    /// Instance definitions (0.1.9): list, show, create, remove, start, stop, restart, logs, migrate (docs/instances-v1.md).
+    #[command(after_long_help = "Example:\n  plinth instance list --json\n  plinth instance create coder --model Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf --json\n\
+The definitions live in <library>/instances/<alias>.json. While a gateway answers, create, remove and migrate are commands to it\n\
+and only return once it has rebuilt its routing map; with no gateway they write the files, and start/stop/restart say nothing is running.")]
+    Instance {
+        #[command(subcommand)]
+        command: instances_cmds::InstanceCommand,
     },
     /// Global auto-load settings (wait time, idle unload, other devices, switching models on request).
     Autoload {
@@ -262,6 +271,7 @@ fn run(cli: Cli) -> Res<u8> {
         Command::Status(args) => instance::status(args),
         Command::Stop(args) => instance::stop(args),
         Command::Models { command } => models_cmds::models(command),
+        Command::Instance { command } => instances_cmds::run(command),
         Command::Autoload { command } => models_cmds::autoload(command),
         Command::Bench { command } => models_cmds::bench_cmd(command),
         Command::Metrics { command } => metrics_cmds::run(command),

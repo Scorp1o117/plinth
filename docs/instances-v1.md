@@ -673,6 +673,7 @@ The management status view (`status_view`, `gateway/mod.rs:1579`) keeps `"model"
 | `GET /plinth/v1/instances/<alias>/logs?lines=80` | The tail from `last_run.run_dir`, `log_tail`'s own reader. |
 | `POST /plinth/v1/instances` | Create a definition: `201` with the created record, sent only after the routing map has been rebuilt (§4.1). `409 instance_alias_conflict`, `400 instance_invalid`. |
 | `DELETE /plinth/v1/instances/<alias>` | Remove a stopped definition: `200` `{"removed": true}`. `409 instance_running`, `404 instance_unknown`. |
+| `POST /plinth/v1/instances/migrate` | The manual form of the eager migration (§6.3, §7's `plinth instance migrate`): body `{"no_hash": bool}`, `200` with `{created, alias, backup_dir, notes, reason}` — `created` only when `default.json` was written, and only after the routing map has been rebuilt. |
 
 **Create and remove: two routes, one acknowledgement.** The single-writer rule of §4.1 makes the gateway the only
 writer while it runs, so the management API needs exactly these two definition routes, with these answers:
@@ -691,6 +692,9 @@ writer while it runs, so the management API needs exactly these two definition r
   acknowledged against a live instance.
 * `plinth instance create|remove` uses **exactly** these two routes and waits for the same acknowledgement (§7). It
   never reports success at the moment the file was written.
+* `POST /plinth/v1/instances/migrate` is the same rule for §7's `plinth instance migrate`: while a gateway runs, the
+  migration is a command to it (it writes `default.json` when the library has none, §6.3), and the `200` comes only
+  after the routing map has been rebuilt. It adds no other write and no way to edit a definition.
 
 Every state-changing route needs the local management proof from another task on this PC, exactly like
 `/plinth/v1/models/load` (`crates/plinth-runtime/src/local_peer.rs`; the CLI already signs with `send_signed`).

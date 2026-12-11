@@ -2244,6 +2244,8 @@ fn net_view(st: &Arc<GwState>, admitted: Option<security::Auth>, from_this_pc: b
 ///   `409 instance_running` while running/starting, `404 instance_unknown`).
 /// * `POST /plinth/v1/instances/<alias>/start|stop|restart` — drive the registry's own runner.
 /// * `GET  /plinth/v1/instances/<alias>/logs?lines=80` — the tail of `last_run.run_dir`.
+/// * `POST /plinth/v1/instances/migrate` — the manual form of the eager migration (section 7's
+///   `plinth instance migrate`); answered after the routing map has been rebuilt.
 ///
 /// A gateway the host gave no registry serves 0.1.7 exactly, and `/plinth/v1/instances` is a 404
 /// there as it always was.
@@ -2290,6 +2292,24 @@ async fn instances_management(
                 // The registry rebuilt the routing map before answering (section 4.1): a request
                 // naming the new id, issued after this 201, cannot be answered `model_not_found`.
                 Ok(created) => json_response(201, json!(created), g),
+                Err(e) => manage_error(g, e),
+            }
+        }
+        // The manual form of the 0.1.x migration (section 7): the CLI's `plinth instance migrate`. It
+        // writes `default` only when the library has no record yet (section 6.3) and answers after the
+        // routing map has been rebuilt, so a request naming the new alias is routed, never 404.
+        (1, "POST") if parts[0] == "migrate" => {
+            let bytes = match axum::body::to_bytes(body, max_body).await {
+                Ok(b) => b,
+                Err(_) => return openai_error(413, Coded::new(Code::RequestTooLarge), "the request is too large", "request_too_large", g),
+            };
+            let no_hash = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v.get("no_hash").and_then(Value::as_bool)).unwrap_or(false);
+            match crate::instances::migrate_default(registry.library(), None, no_hash) {
+                Ok(outcome) => {
+                    // Read-your-writes (section 4.1): the new file is in the map before this answers.
+                    registry.refresh().await;
+                    json_response(200, migration_json(&outcome), g)
+                }
                 Err(e) => manage_error(g, e),
             }
         }
@@ -2352,6 +2372,41 @@ fn instance_json(i: &RegistryInstance) -> Value {
         "queue": i.queue,
         "definition": i.definition,
     })
+}
+
+/// The migration's outcome as one object (section 6.3): `created` with the backup folder it wrote,
+/// `already_exists` when `default.json` was there (the whole idempotency test), or `skipped` with the
+/// reason nothing was migrated — a normal outcome, not an error.
+fn migration_json(outcome: &crate::instances::MigrationOutcome) -> Value {
+    match outcome {
+        crate::instances::MigrationOutcome::Created { instance, backup_dir, notes } => json!({
+            "schema": crate::instances::SCHEMA,
+            "created": true,
+            "alias": instance.alias,
+            "state": "stopped",
+            "backup_dir": backup_dir.to_string_lossy().replace('\\', "/"),
+            "notes": notes,
+            "reason": Value::Null,
+        }),
+        crate::instances::MigrationOutcome::AlreadyExists { alias } => json!({
+            "schema": crate::instances::SCHEMA,
+            "created": false,
+            "alias": alias,
+            "state": Value::Null,
+            "backup_dir": Value::Null,
+            "notes": Vec::<String>::new(),
+            "reason": format!("instances/{alias}.json already exists: the migration is idempotent and wrote nothing"),
+        }),
+        crate::instances::MigrationOutcome::Skipped { reason } => json!({
+            "schema": crate::instances::SCHEMA,
+            "created": false,
+            "alias": Value::Null,
+            "state": Value::Null,
+            "backup_dir": Value::Null,
+            "notes": Vec::<String>::new(),
+            "reason": reason,
+        }),
+    }
 }
 
 /// `POST /plinth/v1/instances/<alias>/start` (section 4.6): idempotent when it already runs, and
