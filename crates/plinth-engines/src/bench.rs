@@ -38,6 +38,7 @@ use crate::host::{EngineHost, RunInfo};
 use crate::library::Library;
 use crate::manage::{Inner, ManageError};
 use crate::metrics;
+use crate::types::EngineId;
 
 /// The prompt sizes of the cases (tokens, approximately) and how many tokens each generates.
 pub const PROMPT_TOKENS: [u32; 2] = [512, 2048];
@@ -236,7 +237,7 @@ async fn run_all(me: &Arc<Inner>, host: &Arc<EngineHost>, run: &RunInfo, id: u64
     let (small, large) = (32u32, 96u32);
     let mut counted = Vec::new();
     for words in [small, large] {
-        match one_request(&client, port, &run.alias, &prompt_words(words), 8, &mut cancel).await {
+        match one_request(&client, port, run.engine, &run.alias, &prompt_words(words), 8, &mut cancel).await {
             Ok(r) => counted.push(r.prompt_tokens),
             Err(Stop::Cancelled) => return finish(res, "cancelled", None),
             Err(Stop::Failed(e)) => return finish(res, "failed", Some(format!("The warm-up request failed: {e}"))),
@@ -260,7 +261,7 @@ async fn run_all(me: &Arc<Inner>, host: &Arc<EngineHost>, run: &RunInfo, id: u64
             }
         }
         let words = (((f64::from(*target) - fixed_tokens) / tokens_per_word).round() as u32).max(8);
-        match one_request(&client, port, &run.alias, &prompt_words(words), GEN_TOKENS, &mut cancel).await {
+        match one_request(&client, port, run.engine, &run.alias, &prompt_words(words), GEN_TOKENS, &mut cancel).await {
             Ok(r) => res.cases.push(r.into_case(*target)),
             Err(Stop::Cancelled) => {
                 res.summary = summarize(&res.cases);
@@ -366,20 +367,91 @@ async fn context_of(c: &reqwest::Client, port: u16) -> Option<u64> {
     v.pointer("/default_generation_settings/n_ctx").and_then(Value::as_u64)
 }
 
-/// One streamed completion, measured.
-async fn one_request(c: &reqwest::Client, port: u16, alias: &str, prompt: &str, max_tokens: u32, cancel: &mut watch::Receiver<bool>) -> Result<Measured, Stop> {
-    let body = json!({
-        "model": alias,
-        "prompt": prompt,
-        "max_tokens": max_tokens,
-        "temperature": 0,
-        "stream": true,
-        "stream_options": {"include_usage": true},
-        "cache_prompt": false,
-        "ignore_eos": true,
-    });
+/// Which request shape a bench case takes, by engine. PolyStrata's control server has no
+/// `/v1/completions` (only chat, messages and responses), so it is asked through chat with
+/// `stream: false`; every other engine keeps the streamed completions request and its timing
+/// measurement exactly as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BenchKind {
+    Completions,
+    Chat,
+}
+
+pub(crate) fn bench_kind(engine: EngineId) -> BenchKind {
+    if engine == EngineId::Polystrata { BenchKind::Chat } else { BenchKind::Completions }
+}
+
+/// The body of one bench request for `kind`: streamed completions as before, or one non-streamed
+/// chat completion whose result is timed as a whole.
+fn bench_body(kind: BenchKind, alias: &str, prompt: &str, max_tokens: u32) -> Value {
+    match kind {
+        BenchKind::Completions => json!({
+            "model": alias,
+            "prompt": prompt,
+            "max_tokens": max_tokens,
+            "temperature": 0,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "cache_prompt": false,
+            "ignore_eos": true,
+        }),
+        BenchKind::Chat => json!({
+            "model": alias,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "temperature": 0,
+            "stream": false,
+            "cache_prompt": false,
+            "ignore_eos": true,
+        }),
+    }
+}
+
+/// The generated text of one streamed completions event: `choices[0].text`.
+fn completions_text(v: &Value) -> &str {
+    v.pointer("/choices/0/text").and_then(Value::as_str).unwrap_or("")
+}
+
+/// What a bench response actually produced, whichever shape it came in. Only the answer text
+/// counts as output: `reasoning_content` is the fallback signal, never the output, so a reply
+/// that carries only reasoning is reported as reasoning-only and fails the case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReplyText {
+    /// The answer text itself (`choices[0].text`, or `choices[0].message.content`).
+    Content(String),
+    /// No answer text, but the engine sent reasoning: reported, never counted as output.
+    ReasoningOnly,
+    /// Neither answer text nor reasoning was seen.
+    Empty,
+}
+
+/// The text of a (non-streamed) chat reply: `choices[0].message.content`, with
+/// `reasoning_content` beside it only as the reasoning-only signal.
+fn chat_reply_text(v: &Value) -> ReplyText {
+    if let Some(c) = v.pointer("/choices/0/message/content").and_then(Value::as_str) {
+        if !c.is_empty() {
+            return ReplyText::Content(c.to_string());
+        }
+    }
+    if v.pointer("/choices/0/message/reasoning_content").and_then(Value::as_str).is_some_and(|r| !r.is_empty()) {
+        return ReplyText::ReasoningOnly;
+    }
+    // A reply with neither field at all (or empty ones) produced no answer.
+    ReplyText::Empty
+}
+
+/// One request against the running engine, measured the way its shape allows: streamed for
+/// completions (time to first token from the stream), non-streamed for chat (the whole reply is
+/// the measurement, so prefill is worked out from the total time and decode from the engine's
+/// `timings` when it sends them).
+async fn one_request(c: &reqwest::Client, port: u16, engine: EngineId, alias: &str, prompt: &str, max_tokens: u32, cancel: &mut watch::Receiver<bool>) -> Result<Measured, Stop> {
+    let kind = bench_kind(engine);
+    let (path, body) = match kind {
+        BenchKind::Completions => ("/v1/completions", bench_body(kind, alias, prompt, max_tokens)),
+        BenchKind::Chat => ("/v1/chat/completions", bench_body(kind, alias, prompt, max_tokens)),
+    };
     let t0 = Instant::now();
-    let send = c.post(api_url(port, "/v1/completions")).json(&body).send();
+    let send = c.post(api_url(port, path)).json(&body).send();
     let resp = tokio::select! {
         r = send => r.map_err(|e| Stop::Failed(format!("the engine did not answer: {e}")))?,
         _ = cancel.wait_for(|v| *v) => return Err(Stop::Cancelled),
@@ -389,6 +461,9 @@ async fn one_request(c: &reqwest::Client, port: u16, alias: &str, prompt: &str, 
         let text = resp.text().await.unwrap_or_default();
         let msg = serde_json::from_str::<Value>(&text).ok().and_then(|v| v.pointer("/error/message").and_then(Value::as_str).map(String::from)).unwrap_or(text);
         return Err(Stop::Failed(format!("the engine answered {status}: {}", msg.chars().take(300).collect::<String>())));
+    }
+    if kind == BenchKind::Chat {
+        return chat_request(resp, t0, prompt, cancel).await;
     }
     let mut stream = resp.bytes_stream();
     let mut parser = SseParser::default();
@@ -408,7 +483,7 @@ async fn one_request(c: &reqwest::Client, port: u16, alias: &str, prompt: &str, 
             if v.get("error").is_some() {
                 return Err(Stop::Failed(format!("the engine reported an error: {}", v["error"])));
             }
-            let text = v.pointer("/choices/0/text").and_then(Value::as_str).unwrap_or("");
+            let text = completions_text(&v);
             if !text.is_empty() {
                 let now = Instant::now();
                 first.get_or_insert(now);
@@ -459,6 +534,62 @@ async fn one_request(c: &reqwest::Client, port: u16, alias: &str, prompt: &str, 
     }
     if m.generated_tokens == 0 {
         return Err(Stop::Failed("the engine generated no text".into()));
+    }
+    Ok(m)
+}
+
+/// One non-streamed chat reply, measured as a whole: the total time is the measurement, and the
+/// engine's `timings` (when it sends them) still give its own prefill and decode speeds. Without
+/// them, prefill is worked out from the prompt size over the total time and decode is left unset
+/// rather than guessed from a request that arrived in one piece.
+async fn chat_request(resp: reqwest::Response, t0: Instant, prompt: &str, cancel: &mut watch::Receiver<bool>) -> Result<Measured, Stop> {
+    let reading = resp.json::<Value>();
+    let v = tokio::select! {
+        r = reading => r.map_err(|e| Stop::Failed(format!("the engine's reply could not be read: {e}")))?,
+        _ = cancel.wait_for(|v| *v) => return Err(Stop::Cancelled),
+    };
+    if v.get("error").is_some() {
+        return Err(Stop::Failed(format!("the engine reported an error: {}", v["error"])));
+    }
+    // Only the answer text counts as generated output. A reply carrying only reasoning is a
+    // failed case with a plain reason, never a measured output token.
+    match chat_reply_text(&v) {
+        ReplyText::Content(_) => {}
+        ReplyText::ReasoningOnly => return Err(Stop::Failed("the engine answered with reasoning only and no answer text".into())),
+        ReplyText::Empty => return Err(Stop::Failed("the engine generated no text".into())),
+    }
+    let end = Instant::now();
+    let mut m = Measured::default();
+    m.total_ms = end.duration_since(t0).as_secs_f64() * 1000.0;
+    if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+        m.prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(m.prompt_tokens);
+        m.generated_tokens = u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(m.generated_tokens);
+    }
+    // The engine's own timings when it sends them, as on the completions route.
+    if let Some(t) = v.get("timings").filter(|t| t.is_object()) {
+        let p = t.get("prompt_per_second").and_then(Value::as_f64).filter(|x| *x > 0.0);
+        let d = t.get("predicted_per_second").and_then(Value::as_f64).filter(|x| *x > 0.0);
+        if p.is_some() || d.is_some() {
+            m.prefill_tps = p;
+            m.decode_tps = d;
+            m.from_engine = true;
+        }
+    }
+    if m.prompt_tokens == 0 {
+        // no usage: about 1.3 tokens a word (the prompt has a one-line instruction in front)
+        m.prompt_tokens = (prompt.split_whitespace().count() as f64 * 1.3).round() as u64;
+    }
+    if m.generated_tokens == 0 {
+        // The reply carried answer text but no count: count its words' characters as a rough
+        // token estimate is worse than saying so, so the case fails plainly below.
+        return Err(Stop::Failed("the engine generated no text".into()));
+    }
+    // A chat reply arrives whole, so there is no first-token time to measure; the total covers
+    // prefill and decode together. Without engine timings, prefill over the total is the only
+    // honest derived figure, and decode stays unset.
+    m.ttft_ms = None;
+    if m.prefill_tps.is_none() && m.total_ms > 0.0 {
+        m.prefill_tps = Some(m.prompt_tokens as f64 / (m.total_ms / 1000.0));
     }
     Ok(m)
 }
@@ -588,5 +719,52 @@ mod tests {
         assert_eq!(read_results(&lib, Some("a"), None, 10).iter().map(|r| r.id).collect::<Vec<_>>(), [3, 1]);
         assert_eq!(read_results(&lib, Some("a"), Some("llama_cpp"), 10).len(), 1);
         assert_eq!(read_results(&lib, None, None, 2).len(), 2);
+    }
+
+    #[test]
+    fn only_polystrata_uses_chat_the_other_engines_keep_streamed_completions() {
+        assert_eq!(bench_kind(EngineId::Polystrata), BenchKind::Chat);
+        for e in [EngineId::LlamaCpp, EngineId::Strata, EngineId::Basalt] {
+            assert_eq!(bench_kind(e), BenchKind::Completions, "{e}");
+        }
+        // the requests themselves: completions keep the streamed shape, chat is one
+        // non-streamed message request (PolyStrata has no /v1/completions at all)
+        let c = bench_body(BenchKind::Completions, "alias", "hello world", 8);
+        assert_eq!(c["prompt"], "hello world");
+        assert_eq!(c["stream"], true);
+        assert_eq!(c["stream_options"]["include_usage"], true);
+        assert!(c.get("messages").is_none());
+        let h = bench_body(BenchKind::Chat, "alias", "hello world", 8);
+        assert_eq!(h["messages"][0]["role"], "user");
+        assert_eq!(h["messages"][0]["content"], "hello world");
+        assert_eq!(h["stream"], false);
+        assert!(h.get("prompt").is_none());
+        assert!(h.get("stream_options").is_none());
+        for b in [&c, &h] {
+            assert_eq!(b["model"], "alias");
+            assert_eq!(b["max_tokens"], 8);
+            assert_eq!(b["temperature"], 0);
+            assert_eq!(b["cache_prompt"], false);
+            assert_eq!(b["ignore_eos"], true);
+        }
+    }
+
+    #[test]
+    fn reply_text_reads_each_shape_and_reasoning_is_never_the_answer() {
+        // completions text (the streamed events of every other engine)
+        assert_eq!(completions_text(&json!({"choices": [{"text": "Hel"}]})), "Hel");
+        assert_eq!(completions_text(&json!({"choices": [{"delta": {"content": "lo"}}]})), "", "chat deltas are not completions text");
+        assert_eq!(completions_text(&json!({})), "");
+        // a chat answer: content is the output, whatever reasoning sits beside it
+        assert_eq!(chat_reply_text(&json!({"choices": [{"message": {"content": "Hello.", "reasoning_content": "thinking"}}]})), ReplyText::Content("Hello.".into()));
+        assert_eq!(chat_reply_text(&json!({"choices": [{"message": {"content": "Hello."}}]})), ReplyText::Content("Hello.".into()));
+        // reasoning alone (empty or missing content) is a failed case, not output
+        assert_eq!(chat_reply_text(&json!({"choices": [{"message": {"content": "", "reasoning_content": "thinking"}}]})), ReplyText::ReasoningOnly);
+        assert_eq!(chat_reply_text(&json!({"choices": [{"message": {"reasoning_content": "thinking"}}]})), ReplyText::ReasoningOnly);
+        assert_eq!(chat_reply_text(&json!({"choices": [{"message": {"content": null, "reasoning_content": "thinking"}}]})), ReplyText::ReasoningOnly);
+        // nothing at all: no output either way
+        assert_eq!(chat_reply_text(&json!({"choices": [{"message": {"content": ""}}]})), ReplyText::Empty);
+        assert_eq!(chat_reply_text(&json!({"choices": [{"message": {}}]})), ReplyText::Empty);
+        assert_eq!(chat_reply_text(&json!({})), ReplyText::Empty);
     }
 }
