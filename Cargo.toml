@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/plinth-core", "crates/plinth-hub", "crates/plinth-runtime", "crates/plinth-engines", "crates/plinth-cli", "crates/plinth-desktop"]
+members = ["crates/plinth-core", "crates/plinth-hub", "crates/plinth-runtime", "crates/plinth-engines", "crates/plinth-audio-host", "crates/plinth-cli", "crates/plinth-desktop"]
 
 [workspace.package]
 version = "0.1.7"
