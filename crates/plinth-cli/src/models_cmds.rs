@@ -271,7 +271,8 @@ pub enum ProfileCommand {
         /// Use the model's own MTP head for speculative decoding.
         #[arg(long)]
         mtp: bool,
-        /// Conversation-memory type: f16, q8_0 or q4_0. Omitted is Plinth's own choice for the engine.
+        /// Conversation-memory type: f16, q8_0, q4_0, or nvfp4 (PolyStrata only: its `--kv nvfp4`). Omitted is Plinth's own
+        /// choice for the engine.
         #[arg(long, value_name = "TYPE")]
         cache_type: Option<String>,
         /// Flash Attention: on or off. Omitted leaves it to the engine.

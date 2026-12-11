@@ -9,7 +9,11 @@ import { t, th, ta, raw } from '../i18n.js';
 
 const el = () => $('[data-view=tuning]');
 const T = { repo: '', vals: null, saved: '', probe: null };
-const KV_BYTES = { f16: 2, q8_0: 1.0625, q4_0: 0.5625 };
+const KV_BYTES = { f16: 2, q8_0: 1.0625, q4_0: 0.5625, nvfp4: 0.5625 };
+// The conversation-memory formats each engine really has. PolyStrata's engine is the only one with a native nvfp4 cache (`--kv nvfp4`,
+// Qwen4 on an NVIDIA CUDA SM80+ card, which the engine itself checks at load), so the choice is offered there and nowhere else.
+const KV_OPTIONS = { polystrata: ['f16', 'q8_0', 'q4_0', 'nvfp4'] };
+const kvOptions = (engine) => KV_OPTIONS[engine] || ['f16', 'q8_0', 'q4_0'];
 
 // Every tuning value the person did not choose is '' : an empty value is "Plinth's default", worked out for this PC and this
 // engine at launch. The four controls used to show fixed numbers from the audit (f16, Flash Attention on, batch 512, 8
@@ -86,7 +90,10 @@ export function argv() {
   // a chosen set of cards is the one argument both routes can be shown with (`--device 0,1`; the Strata GGUF route writes its own
   // split flags at the start, from what the build's --help documents)
   if (Array.isArray(v.devices) && v.devices.length) a.push('--device', v.devices.join(','));
-  if (sup.kv && v.kv) a.push(...(llama ? ['--cache-type-k', v.kv, '--cache-type-v', v.kv] : ['--kv', v.kv]));
+  // a `--kv` in the person's own extra arguments is the one that runs (the backend writes no second copy of its own), so the preview
+  // shows theirs and not Plinth's
+  const ownKv = (v.extra_args || []).some((x) => x === '--kv' || String(x).startsWith('--kv='));
+  if (sup.kv && v.kv && !ownKv) a.push(...(llama ? ['--cache-type-k', v.kv, '--cache-type-v', v.kv] : ['--kv', v.kv]));
   if (llama && sup.fa && v.fa) a.push('-fa', v.fa);
   if (llama && sup.batch && v.batch) a.push('-b', v.batch, '-ub', Math.min(256, Number(v.batch)));
   // the projector's own choice: `--no-mmproj-offload` alone, never `-ngl 0`, so the model can stay on the card
@@ -168,7 +175,14 @@ function tuningOf(v) {
   if (sup.projector_on_cpu && v.projector_on_cpu) t.projector_on_cpu = v.projector_on_cpu === 'on';
   const nums = { batch: 'batch', threads: 'threads', parallel: 'parallel', vram_reserve_mib: 'vram_reserve_mib', ram_keep_gib: 'ram_keep_gib', pool_workers: 'pool_workers', prefill: 'prefill', conversation_cache_mib: 'conversation_cache_mib' };
   for (const [k, field] of Object.entries(nums)) {
-    if (sup[k] && v[k] !== '' && v[k] != null) t[field] = Number(v[k]);
+    if (!sup[k] || v[k] === '' || v[k] == null) continue;
+    const raw = String(v[k]).trim();
+    // the conversation cache also takes the engine's own `auto` (PolyStrata sizes it from the free RAM itself); a box holding
+    // neither a number nor auto is not saved as a broken value, so the start command never gets one
+    if (field === 'conversation_cache_mib') {
+      if (raw.toLowerCase() === 'auto') t[field] = 'auto';
+      else if (/^\d+$/.test(raw)) t[field] = Number(raw);
+    } else t[field] = Number(raw);
   }
   // only PolyStrata has a drafter of its own, and only an explicit choice is saved: an empty control is Plinth's default (auto, the
   // engine uses the model's MTP when the file has it), while off and mtp are the person's own decision and are kept as such
@@ -271,14 +285,22 @@ export async function render() {
   const whyOr = (k, why) => (has(k) ? why : th('tuning.engine_works_this_out_itself', { engine: ENGINE_NAME[cur.engine] || cur.engine }));
   // The engine options this screen has no slider for: empty is Plinth's default, and a control the engine has no option for is
   // not shown at all (it would do nothing).
-  const opt = (k, label) =>
-    has(k) ? param(k, label, t('tuning.empty_is_the_default'), `<input class="input" id="p-${k}" type="number" min="0" step="1" value="${esc(String(v[k] ?? ''))}" placeholder="${ta('tuning.plinths_default')}" data-p="${k}" ${d}>`) : '';
+  const opt = (k, label, type = 'number') =>
+    has(k)
+      ? param(
+          k,
+          label,
+          t('tuning.empty_is_the_default'),
+          `<input class="input" id="p-${k}" type="${type}"${type === 'number' ? ' min="0" step="1"' : ' inputmode="numeric"'} value="${esc(String(v[k] ?? ''))}" placeholder="${ta('tuning.plinths_default')}" data-p="${k}" ${d}>`,
+        )
+      : '';
   const engineOpts = [
     opt('vram_reserve_mib', t('tuning.reserved_video_memory')),
     opt('ram_keep_gib', t('tuning.model_in_ram')),
     opt('pool_workers', t('tuning.pool_workers')),
     opt('prefill', t('tuning.prefill_batch')),
-    opt('conversation_cache_mib', t('tuning.conversation_cache')),
+    // a text box, so the word `auto` (PolyStrata sizes the conversation cache itself) renders as itself and saves as itself
+    opt('conversation_cache_mib', t('tuning.conversation_cache'), 'text'),
     opt('parallel', t('tuning.requests_at_once')),
   ].filter(Boolean);
   const over = e.total != null && e.used > e.total;
@@ -298,7 +320,7 @@ export async function render() {
         ${c.moe ? param('cpu_moe', t('tuning.expert_weights_in_memory'), t('tuning.puts_the_large_weights_of'), `<label class="switch"><input id="p-cpu_moe" type="checkbox" data-p="cpu_moe" ${v.cpu_moe ? 'checked' : ''} ${d}><span class="track"></span><span>${v.cpu_moe ? t('tuning.on') : t('tuning.off')}</span></label>`, 'moe')
           : param('ngl', th('tuning.layers_on_the_gpu', { L: raw(Math.min(v.ngl, L)), L2: raw(L) }), t('tuning.more_is_faster_if_vram'), `<input id="p-ngl" type="range" min="0" max="${L}" step="1" value="${Math.min(v.ngl, L)}" data-p="ngl" ${d}>`, 'offload')}
         ${has('devices') ? devicesControl(v, c, d) : ''}
-        ${param('kv', t('tuning.chat_cache_precision'), whyOr('kv', t('tuning.f16_is_the_most_accurate')), `<select class="input" id="p-kv" data-p="kv" ${d}${off('kv')}><option value=""${v.kv === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option>${['f16', 'q8_0', 'q4_0'].map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, 'kv')}
+        ${param('kv', t('tuning.chat_cache_precision'), whyOr('kv', t('tuning.f16_is_the_most_accurate')), `<select class="input" id="p-kv" data-p="kv" ${d}${off('kv')}><option value=""${v.kv === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option>${kvOptions(cur.engine).map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, 'kv')}
         ${param('fa', 'Flash Attention', whyOr('fa', t('tuning.a_faster_computation_method_that')), `<select class="input" id="p-fa" data-p="fa" ${d}${off('fa')}><option value=""${v.fa === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option><option value="on"${v.fa === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${v.fa === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`)}
         ${has('drafting') ? param('drafting', t('tuning.speculative_decoding'), cur.engine === 'llama_cpp' ? t('tuning.mtp_drafting_why') : t('tuning.speculative_decoding_why'), `<select class="input" id="p-drafting" data-p="drafting" ${d}><option value=""${v.drafting === '' ? ' selected' : ''}>${t('tuning.drafting_auto_default')}</option>${cur.engine === 'llama_cpp' ? '' : `<option value="mtp"${v.drafting === 'mtp' ? ' selected' : ''}>${t('tuning.drafting_mtp')}</option>`}<option value="off"${v.drafting === 'off' ? ' selected' : ''}>${t('tuning.drafting_off')}</option></select>`) : ''}
         ${has('projector_on_cpu') ? param('projector_on_cpu', t('tuning.vision_projector_in_system_memory'), t('tuning.only_a_model_with_a_vision_projector_uses_it'), `<select class="input" id="p-projector_on_cpu" data-p="projector_on_cpu" ${d}><option value=""${v.projector_on_cpu === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option><option value="on"${v.projector_on_cpu === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${v.projector_on_cpu === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`) : ''}
