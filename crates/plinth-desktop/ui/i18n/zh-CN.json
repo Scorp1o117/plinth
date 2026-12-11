@@ -1667,7 +1667,7 @@
   "settings.linux_reason_unmanaged": "这个副本既不是 AppImage 也不是软件包安装，更新时需要替换它自己的文件。",
   "settings.linux_run_command": "在下面的文件夹中运行：",
   "settings.linux_sha256": "latest.json 中的 SHA-256：",
-  "settings.linux_unsigned": "Linux 包没有签名。这个版本还没有内置更新清单公钥（0.1.5–0.1.7 迁移期），所以 latest.json 通过 HTTPS 以未签名方式读取，其中的 SHA-256 就是完整性校验；明文 HTTP 或未批准主机的下载会被拒绝。",
+  "settings.linux_unsigned": "Linux 包没有代码签名。应用更新清单用内置在应用里的密钥校验，latest.json 里的 SHA-256 是下载的完整性校验；明文 HTTP 或未批准主机的下载会被拒绝。",
   "settings.linux_manifest_signed": "Linux 包本身没有签名，但 latest.json 有签名：使用任何地址或 SHA-256 之前都会先校验它的 minisign 签名，下载的文件必须匹配签名清单里的 SHA-256 和大小。镜像可以传字节，但不能改字节。",
   "settings.requests_per_file": "每个文件几个请求",
   "settings.requests_per_file_hint": "一个文件同时用几个分段请求下载（1 到 32）。留空用 4；命令行 --concurrency 用的是同一组数",

@@ -1667,7 +1667,7 @@
   "settings.linux_reason_unmanaged": "This copy is neither an AppImage nor a package install, so it updates by replacing its own files.",
   "settings.linux_run_command": "Run this in the folder below:",
   "settings.linux_sha256": "SHA-256 from latest.json:",
-  "settings.linux_unsigned": "Linux packages are not signed. This build does not embed the update manifest key yet (the 0.1.5–0.1.7 migration window), so latest.json is read unsigned over HTTPS and the SHA-256 it carries is the integrity check; a download over plain HTTP or from an unapproved host is refused.",
+  "settings.linux_unsigned": "Linux packages are not code-signed. The app update manifest is verified with the key built into the app, and the SHA-256 in latest.json is the download's integrity check; a download over plain HTTP or from an unapproved host is refused.",
   "settings.linux_manifest_signed": "The Linux package is unsigned, but latest.json is signed: its minisign signature is checked before any URL or SHA-256 is used, and the downloaded file must match the signed SHA-256 and size. A mirror may serve the bytes; it cannot change them.",
   "settings.requests_per_file": "Requests per file",
   "settings.requests_per_file_hint": "Range requests one file is fetched with (1 to 32). Empty keeps 4; the command line's --concurrency uses the same numbers.",

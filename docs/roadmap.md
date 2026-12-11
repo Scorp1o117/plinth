@@ -8,9 +8,9 @@ versions visible, so work that slips does not quietly disappear.
 version's scope at the top of "Planned". A deferred item moves to "Backlog" with the reason it waits; it is
 not deleted.
 
-- Current main: the 0.1.9 instance work is merged (`31f30be`), and 0.1.8 is released from
-  `release/0.1.8` (tag `v0.1.8`, [release notes](release-notes-0.1.8.md)) and merged back to main
-- Next version: **0.1.9** (in progress, then **0.2.0**)
+- Current main: **0.1.8 is shipped** (tag `v0.1.8`, [release notes](release-notes-0.1.8.md)); its branch
+  `release/0.1.8` is merged back to main
+- In preparation: **0.1.9**, the two-instance work (merged to main, not yet released; then **0.2.0**)
 - Release notes: [0.1.0](release-notes-0.1.0.md) · [0.1.1](release-notes-0.1.1.md) · [0.1.2](release-notes-0.1.2.md) · [0.1.5](release-notes-0.1.5.md) · [0.1.6](release-notes-0.1.6.md) · [0.1.7](release-notes-0.1.7.md) · [0.1.8](release-notes-0.1.8.md)
 
 ## Shipped
