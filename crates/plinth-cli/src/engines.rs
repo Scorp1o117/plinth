@@ -323,8 +323,9 @@ pub struct RunArgs {
     /// Seconds to wait for the model to load.
     #[arg(long, default_value_t = 1800)]
     ready_timeout: u64,
-    /// Conversation-memory type: f16, q8_0 or q4_0 (llama.cpp --cache-type-k/-v, the Strata engines --kv). Omitted is
-    /// Plinth's own choice for the engine.
+    /// Conversation-memory type: f16, q8_0, q4_0, or nvfp4 (PolyStrata only: its `--kv nvfp4`, Qwen4 on an NVIDIA CUDA SM80+ GPU,
+    /// which the engine checks itself). llama.cpp takes it as --cache-type-k/-v, the Strata engines as --kv. Omitted is Plinth's own
+    /// choice for the engine.
     #[arg(long, value_name = "TYPE")]
     cache_type: Option<String>,
     /// Flash Attention: on or off (llama.cpp -fa). Omitted leaves it to llama.cpp.

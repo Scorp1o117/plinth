@@ -239,8 +239,14 @@ pub fn rule_name(port: u16) -> String {
 }
 
 /// Builds `netsh advfirewall firewall add rule ...` for an inbound TCP rule on `port`.
-/// `remoteip=localsubnet` limits it to the local network; `program` (the Plinth executable) limits it to
-/// that program. Does not run anything.
+/// `remoteip=localsubnet` limits it to the local network; `program` (the executable allowed to listen,
+/// when there is one) limits it to that program. Does not run anything.
+///
+/// Two forms, both correct for `netsh`: `args` has one value per argument and no quotes (the caller
+/// passes them as a real argument vector), while `command_line` is the line a person pastes into `cmd`,
+/// where every value with a space is quoted and `program` is always quoted — a path with a space is a
+/// `netsh` syntax error unquoted (issue #201), and quoting every path keeps the pasted line working
+/// wherever Plinth is installed.
 pub fn firewall_add_rule_command(port: u16, profile: FirewallProfile, program: Option<&Path>) -> FirewallCommand {
     let name = rule_name(port);
     let mut kv: Vec<(&str, String)> = vec![
@@ -260,7 +266,8 @@ pub fn firewall_add_rule_command(port: u16, profile: FirewallProfile, program: O
     let quote = |s: &str| if s.contains(' ') { format!("\"{s}\"") } else { s.to_string() };
     let mut line = String::from("netsh advfirewall firewall add rule");
     for (k, v) in &kv {
-        line.push_str(&format!(" {k}={}", quote(v)));
+        let shown = if *k == "program" { format!("\"{v}\"") } else { quote(v) };
+        line.push_str(&format!(" {k}={shown}"));
     }
     FirewallCommand { program: "netsh".into(), args, command_line: line, rule_name: name, needs_elevation: true }
 }
@@ -363,11 +370,23 @@ ConvertTo-Json -Compress -InputObject @($out)
 
 /// Reads the Windows Firewall (read only, a PowerShell call that takes a second or two; run it on a
 /// blocking thread) and says whether an inbound allow rule opens `port`, plus the command that adds
-/// one. `program` is the Plinth executable (`std::env::current_exe()`).
+/// one. `program` is the executable the port belongs to.
 pub fn check_firewall(port: u16, program: Option<&Path>) -> FirewallStatus {
+    firewall_status(port, program, firewall_rules(port))
+}
+
+/// The enabled inbound allow rules of the local Windows Firewall (`None`: could not be read). Split out of
+/// [`check_firewall`] so a caller can hold the rules and ask about more than one program, and so a test can
+/// ask without starting PowerShell.
+pub fn firewall_rules(port: u16) -> Option<Vec<FirewallRule>> {
+    query_firewall(port)
+}
+
+/// [`check_firewall`] over rules the caller already has (or has made up): the same commands and the same
+/// matching decision, with no firewall read of its own.
+pub fn firewall_status(port: u16, program: Option<&Path>, rules: Option<Vec<FirewallRule>>) -> FirewallStatus {
     let add = firewall_add_rule_command(port, FirewallProfile::Private, program);
     let remove = firewall_remove_rule_command(port);
-    let rules = query_firewall(port);
     let (checked, matching) = match &rules {
         Some(r) => (true, rules_open_port(r, port, program)),
         None => (false, Vec::new()),
@@ -449,6 +468,34 @@ mod tests {
     }
 
     #[test]
+    fn the_program_is_quoted_in_the_pasted_line_and_one_bare_value_in_argv() {
+        // issue #201: a path without a space is quoted too, so the line works wherever Plinth is installed
+        let c = firewall_add_rule_command(17870, FirewallProfile::Private, Some(Path::new(r"D:\Plinth\plinth-desktop.exe")));
+        assert!(c.command_line.ends_with(r#"remoteip=localsubnet program="D:\Plinth\plinth-desktop.exe""#), "{}", c.command_line);
+        assert!(c.args.contains(&r"program=D:\Plinth\plinth-desktop.exe".to_string()), "{:?}", c.args);
+        assert!(!c.args.iter().any(|a| a.contains('"')), "argv carries one value per argument, no quotes: {:?}", c.args);
+    }
+
+    #[test]
+    fn the_status_over_given_rules_names_one_program_for_the_rule_and_the_match() {
+        let desktop = Path::new(r"D:\Plinth\plinth-desktop.exe");
+        let rule = FirewallRule { name: rule_name(17870), profile: "Private".into(), program: desktop.display().to_string(), local_port: "17870".into() };
+        let s = firewall_status(17870, Some(desktop), Some(vec![rule.clone()]));
+        assert!(s.checked && s.rule_exists, "the desktop rule opens the port for the desktop program");
+        assert!(s.add_rule.command_line.ends_with(&format!("program=\"{}\"", desktop.display())), "{}", s.add_rule.command_line);
+        // the same rules read for another program: the port is not open for it, and the command says so
+        let other = Path::new(r"D:\Plinth\plinth.exe");
+        let s = firewall_status(17870, Some(other), Some(vec![rule]));
+        assert!(s.checked && !s.rule_exists, "a rule is per program");
+        assert!(s.matching_rules.is_empty());
+        assert!(s.add_rule.command_line.ends_with(&format!("program=\"{}\"", other.display())), "{}", s.add_rule.command_line);
+        // a firewall that could not be read: not checked, nothing claimed, the command still offered
+        let s = firewall_status(17870, None, None);
+        assert!(!s.checked && !s.rule_exists && s.matching_rules.is_empty());
+        assert!(!s.add_rule.command_line.contains("program="), "{}", s.add_rule.command_line);
+    }
+
+    #[test]
     fn port_filters_and_program_scope() {
         assert!(port_filter_matches("17870", 17870));
         assert!(port_filter_matches("17000-18000", 17870));
@@ -468,6 +515,11 @@ mod tests {
         assert_eq!(hit, ["port", "range", "plinth any port"]);
         let hit: Vec<_> = rules_open_port(&rules, 17870, None).into_iter().map(|r| r.name).collect();
         assert_eq!(hit, ["port", "range"]);
+        // a rule scoped to the desktop app is the one an installed Plinth has (issue #201)
+        let desktop = Path::new(r"D:\Plinth\plinth-desktop.exe");
+        let own = vec![FirewallRule { name: "desktop".into(), profile: "Private".into(), program: desktop.display().to_string(), local_port: "17870".into() }];
+        assert_eq!(rules_open_port(&own, 17870, Some(desktop)).len(), 1);
+        assert!(rules_open_port(&own, 17870, Some(Path::new(r"D:\Plinth\plinth.exe"))).is_empty(), "another program's rule does not open the port");
     }
 
     #[test]

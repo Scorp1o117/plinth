@@ -38,7 +38,7 @@ use crate::adapter::EngineAdapter;
 use crate::gpuplan::{GpuMemory, GpuPlan, GpuSummary};
 use crate::hardware::{GpuSet, HardwareFacts};
 use crate::llama_cpp::{resolve_parts, CpuMoe, Offload as LlamaOffload};
-use crate::types::{Backend, EngineId, LaunchOptions, ModelFiles, PresetId, SupportLevel};
+use crate::types::{Backend, CacheType, EngineId, LaunchOptions, ModelFiles, PresetId, SupportLevel};
 use crate::vision;
 
 /// PolyStrata maps its 11.5 GB per-layer embedding table into memory. This is the free RAM the verified run had, and it is a
@@ -335,11 +335,22 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
     } else {
         notes.push(format!("The memory figures for {} are not measured; they use the Strata defaults.", engine.as_str()));
     }
-    est.kv = match opts.tuning.cache_type {
-        Some(crate::types::CacheType::Q8_0) => KvType::Q8_0,
-        Some(crate::types::CacheType::Q4_0) => KvType::Q4_0,
-        _ => KvType::F16,
-    };
+    est.kv = kv_type(engine, opts);
+    if !llama && crate::control::extra_flag_word(&opts.extra_args, "--kv").is_some() {
+        // the person's own argument is the format that runs, so the estimate is made with it rather than with a default they replaced
+        notes.push(format!(
+            "Your own `--kv {}` is the conversation-memory format of this launch, and the cache is estimated at its size ({} bytes per element, K and V each).",
+            crate::control::effective_kv_word(engine, opts),
+            crate::control::kv_word_bytes(crate::control::effective_kv_word(engine, opts))
+        ));
+    }
+    // Only the layers that really keep a KV cache are counted: the header's `full_attention_interval` marks the attention layers
+    // of a Qwen4-style model (its GDN layers hold no cache, only a small fixed state the estimator adds separately). When the header
+    // does not carry that fact, `ModelShape::from_gguf` says so in its own sentence instead of guessing which layers are which, and
+    // that sentence is repeated here so the answer shows what is not in the estimate.
+    if let Some(guess) = shape.notes.iter().find(|n| n.contains("KV is probably overestimated")) {
+        notes.push(guess.clone());
+    }
 
     // Second models loaded next to the main one.
     let mut mmproj_used = false;
@@ -625,8 +636,11 @@ fn refuse_vram_unreadable(r: &mut FitReport, message: String) {
 ///   chunk of their own and keep the table value. The table's 512 never falls back to llama.cpp's 256 — the table's compute and
 ///   context terms were declared for 512, and 256 under-estimates what these engines hold (`Estimator.ubatch` sizes both).
 ///
-/// The KV cache type is not decided here: it stays the launch's own `cache_type`, with f16 when a person set none, which is an
-/// upper bound for the specialist engines (Strata's default `--kv int8` and PolyStrata's `fp16` hold no more than f16).
+/// The KV cache type is not decided here: it is the launch's own `cache_type`, or the person's own `--kv` in their extra arguments,
+/// with f16 when a person set neither (an upper bound for the specialist engines' own defaults), read by [`kv_type`]. What the shape
+/// reports for the layers is what is counted: a Qwen4-style model keeps a cache only in its attention layers (the header's
+/// `full_attention_interval`; its GDN layers keep a fixed state instead), and a header that does not say so is named in a note rather
+/// than guessed.
 fn launch_overhead(engine: EngineId, resolved: &crate::llama_cpp::Resolved, opts: &LaunchOptions) -> (&'static Overhead, u64) {
     if engine == EngineId::LlamaCpp {
         return (overhead_for("llama_cpp"), u64::from(resolved.ubatch));
@@ -636,6 +650,31 @@ fn launch_overhead(engine: EngineId, resolved: &crate::llama_cpp::Resolved, opts
     // without one (the tuner does not offer it for them, and a saved profile is per engine).
     let chunk = (engine == EngineId::Strata).then_some(opts.tuning.prefill).flatten();
     (table, chunk.map_or(table.ubatch, u64::from))
+}
+
+/// The conversation-memory format the estimate is made with: the person's own `--kv` word when their extra arguments name one (a
+/// real argument of the Strata-family engines, and the format that runs), else their cache type, else f16. F16 stays the default when
+/// nothing was set, as it always was: it is an upper bound for the specialist engines' own defaults (Strata's `int8`, PolyStrata's
+/// `fp16`) and so never makes a start look smaller than it is. Format words whose size the estimator does not know keep f16 for the
+/// same reason. `KvType::Nvfp4` is 0.5625 bytes per element, the engine's own `kv_nvfp4_bytes_per_head`.
+fn kv_type(engine: EngineId, opts: &LaunchOptions) -> KvType {
+    // `--kv` is the Strata engines' flag; llama.cpp has no such option, so its own list is not read for one
+    if matches!(engine, EngineId::Strata | EngineId::Polystrata) {
+        if let Some(word) = crate::control::extra_flag_word(&opts.extra_args, "--kv") {
+            return match word {
+                "q8_0" | "int8" => KvType::Q8_0,
+                "q4_0" => KvType::Q4_0,
+                "nvfp4" | "fp4" => KvType::Nvfp4,
+                _ => KvType::F16,
+            };
+        }
+    }
+    match opts.tuning.cache_type {
+        Some(CacheType::Q8_0) => KvType::Q8_0,
+        Some(CacheType::Q4_0) => KvType::Q4_0,
+        Some(CacheType::Nvfp4) => KvType::Nvfp4,
+        _ => KvType::F16,
+    }
 }
 
 /// `needed` and `available`, in bytes.
@@ -1593,6 +1632,107 @@ mod tests {
         let mut est = Estimator::for_engine(&parsed.shape, &parsed.weights, &ehw, table.engine, ubatch);
         est.flash_attention = resolved.flash_attn.unwrap_or_else(|| est.hw.flash_attention_supported());
         assert_eq!(report.need_vram_bytes, est.plan_for(u64::from(resolved.context), Offload::FullGpu).vram_bytes, "llama.cpp's estimate changed");
+    }
+
+    /// A Qwen4-shaped header (the pinned family): 41 blocks of which the last is the MTP block, one full-attention layer every 4
+    /// (`interval`) and GDN layers in between, which keep no KV cache, and 2 KV heads of 256. `interval` is `None` for a header that
+    /// does not say which layers keep a cache.
+    fn qwen4(interval: Option<u32>) -> GgufBuilder {
+        let mut b = GgufBuilder::new()
+            .kv("general.architecture", V::Str("qwen4exp".into()))
+            .kv("qwen4exp.block_count", V::U32(41))
+            .kv("qwen4exp.nextn_predict_layers", V::U32(1))
+            .kv("qwen4exp.embedding_length", V::U32(2048))
+            .kv("qwen4exp.attention.head_count", V::U32(16))
+            .kv("qwen4exp.attention.head_count_kv", V::U32(2))
+            .kv("qwen4exp.attention.key_length", V::U32(256))
+            .kv("qwen4exp.attention.value_length", V::U32(256))
+            .kv("qwen4exp.context_length", V::U32(262_144))
+            .tensor("token_embd.weight", &[2048, 32_000], 1)
+            .tensor("output_norm.weight", &[2048], 0);
+        if let Some(iv) = interval {
+            b = b.kv("qwen4exp.full_attention_interval", V::U32(iv));
+        }
+        for i in 0..40 {
+            b = b.tensor(&format!("blk.{i}.attn_q.weight"), &[2048, 2048], 1).tensor(&format!("blk.{i}.ffn_up.weight"), &[2048, 2048], 1);
+        }
+        b
+    }
+
+    fn qwen4_model(path: &Path, interval: Option<u32>) -> ModelFiles {
+        let size = std::fs::metadata(path).unwrap().len();
+        ModelFiles {
+            name: "qwen4".into(),
+            shards: vec![path.to_path_buf()],
+            total_bytes: size,
+            facts: crate::gguf::GgufFacts {
+                architecture: Some("qwen4exp".into()),
+                block_count: Some(41),
+                full_attention_interval: interval.map(u64::from),
+                nextn_predict_layers: Some(1),
+                embedding_length: Some(2048),
+                head_count: Some(16),
+                head_count_kv: Some(2),
+                key_length: Some(256),
+                context_length: Some(262_144),
+                data_bytes: size,
+                ..Default::default()
+            },
+            companions: vec![],
+        }
+    }
+
+    /// The reporter's case (issue #201, item 4): a Qwen4 file at 128K with `--kv nvfp4` on a 16 GB card. Only the ten attention
+    /// layers keep a KV cache (the GDN layers hold a small fixed state instead), and nvfp4 is 0.5625 bytes per element, so the cache
+    /// is about a quarter of what f16 would take: the estimate is nowhere near "30 MiB left / every layer in RAM".
+    #[test]
+    fn nvfp4_at_128k_counts_only_the_layers_that_keep_a_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = qwen4_model(&write(dir.path(), "q.gguf", &qwen4(Some(4))), Some(4));
+        let h = hw(Some(15_000), Some(20 << 30));
+        let at = |kv: Option<CacheType>| LaunchOptions { context: Some(131_072), tuning: Tuning { cache_type: kv, ..Default::default() }, ..Default::default() };
+        let nv = run(&m, &at(Some(CacheType::Nvfp4)), &h, Backend::Cuda13, EngineId::Polystrata);
+        let f16 = run(&m, &at(None), &h, Backend::Cuda13, EngineId::Polystrata);
+        assert!(nv.estimated && f16.estimated, "{nv:?}");
+        // 10 of the 40 trunk layers keep a cache at a full-attention interval of 4, 2 heads x (256 K + 256 V) per token
+        let per_layer = 2 * (256 + 256);
+        let tokens = 131_072u64;
+        let nv_kv = 10 * per_layer * tokens * 9 / 16;
+        let f16_kv = 10 * per_layer * tokens * 2;
+        assert_eq!(f16.need_vram_bytes - nv.need_vram_bytes, f16_kv - nv_kv, "only the attention layers are cached: {nv:?} / {f16:?}");
+        // all 40 layers at f16 would be several times the nvfp4 figure, and that is not what this file holds
+        assert!(nv.need_vram_bytes < f16.need_vram_bytes, "{nv:?} / {f16:?}");
+        assert_ne!(nv.offload.as_deref(), Some("CPU only"), "a 16 GB card with this file is a GPU plan: {nv:?}");
+        assert!(nv.fits && nv.code.is_none(), "{nv:?}");
+    }
+
+    #[test]
+    fn a_persons_own_kv_argument_is_the_format_the_estimate_is_made_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = qwen4_model(&write(dir.path(), "q.gguf", &qwen4(Some(4))), Some(4));
+        let h = hw(Some(15_000), Some(20 << 30));
+        let extra = LaunchOptions { context: Some(131_072), extra_args: ["--kv", "nvfp4"].map(String::from).to_vec(), ..Default::default() };
+        let nv = run(&m, &extra, &h, Backend::Cuda13, EngineId::Polystrata);
+        let f16 = run(&m, &LaunchOptions { context: Some(131_072), ..Default::default() }, &h, Backend::Cuda13, EngineId::Polystrata);
+        assert!(nv.need_vram_bytes < f16.need_vram_bytes, "the person's `--kv nvfp4` was estimated as f16: {nv:?} / {f16:?}");
+        assert!(nv.notes.iter().any(|n| n.contains("--kv nvfp4") && n.contains("0.5625")), "{:?}", nv.notes);
+        // a word nobody sized keeps f16, which never makes the start look smaller than it is
+        let other = LaunchOptions { context: Some(131_072), extra_args: ["--kv", "some-new-word"].map(String::from).to_vec(), ..Default::default() };
+        assert_eq!(run(&m, &other, &h, Backend::Cuda13, EngineId::Polystrata).need_vram_bytes, f16.need_vram_bytes);
+    }
+
+    #[test]
+    fn a_header_that_does_not_say_which_layers_keep_a_cache_is_a_note_not_a_guess() {
+        let dir = tempfile::tempdir().unwrap();
+        let quiet = qwen4_model(&write(dir.path(), "q.gguf", &qwen4(None)), None);
+        let said = qwen4_model(&write(dir.path(), "s.gguf", &qwen4(Some(4))), Some(4));
+        let h = hw(Some(15_000), Some(20 << 30));
+        let o = LaunchOptions { context: Some(131_072), ..Default::default() };
+        let guess = run(&quiet, &o, &h, Backend::Cuda13, EngineId::Polystrata);
+        // the answer names what it could not model (the header is a hybrid's without its layer pattern), and counts every layer
+        assert!(guess.notes.iter().any(|n| n.contains("does not say which layers have a KV cache") && n.contains("overestimated")), "{:?}", guess.notes);
+        let known = run(&said, &o, &h, Backend::Cuda13, EngineId::Polystrata);
+        assert!(guess.need_vram_bytes > known.need_vram_bytes, "counting every layer is the overestimate the note names: {guess:?} / {known:?}");
     }
 
     #[test]
