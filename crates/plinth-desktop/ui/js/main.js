@@ -6,11 +6,11 @@ import { inTauri, api } from './api.js';
 import { TERMS } from './glossary.js';
 import * as workspace from './screens/workspace.js';
 import * as models from './screens/models.js';
+import * as engines from './screens/engines.js';
 import * as prepare from './screens/prepare.js';
 import * as chat from './screens/chat.js';
 import * as tuning from './screens/tuning.js';
 import * as assets from './screens/assets.js';
-import * as logs from './screens/logs.js';
 import * as help from './screens/help.js';
 import * as monitor from './screens/monitor.js';
 import * as settings from './screens/settings.js';
@@ -26,7 +26,7 @@ import { badgeView } from './updatebadge.js';
 import { downloadBadgeView } from './downloadbadge.js';
 
 // Panels, by name. Which view and tab shows which panel is in js/routes.js.
-const SCREENS = { workspace, models, prepare, chat, tuning, assets, monitor, logs, settings, feedback, help };
+const SCREENS = { workspace, models, engines, prepare, chat, tuning, assets, monitor, settings, feedback, help };
 const q = new URLSearchParams(location.search);
 export const STILL = q.has('still');
 let current = null; // the panel on screen (see js/routes.js): a screen module's name
@@ -70,7 +70,10 @@ async function route(first) {
   if (current !== name) return; // another route() took over while this panel was loading
   syncSegs($(`[data-view="${name}"]`));
   // Moving to another tab of the same view keeps focus on the tab strip; moving to another view puts it on the page title.
-  if (!first) $(`[data-view="${name}"] ${sameView ? `#vt-${r.view}-${r.tab}` : `#h-${name}`}`)?.focus({ preventScroll: true });
+  if (!first) {
+    const tabFocus = sameView && r.tab ? $(`#vt-${r.view}-${r.tab}`, $(`[data-view="${name}"]`)) : null;
+    (tabFocus || $(`[data-view="${name}"] #h-${name}`))?.focus({ preventScroll: true });
+  }
 }
 export const view = () => currentView;
 export const panel = () => current;
@@ -221,7 +224,10 @@ export const ACTIONS = {
   'big-ok'() { closeDlg($('#dlg-big'), 'ok'); },
   'open-logs'() { go('monitor/logs'); },
   'choose-location'() { go('prepare'); },
-  'choose-file'() { go('models'); },
+  'choose-file'() { go(S.library.length ? 'models/downloaded' : 'models/find'); },
+  'choose-model'() { go('models/find'); },
+  'choose-engine'() { go('engines'); },
+  'open-params'() { go('prepare/config'); },
   'open-workspace'() { go('workspace'); },
 };
 
@@ -316,7 +322,7 @@ async function boot() {
     renderStatus();
     if (what === 'update') syncUpdatePanel();
     onboarding.update?.(what);
-    if (what === 'log' && current !== 'logs') return;
+    if (what === 'log' && current !== 'monitor') return;
     if (what === 'chat' && current !== 'chat') return;
     SCREENS[current]?.update ? SCREENS[current].update(what) : SCREENS[current]?.render(what);
   });

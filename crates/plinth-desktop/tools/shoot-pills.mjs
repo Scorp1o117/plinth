@@ -19,7 +19,7 @@ try {
   await click('#onb [data-action="onb-skip"]');
   await page.waitForTimeout(400);
   // Get a model prepared so the workspace, prepare and tuning screens have content.
-  await go('models');
+  await go('models/find');
   await page.fill('#q', 'Qwen2.5-7B'); await click('[data-action="models-search"]');
   await click('[data-action="model-use"] >> nth=0'); await page.waitForTimeout(600);
   const shots = [];
@@ -27,12 +27,12 @@ try {
     await theme(t);
     const shot = async (name, full = false) => { await page.waitForTimeout(500); await page.screenshot({ path: `${out}/${name}-${t}.png`, fullPage: full }); shots.push(`${name}-${t}`); };
     await go('prepare'); await shot('prepare-plan');
-    await go('models'); await page.fill('#q', ''); await click('[data-action="models-search"]'); await shot('models');
+    await go('models/find'); await page.fill('#q', ''); await click('[data-action="models-search"]'); await shot('models');
     await click('[data-action="model-detail"] >> nth=0'); await shot('models-detail');
     await page.keyboard.press('Escape');
     await go('workspace'); await shot('workspace');
     await go('settings'); await shot('settings'); await shot('settings-full', true);
-    await go('workspace/tuning'); await shot('tuning');
+    await go('prepare/config'); await shot('tuning');
     await go('models/downloaded'); await shot('assets');
     await go('monitor/logs'); await shot('logs');
     await go('help'); await shot('help'); await click('[data-action="help-toggle"] >> nth=0'); await shot('help-term-open');

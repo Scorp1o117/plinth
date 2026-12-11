@@ -23,12 +23,12 @@ try {
   await page.evaluate(async () => { const m = await import('./js/main.js'); await m.changeLanguage('zh-CN'); m.setTheme('dark'); });
   await page.waitForTimeout(400);
   // the first start opens the onboarding screen; its skip entry leaves it
-  await page.evaluate(() => { location.hash = '#/models'; });
+  await page.evaluate(() => { location.hash = '#/models/find'; });
   await page.waitForTimeout(800);
   const skip = await page.$('[data-action="onb-skip"]');
   if (skip) { await skip.click(); await page.waitForTimeout(600); }
   for (const repo of REPOS) {
-    await page.evaluate(() => { location.hash = '#/models'; });
+    await page.evaluate(() => { location.hash = '#/models/find'; });
     await page.waitForTimeout(500);
     await page.fill('#q', repo);
     await page.click('[data-action="models-search"]');

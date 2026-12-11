@@ -200,7 +200,7 @@ export function planHtml(plan) {
   ${noticesHtml(plan)}
   ${plan.q4?.warnings?.length ? `<div class="notice">${ico('warning')}<span>${esc(msgText(plan.q4.warnings[0]))}</span></div>` : ''}
   ${plan.confirm?.required ? `<div class="notice">${ico('lock')}<span>${t('prepare.this_step_is_large_youll')}</span></div>` : ''}
-  ${plan.problems.length ? `<div class="notice">${ico('warning')}<div class="grow"><p class="t-item">${esc(msgText(plan.problems[0]))}</p><div class="chips"><button class="btn btn-primary sm" data-action="prep-focus-loc">${t('prepare.change_location')}</button><button class="btn btn-outline sm" data-action="goto" data-to="models">${t('prepare.choose_smaller_file')}</button></div></div></div>` : ''}`;
+  ${plan.problems.length ? `<div class="notice">${ico('warning')}<div class="grow"><p class="t-item">${esc(msgText(plan.problems[0]))}</p><div class="chips"><button class="btn btn-primary sm" data-action="prep-focus-loc">${t('prepare.change_location')}</button><button class="btn btn-outline sm" data-action="goto" data-to="models/find">${t('prepare.choose_smaller_file')}</button></div></div></div>` : ''}`;
 }
 
 export function volumeOptions(sel) {
@@ -302,7 +302,7 @@ export async function render() {
   const busy = run && !run.finished && !run.error && !run.cancelled;
   if (!c) {
     el().innerHTML = `<div class="page-head"><div><p class="t-eyebrow">${t('prepare.eyebrow')}</p><h1 class="t-display" id="h-prepare" tabindex="-1">${t('common.prepare')}</h1></div></div>
-      <section class="card"><p class="t-item">${t('common.no_model_chosen_yet')}</p><p class="t-meta">${t('prepare.pick_one_on_the_models')}</p><div><button class="btn btn-primary" data-action="goto" data-to="models">${ico('discover', true)}${t('common.choose_a_model')}</button></div>${partialsBlock()}</section>`;
+      <section class="card"><p class="t-item">${t('common.no_model_chosen_yet')}</p><p class="t-meta">${t('prepare.pick_one_on_the_models')}</p><div><button class="btn btn-primary" data-action="goto" data-to="models/find">${ico('discover', true)}${t('common.choose_a_model')}</button></div>${partialsBlock()}</section>`;
     return;
   }
   if (!busy) {
@@ -340,7 +340,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
   <div class="grid g-2">
     <section class="card" aria-labelledby="h-plan">
       <header><h2 class="t-card" id="h-plan">${t('prepare.what_to_prepare')}</h2>${f ? verdictBadge(f.verdict) : ''}</header>
-      <div class="hl-row"><span class="thumb th-sand">${ico('engine-llama')}</span><div class="grow"><p class="t-item model-name" title="${esc(ident.name)}">${esc(ident.name)}</p><p class="t-meta mono model-sub" title="${esc(fileName)}">${esc(fileName)}</p><div class="file-tags"><span class="badge mist plain" title="${ta('glossary.quant.name')}">${esc(quant)}</span><span class="t-meta">${esc(c.repo)}</span></div></div><button class="btn btn-ghost sm" data-action="goto" data-to="models">${ico('discover', true)}${t('prepare.change')}</button></div>
+      <div class="hl-row"><span class="thumb th-sand">${ico('engine-llama')}</span><div class="grow"><p class="t-item model-name" title="${esc(ident.name)}">${esc(ident.name)}</p><p class="t-meta mono model-sub" title="${esc(fileName)}">${esc(fileName)}</p><div class="file-tags"><span class="badge mist plain" title="${ta('glossary.quant.name')}">${esc(quant)}</span><span class="t-meta">${esc(c.repo)}</span></div></div><button class="btn btn-ghost sm" data-action="choose-file">${ico('discover', true)}${t('prepare.change')}</button></div>
       <div class="field"><label for="eng">${t('common.engine')} ${hint('engine', '?')}</label><select class="input" id="eng" ${busy ? 'disabled' : ''}>${c.engines.map((id) => { const o = order.find((x) => x.engine === id); return `<option value="${id}"${cur.engine === id ? ' selected' : ''}>${esc(ENGINE_NAME[id] || id)}${o?.fallback ? ` (${t('studio.engine_fallback')})` : ''}</option>`; }).join('')}</select>${engReason ? `<p class="t-meta">${esc(msgText(engReason.reason))}</p>` : ''}</div>
       ${noticesHtml(plan)}
       ${appControlNotice(S.settings)}
@@ -349,6 +349,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       <div class="chips">
         <button class="btn btn-primary" id="btn-run" data-action="prep-run" data-mode="prepare_and_start" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''} ${P.loading && !plan ? 'disabled' : ''}>${ico('start', true)}${t('common.prepare_and_start')}</button>
         <button class="btn btn-outline" data-action="prep-run" data-mode="download_only" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''} ${P.loading && !plan ? 'disabled' : ''}>${ico('download', true)}${t('prepare.download_only')}</button>
+        <button class="btn btn-ghost" data-action="goto" data-to="prepare/config">${ico('tuning', true)}${t('nav.parameters')}</button>
       </div>
       ${P.loading && !plan ? planLoadingBlock() : ''}
       ${P.err ? errorBlock(P.errObj || { what: t('prepare.cant_build_a_plan_yet'), why: P.err, next: [{ label: t('common.choose_a_model'), action: 'choose-file' }] }, PLAN_ERROR_ACTIONS) : ''}

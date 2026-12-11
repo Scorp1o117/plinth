@@ -531,6 +531,39 @@ pub fn gateway_status(m: M<'_>) -> Value {
 }
 
 #[tauri::command]
+pub fn remote_status(m: M<'_>) -> Value {
+    let g = m.inner.lock().unwrap();
+    let port = g.settings["gateway_port"].as_u64().unwrap_or(17870);
+    let listening = g.gateway_error.is_none();
+    json!({
+        "enabled": false,
+        "management_remote": false,
+        "listen": "127.0.0.1",
+        "port": port,
+        "bound": format!("127.0.0.1:{port}"),
+        "live_remote": false,
+        "listening": listening,
+        "remote_refused": false,
+        "survives_restart": false,
+        "host_up": true,
+        "has_access_key": false,
+        "has_management_key": false,
+        "addresses": [],
+        "urls": [],
+        "loopback_url": format!("http://127.0.0.1:{port}/v1"),
+        "lan": { "enabled": false, "require_key": false },
+        "admin_urls": [],
+        "admin_url": format!("http://127.0.0.1:{port}/admin"),
+        "clients": [],
+    })
+}
+
+#[tauri::command]
+pub fn metrics_history(_req: Value) -> Value {
+    json!({ "available": false })
+}
+
+#[tauri::command]
 pub fn settings_get(m: M<'_>) -> Value {
     let mut s = m.inner.lock().unwrap().settings.clone();
     s["ui_language_effective"] = json!(crate::i18n::lang());
