@@ -95,6 +95,8 @@ pub struct PolyStrataAdapter {
     python: Option<PathBuf>,
     control: Option<PathBuf>,
     downloader: Option<std::sync::Arc<dyn Downloader>>,
+    /// Mirrors for the assets an install fetches; the shipped default until a caller with settings hands its list over.
+    mirrors: crate::mirrors::EngineMirrors,
 }
 
 pub(crate) struct EngineFolder {
@@ -164,12 +166,20 @@ fn find_control(engine_dir: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
 
 impl PolyStrataAdapter {
     pub fn new(library: Library) -> Self {
-        Self { library, scan_dirs: vec![], python: None, control: None, downloader: None }
+        Self { library, scan_dirs: vec![], python: None, control: None, downloader: None, mirrors: crate::mirrors::EngineMirrors::defaults() }
     }
 
     /// Downloader used by [`install`](EngineAdapter::install); default is the `plinth-runtime` one.
     pub fn with_downloader(mut self, d: std::sync::Arc<dyn Downloader>) -> Self {
         self.downloader = Some(d);
+        self
+    }
+
+    /// The GitHub mirrors of the person's settings (`Settings::github_mirrors`), in the order they are tried; the
+    /// official address is always tried last. An empty list means the official address only, and `PLINTH_NO_MIRROR`
+    /// turns every mirror off.
+    pub fn with_mirrors(mut self, mirrors: crate::mirrors::EngineMirrors) -> Self {
+        self.mirrors = mirrors.honouring_no_mirror();
         self
     }
 
@@ -642,7 +652,7 @@ impl EngineAdapter for PolyStrataAdapter {
                 version.backend.label()
             )));
         }
-        install::with_ctx(&self.library, &self.downloader, sink, |ctx| install::install_polystrata(ctx, version.backend))
+        install::with_ctx_and_mirrors(&self.library, &self.downloader, &self.mirrors, sink, |ctx| install::install_polystrata(ctx, version.backend))
     }
 
     fn import(&self, found: &FoundBuild, sink: &dyn Progress) -> Result<InstalledBuild> {

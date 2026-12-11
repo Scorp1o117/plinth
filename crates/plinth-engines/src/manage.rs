@@ -461,7 +461,7 @@ pub type AdapterFactory = Arc<dyn Fn(EngineId) -> crate::Result<Arc<dyn EngineAd
 /// The desktop attaches its own factory instead, with its scan folders and settings (`real/engine.rs`).
 pub fn library_factory(lib: Library) -> AdapterFactory {
     Arc::new(move |id| {
-        let dl = crate::download::RuntimeDownloader::new(lib.root())?;
+        let dl = crate::download::RuntimeDownloader::for_engine_assets(lib.root())?;
         let dl: Arc<dyn crate::download::Downloader> = Arc::new(dl);
         Ok(match id {
             EngineId::LlamaCpp => Arc::new(crate::llama_cpp::LlamaCppAdapter::new(lib.clone(), dl)) as Arc<dyn EngineAdapter>,

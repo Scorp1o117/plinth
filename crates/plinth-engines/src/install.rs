@@ -25,6 +25,7 @@ use crate::error::{Error, IoContext, Result};
 use crate::hardware::HardwareFacts;
 use crate::extract;
 use crate::library::{utc_iso, Library};
+use crate::mirrors::EngineMirrors;
 use crate::platform::{self, HostPlatform};
 use crate::types::*;
 
@@ -399,15 +400,25 @@ pub struct Ctx<'a> {
     pub sink: &'a dyn Progress,
     /// Disk budget from `PLINTH_MAX_NEW_BYTES`; `None` = no limit.
     pub budget: Option<plinth_runtime::budget::Budget>,
+    /// The mirrors every asset is fetched through, in order, the official address last. Only bytes come from a
+    /// mirror: the pinned size and SHA-256 still decide whether a file is used.
+    pub mirrors: EngineMirrors,
 }
 
 impl Ctx<'_> {
     fn fetch(&self, a: &Asset) -> Result<PathBuf> {
         let dest = self.lib.downloads_dir().join(a.name);
-        self.dl.download(&DownloadRequest { urls: a.urls(), dest: dest.clone(), expected_sha256: a.sha256.into(), expected_size: a.size }, self.sink)?;
+        let urls = a.urls(&self.mirrors);
+        self.dl.download(&DownloadRequest { urls, dest: dest.clone(), expected_sha256: a.sha256.into(), expected_size: a.size }, self.sink).map_err(|e| {
+            // The downloader already names every source it tried; this adds the asset, so a person knows which file of
+            // the install was missing without reading the log.
+            match e {
+                Error::Download { url, reason } => Error::Download { url, reason: format!("{} ({}) could not be fetched: {reason}", a.name, a.size) },
+                other => other,
+            }
+        })?;
         Ok(dest)
     }
-
 }
 
 fn need_space(lib: &Library, bytes: u64, what: &str) -> Result<()> {
@@ -891,14 +902,26 @@ pub fn install_basalt_parts(ctx: &Ctx<'_>) -> Result<BasaltParts> {
 }
 
 /// Runs `f` with an installer context. Uses `downloader` when given, else a [`RuntimeDownloader`]
-/// for this library.
+/// for this library. The mirrors are the shipped default ([`EngineMirrors::defaults`], `PLINTH_NO_MIRROR` honoured);
+/// a caller with settings of its own passes them to [`with_ctx_and_mirrors`].
 pub fn with_ctx<T>(lib: &Library, downloader: &Option<std::sync::Arc<dyn Downloader>>, sink: &dyn Progress, f: impl FnOnce(&Ctx<'_>) -> Result<T>) -> Result<T> {
+    with_ctx_and_mirrors(lib, downloader, &EngineMirrors::defaults().honouring_no_mirror(), sink, f)
+}
+
+/// [`with_ctx`] with the mirror list the person configured (`Settings::github_mirrors`).
+pub fn with_ctx_and_mirrors<T>(
+    lib: &Library,
+    downloader: &Option<std::sync::Arc<dyn Downloader>>,
+    mirrors: &EngineMirrors,
+    sink: &dyn Progress,
+    f: impl FnOnce(&Ctx<'_>) -> Result<T>,
+) -> Result<T> {
     let budget = lib.budget()?;
     match downloader {
-        Some(d) => f(&Ctx { lib, dl: d.as_ref(), sink, budget }),
+        Some(d) => f(&Ctx { lib, dl: d.as_ref(), sink, budget, mirrors: mirrors.clone() }),
         None => {
-            let d = crate::download::RuntimeDownloader::new(lib.root())?;
-            f(&Ctx { lib, dl: &d, sink, budget })
+            let d = crate::download::RuntimeDownloader::for_engine_assets(lib.root())?;
+            f(&Ctx { lib, dl: &d, sink, budget, mirrors: mirrors.clone() })
         }
     }
 }

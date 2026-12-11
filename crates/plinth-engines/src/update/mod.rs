@@ -318,7 +318,9 @@ impl Updater {
     /// `mirrors` come from `Settings::github_mirrors` (tried in order, the official address last).
     pub fn new(lib: Library, mirrors: &[String], proxy: Option<&str>) -> Result<Self> {
         let gh = GithubClient::new(&lib, mirrors, proxy)?;
-        let dl = Arc::new(RuntimeDownloader::new(lib.root())?);
+        // One bounded attempt per source (a dead mirror is left for the next one), the same budget every engine
+        // install uses: see `crate::download::engine_asset_config`.
+        let dl = Arc::new(RuntimeDownloader::for_engine_assets(lib.root())?);
         Ok(Self { lib, gh, dl, compat_tag: None, budget: None, default_dl: true, basalt_converter_pins: Vec::new() })
     }
 
@@ -334,7 +336,7 @@ impl Updater {
     /// See the crate docs, "Disk budget", for what the budget does and does not promise.
     pub fn with_budget(mut self, budget: Option<plinth_runtime::budget::Budget>) -> Self {
         if self.default_dl {
-            if let Ok(dl) = RuntimeDownloader::new(self.lib.root()) {
+            if let Ok(dl) = RuntimeDownloader::for_engine_assets(self.lib.root()) {
                 self.dl = Arc::new(dl.with_budget(budget.clone()));
             }
         }

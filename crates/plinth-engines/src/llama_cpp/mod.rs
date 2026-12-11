@@ -27,11 +27,22 @@ pub struct LlamaCppAdapter {
     library: Library,
     downloader: Arc<dyn Downloader>,
     scan_dirs: Vec<(PathBuf, String)>,
+    /// The mirrors an install is fetched through; the shipped default until a caller with settings of its own hands
+    /// its list over (see [`LlamaCppAdapter::with_mirrors`]).
+    mirrors: crate::mirrors::EngineMirrors,
 }
 
 impl LlamaCppAdapter {
     pub fn new(library: Library, downloader: Arc<dyn Downloader>) -> Self {
-        Self { library, downloader, scan_dirs: Vec::new() }
+        Self { library, downloader, scan_dirs: Vec::new(), mirrors: crate::mirrors::EngineMirrors::defaults() }
+    }
+
+    /// The GitHub mirrors of the person's settings (`Settings::github_mirrors`), in the order they are tried; the
+    /// official address is always tried last. An empty list means the official address only, and `PLINTH_NO_MIRROR`
+    /// turns every mirror off.
+    pub fn with_mirrors(mut self, mirrors: crate::mirrors::EngineMirrors) -> Self {
+        self.mirrors = mirrors.honouring_no_mirror();
+        self
     }
 
     /// The places a build may live, listed with `scan`: [`builds::scan`] runs each build it finds (`--version`), [`builds::scan_static`]
@@ -139,7 +150,7 @@ impl EngineAdapter for LlamaCppAdapter {
     }
 
     fn install(&self, version: &BuildRef, sink: &dyn Progress) -> Result<InstalledBuild> {
-        builds::install(&self.library, self.downloader.as_ref(), version, sink)
+        builds::install(&self.library, self.downloader.as_ref(), version, &self.mirrors, sink)
     }
 
     fn import(&self, found: &FoundBuild, sink: &dyn Progress) -> Result<InstalledBuild> {

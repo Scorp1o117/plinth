@@ -51,6 +51,7 @@ pub mod library;
 pub mod llama_cpp;
 pub mod manage;
 pub mod metrics;
+pub mod mirrors;
 pub mod multigpu;
 pub mod native_step;
 pub mod model_digest;
