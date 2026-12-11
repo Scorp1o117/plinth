@@ -15,6 +15,7 @@ use plinth_core::msg::Code;
 use plinth_engines::fit;
 use plinth_engines::gateway::{Gateway, GatewayConfig};
 use plinth_engines::host::EngineHost;
+use plinth_engines::instances::MigrationOutcome;
 use plinth_engines::manage::{self, HostManager};
 use plinth_engines::modelmeta::{self, AutoLoadPolicy, LaunchProfile, MmprojSetting, ModelStore};
 use plinth_engines::recommend::{self, EngineChoice};
@@ -67,6 +68,11 @@ pub struct ServeArgs {
     /// Let a request stop the running model and load the one it names, when no other request is in flight (saved).
     #[arg(long)]
     switch_models: Option<bool>,
+    /// Serve the instance definitions under `<library>/instances` through the 0.1.9 registry instead of the
+    /// single-model flow: `/plinth/v1/instances` creates, starts, stops and removes instances, and requests are
+    /// routed by instance (docs/instances-v1.md). Without this flag the 0.1.7 behaviour is unchanged.
+    #[arg(long)]
+    instances: bool,
 }
 
 /// The gateway and the management API with no model loaded. A request for a model whose auto-load is
@@ -92,6 +98,15 @@ pub fn serve(args: ServeArgs) -> Res<u8> {
         let host = Arc::new(EngineHost::new(lib.clone(), gw));
         // every engine from the library: a request may load any installed, prepared engine (nothing is installed or converted for it)
         let manager = HostManager::attach_library(&host);
+        // The 0.1.9 registry (docs/instances-v1.md sections 2.3, 4.6, 6.3), when asked for: the definitions under
+        // `<library>/instances`, the 0.1.x migration run once here (backup first, `default` only when no instance exists),
+        // the routing map, and the launcher that turns a definition into a launch. Without `--instances` nothing of this
+        // is built and the gateway serves the 0.1.7 single-model flow exactly as before.
+        let attached = if args.instances {
+            Some(plinth_engines::instances::attach(&host.gateway, &host.library, manager.clone(), None, false))
+        } else {
+            None
+        };
         if args.auto_load_timeout.is_some() || args.idle_unload_minutes.is_some() || args.allow_remote_auto_load.is_some() || args.switch_models.is_some() {
             let mut cfg = manager.auto_load_config();
             if let Some(v) = args.auto_load_timeout {
@@ -111,6 +126,23 @@ pub fn serve(args: ServeArgs) -> Res<u8> {
         let cfg = manager.auto_load_config();
         let base = format!("http://{}", host.gateway.addr());
         let allowed: Vec<_> = manage::list_library_models(&lib).into_iter().filter(|m| m.auto_load == AutoLoadPolicy::Allow).collect();
+        // What the registry wire did, for `--json` and for a person: the migration's outcome (§6.3) is part of it.
+        let instances_count = match &attached {
+            Some(a) => a.registry.list().await.len(),
+            None => 0,
+        };
+        let instances_view = attached.as_ref().map(|a| {
+            let migration = match &a.migration {
+                Ok(MigrationOutcome::Created { instance, backup_dir, notes }) => json!({
+                    "outcome": "created", "alias": instance.alias,
+                    "backup_dir": backup_dir.display().to_string(), "notes": notes,
+                }),
+                Ok(MigrationOutcome::AlreadyExists { alias }) => json!({"outcome": "already_exists", "alias": alias}),
+                Ok(MigrationOutcome::Skipped { reason }) => json!({"outcome": "skipped", "reason": reason}),
+                Err(e) => json!({"outcome": "failed", "error": e.message, "code": e.code}),
+            };
+            json!({"migration": migration, "count": instances_count})
+        });
         if as_json {
             crate::instance::wait_listening(host.gateway.addr()).await;
             let url = crate::instance::base_url(host.gateway.addr());
@@ -118,26 +150,47 @@ pub fn serve(args: ServeArgs) -> Res<u8> {
                 "ready",
                 json!({
                     "url": url, "api_base": format!("{url}/v1"), "messages_url": format!("{url}/v1/messages"), "management_url": format!("{url}/plinth/v1"),
+                    "instances_url": format!("{url}/plinth/v1/instances"),
                     "model": Value::Null, "engine": Value::Null, "pid": std::process::id(), "engine_pid": Value::Null, "port": host.gateway.addr().port(),
                     "auto_load": cfg,
+                    "instances": instances_view,
                     "auto_load_models": allowed.iter().map(|m| json!({ "id": m.id, "api_name": m.api_name })).collect::<Vec<_>>(),
                     "remote": if remote { crate::remote::remote_info(host.gateway.addr()) } else { Value::Null },
                 }),
             );
         } else {
             println!("Serving {base}  (OpenAI API {base}/v1, management API {base}/plinth/v1). No model is loaded.");
-            println!(
-                "Auto-load: wait up to {} s, idle unload {}, other devices {}, switching models on request {}.",
-                cfg.timeout_secs,
-                if cfg.idle_unload_minutes == 0 { "off".to_string() } else { format!("after {} min", cfg.idle_unload_minutes) },
-                if cfg.allow_remote { "allowed" } else { "need management access" },
-                if cfg.switch_on_request { "on" } else { "off" },
-            );
-            if allowed.is_empty() {
-                println!("No model has auto-load set to allow yet: plinth models auto-load <model> allow --library ...");
-            }
-            for m in &allowed {
-                println!("  auto-loads on request: {}  (name in requests: {})", m.id, m.api_name);
+            if let Some(v) = &instances_view {
+                let m = &v["migration"];
+                match m["outcome"].as_str().unwrap_or("") {
+                    "created" => println!(
+                        "Instances: the 0.1.x selection was migrated to instance {} (the old files were copied to {}). {} definition(s) in <library>/instances.",
+                        m["alias"].as_str().unwrap_or("?"),
+                        m["backup_dir"].as_str().unwrap_or("?"),
+                        v["count"],
+                    ),
+                    "already_exists" => println!("Instances: {} definition(s) in <library>/instances; nothing to migrate.", v["count"]),
+                    "skipped" => println!(
+                        "Instances: nothing to migrate ({}). /v1 answers 503 no_model_running until an instance is created.",
+                        m["reason"].as_str().unwrap_or("no reason given"),
+                    ),
+                    _ => println!("Instances: the 0.1.x migration could not run: {}.", m["error"].as_str().unwrap_or("unknown error")),
+                }
+                println!("  create/start/stop/remove them at {base}/plinth/v1/instances (requests are routed by instance).");
+            } else {
+                println!(
+                    "Auto-load: wait up to {} s, idle unload {}, other devices {}, switching models on request {}.",
+                    cfg.timeout_secs,
+                    if cfg.idle_unload_minutes == 0 { "off".to_string() } else { format!("after {} min", cfg.idle_unload_minutes) },
+                    if cfg.allow_remote { "allowed" } else { "need management access" },
+                    if cfg.switch_on_request { "on" } else { "off" },
+                );
+                if allowed.is_empty() {
+                    println!("No model has auto-load set to allow yet: plinth models auto-load <model> allow --library ...");
+                }
+                for m in &allowed {
+                    println!("  auto-loads on request: {}  (name in requests: {})", m.id, m.api_name);
+                }
             }
             if remote {
                 println!("Remote access is ON: every request needs the access key.");

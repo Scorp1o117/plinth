@@ -650,6 +650,117 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// the launcher the registry's start route asks (docs/instances-v1.md sections 2.3 and 4.6)
+
+impl crate::instances::InstanceLauncher for HostManager {
+    fn prepare<'a>(&'a self, definition: &'a crate::instances::Instance) -> crate::instances::LaunchFut<'a, Result<crate::instances::InstanceLaunch, ManageError>> {
+        let inner = self.inner.clone();
+        let definition = definition.clone();
+        let alias = definition.alias.clone();
+        Box::pin(async move {
+            // A model header, a plan and a preparation are file work (a conversion can take an hour):
+            // never on the async runtime the gateway answers requests on.
+            tokio::task::spawn_blocking(move || prepare_launch(&inner, &definition))
+                .await
+                .map_err(|e| ManageError::new(500, Code::Internal, format!("the launch of instance {alias:?} could not be prepared: {e}")))?
+        })
+    }
+}
+
+/// Turns one definition into a launch, from the files as they are now: the model the record's
+/// `model.library_id` names, the adapter for its engine, this PC's hardware, and the model's own
+/// locks. A record that cannot be prepared is refused before any child process exists.
+///
+/// The registry's runner speaks the engine contract; this release has one bridge over the existing
+/// adapters (llama.cpp, `llama_cpp::bridge`), so an instance of another engine is refused with
+/// `engine_unavailable` rather than started through a second, older path.
+fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<crate::instances::InstanceLaunch, ManageError> {
+    let engine_id = def.engine.id;
+    if !def.engine.has_build_selected() {
+        return Err(ManageError::new(400, Code::InstanceInvalid, format!("instance {:?} names no installed {} build yet; select one before starting it", def.alias, engine_id.label())).with("alias", def.alias.clone()).with("engine", engine_id.as_str()));
+    }
+    let path = resolve_model(&inner.library, &def.model.library_id)?;
+    let options = instance_options(def)?;
+    let adapter = (inner.factory)(engine_id).map_err(|e| ManageError::new(400, Code::EngineUnavailable, plain(&e)))?;
+    let hw = match inner.hw_override.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+        Some(hw) => hw,
+        None => HardwareFacts::probe_basic(),
+    };
+    let (model, inputs) = ResolvedInputs::open(&path, &options, adapter.side_inputs()).map_err(|e| manage_error(&e, 400, Code::InstanceInvalid))?;
+    // The model's occupancy locks, as every start takes them: the launch keeps them until it stops.
+    let locks = crate::mtp::lock_paths(&inputs.lock_paths()).map_err(|e| manage_error(&e, 409, Code::InstanceInvalid))?;
+    let plan = adapter.plan_for_hardware(&model, &options, &hw).map_err(|e| manage_error(&e, 400, Code::InstanceInvalid))?;
+    let plan = adapter.resolve_inputs(plan, &NoProgress).map_err(|e| manage_error(&e, 400, Code::InstanceInvalid))?;
+    let prepared = adapter.prepare(&plan, &NoProgress).map_err(|e| manage_error(&e, 400, Code::InstanceInvalid))?;
+    let build = prepared.build.clone();
+    let engine: Arc<dyn crate::contract::Engine> = match engine_id {
+        EngineId::LlamaCpp => Arc::new(crate::llama_cpp::bridge::LlamaCppEngine::for_build_shared(adapter.clone(), &build, None)),
+        other => {
+            return Err(ManageError::new(400, Code::EngineUnavailable, format!("{} has no launch bridge yet: in this release an instance can start llama.cpp only", other.label())).with("engine", other.as_str()));
+        }
+    };
+    let preset = adapter
+        .presets()
+        .into_iter()
+        .find(|p| p.id == def.launch.preset)
+        .unwrap_or(crate::types::Preset { id: def.launch.preset, label: def.launch.preset.as_str().to_string(), summary: String::new() });
+    // What the registry's runner launches is the port-free value (section 4.1 of the contract): the
+    // port is the launch's argument, never a field of the prepared plan.
+    let prepared = crate::contract::Prepared {
+        build: crate::contract::EngineBuild::of(&build),
+        model: crate::llama_cpp::bridge::model_ref(&prepared.model),
+        options: prepared.options.clone(),
+        artifacts: prepared.artifacts.clone(),
+        fingerprint: prepared.fingerprint.clone(),
+    };
+    Ok(crate::instances::InstanceLaunch {
+        engine,
+        prepared,
+        preset,
+        hw,
+        locks,
+        ready_timeout: Some(Duration::from_secs(crate::instances::launch::DEFAULT_READY_TIMEOUT_SECS)),
+        poll_interval: None,
+    })
+}
+
+/// The launch options an instance record describes: the same values a saved profile carries
+/// (`modelmeta::LaunchProfile`), so an instance starts what its file says and nothing else. The
+/// fixed fields win over the raw `tuning` object, because they are the same settings written out.
+fn instance_options(def: &crate::instances::Instance) -> Result<LaunchOptions, ManageError> {
+    let invalid = |detail: String| ManageError::new(400, Code::InstanceInvalid, detail).with("alias", def.alias.clone());
+    let mut o = LaunchOptions::default();
+    // Section 6.2: `model_alias` is what 0.1.7 put in the endpoint's alias, so an instance without
+    // one is known by its own name to the engine and to the request that reaches it.
+    o.alias = Some(def.model_alias.clone().unwrap_or_else(|| def.alias.clone()));
+    o.context = def.launch.context;
+    o.gpu_layers = def.launch.gpu_layers;
+    o.n_cpu_moe = def.launch.n_cpu_moe;
+    o.embedding = def.launch.embedding;
+    o.extra_args = def.launch.extra_args.clone();
+    let mut tuning: crate::types::Tuning = match &def.launch.tuning {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| invalid(format!("launch.tuning is not valid for this version: {e}")))?,
+        _ => crate::types::Tuning::default(),
+    };
+    if let Some(c) = def.launch.cache_type {
+        tuning.cache_type = Some(c);
+    }
+    if let Some(f) = def.launch.flash_attn {
+        tuning.flash_attn = Some(f);
+    }
+    if let Some(b) = def.launch.batch_size {
+        tuning.batch = Some(b);
+    }
+    if let Some(t) = def.launch.threads {
+        tuning.threads = Some(t);
+    }
+    let devices: crate::hardware::Devices = def.launch.devices.parse().map_err(|e: String| invalid(format!("launch.devices {e}")))?;
+    tuning.devices = Some(devices);
+    o.tuning = tuning;
+    Ok(o)
+}
+
 impl Management for HostManager {
     fn list_models(&self) -> BoxFut<'_, Result<Vec<LibraryModel>, ManageError>> {
         Box::pin(async move {

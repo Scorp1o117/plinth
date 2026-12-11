@@ -43,9 +43,26 @@ use super::LlamaCppAdapter;
 /// to a few seconds; a build that has not answered by then is an unknown, never a refusal.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The adapter a bridge reads through. `Owned` is the bridge's own value (a test, or a value built for
+/// one launch); `Shared` is the one a caller already holds, the way a registry's launcher gets its
+/// adapter from a factory and cannot take it out of its `Arc` again.
+enum Delegate {
+    Owned(Box<LlamaCppAdapter>),
+    Shared(Arc<dyn EngineAdapter>),
+}
+
+impl Delegate {
+    fn as_adapter(&self) -> &dyn EngineAdapter {
+        match self {
+            Delegate::Owned(a) => &**a,
+            Delegate::Shared(a) => a.as_ref(),
+        }
+    }
+}
+
 /// A `contract::Engine` for llama.cpp, bridged over an existing [`LlamaCppAdapter`].
 pub struct LlamaCppEngine {
-    adapter: LlamaCppAdapter,
+    adapter: Delegate,
     manifest: EngineManifest,
     /// The registry's runner; `None` means this value can answer read-only questions only. A bridge
     /// built without one never runs a build program from `device_set`.
@@ -59,7 +76,20 @@ impl LlamaCppEngine {
         probe: Option<Arc<dyn ProbeRunner>>,
     ) -> Self {
         Self {
-            adapter,
+            adapter: Delegate::Owned(Box::new(adapter)),
+            manifest,
+            probe,
+        }
+    }
+
+    /// The same bridge over an adapter somebody else holds (a factory's answer).
+    pub fn from_shared(
+        adapter: Arc<dyn EngineAdapter>,
+        manifest: EngineManifest,
+        probe: Option<Arc<dyn ProbeRunner>>,
+    ) -> Self {
+        Self {
+            adapter: Delegate::Shared(adapter),
             manifest,
             probe,
         }
@@ -73,6 +103,15 @@ impl LlamaCppEngine {
         probe: Option<Arc<dyn ProbeRunner>>,
     ) -> Self {
         Self::new(adapter, manifest_for(build), probe)
+    }
+
+    /// [`for_build`](Self::for_build) over an adapter somebody else holds.
+    pub fn for_build_shared(
+        adapter: Arc<dyn EngineAdapter>,
+        build: &InstalledBuild,
+        probe: Option<Arc<dyn ProbeRunner>>,
+    ) -> Self {
+        Self::from_shared(adapter, manifest_for(build), probe)
     }
 
     /// Turn the port-free prepared value into the existing adapter's prepared value, with `port` as
@@ -175,10 +214,30 @@ impl LlamaCppEngine {
         }
     }
 
-    /// The plan the passive path can prove, optionally after writing the probe answers down.
-    fn plan(&self, prepared: &Prepared, hw: &HardwareFacts) -> GpuPlan {
-        let build = self.types_build(prepared);
-        self.adapter.plan_with(&build, hw, &prepared.options, false)
+    /// The plan the passive path can prove.
+    ///
+    /// A shared adapter (the launcher's, out of a factory) answers no plan here: `plan_with` is the
+    /// concrete adapter's own method, and a launch that reaches this bridge through a shared adapter
+    /// has already had its plan made; the device set is an honest unknown rather than a guess.
+    fn plan(&self, prepared: &Prepared, hw: &HardwareFacts) -> Option<GpuPlan> {
+        match &self.adapter {
+            Delegate::Owned(a) => {
+                let build = self.types_build(prepared);
+                Some(a.plan_with(&build, hw, &prepared.options, false))
+            }
+            Delegate::Shared(_) => None,
+        }
+    }
+
+    /// The device set, with an unknown where the plan cannot be made.
+    fn device_set_of_prepared(&self, prepared: &Prepared, hw: &HardwareFacts) -> DeviceSet {
+        match self.plan(prepared, hw) {
+            Some(plan) => Self::device_set_of(&plan),
+            None => DeviceSet::unknown(
+                prepared.options.tuning.devices.clone().unwrap_or(Devices::Auto),
+                "the cards of a launch prepared outside this bridge are not known here without running the build".to_string(),
+            ),
+        }
     }
 
     /// Ask the build's own `--help` and `--list-devices` through `runner`, then write the answers with
@@ -269,7 +328,7 @@ impl Engine for LlamaCppEngine {
     }
 
     fn capabilities(&self, _build: &EngineBuild, hw: &HardwareFacts) -> Capabilities {
-        let support = EngineAdapter::probe_support(&self.adapter, hw);
+        let support = self.adapter.as_adapter().probe_support(hw);
         let can_run_on = if support.level == crate::types::SupportLevel::Unsupported {
             RunOn::No {
                 reason: if support.reasons.is_empty() {
@@ -295,12 +354,12 @@ impl Engine for LlamaCppEngine {
         if let Some(runner) = &self.probe {
             self.probe_build(prepared, runner.as_ref());
         }
-        Self::device_set_of(&self.plan(prepared, hw))
+        self.device_set_of_prepared(prepared, hw)
     }
 
     fn device_set_readonly(&self, prepared: &Prepared, hw: &HardwareFacts) -> DeviceSet {
         // Deliberately does not fall back to `device_set`: a preview must run nothing.
-        Self::device_set_of(&self.plan(prepared, hw))
+        self.device_set_of_prepared(prepared, hw)
     }
 
     fn launch(
@@ -314,8 +373,10 @@ impl Engine for LlamaCppEngine {
         // The preview path is the passive one: it reads the answers a `device_set` wrote down and
         // runs nothing. A start built from it is the same child the 0.1.x adapter would start once
         // its probes are known; with no answers yet it passes no `--device` and the engine chooses.
-        let preview =
-            EngineAdapter::launch_spec_preview(&self.adapter, &types_prepared, preset, hw);
+        let preview = self
+            .adapter
+            .as_adapter()
+            .launch_spec_preview(&types_prepared, preset, hw);
         let spec = preview.spec;
         Ok(LaunchSpec {
             engine_id: EngineKey::from(EngineId::LlamaCpp),
