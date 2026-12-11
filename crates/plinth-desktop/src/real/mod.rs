@@ -24,6 +24,7 @@ mod lifecycle;
 mod linuxupd;
 mod monitor;
 mod mtp;
+mod netdiag;
 mod notify;
 mod prepare;
 mod qeng;
@@ -245,6 +246,7 @@ pub fn run() {
             cmds::linux_update_relaunch,
             cmds::linux_update_open_folder,
             cmds::diagnostics_export,
+            netdiag::network_diagnose,
             cmds::reveal_path,
             cmds::cache_scan,
             cmds::cache_clean,

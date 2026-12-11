@@ -86,6 +86,9 @@ export const api = {
   catalogRefresh: () => call('catalog_refresh'),
   settings: () => call('settings_get'),
   setSettings: (patch) => call('settings_set', { patch }),
+  // The network check (0.1.8): probes every model/engine/update source and answers the rows and a suggested order.
+  // `{ timeout_ms, groups }`: the first-run check asks for a short timeout, Settings for a longer one.
+  networkDiagnose: (req = {}) => call('network_diagnose', req),
   // Settings → Storage (issue #125): the known library roots, what a move would take, and the move itself
   libraryRootAdd: (path) => call('library_root_add', { path }),
   libraryRootPlan: (path) => call('library_root_plan', { path }),
