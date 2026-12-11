@@ -140,9 +140,18 @@ pub fn resolve(args: &RemoteArgs, listen: SocketAddr) -> Res<SecurityConfig> {
 
 /// Prints the URLs other devices can use and the Windows Firewall state for `listen`'s port.
 /// Reads the firewall, never changes it.
+///
+/// Every caller but `plinth net` runs while this CLI is the process listening on the port (`plinth run`,
+/// `plinth serve`, `plinth models`), so the rule it reports on is scoped to this executable: a Windows
+/// Firewall rule is per program, and a rule for the desktop app says nothing about the CLI.
 pub fn print_remote_info(listen: SocketAddr) {
-    let program = firewall_program(None);
+    let program = cli_program();
     print_remote_view(&remote_view(listen, program.as_deref()));
+}
+
+/// This CLI executable: the program that listens on the gateway port when the CLI serves it.
+fn cli_program() -> Option<PathBuf> {
+    std::env::current_exe().ok()
 }
 
 /// What `plinth net`, the `ready` event and the remote summary report: the LAN addresses other devices
@@ -155,13 +164,20 @@ struct RemoteView {
 }
 
 fn remote_view(listen: SocketAddr, program: Option<&Path>) -> RemoteView {
+    remote_view_from(listen, program, net::firewall_rules(listen.port()))
+}
+
+/// The same view over rules the caller already has: `net_cmd` and the summaries pass what Windows
+/// reported, and the tests pass the rules they made up, so neither has to start PowerShell to ask
+/// whether a rule opens the port.
+fn remote_view_from(listen: SocketAddr, program: Option<&Path>, rules: Option<Vec<net::FirewallRule>>) -> RemoteView {
     let all = net::lan_ipv4_addresses();
     let shown: Vec<_> = if listen.ip().is_unspecified() {
         all.iter().filter(|a| a.recommended()).cloned().collect()
     } else {
         all.iter().filter(|a| IpAddr::V4(a.ip) == listen.ip()).cloned().collect()
     };
-    RemoteView { listen, shown, firewall: net::check_firewall(listen.port(), program) }
+    RemoteView { listen, shown, firewall: net::firewall_status(listen.port(), program, rules) }
 }
 
 fn print_remote_view(v: &RemoteView) {
@@ -188,28 +204,21 @@ fn print_remote_view(v: &RemoteView) {
 /// The desktop shell's executable, which ships next to the CLI in an installed Plinth.
 const DESKTOP_BINARY: &str = "plinth-desktop.exe";
 
-/// The program a firewall rule is scoped to.
+/// The program `plinth net` scopes its rule to — the one read-only diagnostic, and the command issue #201
+/// is about. In order: the path the user gave (`--program`), a sibling `plinth-desktop.exe` when this CLI
+/// has one (the desktop app is the usual listener of the gateway port), and otherwise no program at all —
+/// a port-only rule, still `profile=private` and `remoteip=localsubnet`.
 ///
-/// The process listening on the gateway port is not always this one (issue #201): the desktop app,
-/// `plinth-desktop.exe`, is the usual listener, and `plinth serve` / `plinth gateway` are the CLI itself.
-/// So the rule names, in order: the path the user gave (`--program`), a sibling `plinth-desktop.exe` when
-/// the CLI has one, and otherwise no program at all — a port-only rule, still `profile=private` and
-/// `remoteip=localsubnet`, which lets the local network in without tying the rule to a binary that a
-/// reinstall can move.
-///
-/// The same path is used for the `netsh` command and for matching the rules Windows already has, so an
-/// existing desktop rule is reported as open instead of being handed a second one.
-pub fn firewall_program(explicit: Option<&Path>) -> Option<PathBuf> {
-    let cli = std::env::current_exe().ok();
-    resolve_firewall_program(explicit, cli.as_deref(), |p| p.is_file())
-}
-
-fn resolve_firewall_program(explicit: Option<&Path>, cli_exe: Option<&Path>, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+/// Only this command prefers the desktop binary. [`print_remote_info`] and [`remote_info`] name this
+/// executable, because `plinth run`, `serve` and `models` are themselves the process listening there, and
+/// a rule scoped to another program does not open their port. Whichever path comes out is used both for
+/// the `netsh` command and for matching the rules Windows already has.
+fn net_program(explicit: Option<&Path>, cli_exe: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return Some(p.to_path_buf());
     }
     let sibling = cli_exe?.parent()?.join(DESKTOP_BINARY);
-    exists(&sibling).then_some(sibling)
+    sibling.is_file().then_some(sibling)
 }
 
 #[derive(Args)]
@@ -225,10 +234,14 @@ pub struct NetArgs {
 }
 
 /// What other devices can use to reach `listen`, and the firewall state of its port, as JSON (the `remote`
-/// part of the `ready` event).
+/// part of the `ready` event), for the program this CLI is: see [`print_remote_info`].
 pub fn remote_info(listen: SocketAddr) -> serde_json::Value {
-    let program = firewall_program(None);
-    remote_json(&remote_view(listen, program.as_deref()))
+    remote_info_from(listen, net::firewall_rules(listen.port()))
+}
+
+fn remote_info_from(listen: SocketAddr, rules: Option<Vec<net::FirewallRule>>) -> serde_json::Value {
+    let program = cli_program();
+    remote_json(&remote_view_from(listen, program.as_deref(), rules))
 }
 
 fn remote_json(v: &RemoteView) -> serde_json::Value {
@@ -242,9 +255,9 @@ fn remote_json(v: &RemoteView) -> serde_json::Value {
 /// `plinth net`: LAN addresses and the firewall rule for the gateway port.
 pub fn net_cmd(args: NetArgs) -> Res<u8> {
     let port = crate::defaults::port(args.port);
-    let program = firewall_program(args.program.as_deref());
+    let program = net_program(args.program.as_deref(), cli_program().as_deref());
     let listen = SocketAddr::new(IpAddr::from([0, 0, 0, 0]), port);
-    let view = remote_view(listen, program.as_deref());
+    let view = remote_view_from(listen, program.as_deref(), net::firewall_rules(port));
     if crate::out::json() {
         let v = serde_json::json!({
             "addresses": net::lan_ipv4_addresses(),
@@ -275,54 +288,69 @@ fn rule_names(rules: &[net::FirewallRule]) -> String {
 mod tests {
     use super::*;
 
-    fn exists_only(known: &'static str) -> impl Fn(&Path) -> bool {
-        move |p: &Path| p == Path::new(known)
+    fn rule_for(program: &Path, port: u16) -> net::FirewallRule {
+        net::FirewallRule {
+            name: net::rule_name(port),
+            profile: "Private".into(),
+            program: program.display().to_string(),
+            local_port: port.to_string(),
+        }
     }
 
     #[test]
-    fn a_desktop_sibling_next_to_the_cli_is_the_program_of_the_rule() {
-        // issue #201: `D:\Plinth\plinth.exe` was named in the rule, while the desktop app listens on the port
-        let cli = Path::new(r"D:\Plinth\plinth.exe");
-        let chosen = resolve_firewall_program(None, Some(cli), exists_only(r"D:\Plinth\plinth-desktop.exe"));
-        assert_eq!(chosen.as_deref(), Some(Path::new(r"D:\Plinth\plinth-desktop.exe")));
+    fn the_cli_summary_matches_a_rule_for_the_cli_and_not_a_desktop_one() {
+        // `plinth run`, `serve` and `models` print this while the CLI itself listens on the port, so only a
+        // rule scoped to this executable opens it: a Windows Firewall rule is per program (issue #201 review).
+        let cli = cli_program().expect("the test binary has a path");
+        let desktop = Path::new(r"D:\Plinth\plinth-desktop.exe");
+        let listen = SocketAddr::new(IpAddr::from([0, 0, 0, 0]), 17870);
+
+        let v = remote_info_from(listen, Some(vec![rule_for(cli.as_path(), 17870)]));
+        assert_eq!(v["firewall"]["rule_exists"], serde_json::json!(true), "{v}");
+        assert!(
+            v["firewall"]["add_rule"]["command_line"].as_str().is_some_and(|c| c.contains(&format!("program=\"{}\"", cli.display()))),
+            "the command names the same program as the match: {v}"
+        );
+
+        let v = remote_info_from(listen, Some(vec![rule_for(desktop, 17870)]));
+        assert_eq!(v["firewall"]["rule_exists"], serde_json::json!(false), "a desktop rule does not open the CLI's port: {v}");
+        assert!(v["firewall"]["matching_rules"].as_array().is_some_and(|m| m.is_empty()), "{v}");
+
+        // the printed summary reads the same view, so it cannot say anything else
+        let view = remote_view_from(listen, Some(cli.as_path()), Some(vec![rule_for(desktop, 17870)]));
+        assert!(!view.firewall.rule_exists);
     }
 
     #[test]
-    fn without_a_desktop_sibling_the_rule_names_no_program() {
-        assert_eq!(resolve_firewall_program(None, Some(Path::new(r"D:\Plinth\plinth.exe")), |_: &Path| false), None);
-        assert_eq!(resolve_firewall_program(None, None, |_: &Path| true), None, "no executable to look beside");
-        // what that leaves is a port-only rule, still private and limited to the local subnet
+    fn net_cmd_prefers_a_desktop_sibling_next_to_this_executable() {
+        // `plinth net` is the read-only diagnostic and the command issue #201 is about: the desktop app it
+        // ships beside is the default, and `--program` names the CLI again for a `plinth gateway` user.
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("plinth.exe");
+        std::fs::write(&cli, b"").unwrap();
+        assert_eq!(net_program(None, Some(&cli)), None, "no desktop binary beside it: a port-only rule");
+        let desktop = dir.path().join(DESKTOP_BINARY);
+        std::fs::write(&desktop, b"").unwrap();
+        let chosen = net_program(None, Some(&cli)).expect("the sibling is there");
+        assert_eq!(chosen, desktop);
+        assert_eq!(net_program(Some(&cli), Some(&cli)), Some(cli.clone()), "--program wins");
+        assert_eq!(net_program(None, None), None, "no executable to look beside");
+        // and the rule it builds is scoped to that resolved path, quoted in the pasted line
+        let c = net::firewall_add_rule_command(17870, net::FirewallProfile::Private, Some(chosen.as_path()));
+        assert!(c.command_line.ends_with(&format!("program=\"{}\"", chosen.display())), "{}", c.command_line);
+    }
+
+    #[test]
+    fn without_a_program_the_rule_is_port_only_and_still_private() {
         let c = net::firewall_add_rule_command(17870, net::FirewallProfile::Private, None);
         assert!(!c.command_line.contains("program="), "{}", c.command_line);
         assert!(c.command_line.contains("profile=private remoteip=localsubnet"), "{}", c.command_line);
     }
 
     #[test]
-    fn the_program_flag_wins_over_a_desktop_sibling() {
-        let cli = Path::new(r"D:\Plinth\plinth.exe");
-        let chosen = resolve_firewall_program(Some(cli), Some(cli), exists_only(r"D:\Plinth\plinth-desktop.exe"));
-        assert_eq!(chosen.as_deref(), Some(Path::new(r"D:\Plinth\plinth.exe")), "a `plinth gateway` user can name the CLI");
-    }
-
-    #[test]
     fn a_resolved_path_with_spaces_is_quoted_in_the_command_line() {
-        let cli = Path::new(r"C:\Program Files\Plinth\plinth.exe");
-        let chosen = resolve_firewall_program(None, Some(cli), exists_only(r"C:\Program Files\Plinth\plinth-desktop.exe")).unwrap();
-        let c = net::firewall_add_rule_command(17870, net::FirewallProfile::Private, Some(chosen.as_path()));
+        let c = net::firewall_add_rule_command(17870, net::FirewallProfile::Private, Some(Path::new(r"C:\Program Files\Plinth\plinth-desktop.exe")));
         assert!(c.command_line.ends_with(r#"program="C:\Program Files\Plinth\plinth-desktop.exe""#), "{}", c.command_line);
         assert!(c.args.contains(&r"program=C:\Program Files\Plinth\plinth-desktop.exe".to_string()), "one value per argument: {:?}", c.args);
-    }
-
-    #[test]
-    fn an_existing_desktop_rule_is_reported_as_open() {
-        let desktop = Path::new(r"D:\Plinth\plinth-desktop.exe");
-        let rules = vec![net::FirewallRule {
-            name: "Plinth gateway".into(),
-            profile: "Private".into(),
-            program: desktop.display().to_string(),
-            local_port: "17870".into(),
-        }];
-        assert_eq!(net::rules_open_port(&rules, 17870, Some(desktop)).len(), 1, "the desktop rule the user already has now matches");
-        assert!(net::rules_open_port(&rules, 17870, Some(Path::new(r"D:\Plinth\plinth.exe"))).is_empty(), "the CLI's own path never matched it");
     }
 }

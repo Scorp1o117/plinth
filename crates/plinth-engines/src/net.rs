@@ -370,11 +370,23 @@ ConvertTo-Json -Compress -InputObject @($out)
 
 /// Reads the Windows Firewall (read only, a PowerShell call that takes a second or two; run it on a
 /// blocking thread) and says whether an inbound allow rule opens `port`, plus the command that adds
-/// one. `program` is the Plinth executable (`std::env::current_exe()`).
+/// one. `program` is the executable the port belongs to.
 pub fn check_firewall(port: u16, program: Option<&Path>) -> FirewallStatus {
+    firewall_status(port, program, firewall_rules(port))
+}
+
+/// The enabled inbound allow rules of the local Windows Firewall (`None`: could not be read). Split out of
+/// [`check_firewall`] so a caller can hold the rules and ask about more than one program, and so a test can
+/// ask without starting PowerShell.
+pub fn firewall_rules(port: u16) -> Option<Vec<FirewallRule>> {
+    query_firewall(port)
+}
+
+/// [`check_firewall`] over rules the caller already has (or has made up): the same commands and the same
+/// matching decision, with no firewall read of its own.
+pub fn firewall_status(port: u16, program: Option<&Path>, rules: Option<Vec<FirewallRule>>) -> FirewallStatus {
     let add = firewall_add_rule_command(port, FirewallProfile::Private, program);
     let remove = firewall_remove_rule_command(port);
-    let rules = query_firewall(port);
     let (checked, matching) = match &rules {
         Some(r) => (true, rules_open_port(r, port, program)),
         None => (false, Vec::new()),
@@ -462,6 +474,25 @@ mod tests {
         assert!(c.command_line.ends_with(r#"remoteip=localsubnet program="D:\Plinth\plinth-desktop.exe""#), "{}", c.command_line);
         assert!(c.args.contains(&r"program=D:\Plinth\plinth-desktop.exe".to_string()), "{:?}", c.args);
         assert!(!c.args.iter().any(|a| a.contains('"')), "argv carries one value per argument, no quotes: {:?}", c.args);
+    }
+
+    #[test]
+    fn the_status_over_given_rules_names_one_program_for_the_rule_and_the_match() {
+        let desktop = Path::new(r"D:\Plinth\plinth-desktop.exe");
+        let rule = FirewallRule { name: rule_name(17870), profile: "Private".into(), program: desktop.display().to_string(), local_port: "17870".into() };
+        let s = firewall_status(17870, Some(desktop), Some(vec![rule.clone()]));
+        assert!(s.checked && s.rule_exists, "the desktop rule opens the port for the desktop program");
+        assert!(s.add_rule.command_line.ends_with(&format!("program=\"{}\"", desktop.display())), "{}", s.add_rule.command_line);
+        // the same rules read for another program: the port is not open for it, and the command says so
+        let other = Path::new(r"D:\Plinth\plinth.exe");
+        let s = firewall_status(17870, Some(other), Some(vec![rule]));
+        assert!(s.checked && !s.rule_exists, "a rule is per program");
+        assert!(s.matching_rules.is_empty());
+        assert!(s.add_rule.command_line.ends_with(&format!("program=\"{}\"", other.display())), "{}", s.add_rule.command_line);
+        // a firewall that could not be read: not checked, nothing claimed, the command still offered
+        let s = firewall_status(17870, None, None);
+        assert!(!s.checked && !s.rule_exists && s.matching_rules.is_empty());
+        assert!(!s.add_rule.command_line.contains("program="), "{}", s.add_rule.command_line);
     }
 
     #[test]
