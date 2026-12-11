@@ -1153,6 +1153,12 @@ impl InstanceRegistry {
             )
             .with("alias", alias.to_string()));
         };
+        // A start keeps this lock until its publish gate has answered and the registry has
+        // recorded the launched engine/spec. Before then `started` is empty even though a child
+        // may already exist, so answering without the lock would be a no-op stop that the start
+        // simply outlived. The runner serializes the stop behind the start as well; taking the
+        // same lifecycle here makes that ordering explicit instead of pretending nothing ran.
+        let _lifecycle = entry.lifecycle.lock().await;
         entry.queue.fail_all(QueueRefusal::Stopping);
         let outcome = match entry.started() {
             Some(started) => {
