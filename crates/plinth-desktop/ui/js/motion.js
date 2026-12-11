@@ -109,10 +109,13 @@ export function glideRail(animate = true) {
 }
 
 /* ---------- segmented controls ---------- */
-/** One pill behind the labels; it glides to the chosen one instead of a background appearing under it. */
+/** One pill behind the labels; it glides to the chosen one instead of a background appearing under it.
+ *  Only a change of selection travels. A first placement (a re-rendered panel) and a layout-only sync (resize,
+ *  a language change) put the pill where it belongs at once, so a redraw never replays motion on the labels. */
 function syncSeg(seg) {
   if (!seg) return;
   let pill = seg.querySelector(':scope > .seg-pill');
+  const fresh = !pill;
   if (!pill) {
     pill = document.createElement('i'); // an <i>, not a <span>: .seg span is the label's own look
     pill.className = 'seg-pill';
@@ -125,9 +128,21 @@ function syncSeg(seg) {
   if (!label || !box.width) { pill.dataset.on = 'false'; return; }
   const lb = label.getBoundingClientRect();
   const full = seg.clientWidth;
+  const key = input.value || input.id || '';
+  // The key is what the seg last drew. Only a different one is a selection the pill should glide to.
+  const travel = !fresh && seg.dataset.segOn != null && seg.dataset.segOn !== key;
   pill.style.width = `${full}px`;
   pill.style.transform = `translate3d(${lb.left - box.left}px, ${lb.top - box.top}px, 0) scale(${lb.width / full}, ${lb.height / Math.max(1, seg.clientHeight)})`;
-  pill.dataset.on = 'true';
+  if (travel) pill.dataset.on = 'true';
+  else {
+    // No travel: commit the position and the presence with transitions off, so nothing fades or slides in.
+    const was = pill.style.transition;
+    pill.style.transition = 'none';
+    pill.dataset.on = 'true';
+    void pill.offsetWidth;
+    pill.style.transition = was;
+  }
+  seg.dataset.segOn = key;
 }
 export const syncSegs = (root = document) => root.querySelectorAll?.('.seg').forEach(syncSeg);
 
