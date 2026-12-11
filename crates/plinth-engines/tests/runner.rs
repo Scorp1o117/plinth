@@ -334,6 +334,18 @@ async fn health_ok_warmup_refused_never_publishes() {
         run_dir.join("stderr.log").is_file(),
         "the engine's own log is kept"
     );
+    // The gate leaves the engine's own words in the field a crash fills, so `last_exit.line` has
+    // something to carry: the refusal the engine answered with, verbatim, never Plinth's sentence.
+    assert_eq!(
+        view.last_exit_line.as_deref(),
+        Some(reason),
+        "the failed gate kept no engine line"
+    );
+    assert!(
+        view.last_exit_code.is_none(),
+        "no process exit backed this refusal: {:?}",
+        view.last_exit_code
+    );
     // The child is down: its pid no longer answers.
     assert!(view.pid.is_none() || !plinth_engines::job::process_alive(view.pid.unwrap()));
     // And a later request to the would-be port gets nothing (nothing was published there).

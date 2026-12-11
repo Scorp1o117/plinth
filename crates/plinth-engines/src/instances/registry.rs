@@ -1087,6 +1087,10 @@ impl InstanceRegistry {
                     .map(|f| f.detail().to_string())
                     .unwrap_or_default();
                 entry.queue.fail_all(QueueRefusal::Failed(line));
+                // A failed start leaves its own diagnostics on the record, exactly as a crash
+                // leaves its last line: `instance show`/`list` can say why even when the run
+                // folder is gone, instead of an empty `last_exit`.
+                self.write_back_failure(&entry, &outcome);
                 match outcome.error.clone() {
                     Some(f) => Err(f.manage_error()),
                     None => Ok(outcome),
@@ -1341,6 +1345,49 @@ impl InstanceRegistry {
             let _ = outcome;
         }
         let _ = self.inner.store.put(&def);
+    }
+
+    /// A failed start's diagnostics (sections 1.2 and 2.5), written the way a crash leaves its own:
+    /// `last_exit` keeps `state` `failed`, the exit code when the engine's exit produced one, and
+    /// `line` — the engine's own last error line the runner selected (`last_engine_error_line`,
+    /// capped at 4 KiB), never a sentence Plinth worded — so `plinth instance show`/`list` can say
+    /// why the start failed even after the run folder is gone. `last_run` names this attempt's
+    /// folder, which is where the whole log still is. Best effort: a failed start's outcome never
+    /// depends on this write, and a start that never reached a run folder writes nothing.
+    fn write_back_failure(&self, entry: &Entry, outcome: &RunnerOutcome) {
+        if outcome.error.is_none() {
+            return;
+        }
+        let Some(run_dir) = &outcome.run_dir else {
+            return;
+        };
+        let view = entry.runner.view();
+        let mut def = entry.definition();
+        def.port = None;
+        let rel = run_dir
+            .strip_prefix(self.inner.library.root())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| run_dir.to_string_lossy().replace('\\', "/"));
+        def.last_run = Some(crate::instances::LastRun {
+            run_dir: rel,
+            pid: outcome.pid,
+            started_at: Some(crate::library::utc_iso(SystemTime::now())),
+            state: "failed".to_string(),
+        });
+        def.last_exit = Some(crate::instances::LastExit {
+            at: crate::library::utc_iso(SystemTime::now()),
+            state: "failed".to_string(),
+            exit_code: view.last_exit_code,
+            line: view
+                .last_exit_line
+                .as_deref()
+                .map(crate::runner::capped_exit_line),
+        });
+        if self.inner.store.put(&def).is_ok() {
+            if let Ok(stored) = self.inner.store.get(&def.alias) {
+                entry.set_definition(stored);
+            }
+        }
     }
 }
 

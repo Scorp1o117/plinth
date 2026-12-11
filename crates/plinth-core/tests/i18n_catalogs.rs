@@ -38,6 +38,9 @@ const DATA_ONLY: &[(&str, &str)] = &[
     ("download_hash_mismatch", "expected"),
     ("all_endpoints_failed", "attempts"),
     ("file_not_found", "file"),
+    // The import refusal names the file count; the folder it refused is data — the log line and the
+    // issue prefill name it, the sentence says "this folder".
+    ("import_too_big", "path"),
     // The gateway's 404 lists the routed ids as data for the API client; the library sentence does not name them.
     ("model_not_found", "known"),
 ];
