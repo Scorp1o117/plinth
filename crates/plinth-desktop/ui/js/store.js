@@ -22,7 +22,7 @@ export const S = {
   // 运行管理 (the instances screen, 0.1.9): what `instances_list` answered, one alias' log panel, and the operation in
   // flight. Read when the page opens and after every operation — never on boot, so a host that is not up yet (or a
   // build without the commands) still starts the app.
-  instances: { rows: [], library: '', routing: false, refused: null, migration: null, loaded: false, reading: false, busy: null, error: null, opError: null, logs: null },
+  instances: { rows: [], library: '', routing: false, routingSource: 'desktop', refused: null, migration: null, loaded: false, reading: false, busy: null, error: null, opError: null, logs: null },
   engUpdRun: { busy: false, progress: null, last: null },   // an engine update or rollback (engupd://state)
   remote: null,                // remote access status (no keys)
   remoteKeys: null,            // { access_key, management_key }, fetched only while remote access is on
@@ -111,15 +111,19 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
 
 /**
  * The instance definitions of the library (`instances_list`): every record with its live state, the last exit and the
- * store's own notes, plus whether `/v1` routes them and what the eager migration did. A failure is kept on the state
- * (`error`), never thrown at the page that asked: the page words it and offers the next step.
+ * store's own notes, plus whether `/v1` routes them and which switch decided that, and what the eager migration did. A
+ * failure is kept on the state (`error`), never thrown at the page that asked: the page words it and offers the next
+ * step.
  */
 export async function loadInstances() {
   const i = S.instances;
   try {
     const r = await api.instancesList();
     i.rows = r?.instances || [];
-    i.routing = !!r?.routing;
+    i.routing = !!r?.routing?.enabled;
+    // Who decided it (`desktop` or `cli`, the CLI's own spelling of the switch): the page never calls an opt-in run
+    // the app's own choice. An answer without the field is the host's default, which is the desktop's.
+    i.routingSource = r?.routing?.source === 'cli' ? 'cli' : 'desktop';
     i.refused = r?.refused || null;
     i.migration = r?.migration || null;
     i.library = r?.library || '';

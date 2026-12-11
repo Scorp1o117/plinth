@@ -478,6 +478,8 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .ins-list .ins-row .ins-nobuild, .ins-list .ins-row .ins-err { margin-top: var(--space-4); }
 .ins-err { padding: var(--space-8) var(--space-12); }
 .ins-api .ins-kv, .ins-logs .ins-run { display: grid; gap: var(--space-4); }
+.ins-api div.ins-routing { display: grid; gap: var(--space-4); }
+.ins-api .ins-api-note { overflow-wrap: anywhere; }
 .ins-api .ins-aliases { display: flex; flex-wrap: wrap; gap: var(--space-4); }
 /* An alias is an identifier, never a tag: it keeps the case it was written with (a badge would uppercase it) */
 .ins-alias-chip { padding: 0 var(--space-8); border-radius: var(--radius-tile); background: var(--color-chip); color: var(--color-ink); }

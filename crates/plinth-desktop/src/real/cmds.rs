@@ -448,9 +448,10 @@ pub fn instance_status(app: A<'_>) -> Value {
 // lifecycle commands carry the plural prefix because the 0.1.7 workspace above already owns `instance_start` and
 // `instance_stop`, and a command name is one global string.
 //
-// `routing: false` in `instances_list` (the host's switch, `instances::host_instance_routing`) means `/v1` still
-// serves the single-model flow: the screen shows the definitions and their state, and says the unified API does not
-// route them yet.
+// `routing: {enabled, source}` in `instances_list` (the host's switch, `instances::host_instance_routing`, and who
+// decided it, `instances::routing_source`) tells the screen which `/v1` it is looking at: `enabled: false` means
+// the gateway still serves the single-model flow, so the page shows the definitions and their own ports instead of
+// claiming the unified API routes them.
 
 /// Every instance definition of the library with its live state, the last exit, its run folder and the store's notes.
 #[tauri::command]

@@ -148,11 +148,15 @@ Behaviour worth knowing:
 - The instance host (`instances.rs`) is built with the engine host of a library: the definitions, the eager migration
   (§6.3) and the registry. The lifecycle commands carry the plural prefix (`instances_start|stop|restart`) because the
   0.1.7 workspace above owns `instance_start` and `instance_stop`, and a Tauri command name is one global string. Its
-  `instances_list` answer carries `routing`, which is **false** in this release: the gateway keeps serving the 0.1.7
-  single-model flow (`/v1/models`, `/models/load`, `/stop`) because it is the workspace start, not the registry, that
-  publishes the model the app's own chat reaches — an attached registry would replace that route (§4.1) and answer
-  `503 instance_not_running`. The instances screen turns the switch on (`instances::host_instance_routing`, or
-  `PLINTH_INSTANCE_ROUTING=1` for a proof) once the workspace start itself goes through the registry.
+  `instances_list` answer carries `routing: {enabled, source}`, and `enabled` is **false** in this release: the gateway
+  keeps serving the 0.1.7 single-model flow (`/v1/models`, `/models/load`, `/stop`) because it is the workspace start,
+  not the registry, that publishes the model the app's own chat reaches — an attached registry would replace that route
+  (§4.1) and answer `503 instance_not_running`. `source` names the switch that decided it (`desktop`, this host's
+  default, or `cli`, the `PLINTH_INSTANCE_ROUTING` spelling) so a proof run is not reported as the app's own choice. The
+  instances screen turns the switch on (`instances::host_instance_routing`, or `PLINTH_INSTANCE_ROUTING=1` for a proof)
+  once the workspace start itself goes through the registry; with it off the screen tells the truth instead of implying
+  the unified `/v1` address routes the aliases: each instance is reached on its own port for now, and `/i/<alias>/v1` on
+  the gateway arrives with the slice that moves the workspace start onto the registry.
 
 - Closing the window hides it; the tray keeps the app and a running model alive. The tray's 退出 (and `quit_app`)
   stops the instance, closes the gateway, then exits. The tray icon follows `instance://state` (running = solid base).
