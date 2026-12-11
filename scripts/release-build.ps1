@@ -232,6 +232,16 @@ try {
   if ($override) { $mk += @('--version', $Version) }
   node @mk
   if ($LASTEXITCODE) { throw 'latest.json check failed' }
+  # The detached manifest signature. Optional: a build without the manifest key (the 0.1.5-0.1.7 migration window) still
+  # produces a usable latest.json. With it, latest.json.minisig is published beside latest.json (release asset and
+  # Pages), and a 0.1.8+ client verifies the manifest before it uses any URL or checksum.
+  if ($env:PLINTH_UPDATE_SIGN_KEY_FILE) {
+    node (Join-Path $desktop 'tools\sign-latest-json.mjs') $latest --key $env:PLINTH_UPDATE_SIGN_KEY_FILE
+    if ($LASTEXITCODE) { throw 'latest.json signing failed' }
+    Write-Host "  signed: $latest.minisig (upload it beside latest.json)"
+  } else {
+    Write-Warning 'PLINTH_UPDATE_SIGN_KEY_FILE is not set: latest.json is not signed, so a 0.1.8+ build with the manifest key will refuse it'
+  }
   if ($notesTmp) { Remove-Item $notesTmp -ErrorAction SilentlyContinue }
   $f = Get-Item $setup
   $sha = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()

@@ -1,7 +1,9 @@
 //! App self-update (tauri-plugin-updater).
 //!
-//! * The release manifest address is the setting `update_endpoint`; when it is empty, the address the build was configured with
-//!   (`crate::release`, from `release-config.env`). A build without either has no update source and says so.
+//! * The manifest is fetched and verified by `updchannel` (an ordered source list, a detached minisign signature over the
+//!   exact `latest.json` bytes, and the downgrade/stale/replay gate) before this module hands the JSON to the plugin. The
+//!   plugin still verifies the installer's own signature and the version it names; a package that fails either is never
+//!   installed. A build without a configured source says so.
 //! * The public key is in `tauri.conf.json` (`plugins.updater.pubkey`). Every download is verified against it; the
 //!   signature also names the version it was made for (`requireSignedVersion`), so a swapped manifest cannot pair a new
 //!   version number with an old package.
@@ -27,6 +29,8 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 pub const PLACEHOLDER_KEY_MARK: &str = "RELEASE-KEY-NOT-GENERATED-YET";
 
 static CURRENT: Mutex<Option<Update>> = Mutex::new(None);
+/// The verified manifest behind `CURRENT`, kept so the pending record can be re-verified at the next start.
+static CURRENT_MANIFEST: Mutex<Option<super::updchannel::Verified>> = Mutex::new(None);
 static STATUS: Mutex<Option<Value>> = Mutex::new(None);
 static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -75,8 +79,16 @@ fn plain_err(e: &tauri_plugin_updater::Error) -> Coded {
     }
 }
 
-fn build(app: &App, h: &AppHandle) -> Result<tauri_plugin_updater::Updater, Coded> {
-    let Some(ep) = endpoint(app) else { return Err(Coded::new(Code::AppUpdateNoSource)) };
+/// An https endpoint for the plugin builder. `restore_update` never fetches it; the value only has to pass the plugin's
+/// own endpoint validation, which refuses plain http in a release build (a loopback test source must not fail here).
+fn plugin_endpoint() -> String {
+    crate::release::default_update_sources().into_iter().find(|s| s.manifest_url.starts_with("https://")).map(|s| s.manifest_url).unwrap_or_else(|| {
+        plinth_core::appupdate::trust::PAGES_MANIFEST_URL.to_string()
+    })
+}
+
+fn build(app: &App, h: &AppHandle, manifest_url: &str) -> Result<tauri_plugin_updater::Updater, Coded> {
+    let ep = manifest_url.to_string();
     if !pubkey_configured(h) {
         return Err(Coded::new(Code::AppUpdateNoKey));
     }
@@ -107,7 +119,11 @@ pub fn status(app: &App, h: &AppHandle) -> Value {
     s["current"] = json!(h.package_info().version.to_string());
     s["mode"] = json!(mode(app));
     s["endpoint"] = json!(endpoint(app).unwrap_or_default());
-    s["source_configured"] = json!(endpoint(app).is_some());
+    let channel = super::updchannel::channel_view(app);
+    s["source_configured"] = json!(endpoint(app).is_some() || channel["sources"].as_array().is_some_and(|a| !a.is_empty()));
+    s["sources"] = channel["sources"].clone();
+    s["manifest_signed"] = channel["manifest_signed"].clone();
+    s["manifest_keys"] = channel["manifest_keys"].clone();
     s["key_configured"] = json!(pubkey_configured(h));
     let pending = pending_info(app);
     s["pending"] = pending.clone().unwrap_or(Value::Null);
@@ -183,9 +199,11 @@ fn finish_attempted(dir: &Path, meta: &Value, running: &str) -> AttemptedInstall
 /// Ask the server. In `auto` mode a newer version is downloaded to disk at once (not installed).
 pub async fn check(app: &Arc<App>, h: &AppHandle, manual: bool) -> Result<Value, String> {
     // No update source in this build or settings: not an error, just nothing to ask.
-    if endpoint(app).is_none() {
-        set_status(h, json!({ "state": "no_source", "message": Coded::new(Code::AppUpdateNoSource).to_json(), "checked_ms": now_ms() }));
-        return Ok(status(app, h));
+    if let Err(e) = super::updchannel::channel(app) {
+        if e.code == Code::AppUpdateNoSource {
+            set_status(h, json!({ "state": "no_source", "message": Coded::new(Code::AppUpdateNoSource).to_json(), "checked_ms": now_ms() }));
+            return Ok(status(app, h));
+        }
     }
     if BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Ok(status(app, h));
@@ -196,7 +214,11 @@ pub async fn check(app: &Arc<App>, h: &AppHandle, manual: bool) -> Result<Value,
         Ok(()) => Ok(status(app, h)),
         Err(e) => {
             app.log(h, "warn", "update", format!("The update check did not succeed: {e}"));
-            set_status(h, json!({ "state": "error", "rejected": e.code == Code::AppUpdateSignature, "message": e.to_json(), "checked_ms": now_ms() }));
+            let rejected = matches!(
+                e.code,
+                Code::AppUpdateSignature | Code::AppUpdateSignatureMissing | Code::AppUpdateStale | Code::AppUpdateDowngrade
+            );
+            set_status(h, json!({ "state": "error", "rejected": rejected, "message": e.to_json(), "checked_ms": now_ms() }));
             if manual {
                 Err(coded_string(&e))
             } else {
@@ -208,24 +230,34 @@ pub async fn check(app: &Arc<App>, h: &AppHandle, manual: bool) -> Result<Value,
 
 async fn check_inner(app: &Arc<App>, h: &AppHandle, manual: bool) -> Result<(), Coded> {
     set_status(h, json!({ "state": "checking" }));
-    let updater = build(app, h)?;
-    let found = updater.check().await.map_err(|e| plain_err(&e))?;
-    {
-        let mut ui = app.ui.lock().unwrap();
-        ui["update_last_check_ms"] = json!(now_ms());
-    }
+    let channel = super::updchannel::channel(app)?;
+    let verified = super::updchannel::fetch(app, h, &channel).await?;
+    super::updchannel::stamp_check(app);
     app.save_ui();
+    if verified.verdict() == plinth_core::appupdate::trust::Verdict::UpToDate {
+        *CURRENT.lock().unwrap() = None;
+        *CURRENT_MANIFEST.lock().unwrap() = None;
+        app.log(h, "info", "update", "Already the latest version");
+        set_status(h, json!({ "state": "none", "message": Coded::new(Code::AppUpdateLatest).to_json(), "checked_ms": now_ms(), "manifest_signed": verified.signed() }));
+        return Ok(());
+    }
+    let repo = crate::release::repo().ok_or_else(|| Coded::new(Code::AppUpdateOther).with("detail", "this build names no repository"))?;
+    let raw = verified.windows_json(repo)?;
+    let updater = build(app, h, &plugin_endpoint())?;
+    let found = updater.restore_update(raw).map_err(|e| plain_err(&e))?;
     match found {
         None => {
             *CURRENT.lock().unwrap() = None;
+            *CURRENT_MANIFEST.lock().unwrap() = None;
             app.log(h, "info", "update", "Already the latest version");
-            set_status(h, json!({ "state": "none", "message": Coded::new(Code::AppUpdateLatest).to_json(), "checked_ms": now_ms() }));
+            set_status(h, json!({ "state": "none", "message": Coded::new(Code::AppUpdateLatest).to_json(), "checked_ms": now_ms(), "manifest_signed": verified.signed() }));
         }
         Some(u) => {
             let (ver, notes) = (u.version.clone(), u.body.clone().unwrap_or_default());
-            app.log(h, "info", "update", format!("Found version {ver} (current {})", u.current_version));
+            app.log(h, "info", "update", format!("Found version {ver} (current {}) from {} (manifest signed: {})", u.current_version, verified.source.label, verified.signed()));
+            *CURRENT_MANIFEST.lock().unwrap() = Some(verified.clone());
             *CURRENT.lock().unwrap() = Some(u);
-            set_status(h, json!({ "state": "available", "version": ver, "notes": notes, "checked_ms": now_ms() }));
+            set_status(h, json!({ "state": "available", "version": ver, "notes": notes, "checked_ms": now_ms(), "manifest_signed": verified.signed(), "source": verified.source.label }));
             if mode(app) == "auto" {
                 download(app, h, false).await.map_err(|e| serde_json::from_str::<Coded>(&e).unwrap_or_else(|_| Coded::new(Code::AppUpdateOther).with("detail", e)))?;
             } else if !manual {
@@ -270,7 +302,8 @@ pub async fn download(app: &Arc<App>, h: &AppHandle, install_now: bool) -> Resul
     let d = updates_dir(app);
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     std::fs::write(d.join("pending.bin"), &bytes).map_err(|e| coded_string(&Coded::new(Code::AppUpdateSaveFailed).with("detail", e.to_string())))?;
-    let meta = pending_record(&u.version, &u.current_version.to_string(), u.body.clone(), u.raw_json.clone());
+    let verified = CURRENT_MANIFEST.lock().unwrap().clone();
+    let meta = pending_record(&u.version, &u.current_version.to_string(), u.body.clone(), u.raw_json.clone(), verified.as_ref());
     std::fs::write(d.join("pending.json"), serde_json::to_vec_pretty(&meta).unwrap_or_default()).map_err(|e| e.to_string())?;
     set_status(h, json!({ "state": "ready", "version": ver, "message": Coded::new(Code::AppUpdateReady).to_json() }));
     notify::send(app, h, "update", "update_downloaded", &[("version", json!(ver))]);
@@ -295,8 +328,20 @@ async fn install(app: &Arc<App>, h: &AppHandle, u: &Update, bytes: &[u8]) -> Res
 
 /// The record written when a package is kept for the next start. `from` is the build it will replace, so the start after a
 /// successful install can log the pair instead of warning about an attempted update.
-fn pending_record(version: &str, from: &str, notes: Option<String>, raw: Value) -> Value {
-    json!({ "version": version, "from": from, "notes": notes, "raw": raw, "saved_ms": now_ms(), "attempted": false })
+fn pending_record(version: &str, from: &str, notes: Option<String>, raw: Value, verified: Option<&super::updchannel::Verified>) -> Value {
+    json!({
+        "version": version,
+        "from": from,
+        "notes": notes,
+        "raw": raw,
+        "saved_ms": now_ms(),
+        "attempted": false,
+        // The exact signed bytes and signature, so the next start can verify the manifest again before it restores the
+        // update. A record written by 0.1.7 and earlier has no such fields; that is handled as a migration case below.
+        "manifest": verified.map(|v| v.body.clone()),
+        "manifest_signature": verified.and_then(|v| v.signature.clone()),
+        "package_base": verified.and_then(|v| v.package_base.clone()),
+    })
 }
 
 /// At start: a package kept from an earlier run is verified again and installed (once). Returns true if the installer was
@@ -313,14 +358,23 @@ pub async fn install_pending(app: &Arc<App>, h: &AppHandle) -> bool {
         app.log(h, level, "update", text);
         return false;
     }
-    let updater = match build(app, h) {
+    let installed = h.package_info().version.to_string();
+    let raw = match pending_manifest(&meta, &installed) {
+        Ok(raw) => raw,
+        Err(reason) => {
+            app.log(h, if reason.level == "info" { "info" } else { "error" }, "update", reason.text);
+            clear_pending(app);
+            return false;
+        }
+    };
+    let updater = match build(app, h, &plugin_endpoint()) {
         Ok(u) => u,
         Err(e) => {
             app.log(h, "warn", "update", format!("The pending update cannot be verified: {e}"));
             return false;
         }
     };
-    let restored = updater.restore_update(meta["raw"].clone());
+    let restored = updater.restore_update(raw);
     let u = match restored {
         Ok(Some(u)) => u,
         Ok(None) => {
@@ -347,6 +401,41 @@ pub async fn install_pending(app: &Arc<App>, h: &AppHandle) -> bool {
     let _ = std::fs::write(d.join("pending.json"), serde_json::to_vec_pretty(&meta).unwrap_or_default());
     app.log(h, "info", "update", format!("Installing the update {} downloaded last time", u.version));
     install(app, h, &u, &bytes).await.is_ok()
+}
+
+/// A small result used only to log the pending-manifest decision.
+struct PendingReason {
+    level: &'static str,
+    text: String,
+}
+
+/// The JSON the Windows updater restores from. A record written by this build carries the exact signed bytes, so the
+/// manifest signature is verified again before any URL is used; a record from 0.1.7 and earlier does not, and is used as
+/// it is (the installer's own signature still binds the version, which is the 0.1.5–0.1.7 migration rule).
+fn pending_manifest(meta: &Value, installed: &str) -> Result<Value, PendingReason> {
+    let Some(body) = meta.get("manifest").and_then(Value::as_str) else {
+        return Ok(meta["raw"].clone());
+    };
+    let signature = meta.get("manifest_signature").and_then(Value::as_str);
+    let trust = crate::release::update_trust();
+    let accepted = plinth_core::appupdate::trust::gate(body, signature, &trust, installed, None, plinth_core::appupdate::trust::now_unix()).map_err(|e| PendingReason {
+        level: "error",
+        text: format!("The pending update's manifest was refused and the package was dropped: {e}"),
+    })?;
+    if accepted.verdict != plinth_core::appupdate::trust::Verdict::Newer {
+        return Err(PendingReason { level: "info", text: "The pending update is no longer newer than this version. It was dropped".into() });
+    }
+    let mut raw: Value = serde_json::from_str(body).map_err(|e| PendingReason { level: "error", text: format!("The pending manifest cannot be read: {e}") })?;
+    if let (Some(base), Some(repo)) = (meta.get("package_base").and_then(Value::as_str), crate::release::repo()) {
+        if let Some(url) = raw.pointer("/platforms/windows-x86_64/url").and_then(Value::as_str).map(str::to_string) {
+            let rewritten = plinth_core::appupdate::trust::mirror_package_url(&url, base, repo).map_err(|e| PendingReason {
+                level: "error",
+                text: format!("The pending package address cannot be mirrored: {e}"),
+            })?;
+            raw["platforms"]["windows-x86_64"]["url"] = json!(rewritten);
+        }
+    }
+    Ok(raw)
 }
 
 /// Settings the UI may change about updates: the mode and the endpoint. The address is parsed; the scheme and the host are
@@ -401,7 +490,7 @@ mod tests {
 
     #[test]
     fn a_saved_update_records_the_build_it_will_replace() {
-        let meta = pending_record("0.2.0", "0.1.0", Some("notes".into()), json!({ "version": "0.2.0" }));
+        let meta = pending_record("0.2.0", "0.1.0", Some("notes".into()), json!({ "version": "0.2.0" }), None);
         assert_eq!(meta["version"], "0.2.0");
         assert_eq!(meta["from"], "0.1.0");
         assert_eq!(meta["attempted"], false);
@@ -433,7 +522,7 @@ mod tests {
     fn the_first_start_after_a_successful_automatic_update_does_not_warn_about_a_failed_attempt() {
         // The record an automatic download leaves, marked as attempted when the installer starts. The next start is the new
         // build itself, so its version is the package's and the line must say the update was applied, never that it failed.
-        let mut meta = pending_record("0.2.0", "0.1.0", None, json!({ "version": "0.2.0" }));
+        let mut meta = pending_record("0.2.0", "0.1.0", None, json!({ "version": "0.2.0" }), None);
         meta["attempted"] = json!(true);
         let d = attempted_dir();
         let outcome = finish_attempted(d.path(), &meta, "0.2.0");

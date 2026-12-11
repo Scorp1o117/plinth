@@ -26,21 +26,28 @@ the rename: the state says so and the installed file is unchanged.
 
 ## Trust model, and its limits
 
-The Linux packages are **not signed**. The whole integrity check is:
+The Linux **packages** are not signed, but the **manifest** is (0.1.8+). The integrity check is:
 
-1. `latest.json` is fetched over **HTTPS** (or plain `http` to this machine only, for a test server) from the release
-   manifest address: `https://github.com/Scorp1o117/plinth/releases/latest/download/latest.json`, or the address in
-   Settings when one is set.
-2. The package address in the manifest must be a **GitHub release asset of this repository**:
-   `https://github.com/<owner>/<repo>/releases/download/v<version>/<file>`. Any other host, another repository, another
-   scheme, credentials in the address, or a file name that is not a plain `<file>.AppImage` / `<file>.deb` is refused
-   before a byte is written.
-3. The download must match the **sha256 and the byte size** the manifest names. A short body, a longer body, or a
+1. `latest.json` is fetched from the ordered update sources (the GitHub release asset, the signed copy on
+   `https://plinth.sc117.org/updates/latest.json`, and any user mirror), over **HTTPS** (or plain `http` to this machine
+   only, for a test server). If this build embeds the manifest public key, the detached `latest.json.minisig` is verified
+   over the exact bytes **before** any URL or checksum in the manifest is used. A signature that is present and wrong
+   stops the check; a mirror cannot change the manifest without the release key.
+2. The package address in the signed manifest must be a **GitHub release asset of this repository**:
+   `https://github.com/<owner>/<repo>/releases/download/<tag>/<file>`. When a mirror is configured
+   (`update_package_base`, or a `package_base` on an `update_sources` entry), the explicit
+   `<mirror-base>/<official asset url>` form is applied and both the base and the recomputed path are validated. Another
+   repository, another scheme, credentials in the address, a port, a traversal, or a file name that is not a plain
+   `<file>.AppImage` / `<file>.deb` is refused before a byte is written.
+3. The download must match the **sha256 and the byte size the signed manifest names**. A short body, a longer body, or a
    different digest is refused, the downloaded file is removed and the running install is untouched.
+4. A manifest older than the installed version (a downgrade), older than the accepted maximum age, in the future, or
+   older than the last accepted manifest (a replay) is refused; the next source is tried, and the card names the reason.
 
-So an attacker who can serve you a different `latest.json` over HTTPS (that is, who controls GitHub or the TLS chain)
-can also change the checksum. What this does prevent is a mirror, a stale file, a truncated download, or a plain-http
-substitution. If that matters for you, build from source or check the release page's checksums by hand.
+So a mirror can carry the bytes but not change them: it cannot forge the manifest (the signature) and it cannot match a
+different package (the signed sha256). What remains trusted is the release key in the app build. If you do not want to
+trust the published key, build from source or check the release page's checksums by hand. During the 0.1.5–0.1.7
+migration window a build with no embedded manifest key accepts the old unsigned manifest, and the card says so.
 
 `latest.json` has this shape (the Windows entry is unchanged; the Linux entries carry no signature, which is why they
 carry a checksum):
@@ -108,7 +115,16 @@ the replaced file. If the new AppImage cannot start, `<name>.old` is still there
    The tool checks the Windows signature against the public key as before and checks, for each Linux file, that the name
    carries the manifest version, that the URL is that tag's release asset over HTTPS, and that the sha256 is 64 hex
    characters and the size is the real size. It writes `latest.json` only when every check passes.
-3. Upload `latest.json` as an asset of that release, so `releases/latest/download/latest.json` serves it.
+3. Sign the exact file and upload both:
+
+   ```bash
+   node crates/plinth-desktop/tools/sign-latest-json.mjs latest.json      --key <work>/secrets/update-manifest.key --pub-out latest.json.pub
+   ```
+
+   Upload `latest.json` and `latest.json.minisig` as assets of that release. The Pages workflow republishes the same two
+   files at `https://plinth.sc117.org/updates/` (metadata only; the packages stay on the release/mirror). A build with
+   `PLINTH_UPDATE_MANIFEST_KEYS` set requires the signature; see `docs/update-channel.md` for the key, rotation and
+   migration rules.
 
 Without the two `--linux-*` flags the manifest is the Windows-only one it was, so an older release process still works.
 
@@ -121,6 +137,8 @@ Without the two `--linux-*` flags the manifest is the Windows-only one it was, s
   rename over a file the person owns, and the restart actually running the new build.
 - The 0.1.7 → 0.1.8 manifest itself (the 0.1.6 manifest has no `linux-x86_64` key, so a Linux 0.1.6 build reports "no
   package for this install" instead of updating; the first in-app Linux update is 0.1.7 → later).
+- A real signed release: the Pages copy and the release asset byte-identical, `latest.json.minisig` verifying against the
+  embedded public key, and a mirror download matching the signed sha256. Nothing was published by this change.
 
 ## What was run for this change
 

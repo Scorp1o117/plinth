@@ -12,6 +12,8 @@
 //! replacement: a verified file beside the running one, made executable, then one atomic rename that keeps
 //! `<name>.old` until the next successful start.
 
+pub mod trust;
+
 use crate::hash;
 use semver::Version;
 use serde_json::Value;
@@ -156,6 +158,9 @@ impl LinuxEntries {
 pub struct Manifest {
     pub version: String,
     pub notes: String,
+    /// The RFC 3339 UTC time the release was published. Read by the signed-channel gate to bound a stale or replayed
+    /// manifest; older manifests that carry it parse exactly as before.
+    pub pub_date: Option<String>,
     pub windows: Option<WindowsEntry>,
     pub linux: Option<LinuxEntries>,
 }
@@ -238,6 +243,7 @@ pub fn parse_manifest(body: &str) -> Result<Manifest, ManifestError> {
     let version = text(&root, "version").ok_or(ManifestError::MissingVersion)?;
     parse_version(version).map_err(|_| ManifestError::BadVersion(version.to_string()))?;
     let notes = root.get("notes").and_then(Value::as_str).unwrap_or("").to_string();
+    let pub_date = root.get("pub_date").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let platforms = root.get("platforms").and_then(Value::as_object).ok_or(ManifestError::MissingPlatforms)?;
     let windows = match platforms.get(PLATFORM_WINDOWS) {
         None | Some(Value::Null) => None,
@@ -265,7 +271,7 @@ pub fn parse_manifest(body: &str) -> Result<Manifest, ManifestError> {
     if windows.is_none() && linux.is_none() {
         return Err(ManifestError::NoPackage);
     }
-    Ok(Manifest { version: version.to_string(), notes, windows, linux })
+    Ok(Manifest { version: version.to_string(), notes, pub_date, windows, linux })
 }
 
 // ---- addresses ----------------------------------------------------------------------------------------------------
@@ -393,34 +399,11 @@ impl Plan {
 
 /// Decide from the manifest, the running package and the running version. `repo` is `owner/name`; an asset URL must be
 /// that repository's release asset over https, whatever the manifest says.
+///
+/// A mirror is only used when the caller names an approved base ([`trust::plan_via`]); this function is the
+/// no-mirror form, kept for the tests and for a build that has no mirror configured.
 pub fn plan(manifest: &Manifest, kind: PackageKind, current: &str, repo: &str) -> Plan {
-    if kind == PackageKind::Unmanaged {
-        return Plan::Refuse(Refuse::Unmanaged);
-    }
-    let Some(entry) = manifest.linux.as_ref().and_then(|l| l.for_kind(kind)) else {
-        return Plan::Refuse(Refuse::NoEntry);
-    };
-    let newer = match is_newer(&entry.version, current) {
-        Ok(n) => n,
-        Err(_) => return Plan::Refuse(Refuse::BadVersion),
-    };
-    if !newer {
-        return Plan::UpToDate { version: entry.version.clone() };
-    }
-    if !is_https_url(&entry.url) {
-        return Plan::Refuse(Refuse::NotHttps);
-    }
-    if !is_release_asset_url(&entry.url, repo) {
-        return Plan::Refuse(Refuse::NotReleaseHost);
-    }
-    let Some(file) = asset_file_name(&entry.url, kind) else {
-        return Plan::Refuse(Refuse::BadFileName);
-    };
-    match kind {
-        PackageKind::AppImage => Plan::AppImage { entry: entry.clone(), file },
-        PackageKind::Deb => Plan::Deb { command: deb_command(&file), entry: entry.clone(), file },
-        PackageKind::Unmanaged => Plan::Refuse(Refuse::Unmanaged),
-    }
+    trust::plan_via(manifest, kind, current, repo, None)
 }
 
 // ---- verification -------------------------------------------------------------------------------------------------
