@@ -392,6 +392,12 @@ pub struct QueueSnapshot {
     pub cancelled_total: u64,
 }
 
+/// One admission decision (see [`InstanceQueue::try_admit`]).
+enum TryAdmit {
+    Slot,
+    Waiting { id: u64, rx: tokio::sync::oneshot::Receiver<Wake> },
+}
+
 enum Wake {
     Granted,
     Stopping,
@@ -467,65 +473,94 @@ impl InstanceQueue {
     /// the state, not the queue); this method owns only the waiting. A granted caller holds the
     /// slot until the returned guard drops — the gateway holds it from admission to the end of
     /// the response stream, so a cancelled stream still releases the slot (through the guard).
+    /// Admission decided synchronously under the lock (never held across an await: a
+    /// `std::sync::MutexGuard` is not `Send`, and the caller's future must be).
+    fn try_admit(&self) -> Result<TryAdmit, QueueRefusal> {
+        let mut g = self.lock();
+        if let Some(wall) = g.wall.clone() {
+            g.refused_total += 1;
+            return Err(wall);
+        }
+        if !g.in_flight && g.waiters.is_empty() && g.granted_to.is_none() {
+            g.in_flight = true;
+            return Ok(TryAdmit::Slot);
+        }
+        if g.waiters.len() >= self.max_waiters {
+            g.refused_total += 1;
+            return Err(QueueRefusal::Busy);
+        }
+        g.next_id += 1;
+        let id = g.next_id;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        g.waiters.push_back(Waiter { id, tx });
+        Ok(TryAdmit::Waiting { id, rx })
+    }
+
+    /// Claims a granted ticket synchronously (the wait has already resolved). If the wall went
+    /// up in the same moment the grant raced the stop: fail fast, the slot dies with the wall.
+    fn claim_granted(&self, id: u64) -> Result<(), QueueRefusal> {
+        let mut g = self.lock();
+        if let Some(wall) = g.wall.clone() {
+            if g.granted_to == Some(id) {
+                g.granted_to = None;
+                g.in_flight = false;
+            }
+            g.refused_total += 1;
+            return Err(wall);
+        }
+        if g.granted_to == Some(id) {
+            g.granted_to = None;
+        }
+        Ok(())
+    }
+
+    /// Returns a timed-out waiter's place synchronously. If the release granted the slot to
+    /// this ticket in the same moment (the wake is already in the channel), take it instead of
+    /// leaking the slot — the same claim check as the granted path.
+    fn timeout_wait(&self, id: u64, mut rx: tokio::sync::oneshot::Receiver<Wake>) -> Result<(), QueueRefusal> {
+        let mut g = self.lock();
+        if g.granted_to == Some(id) {
+            match rx.try_recv() {
+                Ok(Wake::Granted) => {
+                    g.granted_to = None;
+                    if let Some(wall) = g.wall.clone() {
+                        g.in_flight = false;
+                        g.refused_total += 1;
+                        return Err(wall);
+                    }
+                    return Ok(());
+                }
+                _ => {
+                    g.granted_to = None;
+                    g.in_flight = false;
+                }
+            }
+        } else if let Some(pos) = g.waiters.iter().position(|w| w.id == id) {
+            let _ = g.waiters.remove(pos);
+        }
+        g.refused_total += 1;
+        Err(QueueRefusal::WaitTimeout)
+    }
+
     pub async fn acquire(&self) -> Result<QueuePermit, QueueRefusal> {
-        let (id, mut rx) = {
-            let mut g = self.lock();
-            if let Some(wall) = g.wall.clone() {
-                g.refused_total += 1;
-                return Err(wall);
+        let (id, rx) = match self.try_admit()? {
+            TryAdmit::Slot => {
+                return Ok(QueuePermit { queue: self.clone(), done: false });
             }
-            if !g.in_flight && g.waiters.is_empty() && g.granted_to.is_none() {
-                g.in_flight = true;
-                return Ok(QueuePermit {
-                    queue: self.clone(),
-                    done: false,
-                });
-            }
-            if g.waiters.len() >= self.max_waiters {
-                g.refused_total += 1;
-                return Err(QueueRefusal::Busy);
-            }
-            g.next_id += 1;
-            let id = g.next_id;
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            g.waiters.push_back(Waiter { id, tx });
-            (id, rx)
+            TryAdmit::Waiting { id, rx } => (id, rx),
         };
         // The drop guard is what a cancelled waiter returns its place through: if this future
         // is dropped (client gone) the guard removes the entry in the same step.
-        let mut guard = WaiterGuard {
-            queue: self.clone(),
-            id,
-            armed: true,
-        };
+        let mut guard = WaiterGuard { queue: self.clone(), id, armed: true };
         let wait = Duration::from_secs(self.wait_secs);
-        let woken = tokio::select! {
-            r = tokio::time::timeout(wait, &mut rx) => r,
-            _ = std::future::pending::<()>() => unreachable!(),
-        };
+        let mut rx = rx;
+        let woken = tokio::time::timeout(wait, &mut rx).await;
         match woken {
             Ok(Ok(Wake::Granted)) => {
                 // The slot was granted to this ticket in `release` (in_flight stayed true).
-                // Claim it unless the wall went up in the same moment: a stopping instance
-                // fails its waiters fast even when the grant raced the stop.
-                let mut g = self.lock();
-                if let Some(wall) = g.wall.clone() {
-                    if g.granted_to == Some(id) {
-                        g.granted_to = None;
-                        g.in_flight = false;
-                    }
-                    g.refused_total += 1;
-                    guard.armed = false;
-                    return Err(wall);
-                }
-                if g.granted_to == Some(id) {
-                    g.granted_to = None;
-                }
                 guard.armed = false;
-                Ok(QueuePermit {
-                    queue: self.clone(),
-                    done: false,
-                })
+                self.claim_granted(id)?;
+                Ok(QueuePermit { queue: self.clone(), done: false })
             }
             Ok(Ok(Wake::Stopping)) => {
                 guard.armed = false;
@@ -539,42 +574,13 @@ impl InstanceQueue {
                 // The sender was dropped with the queue (fail_all drains with a wake, so a
                 // closed channel here means the entry vanished): treat as a refusal to retry.
                 guard.armed = false;
-                let mut g = self.lock();
-                g.refused_total += 1;
+                self.lock().refused_total += 1;
                 Err(QueueRefusal::Busy)
             }
             Err(_elapsed) => {
-                // Timed out: return the place. If the release granted the slot to this ticket
-                // in the same moment, the grant is already in the channel — take it instead of
-                // leaking the slot (the same claim check as the Granted arm).
-                let mut g = self.lock();
-                let was_granted = g.granted_to == Some(id);
-                if was_granted {
-                    match rx.try_recv() {
-                        Ok(Wake::Granted) => {
-                            g.granted_to = None;
-                            guard.armed = false;
-                            if let Some(wall) = g.wall.clone() {
-                                g.in_flight = false;
-                                g.refused_total += 1;
-                                return Err(wall);
-                            }
-                            return Ok(QueuePermit {
-                                queue: self.clone(),
-                                done: false,
-                            });
-                        }
-                        _ => {
-                            g.granted_to = None;
-                            g.in_flight = false;
-                        }
-                    }
-                } else if let Some(pos) = g.waiters.iter().position(|w| w.id == id) {
-                    let _ = g.waiters.remove(pos);
-                }
-                g.refused_total += 1;
                 guard.armed = false;
-                Err(QueueRefusal::WaitTimeout)
+                self.timeout_wait(id, rx)?;
+                Ok(QueuePermit { queue: self.clone(), done: false })
             }
         }
     }
@@ -1429,6 +1435,16 @@ mod tests {
             "{:?}",
             m2.resolve("beta")
         );
+    }
+
+    /// The gateway holds a queue handle and a permit **across awaits** in one request future, so
+    /// both have to be `Send` (a `std::sync::MutexGuard` on some other thread is not enough).
+    #[test]
+    fn the_queue_and_its_permit_are_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<InstanceQueue>();
+        assert_send::<QueuePermit>();
+        assert_send::<InstanceRegistry>();
     }
 
     #[tokio::test]
