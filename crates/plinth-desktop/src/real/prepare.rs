@@ -596,6 +596,31 @@ struct Agg {
     per: HashMap<String, TaskProgress>,
 }
 
+/// The phase of one downloader event, as the page words it (issue #228), and the retry note of an event that says an
+/// endpoint failed and which one is being tried next. Only the states the runtime really reports are named: queued,
+/// starting (= connecting to the source), downloading, verifying, importing, paused. A switching note turns the next
+/// `download` event into `retrying` until bytes flow again (the runtime clears its note on the first written chunk).
+/// States that end a task (Done, Skipped, Failed, Cancelled) are reported by the step's own `state` instead.
+fn download_phase(p: &TaskProgress) -> (&'static str, Option<Value>) {
+    let retry = p.message.as_ref().filter(|m| m.code == Code::ProgressSwitching).map(|m| {
+        json!({
+            "from": m.params.get("from").cloned().unwrap_or(Value::Null),
+            "to": m.params.get("to").cloned().unwrap_or(Value::Null),
+            "reason": m.params.get("reason").cloned().unwrap_or(Value::Null),
+        })
+    });
+    let phase = match p.state {
+        TaskState::Queued => "queued",
+        TaskState::Starting => "connecting",
+        TaskState::Paused => "paused",
+        TaskState::Verifying => "verifying",
+        TaskState::Importing => "importing",
+        TaskState::Downloading if retry.is_some() => "retrying",
+        _ => "downloading",
+    };
+    (phase, retry)
+}
+
 async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode: String, ctl: Arc<TaskCtl>) {
     let name = plan.repo.rsplit('/').next().unwrap_or(&plan.repo).to_string();
     app.log(&h, "info", "prepare", format!("Preparing {} · {} · task {task}", plan.repo, plan.engine));
@@ -641,7 +666,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         let (h2, t2) = (h.clone(), task.clone());
         let r = engine::ensure_build(&app, &h, &plan.library_root, move |p| {
             let pct = p.total_bytes.filter(|t| *t > 0).map(|t| p.done_bytes as f64 / t as f64).unwrap_or(0.0);
-            ev(&h2, &t2, "download", "running", json!({ "message": mp(Code::PrepInstallingEngine, &[("detail", json!(p.message.clone().unwrap_or_else(|| p.task.clone())))]), "file": p.task, "pct": pct * 0.05 }));
+            ev(&h2, &t2, "download", "running", json!({ "phase": "engine", "message": mp(Code::PrepInstallingEngine, &[("detail", json!(p.message.clone().unwrap_or_else(|| p.task.clone())))]), "file": p.task, "pct": pct * 0.05 }));
         })
         .await;
         if let Err(u) = r {
@@ -714,6 +739,9 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                     TaskState::Failed | TaskState::Cancelled => return, // reported once, after the files finish
                     _ => "running",
                 };
+                // The phase the page words (issue #228), from the downloader's own state; the retry note names the endpoint
+                // that failed, the reason and where the bytes resume from — all of it the runtime's words, not a guess here.
+                let (phase, retry) = download_phase(p);
                 let eta = if rate > 0 { total.saturating_sub(done) as f64 / rate as f64 } else { 0.0 };
                 let msg = match p.state {
                     TaskState::Verifying => mp(Code::PrepVerifyingFile, &[("file", json!(p.label))]),
@@ -727,7 +755,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                 // served the bytes. `None` (an asset URL, a bare mirror) reads as Hugging Face.
                 let cur_ep = p.endpoint.clone().or_else(|| fe.lock().unwrap().clone());
                 let cur_source = cur_ep.as_deref().and_then(|ep| src_settings.source_plan().iter().find(|s| s.endpoint == ep).map(|s| s.kind.as_str().to_string()));
-                ev(&h2, &t2, "download", state, json!({ "bytes_done": done, "bytes_total": total, "pct": pct, "rate_bps": rate, "eta_s": eta, "endpoint": cur_ep, "source": cur_source, "switched": switched, "file": p.label, "message": msg }));
+                ev(&h2, &t2, "download", state, json!({ "phase": phase, "retry": retry, "bytes_done": done, "bytes_total": total, "pct": pct, "rate_bps": rate, "eta_s": eta, "endpoint": cur_ep, "source": cur_source, "switched": switched, "file": p.label, "message": msg }));
             })
         };
         let dl = match Downloader::new(lib.clone(), DownloaderConfig::from_settings(&settings), Arc::new(sink)) {
@@ -1077,6 +1105,50 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
 mod tests {
     use super::*;
     use plinth_engines::adapter::ProgressEvent;
+
+    /// Issue #228: the phase the page shows is the downloader's own state, and a switching event carries the whole note
+    /// (which endpoint failed, why, and the one being tried next) instead of a sentence of its own.
+    #[test]
+    fn a_download_event_maps_to_the_phase_the_runtime_reports() {
+        let ev = |state: TaskState, message: Option<Coded>| TaskProgress {
+            task_id: "download:o/r:main:a.gguf".into(),
+            kind: plinth_runtime::progress::TaskKind::Download,
+            state,
+            label: "o/r/a.gguf".into(),
+            bytes_done: 10,
+            bytes_total: 100,
+            rate_bps: 5,
+            eta_secs: Some(18),
+            endpoint: Some("https://hf-mirror.com".into()),
+            message,
+        };
+        for (state, want) in [
+            (TaskState::Queued, "queued"),
+            (TaskState::Starting, "connecting"),
+            (TaskState::Downloading, "downloading"),
+            (TaskState::Paused, "paused"),
+            (TaskState::Verifying, "verifying"),
+            (TaskState::Importing, "importing"),
+        ] {
+            let (phase, retry) = download_phase(&ev(state, None));
+            assert_eq!(phase, want, "{state:?}");
+            assert!(retry.is_none(), "{state:?}");
+        }
+        // A note that says an endpoint failed and another is being tried is a retry, not a plain transfer.
+        let switching = Coded::new(Code::ProgressSwitching)
+            .with("from", "hf-mirror.com")
+            .with("reason", "HTTP 404")
+            .with("to", "huggingface.co");
+        let (phase, retry) = download_phase(&ev(TaskState::Downloading, Some(switching.clone())));
+        assert_eq!(phase, "retrying");
+        let retry = retry.expect("the retry note");
+        assert_eq!(retry["from"], "hf-mirror.com");
+        assert_eq!(retry["to"], "huggingface.co");
+        assert_eq!(retry["reason"], "HTTP 404");
+        // A note that is not about switching (the verifying/storing notes) stays the phase the state names.
+        let verifying = Coded::new(Code::ProgressVerifying);
+        assert_eq!(download_phase(&ev(TaskState::Verifying, Some(verifying))).0, "verifying");
+    }
 
     #[test]
     fn a_plan_read_of_a_multi_part_model_says_which_file_and_part_it_is_on() {

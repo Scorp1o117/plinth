@@ -54,9 +54,11 @@ pub async fn run_prepare(app: AppHandle, mock: Arc<Mock>, task: String, plan: Pl
     }
     ev(&app, &task, "check", "done", json!({ "message": m(Code::PrepCheckDone) }));
 
-    // 2. download or reuse
-    ev(&app, &task, "download", "running", json!({ "message": m(Code::PrepDownloadPreparing), "pct": 0.0 }));
+    // 2. download or reuse. The phases below are the ones the real downloader reports (issue #228): connecting to the
+    // source, the engine build, transferring, a mirror switch, verifying, done.
     let mut endpoint = "hf-mirror.com".to_string();
+    ev(&app, &task, "download", "running", json!({ "phase": "connecting", "message": m(Code::PrepDownloadPreparing), "endpoint": endpoint, "source": "huggingface", "pct": 0.0 }));
+    sleep(Duration::from_millis(120)).await;
     let downloads = j["downloads"].as_array().cloned().unwrap_or_default();
     let reuse_gb = j["reuse_gb"].as_f64().unwrap_or(0.0);
     if reuse_gb > 0.0 {
@@ -70,7 +72,7 @@ pub async fn run_prepare(app: AppHandle, mock: Arc<Mock>, task: String, plan: Pl
                 ev(&app, &task, "download", "cancelled", json!({ "message": m(Code::PrepCancelled) }));
                 return;
             }
-            ev(&app, &task, "download", "running", json!({ "message": mp(Code::PrepInstallingEngine, &[("detail", json!(label))]), "file": label, "pct": i as f64 / 8.0 * 0.05, "endpoint": endpoint }));
+            ev(&app, &task, "download", "running", json!({ "phase": "engine", "message": mp(Code::PrepInstallingEngine, &[("detail", json!(label))]), "file": label, "pct": i as f64 / 8.0 * 0.05, "endpoint": endpoint }));
             sleep(Duration::from_millis(140)).await;
         }
         mock.inner.lock().unwrap().engines_installed.insert(engine.clone());
@@ -89,7 +91,7 @@ pub async fn run_prepare(app: AppHandle, mock: Arc<Mock>, task: String, plan: Pl
             while ctl.paused.load(Ordering::SeqCst) && !ctl.cancelled.load(Ordering::SeqCst) {
                 if !was_paused {
                     was_paused = true;
-                    ev(&app, &task, "download", "paused", json!({ "message": m(Code::PrepPaused), "bytes_done": done, "bytes_total": total, "pct": done / total, "endpoint": endpoint }));
+                    ev(&app, &task, "download", "paused", json!({ "phase": "paused", "message": m(Code::PrepPaused), "bytes_done": done, "bytes_total": total, "pct": done / total, "endpoint": endpoint }));
                 }
                 sleep(Duration::from_millis(120)).await;
             }
@@ -100,9 +102,12 @@ pub async fn run_prepare(app: AppHandle, mock: Arc<Mock>, task: String, plan: Pl
                 return;
             }
             if t == ticks * 35 / 100 && fail == "download" && mock.fail_once("download") {
+                mock.log(&app, "warn", "prepare", "hf-mirror.com dropped; switching to huggingface.co and resuming");
+                // The note the runtime sends on a switch: the endpoint that failed, why, and the one being tried next.
+                ev(&app, &task, "download", "running", json!({ "phase": "retrying", "retry": { "from": "hf-mirror.com", "to": "huggingface.co", "reason": "timeout" }, "bytes_done": done, "bytes_total": total, "pct": done / total, "endpoint": endpoint, "file": "" }));
                 endpoint = "huggingface.co".into();
                 switched = true;
-                mock.log(&app, "warn", "prepare", "hf-mirror.com dropped; switching to huggingface.co and resuming");
+                sleep(Duration::from_millis(400)).await;
             }
             if t == ticks * 35 / 100 && fail == "download_all" && mock.fail_once("download_all") {
                 mock.log(&app, "error", "prepare", "Neither hf-mirror.com nor huggingface.co could be reached; the download stopped and can resume");
@@ -114,7 +119,12 @@ pub async fn run_prepare(app: AppHandle, mock: Arc<Mock>, task: String, plan: Pl
             let eta = ((total - done) / rate).max(0.0);
             let idx = ((done / total) * downloads.iter().filter(|d| d["reuse"] != json!(true)).count() as f64).floor() as usize;
             let file = downloads.iter().filter(|d| d["reuse"] != json!(true)).nth(idx.min(downloads.len().saturating_sub(1))).and_then(|d| d["name"].as_str()).unwrap_or("").to_string();
-            ev(&app, &task, "download", "running", json!({ "bytes_done": done, "bytes_total": total, "pct": done / total, "rate_bps": rate, "eta_s": eta, "endpoint": endpoint, "switched": switched, "file": file, "message": mp(Code::PrepDownloading, &[("file", json!(file))]) }));
+            ev(&app, &task, "download", "running", json!({ "phase": "downloading", "bytes_done": done, "bytes_total": total, "pct": done / total, "rate_bps": rate, "eta_s": eta, "endpoint": endpoint, "switched": switched, "file": file, "message": mp(Code::PrepDownloading, &[("file", json!(file))]) }));
+            sleep(Duration::from_millis(150)).await;
+        }
+        // The transfer is over, the fingerprint is checked before anything is stored.
+        for _ in 0..2 {
+            ev(&app, &task, "download", "running", json!({ "phase": "verifying", "bytes_done": total, "bytes_total": total, "pct": 1.0, "endpoint": endpoint, "message": mp(Code::PrepVerifyingFile, &[("file", json!(downloads.last().and_then(|d| d["name"].as_str()).unwrap_or("")))]) }));
             sleep(Duration::from_millis(150)).await;
         }
         mock.log(&app, "info", "prepare", format!("Downloaded {:.2} GB; the SHA-256 check passed", total / 1e9));

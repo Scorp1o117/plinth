@@ -32,7 +32,7 @@ globalThis.document = {
 };
 
 const url = (f) => pathToFileURL(path.join(js, f)).href;
-const { S, newRun, resumeRun, wire, subscribe } = await import(url('store.js'));
+const { S, newRun, resumeRun, wire, subscribe, foldProgress } = await import(url('store.js'));
 const { downloadBadgeView } = await import(url('downloadbadge.js'));
 
 /** An active prepare task as `task_active` answers it. */
@@ -90,7 +90,7 @@ test('after a reload the page binds to the running task and keeps its progress',
   assert.equal(S.run.started, 1700000000000); // the backend's start time, not this page's
   const badge = downloadBadgeView(S.run);
   assert.equal(badge.visible, true);
-  assert.deepEqual(badge.labelParams, { pct: 42 });
+  assert.deepEqual(badge.labelParams, { pct: 42, speed: '—' }, 'the snapshot has no rate sample here');
   // the pause/cancel buttons of the prepare page read this state (js/screens/prepare.js)
   assert.equal(S.run.steps.download.state, 'running');
 });
@@ -119,8 +119,7 @@ test('a run the page already has takes the backend snapshot, not a second bindin
   assert.notEqual(S.run, before);
 });
 
-test('a backend that cannot answer leaves the page as it was', async () => {
-  reset();
+test('a backend that cannot answer leaves the page as it was', async () => {  reset();
   newRun('task-1', { repo: 'o/r', file: 'f.gguf' }, 'download_only');
   const before = S.run;
   await resumeRun(); // task_active throws: the command is not stubbed
@@ -149,9 +148,57 @@ test('progress keeps updating the bound run afterwards', async () => {
   await resumeRun();
   listeners.get('task://progress')({ payload: { task_id: 'task-7', kind: 'prepare', step: 'download', state: 'running', bytes_done: 70e6, bytes_total: 100e6, pct: 0.7, rate_bps: 11e6 } });
   assert.equal(S.run.steps.download.bytes_done, 70e6);
-  assert.deepEqual(downloadBadgeView(S.run).labelParams, { pct: 70 });
+  assert.equal(downloadBadgeView(S.run).percent, 70);
   // and the end of the run hides the pill again
   listeners.get('task://progress')({ payload: { task_id: 'task-7', kind: 'prepare', step: 'launch', state: 'ready', finished: true } });
   assert.equal(S.run.finished, true);
   assert.equal(downloadBadgeView(S.run).visible, false);
+});
+
+test('issue #228: the snapshot keeps the phase and the last speed sample of the download', async () => {
+  reset();
+  const ts = 1700000000000;
+  answers.task_active = {
+    tasks: [task({
+      steps: {
+        check: { state: 'done', ts_ms: ts - 900 },
+        download: {
+          step: 'download', state: 'running', phase: 'retrying', ts_ms: ts,
+          retry: { from: 'hf-mirror.com', to: 'huggingface.co', reason: 'HTTP 404' },
+          bytes_done: 42e6, bytes_total: 100e6, pct: 0.42, rate_bps: 12e6, eta_s: 4, endpoint: 'huggingface.co',
+        },
+      },
+      progress: { state: 'running', phase: 'retrying', bytes_done: 42e6, bytes_total: 100e6, pct: 0.42, rate_bps: 12e6, ts_ms: ts },
+    })],
+  };
+  await resumeRun();
+  const dl = S.run.steps.download;
+  assert.equal(dl.phase, 'retrying');
+  assert.deepEqual(dl.retry, { from: 'hf-mirror.com', to: 'huggingface.co', reason: 'HTTP 404' });
+  // the snapshot's event time is the sample clock: half a second later the speed is still the measured one
+  assert.equal(dl.rate_ts, ts);
+  assert.equal(dl.bytes_ts, ts);
+  const badge = downloadBadgeView(S.run, ts + 500);
+  assert.equal(badge.phase, 'retrying');
+  assert.equal(badge.labelKey, 'app.download_retrying');
+  assert.deepEqual(badge.labelParams, { pct: 42 });
+});
+
+test('issue #228: a tick between two samples keeps the last speed, and stopped bytes age out', () => {
+  const prev = { state: 'running', phase: 'downloading', bytes_done: 10e6, bytes_total: 100e6, rate_bps: 5e6, rate_ts: 1000, bytes_ts: 1000 };
+  // a tick that carries neither a rate nor new bytes (the runtime reports 0 in the phases in between)
+  const quiet = foldProgress(prev, { step: 'download', state: 'running', phase: 'downloading', bytes_done: 10e6, bytes_total: 100e6, rate_bps: 0, ts_ms: 1300 });
+  assert.equal(quiet.rate_bps, 5e6);
+  assert.equal(quiet.rate_ts, 1000);
+  assert.equal(quiet.bytes_ts, 1000);
+  assert.equal(quiet.last_ts, 1300);
+  // a new sample replaces it, and moving bytes restart the stall clock
+  const moving = foldProgress(quiet, { step: 'download', state: 'running', phase: 'downloading', bytes_done: 14e6, bytes_total: 100e6, rate_bps: 8e6, ts_ms: 1600 });
+  assert.equal(moving.rate_bps, 8e6);
+  assert.equal(moving.rate_ts, 1600);
+  assert.equal(moving.bytes_ts, 1600);
+  // the speed stays up for the window even when the newer tick says 0
+  const aged = foldProgress(moving, { step: 'download', state: 'running', phase: 'downloading', bytes_done: 14e6, bytes_total: 100e6, rate_bps: 0, ts_ms: 1600 + 5000 });
+  assert.equal(aged.rate_bps, 8e6);
+  assert.equal(aged.rate_ts, 1600);
 });
