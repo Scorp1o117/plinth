@@ -120,7 +120,8 @@ This is the security requirement and the isolation requirement in one.
   * the file exists;
   * `endpoint.port == port` (the caller's port, never an engine's own);
   * the health path starts with `/`;
-  * every `files[].name` is a plain name inside the run folder (no `..`, one component).
+  * every `files[].name` is one plain name inside the run folder: exactly one normal component, no
+    `/` or `\`, no `:` (drive or alternate data stream), not `.`/`..`, not empty.
 * Device binding that needs an environment variable (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`,
   ...) goes in `LaunchSpec.env` **for that one child**. Nothing may call `std::env::set_var` on the
   Plinth process. The production tree is already clean here; the only `set_var` calls are test

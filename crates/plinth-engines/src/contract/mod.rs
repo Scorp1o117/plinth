@@ -501,14 +501,13 @@ fn is_plain_relative(p: &Path) -> bool {
     !p.as_os_str().is_empty() && p.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
-/// A run-folder file name: exactly one `Component::Normal`, no separator, and no Windows drive or
-/// alternate-data-stream prefix (refused on every platform, so a spec behaves the same on both).
+/// A run-folder file name: exactly one `Component::Normal`, no separator, and no `:` at all.
+///
+/// `:` is refused on every platform, not only for a Windows drive (`C:`) or an alternate data
+/// stream (`run.json:evil`, `x::$DATA`): a spec must behave the same on Windows and on Unix, and a
+/// generated file is never legitimately named with one.
 fn is_plain_file_name(name: &str) -> bool {
-    if name.is_empty() || name.contains('/') || name.contains('\\') {
-        return false;
-    }
-    let bytes = name.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains(':') {
         return false;
     }
     let mut components = Path::new(name).components();
@@ -1059,7 +1058,8 @@ impl LaunchSpec {
     /// * the program is absolute and, after resolving links, inside `build_dir`;
     /// * the endpoint's port is exactly `port` (the caller's, never an engine's own choice);
     /// * the health path is a path;
-    /// * every file name is a plain name inside the run folder.
+    /// * every file name is one plain name inside the run folder: no separator, no `:` (a Windows
+    ///   drive or alternate data stream), not `.`/`..`, not a root or prefix.
     ///
     /// Returns the **canonical program path**; the registry must spawn that path, not the
     /// non-canonical `self.executable`, so the file that was checked is the file that is started.
@@ -1692,14 +1692,24 @@ mod tests {
 
         // One normal component only: a root, a prefix, the current/parent dir, a separator and an
         // empty name are all refused, on every platform.
-        for bad in ["", "/", "\\", "C:", ".", "..", "a/b", "../escape.json"] {
+        for bad in [
+            "",
+            "/",
+            "\\",
+            "C:",
+            ".",
+            "..",
+            "a/b",
+            "../escape.json",
+            "a:b",
+            "run.json:evil",
+            "x::$DATA",
+        ] {
             let mut with_bad_file = spec.clone();
             with_bad_file.files[0].name = bad.into();
-            assert_eq!(
-                with_bad_file.validate(&build_dir, 12345).unwrap_err().code,
-                BlockCode::InvalidLaunchSpec,
-                "the file name {bad:?} was accepted"
-            );
+            let checked = with_bad_file.validate(&build_dir, 12345);
+            assert!(checked.is_err(), "the file name {bad:?} was accepted");
+            assert_eq!(checked.unwrap_err().code, BlockCode::InvalidLaunchSpec);
         }
 
         let mut bad_health = spec;
