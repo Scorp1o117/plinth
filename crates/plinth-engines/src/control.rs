@@ -279,6 +279,17 @@ pub struct ControlConfig {
     /// file has one. Only an explicit [`Drafting::Off`] writes the two `off` words that become `--no-draft`. Every other route
     /// builds it as [`Drafting::Off`], the word those run configs have always carried.
     pub drafting: Drafting,
+    /// The app's Settings switch "API requests: no thinking unless asked" (`api.thinking_off_by_default`) as this start applies
+    /// it (issue #194): `true` writes the run config's level for a request that names none, `false` writes nothing and leaves the
+    /// engine's own default standing. The switch only ever turns thinking off, it never turns it on — see [`run_config_json`].
+    pub thinking_off: bool,
+}
+
+/// The app's Settings switch that decides whether a **start** asks its engine for no thinking (`api.thinking_off_by_default` in
+/// `settings.json`): the same value the gateway reads for one request. Read once per launch, so a start made before the person
+/// changed the switch keeps the level it was started with (the hint on the Settings page says so).
+pub fn thinking_off_by_default() -> bool {
+    plinth_runtime::settings::configured_api_thinking_off()
 }
 
 fn p(path: &Path) -> String {
@@ -304,11 +315,30 @@ pub fn run_config_json(c: &ControlConfig, port: u16) -> String {
         "port": port,
         "drafting": c.drafting.as_str(),
         "qwen4_mtp_mode": c.drafting.qwen4_mtp_mode(),
-        "thinking": "off",
         "log": format!("{RUN_DIR}{}{}", run_sep(), c.log_name),
         "lib_dirs": c.lib_dirs.iter().map(|d| p(d)).collect::<Vec<_>>(),
         "open_browser": false,
     });
+    // What a request that says nothing about reasoning gets (issue #194): the app's Settings switch, and only when it is on.
+    //
+    // Two spellings of one answer, because the two controls Plinth ships read different keys: `reasoning_effort` is the level for
+    // requests that name none on control 0.1.77 (`serve/server.py`: `cfg["reasoning_effort"] = qwen4_kind.effort_default(cfg)`,
+    // then `Service.config_effort`) and on the PolyStrata control (`serve/server.py:10768`; nothing else there reads a level), and
+    // `thinking` is the plain switch older controls read (`serve/qwen4_kind.py`, `_config_level`: `off` becomes `none`). A control
+    // that knows one ignores the other, and both say "no thinking", so this is one answer, not two.
+    //
+    // With the switch off neither key is written and the engine's own default stands. This file used to carry a hard-coded
+    // `"thinking": "off"` that no switch could change: it forced thinking off on every start (and did nothing at all on the
+    // PolyStrata control, whose `thinking` key is not read), so the switch could neither turn thinking off nor on.
+    //
+    // A person who wrote `--reasoning-effort <level>` into the extra arguments has said it themselves. The control takes that flag
+    // out of the engine's arguments **into this very key** when the config has none (`serve/server_parts/http_api.py`,
+    // `lift_reasoning_effort_arg`: the flag is not an engine option and the engine would stop on it), so writing our level as well
+    // would overrule the person, and passing the flag ourselves would duplicate it. Nothing is written then: their level stands.
+    if c.thinking_off && !extra_args::names_reasoning_effort(&c.args) {
+        cfg["thinking"] = json!("off");
+        cfg["reasoning_effort"] = json!("none");
+    }
     if c.mtp_flag {
         cfg["mtp"] = json!(false);
     }
@@ -548,8 +578,9 @@ mod tests {
     use super::*;
 
     /// The JSON text a start with `drafting: off` makes: keys are sorted by serde_json's map, and the run folder is [`RUN_DIR`]
-    /// until the supervisor fills it in. The `off` file is the one Plinth wrote before the choice existed; the default (`auto`) is
-    /// the same file with those two words changed.
+    /// until the supervisor fills it in. The `off` file is the one Plinth wrote before the choice existed, without the hard-coded
+    /// `"thinking": "off"` it carried too: that key now follows the app's Settings switch and this start (the switch off) writes
+    /// none (issue #194). The default (`auto`) is the same file with two words changed.
     const GOLDEN_OFF: &str = r#"{
   "arch": "qwen4exp",
   "args": [
@@ -571,7 +602,6 @@ mod tests {
   "open_browser": false,
   "port": 4242,
   "qwen4_mtp_mode": "off",
-  "thinking": "off",
   "tokenizer": "D:\\t"
 }"#;
 
@@ -591,6 +621,46 @@ mod tests {
             log_name: "strata-poly.log",
             mtp_flag: false,
             drafting,
+            // the app's Settings switch is off in these files: nothing about thinking is written (see the tests that switch it on)
+            thinking_off: false,
+        }
+    }
+
+    #[test]
+    fn the_settings_switch_is_the_only_thing_that_writes_a_thinking_level() {
+        // issue #194: "API requests: no thinking unless asked" off (the default) writes neither key, so the engine's own default
+        // stands. The file used to carry `"thinking": "off"` on every start, which no switch could change.
+        let quiet: serde_json::Value = serde_json::from_str(&run_config_json(&poly_config(Drafting::Off), 4242)).unwrap();
+        assert!(quiet.get("thinking").is_none() && quiet.get("reasoning_effort").is_none(), "{quiet}");
+        // on: the two keys the two shipped controls read, both saying no thinking
+        let on = ControlConfig { thinking_off: true, ..poly_config(Drafting::Off) };
+        let v: serde_json::Value = serde_json::from_str(&run_config_json(&on, 4242)).unwrap();
+        assert_eq!(v["reasoning_effort"], serde_json::json!("none"), "the key control 0.1.77 and the PolyStrata control read: {v}");
+        assert_eq!(v["thinking"], serde_json::json!("off"), "the plain switch older controls read: {v}");
+        // and the arguments the engine gets are the same either way: the level is a run config key, never an engine flag
+        assert_eq!(v["args"], quiet["args"], "{v}");
+        assert!(!run_config_json(&on, 4242).contains("--reasoning-effort"), "the flag is not an engine option");
+    }
+
+    #[test]
+    fn the_persons_own_reasoning_effort_argument_wins_and_is_never_duplicated() {
+        // issue #194, point 4: a person who typed `--reasoning-effort <level>` into the extra arguments has decided the level. The
+        // Strata control takes that flag out of the engine's arguments into the config's `reasoning_effort` when the config has
+        // none (`serve/server_parts/http_api.py`, `lift_reasoning_effort_arg`), so Plinth writes no level of its own: one answer,
+        // and one flag.
+        for args in [
+            vec!["--model".to_string(), "s1.gguf".into(), "--reasoning-effort".into(), "high".into()],
+            vec!["--model".to_string(), "s1.gguf".into(), "--reasoning-effort=high".into()],
+        ] {
+            let c = ControlConfig { thinking_off: true, args: args.clone(), ..poly_config(Drafting::Off) };
+            let text = run_config_json(&c, 4242);
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert!(v.get("reasoning_effort").is_none() && v.get("thinking").is_none(), "the person's level stands: {v}");
+            assert_eq!(v["args"], serde_json::json!(args), "their argument is kept once, as they typed it: {v}");
+            assert_eq!(args.iter().filter(|a| a.starts_with("--reasoning-effort")).count(), 1, "no second flag: {args:?}");
+            // and with the switch off the same: nothing of Plinth's, their flag untouched
+            let off = ControlConfig { thinking_off: false, ..c };
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&run_config_json(&off, 4242)).unwrap()["args"], serde_json::json!(args));
         }
     }
 
@@ -678,6 +748,7 @@ mod tests {
             log_name: "strata.log",
             mtp_flag: true,
             drafting: Drafting::Off,
+            thinking_off: false,
         };
         let v: serde_json::Value = serde_json::from_str(&run_config_json(&c, 4242)).unwrap();
         assert_eq!(v["port"], 4242);
@@ -724,6 +795,7 @@ mod tests {
             log_name: "strata.log",
             mtp_flag: true,
             drafting: Drafting::Off,
+            thinking_off: false,
         };
         let v: serde_json::Value = serde_json::from_str(&run_config_json(&c, 4242)).unwrap();
         assert_eq!(v["gpu"], serde_json::json!([0, 1]), "the card list is the owner's own key: {v}");
@@ -752,6 +824,7 @@ mod tests {
             log_name: "strata.log",
             mtp_flag: true,
             drafting: Drafting::Off,
+            thinking_off: false,
         };
         let v: serde_json::Value = serde_json::from_str(&run_config_json(&c, 4242)).unwrap();
         // the build the server derives from the name, with Plinth's alias kept as the name clients can use
@@ -797,6 +870,7 @@ mod tests {
             log_name: "strata-poly.log",
             mtp_flag: false,
             drafting: Drafting::Off,
+            thinking_off: false,
         };
         let s = control_spec(EngineId::Polystrata, &env, &c, 5555, "alias".into());
         assert_eq!(s.command, PathBuf::from("py.exe"));

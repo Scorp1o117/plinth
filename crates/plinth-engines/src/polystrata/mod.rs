@@ -867,6 +867,7 @@ impl PolyStrataAdapter {
             log_name: "strata-poly.log",
             mtp_flag: false,
             drafting,
+            thinking_off: control::thinking_off_by_default(),
         };
         let mut spec = control::control_spec(EngineId::Polystrata, &env, &cfg, prepared.port, alias);
         // the cards the plan bound (`CUDA_VISIBLE_DEVICES`, `CUDA_DEVICE_ORDER`): the engine is inherited from this process, so the set
