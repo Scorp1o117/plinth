@@ -34,17 +34,25 @@ pub(super) fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, u64)>, depth:
     }
 }
 
-/// `mmproj` for a vision projector, `sidecar` for a pack's companion (`Vision.strata`, an `MTP/` draft layer), `model`
-/// for everything else. Neither of the first two is a model of its own (issues #75 and #94).
-pub(super) fn file_kind(name: &str) -> &'static str {
+/// `mmproj` for a vision projector, `sidecar` for a pack's companion (`Vision.strata`, an `MTP/` draft layer),
+/// `draft` for a GGUF MTP draft layer (issue #163), `model` for everything else. None of the first three is a model
+/// of its own (issues #75, #94 and #163).
+///
+/// A GGUF draft is recognised from the files around it ([`plinth_core::native::is_mtp_component`]): a file in an
+/// `MTP/` folder, or an MTP-named file beside a larger base model. Called with the folder's own listing.
+pub(super) fn file_kind_in(name: &str, files: &[FolderFile]) -> &'static str {
     let base = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
     if base.starts_with("mmproj") {
-        "mmproj"
-    } else if plinth_core::native::is_sidecar(name) {
-        "sidecar"
-    } else {
-        "model"
+        return "mmproj";
     }
+    if plinth_core::native::is_sidecar(name) {
+        return "sidecar";
+    }
+    let sizes: Vec<(String, u64)> = files.iter().map(|f| (f.path.clone(), f.size)).collect();
+    if plinth_core::native::is_mtp_component(name, &sizes) {
+        return "draft";
+    }
+    "model"
 }
 
 pub(super) fn is_weights(name: &str) -> bool {
@@ -136,9 +144,18 @@ pub fn list_with_warnings(root: &Path) -> (Vec<Value>, Vec<FolderCap>) {
                 caps.extend(capped);
                 let all: Vec<&FolderFile> = files.iter().filter(|f| is_weights(&f.path)).collect();
                 // A native package's companions (its Vision picture file, an MTP draft layer) are not models of their own
-                // (issues #75 and #94): the row lists the pack. A folder that holds only companions keeps them listed, so
-                // the model is still visible and its plan can say what is missing.
-                let mut weights: Vec<&FolderFile> = all.iter().copied().filter(|f| !plinth_core::native::is_sidecar(&f.path)).collect();
+                // (issues #75 and #94), and neither is a GGUF MTP draft layer (issue #163): the row lists the model and
+                // names the draft beside it. A folder that holds only companions keeps them listed, so the model is still
+                // visible and its plan can say what is missing.
+                let draft: Option<&FolderFile> = all.iter().copied().find(|f| file_kind_in(&f.path, &files) == "draft");
+                let mut weights: Vec<&FolderFile> = all
+                    .iter()
+                    .copied()
+                    .filter(|f| !plinth_core::native::is_sidecar(&f.path) && file_kind_in(&f.path, &files) != "draft")
+                    .collect();
+                if weights.is_empty() {
+                    weights = all.iter().copied().filter(|f| !plinth_core::native::is_sidecar(&f.path)).collect();
+                }
                 if weights.is_empty() {
                     weights = all;
                 }
@@ -154,10 +171,17 @@ pub fn list_with_warnings(root: &Path) -> (Vec<Value>, Vec<FolderCap>) {
                     "name": repo_name,
                     "source": if import { "import" } else { "download" },
                     "path": rev.path().to_string_lossy(),
-                    "files": weights.iter().map(|f| json!({ "name": f.path, "size_gb": gb(f.size), "size_bytes": f.size, "hash_state": "ok", "id": format!("{owner}/{repo_name}/{revision}/{}", f.path), "kind": file_kind(&f.path) })).collect::<Vec<_>>(),
+                    "files": weights.iter().map(|f| json!({ "name": f.path, "size_gb": gb(f.size), "size_bytes": f.size, "hash_state": "ok", "id": format!("{owner}/{repo_name}/{revision}/{}", f.path), "kind": file_kind_in(&f.path, &files) })).collect::<Vec<_>>(),
                     "size_gb": gb(size),
                     "added_ms": added,
                 });
+                // The MTP draft layer of this model (issue #163): its path and library id, so the Parameters page can
+                // offer it as a draft model (`--model-draft`) without walking the folder again.
+                if let Some(d) = draft {
+                    row["mtp_draft"] = json!(d.path);
+                    row["mtp_draft_id"] = json!(format!("{owner}/{repo_name}/{revision}/{}", d.path));
+                    row["mtp_draft_size_gb"] = json!(gb(d.size));
+                }
                 if plinth_hub::probe::is_commit(&revision) { row["revision"] = json!(revision); }
                 out.push(row);
             }
@@ -215,8 +239,10 @@ pub fn find_model_path(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
         let files = folder_files(&rev_dir);
         let pinned = rev_dir.file_name().and_then(|name| name.to_str()).is_some_and(plinth_hub::probe::is_commit);
         let candidates: Vec<&FolderFile> = files.iter().filter(|f| {
-            // A commit-tagged GGUF is available only through the exact resolver, including when the file name is omitted.
-            pack_engine(&f.path).is_some() || (!pinned && f.path.to_ascii_lowercase().ends_with(".gguf"))
+            // A GGUF MTP draft layer is a companion of the base model, never the model to start (issue #163). A
+            // commit-tagged GGUF is available only through the exact resolver, including when the file name is omitted.
+            file_kind_in(&f.path, &files) != "draft"
+                && (pack_engine(&f.path).is_some() || (!pinned && f.path.to_ascii_lowercase().ends_with(".gguf")))
         }).collect();
         let fl = file.to_ascii_lowercase();
         let exact_pack = pack_engine(file).is_some();
@@ -353,10 +379,14 @@ pub async fn import_folder(
         let companions = plinth_runtime::library::pack_companions(&src);
         if !companions.is_empty() {
             let names = companions.iter().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).collect::<Vec<_>>().join(", ");
-            return Err(errors::err(
-                Code::ImportStrataSidecarOnly,
-                &[("folder", json!(src.to_string_lossy())), ("files", json!(names))],
-            ));
+            // A folder of GGUF MTP drafts is a model's draft layer, not a Strata package (issue #163): say what it is
+            // and which folder the model belongs in.
+            let code = if companions.iter().all(|p| plinth_core::native::is_mtp_draft_file(p)) {
+                Code::ImportMtpComponentOnly
+            } else {
+                Code::ImportStrataSidecarOnly
+            };
+            return Err(errors::err(code, &[("folder", json!(src.to_string_lossy())), ("files", json!(names))]));
         }
         return Err(errors::err(Code::LibNoWeights, &[]));
     }
@@ -467,14 +497,77 @@ pub async fn import_folder(
     };
     Ok(result)
 }
-/// A card for something that only exists on this PC (`local/<folder>`): a rough verdict from file size and hardware.
-pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
+#[derive(serde::Deserialize)]
+pub struct MtpInfoReq {
+    repo: String,
+    #[serde(default)]
+    file: String,
+    #[serde(default)]
+    revision: Option<String>,
+}
+
+/// What the Parameters and Prepare pages need for "speculative decoding" (issue #163): whether this model file's GGUF
+/// header declares next-token (MTP) layers, and the MTP draft component the library holds beside it. Reads one header
+/// and the cached library listing; nothing is downloaded and no engine runs.
+#[tauri::command]
+pub async fn model_mtp_info(app: tauri::State<'_, Arc<App>>, req: MtpInfoReq) -> Result<Value, String> {
     let root = app.library_root().await;
+    let r2 = root.clone();
+    let repo = req.repo.clone();
+    let rev = req.revision.clone();
+    let entry = tokio::task::spawn_blocking(move || {
+        list(&r2).into_iter().find(|e| {
+            e["repo"] == repo.as_str() && rev.as_deref().is_none_or(|r| e["revision"].as_str() == Some(r))
+        })
+    })
+    .await
+    .map_err(|e| errors::err(Code::InternalError, &[("detail", json!(e.to_string()))]))?;
+    let draft = entry.as_ref().and_then(|e| e["mtp_draft"].as_str()).map(|name| {
+        json!({
+            "name": name,
+            "id": entry.as_ref().and_then(|e| e["mtp_draft_id"].as_str()).unwrap_or_default(),
+            "size_gb": entry.as_ref().and_then(|e| e["mtp_draft_size_gb"].as_f64()).unwrap_or(0.0),
+        })
+    });
+    // The file the launch names: the one given, else the model's first weight file, as the library row lists it.
+    let file = if req.file.trim().is_empty() {
+        entry.as_ref().and_then(|e| e["files"][0]["name"].as_str()).unwrap_or_default().to_string()
+    } else {
+        req.file.clone()
+    };
+    let path = match req.revision.as_deref() {
+        Some(rev) => find_pinned_model_path(&root, &req.repo, rev, &file),
+        None => find_model_path(&root, &req.repo, &file),
+    };
+    let mtp_layers = match path {
+        Some(p) => tokio::task::spawn_blocking(move || plinth_engines::ModelFiles::from_gguf(&p).ok().and_then(|m| m.facts.nextn_predict_layers))
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    Ok(json!({
+        "model_mtp": mtp_layers.is_some_and(|n| n > 0),
+        "mtp_layers": mtp_layers,
+        "draft": draft,
+    }))
+}
+
+/// A card for something that only exists on this PC (`local/<folder>`): a rough verdict from file size and hardware.
+pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {    let root = app.library_root().await;
     let entry = list(&root).into_iter().find(|e| e["repo"] == repo).ok_or_else(|| errors::err(Code::LibNotInLibrary, &[("repo", json!(repo))]))?;
     let hw = hub_hardware(&*app.hardware().await);
     let files = entry["files"].as_array().cloned().unwrap_or_default();
     let lower = |f: &Value| f["name"].as_str().unwrap_or("").to_ascii_lowercase();
-    let ggufs: Vec<&Value> = files.iter().filter(|f| { let n = lower(f); n.ends_with(".gguf") && !n.contains("mmproj") }).collect();
+    // The GGUF MTP draft layer is a companion of the base model, not a second model and never part of its size (issue #163).
+    let draft = entry["mtp_draft"].as_str().map(|d| d.to_ascii_lowercase());
+    let ggufs: Vec<&Value> = files
+        .iter()
+        .filter(|f| {
+            let n = lower(f);
+            n.ends_with(".gguf") && !n.contains("mmproj") && draft.as_deref() != Some(n.as_str())
+        })
+        .collect();
     // A `.strata` or `.basalt` pack is the model itself: nothing else in the folder counts towards its size. A companion
     // of a native package (the Vision picture file, an `MTP/` draft layer) is not a model, so the card names the pack
     // beside it (issues #75 and #94).
@@ -730,6 +823,33 @@ mod tests {
         u32le(&mut b, 4);
         u32le(&mut b, 32);
         b
+    }
+
+    /// Issue #163: a GGUF MTP draft layer in an `MTP/` folder is one model's component — the library row names it as
+    /// `mtp_draft` (with the library id the profile saves), never lists it as a second model, and `find_model_path`
+    /// never hands the draft to the engine.
+    #[test]
+    fn a_gguf_mtp_draft_is_recorded_beside_its_model_and_never_started() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("Qwen4").join("imported");
+        write(&rev.join("Qwen4-UD-Q4_K_XL.gguf"), &minimal_gguf());
+        write(&rev.join("MTP").join("Qwen4-MTP-Q8_0.gguf"), &minimal_gguf());
+        let rows = list(&library);
+        assert_eq!(rows.len(), 1, "one model, not a model per file: {rows:?}");
+        let row = &rows[0];
+        assert_eq!(row["files"].as_array().map(Vec::len), Some(1), "only the base model is a model file: {row}");
+        assert_eq!(row["files"][0]["kind"], "model");
+        assert_eq!(row["files"][0]["name"], "Qwen4-UD-Q4_K_XL.gguf");
+        assert_eq!(row["mtp_draft"], "MTP/Qwen4-MTP-Q8_0.gguf");
+        assert_eq!(row["mtp_draft_id"], "local/Qwen4/imported/MTP/Qwen4-MTP-Q8_0.gguf", "the id a launch profile saves");
+        assert_eq!(row["mtp_draft_size_gb"].as_f64().is_some(), true);
+        // the engine is given the base model, never the draft, whichever of the two the selection names
+        let base = rev.join("Qwen4-UD-Q4_K_XL.gguf");
+        for file in ["", "Qwen4-MTP-Q8_0.gguf", "MTP/Qwen4-MTP-Q8_0.gguf"] {
+            assert_eq!(find_model_path(&library, "local/Qwen4", file), Some(base.clone()), "file {file:?}");
+        }
     }
 
     /// A folder whose name has a space is an ordinary model of this PC: the card of `local/Qwen3 8B` is built from its files, with

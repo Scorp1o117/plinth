@@ -118,6 +118,10 @@ codes! {
     // The import preview: a Strata folder that will import, but cannot run until its companions are added.
     ImportStrataCompanions = "import_strata_companions" ["folder", "files"] Text;
     ImportStrataSidecarOnly = "import_strata_sidecar_only" ["folder", "files"] Text;
+    // A GGUF MTP draft layer (issue #163): a folder that holds only components, and a name that looks like a
+    // draft but has no larger base model beside it (kept as a model, with the doubt said).
+    ImportMtpComponentOnly = "import_mtp_component_only" ["folder", "files"] Text;
+    ImportMtpNameUncertain = "import_mtp_name_uncertain" ["files"] Text;
     PlanInputChanged = "plan_input_changed" ["model"] WhatWhy;
     PlanInputsUnresolved = "plan_inputs_unresolved" ["model"] WhatWhy;
     ConvertMemoryLimitUnavailable = "convert_memory_limit_unavailable" ["detail"] WhatWhy;

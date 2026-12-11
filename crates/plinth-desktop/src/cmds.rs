@@ -829,3 +829,9 @@ pub fn mtp_cancel(_m: M<'_>, _req: Value) -> R<()> {
 pub fn mtp_not_now(_m: M<'_>, _req: Value) -> R<()> {
     Ok(())
 }
+
+/// The mock has no model files, so nothing declares MTP layers and there is no draft beside it (issue #163).
+#[tauri::command]
+pub fn model_mtp_info(_m: M<'_>, _req: Value) -> R<Value> {
+    Ok(json!({ "model_mtp": false, "mtp_layers": null, "draft": null }))
+}

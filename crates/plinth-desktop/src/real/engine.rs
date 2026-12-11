@@ -497,6 +497,11 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
                 o.mmproj = mmproj_choice(&lib, id);
                 o.ple_gguf = ple_choice(&lib, id, None, adapter_dyn.side_inputs()).map_err(fail)?;
             }
+            // A draft model saved by the Parameters screen is a library id (issue #163), resolved like a profile's: looked up
+            // only for an engine whose side inputs include one, so a choice saved for llama.cpp never refuses PolyStrata.
+            let draft = preset.get("draft_file").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            o.draft_model = resolve_draft(&lib, draft, adapter_dyn.side_inputs())
+                .map_err(|e| fail(ui(Code::InvalidPreset, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
             // what the engine does not take is refused whole, before anything is stopped or started
             plinth_engines::check_extra_args_for(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), qeng::is_strata_native_engine(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), &path), &o.extra_args)
                 .map_err(|e| fail(ui(Code::InvalidPreset, &[("detail", json!(e))], &[GO_PARAMS])))?;

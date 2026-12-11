@@ -219,6 +219,7 @@ pub fn run() {
             storage::library_move_cancel,
             storage::library_move_status,
             cmds::model_settings_set,
+            library::model_mtp_info,
             cmds::logs_tail,
             cmds::chat_send,
             cmds::chat_capabilities,

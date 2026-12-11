@@ -213,19 +213,31 @@ impl EngineAdapter for LlamaCppAdapter {
         if let Some(w) = opts.tuning.ignored_warning(EngineId::LlamaCpp, false) {
             warnings.push(w);
         }
-        if let Some(d) = &opts.draft_model {
+        let mut options = opts.clone();
+        // "Off" means no speculative decoding at all: a draft model chosen earlier is not read either, and the plan says so.
+        if options.tuning.drafting == Some(Drafting::Off) && options.draft_model.is_some() {
+            warnings.push("Speculative decoding is off, so the chosen draft model is not used.".into());
+            options.draft_model = None;
+        }
+        if let Some(d) = &options.draft_model {
             if !d.is_file() {
                 return Err(Error::Unsupported(format!("the draft model {} does not exist", d.display())));
             }
             steps.push(format!("Use {} as the draft model for speculative decoding.", d.display()));
         }
-        if opts.mtp {
+        // Speculative decoding with the model's own MTP blocks (issue #163): the person's choice, and Plinth's default
+        // follows the file — auto passes draft-mtp only when the GGUF header says the file carries next-token layers.
+        let mtp = wants_mtp(&model.facts, &options);
+        if mtp {
             steps.push("Use the model's own multi-token-prediction blocks for speculative decoding.".into());
+        } else if options.tuning.drafting == Some(Drafting::Mtp) {
+            warnings.push("This file does not declare next-token (MTP) layers; asking llama.cpp to draft with them may fail to load.".into());
         }
+        options.mtp = mtp;
         Ok(PrepPlan {
             engine: EngineId::LlamaCpp,
             model: model.clone(),
-            options: opts.clone(),
+            options,
             build,
             steps,
             extra_disk_bytes: 0,
@@ -812,6 +824,20 @@ fn projector_on_cpu(p: &Prepared) -> bool {
     p.options.tuning.projector_on_cpu.unwrap_or(p.options.force_cpu && p.build.build.backend != Backend::Cpu)
 }
 
+/// Whether this launch asks llamacpp for speculative decoding with the model's own MTP blocks (issue #163).
+///
+/// The person's choice is [`Tuning::drafting`]: `Off` never passes it, `Mtp` always does, and `Auto` (unset, Plinth's
+/// default) follows the file — the GGUF header's `<arch>.nextn_predict_layers` says whether the weights carry MTP
+/// layers. A model without them gets no flag at all, never a refusal; an explicit [`LaunchOptions::mtp`] (a saved
+/// profile, the command line) is a yes.
+fn wants_mtp(facts: &GgufFacts, opts: &LaunchOptions) -> bool {
+    match opts.tuning.drafting.unwrap_or_default() {
+        Drafting::Off => false,
+        Drafting::Mtp => true,
+        Drafting::Auto => opts.mtp || facts.nextn_predict_layers.unwrap_or(0) > 0,
+    }
+}
+
 fn build_args(p: &Prepared, preset: PresetId, hw: &HardwareFacts) -> Vec<String> {
     build_args_on(p, preset, hw, None)
 }
@@ -877,7 +903,7 @@ fn build_args_on(p: &Prepared, preset: PresetId, hw: &HardwareFacts, plan: Optio
         }
         spec.push("draft-simple");
     }
-    if p.options.mtp {
+    if wants_mtp(&p.model.facts, &p.options) {
         spec.push("draft-mtp");
     }
     if !spec.is_empty() {
@@ -1346,6 +1372,34 @@ mod tests {
         assert!(s.contains("--spec-type draft-mtp") && !s.contains("-ngld"), "{s}");
         p.options.mtp = true;
         assert!(build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ").contains("--spec-type draft-simple,draft-mtp"));
+    }
+
+    /// Issue #163: the speculative-decoding choice is also llama.cpp's. Auto (unset) follows the GGUF header —
+    /// draft-mtp only when the file declares next-token layers — off passes nothing, and an explicit MTP is asked
+    /// for even when the header says nothing.
+    #[test]
+    fn auto_mtp_follows_the_gguf_header_and_off_passes_nothing() {
+        let mtp_facts = || GgufFacts { architecture: Some("qwen4exp".into()), block_count: Some(41), nextn_predict_layers: Some(1), ..Default::default() };
+        let plain = || GgufFacts { architecture: Some("llama".into()), block_count: Some(32), ..Default::default() };
+        let args = |facts, opts| build_args(&prepared(facts, 4_000 * MIB, Backend::Cuda12, opts), PresetId::Balanced, &hw(13_700)).join(" ");
+        assert!(args(mtp_facts(), LaunchOptions::default()).contains("--spec-type draft-mtp"), "auto uses the file's own MTP layers");
+        assert!(!args(plain(), LaunchOptions::default()).contains("--spec-type"), "a file without them gets no flag");
+        let off = LaunchOptions { tuning: Tuning { drafting: Some(Drafting::Off), ..Default::default() }, ..Default::default() };
+        assert!(!args(mtp_facts(), off).contains("--spec-type draft-mtp"), "off is never overridden by the header");
+        let asked = LaunchOptions { tuning: Tuning { drafting: Some(Drafting::Mtp), ..Default::default() }, ..Default::default() };
+        assert!(args(plain(), asked).contains("--spec-type draft-mtp"), "an explicit MTP is asked for anyway");
+    }
+
+    /// The plan says a file with MTP layers will draft from them, and a plan for one without says nothing at all.
+    #[test]
+    fn the_plan_names_the_mtp_blocks_only_when_the_file_has_them() {
+        let t = tempfile::tempdir().unwrap();
+        let a = adapter_with_fake_build(t.path());
+        let model = |facts: GgufFacts| ModelFiles { name: "m".into(), shards: vec![PathBuf::from(r"D:\m\m.gguf")], total_bytes: 4_000, facts, companions: vec![] };
+        let mtp = a.plan(&model(GgufFacts { architecture: Some("qwen4exp".into()), block_count: Some(41), nextn_predict_layers: Some(1), ..Default::default() }), &LaunchOptions::default()).unwrap();
+        assert!(mtp.options.mtp && mtp.steps.iter().any(|s| s.contains("multi-token-prediction")), "{:?}", mtp.steps);
+        let plain = a.plan(&model(GgufFacts { architecture: Some("llama".into()), block_count: Some(32), ..Default::default() }), &LaunchOptions::default()).unwrap();
+        assert!(!plain.options.mtp && !plain.steps.iter().any(|s| s.contains("multi-token")), "{:?}", plain.steps);
     }
 
     #[test]

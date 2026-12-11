@@ -434,11 +434,15 @@ pub(crate) fn referenced_files(model_dir: &Path, out: &mut Vec<FolderFile>) {
 
 
 /// The pack companion files below `dir`, by relative path with forward slashes: a `Vision.strata` picture file, an
-/// `MTP/` draft layer. A folder that holds one of these and no model is not an empty folder — it holds the companions
-/// of a pack that is not there (issues #75 and #94), and the screen says so instead of "no weights in this folder".
-/// Read-only, and bounded like [`folder_files`] (six folders down).
+/// `MTP/` draft layer (a `.strata` pack, or a `.gguf` MTP draft of a GGUF model, issue #163). A folder that holds one
+/// of these and no model is not an empty folder — it holds the companions of a model that is not there, and the screen
+/// says so instead of "no weights in this folder". Read-only, and bounded like [`folder_files`] (six folders down).
 pub fn pack_companions(dir: &Path) -> Vec<String> {
-    folder_files(dir).into_iter().map(|f| f.path).filter(|p| plinth_core::native::is_sidecar(p)).collect()
+    folder_files(dir)
+        .into_iter()
+        .map(|f| f.path)
+        .filter(|p| plinth_core::native::is_sidecar(p) || plinth_core::native::is_mtp_draft_file(p))
+        .collect()
 }
 
 /// A folder as a person reads it: the absolute path when the folder is there (a relative path, a `.` or a link is

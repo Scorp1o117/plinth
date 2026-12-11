@@ -540,15 +540,18 @@ impl FromStr for CacheType {
     }
 }
 
-/// Speculative decoding for the engines that have a drafter of their own (PolyStrata's embedded MTP layer, issue #135).
+/// Speculative decoding for the engines that have a drafter of their own (PolyStrata's embedded MTP layer, issue #135;
+/// llama.cpp's `--spec-type draft-mtp`, issue #163).
 ///
 /// The words are the engine's: PolyStrata's control server reads `"drafting": "off" | "auto" | "mtp"` (its own
 /// `dflash2`, which needs a downloaded drafter pack Plinth does not manage, is not offered) and its own default for the key is
 /// `auto`. `Auto` is Plinth's default too (owner's rule, 2026-12-10): the choice is not Plinth's to make, so the engine gets its
 /// own default and drafts with the model's MTP layer when the file carries one, and runs its normal path when it does not.
+/// llama.cpp reads the same choice as Plinth's own argument: `auto` passes `--spec-type draft-mtp` only when the GGUF header
+/// declares next-token layers, `mtp` passes it anyway, and `off` passes nothing.
 /// `Mtp` asks for the model's own MTP layer and, when the PolyStrata control folder ships `data/draft_vocab.bin`, adds its draft
-/// vocabulary and the 4-bit draft head. `Off` is the only choice that tells the engine not to draft (`--no-draft`), and only a
-/// person can make it.
+/// vocabulary and the 4-bit draft head. `Off` is the only choice that tells the engine not to draft (`--no-draft`, or no
+/// `draft-mtp` for llama.cpp), and only a person can make it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Drafting {
@@ -639,10 +642,10 @@ pub struct Tuning {
     /// go to the card with the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projector_on_cpu: Option<bool>,
-    /// Speculative decoding (PolyStrata's `"drafting"`, issue #135). Unset is Plinth's default, [`Drafting::Auto`]: the engine's
-    /// own behaviour, which drafts with the model's own MTP layer where the file has one. Only an explicit [`Drafting::Off`]
-    /// makes Plinth tell the engine not to draft. Only PolyStrata has the option; every other engine says so in
-    /// [`Tuning::ignored_warning`] and keeps its run config as it was.
+    /// Speculative decoding (PolyStrata's `"drafting"`, issue #135; llama.cpp's `--spec-type`, issue #163). Unset is
+    /// Plinth's default, [`Drafting::Auto`]: the engine's own behaviour, which drafts with the model's own MTP layer where the
+    /// file has one. Only an explicit [`Drafting::Off`] makes Plinth tell the engine not to draft. PolyStrata and llama.cpp
+    /// take the choice; every other engine says so in [`Tuning::ignored_warning`] and keeps its run config as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafting: Option<Drafting>,
     /// Which graphics cards this launch may use ([`crate::hardware::Devices`]): unset is `auto`, every card that suits the engine,
@@ -735,7 +738,7 @@ impl Tuning {
     /// picks all of these itself; only the graphics cards are a choice there (its config's one card key).
     pub fn supported(engine: EngineId, strata_native: bool) -> &'static [&'static str] {
         match (engine, strata_native) {
-            (EngineId::LlamaCpp, _) => &["cache_type", "flash_attn", "batch", "threads", "parallel", "projector_on_cpu", "devices"],
+            (EngineId::LlamaCpp, _) => &["cache_type", "flash_attn", "batch", "threads", "parallel", "projector_on_cpu", "drafting", "devices"],
             (EngineId::Strata, true) => &["cache_type", "vram_reserve_mib", "devices"],
             (EngineId::Strata, false) => &["cache_type", "vram_reserve_mib", "ram_keep_gib", "pool_workers", "prefill", "conversation_cache_mib", "devices"],
             (EngineId::Polystrata, _) => &["cache_type", "threads", "vram_reserve_mib", "conversation_cache_mib", "drafting", "devices"],

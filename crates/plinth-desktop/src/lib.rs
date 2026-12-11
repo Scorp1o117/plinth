@@ -140,6 +140,7 @@ pub fn run() {
             cmds::library_move_cancel,
             cmds::library_move_status,
             cmds::model_settings_set,
+            cmds::model_mtp_info,
             cmds::logs_tail,
             cmds::chat_send,
             cmds::chat_capabilities,

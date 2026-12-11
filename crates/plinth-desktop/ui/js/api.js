@@ -46,6 +46,8 @@ export const api = {
   pickFolder: () => call('pick_folder'),
   pickPleFile: () => call('pick_ple_file'),
   setModelSettings: (model, settings) => call('model_settings_set', { model, ...settings }),
+  // Whether this model file declares next-token (MTP) layers, and the MTP draft the library holds beside it (issue #163)
+  modelMtpInfo: (repo, file, revision) => call('model_mtp_info', { repo, file: file || '', revision: revision ?? null }),
   removePlan: (id, delete_source = false) => call('library_remove_plan', { id, delete_source }),
   removeModel: (id, delete_source = false, sources = []) => call('library_remove', { id, delete_source, sources }),
   downloadStart: (repo, file, engine, library_root, confirm = false) => call('download_start', { repo, file, engine, library_root, confirm }),

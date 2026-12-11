@@ -784,8 +784,36 @@ fn native_companion_warnings(candidate: &ImportCandidate, dir: &Path) -> Vec<Cod
     vec![Coded::new(Code::ImportStrataCompanions).with("folder", dir.to_string_lossy().into_owned()).with("files", missing.join(", "))]
 }
 
-/// `name-00002-of-00005.gguf` -> (index, count, "name"): the shards of one split GGUF model.
-///
+/// The doubt about a GGUF whose name says "MTP draft" but whose folder holds no larger base model beside it (issue
+/// #163): it stays a model of its own — a model can be called `...-MTP-...` — and the preview says it may be a
+/// component. A file in an `MTP/` folder, or an MTP-named file beside a larger base, is a component and not this
+/// warning. Empty for every other format and for a folder with no such file.
+fn mtp_name_warnings(candidate: &ImportCandidate, dir: &Path) -> Vec<Coded> {
+    use plinth_core::native;
+    if candidate.format != ModelFormat::Gguf {
+        return Vec::new();
+    }
+    let files: Vec<(String, u64)> = candidate
+        .files
+        .iter()
+        .map(|f| {
+            let p = dir.join(f.replace('/', std::path::MAIN_SEPARATOR_STR));
+            (f.clone(), fs::metadata(&p).map(|m| m.len()).unwrap_or(0))
+        })
+        .collect();
+    let looks_like: Vec<String> = candidate
+        .files
+        .iter()
+        .filter(|f| native::is_mtp_draft_file(f) && !native::is_mtp_component(f, &files))
+        .map(|f| f.rsplit('/').next().unwrap_or(f).to_string())
+        .collect();
+    if looks_like.is_empty() {
+        return Vec::new();
+    }
+    vec![Coded::new(Code::ImportMtpNameUncertain).with("files", looks_like.join(", "))]
+}
+
+/// `name-00002-of-00005.gguf` -> (index, count, "name"): the shards of one split GGUF model.///
 /// One parser for every crate (`plinth_core::shard::parse_shard_name`), downloader suffixes
 /// included: a renamed copy (`...-00002-of-00002-2.gguf`, issue #81) is still that part.
 pub fn shard_of(file_name: &str) -> Option<(u32, u32, &str)> {
@@ -822,6 +850,7 @@ fn scan_import_limits(src: &Path, max_files: usize) -> Result<ImportScan> {
     for candidate in &mut candidates {
         let dir = if candidate.rel.is_empty() { src.to_path_buf() } else { src.join(candidate.rel.replace('/', std::path::MAIN_SEPARATOR_STR)) };
         candidate.warnings = native_companion_warnings(candidate, &dir);
+        candidate.warnings.extend(mtp_name_warnings(candidate, &dir));
     }
     Ok(ImportScan { candidates, files_scanned: st.files, depth_limited: false })
 }
@@ -864,8 +893,19 @@ fn list_dir(root: &Path, dir: &Path, st: &mut Scan) -> Result<(Vec<String>, Vec<
     Ok((files, dirs))
 }
 
+/// Whether a folder's own name is `MTP` (issue #163): such a folder holds a model's draft layer, not a model, and
+/// its files belong to the model above it. The name is matched case-insensitively, as Windows paths are.
+fn is_mtp_dir(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("mtp"))
+}
+
 /// Whether the files directly in one folder make it a model: weights, or safetensors beside their config.
-fn holds_weights(files: &[String]) -> bool {
+///
+/// A GGUF MTP draft layer is not a model of its own (issue #163): a folder named `MTP` is a model's draft folder
+/// (its files stay with the model above it), so scanning an `MTP` folder alone lists no model and the screen says
+/// these files are a component.
+fn holds_weights(dir: &Path, files: &[String]) -> bool {
+    let draft_folder = is_mtp_dir(dir);
     let mut config = false;
     let mut safetensors = false;
     for f in files {
@@ -874,13 +914,14 @@ fn holds_weights(files: &[String]) -> bool {
             config = true;
         } else if n.ends_with(".safetensors") {
             safetensors = true;
-        } else if is_weight_file(f) {
+        } else if is_weight_file(f) && !draft_folder {
             return true;
         }
     }
     // A lone `.safetensors` can be anything (a LoRA adapter, one file of a set kept elsewhere): it is a model of its
     // own only beside its config. A parent folder's weights must never be cut up by an adapter folder below it.
-    safetensors && config
+    // A draft folder never is a model, whatever weights it holds: it belongs to the model whose folder holds it.
+    !draft_folder && safetensors && config
 }
 
 fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, parent: Option<usize>, st: &mut Scan) -> Result<()> {
@@ -888,7 +929,7 @@ fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, parent: Option<us
     if depth >= SCAN_MAX_DEPTH && !dirs.is_empty() {
         return Err(Error::InvalidRequest(format!("{} exceeds the import scan depth of {SCAN_MAX_DEPTH}; choose a folder closer to the model", root.display())));
     }
-    let owner = if holds_weights(&files) {
+    let owner = if holds_weights(dir, &files) {
         let folder = dir.file_name().and_then(|n| n.to_str())
             .ok_or_else(|| Error::InvalidRequest(format!("{} has no usable folder name", dir.display())))?;
         let format = files.iter().find_map(|f| ModelFormat::of(f)).expect("a model folder has recognised weights");
@@ -920,7 +961,7 @@ fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, parent: Option<us
         // model's claim on its subtree. A weights-holding child replaces the owner there, so the ancestor never
         // claims the descendant model's files as well (issue #71); a plain folder passes the claim on, so one
         // model's support files stay with it.
-        let child_owner = if holds_weights(&list_dir_names(&child_dir)?) { None } else { owner };
+        let child_owner = if holds_weights(&child_dir, &list_dir_names(&child_dir)?) { None } else { owner };
         walk_models(root, &child_dir, &child_rel, depth + 1, child_owner, st)?;
     }
     Ok(())
@@ -1224,6 +1265,51 @@ mod tests {
         assert_eq!(scan.candidates[0].warnings[0].code, Code::ImportStrataCompanions);
         assert_eq!(pack_companions(&src.join("MTP")), vec!["draft.strata".to_string()], "the folder alone holds no model");
         assert!(pack_companions(&d.path().join("nothing")).is_empty());
+    }
+
+    /// Issue #163: a GGUF MTP draft layer in an `MTP/` folder is part of the model above it, not a second model.
+    #[test]
+    fn a_gguf_mtp_draft_in_an_mtp_folder_belongs_to_the_model_above_it() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("models");
+        write(&src.join("Qwen4/Qwen4-UD-Q4_K_XL.gguf"), &[0u8; 4000]);
+        write(&src.join("Qwen4/MTP/Qwen4-MTP-Q8_0.gguf"), &[0u8; 300]);
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(ids(&scan), ["local/Qwen4"], "the draft layer is not a model of its own");
+        assert!(scan.candidates[0].files.iter().any(|f| f == "MTP/Qwen4-MTP-Q8_0.gguf"), "it stays beside its model: {:?}", scan.candidates[0].files);
+        assert!(scan.candidates[0].warnings.is_empty(), "{:?}", scan.candidates[0].warnings);
+    }
+
+    /// The same name in the model's own folder is a component when a larger base sits beside it; alone it stays a
+    /// model, and the preview says it may be a draft instead of swallowing it.
+    #[test]
+    fn an_mtp_named_file_beside_a_larger_base_is_a_component_and_alone_it_is_a_model_with_a_warning() {
+        let d = tempfile::tempdir().unwrap();
+        let with_base = d.path().join("with-base");
+        write(&with_base.join("Qwen4-UD-Q4_K_XL.gguf"), &[0u8; 4000]);
+        write(&with_base.join("Qwen4-MTP-Q8_0.gguf"), &[0u8; 300]);
+        let scan = scan_import(&with_base).unwrap();
+        assert_eq!(ids(&scan), ["local/with-base"]);
+        assert!(scan.candidates[0].warnings.is_empty(), "{:?}", scan.candidates[0].warnings);
+
+        let alone = d.path().join("Qwen3-MTP-8B-Q4_K_M");
+        write(&alone.join("Qwen3-MTP-8B-Q4_K_M.gguf"), &[0u8; 500]);
+        let scan = scan_import(&alone).unwrap();
+        assert_eq!(ids(&scan), ["local/Qwen3-MTP-8B-Q4_K_M"], "a model whose name carries MTP is not swallowed");
+        let w = &scan.candidates[0].warnings[0];
+        assert_eq!(w.code, Code::ImportMtpNameUncertain);
+        assert_eq!(w.params["files"], serde_json::json!("Qwen3-MTP-8B-Q4_K_M.gguf"));
+    }
+
+    /// A folder of GGUF MTP drafts alone holds no model, and its files are listed as the components they are.
+    #[test]
+    fn a_folder_of_gguf_mtp_drafts_alone_lists_them_and_holds_no_model() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("MTP");
+        write(&src.join("Qwen4-MTP-Q8_0.gguf"), &[0u8; 300]);
+        assert!(scan_import(&src).unwrap().candidates.is_empty(), "a draft folder is not a model");
+        assert_eq!(pack_companions(&src), vec!["Qwen4-MTP-Q8_0.gguf".to_string()]);
+        assert_eq!(pack_companions(&d.path().join("nothing")), Vec::<String>::new());
     }
 
     /// Two folders with the same name stay apart: the parent's name goes in front, in the same way every time.

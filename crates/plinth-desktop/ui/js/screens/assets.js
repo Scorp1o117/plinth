@@ -1,10 +1,11 @@
 // Downloaded models: what is on disk, where, whether its fingerprint is checked, and how much space is left.
-import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock } from '../util.js';
-import { S, setCurrent, card } from '../store.js';
+import { $, esc, ico, toast, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock } from '../util.js';
+import { S } from '../store.js';
 import { api } from '../api.js';
-import { pick } from './models.js';
 import { hfNotices } from './workspace.js';
 import { ensureModels, rowOf, visionBadge, multimodalBadge, modelSettingsBlock } from '../hub.js';
+import { weightFiles } from '../modelfiles.js';
+import { openFileChooser, useLibraryEntry, switchBusy } from '../modeluse.js';
 import { libraryFamilyIcon } from '../modelfamily.js';
 import { libraryIdentity } from '../modelidentity.js';
 import { t, th, ta, raw, msgText } from '../i18n.js';
@@ -26,7 +27,7 @@ function libraryRow(l) {
   }).join('');
   return `<li><span class="thumb th-sand fam-thumb">${libraryFamilyIcon(l)}</span>
     <span class="grow"><span class="t-item model-name" title="${esc(id.name)}">${esc(id.name)}</span><span class="t-meta mono model-sub" title="${esc(l.path)}">${esc(id.secondary)}</span>
-    <span class="file-tags">${quant}<span class="badge mist plain">${fmtGb(id.sizeGb || l.size_gb)}</span></span>
+    <span class="file-tags">${quant}<span class="badge mist plain">${fmtGb(id.sizeGb || l.size_gb)}</span>${l.mtp_draft ? `<span class="badge mist plain" title="${esc(l.mtp_draft)}">${ico('bolt', true)}${t('modeluse.mtp_draft')}</span>` : ''}</span>
     <span class="t-meta">${files}</span>
     ${perFile}</span>
     <span class="tail"><span class="badge mist">${l.source === 'import' ? t('assets.import_in_place') : t('common.downloaded')}</span><button class="btn btn-outline sm" data-action="asset-use" data-id="${esc(l.id)}">${ico('start', true)}${t('common.use_it')}</button><button class="btn btn-ghost sm" data-action="asset-remove" data-id="${esc(l.id)}" aria-label="${ta('assets.remove_model')}">${ico('minus', true)}${t('common.remove')}</button></span></li>`;
@@ -134,18 +135,16 @@ export const actions = {
   },
   async 'asset-use'(b) {
     const l = S.library.find((x) => x.id === b.dataset.id);
-    try {
-      // The model file of the entry, never its vision projector: a native pack is the only file, a GGUF folder may hold an mmproj.
-      const w = l.files.find((f) => f.kind !== 'mmproj') || l.files[0];
-      if (l.revision && w) {
-        const remembered = S.current?.repo === l.repo && S.current.file === w.name && S.current.revision === l.revision ? S.current.engine : null;
-        await setCurrent({ repo: l.repo, file: w.name, engine: l.engine || remembered || 'llama_cpp', revision: l.revision });
-        go('workspace');
-        return;
-      }
-      await card(l.repo);
-      await pick(l.repo, w?.name, 'workspace');
-    } catch { toast(t('assets.plinth_couldnt_tell_which_model'), 'info'); go('models'); }
+    if (!l) return;
+    // One model file: the button is the one step it always was. Several (two quants, or a base model and its MTP draft
+    // layer): ask which one, then prepare that one (issue #163). A running model is stopped only after a confirmation.
+    if (switchBusy()) { toast(t('modeluse.switch_running'), 'info'); return; }
+    const files = weightFiles(l);
+    if (files.length > 1) {
+      openFileChooser(l, { then: 'prepare' });
+      return;
+    }
+    await useLibraryEntry(l, files[0] || l.files[0], 'workspace');
   },
   'asset-remove'(b) {
     RM.id = b.dataset.id; RM.source = false; RM.second = false; RM.busy = false; RM.error = null;

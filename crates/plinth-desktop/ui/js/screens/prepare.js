@@ -5,6 +5,7 @@ import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify }
 import { idOf } from '../hub.js';
 import { api } from '../api.js';
 import { libraryIdentity } from '../modelidentity.js';
+import { DRAFTING, draftFiles, draftState, savedDrafting, saveDraftChoice } from '../drafting.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=prepare]');
@@ -320,6 +321,27 @@ export async function render() {
   drawPlanPage(c, f, cur, run, busy, busy ? run.plan : P.plan);
 }
 
+/** Speculative decoding on the Prepare page (issue #163): the same choice the Parameters page keeps, so it can be made
+ *  before the first start. The engines that have no drafter of their own get no control. */
+function draftField(cur, busy) {
+  if (cur.engine !== 'llama_cpp' && cur.engine !== 'polystrata') return '';
+  const llama = cur.engine === 'llama_cpp';
+  const saved = savedDrafting(S.settings, cur.repo, cur.file);
+  const files = llama ? draftFiles(S.library, cur.repo, cur.revision) : [];
+  const state = draftState(cur.engine, saved.drafting, llama ? saved.draft_file : '', undefined);
+  const label = llama
+    ? { '': t('tuning.drafting_llama_auto'), mtp: t('tuning.drafting_llama_mtp'), off: t('tuning.drafting_llama_off') }
+    : { '': t('tuning.drafting_auto_default'), mtp: t('tuning.drafting_mtp'), off: t('tuning.drafting_off') };
+  const file = llama
+    ? `<div class="field"><label for="draft_file">${t('tuning.draft_file')}</label><select class="input" id="draft_file" ${busy ? 'disabled' : ''}>
+        <option value=""${saved.draft_file ? '' : ' selected'}>${t('tuning.draft_file_none')}</option>
+        ${files.map((x) => `<option value="${esc(x.id)}"${saved.draft_file === x.id ? ' selected' : ''}>${esc(x.name)} · ${fmtGb(x.size_gb)}</option>`).join('')}
+      </select></div>`
+    : '';
+  return `<div class="field"><label for="drafting">${t('tuning.speculative_decoding')}</label><select class="input" id="drafting" ${busy ? 'disabled' : ''}>${DRAFTING.map((k) => `<option value="${k}"${(saved.drafting || '') === k ? ' selected' : ''}>${esc(label[k] || k)}</option>`).join('')}</select>
+    <p class="t-meta" id="draft-state">${esc(t(state.key, state.params))}</p></div>${file}`;
+}
+
 function drawPlanPage(c, f, cur, run, busy, plan) {
   const root = (plan?.library_root) || S.settings?.library_root;
   // The order the choices are listed in ([`plinth_engines::recommend`]): the plan's (made by the backend) or the card's. The last entry is
@@ -342,6 +364,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       <header><h2 class="t-card" id="h-plan">${t('prepare.what_to_prepare')}</h2>${f ? verdictBadge(f.verdict) : ''}</header>
       <div class="hl-row"><span class="thumb th-sand">${ico('engine-llama')}</span><div class="grow"><p class="t-item model-name" title="${esc(ident.name)}">${esc(ident.name)}</p><p class="t-meta mono model-sub" title="${esc(fileName)}">${esc(fileName)}</p><div class="file-tags"><span class="badge mist plain" title="${ta('glossary.quant.name')}">${esc(quant)}</span><span class="t-meta">${esc(c.repo)}</span></div></div><button class="btn btn-ghost sm" data-action="goto" data-to="models">${ico('discover', true)}${t('prepare.change')}</button></div>
       <div class="field"><label for="eng">${t('common.engine')} ${hint('engine', '?')}</label><select class="input" id="eng" ${busy ? 'disabled' : ''}>${c.engines.map((id) => { const o = order.find((x) => x.engine === id); return `<option value="${id}"${cur.engine === id ? ' selected' : ''}>${esc(ENGINE_NAME[id] || id)}${o?.fallback ? ` (${t('studio.engine_fallback')})` : ''}</option>`; }).join('')}</select>${engReason ? `<p class="t-meta">${esc(msgText(engReason.reason))}</p>` : ''}</div>
+      ${draftField(cur, busy)}
       ${noticesHtml(plan)}
       ${multimodalHtml(plan, true)}
       <div class="field"><label for="loc">${t('common.location')} <span class="hint">${t('prepare.models_and_temporary_download_files')}</span></label><select class="input" id="loc" ${busy ? 'disabled' : ''}>${volumeOptions(root)}</select></div>
@@ -510,4 +533,14 @@ export async function onChange(e) {
   // (joined in flight by ensurePlan); the handler itself starts nothing more (issue #76).
   if (e.target.id === 'loc') { P.root = e.target.value; await api.setSettings({ library_root: P.root }); render(); }
   if (e.target.id === 'eng') { await setCurrent({ ...S.current, engine: e.target.value }); }
+  // Speculative decoding (issue #163): kept where the Parameters page keeps it, so the next start (and a restart) uses it.
+  if (e.target.id === 'drafting' || e.target.id === 'draft_file') {
+    const cur = S.current;
+    if (!cur) return;
+    const patch = e.target.id === 'drafting'
+      ? { drafting: e.target.value, ...(e.target.value === 'off' ? { draft_file: '' } : {}) }
+      : { draft_file: e.target.value, ...(e.target.value ? { drafting: 'mtp' } : {}) };
+    try { await saveDraftChoice(cur.repo, cur.file, patch); } catch (err) { toast(err.message, 'error'); }
+    render();
+  }
 }

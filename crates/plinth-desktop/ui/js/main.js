@@ -17,6 +17,7 @@ import * as settings from './screens/settings.js';
 import * as feedback from './screens/feedback.js';
 import * as onboarding from './onboarding.js';
 import * as hub from './hub.js';
+import * as modeluse from './modeluse.js';
 import { renderRail, RAIL } from './rail.js';
 import { TITLES, parse, hashOf } from './routes.js';
 import { t, th, ta, lz, raw, loadCatalogs, resolve, applyStatic, msgText } from './i18n.js';
@@ -238,6 +239,7 @@ const registry = [ACTIONS];
 for (const s of Object.values(SCREENS)) if (s.actions) registry.push(s.actions);
 if (onboarding.actions) registry.push(onboarding.actions);
 registry.push(hub.actions);
+registry.push(modeluse.actions);
 
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-action]');
@@ -253,7 +255,7 @@ const fanOutInput = (e) => { for (const s of Object.values(SCREENS)) s.onInput?.
 // search must not be filtered, replaced or reordered, and the commit waits for compositionend (issue #104 item 1).
 watchInput(document, fanOutInput);
 document.addEventListener('change', (e) => { for (const s of Object.values(SCREENS)) s.onChange?.(e); onboarding.onChange?.(e); hub.onChange(e); });
-document.addEventListener('keydown', (e) => { for (const s of Object.values(SCREENS)) s.onKey?.(e); onboarding.onKey?.(e); });
+document.addEventListener('keydown', (e) => { for (const s of Object.values(SCREENS)) s.onKey?.(e); onboarding.onKey?.(e); modeluse.onKey?.(e); });
 // A dialog opened with showModal() closes on backdrop click; Esc (cancel) goes the same way, on the entry path.
 document.addEventListener('close', (e) => { if (e.target?.id === 'dlg-update') $('#update-badge')?.setAttribute('aria-expanded', 'false'); }, true);
 document.addEventListener('click', (e) => { if (e.target instanceof HTMLDialogElement && e.target.id !== 'onb') closeDlg(e.target); });

@@ -1,20 +1,21 @@
 // Parameters: launch options for the current model and engine, in plain words, with the command line shown.
-import { $, esc, ico, toast, bad, go, tabBar, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
+import { $, esc, ico, toast, bad, go, tabBar, gb, fmtGb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
 import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
+import { DRAFTING, draftFiles, draftState } from '../drafting.js';
 import { S, cardOf, fileOf, setCurrent, instanceBusy, notify } from '../store.js';
 import { H, fitText, rawDetails, PRESET_NAME, ENGINE_LABEL, idOf, fitNow, extraRows, ensureModels, ensureMeta, saveProfile, deleteProfile, setDefaultProfile, profileText, profileNameProblem } from '../hub.js';
 import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
 
 const el = () => $('[data-view=tuning]');
-const T = { repo: '', vals: null, saved: '', probe: null };
+const T = { repo: '', vals: null, saved: '', probe: null, mtp: null };
 const KV_BYTES = { f16: 2, q8_0: 1.0625, q4_0: 0.5625 };
 
 // Every tuning value the person did not choose is '' : an empty value is "Plinth's default", worked out for this PC and this
 // engine at launch. The four controls used to show fixed numbers from the audit (f16, Flash Attention on, batch 512, 8
 // threads) that were saved and never passed; now they are passed, and the empty option keeps Plinth's own choice (row 84).
-const defaults = (c, f) => ({ ctx: f.verdict.ctx, ngl: f.verdict.gpu_layers ?? 99, cpu_moe: !!f.verdict.cpu_moe, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', projector_on_cpu: '', drafting: '', devices: '', extra_args: [] });
+const defaults = (c, f) => ({ ctx: f.verdict.ctx, ngl: f.verdict.gpu_layers ?? 99, cpu_moe: !!f.verdict.cpu_moe, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', projector_on_cpu: '', drafting: '', draft_file: '', devices: '', extra_args: [] });
 
 // Which graphics cards: '' is `auto` (every card that suits the engine, so two cards are both used), 'cpu' keeps the launch off
 // every card, and an array of card numbers is a choice of exactly those. A saved profile may keep the array (the backend reads it
@@ -40,7 +41,7 @@ const vramTotalGb = (v, rep) => {
 // Which of the four controls each engine really has (plinth-engines' Tuning::supported): a control an engine has no option for
 // is shown disabled with the reason, never as a switch that does nothing.
 const TUNING_OF = {
-  llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true, projector_on_cpu: true, devices: true },
+  llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true, projector_on_cpu: true, drafting: true, devices: true },
   strata: { kv: true, vram_reserve_mib: true, ram_keep_gib: true, pool_workers: true, prefill: true, conversation_cache_mib: true, devices: true },
   polystrata: { kv: true, threads: true, vram_reserve_mib: true, conversation_cache_mib: true, drafting: true, devices: true },
   basalt: { devices: true },
@@ -49,8 +50,8 @@ const TUNING_OF = {
 async function ensure() {
   const cur = S.current, c = cur && cardOf(cur.repo);
   if (!c) return false;
-  if (T.repo !== `${cur.repo}|${cur.file}`) {
-    T.repo = `${cur.repo}|${cur.file}`;
+  if (T.repo !== `${cur.repo}|${cur.file}|${cur.engine}`) {
+    T.repo = `${cur.repo}|${cur.file}|${cur.engine}`;
     const f = fileOf(c, cur.file);
     T.probe = await api.probe(cur.repo).catch(() => null);
     T.vals = { ...defaults(c, f), ...(S.settings?.presets?.[cur.repo]?.[cur.file] || {}) };
@@ -61,6 +62,15 @@ async function ensure() {
     const ctx = ctxClamp(T.vals.ctx, ctxMax(T.probe, T.vals.ctx));
     if (ctx != null) T.vals.ctx = ctx;
     T.saved = JSON.stringify(T.vals);
+    // Whether this file declares next-token (MTP) layers, so "automatic" can say what it will really do (issue #163).
+    // One GGUF header, read once per model; a page drawn before the answer arrives says so and redraws.
+    T.mtp = null;
+    if (cur.engine === 'llama_cpp') {
+      const key = T.repo;
+      api.modelMtpInfo(cur.repo, cur.file, cur.revision).then((m) => {
+        if (T.repo === key) { T.mtp = m; render(); }
+      }).catch(() => {});
+    }
   }
   return true;
 }
@@ -98,6 +108,20 @@ export function argv() {
   // engines list names the file it found). Only an explicit off passes --no-draft.
   const vocab = cur.engine === 'polystrata' && v.drafting === 'mtp' ? (S.engines || []).find((e) => e.id === 'polystrata')?.draft_vocab : null;
   if (vocab) a.push('--draft-vocab-file', `"${vocab}"`, '--draft-head-q4');
+  // llama.cpp's speculative decoding (issue #163): the draft file this PC holds as -md, and the model's own MTP blocks as
+  // --spec-type draft-mtp. "Automatic" passes draft-mtp only when the file's GGUF header declares next-token layers; a model
+  // without them gets no flag at all.
+  if (llama) {
+    const drafting = v.drafting || 'auto';
+    const spec = [];
+    const file = drafting === 'off' ? null : draftFiles(S.library, cur.repo, cur.revision).find((f) => f.id === v.draft_file);
+    if (file) {
+      a.push('-md', `"${String(file.name).split('/').pop()}"`);
+      spec.push('draft-simple');
+    }
+    if (drafting === 'mtp' || (drafting === 'auto' && (file || T.mtp?.model_mtp))) spec.push('draft-mtp');
+    if (spec.length) a.push('--spec-type', spec.join(','));
+  }
   // the person's own extra arguments, last and verbatim (one argv element each; the backend checks them again at the start)
   for (const x of v.extra_args || []) a.push(/^[^\s"]+$/.test(String(x)) ? String(x) : `"${String(x).replace(/"/g, '\\"')}"`);
   if (cur.engine === 'polystrata' && v.drafting === 'off') a.push('--no-draft');
@@ -182,6 +206,9 @@ function profileFromOptions(name) {
   else if (v.ngl < 99) p.gpu_layers = Math.min(v.ngl, L || v.ngl);
   const t = tuningOf(v);
   if (Object.keys(t).length) p.tuning = t;
+  // The draft file is a reference in the profile (`draft_model`, a library id), like the PLE table (issue #163): the
+  // engine it was saved for decides whether it is read, so a choice for llama.cpp never refuses another engine.
+  if (S.current.engine === 'llama_cpp' && v.draft_file) p.draft_model = v.draft_file;
   if ((v.extra_args || []).length) p.extra_args = [...v.extra_args];
   return p;
 }
@@ -228,6 +255,30 @@ function devicesControl(v, c, d) {
 
 /** The ceiling of the field and the slider for this model, with the number it already holds as the fallback probe fails. */
 const ctxCeiling = () => ctxMax(T.probe, T.vals?.ctx);
+
+/** Speculative decoding (issue #163): the engine's own words, and for llama.cpp the MTP draft file this PC holds. The
+ *  state line under the control says what the choice will really do — automatic follows the file's own MTP layers. */
+function draftingControl(cur, v, d) {
+  const llama = cur.engine === 'llama_cpp';
+  const why = llama ? t('tuning.speculative_decoding_llama_why') : t('tuning.speculative_decoding_why');
+  const state = draftState(cur.engine, v.drafting, llama ? v.draft_file : '', T.mtp);
+  const label = llama
+    ? { '': t('tuning.drafting_llama_auto'), mtp: t('tuning.drafting_llama_mtp'), off: t('tuning.drafting_llama_off') }
+    : { '': t('tuning.drafting_auto_default'), mtp: t('tuning.drafting_mtp'), off: t('tuning.drafting_off') };
+  const select = `<select class="input" id="p-drafting" data-p="drafting" ${d}>${DRAFTING.map((k) => `<option value="${k}"${(v.drafting || '') === k ? ' selected' : ''}>${esc(label[k] || k)}</option>`).join('')}</select>`;
+  let html = param('drafting', t('tuning.speculative_decoding'), `${why} ${esc(t(state.key, state.params))}`, select);
+  if (llama) {
+    const files = draftFiles(S.library, cur.repo, cur.revision);
+    const chosen = files.find((f) => f.id === v.draft_file);
+    const missing = v.draft_file && !chosen;
+    html += param('draft_file', t('tuning.draft_file'), t('tuning.draft_file_why'), `<select class="input" id="p-draft_file" data-p="draft_file" ${d}>
+      <option value=""${v.draft_file ? '' : ' selected'}>${t('tuning.draft_file_none')}</option>
+      ${files.map((f) => `<option value="${esc(f.id)}"${v.draft_file === f.id ? ' selected' : ''}>${esc(f.name)} · ${fmtGb(f.size_gb)}</option>`).join('')}
+      ${missing ? `<option value="${esc(v.draft_file)}" selected>${t('tuning.draft_file_missing', { name: String(v.draft_file).split('/').pop() })}</option>` : ''}
+    </select>`);
+  }
+  return html;
+}
 
 export async function render() {
   const ok = await ensure();
@@ -293,7 +344,7 @@ export async function render() {
         ${has('devices') ? devicesControl(v, c, d) : ''}
         ${param('kv', t('tuning.chat_cache_precision'), whyOr('kv', t('tuning.f16_is_the_most_accurate')), `<select class="input" id="p-kv" data-p="kv" ${d}${off('kv')}><option value=""${v.kv === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option>${['f16', 'q8_0', 'q4_0'].map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, 'kv')}
         ${param('fa', 'Flash Attention', whyOr('fa', t('tuning.a_faster_computation_method_that')), `<select class="input" id="p-fa" data-p="fa" ${d}${off('fa')}><option value=""${v.fa === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option><option value="on"${v.fa === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${v.fa === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`)}
-        ${has('drafting') ? param('drafting', t('tuning.speculative_decoding'), t('tuning.speculative_decoding_why'), `<select class="input" id="p-drafting" data-p="drafting" ${d}><option value=""${v.drafting === '' ? ' selected' : ''}>${t('tuning.drafting_auto_default')}</option><option value="mtp"${v.drafting === 'mtp' ? ' selected' : ''}>${t('tuning.drafting_mtp')}</option><option value="off"${v.drafting === 'off' ? ' selected' : ''}>${t('tuning.drafting_off')}</option></select>`) : ''}
+        ${has('drafting') ? draftingControl(cur, v, d) : ''}
         ${has('projector_on_cpu') ? param('projector_on_cpu', t('tuning.vision_projector_in_system_memory'), t('tuning.only_a_model_with_a_vision_projector_uses_it'), `<select class="input" id="p-projector_on_cpu" data-p="projector_on_cpu" ${d}><option value=""${v.projector_on_cpu === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option><option value="on"${v.projector_on_cpu === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${v.projector_on_cpu === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`) : ''}
         ${param('batch', t('tuning.batch_size'), whyOr('batch', t('tuning.how_many_tokens_are_processed')), `<select class="input" id="p-batch" data-p="batch" ${d}${off('batch')}>${[['', t('tuning.plinths_default')], [128, 128], [256, 256], [512, 512], [1024, 1024], [2048, 2048]].map(([k, l]) => `<option value="${k}"${String(v.batch) === String(k) ? ' selected' : ''}>${l}</option>`).join('')}</select>`)}
         ${param('threads', t('tuning.cpu_threads'), whyOr('threads', t('tuning.the_part_kept_in_memory')), `<input class="input" id="p-threads" type="number" min="0" max="64" value="${esc(v.threads)}" placeholder="${ta('tuning.all_physical_cores')}" data-p="threads" ${d}${off('threads')}>`)}
@@ -441,6 +492,10 @@ export function onInput(e) {
   else if (box.value === '') T.vals[k] = '';
   else if (box.type === 'range' || box.type === 'number' || k === 'batch') T.vals[k] = +box.value;
   else T.vals[k] = box.value;
+  // Off means no drafting at all, so the draft file goes with it; choosing a file is asking for speculative decoding
+  // (issue #163). The two controls never say contradictory things.
+  if (k === 'drafting' && box.value === 'off') T.vals.draft_file = '';
+  if (k === 'draft_file' && box.value) T.vals.drafting = 'mtp';
   if (k === 'ngl') $('#v-ngl').textContent = box.value;
   if (box.type === 'checkbox') box.parentElement.lastElementChild.textContent = box.checked ? t('tuning.on') : t('tuning.off');
   refresh();

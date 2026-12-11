@@ -3,6 +3,8 @@ import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, h
 import { flip } from '../motion.js';
 import { S, librarySelection, setCurrent, live, refresh, realFileName } from '../store.js';
 import { ensureModels, idOf, rowOf, visionBadge, multimodalBadge, modelSettingsBlock } from '../hub.js';
+import { weightFiles, fileChoices } from '../modelfiles.js';
+import { openFileChooser, useLibraryEntry, switchBusy } from '../modeluse.js';
 import { projectorNote } from '../visionstate.js';
 import { packInLibrary, packLine, publishedPack } from '../nativepack.js';
 import { cardFamilyIcon } from '../modelfamily.js';
@@ -12,7 +14,7 @@ import { imeKeystroke } from '../compose.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=models]');
-const M = { tab: 'rec', tier: null, query: '', list: [], picks: null, loading: false, error: null, imp: null, detail: null, sel: null, probe: null, mtp: new Map(), mtpTask: null, mtpConfirm: null, mtpMode: 'safe' };
+const M = { tab: 'rec', tier: null, query: '', list: [], picks: null, loading: false, error: null, imp: null, detail: null, sel: null, probe: null, mtp: new Map(), mtpTask: null, mtpConfirm: null, mtpMode: 'safe', mfFile: '' };
 const TIERS = [[4, '4 GB'], [8, '8 GB'], [12, '12 GB'], [16, '16 GB'], [24, lz('models.24_gb_and_up')]];
 let started = false;
 
@@ -296,6 +298,24 @@ function detailMissingHtml(why) {
     <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-model">${t('models.not_now')}</button></div>
   </div>`;
 }
+/** The library entry of a repository (its own commit when the card names one), if its files are here. */
+function libraryEntryFor(repo, revision) {
+  return S.library.find((x) => x.repo === repo && (revision ? x.revision === revision : !x.revision))
+    || S.library.find((x) => x.repo === repo) || null;
+}
+
+/** The weight files this PC holds for the model (issue #163): several files of one entry are a real choice — two
+ *  quants, or a base model and its MTP draft layer — and picking one here is the same act as the library's "use". */
+function libraryFilesBlock(l) {
+  const rows = fileChoices(l, S.hw, S.settings);
+  if (rows.length < 2) return '';
+  return `<h3 class="t-card">${t('modeluse.files_on_this_pc')}</h3>
+    <div class="file-list" role="radiogroup" aria-label="${ta('modeluse.weight_files')}">${rows.map((r) => `<button class="row${r.name === M.mfFile ? ' sel' : ''}" role="radio" aria-checked="${r.name === M.mfFile}" data-action="mf-file" data-file="${esc(r.name)}">
+      <span class="grow"><span class="t-item mono">${esc(r.name)}</span><span class="t-meta">${esc(r.quant || t('lib.local_file'))} · ${fmtGb(r.size_gb)}</span></span>
+      <span class="tail">${r.recommended ? `<span class="badge sage">${ico('check', true)}${t('modeluse.recommended')}</span>` : ''}${r.remembered ? `<span class="badge mist plain">${t('modeluse.remembered')}</span>` : ''}${r.fallback ? `<span class="badge mist plain">${t('modeluse.current_default')}</span>` : ''}</span></button>`).join('')}</div>
+    <p class="t-meta">${t('modeluse.files_on_this_pc_hint')}</p>`;
+}
+
 function detailHtml() {
   const c = S.cards.get(M.detail); if (!c) return detailMissingHtml('card');
   const files = Array.isArray(c.files) ? c.files : [];
@@ -320,6 +340,7 @@ function detailHtml() {
       <div class="stat"><span class="t-meta">${f.native_engine ? t('common.engine') : `${t('models.engine_context')} ${hint('context', '?')}`}</span><b>${esc(ENGINE_NAME[v.engine] || t('common.none'))}${f.native_engine ? '' : ` · ${v.ctx}`}</b></div>
     </dl>
     ${v.engine_note ? `<p class="t-meta">${v.verified ? ico('verify', true) : ico('flask', true)} ${esc(msgText(v.engine_note))} · ${v.verified ? t('common.verified') : t('models.not_verified_estimated_from_the')}</p>` : ''}
+    ${(() => { const l = libraryEntryFor(c.repo, f.revision); return l ? libraryFilesBlock(l) : ''; })()}
     ${ownSettings(c.repo, f.name, f.revision)}
     <details class="how"><summary class="t-meta">${t('models.how_was_this_decided')}</summary>${p ? `<ul class="items"><li>${ico('globe', true)}<span class="grow">${th('models.source_took_ms', { endpoint: p.endpoint === 'local' ? t('lib.local_endpoint') : p.endpoint, took_ms: raw(p.took_ms) })}</span></li><li>${ico('verify', true)}<span class="grow">${th('models.read_mb_of_file_header', { header_bytes_read: raw((p.header_bytes_read / 1048576).toFixed(0)), weights_downloaded_bytes: raw(p.weights_downloaded_bytes) })}</span></li><li>${ico('cpu', true)}<span class="grow">${th('models.architecture_layers_kv_heads_trained', { arch: p.arch, layers: raw(p.layers), kv_heads: raw(p.kv_heads), ctx_train: raw(p.ctx_train) })}${p.experts ? t('models.of_experts', { experts: p.experts[0], experts2: p.experts[1] }) : ''}</span></li><li>${ico('info', true)}<span class="grow">${th('models.engine_support_list', { support_source: p.support_source })}${p.supported ? '' : t('models.without_this_structure')}</span></li></ul>` : t('models.reading_file_header')}</details>
     <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-model">${t('models.not_now')}</button><button class="btn btn-primary" data-action="model-pick" ${unsupported ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('models.choose_this_and_prepare')}</button></div>
@@ -374,6 +395,7 @@ export const actions = {
     const files = Array.isArray(c.files) ? c.files : [];
     const rec = files[c.recommended] || files[0];
     M.sel = c.selected_file || (S.current?.repo === M.detail ? S.current.file : null) || rec?.name || '';
+    M.mfFile = '';
     M.probe = null;
     drawDetail(); openDlg($('#dlg-model'));
     api.probe(M.detail, c.revision).then((p) => { if (M.detail === b.dataset.repo && S.cards.get(M.detail) === c) { M.probe = p; const d = $('#dlg-model details'); const open = d?.open; drawDetail(); if (open) $('#dlg-model details').open = true; } }).catch(() => {});
@@ -394,8 +416,31 @@ export const actions = {
     if (!(await useModel(repo, f?.name || null, 'prepare', 'basalt'))) bad(b, t('models.this_model_cant_be_used'));
   },
   'model-file'(b) { M.sel = b.dataset.file; const open = $('#dlg-model details')?.open; drawDetail(); if (open) $('#dlg-model details').open = true; $(`#dlg-model [data-file="${CSS.escape(M.sel)}"]`)?.focus(); },
-  async 'model-pick'(b) { if (!(await useModel(M.detail, M.sel))) return bad(b, t('models.this_model_cant_be_used')); closeDlg($('#dlg-model')); },
-  async 'model-use'(b) { if (!(await useModel(b.dataset.repo, null))) bad(b, t('models.this_model_cant_be_used')); },
+  // A weight file of this model that is already on this PC (issue #163): the tick is its own, and "choose this"
+  // uses that very file instead of the card's first one.
+  'mf-file'(b) { M.mfFile = b.dataset.file; const open = $('#dlg-model details.how')?.open; drawDetail(); if (open) $('#dlg-model details.how').open = true; $(`#dlg-model [data-action="mf-file"][data-file="${CSS.escape(M.mfFile)}"]`)?.focus(); },
+  async 'model-pick'(b) {
+    const c = S.cards.get(M.detail);
+    const f = c?.files?.find((x) => x.name === M.sel);
+    const l = c ? libraryEntryFor(c.repo, f?.revision) : null;
+    // A file of this PC's own entry was ticked: use exactly it (and stop the running model first, with a confirmation).
+    if (l && M.mfFile && weightFiles(l).length > 1) {
+      if (switchBusy()) { toast(t('modeluse.switch_running'), 'info'); return; }
+      closeDlg($('#dlg-model'));
+      await useLibraryEntry(l, M.mfFile, 'prepare');
+      return;
+    }
+    if (!(await useModel(M.detail, M.sel))) return bad(b, t('models.this_model_cant_be_used'));
+    closeDlg($('#dlg-model'));
+  },
+  async 'model-use'(b) {
+    const repo = b.dataset.repo, c = S.cards.get(repo);
+    if (switchBusy()) { toast(t('modeluse.switch_running'), 'info'); return; }
+    const l = libraryEntryFor(repo, c?.revision);
+    // Several weight files on this PC: ask which one, then prepare it (issue #163). One file: as before.
+    if (l && weightFiles(l).length > 1) { openFileChooser(l, { then: 'prepare' }); return; }
+    if (!(await useModel(repo, null))) bad(b, t('models.this_model_cant_be_used'));
+  },
   async 'imp-pick'() { const p = await api.pickFolder(); if (p) { $('#imp-path') && ($('#imp-path').value = p); M.imp = { path: p }; await scan(); } },
   async 'imp-scan'() { M.imp = { path: $('#imp-path').value.trim() }; await scan(); },
   // Select all / none: the boxes already on screen tick or untick in place (no redraw), so the check animates.

@@ -91,6 +91,47 @@ pub fn is_sidecar(name: &str) -> bool {
     is_pack(name) && pack_role(name).is_sidecar()
 }
 
+/// Whether a relative path lies in an `MTP/` folder of a model (issue #163): `MTP/draft.gguf`,
+/// `quant A/mtp/x.gguf`. The file's own name is not looked at.
+pub fn in_mtp_folder(rel: &str) -> bool {
+    let path = rel.replace('\\', "/");
+    path.split('/').rev().skip(1).any(|p| p.eq_ignore_ascii_case("mtp"))
+}
+
+/// Whether a file name carries the MTP word as a whole word of its stem (`...-MTP-Q4.gguf`, `_MTP_`,
+/// `mtp-draft.gguf`). A name that only contains the letters (`Qwen3MTP.gguf`) does not: the word is a
+/// hint, never a proof, so a name that merely embeds it is left alone.
+pub fn mtp_word_in_name(name: &str) -> bool {
+    let file = last_segment(name).to_ascii_lowercase();
+    let stem = file.rsplit_once('.').map(|(head, _)| head).unwrap_or(&file);
+    stem.split(['-', '_', '.', ' ', '/', '\\']).any(|w| w == "mtp")
+}
+
+/// Whether a file looks like an MTP draft layer of a GGUF model at all (issue #163): a `.gguf` in an
+/// `MTP/` folder, or one whose name carries the MTP word. What it is beside is decided by
+/// [`is_mtp_component`], which needs the files around it.
+pub fn is_mtp_draft_file(rel: &str) -> bool {
+    last_segment(rel).to_ascii_lowercase().ends_with(".gguf") && (in_mtp_folder(rel) || mtp_word_in_name(rel))
+}
+
+/// Whether `rel` is an MTP draft component of a model, given its folder's files as (relative path, size).
+///
+/// The rule is deliberately conservative (issue #163): a draft is a `.gguf` in an `MTP/` folder, or a
+/// `.gguf` whose name carries the MTP word **and** a strictly larger base `.gguf` sits beside it. A model
+/// whose name merely contains `MTP` and has no larger model next to it stays a model of its own.
+pub fn is_mtp_component(rel: &str, files: &[(String, u64)]) -> bool {
+    if !is_mtp_draft_file(rel) {
+        return false;
+    }
+    if in_mtp_folder(rel) {
+        return true;
+    }
+    let size = files.iter().find(|(p, _)| p.eq_ignore_ascii_case(rel)).map(|(_, s)| *s).unwrap_or(0);
+    files.iter().any(|(p, s)| {
+        !p.eq_ignore_ascii_case(rel) && last_segment(p).to_ascii_lowercase().ends_with(".gguf") && *s > size
+    })
+}
+
 /// The index of `name` in [`PLE_FILES`], case-insensitively.
 pub fn ple_file(name: &str) -> Option<usize> {
     let n = last_segment(name);
@@ -136,6 +177,28 @@ mod tests {
         assert!(!is_sidecar(PACK));
         assert!(!is_sidecar("m.gguf"), "a GGUF is not a pack, so never a pack's sidecar");
         assert!(is_pack("a.STRATA") && is_pack("b.basalt") && !is_pack("c.gguf"));
+    }
+
+    /// The GGUF MTP draft of issue #163: a file in an `MTP/` folder, or an MTP-named file beside a larger
+    /// base model. A model whose name merely contains the letters, and a draft with nothing larger beside it,
+    /// stay models.
+    #[test]
+    fn a_gguf_mtp_draft_is_a_component_only_beside_its_model() {
+        let f = |p: &str, s: u64| (p.to_string(), s);
+        let folder = vec![f("Qwen4-35B-A3B-UD-Q4_K_XL.gguf", 20_000), f("Qwen4-35B-A3B-MTP-Q8_0.gguf", 1_200)];
+        assert!(is_mtp_component("Qwen4-35B-A3B-MTP-Q8_0.gguf", &folder));
+        assert!(!is_mtp_component("Qwen4-35B-A3B-UD-Q4_K_XL.gguf", &folder));
+        // in an MTP/ subfolder the folder is the proof, the name need not say anything
+        assert!(is_mtp_draft_file("MTP/draft.gguf") && is_mtp_component("MTP/draft.gguf", &[]));
+        assert!(is_mtp_component(r"quant A\mtp\draft-Q8_0.gguf", &[]));
+        // an MTP-named model with nothing larger beside it stays a model, whatever else is in the folder
+        let alone = vec![f("Qwen3-MTP-8B-Q4_K_M.gguf", 5_000), f("tokenizer.json", 2)];
+        assert!(is_mtp_draft_file("Qwen3-MTP-8B-Q4_K_M.gguf"));
+        assert!(!is_mtp_component("Qwen3-MTP-8B-Q4_K_M.gguf", &alone), "no larger base model: it is a model");
+        // the letters alone are no word: no separator, no MTP word
+        assert!(!mtp_word_in_name("Qwen3MTP.gguf"));
+        assert!(mtp_word_in_name("Qwen3-mtp-draft.gguf") && !mtp_word_in_name("Qwen3_MTPS.gguf"));
+        assert!(!is_mtp_draft_file("MTP/README.md") && !is_mtp_draft_file("Qwen3-Q4.gguf"));
     }
 
     /// The four tokenizer files and the PLE tables are named once, and matched the way a Hub path is (case-insensitive).
