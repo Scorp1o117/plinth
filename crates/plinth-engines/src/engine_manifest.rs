@@ -51,14 +51,19 @@ use crate::types::EngineId;
 /// The document version this build understands.
 pub const SCHEMA: u32 = 1;
 
-/// Where the signed list is published, in the order the sources are tried. Each URL is fetched through the engine
-/// mirrors first, the official address last (see [`crate::mirrors::EngineMirrors`]), and `<url>.minisig` carries the
-/// signature.
+/// Where the signed list lives: a release asset of Plinth's own repository, so it is a file like any engine asset and
+/// the mirrors that carry the engines carry it too. `engine-manifest` is the tag it is published under; the file is
+/// replaced in place (with a higher `sequence`) when a new engine version is verified.
+pub const ASSET_PATH: &str = "Scorp1o117/plinth/releases/download/engine-manifest/engine-manifest.json";
+
+/// The addresses the list is tried at, in order: each is fetched through the engine mirrors first and the official
+/// address last (see [`crate::mirrors::EngineMirrors`]), and `<url>.minisig` carries the signature.
 ///
-/// A release asset of Plinth's own repository: it is a file like any engine asset, so the mirrors that carry the
-/// engines carry it too. `engine-manifest` is the tag the release is published under, and the file is replaced in
-/// place (with a higher `sequence`) when a new engine version is verified.
-pub const URLS: &[&str] = &["https://github.com/Scorp1o117/plinth/releases/download/engine-manifest/engine-manifest.json"];
+/// `web` is the GitHub web base of the client, so a test server (and an operator who mirrors the whole repository) gets
+/// the same path on its own address, never `github.com` behind its back.
+pub fn urls(web: &str) -> Vec<String> {
+    vec![format!("{}/{}", web.trim_end_matches('/'), ASSET_PATH)]
+}
 
 /// The minisign public keys compiled into Plinth, as the 42-byte base64 form (`Ed`/`ED` + a key id + the Ed25519 key) —
 /// the same key scheme, and the same verifier, as the app's own signed update channel
@@ -261,6 +266,31 @@ impl Problem {
     }
 }
 
+/// The document a signature's trusted comment must name (see [`plinth_core::appupdate::trust`]: the app's channel does
+/// the same for `latest.json`).
+pub const FILE: &str = "engine-manifest.json";
+
+/// The trusted comment names the file and the `sequence` it signed, so a signature cannot be paired with a document that
+/// only happens to parse: `file:engine-manifest.json sequence:7`.
+fn check_comment(comment: &str, sequence: u64) -> Result<(), Problem> {
+    let mut file = None;
+    let mut named = None;
+    for token in comment.split_whitespace() {
+        if let Some(v) = token.strip_prefix("file:") {
+            file = Some(v);
+        } else if let Some(v) = token.strip_prefix("sequence:") {
+            named = v.parse::<u64>().ok();
+        }
+    }
+    if file != Some(FILE) {
+        return Err(Problem::Malformed(format!("the signature's trusted comment names the file {:?}, not {FILE}", file.unwrap_or("(none)"))));
+    }
+    if named != Some(sequence) {
+        return Err(Problem::Malformed(format!("the signature's trusted comment names sequence {}, not {sequence}", named.map(|n| n.to_string()).unwrap_or_else(|| "(none)".into()))));
+    }
+    Ok(())
+}
+
 // ---- the trusted set ---------------------------------------------------------------------------
 
 /// The keys Plinth accepts, and what a document has to beat to be used.
@@ -364,8 +394,8 @@ impl Trust {
     pub fn accept(&mut self, bytes: &[u8], signature: &str) -> Result<Doc, Problem> {
         // The same verifier the app's own signed update channel uses (`plinth_core::appupdate::trust`): the bytes are
         // proven before a single field of the document is read, by any key Plinth trusts.
-        match verify_detached(bytes, signature, &self.keys) {
-            Ok(_comment) => {}
+        let comment = match verify_detached(bytes, signature, &self.keys) {
+            Ok(comment) => comment,
             // A signature that is present and does not verify is the one failure a source must never get wrong: it
             // stops the walk. A signature file that cannot be read at all is a broken mirror, and the next source is
             // still asked.
@@ -374,8 +404,9 @@ impl Trust {
             Err(SignatureError::Missing) => return Err(Problem::Malformed("the signature file is empty".into())),
             Err(e @ SignatureError::Malformed(_)) => return Err(Problem::Malformed(e.to_string())),
             Err(e @ SignatureError::Comment { .. }) => return Err(Problem::Malformed(e.to_string())),
-        }
+        };
         let doc = Doc::parse(bytes)?;
+        check_comment(&comment, doc.sequence)?;
         if doc.sequence < self.state.sequence {
             return Err(Problem::Replay { offered: doc.sequence, accepted: self.state.sequence });
         }
@@ -424,9 +455,9 @@ pub struct Verified {
 /// The walk stops at once on [`Problem::Signature`]. Everything else is a note and the next source is asked; when no
 /// source produced a document the `Err` carries every note, so the caller can say which sources were asked and what
 /// each said.
-pub fn load_with(mut fetch: impl FnMut(&str) -> Result<String, String>, trust: &mut Trust) -> Result<Verified, Problem> {
+pub fn load_with(urls: &[String], mut fetch: impl FnMut(&str) -> Result<String, String>, trust: &mut Trust) -> Result<Verified, Problem> {
     let mut notes: Vec<String> = Vec::new();
-    for url in URLS {
+    for url in urls {
         let body = match fetch(url) {
             Ok(b) => b,
             Err(e) => {
@@ -454,10 +485,10 @@ pub fn load_with(mut fetch: impl FnMut(&str) -> Result<String, String>, trust: &
     Err(Problem::Unreachable(notes))
 }
 
-/// [`load_with`] over `api.github.com`'s client: every engine mirror, then the official address, for the document and
-/// for its signature.
+/// [`load_with`] over the GitHub client: every engine mirror, then the official address, for the document and for its
+/// signature.
 pub fn load(gh: &crate::update::GithubClient, trust: &mut Trust) -> Result<Verified, Problem> {
-    load_with(|url| gh.get_text(url).map_err(|e| e.to_string()), trust)
+    load_with(&urls(&gh.web), |url| gh.get_text(url).map_err(|e| e.to_string()), trust)
 }
 
 /// The verified document of this process, loaded once and kept (an update asks about four engines in a row).
@@ -579,6 +610,18 @@ mod tests {
     }
 
     #[test]
+    fn the_trusted_comment_must_name_this_file_and_this_sequence() {
+        // a valid signature over the right bytes, whose trusted comment names another sequence: refused, and the walk
+        // goes on (it is a broken publication, not a signature that lies about the bytes)
+        let mut t = trust();
+        let e = t.accept(&fixture("wrong-comment.json"), &fixture_text("wrong-comment.json.minisig")).unwrap_err();
+        assert!(matches!(e, Problem::Malformed(_)), "{e:?}");
+        assert!(e.sentence().contains("names sequence 99"), "{}", e.sentence());
+        assert!(!e.stops_the_walk());
+        assert_eq!(t.sequence(), 0);
+    }
+
+    #[test]
     fn an_expired_or_unknown_document_is_skipped_and_says_so() {
         let mut t = trust();
         let e = t.accept(&fixture("expired.json"), &fixture_text("expired.json.minisig")).unwrap_err();
@@ -623,17 +666,19 @@ mod tests {
         let mut t = trust();
         let body = String::from_utf8(fixture("engine-manifest.json")).unwrap();
         let sig = fixture_text("engine-manifest.json.minisig");
-        let url = URLS[0];
+        let url = urls("https://github.com")[0].clone();
         // the one source answers, but with an expired document: it is skipped, and the reason is kept
         let expired = String::from_utf8(fixture("expired.json")).unwrap();
         let expired_sig = fixture_text("expired.json.minisig");
         let mut asked = Vec::new();
+        let doc_urls = urls("https://github.com");
         let got = load_with(
+            &doc_urls,
             |u| {
                 asked.push(u.to_string());
-                if u == url {
+                if u == url.as_str() {
                     Ok(expired.clone())
-                } else if u == &format!("{url}.minisig") {
+                } else if u == format!("{url}.minisig").as_str() {
                     Ok(expired_sig.clone())
                 } else {
                     Err("no such address".into())
@@ -648,6 +693,7 @@ mod tests {
 
         // a source that answers with a document and its signature is used, and the notes keep what the earlier ones said
         let got = load_with(
+            &doc_urls,
             |u| {
                 if u.ends_with(".minisig") {
                     Ok(sig.clone())
@@ -667,6 +713,7 @@ mod tests {
         let mut t = trust();
         let mut asked = 0;
         let e = load_with(
+            &urls("https://github.com"),
             |_u| {
                 asked += 1;
                 if asked == 1 {

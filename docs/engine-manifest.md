@@ -86,6 +86,7 @@ signed list" path.
 | Rule | Behaviour | Test |
 |---|---|---|
 | **Signature first** | the signature is verified before the document is parsed; a document whose bytes changed, or that another key signed, is `Problem::Signature` | `engine_manifest::tests::the_signature_is_checked_before_anything_else_and_a_changed_byte_stops_the_walk`, `…::a_document_signed_by_a_key_plinth_does_not_trust_is_refused` |
+| **The comment names the document** | the trusted comment must name `engine-manifest.json` and the document's `sequence`, so a signature cannot be paired with another document that parses | `…::the_trusted_comment_must_name_this_file_and_this_sequence` |
 | **A signature mismatch stops the walk** | `Problem::stops_the_walk()` is true: the next mirror is *not* asked and `api.github.com` is not used as a consolation; the update fails at `verify` with `update_manifest_rejected` | `…::a_bad_signature_from_one_source_stops_the_walk_instead_of_trying_the_next` |
 | **Rotation** | `next_keys` is adopted only from a document a trusted key signed; the adopted keys and the sequence live in `<library>/cache/engines/manifest-trust.json`, so a rotation survives a restart; the compiled-in keys are never dropped | `…::a_rotation_is_adopted_only_from_a_document_a_trusted_key_signed` |
 | **Replay** | a document with a lower `sequence` than the accepted one is `Problem::Replay` and is skipped (the next source may still be asked) | `…::an_older_document_is_not_a_replacement_and_a_newer_one_is` |
@@ -103,7 +104,7 @@ node scripts/engine-manifest.mjs gen-key --id 8B4C0D1E2F3A4B5C --out engine-mani
 
 # write engine-manifest.json (the versions Plinth has verified, with the SHA-256 of every file) …
 # sign it (its 4-line .minisig is what Plinth reads)
-node scripts/engine-manifest.mjs sign engine-manifest.json engine-manifest.key --pub engine-manifest.pub
+node scripts/engine-manifest.mjs sign engine-manifest.json engine-manifest.key --pub engine-manifest.pub  # writes file:… sequence:<n>
 
 # check it the way Plinth does
 node scripts/engine-manifest.mjs verify engine-manifest.json --pub engine-manifest.pub

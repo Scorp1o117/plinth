@@ -9,9 +9,10 @@
 //   node engine-manifest.mjs gen-key --id 8B4C0D1E2F3A4B5C --out test-key
 //       Writes <out>.pub (minisign public key file: the form Plinth compares against) and <out>.key (the private key,
 //       PKCS8 PEM, never commit a release key).
-//   node engine-manifest.mjs sign engine-manifest.json test-key.key [--out engine-manifest.json.minisig]
+//   node engine-manifest.mjs sign engine-manifest.json test-key.key --pub test-key.pub [--out <sig>] [--sequence <n>]
 //       Writes a standard minisign signature ('ED', prehashed with BLAKE2b-512, plus the trusted comment's own
-//       signature).
+//       signature). The trusted comment names the file and the document's `sequence`, which Plinth requires; --sequence
+//       overrides the number it writes (for the fixture that proves Plinth checks it).
 //   node engine-manifest.mjs verify engine-manifest.json --sig engine-manifest.json.minisig --pub test-key.pub
 //       Checks a signature the way Plinth does, and reports one flipped byte as rejected.
 //
@@ -89,7 +90,18 @@ function sign(argv) {
   }
   const pub = readPublicKey(pubPath);
   const data = readFileSync(docPath);
-  const text = signDoc(data, readFileSync(keyPath, 'utf8'), pub.subarray(2, 10), `engine manifest ${createHash('sha256').update(data).digest('hex').slice(0, 16)}`);
+  // The trusted comment names the document and its sequence, the way the app's channel names latest.json and its
+  // version: Plinth requires both, so a signature cannot be paired with a document that only happens to parse.
+  let sequence = opt('--sequence');
+  if (sequence === undefined) {
+    try {
+      sequence = String(JSON.parse(data.toString('utf8')).sequence);
+    } catch (e) {
+      console.error(`sign: ${docPath} is not a JSON document with a sequence (${e.message})`);
+      process.exit(2);
+    }
+  }
+  const text = signDoc(data, readFileSync(keyPath, 'utf8'), pub.subarray(2, 10), `file:engine-manifest.json sequence:${sequence}`);
   const out = opt('--out') || `${docPath}.minisig`;
   writeFileSync(out, text);
   console.log(`${out}`);

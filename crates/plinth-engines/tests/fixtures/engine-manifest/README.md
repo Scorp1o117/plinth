@@ -16,6 +16,7 @@ accept. The production key goes into `PINNED_KEYS` in `crates/plinth-engines/src
 | `expired.json` + `.minisig` | key A, `expires_at` in 2020: skipped |
 | `schema-99.json` + `.minisig` | key A, `schema: 99`: skipped with "update Plinth" |
 | `two-checksums.json` + `.minisig` | key A, one file listed under two versions with different checksums: the document cannot be used at all |
+| `wrong-comment.json` + `.minisig` | the good document, signed by A with `sequence:99` in the trusted comment: refused, because the comment must name the sequence the document carries |
 
 To make a new fixture:
 

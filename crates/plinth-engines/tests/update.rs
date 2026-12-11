@@ -168,8 +168,8 @@ fn start_fake() -> Fake {
                     None
                 };
                 let (code, headers, body): (&str, String, Vec<u8>) = if let Some(file) = file {
-                    if first.starts_with("GET") {
-                        st.dl_hits += 1; // size probes (HEAD) do not count
+                    if first.starts_with("GET") && st.zips.contains_key(&file) {
+                        st.dl_hits += 1; // size probes (HEAD) and files this server does not have do not count
                     }
                     match st.zips.get(&file) {
                         Some(z) => {
@@ -713,8 +713,10 @@ fn without_a_published_checksum_nothing_is_installed() {
     fake.st.lock().unwrap().no_digest = true;
     let rep = fake.updater(&lib).update(EngineId::LlamaCpp, &UpdateOptions::default(), &NoProgress).unwrap();
     assert_eq!(rep.outcome, UpdateOutcome::Failed);
-    assert_eq!(rep.failed_step.as_deref(), Some("lookup"));
-    assert!(rep.message.contains("does not install files it cannot check"), "{}", rep.message);
+    assert_eq!(rep.failed_step.as_deref(), Some("verify"));
+    // the sentence names what was asked, not one bare "can't verify"
+    assert!(rep.message.contains("could not check the files of build b200"), "{}", rep.message);
+    assert!(rep.message.contains("signed engine list") && rep.message.contains("api.github.com"), "{}", rep.message);
     assert_eq!(dirs(&lib), vec!["b100-cpu"]);
     assert!(!lib.downloads_dir().join(asset_name(200)).exists(), "nothing was downloaded");
 }
@@ -1077,7 +1079,8 @@ fn when_only_a_mirror_vouches_nothing_is_downloaded_started_or_installed_and_the
         let rep = u.update(EngineId::LlamaCpp, &UpdateOptions::default(), &NoProgress).unwrap();
         assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}", rep.message);
         assert_eq!(rep.failed_step.as_deref(), Some("verify"));
-        assert!(rep.message.starts_with("Can't verify build b200"), "{}", rep.message);
+        assert!(rep.message.starts_with("Plinth could not check the files of build b200"), "{}", rep.message);
+        assert!(rep.message.contains("api.github.com") && rep.message.contains("did not answer"), "{}", rep.message);
         assert!(rep.message.contains("plinth engine import"), "the manual way is named: {}", rep.message);
         assert!(!rep.message.contains("confirm"), "{}", rep.message);
         assert!(rep.smoke.is_none(), "the new build was never started");
@@ -1095,7 +1098,8 @@ fn a_file_with_no_checksum_anywhere_is_never_installed() {
     let u = mirror_updater(&lib, &official, &mirror, None);
     let rep = u.update(EngineId::LlamaCpp, &UpdateOptions::default(), &NoProgress).unwrap();
     assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}", rep.message);
-    assert_eq!(rep.failed_step.as_deref(), Some("lookup"));
+    assert_eq!(rep.failed_step.as_deref(), Some("verify"));
+    assert!(rep.message.contains("could not check the files of build b200"), "{}", rep.message);
     assert_eq!(mirror.dl_hits(), 0);
 }
 
