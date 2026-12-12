@@ -907,6 +907,7 @@
   "msg.draft_not_found": "找不到草稿模型：{detail}",
   "msg.engine_bad_json": "引擎返回的内容不是有效的 JSON",
   "msg.engine_build_ptx_jit": "llama.cpp {version}（CUDA 12.4）没有这张 Blackwell 显卡的内核，首次加载时由显卡驱动把随包附带的 PTX 编译给这张卡。它能运行，但首次加载更慢，也用不上 Blackwell 的专用内核。换成 CUDA 13 或 Vulkan 版本更好",
+  "msg.engine_build_cuda_arch_mismatch": "{engine} {version} 编译时面向 CUDA {archs}，但这台电脑的 {gpu} 报告的计算能力是 {compute_capability}：这个构建没有那张显卡的内核，所以启动时引擎很可能会以“no kernel image is available”报错（目标读取自 {source}）。你仍然可以让它启动，最终以引擎自己的报错为准",
   "msg.engine_choice_basalt": "Basalt：这是它自己的模型包，内核专为 Blackwell（计算能力 12.x）编译",
   "msg.engine_choice_basalt_converted": "Basalt：先把这份 GGUF 转换成它自己的模型包，Basalt 自己说这条路更慢；它的内核需要 Blackwell",
   "msg.engine_choice_polystrata": "PolyStrata：直接读取 GGUF 文件，专家权重放在内存里",

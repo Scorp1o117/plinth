@@ -907,6 +907,7 @@
   "msg.draft_not_found": "The draft model was not found: {detail}",
   "msg.engine_bad_json": "The engine returned an answer that is not valid JSON.",
   "msg.engine_build_ptx_jit": "llama.cpp {version} (CUDA 12.4) has no kernels for this Blackwell card, so the driver compiles the PTX it ships for the card on the first load. It runs, but that first load is slower and Blackwell's own kernels are missing. The CUDA 13 or Vulkan build is the better one.",
+  "msg.engine_build_cuda_arch_mismatch": "{engine} {version} was compiled for CUDA {archs}, and this PC's {gpu} reports compute capability {compute_capability}: the build has no kernels for that card, so the engine will most likely fail at start with a \"no kernel image is available\" error (the target was read from {source}). Plinth still starts it when you ask, and the engine's own error stays the final word.",
   "msg.engine_choice_basalt": "Basalt: this is its own pack, and its kernels are built for Blackwell (compute capability 12.x)",
   "msg.engine_choice_basalt_converted": "Basalt: converts this GGUF into its own pack first, which Basalt calls the slower path; its kernels need Blackwell",
   "msg.engine_choice_polystrata": "PolyStrata: reads the GGUF files in place and keeps the expert weights in RAM",

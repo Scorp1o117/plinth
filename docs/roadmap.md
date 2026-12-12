@@ -229,6 +229,11 @@ request's `model` field. The instance called `default` keeps the 0.1.7 behaviour
   `default` and nothing else, and a second gateway on one library is refused with `gateway_locked`.
 - **Desktop shell.** The 0.1.8 object-first shell starts and stops through the instance commands; the
   运行管理 (runs) page is not built.
+- **CUDA architecture warning for manually imported builds.** A build's compiler targets are read from the build's own
+  metadata (`BUILD.json` / `engine-component.json` `archs`) or, for llama.cpp, from the nvcc record and PTX `.target` in the
+  fatbin sections of its `ggml-cuda.dll` / `libggml-cuda.so`; the answer is kept in the build's capability record. A start on a
+  card the build has no kernels for says so before it starts, naming both sides, and still starts it when asked — the engine's
+  own error stays the final word. A build that states nothing says nothing.
 - **Not in 0.1.9.** N-instance scheduling (two is the cap), a new UI beyond the shell, and ASR/TTS in the installer.
 
 ### 0.2.0 — Nexus
@@ -262,9 +267,6 @@ Nothing else is scoped. The China no-VPN audit (#141) is still unassigned and is
   build ships.
 - **Download speed limit** is not supported yet (0.1.0 known limits); Settings says so.
 - **Remote-access firewall elevation** was verified only up to the UAC confirmation dialog.
-- **CUDA architecture mismatch on manually imported builds**: a build compiled for `sm_120a` cannot run on an
-  `sm_89` card, and Plinth shows nothing before the engine fails. Read the architectures from the build at import
-  when it can be done, warn when they are Unknown, and block only on a proven mismatch.
 - **Platform coverage**: AMD (HIP), Intel Arc (SYCL) and Pascal (CUDA 12) engine packs are verified for
   download, checksum and unpack only, not run on the matching cards; PolyStrata has no desktop run at its
   real free-RAM floor; llama.cpp's Vulkan build was never run; the English installer pages were checked on

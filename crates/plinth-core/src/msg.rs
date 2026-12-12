@@ -332,6 +332,9 @@ codes! {
     // A llama.cpp build the person already has that the catalog would not pick for this card (the CUDA 12.4 build on a
     // Blackwell card runs only through the driver's JIT of its PTX): the start says so and goes on.
     EngineBuildPtxJit = "engine_build_ptx_jit" ["version"] Text;
+    // A manually imported CUDA build whose kernels were compiled for another card (its `archs`, or its own fatbin): the start
+    // says which targets the build has and what this card reports, and goes on — the engine's own error stays the last word.
+    EngineBuildCudaArchMismatch = "engine_build_cuda_arch_mismatch" ["engine", "version", "archs", "compute_capability", "gpu", "source"] Text;
     // Why an engine is in the recommendation order (see plinth_engines::recommend), and the retry a failed start offers.
     // One code per (engine, card class): the row has to say why it is there *on this PC*, not in general.
     EngineChoiceBasalt = "engine_choice_basalt" [] Text;

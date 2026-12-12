@@ -630,5 +630,7 @@ pub fn fresh_record(build: &InstalledBuild, now: &Now, runner: &Runner, notes: &
     rec.observations = observations;
     rec.raw = raw;
     rec.features = features;
+    // the build's own compiler targets, read once here so a plan never has to read a 65 MB CUDA library again
+    rec.cuda = crate::cuda_arch::from_files(build);
     rec
 }
