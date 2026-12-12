@@ -1,4 +1,4 @@
-//! Opt-in, anonymous comparison of the first two mirrors of a model plan.
+//! Opt-in anonymous comparison of two approved registries or two mirrors within one registry.
 //! One downloader owns one immutable network configuration. Never cache URLs from
 //! redirects or sample bytes, and never feed sample bytes into the partial file.
 use super::{remote, source, source_resolve_url, Control, DownloadRequest, DownloaderConfig, SourceEndpoint, SourceKind};
@@ -38,10 +38,12 @@ struct Entry {
     repo: String,
     revision: String,
     pair: [SourceEndpoint; 2],
+    authority: Option<(SourceEndpoint, String)>,
     result: Option<Comparison>,
 }
 
 struct Comparison {
+    revisions: [String; 2],
     listings: [Vec<File>; 2],
     elapsed: [Duration; 2],
     slow: Option<usize>,
@@ -86,7 +88,10 @@ fn matches_file(files: &[File], req: &DownloadRequest, kind: SourceKind) -> bool
     }
 }
 
+type PinnedPair = ([SourceEndpoint; 2], [String; 2]);
+
 pub(super) struct Decision {
+    pub cross: Option<PinnedPair>,
     pub code: Code,
     pub swap: bool,
     pub alternate: Option<Duration>,
@@ -97,16 +102,19 @@ impl Entry {
         let Some(result) = self
             .result
             .as_ref()
-            .filter(|r| r.listings.iter().all(|l| matches_file(l, req, self.pair[0].kind)))
+            .filter(|r| r.listings.iter().zip(&self.pair).all(|(l, ep)| matches_file(l, req, ep.kind)))
         else {
             return Decision {
+                cross: None,
                 code: Code::SmartSourceFallback,
                 swap: false,
                 alternate: None,
             };
         };
+        let cross = (self.pair[0].kind != self.pair[1].kind).then(|| (self.pair.clone(), result.revisions.clone()));
         if let Some(index) = result.slow {
             return Decision {
+                cross,
                 code: Code::SmartSourceSlow,
                 swap: index == 0,
                 alternate: None,
@@ -123,6 +131,7 @@ impl Entry {
             Code::SmartSourceOrder
         };
         Decision {
+            cross,
             code,
             swap,
             alternate: Some(if swap { first } else { second }),
@@ -165,14 +174,31 @@ impl Selector {
         plan: &[SourceEndpoint],
         control: &mut watch::Receiver<Control>,
     ) -> Option<Decision> {
-        let [a, b, ..] = plan else { return None };
+        let (a, b) = if let Some((authority, pin)) = &cfg.smart_authority {
+            if !plan.contains(authority) || !is_commit(pin) || cfg.source_order.kinds().len() != 2 {
+                return None;
+            }
+            let peer = plan.iter().find(|ep| ep.kind != authority.kind)?;
+            if plan.first()?.kind == authority.kind {
+                (authority, peer)
+            } else {
+                (peer, authority)
+            }
+        } else {
+            let [a, b, ..] = plan else { return None };
+            if a.kind != b.kind {
+                return None;
+            }
+            (a, b)
+        };
         if cfg.smart_source_files.is_empty()
             || req.expected_size.is_none()
             || !req.file.to_ascii_lowercase().ends_with(".gguf")
             || !plinth_core::hash::is_valid_sha256(req.expected_sha256.as_deref()?)
             || !cfg.smart_source_files.contains(&req.file)
-            || a.kind != b.kind
-            || req.preferred_source.is_some_and(|k| k != a.kind)
+            || req
+                .preferred_source
+                .is_some_and(|k| cfg.smart_authority.is_some() || k != a.kind)
             || cfg.http.token.is_some()
             || cfg.http.modelscope_token.is_some()
             || public_base(a)? == public_base(b)?
@@ -185,7 +211,12 @@ impl Selector {
             // Single flight even for parallel shards. Waiting for the lock counts against the same deadline.
             let mut guard = timeout_at(deadline, self.cache.lock()).await.ok()?;
             if let Some(hit) = guard.as_ref().filter(|e| {
-                e.repo == req.repo && e.revision == req.revision && plan.starts_with(&e.pair) && e.at.elapsed() < TTL
+                e.repo == req.repo
+                    && e.revision == req.revision
+                    && e.authority == cfg.smart_authority
+                    && e.pair[0] == *a
+                    && e.pair[1] == *b
+                    && e.at.elapsed() < TTL
             }) {
                 return Some(hit.decision(req, true));
             }
@@ -195,6 +226,7 @@ impl Selector {
                 repo: req.repo.clone(),
                 revision: req.revision.clone(),
                 pair: [a.clone(), b.clone()],
+                authority: cfg.smart_authority.clone(),
                 result,
             };
             let decision = entry.decision(req, false);
@@ -209,7 +241,71 @@ impl Selector {
     }
 }
 
-async fn listing(client: &Client, ep: &SourceEndpoint, req: &DownloadRequest, paths: &[String]) -> Option<Vec<File>> {
+fn is_commit(pin: &str) -> bool {
+    pin.len() == 40 && pin.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// The peer's branch is resolved anonymously on the chosen endpoint. Never reuse
+// the other registry's commit or the last-change revision of an individual file.
+async fn pinned(
+    client: &Client,
+    ep: &SourceEndpoint,
+    req: &DownloadRequest,
+    cfg: &DownloaderConfig,
+) -> Option<(DownloadRequest, Vec<File>)> {
+    let mut request = req.clone();
+    let mut remaining = LIST_LIMIT;
+    if let Some((authority, pin)) = &cfg.smart_authority {
+        request.revision = if authority == ep {
+            pin.clone()
+        } else {
+            let url = match ep.kind {
+                SourceKind::HuggingFace => remote::url_with(&ep.endpoint, &["api", "models", &req.repo], "").ok()?,
+                SourceKind::ModelScope => {
+                    remote::url_with(&ep.endpoint, &["api", "v1", "models", &req.repo, "revisions"], "").ok()?
+                }
+            };
+            let bytes = bounded(client.get(url), remaining).await?;
+            remaining -= bytes.len();
+            let meta: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            let revision = match ep.kind {
+                SourceKind::HuggingFace => {
+                    if meta["private"] == true
+                        || !matches!(&meta["gated"], serde_json::Value::Null | serde_json::Value::Bool(false))
+                    {
+                        return None;
+                    }
+                    meta["sha"].as_str()?
+                }
+                SourceKind::ModelScope => {
+                    if meta["Code"] != 200 || meta["Success"] == false {
+                        return None;
+                    }
+                    meta.pointer("/Data/RevisionMap/Branches")?
+                        .as_array()?
+                        .iter()
+                        .find(|b| b["Revision"] == "master")?
+                        .get("Sha")?
+                        .as_str()?
+                }
+            };
+            if !is_commit(revision) {
+                return None;
+            }
+            revision.to_owned()
+        };
+    }
+    let files = listing(client, ep, &request, &cfg.smart_source_files, remaining).await?;
+    matches_file(&files, req, ep.kind).then_some((request, files))
+}
+
+async fn listing(
+    client: &Client,
+    ep: &SourceEndpoint,
+    req: &DownloadRequest,
+    paths: &[String],
+    remaining: usize,
+) -> Option<Vec<File>> {
     let request = match ep.kind {
         SourceKind::HuggingFace => {
             let mut url = remote::url_with(&ep.endpoint, &["api", "models", &req.repo, "paths-info"], "").ok()?;
@@ -224,22 +320,7 @@ async fn listing(client: &Client, ep: &SourceEndpoint, req: &DownloadRequest, pa
             client.get(url)
         }
     };
-    let resp = request.header(header::ACCEPT_ENCODING, "identity").send().await.ok()?;
-    if resp.status() != 200 || resp.content_length().is_some_and(|n| n > LIST_LIMIT as u64) {
-        return None;
-    }
-    // Bound application reads even on chunked replies, including the final frame.
-    let mut bytes = Vec::new();
-    resp.bytes_stream()
-        .map_err(std::io::Error::other)
-        .into_async_read()
-        .take(LIST_LIMIT as u64)
-        .read_to_end(&mut bytes)
-        .await
-        .ok()?;
-    if bytes.len() == LIST_LIMIT {
-        return None;
-    }
+    let bytes = bounded(request, remaining).await?;
     match ep.kind {
         SourceKind::HuggingFace => serde_json::from_slice(&bytes).ok(),
         SourceKind::ModelScope => {
@@ -252,6 +333,23 @@ async fn listing(client: &Client, ep: &SourceEndpoint, req: &DownloadRequest, pa
     }
 }
 
+async fn bounded(request: reqwest::RequestBuilder, limit: usize) -> Option<Vec<u8>> {
+    let resp = request.header(header::ACCEPT_ENCODING, "identity").send().await.ok()?;
+    if resp.status() != 200 || resp.content_length().is_some_and(|n| n >= limit as u64) {
+        return None;
+    }
+    // Bound application reads even on chunked replies, including the final frame.
+    let mut bytes = Vec::new();
+    resp.bytes_stream()
+        .map_err(std::io::Error::other)
+        .into_async_read()
+        .take(limit as u64)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    (bytes.len() < limit).then_some(bytes)
+}
+
 async fn compare(
     cfg: &DownloaderConfig,
     client: &Client,
@@ -261,21 +359,16 @@ async fn compare(
 ) -> Option<Comparison> {
     // Only ask the configured origins for identity. Both must agree before either receives a Range.
     let meta = remote::no_redirect_client(&cfg.http).ok()?;
-    let (one, two) = tokio::join!(
-        listing(&meta, a, req, &cfg.smart_source_files),
-        listing(&meta, b, req, &cfg.smart_source_files)
-    );
-    let listings = [one?, two?];
-    if !listings.iter().all(|l| matches_file(l, req, a.kind)) {
-        return None;
-    }
+    let (one, two) = tokio::join!(pinned(&meta, a, req, cfg), pinned(&meta, b, req, cfg));
+    let ((left, l), (right, r)) = (one?, two?);
     // Drop the peer request as soon as either mirror ignores Range or breaks its contract.
-    let ((first, x), (second, y)) = tokio::try_join!(async { sample(client, a, req).await.ok_or(()) }, async {
-        sample(client, b, req).await.ok_or(())
+    let ((first, x), (second, y)) = tokio::try_join!(async { sample(client, a, &left).await.ok_or(()) }, async {
+        sample(client, b, &right).await.ok_or(())
     })
     .ok()?;
     (x == y).then_some(Comparison {
-        listings,
+        listings: [l, r],
+        revisions: [left.revision, right.revision],
         elapsed: [first, second],
         slow: None,
     })

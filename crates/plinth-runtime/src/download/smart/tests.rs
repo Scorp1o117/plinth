@@ -1,3 +1,4 @@
+mod cross;
 use super::*;
 use crate::download::{Downloader, SourceOrder};
 use crate::progress::CollectSink;

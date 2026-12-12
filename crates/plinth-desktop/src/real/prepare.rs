@@ -91,6 +91,7 @@ struct PlanSources {
     explicit: bool,
     /// The plan may not fall back to the other registry (an address or a ModelScope card named one).
     locked: bool,
+    automatic_commit: Option<String>,
     origins: HashMap<String, hubplan::FileOrigin>,
     notes: Vec<Value>,
 }
@@ -117,11 +118,14 @@ async fn plan_sources(app: &Arc<App>, rep: &plinth_hub::ProbeReport, explicit: O
     if !order.iter().any(|(k, _)| *k == authority) {
         order.insert(0, (authority, rep.endpoint.clone()));
     }
+    // A smart plan checks the peer only after local reuse, under the same deadline as its samples.
+    // The authority's commit does not name a revision on the other registry.
+    let defer_peer = settings.smart_source && settings.source_order.kinds().len() == 2;
     let mut listings: Vec<hubplan::SourceListing> = Vec::new();
     let mut unavailable: Vec<(RepoSource, String)> = Vec::new();
     let mut seen: Vec<RepoSource> = vec![authority];
     for (kind, _base) in order.clone() {
-        if seen.contains(&kind) {
+        if defer_peer || seen.contains(&kind) {
             continue;
         }
         seen.push(kind);
@@ -174,7 +178,10 @@ async fn plan_sources(app: &Arc<App>, rep: &plinth_hub::ProbeReport, explicit: O
         authority,
         endpoint: rep.endpoint.clone(),
         explicit: explicit == Some(authority),
-        locked: address_named || explicit == Some(RepoSource::ModelScope),
+        locked: address_named || explicit == Some(RepoSource::ModelScope) || (settings.smart_source && explicit.is_some()),
+        automatic_commit: (settings.smart_source && explicit.is_none() && !address_named && rep.info.gated.is_none()
+            && rep.info.private != Some(true) && plinth_hub::probe::is_commit(&rep.revision))
+            .then(|| rep.revision.clone()),
         origins: chosen.into_iter().map(|o| (o.path.clone(), o)).collect(),
         notes: notes.into_values().map(|(_, v)| v).collect(),
     }
@@ -239,12 +246,19 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         } else {
             hubmap::probe_quick_source(app, &req.repo, "main", explicit_source).await?
         };
+        let requested_revision = req.revision.is_some();
         // A ModelScope report names the commit it listed; pinning to it is what keeps the plan and
         // the download on the same revision even if the branch moves meanwhile.
         if rep.source == RepoSource::ModelScope && req.revision.is_none() {
             req.revision = Some(rep.revision.clone());
         }
-        let source_info = plan_sources(app, &rep, explicit_source, address_named).await;
+        let mut source_info = plan_sources(app, &rep, explicit_source, address_named).await;
+        if requested_revision { source_info.automatic_commit = None; }
+        let network = app.settings();
+        if network.smart_source && network.source_order.kinds().len() == 2 &&
+            (source_info.automatic_commit.is_none() || network.hf_token.is_some() || network.modelscope_token.is_some()) {
+            source_info.locked = true;
+        }
         let card = hubmap::card_from_probe(app, &root, &rep, &super::hw::hub_hardware(&hw), &facts)?;
         let file = req.file.as_deref().filter(|f| !f.is_empty()).unwrap_or_else(|| card["files"][card["recommended"].as_u64().unwrap_or(0) as usize]["name"].as_str().unwrap_or(""));
         if let Some(id) = native_hub::engine(file) {
@@ -371,6 +385,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         // An explicit address is honoured exactly: the download may not wander to the other
         // registry, whichever one the person named.
         "source_locked": source_info.as_ref().is_some_and(|s| s.locked),
+        "smart_source_commit": source_info.as_ref().and_then(|s| s.automatic_commit.as_deref()),
         "source_notes": source_info.as_ref().map(|s| s.notes.clone()).unwrap_or_default(),
         "library_root": root.to_string_lossy(), "downloads": downloads, "download_gb": gb(dl_bytes), "reuse_gb": gb(reuse_bytes),
         "disk_needed_gb": gb(needed), "free_gb": free.map(gb).unwrap_or(0.0), "ok": problems.is_empty(), "problems": problems,
@@ -592,6 +607,30 @@ impl Drop for DoneOnDrop {
     }
 }
 
+/// Only the server-side plan and this download's immutable settings snapshot may authorize a race.
+fn model_download_config(
+    settings: &plinth_runtime::Settings, plan: &Value, files: &[(String, u64, Option<String>)], native: bool,
+) -> DownloaderConfig {
+    let mut cfg = DownloaderConfig::from_settings(settings);
+    let Some(pin) = plan["smart_source_commit"].as_str().filter(|s| plinth_hub::probe::is_commit(s)) else { return cfg };
+    let endpoints = cfg.source_plan();
+    let snapshot = endpoints.iter().map(|ep| json!({"kind": ep.kind.as_str(), "endpoint": ep.endpoint})).collect::<Vec<_>>();
+    if native || !settings.smart_source || settings.hf_token.is_some() || settings.modelscope_token.is_some()
+        || plan["source_locked"] != false || plan["source_explicit"] != false || plan["source_plan"] != json!(snapshot) {
+        return cfg;
+    }
+    let Some(authority) = endpoints.into_iter().find(|ep| plan["source_authority"] == ep.kind.as_str()
+        && plan["source_authority_endpoint"] == ep.endpoint) else { return cfg };
+    if settings.source_order.kinds().len() == 2 {
+        cfg.smart_authority = Some((authority, pin.to_owned()));
+    }
+    cfg.smart_source_files = files.iter().enumerate().filter(|(idx, (path, size, sha))| {
+        path.to_ascii_lowercase().ends_with(".gguf") && *size >= DownloaderConfig::SMART_SOURCE_MIN_BYTES
+            && sha.is_some() && plan["downloads"][*idx]["reuse"] == false
+    }).map(|(_, (path, _, _))| path.clone()).collect();
+    cfg
+}
+
 struct Agg {
     per: HashMap<String, TaskProgress>,
 }
@@ -758,16 +797,11 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                 // served the bytes. `None` (an asset URL, a bare mirror) reads as Hugging Face.
                 let cur_ep = p.endpoint.clone().or_else(|| fe.lock().unwrap().clone());
                 let cur_source = cur_ep.as_deref().and_then(|ep| src_settings.source_plan().iter().find(|s| s.endpoint == ep).map(|s| s.kind.as_str().to_string()));
-                ev(&h2, &t2, "download", state, json!({ "phase": phase, "retry": retry, "smart_source": smart_source, "bytes_done": done, "bytes_total": total, "pct": pct, "rate_bps": rate, "eta_s": eta, "endpoint": cur_ep, "source": cur_source, "switched": switched, "file": p.label, "message": msg }));
+                ev(&h2, &t2, "download", state, json!({ "phase": phase, "retry": retry, "smart_source": smart_source, "smart_cross": smart_source.is_some() && src_settings.source_order.kinds().len() == 2, "bytes_done": done, "bytes_total": total, "pct": pct, "rate_bps": rate, "eta_s": eta, "endpoint": cur_ep, "source": cur_source, "switched": switched, "file": p.label, "message": msg }));
             })
         };
-        let mut cfg = DownloaderConfig::from_settings(&settings);
-        if settings.smart_source && !native_download && plan.json["source_locked"] == json!(false) {
-            cfg.smart_source_files = to_fetch.iter().filter(|(idx, (path, size, sha))| {
-                path.to_ascii_lowercase().ends_with(".gguf") && *size >= DownloaderConfig::SMART_SOURCE_MIN_BYTES
-                    && sha.is_some() && plan.json["downloads"][*idx]["reuse"] == json!(false)
-            }).map(|(_, (path, _, _))| path.clone()).collect();
-        }
+        let cfg = model_download_config(&settings, &plan.json, &plan.files, native_download);
+        let compare_registries = cfg.smart_authority.is_some();
         let dl = match Downloader::new(lib.clone(), cfg, Arc::new(sink)) {
             Ok(d) => d,
             Err(e) => {
@@ -778,6 +812,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         let mut handles: Vec<(String, DownloadHandle)> = vec![];
         for (idx, (path, size, sha)) in &to_fetch {
             let preferred = match plan.json["downloads"][*idx]["source"].as_str() {
+                _ if compare_registries => None,
                 Some("modelscope") => Some(plinth_runtime::download::DownloadSourceKind::ModelScope),
                 Some("huggingface") => Some(plinth_runtime::download::DownloadSourceKind::HuggingFace),
                 _ => None,
@@ -1114,6 +1149,33 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smart_source_requires_an_unchanged_unlocked_public_plan() {
+        let mut settings = plinth_runtime::Settings::default();
+        settings.smart_source = true;
+        settings.source_order = plinth_runtime::download::SourceOrder::HuggingFaceFirst;
+        let endpoints = settings.source_plan();
+        let p = json!({
+            "smart_source_commit": "a".repeat(40), "source_explicit": false, "source_locked": false,
+            "source_authority": "huggingface", "source_authority_endpoint": endpoints[0].endpoint,
+            "source_plan": endpoints.iter().map(|ep| json!({"kind":ep.kind.as_str(),"endpoint":ep.endpoint})).collect::<Vec<_>>(),
+            "downloads": [{"reuse":false},{"reuse":true},{"reuse":false}]
+        });
+        let files = vec![("model.gguf".into(), 64 << 20, Some("a".repeat(64))),
+            ("stored.gguf".into(), 64 << 20, Some("b".repeat(64))), ("small.gguf".into(), 1024, Some("c".repeat(64)))];
+        let cfg = model_download_config(&settings,&p,&files,false);
+        assert!(cfg.smart_authority.is_some());
+        assert_eq!(cfg.smart_source_files, ["model.gguf"]);
+        for key in ["source_locked", "source_explicit", "smart_source_commit", "source_plan", "source_authority_endpoint"] {
+            let mut denied = p.clone();
+            denied[key] = json!(true);
+            let cfg = model_download_config(&settings,&denied,&files,false);
+            assert!(cfg.smart_authority.is_none() && cfg.smart_source_files.is_empty());
+        }
+        settings.endpoints.reverse();
+        assert!(model_download_config(&settings,&p,&files,false).smart_source_files.is_empty());
+    }
     use plinth_engines::adapter::ProgressEvent;
 
     /// Issue #228: the phase the page shows is the downloader's own state, and a switching event carries the whole note

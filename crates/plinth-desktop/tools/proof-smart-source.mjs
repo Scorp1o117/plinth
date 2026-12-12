@@ -50,8 +50,8 @@ try {
       const { S, foldProgress } = await import('./js/store.js');
       const dl = foldProgress({}, {
         step: 'download', state: 'running', phase: 'downloading', bytes_done: 1500000000, bytes_total: 4000000000,
-        rate_bps: 25000000, eta_s: 100, file: 'demo/model-Q4_K_M.gguf', endpoint: 'https://huggingface.co',
-        source: 'huggingface', smart_source: { code: 'smart_source_faster', params: {} },
+        rate_bps: 25000000, eta_s: 100, file: 'demo/model-Q4_K_M.gguf', endpoint: 'https://modelscope.cn',
+        source: 'modelscope', smart_cross: true, smart_source: { code: 'smart_source_faster', params: {} },
       });
       S.run = { task_id: 'demo', plan: { name: 'Demo 7B' }, mode: 'download_only', steps: { download: dl } };
       (await import('./js/screens/downloads.js')).render();

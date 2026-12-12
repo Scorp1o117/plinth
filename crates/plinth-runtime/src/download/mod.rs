@@ -82,6 +82,8 @@ pub struct DownloaderConfig {
     pub source_order: SourceOrder,
     /// Opt-in from an unlocked model plan. Batch only its eligible paths for anonymous identity checks.
     pub smart_source_files: Vec<String>,
+    /// Set only by an automatic, two-registry plan. The authority's commit is independent of the peer's.
+    pub smart_authority: Option<(SourceEndpoint, String)>,
     pub http: HttpConfig,
     pub max_parallel_files: usize,
     /// Parallel range requests per file.
@@ -103,6 +105,7 @@ impl Default for DownloaderConfig {
             modelscope_endpoints: vec![],
             source_order: SourceOrder::default(),
             smart_source_files: Vec::new(),
+            smart_authority: None,
             http: HttpConfig::default(),
             max_parallel_files: DEFAULT_PARALLEL_FILES,
             chunk_concurrency: DEFAULT_CHUNK_CONCURRENCY,
@@ -854,6 +857,29 @@ impl Job {
         let decision = if matches!(target, Target::Store) && size.saturating_sub(done) >= inner.smart.min_remaining {
             inner.smart.choose(&inner.cfg, &inner.client, &req, &plan, &mut control).await
         } else { None };
+        let mut pins = Vec::new();
+        if let Some((authority, commit)) = &inner.cfg.smart_authority {
+            if matches!(target, Target::Store) {
+                // An unverified peer cannot receive a partial file, even after an ordinary failure.
+                if let Some((pair, revisions)) = decision.as_ref().and_then(|d| d.cross.clone()) {
+                    plan = pair.to_vec();
+                    pins.extend(pair.into_iter().zip(revisions).map(|(ep, pin)| (ep.kind, pin)));
+                } else {
+                    let locked = req.preferred_source.unwrap_or(authority.kind);
+                    plan.retain(|ep| ep.kind == locked);
+                    start_idx = 0;
+                    if plan.is_empty() { return Err(Error::InvalidRequest("missing model authority".into())); }
+                    if locked == authority.kind { pins.push((authority.kind, commit.clone())); }
+                }
+            }
+        }
+        let transfer = |ep: &SourceEndpoint| {
+            let mut request = req.clone();
+            if let Some((_, pin)) = pins.iter().find(|(kind, _)| *kind == ep.kind) {
+                request.revision = pin.clone();
+            }
+            request
+        };
         if decision.as_ref().is_some_and(|d| d.swap) {
             plan.swap(0, 1);
         }
@@ -905,7 +931,7 @@ impl Job {
             job.meter.reset(job.done);
             job.emit(TaskState::Downloading);
             let before = job.done;
-            match job.round(&src, alternate).await {
+            match job.round(&src, &transfer(&src), alternate).await {
                 RoundEnd::Slow => {
                     // The round has drained its workers. Only the verified peer may take over.
                     inner.smart.mark_slow(&req, &src);
@@ -1055,7 +1081,7 @@ impl Job {
                     // announces the total), never assumed: with a pinned size it must match the
                     // plan's, or the retry refuses instead of forcing a different file.
                     let retry_ep = plan[next_idx].clone();
-                    let url = source_url(&target, &retry_ep, &req)?;
+                    let url = source_url(&target, &retry_ep, &transfer(&retry_ep))?;
                     let probe = probe_size(inner.auth.for_kind(retry_ep.kind), &inner.client, url).await
                         .map_err(|e| Error::AllEndpointsFailed { attempts: vec![format!("{}: {e}", retry_ep.failure_name())] })?;
                     if let Some(want_size) = req.expected_size {
@@ -1106,7 +1132,7 @@ impl Job {
                         job.meter.reset(job.done);
                         job.emit(TaskState::Downloading);
                         let before = job.done;
-                        match job.round(&src, None).await {
+                        match job.round(&src, &transfer(&src), None).await {
                             RoundEnd::Slow => unreachable!("no comparison on a hash retry"),
                             RoundEnd::Complete => break Ok(()),
                             RoundEnd::Cancelled => break Err(Error::Cancelled),
@@ -1401,9 +1427,9 @@ impl Job {
         }
     }
 
-    async fn round(&mut self, source: &SourceEndpoint, alternate: Option<Duration>) -> RoundEnd {
+    async fn round(&mut self, source: &SourceEndpoint, transfer: &DownloadRequest, alternate: Option<Duration>) -> RoundEnd {
         let mut slow = alternate.map(|time| smart::Slow::new(self.done, time));
-        let url = match source_url(&self.target, source, &self.req) {
+        let url = match source_url(&self.target, source, transfer) {
             Ok(u) => u,
             Err(e) => return RoundEnd::Failed(e.to_string()),
         };
