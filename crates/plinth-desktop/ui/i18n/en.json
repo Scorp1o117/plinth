@@ -405,6 +405,8 @@
   "downloads.fact_resume_title": "Resume a download",
   "downloads.facts_label": "What this page guarantees",
   "downloads.failed_reason_lead": "Check the source and connection in Details, then retry.",
+  "prepare.multiple_tasks": "Several downloads match this selection. Check their progress in Downloads.",
+  "downloads.version_unavailable": "Could not identify this model version in the current library. Check the file and version in Models.",
   "downloads.history_error": "Download history could not be read or saved. Recent entries may be incomplete.",
   "downloads.history_cleared": "Download history cleared",
   "downloads.intro": "Track model files from download through verification.",

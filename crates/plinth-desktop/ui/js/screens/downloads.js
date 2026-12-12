@@ -284,10 +284,24 @@ async function selectRowModel(x) {
 }
 
 /** Opens the model of a row in the library, with that row selected (the page reads `S.modelsFocus` once). */
+export function historyModel(x) {
+  if (!x?.repo || !x.file) return null;
+  const root = x.library_root || S.historyRoot;
+  if (root && S.settings?.library_root && root !== S.settings.library_root) return null;
+  // Automatic commits share the mutable main directory. A newer completed
+  // transfer can supersede it, whereas explicit commits have their own paths.
+  if (!x.revision && S.history?.some(r => r.repo === x.repo && r.file === x.file && !r.revision
+    && ['done', 'startup_failed'].includes(r.outcome) && r.ended_ms >= x.ended_ms
+    && (r.smart_source_commit || '') !== (x.smart_source_commit || ''))) return null;
+  const matches = S.library.filter(l => l.repo === x.repo && l.files.some(f => f.name === x.file)
+    && (x.revision ? l.revision === x.revision : !l.revision && l.id === x.repo + '@main'));
+  return matches.length === 1 ? matches[0] : null;
+}
+
 function openModel(x) {
-  if (!x?.repo) { go('models/downloaded'); return; }
-  const match = S.library.find(l => l.repo === x.repo && (!x.revision || l.revision === x.revision) && l.files.some(f => f.name === x.file));
-  S.modelsFocus = match?.id || x.repo;
+  const match = historyModel(x);
+  S.modelsFocus = match?.id || null;
+  if (!match) { toast(t('downloads.version_unavailable'), 'info'); return; }
   go('models/downloaded');
 }
 

@@ -6,7 +6,7 @@ export const S = {
   hw: null, settings: null, instance: { state: 'stopped' }, launchSpec: null, gateway: null,
   library: [], libraryIndexing: true, libraryError: null, engines: [], logs: [], cards: new Map(),
   engineScan: { folders: [], env: [] }, // the engine folders the person added, and the builds found in them
-  downloads: new Map(), history: null,
+  downloads: new Map(), history: null, ambiguousTasks: [],
   current: null,          // { repo, file, engine, revision? }
   run: null,              // active prepare: { task_id, plan, steps, error, mode, finished }
   modelsFocus: null,      // a repo another screen asked the model page to open (the downloads rows' open model)
@@ -243,6 +243,7 @@ export function selectedCard(cur) {
 
 /** Changing the selection detaches Prepare. Only explicit cancellation stops a transfer. */
 export async function abandonRun() {
+  S.ambiguousTasks = [];
   S.run = null;
   notify('run');
 }
@@ -253,7 +254,7 @@ export function liveDownloads() {
   return [...runs.values()].filter(r => !ended(r));
 }
 
-export async function setCurrent(sel) {
+export async function setCurrent(sel, { loadCard = true } = {}) {
   // A selection from an older build (or a card without a registry) has no source; keep the stored
   // object free of a null field, so it reads the same as it was saved.
   if (sel && sel.source == null) {
@@ -263,7 +264,7 @@ export async function setCurrent(sel) {
   const same = S.current && sel && S.current.repo === sel.repo && S.current.file === sel.file && S.current.engine === sel.engine && sameVersion(S.current, sel) && (S.current.source || null) === (sel.source || null);
   if (!same) await abandonRun();
   S.current = sel;
-  if (sel?.repo && !sel.revision) await card(sel.repo).catch(() => {});
+  if (loadCard && sel?.repo && !sel.revision) await card(sel.repo).catch(() => {});
   await api.setSettings({ current_model: sel });
   notify('current');
 }
@@ -380,16 +381,25 @@ export async function resumeRun() {
   const matches = (t) => {
     const p = t.plan || {};
     if (!inCurrentLibrary(t, answer)) return false;
-    return !S.current || (p.repo === S.current.repo && p.file === S.current.file && sameVersion(p, S.current));
+    const cur = S.current;
+    if (!cur) return true;
+    if (p.repo !== cur.repo || p.file !== cur.file) return false;
+    if (sameVersion(p, cur)) return true;
+    // A normal selection follows main. Only the attempt owns the network pin.
+    // Never relax a saved pin, an explicit revision or duplicate detection.
+    return !cur.revision && !cur.smart_source_commit && !p.revision && !!p.smart_source_commit
+      && (!t.revision || t.revision === 'main') && (!cur.source || cur.source === 'huggingface')
+      && (!p.source_authority || p.source_authority === 'huggingface');
   };
   const tasks = (answer?.tasks || []).filter(matches);
+  S.ambiguousTasks = tasks.length > 1 ? tasks.map(t => t.task_id) : [];
   const mine = tasks.find(t => t.task_id === S.run?.task_id);
   if (mine) {
     S.run = S.downloads.get(mine.task_id);
     notify('run');
   } else {
     if (S.run && !ended(S.run)) S.run = null;
-    if (tasks.length) bindTask(tasks[0]);
+    if (tasks.length === 1) bindTask(tasks[0]);
     else notify('run');
   }
   if (!answer?.tasks?.length) notify('partials');

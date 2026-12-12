@@ -411,6 +411,11 @@ const runCard = (p) => ({
 export async function render() {
   const run = S.run;
   const busy = run && !run.finished && !run.error && !run.cancelled;
+  if (!run && S.ambiguousTasks.filter(id => S.downloads.has(id)).length > 1) {
+    el().innerHTML = `<section class="card"><p role="alert">${t('prepare.multiple_tasks')}</p>
+      <button class="btn btn-primary" data-action="goto" data-to="downloads">${t('studio.view_downloads')}</button></section>`;
+    return;
+  }
   let cur = S.current;
   // A model in the library that has no Hub card (the native Basalt pack is one) is still a model to prepare: build the little the
   // page needs from the library row, so choosing it there starts it like any other.

@@ -405,6 +405,8 @@
   "downloads.fact_resume_title": "继续下载",
   "downloads.facts_label": "下载页能保证的事",
   "downloads.failed_reason_lead": "在详情中检查来源和连接，再重试。",
+  "prepare.multiple_tasks": "有多个下载任务符合当前选择，请到下载页查看各自的进度。",
+  "downloads.version_unavailable": "无法在当前模型库中唯一确定此版本，请到模型页核对文件和版本。",
   "downloads.history_error": "下载历史读取或保存失败，近期记录可能不完整。",
   "downloads.history_cleared": "下载历史已清除",
   "downloads.intro": "查看模型文件的下载和校验进度。",

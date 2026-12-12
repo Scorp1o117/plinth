@@ -434,8 +434,10 @@ async function useFile(l, w, switching) {
     return;
   }
   closeFiles();
-  if (revision) {
-    await setCurrent(sel);
+  // A library main row already names the exact file. A fresh catalog
+  // lookup may recommend another version (or be unavailable offline).
+  if (revision || l.id === l.repo + '@main') {
+    await setCurrent(sel, { loadCard: false });
     go('workspace');
     return;
   }

@@ -245,3 +245,55 @@ test('reload matches root, revision and automatic commit, and drops missed termi
     assert.equal(S.run, null);
   }
 });
+
+test('plain HF selection resumes only a unique automatic main in this library', async () => {
+  reset();
+  const a = task({ plan: { ...task().plan, smart_source_commit: 'a'.repeat(40) } });
+  const b = task({ task_id: 'B', plan: { ...task().plan, revision: 'b'.repeat(40) } });
+  S.current = { repo: a.repo, file: a.plan.file, engine: a.engine };
+  answers.task_active = { library_root: a.library_root, tasks: [b, { ...a, library_root: 'Y', task_id: 'Y' }, a] };
+  await resumeRun();
+  assert.equal(S.run?.task_id, a.task_id);
+  assert.equal(S.current.smart_source_commit, undefined);
+  S.run = null;
+  answers.task_active.tasks.push({ ...a, task_id: 'moved', plan: { ...a.plan, smart_source_commit: 'c'.repeat(40) } });
+  await resumeRun();
+  assert.equal(S.run, null);
+});
+
+test('history opens main even when explicit B is listed first', async () => {
+  reset();
+  globalThis.location = { hash: '' };
+  const { actions, historyModel } = await import(url('screens/downloads.js'));
+  const assets = await import(url('screens/assets.js'));
+  const studio = await import(url('screens/workspace.js'));
+  const { api } = await import(url('api.js'));
+  const starts = [];
+  const start = api.start;
+  api.start = async (...args) => starts.push(args);
+  answers.settings_set = null;
+  const repo = 'o/r', file = 'f.gguf', revision = 'b'.repeat(40);
+  const main = { repo, id: repo + '@main', files: [{ name: file }] };
+  const b = { ...main, id: repo + '@' + revision, revision };
+  S.library = [b, main];
+  S.history = [{ id: 'A', repo, file, smart_source_commit: 'a'.repeat(40) }, { id: 'B', repo, file, revision }];
+  for (const [record, expected] of [['A', main], ['B', b]]) {
+    actions['dl-open-model']({ dataset: { record } });
+    assert.equal(S.modelsFocus, expected.id);
+    await assets.actions['asset-use']({ dataset: { id: S.modelsFocus } });
+    await studio.actions['ws-main']({});
+    assert.equal(starts.at(-1)[5], expected.revision);
+  }
+  api.start = start;
+  assert.equal(starts.length, 2);
+  const a = { ...S.history[0], ended_ms: 10 };
+  S.library = [b];
+  assert.equal(historyModel(a), null);
+  S.library = [main, main];
+  assert.equal(historyModel(a), null);
+  S.library = [main];
+  S.history.push({ ...a, smart_source_commit: 'c'.repeat(40), outcome: 'done', ended_ms: 20 });
+  assert.equal(historyModel(a), null);
+  S.settings = { library_root: 'X' };
+  assert.equal(historyModel({ ...a, library_root: 'Y', ended_ms: 30 }), null);
+});
