@@ -5,6 +5,7 @@ import { legacyBanner } from './settings.js';
 import { api } from '../api.js';
 import { H, ensureModels, ensureRunning, ensureBench, rowOf, idOf, visionBadge, autoBadge, benchPanel, patchBench, loadInfo, liveTps, isLiveTps, fitNow, defaultProfileFor, extraRows, optionsText, engineName, buildText } from '../hub.js';
 import { tweenText } from '../motion.js';
+import { beforeLaunch, launchIssue, launchNotice } from '../launchcheck.js';
 import { t, th, ta, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=workspace]');
@@ -151,13 +152,23 @@ export function render() {
   const vramSegs = on ? [['r1', wGb], ['r2', usedGb * 0.15], ...(exGb ? [['r4', exGb]] : [])] : [['r3', 0.9]];
   const vramRows = on ? [['c1', t('common.model_weights'), gb(wGb, 2)], ['c2', t('common.chat_cache'), gb(usedGb * 0.15, 2)], ...exRows, ['c3', t('studio.reserved_by_the_system'), '0.90']] : [['c1', t('common.model_weights'), '0.00'], ['c2', t('common.chat_cache'), '0.00'], ['c3', t('studio.reserved_by_the_system'), '0.90']];
   const attention = [];
-  if (i.state === 'error') attention.push({ what: t('studio.the_engine_didnt_start'), why: msgText(i.message), next: [{ label: t('studio.try_again'), action: 'ws-main' }, { label: t('studio.view_logs'), action: 'open-logs' }] });
+  const local = haveFiles(cur);
+  const check = h.err ? i.message || { code: 'start_failed' } : h.state === 'stopped' && local
+    ? beforeLaunch(S.gateway, S.engines.find((e) => e.id === cur.engine), verdict) : null;
+  if (check) {
+    if (!h.err) {
+      h.eyebrow = ENGINE_NAME[cur.engine] || cur.engine;
+      h.title = t('launchCheck.before');
+    }
+    const { reason, label, action } = launchIssue(check);
+    attention.push({ what: t(h.err ? 'studio.the_engine_didnt_start' : 'launchCheck.before'), why: reason, next: [{ label, action }] });
+  }
   // A failed start offers the next engine of the order ([`plinth_engines::recommend`], one button, never automatic): the Studio shows
   // it before the logs line, so the way forward is the first thing seen.
   if (i.state === 'error' && i.fallback) attention.push({ what: th('studio.try_engine_offer', { engine: i.fallback.name }), why: msgText(i.fallback.reason), next: [{ label: t('studio.try_engine', { engine: i.fallback.name }), action: 'start-fallback' }] });
-  if (S.gateway && !S.gateway.listening) attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-settings' }] });
+  if (S.gateway && !S.gateway.listening && (!check || check.code !== S.gateway.error?.code)) attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-settings' }] });
   if (verdict?.level === 'slow' && cur && !on) attention.push({ what: t('studio.this_combination_will_be_slower'), why: msgText(verdict.reason), next: [{ label: t('studio.see_smaller_versions'), action: 'choose-file' }] });
-  if (cur && !haveFiles(cur) && !on) attention.push({ what: t('studio.the_model_file_isnt_downloaded'), why: t('studio.click_prepare_and_start_and'), next: [{ label: t('common.go_to_prepare'), action: 'choose-location' }] });
+  if (cur && !local && !on && !h.err) attention.push({ what: t('studio.the_model_file_isnt_downloaded'), why: t('studio.click_prepare_and_start_and'), next: [{ label: t('common.go_to_prepare'), action: 'choose-location' }] });
   const paint = () => {
   el().innerHTML = `
   ${legacyBanner()}${hfNotices()}
@@ -175,7 +186,7 @@ export function render() {
       ${slabTags()}
       ${on ? stripHtml() : ''}
       ${slabLoad()}
-      ${h.err ? `<p class="slab-err">${esc(msgText(i.message))}</p>` : ''}
+      ${check ? launchNotice(check, { preview: !h.err }) : ''}
       <div class="acts">
         <button class="btn btn-slab" id="slab-main" data-action="ws-main" ${h.busy ? 'aria-disabled="true"' : ''}>${ico(h.main[0], true).replace('class="icon', h.busy ? 'class="icon spin' : 'class="icon')}<span>${esc(h.main[1])}</span></button>
         ${on ? `<button class="btn btn-slab-ghost btn" data-action="goto" data-to="chat">${ico('chat', true)}${t('common.go_to_chat')}</button>` : cur ? `<button class="btn btn-slab-ghost btn" data-action="choose-file">${ico('discover', true)}${t('studio.choose_another_model')}</button>` : ''}

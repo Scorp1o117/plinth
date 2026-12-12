@@ -111,6 +111,10 @@ fn internal_plain(detail: String) -> UiErr {
 
 /// Make sure a llama.cpp build is in the library: already there, hardlinked from an existing one, or downloaded (pinned, hash-checked).
 pub async fn ensure_build(app: &Arc<App>, handle: &AppHandle, root: &Path, on_progress: impl Fn(ProgressEvent) + Send + Sync + 'static) -> Result<InstalledBuild, UiErr> {
+    acquire_build(app, handle, root, true, on_progress).await
+}
+
+async fn acquire_build(app: &Arc<App>, handle: &AppHandle, root: &Path, allow_download: bool, on_progress: impl Fn(ProgressEvent) + Send + Sync + 'static) -> Result<InstalledBuild, UiErr> {
     let facts = engine_facts(&*app.hardware().await);
     let (app2, h2) = (app.clone(), handle.clone());
     let root2 = root.to_path_buf();
@@ -129,6 +133,10 @@ pub async fn ensure_build(app: &Arc<App>, handle: &AppHandle, root: &Path, on_pr
             app2.log(&h2, "info", "engines", format!("Found llama.cpp {} on this computer ({}). Hard-linking it instead of downloading", f.version, f.root.display()));
             return a.import(&f, &sink).map(|b| (b, "linked"));
         }
+        // Decide here, after the last scan. A previously discovered folder may have disappeared.
+        if !allow_download {
+            return Err(plinth_engines::Error::NoBuild { engine: "llama.cpp".into() });
+        }
         let want: BuildRef = want.ok_or_else(|| plinth_engines::Error::Unsupported("no llama.cpp build is available for this computer".into()))?;
         app2.log(&h2, "info", "engines", format!("Downloading llama.cpp {} ({}) to {}", want.version, want.backend.label(), root2.display()));
         a.install(&want, &sink).map(|b| (b, "downloaded"))
@@ -140,6 +148,7 @@ pub async fn ensure_build(app: &Arc<App>, handle: &AppHandle, root: &Path, on_pr
             app.log(handle, "info", "engines", format!("Engine ready ({how}): llama.cpp {} · {} · {}", b.build.version, b.build.backend.label(), b.server_exe.display()));
             Ok(b)
         }
+        Err(plinth_engines::Error::NoBuild { engine }) if !allow_download => Err(ui(Code::QengNotInstalled, &[("engine", json!(engine))], &[GO_PREPARE])),
         Err(e) => {
             let u = errors::from_engines(&e);
             app.log(handle, "error", "engines", format!("The engine could not be prepared: {e}"));
@@ -421,6 +430,7 @@ fn arg_after(args: &[String], flag: &str) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>) -> Result<(), UiErr> {
     let fail_with = |u: UiErr, offer: Option<FallbackOffer>| -> UiErr {
+        let u = super::launch_check::redacted(u);
         app.log(handle, "error", "engines", format!("Start failed: {}", u.english()));
         super::notify::send_coded(app, handle, "error", "model_failed", &u.coded);
         let c = u.coded.clone();
@@ -468,6 +478,7 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
         *i = Instance { state: "starting", repo: repo.into(), name: name.clone(), file: file.into(), engine: eng_id.into(), message: Some(Coded::new(Code::InstPreparing)), ..Instance::stopped() };
     });
     let host = ensure_host(app, handle, &root).await.map_err(fail)?;
+    super::launch_check::listener(&host.gateway).map_err(fail)?;
     let adapter_dyn: Arc<dyn EngineAdapter> = if let Some(id) = q4 {
         let (a2, r2, p2) = (app.clone(), root.clone(), path.clone());
         let facts = engine_facts(&*app.hardware().await);
@@ -481,14 +492,8 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
         }
         pre.1
     } else {
-        // llama.cpp: an engine build over 1 GB would need a confirmation, so it is never fetched from here.
-        let facts = engine_facts(&*app.hardware().await);
-        let (a2, r2) = (app.clone(), root.clone());
-        let bi = tokio::task::spawn_blocking(move || build_info(&a2, &r2, &facts)).await.map_err(|e| internal_plain(e.to_string())).map_err(fail)?;
-        if !bi.installed && bi.found_existing.is_none() && bi.size_mb * 1_000_000 > super::guard::CONFIRM_DOWNLOAD_BYTES {
-            return Err(fail(ui(Code::EngineDownloadNeeded, &[("size", json!(bi.size_mb * 1_000_000))], &[GO_PREPARE])));
-        }
-        ensure_build(app, handle, &root, |_| {}).await.map_err(fail)?;
+        // Direct starts only reuse local builds. Prepare owns downloads and their confirmations.
+        acquire_build(app, handle, &root, false, |_| {}).await.map_err(fail)?;
         let (a2, r2) = (app.clone(), root.clone());
         let ad = tokio::task::spawn_blocking(move || adapter(&a2, &r2)).await.map_err(|e| internal_plain(e.to_string())).map_err(fail)?;
         Arc::new(ad)

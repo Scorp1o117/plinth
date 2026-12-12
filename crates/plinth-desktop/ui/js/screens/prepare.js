@@ -4,6 +4,7 @@ import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
 import { downloadLinks, huggingFaceLinks, linksText, planFileSource, planFirstSource, planSource } from '../links.js';
 import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify } from '../store.js';
 import { duplicateOf } from '../downloadreg.js';
+import { launchNotice } from '../launchcheck.js';
 import { idOf } from '../hub.js';
 import { api } from '../api.js';
 import { libraryIdentity } from '../modelidentity.js';
@@ -92,7 +93,8 @@ function dlLine(dl, now = Date.now()) {
  *  not known), the amounts and the retry note. */
 export function downloadBlock(run, dl = run?.steps?.download) {
   if (!dl || !dl.state || dl.state === 'todo') return '';
-  const phase = phaseOf(run);
+  // The run failed later. The transfer itself already finished or reused the local file.
+  const phase = run.error?.step === 'launch' && ['done', 'skipped'].includes(dl.state) ? 'done' : phaseOf(run);
   const v = transferView(dl);
   const src = sourceOf(run, dl);
   const bar = v.pct != null
@@ -121,7 +123,7 @@ export function runBlock(run, ctl = true) {
   const dl = run.steps.download;
   let html = '';
   if (run.error) {
-    html += errorBlock(run.error, PLAN_ERROR_ACTIONS);
+    html += run.error.step === 'launch' ? launchNotice(run.error, { downloaded: true }) : errorBlock(run.error, PLAN_ERROR_ACTIONS);
   } else if (run.cancelled) {
     html += `<div class="notice">${ico('info')}<span>${t('prepare.cancelled_what_was_already_downloaded')}</span></div>`;
   } else if (run.finished) {
@@ -464,7 +466,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       ${P.err ? errorBlock(P.errObj || { what: t('prepare.cant_build_a_plan_yet'), why: P.err, next: [{ label: t('common.choose_a_model'), action: 'choose-file' }] }, PLAN_ERROR_ACTIONS) : ''}
     </section>
     <section class="card" aria-labelledby="h-prev">
-      <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan ? `<span class="badge ${plan.ok ? 'sage' : 'sand'}">${plan.ok ? t('prepare.ready_to_start') : t('prepare.not_enough_space')}</span>` : ''}</header>
+      <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan && !(plan.ok && run?.error?.step === 'launch') ? `<span class="badge ${plan.ok ? 'sage' : 'sand'}">${plan.ok ? t('prepare.ready_to_start') : t('prepare.not_enough_space')}</span>` : ''}</header>
       ${run ? `<div class="run-block">${runBlock(run)}</div>` : ''}
       ${partialsBlock()}
       ${nativePackBlock(plan)}

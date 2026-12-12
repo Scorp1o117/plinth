@@ -158,6 +158,7 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
         "ram": ram_json(id, ram_now(id)),
         // The plain sentence of the RAM figure when it is below the verified one: a label beside the engine, never a refusal.
         "ram_note": ram_label(id, ram_now(id)).map_or(Value::Null, |c| c.to_json()),
+        "launch_missing_runtime": super::launch_check::missing_runtime(id, &installed),
         "support": { "level": level(sup.level), "reasons": sup.reasons },
         "install_parts": plan.as_ref().map(|p| p.items.iter().map(|i| json!({ "name": i.name, "label": i.label, "bytes": i.assets.iter().map(|a| a.size).sum::<u64>(), "present": i.present })).collect::<Vec<_>>()).unwrap_or_default(),
         "install_note": plan.as_ref().and_then(|p| p.note.clone()),
@@ -852,6 +853,7 @@ pub fn ready_or_explain(app: &App, root: &Path, id: EngineId, model_path: &Path,
     if a.installed().is_empty() {
         return Err(ui(Code::QengNotInstalled, &[("engine", json!(label(id)))], &[errors::GO_PREPARE]));
     }
+    super::launch_check::specialist(a.as_ref(), facts)?;
     let plan = a.plan_for_hardware(&model, &LaunchOptions::default(), facts).map_err(|e| errors::from_engines(&e))?;
     if let Some(d) = &plan.derived {
         if d.state != "ready" {

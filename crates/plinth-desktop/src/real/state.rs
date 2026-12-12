@@ -616,12 +616,7 @@ pub async fn start_gateway(app: &Arc<App>, handle: &tauri::AppHandle) -> Slot {
             Slot::Pending(g)
         }
         Err(e) => {
-            let text = e.to_string();
-            let msg = if text.contains("10048") || text.to_ascii_lowercase().contains("in use") || text.contains("another program") {
-                Coded::new(Code::GatewayPortTaken).with("port", port)
-            } else {
-                Coded::new(Code::GatewayOpenFailed).with("detail", text)
-            };
+            let msg = super::launch_check::gateway_failure(&e, port);
             *app.gateway_error.lock().unwrap() = Some(msg);
             Slot::Failed
         }
