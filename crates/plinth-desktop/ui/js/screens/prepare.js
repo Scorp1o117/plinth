@@ -2,7 +2,7 @@
 import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, copyText, ENGINE_NAME, quantLabel, mediaLabel, driveLetter, appControlNotice } from '../util.js';
 import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
 import { downloadLinks, huggingFaceLinks, linksText, planFileSource, planFirstSource, planSource } from '../links.js';
-import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify } from '../store.js';
+import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify, isRunningSelection } from '../store.js';
 import { duplicateOf } from '../downloadreg.js';
 import { idOf } from '../hub.js';
 import { api } from '../api.js';
@@ -379,6 +379,8 @@ export async function start(mode = 'prepare_and_start') {
     if (!yes) throw new Error(t('prepare.not_started_you_cancelled_the'));
     confirmed = true;
   }
+  // An instance can finish starting while the plan or confirmation is open.
+  if (mode === 'prepare_and_start' && isRunningSelection(S.current)) return 'running';
   const task = await api.run(plan.id, mode, confirmed);
   newRun(task, plan, mode);
   return task;
@@ -430,6 +432,8 @@ export async function render() {
 }
 
 function drawPlanPage(c, f, cur, run, busy, plan) {
+  const focused = document.activeElement?.id === 'btn-run';
+  const ready = isRunningSelection(cur);
   const root = (plan?.library_root) || S.settings?.library_root;
   // The order the choices are listed in ([`plinth_engines::recommend`]): the plan's (made by the backend) or the card's. The last entry is
   // llama.cpp, labelled as the fallback, and each choice says why it is there.
@@ -446,7 +450,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
     <p class="t-meta">${t('prepare.four_steps_check_download_or')}</p>
   </div>
   ${stagesHtml(run, 'prepare')}
-  <div class="grid g-2">
+  <div class="grid prepare-grid">
     <section class="card" aria-labelledby="h-plan">
       <header><h2 class="t-card" id="h-plan">${t('prepare.what_to_prepare')}</h2>${f ? verdictBadge(f.verdict) : ''}</header>
       <div class="hl-row"><span class="thumb th-sand">${ico('engine-llama')}</span><div class="grow"><p class="t-item model-name" title="${esc(ident.name)}">${esc(ident.name)}</p><p class="t-meta mono model-sub" title="${esc(fileName)}">${esc(fileName)}</p><div class="file-tags"><span class="badge mist plain" title="${ta('glossary.quant.name')}">${esc(quant)}</span><span class="t-meta">${esc(c.repo)}</span></div></div><button class="btn btn-ghost sm" data-action="choose-file">${ico('discover', true)}${t('prepare.change')}</button></div>
@@ -456,7 +460,8 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       ${multimodalHtml(plan, true)}
       <div class="field"><label for="loc">${t('common.location')} <span class="hint">${t('prepare.models_and_temporary_download_files')}</span></label><select class="input" id="loc" ${busy ? 'disabled' : ''}>${volumeOptions(root)}</select></div>
       <div class="chips">
-        <button class="btn btn-primary" id="btn-run" data-action="prep-run" data-mode="prepare_and_start" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''} ${P.loading && !plan ? 'disabled' : ''}>${ico('start', true)}${t('common.prepare_and_start')}</button>
+        ${ready ? `<button class="btn btn-primary" id="btn-run" data-action="goto" data-to="chat">${ico('chat', true)}${t('studio.chat_now')}</button>`
+          : `<button class="btn btn-primary" id="btn-run" data-action="prep-run" data-mode="prepare_and_start" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''} ${P.loading && !plan ? 'disabled' : ''}>${ico('start', true)}${t('common.prepare_and_start')}</button>`}
         <button class="btn btn-outline" data-action="prep-run" data-mode="download_only" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''} ${P.loading && !plan ? 'disabled' : ''}>${ico('download', true)}${t('prepare.download_only')}</button>
         <button class="btn btn-ghost" data-action="goto" data-to="prepare/config">${ico('tuning', true)}${t('nav.parameters')}</button>
       </div>
@@ -464,7 +469,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       ${P.err ? errorBlock(P.errObj || { what: t('prepare.cant_build_a_plan_yet'), why: P.err, next: [{ label: t('common.choose_a_model'), action: 'choose-file' }] }, PLAN_ERROR_ACTIONS) : ''}
     </section>
     <section class="card" aria-labelledby="h-prev">
-      <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan ? `<span class="badge ${plan.ok ? 'sage' : 'sand'}">${plan.ok ? t('prepare.ready_to_start') : t('prepare.not_enough_space')}</span>` : ''}</header>
+      <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan ? `<span class="badge ${plan.ok ? 'sage' : 'sand'}">${plan.ok ? t(ready ? 'downloads.server_running' : 'prepare.ready_to_start') : t('prepare.not_enough_space')}</span>` : ''}</header>
       ${run ? `<div class="run-block">${runBlock(run)}</div>` : ''}
       ${partialsBlock()}
       ${nativePackBlock(plan)}
@@ -476,6 +481,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
   </div>
   <section class="card" aria-labelledby="h-steps"><header><h2 class="t-card" id="h-steps">${t('prepare.what_each_step_does')}</h2></header>${stepNotes(run)}</section>`;
   applyVars(el());
+  if (focused) $('#btn-run').focus({ preventScroll: true });
 }
 
 /**
@@ -531,14 +537,27 @@ export function update(what) {
   // The library arrived after this page was drawn (issue #137): a selection whose row was not known yet is known now, and
   // the plan key carries the library's size, so the page (and its plan) is made again. `partials` is the leftover
   // `.part.json` list the backend answered with (issue #130).
-  else if (what === 'current' || what === 'refresh' || what === 'library' || what === 'partials') render();
+  else if (what === 'current' || what === 'refresh' || what === 'library' || what === 'partials' || what === 'instance') render();
+}
+
+let submitting = false;
+async function submit(mode, button) {
+  if (mode === 'prepare_and_start' && isRunningSelection(S.current)) { go('chat'); return; }
+  if (submitting) return;
+  submitting = true;
+  try {
+    const result = await start(mode);
+    if (result !== 'duplicate') update('run');
+  } catch (e) {
+    if (button) bad(button, e.message);
+    else toast(e.message, 'error');
+    if (e.plan) render();
+  } finally { submitting = false; }
 }
 
 export const actions = {
-  async 'prep-run'(b) {
-    try { const r = await start(b.dataset.mode); if (r === 'duplicate') return; update('run'); } catch (e) { bad(b, e.message); if (e.plan) render(); }
-  },
-  async 'prep-retry'() { try { await start(S.run?.mode || 'prepare_and_start'); } catch (e) { toast(e.message, 'error'); } },
+  'prep-run'(b) { return submit(b.dataset.mode, b); },
+  'prep-retry'() { return submit(S.run?.mode || 'prepare_and_start'); },
   async 'prep-pause'() { const d = S.run.steps.download; await api.downloadPause(S.run.task_id, d.state !== 'paused'); },
   async 'prep-cancel'() { await api.downloadCancel(S.run.task_id); },
   async 'prep-vision-fetch'() {

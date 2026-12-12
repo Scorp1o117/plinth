@@ -2,7 +2,6 @@
 import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter } from '../util.js';
 import { S, refresh, notify, refreshRemote } from '../store.js';
 import { api, listen } from '../api.js';
-import { GUIDES, URL_, KEY_, remoteGuide, maskKeys } from '../onboarding.js';
 import { H, loadAuto, setAuto, AUTO_NOTE } from '../hub.js';
 import { t, th, ta, lz, raw, msgText, getLang, fmtDateTime } from '../i18n.js';
 import { engUpdCard, engUpdActions, paintEngUpd } from '../engupd.js';
@@ -11,6 +10,8 @@ import { notesHtml, notesView, releaseUrl } from '../updatenotes.js';
 import { linuxView } from '../linuxupdate.js';
 import { cliPathState } from '../clipath.js';
 import { NET, diagnose, sourcesHtml, summaryLines, suggestionHtml, nextHtml, linkText, suggestion, sourceWord, patchOf, markApplied } from '../netdiag.js';
+
+import { projectInfo } from './feedback.js';
 
 const el = () => $('[data-view=settings]');
 const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customAccess: false, customShow: false, customDraft: '', notesOpen: false };
@@ -73,7 +74,7 @@ function linuxUpdateCard(v) {
   const ok = st === 'up_to_date' || st === 'ready' || st === 'downloaded';
   const meta = [v.size ? bytesExact(v.size) : '', v.file].filter(Boolean).join(' · ');
   return `<section class="card" id="sec-update" aria-labelledby="h-upd">
-    <header><h2 class="t-card" id="h-upd">${t('settings.updates')}</h2><span class="badge mist">${t('settings.current')} ${esc(v.current)}</span></header>
+    <header><h2 class="t-card" id="h-upd">Plinth</h2><span class="badge mist">${t('settings.current')} ${esc(v.current)}</span></header>
     <p class="t-meta">${ico('info', true)}${th('settings.linux_package_line', { kind: t(v.kindKey) })}</p>
     <div class="notice" id="lin-state" data-state="${esc(st)}">${ico(fail ? 'warning' : ok ? 'check' : 'info')}<div class="grow"><p class="t-item">${th(v.stateKey, v.stateParams)}</p>${v.detail ? `<p class="t-meta">${esc(v.detail)}</p>` : ''}</div></div>
     ${st === 'downloading' ? `<div class="bar" id="lin-dl-bar" data-p="${v.pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(v.pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('settings.update_download_progress')}"><i></i></div>` : ''}
@@ -110,7 +111,7 @@ function updateCard() {
   const nv = notesView(u, T.notesOpen, NOTES_MAX);
   const rel = releaseUrl(u);
   return `<section class="card" id="sec-update" aria-labelledby="h-upd">
-    <header><h2 class="t-card" id="h-upd">${t('settings.updates')}</h2><span class="badge mist">${t('settings.current')} ${esc(u.current || s.version || '')}</span></header>
+    <header><h2 class="t-card" id="h-upd">Plinth</h2><span class="badge mist">${t('settings.current')} ${esc(u.current || s.version || '')}</span></header>
     <div class="notice" id="upd-state" data-state="${esc(st)}">${ico(st === 'error' ? 'warning' : st === 'available' || st === 'ready' ? 'download' : 'info')}<div class="grow"><p class="t-item">${status}</p>${u.message ? `<p class="t-meta">${esc(msgText(u.message))}</p>` : ''}</div></div>
     ${nv.text ? `<div class="upd-notes" id="upd-notes"><p class="lbl">${t('settings.whats_new')}</p><p class="t-meta">${notesHtml(nv.text)}</p>${nv.total > NOTES_MAX ? `<button class="btn btn-ghost sm" data-action="upd-notes-more" aria-expanded="${nv.open}">${ico('chevron-down', true)}${nv.open ? t('settings.show_less_notes') : t('settings.show_more_notes')}</button>` : ''}</div>` : ''}
     ${st === 'downloading' ? `<div class="bar" id="upd-dl-bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('settings.update_download_progress')}"><i></i></div>` : ''}
@@ -118,9 +119,11 @@ function updateCard() {
     ${rel ? `<div class="chips"><button class="btn btn-ghost sm" data-action="upd-release-notes" data-url="${esc(rel)}">${ico('external', true)}${t('settings.view_release_notes')}</button></div>` : ''}
     ${u.key_configured === false ? `<div class="notice">${ico('warning')}<span>${t('settings.this_build_doesnt_contain_the')}</span></div>` : ''}
     <div class="field"><span class="lbl">${t('settings.update_mode')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.update_mode')}">${[['auto', t('settings.download_automatically_install_on_next')], ['remind', t('settings.notify_only')]].map(([k, l]) => `<label><input type="radio" name="update_mode" value="${k}" ${(s.update_mode || 'auto') === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></div>
+    <details id="settings-sources"><summary>${t('settings.update_sources')}</summary><div class="stack-sm">
     <div class="field"><label for="s-upd-ep">${t('settings.update_address')} <span class="hint">${t('settings.every_update_package_must_pass')}</span></label><input class="input mono" id="s-upd-ep" data-s="update_endpoint" value="${esc(src.value)}" placeholder="${esc(src.placeholder)}" spellcheck="false" autocomplete="off">${src.fromBuild ? `<span class="hint">${t('settings.update_address_from_build')}</span>` : ''}</div>
     <div class="field"><label for="s-upd-src">${t('settings.update_sources')}</label><textarea class="input mono" id="s-upd-src" rows="2" data-s="update_sources" spellcheck="false" placeholder="https://mirror.example/plinth/latest.json">${esc(sourceLines(s.update_sources))}</textarea><span class="hint">${t('settings.update_sources_hint')}</span></div>
     <div class="field"><label for="s-upd-mirror">${t('settings.update_package_mirror')}</label><input class="input mono" id="s-upd-mirror" data-s="update_package_base" value="${esc(s.update_package_base || '')}" placeholder="https://gh-proxy.com" spellcheck="false" autocomplete="off"><span class="hint">${t('settings.update_package_mirror_hint')}</span></div>
+    </div></details>
     <div class="chips">
       <button class="btn btn-outline sm" data-action="upd-check" ${st === 'checking' || T.checking ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('settings.check_for_updates')}</button>
       ${st === 'available' ? `<button class="btn btn-primary sm" data-action="upd-install">${ico('download', true)}${t('settings.update_now_and_restart')}</button><button class="btn btn-ghost sm" data-action="upd-later">${t('settings.download_install_on_next_start')}</button>` : ''}
@@ -247,7 +250,6 @@ function networkCard() {
       <div class="field"><label for="s-port">${t('settings.unified_api_port')}</label><input class="input mono" id="s-port" type="number" min="1024" max="65535" data-s="gateway_port" value="${s.gateway_port || 17870}"><span class="hint">${t('settings.if_you_change_it_update')}</span></div>
       <label class="switch"><input type="checkbox" id="s-api-thinking" data-api="thinking_off_by_default" ${s.api?.thinking_off_by_default ? 'checked' : ''}><span class="track"></span><span>${t('settings.api_no_thinking')}<span class="hint"> ${t('settings.api_no_thinking_hint')}</span></span></label>
     </div>
-    ${remoteBlock()}
   </section>`;
 }
 
@@ -662,21 +664,71 @@ function advancedCard() {
   </section>`;
 }
 
-/* The page is two columns that each pack their own cards (desktop.css: .settings-cols). In one flat grid every row was as
-   tall as its tallest card, so a short card carried a hole under its content and the right column ended early; the engine
-   updates card still carries `span-all` for the grid it used to sit in, which has no effect inside a column. */
+// Keep controls mounted while navigating between groups, including unsaved input.
+const groups = [
+  ['updates', 'download', () => updateCard() + engUpdCard()],
+  ['network', 'globe', () => networkCard() + netCheckCard()],
+  ['remote', 'lock', () => `<section class="card" aria-labelledby="h-remote">${remoteBlock()}</section>${snippetCard()}`],
+  ['storage', 'disk', () => storageCard() + cacheCard()],
+  ['general', 'tuning', () => startupCard() + cliCard() + engineCard() + autoLoadCard() + diagCard() + advancedCard()],
+  ['project', 'info', () => '<div id="project-body" class="stack"></div>'],
+];
+
+let projectRevision = 0;
+export function projectCacheMatches(host, settings, locale) {
+  return host.dataset.locale === locale && host.dataset.repo === (settings?.feedback_repo || '');
+}
+async function loadProject() {
+  const host = $('#project-body');
+  if (!host || host.dataset.loaded) return;
+  host.dataset.repo = S.settings?.feedback_repo || '';
+  host.dataset.locale = getLang();
+  const revision = host.dataset.loaded = String(++projectRevision);
+  host.textContent = t('common.reading');
+  const [about, project] = await Promise.all([api.aboutInfo().catch(() => null), projectInfo().catch(() => null)]);
+  if (!host.isConnected || host.dataset.loaded !== revision) return;
+  const links = project?.links || {};
+  const buttons = [[links.website, t('feedback.website')], [links.repo, t('settings.repository')], [links.repo && links.repo + '/releases', t('settings.view_release_notes')]];
+  host.innerHTML = `<section class="card" id="about-card" aria-labelledby="h-about">
+    <header><h2 class="t-card" id="h-about">${t('help.about')}</h2>${about?.version ? `<span class="badge mist">${esc(about.version)}</span>` : ''}</header>
+    <p>${t('settings.project_intro')}</p>
+    ${about ? `<dl class="kv"><dt>${t('help.publisher')}</dt><dd>${esc(about.publisher)}</dd><dt>${t('help.license')}</dt><dd>${esc(about.license)}</dd></dl>
+    <details id="project-notices"><summary>${t('help.show_third_party_notices')}</summary>
+    <p class="t-meta">${t('help.third_party_note')}</p><pre class="mono notices" id="notices-text" tabindex="0">${esc(about.notices || t('help.notices_missing'))}</pre></details>` : ''}
+    <div class="chips">${buttons.filter(([url]) => url).map(([url, label]) => `<button class="btn btn-outline sm" data-action="fb-open" data-url="${esc(url)}">${ico('external', true)}${label}</button>`).join('')}</div>
+    ${!about || !project?.links ? `<p class="t-meta">${t('settings.project_missing')}</p>` : ''}
+  </section>${project?.star || ''}`;
+}
+
 export function render() {
+  const open = new Map([...el().querySelectorAll('details[id]')].map(d => [d.id, d.open]));
+  const active = el().querySelector('[aria-current="location"]')?.dataset.group || 'updates';
+  const existing = $('#project-body');
+  const focusGroup = document.activeElement?.closest('.preferences-group')?.id;
+  const onSummary = document.activeElement?.tagName === 'SUMMARY';
+  if (existing && !projectCacheMatches(existing, S.settings, getLang())) {
+    delete existing.dataset.loaded;
+    existing.replaceChildren();
+  }
   el().innerHTML = `
   <div class="page-head">
-    <div><p class="t-eyebrow">${t('settings.eyebrow')}</p><h1 class="t-display" id="h-settings" tabindex="-1">${t('common.settings')}</h1></div>
-    <p class="t-meta">${t('settings.updates_startup_network_disk_cleanup')}</p>
+    <div><h1 class="t-display" id="h-settings" tabindex="-1">${t('common.settings')}</h1>
+    <p class="t-meta">${t('settings.updates_startup_network_disk_cleanup')}</p></div>
+    <button class="btn btn-pebble sm" data-action="settings-jump" data-group="general">${t('lang.' + getLang())}</button>
   </div>
   ${legacyBanner()}
-  <div class="grid g-2 settings-cols">
-    <div class="stack" id="settings-col-a">${updateCard()}${cliCard()}${snippetCard()}${engUpdCard()}${engineCard()}${storageCard()}${cacheCard()}</div>
-    <div class="stack" id="settings-col-b">${startupCard()}${netCheckCard()}${networkCard()}${autoLoadCard()}${diagCard()}</div>
-    ${advancedCard().replace('<section class="card"', '<section class="card span-all"')}
+  <div class="preferences">
+    <nav class="preferences-nav" aria-label="${ta('common.settings')}">${groups.map(([id, icon]) => `<button type="button" class="btn btn-ghost sm" data-action="settings-jump" data-group="${id}" aria-controls="settings-${id}" ${active === id ? 'aria-current="location"' : ''}>${ico(icon, true)}${t('settings.group_' + id)}</button>`).join('')}</nav>
+    <div class="preferences-list">${groups.map(([id, , body]) => `<details class="preferences-group" id="settings-${id}" ${(open.get('settings-' + id) ?? (id !== 'project')) ? 'open' : ''}>
+      <summary><span><strong class="t-card">${t('settings.group_' + id)}</strong><span class="t-meta">${t('settings.note_' + id)}</span></span>${ico('chevron-down', true)}</summary>
+      ${body()}</details>`).join('')}</div>
   </div>`;
+  if (existing) $('#project-body').replaceWith(existing);
+  for (const d of el().querySelectorAll('details[id]:not(.preferences-group)')) if (open.has(d.id)) d.open = open.get(d.id);
+  const project = $('#settings-project');
+  project.ontoggle = () => { if (project.open) loadProject(); };
+  if (project.open) loadProject();
+  if (onSummary && focusGroup) document.getElementById(focusGroup)?.querySelector('summary')?.focus({ preventScroll: true });
   applyVars(el());
   if (!H.auto && !H.autoAsked) { H.autoAsked = true; loadAuto(); }
   if (S.remote?.enabled && T.fw === undefined) loadFw();
@@ -684,6 +736,11 @@ export function render() {
 }
 
 export function update(what) {
+  if (what === 'github' || (what === 'refresh' && $('#project-body')?.dataset.repo !== (S.settings?.feedback_repo || ''))) {
+    const host = $('#project-body');
+    if (host) delete host.dataset.loaded;
+    if ($('#settings-project')?.open) loadProject();
+  }
   if (what === 'engupd') { paintEngUpd(); return; }
   // An update-download tick only moves its bar (issue #70); the state change redraws the card.
   if (what === 'update' && S.update?.state === 'downloading') {
@@ -717,6 +774,20 @@ async function patch(p, msg = lz('settings.settings_saved')) {
 }
 
 export const actions = {
+  'settings-jump'(b) {
+    const d = document.getElementById('settings-' + b.dataset.group);
+    d.open = true;
+    for (const item of el().querySelectorAll('.preferences-nav button')) {
+      if (item.dataset.group === b.dataset.group) item.setAttribute('aria-current', 'location');
+      else item.removeAttribute('aria-current');
+    }
+    if (b.matches('.page-head button')) {
+      const language = d.querySelector('[name=ui_language]:checked');
+      if (language) { language.focus(); language.closest('.field').scrollIntoView({ block: 'center' }); return; }
+    }
+    d.querySelector('summary').focus({ preventScroll: true });
+    d.scrollIntoView({ block: 'start' });
+  },
   ...engUpdActions,
   // ---- the network check (0.1.8): probe every source, show what answered, and apply the suggested order only
   // when the person clicks it. The report itself writes nothing.
@@ -1002,3 +1073,19 @@ export async function onChange(e) {
   if (box.name === 'theme') { const m = await import('../main.js'); m.setTheme(box.value, false); }
   if (box.name === 'ui_language') { const m = await import('../main.js'); try { await m.changeLanguage(box.value); toast(t('settings.language_changed', { lang: t(`lang.${getLang()}`) })); } catch (e) { toast(e.message, 'error'); } }
 }
+
+// With remote access on, the guides show the LAN address and the access key (the app on this PC needs the key too).
+const remoteOn = () => !!(S.remote?.enabled && S.remote.urls?.length && S.remoteKeys?.access_key);
+const URL_ = () => (remoteOn() ? S.remote.urls[0] : S.gateway?.base_url || 'http://127.0.0.1:17870/v1');
+let maskKey = false;
+/** The settings page shows the guides with the key hidden until the key row is revealed; copy buttons still carry the real one. */
+const maskKeys = (on) => { maskKey = on; };
+const KEY_ = () => (remoteOn() ? (maskKey ? '••••••••••••' : S.remoteKeys.access_key) : 'plinth');
+const remoteGuide = remoteOn;
+const GUIDES = {
+  cherry: ['Cherry Studio', () => [t('onb.open_settings_model_services_and'), t('onb.choose_openai_as_the_provider'), th('onb.enter_as_the_api_address', { URL_: raw(URL_()) }), th('onb.enter_any_api_key_for', { KEY_: raw(KEY_()) }), th('onb.click_add_model_and_enter', { name: S.instance.name || t('onb.your_model_name') })], null],
+  chatbox: ['Chatbox', () => [t('onb.open_settings_model_providers_and'), t('onb.choose_openai_api_compatible_as'), th('onb.enter_as_the_api_domain', { URL_: raw(URL_()) }), th('onb.enter_as_the_api_key', { KEY_: raw(KEY_()) })], null],
+  webui: ['Open WebUI', () => [t('onb.open_admin_panel_settings_connections'), th('onb.webui_add_connection', { URL_: raw(URL_()), KEY_: raw(KEY_()) }), th('onb.webui_docker')], null],
+  vscode: ['VS Code', () => [t('onb.continue_add_the_block_below')], () => `- name: ${S.instance.name || 'plinth-local'}\n  provider: openai\n  model: ${S.instance.name || 'plinth-local'}\n  apiBase: ${URL_()}\n  apiKey: ${KEY_()}`],
+  claude: ['Claude Code', () => [t('onb.claude_code_uses_the_anthropic'), remoteOn() ? t('onb.the_address_has_no_v1') : t('onb.the_address_has_no_v1_2'), t('onb.plinth_converts_anthropic_format')], () => `$env:ANTHROPIC_BASE_URL = "${URL_().replace(/\/v1$/, '')}"\n$env:ANTHROPIC_AUTH_TOKEN = "${KEY_()}"\nclaude --model ${S.instance.name || 'plinth-local'}`],
+};

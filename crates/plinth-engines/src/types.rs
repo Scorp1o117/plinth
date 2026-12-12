@@ -1342,6 +1342,16 @@ pub mod extra_args {
         owned.iter().any(|o| flag == *o || flag.strip_prefix(o).is_some_and(|rest| rest.starts_with('=')))
     }
 
+    /// Shared with the launch editor so it never offers to keep an engine-owned flag.
+    pub fn owned_flags(engine: EngineId) -> &'static [&'static str] {
+        match engine {
+            EngineId::LlamaCpp => LLAMA_OWNED,
+            EngineId::Strata => STRATA_OWNED,
+            EngineId::Polystrata => POLYSTRATA_OWNED,
+            EngineId::Basalt => &[],
+        }
+    }
+
     /// The extra arguments refused for `engine`, with the reason in one sentence, or `Ok(())` when the engine takes them
     /// all as they are. The shape rules run first. `strata_native` tells the Strata native route from its GGUF route
     /// (only the GGUF route reads pictures through a reader program; extra arguments go to the engine program either way).
@@ -1356,12 +1366,7 @@ pub mod extra_args {
                 "{label} takes no extra arguments: it is started with a generated config file (serve --config), not an argument line. Use the Parameters controls for the settings Basalt reads, and remove the extra arguments from this profile"
             ));
         }
-        let owned: &[&str] = match engine {
-            EngineId::LlamaCpp => LLAMA_OWNED,
-            EngineId::Strata => STRATA_OWNED,
-            EngineId::Polystrata => POLYSTRATA_OWNED,
-            EngineId::Basalt => unreachable!("handled above"),
-        };
+        let owned = owned_flags(engine);
         let _ = strata_native;
         for a in args {
             if a.starts_with("--") || (a.starts_with('-') && a.len() > 1) {

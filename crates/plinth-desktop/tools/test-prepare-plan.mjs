@@ -57,6 +57,7 @@ globalThis.window = {
   addEventListener() {},
   matchMedia: () => ({ matches: false }),
   __TAURI__: {
+    event: { listen: async () => () => {} },
     core: {
       invoke: async (cmd, args) => {
         const req = args?.req || {};
@@ -113,6 +114,7 @@ function reset(engine = 'polystrata') {
   S.current = { repo, file: 'm.gguf', engine };
   S.settings = { library_root: 'D:\\Plinth' };
   S.library = [];
+  S.instance = { state: 'stopped' };
   S.hw = { volumes: [] };
   S.run = null;
   S.planRead = null;
@@ -200,6 +202,43 @@ test('choosing polystrata with an empty library shows plan_needs_files', async (
   assert.equal(prepare.currentPlan(), null);
 });
 
+test('Prepare follows live instance changes and a stale launch action cannot restart it', async () => {
+  reset();
+  planDelay = 0;
+  await prepare.render();
+  S.instance = { ...S.current, state: 'running' };
+  prepare.update('instance');
+  await sleep(0);
+  assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*data-to="chat"[^>]*>.*Start chatting/);
+  assert.doesNotMatch(prepareEl.innerHTML, /data-mode="prepare_and_start"/);
+  assert.match(prepareEl.innerHTML, /data-mode="download_only"/);
+  await prepare.actions['prep-run']({ dataset: { mode: 'prepare_and_start' } });
+  assert.equal(location.hash, '#/chat');
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 0);
+  for (const diff of [{ repo: 'other' }, { file: 'other.gguf' }, { engine: 'llama_cpp' }, { revision: 'other' }, { state: 'stopped' }]) {
+    S.instance = { ...S.current, state: 'running', ...diff };
+    prepare.update('instance');
+    await sleep(0);
+    assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*data-mode="prepare_and_start"/);
+  }
+});
+
+test('an instance becoming ready during planning prevents a second launch', async () => {
+  reset();
+  const pending = prepare.start();
+  S.instance = { ...S.current, state: 'running' };
+  assert.equal(await pending, 'running');
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 0);
+});
+
+test('two rapid presses submit one prepare task while the plan is in flight', async () => {
+  reset();
+  const button = { dataset: { mode: 'prepare_and_start' } };
+  await Promise.all([prepare.actions['prep-run'](button), prepare.actions['prep-run'](button)]);
+  assert.equal(planCalls.length, 1);
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 1);
+});
+
 test('an offline card variant resolves to the real file name', async () => {
   assert.equal(typeof store.realFileName, 'function', 'store exports the resolver');
   const xl = 'UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL';
@@ -260,4 +299,34 @@ test('settings shows the proxy format example and refuses a value without a sche
   assert.match(src, /settings\.proxy_format_hint/, 'the hint is under the proxy field');
   assert.match(src, /http:\/\/127\.0\.0\.1:7890/, 'with the example address');
   assert.match(src, /k === 'proxy'/, 'the proxy value is validated before it is saved');
+});
+
+test('choosing another commit never changes the running file identity', () => {
+  const saved = { instance: S.instance, current: S.current, library: S.library };
+  try {
+    const sel = { repo, engine: 'llama_cpp', file: 'm.gguf' };
+    const a = { ...sel, revision: 'a'.repeat(40) };
+    const b = { ...sel, revision: 'b'.repeat(40) };
+    S.library = [b, a].map(x => ({ ...x, files: [{ name: x.file }] }));
+    S.current = b;
+    S.instance = { ...a, state: 'running' };
+    assert.equal(store.serverLibraryRow().revision, a.revision);
+    assert.equal(store.isRunningSelection(b), false);
+    assert.equal(store.isRunningSelection(a), true);
+    S.instance = { ...sel, state: 'running' };
+    assert.equal(store.serverLibraryRow(), null);
+    assert.equal(store.isRunningSelection(b), false);
+    S.library = [{ ...sel, files: [{ name: sel.file }] }];
+    assert.equal(store.serverLibraryRow(), S.library[0]);
+    assert.equal(store.isRunningSelection(sel), true);
+  } finally { Object.assign(S, saved); }
+});
+
+test('project links expire when the feedback repository changes or is cleared', async () => {
+  const { projectCacheMatches } = await import('../ui/js/screens/settings.js');
+  const host = { dataset: { locale: 'en', repo: 'org/old' } };
+  assert.equal(projectCacheMatches(host, { feedback_repo: 'org/old' }, 'en'), true);
+  assert.equal(projectCacheMatches(host, { feedback_repo: 'org/new' }, 'en'), false);
+  assert.equal(projectCacheMatches(host, {}, 'en'), false);
+  assert.equal(projectCacheMatches(host, { feedback_repo: 'org/old' }, 'zh-CN'), false);
 });

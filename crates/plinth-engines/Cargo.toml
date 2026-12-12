@@ -13,6 +13,7 @@ plinth-core.workspace = true
 plinth-runtime.workspace = true
 plinth-hub.workspace = true
 fs4.workspace = true
+tempfile.workspace = true
 flate2.workspace = true
 tar.workspace = true
 serde.workspace = true
@@ -35,7 +36,3 @@ nvml-wrapper.workspace = true
 windows-sys = { workspace = true, features = ["Win32_System_Com", "Win32_UI_Shell"] }
 # the driver's registration names the folder nvml.dll is in on installs that do not put it in the system folder
 winreg.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
-

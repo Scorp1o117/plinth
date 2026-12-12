@@ -83,12 +83,18 @@ mod tests {
     }
 
     #[test]
-    fn the_embedded_manifest_keys_are_parsed_and_the_checked_in_build_has_none_yet() {
-        // The checked-in file leaves the key empty until the release key is generated: that is the migration mode, and
-        // the build must still work. A real release passes PLINTH_UPDATE_MANIFEST_KEYS at build time.
-        if std::env::var_os("PLINTH_UPDATE_MANIFEST_KEYS").is_none() {
-            assert!(manifest_keys().is_empty());
-        }
+    fn the_embedded_manifest_keys_require_signed_updates() {
+        use plinth_core::appupdate::trust::TrustMode;
+
+        // Both the checked-in configuration and release overrides must enforce signatures.
+        let trust = update_trust();
+        assert!(!trust.keys.is_empty());
+        assert!(matches!(trust.mode, TrustMode::Required));
+    }
+
+    #[test]
+    fn manifest_key_parser_handles_empty_single_multiple_and_invalid_inputs() {
+        assert!(manifest_keys_from("").is_empty());
         let k = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
         assert_eq!(manifest_keys_from(k).len(), 1);
         assert_eq!(manifest_keys_from(&format!("{k}, {k}")).len(), 2);

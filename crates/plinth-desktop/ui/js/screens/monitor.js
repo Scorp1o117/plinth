@@ -47,7 +47,7 @@ export function render() {
   if (!['live', 'api', 'bench', 'logs'].includes(M.tab)) M.tab = 'live';
   el().innerHTML = `
   <div class="page-head">
-    <div><p class="t-eyebrow">${t('monitor.eyebrow')}</p><h1 class="t-display" id="h-monitor" tabindex="-1">${t('common.monitor')}</h1></div>
+    <div><h1 class="t-display" id="h-monitor" tabindex="-1">${t('common.monitor')}</h1></div>
     <div class="chips" id="m-chips"></div>
   </div>
   ${tabBar('monitor')}
@@ -173,7 +173,25 @@ function buildLive() {
   </section>`;
   $('#m-live').innerHTML = `
   <div id="m-empty"></div>
-  <div class="grid g-3 mon-top" id="m-top">
+  <div class="mon-top" id="m-top">
+    <div class="performance-strip">
+      ${[['dc','monitor.generation','decode'], ['tt','monitor.time_to_first_token','ttft']].map(([id, key, term]) => `<section class="card">
+        <h2 class="t-item">${t(key)} ${hint(term, '?')}${id === 'dc' ? '<span id="ms-live"></span>' : ''}</h2>
+        <strong class="t-num tabular" id="ms-${id}">—</strong><p class="t-meta" id="ms-${id}-a"></p><div id="trend-${id}"></div>
+      </section>`).join('')}
+      <section class="card"><h2 class="t-item" id="mh-ctx">${t('monitor.context_used')} ${hint('ctxuse', '?')}</h2>
+        <strong class="t-num tabular" id="mx-v">—</strong><p class="t-meta" id="mx-n"></p><div id="trend-ctx"></div>
+      </section>
+      <section class="card"><h2 class="t-item">${t('monitor.vram_used')}</h2><strong class="t-num tabular" id="vram-now">—</strong>
+        ${sparkHtml(t('monitor.vram_used')).replace('class="spark"', 'class="spark" id="trend-vram"')}</section>
+    </div>
+    <div class="monitor-main">
+    <section class="card" aria-labelledby="mh-speed">
+      <header><h2 class="t-card" id="mh-speed">${t('monitor.speed')}</h2><span class="chip">${ico('gauge', true)}tok/s</span></header>
+      <p class="t-meta" id="ms-cap"></p><div id="ms-chart"></div><p class="t-meta mon-slot" id="ms-note"></p>
+      <p class="t-meta">${t('monitor.prefill')} ${hint('prefill', '?')} <b id="ms-pf">—</b> <span id="ms-pf-a"></span></p>
+      <div id="m-bench" class="mon-bench"></div>
+    </section>
     <section class="card" aria-labelledby="mh-state">
       <header><h2 class="t-card" id="mh-state">${t('common.models')}</h2><span id="m-pill"></span></header>
       <p class="t-item" id="m-name">—</p>
@@ -189,23 +207,8 @@ function buildLive() {
         <div><dt class="t-meta">${t('common.requests_handled')}</dt><dd><b id="mm-req">—</b><span class="t-meta" id="mm-port"></span></dd></div>
       </dl>
     </section>
-    <section class="card" aria-labelledby="mh-speed">
-      <header><h2 class="t-card" id="mh-speed">${t('monitor.speed')}</h2><span class="chip">${ico('gauge', true)}tok/s</span></header>
-      <dl class="mon-speed tabular">
-        <div><dt class="t-meta">${t('monitor.prefill')} ${hint('prefill', '?')}</dt><dd><b id="ms-pf">—</b><span class="t-meta" id="ms-pf-a"></span></dd></div>
-        <div><dt class="t-meta">${t('monitor.generation')} ${hint('decode', '?')}<span id="ms-live"></span></dt><dd><b id="ms-dc">—</b><span class="t-meta" id="ms-dc-a"></span></dd></div>
-        <div><dt class="t-meta">${t('monitor.time_to_first_token')} ${hint('ttft', '?')}</dt><dd><b id="ms-tt">—</b><span class="t-meta" id="ms-tt-a"></span></dd></div>
-      </dl>
-      <div id="m-bench" class="mon-bench"></div>
-      <div class="pin-end mini-chart"><p class="t-meta" id="ms-cap"></p><div id="ms-chart"></div><p class="t-meta mon-slot" id="ms-note"></p></div>
-    </section>
-    <section class="card" aria-labelledby="mh-ctx">
-      <header><h2 class="t-card" id="mh-ctx">${t('monitor.context_used')}</h2><span class="chip">${ico('cache', true)}token</span></header>
-      <p class="t-num mon-num tabular" id="mx-v">—</p>
-      <div class="bar" id="mx-bar" data-p="0" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('monitor.context_used')}"><i></i></div>
-      <p class="t-meta" id="mx-n"></p>
-      <div class="pin-end mini-chart"><p class="t-meta" id="mx-cap"></p><div id="mx-chart"></div><p class="t-meta">${hint('ctxuse')}</p></div>
-    </section>
+    </div>
+    <section class="card mini-chart"><h2 class="t-item">${t('monitor.context_used')}</h2><p class="t-meta" id="mx-cap"></p><div id="mx-chart"></div></section>
   </div>
   <div class="grid g-3" id="m-cards">${CARDS.map((c) => spark(...c)).join('')}
     <section class="card mon-card" aria-labelledby="mh-eng">
@@ -292,14 +295,13 @@ function paint() {
   if (m?.ctx_used != null && m?.ctx_max) {
     const p = Math.min(1, m.ctx_used / m.ctx_max);
     set('mx-v', `${fmtNum(m.ctx_used)} / ${fmtNum(m.ctx_max)}`);
-    const bar = $('#mx-bar'); setVar(bar, '--p', p.toFixed(3)); bar.setAttribute('aria-valuenow', String(Math.round(p * 100)));
     set('mx-n', `${th('monitor.used', { p: raw((p * 100).toFixed(p < 0.1 ? 1 : 0)) })}${m.ctx_source === 'slots' ? t('monitor.from_the_engines_current_chat') : t('monitor.from_the_latest_request')}`);
   } else {
-    set('mx-v', '—'); setVar($('#mx-bar'), '--p', 0);
+    set('mx-v', '—');
     set('mx-n', st === 'idle' || st === 'loading' ? t('monitor.shown_once_the_model_is') : t('monitor.the_engine_hasnt_reported_yet'));
   }
 
-  // the last 20 requests, drawn small: the decode speed of each, and the context each one used
+  // Request charts use recorded counts only.
   const nth = (i, n) => (i === n - 1 ? t('common.latest') : th('monitor.ago_2', { i: raw(n - 1 - i) }));
   const noReq = (line) => `<p class="t-item">${t('monitor.no_requests_recorded_yet')}</p><p class="t-meta">${line}</p>`;
   const withSpeed = recent.filter((r) => r.decode_tps != null);
@@ -307,11 +309,26 @@ function paint() {
   setChart('ms-chart', withSpeed.length
     ? lineHtml(withSpeed.map((r, i) => ({ v: r.decode_tps, label: nth(i, withSpeed.length), tip: `${r.decode_tps.toFixed(1)} tok/s` })), { label: t('monitor.generation_speed_of_the_last_2', { withSpeed: withSpeed.length }), xLabels: [th('monitor.ago_3', { withSpeed: raw(withSpeed.length - 1) }), t('common.latest')] })
     : noReq(t('monitor.ask_it_something_and_the')));
-  const used = recent.filter((r) => (r.prompt_tokens || 0) + (r.completion_tokens || 0) > 0);
+  const used = recent.filter(r => Number.isFinite(r.prompt_tokens) && Number.isFinite(r.completion_tokens));
   setHtml('mx-cap', used.length ? t('monitor.context_used_by_the_last', { used: used.length }) : '');
   setChart('mx-chart', used.length
-    ? barsHtml(used.map((r, i) => { const n = (r.prompt_tokens || 0) + (r.completion_tokens || 0); return { label: nth(i, used.length), parts: [['ok', n, t('monitor.tokens_input_output', { n: fmtNum(n), prompt_tokens: fmtNum(r.prompt_tokens || 0), completion_tokens: fmtNum(r.completion_tokens || 0) })]] }; }), { label: t('monitor.context_used_by_the_last_2', { used: used.length }), xLabels: [th('monitor.ago_4', { used: raw(used.length - 1) }), t('common.latest')] })
+    ? lineHtml(used.map((r, i) => { const n = (r.prompt_tokens || 0) + (r.completion_tokens || 0); return { label: nth(i, used.length), v: n, tip: t('monitor.tokens_input_output', { n: fmtNum(n), prompt_tokens: fmtNum(r.prompt_tokens || 0), completion_tokens: fmtNum(r.completion_tokens || 0) }) }; }), { label: t('monitor.context_used_by_the_last_2', { used: used.length }), xLabels: [th('monitor.ago_4', { used: raw(used.length - 1) }), t('common.latest')] })
     : noReq(t('monitor.ask_it_something_and_the_2')));
+
+  // Request samples are evenly spaced by turn. Hardware observations use the sampling clock.
+  for (const [key, values, label] of [
+    ['dc', recent.map(r => r.decode_tps), t('monitor.generation')],
+    ['tt', recent.map(r => r.ttft_ms), t('monitor.time_to_first_token')],
+    ['ctx', recent.map(r => r.prompt_tokens == null || r.completion_tokens == null ? null : r.prompt_tokens + r.completion_tokens), t('monitor.context_used')],
+  ]) {
+    const host = $('#trend-' + key);
+    const populated = values.filter(Number.isFinite).length > 1;
+    if (!populated) { host.replaceChildren(); continue; }
+    if (!host.firstElementChild) host.innerHTML = sparkHtml(label);
+    sparkUpdate(host.firstElementChild, values.map((_, n) => n + 1), values, { windowMs: values.length - 1 });
+  }
+  set('vram-now', g?.vram_used_mib != null ? `${gib(g.vram_used_mib)} GB` : '—');
+  sparkUpdate($('#trend-vram'), series.ts, series.vram, { max: g?.vram_total_mib || null });
 
   // resources
   const ts = series.ts;

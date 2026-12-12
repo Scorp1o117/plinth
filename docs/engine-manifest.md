@@ -116,7 +116,10 @@ A key made by the `minisign` command line works as well — `minisign -S -s engi
 writes the same format. `extras/` is not needed: the manifest is one small file.
 
 Publish both files as release assets under the `engine-manifest` tag (replacing the previous ones, with a higher
-`sequence`). Every mirror that proxies `github.com` carries them.
+`sequence`). **Always mark that release as a pre-release.** It carries no `latest.json`, and if GitHub selects it as
+`/releases/latest` the app's GitHub update source (`releases/latest/download/latest.json`) 404s and existing clients
+lose that source; a pre-release keeps the newest app release as Latest while direct tag URLs and mirrors still work.
+Every mirror that proxies `github.com` carries them.
 
 ### The published document (sequence 1)
 

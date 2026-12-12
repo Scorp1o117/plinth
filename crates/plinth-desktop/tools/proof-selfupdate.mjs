@@ -245,7 +245,9 @@ if (phase === 'baseline' || phase === 'update' || phase === 'after') {
       const filesBefore = { 'settings.json': fileKeys('settings.json'), 'desktop-ui.json': fileKeys('desktop-ui.json') };
       stopWatch = watchLogs(inv, logsSeen);
       await captureEvents(page, logsSeen);
-      await toRoute(page, '#/help', '#about-card');
+      await toRoute(page, '#/settings', '#settings-project');
+      await page.click('.preferences-nav [data-group=project]');
+      await page.waitForSelector('#about-card');
       await shotEl(page, '#about-card > header', `${MODE}-rc4-about`);
       await toRoute(page, '#/settings', '#sec-update');
       const t0 = Date.now();
@@ -335,7 +337,9 @@ if (phase === 'baseline' || phase === 'update' || phase === 'after') {
       out('update lines in the log of the new process:');
       for (const l of lg) out('  log: ' + l);
       out(`pending files after the update: bin ${existsSync(path.join(dataDir, 'updates', 'pending.bin'))}, json ${existsSync(path.join(dataDir, 'updates', 'pending.json'))}`);
-      await toRoute(page, '#/help', '#about-card');
+      await toRoute(page, '#/settings', '#settings-project');
+      await page.click('.preferences-nav [data-group=project]');
+      await page.waitForSelector('#about-card');
       await shotEl(page, '#about-card > header', `${MODE}-rc5-about`);
       await toRoute(page, '#/settings', '#sec-update');
       await shotEl(page, '#sec-update', `${MODE}-rc5-updates-card`);

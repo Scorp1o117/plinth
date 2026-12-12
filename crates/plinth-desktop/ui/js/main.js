@@ -12,6 +12,7 @@ import * as prepare from './screens/prepare.js';
 import * as downloads from './screens/downloads.js';
 import * as chat from './screens/chat.js';
 import * as tuning from './screens/tuning.js';
+import * as params from './screens/params.js';
 import * as assets from './screens/assets.js';
 import * as help from './screens/help.js';
 import * as monitor from './screens/monitor.js';
@@ -28,7 +29,7 @@ import { badgeView } from './updatebadge.js';
 import { downloadEntryView } from './downloadbadge.js';
 
 // Panels, by name. Which view and tab shows which panel is in js/routes.js.
-const SCREENS = { workspace, instances, models, engines, prepare, downloads, chat, tuning, assets, monitor, settings, feedback, help };
+const SCREENS = { workspace, instances, models, engines, prepare, downloads, chat, tuning, params, assets, monitor, settings, feedback, help };
 const q = new URLSearchParams(location.search);
 export const STILL = q.has('still');
 let current = null; // the panel on screen (see js/routes.js): a screen module's name
@@ -57,7 +58,12 @@ async function route(first) {
   let r = parse(location.hash);
   // An address from before the merge (#/tuning, #/assets, #/logs, #/feedback): show the new address instead of adding a history entry.
   if (r.moved) history.replaceState(null, '', hashOf(r));
-  const name = r.panel;
+  // Before download there is no library id for a launch file. Keep the selection's preset editor reachable.
+  const name = r.view === 'prepare' && r.tab === 'config' && S.current?.file && !params.currentId() ? 'tuning' : r.panel;
+  if (name === 'params' || name === 'tuning') {
+    const other = name === 'params' ? 'tuning' : 'params';
+    $(`[data-view="${other}"]`).replaceChildren();
+  }
   const sameView = currentView === r.view;
   const from = RAIL.findIndex((x) => x.id === currentView), to = RAIL.findIndex((x) => x.id === r.view);
   current = name; currentView = r.view;
@@ -71,6 +77,7 @@ async function route(first) {
   await SCREENS[name].render();
   if (current !== name) return; // another route() took over while this panel was loading
   syncSegs($(`[data-view="${name}"]`));
+  onboarding.routed();
   // Moving to another tab of the same view keeps focus on the tab strip; moving to another view puts it on the page title.
   if (!first) {
     const tabFocus = sameView && r.tab ? $(`#vt-${r.view}-${r.tab}`, $(`[data-view="${name}"]`)) : null;
@@ -96,14 +103,17 @@ function liveText() {
 function renderStatus() {
   const i = S.instance;
   const dot = { running: 'running', starting: 'starting', stopping: 'stopping', error: 'error' }[i.state] || 'stopped';
-  const run = S.run && !S.run.finished && !S.run.error && !S.run.cancelled;
   const txt = i.state === 'running' ? t('app.running', { name: i.name, port: i.port })
     : i.state === 'starting' ? t('app.starting', { name: i.name })
     : i.state === 'stopping' ? t('common.stopping')
     : i.state === 'error' ? t('app.failed_to_start', { name: i.name })
     : t('common.no_model_is_running');
   $('#status-dot').dataset.s = dot;
-  $('#status-text').textContent = `${S.gateway?.listening ? t('app.service_connected') : t('app.service_not_connected')} · ${txt}${run ? t('app.preparing') : ''}`;
+  const gateway = !S.gateway ? t('shell.connecting') : S.gateway.listening ? t('app.service_connected') : t('app.service_not_connected');
+  const status = `${gateway} · ${txt}`;
+  const label = $('#status-text');
+  if (label.textContent !== status) label.textContent = status;
+  $('#status-pill').title = [status, i.file, t('shell.open_monitor')].filter(Boolean).join(' · ');
   // While a model is generating, the pill also carries the live numbers and links to the monitor page.
   const live = liveText();
   const lv = $('#status-live');
@@ -272,14 +282,14 @@ document.addEventListener('keydown', (e) => { for (const s of Object.values(SCRE
 // A dialog opened with showModal() closes on backdrop click; Esc (cancel) goes the same way, on the entry path.
 document.addEventListener('close', (e) => { if (e.target?.id === 'dlg-update') $('#update-badge')?.setAttribute('aria-expanded', 'false'); }, true);
 document.addEventListener('click', (e) => { if (e.target instanceof HTMLDialogElement && e.target.id !== 'onb') closeDlg(e.target); });
-document.addEventListener('cancel', (e) => { if (e.target instanceof HTMLDialogElement) { e.preventDefault(); closeDlg(e.target); } }, true);
+document.addEventListener('cancel', (e) => { if (e.target instanceof HTMLDialogElement && e.target.id !== 'onb') { e.preventDefault(); closeDlg(e.target); } }, true);
 // Escape always closes what is open (issue #78): the native `cancel` above is the first line, but a synthetic or
 // swallowed one must not leave a modal dialog — and its dim backdrop — up with nothing to close it. The onboarding
 // dialog is excluded here too: its own step handling owns Escape (it saves where you stopped).
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   const d = document.querySelector('dialog[open]:not(#onb)');
-  if (d) closeDlg(d);
+  if (d) { e.preventDefault(); closeDlg(d); }
 }, true);
 
 /* ---------- language ---------- */
@@ -340,7 +350,7 @@ async function boot() {
   renderStatus();
   window.addEventListener('hashchange', () => route(false));
   route(true);
-  if (!S.settings.onboarding?.done && !S.settings.onboarding?.skipped && !q.has('noonb')) onboarding.open(S.settings.onboarding?.step || 0);
+  if (!q.has('noonb') && !q.has('onb')) onboarding.startFresh();
   const od = q.get('onb'); if (od !== null) onboarding.open(+od, true);
   if (q.has('dev')) window.__plinth = { S, go, onboarding, api };
 }
