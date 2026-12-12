@@ -78,7 +78,7 @@ const emit = (p) => listeners['chat://delta'](p);
 
 // --- load the real modules from a temp copy (relative imports intact) ---------------------------
 const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-chat-'));
-for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'attachments.js']) {
+for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'chat-context.js', 'attachments.js']) {
   writeFileSync(path.join(dir, f), readFileSync(path.join(js, f), 'utf8'));
 }
 cpSync(path.join(js, 'screens'), path.join(dir, 'screens'), { recursive: true });
@@ -238,4 +238,46 @@ test('each reply owns usage including early thinking, independent of later turns
   assert.match(second, /≈ 7 token/);
   assert.doesNotMatch(second, /81 token|999 token/);
   assert.doesNotMatch(chat.replyHtml({ role: 'assistant', content: 'old', done: true }), /0 token/);
+});
+
+test('summary events are isolated, cancellation and a late result cannot change a new chat', async () => {
+  reset();
+  S.instance.ctx = 1536;
+  const original = S.chat.messages = ['old', 'answer', 'recent', 'reply'].map((content, i) => ({
+    role: i % 2 ? 'assistant' : 'user', done: true, content,
+  }));
+  original.at(-1).stats = { total_tokens: 1528 };
+  const pendingFiles = S.chat.attachments = [{ name: 'draft.txt', text: 'x'.repeat(2000) }];
+  const before = calls.length;
+  await chat.summarize();
+  assert.equal(S.chat.attachments, pendingFiles);
+  assert.equal(S.chat.messages, original);
+  assert.equal(calls.length, before);
+  S.chat.attachments = [];
+  chatBehavior = () => {
+    emit({id: 'summary-1', delta: 'partial'});
+    emit({id: 'summary-1', error: {code:'chat_failed'}, done:true});
+    return 'summary-1';
+  };
+  await chat.summarize();
+  assert.equal(S.chat.messages, original);
+  assert.equal(S.chat.summaryError, 'chat.compact_fail');
+  assert.equal(S.chat.messages.at(-1).stats.total_tokens, 1528);
+  chatBehavior = () => 'cancelled-summary';
+  const stopped = chat.summarize();
+  chat.stopChat();
+  await stopped;
+  assert.equal(S.chat.messages, original);
+  assert.equal(original.at(-1).stats.total_tokens, 1528);
+  assert.equal(original.at(-1).beforeCompaction, undefined);
+  let resolve;
+  chatBehavior = () => new Promise(r => { resolve = r; });
+  const pending = chat.summarize();
+  clearChat();
+  resolve('summary-2');
+  emit({id: 'summary-2', delta:'stale', done:true});
+  await pending;
+  assert.deepEqual(S.chat.messages, []);
+  assert.equal(original.at(-1).content, 'reply');
+  assert.ok(calls.some(([name, req]) => name === 'chat_cancel' && req.id === 'summary-2'));
 });

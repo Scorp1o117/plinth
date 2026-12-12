@@ -117,6 +117,7 @@ enum CommitFor {
     /// An external stop of a UI-started model: the Idle event must name the displayed engine, and that engine must
     /// no longer be published. The watch alone handles the end of a monitor-owned model.
     UiStopped { instance: String },
+    Context { instance: String, limit: u32 },
     /// A transition the metrics events alone decide: the page must still be the instance it was decided from, and the
     /// event must name that instance (I2).
     From { state: &'static str, origin: &'static str, instance: String },
@@ -128,6 +129,14 @@ fn commit_if(page: &std::sync::Mutex<Instance>, published: &tokio::sync::watch::
     let mut g = page.lock().unwrap();
     let now = published.borrow();
     let ok = match &for_ {
+        CommitFor::Context { instance, limit } => {
+            if g.state != "running" || g.instance_id != *instance || instance.is_empty()
+                || now.run.as_ref().is_none_or(|r| r.instance != *instance) {
+                return false;
+            }
+            g.ctx = *limit;
+            return true;
+        }
         CommitFor::Takeover { generation, instance } => now.run.as_ref().is_some_and(|r| r.generation == *generation && r.instance == *instance && may_take_over(&g, r)),
         CommitFor::End { generation } => {
             g.state == "running" && matches!(g.owner, Owner::Monitor { generation: g_gen } if g_gen == *generation) && now.run.as_ref().is_none_or(|r| r.generation != *generation)
@@ -324,6 +333,11 @@ async fn instance_sync(w: &impl PublishedWorld, st: &metrics::ModelStatus) {
                 w.emit();
             }
         }
+        (ModelState::Ready | ModelState::Generating, "running", _) if id == page.instance_id && st.ctx_max.is_some_and(|n| n > 0 && n != page.ctx) => {
+            if w.commit(CommitFor::Context { instance: id, limit: st.ctx_max.unwrap() }, page) {
+                w.emit();
+            }
+        }
         (ModelState::Ready | ModelState::Generating, _, _) => {
             if let Some(run) = p.run {
                 take_over(w, &run, st).await;
@@ -365,7 +379,7 @@ fn instance_from_parts(info: &RunInfo, repo: String, file: String, name: String,
         port,
         pid,
         ram_mb,
-        ctx: info.options.context.or(ctx_max).unwrap_or(0),
+        ctx: ctx_max.or(info.options.context).unwrap_or(0),
         started_ms: now_ms(),
         alias: info.alias.clone(),
         origin: if auto { "auto" } else { "manual" },
@@ -797,7 +811,7 @@ mod tests {
         assert_eq!(i.state, "running");
         assert_eq!(i.origin, "auto");
         assert_eq!(i.message.as_ref().map(|m| m.code), Some(Code::InstAutoRunning));
-        assert_eq!(i.ctx, 4096);
+        assert_eq!(i.ctx, 8192);
     }
 
     #[test]

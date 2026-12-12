@@ -106,7 +106,7 @@ export const api = {
   instancesRestart: (alias) => call('instances_restart', { alias }),
   // What the composer may attach (issue #239): whether the running model can see, from the same facts the library card shows.
   chatCapabilities: () => call('chat_capabilities'),
-  chat: (messages) => call('chat_send', { messages }),
+  chat: (messages, summary_tokens) => call('chat_send', { messages, summary_tokens }),
   chatCancel: (id) => call('chat_cancel', { id }),
   // updates, housekeeping, feedback
   updateStatus: () => call('update_status'),

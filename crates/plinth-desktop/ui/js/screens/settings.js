@@ -365,6 +365,8 @@ function remoteBlock() {
   const more = other.length ? `<details class="remote-more"><summary class="t-meta">${t('settings.addresses_on_other_adapters_usually', { other: other.length })}</summary><ul class="items">${other.map((a) => li(a, `http://${a.ip}:${r.port}/v1`)).join('')}</ul></details>` : '';
   // 0.1.7: the gateway's own page, reachable from the same addresses (no key needed in no-key mode).
   const adminUrl = r.admin_url || r.admin_urls?.[0] || `http://127.0.0.1:${r.port}/admin`;
+  const chatRows = r.live_remote === false ? '' : (r.urls || []).map(url =>
+    li({ adapter: t('settings.chat_address') }, url.replace(/\/v1\/?$/, '/chat'))).join('');
   const adminRow = `<li>${ico('api', true)}<span class="grow"><span class="t-meta">${t('settings.admin_page')} ${hint('lan', '?')}</span><code class="mono">${esc(adminUrl)}</code></span><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(adminUrl)}">${ico('copy', true)}<span>${t('common.copy')}</span></button></li>`;
   const clients = Array.isArray(r.clients) ? r.clients : [];
   const clientList = clients.length
@@ -388,6 +390,7 @@ function remoteBlock() {
     ${busy === 'remote' ? `<p class="t-meta loading-row">${ico('loader').replace('class="icon', 'class="icon spin')}${t('settings.reopening_the_unified_api')}</p>` : ''}
     ${keySwitch}
     <div class="field"><span class="lbl">${t('settings.address_for_other_devices')} ${hint('lan', '?')}<button class="btn btn-ghost sm" data-action="remote-refresh">${ico('refresh', true)}${t('common.refresh')}</button></span>${urls}${more}
+      <ul class="items remote-urls" aria-label="${ta('settings.chat_address')}">${chatRows}</ul>
       <ul class="items remote-urls" aria-label="${ta('settings.admin_page')}">${adminRow}</ul>
       <span class="hint">${r.bound ? `${t('settings.plinth_is_listening_on')} <span class="mono">${esc(r.bound)}</span>${t('common.text')}` : ''}${keyOn ? `${t('settings.if_you_use_it_on')} <span class="mono">${esc(r.loopback_url)}</span>${t('settings.and_include_the_key_too')}` : t('settings.admin_page_hint')}</span></div>
     ${keyOn ? keyRow('access', t('settings.access_key'), 'accesskey', true) + (T.customAccess ? customKeyEditor() : '') : ''}
