@@ -387,6 +387,9 @@ async function boot() {
     });
   }, true);
   subscribe((what) => {
+    // The guide's own save lands with no other store event (js/onboarding.js). Only the Help page shows that progress,
+    // and it patches the one button that depends on it: no status, no guide and no other screen is touched.
+    if (what === 'guide') { if (current === 'help') SCREENS.help.update?.(what); return; }
     // Live samples come once a second: touch only the text that changed, never rebuild a screen.
     if (what === 'sample' || what === 'mstate' || what === 'mrequest') {
       renderStatus();

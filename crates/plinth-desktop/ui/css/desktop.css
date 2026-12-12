@@ -846,3 +846,6 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   font: var(--type-display-title);
   color: var(--color-secondary);
 }
+
+/* The guide resume slot is patched in place (js/screens/help.js): keep its button the row's own flex or grid item. */
+.help-tour [data-role="help-resume"] { display: contents; }

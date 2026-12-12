@@ -1,7 +1,7 @@
 // The welcome dialog keeps the original network consent and migration notice.
 // After a choice, a non-modal guide shares the existing screens and their controls.
 import { $, esc, ico, toast, go } from './util.js';
-import { S } from './store.js';
+import { S, notify } from './store.js';
 import { api } from './api.js';
 import { parse } from './routes.js';
 import { autoOpen, nextStep, pageStep, replied, resumeStep, steps, topicStep, transferStep } from './tutorial.js';
@@ -97,6 +97,9 @@ function save(patch) {
   pending = pending.then(async () => {
     const seen = patch.done && S.settings.migration && !S.settings.migration.seen;
     S.settings = await api.setSettings({ onboarding: patch, ...(seen ? { migration: { seen: true } } : {}) });
+    // The guide moved under whatever page is on screen, and this save is the only thing that announces it: no other
+    // store event follows. main.js hands 'guide' to the Help page's resume button alone and redraws nothing else.
+    notify('guide');
   }).catch((e) => toast(e.message, 'error'));
 }
 

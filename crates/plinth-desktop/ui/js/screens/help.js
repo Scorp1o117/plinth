@@ -10,6 +10,11 @@ const H = { q: '', open: new Set() };
 
 const match = (x) => { const q = H.q.toLowerCase(); return !q || [x.name, x.short, x.long, x.id].some((s) => s.toLowerCase().includes(q)); };
 
+// The guide's progress lives in the settings, so it can change while this page is on screen: "Later", a reset from
+// the backend, or a save that lands after the page was drawn. Only this one button depends on it.
+const resumeWanted = () => { const o = S.settings.onboarding; return !o?.done && !!(o?.skipped || o?.step || o?.guide); };
+const resumeBtn = () => `<button class="btn btn-primary" data-action="resume-onboarding">${t('guide.resume')}</button>`;
+
 export function render() {
   const terms = TERMS.filter(match);
   el().innerHTML = `
@@ -21,7 +26,7 @@ export function render() {
   <div class="help-layout">
   <section class="card help-tour" aria-labelledby="h-tour">
     <div class="hl-row"><span class="thumb th-sage">${ico('start')}</span><div class="grow"><h2 class="t-card" id="h-tour">${t('help.tutorial')}</h2><p class="t-meta">${t('guide.intro')}</p></div>
-      ${!S.settings.onboarding?.done && (S.settings.onboarding?.skipped || S.settings.onboarding?.step || S.settings.onboarding?.guide) ? `<button class="btn btn-primary" data-action="resume-onboarding">${t('guide.resume')}</button>` : ''}
+      <span data-role="help-resume" data-on="${resumeWanted() ? '1' : ''}">${resumeWanted() ? resumeBtn() : ''}</span>
       <button class="btn btn-outline" data-action="open-onboarding">${t('help.replay_the_tutorial')}</button>
     </div>
     <div class="guide-topics">${Object.entries(topics).map(([id, icon]) => `<button class="btn btn-ghost sm" data-action="guide-topic" data-topic="${id}">${ico(icon, true)}${t('guide.topic.' + id)}</button>`).join('')}</div>
@@ -44,4 +49,17 @@ export const actions = {
     b.nextElementSibling.classList.toggle('open', open);
   },
 };
+/** The guide can move under this page, so the resume button is refreshed on store events (main.js no longer repaints a
+ *  screen that has no `update`). Only that slot is touched: the search field, the open rows and the scroll stay. */
+export function update() {
+  const slot = el()?.querySelector('[data-role=help-resume]');
+  if (!slot) return;
+  const on = resumeWanted() ? '1' : '';
+  if (slot.dataset.on === on) return; // nothing changed: leave the button, and the focus on it, alone
+  const had = !!document.activeElement && slot.contains(document.activeElement);
+  slot.dataset.on = on;
+  slot.innerHTML = on ? resumeBtn() : '';
+  if (had && !on) el().querySelector('[data-action=open-onboarding]')?.focus({ preventScroll: true });
+}
+
 export function onInput(e) { if (e.target.id === 'help-q') { H.q = e.target.value.trim(); const pos = e.target.selectionStart; render(); const i = $('#help-q'); i.focus(); i.setSelectionRange(pos, pos); } }
