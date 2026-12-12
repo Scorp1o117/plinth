@@ -49,7 +49,16 @@ const snapshot = () => JSON.stringify([T.preset, T.vals]);
 const dirty = () => snapshot() !== T.saved;
 // The model the engine is holding right now (running, starting or stopping), or null. `liveState` is the guard that
 // keeps the bar and the start action from offering a second start for a model that already has one.
-const instOf = () => (S.instance && S.instance.repo === T.repo && S.instance.file === T.file ? S.instance : null);
+function instOf() {
+  const i = S.instance;
+  if (!i || i.repo !== T.repo || i.file !== T.file) return null;
+  // A pinned filename can occur at more than one commit. A legacy instance may lack a revision.
+  const row = rowFor(T.id);
+  if (!row) return null;
+  if (i.revision) return i.revision === row.revision ? i : null;
+  const ambiguous = S.library.some(l => l !== row.lib && l.repo === i.repo && (l.files || []).some(f => f.name === i.file));
+  return ambiguous ? null : i;
+}
 const liveState = () => { const i = instOf(); return !!i && ['running', 'starting', 'stopping'].includes(i.state); };
 /** The model the engine is holding that is NOT this one, or null. Starting this model would stop it, so this page
  *  offers no start at all while one of these is there (the stop is the person's own move on 运行管理). */
@@ -253,7 +262,8 @@ async function load() {
   T.fingerprint = r?.fingerprint || null;
   T.path = r?.path || T.problem?.path || '';
   const fileEngine = T.file_?.engine;
-  const inst = S.instance?.state === 'running' && S.instance?.repo === T.repo && S.instance?.file === T.file ? S.instance.engine : '';
+  const active = instOf();
+  const inst = active?.state === 'running' ? active.engine : '';
   const rowEngine = S.cards.get(T.repo)?.engines?.[0] || S.current?.engine || 'llama_cpp';
   T.engine = fileEngine || (S.current?.repo === T.repo ? S.current.engine : '') || inst || rowEngine;
   T.preset = T.file_?.preset || 'balanced';

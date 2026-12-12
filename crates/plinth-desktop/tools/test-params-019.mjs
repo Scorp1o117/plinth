@@ -734,3 +734,14 @@ test('a non-reserved raw option may still win over its matching control', async 
   assert.equal(writes[0].file.tuning?.threads, undefined);
   assert.deepEqual(writes[0].file.extra_args, ['--threads', '8']);
 });
+
+test('same filename at a different commit is not the running model', async () => {
+  await openAt(ID_Q8B, { rows: [ROW_PIN, ROW_PIN2], current: { repo: REPO, file: Q8, engine: 'llama_cpp', revision: PIN2 },
+    instance: { ...RUNNING, repo: REPO, file: Q8, revision: PIN } });
+  has('id="params-other-running"', 'the running file is at a different commit');
+  await openAt(ID_Q8, { rows: [ROW_PIN, ROW_PIN2], instance: { ...RUNNING, repo: REPO, file: Q8, revision: PIN } });
+  assert.ok(!html().includes('id="params-other-running"'), 'the actual running commit still matches');
+  await openAt(ID_Q8B, { rows: [ROW_PIN, ROW_PIN2], instance: { ...RUNNING, repo: REPO, file: Q8 } });
+  has('id="params-other-running"', 'an older instance cannot identify either commit from the filename');
+  assert.equal(cmds('instance_stop') + cmds('instance_switch') + cmds('instance_start'), 0);
+});
