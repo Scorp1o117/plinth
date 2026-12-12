@@ -26,6 +26,8 @@ use std::{
 };
 use tauri::{AppHandle, Emitter};
 
+pub(super) mod last_good;
+
 /// Folders where an existing llama.cpp build may already live (read-only scan; a build found there is hardlinked, never moved).
 pub fn scan_dirs(app: &App, include_saved: bool) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = vec![];
@@ -435,9 +437,18 @@ fn arg_after(args: &[String], flag: &str) -> Option<String> {
 /// approval holds the start to the content recorded by a specialist engine's prepare plan.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>) -> Result<(), UiErr> {
+    start_resolved(app, handle, repo, file, engine, preset, profile, approved, revision, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, switching: bool) -> Result<(), UiErr> {
     let fail_with = |u: UiErr, offer: Option<FallbackOffer>| -> UiErr {
         app.log(handle, "error", "engines", format!("Start failed: {}", u.english()));
         super::notify::send_coded(app, handle, "error", "model_failed", &u.coded);
+        // During switch validation the old resident still owns the status and port.
+        if switching && app.instance.lock().unwrap().state == "running" {
+            return u;
+        }
         let c = u.coded.clone();
         set_instance(app, handle, |i| {
             i.state = "error";
@@ -479,9 +490,10 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     };
     let eng_label = q4.map(qeng::label).unwrap_or("llama.cpp");
     let eng_id = q4.map(|i| i.as_str()).unwrap_or("llama_cpp");
-    set_instance(app, handle, |i| {
+    let show_starting = || set_instance(app, handle, |i| {
         *i = Instance { state: "starting", repo: repo.into(), revision: super::library::loaded_revision(&root, &path), name: name.clone(), file: file.into(), engine: eng_id.into(), message: Some(Coded::new(Code::InstPreparing)), ..Instance::stopped() };
     });
+    if !switching { show_starting(); }
     let host = ensure_host(app, handle, &root).await.map_err(fail)?;
     let adapter_dyn: Arc<dyn EngineAdapter> = if let Some(id) = q4 {
         let (a2, r2, p2) = (app.clone(), root.clone(), path.clone());
@@ -587,6 +599,15 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     if opts.tuning.drafting == Some(plinth_engines::Drafting::Off) {
         opts.mtp = false;
     }
+    if let Some(id) = model_id.as_deref() {
+        last_good::apply_once(app, &lib, id, adapter_dyn.id(), preset_id, profile_used.as_deref(), &mut opts).map_err(fail)?;
+    }
+    // A stale restore must fail before stopping the running model. Validate the
+    // actual resolved options once, then use that same set for the new start.
+    if switching {
+        stop_instance(app, handle).await;
+        show_starting();
+    }
     let facts = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.unwrap_or_default();
     // A **measurement**, not an estimate: the free video memory of the whole PC before the start and after it, so the difference is
     // what this start (on any number of cards) took. Which cards it will use, and every figure the plan shows, comes from the
@@ -613,6 +634,9 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
         .await
         .map_err(|e| errors::from_engines(&e))
         .map_err(|u| fail_with(u, offer.clone()))?;
+    if let Some(id) = model_id.as_deref() {
+        last_good::record(app, &lib, id, &rep, &opts);
+    }
     let cmd = rep.spec.command_line();
     app.log(handle, "info", "engines", format!("Command line: {cmd}"));
     for s in &rep.explanation_steps {
@@ -774,8 +798,8 @@ pub async fn switch_instance(
     match switch_action(state) {
         Err(_) => return Err(busy(&name)),
         Ok(SwitchAction::StopThenStart) => {
-            app.log(handle, "info", "engines", format!("Switching models: stopping {name}, then loading {repo} ({file})"));
-            stop_instance(app, handle).await;
+            app.log(handle, "info", "engines", format!("Checking {repo} ({file}) before switching from {name}"));
+            return start_resolved(app, handle, repo, file, engine, preset, profile, None, revision, true).await;
         }
         Ok(SwitchAction::Start) => {}
     }

@@ -452,6 +452,9 @@ pub struct LaunchOptions {
     pub gpu_layers: Option<u32>,
     /// Keep the experts of the first N layers on the CPU (mixture-of-experts models).
     pub n_cpu_moe: Option<u32>,
+    /// Reproduce llama.cpp's --cpu-moe for a one-shot desktop restore.
+    #[serde(skip)]
+    pub cpu_moe_all: bool,
     /// Serve embeddings instead of chat.
     pub embedding: bool,
     /// Pin a specific installed build. Default: the best installed one.

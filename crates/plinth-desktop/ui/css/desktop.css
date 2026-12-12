@@ -75,6 +75,13 @@ button.link:active { transform: scale(var(--motion-press-scale)); transition-dur
    the height here and keep the footer at the bottom edge. */
 dialog { max-height: calc(100vh - var(--space-34)); overflow: auto; overscroll-behavior: contain; }
 dialog.wide { width: min(720px, calc(100vw - var(--space-34))); }
+#dlg-last-good .in { grid-template-columns: minmax(0, 1fr); }
+#dlg-last-good .choices { display: grid; grid-template-columns: minmax(0, 1fr) minmax(10rem, 30%); gap: var(--space-12); }
+#dlg-last-good table { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: start; }
+#dlg-last-good th, #dlg-last-good td { padding: var(--space-8); text-align: start; border-bottom: var(--layout-outline-w) solid var(--color-outline); }
+#dlg-last-good th:first-child { width: 42%; }
+#dlg-last-good td:last-child { background: var(--color-badge-sage); }
+@media (max-width: 560px) { #dlg-last-good .choices { grid-template-columns: minmax(0, 1fr); } }
 /* the dialog's own bottom padding moves onto the footer, so the buttons sit exactly where they sat and can stick to the
    bottom edge of the dialog while the rest of the body scrolls behind them */
 dialog .in { overflow-wrap: anywhere; padding-block-end: 0; }

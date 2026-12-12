@@ -389,7 +389,7 @@ fn check_id(id: &str) -> Result<(), ManageError> {
 }
 
 fn is_model_name(path: &str) -> bool {
-    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("basalt"))
+    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("basalt") || e.eq_ignore_ascii_case("strata"))
 }
 
 /// The id a file has in the library: its path below `<library>/models` when it is there, else the id of the model
