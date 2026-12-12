@@ -23,13 +23,23 @@ globalThis.window = {
     event: { listen: (ev, fn) => { listeners.set(ev, fn); return Promise.resolve(noop); } },
   },
 };
+const fakeEl = () => ({
+  className: '', innerHTML: '', children: [],
+  append() {}, remove() {}, setAttribute() {}, closest: () => null,
+  classList: { add() {}, remove() {}, contains: () => false },
+  matches: () => false, hidePopover() {}, showPopover() {}, querySelector: () => null, querySelectorAll: () => [],
+  animate: () => ({ finished: Promise.resolve() }),
+});
+const toasts = fakeEl();
 globalThis.document = {
   hidden: false,
   documentElement: { dataset: {}, style: {} },
   addEventListener: noop,
-  querySelector: () => null,
+  createElement: fakeEl,
+  querySelector: (sel) => (sel === '#toasts' ? toasts : null),
   querySelectorAll: () => [],
 };
+globalThis.getComputedStyle = () => ({ getPropertyValue: () => '' });
 
 const url = (f) => pathToFileURL(path.join(js, f)).href;
 const { S, newRun, resumeRun, wire, subscribe, foldProgress } = await import(url('store.js'));
@@ -275,6 +285,11 @@ test('history opens main even when explicit B is listed first', async () => {
   const repo = 'o/r', file = 'f.gguf', revision = 'b'.repeat(40);
   const main = { repo, id: repo + '@main', files: [{ name: file }] };
   const b = { ...main, id: repo + '@' + revision, revision };
+  // The library the page shows: what the settings card names it, and what `task_active` answered for the same root.
+  S.settings = { library_root: 'D:\\Plinth', library_roots_info: [{ path: 'D:\\Plinth', resolved: 'D:\\Plinth', active: true }] };
+  S.historyRoot = 'D:\\Plinth';
+  S.historyRootResolved = 'D:\\Plinth';
+  S.historyError = false;
   S.library = [b, main];
   S.history = [{ id: 'A', repo, file, smart_source_commit: 'a'.repeat(40) }, { id: 'B', repo, file, revision }];
   for (const [record, expected] of [['A', main], ['B', b]]) {
@@ -294,6 +309,112 @@ test('history opens main even when explicit B is listed first', async () => {
   S.library = [main];
   S.history.push({ ...a, smart_source_commit: 'c'.repeat(40), outcome: 'done', ended_ms: 20 });
   assert.equal(historyModel(a), null);
-  S.settings = { library_root: 'X' };
+  // A row of another library never opens a model of this one, whatever that library is called.
   assert.equal(historyModel({ ...a, library_root: 'Y', ended_ms: 30 }), null);
+});
+
+test('a row opens only when the backend resolved its library to the one on screen', async () => {
+  reset();
+  globalThis.location = { hash: '' };
+  const { historyModel } = await import(url('screens/downloads.js'));
+  const repo = 'o/r', file = 'f.gguf';
+  const main = { repo, id: repo + '@main', files: [{ name: file }] };
+  const row = (over = {}) => ({ id: 'A', repo, file, smart_source_commit: 'a'.repeat(40), outcome: 'done', ended_ms: 10, ...over });
+  S.library = [main];
+  S.history = [row()];
+  S.historyError = false;
+  S.settings = {
+    library_root: 'D:\\real\\Plinth',
+    library_roots_info: [
+      { path: 'D:\\alias\\Plinth', resolved: 'D:\\real\\Plinth', active: true },
+      { path: 'E:\\Other', resolved: 'E:\\Other', active: false },
+    ],
+  };
+  // One library, spelled four ways: what `task_active` answered is the stored spelling, the settings card shows the
+  // resolved one. Both name the same folder, so the row opens.
+  for (const stored of ['D:\\alias\\Plinth', 'D:\\REAL\\PLINTH', 'D:\\alias\\Plinth\\', 'D:/alias/Plinth']) {
+    S.historyRoot = stored;
+    S.historyRootResolved = 'D:\\real\\Plinth';
+    assert.equal(historyModel(row())?.id, main.id, `${stored} is this library`);
+  }
+  // A row that names another library is refused, even though this library holds a model of the same repo and file.
+  S.historyRoot = 'D:\\alias\\Plinth';
+  S.historyRootResolved = 'D:\\real\\Plinth';
+  assert.equal(historyModel(row({ library_root: 'E:\\Other' })), null, 'another library never opens this one');
+  assert.equal(historyModel(row({ library_root: 'e:\\other\\' })), null, 'not by another spelling either');
+  assert.equal(historyModel(row({ library_root: 'F:\\Gone' })), null, 'a library nobody knows is not this one');
+  assert.equal(historyModel(row({ library_root: 'D:\\alias\\Plinth' }))?.id, main.id, 'the row of this library does open');
+  // Switching the library: the rows of the old one stay closed, the new snapshot's rows open.
+  S.settings.library_root = 'E:\\Other';
+  S.settings.library_roots_info[0].active = false;
+  S.settings.library_roots_info[1].active = true;
+  assert.equal(historyModel(row()), null, 'the old library is not the one on screen any more');
+  S.historyRoot = 'E:\\Other';
+  S.historyRootResolved = 'E:\\Other';
+  S.history = [row({ id: 'A' })];
+  assert.equal(historyModel(row())?.id, main.id, 'the row of the library now on screen opens');
+});
+
+test('a row whose history the backend could not read never opens a version', async () => {
+  reset();
+  globalThis.location = { hash: '' };
+  const { actions } = await import(url('screens/downloads.js'));
+  const repo = 'o/r', file = 'f.gguf';
+  const main = { repo, id: repo + '@main', files: [{ name: file }] };
+  const old = { id: 'A', repo, file, smart_source_commit: 'a'.repeat(40), outcome: 'done', ended_ms: Date.now() - 3600e3 };
+  const saved = { ...globalThis.window, localStorage: undefined };
+  const kept = new Map([['plinth.downloads.recent', JSON.stringify([old])]]);
+  globalThis.window.localStorage = {
+    getItem: (k) => (kept.has(k) ? kept.get(k) : null),
+    setItem: (k, v) => kept.set(k, String(v)),
+    removeItem: (k) => kept.delete(k),
+  };
+  try {
+    S.library = [main];
+    S.settings = { library_root: 'D:\\Plinth', library_roots_info: [{ path: 'D:\\Plinth', resolved: 'D:\\Plinth', active: true }] };
+    S.historyRoot = 'D:\\Plinth';
+    S.historyRootResolved = 'D:\\Plinth';
+    // The backend history is unreadable: the page shows the old localStorage record, and nothing says which library
+    // it came from or whether a newer transfer replaced the directory it names.
+    S.history = [];
+    S.historyError = true;
+    S.modelsFocus = null;
+    actions['dl-open-model']({ dataset: { record: 'A' } });
+    assert.equal(S.modelsFocus, null, 'an unverifiable row opens nothing');
+    // The same old record next to a readable history is still a record of no library.
+    S.historyError = false;
+    S.history = [];
+    S.modelsFocus = null;
+    actions['dl-open-model']({ dataset: { record: 'A' } });
+    assert.equal(S.modelsFocus, null, 'a legacy record names no library');
+    // With the row in the backend's own history it is this library's row, and it opens.
+    S.history = [old];
+    S.modelsFocus = null;
+    actions['dl-open-model']({ dataset: { record: 'A' } });
+    assert.equal(S.modelsFocus, main.id);
+  } finally {
+    globalThis.window = saved;
+  }
+});
+
+test('several matching downloads are listed, none is bound', async () => {
+  reset();
+  const a = task({ plan: { ...task().plan, smart_source_commit: 'a'.repeat(40) } });
+  const b = task({ task_id: 'task-8', plan: { ...task().plan, smart_source_commit: 'b'.repeat(40) } });
+  const other = task({ task_id: 'task-9', library_root: 'E:\\Other', plan: { ...task().plan, smart_source_commit: 'c'.repeat(40) } });
+  S.current = { repo: a.repo, file: a.plan.file, engine: a.engine };
+  answers.task_active = { library_root: a.library_root, tasks: [a, b, other] };
+  await resumeRun();
+  assert.equal(S.run, null, 'no task is picked when several match');
+  assert.deepEqual(S.ambiguousTasks, ['task-7', 'task-8'], 'the tasks of this library that match, and no other');
+  // One of them ends: the remaining one is the page's run again.
+  answers.task_active = { library_root: a.library_root, tasks: [b, other] };
+  await resumeRun();
+  assert.equal(S.run?.task_id, 'task-8');
+  assert.deepEqual(S.ambiguousTasks, []);
+  // Two tasks of two libraries never make this selection ambiguous.
+  answers.task_active = { library_root: a.library_root, tasks: [a, other] };
+  await resumeRun();
+  assert.equal(S.run?.task_id, 'task-7');
+  assert.deepEqual(S.ambiguousTasks, []);
 });

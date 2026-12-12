@@ -419,3 +419,39 @@ test('the same live shard selection reason renders in Downloads and Prepare', as
     document.getElementById = previousLookup;
   }
 });
+
+test('several downloads that match the selection are shown as several, not as one run', async () => {
+  reset('llama_cpp');
+  // An earlier test leaves its own bridge stub behind; this one asks for a plan again.
+  const previousInvoke = window.__TAURI__.core.invoke;
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    const req = args?.req || {};
+    calls.push([cmd, req]);
+    if (cmd === 'prepare_plan') { planCalls.push(req); return planFor(req); }
+    if (cmd === 'settings_set') return { ...req.patch };
+    return {};
+  };
+  const run = (task_id) => ({ task_id, plan: { repo, file: 'm.gguf', engine: 'llama_cpp' }, mode: 'download_only',
+    steps: { check: { state: 'done' }, download: { state: 'running' } }, error: null, finished: false, cancelled: false });
+  try {
+    S.downloads.set('task-7', run('task-7'));
+    S.downloads.set('task-8', run('task-8'));
+    S.ambiguousTasks = ['task-7', 'task-8'];
+    await prepare.render();
+    assert.match(prepareEl.innerHTML, /Several downloads match this selection\. Check their progress in Downloads\./);
+    assert.match(prepareEl.innerHTML, /data-action="goto" data-to="downloads"/);
+    assert.doesNotMatch(prepareEl.innerHTML, /data-action="prep-run"/, 'no start button is offered over an ambiguous selection');
+    // One of the two ends: the card goes away and the ordinary page is drawn again.
+    S.downloads.delete('task-8');
+    await prepare.render();
+    assert.doesNotMatch(prepareEl.innerHTML, /Several downloads match this selection/);
+    assert.match(prepareEl.innerHTML, /data-action="prep-run"/, 'the ordinary page offers its choices again');
+    // A task that ended since the page listed them is not one of the several either.
+    S.ambiguousTasks = ['task-7', 'task-9'];
+    await prepare.render();
+    assert.doesNotMatch(prepareEl.innerHTML, /Several downloads match this selection/);
+  } finally {
+    S.ambiguousTasks = [];
+    window.__TAURI__.core.invoke = previousInvoke;
+  }
+});

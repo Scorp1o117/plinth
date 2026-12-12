@@ -464,6 +464,12 @@ impl App {
         let history = current.as_ref().map(|root| super::download_history::recent(self, root, false)).transpose();
         let history_error = history.is_err() || current.as_ref().is_some_and(|root| self.history_errors.lock().unwrap().contains(root));
         let history = history.ok().flatten().unwrap_or_default();
+        // The active library as the settings card names it (`resolved_display`, #126): the page compares this with the
+        // root it shows instead of comparing spellings, so a junction, an 8.3 name, another case or a trailing
+        // separator is still one library (review of #274, F1).
+        let current_resolved = current
+            .as_ref()
+            .map(|root| plinth_runtime::library::resolved_display(root).to_string_lossy().into_owned());
         roots.sort();
         roots.dedup();
         let mut partials: Vec<Value> = vec![];
@@ -483,7 +489,7 @@ impl App {
             }
         }
         partials.sort_by_key(|p| std::cmp::Reverse(p["updated_unix"].as_u64().unwrap_or(0)));
-        json!({ "tasks": tasks, "partials": partials, "history": history, "history_error": history_error, "library_root": current })
+        json!({ "tasks": tasks, "partials": partials, "history": history, "history_error": history_error, "library_root": current, "library_root_resolved": current_resolved })
     }
 
     pub fn log(&self, app: &AppHandle, level: &'static str, source: &'static str, text: impl Into<String>) {
@@ -1030,5 +1036,64 @@ mod task_active_tests {
         let mut files: Vec<String> = v["partials"].as_array().unwrap().iter().map(|p| p["file"].as_str().unwrap_or("").to_string()).collect();
         files.sort();
         assert_eq!(files, vec!["a.gguf".to_string(), "gone.gguf".to_string()]);
+    }
+
+    /// Review of #274 (F1): `task_active` answers the active library twice — as it is stored and as the settings card
+    /// shows it (`resolved_display`). One library reached through a junction, in another case or with a trailing
+    /// separator is still one library, and only the resolved spelling can say so; the rows stay the ones of that
+    /// library, and a second library's rows never appear.
+    #[test]
+    fn the_active_library_is_answered_resolved_however_it_is_stored() {
+        let profile = tempfile::tempdir().unwrap();
+        let libs = tempfile::tempdir().unwrap();
+        let real = libs.path().join("Real");
+        let other = libs.path().join("Other");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let row = |id: &str| json!({ "id": id, "repo": "o/r", "file": "a.gguf", "outcome": "done", "ended_ms": now_ms(), "attempts": [] });
+        std::fs::write(real.join(".plinth-download-history.json"), json!([row("mine")]).to_string()).unwrap();
+        std::fs::write(other.join(".plinth-download-history.json"), json!([row("theirs")]).to_string()).unwrap();
+        let resolved = plinth_runtime::library::resolved_display(&real).to_string_lossy().into_owned();
+        let app = App::for_test(profile.path());
+
+        let mut spellings = vec![real.clone(), PathBuf::from(format!("{}{}", real.display(), std::path::MAIN_SEPARATOR))];
+        #[cfg(windows)]
+        {
+            let link = libs.path().join("Link");
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&real)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(made, "this test needs a real junction (mklink /J)");
+            spellings.push(link);
+            // Another case of the same folder: Windows names it the same folder.
+            spellings.push(PathBuf::from(real.to_string_lossy().to_uppercase()));
+        }
+
+        for stored in spellings {
+            app.settings.lock().unwrap().active_library = Some(stored.clone());
+            let v = app.active_runs_json();
+            assert_eq!(v["history_error"], false, "the history of {} is readable", stored.display());
+            assert_eq!(v["library_root"], json!(stored.to_string_lossy()), "the stored spelling is kept");
+            assert_eq!(v["library_root_resolved"], json!(resolved), "{} resolves to the folder the settings card shows", stored.display());
+            let ids: Vec<String> = v["history"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap_or("").to_string()).collect();
+            assert_eq!(ids, vec!["mine".to_string()], "only this library's rows, whatever its spelling");
+        }
+
+        // A second library is another library: its rows are not answered while the first one is active.
+        app.settings.lock().unwrap().active_library = Some(other.clone());
+        let v = app.active_runs_json();
+        let ids: Vec<String> = v["history"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap_or("").to_string()).collect();
+        assert_eq!(ids, vec!["theirs".to_string()]);
+        assert_ne!(v["library_root_resolved"], json!(resolved));
+
+        // No library chosen at all: nothing is resolved and no history is answered.
+        app.settings.lock().unwrap().active_library = None;
+        let v = app.active_runs_json();
+        assert!(v["library_root"].is_null());
+        assert!(v["library_root_resolved"].is_null());
+        assert_eq!(v["history"].as_array().unwrap().len(), 0);
     }
 }

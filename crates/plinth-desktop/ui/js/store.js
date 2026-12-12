@@ -355,6 +355,9 @@ function snapshot(answer) {
   S.historyError = !!answer?.history_error;
   S.history = answer?.history ?? null;
   S.historyRoot = answer?.library_root;
+  // The same library as the settings card names it (resolved by the backend): the pages compare this, never the
+  // stored spelling, when they decide whether a row belongs to the library on screen.
+  S.historyRootResolved = answer?.library_root_resolved || null;
   S.downloads = new Map((answer?.tasks || []).map(t => [t.task_id, runFromTask(t)]));
   // A reload or a lost terminal event can leave Prepare holding a dead task.
   if (S.run && !ended(S.run)) {

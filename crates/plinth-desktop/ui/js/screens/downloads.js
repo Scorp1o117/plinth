@@ -283,11 +283,41 @@ async function selectRowModel(x) {
   return true;
 }
 
+/** One library, however its folder is spelled. Both sides are what the backend resolved (`resolved_display`: a junction
+ *  and its target, an 8.3 name, another case and a trailing separator all name one folder); a Windows path still
+ *  compares case-insensitively, a POSIX one does not. */
+const sameLibrary = (a, b) => {
+  const key = (p) => {
+    const s = String(p || '').trim().replace(/[\\/]+$/, '').replaceAll('/', '\\');
+    return /^[a-z]:\\/i.test(s) || s.startsWith('\\\\') ? s.toLowerCase() : s;
+  };
+  return key(a) !== '' && key(a) === key(b);
+};
+
+/** The library a row belongs to, as the backend resolved it; `null` when nothing reliable says which library it is. */
+function rowLibrary(x) {
+  // The history the row would be checked against is unreadable: what the page shows then are old localStorage records,
+  // and neither their library nor the version they produced can be established.
+  if (S.historyError) return null;
+  if (x?.library_root) {
+    // A row that names a library is trusted only through a spelling the backend resolved: the history root it came
+    // from, or one of the known roots of the storage card.
+    if (sameLibrary(x.library_root, S.historyRoot)) return S.historyRootResolved || null;
+    const known = (S.settings?.library_roots_info || []).find((r) => sameLibrary(r.path, x.library_root));
+    return known?.resolved || null;
+  }
+  // Only the backend's own per-library history says where a row came from; a legacy record names no library.
+  return Array.isArray(S.history) && S.history.some((r) => r.id === x?.id) ? (S.historyRootResolved || null) : null;
+}
+
 /** Opens the model of a row in the library, with that row selected (the page reads `S.modelsFocus` once). */
 export function historyModel(x) {
   if (!x?.repo || !x.file) return null;
-  const root = x.library_root || S.historyRoot;
-  if (root && S.settings?.library_root && root !== S.settings.library_root) return null;
+  // Cross-library protection: a row of another library never opens a model of this one, and a row whose library cannot
+  // be established is treated the same way instead of being guessed.
+  const mine = rowLibrary(x);
+  const active = S.settings?.library_root || null;
+  if (!mine || !active || !sameLibrary(mine, active)) return null;
   // Automatic commits share the mutable main directory. A newer completed
   // transfer can supersede it, whereas explicit commits have their own paths.
   if (!x.revision && S.history?.some(r => r.repo === x.repo && r.file === x.file && !r.revision
