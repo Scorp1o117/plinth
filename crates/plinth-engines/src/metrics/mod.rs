@@ -141,10 +141,11 @@ struct Tracker {
     port: Option<u16>,
     run_dir: Option<PathBuf>,
     started: Option<Instant>,
-    /// When the engine instance that runs now was launched (ms since 1970). Requests older than this
-    /// were served by a model that is gone (a switch, a restart, or a history read back from disk), so
-    /// they say nothing about the context and the speed of the instance that runs now.
-    instance_started_ms: i64,
+    /// How many requests had been recorded when the engine instance that runs now was launched. The
+    /// ones recorded after it are its own; the earlier ones were served by a model that is gone (a
+    /// switch, a restart) or were read back from the history, so they say nothing about the context
+    /// and the speed of the instance that runs now. Counted, not timed: two events can share a millisecond.
+    requests_at_start: u64,
     error: Option<String>,
     progress: Option<f32>,
     /// llama.cpp: the furthest stage the log shows, and what was told about the file before the launch.
@@ -359,7 +360,7 @@ impl MetricsService {
             t.port = Some(status.port);
             t.run_dir = Some(status.run_dir.clone());
             t.started = Some(Instant::now());
-            t.instance_started_ms = now_ms();
+            t.requests_at_start = self.inner.requests_total.load(Ordering::SeqCst);
             t.error = None;
             t.progress = None;
             t.stage = probe::LoadStage::Starting;
@@ -589,11 +590,13 @@ fn model_status(i: &Inner) -> ModelStatus {
     let loaded = matches!(t.base, ModelState::Ready);
     // what this instance served itself: a request of the model it replaced, of an earlier run of the same
     // model, or of the history read back at start-up is not what the running engine holds or how fast it is.
-    // A record names the model it was served by, so a request of another model is dropped even when the
-    // clock cannot tell the two apart; a record without one is judged by its time alone.
+    // The records made since it started are the tail of `recent`; a record also names the model it was
+    // served by, so one that the replaced instance was still finishing does not count either.
+    let own = (i.requests_total.load(Ordering::SeqCst) - t.requests_at_start).min(recent.len() as u64) as usize;
     let mine: Vec<&RequestRecord> = recent
         .iter()
-        .filter(|r| r.ts_ms >= t.instance_started_ms && r.model.as_deref().is_none_or(|m| t.alias.as_deref() == Some(m)))
+        .skip(recent.len() - own)
+        .filter(|r| r.model.as_deref().is_none_or(|m| t.alias.as_deref() == Some(m)))
         .collect();
     // context: a busy slot knows exactly; otherwise what the last request left in the cache
     let last_ok = mine.iter().rev().find(|r| r.status < 400 && r.prompt_tokens.is_some());
@@ -1036,7 +1039,6 @@ mod tests {
         assert_eq!(s.last_speed.decode_tps, Some(50.0));
 
         // switch to B: it has loaded and reports its context size, and has served nothing
-        std::thread::sleep(Duration::from_millis(5)); // a switch takes longer than a millisecond
         m.engine_started(&instance("b", "model-b"));
         m.engine_ready();
         fresh_probe(&m, 8192);
@@ -1059,7 +1061,6 @@ mod tests {
         assert_eq!(s.last_speed.decode_tps, Some(30.0));
 
         // the same model started again: its cache is empty, the earlier run's tokens are gone
-        std::thread::sleep(Duration::from_millis(5));
         m.engine_started(&instance("b2", "model-b"));
         m.engine_ready();
         fresh_probe(&m, 8192);
