@@ -7,6 +7,7 @@ import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
 import { S, cardOf, card, loadLibrary } from '../store.js';
 import { H, ask, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, settingsOf, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
+import { kvOptions as kvOptionsOf, basaltPreview, notesHtml } from '../kv.js';
 import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
 
@@ -39,13 +40,9 @@ const TUNING_OF = {
 };
 
 // The choices of the conversation cache precision come from the catalog (`GET /params/catalog`, the one judge the plans
-// and the launch use as well); this list is only what an older management API without a catalog answers.
-const KV_OPTIONS = { polystrata: ['f16', 'q8_0', 'q4_0', 'nvfp4'], basalt: ['nvfp4'] };
-const kvOptions = (engine) => {
-  const p = specOf('tuning.cache_type');
-  if (p && Array.isArray(p.options) && p.options.length) return p.options;
-  return KV_OPTIONS[engine] || ['f16', 'q8_0', 'q4_0'];
-};
+// and the launch use as well) through the mapping both screens share (js/kv.js); `kvOptionsOf` falls back to the adapter
+// list of 0.1.9 when an older management API answers no catalog.
+const kvOptions = (engine) => kvOptionsOf(T.catalog, engine);
 const cardsOf = () => (S.hw?.gpus || []).map((g, i) => ({ ...g, n: Number.isInteger(g.engine_index) ? g.engine_index : i })).filter((g) => Number.isInteger(g.engine_index)).sort((a, b) => a.n - b.n);
 const chosenOf = (v) => (Array.isArray(v) ? v : []);
 const deviceMode = (v) => (Array.isArray(v) ? 'chosen' : v === 'cpu' ? 'cpu' : '');
@@ -439,10 +436,7 @@ function param(key, label, why, control, term, forId, extra = '') {
   const unit = unitOf(key);
   // What the backend has to say beside this control (the conversation cache precision has it): each reason as an i18n key,
   // so both interface languages say the same thing, with the backend's own English sentence as the fallback.
-  const notes = (p?.notes || []).map((n) => {
-    const text = t(n.key);
-    return `<p class="why" data-note="${esc(n.key)}">${esc(text === n.key ? n.text : text)}</p>`;
-  }).join('');
+  const notes = notesHtml(p, t, esc);
   return `<div class="param" data-pkey="${esc(key)}" ${extra}><div class="lbl"><label for="${forId || `p-${key}`}">${label}${unit ? ` <span class="t-meta">${esc(unit)}</span>` : ''}</label>${term ? hint(term, t('common.what_is_this')) : ''}</div>${control}<p class="why"${unsupported ? ` id="why-${esc(key)}" role="note"` : ''}>${esc(whyText)}</p>${notes}</div>`;
 }
 function disabledFor(key, d) {
@@ -551,11 +545,7 @@ export function argv() {
   // Basalt is started with a generated config file, not an argument line (`serve --config`), so the preview shows the
   // model entry Plinth writes — the word of the conversation cache precision in the engine's own spelling — and says that
   // it is the requested value.
-  if (T.engine === 'basalt') {
-    const word = { f16: 'fp16', q8_0: 'int8', q4_0: 'q4_0', nvfp4: 'nvfp4' };
-    const kv = catOk('tuning.cache_type') && v.kv ? (word[v.kv] || v.kv) : 'fp16';
-    return `basalt.exe serve --config basalt_config.json  # models[0].kv = "${kv}" (the requested value)`;
-  }
+  if (T.engine === 'basalt') return basaltPreview(v.kv, catOk('tuning.cache_type'));
   const a = llama ? ['llama-server.exe', '-m', `"${name}"`, '-c', v.ctx] : [`${T.engine}.exe`, '--model', `"${name}"`, '--max-context', v.ctx];
   if (llama) {
     if (v.devices === 'cpu') a.push('-ngl', '0');

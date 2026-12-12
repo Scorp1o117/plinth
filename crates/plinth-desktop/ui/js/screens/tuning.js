@@ -3,17 +3,18 @@ import { $, esc, ico, toast, bad, go, gb, hint, applyVars, copyButton, errorBloc
 import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
 import { S, cardOf, fileOf, setCurrent, instanceBusy, notify } from '../store.js';
-import { H, fitText, rawDetails, PRESET_NAME, ENGINE_LABEL, idOf, fitNow, extraRows, ensureModels, ensureMeta, saveProfile, deleteProfile, setDefaultProfile, profileText, profileNameProblem } from '../hub.js';
+import { H, ask, fitText, rawDetails, PRESET_NAME, ENGINE_LABEL, idOf, fitNow, extraRows, ensureModels, ensureMeta, saveProfile, deleteProfile, setDefaultProfile, profileText, profileNameProblem } from '../hub.js';
+import { kvOptions as kvOptionsOf, basaltPreview, kvSpec, notesHtml } from '../kv.js';
 import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
 
 const el = () => $('[data-view=tuning]');
-const T = { repo: '', vals: null, saved: '', probe: null };
+const T = { repo: '', vals: null, saved: '', probe: null, catalog: [], catFor: '' };
 const KV_BYTES = { f16: 2, q8_0: 1.0625, q4_0: 0.5625, nvfp4: 0.5625 };
-// The conversation-memory formats each engine really has. PolyStrata's engine is the only one with a native nvfp4 cache (`--kv nvfp4`,
-// Qwen4 on an NVIDIA CUDA SM80+ card, which the engine itself checks at load), so the choice is offered there and nowhere else.
-const KV_OPTIONS = { polystrata: ['f16', 'q8_0', 'q4_0', 'nvfp4'] };
-const kvOptions = (engine) => KV_OPTIONS[engine] || ['f16', 'q8_0', 'q4_0'];
+// The conversation-memory formats this surface offers come from the catalog (`GET /params/catalog`, the one judge the
+// plans and the launch use) through the mapping it shares with the Parameters page (js/kv.js), so the two screens can
+// never offer a different precision. An older management API that answers no catalog gets the same adapter list of
+// 0.1.9 that mapping falls back to.
 
 // Every tuning value the person did not choose is '' : an empty value is "Plinth's default", worked out for this PC and this
 // engine at launch. The four controls used to show fixed numbers from the audit (f16, Flash Attention on, batch 512, 8
@@ -47,8 +48,29 @@ const TUNING_OF = {
   llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true, projector_on_cpu: true, drafting: true, devices: true },
   strata: { kv: true, vram_reserve_mib: true, ram_keep_gib: true, pool_workers: true, prefill: true, conversation_cache_mib: true, devices: true },
   polystrata: { kv: true, threads: true, vram_reserve_mib: true, conversation_cache_mib: true, drafting: true, devices: true },
-  basalt: { devices: true },
+  // Basalt reads the conversation cache precision from the model entry's `kv` key of the config Plinth generates
+  // (issue #279), so it is a control here too — this surface is the one a selection lands on before it has a library id.
+  basalt: { kv: true, devices: true },
 };
+
+/**
+ * The catalog of the engine this selection would start (`GET /params/catalog`, the same endpoint the Parameters page
+ * reads). No model id: a selection on this surface has no library id yet, so there is nothing to read about a launch and
+ * the endpoint answers the engine's own list. An older management API that has no such route leaves the shared fallback
+ * list standing; the screen never waits on it.
+ */
+let catSeq = 0;
+async function ensureCatalog() {
+  const engine = S.current?.engine || '';
+  if (!engine || T.catFor === engine) return;
+  const token = ++catSeq;
+  let list = [];
+  try { list = (await ask('GET', '/params/catalog', null, `engine=${encodeURIComponent(engine)}&native=false`))?.params || []; }
+  catch { list = []; }
+  if (token !== catSeq) return;
+  T.catalog = list;
+  T.catFor = engine;
+}
 
 async function ensure() {
   const cur = S.current, c = cur && cardOf(cur.repo);
@@ -79,6 +101,9 @@ function estimate(c, f, rep) {
 
 export function argv() {
   const cur = S.current, c = cardOf(cur.repo), f = fileOf(c, cur.file), v = T.vals;
+  // Basalt is started with a generated config file (`serve --config`), never with an argument line, so the preview shows
+  // the model entry Plinth writes — the precision in the engine's own spelling — instead of a command Basalt does not take.
+  if (cur.engine === 'basalt') return basaltPreview(v.kv, !!(TUNING_OF.basalt || {}).kv);
   const llama = cur.engine === 'llama_cpp', sup = TUNING_OF[cur.engine] || {};
   // Only what is set is shown: an empty value is Plinth's default and adds no flag (the audit's row 84).
   const a = llama ? ['llama-server.exe', '-m', `"${f.name}"`, '-c', v.ctx] : [`${cur.engine}.exe`, '--model', `"${f.name}"`, '--max-context', v.ctx];
@@ -209,8 +234,25 @@ function profileFromOptions(name) {
 
 function loadMeta() { ensureModels(); ensureMeta(curId()); }
 
-function param(id, label, why, control, term, forId) {
-  return `<div class="param" data-k="${id}"><div class="lbl"><label for="${forId || `p-${id}`}">${label}</label>${term ? hint(term, t('common.what_is_this')) : ''}</div>${control}<p class="why">${why}</p></div>`;
+function param(id, label, why, control, term, forId, extra = '') {
+  return `<div class="param" data-k="${id}"><div class="lbl"><label for="${forId || `p-${id}`}">${label}</label>${term ? hint(term, t('common.what_is_this')) : ''}</div>${control}<p class="why">${why}</p>${extra}</div>`;
+}
+
+/**
+ * The conversation cache precision, exactly as the Parameters page draws it: the catalog's own choices, and a value the
+ * catalog does not offer — one this selection already asks for — as its own choice instead of "Plinth's default", so the
+ * screen never says default while the start writes the old word. Choosing the default again is one move, and the save
+ * then writes no precision at all. The reasons the backend sends are drawn under the control in the interface language.
+ */
+function kvParam(v, d) {
+  const engine = S.current.engine, offered = kvOptionsOf(T.catalog, engine);
+  const own = v.kv && !offered.includes(v.kv)
+    ? `<option value="${esc(v.kv)}" selected>${esc(v.kv)} (${esc(t('tuning.saved_own_value'))})</option>`
+    : '';
+  const off = (TUNING_OF[engine] || {}).kv ? '' : ' disabled';
+  const control = `<select class="input" id="p-kv" data-p="kv" ${d}${off}><option value=""${v.kv === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option>${own}${offered.map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`;
+  const why = (TUNING_OF[engine] || {}).kv ? t('tuning.f16_is_the_most_accurate') : th('tuning.engine_works_this_out_itself', { engine: ENGINE_NAME[engine] || engine });
+  return param('kv', t('tuning.chat_cache_precision'), why, control, 'kv', null, notesHtml(kvSpec(T.catalog), t, esc));
 }
 
 // The context length is the one value with two controls (issue #53): the field you type an exact number into, above the
@@ -256,6 +298,7 @@ export async function render() {
     el().innerHTML = `<div class="page-head"><div><p class="t-eyebrow">${t('prepare.eyebrow')}</p><h1 class="t-display" id="h-tuning" tabindex="-1">${t('common.run_options')}</h1></div><p class="t-meta">${t('prepare.custom_intro')}</p></div><div class="chips"><button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button></div><section class="card"><p class="t-item">${t('common.no_model_chosen_yet')}</p><p class="t-meta">${t('tuning.parameters_follow_the_model_pick')}</p><div><button class="btn btn-primary" data-action="goto" data-to="models/find">${ico('discover', true)}${t('common.choose_a_model')}</button></div></section>`;
     return;
   }
+  await ensureCatalog();
   loadMeta();
   const cur = S.current, c = cardOf(cur.repo), f = fileOf(c, cur.file), v = T.vals, p = T.probe, L = p?.layers || 48;
   // The slider reaches the model's whole trained length: a 131072- or 262144-token model is a selling point, and the old
@@ -321,7 +364,7 @@ export async function render() {
         ${c.moe ? param('cpu_moe', t('tuning.expert_weights_in_memory'), t('tuning.puts_the_large_weights_of'), `<label class="switch"><input id="p-cpu_moe" type="checkbox" data-p="cpu_moe" ${v.cpu_moe ? 'checked' : ''} ${d}><span class="track"></span><span>${v.cpu_moe ? t('tuning.on') : t('tuning.off')}</span></label>`, 'moe')
           : param('ngl', th('tuning.layers_on_the_gpu', { L: raw(Math.min(v.ngl, L)), L2: raw(L) }), t('tuning.more_is_faster_if_vram'), `<input id="p-ngl" type="range" min="0" max="${L}" step="1" value="${Math.min(v.ngl, L)}" data-p="ngl" ${d}>`, 'offload')}
         ${has('devices') ? devicesControl(v, c, d) : ''}
-        ${param('kv', t('tuning.chat_cache_precision'), whyOr('kv', t('tuning.f16_is_the_most_accurate')), `<select class="input" id="p-kv" data-p="kv" ${d}${off('kv')}><option value=""${v.kv === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option>${kvOptions(cur.engine).map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, 'kv')}
+        ${kvParam(v, d)}
         ${param('fa', 'Flash Attention', whyOr('fa', t('tuning.a_faster_computation_method_that')), `<select class="input" id="p-fa" data-p="fa" ${d}${off('fa')}><option value=""${v.fa === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option><option value="on"${v.fa === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${v.fa === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`)}
         ${has('drafting') ? param('drafting', t('tuning.speculative_decoding'), cur.engine === 'llama_cpp' ? t('tuning.mtp_drafting_why') : t('tuning.speculative_decoding_why'), `<select class="input" id="p-drafting" data-p="drafting" ${d}><option value=""${v.drafting === '' ? ' selected' : ''}>${t('tuning.drafting_auto_default')}</option>${cur.engine === 'llama_cpp' ? '' : `<option value="mtp"${v.drafting === 'mtp' ? ' selected' : ''}>${t('tuning.drafting_mtp')}</option>`}<option value="off"${v.drafting === 'off' ? ' selected' : ''}>${t('tuning.drafting_off')}</option></select>`) : ''}
         ${has('projector_on_cpu') ? param('projector_on_cpu', t('tuning.vision_projector_in_system_memory'), t('tuning.only_a_model_with_a_vision_projector_uses_it'), `<select class="input" id="p-projector_on_cpu" data-p="projector_on_cpu" ${d}><option value=""${v.projector_on_cpu === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option><option value="on"${v.projector_on_cpu === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${v.projector_on_cpu === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`) : ''}

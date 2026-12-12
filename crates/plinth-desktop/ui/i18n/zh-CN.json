@@ -3023,6 +3023,7 @@
   "tuning.save_and_start": "保存并启动",
   "tuning.save_the_current_options_as": "把现在的选项存为新配置",
   "tuning.saved_as_profile": "已存为配置“{name}”",
+  "tuning.saved_own_value": "已保存选项自身的值",
   "tuning.set_as_default": "设为默认",
   "tuning.shared_surface_note": "这是唯一的共享启动参数页：模型库、运行中的服务器和部署确认都打开这里，避免两套参数页互相漂移。",
   "tuning.speculative_decoding": "投机解码",

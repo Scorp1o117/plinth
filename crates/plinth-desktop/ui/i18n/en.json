@@ -3023,6 +3023,7 @@
   "tuning.save_and_start": "Save and start",
   "tuning.save_the_current_options_as": "Save the current options as a new profile",
   "tuning.saved_as_profile": "Saved as profile \"{name}\"",
+  "tuning.saved_own_value": "the saved options' own value",
   "tuning.set_as_default": "Set as default",
   "tuning.shared_surface_note": "This is the one shared launch-parameter page: the model library, a running server and the deployment confirmation all open here, so two parameter pages never drift apart.",
   "tuning.speculative_decoding": "Speculative decoding",
