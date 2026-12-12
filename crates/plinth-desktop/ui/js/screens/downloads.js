@@ -48,7 +48,7 @@ const PHASE = {
   error: 'downloads.outcome_failed',
 };
 export const phaseText = (phase) => t(PHASE[phase] || PHASE.downloading);
-/** The tone of a phase: the row's stripe and the badge beside its name. */
+/** The phase badge beside the task name. */
 const PHASE_BADGE = { preparing: 'mist', queued: 'mist', connecting: 'sand', engine: 'sand', downloading: 'sand', verifying: 'lavender', importing: 'lavender', retrying: 'sand', paused: 'mist' };
 const PHASE_CLASS = { preparing: 'is-verifying', queued: 'is-paused', connecting: 'is-downloading', engine: 'is-downloading', downloading: 'is-downloading', verifying: 'is-verifying', importing: 'is-verifying', retrying: 'is-downloading', paused: 'is-paused' };
 
@@ -89,7 +89,7 @@ function activeRow(run) {
   const verifying = phase === 'verifying' || phase === 'importing';
   return `<article class="download-row ${PHASE_CLASS[phase] || 'is-downloading'}" id="download-${esc(run.task_id)}" data-download-row="${esc(run.task_id)}">
     <div class="download-row-main">
-      <span class="thumb ${PHASE_BADGE[phase] || 'mist'}">${ico(PHASE_BADGE[phase] === 'lavender' ? 'verify' : paused ? 'pause' : verifying ? 'cache' : 'download')}</span>
+      <span class="thumb th-${PHASE_BADGE[phase] || 'mist'}">${ico(PHASE_BADGE[phase] === 'lavender' ? 'verify' : paused ? 'pause' : verifying ? 'cache' : 'download')}</span>
       <div class="download-copy">
         <div class="download-titleline"><strong>${esc(name)}</strong><span class="badge ${PHASE_BADGE[phase] || 'mist'} plain">${phaseText(phase)}</span>${run.mode ? `<span class="badge mist plain">${esc(modeText(run.mode))}</span>` : ''}</div>
         <span class="download-file mono">${esc(dl.file || (run.plan?.file || '') || '')}</span>
@@ -135,7 +135,7 @@ function recentRow(rec) {
   const when = rec.ended_ms ? fmtTime(rec.ended_ms) : '';
   return `<article class="download-row ${o.tone}" id="download-${esc(rec.id)}" data-record-id="${esc(rec.id)}">
     <div class="download-row-main">
-      <span class="thumb ${o.badge === 'rose' ? 'sand' : o.badge}">${ico(o.icon)}</span>
+      <span class="thumb th-${o.badge === 'rose' ? 'sand' : o.badge}">${ico(o.icon)}</span>
       <div class="download-copy">
         <div class="download-titleline"><strong>${esc(name)}</strong><span class="badge ${o.badge} plain">${verification ? t('downloads.verify_failed') : t(o.key)}</span>${startup ? `<span class="badge sage plain">${t('downloads.outcome_download_finished')}</span>` : ''}</div>
         <span class="download-file mono">${esc(rec.file || '')}</span>

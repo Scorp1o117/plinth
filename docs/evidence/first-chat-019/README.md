@@ -27,6 +27,8 @@ These images show the desktop WebView2 app with the demo backend and synthetic l
 - Both Windows builds completed with the locked dependency set. Only the mock build ran. The production backend was compiled in the dev profile.
 - All 271 Node tests passed. Both catalogs passed check-i18n. Each language passed 60 route checks.
 - Each theme and locale pair passed the row and control fit audits at both widths with reduced motion. Enter opened discovery, downloads and chat from Studio. Launch parameters opened and returned. Stop was cancelled and task details were dismissed with Escape.
+- A separate isolated mock session used the real controls without seeding the page. Discovery, prepare and start, a completed chat reply, confirmed stop and restart passed at 860×900.
+- The text inset audit caught 40 metric and badge spacing violations on the pre-fix 1600×900 build. The updated controls passed at both widths in both languages.
 - No real download, engine launch, inference, or live service interruption was tested. The parameter redesign is pending integration.
 
 ## Reproduction

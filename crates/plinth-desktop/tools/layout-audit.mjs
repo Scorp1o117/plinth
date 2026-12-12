@@ -53,5 +53,24 @@ export const FIT = () => {
     const lines = mids.length ? mids.filter(([m, h]) => Math.abs(m - mids[0][0]) > h * 0.7).length : 0;
     if (lines && !e.classList.contains('t-eyebrow')) res.push(`wraps to more than one line: ${name(e)} "${text}"`);
   }
+  // A missing spacing token invalidates the entire padding shorthand. Measure the
+  // actual text against the rounded surface, including the second line of each metric.
+  for (const cell of root?.querySelectorAll('.download-metrics > span') || []) {
+    const box = cell.getBoundingClientRect();
+    if (!box.width || !box.height) continue;
+    for (const label of cell.children) {
+      const range = document.createRange();
+      range.selectNodeContents(label);
+      for (const r of range.getClientRects()) {
+        if (r.width && (r.left - box.left < 10 || box.right - r.right < 10 ||
+          r.top - box.top < 4 || box.bottom - r.bottom < 4)) {
+          res.push(`download metric touches rounded edge: ${label.textContent}`);
+        }
+      }
+    }
+  }
+  for (const group of root?.querySelectorAll('.row-badges') || []) {
+    if (group.clientWidth && !(parseFloat(getComputedStyle(group).columnGap) > 0)) res.push('model badges have no gap');
+  }
   return res;
 };

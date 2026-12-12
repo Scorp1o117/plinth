@@ -133,9 +133,9 @@ function libraryRow(l, selected) {
   const roles = l.files.map((f) => `<span class="badge mist plain">${esc(roleLabel(f))}</span>`).join('');
   return `<li class="library-row${selected ? ' is-selected' : ''}" data-lib-id="${esc(l.id)}">
     <button class="object-select" type="button" data-action="asset-select" data-id="${esc(l.id)}" aria-pressed="${selected}">
-      <span class="thumb th-sand fam-thumb">${libraryFamilyIcon(l)}</span>
+      <span class="thumb th-sand fam-thumb">${libraryFamilyIcon(l)}${selected ? `<span class="selection-mark" aria-hidden="true">${ico('check', true)}</span>` : ''}</span>
       <span class="object-copy"><strong class="model-name" title="${esc(id.name)}">${esc(id.name)}</strong><span class="t-meta mono model-sub" title="${esc(l.path)}">${esc(id.secondary)}</span></span>
-      <span class="row-badges">${here ? `<span class="badge ink">${ico('check', true)}${t('assets.running_this')}</span>` : ''}<span class="badge mist plain">${fmtGb(id.sizeGb || l.size_gb)}</span>${quant}${mainEntries(l).length > 1 ? `<span class="badge mist plain">${th('assets.file_count', { n: raw(mainEntries(l).length) })}</span>` : ''}</span>
+      <span class="row-badges">${here ? `<span class="badge ink">${t('assets.running_this')}</span>` : ''}<span class="badge mist plain">${fmtGb(id.sizeGb || l.size_gb)}</span>${quant}${mainEntries(l).length > 1 ? `<span class="badge mist plain">${th('assets.file_count', { n: raw(mainEntries(l).length) })}</span>` : ''}</span>
     </button>
     <div class="object-actions">
       ${useButton(l)}
