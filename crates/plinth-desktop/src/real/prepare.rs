@@ -127,7 +127,7 @@ async fn plan_sources(app: &Arc<App>, rep: &plinth_hub::ProbeReport, explicit: O
     let mut unavailable: Vec<(RepoSource, String)> = Vec::new();
     let mut seen: Vec<RepoSource> = vec![authority];
     for (kind, _base) in order.clone() {
-        if defer_peer || seen.contains(&kind) {
+        if defer_peer || address_named || seen.contains(&kind) {
             continue;
         }
         seen.push(kind);
@@ -254,8 +254,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         if rep.source == RepoSource::ModelScope && req.revision.is_none() {
             req.revision = Some(rep.revision.clone());
         }
-        let mut source_info = plan_sources(app, &rep, explicit_source, address_named).await;
-        if requested_revision { source_info.automatic_commit = None; }
+        let mut source_info = plan_sources(app, &rep, explicit_source, address_named || requested_revision).await;
         let network = app.settings();
         if network.smart_source && network.source_order.kinds().len() == 2 &&
             (source_info.automatic_commit.is_none() || network.hf_token.is_some() || network.modelscope_token.is_some()) {
@@ -270,6 +269,8 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             native_hub::support(app, &root, &facts, file, id).map_err(|c| errors::coded_string(&c))?;
             return plan_native_hub(app, &root, &hw, &facts, &rep, file, pack).await;
         }
+        // Preserve the ordinary library key for automatic HF selections. Pin the
+        // network reads separately so a moving branch cannot change a shard mid-run.
         let pinned = req.revision.is_some();
         let (v, revision) = if rep.source == RepoSource::ModelScope {
             if plinth_hub::probe::is_commit(&rep.revision) {
@@ -286,7 +287,11 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         let verdict = card["files"].as_array().and_then(|a| a.iter().find(|f| f["variant_id"] == v.id.as_str())).map(|f| f["verdict"].clone()).unwrap_or(Value::Null);
         let files = v.files.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect::<Vec<_>>();
         // Keep local reuse for ordinary selections. A pinned download uses the content store instead.
-        if let Some(local) = (!pinned).then(|| super::library::matching_import(&root, &files)).flatten() {
+        let imported = if pinned { None } else {
+            let (root, files) = (root.clone(), files.clone());
+            tokio::task::spawn_blocking(move || super::library::matching_import(&root, &files)).await.map_err(|e| e.to_string())?
+        };
+        if let Some(local) = imported {
             let mut j = Box::pin(plan(app, h, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone(), revision: None, source: None })).await?;
             j["preferred_local"] = json!(local);
             j["hub_repo"] = json!(req.repo);
@@ -594,17 +599,34 @@ fn model_download_config(
     }
     let Some(authority) = endpoints.into_iter().find(|ep| plan["source_authority"] == ep.kind.as_str()
         && plan["source_authority_endpoint"] == ep.endpoint) else { return cfg };
-    if settings.source_order.kinds().len() == 2 {
-        cfg.smart_authority = Some((authority, pin.to_owned()));
-    }
-    cfg.smart_source_files = files.iter().enumerate().filter(|(idx, (path, size, sha))| {
+    cfg.smart_authority = Some((authority, pin.to_owned()));
+    cfg.smart_source_files = files.iter().filter(|(path, size, sha)| {
         path.to_ascii_lowercase().ends_with(".gguf") && *size >= DownloaderConfig::SMART_SOURCE_MIN_BYTES
-            && sha.is_some() && plan["downloads"][*idx]["reuse"] == false
-    }).map(|(_, (path, _, _))| path.clone()).collect();
+            && sha.is_some() && plan["downloads"].as_array().is_some_and(|rows| {
+                rows.iter().find(|row| row["name"] == path.as_str()).is_some_and(|row| row["reuse"] == false)
+            })
+    }).map(|(path, _, _)| path.clone()).collect();
     cfg
 }
 
+#[derive(Default)]
+struct FileRoute {
+    first: Option<String>,
+    latest: Option<String>,
+}
+
+impl FileRoute {
+    fn observe(&mut self, ep: Option<&str>) -> (Option<String>, bool) {
+        if let Some(ep) = ep {
+            self.first.get_or_insert_with(|| ep.to_owned());
+            self.latest = Some(ep.to_owned());
+        }
+        (self.latest.clone(), self.first != self.latest)
+    }
+}
+
 struct Agg {
+    routes: HashMap<String, FileRoute>,
     per: HashMap<String, TaskProgress>,
 }
 
@@ -696,8 +718,8 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         .enumerate()
         .filter(|(i, _)| plan.json["downloads"][*i]["reuse"] != json!(true) || !local)
         .collect();
-    let total: u64 = plan.files.iter().enumerate().filter(|(i, _)| plan.json["downloads"][*i]["reuse"] != json!(true)).map(|(_, f)| f.1).fold(0, u64::saturating_add);
-    let counted: std::collections::HashSet<String> = plan.files.iter().enumerate().filter(|(i, _)| plan.json["downloads"][*i]["reuse"] != json!(true)).map(|(_, f)| format!("download:{}", key_of(&plan, &f.0))).collect();
+    let total: u64 = plan.files.iter().enumerate().filter(|(i, _)| !space.hits[*i]).map(|(_, f)| f.1).fold(0, u64::saturating_add);
+    let counted: std::collections::HashSet<String> = plan.files.iter().enumerate().filter(|(i, _)| !space.hits[*i]).map(|(_, f)| format!("download:{}", key_of(&plan, &f.0))).collect();
     let mut model_path: Option<PathBuf> = None;
     let stage = if native_download {
         match lib.download_stage() {
@@ -723,12 +745,12 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                 settings.source_order = plinth_runtime::download::SourceOrder::HuggingFaceOnly;
             }
         }
-        let agg = Arc::new(Mutex::new(Agg { per: HashMap::new() }));
-        let first_endpoint = Arc::new(Mutex::new(None::<String>));
+        let agg = Arc::new(Mutex::new(Agg { per: HashMap::new(), routes: HashMap::new() }));
+
         let sink = {
             // Cloned for the sink: it names the source behind each endpoint (issue #80) while the
             // downloader below is built from the same settings.
-            let (agg, h2, t2, fe, counted, src_settings) = (agg.clone(), h.clone(), task.clone(), first_endpoint.clone(), counted.clone(), settings.clone());
+            let (agg, h2, t2, counted, src_settings) = (agg.clone(), h.clone(), task.clone(), counted.clone(), settings.clone());
             FnSink(move |p: &TaskProgress| {
                 if !counted.contains(&p.task_id) && !matches!(p.state, TaskState::Failed) {
                     return;
@@ -736,13 +758,8 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                 let mut g = agg.lock().unwrap();
                 g.per.insert(p.task_id.clone(), p.clone());
                 let (done, rate): (u64, u64) = g.per.values().fold((0, 0), |a, x| (a.0 + x.bytes_done.min(x.bytes_total.max(x.bytes_done)), a.1 + x.rate_bps));
-                if let Some(ep) = &p.endpoint {
-                    fe.lock().unwrap().get_or_insert_with(|| ep.clone());
-                }
-                let switched = match (&p.endpoint, &*fe.lock().unwrap()) {
-                    (Some(a), Some(b)) => a != b,
-                    _ => false,
-                };
+                // Later phases may omit the endpoint. Never borrow another shard's route.
+                let (cur_ep, switched) = g.routes.entry(p.task_id.clone()).or_default().observe(p.endpoint.as_deref());
                 let pct = if total > 0 { (done as f64 / total as f64).min(1.0) } else { 1.0 };
                 let state = match p.state {
                     TaskState::Paused => "paused",
@@ -766,13 +783,12 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                 // The registry behind the endpoint doing the downloading (issue #80): matched against
                 // the settings' source plan, so the prepare page can name ModelScope when ModelScope
                 // served the bytes. `None` (an asset URL, a bare mirror) reads as Hugging Face.
-                let cur_ep = p.endpoint.clone().or_else(|| fe.lock().unwrap().clone());
                 let cur_source = cur_ep.as_deref().and_then(|ep| src_settings.source_plan().iter().find(|s| s.endpoint == ep).map(|s| s.kind.as_str().to_string()));
                 ev(&h2, &t2, "download", state, json!({ "phase": phase, "retry": retry, "smart_source": smart_source, "smart_cross": smart_source.is_some() && src_settings.source_order.kinds().len() == 2, "bytes_done": done, "bytes_total": total, "pct": pct, "rate_bps": rate, "eta_s": eta, "endpoint": cur_ep, "source": cur_source, "switched": switched, "file": p.label, "message": msg }));
             })
         };
         let cfg = model_download_config(&settings, &plan.json, &plan.files, native_download);
-        let compare_registries = cfg.smart_authority.is_some();
+        let automatic = cfg.smart_authority.is_some();
         let dl = match Downloader::new(lib.clone(), cfg, Arc::new(sink)) {
             Ok(d) => d,
             Err(e) => {
@@ -783,7 +799,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         let mut handles: Vec<(String, DownloadHandle)> = vec![];
         for (idx, (path, size, sha)) in &to_fetch {
             let preferred = match plan.json["downloads"][*idx]["source"].as_str() {
-                _ if compare_registries => None,
+                _ if automatic => None,
                 Some("modelscope") => Some(plinth_runtime::download::DownloadSourceKind::ModelScope),
                 Some("huggingface") => Some(plinth_runtime::download::DownloadSourceKind::HuggingFace),
                 _ => None,
@@ -1122,6 +1138,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_shard_keeps_its_latest_source_through_verification() {
+        let mut a = FileRoute::default();
+        let mut b = FileRoute::default();
+        assert_eq!(a.observe(Some("hf")), (Some("hf".into()), false));
+        assert_eq!(b.observe(None), (None, false));
+        assert_eq!(b.observe(Some("ms")), (Some("ms".into()), false));
+        a.observe(Some("mirror"));
+        assert_eq!(a.observe(None), (Some("mirror".into()), true));
+        assert_eq!(b.observe(None), (Some("ms".into()), false));
+    }
+
+    #[test]
     fn smart_source_requires_an_unchanged_unlocked_public_plan() {
         let mut settings = plinth_runtime::Settings::default();
         settings.smart_source = true;
@@ -1131,10 +1159,11 @@ mod tests {
             "smart_source_commit": "a".repeat(40), "source_explicit": false, "source_locked": false,
             "source_authority": "huggingface", "source_authority_endpoint": endpoints[0].endpoint,
             "source_plan": endpoints.iter().map(|ep| json!({"kind":ep.kind.as_str(),"endpoint":ep.endpoint})).collect::<Vec<_>>(),
-            "downloads": [{"reuse":false},{"reuse":true},{"reuse":false}]
+            "downloads": [{"name":"stored.gguf","reuse":true},{"name":"small.gguf","reuse":false},{"name":"model.gguf","reuse":false}]
         });
         let files = vec![("model.gguf".into(), 64 << 20, Some("a".repeat(64))),
             ("stored.gguf".into(), 64 << 20, Some("b".repeat(64))), ("small.gguf".into(), 1024, Some("c".repeat(64)))];
+        // Cached and eligible rows can be interleaved differently from the transfer list.
         let cfg = model_download_config(&settings,&p,&files,false);
         assert!(cfg.smart_authority.is_some());
         assert_eq!(cfg.smart_source_files, ["model.gguf"]);

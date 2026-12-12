@@ -174,10 +174,12 @@ impl Selector {
         plan: &[SourceEndpoint],
         control: &mut watch::Receiver<Control>,
     ) -> Option<Decision> {
-        let (a, b) = if let Some((authority, pin)) = &cfg.smart_authority {
-            if !plan.contains(authority) || !is_commit(pin) || cfg.source_order.kinds().len() != 2 {
+        if let Some((authority, pin)) = &cfg.smart_authority {
+            if !plan.contains(authority) || !is_commit(pin) {
                 return None;
             }
+        }
+        let (a, b) = if let Some((authority, _)) = cfg.smart_authority.as_ref().filter(|_| cfg.source_order.kinds().len() == 2) {
             let peer = plan.iter().find(|ep| ep.kind != authority.kind)?;
             if plan.first()?.kind == authority.kind {
                 (authority, peer)
@@ -256,7 +258,7 @@ async fn pinned(
     let mut request = req.clone();
     let mut remaining = LIST_LIMIT;
     if let Some((authority, pin)) = &cfg.smart_authority {
-        request.revision = if authority == ep {
+        request.revision = if authority.kind == ep.kind {
             pin.clone()
         } else {
             let url = match ep.kind {

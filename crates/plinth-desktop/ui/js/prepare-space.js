@@ -11,10 +11,12 @@ const need = (space, v) => space.unknown_size
 
 function spaceNotice(s) {
   if (!s) return '';
-  if (s.cross_volume) return t('prepare_space.cross');
-  if (s.unknown_size || s.volumes.some(v => v.free == null)) return t('prepare_space.unknown');
-  if (s.volumes.some(v => v.estimated && v.peak > v.free && v.minimum <= v.free)) return t('prepare_space.warning');
-  return '';
+  const warnings = [];
+  if (s.cross_volume) warnings.push(t('prepare_space.cross'));
+  if (s.cache_uncertain) warnings.push(t('prepare_space.cache_missing'));
+  if (s.unknown_size || s.volumes.some(v => v.free == null)) warnings.push(t('prepare_space.unknown'));
+  if (s.volumes.some(v => v.estimated && v.peak > v.free && v.minimum <= v.free)) warnings.push(t('prepare_space.warning'));
+  return warnings.join(' ');
 }
 
 function stats(s, v, first) {

@@ -386,3 +386,35 @@ test('project links expire when the feedback repository changes or is cleared', 
   assert.equal(projectCacheMatches(host, {}, 'en'), false);
   assert.equal(projectCacheMatches(host, { feedback_repo: 'org/old' }, 'zh-CN'), false);
 });
+
+test('a missing cache entry stays visible alongside a cross-drive warning in both languages', async () => {
+  const { spacePanel } = await import('../ui/js/prepare-space.js');
+  const plan = spaceFixture(5e9)({ repo, file: 'x.gguf' });
+  Object.assign(plan.space, { cache_uncertain: true, cross_volume: true });
+  try {
+    for (const [lang, missing, cross] of [['en', /missing or unreadable/, /hard links/], ['zh-CN', /缓存文件缺失/, /跨卷/]]) {
+      i18n.setLanguage(lang);
+      const html = spacePanel(plan);
+      assert.match(html, missing);
+      assert.match(html, cross);
+    }
+  } finally { i18n.setLanguage('en'); }
+});
+
+test('the same live shard selection reason renders in Downloads and Prepare', async () => {
+  const downloads = await import('../ui/js/screens/downloads.js');
+  const previous = S.run;
+  const previousLookup = document.getElementById;
+  try {
+    document.getElementById = () => null;
+    const dl = { state: 'running', phase: 'downloading', file: 'm.gguf', bytes_done: 12, bytes_total: 100,
+      smart_source: { code: 'smart_source_faster', params: {} } };
+    S.run = { task_id: 'test', plan: { repo }, steps: { download: dl } };
+    downloads.render();
+    assert.match(prepareEl.innerHTML, /finished the sample faster/);
+    assert.match(prepare.downloadBlock(S.run), /finished the sample faster/);
+  } finally {
+    S.run = previous;
+    document.getElementById = previousLookup;
+  }
+});

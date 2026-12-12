@@ -188,3 +188,30 @@ fn existing_cas_is_shared_by_read_only_snapshots_and_same_size_alone_is_not_a_hi
     fs::write(dir.join("x"), [2; 64]).unwrap();
     assert_eq!(plan(root, "o/r", "main", &[file("x", 64)], None, 0).fetch, 64);
 }
+
+#[test]
+fn split_cas_staging_and_cached_pack_download_stage_are_visible() {
+    let files = [file("x", 80)];
+    let mut s = fixture(vec![false], Some(1));
+    stage_costs(&mut s, &files, 0, 1, 0, false);
+    assert!(s.cross_volume && s.problem().is_none());
+    assert_eq!(s.volumes[1].peak, 80);
+    let mut s = fixture(vec![true], Some(1));
+    stage_costs(&mut s, &files, 1, 0, 0, true);
+    account(&mut s, &files, 1, 0, &[0], true, false, |_| panic!());
+    assert!(s.cross_volume && s.problem().is_none());
+    assert_eq!((s.reuse, s.fetch, s.volumes[1].peak), (80, 0, 80));
+}
+
+#[test]
+fn missing_indexed_blob_is_a_warned_miss() {
+    let t = tempdir().unwrap();
+    let src = t.path().join("seed");
+    fs::write(&src, [1; 64]).unwrap();
+    let mut cas = Cas::open(t.path().join("store")).unwrap();
+    let hit = cas.import(&src, &ImportOptions::default()).unwrap();
+    fs::remove_file(cas.blob_path(&hit.hash).unwrap()).unwrap();
+    let s = plan(t.path(), "o/r", "main", &[("x".into(), 64, Some(hit.hash))], None, 0);
+    assert!(s.cache_uncertain);
+    assert_eq!((s.fetch, s.reuse), (64, 0));
+}

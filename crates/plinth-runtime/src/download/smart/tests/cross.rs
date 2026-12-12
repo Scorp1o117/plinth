@@ -183,3 +183,41 @@ async fn timeout_keeps_authority_and_no_second_mirror_race() {
     assert_eq!(extra.requests(), 0);
     assert_eq!(pair.servers[1].range_starts(), [0]);
 }
+
+#[tokio::test]
+async fn failed_pair_keeps_pinned_mirror_for_resume() {
+    let mut pair = fixture(false).await;
+    let mirror = TestServer::start().await;
+    pair.cfg.endpoints.push(mirror.url.clone());
+    let path = format!("/o/r/resolve/{HF}/{PATH}");
+    pair.cfg.retries_per_endpoint = 0;
+    let bytes = pair.servers[0].state.files.lock().unwrap()[&path].clone();
+    mirror.state.files.lock().unwrap().insert(path, bytes);
+    for server in &pair.servers {
+        server.set_mode(|m| m.budget = Some(SAMPLE));
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dl = downloader(&pair, &temp);
+    let out = dl.download(pair.req.clone()).await.unwrap();
+    assert!(out.verified);
+    assert_eq!(out.endpoint, Some(mirror.url.clone()));
+}
+
+#[tokio::test]
+async fn hf_only_pins_metadata_samples_and_transfer_without_changing_main_storage_key() {
+    let mut pair = fixture(false).await;
+    pair.cfg.source_order = SourceOrder::HuggingFaceOnly;
+    let mirror = TestServer::start().await;
+    pair.cfg.endpoints.push(mirror.url.clone());
+    let hf = &pair.servers[0];
+    *mirror.state.metadata.lock().unwrap() = hf.state.metadata.lock().unwrap().clone();
+    *mirror.state.files.lock().unwrap() = hf.state.files.lock().unwrap().clone();
+    let temp = tempfile::tempdir().unwrap();
+    let dl = downloader(&pair, &temp);
+    assert!(dl.download(pair.req.clone()).await.unwrap().verified);
+    for server in [hf, &mirror] {
+        assert!(server.requests() >= 2);
+        assert!(server.state.log.lock().unwrap().iter().all(|(url, _)| url.contains(HF)));
+    }
+    assert_eq!(pair.servers[1].requests(), 0);
+}

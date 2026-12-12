@@ -477,7 +477,7 @@ export const actions = {
   async 'imp-use'() {
     let c = null;
     for (const repo of [M.imp.repo, M.imp.local_repo, M.imp.guess_repo]) { if (repo && (c = await live(repo).catch(() => null))) break; }
-    if (c) { const f = c.files[c.recommended]; await setCurrent({ repo: c.repo, file: f.name, engine: c.engine_default || f.verdict.engine || 'llama_cpp', ...(c.source && !(S.settings?.smart_source && c.source_explicit === false && !f.revision) ? { source: c.source } : {}) }); go('prepare'); }
+    if (c) { const f = c.files[c.recommended]; await setCurrent({ repo: c.repo, file: f.name, engine: c.engine_default || f.verdict.engine || 'llama_cpp', ...(f.revision ? { revision: f.revision } : {}), ...(c.source && !(S.settings?.smart_source && c.source_explicit === false && !f.revision) ? { source: c.source } : {}) }); go('prepare'); }
     else { toast(t('models.this_model_wasnt_found_search'), 'info'); }
   },
 };

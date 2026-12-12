@@ -82,7 +82,7 @@ pub struct DownloaderConfig {
     pub source_order: SourceOrder,
     /// Opt-in from an unlocked model plan. Batch only its eligible paths for anonymous identity checks.
     pub smart_source_files: Vec<String>,
-    /// Set only by an automatic, two-registry plan. The authority's commit is independent of the peer's.
+    /// Set by an automatic plan, including same-registry mirrors. The authority's commit is independent of the peer's.
     pub smart_authority: Option<(SourceEndpoint, String)>,
     pub http: HttpConfig,
     pub max_parallel_files: usize,
@@ -862,7 +862,10 @@ impl Job {
             if matches!(target, Target::Store) {
                 // An unverified peer cannot receive a partial file, even after an ordinary failure.
                 if let Some((pair, revisions)) = decision.as_ref().and_then(|d| d.cross.clone()) {
-                    plan = pair.to_vec();
+                    // Probe only two bases, but keep configured mirrors as pinned failovers.
+                    plan.retain(|ep| !pair.contains(ep));
+                    plan.splice(0..0, pair.iter().cloned());
+                    start_idx = 0;
                     pins.extend(pair.into_iter().zip(revisions).map(|(ep, pin)| (ep.kind, pin)));
                 } else {
                     let locked = req.preferred_source.unwrap_or(authority.kind);

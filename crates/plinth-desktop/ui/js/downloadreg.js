@@ -72,6 +72,9 @@ export function recordOf(run, now = Date.now()) {
     id: String(run.task_id),
     repo,
     file: plan.file || dl.file || '',
+    ...(plan.revision ? { revision: plan.revision } : {}),
+    ...((plan.source_locked || plan.source_explicit || plan.revision) && plan.source_authority
+      ? { authority: plan.source_authority } : {}),
     engine: plan.engine || run.engine || '',
     name: plan.name || (repo ? repo.split('/').pop() : '') || plan.file || dl.file || '',
     mode: run.mode || 'download_only',
@@ -83,7 +86,7 @@ export function recordOf(run, now = Date.now()) {
     pct: total > 0 ? Math.min(1, done / total) : dl.pct == null ? null : Math.max(0, Math.min(1, Number(dl.pct) || 0)),
     phase: dl.phase || '',
     endpoint: dl.endpoint || '',
-    source: dl.source || '',
+    source: dl.source || plan.source_authority || '',
     error: run.error ? { code: run.error.code || '', params: run.error.params || {}, step: run.error.step || '' } : null,
   };
 }

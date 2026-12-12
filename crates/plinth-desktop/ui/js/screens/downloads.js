@@ -12,7 +12,7 @@ import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
 import { runActive } from '../downloadbadge.js';
 import { launchNotice } from '../launchcheck.js';
 import { clearRecords, loadRecords, RECENT_MAX } from '../downloadreg.js';
-import { t, th, ta, raw } from '../i18n.js';
+import { t, th, ta, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=downloads]');
 
@@ -272,7 +272,7 @@ function drawDetails(row) {
 /** Selects the model of a row for the prepare page, so a retry continues the same plan (and the partial file it left). */
 async function selectRowModel(x) {
   if (!x?.repo || !x?.file) return false;
-  await setCurrent({ repo: x.repo, file: x.file, engine: x.engine || S.current?.engine || 'llama_cpp', ...(x.revision ? { revision: x.revision } : {}) });
+  await setCurrent({ repo: x.repo, file: x.file, engine: x.engine || S.current?.engine || 'llama_cpp', ...(x.revision ? { revision: x.revision } : {}), ...(x.authority ? { source: x.authority } : {}) });
   return true;
 }
 

@@ -269,7 +269,7 @@ export function planHtml(plan) {
   const src = planFirstSource(plan);
   const srcName = src?.kind === 'modelscope' ? t('prepare.source_modelscope') : t('prepare.source_huggingface');
   const msChosen = planSource(plan) === 'modelscope';
-  const hfLinks = msChosen ? huggingFaceLinks(plan) : [];
+  const hfLinks = msChosen && !plan.source_locked && !plan.smart_source_commit ? huggingFaceLinks(plan) : [];
   const fbName = hfLinks.length ? t('prepare.source_huggingface') : '';
   return `<dl class="stat-grid">
     ${plan.space ? `<div class="stat"><span class="t-meta">${t('prepare_space.remaining')}</span><b>${plan.space.unknown_size ? t('common.unknown') : fmtBytes(plan.space.remaining)}</b></div>
@@ -286,7 +286,7 @@ export function planHtml(plan) {
   <ul class="items">${plan.downloads.map((d) => `<li>${ico(d.reuse ? 'link' : 'download', true)}<span class="grow"><span class="t-item mono">${esc(d.name)}</span><span class="t-meta">${d.reuse ? t('prepare.already_here_fingerprint_matches_reused') : t('prepare.needs_download')}${fileSourceLine(plan, d) ? ` · ${esc(fileSourceLine(plan, d))}` : ''}</span></span><span class="badge ${d.reuse ? 'sage' : 'mist'}">${d.reuse ? t('common.reuse') : t('prepare.download')} · ${fmtGb(d.size_gb)}</span></li>`).join('')}
   ${plan.engine_install.needed ? `<li>${ico('engine-llama', true)}<span class="grow"><span class="t-item">${esc(plan.engine_install.label)}</span><span class="t-meta">${t('prepare.the_engine_that_runs_this')}${hint('engine', t('prepare.what_is_an_engine'))}</span></span><span class="badge mist">${t('prepare.download_mb', { size_mb: plan.engine_install.size_mb })}</span></li>` : ''}</ul>
   ${links.length ? `<div class="chips"><button class="btn btn-outline sm" data-action="prep-copy-links">${ico('copy', true)}${t('prepare.copy_download_links')}</button>${hfLinks.length ? `<button class="btn btn-ghost sm" data-action="prep-copy-hf-links">${ico('copy', true)}${t('prepare.copy_huggingface_links')}</button>` : ''}</div>
-  <p class="t-meta">${th('prepare.current_source_line', { source: raw(esc(srcName)), endpoint: raw(esc(src?.endpoint || '')) })}${msChosen ? ` ${t('prepare.modelscope_new_fallback')}` : ''}${hfLinks.length ? ` ${th('prepare.fallback_line', { source: raw(esc(fbName)) })}` : ''}</p>
+  <p class="t-meta">${th('prepare.current_source_line', { source: raw(esc(srcName)), endpoint: raw(esc(src?.endpoint || '')) })}${hfLinks.length ? ` ${t('prepare.modelscope_new_fallback')}` : ''}${hfLinks.length ? ` ${th('prepare.fallback_line', { source: raw(esc(fbName)) })}` : ''}</p>
   ${Array.isArray(plan.source_notes) && plan.source_notes.length ? `<p class="t-meta">${plan.source_notes.map((n) => esc(th('prepare.source_note_line', { from: sourceName(n.from), to: sourceName(n.to), reason: fallbackText(n.reason) }))).join(' · ')}</p>` : ''}` : ''}
   ${plan.q4?.steps_detail?.length ? `<ul class="items">${plan.q4.steps_detail.map((s) => `<li>${ico('info', true)}<span class="t-meta">${esc(s)}</span></li>`).join('')}</ul>` : ''}
   ${multimodalHtml(plan)}
@@ -417,7 +417,7 @@ export async function render() {
   let c = selectedCard(cur) || (libRow ? { name: libRow.name, repo: libRow.repo, engines: ['basalt'], files: libRow.files } : null);
   // A run the backend still has is this page's subject, whatever else the saved selection says: after a reload or a
   // page switch, the top-bar entry's one click lands on the running task and its phase, not on "no model chosen".
-  if (busy && run?.plan?.repo && !c) {
+  if ((busy || run?.error?.step === 'launch') && run?.plan?.repo && !c) {
     cur = { repo: run.plan.repo, file: run.plan.file, engine: run.plan.engine };
     c = runCard(run.plan);
   }
@@ -584,7 +584,7 @@ export const actions = {
     P.visionFetch = 'busy';
     render();
     try {
-      const r = await api.downloadStart(cur.repo, cur.file, cur.engine, P.plan?.library_root || S.settings?.library_root, false, cur.source);
+      const r = await api.downloadStart(cur.repo, cur.file, cur.engine, P.plan?.library_root || S.settings?.library_root, false, cur.source, cur.revision);
       newRun(r.task_id, r.plan, 'download_only');
       P.visionFetch = 'done';
     } catch (e) {

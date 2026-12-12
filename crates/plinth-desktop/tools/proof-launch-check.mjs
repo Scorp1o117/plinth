@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { launch } from './drive.mjs';
 
-const out = fileURLToPath(new URL('../../../docs/evidence/launch-check-0110/', import.meta.url));
+const out = process.env.PLINTH_PROOF_OUT || fileURLToPath(new URL('../../../docs/evidence/launch-check-0110/', import.meta.url));
 mkdirSync(out, { recursive: true });
 async function loopbackPort() {
   const server = createServer();
@@ -61,8 +61,14 @@ try {
   await page.click('[data-action="models-search"]');
   await page.click('[data-action="model-use"] >> nth=0');
   await go('prepare');
+  await page.click('#guide-open');
+  await page.waitForSelector('#btn-run.guide-target');
   await page.click('[data-action="prep-run"][data-mode="prepare_and_start"]');
   await page.waitForSelector('[data-view=prepare] .launch-check', { timeout: 30000 });
+  const recovery = page.locator('[data-view=prepare] .launch-check button.guide-target');
+  await recovery.waitFor();
+  await recovery.click({ trial: true });
+  await page.click('#guide [data-action="onb-skip"]');
   await shot('prepare', '[data-view=prepare] .launch-check', 860, 'zh-CN');
   assert.equal(await page.locator('#prep-dl-phase').getAttribute('data-phase'), 'done');
   await go('downloads');
@@ -77,7 +83,8 @@ try {
   await page.waitForSelector('#slab[data-state=running]');
   assert.equal(await page.locator('#slab .launch-check').count(), 0);
   // Stop this mock run, seed only the advisory, then prove Start is still reachable.
-  await page.click('#slab-main');
+  await page.click('#ws-stop');
+  await page.click('#dlg-confirm #dc-ok');
   await page.waitForSelector('#slab[data-state=stopped]');
   await page.evaluate(async () => {
     const { S, notify, fileOf } = await import('/js/store.js');

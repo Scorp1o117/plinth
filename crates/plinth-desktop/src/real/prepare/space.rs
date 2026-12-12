@@ -27,6 +27,7 @@ pub(super) struct Space {
     pub remaining: u64,
     pub unknown_size: bool,
     pub cross_volume: bool,
+    pub cache_uncertain: bool,
     #[serde(skip)]
     pub hits: Vec<bool>,
     #[serde(skip)]
@@ -225,6 +226,7 @@ pub(super) fn plan(root: &Path, repo: &str, rev: &str, files: &[FileSpec], nativ
     locate(models.clone());
     let tmp = locate(downloads.clone());
     let cache = locate(store.join("sha256"));
+    let staging = locate(store.join("tmp"));
     let destinations: Vec<_> = files
         .iter()
         .map(|(name, _, _)| {
@@ -246,12 +248,41 @@ pub(super) fn plan(root: &Path, repo: &str, rev: &str, files: &[FileSpec], nativ
     let mut space = Space {
         volumes,
         hits,
+        cache_uncertain: !known,
         ..Space::default()
     };
+    // A native pack is hard-linked under downloads before the directory
+    // is renamed into models, even when every file is already cached.
+    stage_costs(&mut space, files, tmp, staging, cache, native.is_some());
     account(&mut space, files, tmp, cache, &destinations, known, local, |f| {
         partial(&downloads, repo, rev, f)
     });
     space
+}
+
+fn stage_costs(s: &mut Space, files: &[FileSpec], tmp: usize, staging: usize, cache: usize, native: bool) {
+    let split = |a: usize, b: usize| a != b && !s.volumes[a].unresolved && !s.volumes[b].unresolved;
+    let pack_split = native && split(tmp, cache);
+    let import_split = split(tmp, staging) && split(staging, cache);
+    if !pack_split && !import_split {
+        return;
+    }
+    for (i, (_, size, _)) in files.iter().enumerate() {
+        // A missing blob already has a part on the downloads volume. For
+        // cached packs there is no part to account for the stage there.
+        let index = if pack_split && s.hits[i] {
+            tmp
+        } else if import_split && !s.hits[i] {
+            staging
+        } else {
+            continue;
+        };
+        s.cross_volume = true;
+        let v = &mut s.volumes[index];
+        v.temp = v.temp.saturating_add(*size);
+        v.add(*size);
+        v.estimated = true;
+    }
 }
 
 fn account(

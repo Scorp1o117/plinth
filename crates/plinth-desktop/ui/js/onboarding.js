@@ -172,7 +172,7 @@ function show(id, path = steps[id]?.[0] || location.hash.slice(2), push = true) 
   clearTarget();
   active = { id, path };
   if (id !== 'done') {
-    const stage = { find: 2, import: 2, library: 2, prepare: 3, progress: 4, failed: 4, chat: 5 }[id] || 1;
+    const stage = { find: 2, import: 2, library: 2, prepare: 3, progress: 4, failed: 4, recovery: 4, chat: 5 }[id] || 1;
     save({ guide: id, skipped: false, step: Math.max(stage, S.settings.onboarding?.step || 0) });
   }
   if (path && location.hash !== '#/' + path) go(path);
@@ -226,6 +226,8 @@ export function routed() {
   if (!active || ['welcome', 'done'].includes(active.id)) return;
   if (location.hash === '#/' + active.path) return locate();
   const r = route();
+  // Follow the recovery action without routing the user back to the failed run.
+  if (active.id === 'recovery') return dismiss();
   if (r.panel === 'help') return dismiss();
   if (r.panel === 'workspace') return show('studio', 'workspace');
   if (r.panel === 'chat' && S.instance?.state !== 'running') return dismiss();
@@ -264,8 +266,9 @@ export function update(what) {
   // Keep a guide on the selected transfer while a different model serves chat.
   const transfer = transferStep(S.run);
   const next = active.id === 'progress' && transfer ? transfer : nextStep(S);
+  if (active.id === 'recovery' && transfer === 'progress') return show('progress');
   if (['studio', 'prepare', 'progress', 'waiting', 'failed', 'indexing', 'chat'].includes(active.id)
-      && next !== active.id && (['progress', 'failed', 'waiting', 'chat', 'logs'].includes(next)
+      && next !== active.id && (['progress', 'failed', 'recovery', 'waiting', 'chat', 'logs'].includes(next)
         || ['indexing', 'waiting', 'chat'].includes(active.id) || (next === 'library' && active.id === 'progress'))) {
     show(next);
   } else if (!highlighted?.isConnected) requestAnimationFrame(() => locate());

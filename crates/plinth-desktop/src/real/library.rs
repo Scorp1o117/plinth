@@ -68,7 +68,7 @@ pub fn local_repo(query: &str) -> Option<String> {
     Some(format!("local/{folder}"))
 }
 
-/// A folder of imported files whose names and sizes equal the Hub files of a repository: the same model, already here.
+/// Compare candidate imports by basename and size, then verify any published digest.
 /// An imported folder is always preferred over a download of the same files.
 pub fn matching_import(root: &Path, hub_files: &[(String, u64, Option<String>)]) -> Option<String> {
     if hub_files.is_empty() {
@@ -77,9 +77,14 @@ pub fn matching_import(root: &Path, hub_files: &[(String, u64, Option<String>)])
     for e in list(root).into_iter().filter(|e| e["source"] == "import") {
         let Some(dir) = e["path"].as_str() else { continue };
         let have = folder_files(Path::new(dir));
-        let ok = hub_files.iter().all(|(p, size, _)| {
+        let ok = hub_files.iter().all(|(p, size, digest)| {
             let base = p.rsplit('/').next().unwrap_or(p);
-            have.iter().any(|f| f.size == *size && f.path.rsplit('/').next().unwrap_or(&f.path).eq_ignore_ascii_case(base))
+            have.iter().any(|f| f.size == *size
+                && f.path.rsplit('/').next().unwrap_or(&f.path).eq_ignore_ascii_case(base)
+                && digest.as_ref().is_none_or(|expected| {
+                    plinth_core::hash::sha256_file(&f.absolute)
+                        .is_ok_and(|(actual, n)| n == *size && actual.eq_ignore_ascii_case(expected))
+                }))
         });
         if ok {
             return e["repo"].as_str().map(String::from);
@@ -1028,6 +1033,10 @@ mod tests {
         assert_eq!(std::fs::canonicalize(&found).unwrap(), std::fs::canonicalize(src.join("Qwen3-0.6B-Q4_K_M.gguf")).unwrap());
         assert_eq!(found, find_model_path(&library, "local/Qwen3-0.6B-Q4_K_M", "").unwrap(), "picked by name alone too");
         assert_eq!(import_with_file(&library, "Qwen3-0.6B-Q4_K_M.gguf").as_deref(), Some("local/Qwen3-0.6B-Q4_K_M"));
+        let name = "Qwen3-0.6B-Q4_K_M.gguf";
+        let digest = plinth_core::hash::sha256_file(&found).unwrap().0;
+        assert!(matching_import(&library, &[(name.into(), 4096, Some(digest))]).is_some());
+        assert!(matching_import(&library, &[(name.into(), 4096, Some("0".repeat(64)))]).is_none());
         assert_eq!(matching_import(&library, &[("Qwen3-0.6B-Q4_K_M.gguf".to_string(), 4096, None)]).as_deref(), Some("local/Qwen3-0.6B-Q4_K_M"));
     }
 

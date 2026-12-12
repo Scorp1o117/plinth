@@ -129,3 +129,12 @@ test('the page, the entry and the registry are drawn in both languages, never in
   for (const k of keys) assert.ok(zh[k] !== undefined, `${k} is in the catalog`);
   for (const k of ['downloads.phase_preparing', 'downloads.phase_verifying', 'downloads.outcome_startup_failed', 'downloads.mode_prepare_and_start']) assert.ok(zh[k] !== undefined, `${k} is in the catalog`);
 });
+
+test('retry retains the locked authority and revision independently of the serving endpoint', () => {
+  const plan = { repo: 'o/r', file: 'a.gguf', revision: 'a'.repeat(40), source_locked: true, source_authority: 'huggingface' };
+  const rec = reg.recordOf(run({ state: 'error', source: 'modelscope' }, { plan, error: { step: 'download' } }));
+  assert.equal(rec.authority, 'huggingface');
+  assert.equal(rec.revision, plan.revision);
+  assert.equal(rec.source, 'modelscope');
+  assert.equal(reg.recordOf(run({ state: 'error' }, { plan, error: {} })).source, 'huggingface');
+});
