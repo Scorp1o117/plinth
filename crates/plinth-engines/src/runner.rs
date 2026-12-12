@@ -1945,7 +1945,7 @@ async fn run_watcher(mut args: WatcherArgs) {
             Some(h) => args
                 .job
                 .assign(h)
-                .and_then(|()| crate::job::resume_process(args.child.id().unwrap_or(0))),
+                .and_then(|()| crate::job::resume_process(h)),
             None => Err(std::io::Error::other(
                 "the process handle was gone before it could be put into its job",
             )),

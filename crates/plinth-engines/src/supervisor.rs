@@ -667,7 +667,7 @@ async fn watch(
     // helper it starts later joins the job too. A failure is killed and reaped in this task, which also holds the model's locks.
     #[cfg(windows)]
     let started = match child.raw_handle() {
-        Some(h) => job.assign(h).and_then(|()| crate::job::resume_process(child.id().unwrap_or(0))),
+        Some(h) => job.assign(h).and_then(|()| crate::job::resume_process(h)),
         None => Err(std::io::Error::other("the process handle was gone before it could be put into its job")),
     };
     #[cfg(not(windows))]

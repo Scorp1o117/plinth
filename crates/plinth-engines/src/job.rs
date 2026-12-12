@@ -350,7 +350,7 @@ mod imp {
             plinth_runtime::dialogs::no_system_error_dialogs();
             cmd.creation_flags(creation_flags | CREATE_SUSPENDED);
             let mut child = cmd.spawn().map_err(SpawnError::Start)?;
-            let started = self.assign(child.as_raw_handle()).and_then(|()| resume_process(child.id()));
+            let started = self.assign(child.as_raw_handle()).and_then(|()| resume_process(child.as_raw_handle()));
             if let Err(e) = started {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -494,36 +494,33 @@ mod imp {
         }
     }
 
-    /// Lets a process that was created suspended run: its one thread is resumed.
-    pub fn resume_process(pid: u32) -> std::io::Result<()> {
-        use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
-        use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
-        // SAFETY: plain FFI calls; every handle opened here is closed here.
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snap == INVALID_HANDLE_VALUE {
-                return Err(std::io::Error::last_os_error());
-            }
-            let mut entry: THREADENTRY32 = std::mem::zeroed();
-            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-            let mut resumed = 0;
-            let mut more = Thread32First(snap, &mut entry) != 0;
-            while more {
-                if entry.th32OwnerProcessID == pid {
-                    let t = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
-                    if !t.is_null() {
-                        if ResumeThread(t) != u32::MAX {
-                            resumed += 1;
-                        }
-                        CloseHandle(t);
-                    }
-                }
-                more = Thread32Next(snap, &mut entry) != 0;
-            }
-            CloseHandle(snap);
-            if resumed == 0 {
-                return Err(std::io::Error::other(format!("the suspended process {pid} could not be resumed")));
-            }
+    // ntdll's `NtResumeProcess`, declared here because neither `windows-sys` nor `windows` exports it. It is in every Windows
+    // since NT 4.0, it is process-scoped (it resumes the threads of the one process whose handle it is given), and it is the
+    // call Sysinternals' process tools use for the same job. See [`resume_process`] for why it replaces the machine-wide walk.
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtResumeProcess(process: HANDLE) -> i32;
+    }
+
+    /// Lets a process that was created suspended run: **every thread of that process** is resumed, one suspend count each (the
+    /// effect of `ResumeThread` on each of its threads), through the process handle Plinth already holds for its own child.
+    /// Nothing else on the machine is looked at. This used to take a snapshot of **every system thread**
+    /// (`CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)`) and filter it by pid: 70-92 ms with 11 000 system threads, 430-500 ms
+    /// with 41 000 and 2.2 s with 101 000, measured on this PC (`docs/evidence/resume-cost/`), so on a machine with many background
+    /// threads every start and every resume waited seconds before the child ran its first instruction. The cost here does not grow
+    /// with the machine.
+    ///
+    /// A failure is returned, never hidden: a handle without `PROCESS_SUSPEND_RESUME` (or a process that is already ending)
+    /// answers with a failure status, and the caller kills the suspended child exactly as it did before.
+    pub fn resume_process(process: *mut c_void) -> std::io::Result<()> {
+        if process.is_null() {
+            return Err(std::io::Error::other("the suspended process has no handle to resume"));
+        }
+        // SAFETY: `process` is the live process handle of the child Plinth just created (`CreateProcessW` gives it with full
+        // access), and the call touches only that process' threads.
+        let status = unsafe { NtResumeProcess(process as HANDLE) };
+        if status < 0 {
+            return Err(std::io::Error::other(format!("the suspended process could not be resumed (NTSTATUS 0x{:08x})", status as u32)));
         }
         Ok(())
     }
@@ -764,7 +761,7 @@ mod imp {
             }
         }
     }
-    pub fn resume_process(_pid: u32) -> std::io::Result<()> {
+    pub fn resume_process(_process: *mut std::ffi::c_void) -> std::io::Result<()> {
         Ok(())
     }
     #[cfg(unix)]
@@ -842,6 +839,7 @@ pub fn process_alive(pid: u32) -> bool {
 mod tests {
     use super::*;
     use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -916,7 +914,7 @@ mod tests {
         use std::os::windows::ffi::OsStrExt;
         let Ok(mode) = std::env::var("PLINTH_JOB_CHILD") else { return false };
         // the modes that start working at once need no go-ahead: the launcher has to hold them until the limits are on
-        let at_once = matches!(mode.as_str(), "map_now" | "spawn_map");
+        let at_once = matches!(mode.as_str(), "map_now" | "spawn_map" | "resume_marker" | "resume_threads");
         let mut line = String::new();
         if !at_once {
             std::io::stdin().lock().read_line(&mut line).unwrap();
@@ -963,6 +961,46 @@ mod tests {
                 }
             }
             writeln!(out.lock(), "max_ws={max_ws} end_ws={} sum={sum}", ws()).unwrap();
+        } else if mode == "resume_marker" {
+            // the one thing the start's resume must cause: the child runs
+            std::fs::write(std::env::var("PLINTH_JOB_MARKER").unwrap(), b"ran").unwrap();
+        } else if mode == "resume_threads" {
+            // `PLINTH_JOB_THREADS` threads suspend themselves `PLINTH_JOB_SUSPENDS` times each and report when they wake; the
+            // marker file says the suspends are taken and the child may be resumed. A resume that misses a thread leaves the
+            // child waiting for ever (the parent kills it and fails), so this is the test that a start leaves no thread of its
+            // child suspended.
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Arc;
+            let n: usize = std::env::var("PLINTH_JOB_THREADS").unwrap_or_else(|_| "4".into()).parse().unwrap();
+            let once: u32 = std::env::var("PLINTH_JOB_SUSPENDS").unwrap_or_else(|_| "1".into()).parse().unwrap();
+            let holding = Arc::new(AtomicUsize::new(0));
+            let woke = Arc::new(AtomicUsize::new(0));
+            let mut threads = Vec::new();
+            for i in 0..n {
+                let (holding, woke) = (holding.clone(), woke.clone());
+                threads.push(std::thread::spawn(move || {
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SuspendThread};
+                    // counted *before* it suspends: the marker the main thread writes after this says the suspend is at hand
+                    holding.fetch_add(1, Ordering::SeqCst);
+                    for _ in 0..once {
+                        // SAFETY: the calling thread suspending itself, the way a process created suspended starts life
+                        unsafe { SuspendThread(GetCurrentThread()) };
+                    }
+                    // reached only after every one of this thread's suspend counts has been lifted
+                    let k = woke.fetch_add(1, Ordering::SeqCst) + 1;
+                    writeln!(std::io::stdout().lock(), "thread {i} woke ({k})").unwrap();
+                }));
+            }
+            while holding.load(Ordering::SeqCst) < n {
+                std::thread::yield_now();
+            }
+            // everyone is at the suspend call; this is the moment from which the parent may resume
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::fs::write(std::env::var("PLINTH_JOB_MARKER").unwrap(), format!("{n} {once}")).unwrap();
+            for t in threads {
+                t.join().unwrap();
+            }
+            writeln!(out.lock(), "all woke").unwrap();
         } else {
             let mut v: Vec<u8> = Vec::new();
             let r = v.try_reserve_exact(1 << 30);
@@ -1112,5 +1150,209 @@ mod tests {
         let job = JobObject::with_memory_limits(MemoryLimits { working_set_max: 256 * MIB, private_max: 512 * MIB }).unwrap();
         assert!(run_child(&job, "alloc", None).contains("reserve_ok=false"));
         assert!(JobObject::new().map(|j| run_child(&j, "alloc", None)).unwrap().contains("reserve_ok=true"));
+    }
+
+    // ---- the start's resume: which threads it reaches, and what it costs ---------------------------------------------
+
+    /// How a start creates its program: suspended, so its job and its limits are in force before the first instruction.
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+    /// The child of the tests below: this test binary in a `PLINTH_JOB_CHILD` mode, stdin closed and stdout piped.
+    fn resume_child(mode: &str) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "job::tests::the_job_child", "--nocapture", "--test-threads=1"])
+            .env("PLINTH_JOB_CHILD", mode)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        cmd
+    }
+
+    /// Waits for the child to end, and fails the test (killing it first) instead of hanging when it never does: a child whose
+    /// thread was never resumed waits for ever.
+    fn wait_for_exit(child: &mut std::process::Child, limit: Duration, what: &str) -> std::process::ExitStatus {
+        let t = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if t.elapsed() > limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{what}: the child did not end within {limit:?} - one of its threads was never resumed");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits for the file the child writes once its threads are suspended and it may be resumed.
+    fn wait_for_file(child: &mut std::process::Child, path: &std::path::Path, limit: Duration) {
+        let t = Instant::now();
+        while !path.is_file() {
+            if t.elapsed() > limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the child never got its threads suspended: {} is missing", path.display());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The start's resume reaches its own child and nothing else: a second process created suspended stays suspended (and a
+    /// process that is never resumed never runs), and each of the two runs only when it is resumed itself.
+    #[test]
+    fn a_start_resume_runs_only_its_own_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        let mut cmd_a = resume_child("resume_marker");
+        cmd_a.env("PLINTH_JOB_MARKER", &first).creation_flags(CREATE_SUSPENDED);
+        let mut a = cmd_a.spawn().unwrap();
+        let mut cmd_b = resume_child("resume_marker");
+        cmd_b.env("PLINTH_JOB_MARKER", &second).creation_flags(CREATE_SUSPENDED);
+        let mut b = cmd_b.spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!first.exists() && !second.exists(), "a child created suspended ran before any resume");
+        resume_process(a.as_raw_handle()).unwrap();
+        let status = wait_for_exit(&mut a, Duration::from_secs(10), "the resumed child");
+        assert!(status.success(), "the resumed child failed: {status:?}");
+        assert!(first.is_file(), "the resumed child did not run");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!second.exists(), "resuming one process ran another one");
+        assert!(b.try_wait().unwrap().is_none(), "the process that was not resumed ended");
+        resume_process(b.as_raw_handle()).unwrap();
+        assert!(wait_for_exit(&mut b, Duration::from_secs(10), "the other child").success());
+        assert!(second.is_file(), "the second child did not run when it was resumed itself");
+    }
+
+    /// Every thread of the child is resumed: the threads that suspend themselves all run again after one resume of their own
+    /// process, so a start leaves no thread of its child suspended.
+    #[test]
+    fn a_start_resume_wakes_every_thread_of_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready.txt");
+        let mut cmd = resume_child("resume_threads");
+        cmd.env("PLINTH_JOB_MARKER", &ready).env("PLINTH_JOB_THREADS", "4");
+        let mut child = cmd.spawn().unwrap();
+        wait_for_file(&mut child, &ready, Duration::from_secs(10));
+        assert_eq!(std::fs::read_to_string(&ready).unwrap(), "4 1", "the child did not suspend all four of its threads");
+        resume_process(child.as_raw_handle()).unwrap();
+        assert!(wait_for_exit(&mut child, Duration::from_secs(10), "the child with four suspended threads").success());
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        for i in 0..4 {
+            assert!(text.contains(&format!("thread {i} woke")), "a thread of the child was not resumed: {text:?}");
+        }
+        assert!(text.contains("all woke"), "{text:?}");
+    }
+
+    /// One resume lifts one suspend count per thread, exactly as the old per-thread `ResumeThread` did: a thread that suspended
+    /// itself twice is still held after the first resume, and runs after the second.
+    #[test]
+    fn a_start_resume_lifts_one_suspend_per_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready.txt");
+        let mut cmd = resume_child("resume_threads");
+        cmd.env("PLINTH_JOB_MARKER", &ready).env("PLINTH_JOB_THREADS", "1").env("PLINTH_JOB_SUSPENDS", "2");
+        let mut child = cmd.spawn().unwrap();
+        wait_for_file(&mut child, &ready, Duration::from_secs(10));
+        assert_eq!(std::fs::read_to_string(&ready).unwrap(), "1 2");
+        resume_process(child.as_raw_handle()).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(child.try_wait().unwrap().is_none(), "one resume lifted both of a thread's suspend counts");
+        resume_process(child.as_raw_handle()).unwrap();
+        assert!(wait_for_exit(&mut child, Duration::from_secs(10), "the thread with two suspend counts").success());
+        let text = String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into_owned();
+        assert!(text.contains("all woke"), "{text:?}");
+    }
+
+    /// The start's resume must not walk the machine's threads: with thousands of threads held beside it, resuming one suspended
+    /// child stays far under a millisecond. The many-thread environment is built here (`PLINTH_RESUME_TEST_THREADS`, default
+    /// 4000 extra threads) so the check does not depend on how busy the machine happens to be: the old machine-wide snapshot cost
+    /// about 6-13 µs per system thread (70-92 ms at 11 000 threads, 430-500 ms at 41 000, `docs/evidence/resume-cost/`), so
+    /// walking 4000 threads beside the machine's own far exceeds the limit below, while the scoped resume is one ntdll call
+    /// (4-30 µs).
+    #[test]
+    fn a_start_resume_does_not_walk_every_thread_of_the_machine() {
+        let extra: usize = std::env::var("PLINTH_RESUME_TEST_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
+        let held = hold_threads(extra);
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let mut child =
+                Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).creation_flags(CREATE_SUSPENDED).spawn().unwrap();
+            let t = Instant::now();
+            resume_process(child.as_raw_handle()).unwrap();
+            times.push(t.elapsed());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        // counted before the extra threads are let go: this is the machine the resume had to face
+        let machine_threads = system_threads();
+        drop(held);
+        times.sort();
+        let median = times[times.len() / 2];
+        eprintln!("resume of a suspended child: median {median:?}, runs {times:?}, {machine_threads} system threads ({extra} held by this test)");
+        assert!(median < Duration::from_millis(15), "the start's resume walked the machine's threads: median {median:?} over {times:?}");
+    }
+
+    /// `n` threads that stay parked while the returned value lives: the many-thread machine the resume must not care about.
+    /// Dropping it lets them end and joins them.
+    struct HeldThreads {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        threads: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for HeldThreads {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            for t in self.threads.drain(..) {
+                t.thread().unpark();
+                let _ = t.join();
+            }
+        }
+    }
+
+    fn hold_threads(n: usize) -> HeldThreads {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut threads = Vec::new();
+        for i in 0..n {
+            let stop = stop.clone();
+            // a small stack: this is a thread count, not work
+            match std::thread::Builder::new().stack_size(64 * 1024).spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::park();
+                }
+            }) {
+                Ok(t) => threads.push(t),
+                Err(e) => {
+                    eprintln!("only {i} of {n} extra threads could be started: {e}");
+                    break;
+                }
+            }
+        }
+        HeldThreads { stop, threads }
+    }
+
+    /// How many threads the machine has right now, for the measurement line above. The snapshot this test exists to get out of
+    /// a start is fine here: a test may spend milliseconds on it, a start may not.
+    fn system_threads() -> usize {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
+        // SAFETY: plain FFI calls; the snapshot handle is closed here
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return 0;
+            }
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            let mut n = 0;
+            let mut more = Thread32First(snap, &mut entry) != 0;
+            while more {
+                n += 1;
+                more = Thread32Next(snap, &mut entry) != 0;
+            }
+            CloseHandle(snap);
+            n
+        }
     }
 }

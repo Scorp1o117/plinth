@@ -1,0 +1,23 @@
+# job::tests::a_start_resume_does_not_walk_every_thread_of_the_machine
+# this branch (one NtResumeProcess on the child's own process handle)
+# Windows 11 10.0.26300 x64, AMD Ryzen Threadripper 3970X, 128 GB RAM, 2026-12-12
+
+=== after, the machine's own threads (PLINTH_RESUME_TEST_THREADS=0)
+resume of a suspended child: median 5µs, runs [3.9µs, 4.4µs, 5µs, 5.6µs, 10.3µs], 11003 system threads (0 held by this test)
+test job::tests::a_start_resume_does_not_walk_every_thread_of_the_machine ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 828 filtered out; finished in 0.09s
+
+=== after, 4000 threads held by the test
+resume of a suspended child: median 4.9µs, runs [3.7µs, 4.7µs, 4.9µs, 5.4µs, 8.5µs], 15006 system threads (4000 held by this test)
+test job::tests::a_start_resume_does_not_walk_every_thread_of_the_machine ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 828 filtered out; finished in 0.35s
+
+=== after, 30000 threads held by a helper process
+resume of a suspended child: median 4µs, runs [3.6µs, 3.8µs, 4µs, 4.3µs, 7µs], 40992 system threads (0 held by this test)
+test job::tests::a_start_resume_does_not_walk_every_thread_of_the_machine ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 828 filtered out; finished in 0.51s
+
+=== after, 90000 threads held by three helper processes
+resume of a suspended child: median 5µs, runs [4.2µs, 4.5µs, 5µs, 5.2µs, 8.7µs], 100967 system threads (0 held by this test)
+test job::tests::a_start_resume_does_not_walk_every_thread_of_the_machine ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 828 filtered out; finished in 1.70s
