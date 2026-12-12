@@ -412,6 +412,8 @@ export async function wire() {
     if (!r.steps[p.step]) return;
     r.steps[p.step] = foldProgress(r.steps[p.step], p);
     if (p.state === 'error') r.error = { ...p.error, step: p.step };
+    // Launch can fail after the files arrived. Studio must see them even without a finished event.
+    if (p.state === 'error' && p.step === 'launch') refresh(['library', 'engines']);
     if (p.state === 'done' || p.state === 'skipped' || p.state === 'ready') r.error = r.error?.step === p.step ? null : r.error;
     if (p.step === 'download' && p.state === 'running') r.error = null;
     if (p.finished) { r.finished = true; S.savedGb = (S.savedGb || 0) + (r.plan.reuse_gb || 0); refresh(['library', 'engines', 'instance']); }

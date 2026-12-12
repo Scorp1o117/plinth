@@ -601,6 +601,11 @@ fn missing_serve_tree(root: &Path, exe_rel: &Path) -> Vec<String> {
     ["serve", "tools", "data"].into_iter().filter(|d| !root.join(serve.with_file_name(d)).is_dir()).map(str::to_string).collect()
 }
 
+/// Runtime files absent from this build's search folders. Windows can still find them elsewhere.
+pub fn missing_cuda_runtime(build: &InstalledBuild) -> Vec<String> {
+    engine_build::missing_runtime_dlls(build, &CUDA_DLLS)
+}
+
 /// What a Basalt build's folder does not have, as plan warnings and never as a refusal (issue #124). Python and the converter are
 /// inputs of a *conversion* only, and the CUDA libraries are only needed when the engine's loader does not find the DLLs
 /// elsewhere; an official release zip carries none of the three. The pinned parts install with one command, and a start that cannot
@@ -609,7 +614,7 @@ fn missing_part_warnings(build: &InstalledBuild) -> Vec<String> {
     let mut out = Vec::new();
     let has = |k: &str| build.components.contains_key(k);
     // computed from disk, by name: a build whose folder holds three of the four DLLs is told about the fourth, never about all four
-    let absent = engine_build::missing_runtime_dlls(build, &CUDA_DLLS);
+    let absent = missing_cuda_runtime(build);
     if !absent.is_empty() {
         out.push(format!(
             "Basalt {} does not have {} beside its executable ({}): Basalt loads its CUDA 13 libraries from that folder, so a start without them fails with a Windows error naming one. Put {} there (or install all four with `plinth engine install --engine basalt --only basalt-cuda`) and import the folder again.",
