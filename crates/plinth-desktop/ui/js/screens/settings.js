@@ -2,7 +2,6 @@
 import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter } from '../util.js';
 import { S, refresh, notify, refreshRemote } from '../store.js';
 import { api, listen } from '../api.js';
-import { GUIDES, URL_, KEY_, remoteGuide, maskKeys } from '../onboarding.js';
 import { H, loadAuto, setAuto, AUTO_NOTE } from '../hub.js';
 import { t, th, ta, lz, raw, msgText, getLang, fmtDateTime } from '../i18n.js';
 import { engUpdCard, engUpdActions, paintEngUpd } from '../engupd.js';
@@ -1074,3 +1073,19 @@ export async function onChange(e) {
   if (box.name === 'theme') { const m = await import('../main.js'); m.setTheme(box.value, false); }
   if (box.name === 'ui_language') { const m = await import('../main.js'); try { await m.changeLanguage(box.value); toast(t('settings.language_changed', { lang: t(`lang.${getLang()}`) })); } catch (e) { toast(e.message, 'error'); } }
 }
+
+// With remote access on, the guides show the LAN address and the access key (the app on this PC needs the key too).
+const remoteOn = () => !!(S.remote?.enabled && S.remote.urls?.length && S.remoteKeys?.access_key);
+const URL_ = () => (remoteOn() ? S.remote.urls[0] : S.gateway?.base_url || 'http://127.0.0.1:17870/v1');
+let maskKey = false;
+/** The settings page shows the guides with the key hidden until the key row is revealed; copy buttons still carry the real one. */
+const maskKeys = (on) => { maskKey = on; };
+const KEY_ = () => (remoteOn() ? (maskKey ? '••••••••••••' : S.remoteKeys.access_key) : 'plinth');
+const remoteGuide = remoteOn;
+const GUIDES = {
+  cherry: ['Cherry Studio', () => [t('onb.open_settings_model_services_and'), t('onb.choose_openai_as_the_provider'), th('onb.enter_as_the_api_address', { URL_: raw(URL_()) }), th('onb.enter_any_api_key_for', { KEY_: raw(KEY_()) }), th('onb.click_add_model_and_enter', { name: S.instance.name || t('onb.your_model_name') })], null],
+  chatbox: ['Chatbox', () => [t('onb.open_settings_model_providers_and'), t('onb.choose_openai_api_compatible_as'), th('onb.enter_as_the_api_domain', { URL_: raw(URL_()) }), th('onb.enter_as_the_api_key', { KEY_: raw(KEY_()) })], null],
+  webui: ['Open WebUI', () => [t('onb.open_admin_panel_settings_connections'), th('onb.webui_add_connection', { URL_: raw(URL_()), KEY_: raw(KEY_()) }), th('onb.webui_docker')], null],
+  vscode: ['VS Code', () => [t('onb.continue_add_the_block_below')], () => `- name: ${S.instance.name || 'plinth-local'}\n  provider: openai\n  model: ${S.instance.name || 'plinth-local'}\n  apiBase: ${URL_()}\n  apiKey: ${KEY_()}`],
+  claude: ['Claude Code', () => [t('onb.claude_code_uses_the_anthropic'), remoteOn() ? t('onb.the_address_has_no_v1') : t('onb.the_address_has_no_v1_2'), t('onb.plinth_converts_anthropic_format')], () => `$env:ANTHROPIC_BASE_URL = "${URL_().replace(/\/v1$/, '')}"\n$env:ANTHROPIC_AUTH_TOKEN = "${KEY_()}"\nclaude --model ${S.instance.name || 'plinth-local'}`],
+};

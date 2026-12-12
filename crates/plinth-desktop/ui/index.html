@@ -37,10 +37,12 @@
           <button class="chip sand upd-badge" id="update-badge" type="button" data-action="upd-badge" aria-haspopup="dialog" aria-expanded="false" aria-controls="dlg-update" hidden></button>
           <span class="chip line" id="mock-chip" hidden data-i18n="shell.demo_backend"></span>
         </div>
+        <button class="btn btn-ghost sm" id="guide-open" data-action="guide-page"><svg class="icon sm" aria-hidden="true"><use href="vendor/sprite.svg#i-help"/></svg><span data-i18n="guide.label"></span></button>
         <button class="icon-btn" id="btn-theme" data-action="theme" data-i18n-aria-label="shell.switch_theme"></button>
         <button class="icon-btn" data-action="refresh-all" data-i18n-aria-label="shell.refresh"><svg class="icon" aria-hidden="true"><use href="vendor/sprite.svg#i-refresh"/></svg></button>
       </div>
     </header>
+    <aside id="guide" hidden aria-labelledby="guide-title"></aside>
 
     <main id="main" data-scroll tabindex="-1">
       <section class="view" data-view="workspace" hidden aria-labelledby="h-workspace"></section>

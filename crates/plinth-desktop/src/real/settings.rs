@@ -404,4 +404,31 @@ mod tests {
         let stored = app.store.load().expect("the saved file loads");
         assert!(stored.api.thinking_off_by_default);
     }
+
+    /// The tutorial's record is additive (0.1.9): a later patch adds the flags it owns and never drops the model
+    /// choice an earlier step saved. The UI sends only the patch, so this is the merge `settings::set` has to do.
+    #[tokio::test]
+    async fn tutorial_progress_is_additive_and_keeps_the_chosen_model() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+
+        // A first run picked a model and stopped on the second screen.
+        set(&app, json!({ "onboarding": { "choices": { "model": { "repo": "local/A", "file": "a.gguf" } }, "step": 1 } }))
+            .await
+            .expect("the first patch saves");
+        let first = get(&app).await;
+        assert_eq!(first["onboarding"]["choices"]["model"]["repo"], "local/A");
+
+        // The new guide writes only its cursor and leaves legacy choices and progress intact.
+        set(&app, json!({ "onboarding": { "skipped": true, "guide": "library" } }))
+            .await
+            .expect("the later patch saves");
+        let later = get(&app).await;
+        assert_eq!(later["onboarding"]["skipped"], true);
+        assert_eq!(later["onboarding"]["step"], 1);
+        assert_eq!(later["onboarding"]["guide"], "library");
+        assert_eq!(later["onboarding"]["choices"]["model"]["file"], "a.gguf", "the choice survives the later patch: {later}");
+    }
 }
