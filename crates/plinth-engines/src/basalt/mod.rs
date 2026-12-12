@@ -517,6 +517,10 @@ fn serve_ok(root: &Path) -> bool {
 /// Plinth pins for the version it installs (v0.7.1) and from the v0.7.2 release asset digest. A folder build is
 /// recognised by this table alone (issue #61); a build Plinth downloads itself still goes through the pinned asset
 /// check in `install`, which is unchanged.
+///
+/// This table is not the only route any more: a release that has no row here is recognised through the install records
+/// of the library ([`BasaltAdapter::detect_release_by_record`]), which is what lets a later official release Plinth has
+/// itself installed from a checksum it trusts be recognised and imported without a new row being written by hand.
 pub(crate) const RELEASE_EXE_PINS: &[(&str, u64, &str)] = &[
     ("v0.7.1", 272_913_920, "225294f893ab8b0832cd577948dd83bdd53524c8cb2ddf338ae844a332cc6450"),
     ("v0.7.2", 202_115_072, "71fb1cacb1106b264a4e7ad4c278a5b95b65fc199853b71de4109a8769ec307a"),
@@ -535,6 +539,38 @@ struct ReleaseFolder {
     recognition: String,
 }
 
+/// The files an official release folder has beside its executable: the serve tree, the tool the converter imports and the Qwen4
+/// profile the release ships. Every recognition route requires exactly these.
+fn release_layout_ok(root: &Path) -> bool {
+    root.join("serve").join("__init__.py").is_file()
+        && root.join("tools").join("model_file.py").is_file()
+        && root.join("data").join("profiles").join("qwen4exp-40x256.prof").is_file()
+}
+
+/// `v0.7.2`: the shape `basalt --version` answers and the one every version comparison in this crate reads
+/// ([`crate::update::issues::compare_versions`], [`version_shape_known`]). A version that is not this shape is never the
+/// version of a recognised folder, whichever route recognised it.
+fn is_release_version(v: &str) -> bool {
+    v.starts_with('v') && v.len() >= 4 && v[1..].chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+/// The shape of a release tag the update chain itself accepts (`crate::update::converter::valid_tag`): `v` and three
+/// numbers. A version recorded by an install that is not this shape cannot have come from that chain, so it never
+/// becomes the version of a folder.
+fn is_release_tag(v: &str) -> bool {
+    v.strip_prefix('v').is_some_and(|rest| rest.split('.').count() == 3 && rest.split('.').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// Where the checksums of an installed build came from, in the words the recognition sentence uses.
+fn checksum_source_words(trust: crate::update::ChecksumTrust) -> &'static str {
+    match trust {
+        crate::update::ChecksumTrust::Pinned => "a checksum pinned in Plinth",
+        crate::update::ChecksumTrust::SignedManifest => "the signed engine list",
+        crate::update::ChecksumTrust::GithubOfficial => "the checksum api.github.com publishes",
+        _ => "a checksum Plinth does not trust",
+    }
+}
+
 /// Recognises an unpacked official Basalt release (issue #61): `<root>/bin/basalt.exe` whose size and SHA-256 are
 /// exactly a pinned release exe, beside the serve tree, `tools/model_file.py` and the Qwen4 profile the release
 /// ships. The version comes from the pin the exe matches, never from a folder name. The scan adds its second witness
@@ -550,7 +586,7 @@ fn detect_release_with(root: &Path, exe: &Path, pins: &[(&str, u64, &str)]) -> O
     if got != *sha {
         return None;
     }
-    if !root.join("serve").join("__init__.py").is_file() || !root.join("tools").join("model_file.py").is_file() || !root.join("data").join("profiles").join("qwen4exp-40x256.prof").is_file() {
+    if !release_layout_ok(root) {
         return None;
     }
     Some(ReleaseFolder {
@@ -587,8 +623,7 @@ fn basalt_version_of(exe: &Path) -> Option<String> {
     }
     let v = text.trim().lines().next()?.trim().to_string();
     // `v0.7.2` exactly: a banner with more words is not a version answer.
-    let ok = v.starts_with('v') && v.len() >= 4 && v[1..].chars().all(|c| c.is_ascii_digit() || c == '.');
-    ok.then_some(v)
+    is_release_version(&v).then_some(v)
 }
 
 fn converter_ok(dir: &Path) -> bool {
@@ -1438,10 +1473,10 @@ impl BasaltAdapter {
         // Which route recognised this folder? The pinned receipt route keeps its exact check and layout; an official
         // release folder is recognised by its pinned exe hash (and, on the real scan, its `--version` answer).
         let is_pinned = detect_build(&found.root).is_some();
-        let release = if is_pinned { None } else { detect_release_with(&found.root, &found.server_exe, pins) };
+        let release = if is_pinned { None } else { detect_release_with(&found.root, &found.server_exe, pins).or_else(|| self.detect_release_by_record(&found.root, &found.server_exe)) };
         if !is_pinned && release.is_none() {
             return Err(Error::Unsupported(format!(
-                "{} is neither the pinned Basalt {VERSION} build (BUILD-RECEIPT.json / executable hash) nor an official Basalt release (bin/basalt.exe SHA-256). Recognised releases: {}.",
+                "{} is neither the pinned Basalt {VERSION} build (BUILD-RECEIPT.json / executable hash) nor an official Basalt release (bin/basalt.exe SHA-256). Recognised releases: {}. A later official release is recognised once Plinth has installed that release itself from a checksum it trusts (`plinth engine update`), which records its executable in this library.",
                 found.root.display(),
                 pins.iter().map(|(v, _, _)| *v).collect::<Vec<_>>().join(", ")
             )));
@@ -1953,6 +1988,74 @@ impl EngineAdapter for BasaltAdapter {
 }
 
 impl BasaltAdapter {
+    /// An official release folder no row of [`RELEASE_EXE_PINS`] names, recognised by the install records of this library.
+    ///
+    /// A build Plinth installs itself (a first install, or an update to a later release) comes from a checksum it trusts and
+    /// records what it unpacked: `plinth-build-manifest.json` lists every file of the folder with its size and SHA-256, the
+    /// release it was made from and the source of those checksums. A folder whose `bin/basalt.exe` is, byte for byte, the
+    /// executable such a record lists is that release — which is how a later official release becomes recognisable and
+    /// importable without a new row being written into the client by hand.
+    ///
+    /// What this route never does:
+    /// * **It never takes an archive's checksum for the executable's.** The download's digest is in `upstream.assets`; what is
+    ///   compared is the per-file SHA-256 the install recorded for the executable *inside* the archive it had verified.
+    /// * **It never starts anything it has not identified.** The executable is hashed and matched first; `basalt --version`
+    ///   (the scan's second witness, `scan_release`) is reached only for a folder that already matched, and the read-only scan
+    ///   runs nothing at all.
+    /// * **It never takes a folder's word for anything.** The record has to be one a trusted install wrote (`engine.json` says a
+    ///   manifest was written next to it, so a folder imported by hand is not a source), for Basalt's own repository, from a
+    ///   checksum source Plinth trusts, naming a release version, and the installed folder has to verify file by file.
+    /// * **It adds no trust source, no pin and no version table.** A release nobody has verified on this machine stays
+    ///   unrecognised, and the version is the record's, never a folder's name.
+    fn detect_release_by_record(&self, root: &Path, exe: &Path) -> Option<ReleaseFolder> {
+        // the shape both recognition routes assume and the import links: the engine's own executable sits in `bin/`
+        if !exe.parent()?.file_name()?.to_string_lossy().eq_ignore_ascii_case("bin") {
+            return None;
+        }
+        if exe.file_name()?.to_str()? != crate::assets::basalt_exe_name() {
+            return None;
+        }
+        if !release_layout_ok(root) {
+            return None;
+        }
+        let rel = format!("bin/{}", crate::assets::basalt_exe_name());
+        let size = std::fs::metadata(exe).ok()?.len();
+        let (sha, _) = sha256_file(exe).ok()?;
+        for b in engine_build::installed_builds(&self.library, EngineId::Basalt) {
+            // a trusted install or an update writes the manifest next to the record; a folder imported by hand says `false`
+            // and a record from before the feature has no field — neither may vouch for a folder
+            if engine_build::install_record(&b.root).and_then(|r| r.manifest) != Some(true) {
+                continue;
+            }
+            let crate::build_manifest::ManifestState::Present(m) = crate::build_manifest::read(&b.root) else { continue };
+            if m.check_build(EngineId::Basalt, &b.build.version).is_err() || !is_release_tag(&m.version) {
+                continue;
+            }
+            if m.upstream.repo != crate::update::BASALT_REPO || !m.upstream.trust.is_trusted() {
+                continue;
+            }
+            let Some(f) = m.files.iter().find(|f| f.path == rel) else { continue };
+            if f.size != size || f.sha256 != sha {
+                continue;
+            }
+            // the decisive and the expensive check, the same one an update reuses an installed build with: the installed folder
+            // is still, file by file, what that trusted install wrote
+            if crate::build_manifest::verify(&b.root).is_err() {
+                continue;
+            }
+            return Some(ReleaseFolder {
+                version: m.version.clone(),
+                recognition: format!(
+                    "official Basalt {} release: basalt.exe SHA-256 matches the executable of the {} build Plinth installed from {} (that build's install record in this library, checked file by file)",
+                    m.version,
+                    m.version,
+                    checksum_source_words(m.upstream.trust)
+                ),
+            });
+        }
+        None
+    }
+
     fn scan_one(&self, root: &Path, exe: &Path, run_version: bool) -> Option<Scanned> {
         // Pinned prototype build: <build>/src/bin/basalt.exe with its receipt (unchanged route).
         if let Some(build_root) = exe.parent().and_then(Path::parent).and_then(Path::parent) {
@@ -1999,7 +2102,8 @@ impl BasaltAdapter {
         let bin = exe.parent()?;
         if bin.file_name()?.to_string_lossy().eq_ignore_ascii_case("bin") {
             let rel_root = bin.parent()?.to_path_buf();
-            let found = detect_release_with(&rel_root, exe, pins)?;
+            // the pinned table first (it is the stricter record where it has an answer), then the library's own install records
+            let found = detect_release_with(&rel_root, exe, pins).or_else(|| self.detect_release_by_record(&rel_root, exe))?;
             let mut recognition = found.recognition;
             if run_version {
                 let said = basalt_version_of(exe)?;
@@ -3314,6 +3418,304 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         assert_eq!(std::fs::metadata(rel.join("bin/basalt.exe")).unwrap().len(), FIXTURE_PIN.1);
         assert!(detect_release_with(&rel, &rel.join("bin/basalt.exe"), &[FIXTURE_PIN]).is_none());
     }
+    /// The upstream a trusted install of `version` records: Basalt's own repository, the release zip with its size and SHA-256
+    /// (the *archive* digest, which is never the executable's), and where those checksums came from.
+    fn trusted_upstream(version: &str, trust: crate::update::ChecksumTrust) -> crate::build_manifest::Upstream {
+        crate::build_manifest::Upstream::new(
+            crate::update::BASALT_REPO,
+            version,
+            vec![crate::build_manifest::UpstreamAsset { name: format!("basalt-{version}-windows-x64.zip"), size: 80_145_993, sha256: "ab".repeat(32) }],
+            trust,
+        )
+    }
+
+    /// A library build Plinth itself installed from a checksum it trusts, exactly as `install_engine_files` and the updater leave
+    /// it: the release layout, the install record (`engine.json`, saying a manifest was written next to it) and the install
+    /// manifest that lists every file of the folder with its size and SHA-256.
+    fn trusted_install(lib: &Library, version: &str, exe_bytes: &[u8], upstream: crate::build_manifest::Upstream) -> PathBuf {
+        let dir = lib.build_dir(EngineId::Basalt, &BuildRef { engine: EngineId::Basalt, version: version.into(), backend: Backend::Cuda13 }.dir_name());
+        release_layout(&dir, exe_bytes);
+        let meta = BuildMeta {
+            build: BuildRef { engine: EngineId::Basalt, version: version.into(), backend: Backend::Cuda13 },
+            commit: None,
+            server_exe_rel: PathBuf::from("bin/basalt.exe"),
+            linked_components: vec![],
+            external_components: vec![],
+            library_components: vec![],
+            imported_from: PathBuf::new(),
+        };
+        engine_build::write_engine_json(&dir, &meta, InstallMode::Downloaded, true).unwrap();
+        crate::build_manifest::write(&dir, EngineId::Basalt, version, upstream).unwrap();
+        dir
+    }
+
+    fn sha_of(bytes: &[u8]) -> String {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("f");
+        std::fs::write(&p, bytes).unwrap();
+        sha256_file(&p).unwrap().0
+    }
+
+    /// The breakpoint of the version table: a later official release (here v0.7.3) that Plinth itself installed from a checksum it
+    /// trusts is not recognised in a folder, and cannot be imported, until a row is added to `RELEASE_EXE_PINS` by hand.
+    #[test]
+    fn a_later_release_plinth_installed_itself_is_recognised_without_a_pin_row() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let exe = b"the v0.7.3 executable".to_vec();
+        trusted_install(&lib, "v0.7.3", &exe, trusted_upstream("v0.7.3", crate::update::ChecksumTrust::SignedManifest));
+        // the same release unpacked somewhere else, the way a person keeps it
+        let rel = t.path().join("basalt-v0.7.3-windows-x64");
+        release_layout(&rel, &exe);
+        let ad = BasaltAdapter::new(lib.clone());
+        // no row of the table names this executable ...
+        assert!(RELEASE_EXE_PINS.iter().all(|(_, _, sha)| *sha != sha_of(&exe)));
+        // ... so the pinned route alone does not see it (this is the breakpoint: the table is the only route today)
+        assert!(detect_release_with(&rel, &rel.join("bin/basalt.exe"), RELEASE_EXE_PINS).is_none());
+        // the read-only scan lists it by what is on disk alone, and the version is the one the record names
+        let scanned = ad.scan_release(&rel, &rel.join("bin/basalt.exe"), false, RELEASE_EXE_PINS).expect("a release Plinth installed itself is recognised");
+        assert_eq!(scanned.version, "v0.7.3");
+        assert!(scanned.recognition.contains("v0.7.3") && scanned.recognition.contains("signed engine list"), "{}", scanned.recognition);
+        // ... and it imports, as the release it is
+        let found = FoundBuild {
+            engine: EngineId::Basalt,
+            version: scanned.version.clone(),
+            backend: Backend::Cuda13,
+            root: scanned.root.clone(),
+            server_exe: scanned.exe.clone(),
+            commit: None,
+            origin: "a folder you added".into(),
+            size_bytes: 0,
+            components: scanned.components.clone(),
+            recognition: Some(scanned.recognition.clone()),
+            missing: scanned.missing.clone(),
+        };
+        let b = ad.import_with_pins(&found, RELEASE_EXE_PINS, &crate::adapter::NoProgress).expect("the folder imports");
+        assert_eq!(b.build.version, "v0.7.3");
+        assert!(b.server_exe.ends_with("bin/basalt.exe") && b.server_exe.is_file());
+        // a version that comes from a record is a release version, so the shape questions have an answer and the one thing
+        // Plinth does not know (the drafter step of a build that is not `mtp::BUILD`) stays said, not assumed
+        assert!(version_shape_known(&b.build.version) && !has_parallel_key(&b.build.version));
+        assert!(!mtp::for_build(&b.build.version), "the drafter step is still proven for one build only; #281's warning covers this one");
+    }
+
+    /// The evidence is the executable's own digest inside a verified archive, never the archive's digest: a record whose release
+    /// asset carries the SHA-256 of the executable that is in the folder is still not a record of that executable.
+    #[test]
+    fn an_archive_digest_is_never_taken_for_the_executables() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let exe = b"the v0.7.3 executable".to_vec();
+        let other = b"another executable entirely".to_vec();
+        let dir = trusted_install(&lib, "v0.7.3", &exe, trusted_upstream("v0.7.3", crate::update::ChecksumTrust::SignedManifest));
+        let m = match crate::build_manifest::read(&dir) {
+            crate::build_manifest::ManifestState::Present(m) => m,
+            other_state => panic!("{other_state:?}"),
+        };
+        let exe_entry = m.files.iter().find(|f| f.path == "bin/basalt.exe").expect("the manifest lists the executable");
+        assert_eq!(exe_entry.sha256, sha_of(&exe), "what the install recorded is the executable's own digest");
+        // a record whose *release asset* digest is the digest of another executable: the archive's checksum says nothing about
+        // the executable inside it, so a folder holding that executable is not recognised by it
+        let mut forged = m.clone();
+        forged.upstream.assets[0].sha256 = sha_of(&other);
+        std::fs::write(dir.join(crate::build_manifest::MANIFEST_FILE), serde_json::to_vec(&forged).unwrap()).unwrap();
+        let ad = BasaltAdapter::new(lib);
+        let rel = t.path().join("basalt-v0.7.3-windows-x64");
+        release_layout(&rel, &other);
+        assert!(ad.detect_release_by_record(&rel, &rel.join("bin/basalt.exe")).is_none(), "an archive digest is not the executable's");
+        // ... and the folder that really holds the recorded executable is still recognised
+        release_layout(&rel, &exe);
+        assert!(ad.detect_release_by_record(&rel, &rel.join("bin/basalt.exe")).is_some());
+    }
+
+    /// Nothing that is not a trusted install of Basalt's own repository vouches for a folder: no manifest, a manifest written for
+    /// a folder imported by hand, a checksum a mirror alone gave, another repository, a record from before manifests existed, and
+    /// an installed build that no longer matches its own manifest.
+    #[test]
+    fn only_a_trusted_install_record_vouches_for_a_folder() {
+        let exe = b"the v0.7.3 executable".to_vec();
+        let other = b"another executable entirely".to_vec();
+        let case = |name: &str, prepare: &dyn Fn(&Library, &Path)| {
+            let t = tempfile::tempdir().unwrap();
+            let lib = Library::new(t.path().join("lib"));
+            let dir = trusted_install(&lib, "v0.7.3", &exe, trusted_upstream("v0.7.3", crate::update::ChecksumTrust::SignedManifest));
+            prepare(&lib, &dir);
+            let rel = t.path().join("basalt-v0.7.3-windows-x64");
+            release_layout(&rel, &exe);
+            let ad = BasaltAdapter::new(lib);
+            assert!(ad.detect_release_by_record(&rel, &rel.join("bin/basalt.exe")).is_none(), "{name}: recognised without the evidence");
+        };
+        case("no manifest at all", &|_, dir| {
+            std::fs::remove_file(dir.join(crate::build_manifest::MANIFEST_FILE)).unwrap();
+        });
+        case("a manifest that cannot be read", &|_, dir| {
+            std::fs::write(dir.join(crate::build_manifest::MANIFEST_FILE), b"not json").unwrap();
+        });
+        case("a record that says the folder was imported by hand", &|_, dir| {
+            let mut j: Value = serde_json::from_slice(&std::fs::read(dir.join("engine.json")).unwrap()).unwrap();
+            j["manifest"] = json!(false);
+            std::fs::write(dir.join("engine.json"), j.to_string()).unwrap();
+        });
+        case("a record from before manifests existed", &|_, dir| {
+            let mut j: Value = serde_json::from_slice(&std::fs::read(dir.join("engine.json")).unwrap()).unwrap();
+            j.as_object_mut().unwrap().remove("manifest");
+            std::fs::write(dir.join("engine.json"), j.to_string()).unwrap();
+        });
+        case("a checksum only a mirror gave", &|_, dir| {
+            let mut m = match crate::build_manifest::read(dir) {
+                crate::build_manifest::ManifestState::Present(m) => m,
+                other => panic!("{other:?}"),
+            };
+            m.upstream.trust = crate::update::ChecksumTrust::MirrorOnly;
+            std::fs::write(dir.join(crate::build_manifest::MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
+        });
+        case("another repository", &|_, dir| {
+            let mut m = match crate::build_manifest::read(dir) {
+                crate::build_manifest::ManifestState::Present(m) => m,
+                other => panic!("{other:?}"),
+            };
+            m.upstream.repo = "someone/else".into();
+            std::fs::write(dir.join(crate::build_manifest::MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
+        });
+        case("an installed build that no longer matches its manifest", &|_, dir| {
+            std::fs::write(dir.join("tools/model_file.py"), b"changed after the install").unwrap();
+        });
+        case("a version that is not a release version", &|_, dir| {
+            let mut m = match crate::build_manifest::read(dir) {
+                crate::build_manifest::ManifestState::Present(m) => m,
+                other => panic!("{other:?}"),
+            };
+            m.version = "b12971".into();
+            std::fs::write(dir.join(crate::build_manifest::MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
+        });
+        case("a version the update chain would not accept", &|_, dir| {
+            let mut m = match crate::build_manifest::read(dir) {
+                crate::build_manifest::ManifestState::Present(m) => m,
+                other => panic!("{other:?}"),
+            };
+            m.version = "v0.7".into();
+            std::fs::write(dir.join(crate::build_manifest::MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
+        });
+        // and a folder whose executable is not the recorded one (a tampered one of the same size included) is refused
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        trusted_install(&lib, "v0.7.3", &exe, trusted_upstream("v0.7.3", crate::update::ChecksumTrust::GithubOfficial));
+        let rel = t.path().join("basalt-v0.7.3-windows-x64");
+        release_layout(&rel, &other);
+        let ad = BasaltAdapter::new(lib);
+        assert!(ad.detect_release_by_record(&rel, &rel.join("bin/basalt.exe")).is_none(), "another executable");
+        std::fs::write(rel.join("bin/basalt.exe"), b"the v0.7.3 executablE").unwrap();
+        assert_eq!(std::fs::metadata(rel.join("bin/basalt.exe")).unwrap().len(), exe.len() as u64, "the same size");
+        assert!(ad.detect_release_by_record(&rel, &rel.join("bin/basalt.exe")).is_none(), "the same size, other bytes");
+        // a folder that lost the serve tree is not a build either
+        release_layout(&rel, &exe);
+        std::fs::remove_file(rel.join("data/profiles/qwen4exp-40x256.prof")).unwrap();
+        assert!(ad.detect_release_by_record(&rel, &rel.join("bin/basalt.exe")).is_none(), "no profile");
+        // an executable outside `bin/` is not the release layout the import links
+        release_layout(&rel, &exe);
+        std::fs::create_dir_all(rel.join("elsewhere")).unwrap();
+        std::fs::write(rel.join("elsewhere/basalt.exe"), &exe).unwrap();
+        assert!(ad.detect_release_by_record(&rel, &rel.join("elsewhere/basalt.exe")).is_none(), "not in bin/");
+        // and another file beside it, holding the recorded executable's bytes, is not the engine's executable
+        std::fs::write(rel.join("bin/basalt-probe.exe"), &exe).unwrap();
+        assert!(ad.detect_release_by_record(&rel, &rel.join("bin/basalt-probe.exe")).is_none(), "not the engine's own executable");
+        // ... while the folder's own executable is still recognised
+        assert!(ad.detect_release_by_record(&rel, &rel.join("bin/basalt.exe")).is_some(), "the executable itself");
+    }
+
+    /// The version is the record's, never the folder's name: an older release Plinth installed is recognised as that release
+    /// whatever the folder is called, and the table's own rows keep answering first.
+    #[test]
+    fn the_version_comes_from_the_record_and_the_pins_keep_answering_first() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old = b"the v0.7.0 executable".to_vec();
+        trusted_install(&lib, "v0.7.0", &old, trusted_upstream("v0.7.0", crate::update::ChecksumTrust::Pinned));
+        // a folder called v0.7.3 that holds the v0.7.0 executable
+        let rel = t.path().join("basalt-v0.7.3-windows-x64");
+        release_layout(&rel, &old);
+        let ad = BasaltAdapter::new(lib.clone());
+        let scanned = ad.scan_release(&rel, &rel.join("bin/basalt.exe"), false, RELEASE_EXE_PINS).unwrap();
+        assert_eq!(scanned.version, "v0.7.0");
+        // and the pinned route is unchanged where it has an answer: a fixture release whose exe is a pinned one
+        let pinned = t.path().join("basalt-v0.7.2-windows-x64");
+        release_layout(&pinned, FIXTURE_EXE);
+        let scanned = ad.scan_release(&pinned, &pinned.join("bin/basalt.exe"), false, &[FIXTURE_PIN]).unwrap();
+        assert_eq!(scanned.version, "v0.7.2");
+        assert!(scanned.recognition.contains("pinned release exe"), "{}", scanned.recognition);
+    }
+
+    /// The read-only scan runs nothing, and a folder Plinth cannot verify is refused by both scans. The version probe is the
+    /// last step of the scan, after the identity is established, so nothing of an unrecognised folder is ever started.
+    #[test]
+    fn a_folder_plinth_cannot_verify_is_listed_by_nothing_and_started_by_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let rel = t.path().join("basalt-v0.7.3-windows-x64");
+        release_layout(&rel, b"an executable nothing vouches for");
+        let ad = BasaltAdapter::new(lib).with_scan_dir(t.path(), "a folder you added");
+        assert!(ad.discover_existing_readonly().is_empty());
+        assert!(ad.discover_existing().is_empty(), "not recognised, so not started: the probe is reached only after the identity");
+        // ... and with the evidence in the library, the read-only scan lists it
+        let lib = Library::new(t.path().join("lib2"));
+        let exe = b"an executable nothing vouches for".to_vec();
+        trusted_install(&lib, "v0.7.3", &exe, trusted_upstream("v0.7.3", crate::update::ChecksumTrust::SignedManifest));
+        let ad = BasaltAdapter::new(lib).with_scan_dir(t.path(), "a folder you added");
+        let found = ad.discover_existing_readonly();
+        // the folder itself, and the library's own install of that release (which the scan reaches as well, and which the pinned
+        // route alone did not list either)
+        assert!(found.iter().any(|f| f.root == rel && f.version == "v0.7.3"), "{:?}", found);
+        assert_eq!(found.len(), 2, "{:?}", found);
+    }
+
+    /// Two versions in one library, an import and a rollback: the build recognised by a record is an ordinary build of the
+    /// library, the older install stays what it was, and the pointer can go back to it.
+    #[test]
+    fn a_record_recognised_import_sits_beside_the_older_build_and_can_be_rolled_back() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old_exe = b"the v0.7.1 executable".to_vec();
+        let old = trusted_install(&lib, "v0.7.1", &old_exe, trusted_upstream("v0.7.1", crate::update::ChecksumTrust::Pinned));
+        let new_exe = b"the v0.7.3 executable".to_vec();
+        let rel = t.path().join("basalt-v0.7.3-windows-x64");
+        release_layout(&rel, &new_exe);
+        let ad = BasaltAdapter::new(lib.clone());
+        // no record of v0.7.3 anywhere yet: the folder is not recognised and not imported
+        assert!(ad.scan_release(&rel, &rel.join("bin/basalt.exe"), false, RELEASE_EXE_PINS).is_none());
+        let found = FoundBuild {
+            engine: EngineId::Basalt,
+            version: "v0.7.3".into(),
+            backend: Backend::Cuda13,
+            root: rel.clone(),
+            server_exe: rel.join("bin/basalt.exe"),
+            commit: None,
+            origin: "a folder you added".into(),
+            size_bytes: 0,
+            components: BTreeMap::new(),
+            recognition: None,
+            missing: vec![],
+        };
+        let e = ad.import_with_pins(&found, RELEASE_EXE_PINS, &crate::adapter::NoProgress).unwrap_err().to_string();
+        assert!(e.contains("neither the pinned Basalt"), "{e}");
+        // the update installs v0.7.3 from a checksum it trusts, which is what makes the folder recognisable
+        let new = trusted_install(&lib, "v0.7.3", &new_exe, trusted_upstream("v0.7.3", crate::update::ChecksumTrust::GithubOfficial));
+        let scanned = ad.scan_release(&rel, &rel.join("bin/basalt.exe"), false, RELEASE_EXE_PINS).expect("recognised by the record of the install");
+        assert_eq!(scanned.version, "v0.7.3");
+        crate::active::write(&lib, EngineId::Basalt, &new.file_name().unwrap().to_string_lossy(), Some(&old.file_name().unwrap().to_string_lossy()), "test").unwrap();
+        let list = engine_build::installed_builds(&lib, EngineId::Basalt);
+        assert_eq!(list.iter().map(|b| b.build.version.as_str()).collect::<Vec<_>>(), ["v0.7.3", "v0.7.1"], "the active build first");
+        // the folder imports now, beside the two installs
+        let b = ad.import_with_pins(&found, RELEASE_EXE_PINS, &crate::adapter::NoProgress).expect("the folder imports once Plinth has a record of that release");
+        assert_eq!(b.build.version, "v0.7.3");
+        assert_eq!(engine_build::installed_builds(&lib, EngineId::Basalt).len(), 2, "an import of a release already in the library is the build that is there");
+        // ... and going back to the older one is the same pointer write it always was
+        crate::active::write(&lib, EngineId::Basalt, &old.file_name().unwrap().to_string_lossy(), Some(&new.file_name().unwrap().to_string_lossy()), "rollback").unwrap();
+        let list = engine_build::installed_builds(&lib, EngineId::Basalt);
+        assert_eq!(list[0].build.version, "v0.7.1");
+        // the older install is untouched by any of it
+        assert!(crate::build_manifest::verify(&old).is_ok());
+    }
+
     /// The `FoundBuild` a scan of a fixture release folder gives: the release route's identity, and the parts the fixture does
     /// not carry named as missing (which is exactly what the real scan of an extracted release zip reports).
     fn found_release(dir: &Path) -> FoundBuild {
