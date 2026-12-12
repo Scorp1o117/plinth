@@ -9,7 +9,7 @@ const need = (space, v) => space.unknown_size
   ? (v.peak ? t('prepare_space.atleast', { size: size(v.peak) }) : t('common.unknown'))
   : (v.estimated ? '≈ ' : '') + size(v.peak);
 
-export function spaceNotice(s) {
+function spaceNotice(s) {
   if (!s) return '';
   if (s.cross_volume) return t('prepare_space.cross');
   if (s.unknown_size || s.volumes.some(v => v.free == null)) return t('prepare_space.unknown');
@@ -44,7 +44,7 @@ export function spacePanel(plan) {
   const extra = (native?.engine_bytes || 0) + (native?.start_confirm?.write_bytes || 0);
   return `<div class="prep-space" aria-live="polite">
     ${s.volumes.map((v, i) => stats(s, v, !i)).join('')}
-    ${note ? `<div class="notice">${ico('warning')}<span>${esc(note)}</span></div>` : ''}
+    ${note ? `<div class="notice">${ico('warning')}<span><strong>${t('prepare_space.check')}</strong> · ${esc(note)}</span></div>` : ''}
     ${extra ? `<p class="t-meta">${t('prepare_space.start', { size: size(extra) })}</p>` : ''}
     <div class="split">
       <details><summary class="t-meta">${t('prepare_space.summary')}</summary>

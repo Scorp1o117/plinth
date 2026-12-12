@@ -125,6 +125,61 @@ function reset(engine = 'polystrata') {
   prepareEl.innerHTML = '';
 }
 
+function spaceFixture(free, estimated = false) {
+  return req => {
+    const minimum = estimated ? 1e9 : 4e9;
+    const ok = free == null || free >= minimum;
+    return {
+      ...planFor(req), ok,
+      problems: ok ? [] : [{ code: 'plan_disk_low', params: { drive: 'D:', free, needed: minimum } }],
+      space: {
+        reuse: 2e9, resumed: 1e9, remaining: 3e9,
+        volumes: [{ label: 'D:', temp: 3e9, cache_copy: 0, model_copy: 0, reserve: 0, extra: 1e9, peak: 4e9, minimum, free, estimated }],
+      },
+    };
+  };
+}
+
+test('confirmed shortage disables both choices before confirmation and a recheck unblocks them', async () => {
+  reset('llama_cpp');
+  planMode = spaceFixture(3e9);
+  await prepare.render();
+  assert.match(prepareEl.innerHTML, /Still needed[\s\S]*4\.00 GB[\s\S]*Free on D:[\s\S]*Reusable[\s\S]*3\.00 GB/);
+  assert.match(prepareEl.innerHTML, /<details><summary[^>]*>Space by drive/);
+  assert.match(prepareEl.innerHTML, /data-action="prep-space-recheck"/);
+  assert.equal(prepareEl.innerHTML.match(/data-action="prep-run"[^>]*aria-disabled="true"/g)?.length, 2);
+  await assert.rejects(prepare.start('download_only'));
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 0);
+  planMode = spaceFixture(4e9);
+  await prepare.actions['prep-space-recheck']();
+  assert.doesNotMatch(prepareEl.innerHTML, /data-action="prep-run"[^>]*aria-disabled/);
+  assert.equal(planCalls.length, 3);
+});
+
+test('unknown space and an estimate above free remain actionable in both languages', async () => {
+  try {
+    for (const [free, lang, note] of [[null, 'en', /unavailable/], [2e9, 'zh-CN', /仍可继续/]]) {
+      reset('llama_cpp');
+      i18n.setLanguage(lang);
+      planMode = spaceFixture(free, true);
+      await prepare.render();
+      assert.match(prepareEl.innerHTML, note);
+      assert.doesNotMatch(prepareEl.innerHTML, /data-action="prep-run"[^>]*aria-disabled/);
+      await prepare.start('download_only');
+      assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 1);
+    }
+  } finally { i18n.setLanguage('en'); }
+});
+
+test('a location change while refreshing cannot start the superseding plan', async () => {
+  reset('llama_cpp');
+  planMode = spaceFixture(5e9);
+  const starting = prepare.start('download_only');
+  S.settings.library_root = 'E:\\Plinth';
+  await Promise.all([assert.rejects(starting), prepare.ensurePlan()]);
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 0);
+});
+
 test('two ensurePlan calls in flight share one request and both get the plan', async () => {
   reset();
   const [a, b] = await Promise.all([prepare.ensurePlan(), prepare.ensurePlan()]);
@@ -199,61 +254,6 @@ test('choosing polystrata with an empty library shows plan_needs_files', async (
   assert.match(prepareEl.innerHTML, /PolyStrata/, 'with the engine it names');
   assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*aria-disabled="true"/, 'the buttons stay disabled, for the stated reason');
   assert.equal(prepare.currentPlan(), null);
-});
-
-function spaceFixture(free, estimated = false) {
-  return req => {
-    const minimum = estimated ? 1e9 : 4e9;
-    const ok = free == null || free >= minimum;
-    return {
-      ...planFor(req), ok,
-      problems: ok ? [] : [{ code: 'plan_disk_low', params: { drive: 'D:', free, needed: minimum } }],
-      space: {
-        reuse: 2e9, resumed: 1e9, remaining: 3e9,
-        volumes: [{ label: 'D:', temp: 3e9, cache_copy: 0, model_copy: 0, reserve: 0, extra: 1e9, peak: 4e9, minimum, free, estimated }],
-      },
-    };
-  };
-}
-
-test('confirmed shortage disables both choices before confirmation and a recheck unblocks them', async () => {
-  reset('llama_cpp');
-  planMode = spaceFixture(3e9);
-  await prepare.render();
-  assert.match(prepareEl.innerHTML, /Still needed[\s\S]*4\.00 GB[\s\S]*Free on D:[\s\S]*Reusable[\s\S]*3\.00 GB/);
-  assert.match(prepareEl.innerHTML, /<details><summary[^>]*>Space by drive/);
-  assert.match(prepareEl.innerHTML, /data-action="prep-space-recheck"/);
-  assert.equal(prepareEl.innerHTML.match(/data-action="prep-run"[^>]*aria-disabled="true"/g)?.length, 2);
-  await assert.rejects(prepare.start('download_only'));
-  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 0);
-  planMode = spaceFixture(4e9);
-  await prepare.actions['prep-space-recheck']();
-  assert.doesNotMatch(prepareEl.innerHTML, /data-action="prep-run"[^>]*aria-disabled/);
-  assert.equal(planCalls.length, 3);
-});
-
-test('unknown space and an estimate above free remain actionable in both languages', async () => {
-  try {
-    for (const [free, lang, note] of [[null, 'en', /unavailable/], [2e9, 'zh-CN', /仍可继续/]]) {
-      reset('llama_cpp');
-      i18n.setLanguage(lang);
-      planMode = spaceFixture(free, true);
-      await prepare.render();
-      assert.match(prepareEl.innerHTML, note);
-      assert.doesNotMatch(prepareEl.innerHTML, /data-action="prep-run"[^>]*aria-disabled/);
-      await prepare.start('download_only');
-      assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 1);
-    }
-  } finally { i18n.setLanguage('en'); }
-});
-
-test('a location change while refreshing cannot start the superseding plan', async () => {
-  reset('llama_cpp');
-  planMode = spaceFixture(5e9);
-  const starting = prepare.start('download_only');
-  S.settings.library_root = 'E:\\Plinth';
-  await Promise.all([assert.rejects(starting), prepare.ensurePlan()]);
-  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 0);
 });
 
 test('an offline card variant resolves to the real file name', async () => {

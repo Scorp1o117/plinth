@@ -89,6 +89,13 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 .how summary { cursor: pointer; padding: var(--space-8) 0; }
 
 /* prepare */
+.step-notes { display: grid; gap: var(--space-12); list-style: none; padding: 0; }
+.step-notes li { display: grid; gap: var(--space-2); padding-left: var(--space-14); border-left: var(--layout-outline-w) solid var(--color-outline); transition: border-color var(--t-base); }
+.step-notes li.on { border-left-color: var(--color-ink); }
+.step-notes li.done { border-left-color: var(--color-ink); opacity: var(--motion-hover-opacity); }
+.run-block { display: grid; gap: var(--space-12); }
+.thumb.th-sage { background: var(--color-badge-sage); } .thumb.th-lavender { background: var(--color-badge-lavender); } .thumb.th-mist { background: var(--color-badge-mist); }
+
 [data-view=prepare] .hl-row .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 [data-view=prepare] .card > .prep-space + .chips { margin-top: 0; }
 .prep-space { display: grid; gap: var(--space-8); min-width: 0; overflow-wrap: anywhere; }
@@ -96,12 +103,6 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 .prep-space .stat { align-content: space-between; }
 .prep-space details[open] { flex-basis: 100%; }
 .prep-space details .t-item { margin-top: var(--space-8); }
-.step-notes { display: grid; gap: var(--space-12); list-style: none; padding: 0; }
-.step-notes li { display: grid; gap: var(--space-2); padding-left: var(--space-14); border-left: var(--layout-outline-w) solid var(--color-outline); transition: border-color var(--t-base); }
-.step-notes li.on { border-left-color: var(--color-ink); }
-.step-notes li.done { border-left-color: var(--color-ink); opacity: var(--motion-hover-opacity); }
-.run-block { display: grid; gap: var(--space-12); }
-.thumb.th-sage { background: var(--color-badge-sage); } .thumb.th-lavender { background: var(--color-badge-lavender); } .thumb.th-mist { background: var(--color-badge-mist); }
 
 /* chat */
 .chat-card { gap: var(--space-14); }

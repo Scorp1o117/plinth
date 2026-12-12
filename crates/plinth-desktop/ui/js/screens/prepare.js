@@ -1,6 +1,6 @@
 // Prepare: check, download or reuse, convert, launch. Also exports the run view the tutorial reuses.
 import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, copyText, ENGINE_NAME, quantLabel, mediaLabel, driveLetter, appControlNotice } from '../util.js';
-import { spacePanel, spaceNotice, spaceRows } from '../prepare-space.js';
+import { spacePanel, spaceRows } from '../prepare-space.js';
 import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
 import { downloadLinks, huggingFaceLinks, linksText, planFileSource, planFirstSource, planSource } from '../links.js';
 import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify } from '../store.js';
@@ -384,9 +384,9 @@ export async function start(mode = 'prepare_and_start') {
   if (confirm?.required) {
     const yes = await confirmBig(confirm, { diskRows: plan.space && spaceRows(plan.space), title: mode === 'download_only' ? t('prepare.there_is_a_lot_to') : t('prepare.this_preparation_is_large'), intro: confirm.reasons?.map(msgText).join(t('prepare.text_2')), ok: t('common.confirm_and_start') });
     if (!yes) throw new Error(t('prepare.not_started_you_cancelled_the'));
+    if (plan.space && (plan !== P.plan || P.key !== planKeyOf(S.current))) throw new Error(t('prepare.no_preparation_plan_available_yet'));
     confirmed = true;
   }
-  if (plan.space && (plan !== P.plan || P.key !== planKeyOf(S.current))) throw new Error(t('prepare.no_preparation_plan_available_yet'));
   const task = await api.run(plan.id, mode, confirmed);
   newRun(task, plan, mode);
   return task;
@@ -442,7 +442,6 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
   // The order the choices are listed in ([`plinth_engines::recommend`]): the plan's (made by the backend) or the card's. The last entry is
   // llama.cpp, labelled as the fallback, and each choice says why it is there.
   const order = plan?.engine_order || c.engine_order || [];
-  const spaceNote = spaceNotice(plan?.space);
   const engReason = order.find((x) => x.engine === cur.engine);
   // The same identity the downloaded list leads with (issue #84): the model's own name, the file it
   // comes from in smaller text, and the quantization as a tag.
@@ -474,7 +473,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       ${P.err ? errorBlock(P.errObj || { what: t('prepare.cant_build_a_plan_yet'), why: P.err, next: [{ label: t('common.choose_a_model'), action: 'choose-file' }] }, PLAN_ERROR_ACTIONS) : ''}
     </section>
     <section class="card" aria-labelledby="h-prev">
-      <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan ? `<span class="badge ${plan.ok && !spaceNote ? 'sage' : 'sand'}">${!plan.ok ? t('prepare.not_enough_space') : spaceNote ? t('prepare_space.check') : t('prepare.ready_to_start')}</span>` : ''}</header>
+      <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan ? `<span class="badge ${plan.ok ? 'sage' : 'sand'}">${plan.ok ? t('prepare.ready_to_start') : t('prepare.not_enough_space')}</span>` : ''}</header>
       ${run ? `<div class="run-block">${runBlock(run)}</div>` : ''}
       ${partialsBlock()}
       ${nativePackBlock(plan)}
