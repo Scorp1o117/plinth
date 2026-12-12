@@ -18,7 +18,9 @@
 //!   answer: it is never turned into "text only" and never into "images".
 //!
 //! Nothing here is cached. Every read is a read of the engine that is running now, so an answer from an instance that
-//! has since stopped can never be used for the one that replaced it.
+//! has since stopped can never be used for the one that replaced it. The row is found by the target's **identity**,
+//! never by its position in the list: a list where the target is not present, or where two rows claim its name, is
+//! unknown — the first row is never taken as ours, and unknown is never read as "on".
 
 use std::time::Duration;
 
@@ -78,20 +80,42 @@ impl InputModalities {
         }
     }
 
-    /// A whole `/v1/models` body, for the row this run serves (`alias`): the row whose `id` is the alias, or the only
-    /// row when the list holds exactly one. A list with several rows and none of them ours is not an answer about
-    /// this run, so it stays unknown.
+    /// A whole `/v1/models` body, for the row **this run** serves (`alias`).
     pub fn from_models_response(body: &Value, alias: &str) -> Self {
+        Self::from_models_response_for(body, &[alias])
+    }
+
+    /// A whole `/v1/models` body, for the row of the target whose ids are `ids` (its alias and its `model_alias`).
+    ///
+    /// The row is found by **identity**, never by position: a list where the target's row is second, or the rows are in
+    /// any other order, answers for the target's own row. Two answers are not answers:
+    ///
+    /// * no row carries one of the ids — the first row is not taken as ours, so nothing is claimed for a target that
+    ///   is not in the list;
+    /// * several rows claim the ids — ambiguous, so nothing is claimed either.
+    ///
+    /// Both are [`InputModalities::Unknown`], and unknown is never read as "on".
+    pub fn from_models_response_for(body: &Value, ids: &[&str]) -> Self {
         let Some(data) = body.get("data").and_then(Value::as_array) else {
             return InputModalities::Unknown;
         };
-        if let Some(row) = data.iter().find(|r| r.get("id").and_then(Value::as_str).is_some_and(|id| id.eq_ignore_ascii_case(alias))) {
-            return Self::from_row(row);
+        let wanted: Vec<String> = ids.iter().map(|id| id.trim().to_ascii_lowercase()).filter(|id| !id.is_empty()).collect();
+        if wanted.is_empty() {
+            return InputModalities::Unknown;
         }
-        if data.len() == 1 {
-            return Self::from_row(&data[0]);
+        let mut found: Option<&Value> = None;
+        for row in data {
+            let Some(id) = row.get("id").and_then(Value::as_str) else { continue };
+            if !wanted.iter().any(|w| w == &id.trim().to_ascii_lowercase()) {
+                continue;
+            }
+            if found.is_some() {
+                // two rows claim this target's identity: which one is the run's is not something this reader can say
+                return InputModalities::Unknown;
+            }
+            found = Some(row);
         }
-        InputModalities::Unknown
+        found.map(Self::from_row).unwrap_or(InputModalities::Unknown)
     }
 }
 
@@ -170,6 +194,8 @@ mod tests {
         assert_eq!(InputModalities::from_models_response(&json!([]), "alias"), InputModalities::Unknown);
     }
 
+    /// The row of this run is the one its alias names — and only that one. A list where the alias is not present
+    /// answers nothing, even when the list holds exactly one row: the first row is never taken as ours.
     #[test]
     fn the_row_of_this_run_is_the_one_its_alias_names() {
         let body = json!({ "object": "list", "data": [
@@ -178,11 +204,10 @@ mod tests {
         ]});
         assert_eq!(InputModalities::from_models_response(&body, "ours"), InputModalities::Text);
         assert_eq!(InputModalities::from_models_response(&body, "OURS"), InputModalities::Text);
-        // a name that is in no row, with several rows to choose from: not an answer about this run
+        // a name that is in no row, however many rows there are: not an answer about this run
         assert_eq!(InputModalities::from_models_response(&body, "gone"), InputModalities::Unknown);
-        // one row only is that run's own answer even when it does not carry the alias
         let single = json!({ "data": [{ "id": "engine-name", "architecture": { "input_modalities": ["text", "image"] } }] });
-        assert_eq!(InputModalities::from_models_response(&single, "alias"), InputModalities::TextAndImages);
+        assert_eq!(InputModalities::from_models_response(&single, "alias"), InputModalities::Unknown, "the only row is not ours, so it is not our answer");
         // an empty list says nothing
         assert_eq!(InputModalities::from_models_response(&json!({ "data": [] }), "alias"), InputModalities::Unknown);
     }
@@ -243,5 +268,40 @@ mod tests {
             l.local_addr().unwrap().port()
         };
         assert_eq!(read_input_modalities(&reqwest::Client::new(), port, "alias").await, InputModalities::Unknown);
+    }
+
+    /// The target's own row, by identity: the row whose `id` is one of `ids` (case-insensitive, trimmed). Several rows
+    /// matching is not an answer about this target, and neither is a list where no row is ours — the first row is never
+    /// taken as ours. Both are unknown, and unknown is never "on".
+    #[test]
+    fn the_target_is_matched_by_identity_and_never_by_position() {
+        let row = |id: &str, mods: serde_json::Value| json!({ "id": id, "architecture": { "input_modalities": mods } });
+        // the target is the second row
+        let second = json!({ "data": [row("other", json!(["text", "image"])), row("ours", json!(["text"]))] });
+        assert_eq!(InputModalities::from_models_response_for(&second, &["ours"]), InputModalities::Text);
+        // the same list the other way round
+        let reversed = json!({ "data": [row("ours", json!(["text"])), row("other", json!(["text", "image"]))] });
+        assert_eq!(InputModalities::from_models_response_for(&reversed, &["ours"]), InputModalities::Text);
+        // no row is ours: the first row is not taken as ours
+        let none = json!({ "data": [row("other", json!(["text", "image"])), row("another", json!(["text", "image"]))] });
+        assert_eq!(InputModalities::from_models_response_for(&none, &["ours"]), InputModalities::Unknown);
+        // one row only, and it is not ours: still not ours (the first row is never a fallback)
+        let single = json!({ "data": [row("engine-name", json!(["text", "image"]))] });
+        assert_eq!(InputModalities::from_models_response_for(&single, &["ours"]), InputModalities::Unknown);
+        // two rows claim the same identity: ambiguous, so unknown — and never the first of them
+        let ambiguous = json!({ "data": [row("ours", json!(["text", "image"])), row("OURS", json!(["text"]))] });
+        assert_eq!(InputModalities::from_models_response_for(&ambiguous, &["ours"]), InputModalities::Unknown);
+        // the id is matched the way the routing map matches it: trimmed and case-insensitive
+        let spaced = json!({ "data": [row("  OURS ", json!(["text", "image"]))] });
+        assert_eq!(InputModalities::from_models_response_for(&spaced, &["ours"]), InputModalities::TextAndImages);
+        // any of the target's ids names its row, when exactly one row claims one of them
+        let one_of_two = json!({ "data": [row("a", json!(["text"])), row("b", json!(["text", "image"]))] });
+        assert_eq!(InputModalities::from_models_response_for(&one_of_two, &["b"]), InputModalities::TextAndImages);
+        // two rows claiming two of the target's ids say two different things: ambiguous, so unknown
+        assert_eq!(InputModalities::from_models_response_for(&one_of_two, &["a", "b"]), InputModalities::Unknown);
+        // an unknown target never reads as "on"
+        assert_ne!(InputModalities::from_models_response_for(&none, &["ours"]), InputModalities::TextAndImages);
+        // and the one-alias form is the same rule
+        assert_eq!(InputModalities::from_models_response(&ambiguous, "ours"), InputModalities::Unknown);
     }
 }

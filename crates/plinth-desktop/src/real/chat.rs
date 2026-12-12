@@ -32,27 +32,53 @@ async fn send(http: &reqwest::Client, origin: &str, token: Option<&plinth_runtim
     plinth_runtime::local_peer::send_signed(http, origin, token, reqwest::Method::POST, "/v1/chat/completions", Some(body), |rq| rq).await.map_err(SendError::Peer)
 }
 
-/// The multimodal facts of the running model: whether it understands pictures and whether its launch gives the
-/// engine something to see them with. The same answer the library card and the prepare plan show (issue #73), read
-/// from the model's own file and its saved vision setting (the choice a launch would make, "off" included) — so the
-/// chat's "can this model see?" cannot drift from what the running engine was actually given. `None` when the model's
-/// file cannot be found: without facts, pictures are refused rather than guessed at.
+/// The multimodal facts of the model **this instance** is running: what its own files say, with the choice **this
+/// instance was started with** on top (`Instance::mmproj`). The saved vision setting is deliberately not read: it
+/// belongs to the next start, so saving "off" (or "on") while a model runs cannot change what the engine that is
+/// running right now was given (issue #282). `None` when the model's file cannot be found: without facts, pictures are
+/// refused rather than guessed at.
 pub async fn vision_state(app: Arc<App>, inst: &Instance) -> Option<MultimodalState> {
     if inst.repo.is_empty() || inst.file.is_empty() {
         return None;
     }
     let root = app.library_root().await;
     let (repo, file) = (inst.repo.clone(), inst.file.clone());
+    let inst = inst.clone();
     tokio::task::spawn_blocking(move || {
         let path = library::find_model_path(&root, &repo, &file)?;
-        let lib = plinth_engines::Library::new(&root);
-        let id = super::hub::split_model_path(&root, &path).map(|t| t.2);
-        let choice = id.as_deref().and_then(|id| super::engine::mmproj_choice(&lib, id));
-        Some(plinth_engines::vision::multimodal_state(&path, choice.as_ref()))
+        Some(instance_state(&path, &inst))
     })
     .await
     .ok()
     .flatten()
+}
+
+/// The multimodal state a chat on **this instance** reads: the model's own files with the choice this instance was
+/// started with ([`Instance::mmproj`]). The saved vision setting is not a parameter of this function at all, so no
+/// caller can let it reach a running model by accident.
+pub fn instance_state(path: &std::path::Path, inst: &Instance) -> MultimodalState {
+    plinth_engines::vision::multimodal_state(path, inst.mmproj.as_ref())
+}
+
+/// The two facts of the run that is happening now, and the one answer they make together (issue #282): what **this
+/// instance's** start asked the engine for, and what the engine that is running right now says it can read. The saved
+/// vision setting is neither of them. This is the one place the answer is made, so the composer (`chat_capabilities`)
+/// and the turn itself (`run_chat`) cannot disagree.
+pub struct RunFacts {
+    /// What this instance's own files and its own start say.
+    pub state: Option<MultimodalState>,
+    /// What this run's engine says it can read.
+    pub run: RunVision,
+    /// Whether a message on this run may carry pictures.
+    pub images: bool,
+}
+
+pub async fn run_facts(app: &Arc<App>, inst: &Instance) -> RunFacts {
+    let state = vision_state(app.clone(), inst).await;
+    let requested = state.as_ref().is_some_and(plinth_engines::attachments::accepts_images);
+    let run = run_vision(app, inst, requested).await;
+    let images = state.as_ref().is_some_and(|s| plinth_engines::attachments::accepts_images_for_run(s, &run));
+    RunFacts { state, run, images }
 }
 
 /// What the engine that is running **right now** says it can read (issue #282): this run's own `/v1/models`,
@@ -203,16 +229,15 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
     // gateway passes through, and a picture on a model that cannot see it is refused here, with a sentence that says
     // which model and what to do — never silently dropped.
     //
-    // Two facts, kept apart (issue #282): what this model's launch asked the engine for, and what the engine that is
-    // running right now says it can read. An engine that answers `text` only refuses pictures even when Plinth asked
-    // for them; an engine that says nothing is not a refusal, and is never called "on".
-    let mm = vision_state(app.clone(), &inst).await;
-    let requested = mm.as_ref().is_some_and(plinth_engines::attachments::accepts_images);
-    let run = run_vision(&app, &inst, requested).await;
-    if run.contradicted() {
+    // Two facts, kept apart (issue #282): what **this instance's** start asked the engine for, and what the engine that
+    // is running right now says it can read. An engine that answers `text` only refuses pictures even when Plinth asked
+    // for them; an engine that says nothing is not a refusal, and is never called "on". The saved vision setting is
+    // neither: saving "off" while this model runs changes the next start, not this one.
+    let facts = run_facts(&app, &inst).await;
+    if facts.run.contradicted() {
         app.log(&h, "warn", "gateway", format!("The chat asked {} for pictures, but the engine that is running now says it takes text only; pictures are refused for this run.", inst.name));
     }
-    let images = mm.as_ref().is_some_and(|s| plinth_engines::attachments::accepts_images_for_run(s, &run));
+    let images = facts.images;
     let messages = match plinth_engines::attachments::request_messages(&messages, images, &inst.name) {
         Ok(m) => m,
         Err(r) => {
@@ -470,4 +495,86 @@ mod tests {
         let empty = json!({ "choices": [{ "delta": {} }] });
         assert_eq!(sse_pieces(&empty), ("", "", None));
     }
+
+    use super::*;
+    use plinth_engines::modality::InputModalities;
+    use plinth_engines::types::MmprojChoice;
+
+    /// A version 2 `BASALTMF` pack with a `vision/mmproj` section, written the way `tools/model_file.py` lays one out.
+    fn pack_with_tower(path: &std::path::Path) {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(&[0u8; 64 * 1024]).unwrap();
+        let off = f.stream_position().unwrap();
+        let aligned = off.div_ceil(2 << 20) * (2 << 20);
+        f.write_all(&vec![0u8; (aligned - off) as usize]).unwrap();
+        f.write_all(&[7u8; 64]).unwrap();
+        let end = f.stream_position().unwrap();
+        let mut head = Vec::new();
+        head.extend_from_slice(b"BASALTMF");
+        head.extend_from_slice(&2u32.to_le_bytes());
+        head.extend_from_slice(&1u32.to_le_bytes());
+        head.extend_from_slice(&end.to_le_bytes());
+        head.extend_from_slice(&[0u8; 40]);
+        let mut n = [0u8; 64];
+        n[..b"vision/mmproj".len()].copy_from_slice(b"vision/mmproj");
+        head.extend_from_slice(&n);
+        head.extend_from_slice(&aligned.to_le_bytes());
+        head.extend_from_slice(&64u64.to_le_bytes());
+        head.extend_from_slice(&[0u8; 48]);
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&head).unwrap();
+    }
+
+    fn running(mmproj: Option<MmprojChoice>) -> Instance {
+        Instance { state: "running", repo: "local/m".into(), file: "m.basalt".into(), name: "m".into(), alias: "m".into(), mmproj, ..Instance::stopped() }
+    }
+
+    /// Issue #282: a chat on the running model reads **this instance's** start, so saving "off" (or "on") for the next
+    /// start cannot change the run that is happening now — in either direction.
+    #[test]
+    fn the_saved_setting_belongs_to_the_next_start_not_to_this_run() {
+        let d = tempfile::tempdir().unwrap();
+        let pack = d.path().join("m.basalt");
+        pack_with_tower(&pack);
+
+        // this instance was started automatically: the pack's own tower is what it was given, whatever the settings say now
+        let auto = running(None);
+        let state = instance_state(&pack, &auto);
+        assert!(state.understands_images && !state.turned_off, "{state:?}");
+        assert!(plinth_engines::attachments::accepts_images(&state));
+
+        // this instance was started with pictures off: it runs text only, and saving "on" for the next start cannot
+        // turn pictures on for it (the reverse of the first case)
+        let off = running(Some(MmprojChoice::Off));
+        let state = instance_state(&pack, &off);
+        assert!(!state.understands_images && state.turned_off, "{state:?}");
+        assert!(!plinth_engines::attachments::accepts_images(&state));
+
+        // a projector chosen by hand for this start is this start's own choice
+        let asked = running(Some(MmprojChoice::File(d.path().join("mmproj-F16.gguf"))));
+        assert!(instance_state(&pack, &asked).understands_images);
+    }
+
+    /// And the engine's own answer for this run still decides: an instance started with pictures whose engine says
+    /// text only refuses them, and an engine that says nothing is neither a refusal nor a proof.
+    #[test]
+    fn the_running_engines_own_answer_still_decides_this_run() {
+        let d = tempfile::tempdir().unwrap();
+        let pack = d.path().join("m.basalt");
+        pack_with_tower(&pack);
+        let state = instance_state(&pack, &running(None));
+        let yes = RunVision { requested: true, engine: InputModalities::TextAndImages };
+        let text = RunVision { requested: true, engine: InputModalities::Text };
+        let unknown = RunVision { requested: true, engine: InputModalities::Unknown };
+        assert!(plinth_engines::attachments::accepts_images_for_run(&state, &yes));
+        assert!(!plinth_engines::attachments::accepts_images_for_run(&state, &text), "the engine says text only");
+        assert!(plinth_engines::attachments::accepts_images_for_run(&state, &unknown), "an engine that says nothing is not a refusal");
+        // and the run that was started without pictures is refused whatever the engine says
+        let off_state = instance_state(&pack, &running(Some(MmprojChoice::Off)));
+        for run in [yes, text, unknown] {
+            assert!(!plinth_engines::attachments::accepts_images_for_run(&off_state, &RunVision { requested: false, engine: run.engine }));
+        }
+    }
+
 }

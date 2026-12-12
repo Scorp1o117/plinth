@@ -226,6 +226,7 @@
   "chat.write_a_python_function_that": "写一个 Python 函数，判断一个数是不是质数",
   "chat.wrote_tokens": "已写 <b>{tokens}</b> 个词块",
   "chat.you": "你",
+  "chat.turn_refused": "没有发出去，文字已放回输入框",
   "common.allow_auto_load": "允许自动加载",
   "common.auto_load": "自动加载",
   "common.basalt_engine": "Basalt 引擎",

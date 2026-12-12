@@ -33,7 +33,9 @@ const vision = () => {
 
 /** Asks the backend for the running model's vision facts once per model (a start, a switch or a stop changes the key). */
 function ensureCaps() {
-  const key = `${S.instance?.state}|${S.instance?.name || ''}|${S.instance?.file || ''}`;
+  // the answer belongs to **this** start: a restart of the same model is another start, so its own answer is asked for
+  // again (issue #282) — an answer of an instance that has stopped is never reused for the one that replaced it
+  const key = `${S.instance?.state}|${S.instance?.name || ''}|${S.instance?.file || ''}|${S.instance?.started_ms || 0}`;
   if (capsFor === key) return;
   capsFor = key;
   S.chat.caps = null;
@@ -47,6 +49,29 @@ function ensureCaps() {
     .catch(() => { if (capsFor === key) S.chat.caps = null; });
 }
 
+/** The refusals the backend answers a turn with before anything is sent (issue #282): a picture on a model that cannot
+ *  see, a file this stage does not send, one too large, or too many of them. */
+const REFUSAL_CODES = new Set(['chat_vision_required', 'chat_attachment_type', 'chat_attachment_size', 'chat_attachment_count']);
+
+/** A turn the backend refused: the message stays on screen (the conversation is not rewritten behind the person's
+ *  back), but it is never sent again with the history — otherwise one refused picture would make every later plain
+ *  text turn fail too — and its words come back to the box, so nothing typed is lost. The files stay on the refused
+ *  message: putting them back in the composer would send them again with the next turn, which is the very thing that
+ *  was just refused.
+ *  Returns whether anything changed, so the caller redraws once. */
+export function adoptRefusal(c) {
+  const code = c?.error?.code;
+  if (!code || !REFUSAL_CODES.has(code)) return false;
+  const m = c.messages[c.messages.length - 2];
+  if (!m || m.role !== 'user' || m.refused) return false;
+  m.refused = true;
+  if (m.content) draft = m.content;
+  return true;
+}
+
+/** The words in the composer, kept across a redraw. The page writes it through `onInput`; a test reads it here. */
+export function draftText() { return draft; }
+
 /** One attachment of a message: the picture once (the same `data:` URL the request carries), or a file's text. */
 function attachmentsHtml(m) {
   return m.attachments?.length ? `<div class="msg-attach">${m.attachments.map((a) => messageHtml(a, h)).join('')}</div>` : '';
@@ -57,7 +82,8 @@ export function msgHtml(m) {
   // plain text before the answer, quiet, and never mixed into what the conversation sends back.
   const think = m.thinking ? `<p class="think">${esc(m.thinking)}</p>` : '';
   // _new is set once, when the message is pushed: the bubble rises as it arrives, and a streamed patch never re-enters.
-  return `<div class="msg ${m.role}${m.done === false ? ' live' : ''}${m._new ? ' enter' : ''}"><span class="who">${m.role === 'user' ? t('chat.you') : esc(m.model || S.instance.name || t('common.models'))}</span>${think}<p>${esc(m.content) || (m.done === false ? '<span class="caret"></span>' : '')}${m.done === false && m.content ? '<span class="caret"></span>' : ''}${m.cancelled ? t('chat.stopped') : ''}</p>${attachmentsHtml(m)}</div>`;
+  const refused = m.refused ? `<p class="t-meta">${t('chat.turn_refused')}</p>` : '';
+  return `<div class="msg ${m.role}${m.done === false ? ' live' : ''}${m._new ? ' enter' : ''}${m.refused ? ' refused' : ''}"><span class="who">${m.role === 'user' ? t('chat.you') : esc(m.model || S.instance.name || t('common.models'))}</span>${think}<p>${esc(m.content) || (m.done === false ? '<span class="caret"></span>' : '')}${m.done === false && m.content ? '<span class="caret"></span>' : ''}${m.cancelled ? t('chat.stopped') : ''}</p>${attachmentsHtml(m)}${refused}</div>`;
 }
 
 // Keep the global stats strip for onboarding only. Each desktop answer owns its footer.
@@ -170,6 +196,8 @@ export function update(what) {
   if (what !== 'chat') return render();
   // streaming: patch the last message and stats, keep the composer and its focus alone
   const c = S.chat, l = $('#chat-list');
+  // a turn the backend refused is marked once, here: the message stays, the history drops it, the words come back
+  if (adoptRefusal(c)) return render();
   if (!l) return render();
   // Nothing to patch in an empty conversation (the capability answer can arrive before the first message): a redraw
   // is the whole change. Without this the patch read a message that is not there and threw.
@@ -224,8 +252,10 @@ export async function send(text, ui = { list: '#chat-list', stats: '#chat-stats'
   // c.early until the id is known (store.js), and anything buffered for another id is dropped below. If the
   // command itself fails, the catch releases `busy` — without it the page stayed busy forever.
   try {
+    // A message the backend refused is never sent again (issue #282): its picture would make every later turn fail,
+    // plain text included. It stays on screen and in the conversation, but not in the request.
     const history = c.messages
-      .filter((m) => m.content || m.role === 'user')
+      .filter((m) => !m.refused && (m.content || m.role === 'user'))
       .map((m) => ({ role: m.role, content: m.content, ...(m.attachments?.length ? { attachments: m.attachments.map(wire) } : {}) }));
     const id = await api.chat(history);
     if (S.chat !== c || c.stopPending) api.chatCancel(id).catch(() => {});
@@ -241,6 +271,8 @@ export async function send(text, ui = { list: '#chat-list', stats: '#chat-stats'
     reply.done = reply.failed = true;
     c.error = e && e.code ? { code: e.code, params: e.params || {}, next: e.next || [] } : { what: e?.message || String(e), why: '' };
     c.early = [];
+    // the command itself refused the turn (no id, so no event will ever finish it): the same rule as the event path
+    adoptRefusal(c);
     return false;
   } finally {
     // A turn whose command never came back must not stay busy (the catch above set the error). A streaming turn

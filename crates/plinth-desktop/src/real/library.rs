@@ -998,19 +998,58 @@ mod tests {
     /// A native pack is carded as understanding images through its engine (issue #73): its multimodal state
     /// is the native-pack kind, which never warns about a missing projector.
     #[tokio::test]
-    async fn a_native_pack_is_carded_as_vision_without_a_projector_warning() {
+    async fn a_native_pack_is_carded_from_its_own_files_and_never_from_its_extension() {
+        use std::io::{Seek, SeekFrom, Write};
         plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
         let d = tempfile::tempdir().unwrap();
         let library = d.path().join("lib");
         let rev = library.join("models").join("local").join("PackedVision").join("imported");
-        write(&rev.join("packed.basalt"), &[9u8; 4096]);
+        let pack = rev.join("packed.basalt");
+        // a file that is not a readable v2 pack: nothing is known about its pictures, and the card says so instead of
+        // calling it a vision pack because of its extension (issue #282)
+        write(&pack, &[9u8; 4096]);
         let app = Arc::new(App::for_test(d.path()));
         app.settings.lock().unwrap().active_library = Some(library.clone());
 
         let card = local_card(&app, "local/PackedVision").await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(card["multimodal"]["kind"], "native_pack", "{card}");
+        assert_eq!(card["multimodal"]["pack_vision"], "unknown", "{card}");
+        assert_eq!(card["multimodal"]["understands_images"], json!(false), "{card}");
+        assert_eq!(card["task"], "text", "{card}");
+        // nothing is running, so the run's own answer is unknown — never "on"
+        assert_eq!(card["run_vision"]["engine"], "unknown", "{card}");
+
+        // a pack whose own section table names the tower: pictures, and still never a projector warning
+        {
+            let mut f = std::fs::File::create(&pack).unwrap();
+            f.write_all(&[0u8; 64 * 1024]).unwrap();
+            let off = f.stream_position().unwrap();
+            let aligned = off.div_ceil(2 << 20) * (2 << 20);
+            f.write_all(&vec![0u8; (aligned - off) as usize]).unwrap();
+            f.write_all(&[7u8; 64]).unwrap();
+            let end = f.stream_position().unwrap();
+            let mut head = Vec::new();
+            head.extend_from_slice(b"BASALTMF");
+            head.extend_from_slice(&2u32.to_le_bytes());
+            head.extend_from_slice(&1u32.to_le_bytes());
+            head.extend_from_slice(&end.to_le_bytes());
+            head.extend_from_slice(&[0u8; 40]);
+            let mut n = [0u8; 64];
+            n[..b"vision/mmproj".len()].copy_from_slice(b"vision/mmproj");
+            head.extend_from_slice(&n);
+            head.extend_from_slice(&aligned.to_le_bytes());
+            head.extend_from_slice(&64u64.to_le_bytes());
+            head.extend_from_slice(&[0u8; 48]);
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&head).unwrap();
+        }
+        let card = local_card(&app, "local/PackedVision").await.unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(card["task"], "text_vision", "{card}");
         assert_eq!(card["multimodal"]["kind"], "native_pack", "{card}");
+        assert_eq!(card["multimodal"]["pack_vision"], "tower", "{card}");
         assert_eq!(card["multimodal"]["understands_images"], json!(true), "{card}");
+        assert_eq!(card["run_vision"]["requested"], json!(true), "{card}");
+        assert_eq!(card["run_vision"]["engine"], "unknown", "nothing runs, so the engine's own answer is unknown");
     }
 
     /// The import preview of a parent folder: one entry per model it holds, with its own manifest id, file count, size

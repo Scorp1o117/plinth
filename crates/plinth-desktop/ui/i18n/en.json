@@ -226,6 +226,7 @@
   "chat.write_a_python_function_that": "Write a Python function that checks whether a number is prime",
   "chat.wrote_tokens": "Wrote <b>{tokens}</b> tokens",
   "chat.you": "You",
+  "chat.turn_refused": "Not sent — the words are back in the box.",
   "common.allow_auto_load": "Allow auto-load",
   "common.auto_load": "Auto-load",
   "common.basalt_engine": "Basalt engine",
