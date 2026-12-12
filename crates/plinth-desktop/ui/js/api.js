@@ -38,7 +38,7 @@ export const listen = (event, fn) => T.event.listen(event, (e) => fn(e.payload))
 export const api = {
   hardware: () => call('hardware_profile'),
   search: (query, sort = 'trending') => call('hub_search', { query, sort }),
-  probe: (repo, revision, source = null) => call('hub_probe', { repo, revision, source }),
+  probe: (repo, revision, source = null, file = null) => call('hub_probe', { repo, revision, source, file }),
   compat: (repo, file) => call('hub_compat', { repo, file }),
   starters: (vram_gb) => call('catalog_starters', { vram_gb: vram_gb ?? null }),
   library: () => call('library_list'),

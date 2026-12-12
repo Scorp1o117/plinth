@@ -42,6 +42,7 @@ use crate::qwen4::{self, Gate, GGUF_SHARDS};
 pub mod mtp;
 pub mod native_pack;
 pub mod notice;
+pub mod pack_meta;
 pub mod requant;
 use crate::supervisor::free_port;
 use crate::types::*;
@@ -374,12 +375,16 @@ pub fn layer_groups_refusal(version: &str, g: LayerGroups) -> Error {
     Error::refused(plinth_core::msg::Code::BasaltLayersNotGroups, layer_groups_sentence(version, g), params)
 }
 
-/// The digest of the code in `text` (a source file of this module): the text up to its tests, with line endings made the same, so
-/// a checkout with CRLF or LF gives one answer. Part of the pack identity ([`requant::code_digest`], [`mtp::code_digest`]).
+/// The digest of the code in `text` (a source file of this module): the file's own bytes up to its tests. Part of the pack
+/// identity ([`requant::code_digest`], [`mtp::code_digest`], [`crate::gguf::code_digest`]).
+///
+/// The bytes are the bytes: a checkout whose files end in CRLF and one whose files end in LF give two digests of the same
+/// code. That is not normalised here, and must not be: a pack stamped by a released build carries the digest of the
+/// checkout that build was made from, and a rule that normalised line endings now would make every such pack stale
+/// without a line of conversion code having changed (issue #279 review). The `replace` that once stood here was a no-op
+/// (a newline replaced by the same newline); it is gone, and the digests it produced are the ones this still produces.
 pub(crate) fn source_digest(text: &str) -> String {
-    let text = text.replace("
-", "\n");
-    let code = text.split("\n#[cfg(test)]").next().unwrap_or(&text);
+    let code = text.split("\n#[cfg(test)]").next().unwrap_or(text);
     plinth_core::hash::sha256_bytes(code.as_bytes())
 }
 
@@ -2569,6 +2574,12 @@ Connection: close
         };
         assert_eq!(source_of(&digests("A", "M", "G")), plinth_core::hash::sha256_bytes(crate::gguf::identity_text_with("G").as_bytes()));
         assert_ne!(source_of(&digests("A", "M", "G")), source_of(&digests("A", "M", "H")));
+        // Issue #279, the positive half: reading metadata beside the reader (the context and rope keys the screens show)
+        // is not a source of the identity, so a change there leaves a made pack usable instead of silently re-converting it.
+        let inputs = ad.pack_inputs_with(&b, &digests("A", "M", "G"), None, None).unwrap();
+        assert!(inputs.sources.iter().all(|s| !s.role.contains("meta") && !s.role.contains("facts")), "metadata reading is not a source: {:?}", inputs.sources);
+        // and the pack made with those digests is still the one the running code looks for
+        assert!(fresh(&digests("A", "M", "G")), "nothing that only reads metadata makes the pack stale");
         assert_eq!(ad.pack_inputs(&b).unwrap().fingerprint().unwrap(), ad.pack_inputs_with(&b, &CodeDigests::current(), None, None).unwrap().fingerprint().unwrap());
         // the digest of source text ignores line endings and the tests that follow the code
         assert_eq!(source_digest("a
@@ -3652,5 +3663,42 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         std::fs::remove_file(&proj).unwrap();
         let e = ad.prepare(&plan, &crate::adapter::NoProgress).unwrap_err().to_string();
         assert!(e.contains("mmproj-BF16.gguf") && e.contains("plan again") && e.contains("Nothing was converted"), "{e}");
+    }
+}
+
+/// Issue #279 review: a conversion step's digest is of its file's own bytes, so a checkout whose files end in CRLF and one
+/// whose files end in LF are two identities of the same code. That is deliberate and pinned here: a pack stamped by a
+/// released build carries the digest of the checkout that build was made from, and normalising line endings now would make
+/// every such pack stale without a line of conversion code having changed.
+#[cfg(test)]
+mod source_digest_is_of_the_real_bytes {
+    use super::source_digest;
+
+    #[test]
+    fn line_endings_are_part_of_the_digest() {
+        assert_ne!(source_digest("a\r\nb"), source_digest("a\nb"));
+        assert_eq!(source_digest("a\r\nb"), plinth_core::hash::sha256_bytes(b"a\r\nb"));
+        assert_eq!(source_digest("a\nb"), plinth_core::hash::sha256_bytes(b"a\nb"));
+    }
+
+    #[test]
+    fn the_tests_of_a_file_are_not_part_of_its_digest() {
+        let code = "fn main() {}\n";
+        let with_tests = format!("{code}\n#[cfg(test)]\nmod tests {{}}\n");
+        assert_eq!(source_digest(&with_tests), plinth_core::hash::sha256_bytes(code.as_bytes()));
+    }
+
+    /// The three files a pack's identity names, read from disk exactly as this build compiled them.
+    #[test]
+    fn the_reader_and_the_two_steps_are_digested_from_their_own_bytes() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        for (path, digest) in [
+            (format!("{dir}/gguf.rs"), crate::gguf::code_digest()),
+            (format!("{dir}/basalt/requant.rs"), super::requant::code_digest()),
+            (format!("{dir}/basalt/mtp.rs"), super::mtp::code_digest()),
+        ] {
+            let on_disk = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_eq!(digest, source_digest(&on_disk), "{path}");
+        }
     }
 }

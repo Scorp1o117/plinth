@@ -3,7 +3,8 @@
 // /params/catalog); the file says what this model starts with (GET/POST /models/params); the command preview is
 // built from the same values, so what is shown is what the start uses.
 import { $, esc, ico, toast, bad, go, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
-import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
+import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxExact, ctxCommitExact, ctxFacts } from '../ctxlen.js';
+import { yarnPreview } from '../yarn.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
 import { S, cardOf, card, loadLibrary } from '../store.js';
 import { H, ask, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, settingsOf, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
@@ -17,7 +18,7 @@ const ID_RE = /^#\/models\/params\/(.+)$/;
 // field out, so a file that sets nothing starts exactly what Plinth would choose for this PC and engine.
 const T = {
   id: '', repo: '', file: '', entry: null, engine: 'llama_cpp', preset: 'balanced', alias: '', embedding: false,
-  vals: null, saved: '', probe: null, catalog: [], loadedFor: '', file_: null, fingerprint: null, conflict: null,
+  vals: null, saved: '', probe: null, catalog: [], loadedFor: '', file_: null, fingerprint: null, conflict: null, revision: null,
   keep: {}, touched: new Set(), busy: false, err: '', q: '', path: '', fileOpen: false,
 };
 
@@ -26,12 +27,12 @@ const T = {
 const nativeStrata = () => T.engine === 'strata' && /\.strata$/i.test(T.file || '');
 const tuningSupport = () => TUNING_OF[!nativeStrata() || T.engine !== 'strata' ? T.engine : 'strata_native'] || {};
 
-const NUM_DEFAULTS = { ctx: null, ngl: 99, cpu_moe: false, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', projector_on_cpu: '', drafting: '', devices: '', alias: '', embedding: false, extra_args: [] };
+const NUM_DEFAULTS = { ctx: null, ngl: 99, cpu_moe: false, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', projector_on_cpu: '', drafting: '', devices: '', alias: '', embedding: false, yarn: '', extra_args: [] };
 
 // Which engines the catalog was made for, when the endpoint is not there (a management API of another build): the
 // adapter list of 0.1.9, so a screen never offers a control the engine does not have.
 const TUNING_OF = {
-  llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true, projector_on_cpu: true, drafting: true, devices: true },
+  llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true, projector_on_cpu: true, drafting: true, devices: true, yarn: true },
   strata: { kv: true, vram_reserve_mib: true, ram_keep_gib: true, pool_workers: true, prefill: true, conversation_cache_mib: true, devices: true },
   polystrata: { kv: true, threads: true, vram_reserve_mib: true, conversation_cache_mib: true, drafting: true, devices: true },
   basalt: { devices: true },
@@ -133,7 +134,9 @@ function fromFile(file) {
   T.touched = new Set();
   // The file's own split (layers on the GPU, experts in RAM) is remembered raw: the layer slider cannot show a value
   // above the model's layer count, so a file saying 100 is written back as 100 unless the person moved the control.
-  if (file) { T.keep.gpu_layers = file.gpu_layers ?? null; T.keep.n_cpu_moe = file.n_cpu_moe ?? null; }
+  // The context is kept the same way: the slider's steps cannot show a length another tool wrote (100000), so the
+  // file's own number is written back unless the person moved the control (issue #279 review).
+  if (file) { T.keep.gpu_layers = file.gpu_layers ?? null; T.keep.n_cpu_moe = file.n_cpu_moe ?? null; T.keep.ctx = file.context ?? null; }
   if (!file) {
     const legacy = S.settings?.presets?.[T.repo]?.[T.file] || {};
     Object.assign(v, legacy);
@@ -158,6 +161,7 @@ function fromFile(file) {
   v.conversation_cache_mib = tu.conversation_cache_mib ?? '';
   v.projector_on_cpu = tu.projector_on_cpu === true ? 'on' : tu.projector_on_cpu === false ? 'off' : '';
   v.drafting = tu.drafting || '';
+  v.yarn = tu.yarn_target ?? '';
   v.devices = Array.isArray(tu.devices) ? [...tu.devices] : tu.devices === 'cpu' ? 'cpu' : '';
   v.alias = file.alias || '';
   v.embedding = !!file.embedding;
@@ -182,7 +186,9 @@ function toFile() {
     model: T.id,
     engine: T.engine,
     preset: T.preset || 'balanced',
-    context: Number(v.ctx) || null,
+    // The context the person moved is the one written; a length the file already stated is written back as it was, so
+    // saving something else (an alias, a tuning field) never turns an explicit value into a slider step.
+    context: T.touched.has('ctx') ? (Number(v.ctx) || null) : (T.keep.ctx != null ? Number(T.keep.ctx) : (Number(v.ctx) || null)),
     alias: String(v.alias || '').trim() || null,
     embedding: !!v.embedding,
     extra_args: [...(v.extra_args || [])],
@@ -224,6 +230,7 @@ function tuningOf(v) {
     } else if (/^\d+$/.test(text)) tu[field] = Number(text);
   }
   if (sup.drafting && v.drafting) tu.drafting = v.drafting;
+  if (sup.yarn && v.yarn !== '' && v.yarn != null && Number(v.yarn) > 0) tu.yarn_target = Number(v.yarn);
   if (sup.devices) {
     if (Array.isArray(v.devices) && v.devices.length) tu.devices = [...v.devices];
     else if (v.devices === 'cpu') tu.devices = 'cpu';
@@ -242,16 +249,20 @@ async function load() {
   T.err = '';
   T.conflict = null;
   const row = rowFor(T.id);
-  if (row) { T.repo = row.repo; T.file = row.entry.name; T.entry = row.entry; }
+  // A library file's id is `owner/repo/<revision>/<file>`: the revision folder is part of the identity of what is being
+  // edited, and every ask below (the probe, the preview, the save, the restart) is about that revision. A pinned commit
+  // that is not here is never answered from another revision (issue #279).
+  const idParts = String(T.id).split('/');
+  if (row) { T.repo = row.repo; T.file = row.entry.name; T.entry = row.entry; T.revision = row.revision || (idParts.length >= 3 ? idParts[2] : null); }
   else {
     // Not in the library listing (still indexing, or the row is gone): what the id says, exactly, and nothing else. The
     // file of *another* selection is never substituted for this model's own.
-    const parts = String(T.id).split('/');
-    T.repo = parts.length >= 2 ? `${parts[0]}/${parts[1]}` : '';
-    T.file = parts[parts.length - 1] || '';
+    T.repo = idParts.length >= 2 ? `${idParts[0]}/${idParts[1]}` : '';
+    T.file = idParts[idParts.length - 1] || '';
+    T.revision = idParts.length >= 3 ? idParts[2] : null;
     T.entry = null;
   }
-  const probe = T.repo ? await api.probe(T.repo).catch(() => null) : null;
+  const probe = T.repo ? await api.probe(T.repo, T.revision, null, T.file || null).catch(() => null) : null;
   if (request !== T.reading) return;
   T.probe = probe;
   let r = null;
@@ -366,7 +377,9 @@ async function save(expected = T.fingerprint) {
 
 /* ---------- extra arguments vs the controls (issue #74, issue #219) ---------- */
 // One flag pair naming the same option as a control is a conflict with no automatic winner: the person removes the
-// raw flag, or chooses the raw one and the control is cleared. Nothing is saved while one is open.
+// raw flag, or chooses the raw one and the control is cleared. Nothing is saved while one is open. The rope flags are
+// not here: an explicit extension and the person's own rope arguments have a stated order (theirs decide the scaling
+// and Plinth writes none of its own, issue #279), so the two are never a conflict to resolve.
 const RAW_FLAGS = {
   ctx: ['--max-context', '--max-ctx', '-c', '--ctx-size', '--context-length'],
   ngl: ['-ngl', '--n-gpu-layers', '--ngl'],
@@ -430,7 +443,11 @@ function boolControl(key, val, d, onLabel, offLabel) {
 }
 
 function ctxControl(v, maxCtx, d) {
-  return `<div class="ctx-set"><div class="input-row"><input class="input ctx-num" id="ctx-num" type="number" inputmode="numeric" min="${CTX_MIN}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" ${d}><span class="ctx-unit t-meta">${t('params.unit.tokens')}</span></div><input id="p-ctx" type="range" min="${CTX_MIN}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" aria-label="${ta('params.context')}" ${d}></div>`;
+  // Where the ceiling comes from (issue #279): the length this model states, or nothing at all. An unknown length is
+  // said to be unknown; it is never shown as a number that looks like the model's own.
+  const f = ctxFacts(T.probe);
+  const note = f.known ? t('params.ctx_declared', { tokens: f.declared, source: t(`params.ctx_source.${f.source}`) }) : t('params.ctx_unknown');
+  return `<div class="ctx-set"><div class="input-row"><input class="input ctx-num" id="ctx-num" type="number" inputmode="numeric" min="${CTX_MIN}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" ${d}><span class="ctx-unit t-meta">${t('params.unit.tokens')}</span></div><input id="p-ctx" type="range" min="${CTX_MIN}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" aria-label="${ta('params.context')}" ${d}><p class="why" id="ctx-note">${esc(note)}</p></div>`;
 }
 function setCtx(n) {
   const field = $('#ctx-num'), range = $('#p-ctx');
@@ -483,6 +500,15 @@ function controlFor(p, v, c, d) {
   if (key === 'tuning.projector_on_cpu') return param(key, label, why, boolControl('projector_on_cpu', v.projector_on_cpu, dis, t('tuning.on'), t('tuning.off')));
   if (key === 'tuning.devices') return param(key, label, why, devicesControl(v, dis), 'devices', 'p-devices-mode');
   if (key === 'tuning.conversation_cache_mib') return param(key, label, why, `<input class="input" id="p-conversation_cache_mib" type="text" inputmode="numeric" value="${esc(v.conversation_cache_mib)}" placeholder="${ta('params.auto_or_mib')}" data-p="conversation_cache_mib" ${dis}>`);
+  if (key === 'tuning.yarn_target') {
+    // An explicit, on-demand extension (issue #279): the person's own target, with what it would be said beside it.
+    const p = yarnPreview(T.probe, v.yarn, v.extra_args);
+    const note = p.state === 'ok' ? t('params.yarn_preview', { from: p.declared, target: p.target, factor: p.factor.toFixed(2) })
+      : p.state === 'raw' ? t('params.yarn_raw')
+      : p.state === 'refused' ? t(`params.yarn_refused.${p.reason}`)
+      : t('params.yarn_off');
+    return param(key, label, why, `<input class="input" id="p-yarn" type="number" min="256" max="4194304" step="1024" value="${esc(String(v.yarn ?? ''))}" placeholder="${ta('params.yarn_placeholder')}" data-p="yarn" ${dis}><p class="why" id="yarn-note">${esc(note)}</p>`);
+  }
   if (key === 'tuning.vram_reserve_mib' || key === 'tuning.ram_keep_gib' || key === 'tuning.pool_workers' || key === 'tuning.prefill') {
     const ui = key.replace('tuning.', '');
     return param(key, label, why, `<input class="input" id="p-${ui}" type="number" min="0" step="1" value="${esc(String(v[ui] ?? ''))}" placeholder="${ta('params.default')}" data-p="${ui}" ${dis}>`);
@@ -498,12 +524,14 @@ const UI_KEY = {
   'tuning.cache_type': 'kv', 'tuning.flash_attn': 'fa', 'tuning.batch': 'batch', 'tuning.threads': 'threads',
   'tuning.parallel': 'parallel', 'tuning.vram_reserve_mib': 'vram_reserve_mib', 'tuning.ram_keep_gib': 'ram_keep_gib',
   'tuning.pool_workers': 'pool_workers', 'tuning.prefill': 'prefill', 'tuning.conversation_cache_mib': 'conversation_cache_mib',
-  'tuning.projector_on_cpu': 'projector_on_cpu', 'tuning.drafting': 'drafting', 'tuning.devices': 'devices',
+  'tuning.projector_on_cpu': 'projector_on_cpu', 'tuning.drafting': 'drafting', 'tuning.devices': 'devices', 'tuning.yarn_target': 'yarn',
   extra_args: 'extra_args',
 };
 
 const GROUP_KEY = { basics: 'params.group_basics', memory: 'params.group_memory', speed: 'params.group_speed', advanced: 'params.group_advanced' };
 const ctxCeiling = () => ctxMax(T.probe, T.vals?.ctx);
+/** `--rope-freq-scale` for an extension from `stated` to `target`: the raw ggml knob, 1 / factor (`llama_cpp::rope_freq_scale`). */
+const ropeFreqScale = (stated, target) => (stated / target).toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
 
 /* ---------- the command preview ---------- */
 // The exact argv shape a start builds from these values, for the engine being configured. Only set values add a flag
@@ -512,7 +540,14 @@ const ctxCeiling = () => ctxMax(T.probe, T.vals?.ctx);
 export function argv() {
   const v = T.vals, llama = T.engine === 'llama_cpp', f = T.entry;
   const name = f?.name || T.file || T.id.split('/').pop() || '';
-  const a = llama ? ['llama-server.exe', '-m', `"${name}"`, '-c', v.ctx] : [`${T.engine}.exe`, '--model', `"${name}"`, '--max-context', v.ctx];
+  // An explicit extension (issue #279) is the length this start runs at, and the rope flags are the ones the engine
+  // writes for it (`llama_cpp::build_args`): `--rope-scaling yarn --yarn-orig-ctx <stated> --rope-freq-scale <stated /
+  // target>`. The person's own rope arguments decide the scaling instead and Plinth writes none of its own, so the
+  // preview shows theirs (they are in the extra arguments below) and no second copy. A target that cannot be written
+  // is refused by the plan, so no extension is shown for it. No other engine takes these flags.
+  const y = llama ? yarnPreview(T.probe, v.yarn, v.extra_args) : { state: 'off' };
+  const ctx = y.state === 'ok' || y.state === 'raw' ? y.target : v.ctx;
+  const a = llama ? ['llama-server.exe', '-m', `"${name}"`, '-c', ctx] : [`${T.engine}.exe`, '--model', `"${name}"`, '--max-context', ctx];
   if (llama) {
     if (v.devices === 'cpu') a.push('-ngl', '0');
     else if (cardOf(T.repo)?.moe && v.cpu_moe) a.push('--cpu-moe');
@@ -526,6 +561,7 @@ export function argv() {
   if (llama && catOk('tuning.projector_on_cpu') && v.projector_on_cpu === 'on') a.push('--no-mmproj-offload');
   if (catOk('tuning.threads') && v.threads) a.push(llama ? '-t' : '--threads', v.threads);
   a.push('--host', '127.0.0.1', '--port', llama ? 18081 : 18082);
+  if (y.state === 'ok') a.push('--rope-scaling', 'yarn', '--yarn-orig-ctx', String(y.declared), '--rope-freq-scale', ropeFreqScale(y.declared, y.target));
   if (T.engine === 'polystrata' && v.drafting === 'off') a.push('--no-draft');
   for (const x of v.extra_args || []) a.push(/^[^\s"]+$/.test(String(x)) ? String(x) : `"${String(x).replace(/"/g, '\\"')}"`);
   return a.join(' ');
@@ -608,8 +644,9 @@ export async function render() {
   if (T.id !== id || T.loadedFor !== id) { T.id = id; await load(); }
   if (T.reading || T.id !== id) return;
   const c = cardOf(T.repo), v = T.vals;
-  const maxCtx = ctxCeiling(), ctx = ctxClamp(v.ctx, maxCtx);
-  if (ctx != null) v.ctx = ctx;
+  // The context the file stated is drawn as it is: the slider cannot show a length that is not one of its steps, and
+  // snapping it here would rewrite a number nobody touched on the next save (issue #279 review).
+  const maxCtx = ctxCeiling();
   const inst = instOf();
   const live = !!inst && ['running', 'starting', 'stopping'].includes(inst.state);
   const running = !!inst && inst.state === 'running';
@@ -931,7 +968,10 @@ export function onInput(e) {
   if (!k) return;
   if (box.id === 'p-extra_args') { onExtra(box); return; }
   if (box.id === 'ctx-num') {
-    const n = ctxClamp(box.value, ctxCeiling());
+    // The field takes the exact number that is typed; the slider's steps are the slider's own. While the number is
+    // being typed, only a value the field can hold as it stands is applied (a rebuild would clamp "2" on the way to
+    // "262144"), and the commit on change settles the rest.
+    const n = ctxExact(box.value, ctxCeiling());
     if (n == null || String(n) !== box.value.trim()) return;
     T.vals.ctx = n; setCtx(n);
     return;
@@ -953,7 +993,7 @@ export function onChange(e) {
   if (!box || !T.vals || !el().contains(box)) return;
   if (box.id === 'p-extra_args') { onExtra(box, true); return; }
   if (box.id !== 'ctx-num') return;
-  const next = ctxCommit(box.value, ctxCeiling(), T.vals.ctx);
+  const next = ctxCommitExact(box.value, ctxCeiling(), T.vals.ctx);
   T.vals.ctx = next;
   setCtx(next);
   refresh();

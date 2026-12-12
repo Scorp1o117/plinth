@@ -221,17 +221,75 @@ fn prepared_file(path: PathBuf) -> PathBuf {
 
 /// The first shard (or only file) of a model in the library: by file name, then by variant id or quantisation.
 pub fn find_model_path(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
+    find_model_path_at(root, repo, None, file)
+}
+
+/// One folder name of the library layout (`models/<owner>/<repo>/<revision>/`): a plain component and nothing else, so a
+/// name can never lead a lookup out of the folder it belongs to. What that rules out is what this platform's path rules
+/// make a way out: a separator, a drive prefix, `.` or `..`. A character that is an ordinary part of a folder name here
+/// (a colon or a backslash on Linux) is still one plain name there.
+fn one_folder(name: &str) -> bool {
+    !name.is_empty()
+        && !name.chars().any(std::path::is_separator)
+        && !matches!(name, "." | "..")
+        && Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// The revision a folder under `models/<owner>/<repo>/` answers for — the same identity [`list`] gives its row: a
+/// native pack's folder is named `<commit>-<key>` and answers for that commit, every other folder for its own name.
+fn revision_of(dir: &Path) -> Option<String> {
+    let name = dir.file_name()?.to_str()?;
+    Some(native_hub_commit(dir).unwrap_or(name).to_owned())
+}
+
+/// The one weights file a native pack's own manifest names, when that path stays inside the pack's folder.
+fn native_hub_weights(dir: &Path) -> Option<String> {
+    let variant = native_hub_manifest(dir)?;
+    let file = variant.files.iter().find(|f| f.role == plinth_core::manifest::Role::Weights)?.path.clone();
+    let path = Path::new(&file);
+    (!file.is_empty() && !file.contains(['\\', ':']) && path.components().all(|c| matches!(c, std::path::Component::Normal(_)))).then_some(file)
+}
+
+/// [`find_model_path`] for one revision folder: `revision` names the revision the answer must come from, as the library
+/// row states it (the id of a library file is `owner/repo/<revision>/<file>`). It is matched against the revision each
+/// folder really answers for — a native pack's folder is `<commit>-<key>` and answers for that commit, any other folder
+/// for its own name — and only exactly: a revision that is not here is `None`, never another revision's folder (an old
+/// version still on disk) and never silently `main` (issue #279). A repo, revision or file that is not one name inside
+/// this library is refused before anything is read.
+pub fn find_model_path_at(root: &Path, repo: &str, revision: Option<&str>, file: &str) -> Option<PathBuf> {
     let (owner, name) = repo.split_once('/')?;
+    if !one_folder(owner) || !one_folder(name) {
+        return None;
+    }
     let dir = root.join("models").join(owner).join(name);
     let mut best: Option<PathBuf> = None;
     let mut revisions: Vec<_> = std::fs::read_dir(&dir).ok()?.flatten().filter(|e| e.path().is_dir()).collect();
-    // Keep ordinary Hub selections on main when several unpinned revisions have the same name.
-    revisions.sort_by_key(|rev| rev.file_name() != "main");
+    if let Some(want) = revision {
+        if !one_folder(want) {
+            return None;
+        }
+        // Exactly the folders that answer for this revision, by the identity the library listing gives their row. The
+        // folder named exactly wins over a native pack that answers for the same commit, so a pinned GGUF download is
+        // never shadowed by a pack folder beside it.
+        revisions.retain(|e| revision_of(&e.path()).is_some_and(|id| id.eq_ignore_ascii_case(want)));
+        if revisions.is_empty() {
+            return None;
+        }
+        revisions.sort_by_key(|e| !e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(want)));
+    } else {
+        // Keep ordinary Hub selections on main when several unpinned revisions have the same name.
+        revisions.sort_by_key(|rev| rev.file_name() != "main");
+    }
     for rev in revisions {
         let rev_dir = rev.path();
         if let Some(commit) = native_hub_commit(&rev_dir) {
+            // A native pack answers only through the canonical path its own manifest names: `ready_path` rebuilds the
+            // folder from (commit, file) and takes the file from that manifest, so a pack of another commit or another
+            // file can never answer for this ask. With no file named, the row's own weights file is the answer.
             if !file.is_empty() {
                 if let Some(p) = super::native_hub::ready_path(root, repo, commit, file) { return Some(p); }
+            } else if let Some(weights) = native_hub_weights(&rev_dir) {
+                return Some(rev_dir.join(weights));
             }
             continue;
         }
@@ -619,24 +677,51 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
 }
 
 pub async fn local_probe(app: &Arc<App>, repo: &str) -> Result<Value, String> {
+    library_probe(app, repo, None, None).await
+}
+
+/// What this PC's own copy of a model says about itself (issue #279): the file's own header, read from the file the
+/// start will really open. `revision` names the revision folder the answer must come from (a pinned commit is never
+/// answered from `main`), and `file` the exact file when the caller knows it (the parameters editor does, so a row that
+/// holds several files answers for the one being edited).
+///
+/// This is the answer for every row whose model is on disk — an import (`local/<folder>`), a Hub download and a file
+/// the Hub route reused by hash — so the context a model states does not change with the entry it was reached from.
+pub async fn library_probe(app: &Arc<App>, repo: &str, revision: Option<&str>, file: Option<&str>) -> Result<Value, String> {
     let root = app.library_root().await;
-    let path = find_model_path(&root, repo, "").ok_or_else(|| errors::err(Code::LibNotInLibrary, &[("repo", json!(repo))]))?;
+    let path = find_model_path_at(&root, repo, revision, file.unwrap_or("")).ok_or_else(|| errors::err(Code::LibNotInLibrary, &[("repo", json!(repo))]))?;
     let p2 = path.clone();
-    // A native pack has no GGUF header to read: its facts come from `ModelFiles::open`, which states the pinned
-    // model's trained length for the published Basalt pack (issue #72), so the parameters screen does not cap the
-    // slider at the unknown-length fallback. A GGUF keeps its own header reading.
-    let facts = tokio::task::spawn_blocking(move || -> Result<plinth_engines::gguf::GgufFacts, String> {
+    // A native pack has no GGUF header: its facts come from `ModelFiles::open`, and what it states about the context
+    // comes from the pack's own `meta` section (`basalt::pack_meta`). A GGUF keeps its own header reading, and its
+    // context and rope keys are read by `gguf_meta` (metadata only: it is not part of the pack identity's digest).
+    let (facts, ctx) = tokio::task::spawn_blocking(move || -> Result<(plinth_engines::gguf::GgufFacts, plinth_engines::context::ContextFacts), String> {
+        use plinth_engines::context::{ContextFacts, ContextSource, RopeScaling};
         if plinth_engines::EngineId::for_native_pack(&p2).is_some() {
-            Ok(super::qeng::model_files(&p2).map_err(|e| e.plain())?.facts)
+            let m = super::qeng::model_files(&p2).map_err(|e| e.plain())?;
+            let ctx = match plinth_engines::basalt::pack_meta::facts(&p2) {
+                Some(f) => ContextFacts::new(
+                    f.context_length,
+                    RopeScaling { kind: f.rope_scaling_type, factor: f.rope_scaling_factor, original_context: f.rope_scaling_original_context },
+                    ContextSource::NativePackHeader,
+                ),
+                None => ContextFacts::unknown(),
+            };
+            Ok((m.facts, ctx))
         } else {
-            plinth_engines::gguf::read_facts(&p2).map_err(|e| errors::from_engines(&e).plain())
+            let f = plinth_engines::gguf::read_facts(&p2).map_err(|e| errors::from_engines(&e).plain())?;
+            let ctx = plinth_engines::gguf_meta::read_meta(&p2).map_or_else(ContextFacts::unknown, |m| ContextFacts::of_gguf(&m, ContextSource::GgufHeader));
+            Ok((f, ctx))
         }
     }).await.map_err(|e| e.to_string())??;
     Ok(json!({
         "repo": repo, "revision": "imported", "endpoint": "local", "took_ms": 0,
         "files": [{ "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), "size_bytes": std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0), "lfs_sha256_prefix": "" }],
         "arch": facts.architecture.clone().unwrap_or_default(), "layers": facts.block_count.unwrap_or(0), "kv_heads": facts.head_count_kv.unwrap_or(0), "head_dim": facts.key_length.unwrap_or(0),
-        "ctx_train": facts.context_length.unwrap_or(0),
+        // The length the file itself states, and where that came from. `0` means nothing stated it: the screen then
+        // says the length is unknown instead of showing a ceiling that looks like the model's own.
+        "ctx_train": ctx.declared.unwrap_or(0),
+        "ctx_source": ctx.source.as_str(),
+        "ctx_rope_scaling": if ctx.rope.is_active() { json!({ "kind": ctx.rope.kind, "factor": ctx.rope.factor, "original_context": ctx.rope.original_context }) } else { Value::Null },
         "experts": match (facts.expert_count, facts.expert_used_count) { (Some(a), Some(b)) if a > 1 => json!([a, b]), _ => Value::Null },
         "chat_template": facts.has_chat_template, "header_bytes_read": 0, "weights_downloaded_bytes": 0,
         "supported": facts.architecture.as_deref().map(|a| plinth_hub::compat::LlamaCppBuild::pinned().supports(a)).unwrap_or(false),
@@ -794,6 +879,272 @@ mod tests {
         assert_eq!(card["files"][0]["name"], "Qwen3-8B-Q4_K_M.gguf", "{card}");
         assert_eq!(card["files"][0]["verdict"]["engine"], "llama_cpp", "{card}");
         assert_eq!(find_model_path(&library, "local/Qwen3 8B", "Qwen3-8B-Q4_K_M.gguf"), Some(rev.join("Qwen3-8B-Q4_K_M.gguf")));
+    }
+
+    /// A version 2 `.basalt` container whose `meta` section states `qwen4exp.context_length` (no tensors, no engine).
+    fn basalt_pack(ctx: u64) -> Vec<u8> {
+        let meta = serde_json::to_vec(&serde_json::json!({
+            "format": "basalt", "version": 2,
+            "gguf_kv": { "general.architecture": "qwen4exp", "qwen4exp.context_length": ctx, "qwen4exp.block_count": 41 }
+        }))
+        .unwrap();
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(b"BASALTMF");
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&((64 * 1024 + meta.len()) as u64).to_le_bytes());
+        b.extend_from_slice(&[0u8; 40]);
+        let mut name = [0u8; 64];
+        name[..4].copy_from_slice(b"meta");
+        b.extend_from_slice(&name);
+        b.extend_from_slice(&(64u64 * 1024).to_le_bytes());
+        b.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+        b.extend_from_slice(&[0u8; 48]);
+        b.resize(64 * 1024, 0);
+        b.extend_from_slice(&meta);
+        b
+    }
+
+    /// The repository, file and commits of the native-pack regression below: the same file name at two revisions of one
+    /// repository, and a second commit that replaces the first.
+    const PACK_FILE: &str = "Qwen4-35B-A3B-abliterated-NVFP4.basalt";
+    const PACK_REPO: &str = "SC117/repo";
+    const PACK_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    const PACK_COMMIT_2: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+    /// The native-pack folder of one commit: `models/<owner>/<repo>/<commit>-<sha256(file)[..16]>/`, the layout
+    /// `native_hub::model_dir` publishes and [`list`] keys its row by.
+    fn pack_folder(library: &Path, commit: &str, file: &str) -> PathBuf {
+        let suffix = plinth_core::hash::sha256_bytes(file.as_bytes());
+        library.join("models").join("SC117").join("repo").join(format!("{commit}-{}", &suffix[..16]))
+    }
+
+    /// A real import of a folder holding one pack: the bytes go into the store and `models/local/<folder>/` holds a
+    /// link to them. Returns the blob's SHA-256, which a later download of the same published bytes hits in the store.
+    fn imported_pack(lib: &Library, src: &Path, file: &str, ctx: u64) -> String {
+        write(&src.join(file), &basalt_pack(ctx));
+        let rep = lib.import_folder(src, &plinth_runtime::progress::NullSink).unwrap();
+        let imported = rep.files.iter().find(|f| f.path == file).unwrap_or_else(|| panic!("{file} was imported: {rep:?}"));
+        let link = imported.materialized.clone().expect("the same volume: a link in the library");
+        assert_eq!(
+            plinth_runtime::filelock::identity_of(&link).unwrap(),
+            plinth_runtime::filelock::identity_of(&src.join(file)).unwrap(),
+            "the imported model is the source bytes, not a second copy"
+        );
+        imported.sha256.clone()
+    }
+
+    /// The download of a pinned commit whose bytes the store already holds: the file appears in the native-pack folder
+    /// by hard link (a store hit, no second copy), next to the manifest the publisher wrote.
+    fn downloaded_pack(lib: &Library, library: &Path, commit: &str, file: &str, sha256: &str) -> PathBuf {
+        let dir = pack_folder(library, commit, file);
+        let dest = dir.join(file);
+        let got = lib.open_cas().unwrap().materialize(sha256, &dest, plinth_core::cas::CopyPolicy::forbid()).unwrap();
+        assert!(
+            matches!(got.placement, plinth_core::cas::Placement::Hardlinked | plinth_core::cas::Placement::AlreadyPresent),
+            "a store hit links the bytes instead of copying them: {got:?}"
+        );
+        let size = std::fs::metadata(&dest).unwrap().len();
+        let variant = plinth_core::manifest::Variant {
+            schema: plinth_core::manifest::MANIFEST_SCHEMA,
+            id: format!("{PACK_REPO}@{commit}:{file}"),
+            family: "qwen4exp".into(),
+            variant: plinth_core::manifest::VariantTag::Custom,
+            name: file.into(),
+            engines: vec!["basalt".into()],
+            files: vec![plinth_core::manifest::ManifestFile {
+                path: file.into(),
+                role: plinth_core::manifest::Role::Weights,
+                size,
+                sha256: sha256.into(),
+                shared: false,
+            }],
+        };
+        variant.save(&dir.join(plinth_runtime::library::MANIFEST_FILE)).unwrap();
+        dest
+    }
+
+    /// Issue #279, the flow the review found broken: a real import, then a pinned download of the same repository whose
+    /// bytes the store already holds, then a fresh start that asks with the revision its own library row states. The
+    /// row's revision is the commit; the bytes are in the folder named `<commit>-<key>`, and the probe must read that
+    /// very file — the imported copy answers 1,048,576 and so must the download, while `main`'s file of the same name
+    /// keeps its own 32,768.
+    #[tokio::test]
+    async fn a_downloaded_native_pack_answers_for_the_revision_its_row_names() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let lib = Library::open(&library).unwrap();
+
+        // 1) the person's own copy, through the real importer
+        let sha_1m = imported_pack(&lib, &d.path().join("mine").join("Qwen4 35B"), PACK_FILE, 1_048_576);
+        // 2) the bytes `main` publishes for the same file name, imported as well so the store holds them too
+        let sha_32k = imported_pack(&lib, &d.path().join("mine").join("Qwen4 35B main"), PACK_FILE, 32_768);
+        // 3) the pinned download: a store hit, linked into the native-pack folder, and `main`'s own folder
+        let dest = downloaded_pack(&lib, &library, PACK_COMMIT, PACK_FILE, &sha_1m);
+        let on_main = library.join("models").join("SC117").join("repo").join("main").join(PACK_FILE);
+        lib.open_cas().unwrap().materialize(&sha_32k, &on_main, plinth_core::cas::CopyPolicy::forbid()).unwrap();
+
+        // 4) a fresh start: a new app reads the library from disk, and the row says which revision it is
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(library.clone());
+        let rows = list(&library);
+        let row = rows.iter().find(|r| r["repo"] == PACK_REPO && r["revision"] == PACK_COMMIT).unwrap_or_else(|| panic!("the downloaded pack is a row: {rows:?}"));
+        assert_eq!(row["source"], "download", "{row}");
+        assert_eq!(row["files"][0]["name"], PACK_FILE, "{row}");
+        let folder = pack_folder(&library, PACK_COMMIT, PACK_FILE);
+        assert_eq!(row["files"][0]["id"], format!("{PACK_REPO}/{}/{PACK_FILE}", folder.file_name().unwrap().to_str().unwrap()), "the file id names the folder the bytes are in: {row}");
+
+        // the row's own revision and file answer from that very file
+        let probe = library_probe(&app, PACK_REPO, row["revision"].as_str(), Some(PACK_FILE)).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(probe["ctx_train"], 1_048_576, "{probe}");
+        assert_eq!(probe["ctx_source"], "native_pack_header", "{probe}");
+        assert_eq!(find_model_path_at(&library, PACK_REPO, Some(PACK_COMMIT), PACK_FILE), Some(dest.clone()), "the lookup returns the file in the commit-key folder");
+        // with no file named, the row's own weights file is the answer (the models page asks that way)
+        let first = library_probe(&app, PACK_REPO, Some(PACK_COMMIT), None).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(first["ctx_train"], 1_048_576, "{first}");
+
+        // the same file name on `main` is another model and keeps its own length
+        let main = library_probe(&app, PACK_REPO, Some("main"), Some(PACK_FILE)).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(main["ctx_train"], 32_768, "{main}");
+        assert_eq!(find_model_path_at(&library, PACK_REPO, Some("main"), PACK_FILE), Some(on_main.clone()));
+        // and the import the person made answers for itself
+        let local = library_probe(&app, "local/Qwen4 35B", None, Some(PACK_FILE)).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(local["ctx_train"], 1_048_576, "{local}");
+        // the download is a link to the imported bytes, not a second copy
+        assert_eq!(
+            plinth_runtime::filelock::identity_of(&dest).unwrap(),
+            plinth_runtime::filelock::identity_of(&library.join("models").join("local").join("Qwen4 35B").join("imported").join(PACK_FILE)).unwrap(),
+            "hash reuse produced another link to the same file"
+        );
+    }
+
+    /// Issue #279: a commit that is not here is an error, never another revision's file and never `main`'s. An old
+    /// version still on disk answers only for its own commit, and when the repository has moved on to another commit the
+    /// old one is not answered from the new folder either.
+    #[tokio::test]
+    async fn a_missing_or_replaced_commit_is_never_answered_from_another_revision() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let lib = Library::open(&library).unwrap();
+        let sha_1m = imported_pack(&lib, &d.path().join("mine").join("One"), PACK_FILE, 1_048_576);
+        let sha_256k = imported_pack(&lib, &d.path().join("mine").join("Two"), PACK_FILE, 262_144);
+        let sha_32k = imported_pack(&lib, &d.path().join("mine").join("Three"), PACK_FILE, 32_768);
+        let first = downloaded_pack(&lib, &library, PACK_COMMIT, PACK_FILE, &sha_1m);
+        let on_main = library.join("models").join("SC117").join("repo").join("main").join(PACK_FILE);
+        lib.open_cas().unwrap().materialize(&sha_32k, &on_main, plinth_core::cas::CopyPolicy::forbid()).unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(library.clone());
+        let missing = "ffffffffffffffffffffffffffffffffffffffff";
+
+        // a commit that was never here: an error, and no substitution of main's file of the same name
+        assert!(library_probe(&app, PACK_REPO, Some(missing), Some(PACK_FILE)).await.is_err());
+        assert_eq!(find_model_path_at(&library, PACK_REPO, Some(missing), PACK_FILE), None);
+        assert_eq!(find_model_path_at(&library, PACK_REPO, Some(missing), ""), None);
+
+        // an old version beside a newer one: each answers for its own commit, with its own bytes
+        let second = downloaded_pack(&lib, &library, PACK_COMMIT_2, PACK_FILE, &sha_256k);
+        let old = library_probe(&app, PACK_REPO, Some(PACK_COMMIT), Some(PACK_FILE)).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(old["ctx_train"], 1_048_576, "the old commit answers with its own file: {old}");
+        let new = library_probe(&app, PACK_REPO, Some(PACK_COMMIT_2), Some(PACK_FILE)).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(new["ctx_train"], 262_144, "the new commit answers with its own file: {new}");
+        assert_eq!(find_model_path_at(&library, PACK_REPO, Some(PACK_COMMIT), PACK_FILE), Some(first.clone()));
+        assert_eq!(find_model_path_at(&library, PACK_REPO, Some(PACK_COMMIT_2), PACK_FILE), Some(second.clone()));
+        assert_eq!(library_probe(&app, PACK_REPO, Some("main"), Some(PACK_FILE)).await.unwrap()["ctx_train"], 32_768, "main is still its own model");
+
+        // the repository moved on: the old commit's folder is gone, so the old revision is an error — never the new
+        // commit's file and never main's
+        std::fs::remove_dir_all(first.parent().unwrap()).unwrap();
+        assert!(library_probe(&app, PACK_REPO, Some(PACK_COMMIT), Some(PACK_FILE)).await.is_err(), "a replaced commit is not answered from the one that replaced it");
+        assert_eq!(find_model_path_at(&library, PACK_REPO, Some(PACK_COMMIT), PACK_FILE), None);
+        assert_eq!(library_probe(&app, PACK_REPO, Some(PACK_COMMIT_2), Some(PACK_FILE)).await.unwrap()["ctx_train"], 262_144);
+        assert_eq!(library_probe(&app, PACK_REPO, Some("main"), Some(PACK_FILE)).await.unwrap()["ctx_train"], 32_768);
+    }
+
+    /// Issue #279: an ask names folders of this library and nothing else. A repo, revision or file that is not one name
+    /// inside `models/<owner>/<repo>/` — a separator, a drive, `.` or `..` — is refused before anything is read.
+    #[test]
+    fn a_lookup_never_leaves_the_folder_it_names() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let on_main = library.join("models").join("SC117").join("repo").join("main");
+        write(&on_main.join(PACK_FILE), &basalt_pack(32_768));
+        let outside = d.path().join("outside");
+        write(&outside.join(PACK_FILE), &basalt_pack(4_096));
+        // a native-pack folder whose manifest names the file, for the file-escape checks below
+        let dir = pack_folder(&library, PACK_COMMIT, PACK_FILE);
+        write(&dir.join(PACK_FILE), &basalt_pack(1_048_576));
+        let variant = plinth_core::manifest::Variant {
+            schema: plinth_core::manifest::MANIFEST_SCHEMA,
+            id: format!("{PACK_REPO}@{PACK_COMMIT}:{PACK_FILE}"),
+            family: "qwen4exp".into(),
+            variant: plinth_core::manifest::VariantTag::Custom,
+            name: PACK_FILE.into(),
+            engines: vec!["basalt".into()],
+            files: vec![plinth_core::manifest::ManifestFile {
+                path: PACK_FILE.into(),
+                role: plinth_core::manifest::Role::Weights,
+                size: std::fs::metadata(dir.join(PACK_FILE)).unwrap().len(),
+                sha256: plinth_core::hash::sha256_bytes(&basalt_pack(1_048_576)),
+                shared: false,
+            }],
+        };
+        variant.save(&dir.join(plinth_runtime::library::MANIFEST_FILE)).unwrap();
+
+        assert_eq!(find_model_path_at(&library, PACK_REPO, Some("main"), PACK_FILE), Some(on_main.join(PACK_FILE)), "the ordinary ask still answers");
+        for (repo, revision, file) in [
+            ("SC117/..", Some("main"), PACK_FILE),
+            ("../SC117", Some("main"), PACK_FILE),
+            ("SC117/repo/../repo", Some("main"), PACK_FILE),
+            ("SC117/repo", Some(".."), PACK_FILE),
+            ("SC117/repo", Some("../repo"), PACK_FILE),
+            ("SC117/repo", Some("main/.."), PACK_FILE),
+            ("SC117/repo", Some("C:\\Windows"), PACK_FILE),
+            ("SC117/repo", Some("main"), "../outside/Qwen4-35B-A3B-abliterated-NVFP4.basalt"),
+            ("SC117/repo", Some("main"), "..\\outside\\Qwen4-35B-A3B-abliterated-NVFP4.basalt"),
+            ("SC117/repo", Some(PACK_COMMIT), "../../outside/Qwen4-35B-A3B-abliterated-NVFP4.basalt"),
+            ("SC117/repo", Some(PACK_COMMIT), "C:\\outside\\Qwen4-35B-A3B-abliterated-NVFP4.basalt"),
+        ] {
+            assert_eq!(find_model_path_at(&library, repo, revision, file), None, "{repo} / {revision:?} / {file} must not be answered");
+        }
+        assert!(outside.join(PACK_FILE).is_file(), "nothing outside the library was touched");
+    }
+
+    /// Issue #279: the revision of the row is part of the ask. The same repository and file name on `main` and on a
+    /// pinned commit are two models that state two different lengths, and a commit that is not here is never answered
+    /// with `main`'s file.
+    #[tokio::test]
+    async fn a_pinned_revision_is_never_answered_from_main() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let on_main = library.join("models").join("SC117").join("repo").join("main");
+        let on_commit = library.join("models").join("SC117").join("repo").join(commit);
+        write(&on_main.join("Qwen4-35B-A3B-abliterated-NVFP4.basalt"), &basalt_pack(32_768));
+        write(&on_commit.join("Qwen4-35B-A3B-abliterated-NVFP4.basalt"), &basalt_pack(1_048_576));
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(library.clone());
+        let file = "Qwen4-35B-A3B-abliterated-NVFP4.basalt";
+
+        let main = library_probe(&app, "SC117/repo", Some("main"), Some(file)).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(main["ctx_train"], 32_768, "{main}");
+        assert_eq!(main["ctx_source"], "native_pack_header", "{main}");
+        let pinned = library_probe(&app, "SC117/repo", Some(commit), Some(file)).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(pinned["ctx_train"], 1_048_576, "the pinned commit answers with its own file: {pinned}");
+        // a revision that is not here is an error, never main's file
+        assert!(library_probe(&app, "SC117/repo", Some("ffffffffffffffffffffffffffffffffffffffff"), Some(file)).await.is_err());
+        // and the path lookup agrees
+        assert_eq!(find_model_path_at(&library, "SC117/repo", Some(commit), file), Some(on_commit.join(file)));
+        assert_eq!(find_model_path_at(&library, "SC117/repo", Some("main"), file), Some(on_main.join(file)));
+        assert_eq!(find_model_path_at(&library, "SC117/repo", Some("ffffffffffffffffffffffffffffffffffffffff"), file), None);
+        // only a pinned revision exists: it answers, and `main` is not invented for it
+        let alone = d.path().join("lib2");
+        write(&alone.join("models").join("SC117").join("repo").join(commit).join(file), &basalt_pack(262_144));
+        assert_eq!(find_model_path_at(&alone, "SC117/repo", Some(commit), file).is_some(), true);
+        assert_eq!(find_model_path_at(&alone, "SC117/repo", Some("main"), file), None);
+        assert_eq!(find_model_path_at(&alone, "SC117/repo", None, file).is_some(), true, "no revision asked: the row's own file");
     }
 
     /// A folder holding one `.basalt` pack is a model of its own (issue #39): the card offers the pack, one file, and hands the

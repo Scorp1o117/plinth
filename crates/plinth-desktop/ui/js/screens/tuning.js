@@ -1,6 +1,6 @@
 // Parameters: launch options for the current model and engine, in plain words, with the command line shown.
 import { $, esc, ico, toast, bad, go, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
-import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
+import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxExact, ctxCommitExact, ctxFacts } from '../ctxlen.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
 import { S, cardOf, fileOf, setCurrent, instanceBusy, notify } from '../store.js';
 import { H, fitText, rawDetails, PRESET_NAME, ENGINE_LABEL, idOf, fitNow, extraRows, ensureModels, ensureMeta, saveProfile, deleteProfile, setDefaultProfile, profileText, profileNameProblem } from '../hub.js';
@@ -56,14 +56,14 @@ async function ensure() {
   if (T.repo !== `${cur.repo}|${cur.file}`) {
     T.repo = `${cur.repo}|${cur.file}`;
     const f = fileOf(c, cur.file);
-    T.probe = await api.probe(cur.repo).catch(() => null);
+    // The revision of the model being tuned is part of the ask: a pinned commit is never answered from `main` (issue #279).
+    T.probe = await api.probe(cur.repo, cur.revision || null, null, cur.file || null).catch(() => null);
     T.vals = { ...defaults(c, f), ...(S.settings?.presets?.[cur.repo]?.[cur.file] || {}) };
     // "off" is a real choice now (it passes --no-draft), so it is shown as itself; an empty control is Plinth's default, which is
     // auto: the engine uses the model's own MTP when the file has it (issue #135)
-    // A saved or recommended context this model cannot take (a preset from a longer model, a file that changed) opens at
-    // the limit this model does take, so what the field shows is what the start command uses.
-    const ctx = ctxClamp(T.vals.ctx, ctxMax(T.probe, T.vals.ctx));
-    if (ctx != null) T.vals.ctx = ctx;
+    // A saved context is kept as it was saved: the slider cannot show a length that is not one of its steps, and snapping
+    // it here would rewrite a number nobody touched (issue #279 review). A saved value above what this model states is
+    // bounded by the control's own ceiling when the person moves it.
     T.saved = JSON.stringify(T.vals);
   }
   return true;
@@ -217,7 +217,11 @@ function param(id, label, why, control, term, forId) {
 // slider that drags it. Both carry v.ctx and the same min, max and step, so neither can show a number the other cannot;
 // js/ctxlen.js decides what a typed number may be. The field commits when it is left, the slider on every move.
 function ctxControl(v, maxCtx, d) {
-  return `<div class="ctx-set"><div class="input-row"><input class="input ctx-num" id="ctx-num" type="number" inputmode="numeric" min="${CTX_MIN}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" ${d}><span class="ctx-unit t-meta">${t('tuning.tokens')}</span></div><input id="p-ctx" type="range" min="${CTX_MIN}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" aria-label="${ta('tuning.context_length')}" ${d}></div>`;
+  // Where the ceiling comes from (issue #279): the length this model states, or nothing at all. An unknown length is
+  // said to be unknown; it is never shown as a number that looks like the model's own.
+  const f = ctxFacts(T.probe);
+  const note = f.known ? t('params.ctx_declared', { tokens: f.declared, source: t(`params.ctx_source.${f.source}`) }) : t('params.ctx_unknown');
+  return `<div class="ctx-set"><div class="input-row"><input class="input ctx-num" id="ctx-num" type="number" inputmode="numeric" min="${CTX_MIN}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" ${d}><span class="ctx-unit t-meta">${t('tuning.tokens')}</span></div><input id="p-ctx" type="range" min="${CTX_MIN}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" aria-label="${ta('tuning.context_length')}" ${d}><p class="why" id="ctx-note">${esc(note)}</p></div>`;
 }
 
 /** Both context controls carry the same number: the field above the slider and the slider itself. */
@@ -260,10 +264,8 @@ export async function render() {
   const cur = S.current, c = cardOf(cur.repo), f = fileOf(c, cur.file), v = T.vals, p = T.probe, L = p?.layers || 48;
   // The slider reaches the model's whole trained length: a 131072- or 262144-token model is a selling point, and the old
   // 65536 cap hid it (audit row 40). Memory is the limit Plinth warns about, not a policy number. The typed field obeys
-  // the same ceiling, so the number is brought inside it before anything is drawn or estimated.
+  // the same ceiling, and a length that is already saved is drawn as it is: the slider's steps are the slider's own.
   const maxCtx = ctxCeiling();
-  const ctx = ctxClamp(v.ctx, maxCtx);
-  if (ctx != null) v.ctx = ctx;
   const lock = locked(), d = lock ? 'disabled' : '';
   // What a projector (vision), a draft model and MTP blocks add, from the engine's own resource check.
   // The verdict card asks with exactly what will start: the context and the engine tuning of these controls (an empty value is
@@ -457,7 +459,8 @@ export function onInput(e) {
   // commit on change (onChange below).
   if (box.id === 'p-extra_args') { onExtra(box); return; }
   if (box.id === 'ctx-num') {
-    const n = ctxClamp(box.value, ctxCeiling());
+    // The field takes the exact number that is typed; the slider's steps are the slider's own.
+    const n = ctxExact(box.value, ctxCeiling());
     if (n == null || String(n) !== box.value.trim()) return;
     T.vals.ctx = n; setCtx(n);
     return;
@@ -484,7 +487,7 @@ export function onChange(e) {
   if (!box || !T.vals || !el().contains(box)) return;
   if (box.id === 'p-extra_args') { onExtra(box, true); return; }
   if (box.id !== 'ctx-num') return;
-  const next = ctxCommit(box.value, ctxCeiling(), T.vals.ctx);
+  const next = ctxCommitExact(box.value, ctxCeiling(), T.vals.ctx);
   T.vals.ctx = next;
   setCtx(next);
   refresh();

@@ -581,3 +581,35 @@ mod tests {
         assert!(matches!(read_facts(&p), Err(Error::NotGguf { .. })));
     }
 }
+
+/// Issue #279: this reader's code is hashed into a Basalt pack's identity, because the requantize and drafter steps plan
+/// with the tensor table it reads — where a tensor's bytes start, its type, its shape. Reading one more metadata key
+/// cannot change a single byte of a pack those steps make, so metadata that only the screens read lives in
+/// `gguf_meta.rs`, which is **not** hashed here: a change there cannot make a derived pack stale (a 34 GB
+/// re-conversion for nothing), and a change to the code above these tests still does.
+///
+/// The guard is structural rather than a pinned digest on purpose: the digest is taken over this file's text as it is
+/// checked out, so a pinned value would differ between a CRLF and an LF checkout and fail for a reason that has nothing
+/// to do with the packs. What must hold is that the hashed code decides bytes only.
+#[cfg(test)]
+mod identity_digest {
+    use super::*;
+
+    /// The code the digest is taken over: everything before the first test module.
+    fn hashed_code() -> &'static str {
+        include_str!("gguf.rs").split("
+#[cfg(test)]").next().expect("the code before the tests")
+    }
+
+    #[test]
+    fn the_hashed_code_decides_bytes_and_metadata_reading_stays_beside_it() {
+        let code = hashed_code();
+        assert!(!code.contains("gguf_meta"), "metadata-only reading must stay out of the hashed code");
+        assert!(!code.contains("rope_scaling"), "a key only the screens read must not enter the hashed code");
+        // the identity still names this reader, and a different reader is another pack
+        assert_ne!(identity_text_with("G"), identity_text_with("H"));
+        assert!(identity_text_with(code_digest()).contains(code_digest()));
+        // the metadata reader beside it has no digest of its own to be named by
+        assert!(!include_str!("gguf_meta.rs").contains("fn code_digest"), "the metadata reader has no digest of its own to be named by");
+    }
+}
