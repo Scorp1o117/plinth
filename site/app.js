@@ -99,7 +99,10 @@ const I18N = {
     "benefits.b4.body": "模型下载可续传并计算 SHA-256；下载的引擎安装前也会核对完整性。损坏文件会被隔离，相同权重只占一份磁盘。",
     "benefits.b5.badge": "API 与监控",
     "benefits.b5.title": "一个地址，状态可见",
-    "benefits.b5.body": "OpenAI 兼容和 Anthropic Messages 使用同一本机端口；界面显示速度、显存、上下文占用，并附带给脚本和 Agent 用的 plinth CLI。",
+    "benefits.b5.body": "OpenAI 兼容和 Anthropic Messages 使用同一本机端口；界面显示速度、显存、上下文占用。",
+    "benefits.b6.badge": "CLI / Agent",
+    "benefits.b6.title": "脚本和 Agent 也能用",
+    "benefits.b6.body": "plinth CLI 随应用安装；脚本可以探测硬件、预检模型，以及下载、运行或停止模型，并读取稳定的 JSON 输出。",
 
     "cli.title": "桌面应用之外，还有 plinth 命令行",
     "cli.desc": "plinth / plinth.exe 随应用一起安装，面向 shell 脚本、Claude Code、Codex、Kiro 和自动化；它与桌面应用共用同一个模型库、设置和网关端口。",
@@ -251,7 +254,10 @@ const I18N = {
     "benefits.b4.body": "Model downloads are resumable and SHA-256 hashed. Downloaded engines are integrity-checked before installation. Damaged files are quarantined, and identical weights cost disk space only once.",
     "benefits.b5.badge": "API & monitoring",
     "benefits.b5.title": "One address, visible state",
-    "benefits.b5.body": "OpenAI-compatible and Anthropic Messages endpoints share the same local port. The GUI shows speed, VRAM, and context use; plinth CLI is included for scripts and agents.",
+    "benefits.b5.body": "OpenAI-compatible and Anthropic Messages endpoints share the same local port. The GUI shows speed, VRAM, and context use.",
+    "benefits.b6.badge": "CLI / Agent",
+    "benefits.b6.title": "Scripts and agents included",
+    "benefits.b6.body": "The plinth CLI ships with the app; scripts can probe hardware, preflight models, and download, run, or stop them with stable JSON output.",
 
     "cli.title": "Beyond the desktop app: the plinth CLI",
     "cli.desc": "plinth / plinth.exe ships with the app for shell scripts, Claude Code, Codex, Kiro, and automation. It shares the desktop app's model library, settings, and gateway port.",
