@@ -7,6 +7,7 @@ use super::{
     state::{App, Instance},
 };
 use plinth_core::msg::{Code, HasCode};
+use plinth_engines::modality::{InputModalities, RunVision};
 use plinth_engines::vision::MultimodalState;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
@@ -52,6 +53,30 @@ pub async fn vision_state(app: Arc<App>, inst: &Instance) -> Option<MultimodalSt
     .await
     .ok()
     .flatten()
+}
+
+/// What the engine that is running **right now** says it can read (issue #282): this run's own `/v1/models`,
+/// asked through the gateway the chat itself uses. Nothing is cached and nothing is kept between calls, so an
+/// instance that has since stopped can never lend its answer to the one that replaced it; an engine that cannot
+/// be asked, or that states no modalities, is unknown — never "text only" and never "images".
+pub async fn run_vision(app: &Arc<App>, inst: &Instance, requested: bool) -> RunVision {
+    let unknown = RunVision { requested, engine: InputModalities::Unknown };
+    let addr = app.gateway_addr.lock().unwrap().clone();
+    if addr.is_empty() {
+        return unknown;
+    }
+    let origin = format!("http://{addr}");
+    let Some(token) = super::hub::local_token() else { return unknown };
+    let sent = plinth_runtime::local_peer::send_signed(&app.http, &origin, &token, reqwest::Method::GET, "/v1/models", None, |rq| {
+        rq.timeout(std::time::Duration::from_secs(5))
+    })
+    .await;
+    let Ok(resp) = sent else { return unknown };
+    if !resp.status().is_success() {
+        return unknown;
+    }
+    let Ok(body) = resp.json::<Value>().await else { return unknown };
+    RunVision { requested, engine: InputModalities::from_models_response(&body, &inst.alias) }
 }
 
 /// The body of the chat request. Split out so a test can check it without a model.
@@ -177,8 +202,17 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
     // Attachments (issue #239) before anything goes out: the page's attachment lists become the `content` parts the
     // gateway passes through, and a picture on a model that cannot see it is refused here, with a sentence that says
     // which model and what to do — never silently dropped.
+    //
+    // Two facts, kept apart (issue #282): what this model's launch asked the engine for, and what the engine that is
+    // running right now says it can read. An engine that answers `text` only refuses pictures even when Plinth asked
+    // for them; an engine that says nothing is not a refusal, and is never called "on".
     let mm = vision_state(app.clone(), &inst).await;
-    let images = mm.as_ref().is_some_and(plinth_engines::attachments::accepts_images);
+    let requested = mm.as_ref().is_some_and(plinth_engines::attachments::accepts_images);
+    let run = run_vision(&app, &inst, requested).await;
+    if run.contradicted() {
+        app.log(&h, "warn", "gateway", format!("The chat asked {} for pictures, but the engine that is running now says it takes text only; pictures are refused for this run.", inst.name));
+    }
+    let images = mm.as_ref().is_some_and(|s| plinth_engines::attachments::accepts_images_for_run(s, &run));
     let messages = match plinth_engines::attachments::request_messages(&messages, images, &inst.name) {
         Ok(m) => m,
         Err(r) => {

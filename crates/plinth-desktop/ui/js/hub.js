@@ -394,17 +394,29 @@ const projSize = (id) => { for (const l of S.library) { const f = l.files.find((
 
 /** One sentence about the vision projector of a model row: which file, from where, how big. A native pack
  *  never warns about a projector (issue #73): the engine reads its pictures itself. A row that cannot name its
- *  projector never prints the word "null" (issue #104 item 2). */
+ *  projector never prints the word "null" (issue #104 item 2).
+ *
+ *  A native pack's sentence is the pack's own fact (issue #282) — its tower, no tower, a pack nobody could read,
+ *  or the user's own choice — never its extension. */
 export function visionText(row) {
   const name = projectorName(row.mmproj);
   const sz = name && row.vision ? projSize(row.mmproj) : null;
   const size = sz != null ? t('hub.text_2', { sz: fmtGb(sz) }) : '';
+  if (row.multimodal?.kind === 'native_pack') {
+    if (row.mmproj_source === 'override' && name) return t('hub.vision_state_native_pack_manual', { mmproj: name });
+    switch (visionState(row.multimodal)) {
+      case 'native_pack_off': return t('hub.vision_state_native_pack_off');
+      case 'native_pack_no_tower': return t('hub.vision_state_native_pack_no_tower');
+      case 'native_pack_unknown': return t('hub.vision_state_native_pack_unknown');
+      default: return t('hub.vision_state_native_pack');
+    }
+  }
   switch (row.mmproj_source) {
     case 'folder': return name ? t('hub.uses_from_the_same_folder', { mmproj: name, size }) : t('hub.no_vision_projector_file_found');
     // a chosen file that is gone: the setting names it and says where it can come back from, instead of "null"
     case 'override': return name ? (row.vision ? t('hub.uses_your_chosen', { mmproj: name, size }) : t('hub.chosen_projector_not_here', { mmproj: name })) : t('hub.no_vision_projector_file_found');
     case 'off': return t('hub.turned_off_this_model_is');
-    default: return row.multimodal?.kind === 'native_pack' ? t('hub.vision_state_native_pack') : t('hub.no_vision_projector_file_found');
+    default: return t('hub.no_vision_projector_file_found');
   }
 }
 
@@ -431,14 +443,20 @@ export function modelSettingsBlock(id) {
   if (!row) return '';
   if (H.projectors == null) { H.projectors = []; loadProjectors(); }
   const auto = row.auto_load === 'allow';
-  // A native pack reads pictures through the engine itself: never warn about a missing projector (#73).
+  // A native pack reads pictures through the engine itself: never warn about a missing projector (#73). Its own
+  // files say whether it has a tower at all (issue #282), and the setting stays reachable so the person can turn
+  // pictures off or ask for them by hand.
   const nativePack = row.multimodal?.kind === 'native_pack';
-  const showVision = !nativePack && (row.mmproj_source !== 'none' || (H.projectors || []).length > 0);
+  const showVision = nativePack || row.mmproj_source !== 'none' || (H.projectors || []).length > 0;
   // js/visionstate.js decides: a library row's files are here, so the case that warns is one whose repository has
   // no projector at all (a repository that ships one is only ever "not downloaded yet", and the setting offers it).
   const missingProjector = visionState(row.multimodal) === 'vision_without_projector';
+  const vs = visionState(row.multimodal);
+  const word = vs === 'native_pack' || row.vision ? t('hub.vision_on')
+    : vs === 'native_pack_unknown' ? t('hub.vision_unknown')
+      : vs === 'native_pack_no_tower' || vs === 'native_pack_off' || row.mmproj_source === 'off' ? t('hub.vision_off_2') : '';
   return `<details class="model-set" data-id="${esc(id)}"${H.open.has(id) ? ' open' : ''}>
-    <summary class="t-meta">${t('hub.model_settings')} ${auto ? t('common.allow_auto_load') : t('hub.dont_auto_load')}${row.vision || nativePack ? t('hub.vision_on') : row.mmproj_source === 'off' ? t('hub.vision_off_2') : ''}</summary>
+    <summary class="t-meta">${t('hub.model_settings')} ${auto ? t('common.allow_auto_load') : t('hub.dont_auto_load')}${word}</summary>
     <div class="ms-body">
       <div class="ms-auto">${switchHtml(`data-hub="autoload" data-id="${esc(id)}"`, auto, t('common.allow_auto_load'))}<p class="t-meta">${AUTO_NOTE}</p></div>
       ${missingProjector ? `<div class="notice caution" role="alert">${ico('warning')}<div class="grow"><p class="t-meta">${t('hub.vision_state_projector_missing')}</p></div></div>` : ''}

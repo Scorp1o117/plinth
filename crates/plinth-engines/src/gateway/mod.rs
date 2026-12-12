@@ -2379,9 +2379,9 @@ async fn instances_models_listing(st: &Arc<GwState>, reg: &InstanceRegistry, map
         let inst = listed.iter().find(|i| i.definition.alias.eq_ignore_ascii_case(&e.alias));
         let loaded = inst.is_some_and(|i| i.view.is_published());
         // Probed once per instance, not once per id: the probe is display only (section 4.2).
-        let engine_model = match inst.and_then(|i| i.view.port) {
-            Some(port) if loaded => probe_engine_model(st, port).await,
-            _ => None,
+        let (engine_model, engine_architecture) = match inst.and_then(|i| i.view.port) {
+            Some(port) if loaded => probe_engine_facts(st, port).await,
+            _ => (None, None),
         };
         for (n, id) in e.ids().iter().enumerate() {
             // A duplicated id routes nowhere and is therefore not listed (sections 4.1, 4.2).
@@ -2400,6 +2400,11 @@ async fn instances_models_listing(st: &Arc<GwState>, reg: &InstanceRegistry, map
             }
             if loaded {
                 o.insert("engine_model".into(), json!(engine_model.clone().unwrap_or_else(|| "unknown".to_string())));
+                // the engine's own `architecture` object, passed on as it was answered: what it says it can read is
+                // the engine's fact, not Plinth's, and an engine that says nothing adds nothing (issue #282)
+                if let Some(a) = &engine_architecture {
+                    o.insert("architecture".into(), a.clone());
+                }
             }
             data.push(row);
         }
@@ -2427,14 +2432,18 @@ async fn instance_models_for(map: &RoutingMap, reg: &InstanceRegistry, alias: &s
 /// Probes one running instance's self-reported model id for display (section 4.2). Any failure
 /// — unreachable, non-JSON, no `data[0].id` — is `None`, which the listing renders `unknown`.
 /// The probed id never enters the map and never routes.
-async fn probe_engine_model(st: &Arc<GwState>, port: u16) -> Option<String> {
+/// What the running engine answers about itself, **display only** (section 4.2): the id it names, and the `architecture`
+/// object of its own model row — the place its `input_modalities` lives (issue #282). Both are `None` when the engine
+/// says nothing: an annotation that is not known is omitted, never guessed.
+async fn probe_engine_facts(st: &Arc<GwState>, port: u16) -> (Option<String>, Option<Value>) {
     let url = format!("http://127.0.0.1:{port}/v1/models");
-    let r = st.http.get(&url).timeout(Duration::from_secs(2)).send().await.ok()?;
+    let Ok(r) = st.http.get(&url).timeout(Duration::from_secs(2)).send().await else { return (None, None) };
     if !r.status().is_success() {
-        return None;
+        return (None, None);
     }
-    let v: Value = r.json().await.ok()?;
-    v.get("data")?.as_array()?.first()?.get("id")?.as_str().map(str::to_string)
+    let Ok(v) = r.json::<Value>().await else { return (None, None) };
+    let Some(row) = v.get("data").and_then(Value::as_array).and_then(|d| d.first()) else { return (None, None) };
+    (row.get("id").and_then(Value::as_str).map(str::to_string), row.get("architecture").cloned())
 }
 
 /// Forwards to one instance (section 4.3: one shared HTTP client, streaming pass-through, the

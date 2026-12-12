@@ -5,6 +5,7 @@ import { downloadLinks, huggingFaceLinks, linksText, planFileSource, planFirstSo
 import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify, isRunningSelection } from '../store.js';
 import { duplicateOf } from '../downloadreg.js';
 import { idOf } from '../hub.js';
+import { visionState } from '../visionstate.js';
 import { api } from '../api.js';
 import { libraryIdentity } from '../modelidentity.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
@@ -169,14 +170,32 @@ function planReadBlock(r) {
   <div class="split t-meta"><span id="prep-read-text">${t('prepare.reading_bytes', { done: fmtGb((r.bytes_done || 0) / 1e9), total: fmtGb((r.bytes_total || 0) / 1e9) })}</span><span>${esc(r.file || '')}</span></div>`;
 }
 
+/** What the engine of this run says it can read, as the plan carries it (issue #282): a plan is made before anything
+ *  runs, so the answer is unknown — and unknown is never worded as "on" or as "text only". */
+export function runVisionText(run) {
+  switch (run?.engine) {
+    case 'text_and_images': return t('prepare.run_vision_images');
+    case 'text': return t('prepare.run_vision_text');
+    default: return t('prepare.run_vision_unknown');
+  }
+}
+
 /** The multimodal state of the plan (issue #73): 图文 when the model understands images, 仅文本 otherwise,
  *  and the missing-projector warning for a vision model whose files hold no mmproj. A native pack never
- *  warns about a projector — the engine reads its pictures itself. */
+ *  warns about a projector — and it is never called a vision pack because of its extension either (issue #282):
+ *  a pack with no tower, one nobody could read and one the user turned off are three different sentences.
+ *  The request and what the engine of a run says are two facts, so both lines are drawn. */
 export function multimodalHtml(plan, withOffer = false) {
   const s = plan?.multimodal || {};
+  const st = visionState(s);
   const missing = Boolean(s.understands_images && !s.turned_off && !s.projector_present && s.kind !== 'native_pack');
-  const label = missing ? t('task.vision_without_projector') : s.understands_images ? t('task.text_vision') : t('task.text_only');
-  let html = `<div class="notice">${ico(s.understands_images ? 'eye' : 'eye-off')}<div class="grow"><p class="t-item">${esc(label)}</p></div></div>`;
+  const key = st === 'native_pack_no_tower' ? 'task.native_pack_no_tower'
+    : st === 'native_pack_unknown' ? 'task.native_pack_unknown'
+      : st === 'native_pack_off' ? 'task.native_pack_off'
+        : missing ? 'task.vision_without_projector'
+          : s.understands_images ? 'task.text_vision' : 'task.text_only';
+  const label = t(key);
+  let html = `<div class="notice">${ico(s.understands_images ? 'eye' : 'eye-off')}<div class="grow"><p class="t-item">${esc(label)}</p>${plan?.run_vision ? `<p class="t-meta">${esc(runVisionText(plan.run_vision))}</p>` : ''}</div></div>`;
   if (missing && withOffer) {
     const fetchable = Boolean(s.projector_fetchable);
     const busy = P.visionFetch === 'busy', done = P.visionFetch === 'done', failed = P.visionFetch === 'error';

@@ -379,6 +379,9 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         // hold the projector. A projector this repository ships but the plan does not reuse becomes a fetch
         // offer on the prepare page; a native pack never warns about one.
         "multimodal": multimodal_state_for_plan(&card, &downloads),
+        // What the engine of this run says it can read (issue #282). A plan describes a start that has not happened
+        // yet, so there is no run to ask: the answer is unknown, and unknown is never shown as "on" or as "text only".
+        "run_vision": plan_run_vision(&multimodal_state_for_plan(&card, &downloads)),
         "engine_install": { "needed": !bi.installed, "label": bi.label, "size_mb": bi.size_mb },
         "engine_order": card["engine_order"].clone(), "engine_default": card["engine_default"].clone(),
         "steps": [
@@ -390,6 +393,26 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     });
     app.plans.lock().unwrap().insert(id.clone(), PlanRec { id, repo: req.repo, revision, file_label: first, engine: "llama_cpp".into(), library_root: root, files, json: pj.clone() });
     Ok(pj)
+}
+
+/// The multimodal state an engine plan shows for the model this PC already holds (issue #282): what the model's own
+/// files say — a native pack from its own section table or picture companion, never from its extension — and what a
+/// launch would pair for GGUF weights.
+fn plan_multimodal(root: &Path, repo: &str, file: &str) -> Value {
+    match find_model_path(root, repo, file) {
+        Some(path) => serde_json::to_value(plinth_engines::vision::multimodal_state(&path, None)).unwrap_or(Value::Null),
+        None => Value::Null,
+    }
+}
+
+/// The two facts a plan keeps apart (issue #282): what the launch would ask the engine for, and what the engine of
+/// this run says it can read. A plan is made before any run exists, so the second answer is unknown — never "on",
+/// and never "text only".
+fn plan_run_vision(state: &Value) -> Value {
+    let requested = serde_json::from_value::<plinth_engines::vision::MultimodalState>(state.clone())
+        .ok()
+        .is_some_and(|s| plinth_engines::attachments::accepts_images(&s));
+    serde_json::to_value(plinth_engines::modality::RunVision { requested, engine: plinth_engines::modality::InputModalities::Unknown }).unwrap_or(Value::Null)
 }
 
 /// The download sources this plan will be fetched from (issue #80): the settings' source order and
@@ -412,8 +435,7 @@ fn source_fields(app: &Arc<App>, native: bool) -> Value {
 /// found on disk: a projector the repository ships that the plan would download (not reuse) is fetchable
 /// and not present yet; one already reused is present. A native pack's state comes from its card and never
 /// warns. The fetch itself goes through the existing download path (the plan's `downloads` list).
-fn multimodal_state_for_plan(card: &Value, downloads: &[Value]) -> Value {
-    let mut state = card["multimodal"].clone();
+fn multimodal_state_for_plan(card: &Value, downloads: &[Value]) -> Value {    let mut state = card["multimodal"].clone();
     if state.is_null() {
         return state;
     }
@@ -1087,6 +1109,10 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
         "download_gb": gb(install_bytes), "reuse_gb": model_gb, "disk_needed_gb": gb(install_bytes + write_bytes), "free_gb": free.map(gb).unwrap_or(0.0),
         "ok": problems.is_empty(), "problems": problems, "needs_convert": qp.needs_prepare, "convert_ready": derived_ready, "verdict": verdict,
         "engine_install": q["engine_install"], "confirm": big_json, "q4": q,
+        // What this PC's own copy of the model says about pictures, and what a run of it would say (issue #282): the
+        // request is the model's own files with the saved choice, the run's answer is unknown until something runs.
+        "multimodal": plan_multimodal(root, &req.repo, &file_name),
+        "run_vision": plan_run_vision(&plan_multimodal(root, &req.repo, &file_name)),
         "steps": [
             { "key": "check", "label_key": "prepare.step.check", "detail": m(Code::PlanStepCheckQ4) },
             { "key": "download", "label_key": "prepare.step.install", "detail": if install_bytes == 0 { m(Code::PlanStepEngineReady) } else { mp(Code::PlanStepEngineDownload, &[("size", json!(install_bytes))]) } },

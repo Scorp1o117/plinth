@@ -601,16 +601,26 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
         verdict["verified"] = json!(!unverified_basalt);
     }
     let name = repo.rsplit('/').next().unwrap_or(repo).to_string();
-    // The multimodal state (issue #73): a native pack answers from its extension and never warns about a
-    // projector; a GGUF model answers from the pairing the launch makes — a projector beside the weights
-    // or not — so the card's 图文/仅文本 label and the warning match what a start would do.
-    let multimodal = match find_model_path(&root, repo, &first) {
-        Some(path) => serde_json::to_value(plinth_engines::vision::multimodal_state(&path, None)).unwrap_or(Value::Null),
-        None => Value::Null,
-    };
+    // The multimodal state (issue #73): a native pack answers from its own files — the `.basalt` section table, the
+    // picture companion beside a `.strata` pack — and never from its extension and never warns about a projector; a
+    // GGUF model answers from the pairing the launch makes — a projector beside the weights or not — so the card's
+    // 图文/仅文本 label and the warning match what a start would do.
+    let state = find_model_path(&root, repo, &first).map(|path| plinth_engines::vision::multimodal_state(&path, None));
+    let multimodal = state.as_ref().and_then(|s| serde_json::to_value(s).ok()).unwrap_or(Value::Null);
     let task = if multimodal["understands_images"] == json!(true) { "text_vision" } else { "text" };
+    // What the engine that is running right now says it can read (issue #282): only when this very model is the one
+    // running, and read from that run's own `/v1/models` — never cached, so an instance that has stopped can never
+    // answer for the one that replaced it. With nothing running, or with an engine that states nothing, it is unknown.
+    let requested = state.as_ref().is_some_and(plinth_engines::attachments::accepts_images);
+    let inst = app.instance.lock().unwrap().clone();
+    let run = if inst.state == "running" && inst.repo == repo {
+        super::chat::run_vision(app, &inst, requested).await
+    } else {
+        plinth_engines::modality::RunVision { requested, engine: plinth_engines::modality::InputModalities::Unknown }
+    };
     Ok(json!({
         "repo": repo, "name": name, "author": "", "params_b": 0.0, "arch": "", "task": task, "multimodal": multimodal,
+        "run_vision": run,
         "summary": Coded::new(Code::LocalSummary), "downloads": 0, "likes": 0, "verified": native && !unverified_basalt,
         "engines": fields["engines"].clone(), "engine_default": fields["engine_default"].clone(), "engine_order": fields["engine_order"].clone(),
         "files": [{ "name": first, "quant": plinth_runtime::library::guess_quant(&name, &[PathBuf::from(&first)]).unwrap_or_default(), "size_gb": size_gb, "split": if native { 1 } else { ggufs.len() }, "recommended": true, "verdict": verdict.clone(), "variant_id": "" }],
