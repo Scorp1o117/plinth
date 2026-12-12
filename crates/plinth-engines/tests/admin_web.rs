@@ -438,6 +438,52 @@ async fn settings_are_validated_here_and_secrets_never_come_back() {
     gw.shutdown().await;
 }
 
+/// 0.1.9: a custom LAN access key can be set from the managed `/admin` settings, and it takes effect at once. The test
+/// program applies the key to the gateway the way the desktop app does, so the old bearer key becomes a 401 and the new
+/// one works; every live `/admin` session ends too, because each proved a key that no longer exists.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_custom_access_key_can_be_set_from_the_page_and_the_old_key_stops_at_once() {
+    let (gw, program, _l, base) = open().await;
+    let c = client();
+    let (sid, csrf) = sign_in(&c, &base, MKEY).await;
+
+    // Weak or invalid values are refused here, the field is named, and the value is never repeated in the answer.
+    for bad in ["".to_string(), "short".to_string(), "abcdefgh ijklmnop".to_string(), "abcdefghijklmnop\u{4e2d}".to_string(), "k".repeat(129)] {
+        let r = c.post(format!("{base}/plinth/v1/admin/settings")).headers(browser(&base, Some(&sid), Some(&csrf))).json(&json!({ "secrets": { "access_key": bad } })).send().await.unwrap();
+        assert_eq!(r.status(), 400, "{bad}");
+        let e: Value = r.json().await.unwrap();
+        assert_eq!(e["error"]["code"], "settings_invalid");
+        assert_eq!(e["error"]["params"]["field"], "secrets.access_key");
+        if !bad.trim().is_empty() {
+            assert!(!e.to_string().contains(bad.trim()), "the refused value was repeated: {e}");
+        }
+        assert!(e["error"]["message"].as_str().unwrap().contains("16 to 128 printable characters"));
+    }
+    assert!(program.patches.lock().unwrap().is_empty(), "an invalid key is not passed on");
+
+    // The good one reaches the program, is not echoed back to the page, and every live session ends at once.
+    let new_key = "custom-lan-key-0123456789";
+    let r = c.post(format!("{base}/plinth/v1/admin/settings")).headers(browser(&base, Some(&sid), Some(&csrf))).json(&json!({ "secrets": { "access_key": new_key } })).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert!(!body.to_string().contains(new_key), "the new key is never echoed: {body}");
+    assert_eq!(body["lan"]["access_key_set"], true, "the page learns only that one is set, never the value");
+    assert_eq!(program.patches.lock().unwrap().len(), 1);
+    assert_eq!(program.patches.lock().unwrap()[0]["secrets"]["access_key"], new_key, "the program gets the new value");
+    assert_eq!(c.get(format!("{base}/plinth/v1/admin/settings")).headers(browser(&base, Some(&sid), None)).send().await.unwrap().status(), 401, "the session that proved the old key is gone");
+
+    // The program makes it live (as `DesktopAdmin::set_settings` does): the old key is refused and the new one accepted,
+    // with no overlap. The management key still opens the admin page.
+    let live = SecurityConfig { remote: true, lan_require_key: true, access_key: Some(new_key.into()), management_key: Some(MKEY.into()), ..Default::default() };
+    gw.set_security(live).unwrap();
+    assert_eq!(c.get(format!("{base}/health")).bearer_auth(KEY).send().await.unwrap().status(), 401, "the old key stopped working");
+    assert_eq!(c.get(format!("{base}/health")).bearer_auth(new_key).send().await.unwrap().status(), 200, "the new key works at once");
+    assert_eq!(c.get(format!("{base}/health")).send().await.unwrap().status(), 401, "and no request is admitted without it");
+    let (sid2, _) = sign_in(&c, &base, MKEY).await;
+    assert_eq!(c.get(format!("{base}/plinth/v1/admin/settings")).headers(browser(&base, Some(&sid2), None)).send().await.unwrap().status(), 200);
+    gw.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn models_load_switch_and_stop_with_the_engine_the_page_chose() {
     let (gw, _p, library, base) = open().await;

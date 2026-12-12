@@ -175,6 +175,12 @@ stop models, and change the LAN switches on `/admin`. Use it on a network you tr
 Wi-Fi. Turn on *Require a key* for the 0.1.6 behaviour; the access key still lives in the operating system's credential
 store.
 
+The access key no longer has to be a generated one (0.1.9): Settings → 网络, and the `/admin` settings, accept a key you
+type — 16 to 128 printable characters without spaces — and *Regenerate* still makes a fresh random one. Saving replaces
+the key at once: there is no overlap, the old key answers 401 from the next request on, and every signed-in `/admin`
+session ends, so devices and admin pages have to be given the new key. The key is masked by default, with reveal and
+copy, and it is never logged, echoed in an error, or written to `settings.json`.
+
 The `/admin` page is served by the gateway itself, in Chinese and English, and works without a key in no-key mode; with
 keys required it asks for the management key. In 0.1.8 it is a full management surface and not only a status view
 ([#207](https://github.com/Scorp1o117/plinth/pull/207)): signing in exchanges the management key for a server-side

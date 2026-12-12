@@ -150,6 +150,8 @@ export const api = {
   remoteManagement: (enabled, confirm) => call('remote_management', { enabled, confirm }),
   /** The "require a key" switch of the LAN mode; turning it off needs confirm (whoever can reach it then needs no key). */
   remoteLanKey: (enabled, confirm) => call('remote_lan_key', { enabled, confirm }),
+  /** A LAN access key of the person's own (0.1.9); `confirm` is required, the old key stops working at once. */
+  remoteSetAccessKey: (key, confirm) => call('remote_set_access_key', { key, confirm }),
   remoteRegenerate: (which, confirm) => call('remote_regenerate', { which, confirm }),
   firewallCheck: () => call('firewall_check'),
   firewallOpen: (confirm) => call('firewall_open', { confirm }),

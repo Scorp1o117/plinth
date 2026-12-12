@@ -17,7 +17,8 @@ assert.equal(otherLang('en'), 'zh-CN');
 const keys = [
   'title', 'status', 'models', 'lan', 'lan_warn_title', 'lan_warn_body', 'lan_note_no_key', 'login_title', 'login_wrong',
   'settings', 'library', 'engine_section', 'secrets', 'save', 'audit', 'audit_empty', 'footer', 'gpu', 'f_engine', 'f_ctx',
-  'invalid_port', 'invalid_proxy', 'invalid_path', 'invalid_key', 'session_expired', 'engine_update',
+  'invalid_port', 'invalid_proxy', 'invalid_path', 'invalid_key', 'invalid_access_key', 'session_expired', 'engine_update',
+  'access_key', 'access_key_hint', 'access_key_changed',
   'settings_locked', 'settings_readonly', 'lan_pill_no_key', 'lan_pill_key', 'lan_pill_off',
 ];
 for (const k of keys) {
@@ -134,7 +135,7 @@ const program = {
   proxy: 'http://127.0.0.1:7890',
   sources: { order: 'modelscope_first', hf_endpoints: ['https://huggingface.co'], modelscope_endpoints: ['https://modelscope.cn'], github_mirrors: [] },
   updates: { mode: 'remind', endpoint: '' },
-  secrets: { hf_token: { set: true }, modelscope_token: { set: false }, management_key: { set: true } },
+  secrets: { hf_token: { set: true }, modelscope_token: { set: false }, management_key: { set: true }, access_key: { set: true } },
   language: 'zh-CN',
 };
 const view = mapSettings({ editable: true, gateway: { version: '0.1.8', port: 17870, listen: '127.0.0.1:17870' }, lan: { enabled: true, require_key: true, management_remote: false, port: 17870 }, program });
@@ -147,6 +148,8 @@ assert.equal(view.sources.modelscopeEndpoints, 'https://modelscope.cn');
 assert.equal(view.updates.mode, 'remind');
 assert.equal(view.secrets.hfTokenSet, true);
 assert.equal(view.secrets.modelscopeTokenSet, false);
+assert.equal(view.secrets.accessKeySet, true, 'the page shows only whether an access key is set');
+assert.equal(view.secrets.accessKeyValue, undefined, 'the access key itself never reaches the page');
 assert.equal(view.engines[1].canUpdate, false);
 assert.equal(view.engines[1].why, 'no checksum');
 assert.equal(view.engines[0].builds[0].version, 'b12971');
@@ -162,12 +165,12 @@ assert.deepEqual(buildPatch({
   library: 'D:/Plinth/library', loadDefault: 'llama_cpp', proxy: 'http://127.0.0.1:7890',
   order: 'modelscope_first', hfEndpoints: 'https://huggingface.co', msEndpoints: 'https://modelscope.cn', ghMirrors: '',
   lanOn: true, lanKey: true, lanMgmt: false, port: '17870', updateMode: 'remind', updateEndpoint: '',
-  hfToken: '', modelscopeToken: '', managementKey: '',
+  hfToken: '', modelscopeToken: '', managementKey: '', accessKey: '',
 }, view), {}, 'no change is an empty patch, so the page can say nothing was saved');
 const changed = buildPatch({
   library: 'E:/models', loadDefault: 'strata', proxy: '', order: 'hf_first', hfEndpoints: 'https://huggingface.co\nhttps://hf-mirror.example/', msEndpoints: '', ghMirrors: 'https://ghproxy.example/',
   lanOn: false, lanKey: false, lanMgmt: true, port: '18000', updateMode: 'auto', updateEndpoint: 'https://updates.example/latest.json',
-  hfToken: 'hf_newtoken0123456789abcdef', modelscopeToken: '', managementKey: '',
+  hfToken: 'hf_newtoken0123456789abcdef', modelscopeToken: '', managementKey: '', accessKey: 'custom-lan-key-0123456789',
 }, view);
 assert.equal(changed.library.active, 'E:/models');
 assert.equal(changed.engines.load_default, 'strata');
@@ -180,10 +183,11 @@ assert.deepEqual(changed.lan, { enabled: false, require_key: false, management_r
 assert.deepEqual(changed.updates, { mode: 'auto', endpoint: 'https://updates.example/latest.json' });
 assert.equal(changed.secrets.hf_token, 'hf_newtoken0123456789abcdef');
 assert.equal(changed.secrets.management_key, undefined, 'an untouched secret is not sent');
-assert.deepEqual(buildPatch({ library: 'D:/Plinth/library', loadDefault: 'llama_cpp', proxy: 'http://127.0.0.1:7890', order: 'modelscope_first', hfEndpoints: 'https://huggingface.co', msEndpoints: 'https://modelscope.cn', ghMirrors: '', lanOn: true, lanKey: true, lanMgmt: false, port: '17870', updateMode: 'remind', updateEndpoint: '', hfToken: '', modelscopeToken: '', managementKey: '', clearHfToken: true }, view).secrets, { hf_token: '' }, 'clearing is an empty string');
+assert.equal(changed.secrets.access_key, 'custom-lan-key-0123456789', 'a typed access key is sent, and only when typed');
+assert.deepEqual(buildPatch({ library: 'D:/Plinth/library', loadDefault: 'llama_cpp', proxy: 'http://127.0.0.1:7890', order: 'modelscope_first', hfEndpoints: 'https://huggingface.co', msEndpoints: 'https://modelscope.cn', ghMirrors: '', lanOn: true, lanKey: true, lanMgmt: false, port: '17870', updateMode: 'remind', updateEndpoint: '', hfToken: '', modelscopeToken: '', managementKey: '', accessKey: '', clearHfToken: true }, view).secrets, { hf_token: '' }, 'clearing is an empty string');
 
 /* the checks the page runs before a save mirror the gateway's */
-const ok = { library: 'D:/Plinth/library', proxy: 'http://127.0.0.1:7890', order: 'hf_first', hfEndpoints: 'https://huggingface.co', msEndpoints: '', ghMirrors: '', port: '17870', updateEndpoint: '', managementKey: '' };
+const ok = { library: 'D:/Plinth/library', proxy: 'http://127.0.0.1:7890', order: 'hf_first', hfEndpoints: 'https://huggingface.co', msEndpoints: '', ghMirrors: '', port: '17870', updateEndpoint: '', managementKey: '', accessKey: '' };
 assert.deepEqual(validateSettings(ok), {});
 assert.deepEqual(validateSettings({ ...ok, port: '80' }), { port: 'invalid_port' });
 assert.deepEqual(validateSettings({ ...ok, port: 'x' }), { port: 'invalid_port' });
@@ -194,6 +198,11 @@ assert.deepEqual(validateSettings({ ...ok, updateEndpoint: 'http://insecure' }),
 assert.deepEqual(validateSettings({ ...ok, library: 'relative/folder' }), { library: 'invalid_path' });
 assert.deepEqual(validateSettings({ ...ok, library: 'D:/a/../b' }), { library: 'invalid_path' });
 assert.deepEqual(validateSettings({ ...ok, managementKey: 'short' }), { managementKey: 'invalid_key' });
+assert.deepEqual(validateSettings({ ...ok, accessKey: 'short' }), { accessKey: 'invalid_access_key' });
+assert.deepEqual(validateSettings({ ...ok, accessKey: 'has a space inside' }), { accessKey: 'invalid_access_key' });
+assert.deepEqual(validateSettings({ ...ok, accessKey: 'x'.repeat(129) }), { accessKey: 'invalid_access_key' });
+assert.deepEqual(validateSettings({ ...ok, accessKey: 'custom-lan-key-0123456789' }), {}, 'a good custom access key passes');
+assert.deepEqual(validateSettings({ ...ok, accessKey: '  custom-lan-key-0123456789  ' }), {}, 'surrounding space is trimmed, as the gateway trims');
 assert.deepEqual(validateSettings({ ...ok, proxy: '', hfEndpoints: '', managementKey: '' }), {}, 'empty optional fields are fine');
 assert.equal(looksLikeFolderPath('D:\\Plinth\\library'), true);
 assert.equal(looksLikeFolderPath('\\\\server\\share\\models'), true);

@@ -343,6 +343,29 @@ impl AdminActions for DesktopAdmin {
                     }
                 }
             }
+            // A custom access key from the admin page (0.1.9): checked with the same rule as the app's own settings
+            // screen, made live before it is saved, and every `/admin` session that proved the old key is ended by
+            // `Gateway::set_security`. A device's next request with the old key answers 401.
+            if let Some(key) = patch.pointer("/secrets/access_key").and_then(Value::as_str) {
+                let _gate = app.settings_gate.lock().await;
+                let mut s = app.settings();
+                let before = s.remote.access_key.clone();
+                s.remote.set_access_key(key).map_err(|e| err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]))?;
+                if s.remote.access_key != before {
+                    let sec = SecurityConfig::from_settings(&s).map_err(|e| err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]))?;
+                    {
+                        let g = app.slot.lock().await;
+                        match with_gateway(&g, |gw| gw.set_security(sec)) {
+                            Some(Ok(())) => {}
+                            Some(Err(e)) => return Err(err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))])),
+                            None => return Err(err(Code::RemoteGatewayDown, &[])),
+                        }
+                    }
+                    if let Err(f) = save_or_close(&app.store, &app.settings, &app.slot, s).await {
+                        return Err(save_failed(f));
+                    }
+                }
+            }
             let port = patch.pointer("/lan/port").and_then(Value::as_u64).map(|p| p as u16);
             self.apply_network(&app, patch.get("lan"), port).await?;
             Ok(self.settings_view())
@@ -812,6 +835,33 @@ pub async fn remote_management(handle: AppHandle, app: A<'_>, req: MgmtReq) -> R
     apply_security(app, s).await?;
     drop(gate);
     app.log(&handle, "info", "gateway", if req.enabled { "Other devices may now load, switch and stop models" } else { "Model management from other devices is off" });
+    Ok(status(app).await)
+}
+
+#[derive(Deserialize)]
+pub struct AccessKeyReq {
+    /// The key the person typed. Never logged, never echoed in an error.
+    key: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// Replaces the LAN access key with one the person typed (0.1.9). Saving takes effect at once and the old key stops
+/// working before this returns: the gateway's security is replaced first (which also ends every `/admin` session that
+/// proved the old key), then the settings are written. A device that used the old key gets 401 on its next request and
+/// has to be given the new one; there is no overlap window. `confirm: true` is required, like every other key change.
+#[tauri::command]
+pub async fn remote_set_access_key(handle: AppHandle, app: A<'_>, req: AccessKeyReq) -> R<Value> {
+    if !req.confirm {
+        return Err(needs_confirm());
+    }
+    let app = app.inner();
+    let gate = app.settings_gate.lock().await;
+    let mut s = app.settings();
+    s.remote.set_access_key(&req.key).map_err(|e| super::errors::from_runtime(&e).plain())?;
+    apply_security(app, s).await?;
+    drop(gate);
+    app.log(&handle, "info", "gateway", "The access key was replaced with a custom key: the old key stopped working and devices must enter the new one");
     Ok(status(app).await)
 }
 

@@ -220,9 +220,11 @@ function fillSettingsForm() {
   $('s-hf-token').value = '';
   $('s-ms-token').value = '';
   $('s-mgmt-key').value = '';
+  $('s-access-key').value = '';
   $('s-hf-token-state').textContent = label(s.secrets.hfTokenSet ? 'secret_set' : 'secret_unset');
   $('s-ms-token-state').textContent = label(s.secrets.modelscopeTokenSet ? 'secret_set' : 'secret_unset');
   $('s-mgmt-key-state').textContent = label(s.secrets.managementKeySet ? 'secret_set' : 'secret_unset');
+  $('s-access-key-state').textContent = label(s.secrets.accessKeySet ? 'secret_set' : 'secret_unset');
   setFormEnabled();
   // The engine list is redrawn from the settings answer (builds, latest, why) and keeps its own buttons.
   drawEngines();
@@ -257,6 +259,7 @@ function readForm() {
     hfToken: $('s-hf-token').value,
     modelscopeToken: $('s-ms-token').value,
     managementKey: $('s-mgmt-key').value,
+    accessKey: $('s-access-key').value,
   };
 }
 
@@ -296,6 +299,9 @@ async function saveSettings(event) {
   fillSettingsForm();
   $('settings-saved').hidden = false;
   state.error = '';
+  // A replaced access key ends every admin session at once (the gateway says so before it answers): this tab has to
+  // sign in again with the new key, and the person should be told why rather than only see "session expired".
+  const replacedAccessKey = typeof patch.secrets?.access_key === 'string';
   // A new port moves the listener away from this address: the page follows it, or every later poll would fail.
   const movedTo = patch.lan?.port && state.settings?.lan?.port ? state.settings.lan.port : null;
   if (movedTo && movedTo !== location.port) {
@@ -306,6 +312,10 @@ async function saveSettings(event) {
     return;
   }
   await Promise.all([refreshSession(), refreshStatus(), refreshNet(), refreshAudit()]);
+  if (replacedAccessKey && !state.session?.authenticated) {
+    state.notice = 'access_key_changed';
+    render();
+  }
 }
 
 async function engineAction(id, action) {

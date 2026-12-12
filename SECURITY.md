@@ -78,6 +78,11 @@ the key, unless you switched on the loopback exemption).
 
 Command-line output you must treat as a secret: `--show-key` prints the access key and the management key in clear text.
 
+The LAN access key can be one you type (0.1.9) in the app's settings or on `/admin`: 16 to 128 printable ASCII characters
+without spaces. It is a single HTTP header token and is checked in constant time like a generated one. Replacing it ends
+every `admin` session and the old key at once — there is no overlap window — and the value is never logged, never part of
+an error, and never written to `settings.json` (it lives in the operating system's credential store).
+
 ## Supported versions
 
 0.1.0 has not been released yet. Once it is, the newest release is the supported one.
