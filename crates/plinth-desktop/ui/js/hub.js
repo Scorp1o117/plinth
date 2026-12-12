@@ -78,12 +78,17 @@ export async function settingsOf(id) {
   keep(id, r);
   return r.settings;
 }
-const asking = new Set(), failed = new Set();
+const asking = new Map(), failed = new Set();
 /** Reads the saved settings (profiles in full) of a model once; asks again after the library changed. */
 export function ensureMeta(id) {
-  if (!id || H.meta.has(id) || asking.has(id) || failed.has(id)) return;
-  asking.add(id);
-  settingsOf(id).catch(() => failed.add(id)).finally(() => { asking.delete(id); notify('hub'); });
+  // Returns the read it started (or the one already in flight), so `await ensureMeta(id)` waits for the model's saved
+  // settings instead of resolving immediately with a cold cache (issue #219 review: a profile name check that read
+  // nothing let a new profile take an old one's name).
+  if (!id || H.meta.has(id) || failed.has(id)) return Promise.resolve();
+  if (asking.has(id)) return asking.get(id);
+  const p = settingsOf(id).catch(() => failed.add(id)).finally(() => { asking.delete(id); notify('hub'); });
+  asking.set(id, p);
+  return p;
 }
 function keep(id, r) {
   if (r.settings) H.meta.set(id, r.settings);

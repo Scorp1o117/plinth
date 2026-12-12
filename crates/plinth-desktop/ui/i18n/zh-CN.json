@@ -2036,6 +2036,7 @@
   "params.preset": "启动预设",
   "params.preset_why": "均衡、长上下文或低显存。预设是 Plinth 的起点。",
   "params.problem": "启动文件无法使用",
+  "params.profile_list_unreadable": "读不到已保存的配置（{detail}），所以没能检查这个名字，也没有保存任何内容。",
   "params.profile_saved": "已另存为配置 {name}",
   "params.projector_on_cpu": "视觉投影器放在内存",
   "params.projector_on_cpu_why": "把视觉投影器留在内存，模型本身仍可放在显卡上。",

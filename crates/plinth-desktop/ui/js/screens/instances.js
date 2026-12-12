@@ -115,7 +115,6 @@ function rowHtml(row) {
       <button class="btn btn-outline sm" type="button" data-action="ins-stop" data-alias="${esc(row.alias)}"${off(canStop(row))}>${ico('stop', true)}${esc(t('common.stop'))}</button>
       <button class="btn btn-outline sm" type="button" data-action="ins-restart" data-alias="${esc(row.alias)}"${off(canRestart(row))}>${ico('restart', true)}${esc(t('instances.restart'))}</button>
       <button class="btn btn-ghost sm" type="button" data-action="ins-logs" data-alias="${esc(row.alias)}"${off(!!d)}>${ico('logs', true)}${esc(t('common.logs'))}</button>
-      ${d?.model?.library_id ? `<button class="btn btn-ghost sm" type="button" data-action="goto" data-to="models/params/${encodeURIComponent(d.model.library_id)}">${ico('tuning', true)}${esc(t('params.edit'))}</button>` : ''}
     </span></span>
   </div>`;
 }

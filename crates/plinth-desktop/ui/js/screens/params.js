@@ -6,7 +6,7 @@ import { $, esc, ico, toast, bad, go, gb, hint, applyVars, copyButton, errorBloc
 import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
 import { S, cardOf, card, loadLibrary } from '../store.js';
-import { H, ask, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
+import { H, ask, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, settingsOf, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
 import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
 
@@ -18,8 +18,13 @@ const ID_RE = /^#\/models\/params\/(.+)$/;
 const T = {
   id: '', repo: '', file: '', entry: null, engine: 'llama_cpp', preset: 'balanced', alias: '', embedding: false,
   vals: null, saved: '', probe: null, catalog: [], loadedFor: '', file_: null, fingerprint: null, conflict: null,
-  keep: {}, busy: false, err: '', q: '', path: '', fileOpen: false,
+  keep: {}, touched: new Set(), busy: false, err: '', q: '', path: '', fileOpen: false,
 };
+
+// A `.strata` pack is the Strata *native* route, which reads fewer options than the GGUF route: its catalog and its
+// accepted tuning fields are the native ones (`GET /params/catalog?native=true`).
+const nativeStrata = () => T.engine === 'strata' && /\.strata$/i.test(T.file || '');
+const tuningSupport = () => TUNING_OF[!nativeStrata() || T.engine !== 'strata' ? T.engine : 'strata_native'] || {};
 
 const NUM_DEFAULTS = { ctx: null, ngl: 99, cpu_moe: false, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', projector_on_cpu: '', drafting: '', devices: '', alias: '', embedding: false, extra_args: [] };
 
@@ -96,7 +101,7 @@ const catOk = (key) => {
   if (p) return p.supported;
   // no catalog (another build's API): the adapter list is still the truth
   const f = key.replace(/^tuning\./, '');
-  if (key.startsWith('tuning.')) return !!(TUNING_OF[T.engine] || {})[f];
+  if (key.startsWith('tuning.')) return !!tuningSupport()[f];
   return true;
 };
 const catWhy = (key) => {
@@ -116,6 +121,10 @@ const unitOf = (key) => {
 function fromFile(file) {
   const v = { ...NUM_DEFAULTS };
   T.keep = {};
+  T.touched = new Set();
+  // The file's own split (layers on the GPU, experts in RAM) is remembered raw: the layer slider cannot show a value
+  // above the model's layer count, so a file saying 100 is written back as 100 unless the person moved the control.
+  if (file) { T.keep.gpu_layers = file.gpu_layers ?? null; T.keep.n_cpu_moe = file.n_cpu_moe ?? null; }
   if (!file) {
     const legacy = S.settings?.presets?.[T.repo]?.[T.file] || {};
     Object.assign(v, legacy);
@@ -145,7 +154,7 @@ function fromFile(file) {
   v.embedding = !!file.embedding;
   v.extra_args = [...(file.extra_args || [])];
   // fields this editor does not draw are carried through a save untouched, never silently dropped
-  T.keep = { draft_model: file.draft_model, ple_gguf: file.ple_gguf, mtp: file.mtp };
+  Object.assign(T.keep, { draft_model: file.draft_model, ple_gguf: file.ple_gguf, mtp: file.mtp });
   T.preset = file.preset || 'balanced';
   return v;
 }
@@ -169,11 +178,20 @@ function toFile() {
     embedding: !!v.embedding,
     extra_args: [...(v.extra_args || [])],
   };
-  if (c?.moe && v.cpu_moe) {
-    if (L) file.n_cpu_moe = L;
-    if (Number(v.ngl) < 99) file.gpu_layers = Math.min(Number(v.ngl), L || Number(v.ngl));
-  } else if (Number(v.ngl) < 99) {
-    file.gpu_layers = Math.min(Number(v.ngl), L || Number(v.ngl));
+  // The person's own choices win; otherwise the file's own split is written back exactly as it was. This matters for
+  // a file written by another tool: the layer slider cannot show `gpu_layers: 100` (above the model's layer count), so
+  // re-writing the slider's clamp would silently change a number nobody touched (issue #219 review).
+  if (T.touched.has('cpu_moe')) {
+    if (v.cpu_moe) file.n_cpu_moe = L || T.keep.n_cpu_moe || null;
+    if (file.n_cpu_moe == null) delete file.n_cpu_moe;
+  } else if (T.keep.n_cpu_moe != null) {
+    file.n_cpu_moe = T.keep.n_cpu_moe;
+  }
+  if (T.touched.has('ngl')) {
+    const n = Number(v.ngl);
+    if (n < 99) file.gpu_layers = Math.min(n, L || n);
+  } else if (T.keep.gpu_layers != null) {
+    file.gpu_layers = T.keep.gpu_layers;
   }
   for (const k of ['draft_model', 'ple_gguf']) if (T.keep[k]) file[k] = T.keep[k];
   if (T.keep.mtp) file.mtp = true;
@@ -183,7 +201,7 @@ function toFile() {
 }
 
 function tuningOf(v) {
-  const sup = TUNING_OF[T.engine] || {}, tu = {};
+  const sup = tuningSupport(), tu = {};
   if (sup.kv && v.kv) tu.cache_type = v.kv;
   if (sup.fa && v.fa) tu.flash_attn = v.fa === 'on';
   if (sup.projector_on_cpu && v.projector_on_cpu) tu.projector_on_cpu = v.projector_on_cpu === 'on';
@@ -243,7 +261,7 @@ async function load() {
 async function loadCatalog() {
   T.catalog = [];
   try {
-    const r = await ask('GET', '/params/catalog', null, `engine=${encodeURIComponent(T.engine)}&native=false`);
+    const r = await ask('GET', '/params/catalog', null, `engine=${encodeURIComponent(T.engine)}&native=${nativeStrata() ? 'true' : 'false'}`);
     T.catalog = r?.params || [];
   } catch { T.catalog = []; }
 }
@@ -706,8 +724,18 @@ export const actions = {
   async 'params-save-profile'(b) {
     if (rawConflicts().length || T.conflict) return;
     const name = ($('#params-prof-name')?.value || '').trim();
-    await ensureMeta(T.id);
-    const existing = (H.meta.get(T.id)?.profiles || []).map((p) => p.name);
+    // The name is checked against the profiles the model has *on disk*, read fresh: a cached (or never read) list let a
+    // new profile take an existing one's name and overwrite it. A list that cannot be read is not an empty list — then
+    // nothing is saved, and the sentence says why.
+    let existing;
+    try {
+      existing = ((await settingsOf(T.id))?.profiles || []).map((p) => p.name);
+      ensureMeta(T.id);
+    } catch (e) {
+      T.err = t('params.profile_list_unreadable', { detail: e.message });
+      bad(b);
+      return render();
+    }
     const why = profileNameProblem(name, existing);
     if (why) { T.err = why; bad(b); return render(); }
     try {
@@ -792,6 +820,7 @@ export function onInput(e) {
   const box = e.target;
   if (box.id === 'params-q') { T.q = box.value; applyFilter(); return; }
   if (!T.vals || !el().contains(box)) return;
+  if (box.dataset?.p) T.touched.add(box.dataset.p);
   if (box.id === 'p-preset') { T.preset = box.value; return render(); }
   if (box.id === 'p-devices-mode') {
     const all = cardsOf();

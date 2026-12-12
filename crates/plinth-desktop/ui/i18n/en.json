@@ -2036,6 +2036,7 @@
   "params.preset": "Launch preset",
   "params.preset_why": "Balanced, long context or low video memory. The preset is Plinth's starting point.",
   "params.problem": "The launch file could not be used",
+  "params.profile_list_unreadable": "The saved profiles could not be read ({detail}), so this name was not checked and nothing was saved.",
   "params.profile_saved": "Saved as the profile {name}",
   "params.projector_on_cpu": "Vision projector in system memory",
   "params.projector_on_cpu_why": "Keeps the vision projector in RAM while the model itself may stay on the card.",

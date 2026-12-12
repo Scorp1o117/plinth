@@ -49,13 +49,16 @@ function fakeEl(extra = {}) {
 
 const viewEl = fakeEl({ id: 'view', innerHTML: '' });
 const toasts = fakeEl({ id: 'toasts' });
+// the one text field the actions read through `$('#id')`: the profile name. Everything else stays absent, so the
+// extra-arguments parser (which `extraOk` would consult) is not entered by a save this test drives.
+const profName = { value: '' };
 globalThis.document = {
   documentElement: { lang: 'en', style: { setProperty() {} } },
   hidden: false, activeElement: null,
   addEventListener() {},
   // The page's own element for `[data-view=params]`, the toast host, and nothing else: `$('#p-extra_args')` must be
   // absent so the extra-arguments parser is not consulted on a save this test drives.
-  querySelector: (s) => (s.startsWith('[data-view=') ? viewEl : s === '#toasts' ? toasts : null),
+  querySelector: (s) => (s.startsWith('[data-view=') ? viewEl : s === '#toasts' ? toasts : s === '#params-prof-name' ? profName : null),
   querySelectorAll: () => [],
   createElement: () => fakeEl(),
   body: fakeEl(),
@@ -66,7 +69,7 @@ globalThis.location = { hash: '#/models/downloaded' };
 const REPO = 'Qwen/Qwen3-8B-GGUF';
 const REV = 'main';
 // One file per scenario: the screen loads a model's file once and keeps it, so every test opens a model it alone uses.
-const FILES = ['Qwen3-8B-Q2_K.gguf', 'Qwen3-8B-Q3_K_S.gguf', 'Qwen3-8B-Q4_K_M.gguf', 'Qwen3-8B-Q5_K_M.gguf', 'Qwen3-8B-Q6_K.gguf', 'Qwen3-8B-Q8_0.gguf', 'Qwen3-8B-IQ4_XS.gguf', 'Qwen3-8B-Q4_0.gguf'];
+const FILES = ['Qwen3-8B-Q2_K.gguf', 'Qwen3-8B-Q3_K_S.gguf', 'Qwen3-8B-Q4_K_M.gguf', 'Qwen3-8B-Q5_K_M.gguf', 'Qwen3-8B-Q6_K.gguf', 'Qwen3-8B-Q8_0.gguf', 'Qwen3-8B-IQ4_XS.gguf', 'Qwen3-8B-Q4_0.gguf', 'Qwen3-8B-Q5_0.gguf'];
 const ID = (f) => `${REPO}/${REV}/${f}`;
 const launchPath = (f) => `C:\\Users\\pc\\AppData\\Roaming\\Plinth\\params\\Qwen\\Qwen3-8B-GGUF\\main\\${f}.launch.json`;
 
@@ -75,6 +78,9 @@ const launchPath = (f) => `C:\\Users\\pc\\AppData\\Roaming\\Plinth\\params\\Qwen
 const onDisk = new Map();
 const writes = [];
 const saveCalls = [];
+const profilePosts = [];
+const savedProfiles = new Map(); // library id -> [{ name }] the backend holds
+let profilesUnreadable = false;
 let conflictWith = null;
 let version = 0;
 
@@ -117,6 +123,17 @@ globalThis.window.__TAURI__ = {
           if (p === '/models') return { status: 200, body: { data: [] } };
           if (p === '/params/catalog') return { status: 200, body: { schemaVersion: 1, engine: 'llama_cpp', native: false, params: CATALOG } };
           if (p === '/models/fit') return { status: 200, body: { fits: true, estimated: true, need_vram_bytes: 8e9, need_ram_bytes: 2e9, offload: 'All on the GPU' } };
+          if (p === '/models/settings' && method === 'GET') {
+            if (profilesUnreadable) return { status: 500, body: { error: { code: 'internal', params: { detail: 'the store did not answer' }, message: 'the store did not answer' } } };
+            const id = decodeURIComponent((req.query.match(/model=(.*)$/) || [])[1] || '');
+            return { status: 200, body: { model: id, settings: { profiles: savedProfiles.get(id) || [] } } };
+          }
+          if (p === '/models/profiles' && method === 'POST') {
+            profilePosts.push(req.body);
+            const list = savedProfiles.get(req.body.model) || [];
+            savedProfiles.set(req.body.model, [...list.filter((x) => x.name !== req.body.profile.name), { name: req.body.profile.name }]);
+            return { status: 200, body: { model: req.body.model, settings: { profiles: savedProfiles.get(req.body.model) } } };
+          }
           if (p === '/models/params' && method === 'GET') {
             const id = decodeURIComponent((req.query.match(/model=(.*)$/) || [])[1] || '');
             const file = onDisk.get(id) || null;
@@ -150,6 +167,7 @@ const I = await import(file('i18n.js'));
 I.setCatalogs({ en: EN, 'zh-CN': ZH });
 I.setLanguage('en');
 const store = await import(file('store.js'));
+const hub = await import(file('hub.js'));
 const params = await import(file(path.join('screens', 'params.js')));
 const { S } = store;
 
@@ -166,6 +184,7 @@ async function openAt(id, { disk = null, hash = null, rows = [ROW], current = nu
   conflictWith = null;
   saveCalls.length = 0;
   writes.length = 0;
+  profilePosts.length = 0;
   calls.length = 0;
   viewEl.innerHTML = '';
   S.library = rows;
@@ -538,4 +557,88 @@ test('B: after a Q4 is on offer the pinned deep link still opens the Q8, and a m
   has(Q8, 'the title still names the Q8 id it was handed');
   assert.ok(!html().includes(Q4), 'and never the other selection\'s file');
   has('data-action="params-reload-library"', 'with a way to read the library again');
+});
+
+/* ---------- the two data-protection regressions the review asked for ---------- */
+
+test('opening another model\'s parameters does not cancel a download that is running', async () => {
+  const rows = [ROW, ROW_B];
+  // A download (a prepare run) is in flight while the app looks at its own model; the person opens B's parameters.
+  S.run = { task_id: 'download-1', plan: {}, steps: [], finished: false, error: null, cancelled: false };
+  await openAt(ID_B, { rows, current: { repo: REPO, file: FILES[0], engine: 'llama_cpp', revision: REV } });
+  assert.equal(cmds('download_cancel'), 0, 'no download was cancelled by looking at another model');
+  assert.ok(S.run && S.run.task_id === 'download-1', 'the download run is still the one that was there');
+  assert.equal(cmds('settings_set'), 0, 'and the selection was not rewritten (which is what cancelled it)');
+  has(FILE_B, 'the page draws the model that was opened');
+});
+
+test('a new profile cannot take the name of one that is already saved', async () => {
+  const f = FILES[1];
+  const id = ID(f);
+  savedProfiles.set(id, [{ name: 'my-8k' }]);
+  profilesUnreadable = false;
+  // A cold cache is the case that used to go wrong: ensureMeta() answered nothing, the name check saw no profiles.
+  hub.H.meta.clear();
+  await open(f, { disk: launchFile(id, { context: 8192 }) });
+  profName.value = 'MY-8K'; // the check is case-insensitive, as the backend's is
+  await params.actions['params-save-profile'](btn());
+
+  assert.equal(profilePosts.length, 0, 'nothing was posted, so nothing was overwritten');
+  assert.ok(html().includes(EN['hub.a_profile_with_this_name']), 'the page says the name is taken');
+  assert.equal((savedProfiles.get(id) || []).length, 1, 'the existing profile is still the only one');
+  assert.equal(savedProfiles.get(id)[0].name, 'my-8k', 'and it is untouched');
+  // A name nobody holds still saves: the check does not block the normal flow.
+  profName.value = 'long-chats';
+  await params.actions['params-save-profile'](btn());
+  assert.equal(profilePosts.length, 1, 'a fresh name is saved');
+  assert.equal(profilePosts[0].profile.name, 'long-chats', 'under the name that was typed');
+  assert.equal((savedProfiles.get(id) || []).length, 2, 'and both profiles exist now');
+});
+
+test('when the saved profiles cannot be read, no profile is saved at all', async () => {
+  const f = FILES[2];
+  const id = ID(f);
+  savedProfiles.set(id, [{ name: 'my-8k' }]);
+  profilesUnreadable = true; // the store does not answer: an unknown list is not an empty one
+  hub.H.meta.clear();
+  await open(f, { disk: launchFile(id, { context: 8192 }) });
+  profName.value = 'my-8k';
+  await params.actions['params-save-profile'](btn());
+  assert.equal(profilePosts.length, 0, 'nothing was saved on a failed read');
+  assert.ok(html().includes(EN['params.profile_list_unreadable'].split('{detail}')[0]), 'the page says the list could not be read');
+  profilesUnreadable = false;
+});
+
+test('a file\'s own CPU/GPU split survives an edit that does not touch it', async () => {
+  const f = FILES[8];
+  const id = ID(f);
+  // A file written by another tool: 4 experts in RAM and 100 layers on the GPU (above this model's own count).
+  await open(f, { disk: launchFile(id, { context: 8192, n_cpu_moe: 4, gpu_layers: 100 }) });
+  await params.actions['params-save'](btn());
+  const kept = saveCalls[0].file;
+  assert.equal(kept.n_cpu_moe, 4, 'the experts-in-RAM number nobody touched is written back as it was');
+  assert.equal(kept.gpu_layers, 100, 'and so is the layer count above the slider\'s range');
+  // A deliberate change of one of them wins, and the other still survives.
+  params.onInput({ target: field({ id: 'p-ngl', value: '16', dataset: { p: 'ngl' } }) });
+  await params.actions['params-save'](btn());
+  const touched = saveCalls[1].file;
+  assert.equal(touched.gpu_layers, 16, 'the count the person moved to is written');
+  assert.equal(touched.n_cpu_moe, 4, 'and the untouched one is still kept');
+  const reads = calls.filter(([c, r]) => c === 'hub_call' && r.path === '/params/catalog');
+  assert.match(decodeURIComponent(reads[0][1].query), /native=false/, 'a GGUF launch asks the GGUF catalog');
+});
+
+test('a native .strata pack asks the native capability table, not the GGUF route\'s', async () => {
+  const f = 'Qwen3-8B-q4.strata';
+  const repo = 'strata/qwen3-8b';
+  const id = `${repo}/main/${f}`;
+  const rows = [{ id: `${repo}@main`, repo, name: 'qwen3-8b', revision: 'main', path: 'X:\models\qwen3', size_gb: 8, source: 'download', files: [{ id, name: f, size_gb: 8, kind: 'model', hash_state: 'ok' }] }];
+  await openAt(id, { rows, current: { repo, file: f, engine: 'strata', revision: 'main' } });
+  const reads = calls.filter(([c, r]) => c === 'hub_call' && r.path === '/params/catalog');
+  assert.match(decodeURIComponent(reads[0][1].query), /engine=strata&native=true/, 'the native route\'s own catalog');
+  // The native route reads fewer tuning fields: the GGUF-only ones are not written by this page either.
+  await params.actions['params-save'](btn());
+  const out = saveCalls[0].file;
+  assert.equal(out.engine, 'strata', 'the file names the native engine');
+  assert.equal(out.model, id, 'and the native pack\'s own id');
 });
