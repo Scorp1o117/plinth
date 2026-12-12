@@ -245,7 +245,7 @@ pub(super) fn apply_once(
     let Some(key) = scope(lib, id, engine) else {
         return Ok(());
     };
-    let Some(token) = app.pending_restore.lock().unwrap().remove(&key) else {
+    let Some(token) = app.pending_restore.lock().unwrap().get(&key).cloned() else {
         return Ok(());
     };
     let stale = || {
@@ -255,16 +255,36 @@ pub(super) fn apply_once(
             &[GO_PARAMS],
         )
     };
-    let p = preview(app, lib, id, engine, &key).map_err(|_| stale())?;
+    let p = preview(app, lib, id, engine, &key).map_err(|_| {
+        // A changed or unreadable input invalidates this token, even if the file is
+        // later restored. Never remove a replacement staged during the disk read.
+        let mut pending = app.pending_restore.lock().unwrap();
+        if pending.get(&key) == Some(&token) {
+            pending.remove(&key);
+        }
+        stale()
+    })?;
+    // A different profile is a different launch. Keep the confirmed default for its own start.
+    if p.profile.as_deref() != profile && token == p.token {
+        return Ok(());
+    }
+    let mut pending = app.pending_restore.lock().unwrap();
+    if pending.get(&key) != Some(&token) {
+        return Err(stale());
+    }
     // An external edit may already have applied every recorded value. Consume
     // the confirmation without touching options or blocking a normal launch.
     let mut restored = opts.clone();
     p.saved.values.overlay(&mut restored);
     if restored == *opts {
+        pending.remove(&key);
         return Ok(());
     }
-    if token != p.token
-        || p.blocked.is_some()
+    if token != p.token {
+        pending.remove(&key);
+        return Err(stale());
+    }
+    if p.blocked.is_some()
         || p.preset != preset
         || p.profile.as_deref() != profile
         || p.current != Values::current(opts)
@@ -272,6 +292,7 @@ pub(super) fn apply_once(
     {
         return Err(stale());
     }
+    pending.remove(&key);
     *opts = restored;
     Ok(())
 }

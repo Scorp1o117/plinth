@@ -17,7 +17,7 @@ const el = () => $('[data-view=prepare]');
 // with its plan in hand, never before the request returns (issue #76).
 // The buttons a coded failure of this page can offer (see `errors::default_next` and `plan_q4`): the next step for a
 // native package whose companions are missing is opening the model folder (issues #75 and #94).
-export const PLAN_ERROR_ACTIONS = { retry: 'prep-retry', retry_launch: 'prep-retry', open_settings: 'open-settings', open_logs: 'open-logs', choose_location: 'prep-focus-loc', choose_file: 'choose-file', choose_ple: 'prep-choose-ple', open_model_folder: 'prep-open-folder' };
+export const PLAN_ERROR_ACTIONS = { open_params: 'open-params', retry: 'prep-retry', retry_launch: 'prep-retry', open_settings: 'open-settings', open_logs: 'open-logs', choose_location: 'prep-focus-loc', choose_file: 'choose-file', choose_ple: 'prep-choose-ple', open_model_folder: 'prep-open-folder' };
 const P = { plan: null, key: '', flight: null, token: 0, loading: false, err: null, errObj: null, errKey: '', root: null, visionFetch: null };
 const paramsOf = (...errs) => errs.find((e) => e?.params)?.params || {};
 /** The folder the prepare page's "open the model folder" action opens (issues #75 and #94): the plan's native package
@@ -303,7 +303,7 @@ export function volumeOptions(sel) {
   return own + vols.map((v) => `<option value="${esc(v.mount)}Plinth"${sel === `${v.mount}Plinth` ? ' selected' : ''}>${th('prepare.plinth_free', { mount: v.mount, free_gb: raw(fmtGb(v.free_gb)), media: mediaLabel(v.media) })}</option>`).join('');
 }
 
-export const planKeyOf = (cur, root = P.root || S.settings?.library_root) => (cur ? `${cur.repo}|${cur.file}|${cur.revision}|${cur.engine}|${cur.source || ''}|${root}|${S.settings?.mock_fail}|${S.library.length}` : '');
+export const planKeyOf = (cur, root = P.root || S.settings?.library_root) => (cur ? `${cur.repo}|${cur.file}|${cur.revision}|${cur.engine}|${cur.source || ''}|${cur.smart_source_commit || ''}|${root}|${S.settings?.mock_fail}|${S.library.length}` : '');
 
 /** The loading note of the plan preview: no plan yet (or a different engine's), while the request runs. */
 function planLoadingBlock() {
@@ -331,7 +331,7 @@ export async function ensurePlan(force = false) {
   P.loading = true; P.err = null; P.errObj = null; P.errKey = '';
   const promise = (async () => {
     let plan, error;
-    try { plan = await api.plan(cur.repo, cur.file, cur.engine, root, cur.revision, cur.source); } catch (e) { error = e; }
+    try { plan = await api.plan(cur.repo, cur.file, cur.engine, root, cur.revision, cur.source, cur.smart_source_commit); } catch (e) { error = e; }
     // A newer request (another engine, another location) has taken over: its answer is the page's, ours is dropped.
     if (token !== P.token) {
       if (planKeyOf(S.current) === key) return P.plan;
@@ -584,7 +584,7 @@ export const actions = {
     P.visionFetch = 'busy';
     render();
     try {
-      const r = await api.downloadStart(cur.repo, cur.file, cur.engine, P.plan?.library_root || S.settings?.library_root, false, cur.source, cur.revision);
+      const r = await api.downloadStart(cur.repo, cur.file, cur.engine, P.plan?.library_root || S.settings?.library_root, false, cur.source, cur.revision, P.plan?.smart_source_commit || cur.smart_source_commit);
       newRun(r.task_id, r.plan, 'download_only');
       P.visionFetch = 'done';
     } catch (e) {

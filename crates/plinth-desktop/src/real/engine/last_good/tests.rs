@@ -219,6 +219,7 @@ fn disk_edits_before_confirmation_and_start_require_a_fresh_preview() {
     };
     assert!(!start(&app, &lib, &mut opts));
     assert_eq!(opts.context, Some(8192));
+    assert!(app.pending_restore.lock().unwrap().is_empty());
     assert_eq!(fs::read_to_string(&app.ui_path).unwrap(), "{");
 }
 
@@ -540,4 +541,16 @@ fn imported_native_pack_can_be_previewed_and_noop_does_not_block_start() {
     };
     apply_once(&app, &lib, id, engine, PresetId::Balanced, None, &mut opts).unwrap();
     assert!(app.pending_restore.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_different_profile_does_not_spend_the_default_confirmation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, lib) = fixture(tmp.path());
+    record(&app, &lib, ID, &report(2048), &LaunchOptions::default());
+    stage(&app, &lib);
+    let mut opts = LaunchOptions::default();
+    apply_once(&app, &lib, ID, LLAMA, PresetId::Balanced, Some("other"), &mut opts).unwrap();
+    assert_eq!(opts, LaunchOptions::default());
+    assert_eq!(app.pending_restore.lock().unwrap().len(), 1);
 }

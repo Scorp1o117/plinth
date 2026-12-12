@@ -84,7 +84,7 @@ test('backend error actions land in the object-first shell', () => {
   const errors = readFileSync(path.join(here, '..', 'src', 'real', 'errors.rs'), 'utf8');
   const util = readFileSync(path.join(js, 'util.js'), 'utf8');
   assert.match(errors, /GO_PARAMS: Next = \("act\.go_params", "open_params"\)/, 'the backend names the parameters action');
-  assert.match(main, /'open-params'\(\) \{ go\('prepare\/config'\); \}/, 'it opens Prepare custom configuration, not the removed Studio tab');
+  assert.match(main, /'open-params'.*params\.currentId.*models\/params\/.*encodeURIComponent.*prepare\/config/, 'open the selected model editor and fall back when there is no id');
   assert.match(main, /'choose-file'\(\) \{ go\(S\.library\.length \? 'models\/downloaded' : 'models\/find'\); \}/, 'choose-file picks the library when it has models and discovery when it is empty');
   assert.match(util, /replaceAll\('_', '-'\)/, 'snake_case backend actions resolve to the shell\'s kebab-case actions');
 });

@@ -138,3 +138,10 @@ test('retry retains the locked authority and revision independently of the servi
   assert.equal(rec.source, 'modelscope');
   assert.equal(reg.recordOf(run({ state: 'error' }, { plan, error: {} })).source, 'huggingface');
 });
+
+test('automatic HF retries pin the network without changing the main library key', () => {
+  const smart_source_commit = 'd'.repeat(40);
+  const rec = reg.recordOf({ task_id: 't', cancelled: true, plan: { repo:'org/model', file:'q.gguf', smart_source_commit } });
+  assert.equal(rec.smart_source_commit, smart_source_commit);
+  assert.equal(rec.revision, undefined);
+});

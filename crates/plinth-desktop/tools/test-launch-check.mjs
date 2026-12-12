@@ -73,3 +73,7 @@ test('download completion is scoped to a launch failure and reworded on language
     assert.doesNotMatch(launchNotice(conflict, { button: false }), /<button|launchCheck\./);
   }
 });
+
+test('invalid launch files lead to the parameter editor', () => {
+  assert.equal(launchIssue({code:'params_file_invalid'}).action, 'open-params');
+});

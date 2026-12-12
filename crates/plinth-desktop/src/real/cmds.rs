@@ -180,6 +180,7 @@ pub async fn pick_ple_file(handle: AppHandle) -> Option<String> {
 
 #[derive(Deserialize)]
 pub struct PlanArgs {
+    smart_source_commit: Option<String>,
     #[serde(default)]
     confirm: bool,
     repo: String,
@@ -194,7 +195,7 @@ pub struct PlanArgs {
 
 impl From<PlanArgs> for PlanReq {
     fn from(a: PlanArgs) -> PlanReq {
-        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root, revision: a.revision, source: a.source }
+        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root, revision: a.revision, smart_source_commit: a.smart_source_commit, source: a.source }
     }
 }
 

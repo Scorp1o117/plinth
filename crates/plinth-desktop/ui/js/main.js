@@ -246,7 +246,7 @@ export const ACTIONS = {
   'choose-file'() { go(S.library.length ? 'models/downloaded' : 'models/find'); },
   'choose-model'() { go('models/find'); },
   'choose-engine'() { go('engines'); },
-  'open-params'() { go('prepare/config'); },
+  'open-params'() { const id = params.currentId(); go(id ? 'models/params/' + encodeURIComponent(id) : 'prepare/config'); },
   'open-workspace'() { go('workspace'); },
 };
 

@@ -424,7 +424,7 @@ fn ple_choice(lib: &EngLibrary, id: &str, profile_ple: Option<&str>, side: plint
 
 /// Is there a per-model launch file for this model (issue #219)? A file that exists but cannot be parsed still counts,
 /// so the start refuses with its sentence instead of falling back to other options. `resolve_launch` reads and validates it.
-fn launch_file_of(lib: &EngLibrary, id: &str) -> Result<bool, UiErr> {
+fn launch_file_of(id: &str) -> Result<bool, UiErr> {
     let files = plinth_engines::launchfile::LaunchFiles::default_root()
         .map_err(|e| ui(Code::ParamsFileUnwritable, &[("detail", json!(e))], &[GO_PARAMS]))?;
     match files.read(id) {
@@ -504,8 +504,25 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
         *i = Instance { state: "starting", repo: repo.into(), revision: super::library::loaded_revision(&root, &path), name: name.clone(), file: file.into(), engine: eng_id.into(), message: Some(Coded::new(Code::InstPreparing)), ..Instance::stopped() };
     });
     if !switching { show_starting(); }
-    let host = ensure_host(app, handle, &root).await.map_err(fail)?;
-    super::launch_check::listener(&host.gateway).map_err(fail)?;
+    // A download can change the selected library while the old host still serves requests.
+    // Check its listener in place. Rebind only after validating the new model and options.
+    let cross_library = switching && matches!(&*app.slot.lock().await, Slot::Host(h) if h.library.root() != root);
+    let host = if cross_library {
+        if super::instances::busy(app).await {
+            return Err(fail(UiErr::new(Coded::new(Code::LibMoveBlockedRunning), &[GO_WORKSPACE])));
+        }
+        if let Slot::Host(h) = &*app.slot.lock().await {
+            super::launch_check::listener(&h.gateway).map_err(fail)?;
+            if Arc::strong_count(h) != 1 {
+                return Err(fail(UiErr::new(Coded::new(Code::LibMoveBlockedBusy), &[])));
+            }
+        }
+        None
+    } else {
+        let host = ensure_host(app, handle, &root).await.map_err(fail)?;
+        super::launch_check::listener(&host.gateway).map_err(fail)?;
+        Some(host)
+    };
     let adapter_dyn: Arc<dyn EngineAdapter> = if let Some(id) = q4 {
         let (a2, r2, p2) = (app.clone(), root.clone(), path.clone());
         let facts = engine_facts(&*app.hardware().await);
@@ -546,6 +563,13 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
     let model_id = super::hub::split_model_path(&root, &path).map(|t| t.2)
         .or_else(|| plinth_engines::manage::model_id_of_file(&lib, &path));
     let wanted = profile.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    // Match last_good::preview even for callers that did not supply the UI default.
+    let implicit = if let (Some(id), None) = (model_id.as_deref(), wanted) {
+        let has_file = launch_file_of(id).map_err(fail)?;
+        let l = resolve_launch(&lib, id, None, false)
+            .map_err(|e| fail(ui(Code::ParamsFileInvalid, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
+        (has_file || (l.profile.is_some() && l.engine.as_str() == eng_id)).then_some(l)
+    } else { None };
     let (preset_id, mut opts, profile_used) = match (model_id.as_deref(), wanted) {
         // A saved launch profile (the model's own folder keeps it): engine, preset and options come from it.
         (Some(id), Some(name)) => {
@@ -570,8 +594,8 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
         (None, Some(name)) => return Err(fail(ui(Code::ProfileNotInLibrary, &[("profile", json!(name))], &[]))),
         // The model's own launch file (issue #219) drives a start with no profile chosen. It is read as it is on disk,
         // and a file that cannot be used refuses the start instead of starting with different options.
-        (Some(id), None) if launch_file_of(&lib, id)? => {
-            let l = resolve_launch(&lib, id, None, false).map_err(|e| fail(ui(Code::ParamsFileInvalid, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
+        (Some(id), None) if implicit.is_some() => {
+            let l = implicit.unwrap();
             if l.engine.as_str() != eng_id {
                 let detail = format!("this model's launch file starts {}; this start uses {eng_label}. Change the engine in Prepare or edit the file.", l.engine.label());
                 return Err(fail(ui(Code::ParamsFileInvalid, &[("detail", json!(detail))], &[GO_PARAMS])));
@@ -613,6 +637,10 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
         stop_instance(app, handle).await;
         show_starting();
     }
+    let host = match host {
+        Some(h) => h,
+        None => ensure_host(app, handle, &root).await.map_err(fail)?,
+    };
     let facts = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.unwrap_or_default();
     // A **measurement**, not an estimate: the free video memory of the whole PC before the start and after it, so the difference is
     // what this start (on any number of cards) took. Which cards it will use, and every figure the plan shows, comes from the

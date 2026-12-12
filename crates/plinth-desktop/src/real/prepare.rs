@@ -81,6 +81,7 @@ pub struct PlanReq {
     pub engine: Option<String>,
     pub library_root: Option<String>,
     pub revision: Option<String>,
+    pub smart_source_commit: Option<String>,
     /// `huggingface` / `modelscope` from the screen, when the chosen card names its registry. A
     /// `modelscope:` or `modelrepo:` address in `repo` does the same without this field.
     pub source: Option<String>,
@@ -243,7 +244,16 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         // and is not held up by full header reads of every shard (issue #76). A pinned selection keeps
         // the full read, whose requested variant is judged exactly.
         let explicit_source = req.source.as_deref().and_then(RepoSource::parse);
-        let (rep, _) = if req.revision.is_some() {
+        let (rep, _) = if let Some(pin) = &req.smart_source_commit {
+            if !plinth_hub::probe::is_commit(pin) || req.revision.is_some() || explicit_source == Some(RepoSource::ModelScope) {
+                return Err(err(Code::PlanNoComplete, &[]));
+            }
+            let result = hubmap::probe_cached_source(app, &req.repo, pin, Some(RepoSource::HuggingFace)).await?;
+            if result.0.revision != *pin || result.0.source != RepoSource::HuggingFace {
+                return Err(err(Code::PlanNoComplete, &[]));
+            }
+            result
+        } else if req.revision.is_some() {
             hubmap::probe_cached_source(app, &req.repo, req.revision.as_deref().unwrap_or("main"), explicit_source).await?
         } else {
             hubmap::probe_quick_source(app, &req.repo, "main", explicit_source).await?
@@ -255,6 +265,9 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             req.revision = Some(rep.revision.clone());
         }
         let mut source_info = plan_sources(app, &rep, explicit_source, address_named || requested_revision).await;
+        if let Some(pin) = &req.smart_source_commit {
+            source_info.automatic_commit = Some(pin.clone());
+        }
         let network = app.settings();
         if network.smart_source && network.source_order.kinds().len() == 2 &&
             (source_info.automatic_commit.is_none() || network.hf_token.is_some() || network.modelscope_token.is_some()) {
@@ -287,12 +300,12 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         let verdict = card["files"].as_array().and_then(|a| a.iter().find(|f| f["variant_id"] == v.id.as_str())).map(|f| f["verdict"].clone()).unwrap_or(Value::Null);
         let files = v.files.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect::<Vec<_>>();
         // Keep local reuse for ordinary selections. A pinned download uses the content store instead.
-        let imported = if pinned { None } else {
+        let imported = if pinned || req.smart_source_commit.is_some() { None } else {
             let (root, files) = (root.clone(), files.clone());
             tokio::task::spawn_blocking(move || super::library::matching_import(&root, &files)).await.map_err(|e| e.to_string())?
         };
         if let Some(local) = imported {
-            let mut j = Box::pin(plan(app, h, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone(), revision: None, source: None })).await?;
+            let mut j = Box::pin(plan(app, h, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone(), revision: None, smart_source_commit: None, source: None })).await?;
             j["preferred_local"] = json!(local);
             j["hub_repo"] = json!(req.repo);
             return Ok(j);
@@ -787,7 +800,17 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                 ev(&h2, &t2, "download", state, json!({ "phase": phase, "retry": retry, "smart_source": smart_source, "smart_cross": smart_source.is_some() && src_settings.source_order.kinds().len() == 2, "bytes_done": done, "bytes_total": total, "pct": pct, "rate_bps": rate, "eta_s": eta, "endpoint": cur_ep, "source": cur_source, "switched": switched, "file": p.label, "message": msg }));
             })
         };
-        let cfg = model_download_config(&settings, &plan.json, &plan.files, native_download);
+        let mut cfg = model_download_config(&settings, &plan.json, &plan.files, native_download);
+        // Losing permission to compare sources must never lose the network pin.
+        if cfg.smart_authority.is_none() && plan.json["source_authority"] == "huggingface" {
+            if let Some(pin) = plan.json["smart_source_commit"].as_str() {
+                let Some(hf) = cfg.source_plan().into_iter().find(|s| s.kind.as_str() == "huggingface") else {
+                    ev_err(&h, &task, "download", &errors::ui(Code::PlanNoComplete, &[], &[]));
+                    return;
+                };
+                cfg.smart_authority = Some((hf, pin.to_owned()));
+            }
+        }
         let automatic = cfg.smart_authority.is_some();
         let dl = match Downloader::new(lib.clone(), cfg, Arc::new(sink)) {
             Ok(d) => d,

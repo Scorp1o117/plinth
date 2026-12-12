@@ -72,6 +72,7 @@ export function recordOf(run, now = Date.now()) {
     id: String(run.task_id),
     repo,
     file: plan.file || dl.file || '',
+    ...(plan.smart_source_commit ? { smart_source_commit: plan.smart_source_commit } : {}),
     ...(plan.revision ? { revision: plan.revision } : {}),
     ...((plan.source_locked || plan.source_explicit || plan.revision) && plan.source_authority
       ? { authority: plan.source_authority } : {}),

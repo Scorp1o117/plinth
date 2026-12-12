@@ -1321,7 +1321,7 @@
   "msg.app_update_ready": "已下载并验证，下次启动时安装",
   "msg.app_update_save_failed": "没能保存更新包：{detail}",
   "msg.app_update_signature": "签名校验没有通过，这个更新包已丢弃，没有安装。（{detail}）",
-  "msg.app_update_signature_missing": "这个版本要求更新清单带签名，但没有任何来源提供 latest.json.minisig，所以没有安装任何东西。请设置一个发布签名的来源，或改用没有内置清单公钥的版本。",
+  "msg.app_update_signature_missing": "这个版本要求更新清单带签名，但没有任何来源提供 latest.json.minisig，所以没有安装任何东西。请设置一个发布签名的来源，或改用没有内置清单公钥的版本",
   "msg.app_update_stale": "更新清单已过期或属于重放，所以没有使用。（{detail}）",
   "msg.app_update_unreachable": "连不上更新服务器，或者服务器没有返回更新信息。（{detail}）",
   "msg.archive_unreadable.what": "引擎压缩包解不开",

@@ -2,7 +2,7 @@
 // and cargo build -p plinth-desktop --features custom-protocol. See drive.mjs for Playwright.
 // A real desktop and loopback supervisor with only a 4 KiB GGUF header and the test double.
 import { fileURLToPath } from 'node:url';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -201,6 +201,24 @@ try {
   assert.equal(snap(), good);
   assert.equal(JSON.parse(readFileSync(settingsFile, 'utf8')).presets[repo][file].ctx, 16384);
   console.log('stale switch kept the original process healthy and preserved the external edit');
+  // A download-only run may activate another library while the old resident serves.
+  const other = path.join(base, 'other');
+  const next = 'org/second-GGUF';
+  const target = path.join(other, 'models', next, 'main');
+  mkdirSync(target, { recursive: true });
+  cpSync(build, path.join(other, 'engines/llama_cpp/b100-cpu'), { recursive: true });
+  await invoke('settings_set', { patch: { library_root: other } });
+  const switchToNew = () => invoke('instance_switch', { repo: next, file, engine:'llama_cpp', preset:{ctx:2048} });
+  await assert.rejects(switchToNew());
+  assert.equal((await inst()).pid, resident.pid);
+  assert.equal((await fetch('http://127.0.0.1:' + resident.port + '/health')).ok, true);
+  writeFileSync(path.join(target, file), buf);
+  await switchToNew();
+  const replacement = await inst();
+  assert.equal(replacement.state, 'running');
+  assert.equal(replacement.repo, next);
+  assert.equal((await fetch('http://127.0.0.1:' + replacement.port + '/health')).ok, true);
+  console.log('cross-library refusal kept resident healthy, then switched to the verified second library');
   await stop();
 } finally {
   try {

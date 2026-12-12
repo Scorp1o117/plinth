@@ -272,7 +272,7 @@ function drawDetails(row) {
 /** Selects the model of a row for the prepare page, so a retry continues the same plan (and the partial file it left). */
 async function selectRowModel(x) {
   if (!x?.repo || !x?.file) return false;
-  await setCurrent({ repo: x.repo, file: x.file, engine: x.engine || S.current?.engine || 'llama_cpp', ...(x.revision ? { revision: x.revision } : {}), ...(x.authority ? { source: x.authority } : {}) });
+  await setCurrent({ repo: x.repo, file: x.file, engine: x.engine || S.current?.engine || 'llama_cpp', ...(x.smart_source_commit ? { smart_source_commit: x.smart_source_commit } : {}), ...(x.revision ? { revision: x.revision } : {}), ...(x.authority ? { source: x.authority } : {}) });
   return true;
 }
 
