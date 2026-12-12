@@ -1,8 +1,8 @@
 // Engines: the programs that run model files — install state, the engine chosen for the current model,
 // update notes, extra engine folders and found builds. Studio keeps only the running state; this page owns engine management.
-import { $, esc, ico, toast, bad, go, fmtGb, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, patchBar, patchText, confirmBig, appControlNotice } from '../util.js';
+import { $, esc, ico, toast, bad, fmtGb, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, patchBar, patchText, confirmBig, appControlNotice } from '../util.js';
 import { S, selectedCard, setCurrent, instanceBusy, notify, refresh } from '../store.js';
-import { engUpdNote, smokeHtml } from '../engupd.js';
+import { engUpdActions, engUpdCard, paintEngUpd, smokeHtml } from '../engupd.js';
 import { foundTestView } from '../foundtest.js';
 import { api } from '../api.js';
 import { H, buildText } from '../hub.js';
@@ -209,11 +209,12 @@ export function render() {
     <div class="engines-grid">
       ${currentHero()}
       <section class="card" aria-labelledby="h-englist">
-        <header><h2 class="t-card" id="h-englist">${t('engines.engine_objects')}</h2><span class="t-meta">${t('studio.only_one_instance_stays_loaded')}</span></header>
+        <header><h2 class="t-card" id="h-englist">${t('engines.engine_objects')}</h2></header>
         ${appControlNotice(S.settings)}
-        <div class="engine-list" role="radiogroup" aria-label="${ta('common.engine')}">${engineRows()}</div>${engUpdNote()}
+        <div class="engine-list" role="radiogroup" aria-label="${ta('common.engine')}">${engineRows()}</div>
         <p class="t-meta pin-end">${hint('engine')}</p>
       </section>
+      ${engUpdCard()}
       <section class="card span-all" aria-labelledby="h-engfolders">
         <header><h2 class="t-card" id="h-engfolders">${t('studio.engine_folders')}</h2><span class="t-meta">${t('studio.engine_folders_note')}</span></header>
         ${engineFolders()}
@@ -242,11 +243,12 @@ export function update(what) {
     render();
     return;
   }
-  if (what === 'engupd' || what === 'refresh' || what === 'current' || what === 'instance') render();
+  if (what === 'engupd') { paintEngUpd(); return; }
+  if (what === 'refresh' || what === 'current' || what === 'instance') render();
 }
 
 export const actions = {
-  'engupd-go-settings'() { go('settings'); },
+  ...engUpdActions,
   async 'eng-install'(b) {
     const id = b.dataset.eng, e = S.engines.find((x) => x.id === id);
     try {

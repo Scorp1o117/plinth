@@ -227,7 +227,9 @@ impl GithubClient {
         let mut notes: Vec<String> = Vec::new();
         let mut not_found = 0usize;
         let mut asked = 0usize;
-        let bases = self.bases(&self.api);
+        let mut bases = self.bases(&self.api);
+        // Explicit refresh asks the origin first. Mirrors can be several releases behind.
+        if force { bases.rotate_right(1); }
         for base in &bases {
             if rates.blocked_until.get(base).is_some_and(|t| *t > now_secs()) {
                 notes.push(format!("{} is over its request limit until it resets; skipped.", short(base)));
@@ -287,7 +289,7 @@ impl GithubClient {
                     return Ok(Fetched { body, origin: FetchOrigin::Network, via: base.clone(), age_secs: 0, note: join_notes(&notes) });
                 }
                 304 => {
-                    if let Some(c) = cached.as_ref() {
+                    if let Some(c) = cached.as_ref().filter(|c| &c.via == base && c.etag.is_some()) {
                         let mut e = CacheEntry { path: c.path.clone(), etag: c.etag.clone(), via: c.via.clone(), fetched_at: now_secs(), body: c.body.clone() };
                         if let Some(t) = new_etag {
                             e.etag = Some(t);
@@ -365,6 +367,20 @@ impl GithubClient {
         })
     }
 
+    // GitHub generates source archives on request. Never send the API token to codeload.
+    pub(super) fn source_zip(&self, url: String) -> Option<Vec<u8>> {
+        let http = self.http.clone();
+        run(async move {
+            let mut r = http.get(url).send().await.ok()?.error_for_status().ok()?;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = r.chunk().await.ok()? {
+                if bytes.len() + chunk.len() > 64 << 20 { return None; }
+                bytes.extend_from_slice(&chunk);
+            }
+            Some(bytes)
+        })
+    }
+
     /// Bytes `start..=end` of a file, with one range request to the official address. Only a `206` answer is read: a server
     /// that ignores the range (and would send the whole file) is refused, so this never downloads an archive by accident.
     pub fn range(&self, official_url: &str, start: u64, end: u64) -> Result<Vec<u8>> {
@@ -385,18 +401,20 @@ impl GithubClient {
     }
 
     /// A small text file, from the first address that has it.
+    pub(crate) fn get_text_exact(&self, url: &str) -> std::result::Result<String, String> {
+        let http = self.http.clone();
+        let url = url.to_owned();
+        run(async move {
+            let response = http.get(url).send().await.map_err(|e| e.to_string())?;
+            if !response.status().is_success() { return Err(format!("HTTP {}", response.status().as_u16())); }
+            response.text().await.map_err(|e| e.to_string())
+        })
+    }
+
     pub fn get_text(&self, official_url: &str) -> Result<String> {
         let mut last = String::from("no address answered");
         for u in self.download_urls(official_url) {
-            let http = self.http.clone();
-            let u2 = u.clone();
-            match run(async move {
-                let r = http.get(&u2).send().await.map_err(|e| e.to_string())?;
-                if !r.status().is_success() {
-                    return Err(format!("HTTP {}", r.status().as_u16()));
-                }
-                r.text().await.map_err(|e| e.to_string())
-            }) {
+            match self.get_text_exact(&u) {
                 Ok(t) => return Ok(t),
                 Err(e) => last = format!("{}: {e}", short(&u)),
             }

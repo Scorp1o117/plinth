@@ -44,7 +44,7 @@ fn gb(n: u64) -> String {
     }
 }
 
-struct Fail {
+pub(super) struct Fail {
     step: &'static str,
     message: String,
     /// The same failure as a message code with parameters, for the UI.
@@ -453,7 +453,7 @@ impl Updater {
     /// `Ok`: every file has a checksum from a pin, the signed list or `api.github.com`. `Err`: nothing may be
     /// downloaded — a conflict, no source that could vouch, or a signature that did not verify (which ends the walk:
     /// no other source is asked after it). The message names every source that was asked and what it said.
-    fn establish_trust(&self, target: &mut LlamaTarget) -> std::result::Result<(), Fail> {
+    pub(super) fn establish_trust(&self, target: &mut LlamaTarget) -> std::result::Result<(), Fail> {
         let failed = |step: &'static str, coded: Coded, msg: String| Fail::new(step, coded, msg);
         if let Some(c) = target.assets.iter().find_map(|a| a.conflict.clone()) {
             return Err(failed("verify", Coded::new(Code::UpdateChecksumConflict).with("detail", c.clone()), format!("{c} Nothing was downloaded.")));
@@ -486,7 +486,7 @@ impl Updater {
             let mut answered = false;
             if let Some(path) = target.assets_path.clone() {
                 if let Some(body) = self.gh.official_get(&path) {
-                    if let Ok(rel) = github::parse_release(&body, "release") {
+                    if let Some(rel) = github::parse_release(&body, "release").ok().filter(|r| r.tag_name == target.build_tag) {
                         for a in target.assets.iter_mut().filter(|a| !a.trust.is_trusted()) {
                             let Some(off) = rel.assets.iter().find(|x| x.name == a.name) else { continue };
                             let Some(digest) = off.sha256() else { continue };

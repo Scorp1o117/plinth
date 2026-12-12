@@ -29,24 +29,28 @@ function derivedLine(d, extra = {}) {
   return `<span class="t-meta" data-derived="${esc(d.status)}" data-derived-what="${esc(d.what)}">${esc(text)}</span>`;
 }
 function row(e) {
-  const upd = e.update_available && !e.problem;
+  const upd = !!e.can_update;
+  const blocked = e.blocked;
   const badge = busy() && e.id === busyEngine() ? ['sand', t('engupd.badge.updating')]
+    : blocked ? ['mist', t('engupd.badge.' + (['offline', 'ahead'].includes(blocked) ? blocked : 'blocked'))]
     : e.problem ? ['mist', t('engupd.badge.unknown')]
     : upd ? ['sand', t('engupd.badge.available')]
     : e.installed ? ['sage', t('engupd.badge.latest')] : ['mist', t('engupd.not_installed')];
   const name = ENGINE_NAME[e.id] || e.label;
   const inst = e.installed ? th('engupd.installed_version', { version: raw(ver(e.installed_version, e.installed_backend)) }) : t('engupd.not_installed');
-  const latest = e.latest_version ? ` · ${th('engupd.latest_version', { version: raw(esc(e.latest_version)) })}` : '';
-  const trust = e.trust && e.latest_version ? `<span class="t-meta" data-trust="${esc(e.trust)}">${esc(t(`engupd.trust.${e.trust}`))}</span>` : '';
-  const note = e.problem ? th('engupd.problem', { detail: e.problem })
-    : e.blocked ? esc(t(`engupd.blocked.${e.blocked}`)) : '';
+  const upstream = e.upstream_version || e.latest_release || e.latest_version;
+  const candidate = e.verified_version || (e.can_update ? e.latest_version : null);
+  const latest = [[blocked === 'offline' ? 'cached' : 'upstream', blocked === 'manifest_only' ? null : upstream], ['verified', candidate]]
+    .filter(([, v]) => v).map(([k, version]) => ' · ' + th('engupd.' + k, { version })).join('');
+  const trust = e.trust && (candidate || e.update_available) ? `<span class="t-meta" data-trust="${esc(e.trust)}">${esc(t(`engupd.trust.${e.trust}`))}</span>` : '';
+  const note = blocked ? esc(t(`engupd.blocked.${blocked}`)) : e.problem ? esc(t('engupd.retry_hint')) : '';
   const noteHtml = note ? `<span class="t-meta" data-why="${esc(e.blocked || 'problem')}">${note}</span>` : '';
   const derived = upd ? derivedLine(e.derived) : '';
   const gpus = e.other_gpus && e.latest_version ? `<span class="t-meta" data-gpus="${esc(e.id)}">${esc(t(`engupd.gpus.${e.id}`))}</span>` : '';
   const btns = buttons(e);
   return `<li data-engine="${esc(e.id)}" data-update-available="${upd}" data-can-update="${!!e.can_update}">
     <span class="thumb th-${ENGINE_BADGE[e.id] || 'mist'}">${ico(ENGINE_ICON[e.id] || 'cpu')}</span>
-    <span class="grow"><span class="t-item">${esc(name)}</span><span class="t-meta">${inst}${latest}</span>${trust}${derived}${gpus}${noteHtml}${btns}</span>
+    <span class="grow"><span class="t-item">${esc(name)}</span><span class="t-meta">${inst}${latest}</span>${trust}${derived}${gpus}${noteHtml}${btns}${busyEngine() === e.id ? progress() : ''}</span>
     <span class="badge ${badge[0]}">${esc(badge[1])}</span></li>`;
 }
 
@@ -57,7 +61,8 @@ function buttons(e) {
     const label = e.download_bytes ? t('engupd.action.update', { version: e.latest_version, size: size(e.download_bytes) }) : t('engupd.action.update_nosize', { version: e.latest_version });
     out.push(`<button class="btn btn-primary sm" data-action="engupd-update" data-engine="${esc(e.id)}"${dis}>${ico('download', true)}${esc(label)}</button>`);
   }
-  if (e.update_available && e.notes_url) out.push(`<button class="btn btn-ghost sm" data-action="engupd-notes" data-url="${esc(e.notes_url)}">${ico('external', true)}${t('engupd.action.notes')}</button>`);
+  if (e.problem || e.blocked) out.push(`<button class="btn btn-outline sm" data-action="engupd-check" ${L.checking || busy() ? 'aria-disabled="true"' : ''}>${t('engupd.retry')}</button>`);
+  if ((e.update_available || e.blocked) && e.notes_url) out.push(`<button class="btn btn-ghost sm" data-action="engupd-notes" data-url="${esc(e.notes_url)}">${ico('external', true)}${t('engupd.action.notes')}</button>`);
   const prev = e.previous?.version || null;
   if (prev) out.push(`<button class="btn btn-outline sm" data-action="engupd-back" data-engine="${esc(e.id)}"${dis}>${ico('restart', true)}${esc(t('engupd.action.back', { version: prev }))}</button>`);
   return out.length ? `<span class="chips">${out.join('')}</span>` : '';
@@ -129,16 +134,9 @@ export function engUpdCard() {
     <p class="t-meta">${t('engupd.intro')}</p>
     ${L.error ? `<div class="notice caution" id="engupd-error" role="alert">${ico('warning')}<p class="t-meta">${esc(L.error)}</p></div>` : ''}
     ${c ? `<ul class="items" id="engupd-list">${list.map(row).join('')}</ul>` : `<p class="t-meta" id="engupd-none">${t('engupd.not_checked')}</p>`}
-    ${progress()}${resultHtml()}
+    ${list.some((e) => e.id === busyEngine()) ? '' : progress()}${resultHtml()}
     <div class="chips"><button class="btn btn-outline sm" data-action="engupd-check" ${L.checking || busy() ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${L.checking ? t('engupd.checking') : c ? t('engupd.recheck') : t('engupd.check')}</button></div>
   </section>`;
-}
-
-/** A line under the engine list in the workspace when a newer llama.cpp build can be installed. */
-export function engUpdNote() {
-  const e = llamaUpdate();
-  if (!e) return '';
-  return `<p class="t-meta" id="ws-engupd-note">${ico('download', true)}${esc(t('engupd.ws.note', { version: e.latest_version }))} <button class="btn btn-ghost sm" data-action="engupd-go-settings">${t('engupd.ws.go')}</button></p>`;
 }
 
 /** Repaint just this card (progress arrives many times a second). A progress tick that only moves the bar (issue #70)
@@ -160,6 +158,7 @@ export function paintEngUpd() {
 
 export const engUpdActions = {
   async 'engupd-check'() {
+    if (L.checking || busy()) return;
     L.checking = true; L.error = null; paintEngUpd();
     try { S.engUpd = await api.engineUpdatesCheck(true); } catch (e) { L.error = e.message || String(e); }
     L.checking = false; paintEngUpd();

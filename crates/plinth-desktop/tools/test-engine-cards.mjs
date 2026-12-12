@@ -141,7 +141,7 @@ test('the summaries stay one-liners in both languages; the notes keep the verifi
     assert.doesNotMatch(en[key] + zh[key], /v0\.7\.1|no version lock|不锁版本/, `${key} leaves the version facts to the note`);
   }
   assert.match(zh['msg.engine_note_basalt'], /v0\.7\.1/, 'the Basalt note keeps the verified version');
-  assert.match(zh['msg.engine_note_basalt'], /不锁版本/, 'the Basalt note keeps "no version lock"');
+  assert.match(zh['msg.engine_note_basalt'], /同版转换器/, 'the Basalt note explains the pairing requirement');
   assert.match(en['msg.engine_note_basalt'], /v0\.7\.1/, 'the English Basalt note keeps the verified version');
 });
 
@@ -163,4 +163,29 @@ test('the current-engine hero does not call a failed start “in use”', () => 
   engines.render();
   html = viewEl.innerHTML;
   assert.ok(html.includes(t('engines.selected_for_model')), 'a stopped selected engine stays a selection');
+});
+
+test('Engines and Settings share four model-independent update rows, retry, progress and rollback', async () => {
+  setup();
+  const { engUpdCard, engUpdActions } = await import(file('engupd.js'));
+  for (const language of ['zh-CN', 'en']) {
+    i18n.setLanguage(language);
+    S.engUpd = { checked_ms: Date.now(), engines: [
+      { id: 'llama_cpp', installed: true, installed_version: 'b13132', latest_version: 'b12977', blocked: 'ahead', previous: { version: 'b12971' } },
+      { id: 'strata', installed: true, installed_version: '0.1.77', blocked: 'offline', latest_version: '0.1.78' },
+      { id: 'polystrata', installed: true, installed_version: 'poly.12', latest_version: 'poly.13', can_update: true, update_available: true },
+      { id: 'basalt', installed: true, installed_version: 'v0.7.1', upstream_version: 'v0.7.3', blocked: 'converter', problem: 'raw internal failure' },
+    ] };
+    S.engUpdRun = { busy: false };
+    engines.render();
+    const card = engUpdCard();
+    assert.ok(viewEl.innerHTML.includes(card));
+    assert.equal(engines.actions['engupd-check'], engUpdActions['engupd-check']);
+    for (const key of ['badge.ahead', 'badge.offline', 'blocked.converter', 'retry']) assert.ok(card.includes(t('engupd.' + key)));
+    assert.ok(card.includes('v0.7.3') && !card.includes('raw internal failure'));
+    assert.equal((card.match(/data-action="engupd-update"/g) || []).length, 1);
+    assert.ok(card.includes('data-action="engupd-back"'));
+    S.engUpdRun = { busy: true, engine: 'polystrata', progress: { stage: 'download', pct: 0.48 } };
+    assert.match(engUpdCard(), /data-engine="polystrata"[^]*aria-valuenow="48"/);
+  }
 });

@@ -791,3 +791,99 @@ fn a_rollback_refuses_a_record_that_says_a_manifest_was_written_whatever_its_tim
     assert_eq!((code, build.as_str()), (Code::RollbackBuildUntrusted, "0.1.66"), "{text}");
     assert!(text.contains("its install record says an install manifest was written, and the folder has none"), "{text}");
 }
+
+#[test]
+fn consecutive_basalt_releases_require_no_client_pins() {
+    let (_tmp, lib, fake) = setup();
+    for tag in ["v1.8.4", "v1.9.0", "v1.9.1"] {
+        let marker = if tag == "v1.9.1" { "incompatible" } else { tag };
+        fake.publish(BASALT, tag, vec![basalt_zip(tag, 2), converter_zip(tag, marker, None)]);
+        let u = fake.updater(&lib);
+        assert!(u.check(EngineId::Basalt, true).update_available);
+        let r = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+        if marker == tag {
+            assert_eq!(r.outcome, UpdateOutcome::Updated, "{}", r.message);
+            assert_eq!(active(&lib, EngineId::Basalt), tag);
+        } else {
+            assert_eq!(r.outcome, UpdateOutcome::Failed);
+            assert_eq!(active(&lib, EngineId::Basalt), "v1.9.0");
+        }
+    }
+}
+
+#[test]
+fn consecutive_polystrata_releases_compare_release_not_internal_version() {
+    let (_tmp, lib, fake) = setup();
+    let u = fake.updater(&lib);
+    for (tag, src) in [("v0.3.22-poly.20","9abcdef012345678"), ("v0.3.22-poly.21","8abcdef012345678")] {
+        publish_poly(&fake, tag, src);
+        assert!(u.check(EngineId::Polystrata, true).update_available);
+        let r = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+        assert_eq!(r.outcome, UpdateOutcome::Updated, "{}", r.message);
+        assert!(!u.check(EngineId::Polystrata, false).update_available);
+    }
+}
+
+/// Opt-in, isolated live probe. Requires Python with converter dependencies and a working CUDA runtime on PATH.
+/// No model or user library is opened. The previous build is the same disposable fixture as the offline tests.
+#[test]
+#[ignore = "downloads and executes upstream Basalt, requires PLINTH_PROBE_PYTHON"]
+fn live_basalt_upgrade_and_rollback() {
+    let (_tmp, lib, _fake) = setup();
+    let old = lib.build_dir(EngineId::Basalt, "v0.6.2-cuda13");
+    let python = std::env::var("PLINTH_PROBE_PYTHON").unwrap();
+    write_engine_json(&old, "basalt", "v0.6.2", "src/bin/basalt.exe", "src/bin", serde_json::json!({
+        "runtime_dir": "root:runtime", "converter_dir": "root:converter", "python": python
+    }));
+    std::fs::remove_file(old.join("runtime/cudart64_13.dll")).unwrap();
+    let mut u = Updater::new(lib.clone(), &[], None).unwrap();
+    if std::env::var_os("PLINTH_PROBE_USE_GH").is_some() {
+        let output = std::process::Command::new("gh").args(["auth","token","--hostname","github.com"]).output().unwrap();
+        assert!(output.status.success());
+        let client = GithubClient::new(&lib, &[], None).unwrap().with_token(Some(String::from_utf8(output.stdout).unwrap().trim().into()));
+        u = u.with_github(client);
+    }
+    let r = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    eprintln!("{} {:?}", r.message, r.smoke);
+    assert_eq!(r.outcome, UpdateOutcome::Updated);
+    let current = engine_build::installed_builds(&lib, EngineId::Basalt).remove(0);
+    plinth_engines::build_manifest::verify(&current.root).unwrap();
+    plinth_engines::basalt::BasaltAdapter::new(lib.clone()).pack_inputs(&current).unwrap();
+    u.rollback(EngineId::Basalt, false).unwrap();
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.6.2");
+}
+
+#[test]
+fn consecutive_strata_releases_check_the_feed_and_switch_only_after_startup() {
+    let (_tmp, lib, fake) = setup();
+    let old = lib.build_dir(EngineId::Strata, "0.1.77-cuda13");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("strata-q4-lite.exe"), engine_exe()).unwrap();
+    write_engine_json(&old, "strata", "0.1.77", "strata-q4-lite.exe", "", serde_json::json!({}));
+    let u = fake.updater(&lib);
+    for version in ["0.3.90", "0.3.91"] {
+        let exe = engine_exe();
+        let names = ["strata.exe","strata-q4-lite.exe"];
+        let receipt = serde_json::json!({"version":version,"backend":"cuda13","files":names.map(|path| serde_json::json!({"path":path,"bytes":exe.len(),"sha256":sha(&exe)}))});
+        let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::fast()));
+        for (name, bytes) in [(names[0],exe.clone()),(names[1],exe.clone()),("engine-component.json",receipt.to_string().into_bytes()),("version.txt",version.as_bytes().to_vec())] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(bytes.len() as u64);
+            h.set_mode(0o755);
+            h.set_cksum();
+            archive.append_data(&mut h,name,&bytes[..]).unwrap();
+        }
+        let engine = archive.into_inner().unwrap().finish().unwrap();
+        let control = zip_of(&[("python/python.exe",exe),("serve/server.py",vec![]),("tools/qwen4_split_gguf.py",vec![]),("tools/iq_pack.py",vec![]),("tools/strata_tokenizer.py",vec![]),("BUNDLE.json",b"{}".to_vec())]);
+        let name = format!("strata-q4-lite-{version}-windows-x86_64-cuda-cuda13.tar.gz");
+        let ctl = format!("strata-control-{version}-windows-x86_64.zip");
+        let pkg = |n:&str, bytes:&[u8]| serde_json::json!({"shape":"q4_lite","platform":"windows-x86_64","url":n,"sha256":sha(bytes),"size":bytes.len(),"version":version});
+        let feed = serde_json::json!({"shape_engines":{"packages":[pkg(&name,&engine)]},"control":{"packages":[pkg(&ctl,&control)]}});
+        fake.publish("Niko1221/Strata", &format!("v{version}"), vec![(name,engine),(ctl,control),("strata-feed.json".into(),feed.to_string().into_bytes()),("make_profile.py".into(),b"# profile".to_vec())]);
+        let i = u.check(EngineId::Strata,true);
+        assert!(i.update_available, "{i:?}");
+        let r = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+        assert_eq!(r.outcome, UpdateOutcome::Updated, "{}", r.message);
+        assert_eq!(active(&lib, EngineId::Strata),version);
+    }
+}

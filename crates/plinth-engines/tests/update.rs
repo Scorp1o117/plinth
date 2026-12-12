@@ -97,6 +97,16 @@ fn asset_name(build: u32) -> String {
 fn release_json(base: &str, st: &St, path: &str) -> Option<String> {
     let base = st.url_base.as_deref().unwrap_or(base);
     let latest = st.latest;
+    if path.ends_with("/releases?per_page=20") {
+        let mut list = vec![serde_json::json!({"tag_name":"b999999","assets":[]})];
+        for name in st.zips.keys() {
+            let Some(tag) = name.split('-').nth(1) else { continue };
+            if let Some(body) = release_json(base, st, &format!("/tags/{tag}")) {
+                list.push(serde_json::from_str(&body).unwrap());
+            }
+        }
+        return Some(serde_json::to_string(&list).unwrap());
+    }
     if path.ends_with("/releases/latest") {
         return Some(
             serde_json::json!({
@@ -287,7 +297,7 @@ fn check_reports_versions_caches_for_a_day_and_uses_etags() {
     assert_eq!(i.download_bytes, Some(fake_zip(200, "ok").len() as u64));
     assert_eq!(i.source, Some(FetchOrigin::Network));
     let hits = fake.hits();
-    assert_eq!(hits, 2, "latest release, then the build's own release");
+    assert_eq!(hits, 3, "stable, numbered builds and the stable build assets");
 
     // within 24 hours nothing is asked
     let again = u.check(EngineId::LlamaCpp, false);
@@ -298,7 +308,7 @@ fn check_reports_versions_caches_for_a_day_and_uses_etags() {
     // a forced check sends the ETag and the server says "not modified"
     let forced = u.check(EngineId::LlamaCpp, true);
     assert_eq!(forced.source, Some(FetchOrigin::NotModified));
-    assert_eq!(fake.hits(), hits + 2);
+    assert_eq!(fake.hits(), hits + 3);
     assert_eq!(forced.latest_version.as_deref(), Some("b200"));
 }
 
@@ -1397,4 +1407,19 @@ async fn a_restart_after_an_update_never_starts_a_conversion_nobody_approved() {
     assert_eq!(r.old_build_restarted, Some(false));
     assert!(host.supervisor.status().await.is_none(), "nothing runs: the model has to be started by the person");
     host.shutdown().await;
+}
+
+#[test]
+fn numbered_builds_advance_beyond_a_stale_stable_pointer() {
+    let (_t, lib, fake) = setup(13132);
+    let u = fake.updater(&lib);
+    for build in [13171, 13172] {
+        fake.publish(build, "ok");
+        fake.st.lock().unwrap().latest = 12977;
+        let i = u.check(EngineId::LlamaCpp, true);
+        assert_eq!(i.latest_version, Some(format!("b{build}")));
+        let rep = u.update(EngineId::LlamaCpp, &UpdateOptions::default(), &NoProgress).unwrap();
+        assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
+        assert_eq!(active_version(&lib), format!("b{build}"));
+    }
 }

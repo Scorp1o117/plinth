@@ -101,7 +101,17 @@ pub(crate) fn engine_json(u: &Updater, i: &EngineUpdateInfo) -> Value {
     let automatic = i.support == UpdateSupport::Automatic;
     let trusted = i.checksum_trust.is_some_and(|t| t.is_trusted());
     // why the button is missing for an engine that is updated automatically
-    let blocked = if !automatic || i.problem.is_some() || !i.update_available {
+    let baseline = if i.engine == EngineId::Polystrata { i.installed_release.as_ref().or(i.installed_version.as_ref()) } else { i.installed_version.as_ref() };
+    let ordering = i.latest_version.as_ref().zip(baseline).and_then(|(new, old)| plinth_engines::update::issues::compare_versions(new, old));
+    let blocked = if i.source == Some(plinth_engines::update::FetchOrigin::StaleCache) {
+        Some("offline")
+    } else if let Some(reason) = &i.blocked {
+        Some(reason.as_str())
+    } else if ordering.is_some_and(|o| o.is_lt()) {
+        Some("ahead")
+    } else if installed && i.latest_version.is_some() && ordering.is_none() {
+        Some("unknown_version")
+    } else if !automatic || i.problem.is_some() || !i.update_available {
         None
     } else if !installed {
         Some("not_installed")
@@ -110,7 +120,7 @@ pub(crate) fn engine_json(u: &Updater, i: &EngineUpdateInfo) -> Value {
     } else {
         None
     };
-    let can_update = automatic && installed && i.update_available && trusted && i.problem.is_none();
+    let can_update = blocked.is_none() && automatic && installed && i.update_available && trusted && i.problem.is_none();
     let previous = u.builds(i.engine).into_iter().find(|b| b.previous).map(|b| json!({ "folder": b.folder, "version": b.version, "backend": b.backend.as_str() }));
     json!({
         "id": i.engine.as_str(),
@@ -121,6 +131,8 @@ pub(crate) fn engine_json(u: &Updater, i: &EngineUpdateInfo) -> Value {
         "installed_backend": i.installed_backend.map(|b| b.as_str()),
         "installed_release": i.installed_release,
         "latest_version": i.latest_version,
+        "upstream_version": i.upstream_version,
+        "verified_version": if trusted && i.problem.is_none() && i.blocked.as_deref() != Some("conflict") { i.latest_version.as_ref() } else { None },
         "latest_release": i.latest_release,
         "published_at": i.published_at,
         "notes_url": i.release_notes_url,
@@ -463,7 +475,8 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     // Only a build with a trusted checksum is ever installed. This asks the saved answer first (no new request within 24 hours).
     let u2 = updater.clone();
     let info = tokio::task::spawn_blocking(move || u2.check(engine, false)).await.map_err(|e| UiErr::new(Coded::new(Code::InternalError).with("detail", e.to_string()), &[]))?;
-    if info.update_available && !info.checksum_trust.is_some_and(|t| t.is_trusted()) {
+    if info.problem.is_some() || info.blocked.is_some() || info.source == Some(plinth_engines::update::FetchOrigin::StaleCache)
+        || (info.update_available && !info.checksum_trust.is_some_and(|t| t.is_trusted())) {
         let via = if info.checksum_trust == Some(ChecksumTrust::MirrorOnly) { "a download mirror" } else { "nowhere" };
         return Err(UiErr::new(Coded::new(Code::UpdateUnverified).with("build", info.latest_version.clone().unwrap_or_default()).with("via", via).with("has_token", false), &[]));
     }
