@@ -15,11 +15,27 @@ const noop = () => {};
 const listeners = new Map();
 let answers = {}; // command -> answer of the stubbed backend
 let asked = []; // the commands the page asked for
+/** What `task_active` answers: the backend resolves the active library and each task's root (`resolved_display`), and
+ *  the page binds a task by that identity. A fixture that already carries the fields keeps its own values, so a test can
+ *  name one folder two ways (a junction and its target, another case, a trailing separator). */
+const resolveRoot = (p) => String(p || '').trim().replace(/[\\/]+$/, '').replaceAll('/', '\\').toLowerCase();
+const taskActive = (answer) => ({
+  ...answer,
+  ...(answer?.library_root && !answer.library_root_resolved ? { library_root_resolved: resolveRoot(answer.library_root) } : {}),
+  tasks: (answer?.tasks || []).map((t) => {
+    const root = t.library_root || t.plan?.library_root;
+    return root && !t.library_root_resolved ? { ...t, library_root_resolved: resolveRoot(root) } : t;
+  }),
+});
 globalThis.window = {
   addEventListener: noop,
   matchMedia: () => ({ matches: false, addEventListener: noop, removeEventListener: noop }),
   __TAURI__: {
-    core: { invoke: async (cmd) => { asked.push(cmd); if (!(cmd in answers)) throw new Error(`no stub for ${cmd}`); return answers[cmd]; } },
+    core: { invoke: async (cmd) => {
+      asked.push(cmd);
+      if (!(cmd in answers)) throw new Error(`no stub for ${cmd}`);
+      return cmd === 'task_active' ? taskActive(answers[cmd]) : answers[cmd];
+    } },
     event: { listen: (ev, fn) => { listeners.set(ev, fn); return Promise.resolve(noop); } },
   },
 };
@@ -42,7 +58,7 @@ globalThis.document = {
 globalThis.getComputedStyle = () => ({ getPropertyValue: () => '' });
 
 const url = (f) => pathToFileURL(path.join(js, f)).href;
-const { S, newRun, resumeRun, wire, subscribe, foldProgress } = await import(url('store.js'));
+const { S, newRun, resumeRun, syncDownloads, wire, subscribe, foldProgress } = await import(url('store.js'));
 const { downloadBadgeView } = await import(url('downloadbadge.js'));
 
 /** An active prepare task as `task_active` answers it. */
@@ -90,7 +106,7 @@ test('no active task: no run, no badge, leftovers kept read-only', async () => {
 
 test('after a reload the page binds to the running task and keeps its progress', async () => {
   reset();
-  answers.task_active = { tasks: [task()], partials: [] };
+  answers.task_active = { library_root: 'D:\\Plinth', tasks: [task()], partials: [] };
   await resumeRun();
   assert.equal(S.run.task_id, 'task-7');
   assert.equal(S.run.mode, 'download_only');
@@ -108,12 +124,12 @@ test('after a reload the page binds to the running task and keeps its progress',
 
 test('the page keeps the model it has; a run without one takes the task\'s', async () => {
   reset();
-  answers.task_active = { tasks: [task()] };
+  answers.task_active = { library_root: 'D:\\Plinth', tasks: [task()] };
   await resumeRun();
   assert.deepEqual(S.current, { repo: 'o/r', file: 'f.gguf', engine: 'llama_cpp' });
   reset();
   S.current = { repo: 'a/b', file: 'x.gguf', engine: 'llama_cpp' };
-  answers.task_active = { tasks: [task()] };
+  answers.task_active = { library_root: 'D:\\Plinth', tasks: [task()] };
   await resumeRun();
   assert.equal(S.current.repo, 'a/b');
 });
@@ -122,7 +138,7 @@ test('a run the page already has takes the backend snapshot, not a second bindin
   reset();
   newRun('task-7', { repo: 'o/r', file: 'f.gguf' }, 'download_only');
   S.run.steps.download = { state: 'running', bytes_done: 1e6, bytes_total: 100e6, pct: 0.01 };
-  answers.task_active = { tasks: [task()] };
+  answers.task_active = { library_root: 'D:\\Plinth', tasks: [task()] };
   const before = S.run;
   await resumeRun();
   assert.equal(S.run.task_id, 'task-7');
@@ -139,7 +155,7 @@ test('a backend that cannot answer leaves the page as it was', async () => {  re
 
 test('a progress event for an unknown task binds to it instead of being dropped', async () => {
   reset();
-  answers.task_active = { tasks: [task()] };
+  answers.task_active = { library_root: 'D:\\Plinth', tasks: [task()] };
   await wire();
   const seen = [];
   const off = subscribe((what) => seen.push(what));
@@ -154,7 +170,7 @@ test('a progress event for an unknown task binds to it instead of being dropped'
 
 test('progress keeps updating the bound run afterwards', async () => {
   reset();
-  answers.task_active = { tasks: [task()] };
+  answers.task_active = { library_root: 'D:\\Plinth', tasks: [task()] };
   await wire();
   await resumeRun();
   listeners.get('task://progress')({ payload: { task_id: 'task-7', kind: 'prepare', step: 'download', state: 'running', bytes_done: 70e6, bytes_total: 100e6, pct: 0.7, rate_bps: 11e6 } });
@@ -170,6 +186,7 @@ test('issue #228: the snapshot keeps the phase and the last speed sample of the 
   reset();
   const ts = 1700000000000;
   answers.task_active = {
+    library_root: 'D:\\Plinth',
     tasks: [task({
       steps: {
         check: { state: 'done', ts_ms: ts - 900 },
@@ -417,4 +434,86 @@ test('several matching downloads are listed, none is bound', async () => {
   await resumeRun();
   assert.equal(S.run?.task_id, 'task-7');
   assert.deepEqual(S.ambiguousTasks, []);
+});
+
+test('a task of the library on screen is bound however its root is spelled (R3)', async () => {
+  const before = S.settings;
+  try {
+    // One library stored through a junction. The page sends the resolved folder with its plan (`S.settings.library_root`),
+    // `task_active` answers the stored spelling, and the settings card shows the resolved one again: three spellings of
+    // one folder, and the running download must stay on the page.
+    const settings = {
+      library_root: 'D:\\real\\Plinth',
+      library_roots_info: [{ path: 'D:\\alias\\Plinth', resolved: 'D:\\real\\Plinth', active: true }],
+    };
+    for (const root of ['D:\\real\\Plinth', 'D:\\REAL\\PLINTH', 'D:\\real\\Plinth\\', 'D:/real/Plinth', 'D:\\alias\\Plinth']) {
+      reset();
+      S.settings = settings;
+      S.current = { repo: 'o/r', file: 'f.gguf', engine: 'llama_cpp' };
+      const mine = task({ library_root: root, plan: { ...task().plan, library_root: root }, library_root_resolved: 'D:\\real\\Plinth' });
+      answers.task_active = { library_root: 'D:\\alias\\Plinth', library_root_resolved: 'D:\\real\\Plinth', tasks: [mine] };
+      await resumeRun();
+      assert.equal(S.run?.task_id, 'task-7', `${root} is this library`);
+      // The next snapshot keeps it too: the run is not dropped by the same comparison.
+      await syncDownloads();
+      assert.equal(S.run?.task_id, 'task-7', `${root} survives a snapshot`);
+    }
+    // A task of another library is never this page's, whatever that library is called.
+    reset();
+    S.settings = settings;
+    S.current = { repo: 'o/r', file: 'f.gguf', engine: 'llama_cpp' };
+    const theirs = task({ task_id: 'task-9', library_root: 'E:\\Other', library_root_resolved: 'E:\\Other', plan: { ...task().plan, library_root: 'E:\\Other' } });
+    answers.task_active = { library_root: 'D:\\alias\\Plinth', library_root_resolved: 'D:\\real\\Plinth', tasks: [theirs] };
+    await resumeRun();
+    assert.equal(S.run, null, 'another library never binds');
+    // A task whose root nothing can resolve is not this library either (no guessing).
+    reset();
+    S.settings = settings;
+    S.current = { repo: 'o/r', file: 'f.gguf', engine: 'llama_cpp' };
+    const unknown = task({ task_id: 'task-8', library_root: 'F:\\Gone', library_root_resolved: null, plan: { ...task().plan, library_root: 'F:\\Gone' } });
+    answers.task_active = { library_root: 'D:\\alias\\Plinth', library_root_resolved: 'D:\\real\\Plinth', tasks: [unknown] };
+    await resumeRun();
+    assert.equal(S.run, null, 'a root nothing resolves is not this library');
+  } finally {
+    S.settings = before;
+  }
+});
+
+test('a library switch in flight never binds a task of the library that is not on screen (R3)', async () => {
+  const before = S.settings;
+  try {
+    const theirs = (root) => task({ task_id: 'task-9', library_root: root, library_root_resolved: root, plan: { ...task().plan, library_root: root } });
+    const page = (root) => ({ library_root: root, library_roots_info: [{ path: root, resolved: root, active: true }] });
+    // The answer is newer than the settings the page still shows: the task is the old library's.
+    reset();
+    S.settings = page('E:\\Other');
+    S.current = { repo: 'o/r', file: 'f.gguf', engine: 'llama_cpp' };
+    answers.task_active = { library_root: 'D:\\Plinth', library_root_resolved: 'D:\\Plinth', tasks: [theirs('D:\\Plinth')] };
+    await resumeRun();
+    assert.equal(S.run, null, 'a task of the library the page no longer shows is not bound');
+    // The answer is older than the settings the page already shows: the task belongs to a library this page has not
+    // answered for yet.
+    reset();
+    S.settings = page('D:\\Plinth');
+    S.current = { repo: 'o/r', file: 'f.gguf', engine: 'llama_cpp' };
+    answers.task_active = { library_root: 'E:\\Other', library_root_resolved: 'E:\\Other', tasks: [theirs('E:\\Other')] };
+    await resumeRun();
+    assert.equal(S.run, null, 'a task of a library the page never answered for is not bound');
+    // Both settled on the new library: it is bound again.
+    reset();
+    S.settings = page('E:\\Other');
+    S.current = { repo: 'o/r', file: 'f.gguf', engine: 'llama_cpp' };
+    answers.task_active = { library_root: 'E:\\Other', library_root_resolved: 'E:\\Other', tasks: [theirs('E:\\Other')] };
+    await resumeRun();
+    assert.equal(S.run?.task_id, 'task-9');
+    // No library is known at all (settings not read yet, none chosen): nothing is bound rather than anything.
+    reset();
+    S.settings = null;
+    S.current = { repo: 'o/r', file: 'f.gguf', engine: 'llama_cpp' };
+    answers.task_active = { library_root: null, library_root_resolved: null, tasks: [theirs('E:\\Other')] };
+    await resumeRun();
+    assert.equal(S.run, null, 'with no library to compare, no task is this page\'s');
+  } finally {
+    S.settings = before;
+  }
 });

@@ -7,7 +7,8 @@ import { api } from '../api.js';
 import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
 import { duplicateOf } from '../downloadreg.js';
 import { launchNotice } from '../launchcheck.js';
-import { clearRecords, loadRecords, RECENT_MAX } from '../downloadreg.js';
+import { clearRecords, loadRecords, saveRecords, upgradeRecords, RECENT_MAX } from '../downloadreg.js';
+import { sameLibrary } from '../libroot.js';
 import { t, th, ta, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=downloads]');
@@ -132,6 +133,12 @@ function recentRow(rec) {
   const bytes = amountText(rec.bytes_done, rec.bytes_total, pct);
   const kept = verification ? t('downloads.detail_bytes') : rec.outcome === 'done' || startup ? t('downloads.metric_imported') : t('downloads.metric_partial_saved');
   const when = rec.ended_ms ? fmtTime(rec.ended_ms) : '';
+  // A finished transfer offers the one next step that is real: its model when the library on screen can be shown to
+  // hold that version, else the folder to look in — never a button that only reports a failure. While the library is
+  // still being read nothing is known yet, so the row says nothing rather than something untrue.
+  const openable = rec.outcome === 'done' || startup;
+  const verdict = openable ? historyVerdict(rec) : null;
+  const blocked = openable && !verdict.model && !S.libraryIndexing;
   return `<article class="download-row ${o.tone}" id="download-${esc(rec.id)}" data-record-id="${esc(rec.id)}">
     <div class="download-row-main">
       <span class="thumb th-${o.badge === 'rose' ? 'sand' : o.badge}">${ico(o.icon)}</span>
@@ -153,11 +160,13 @@ function recentRow(rec) {
     ${startup && rec.error?.step === 'launch' ? launchNotice(rec.error, { downloaded: true, button: false })
     : failed ? `<div class="download-reason${startup ? ' startup' : ''}">${ico('warning')}<span><strong>${next}</strong> ${esc(rec.error?.code || '')}</span></div>` : ''}
     ${rec.outcome === 'cancelled' ? `<div class="download-note-line">${ico('info')}<span>${t('downloads.cancelled_note')}</span></div>` : ''}
+    ${blocked ? `<div class="download-note-line">${ico('info')}<span>${t(verdict.reason)}</span></div>` : ''}
     <footer class="download-actions">
       <div class="row-action-buttons" role="group" aria-label="${ta('downloads.row_actions', { name })}">
         ${failed && !startup ? `<button class="btn btn-primary sm" data-action="dl-retry" data-record="${esc(rec.id)}">${ico('restart', true)}${t('downloads.retry')}</button>`
      : ['cancelled', 'interrupted'].includes(rec.outcome) ? `<button class="btn btn-primary sm" data-action="dl-retry" data-record="${esc(rec.id)}">${ico('resume', true)}${t('downloads.resume_download')}</button>` : ''}
-        ${rec.outcome === 'done' || rec.outcome === 'startup_failed' ? `<button class="btn ${startup ? 'btn-primary' : 'btn-outline'} sm" data-action="dl-open-model" data-record="${esc(rec.id)}">${ico('assets', true)}${t('downloads.open_model')}</button>` : ''}
+        ${openable && verdict.model ? `<button class="btn ${startup ? 'btn-primary' : 'btn-outline'} sm" data-action="dl-open-model" data-record="${esc(rec.id)}">${ico('assets', true)}${t('downloads.open_model')}</button>` : ''}
+        ${blocked ? `<button class="btn ${startup ? 'btn-primary' : 'btn-outline'} sm" data-action="dl-locate" data-record="${esc(rec.id)}">${ico('folder', true)}${t('downloads.locate_in_folder')}</button>` : ''}
         <button class="btn btn-ghost sm" data-action="dl-details" data-record="${esc(rec.id)}">${t('downloads.details')}</button>
       </div>
     </footer>
@@ -165,7 +174,13 @@ function recentRow(rec) {
 }
 
 function records() {
-  const legacy = loadRecords().filter(r => !r.ended_ms || Date.now() - r.ended_ms <= 30 * 86400000);
+  // The records of a build without per-library history name no library. The backend's own history of the library on
+  // screen vouches for some of them (same task id): those are stamped with the library the backend resolved and
+  // written back, so they open like any row of that library. Nothing else is touched and nothing is dropped.
+  const kept = loadRecords();
+  const { list, changed } = upgradeRecords(kept, { history: S.history, root: S.historyRootResolved, error: S.historyError });
+  if (changed) saveRecords(list);
+  const legacy = list.filter(r => !r.ended_ms || Date.now() - r.ended_ms <= 30 * 86400000);
   return [...(S.history || []), ...legacy].sort((a,b) => b.ended_ms - a.ended_ms).slice(0, RECENT_MAX);
 }
 
@@ -283,22 +298,13 @@ async function selectRowModel(x) {
   return true;
 }
 
-/** One library, however its folder is spelled. Both sides are what the backend resolved (`resolved_display`: a junction
- *  and its target, an 8.3 name, another case and a trailing separator all name one folder); a Windows path still
- *  compares case-insensitively, a POSIX one does not. */
-const sameLibrary = (a, b) => {
-  const key = (p) => {
-    const s = String(p || '').trim().replace(/[\\/]+$/, '').replaceAll('/', '\\');
-    return /^[a-z]:\\/i.test(s) || s.startsWith('\\\\') ? s.toLowerCase() : s;
-  };
-  return key(a) !== '' && key(a) === key(b);
-};
-
 /** The library a row belongs to, as the backend resolved it; `null` when nothing reliable says which library it is. */
 function rowLibrary(x) {
   // The history the row would be checked against is unreadable: what the page shows then are old localStorage records,
   // and neither their library nor the version they produced can be established.
   if (S.historyError) return null;
+  // A record the upgrade stamped with the library the backend's own history vouched for.
+  if (x?.library_root_resolved) return x.library_root_resolved;
   if (x?.library_root) {
     // A row that names a library is trusted only through a spelling the backend resolved: the history root it came
     // from, or one of the known roots of the storage card.
@@ -312,26 +318,49 @@ function rowLibrary(x) {
 
 /** Opens the model of a row in the library, with that row selected (the page reads `S.modelsFocus` once). */
 export function historyModel(x) {
-  if (!x?.repo || !x.file) return null;
+  return historyVerdict(x).model;
+}
+
+/**
+ * The model a row opens, and the catalog key that says why it opens none. Every reason is one the row itself can show:
+ * the row stays in the list either way, and never keeps a button that only says "unavailable".
+ */
+export function historyVerdict(x) {
+  if (!x?.repo || !x.file) return { model: null, reason: 'downloads.row_incomplete' };
   // Cross-library protection: a row of another library never opens a model of this one, and a row whose library cannot
   // be established is treated the same way instead of being guessed.
+  if (S.historyError) return { model: null, reason: 'downloads.row_history_unreadable' };
   const mine = rowLibrary(x);
   const active = S.settings?.library_root || null;
-  if (!mine || !active || !sameLibrary(mine, active)) return null;
+  if (!mine || !active) return { model: null, reason: 'downloads.row_library_unknown' };
+  if (!sameLibrary(mine, active)) return { model: null, reason: 'downloads.row_other_library' };
   // Automatic commits share the mutable main directory. A newer completed
   // transfer can supersede it, whereas explicit commits have their own paths.
   if (!x.revision && S.history?.some(r => r.repo === x.repo && r.file === x.file && !r.revision
     && ['done', 'startup_failed'].includes(r.outcome) && r.ended_ms >= x.ended_ms
-    && (r.smart_source_commit || '') !== (x.smart_source_commit || ''))) return null;
+    && (r.smart_source_commit || '') !== (x.smart_source_commit || ''))) return { model: null, reason: 'downloads.row_superseded' };
   const matches = S.library.filter(l => l.repo === x.repo && l.files.some(f => f.name === x.file)
     && (x.revision ? l.revision === x.revision : !l.revision && l.id === x.repo + '@main'));
-  return matches.length === 1 ? matches[0] : null;
+  if (!matches.length) return { model: null, reason: 'downloads.row_missing' };
+  if (matches.length > 1) return { model: null, reason: 'downloads.row_ambiguous' };
+  return { model: matches[0], reason: null };
+}
+
+/** Where a person can look for a row's files by hand: the library the row came from when it is another one, else the
+ *  folder of the one model of the library on screen that matches it, else that library itself. */
+function locatePath(x, verdict) {
+  if (verdict?.reason === 'downloads.row_other_library') {
+    const other = rowLibrary(x);
+    if (other) return other;
+  }
+  const same = (S.library || []).filter((l) => l.repo === x?.repo && (l.files || []).some((f) => f.name === x?.file));
+  return (same.length === 1 && same[0].path) || S.settings?.library_root || '';
 }
 
 function openModel(x) {
-  const match = historyModel(x);
-  S.modelsFocus = match?.id || null;
-  if (!match) { toast(t('downloads.version_unavailable'), 'info'); return; }
+  const verdict = historyVerdict(x);
+  S.modelsFocus = verdict.model?.id || null;
+  if (!verdict.model) { toast(t(verdict.reason), 'info'); return; }
   go('models/downloaded');
 }
 
@@ -360,6 +389,15 @@ export const actions = {
     const row = taskOf(b);
     if (!row) return;
     openModel(row.kind === 'run' ? row.run.plan : row.rec);
+  },
+  /** The folder to look in by hand when a row cannot open a model: the row stays, and its files can be found. */
+  async 'dl-locate'(b) {
+    const row = taskOf(b);
+    if (!row) return;
+    const x = row.kind === 'run' ? row.run.plan : row.rec;
+    const path = locatePath(x, historyVerdict(x));
+    if (!path) { toast(t('downloads.locate_failed'), 'error'); return; }
+    try { await api.reveal(path); } catch (e) { toast(e.message || t('downloads.locate_failed'), 'error'); }
   },
   async 'dl-retry'(b) {
     const row = taskOf(b);

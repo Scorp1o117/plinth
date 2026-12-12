@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -454,6 +454,14 @@ impl App {
         let mut tasks: Vec<Value> = g.values().filter(|r| !r.steps.lock().unwrap().values().any(|s|
             s["finished"] == true || matches!(s["state"].as_str(), Some("cancelled" | "error")))).map(|r| r.json()).collect();
         tasks.sort_by_key(|t| std::cmp::Reverse(t["started_ms"].as_u64().unwrap_or(0)));
+        // Each task's library as the settings card names it (`resolved_display`), answered with the task: the page
+        // binds a task by the folder the backend resolved, never by the spelling its root happens to carry — the page
+        // sends the resolved spelling with a plan while the stored one can be a junction, an 8.3 name, another case or
+        // carry a trailing separator (review of #274, R3).
+        for t in tasks.iter_mut() {
+            let Some(root) = t["library_root"].as_str() else { continue };
+            t["library_root_resolved"] = json!(plinth_runtime::library::resolved_display(Path::new(root)).to_string_lossy().into_owned());
+        }
         let live: Vec<_> = g.values().flat_map(|r| r.files.iter().map(move |f|
             (r.library_root.clone(), r.repo.clone(), r.revision.clone(), f.clone()))).collect();
         let mut roots: Vec<PathBuf> = g.values().map(|r| r.library_root.clone()).collect();
@@ -1095,5 +1103,61 @@ mod task_active_tests {
         assert!(v["library_root"].is_null());
         assert!(v["library_root_resolved"].is_null());
         assert_eq!(v["history"].as_array().unwrap().len(), 0);
+    }
+
+    /// Review of #274 (R3): each task answers the library it writes to as the backend resolved it, so the page binds a
+    /// task by that folder and never by the spelling its root carries. A task that writes through a junction answers the
+    /// same folder as the one reached directly; a task of another library answers another folder.
+    #[test]
+    fn every_task_answers_its_library_resolved() {
+        let profile = tempfile::tempdir().unwrap();
+        let libs = tempfile::tempdir().unwrap();
+        let real = libs.path().join("Real");
+        let other = libs.path().join("Other");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let app = App::for_test(profile.path());
+        let ctl = Arc::new(TaskCtl::default());
+        let mut mine = run_rec(&real, &ctl);
+        mine.task_id = "task-mine".into();
+        app.track_run(mine).unwrap();
+        let other_ctl = Arc::new(TaskCtl::default());
+        let mut theirs = run_rec(&other, &other_ctl);
+        theirs.task_id = "task-theirs".into();
+        app.track_run(theirs).unwrap();
+        let real_resolved = plinth_runtime::library::resolved_display(&real).to_string_lossy().into_owned();
+        let other_resolved = plinth_runtime::library::resolved_display(&other).to_string_lossy().into_owned();
+
+        let v = app.active_runs_json();
+        let task = |id: &str| v["tasks"].as_array().unwrap().iter().find(|t| t["task_id"] == json!(id)).cloned().unwrap();
+        assert_eq!(task("task-mine")["library_root_resolved"], json!(real_resolved));
+        assert_eq!(task("task-theirs")["library_root_resolved"], json!(other_resolved));
+        assert_ne!(task("task-mine")["library_root_resolved"], task("task-theirs")["library_root_resolved"]);
+
+        // The same folder reached through a junction, in another case or with a trailing separator answers one folder.
+        let mut spellings = vec![real.clone(), PathBuf::from(format!("{}{}", real.display(), std::path::MAIN_SEPARATOR))];
+        #[cfg(windows)]
+        {
+            let link = libs.path().join("Link");
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&real)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            assert!(made, "this test needs a real junction (mklink /J)");
+            spellings.push(link);
+            spellings.push(PathBuf::from(real.to_string_lossy().to_uppercase()));
+        }
+        for (n, stored) in spellings.into_iter().enumerate() {
+            let ctl = Arc::new(TaskCtl::default());
+            let mut rec = run_rec(&stored, &ctl);
+            rec.task_id = format!("task-spelled-{n}");
+            app.track_run(rec).unwrap();
+            let v = app.active_runs_json();
+            let t = v["tasks"].as_array().unwrap().iter().find(|t| t["task_id"] == json!(format!("task-spelled-{n}"))).cloned().unwrap();
+            assert_eq!(t["library_root"], json!(stored.to_string_lossy()), "the spelling the task carries is kept");
+            assert_eq!(t["library_root_resolved"], json!(real_resolved), "{} resolves to the folder the settings card shows", stored.display());
+        }
     }
 }

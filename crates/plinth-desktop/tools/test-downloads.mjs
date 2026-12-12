@@ -146,3 +146,23 @@ test('automatic HF retries pin the network without changing the main library key
   assert.equal(rec.smart_source_commit, smart_source_commit);
   assert.equal(rec.revision, undefined);
 });
+
+test('a record of a build without per-library history is stamped only when the backend history vouches for it', () => {
+  const old = { id: 'A', repo: 'o/r', file: 'f.gguf', outcome: 'done', ended_ms: 10 };
+  const other = { id: 'B', repo: 'o/r', file: 'g.gguf', outcome: 'done', ended_ms: 20 };
+  // The backend's own history of the library on screen names the same task: that row is this library's.
+  const vouched = reg.upgradeRecords([old, other], { history: [{ id: 'A' }], root: 'D:\\Plinth' });
+  assert.equal(vouched.changed, true);
+  assert.deepEqual(vouched.list[0], { ...old, library_root: 'D:\\Plinth', library_root_resolved: 'D:\\Plinth' });
+  assert.deepEqual(vouched.list[1], other, 'a record nothing vouches for is left exactly as it is');
+  // Nothing is dropped: a record without evidence is still a record.
+  assert.equal(vouched.list.length, 2);
+  // A history the backend could not read vouches for nothing, and a page with no library stamps nothing.
+  assert.deepEqual(reg.upgradeRecords([old], { history: [], root: 'D:\\Plinth', error: true }), { list: [old], changed: false });
+  assert.deepEqual(reg.upgradeRecords([old], { history: [{ id: 'A' }], root: null }), { list: [old], changed: false });
+  assert.deepEqual(reg.upgradeRecords([old], { history: null, root: 'D:\\Plinth' }), { list: [old], changed: false });
+  assert.deepEqual(reg.upgradeRecords(null, { history: [], root: 'D:\\Plinth' }), { list: [], changed: false });
+  // A record that already names its library is not stamped again.
+  const stamped = { ...old, library_root: 'E:\\Other', library_root_resolved: 'E:\\Other' };
+  assert.deepEqual(reg.upgradeRecords([stamped], { history: [{ id: 'A' }], root: 'D:\\Plinth' }), { list: [stamped], changed: false });
+});

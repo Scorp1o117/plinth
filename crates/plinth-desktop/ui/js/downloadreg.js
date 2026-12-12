@@ -101,6 +101,25 @@ export function loadRecords(storage = storageOf()) {
   }
 }
 
+/**
+ * Stamps the records of a build that had no per-library history with the library the backend vouches for: a record
+ * whose task id is in the history `task_active` answered for the library on screen is that library's row, and it is
+ * written back so the row no longer depends on that history being readable. Nothing is dropped and nothing is guessed:
+ * a record nothing vouches for stays exactly as it is, so it keeps being shown with the reason it cannot be opened.
+ */
+export function upgradeRecords(list, { history = null, root = null, error = false } = {}) {
+  const rows = Array.isArray(list) ? list : [];
+  if (error || !root || !Array.isArray(history)) return { list: rows, changed: false };
+  const vouched = new Set(history.map((r) => r?.id).filter(Boolean));
+  let changed = false;
+  const out = rows.map((r) => {
+    if (!r || typeof r !== 'object' || r.library_root_resolved || !vouched.has(r.id)) return r;
+    changed = true;
+    return { ...r, library_root: root, library_root_resolved: root };
+  });
+  return { list: out, changed };
+}
+
 export function saveRecords(list, storage = storageOf()) {
   try { storage.setItem(KEY, JSON.stringify((list || []).slice(0, RECENT_MAX).map(r => ({
     ...r, endpoint: '', error: r.error ? {code:r.error.code, step:r.error.step, params:{}} : null,

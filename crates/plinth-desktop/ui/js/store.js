@@ -1,6 +1,7 @@
 // App state, filled from Rust commands and kept fresh by Rust events.
 import { api, listen } from './api.js';
 import { recordRun, ended, sameVersion } from './downloadreg.js';
+import { sameLibrary } from './libroot.js';
 
 export const S = {
   hw: null, settings: null, instance: { state: 'stopped' }, launchSpec: null, gateway: null,
@@ -310,9 +311,14 @@ function runFromTask(t) {
       ...(k === 'download' ? { rate_ts: Number(v?.rate_bps) > 0 ? ts : 0, bytes_ts: ts, last_ts: ts } : {}),
     };
   }
+  const plan = { ...t.plan, library_root: t.library_root || t.plan?.library_root };
+  // The library this task writes to, as the backend resolved it (`task_active` answers it with the task): the page
+  // keeps it with the run, so a later snapshot decides with the same identity instead of a stored spelling.
+  const resolved = t.library_root_resolved || t.plan?.library_root_resolved;
+  if (resolved) plan.library_root_resolved = resolved;
   return {
     task_id: t.task_id,
-    plan: { ...t.plan, library_root: t.library_root || t.plan?.library_root },
+    plan,
     mode: t.mode || 'download_only',
     steps,
     error: null,
@@ -339,15 +345,37 @@ function bindTask(t) {
   return true;
 }
 
+/** The library a task writes to, as the backend resolved it; `null` when nothing reliable says which library it is. */
+function taskLibrary(t) {
+  const resolved = t?.library_root_resolved || t?.plan?.library_root_resolved;
+  if (resolved) return resolved;
+  const raw = t?.library_root || t?.plan?.library_root;
+  if (!raw) return null;
+  // A backend that does not resolve a task's root: the storage card's own list can still say which library it is.
+  const known = (S.settings?.library_roots_info || []).find((r) => sameLibrary(r.path, raw) || sameLibrary(r.resolved, raw));
+  return known?.resolved || null;
+}
+
 /**
- * Asks the backend whether a prepare / download task is still going and binds to it (issue #130). A WebView reload
- * throws `S.run` away while the backend keeps downloading: without this the page would drop every `task://progress`
- * event of a task it no longer knows. The answer also carries the `.part.json` leftovers of runs that are gone, which
- * the prepare page shows read-only — they are files, not tasks, and nothing here claims otherwise.
+ * Every spelling of the library on screen that the backend resolved: the one `task_active` answered with the tasks
+ * (the newest word), the active entry of the storage card, and the effective root of the settings. They are the same
+ * folder in a settled page; while a library switch is in flight they can still disagree, and a task is bound only when
+ * it is this library in all of them — a task of the library the page no longer shows is never adopted.
  */
+function onScreenLibraries(answer) {
+  const out = [];
+  if (answer?.library_root_resolved) out.push(answer.library_root_resolved);
+  const active = (S.settings?.library_roots_info || []).find((r) => r.active);
+  if (active?.resolved) out.push(active.resolved);
+  if (S.settings?.library_root) out.push(S.settings.library_root);
+  return out;
+}
+
 function inCurrentLibrary(t, answer) {
-  const root = S.current?.library_root || answer?.library_root || S.settings?.library_root;
-  return !root || (t.library_root || t.plan?.library_root) === root;
+  // Only a library the backend resolved counts: a root that cannot be placed is not this library (review of #274, R3).
+  const mine = taskLibrary(t);
+  const here = onScreenLibraries(answer);
+  return !!mine && here.length > 0 && here.every((root) => sameLibrary(mine, root));
 }
 
 function snapshot(answer) {
@@ -367,6 +395,12 @@ function snapshot(answer) {
 }
 
 let generation = 0;
+/**
+ * Asks the backend whether a prepare / download task is still going and binds to it (issue #130). A WebView reload
+ * throws `S.run` away while the backend keeps downloading: without this the page would drop every `task://progress`
+ * event of a task it no longer knows. The answer also carries the `.part.json` leftovers of runs that are gone, which
+ * the prepare page shows read-only — they are files, not tasks, and nothing here claims otherwise.
+ */
 export async function syncDownloads() {
   const ticket = ++generation;
   const answer = await api.taskActive();
