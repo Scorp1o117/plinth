@@ -307,6 +307,7 @@ function fileProblem(e) {
   let reason = p.detail || e.message;
   if (p.path && reason.startsWith(p.path)) reason = reason.slice(p.path.length).replace(/^[: ]+/, '');
   if (p.syntax) reason = t('params.invalid_json', { line: p.syntax[0], column: p.syntax[1] });
+  else if (p.newerSchema) reason = t('params.newer_schema');
   else if (p.recoverable === false) reason = t('params.wrong_model');
   else if (p.fingerprint) reason = t('params.invalid_values', { detail: reason.replace(/^is not valid: /, '') });
   T.problem = { ...p, reason };

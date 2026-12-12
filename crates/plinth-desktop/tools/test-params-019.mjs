@@ -655,6 +655,18 @@ test('a native .strata pack asks the native capability table, not the GGUF route
   assert.equal(out.model, id, 'and the native pack\'s own id');
 });
 
+test('a newer schema prompts an update without offering backup or reset', async () => {
+  const f = FILES[8];
+  broken = { newerSchema: true, recoverable: false, detail: 'newer format', path: launchPath(f), fingerprint: fingerprint() };
+  await open(f);
+  has(EN['params.newer_schema'], 'update prompt');
+  lacks(EN['params.wrong_model'], 'same model');
+  lacks('data-action="params-backup-reset"', 'no reset');
+  lacks('data-action="params-backup-replace"', 'no replacement');
+  broken = null;
+  assert.equal(writes.length, 0);
+});
+
 test('a damaged file blocks ordinary saves and start, cancel writes nothing, a stale recovery requires reload', async () => {
   const f = FILES[0], fp = fingerprint();
   broken = { recoverable: true, detail: 'truncated <JSON>', path: launchPath(f), fingerprint: fp };

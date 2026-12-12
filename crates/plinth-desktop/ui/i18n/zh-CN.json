@@ -2015,6 +2015,7 @@
   "params.recovery_changed": "原文件已再次变化。请重新读取并核对新版本后再操作。",
   "params.backup_saved": "备份已保存至",
   "params.invalid_json": "JSON 格式错误或内容不完整，位置在第 {line} 行第 {column} 列。",
+  "params.newer_schema": "此文件由较新版 Plinth 创建。请更新 Plinth 后再打开，原文件已保留。",
   "params.wrong_model": "此文件属于其他模型。请核对模型 ID 后重新读取。",
   "params.invalid_values": "启动参数格式或取值无效。{detail}",
   "params.file_saved": "启动文件已保存",

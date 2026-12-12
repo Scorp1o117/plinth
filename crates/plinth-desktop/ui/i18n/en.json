@@ -2015,6 +2015,7 @@
   "params.recovery_changed": "The file changed again. Reload it and review the new version before continuing.",
   "params.backup_saved": "Backup saved to",
   "params.invalid_json": "Invalid or incomplete JSON at line {line}, column {column}.",
+  "params.newer_schema": "This file uses a newer format. Update Plinth to open it. The original file is unchanged.",
   "params.wrong_model": "This file belongs to a different model. Check the model ID before reloading.",
   "params.invalid_values": "Invalid launch settings. {detail}",
   "params.file_saved": "Launch file saved",

@@ -221,7 +221,7 @@ pub struct LaunchFiles {
 pub enum ParamError {
     /// The file exists but is not valid (the sentence is the reason).
     Invalid(String),
-    Damaged { path: String, detail: String, fingerprint: Fingerprint, recoverable: bool, syntax: Option<(usize, usize)> },
+    Damaged { path: String, detail: String, fingerprint: Fingerprint, recoverable: bool, newer_schema: bool, syntax: Option<(usize, usize)> },
     /// The file changed on disk since the editor read it. `disk` is the file now, when it can still be parsed.
     Conflict { path: String, disk: Option<Box<Loaded>> },
     /// A path or read/write failure.
@@ -231,10 +231,10 @@ pub enum ParamError {
 impl ParamError {
     pub fn into_manage(self) -> ManageError {
         match self {
-            ParamError::Damaged { path, detail, fingerprint, recoverable, syntax } =>
+            ParamError::Damaged { path, detail, fingerprint, recoverable, newer_schema, syntax } =>
                 ManageError::new(422, Code::ParamsFileInvalid, detail)
                     .with("path", path).with("fingerprint", serde_json::json!(fingerprint)).with("recoverable", recoverable)
-                    .with("syntax", serde_json::json!(syntax)),
+                    .with("newerSchema", newer_schema).with("syntax", serde_json::json!(syntax)),
             ParamError::Invalid(detail) => ManageError::new(422, Code::ParamsFileInvalid, detail),
             ParamError::Conflict { path, disk } => {
                 let mut e = ManageError::new(409, Code::ParamsFileConflict, format!("{path} changed on disk since it was opened"));
@@ -265,8 +265,10 @@ impl Snapshot {
                 // A readable declaration of another model is never a recovery target.
                 let parsed = serde_json::from_slice::<serde_json::Value>(&self.bytes);
                 let syntax = parsed.as_ref().err().map(|e| (e.line(), e.column()));
-                let recoverable = parsed.ok().and_then(|v| v["model"].as_str().map(|m| m == id)).unwrap_or(true);
-                Err(ParamError::Damaged { path, detail, fingerprint, recoverable, syntax })
+                let newer_schema = parsed.as_ref().ok().and_then(|v| v["schemaVersion"].as_u64())
+                    .is_some_and(|version| version > u64::from(SCHEMA_VERSION));
+                let recoverable = !newer_schema && parsed.ok().and_then(|v| v["model"].as_str().map(|m| m == id)).unwrap_or(true);
+                Err(ParamError::Damaged { path, detail, fingerprint, recoverable, newer_schema, syntax })
             }
             Err(e) => Err(e),
         }
@@ -357,7 +359,10 @@ impl LaunchFiles {
         let current = self.snapshot(id)?;
         let disk = match &current {
             Some(s) => match s.loaded(id) {
-                Err(ParamError::Damaged { recoverable: true, .. }) if recover && expected == Some(&s.fingerprint) => return Ok(current),
+                Err(ParamError::Damaged { .. }) if recover && expected != Some(&s.fingerprint) => {
+                    return Err(ParamError::Conflict { path: s.path.display().to_string(), disk: None });
+                }
+                Err(ParamError::Damaged { recoverable: true, .. }) if recover => return Ok(current),
                 other => Some(Box::new(other?)),
             },
             None => None,
@@ -445,7 +450,7 @@ fn parse(bytes: &[u8], path: &Path, id: &str) -> Result<LaunchFile, ParamError> 
     let declared = v.get("schemaVersion").and_then(serde_json::Value::as_u64).unwrap_or(0);
     if declared != u64::from(SCHEMA_VERSION) {
         return Err(ParamError::Invalid(format!(
-            "{} has schemaVersion {declared}; this version of Plinth reads {SCHEMA_VERSION}. Update Plinth or move the file away",
+            "{} has schemaVersion {declared}; this version of Plinth reads {SCHEMA_VERSION}. Update Plinth to read this file",
             path.display()
         )));
     }
@@ -618,6 +623,26 @@ mod tests {
     }
 
     #[test]
+    fn newer_schema_is_read_only_even_for_confirmed_recovery() {
+        let d = dir();
+        let s = LaunchFiles::new(d.path());
+        let f = LaunchFile::new(ID, EngineId::LlamaCpp);
+        let path = s.path_for(ID).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let raw = serde_json::json!({"model": ID, "schemaVersion": SCHEMA_VERSION + 1}).to_string();
+        std::fs::write(&path, &raw).unwrap();
+        let err = s.read(ID).unwrap_err().into_manage();
+        assert_eq!(err.params["recoverable"], false);
+        assert_eq!(err.params["newerSchema"], true);
+        let fp = serde_json::from_value(err.params["fingerprint"].clone()).unwrap();
+        for file in [None, Some(&f)] {
+            assert_eq!(s.change(ID, file, Some(&fp), true).unwrap_err().into_manage().status, 422);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        }
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn invalid_bytes_need_explicit_recovery_and_a_matching_snapshot() {
         let d = dir();
         let s = LaunchFiles::new(d.path());
@@ -661,10 +686,10 @@ mod tests {
             std::fs::write(&path, b"new edit").unwrap();
             Ok(backup)
         });
-        assert!(race.is_err());
+        assert_eq!(race.unwrap_err().into_manage().status, 409);
         assert_eq!(std::fs::read(&path).unwrap(), b"new edit");
         std::fs::write(&path, [0xff, 0xfe]).unwrap();
-        assert!(s.change(ID, None, Some(&old), true).is_err());
+        assert_eq!(s.change(ID, None, Some(&old), true).unwrap_err().into_manage().status, 409);
         let (_, backup) = s.change(ID, None, Some(&damaged()), true).unwrap();
         assert_eq!(std::fs::read(backup.unwrap()).unwrap(), [0xff, 0xfe]);
         assert!(!path.exists());
