@@ -566,6 +566,9 @@ impl Updater {
             )));
         }
         let cur_dir = active::dir_name(current);
+        // The target owns its own capabilities. Revalidate its executable and control
+        // identity after the startup test, including a rollback to a legacy build.
+        let _ = crate::caps::record_build(&self.lib, prev);
         let note = format!("rollback {} -> {}", current.build.version, prev.build.version);
         active::write(&self.lib, engine, &prev_name, Some(&cur_dir), &note)?;
         Ok(RollbackReport {

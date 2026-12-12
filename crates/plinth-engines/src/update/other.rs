@@ -592,6 +592,10 @@ impl Updater {
             Err(e) => return unknown(plain_error(&e)),
         };
         let mut changed = Vec::new();
+        let profile = t.files.iter().find(|f| f.name == "make_profile.py").and_then(|f| f.sha256.as_ref());
+        if profile.is_none() || sha256_file(&env.tools_dir().join("make_profile.py")).ok().as_ref() != profile {
+            changed.push("make_profile.py");
+        }
         for name in CONVERSION_TOOLS {
             let local = std::fs::read(env.tools_dir().join(name)).ok();
             let remote = entries.iter().find(|e| e.name == format!("tools/{name}") || e.name.ends_with(&format!("/tools/{name}")));
@@ -741,6 +745,7 @@ impl Updater {
             let f = OFail { step: "smoke_test", message: format!("The build {to} did not pass the start-up test. {why}"), coded: Coded::new(Code::UpdateSmokeFailed).with("build", to.clone()).with("detail", why), smoke: Some(smoke) };
             return self.failed_other(current, Some(target), f, t0, Some(log_dir));
         }
+        let _ = crate::caps::record_build(&self.lib, existing);
         let (new_dir, old_dir) = (active::dir_name(existing), active::dir_name(current));
         if let Err(e) = active::write(&self.lib, engine, &new_dir, Some(&old_dir), &format!("update {from} -> {to} (already in the library)")) {
             let f = OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The active build could not be changed: {e}."));
@@ -1009,19 +1014,21 @@ impl Updater {
         };
         let ctl_name = &t.files[ci].name;
         let linux = crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux;
-        let ctl_id = ctl_name
-            .trim_end_matches(".zip")
-            .trim_end_matches(".tar.gz")
-            .split("-windows")
-            .next()
-            .unwrap_or(ctl_name)
-            .split("-linux")
-            .next()
-            .unwrap_or(ctl_name)
-            .to_string()
-            + if linux { "-linux" } else { "" };
+        // A control ZIP can be reissued under the same filename. The profile helper
+        // is a separate input, so both digests belong to the component identity.
+        let inputs = [ci, mi].map(|i| serde_json::json!({
+            "name": t.files[i].name, "size": t.files[i].size, "sha256": t.files[i].sha256,
+        }));
+        let key = sha256_hex(format!("{}:{}", t.files[ci].sha256.as_deref().unwrap_or_default(), t.files[mi].sha256.as_deref().unwrap_or_default()).as_bytes());
+        let ctl_id = format!("strata-control-{}", &key[..32]);
         let ctl_dir = self.lib.root().join("components").join(&ctl_id);
-        if !ctl_dir.join("component.json").is_file() {
+        if ctl_dir.exists() {
+            let receipt: Value = std::fs::read(ctl_dir.join("component.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+            let same = receipt["assets"] == serde_json::json!(inputs);
+            if !same || sha256_file(&ctl_dir.join("tools/make_profile.py")).ok() != t.files[mi].sha256 {
+                return Err(Self::unpack_error(ctl_name, "the stored control or profile helper differs from the release"));
+            }
+        } else {
             let partial = PathBuf::from(format!("{}.partial", ctl_dir.display()));
             let _ = std::fs::remove_dir_all(&partial);
             std::fs::create_dir_all(&partial).map_err(|e| Self::unpack_error(ctl_name, e))?;
@@ -1039,11 +1046,8 @@ impl Updater {
                     }
                 }
                 std::fs::copy(&paths[mi], partial.join("tools").join("make_profile.py")).map_err(|e| Self::unpack_error(&t.files[mi].name, e))?;
-                let receipt = serde_json::json!({ "component": ctl_id, "assets": [{"name": ctl_name, "size": t.files[ci].size, "sha256": t.files[ci].sha256}], "installed_at": crate::library::utc_iso(SystemTime::now()) });
+                let receipt = serde_json::json!({ "component": ctl_id, "assets": inputs, "installed_at": crate::library::utc_iso(SystemTime::now()) });
                 std::fs::write(partial.join("component.json"), serde_json::to_vec_pretty(&receipt).unwrap_or_default()).map_err(|e| Self::unpack_error(ctl_name, e))?;
-                if ctl_dir.exists() {
-                    std::fs::remove_dir_all(&ctl_dir).map_err(|e| Self::unpack_error(ctl_name, e))?;
-                }
                 std::fs::rename(&partial, &ctl_dir).map_err(|e| Self::unpack_error(ctl_name, e))
             })();
             if let Err(f) = r {
@@ -1087,7 +1091,7 @@ impl Updater {
     /// build takes over the old build's `strata-control <version>` identity (written beside `engine.json`).
     fn strata_identity(&self, current: &InstalledBuild, new_ctl: &Path, staging: &Path) -> Option<DerivedCompat> {
         let old = PyEnv::from_build(current).ok()?;
-        let names: Vec<&str> = CONVERSION_TOOLS.to_vec();
+        let names = crate::strata::GGUF_TOOLS;
         let (a, b) = (control::tool_shas(&old.control_dir, &names).ok()?, control::tool_shas(new_ctl, &names).ok()?);
         if a != b {
             return None;
@@ -1279,6 +1283,13 @@ impl Updater {
     fn reusable(&self, existing: &InstalledBuild, t: &EngineTarget) -> std::result::Result<(), String> {
         let m = crate::build_manifest::verify(&existing.root)?;
         m.check_source(t.engine, &t.release_tag, &t.upstream_assets())?;
+        if t.engine == EngineId::Strata {
+            let helper = existing.components.get("control_dir").map(|d| d.join("tools/make_profile.py"));
+            let digest = helper.and_then(|p| sha256_file(&p).ok());
+            if digest.is_none() || digest != t.files.iter().find(|f| f.name == "make_profile.py").and_then(|f| f.sha256.clone()) {
+                return Err("the installed profile helper differs from the release".into());
+            }
+        }
         if t.engine == EngineId::Basalt {
             self.check_basalt_components(existing, t)?;
         }
@@ -1402,6 +1413,9 @@ impl Updater {
             )));
         }
         let cur_dir = active::dir_name(current);
+        // The target owns its own capabilities. Revalidate its executable and control
+        // identity after the startup test, including a rollback to a legacy build.
+        let _ = crate::caps::record_build(&self.lib, prev);
         let note = format!("rollback {} -> {}", current.build.version, prev.build.version);
         active::write(&self.lib, engine, &prev_name, Some(&cur_dir), &note)?;
         Ok(RollbackReport {

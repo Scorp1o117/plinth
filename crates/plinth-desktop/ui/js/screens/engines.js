@@ -136,7 +136,7 @@ function foundTestPanel(root) {
     return `<div class="notice" id="found-test" data-state="running" data-stage="${esc(v.stage)}" role="status" aria-live="polite">${ico('loader').replace('class="icon', 'class="icon spin')}<div class="grow"><p class="t-item">${esc(t('studio.found_test_running'))} · <span id="found-elapsed">${esc(t('studio.found_elapsed', { s: raw(v.elapsed_s) }))}</span></p><p class="t-meta">${esc(stage)}</p>${steps}${bar}<p class="t-meta">${esc(t('studio.found_test_note'))}</p></div></div>`;
   }
   if (v.state === 'passed') {
-    return `<div class="notice ok-note" id="found-test" data-state="passed" role="status">${ico('success')}<div class="grow"><p class="t-item">${esc(t('studio.found_passed'))}</p><p class="t-meta">${esc(t('studio.found_passed_note'))}</p>${smokeHtml(v.smoke)}</div></div>`;
+    return `<div class="notice ok-note" id="found-test" data-state="passed" role="status">${ico('success')}<div class="grow"><p class="t-item">${esc(t('studio.found_passed'))}</p><p class="t-meta">${esc(t('studio.found_passed_note'))}</p>${smokeHtml(v.smoke, 'found-')}</div></div>`;
   }
   const title = v.smoke?.passed ? t('studio.found_activate_failed') : t('studio.found_failed');
   const why = v.error ? `<p class="t-meta">${esc(msgText(v.error))}</p>` : '';
@@ -214,7 +214,7 @@ export function render() {
         <div class="engine-list" role="radiogroup" aria-label="${ta('common.engine')}">${engineRows()}</div>
         <p class="t-meta pin-end">${hint('engine')}</p>
       </section>
-      ${engUpdCard()}
+      ${engUpdCard('engines')}
       <section class="card span-all" aria-labelledby="h-engfolders">
         <header><h2 class="t-card" id="h-engfolders">${t('studio.engine_folders')}</h2><span class="t-meta">${t('studio.engine_folders_note')}</span></header>
         ${engineFolders()}

@@ -178,7 +178,9 @@ test('Engines and Settings share four model-independent update rows, retry, prog
     ] };
     S.engUpdRun = { busy: false };
     engines.render();
-    const card = engUpdCard();
+    const card = engUpdCard('engines');
+    assert.ok(card.includes('id="engines-sec-engupd"') && !card.includes('id="sec-engupd"'));
+    assert.ok(engUpdCard().includes('id="sec-engupd"'));
     assert.ok(viewEl.innerHTML.includes(card));
     assert.equal(engines.actions['engupd-check'], engUpdActions['engupd-check']);
     for (const key of ['badge.ahead', 'badge.offline', 'blocked.converter', 'retry']) assert.ok(card.includes(t('engupd.' + key)));
@@ -191,4 +193,24 @@ test('Engines and Settings share four model-independent update rows, retry, prog
     S.engUpdRun = { busy: true, engine: 'polystrata', progress: { stage: 'download', pct: 0.48 } };
     assert.match(engUpdCard(), /data-engine="polystrata"[^]*aria-valuenow="48"/);
   }
+});
+
+test('switching either direction updates only the visible card and its progress bar', async () => {
+  const { paintEngUpd } = await import(file('engupd.js'));
+  const query = document.querySelector;
+  const cards = ['engines','settings'].map((surface) => ({
+    dataset: { updateCard: surface }, parentElement: fakeEl(), outerHTML: '', querySelector: () => null,
+  }));
+  try {
+    for (const index of [0, 1, 0]) {
+      const visible = cards[index], hidden = cards[1 - index];
+      hidden.outerHTML = 'untouched';
+      document.querySelector = (selector) => selector === '[data-view]:not([hidden]) [data-update-card]' ? visible : null;
+      S.engUpdRun = { busy: true, engine: 'basalt', progress: { stage: 'download', pct: 0.25 } };
+      assert.ok(paintEngUpd());
+      assert.ok(visible.outerHTML.includes('aria-valuenow="25"'));
+      assert.ok(visible.outerHTML.includes('data-update-card="' + visible.dataset.updateCard + '"'));
+      assert.equal(hidden.outerHTML, 'untouched');
+    }
+  } finally { document.querySelector = query; }
 });

@@ -876,14 +876,35 @@ fn consecutive_strata_releases_check_the_feed_and_switch_only_after_startup() {
         let engine = archive.into_inner().unwrap().finish().unwrap();
         let control = zip_of(&[("python/python.exe",exe),("serve/server.py",vec![]),("tools/qwen4_split_gguf.py",vec![]),("tools/iq_pack.py",vec![]),("tools/strata_tokenizer.py",vec![]),("BUNDLE.json",b"{}".to_vec())]);
         let name = format!("strata-q4-lite-{version}-windows-x86_64-cuda-cuda13.tar.gz");
-        let ctl = format!("strata-control-{version}-windows-x86_64.zip");
+        let ctl = "strata-control-0.1.77-windows-x86_64.zip".to_string();
         let pkg = |n:&str, bytes:&[u8]| serde_json::json!({"shape":"q4_lite","platform":"windows-x86_64","url":n,"sha256":sha(bytes),"size":bytes.len(),"version":version});
         let feed = serde_json::json!({"shape_engines":{"packages":[pkg(&name,&engine)]},"control":{"packages":[pkg(&ctl,&control)]}});
-        fake.publish("Niko1221/Strata", &format!("v{version}"), vec![(name,engine),(ctl,control),("strata-feed.json".into(),feed.to_string().into_bytes()),("make_profile.py".into(),b"# profile".to_vec())]);
+        fake.publish("Niko1221/Strata", &format!("v{version}"), vec![(name,engine),(ctl,control),("strata-feed.json".into(),feed.to_string().into_bytes()),("make_profile.py".into(),format!("# {version}").into_bytes())]);
         let i = u.check(EngineId::Strata,true);
         assert!(i.update_available, "{i:?}");
         let r = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
         assert_eq!(r.outcome, UpdateOutcome::Updated, "{}", r.message);
         assert_eq!(active(&lib, EngineId::Strata),version);
+        let build = &engine_build::installed_builds(&lib, EngineId::Strata)[0];
+        assert_eq!(std::fs::read_to_string(build.components["control_dir"].join("tools/make_profile.py")).unwrap(), format!("# {version}"));
     }
+    let builds = engine_build::installed_builds(&lib, EngineId::Strata);
+    let prev = builds.iter().find(|b| b.build.version == "0.3.90").unwrap();
+    assert_ne!(builds[0].components["control_dir"], prev.components["control_dir"]);
+    let caps = prev.root.join("plinth-caps.json");
+    let mut stale: serde_json::Value = serde_json::from_slice(&std::fs::read(&caps).unwrap()).unwrap();
+    stale["key"]["exe_sha256"] = serde_json::json!("00".repeat(32));
+    std::fs::write(&caps, stale.to_string()).unwrap();
+    u.rollback(EngineId::Strata, false).unwrap();
+    let restored = &engine_build::installed_builds(&lib, EngineId::Strata)[0];
+    assert_eq!(restored.build.version, "0.3.90");
+    assert_eq!(std::fs::read_to_string(restored.components["control_dir"].join("tools/make_profile.py")).unwrap(), "# 0.3.90");
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(caps).unwrap()).unwrap();
+    assert_eq!(record["key"]["exe_sha256"], sha(&engine_exe()));
+    let next_caps = builds[0].root.join("plinth-caps.json");
+    std::fs::write(&next_caps, "{}").unwrap();
+    let r = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(r.outcome, UpdateOutcome::SwitchedToExisting, "{}", r.message);
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(next_caps).unwrap()).unwrap();
+    assert_eq!(record["key"]["exe_sha256"], sha(&engine_exe()));
 }

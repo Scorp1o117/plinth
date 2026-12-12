@@ -26,3 +26,8 @@ The actual Engines page update component rendered in Chromium with simulated sta
 
 ![Chinese check and rollback](zh-CN.png)
 ![English download progress](en.png)
+
+### Review regression checks
+
+- The two synthetic Strata releases share a control filename and ZIP but supply different profile helpers. The control paths differ. Rolling back restores the previous script. A mismatched capability record on rollback and an unreadable record on reactivation are both rebuilt with the selected executable digest.
+- Chromium rendered both update cards in one document. Switching Settings → Engines → Settings → Engines preserved the hidden card, updated only the visible progress bar at 21% and 65%, and left no duplicate update IDs.
