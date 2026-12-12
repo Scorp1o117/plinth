@@ -278,6 +278,26 @@ pub fn find_model_path(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
     best
 }
 
+/// Use the same commit identity as the library listing, including native pack directories.
+pub(super) fn loaded_revision(root: &Path, path: &Path) -> Option<String> {
+    let dir = path.strip_prefix(root.join("models")).ok()?.components().nth(2)?;
+    let name = dir.as_os_str().to_str()?;
+    let commit = native_hub_commit(Path::new(name)).unwrap_or(name);
+    plinth_hub::probe::is_commit(commit).then(|| commit.to_owned())
+}
+
+#[test]
+fn loaded_revision_tracks_the_actual_file() {
+    let root = Path::new("library");
+    let base = root.join("models/org/repo");
+    let rev = "a".repeat(40);
+    for folder in [rev.clone(), format!("{rev}-0123456789abcdef")] {
+        assert_eq!(loaded_revision(root, &base.join(folder).join("sub/m.gguf")), Some(rev.clone()));
+    }
+    assert_eq!(loaded_revision(root, &base.join("imported/m.gguf")), None);
+    assert_eq!(loaded_revision(root, Path::new("outside/m.gguf")), None);
+}
+
 /// Look up a file from an explicit Hub selection inside its commit, by the exact relative path.
 pub(super) fn find_pinned_model_path(root: &Path, repo: &str, revision: &str, file: &str) -> Option<PathBuf> {
     use std::path::Component;

@@ -493,8 +493,8 @@ export function serverLibraryRow() {
   const i = S.instance;
   if (!instanceBusy() || !i.repo) return null;
   const rows = S.library.filter((l) => l.repo === i.repo && (l.files || []).some((f) => f.name === i.file));
-  const revision = i.revision || (S.current?.repo === i.repo && S.current.file === i.file ? S.current.revision : null);
-  const matches = revision && rows.some(l => l.revision) ? rows.filter((l) => l.revision === revision) : rows;
+  // Selection changes independently of the running process. Never infer a commit from it.
+  const matches = rows.filter(l => (l.revision || '') === (i.revision || ''));
   return matches.find((l) => l.engine === i.engine) || matches[0] || null;
 }
 
@@ -502,6 +502,6 @@ export function serverLibraryRow() {
 export function isRunningSelection(sel) {
   const i = S.instance;
   return !!sel && running() && i.repo === sel.repo && i.file === sel.file && i.engine === sel.engine
-    && (i.revision || serverLibraryRow()?.revision || '') === (sel.revision || '');
+    && (i.revision || '') === (sel.revision || '');
 }
 

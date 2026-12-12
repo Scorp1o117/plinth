@@ -676,6 +676,9 @@ const groups = [
 ];
 
 let projectRevision = 0;
+export function projectCacheMatches(host, settings, locale) {
+  return host.dataset.locale === locale && host.dataset.repo === (settings?.feedback_repo || '');
+}
 async function loadProject() {
   const host = $('#project-body');
   if (!host || host.dataset.loaded) return;
@@ -704,7 +707,10 @@ export function render() {
   const existing = $('#project-body');
   const focusGroup = document.activeElement?.closest('.preferences-group')?.id;
   const onSummary = document.activeElement?.tagName === 'SUMMARY';
-  if (existing && existing.dataset.locale !== getLang()) delete existing.dataset.loaded;
+  if (existing && !projectCacheMatches(existing, S.settings, getLang())) {
+    delete existing.dataset.loaded;
+    existing.replaceChildren();
+  }
   el().innerHTML = `
   <div class="page-head">
     <div><h1 class="t-display" id="h-settings" tabindex="-1">${t('common.settings')}</h1>

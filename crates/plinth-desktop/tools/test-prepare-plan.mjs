@@ -57,6 +57,7 @@ globalThis.window = {
   addEventListener() {},
   matchMedia: () => ({ matches: false }),
   __TAURI__: {
+    event: { listen: async () => () => {} },
     core: {
       invoke: async (cmd, args) => {
         const req = args?.req || {};
@@ -298,4 +299,34 @@ test('settings shows the proxy format example and refuses a value without a sche
   assert.match(src, /settings\.proxy_format_hint/, 'the hint is under the proxy field');
   assert.match(src, /http:\/\/127\.0\.0\.1:7890/, 'with the example address');
   assert.match(src, /k === 'proxy'/, 'the proxy value is validated before it is saved');
+});
+
+test('choosing another commit never changes the running file identity', () => {
+  const saved = { instance: S.instance, current: S.current, library: S.library };
+  try {
+    const sel = { repo, engine: 'llama_cpp', file: 'm.gguf' };
+    const a = { ...sel, revision: 'a'.repeat(40) };
+    const b = { ...sel, revision: 'b'.repeat(40) };
+    S.library = [b, a].map(x => ({ ...x, files: [{ name: x.file }] }));
+    S.current = b;
+    S.instance = { ...a, state: 'running' };
+    assert.equal(store.serverLibraryRow().revision, a.revision);
+    assert.equal(store.isRunningSelection(b), false);
+    assert.equal(store.isRunningSelection(a), true);
+    S.instance = { ...sel, state: 'running' };
+    assert.equal(store.serverLibraryRow(), null);
+    assert.equal(store.isRunningSelection(b), false);
+    S.library = [{ ...sel, files: [{ name: sel.file }] }];
+    assert.equal(store.serverLibraryRow(), S.library[0]);
+    assert.equal(store.isRunningSelection(sel), true);
+  } finally { Object.assign(S, saved); }
+});
+
+test('project links expire when the feedback repository changes or is cleared', async () => {
+  const { projectCacheMatches } = await import('../ui/js/screens/settings.js');
+  const host = { dataset: { locale: 'en', repo: 'org/old' } };
+  assert.equal(projectCacheMatches(host, { feedback_repo: 'org/old' }, 'en'), true);
+  assert.equal(projectCacheMatches(host, { feedback_repo: 'org/new' }, 'en'), false);
+  assert.equal(projectCacheMatches(host, {}, 'en'), false);
+  assert.equal(projectCacheMatches(host, { feedback_repo: 'org/old' }, 'zh-CN'), false);
 });

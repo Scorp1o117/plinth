@@ -70,6 +70,8 @@ pub enum Owner {
 pub struct Instance {
     pub state: &'static str, // stopped | starting | running | stopping | error
     pub repo: String,
+    /// Commit of the loaded file independent of the UI selection.
+    pub revision: Option<String>,
     pub name: String,
     pub file: String,
     pub engine: String,
@@ -113,6 +115,7 @@ impl Instance {
     pub fn stopped() -> Self {
         Instance {
             state: "stopped",
+            revision: None,
             repo: String::new(),
             name: String::new(),
             file: String::new(),

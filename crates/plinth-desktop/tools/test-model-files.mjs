@@ -213,7 +213,7 @@ test('a row with one model file uses it directly; a draft is never the selected 
 });
 
 test('use on the model already running only opens the Studio, it does not switch', async () => {
-  setup({ state: 'running', repo: REPO, name: 'Qwen3-8B', file: 'Qwen3-8B-Q8_0.gguf', engine: 'llama_cpp' });
+  setup({ state: 'running', repo: REPO, name: 'Qwen3-8B', file: 'Qwen3-8B-Q8_0.gguf', engine: 'llama_cpp', revision: ROW.revision });
   S.current = { repo: REPO, file: 'Qwen3-8B-Q8_0.gguf', engine: 'llama_cpp', revision: 'main' };
   S.library[0].files = S.library[0].files.filter((f) => f.name !== 'Qwen3-8B-Q4_K_M.gguf');
   globalThis.location.hash = '#/models/downloaded';
@@ -226,7 +226,7 @@ test('use on the model already running only opens the Studio, it does not switch
 });
 
 test('the running file chosen in the picker only opens the Studio too, and another file still switches', async () => {
-  setup({ state: 'running', repo: REPO, name: 'Qwen3-8B', file: 'Qwen3-8B-Q4_K_M.gguf', engine: 'llama_cpp' });
+  setup({ state: 'running', repo: REPO, name: 'Qwen3-8B', file: 'Qwen3-8B-Q4_K_M.gguf', engine: 'llama_cpp', revision: ROW.revision });
   S.current = { repo: REPO, file: 'Qwen3-8B-Q4_K_M.gguf', engine: 'llama_cpp', revision: 'main' };
   globalThis.location.hash = '#/models/downloaded';
   await assets.actions['asset-use'](button({ id: ROW.id }));
