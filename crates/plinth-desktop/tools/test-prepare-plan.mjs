@@ -117,6 +117,7 @@ function reset(engine = 'polystrata') {
   S.library = [];
   S.instance = { state: 'stopped' };
   S.hw = { volumes: [] };
+  S.downloads.clear(); S.history = null;
   S.run = null;
   S.planRead = null;
   S.cards.set(repo, card);

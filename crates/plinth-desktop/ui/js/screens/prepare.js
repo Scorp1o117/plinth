@@ -4,6 +4,7 @@ import { spacePanel, spaceRows } from '../prepare-space.js';
 import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
 import { downloadLinks, huggingFaceLinks, linksText, planFileSource, planFirstSource, planSource } from '../links.js';
 import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify, isRunningSelection } from '../store.js';
+import { liveDownloads } from '../store.js';
 import { duplicateOf } from '../downloadreg.js';
 import { launchNotice } from '../launchcheck.js';
 import { idOf } from '../hub.js';
@@ -151,7 +152,7 @@ export function runBlock(run, ctl = true) {
  * behind them any more. Read-only on purpose: the downloader resumes from such a file when the same file is downloaded
  * again, so the page says that instead of offering a resume the backend cannot do.
  */
-function partialsBlock() {
+export function partialsBlock() {
   const list = S.partials || [];
   if (!list.length) return '';
   return `<div class="notice">${ico('info')}<div class="grow"><p class="t-item">${t('prepare.leftover_downloads')}</p><p class="t-meta">${t('prepare.leftover_downloads_hint')}</p>
@@ -377,7 +378,7 @@ export async function start(mode = 'prepare_and_start') {
   const confirm = nativeStart?.start_confirm || plan.confirm;
   // The same model file is already downloading. A second task would download the same bytes twice and leave two rows
   // that disagree (#235): the downloads page is shown at the row that is already going, and nothing new is started.
-  const dup = duplicateOf([S.run], plan.repo, plan.file);
+  const dup = duplicateOf(liveDownloads(), plan.repo, plan.file, plan);
   if (dup) {
     const downloads = await import('./downloads.js');
     downloads.jumpToDuplicate(dup);
@@ -584,7 +585,7 @@ export const actions = {
     P.visionFetch = 'busy';
     render();
     try {
-      const r = await api.downloadStart(cur.repo, cur.file, cur.engine, P.plan?.library_root || S.settings?.library_root, false, cur.source, cur.revision, P.plan?.smart_source_commit || cur.smart_source_commit);
+      const r = await api.downloadStart(cur.repo, cur.file, cur.engine, P.plan?.library_root || S.settings?.library_root, false, cur.source, cur.revision, cur.revision ? undefined : P.plan?.smart_source_commit || cur.smart_source_commit);
       newRun(r.task_id, r.plan, 'download_only');
       P.visionFetch = 'done';
     } catch (e) {

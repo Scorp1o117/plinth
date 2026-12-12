@@ -1,11 +1,12 @@
 // App state, filled from Rust commands and kept fresh by Rust events.
 import { api, listen } from './api.js';
-import { recordRun } from './downloadreg.js';
+import { recordRun, ended } from './downloadreg.js';
 
 export const S = {
   hw: null, settings: null, instance: { state: 'stopped' }, launchSpec: null, gateway: null,
   library: [], libraryIndexing: true, libraryError: null, engines: [], logs: [], cards: new Map(),
   engineScan: { folders: [], env: [] }, // the engine folders the person added, and the builds found in them
+  downloads: new Map(), history: null,
   current: null,          // { repo, file, engine, revision? }
   run: null,              // active prepare: { task_id, plan, steps, error, mode, finished }
   modelsFocus: null,      // a repo another screen asked the model page to open (the downloads rows' open model)
@@ -107,7 +108,9 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
   const unknown = parts.filter((p) => !jobs[p]);
   if (unknown.length) console.warn(`refresh: no job for ${unknown.join(', ')} (skipped)`);
   if (!known.length) return;
+  const oldRoot = S.settings?.library_root;
   await Promise.all(known.map((p) => jobs[p]()));
+  if (oldRoot && oldRoot !== S.settings?.library_root) await syncDownloads().catch(() => {});
   notify('refresh');
 }
 
@@ -238,17 +241,16 @@ export function selectedCard(cur) {
   return { ...card, repo: cur.repo, name: c?.name || row?.name || cur.repo.split('/').pop(), files: [f], recommended: 0 };
 }
 
-/** A prepare that is still going belongs to the old choice. Cancel it (partial files are kept) before a new one starts. */
+/** Changing the selection detaches Prepare. Only explicit cancellation stops a transfer. */
 export async function abandonRun() {
-  const r = S.run;
   S.run = null;
-  if (r && !r.finished && !r.error && !r.cancelled) {
-    // The run is cancelled here rather than by its own terminal event (the page drops it first): the downloads page keeps
-    // it as a cancelled record, so leaving it does not look as if the download never happened (issue #235).
-    recordRun({ ...r, cancelled: true });
-    await api.downloadCancel(r.task_id).catch(() => {});
-  }
   notify('run');
+}
+
+export function liveDownloads() {
+  const runs = new Map(S.downloads);
+  if (S.run?.task_id) runs.set(S.run.task_id, S.run);
+  return [...runs.values()].filter(r => !ended(r));
 }
 
 export async function setCurrent(sel) {
@@ -269,6 +271,7 @@ export async function setCurrent(sel) {
 const STEP_ORDER = ['check', 'download', 'convert', 'launch'];
 export function newRun(task_id, plan, mode) {
   S.run = { task_id, plan, mode, steps: Object.fromEntries(STEP_ORDER.map((k) => [k, { state: 'todo' }])), error: null, finished: false, started: Date.now() };
+  S.downloads.set(task_id, S.run);
   notify('run');
 }
 
@@ -337,10 +340,26 @@ function bindTask(t) {
  * event of a task it no longer knows. The answer also carries the `.part.json` leftovers of runs that are gone, which
  * the prepare page shows read-only — they are files, not tasks, and nothing here claims otherwise.
  */
+function snapshot(answer) {
+  S.partials = answer?.partials || [];
+  S.history = answer?.history ?? null;
+  S.historyRoot = answer?.library_root;
+  S.downloads = new Map((answer?.tasks || []).map(t => [t.task_id, runFromTask(t)]));
+}
+
+let generation = 0;
+export async function syncDownloads() {
+  const ticket = ++generation;
+  const answer = await api.taskActive();
+  if (ticket !== generation) return;
+  snapshot(answer);
+  notify('run');
+}
+
 export async function resumeRun() {
   let answer;
   try { answer = await api.taskActive(); } catch { return S.run; } // an older backend: the page keeps what it has
-  S.partials = answer?.partials || [];
+  snapshot(answer);
   const tasks = answer?.tasks || [];
   const mine = S.run && !S.run.finished && !S.run.error && !S.run.cancelled ? tasks.find((t) => t.task_id === S.run.task_id) : null;
   if (mine) {
@@ -348,7 +367,9 @@ export async function resumeRun() {
     S.run = { ...runFromTask(mine), error: S.run.error, finished: S.run.finished, cancelled: S.run.cancelled };
     notify('run');
   } else if (tasks.length) {
-    bindTask(tasks[0]);
+    const match = tasks.find(t => !S.current || (t.plan?.repo === S.current.repo && t.plan?.file === S.current.file));
+    if (match) bindTask(match);
+    else notify('run');
   } else {
     notify('partials');
   }
@@ -360,10 +381,14 @@ let adopting = null;
 /** Binds a prepare task whose progress arrived before the page knew it (issue #130). */
 function adoptTask(task_id) {
   if (adopting) return;
+  const ticket = ++generation;
   adopting = api.taskActive()
     .then((answer) => {
-      const t = (answer?.tasks || []).find((x) => x.task_id === task_id);
-      if (t) bindTask(t);
+      if (ticket !== generation) return;
+      snapshot(answer);
+      const t = S.downloads.get(task_id);
+      if (t && !S.run && !S.current) S.run = t;
+      notify('run');
     })
     .catch(() => {}) // nothing to adopt: the task is gone, and its events are not the page's
     .finally(() => { adopting = null; });
@@ -406,11 +431,13 @@ export async function wire() {
     if (p.kind === 'import') { S.importing = p.state === 'running' ? { pct: p.pct, message: p.message || null } : null; notify('import'); return; }
     // a plan that is reading a model file before it can be approved: shown on the prepare screen while the plan is made
     if (p.kind === 'plan') { S.planRead = p.state === 'running' ? p : null; notify('plan'); return; }
-    const r = S.run;
-    if (!r || r.task_id !== p.task_id) {
-      // A reloaded page (or one that never saw the start) must not throw a task's progress away (issue #130): ask the
-      // backend for the run once and bind to it, instead of returning silently.
-      if (p.kind === 'prepare') adoptTask(p.task_id);
+    const terminal = p.finished || p.state === 'error' || p.state === 'cancelled';
+    const r = S.run?.task_id === p.task_id ? S.run : S.downloads.get(p.task_id);
+    if (!r) {
+      if (p.kind === 'prepare') {
+        if (terminal) syncDownloads().catch(() => {});
+        else adoptTask(p.task_id);
+      }
       return;
     }
     // The step the event names, with the download's speed/byte samples kept across the ticks that carry neither
@@ -424,8 +451,11 @@ export async function wire() {
     if (p.step === 'download' && p.state === 'running') r.error = null;
     if (p.finished) { r.finished = true; S.savedGb = (S.savedGb || 0) + (r.plan.reuse_gb || 0); refresh(['library', 'engines', 'instance']); }
     if (p.state === 'cancelled') r.cancelled = true;
-    // An ended run becomes a record the downloads page keeps: the backend forgets finished tasks, the page does not (#235).
-    if (r.finished || r.error || r.cancelled) recordRun(r);
+    if (terminal) {
+      S.downloads.delete(r.task_id);
+      if (S.history === null) recordRun(r);
+      syncDownloads().catch(() => {});
+    } else S.downloads.set(r.task_id, r);
     notify('run');
   });
   await listen('update://state', (p) => { S.update = { ...S.update, ...p }; if (p.state !== 'downloading') delete S.update.pct; api.updateStatus().then((s) => { S.update = s; notify('update'); }).catch(() => {}); notify('update'); });

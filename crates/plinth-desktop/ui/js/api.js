@@ -54,6 +54,8 @@ export const api = {
   downloadCancel: (task_id) => call('download_cancel', { task_id }),
   // The prepare / download runs still going (issue #130): a reloaded page binds to one again instead of losing it.
   taskActive: () => call('task_active'),
+  retryPlan: (task_id) => call('download_retry_plan', { task_id }),
+  clearDownloadHistory: () => call('download_history_clear'),
   engines: () => call('engine_list'),
   engineScanList: () => call('engine_scan_list'),
   engineScanAdd: (path) => call('engine_scan_add', { path }),

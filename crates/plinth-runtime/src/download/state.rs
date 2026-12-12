@@ -78,10 +78,7 @@ impl PartState {
             && self.revision == revision
             && self.file == file
             && size.is_none_or(|s| s == self.size)
-            && match (sha, self.expected_sha256.as_deref()) {
-                (Some(a), Some(b)) => a == b,
-                _ => true,
-            }
+            && sha == self.expected_sha256.as_deref()
     }
 
     pub fn load(path: &Path) -> Option<PartState> {
@@ -154,6 +151,7 @@ mod tests {
         assert_eq!(back.done_total(), 13);
         assert!(back.belongs_to("o/r", "main", "sub/f.bin", Some(25), Some(&"a".repeat(64))));
         assert!(!back.belongs_to("o/r", "main", "sub/f.bin", Some(26), None));
+        assert!(!back.belongs_to("o/r", "main", "sub/f.bin", Some(25), None));
         assert!(!back.belongs_to("o/r", "main", "sub/f.bin", None, Some(&"b".repeat(64))));
         let mut bad = back.clone();
         bad.chunks[2] = 99;

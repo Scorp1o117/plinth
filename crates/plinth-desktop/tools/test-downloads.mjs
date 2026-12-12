@@ -47,7 +47,8 @@ test('the top-bar entry counts active tasks and only draws a bar from a total th
   assert.equal(two.count, 2);
   assert.equal(two.percent, 67);
   // An ended task is not active: it becomes a recent record instead.
-  assert.equal(downloadEntryView([run({ state: 'done' })]).count, 0);
+  assert.equal(downloadEntryView([run({ state: 'done' })]).count, 1, 'launch is pending');
+  assert.equal(downloadEntryView([run({ state: 'done' }, { finished: true })]).count, 0);
   // Every task paused reads as paused; one moving task makes the entry active again.
   const paused = run({ state: 'paused', phase: 'paused', bytes_done: 5e8, bytes_total: 1e9 });
   assert.equal(downloadEntryView([paused]).state, 'paused');

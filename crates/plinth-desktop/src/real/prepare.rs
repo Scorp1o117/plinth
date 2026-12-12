@@ -564,7 +564,13 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, c
     let (task, ctl) = app.register_task("task")?;
     // The run the page can find again after a reload (issue #130): the plan it started from, the files it downloads and
     // the latest progress of each step. Nothing about how the run works changes here.
-    app.track_run(super::state::RunRec {
+    if !plan.files.is_empty() && !plan.repo.starts_with("local/") {
+        plan.json["manifest"] = json!(super::download_history::manifest(&plan));
+        if plan.json["download_id"].is_null() {
+            plan.json["download_id"] = json!(format!("{}-{task}", now_ms()));
+        }
+    }
+    if let Some(existing) = app.track_run(super::state::RunRec {
         task_id: task.clone(),
         mode: mode.to_string(),
         plan: plan.json.clone(),
@@ -576,7 +582,10 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, c
         started_ms: now_ms(),
         steps: Mutex::new(HashMap::new()),
         ctl: ctl.clone(),
-    });
+    }) {
+        ctl.done.store(true, Ordering::SeqCst);
+        return Ok(existing);
+    }
     let (app2, t, mode) = (app.clone(), task.clone(), mode.to_string());
     tauri::async_runtime::spawn(async move {
         // `done` is set however the future ends (return, early error, panic), so the task never stays "busy".

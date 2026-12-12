@@ -113,7 +113,7 @@ test('the persistent downloads page is one view behind the top bar, and its old 
   const main = readFileSync(path.join(js, 'main.js'), 'utf8');
   assert.match(main, /import \* as downloads from '\.\/screens\/downloads\.js'/, 'main.js imports the panel');
   assert.match(main, /const SCREENS = \{ workspace, instances, models, engines, prepare, downloads, /, 'main.js registers it by name');
-  assert.match(main, /downloadEntryView\(\[S\.run\]\)/, 'the entry is drawn from the real run state');
+  assert.match(main, /downloadEntryView\(liveDownloads\(\)\)/, 'the entry is drawn from the real run state');
 });
 
 test('the rail and the old addresses are unchanged by the downloads entry, and the model page keeps its object tabs', () => {

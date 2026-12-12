@@ -57,6 +57,7 @@ const task = (over = {}) => ({
 
 /** A clean page: no run, no leftovers, no model chosen. */
 const reset = () => {
+  S.downloads.clear(); S.history = null;
   S.run = null; S.partials = []; S.current = null;
   answers = {
     // the commands `refresh()` asks for when a run ends
@@ -201,4 +202,24 @@ test('issue #228: a tick between two samples keeps the last speed, and stopped b
   const aged = foldProgress(moving, { step: 'download', state: 'running', phase: 'downloading', bytes_done: 14e6, bytes_total: 100e6, rate_bps: 0, ts_ms: 1600 + 5000 });
   assert.equal(aged.rate_bps, 8e6);
   assert.equal(aged.rate_ts, 1600);
+});
+
+test('two restored attempts stay independent after detaching Prepare and cancelling one', async () => {
+  reset();
+  const { liveDownloads, abandonRun } = await import(url('store.js'));
+  const a = task(), b = task({task_id:'task-8',plan:{repo:'o/b',file:'b.gguf'}});
+  answers.task_active = {tasks:[a,b],history:[]};
+  await wire();
+  await resumeRun();
+  await abandonRun();
+  assert.equal(asked.includes('download_cancel'),false);
+  const emit = (task_id,state,bytes_done) => listeners.get('task://progress')({payload:{task_id,kind:'prepare',step:'download',state,bytes_done}});
+  emit('task-7','paused',42e6);
+  emit('task-8','running',80e6);
+  assert.deepEqual(liveDownloads().map(r=>[r.steps.download.state,r.steps.download.bytes_done]),[['paused',42e6],['running',80e6]]);
+  answers.task_active = {tasks:[b],history:[{id:'a',outcome:'cancelled'}]};
+  emit('task-7','cancelled',42e6);
+  await tick();
+  assert.deepEqual(liveDownloads().map(r=>r.task_id),['task-8']);
+  assert.equal(S.history[0].outcome,'cancelled');
 });
