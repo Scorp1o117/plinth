@@ -246,7 +246,7 @@ stopped ──start──▶ starting ──health 200──▶ running
                       ├─crash──▶ failed ◀──crash┘
                       │            │
                       └─stop──▶ stopping ──job empty──▶ stopped
-failed ──start (only when cleanup is Done)──▶ starting
+failed ──start (only when the previous process tree is empty)──▶ starting
 failed(cleanup stuck) ──job empty──▶ failed (still, until a start or a stop)
 running ──stop──▶ stopping ──▶ stopped
 any ──Plinth exits──▶ stopped (the job object takes the processes down)
@@ -273,9 +273,11 @@ Rules:
 * If ownership cannot be proven, the supervisor retries the allocation **once**; if the second proof also fails, the
   instance is `failed` with `instance_port_unowned` (§3) and **no route is published**. That failure is per instance:
   the other instance keeps its route, its port and its queue.
-* `failed → starting` is refused while the previous cleanup has not finished (`cleanup_finished`, `supervisor.rs`, used
-  by `start`), with the existing sentence "…crashed and its processes are still being cleaned up… Nothing was started."
-  That refusal is per instance; it never blocks the other instance's start.
+* `failed → starting` is refused while the previous launch's processes still exist, or while the final cleanup tail
+  after the job handle is gone has not finished releasing that launch's resources. The job/process-group count is the
+  decisive fact, with the existing sentence "…crashed and its processes are still being cleaned up… Nothing was started."
+  That refusal is per instance; it never blocks the other instance's start. A crash restart's backoff is not process
+  cleanup: a person's confirmed start may supersede that pending relaunch once the crashed tree is empty.
 * `stopping` is terminal for a request: no new request is admitted to that alias, and the waiters already in its queue
   are answered at once with 503 `instance_stopping` (§5.2) instead of waiting out their timeout.
 * There is no `paused`, no `draining`, no `restarting`: a restart is `stop` then `start` and is reported as such.
@@ -308,9 +310,11 @@ instance:
 
 Non-negotiable points of that policy:
 
-* **A restart waits for the previous cleanup.** `Supervisor::start` refuses while `CleanupPhase` is not `Done`; the
-  policy maps that refusal to "not now", retries after the backoff, and does not count it as an attempt (nothing was
-  started).
+* **A restart waits for the previous cleanup.** The crash watcher relaunches only after the crashed launch's
+  job/process group is empty. The relaunch's spawn is serialized with a person's start for the same alias: if the
+  person's start wins, the pending relaunch is superseded; if the relaunch wins, the later start joins that starting
+  generation and returns it once it publishes. The relaunch publish gate does not hold the operation lock, so a
+  deliberate stop can still interrupt it promptly.
 * **A deliberate stop is not a failure.** `EngineEvent::Stopped` (and `Ended::Stopped`) never restart.
 * **Giving up shows the engine's words.** After the last attempt the instance is `failed` with
   `instance_restart_exhausted`, and `last_exit.line` + `last_run.run_dir` are what the CLI prints: the engine's own line, not
