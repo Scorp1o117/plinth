@@ -39,6 +39,10 @@ already over it. So:
 1. **Plinth's main process is never in the job.** It is the one that has to stay alive and answer the user.
 2. **External programs** (Python converter steps, the Strata tokenizer) are created **suspended**, assigned to the job (which sets
    the working-set ceiling on the new process), and resumed only after that. The program's first instruction runs under the limit.
+   The resume is `job::resume_process`: one `NtResumeProcess` call on the child's own process handle, which resumes the threads of
+   that process and looks at nothing else on the machine. (It used to take a snapshot of every system thread and filter it by pid,
+   which made the resume wait for the machine's thread count: 70-90 ms at 11 000 threads, 0.5 s at 41 000, 2.2 s at 101 000 on
+   the same PC; before/after numbers and tests in `docs/evidence/resume-cost/`.)
 3. **Plinth's own heavy steps** (Basalt requantize, MTP drafter) are not run in the main process. The main process starts itself
    again as a helper (`<plinth> __plinth-native-step`, the step described in the `PLINTH_NATIVE_STEP` environment variable) through
    the same launcher as the external programs, so the helper is in the job from its first instruction. The `plinth` CLI and the
