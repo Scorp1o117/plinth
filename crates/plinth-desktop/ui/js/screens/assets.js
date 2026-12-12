@@ -2,7 +2,7 @@
 import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock, redrawKeepFocus, later, confirmDialog, ENGINE_NAME } from '../util.js';
 import { S, setCurrent, card } from '../store.js';
 import { api } from '../api.js';
-import { pick } from './models.js';
+import { pick, searchFromLibrary } from './models.js';
 import { hfNotices } from './workspace.js';
 import { ensureModels, rowOf, visionBadge, multimodalBadge, modelSettingsBlock, defaultProfileFor } from '../hub.js';
 import { libraryFamilyIcon } from '../modelfamily.js';
@@ -248,6 +248,7 @@ function storageCards() {
 export function render() {
   ensureModels();
   const total = S.library.reduce((a, l) => a + l.size_gb, 0);
+  const query = $('#library-query')?.value || '';
   const sel = selectedRow();
   const server = serverLibraryRow();
   const live = SERVER_STATES.includes(S.instance?.state);
@@ -258,6 +259,10 @@ export function render() {
         <span class="badge mist plain">${th('assets.library_count', { n: raw(S.library.length) })}</span></div>
     </div>
     <div class="chips"><button class="btn btn-outline sm" data-action="import-open">${ico('folder', true)}${t('common.i_already_have_model_files')}</button><button class="btn btn-ghost sm" data-action="goto" data-to="models/find">${ico('discover', true)}${t('nav.find_models')}</button></div>
+  </div>
+  <div class="input-row grow-row library-search"><span class="si">${ico('search')}</span>
+    <input class="input" id="library-query" type="search" value="${esc(query)}" placeholder="${ta('models.search_a_model_name_or')}" aria-label="${ta('common.search_models')}" autocomplete="off">
+    <button class="btn btn-primary" data-action="asset-search">${t('common.search')}</button>
   </div>
   ${tabBar('models')}
   ${hfNotices()}
@@ -482,7 +487,12 @@ function stillRunning(i) {
   return S.instance.state === 'running' && ['repo', 'file', 'engine', 'pid', 'port'].every((key) => S.instance[key] === i[key]);
 }
 
+export function onKey(e) {
+  if (e.target.id === 'library-query' && e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) actions['asset-search']();
+}
+
 export const actions = {
+  'asset-search'() { searchFromLibrary($('#library-query').value); },
   // The object on the left is what the right-hand panel describes. A row that is still there keeps the selection when
   // the library is redrawn, so an update does not jump the panel to another model.
   'asset-select'(b) {

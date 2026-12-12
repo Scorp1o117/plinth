@@ -145,11 +145,44 @@ function benchRow() {
   </div>`;
 }
 
+// Only retain sessions actually observed in this window. A library listing has no usage order.
+const recent = [];
+function rememberRun(i) {
+  const key = JSON.stringify([i.repo, i.file, i.engine]);
+  const at = recent.findIndex(row => row.key === key);
+  if (at >= 0) recent.splice(at, 1);
+  recent.unshift({ key, name: i.name || i.repo, file: i.file, repo: i.repo });
+  recent.length = Math.min(recent.length, 3);
+}
+
+function nextSteps(h, url) {
+  const steps = [];
+  const link = (to, label) => `<button class="btn btn-ghost sm" data-action="goto" data-to="${to}">${label}</button>`;
+  if (h.to === 'chat') {
+    steps.push([t('studio.ask'), t('studio.ask_hint'), link('chat', t('common.chat'))]);
+    if (url) steps.push([t('studio.connect'), t('studio.connect_hint'), `<button class="btn btn-ghost sm" data-action="copy" data-copy="${esc(url)}">${t('common.copy_address')}</button>`]);
+  } else if (h.state === 'transfer' || h.busy) {
+    steps.push([t('studio.view_downloads'), t('downloads.active_hint'), link('downloads', t('common.downloads'))]);
+  } else if (h.err || h.to === 'settings') {
+    steps.push([t('studio.view_logs'), t('studio.review_hint'), link('monitor/logs', t('studio.view_logs'))]);
+  } else if (h.state === 'empty') {
+    steps.push([t('studio.find_fit'), t('studio.find_hint'), link('models/find', t('nav.find_models'))]);
+  } else {
+    steps.push([t('assets.launch_params'), t('studio.params_hint'), link('prepare/config', t('assets.launch_params'))]);
+  }
+  if (h.to !== 'chat') steps.push([t('common.models'), t('studio.local_hint'), link('models/downloaded', t('studio.see_downloaded'))]);
+  steps.push([t('studio.monitor'), t('studio.monitor_hint'), link('monitor', t('common.monitor'))]);
+  return `<section class="card next-card"><h2 class="t-card">${t('studio.next')}</h2>
+    ${steps.map(([name, note, action], n) => `<div class="next-step"><b>${n + 1}</b><div><strong>${name}</strong><p class="t-meta">${note}</p></div>${action}</div>`).join('')}
+  </section>`;
+}
+
 export function render() {
   const h = head(), i = S.instance, cur = S.current, c = selectedCard(cur), f = c && fileOf(c, cur.file);
   const on = i.state === 'running', transfer = h.state === 'transfer';
   const file = transfer ? S.run.plan?.file : i.state !== 'stopped' && (on || h.busy || h.err) ? i.file : cur?.file;
-  const gpu = S.hw?.gpus?.[0], ram = S.hw?.ram?.total_gb;
+  const gpus = S.hw?.gpus || [], ram = S.hw?.ram?.total_gb;
+  if (on) rememberRun(i);
   const url = S.gateway?.listening && S.gateway.base_url;
   const verdict = f?.verdict;
   const saved = S.savedGb || 0;
@@ -161,18 +194,22 @@ export function render() {
   if (h.err && i.fallback && i.engine === cur?.engine) attention.push({ what: th('studio.try_engine_offer', { engine: i.fallback.name }), why: msgText(i.fallback.reason), next: [{ label: t('studio.try_engine', { engine: i.fallback.name }), action: 'start-fallback' }] });
   if (S.gateway?.listening === false && h.state !== 'empty') attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-settings' }] });
   if (verdict?.level === 'slow' && cur && h.state === 'stopped') attention.push({ what: t('studio.this_combination_will_be_slower'), why: msgText(verdict.reason), next: [{ label: t('studio.see_smaller_versions'), action: 'choose-file' }] });
+  const expanded = el().querySelector('.studio-more')?.open;
   const paint = () => {
   el().innerHTML = `
   ${legacyBanner()}
   <div class="page-head">
-    <h1 class="t-display" id="h-workspace" tabindex="-1">${t('common.studio')}</h1>
+    <div><div class="page-title-row"><h1 class="t-display" id="h-workspace" tabindex="-1">${t('common.studio')}</h1>
+      ${on ? `<span class="badge sage plain">${t('downloads.server_running')}</span>` : ''}</div>
+      <p class="t-meta">${t('studio.intro')}</p></div>
     <button id="ws-manage" class="btn btn-ghost sm" data-action="goto" data-to="instances">${ico('tuning', true)}${t('common.instances')}</button>
   </div>
   <div class="studio-grid">
     <section class="slab" id="slab" data-state="${h.state}" aria-label="${ta('studio.current_model_and_engine')}">
       <svg class="emblem" viewBox="88 88 336 336" aria-hidden="true"><path class="e1" fill-rule="evenodd" d="M158 96H254A100 100 0 0 1 254 296H222V352H158Z M222 156H254A40 40 0 0 1 254 236H222Z"/><rect class="e2" x="112" y="360" width="288" height="56" rx="16"/></svg>
       <p class="slab-model" role="status">${esc(h.eyebrow)}</p>
-      <h2 id="slab-title">${esc(h.title)}</h2>
+      <h2 id="slab-title">${h.to === 'chat' ? t('studio.chat_ready') : esc(h.title)}</h2>
+      ${h.to === 'chat' ? `<strong class="studio-model-name">${esc(h.title)}</strong>` : ''}
       ${file ? `<p class="t-meta slab-model">${esc(file)}</p>` : ''}
       ${transfer || !cur && !on ? '' : `<div class="meta">${meta(h)}</div>${slabTags()}`}
       ${on ? stripHtml() : ''}
@@ -185,23 +222,29 @@ export function render() {
         ${transfer && h.to === 'prepare' ? `<button id="ws-downloads" class="btn btn-slab-ghost" data-action="goto" data-to="downloads">${t('studio.view_downloads')}</button>` : ''}
       </div>
     </section>
-    <section class="card studio-side">
-      <h2 class="t-card">${t('studio.this_pcs_hardware')}</h2>
-      <div class="studio-fact">${ico('gpu')}<div>${esc(gpu?.name || '—')}<p class="t-meta">${t('studio.vram')} · ${gpu?.vram_gb != null ? fmtGb(gpu.vram_gb) : '—'}</p></div></div>
-      <div class="studio-fact">${ico('ram')}<div>${t('common.memory')}<p class="t-meta">${ram != null ? fmtGb(ram) : '—'}</p></div></div>
-      <div class="studio-fact">${ico('disk')}<div>${t('assets.model_library')}<p class="t-meta">${S.libraryIndexing ? t('assets.indexing_the_library') : th('assets.library_count', { n: raw(S.library.length) })}</p></div></div>
-      ${saved > 0 ? `<p class="t-meta">${t('studio.reusing_existing_files_saves', { saved: fmtGb(saved) })}</p>` : ''}
-      <button class="btn btn-pebble pin-end" id="ws-library" data-action="choose-file">${ico('assets', true)}${t('common.models')}</button>
-    </section>
+    ${nextSteps(h, url)}
   </div>
-  <div id="alerts">${attention.map((a) => `<div class="alert-row">${errorBlock(a)}</div>`).join('')}</div>
   ${url ? `<div class="api-pill">
     ${ico('api')}
     <div class="grow"><span class="t-meta">${t('studio.unified_api_this_pc_only')} ${hint('api')}</span><code id="api-url">${esc(url)}</code></div>
     <button id="ws-copy" class="btn btn-pebble sm" data-action="copy" data-copy="${esc(url)}">${ico('copy', true)}<span>${t('common.copy_address')}</span></button>
   </div>` : ''}
+  <div class="studio-overview">
+    <section class="card"><h2 class="t-card">${t('studio.this_pcs_hardware')}</h2>
+      ${gpus.map((g, n) => `<div class="studio-fact">${ico('gpu')}<div>GPU ${n} · ${esc(g.name || '—')}<p class="t-meta">${t('studio.vram')} · ${g.vram_gb != null ? fmtGb(g.vram_gb) : '—'}</p></div></div>`).join('')}
+      <div class="studio-fact">${ico('ram')}${t('common.memory')} · ${ram != null ? fmtGb(ram) : '—'}</div>
+    </section>
+    <section class="card"><header><h2 class="t-card">${t('studio.recent')}</h2><button class="btn btn-ghost sm" id="ws-library" data-action="choose-file">${t('common.models')}</button></header>
+      ${recent.length ? recent.map((r,n) => `<div class="studio-recent"><div><strong>${esc(r.name)}</strong><p class="t-meta">${esc(r.file)}</p></div>${on && !n ? `<span class="badge ink">${t('downloads.server_running')}</span>` : `<button class="btn btn-pebble sm" data-action="ws-recent" data-repo="${esc(r.repo)}" data-file="${esc(r.file)}">${t('downloads.open_model')}</button>`}</div>`).join('') : `<p class="t-meta">${t('studio.no_recent')}</p>`}
+      ${saved > 0 ? `<p class="t-meta">${t('studio.reusing_existing_files_saves', { saved: fmtGb(saved) })}</p>` : ''}
+    </section>
+    <section class="card"><h2 class="t-card">${t('studio.needs_attention')}</h2>
+      <div id="alerts">${attention.map((a) => `<div class="alert-row">${errorBlock(a)}</div>`).join('')}</div>
+      ${runActive(S.run) ? `<button class="btn btn-pebble sm" data-action="goto" data-to="downloads">${esc(phaseText(phaseOf(S.run)))} · ${t('studio.view_downloads')}</button>` : !attention.length ? `<p class="t-meta">${t('studio.all_good')}</p>` : ''}
+    </section>
+  </div>
   ${hfNotices()}
-  ${benchRow()}`;
+  ${on ? `<details class="studio-more" ${expanded ? 'open' : ''}><summary>${t('common.benchmark')} · ${t('studio.current_run_profile')}</summary>${benchRow()}</details>` : ''}`;
   };
   redrawKeepFocus(el(), paint);
   applyVars(el());
@@ -211,6 +254,12 @@ export function render() {
 }
 
 export const actions = {
+  'ws-recent'(b) {
+    const row = S.library.find(l => l.repo === b.dataset.repo && l.files.some(f => f.name === b.dataset.file));
+    if (!row) { toast(t('studio.unavailable'), 'info'); return; }
+    S.modelsFocus = row.id;
+    go('models/downloaded');
+  },
   async 'hf-dismiss'(b) { try { await api.hfDismiss(b.dataset.repo); S.settings = await api.settings(); notify('refresh'); } catch (e) { toast(e.message, 'error'); } },
   async 'ws-main'(btn) {
     const i = S.instance, cur = S.current;

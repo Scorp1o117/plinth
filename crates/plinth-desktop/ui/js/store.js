@@ -374,8 +374,14 @@ function adoptTask(task_id) {
 export function applyChat(p) {
   const c = S.chat;
   const last = c.messages[c.messages.length - 1];
-  if (!last) return;
-  if (p.error) { c.error = p.error; c.busy = false; notify('chat'); return; }
+  if (!last || last.role !== 'assistant' || p.id !== c.id || (last.requestId && (last.requestId !== p.id || last.done))) return;
+  if (p.error) { last.done = true; last.failed = true; c.error = p.error; c.busy = false; notify('chat'); return; }
+  // Counts on live events are chunks. Only final usage/timings are engine figures.
+  const stats = last.stats ||= {};
+  if ((p.thinking || p.delta) && stats.ttft_ms == null && Number.isFinite(p.elapsed_ms)) stats.ttft_ms = p.elapsed_ms;
+  for (const key of ['ttft_ms', 'total_tokens', 'completion_tokens', 'prompt_tokens', 'prefill_tps', 'decode_tps', 'tokens', 'tok_s', 'elapsed_ms', 'vram_mb']) {
+    if (Number.isFinite(p[key]) && p[key] >= 0) stats[key] = p[key];
+  }
   if (p.thinking) last.thinking = (last.thinking || '') + p.thinking;
   if (p.delta) last.content += p.delta;
   if (p.tok_s) c.stats = { tok_s: p.tok_s, vram_mb: p.vram_mb, tokens: p.tokens, elapsed_ms: p.elapsed_ms };

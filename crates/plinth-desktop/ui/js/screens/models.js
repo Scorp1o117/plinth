@@ -16,14 +16,22 @@ const M = { tab: 'rec', tier: null, query: '', list: [], picks: null, loading: f
 const TIERS = [[4, '4 GB'], [8, '8 GB'], [12, '12 GB'], [16, '16 GB'], [24, lz('models.24_gb_and_up')]];
 let started = false;
 
+let searchVersion = 0;
 async function load() {
+  const version = ++searchVersion;
   M.loading = true; M.error = null; draw();
   try {
-    if (M.query.trim()) { M.list = await api.search(M.query.trim(), 'trending'); M.picks = null; }
-    else if (M.tab === 'rec') { M.picks = await api.starters(M.tier); M.list = M.picks.picks.map((p) => ({ ...p.card, _role: p.role })); }
-    else { M.list = await api.search('', M.tab === 'dl' ? 'downloads' : 'trending'); M.picks = null; }
+    const query = M.query.trim();
+    const recommended = !query && M.tab === 'rec';
+    const result = recommended ? await api.starters(M.tier) : await api.search(query, !query && M.tab === 'dl' ? 'downloads' : 'trending');
+    if (version !== searchVersion) return;
+    M.picks = recommended ? result : null;
+    M.list = recommended ? result.picks.map((p) => ({ ...p.card, _role: p.role })) : result;
     M.list.forEach((c) => S.cards.set(c.repo, c));
-  } catch (e) { M.error = { what: t('models.no_results'), why: e.message, next: [{ label: t('models.see_recommendations'), action: 'models-reset' }] }; M.list = []; }
+  } catch (e) {
+    if (version !== searchVersion) return;
+    M.error = { what: t('models.no_results'), why: e.message, next: [{ label: t('models.see_recommendations'), action: 'models-reset' }] }; M.list = [];
+  }
   M.loading = false; draw();
 }
 
@@ -266,6 +274,14 @@ function wireMtp() {
     drawDetail();
   });
 }
+export function searchFromLibrary(query) {
+  M.query = query.trim();
+  M.tab = 'rec';
+  M.list = [];
+  if (M.loading) { searchVersion++; M.loading = false; }
+  go('models/find');
+}
+
 export function render() { started = true; wireMtp(); ensureModels(); if (!M.list.length && !M.loading) load(); else draw(); }
 export function update(what) {
   // The library is read in the background (issue #137): when it lands, the pack line, the vision state and the per-file

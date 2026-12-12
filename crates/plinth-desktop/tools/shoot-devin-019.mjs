@@ -175,7 +175,7 @@ try {
         if (state === 'selected') {
           await page.click('#ws-params');
           await page.waitForFunction(() => location.hash === '#/prepare/config');
-          await page.waitForSelector('[data-view=tuning]:not([hidden]) #h-tuning');
+          await page.waitForSelector('[data-view=tuning]:not([hidden]) #h-tuning, [data-view=params]:not([hidden]) #h-params');
           await page.evaluate(() => { location.hash = '#/workspace'; });
           await page.waitForSelector('[data-view=workspace]:not([hidden]) #ws-params');
           console.log('PASS launch parameters', tag);
@@ -186,6 +186,25 @@ try {
           await page.keyboard.press('Enter');
           await page.waitForFunction(r => location.hash === '#/' + r, route);
           await page.waitForTimeout(350);
+          if (route === 'chat') {
+            await page.evaluate(async (en) => {
+              const { S, notify } = await import('/js/store.js');
+              const user = content => ({ role: 'user', content });
+              const answer = (content, stats) => ({ role: 'assistant', content, stats, done: true });
+              S.chat.messages = [
+                user(en ? 'What is local inference?' : '用一句话解释什么是本地推理。'),
+                answer(en ? 'Your computer runs the model and generates the reply locally.' : '本地推理就是在自己的电脑上运行模型，让输入和回答都留在本机。',
+                  { ttft_ms: 512.087, total_tokens: 188, completion_tokens: 122, prefill_tps: 29.64, decode_tps: 35.2 }),
+                user(en ? 'How do I get started?' : '那我该如何开始？'),
+                answer(en ? 'Choose a model in Studio, start it and send a message here.' : '在工作台选一个模型，启动后就能在这里试着问一句。',
+                  { ttft_ms: 493.344, total_tokens: 394, completion_tokens: 92, prefill_tps: 31.98, decode_tps: 32.4 }),
+              ];
+              notify('refresh');
+            }, process.argv.includes('--dark'));
+            await page.waitForSelector('.reply-stats');
+            problems += await audit(`chat-${tag}`);
+            await page.screenshot({ path: path.join(out, `chat-${tag}.png`) });
+          }
           console.log('PASS keyboard', tag, state, route);
         }
       }
@@ -197,6 +216,13 @@ try {
     await page.waitForTimeout(200);
     problems += await audit(`models-${tag}`);
     await page.screenshot({ path: path.join(out, `models-${tag}-zh.png`) });
+    await page.fill('#library-query', 'Qwen');
+    await page.press('#library-query', 'Enter');
+    await page.waitForFunction(() => location.hash === '#/models/find' && document.querySelector('#q')?.value === 'Qwen');
+    console.log('PASS library search', tag);
+    await page.evaluate(() => { location.hash = '#/models/downloaded'; });
+    await page.waitForSelector('#library-query');
+
 
     // 2. Downloads, 进行中: one real run's phase, bytes, speed and its own actions.
     await seed({ run: true, records: false, view: 'downloads' });

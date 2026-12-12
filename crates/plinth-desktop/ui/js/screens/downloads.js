@@ -188,6 +188,9 @@ export function render() {
       <p class="t-meta">${t('downloads.intro')}${hint('mirror', '?')}</p>
     </div>
   </div>
+  <div class="download-facts" aria-label="${ta('downloads.facts_label')}">
+    ${[['refresh', 'recover'], ['clock', 'recent'], ['resume', 'resume']].map(([icon, name]) => `<div class="download-fact">${ico(icon)}<div><strong>${t('downloads.fact_' + name + '_title')}</strong><span>${t('downloads.fact_' + name)}</span></div></div>`).join('')}
+  </div>
   ${dup ? `<div class="duplicate-note" id="dl-dup-note" role="status">${ico('info')}<span>${th('downloads.duplicate_note', { name: raw(esc(dup.name || '')) })}</span><button class="btn btn-ghost sm" data-action="dl-dup-close">${t('downloads.duplicate_dismiss')}</button></div>` : ''}
   <section class="download-section" aria-labelledby="h-download-active">
     <div class="download-section-head">
