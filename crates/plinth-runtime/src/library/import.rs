@@ -368,6 +368,18 @@ impl Library {
         let task_id = format!("import:{}", target.id);
         let total_bytes: u64 = manifest.files.iter().map(|f| f.size).sum();
         let mut done_bytes = 0u64;
+        // A failed refresh must not shadow the previous sidecar with a partial set of links.
+        // Only model links created by this attempt belong to the guard, never source files or blobs.
+        #[derive(Default)]
+        struct PendingLinks(Vec<PathBuf>);
+        impl Drop for PendingLinks {
+            fn drop(&mut self) {
+                for link in &self.0 {
+                    let _ = fs::remove_file(link);
+                }
+            }
+        }
+        let mut pending = PendingLinks::default();
         let mut files = Vec::with_capacity(manifest.files.len());
         for (i, f) in manifest.files.iter().enumerate() {
             let abs = target.dir.join(f.path.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -375,7 +387,10 @@ impl Library {
             // The link the earlier import made, or one made again now; a file on another volume stays where the person
             // keeps it, and one the earlier import only referenced is imported (linked) when its folder has moved to the
             // library's own disk since.
-            let (placement, note) = refresh_placement(cas, target, &abs, &dest, f)?;
+            let (placement, note) = refresh_placement(&self.root, cas, target, &abs, &dest, f)?;
+            if placement == ImportPlacement::Hardlinked {
+                pending.0.push(dest.clone());
+            }
             done_bytes += f.size;
             sink.emit(&TaskProgress {
                 task_id: task_id.clone(),
@@ -403,6 +418,7 @@ impl Library {
             });
         }
         write_sidecar(model_dir, target, &files)?;
+        pending.0.clear();
         forget_folder(&self.root, model_dir);
         sink.emit(&TaskProgress {
             task_id,
@@ -437,32 +453,31 @@ impl Library {
 /// manifest records, which the comparison proved the picked file holds), a link made now, or the file left where the
 /// person keeps it on another volume. A file the earlier import only referenced has no blob in the store; it is imported
 /// now, which links it once its folder is on the library's own disk.
-fn refresh_placement(cas: &mut Cas, target: &ImportTarget, abs: &Path, dest: &Path, f: &ManifestFile) -> Result<(ImportPlacement, Option<Coded>)> {
-    if let Ok(m) = fs::metadata(dest) {
+fn refresh_placement(root: &Path, cas: &mut Cas, target: &ImportTarget, abs: &Path, dest: &Path, f: &ManifestFile) -> Result<(ImportPlacement, Option<Coded>)> {
+    if let Ok(m) = fs::symlink_metadata(dest) {
         if m.is_file() && m.len() == f.size {
-            return Ok((ImportPlacement::AlreadyInStore, None));
+            let digest = match digests::recorded(root, dest) {
+                Some(hash) => hash,
+                None => sha256_file(dest)?.0,
+            };
+            if digest == f.sha256 {
+                return Ok((ImportPlacement::AlreadyInStore, None));
+            }
         }
-        // A file of another size under the manifest's path is not the model this manifest records: it is replaced by the
-        // link the record names (the folder is Plinth's own, never the person's).
-        fs::remove_file(dest).at(dest)?;
+        return Err(CoreError::DestinationExists { path: dest.into() }.into());
     }
-    match cas.materialize(&f.sha256, dest, CopyPolicy::forbid()) {
+    let materialized = match cas.materialize(&f.sha256, dest, CopyPolicy::forbid()) {
+        Err(CoreError::BlobMissing { .. }) => {
+            // Import only creates the store blob. The desktop resolves the model path, never the blob.
+            let opts = ImportOptions { copy: CopyPolicy::forbid(), expect_sha256: Some(f.sha256.clone()), manifest: Some(target.id.clone()) };
+            cas.import(abs, &opts).and_then(|_| cas.materialize(&f.sha256, dest, CopyPolicy::forbid()))
+        }
+        result => result,
+    };
+    match materialized {
         Ok(o) if o.placement == Placement::AlreadyPresent => Ok((ImportPlacement::AlreadyInStore, None)),
         Ok(_) => Ok((ImportPlacement::Hardlinked, None)),
         Err(CoreError::LinkFailed { reason, .. }) => Ok((ImportPlacement::ReferencedInPlace, Some(Coded::new(Code::ImportNoHardlink).with("reason", reason)))),
-        // No blob of it in the store: the earlier import kept the file where it is (another volume). Import it, which
-        // links it when the folder is on the library's disk and references it in place otherwise.
-        Err(CoreError::BlobMissing { .. }) => {
-            let opts = ImportOptions { copy: CopyPolicy::forbid(), expect_sha256: Some(f.sha256.clone()), manifest: Some(target.id.clone()) };
-            match cas.import(abs, &opts) {
-                Ok(o) if o.placement == Placement::AlreadyPresent => Ok((ImportPlacement::AlreadyInStore, None)),
-                Ok(_) => Ok((ImportPlacement::Hardlinked, None)),
-                Err(CoreError::LinkFailed { reason, .. }) => {
-                    Ok((ImportPlacement::ReferencedInPlace, Some(Coded::new(Code::ImportNoHardlink).with("reason", reason))))
-                }
-                Err(e) => Err(e.into()),
-            }
-        }
         Err(e) => Err(e.into()),
     }
 }
@@ -486,8 +501,30 @@ fn write_sidecar(model_dir: &Path, target: &ImportTarget, files: &[ImportedFile]
             })
             .collect(),
     };
+    // Check the complete set immediately before replacing the old references. Use the same
+    // directory walk as desktop lookup, without letting the old sidecar mask a missing link.
+    let local: BTreeMap<_, _> = super::walk_folder_files(model_dir).0.into_iter().map(|f| (f.path, f.absolute)).collect();
+    for f in files {
+        let path = if f.placement == ImportPlacement::ReferencedInPlace {
+            if local.contains_key(&f.path) {
+                return Err(CoreError::DestinationExists { path: model_dir.join(&f.path) }.into());
+            }
+            target.dir.join(&f.path)
+        } else {
+            local.get(&f.path).cloned().ok_or_else(|| Error::io(model_dir.join(&f.path), std::io::ErrorKind::NotFound.into()))?
+        };
+        let file = fs::File::open(&path).at(&path)?;
+        let meta = file.metadata().at(&path)?;
+        if !meta.is_file() || meta.len() != f.size {
+            return Err(Error::io(path, std::io::ErrorKind::InvalidData.into()));
+        }
+    }
     let data = serde_json::to_vec_pretty(&sidecar).map_err(|source| Error::Json { path: sidecar_path.clone(), source })?;
-    fs::write(&sidecar_path, data).at(&sidecar_path)
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(model_dir).at(model_dir)?;
+    tmp.write_all(&data).at(&sidecar_path)?;
+    tmp.persist(&sidecar_path).map_err(|e| Error::io(&sidecar_path, e.error))?;
+    Ok(())
 }
 
 fn now_unix() -> u64 {
@@ -1557,5 +1594,82 @@ mod cross_volume_tests {
         let side: ImportSidecar = serde_json::from_slice(&fs::read(again.model_dir.join(IMPORT_SIDECAR)).unwrap()).unwrap();
         assert_eq!(side.referenced.len(), 1);
         assert_eq!(side.source_folder, strip_verbatim(fs::canonicalize(&src).unwrap()));
+    }
+
+    #[test]
+    fn refresh_materializes_missing_blobs_before_dropping_references() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("lib")).unwrap();
+        let src = d.path().join("old/Keep");
+        let moved = d.path().join("new/Keep");
+        let name = "keep-Q4_K_M.gguf";
+        write(&src.join(name), b"weights");
+        let sink = crate::progress::NullSink;
+        let cas = Cas::open_with_linker(lib.store_dir(), Box::new(NoLinks)).unwrap();
+        let first = lib.import_folder_with(cas, &src, &sink).unwrap();
+        assert_eq!(first.bytes_referenced, 7);
+        write(&moved.join(name), b"weights");
+        for _ in 0..2 {
+            let rep = lib.import_folder(&moved, &sink).unwrap();
+            let dest = rep.model_dir.join(name);
+            assert!(rep.refreshed);
+            assert_eq!(rep.bytes_linked, 7);
+            assert!(import_sidecar(&rep.model_dir).unwrap().referenced.is_empty());
+            assert_eq!(fs::read(&dest).unwrap(), b"weights");
+            assert!(same_file::is_same_file(&dest, moved.join(name)).unwrap());
+            assert!(folder_files(&rep.model_dir).iter().any(|f| f.path == name && f.absolute == dest));
+        }
+    }
+
+    #[test]
+    fn refresh_checks_every_shard_before_committing_and_retries_partial_links() {
+        const FIRST: &str = "m-00001-of-00002.gguf";
+        const LAST: &str = "m-00002-of-00002.gguf";
+        struct FailLast { silent: bool }
+        impl plinth_core::cas::Linker for FailLast {
+            fn hard_link(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+                if to.ends_with(LAST) {
+                    // A missing target even after apparent success must abort the sidecar update.
+                    if self.silent { return Ok(()); }
+                    return Err(std::io::ErrorKind::CrossesDevices.into());
+                }
+                fs::hard_link(from, to)
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("lib")).unwrap();
+        let src = d.path().join("old/Keep");
+        let moved = d.path().join("new/Keep");
+        for dir in [&src, &moved] {
+            write(&dir.join(FIRST), b"first");
+            write(&dir.join(LAST), b"last");
+        }
+        let sink = crate::progress::NullSink;
+        let cas = Cas::open_with_linker(lib.store_dir(), Box::new(NoLinks)).unwrap();
+        let first = lib.import_folder_with(cas, &src, &sink).unwrap();
+        let side = first.model_dir.join(IMPORT_SIDECAR);
+        let before = fs::read(&side).unwrap();
+        let cas = Cas::open_with_linker(lib.store_dir(), Box::new(FailLast { silent: true })).unwrap();
+        assert!(lib.import_folder_with(cas, &moved, &sink).is_err());
+        assert_eq!(fs::read(&side).unwrap(), before);
+        assert!(!first.model_dir.join(FIRST).exists());
+        let resolved = folder_files(&first.model_dir);
+        for name in [FIRST, LAST] {
+            assert!(resolved.iter().any(|f| f.path == name && f.absolute == src.join(name)));
+        }
+        let cas = Cas::open_with_linker(lib.store_dir(), Box::new(FailLast { silent: false })).unwrap();
+        let mixed = lib.import_folder_with(cas, &moved, &sink).unwrap();
+        assert_eq!((mixed.bytes_linked, mixed.bytes_referenced), (5, 4));
+        assert!(mixed.files.iter().any(|f| f.path == LAST && f.note.is_some()));
+        let refs = import_sidecar(&mixed.model_dir).unwrap().referenced;
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].path, LAST);
+        assert_eq!(fs::read(&refs[0].absolute).unwrap(), b"last");
+        let retry = lib.import_folder(&moved, &sink).unwrap();
+        assert_eq!(retry.bytes_linked, 9);
+        assert!(import_sidecar(&retry.model_dir).unwrap().referenced.is_empty());
+        for name in [FIRST, LAST] {
+            assert_eq!(fs::read(retry.model_dir.join(name)).unwrap(), fs::read(src.join(name)).unwrap());
+        }
     }
 }

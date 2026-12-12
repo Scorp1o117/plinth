@@ -19,7 +19,7 @@ const catalogs = Object.fromEntries(['en', 'zh-CN'].map((lang) => [
 ]));
 i18n.setCatalogs(catalogs);
 const scan = { candidates: [{ id: 'local/model', bytes: 70e9 }] };
-const report = (linked, referenced) => ({ bytes_linked: linked, bytes_referenced: referenced });
+const report = (linked, referenced) => ({ bytes_total: linked + referenced, bytes_linked: linked, bytes_referenced: referenced, source_independent: !referenced });
 const receipt = (...imported) => ({ ...scan, added: true, imported });
 
 test('bilingual scan discloses 0 B extra model data even if volume detection is inconclusive', () => {
@@ -65,5 +65,25 @@ test('older/mock or partial results never claim the original folder can be moved
     const html = importStorageHtml(input);
     assert.match(html, /File placement was not reported/);
     assert.doesNotMatch(html, /does not need the original folder/);
+  }
+});
+
+test('both languages require explicit verification for every selected model and zero-byte companion', () => {
+  for (const lang of Object.keys(catalogs)) {
+    i18n.setLanguage(lang);
+    const ok = { ...report(42, 0), id: 'local/model' };
+    const independent = catalogs[lang]['models.import_storage_independent'];
+    assert.ok(importStorageHtml(receipt(ok)).includes(independent));
+    for (const input of [
+      receipt({ ...ok, source_independent: undefined }),
+      receipt({ ...ok, source_independent: false }),
+      receipt({ ...ok, bytes_total: 43 }),
+      { ...receipt(ok), selected: [ok.id, 'local/missing'] },
+      { ...receipt(ok), error: 'read failed' },
+    ]) {
+      const html = importStorageHtml(input);
+      assert.ok(html.includes(catalogs[lang]['models.import_storage_unknown']));
+      assert.ok(!html.includes(independent));
+    }
   }
 });

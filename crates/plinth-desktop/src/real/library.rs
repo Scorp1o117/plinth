@@ -236,7 +236,20 @@ pub fn find_model_path(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
             continue;
         }
         // A file the import referenced in place (another volume) is not in the folder: its absolute path is the model.
-        let files = folder_files(&rev_dir);
+        let mut files = folder_files(&rev_dir);
+        // A split GGUF opens later shards beside the first. If one is still referenced,
+        // use the complete original set instead of handing the engine an isolated first link.
+        for i in 0..files.len() {
+            let f = &files[i];
+            if f.absolute.starts_with(&rev_dir) { continue; }
+            let Some(shard) = plinth_core::shard::parse_shard_name(&f.path) else { continue };
+            let first = format!("{}-00001-of-{:05}.gguf", shard.base, shard.total);
+            let Some(index) = files.iter().position(|p| p.path == first && p.absolute.starts_with(&rev_dir)) else { continue };
+            let original = f.absolute.with_file_name(Path::new(&first).file_name()?);
+            if std::fs::File::open(&original).and_then(|file| file.metadata()).is_ok_and(|m| m.is_file() && m.len() == files[index].size) {
+                files[index].absolute = original;
+            }
+        }
         let pinned = rev_dir.file_name().and_then(|name| name.to_str()).is_some_and(plinth_hub::probe::is_commit);
         let candidates: Vec<&FolderFile> = files.iter().filter(|f| {
             // A commit-tagged GGUF is available only through the exact resolver, including when the file name is omitted.
@@ -501,6 +514,7 @@ pub async fn import_folder(
             "id": r.manifest_id, "repo": r.manifest_id, "source": r.source, "path": r.model_dir, "files": r.files.len(),
             "bytes_total": r.bytes_total, "bytes_linked": r.bytes_linked, "bytes_referenced": r.bytes_referenced,
             "refreshed": r.refreshed,
+            "source_independent": !r.files.is_empty() && r.files.iter().all(|f| f.materialized.is_some()),
         }))
         .collect::<Vec<_>>());
     result["linked_gb"] = json!(gb(linked));
@@ -750,6 +764,46 @@ mod tests {
             rep.files
         );
         (library, src)
+    }
+
+    #[test]
+    fn refresh_lookup_finds_the_model_and_companion_without_the_source() {
+        let d = tempfile::tempdir().unwrap();
+        let (library, src) = cross_volume_import(d.path());
+        let lib = Library::open(&library).unwrap();
+        let rep = lib.import_folder(&src, &plinth_runtime::progress::NullSink).unwrap();
+        std::fs::rename(&src, d.path().join("away")).unwrap();
+        let name = "Qwen3-0.6B-Q4_K_M.gguf";
+        for file in ["", name] {
+            let found = find_model_path(&library, &rep.manifest_id, file).unwrap();
+            assert_eq!(found, rep.model_dir.join(name));
+            assert_eq!(std::fs::read(found).unwrap(), vec![7u8; 4096]);
+        }
+        assert_eq!(std::fs::read(rep.model_dir.join("tokenizer.json")).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn refresh_lookup_keeps_mixed_shards_together_until_retry() {
+        const FIRST: &str = "m-00001-of-00002.gguf";
+        const LAST: &str = "m-00002-of-00002.gguf";
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Split");
+        write(&src.join(FIRST), b"first");
+        write(&src.join(LAST), b"last");
+        let root = d.path().join("lib");
+        let lib = Library::open(&root).unwrap();
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let sink = plinth_runtime::progress::NullSink;
+        let rep = lib.import_folder_with(cas, &src, &sink).unwrap();
+        std::fs::hard_link(src.join(FIRST), rep.model_dir.join(FIRST)).unwrap();
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let mixed = lib.import_folder_with(cas, &src, &sink).unwrap();
+        assert_eq!(mixed.bytes_referenced, 4);
+        let path = find_model_path(&root, &rep.manifest_id, FIRST).unwrap();
+        assert_eq!(path, src.join(FIRST));
+        assert_eq!(std::fs::read(path.with_file_name(LAST)).unwrap(), b"last");
+        lib.import_folder(&src, &sink).unwrap();
+        assert_eq!(find_model_path(&root, &rep.manifest_id, FIRST).unwrap(), rep.model_dir.join(FIRST));
     }
 
     /// The smallest GGUF header Plinth reads: the signature, version 3, no tensors, and the architecture it is of.

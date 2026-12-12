@@ -7,6 +7,7 @@ const size = (bytes) => bytes < 1e6 ? `${bytes} B` : fmtBytes(bytes);
 
 export function importStorageHtml(result) {
   if (!result?.candidates?.length) return '';
+  if (result.error) return line(t('models.import_storage_unknown'));
   const rows = [line(t(result.added ? 'models.import_storage_no_copy' : 'models.import_storage_expected'), true)];
   if (!result.added) {
     rows.push(line(t('models.import_storage_preview')));
@@ -14,14 +15,19 @@ export function importStorageHtml(result) {
     const reports = result.imported;
     // Mock and older responses may not carry per-model placement. Do not present a
     // missing result as zero bytes referenced, or infer it from the scan.
-    if (reports?.length && reports.every((r) => [r.bytes_linked, r.bytes_referenced].every((n) => Number.isSafeInteger(n) && n >= 0))) {
+    if (Array.isArray(reports) && reports.length && reports.every((r) => r &&
+        [r.bytes_total, r.bytes_linked, r.bytes_referenced].every((n) => Number.isSafeInteger(n) && n >= 0) &&
+        r.bytes_total === r.bytes_linked + r.bytes_referenced)) {
       const linked = reports.reduce((sum, r) => sum + r.bytes_linked, 0);
       const referenced = reports.reduce((sum, r) => sum + r.bytes_referenced, 0);
       if (linked) rows.push(line(t('models.import_storage_linked', { size: size(linked) })));
       if (referenced) {
         rows.push(line(t('models.import_storage_referenced', { size: size(referenced) })));
-      } else if (linked) {
+      } else if (linked && reports.every((r) => r.source_independent === true) &&
+          (!result.selected?.length || result.selected.every((id) => reports.some((r) => r.id === id)))) {
         rows.push(line(t('models.import_storage_independent')));
+      } else {
+        rows.push(line(t('models.import_storage_unknown')));
       }
     } else {
       rows.push(line(t('models.import_storage_unknown')));
