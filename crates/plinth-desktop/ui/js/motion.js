@@ -70,7 +70,7 @@ export function flip(root, selector, keyAttr, mutate) {
   const enter = curve('--motion-ease-enter'), move = curve('--motion-ease-move'), dur = ms('--motion-base');
   for (const el of root.querySelectorAll(selector)) {
     const k = el.getAttribute(keyAttr);
-    if (!k) continue;
+    if (!k || !el.animate) continue;
     const b = before.get(k), a = el.getBoundingClientRect();
     if (!b) {
       el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: ms('--motion-short'), easing: enter });
@@ -88,18 +88,43 @@ export function flip(root, selector, keyAttr, mutate) {
 }
 
 /* ---------- screens ---------- */
-let viewAnim = null;
-/** The incoming view enters from the side of travel (rail order). One axis: a slide that also moves vertically would
- *  read as a straight diagonal, so the window itself only slides sideways. */
-export function slideView(el, dir) {
-  if (!el) return;
-  viewAnim?.cancel(); viewAnim = null;
-  if (!dir || reduceMotion()) return;
-  const x = (dir > 0 ? 1 : -1) * px('--motion-shift-lg');
+// Only the scrollport participates. The live rail remains clickable, and no copies of inputs,
+// ids or dialogs are inserted into the DOM. Older WebViews use the same atomic commit and slide.
+let transition;
+export function swapView(first, commit) {
+  transition?.skipTransition();
+  if (first || reduceMotion() || !document.startViewTransition || document.hidden) return commit();
+  const root = document.documentElement;
+  root.classList.add('panel-transition');
+  let next;
+  try { next = document.startViewTransition(commit); }
+  catch { root.classList.remove('panel-transition'); return commit(); }
+  transition = next;
+  next.ready.catch(() => {}); // a newer navigation may skip the capture
+  const clear = () => {
+    if (transition !== next) return;
+    transition = null;
+    root.classList.remove('panel-transition');
+  };
+  next.finished.then(clear, clear);
+  return next.updateCallbackDone;
+}
+
+let viewAnim;
+export function slideView(el, dir, tab = false) {
+  const prior = viewAnim?.effect?.target;
+  const moving = prior && viewAnim.playState === 'running';
+  const start = moving ? getComputedStyle(prior).transform : 'none';
+  viewAnim?.cancel();
+  viewAnim = null;
+  if (!el?.animate || (!dir && !tab) || reduceMotion()) return;
+  const x = dir * px('--motion-shift-lg');
+  const y = tab ? px('--motion-shift-sm') : 0;
+  const offset = tab ? `translate3d(0, ${y}px, 0)` : `translate3d(${x}px, 0, 0)`;
   viewAnim = el.animate([
-    { opacity: 0, transform: `translate3d(${x}px, 0, 0)` },
-    { opacity: 1, transform: 'none' },
-  ], { duration: ms('--motion-base'), easing: curve('--motion-ease-enter'), ...WAAPI });
+    { transform: start !== 'none' ? start : offset },
+    { transform: 'none' },
+  ], { duration: ms(tab ? '--motion-short' : '--motion-base'), easing: curve('--motion-ease-standard') });
 }
 
 /* ---------- the rail ---------- */
@@ -146,9 +171,13 @@ function syncSeg(seg) {
   const full = seg.clientWidth;
   const key = input.value || input.id || '';
   // The key is what the seg last drew. Only a different one is a selection the pill should glide to.
+  const transform = `translate3d(${lb.left - box.left}px, ${lb.top - box.top}px, 0) scale(${lb.width / full}, ${lb.height / Math.max(1, seg.clientHeight)})`;
+  // A concurrent stream or a second sync must not finish an in-flight glide.
+  if (!fresh && seg.dataset.segOn === key && pill.dataset.on === 'true' && pill.dataset.placement === transform && pill.style.width === `${full}px`) return;
+  pill.dataset.placement = transform;
   const travel = !fresh && seg.dataset.segOn != null && seg.dataset.segOn !== key;
   pill.style.width = `${full}px`;
-  pill.style.transform = `translate3d(${lb.left - box.left}px, ${lb.top - box.top}px, 0) scale(${lb.width / full}, ${lb.height / Math.max(1, seg.clientHeight)})`;
+  pill.style.transform = transform;
   if (travel) pill.dataset.on = 'true';
   else {
     // No travel: commit the position and the presence with transitions off, so nothing fades or slides in.
@@ -173,12 +202,50 @@ const queueSegs = () => {
 if (typeof MutationObserver === 'function') {
   new MutationObserver((list) => {
     for (const m of list) {
-      for (const n of m.addedNodes) if (n.nodeType === 1 && !n.classList?.contains('seg-pill')) { queueSegs(); return; }
+      for (const n of m.addedNodes) {
+        if (n.nodeType !== 1 || n.matches('.seg-pill')) continue;
+        if (n.closest('.seg') || n.querySelector('.seg')) { queueSegs(); return; }
+      }
     }
   }).observe(document.documentElement, { childList: true, subtree: true });
 }
 window.addEventListener('resize', queueSegs, { passive: true });
 document.addEventListener('change', (e) => { if (e.target.closest?.('.seg')) queueSegs(); }, true);
+
+// Settings saves can replace the whole form before the first frame of a switch or pill glide.
+// Hand the old visual position to the replacement without changing its value or dispatching input.
+export function followControl(input, save) {
+  const panel = input.closest('[data-view]');
+  const seg = input.closest('.seg');
+  const track = input.closest('.switch')?.querySelector('.track');
+  const old = seg?.querySelector('.seg-pill') || track;
+  if (!panel || !old || (!input.name && !input.dataset.s && !input.id)) return save();
+  const focused = document.activeElement === input;
+  const start = getComputedStyle(old, track ? '::after' : null).transform;
+  const then = performance.now();
+  return Promise.resolve(save()).then(() => {
+    if (input.isConnected || panel.hidden) return;
+    const next = [...panel.querySelectorAll('.seg input, .switch input')].find(n =>
+      input.id ? n.id === input.id : input.name ? n.name === input.name && n.value === input.value : n.dataset.s === input.dataset.s);
+    if (!next || next.checked !== input.checked) return;
+    if (focused && document.activeElement === document.body) next.focus({ preventScroll: true });
+    if (reduceMotion()) return;
+    const duration = ms('--motion-base') - (performance.now() - then);
+    if (duration <= 0) return;
+    const group = next.closest('.seg');
+    if (group) syncSeg(group);
+    const part = group?.querySelector('.seg-pill') || next.closest('.switch')?.querySelector('.track');
+    if (!part?.animate) return;
+    const end = getComputedStyle(part, track ? '::after' : null).transform;
+    if (start === end) return;
+    const options = { duration, easing: curve('--motion-ease-standard') };
+    if (track) {
+      if (!window.KeyframeEffect || !('pseudoElement' in KeyframeEffect.prototype)) return;
+      options.pseudoElement = '::after';
+    }
+    part.animate([{ transform: start }, { transform: end }], options);
+  });
+}
 
 /* ---------- dialogs ---------- */
 const closing = new WeakMap();
@@ -202,7 +269,7 @@ const moving = (el) => el.getBoundingClientRect().height > window.innerHeight * 
 export function closeDlg(el, value) {
   if (!el || !el.open) { if (el?.close) el.close(value); restoreDialogFocus(el); return; }
   cancelClose(el);
-  if (reduceMotion()) { el.close(value); restoreDialogFocus(el); return; }
+  if (reduceMotion() || !el.animate) { el.close(value); restoreDialogFocus(el); return; }
   // the exit continues from wherever the dialog is right now (it may still be arriving)
   const cs = getComputedStyle(el);
   const move = moving(el) ? `translateY(${px('--motion-shift-lg')}px)` : `scale(${num('--motion-scale-in')}) translateY(${px('--motion-shift-sm')}px)`;
@@ -265,9 +332,9 @@ export function tweenText(el, next) {
   next = String(next);
   if (el.dataset.mv === next) return;
   el.dataset.mv = next;
-  if (el.textContent === next) return;
   const run = tweens.get(el);
   if (run) { cancelAnimationFrame(run); tweens.delete(el); }
+  if (el.textContent === next) return;
   const a = parts(el.textContent), b = parts(next);
   if (reduceMotion() || !a || !b || a.pre !== b.pre || a.post !== b.post) { el.textContent = next; return; }
   const from = a.v, dur = ms('--motion-slow');
@@ -289,13 +356,14 @@ export function tweenText(el, next) {
 /* ---------- swaps ---------- */
 /** A surface whose content was replaced: it lands (opacity only — a chart is read, so it does not travel). */
 export function fadeIn(el) {
-  if (!el || reduceMotion()) return;
-  el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: ms('--motion-fast'), easing: curve('--motion-ease-enter'), ...WAAPI });
+  if (!el?.animate || reduceMotion() || el.dataset.chartShown) return;
+  el.dataset.chartShown = 'true';
+  el.animate([{ opacity: num('--motion-hover-opacity') }, { opacity: 1 }], { duration: ms('--motion-fast'), easing: curve('--motion-ease-enter'), ...WAAPI });
 }
 
 /** A value or a badge the app replaced: it lands instead of blinking into place. */
 export function swapIn(el, from = null) {
-  if (!el || reduceMotion()) return;
+  if (!el?.animate || reduceMotion()) return;
   const y = from === 'above' ? -px('--motion-shift-xs') : px('--motion-shift-xs');
   el.animate([
     { opacity: 0, transform: `translateY(${y}px)` },

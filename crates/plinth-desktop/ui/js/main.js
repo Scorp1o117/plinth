@@ -1,6 +1,6 @@
 // Shell: routing, top bar, global actions. Screens live in js/screens/*.js.
 import { $, $$, esc, ico, toast, later, openDlg, closeDlg, copyButton, go, bad, autoPlainBadges, applyVars, fmtTps } from './util.js';
-import { slideView, glideRail, reduceMotion, syncSegs } from './motion.js';
+import { followControl, swapView, slideView, glideRail, reduceMotion, syncSegs } from './motion.js';
 import { S, init, refresh, subscribe, running } from './store.js';
 import { inTauri, api } from './api.js';
 import { TERMS } from './glossary.js';
@@ -54,29 +54,59 @@ export function setTheme(mode, silent = true) {
 }
 
 /* ---------- router ---------- */
+let navigation = 0;
+const pending = new Map();
+async function stagePanel(name, target, address) {
+  // Re-entering the same editor while its probe runs must join the probe. A second render
+  // can legitimately return without drawing anything until the first request completes.
+  const task = pending.get(name);
+  if (task?.address === address) return task.ready;
+  const previous = target.firstElementChild;
+  const ready = SCREENS[name].render();
+  // Prepare can synchronously draw a usable progress page while the plan is being read.
+  if (name === 'prepare' && target.firstElementChild && target.firstElementChild !== previous) return;
+  pending.set(name, { address, ready });
+  try { await ready; }
+  finally { if (pending.get(name)?.ready === ready) pending.delete(name); }
+}
+
 async function route(first) {
+  const ticket = ++navigation;
   let r = parse(location.hash);
   // An address from before the merge (#/tuning, #/assets, #/logs, #/feedback): show the new address instead of adding a history entry.
   if (r.moved) history.replaceState(null, '', hashOf(r));
   // Before download there is no library id for a launch file. Keep the selection's preset editor reachable.
   const name = r.view === 'prepare' && r.tab === 'config' && S.current?.file && !params.currentId() ? 'tuning' : r.panel;
-  if (name === 'params' || name === 'tuning') {
-    const other = name === 'params' ? 'tuning' : 'params';
-    $(`[data-view="${other}"]`).replaceChildren();
-  }
+  const address = location.hash;
+  const valid = () => ticket === navigation && address === location.hash;
+  const target = $(`[data-view="${name}"]`);
   const sameView = currentView === r.view;
   const from = RAIL.findIndex((x) => x.id === currentView), to = RAIL.findIndex((x) => x.id === r.view);
-  current = name; currentView = r.view;
-  $$('[data-view]').forEach((s) => { s.hidden = s.dataset.view !== name; });
   $$('[data-nav]').forEach((a) => { if (a.dataset.nav === r.view) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
-  // The window travels from the side of the rail the new view sits on; a tab inside the same view does not travel.
-  slideView($(`[data-view="${name}"]`), from < 0 || to < 0 || from === to ? 0 : to > from ? 1 : -1);
   glideRail(!first);
-  $('#main').scrollTop = 0;
-  document.title = `${TITLES[r.view]} · Plinth`;
-  await SCREENS[name].render();
-  if (current !== name) return; // another route() took over while this panel was loading
-  syncSegs($(`[data-view="${name}"]`));
+
+  // These panels can wait for IPC before writing a single node. Keep the previous panel live,
+  // including its scroll and store subscription, until then. Never hold a browser snapshot across IPC.
+  const staged = ['feedback', 'params', 'tuning', 'prepare'].includes(name);
+  if (staged) await stagePanel(name, target, address);
+  if (!valid()) return;
+  await swapView(first, () => {
+    if (!valid()) return;
+    if (name === 'params' || name === 'tuning') {
+      const other = name === 'params' ? 'tuning' : 'params';
+      $(`[data-view="${other}"]`).replaceChildren();
+    }
+    current = name; currentView = r.view;
+    $$('[data-view]').forEach((s) => { s.hidden = s !== target; });
+    $('#main').removeAttribute('aria-busy');
+    $('#main').scrollTop = 0;
+    document.title = `${TITLES[r.view]} · Plinth`;
+    // Synchronous panels measure live layout (notably the chat scroll position).
+    if (!staged) SCREENS[name].render();
+    syncSegs(target);
+    slideView(target, from < 0 || to < 0 ? 0 : Math.sign(to - from), !first && sameView);
+  });
+  if (!valid()) return;
   onboarding.routed();
   // Moving to another tab of the same view keeps focus on the tab strip; moving to another view puts it on the page title.
   if (!first) {
@@ -135,7 +165,7 @@ function renderDownloadEntry() {
   const count = $('#download-count'), meter = $('#download-meter');
   if (count) {
     count.hidden = v.count === 0;
-    count.textContent = String(v.count);
+    if (count.textContent !== String(v.count)) count.textContent = String(v.count);
   }
   if (meter) {
     meter.hidden = v.pct == null;
@@ -165,6 +195,7 @@ function renderUpdateBadge() {
   btn.hidden = !v.visible;
   if (btn.hidden) return;
   const label = t(v.labelKey);
+  if (btn.getAttribute('aria-label') === label) return;
   btn.innerHTML = ico('download', true) + '<span>' + label + '</span>';
   btn.setAttribute('aria-label', label);
   if (!$('#dlg-update')?.open) btn.setAttribute('aria-expanded', 'false');
@@ -277,7 +308,14 @@ const fanOutInput = (e) => { for (const s of Object.values(SCREENS)) s.onInput?.
 // Nothing is committed while an input method is composing (js/compose.js): the half-typed pinyin of a Chinese
 // search must not be filtered, replaced or reordered, and the commit waits for compositionend (issue #104 item 1).
 watchInput(document, fanOutInput);
-document.addEventListener('change', (e) => { for (const s of Object.values(SCREENS)) s.onChange?.(e); onboarding.onChange?.(e); hub.onChange(e); });
+document.addEventListener('change', (e) => {
+  for (const s of Object.values(SCREENS)) {
+    if (s === settings && e.target.closest('[data-view=settings] :is(.seg, .switch)')) followControl(e.target, () => s.onChange(e));
+    else s.onChange?.(e);
+  }
+  onboarding.onChange?.(e);
+  hub.onChange(e);
+});
 document.addEventListener('keydown', (e) => { for (const s of Object.values(SCREENS)) s.onKey?.(e); onboarding.onKey?.(e); });
 // A dialog opened with showModal() closes on backdrop click; Esc (cancel) goes the same way, on the entry path.
 document.addEventListener('close', (e) => { if (e.target?.id === 'dlg-update') $('#update-badge')?.setAttribute('aria-expanded', 'false'); }, true);
@@ -297,10 +335,13 @@ document.addEventListener('keydown', (e) => {
 export async function repaintLanguage() {
   document.title = `${TITLES[currentView] || TITLES.workspace} · Plinth`;
   renderRail();
+  $(`[data-nav="${currentView}"]`)?.setAttribute('aria-current', 'page');
+  glideRail(false);
   applyStatic();
   paintTheme(S.settings?.theme || 'system');
   renderStatus();
   if (current) await SCREENS[current].render();
+  syncSegs($('#main'));
   onboarding.relang?.();
 }
 /** Settings → Appearance → Language. `value` is system, zh-CN or en. Applies at once; the tray menu follows on the Rust side. */
@@ -323,6 +364,7 @@ async function boot() {
     return;
   }
   try { await init(); } catch (e) {
+    $('#main').removeAttribute('aria-busy');
     $('#status-text').textContent = t('app.the_backend_isnt_responding', { message: e.message });
     return;
   }
@@ -343,7 +385,10 @@ async function boot() {
     onboarding.update?.(what);
     if (what === 'log' && current !== 'monitor') return;
     if (what === 'chat' && current !== 'chat') return;
-    SCREENS[current]?.update ? SCREENS[current].update(what) : SCREENS[current]?.render(what);
+    // The glossary has no live data. Background jobs must not replace its search field or FAQ.
+    // Chat renders on instance/settings changes and patches its own deltas.
+    if (current === 'chat' && !['chat', 'instance', 'refresh'].includes(what)) return;
+    SCREENS[current]?.update?.(what);
   });
   // The pill is drawn from the instance and the gateway alone, which are in by now. The library is still being read in the
   // background (issue #137): the screens that show it draw their indexing state until 'library' arrives.

@@ -89,6 +89,7 @@ export function toast(msg, icon = 'success') {
 
 /* A toast falls in from above and lets gravity take it away: slow as it lands, faster as it drops away. */
 function dropIn(el) {
+  if (!el.animate) return;
   if (reduceMotion()) return el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: ms('--motion-short') });
   return el.animate([
     { opacity: 0, transform: `translateY(${-px('--motion-shift-lg')}px) scale(${num('--motion-scale-in')})` },
@@ -96,6 +97,7 @@ function dropIn(el) {
   ], { duration: ms('--motion-short'), easing: curve('--motion-ease-enter') });
 }
 function dropOut(el) {
+  if (!el.animate) return Promise.resolve();
   const done = el.animate(reduceMotion()
     ? [{ opacity: 1 }, { opacity: 0 }]
     : [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: `translateY(${px('--motion-shift-xl')}px)` }],
