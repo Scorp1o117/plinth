@@ -785,3 +785,67 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 @media (prefers-reduced-motion: reduce) {
   #onb.onb[open], .guide-target { animation: none; transition: none; }
 }
+
+/* Only the scrollport is captured. Keep the rail, title bar and modal top layer live. */
+@media (prefers-reduced-motion: no-preference) {
+  :root.panel-transition { view-transition-name: none; }
+  :root {
+    --t-release: var(--motion-base) var(--motion-ease-standard);
+    --motion-spring-selection: var(--motion-ease-standard);
+    --motion-spring-soft: var(--motion-ease-standard);
+  }
+  .panel-transition #main { view-transition-name: panel; }
+  :root.panel-transition::view-transition { pointer-events: none; }
+  ::view-transition-group(panel) {
+    animation-duration: var(--motion-short);
+    animation-timing-function: var(--motion-ease-standard);
+  }
+  ::view-transition-old(panel), ::view-transition-new(panel) {
+    animation-timing-function: var(--motion-ease-standard);
+  }
+
+  .preferences-group > summary .icon { transition: transform var(--t-release); }
+  .preferences-group > summary, .acc-head, .download-entry {
+    transition: background-color var(--t-fast), color var(--t-fast), border-color var(--t-select),
+      opacity var(--t-fast), scale var(--t-release), margin-bottom var(--motion-medium) var(--motion-ease-standard);
+  }
+  :is(.preferences-group > summary, .acc-head, .download-entry):active {
+    scale: var(--motion-scale-in);
+    transition-duration: var(--motion-instant);
+  }
+  .acc-body, .acc-body:not(.open) { transition-timing-function: var(--motion-ease-standard), var(--motion-ease-enter), step-end; }
+  .view-tabs .tab { font-weight: 600; }
+  :is(.library-row, .download-row, .server-card, .engine-list .row) {
+    transition: background-color var(--t-base), box-shadow var(--t-select), border-color var(--t-select), transform var(--t-release);
+  }
+
+  /* Native details stays keyboard-accessible. Older engines retain the shared opacity entrance. */
+  @supports (interpolate-size: allow-keywords) and selector(details::details-content) {
+    /* The WebView2 layout guard above must take effect after the collapse, not on its first frame. */
+    details:not([open]) > :not(summary) { transition: display var(--motion-medium) allow-discrete; }
+    details > summary { transition: margin-bottom var(--motion-medium) var(--motion-ease-standard); }
+    details::details-content {
+      interpolate-size: allow-keywords;
+      height: 0;
+      overflow: clip;
+      opacity: 0;
+      transition: height var(--motion-medium) var(--motion-ease-standard),
+        opacity var(--t-select), content-visibility var(--motion-medium) allow-discrete;
+    }
+    details[open]::details-content { height: auto; opacity: 1; }
+    details[open] > :not(summary) { animation: none; }
+  }
+}
+
+/* A cold webview can paint before the catalogs and initial IPC replies arrive. */
+#main[aria-busy="true"]::before {
+  content: "Plinth";
+  display: grid;
+  place-items: center;
+  min-height: 60vh;
+  font: var(--type-display-title);
+  color: var(--color-secondary);
+}
+
+/* The guide resume slot is patched in place (js/screens/help.js): keep its button the row's own flex or grid item. */
+.help-tour [data-role="help-resume"] { display: contents; }

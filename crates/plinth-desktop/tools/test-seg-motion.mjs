@@ -68,7 +68,7 @@ test('only the pill and the pressed label carry motion; no option animates on a 
   assert.match(appCss, /\.seg-pill \{[^}]*transition: transform var\(--motion-base\)/, 'the pill keeps the selection travel');
 });
 
-test('only a changed selection makes the pill travel; a first or repeat sync snaps it', () => {
+test('only a changed selection makes the pill travel; a repeat sync leaves its motion alone', () => {
   const calls = [];
   const syncSeg = loadSyncSeg(calls);
   const seg = fakeSeg(calls);
@@ -90,7 +90,10 @@ test('only a changed selection makes the pill travel; a first or repeat sync sna
   // a resize or a language change calls syncSeg again with the same selection: no travel
   calls.length = 0;
   syncSeg(seg);
-  assert.ok(calls.includes('none'), 'a repeat sync snaps the pill instead of replaying the motion');
+  assert.deepEqual(calls, [], 'a repeat sync must not cut a running glide short');
+  seg._labels[1].box.left += 8;
+  syncSeg(seg);
+  assert.ok(calls.includes('none'), 'a layout change repositions without replaying the motion');
 
   // the screen re-renders: a fresh seg has no previous key, so its pill is placed without an entrance
   const againCalls = [];
