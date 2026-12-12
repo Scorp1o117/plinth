@@ -824,6 +824,244 @@ async fn crash_relaunch_reruns_warmup_and_a_warmup_failure_never_publishes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn start_during_restart_publish_waits_for_the_relaunch_and_returns_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::new(dir.path().join("lib"));
+    let engine = FakeEngine::with_config(
+        helper(),
+        FakeConfig {
+            health: FakeHealth::Slow,
+            ..FakeConfig::default()
+        },
+    );
+    let prepared = prepared_for(&engine, dir.path());
+    let ports = Arc::new(PortRegistry::new());
+    let r = runner("restart-publish-start", &lib, &ports);
+
+    let preset = preset();
+    let hw = hardware();
+    let mut req = request(&engine, &prepared, &preset, &hw, model_locks(dir.path()));
+    req.restart = RestartPolicy {
+        mode: plinth_engines::instances::RestartMode::OnFailure,
+        max_attempts: 1,
+        backoff_secs: vec![0],
+    };
+    let out = r.start(req).await;
+    assert!(
+        out.published,
+        "the first slow-health launch publishes: {:?}",
+        out.error.as_ref().map(|e| e.detail().to_string())
+    );
+    let first_pid = r.view().pid.expect("the first launch has a pid");
+
+    kill_pid(first_pid);
+    wait_until(
+        || {
+            let view = r.view();
+            view.state == RunnerState::Starting && view.pid.is_some_and(|pid| pid != first_pid)
+        },
+        Duration::from_secs(10),
+        "the crash relaunch to spawn and enter its publish gate",
+    )
+    .await;
+    let relaunch_pid = r.view().pid.expect("the relaunch has a pid");
+    let relaunch_port = r.view().port.expect("the relaunch has a port");
+
+    // The relaunch's slow health answer keeps its publish gate open long enough for this start to
+    // arrive inside it. The start must wait for that same lifecycle operation and then recognise
+    // the published relaunch as the requested instance, rather than spawning a parallel tree that
+    // loses the generation race.
+    let manual = r
+        .start(request(
+            &engine,
+            &prepared,
+            &preset,
+            &hw,
+            model_locks(dir.path()),
+        ))
+        .await;
+    assert!(
+        manual.published,
+        "the start during the relaunch publish gate returns the relaunched instance: {:?}",
+        manual.error.as_ref().map(|e| e.detail().to_string())
+    );
+    assert_eq!(
+        manual.pid,
+        Some(relaunch_pid),
+        "the start spawned or returned a different process from the crash relaunch"
+    );
+    assert_eq!(manual.port, Some(relaunch_port));
+    assert_eq!(r.view().pid, Some(relaunch_pid));
+
+    let spec = engine
+        .launch(&prepared, &preset, &hw, relaunch_port)
+        .expect("the relaunched launch's spec");
+    let stop = r.stop(&engine, &spec).await;
+    assert!(
+        stop.error.is_none(),
+        "stopping the relaunched instance: {:?}",
+        stop.error.as_ref().map(|e| e.detail().to_string())
+    );
+    assert!(
+        ports.is_empty(),
+        "the relaunched instance's reservation was released after stop"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_restart_publish_gate_cancels_promptly() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::new(dir.path().join("lib"));
+    let engine = FakeEngine::with_config(
+        helper(),
+        FakeConfig {
+            health: FakeHealth::Slow,
+            ..FakeConfig::default()
+        },
+    );
+    let prepared = prepared_for(&engine, dir.path());
+    let ports = Arc::new(PortRegistry::new());
+    let r = runner("restart-publish-stop", &lib, &ports);
+
+    let preset = preset();
+    let hw = hardware();
+    let mut req = request(&engine, &prepared, &preset, &hw, model_locks(dir.path()));
+    req.restart = RestartPolicy {
+        mode: plinth_engines::instances::RestartMode::OnFailure,
+        max_attempts: 2,
+        backoff_secs: vec![0],
+    };
+    let out = r.start(req).await;
+    assert!(
+        out.published,
+        "the first slow-health launch publishes: {:?}",
+        out.error.as_ref().map(|e| e.detail().to_string())
+    );
+    let first_pid = r.view().pid.expect("the first launch has a pid");
+    kill_pid(first_pid);
+    wait_until(
+        || {
+            let view = r.view();
+            view.state == RunnerState::Starting && view.pid.is_some_and(|pid| pid != first_pid)
+        },
+        Duration::from_secs(10),
+        "the crash relaunch to spawn and enter its publish gate",
+    )
+    .await;
+    let relaunch_port = r.view().port.expect("the relaunch has a port");
+    let spec = engine
+        .launch(&prepared, &preset, &hw, relaunch_port)
+        .expect("the relaunched launch's spec");
+
+    // The relaunch's slow health answer would keep its publish gate open for seconds. A person's
+    // stop must interrupt that internal restart promptly; the gate is not a user-confirmed start
+    // that may hide the stop behind its full ready timeout.
+    let stop = tokio::time::timeout(
+        Duration::from_millis(2500),
+        r.stop(&engine, &spec),
+    )
+    .await
+    .expect("stop hung behind the automatic relaunch publish gate");
+    assert!(
+        stop.error.is_none(),
+        "stopping during the relaunch publish gate: {:?}",
+        stop.error.as_ref().map(|e| e.detail().to_string())
+    );
+    let view = r.view();
+    assert_eq!(view.state, RunnerState::Stopped);
+    assert_eq!(view.pid, None);
+    assert!(!view.is_published());
+    assert!(ports.is_empty(), "the stopped relaunch released its port");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        r.view().state,
+        RunnerState::Stopped,
+        "a deliberate stop during the publish gate restarted the instance"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_during_restart_backoff_wins_and_the_pending_relaunch_is_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::new(dir.path().join("lib"));
+    let engine = FakeEngine::new(helper());
+    let prepared = prepared_for(&engine, dir.path());
+    let ports = Arc::new(PortRegistry::new());
+    let r = runner("restart-start", &lib, &ports);
+
+    let preset = preset();
+    let hw = hardware();
+    let mut req = request(&engine, &prepared, &preset, &hw, model_locks(dir.path()));
+    req.restart = RestartPolicy {
+        mode: plinth_engines::instances::RestartMode::OnFailure,
+        max_attempts: 1,
+        backoff_secs: vec![2],
+    };
+    let out = r.start(req).await;
+    assert!(
+        out.published,
+        "the first launch publishes: {:?}",
+        out.error.as_ref().map(|e| e.detail().to_string())
+    );
+    let pid = r.view().pid.expect("a pid");
+    let run_dir = r.view().run_dir.clone().expect("a run folder");
+
+    kill_pid(pid);
+    wait_until(
+        || {
+            std::fs::read_to_string(run_dir.join("stderr.log"))
+                .unwrap_or_default()
+                .contains("restart attempt 1 of 1")
+        },
+        Duration::from_secs(10),
+        "the crash restart to enter its backoff",
+    )
+    .await;
+
+    // A person's start during the backoff is a new confirmed launch. It must serialize with the
+    // pending automatic relaunch instead of producing two process trees for one alias.
+    let manual = r
+        .start(request(
+            &engine,
+            &prepared,
+            &preset,
+            &hw,
+            model_locks(dir.path()),
+        ))
+        .await;
+    assert!(
+        manual.published,
+        "the manual start during restart backoff publishes: {:?}",
+        manual.error.as_ref().map(|e| e.detail().to_string())
+    );
+    let manual_pid = manual.pid.expect("the manual start has a pid");
+
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    let view = r.view();
+    let tracked_pid = view.pid;
+    let stayed_manual = view.state == RunnerState::Running && tracked_pid == Some(manual_pid);
+    let manual_still_alive = plinth_engines::job::process_alive(manual_pid);
+    if let Some(port) = view.port {
+        let spec = engine
+            .launch(&prepared, &preset, &hw, port)
+            .expect("the tracked launch's spec");
+        let _ = r.stop(&engine, &spec).await;
+    }
+    if Some(manual_pid) != tracked_pid && manual_still_alive {
+        kill_pid(manual_pid);
+    }
+
+    assert!(
+        stayed_manual,
+        "the pending automatic relaunch replaced the manual start (tracked pid: {tracked_pid:?}, manual pid: {manual_pid}, manual alive: {manual_still_alive})"
+    );
+    assert!(
+        ports.is_empty(),
+        "the manual launch's reservation was released after stop"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn stop_during_restart_backoff_cancels_the_pending_relaunch() {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::new(dir.path().join("lib"));
