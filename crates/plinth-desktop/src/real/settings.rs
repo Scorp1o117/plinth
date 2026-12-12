@@ -89,6 +89,7 @@ pub async fn get(app: &Arc<App>) -> Value {
     // walk, named base by base, so the settings screen and the prepare page show the same order the
     // download will try. `modelscope_token_set` is a flag only — the value never leaves the store.
     out.insert("modelscope_endpoints".into(), json!(s.modelscope_endpoints));
+    out.insert("smart_source".into(), json!(s.smart_source));
     out.insert("source_order".into(), json!(s.source_order.as_str()));
     out.insert("source_plan".into(), json!(s.source_plan().iter().map(|e| json!({ "kind": e.kind.as_str(), "endpoint": e.endpoint })).collect::<Vec<_>>()));
     out.insert("modelscope_token_set".into(), json!(s.modelscope_token.is_some()));
@@ -207,6 +208,7 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
                 net_changed = true;
                 source_changed = true;
             }
+            "smart_source" => s.smart_source = v.as_bool().ok_or_else(|| err(Code::SettingsBadFormat, &[]))?,
             // Which sources a download may use, in which order (issue #80). Anything unrecognised is
             // refused here rather than stored: a typo must not quietly become "Hugging Face only" when
             // the person asked for ModelScope first.
@@ -338,6 +340,7 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
         }
     }
     if source_changed && !source_given {
+        s.smart_source = false;
         // A reordered or retyped list is the person's own choice from here on; a later check may suggest something
         // else, but it is never applied over this.
         s.network_source = plinth_runtime::netdiag::NetworkSource::Manual;
@@ -382,6 +385,25 @@ mod tests {
         assert_eq!(ui["close_to_tray"], true);
         // and a settings file of the runtime crate (settings.json) ignores the key on its own: `Settings` has no such field
         // and serde's default is to ignore unknown keys, so an old file keeps loading. The desktop file is where it lived.
+    }
+
+    #[tokio::test]
+    async fn smart_source_opt_in_preserves_order_and_manual_edits_turn_it_off() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+        let before = get(&app).await;
+        assert_eq!(before["smart_source"], false);
+        assert!(set(&app, json!({ "smart_source": "true" })).await.is_err());
+        let saved = set(&app, json!({ "smart_source": true })).await.unwrap();
+        assert_eq!(saved["smart_source"], true);
+        for key in ["source_plan", "source_order", "network_source", "proxy"] {
+            assert_eq!(saved[key], before[key]);
+        }
+        let edited = set(&app, json!({ "endpoints": ["https://example.org"] })).await.unwrap();
+        assert_eq!(edited["smart_source"], false);
+        assert_eq!(edited["network_source"], "manual");
     }
 
     /// Issue #211: `set` stores `api` and answers with `get`, so `get` must return it. Without it the "no thinking by default"
