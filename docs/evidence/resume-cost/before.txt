@@ -1,0 +1,36 @@
+# job::tests::a_start_resume_does_not_walk_every_thread_of_the_machine
+# base commit 78e92b8 (machine-wide CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) + filter by pid)
+# Windows 11 10.0.26300 x64, AMD Ryzen Threadripper 3970X, 128 GB RAM, 2026-12-12
+
+=== base, the machine's own threads (PLINTH_RESUME_TEST_THREADS=0)
+resume of a suspended child: median 91.6418ms, runs [90.592ms, 90.9897ms, 91.6418ms, 91.7826ms, 92.8147ms], 11047 system threads (0 held by this test)
+the start's resume walked the machine's threads: median 91.6418ms over [90.592ms, 90.9897ms, 91.6418ms, 91.7826ms, 92.8147ms]
+test job::tests::a_start_resume_does_not_walk_every_thread_of_the_machine ... FAILED
+
+=== base, 2000 threads held by the test
+resume of a suspended child: median 87.0675ms, runs [86.2202ms, 86.7054ms, 87.0675ms, 87.6663ms, 95.6635ms], 11050 system threads (2000 held by this test)
+the start's resume walked the machine's threads: median 87.0675ms over [86.2202ms, 86.7054ms, 87.0675ms, 87.6663ms, 95.6635ms]
+test job::tests::a_start_resume_does_not_walk_every_thread_of_the_machine ... FAILED
+
+=== base, 4000 threads held by the test
+resume of a suspended child: median 101.6265ms, runs [100.6071ms, 100.9675ms, 101.6265ms, 102.2109ms, 123.6069ms], 11050 system threads (4000 held by this test)
+the start's resume walked the machine's threads: median 101.6265ms over [100.6071ms, 100.9675ms, 101.6265ms, 102.2109ms, 123.6069ms]
+test job::tests::a_start_resume_does_not_walk_every_thread_of_the_machine ... FAILED
+
+=== base, 30000 threads held by a helper process
+resume of a suspended child: median 483.6594ms, runs [479.6559ms, 483.4575ms, 483.6594ms, 504.5979ms, 517.3448ms], 41080 system threads (0 held by this test)
+the start's resume walked the machine's threads: median 483.6594ms over [479.6559ms, 483.4575ms, 483.6594ms, 504.5979ms, 517.3448ms]
+test job::tests::a_start_resume_does_not_walk_every_thread_of_the_machine ... FAILED
+
+=== base, 30000 threads held by a helper process + 4000 by the test
+resume of a suspended child: median 428.8894ms, runs [425.2412ms, 427.6836ms, 428.8894ms, 430.6537ms, 452.7347ms], 41047 system threads (4000 held by this test)
+the start's resume walked the machine's threads: median 428.8894ms over [425.2412ms, 427.6836ms, 428.8894ms, 430.6537ms, 452.7347ms]
+test job::tests::a_start_resume_does_not_walk_every_thread_of_the_machine ... FAILED
+
+=== base, 90000 threads held by three helper processes
+resume of a suspended child: median 2.2427906s, runs [1.9310589s, 2.2027379s, 2.2427906s, 2.2484459s, 2.3274581s], 101063 system threads (0 held by this test)
+the start's resume walked the machine's threads: median 2.2427906s over [1.9310589s, 2.2027379s, 2.2427906s, 2.2484459s, 2.3274581s]
+test job::tests::a_start_resume_does_not_walk_every_thread_of_the_machine ... FAILED
+
+# A first series on the same machine before the ones above: median 69.9252ms over
+# [69.8128ms, 69.838ms, 69.9252ms, 70.1586ms, 71.1959ms] at 11 000 system threads.

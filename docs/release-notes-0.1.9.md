@@ -128,6 +128,38 @@ keeps its single-model flow in this version, and its instances are reached on th
   it there. Routing `/v1` by `model` and serving `/i/<alias>/v1` is what a gateway started with `plinth serve
   --instances` does. The workspace start moves onto the registry in the next version.
 
+### Per-model launch parameters (issue #219)
+
+- **One editable launch file per model.** `<data dir>/params/<owner>/<repo>/<revision>/<file>.gguf.launch.json`,
+  `schemaVersion: 1`, holding the same fields a saved launch profile holds. The model library is never written to.
+  The exact path, format and rules are in `docs/params-file-0.1.9.md`.
+- **The file drives the next start.** A start with no named profile reads it (`profile: "params-file"`); a named
+  profile is an explicit choice and wins. A file whose engine differs from the engine being started is refused with
+  both names rather than started with other options.
+- **Disk is the source of truth, and an external edit is a conflict.** The editor sends the fingerprint it read; a
+  file changed outside Plinth answers `params_file_conflict` with the disk version, and the person chooses the disk
+  version, their own version, or cancels. Reset and reload follow the same rule; nothing is silently overwritten.
+- **A real catalog, typed controls, two levels.** `GET /params/catalog` says which options the engine really has.
+  llama.cpp gets the full catalog (context, layers, experts in RAM, cards, cache type, Flash Attention, batch, threads,
+  requests at once, drafting, projector in RAM); Strata, PolyStrata and Basalt get only the options their adapters read,
+  and a control an engine has no option for is disabled with the reason, never invented. `extra_args` stays the
+  fallback; a raw flag that duplicates a control blocks saving until one side is chosen.
+- **One editor, several doors.** `#/models/params/<model id>` from the model library, Studio's current model, a
+  running instance and Prepare; `#/prepare/config`, `#/tuning` and `#/workspace/tuning` keep working. Controls are
+  grouped and searchable, the context length and the preset are the first thing on the page, and the launch file,
+  reset and command preview sit behind one labelled `Advanced` fold with a shortcut in the page head.
+- **Opening another model's parameters changes nothing.** The page is scoped to the model in its own address and
+  never rewrites the app's current model, abandons a download or touches the engine; the id (repo, revision, file)
+  is the identity in the title, the launch file, the command preview, the saved JSON and the start request, and a
+  pinned revision's quantization is never swapped for a sibling's.
+- **A running model is never restarted from the editor.** The bar offers "save for the next start", names the port
+  the model serves on, and links to the Instances page where the restart is the person's own move; `Save and start`
+  is only offered when nothing is running. A blocked save says why (a file changed outside Plinth, or extra
+  arguments that duplicate a control), keeps a `Resolve the conflict` action in the head and in the bar, and never
+  shows the green "Saved" state — there is no hot apply.
+- **Not in this change:** the model download manager/page (its own workstream), a file watcher, and automatic
+  migration of `settings.json` presets into launch files.
+
 ### Fixed along the way
 
 - **One `engine.json` reader (issue #179).** Two shapes live in one library: the multi-part record a Strata,
@@ -266,6 +298,33 @@ keeps its single-model flow in this version, and its instances are reached on th
   明说这件事，而不是暗示别名也在那里应答。从这个页面启动的实例监听自己的回环端口（`http://127.0.0.1:<端口>/v1`），API 和 CLI
   客户端就连到那里。按 `model` 分流 `/v1`、提供 `/i/<alias>/v1` 的，是用 `plinth serve --instances` 启动的那个网关。工作区的启动
   在下一个版本才搬到注册表上。
+
+### 每个模型的启动参数（issue #219）
+
+- **每个模型一个可编辑的启动文件。** 位置是 `<数据目录>/params/<owner>/<repo>/<revision>/<file>.gguf.launch.json`，
+  带 `schemaVersion: 1`，字段与已保存的启动配置相同。模型库本身不会被写入。确切路径、格式和规则见
+  `docs/params-file-0.1.9.md`。
+- **文件驱动下一次启动。** 没有指定命名配置的启动会读取它（`profile: "params-file"`）；显式指定的命名配置优先。
+  文件里的引擎和这次启动的引擎不一致时，用双方的名字拒绝启动，而不是悄悄换一组选项。
+- **磁盘是事实源，外部修改就是冲突。** 编辑器保存时带上读取到的指纹；文件在 Plinth 之外被改动会得到
+  `params_file_conflict` 并附带磁盘版本，由人选择使用磁盘版本、保留自己的版本或取消。重置和重新载入遵循同一规则，
+  不会静默覆盖。
+- **真实目录、类型化控件、最多两层。** `GET /params/catalog` 说明引擎真正有哪些选项。llama.cpp 有完整目录
+  （上下文、层数、专家权重、显卡、缓存精度、Flash Attention、批次、线程、并发请求、推测解码、投影器位置）；Strata、
+  PolyStrata 和 Basalt 只提供适配器真正读取的选项，引擎没有的控件会禁用并说明原因，绝不凭空发明参数。
+  `extra_args` 仍是回退；和控件重复的原始参数会阻止保存，直到选定一侧。
+- **一个编辑器，多个入口。** 从模型库、工作台当前模型、运行中的实例和准备页都能进入
+  `#/models/params/<模型 id>`；`#/prepare/config`、`#/tuning`、`#/workspace/tuning` 继续可用。控件按组展示并可搜索，
+  上下文长度和预设是页面上最先看到的两项，启动文件、恢复默认和命令预览收进一个标注清楚的「高级」折叠，
+  页头还有直达入口。
+- **打开别的模型的参数页什么都不改。** 页面只认自己地址里的那个模型，不会改写当前模型、不会中断下载、也不会碰引擎；
+  标题、启动文件、命令预览、保存的 JSON 和启动请求用的是同一个 id（repo、revision、文件），固定 revision 的量化和
+  它的兄弟量化绝不会互换。
+- **运行中的模型不会从这个页面被重启。** 底栏提供「保存到下次启动」，说明模型所在端口，并链接到运行管理，
+  重启由人自己在那里操作；只有没在运行时才出现「保存并启动」。保存被阻止时会说明原因（文件在 Plinth 之外被改，
+  或额外参数和控件重复），页头和底栏都保留「处理冲突」，并且绝不显示绿色的已保存状态，不声称热更新。
+- **本次不包含：** 模型下载管理器和下载页（属于另一条工作线）、文件监听，以及把 `settings.json` 里的预设自动迁移成
+  启动文件。
 
 ### 顺带修好的
 

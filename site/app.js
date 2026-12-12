@@ -31,16 +31,17 @@ const LINUX = {
 const I18N = {
   zh: {
     pageTitle: "Plinth — 先确认能跑，再下载大模型",
-    pageDesc: "Plinth 是 Windows 和 Linux 上的开源本地大模型桌面应用：下载前检查硬件适配，用图形界面运行模型，并提供固定本机 API 127.0.0.1:17870/v1",
+    pageDesc: "Plinth 是 Windows 和 Linux 上的开源本地大模型桌面应用与命令行：下载前检查硬件适配，用图形界面或脚本运行模型，并提供固定本机 API 127.0.0.1:17870/v1",
     skip: "跳到正文",
     themeLabel: "切换深色或浅色主题",
     "nav.workflow": "怎么开始",
     "nav.benefits": "你能得到什么",
+    "nav.cli": "命令行",
     "nav.interface": "界面预览",
     "nav.download": "下载",
     "nav.details": "技术细节",
 
-    "hero.slabHeadline": "本地模型，桌面一键运行",
+    "hero.slabHeadline": "本地模型，桌面与命令行都能跑",
     "hero.ctaPrimary": "下载 v0.1.8（Windows x64）",
     "hero.ctaNote": "17.6 MB · Windows 10/11 x64 · 按用户安装，免管理员",
     "hero.linuxNote": "Linux x86_64：",
@@ -51,7 +52,7 @@ const I18N = {
     "hero.badgeReleased": "已发布 · v0.1.8",
     "hero.badgeZero": "零遥测 · 默认仅本机",
     "hero.title": "先确认能跑，再下载大模型",
-    "hero.lead": "Plinth 是 Windows 和 Linux 上的开源桌面应用：读取模型文件头判断硬件适配，帮你下载并启动本地推理引擎，再把固定本机 API 交给聊天软件和编程 Agent。",
+    "hero.lead": "Plinth 是 Windows 和 Linux 上的开源桌面应用与命令行：读取模型文件头判断硬件适配，帮你下载并启动本地推理引擎，再把固定本机 API 交给聊天软件和编程 Agent。",
     "hero.who": "适合想在个人电脑上跑开源模型，又不想手工拼命令、端口和下载校验的人。",
     "hero.apiLabel": "固定本机地址",
     "hero.systemLabel": "系统要求",
@@ -98,7 +99,26 @@ const I18N = {
     "benefits.b4.body": "模型下载可续传并计算 SHA-256；下载的引擎安装前也会核对完整性。损坏文件会被隔离，相同权重只占一份磁盘。",
     "benefits.b5.badge": "API 与监控",
     "benefits.b5.title": "一个地址，状态可见",
-    "benefits.b5.body": "OpenAI 兼容和 Anthropic Messages 使用同一本机端口；界面显示速度、显存、上下文占用，并附带给脚本和 Agent 用的 plinth CLI。",
+    "benefits.b5.body": "OpenAI 兼容和 Anthropic Messages 使用同一本机端口；界面显示速度、显存、上下文占用。",
+    "benefits.b6.badge": "CLI / Agent",
+    "benefits.b6.title": "脚本和 Agent 也能用",
+    "benefits.b6.body": "plinth CLI 随应用安装；脚本可以检查硬件和模型适配、下载、启动或停止模型，并读取稳定的 JSON 输出。",
+
+    "cli.title": "桌面应用之外，还有 plinth 命令行",
+    "cli.desc": "plinth / plinth.exe 随应用一起安装，面向 shell 脚本、Claude Code、Codex、Kiro 和自动化；它与桌面应用共用同一个模型库、设置和网关端口。",
+    "cli.tabs.probe": "探测与适配",
+    "cli.tabs.download": "预检与下载",
+    "cli.tabs.run": "运行与停止",
+    "cli.docLink": "完整 CLI 契约",
+    "cli.skillLink": "Agent 技能",
+    "cli.f1.title": "随应用安装",
+    "cli.f1.body": "Windows 的 plinth.exe 在应用安装目录中（默认 %LOCALAPPDATA%\\Plinth），设置里可加入当前用户 PATH；Linux deb 装到 /usr/bin/plinth。AppImage 包内带 usr/bin/plinth，但自身不提供持久 PATH 项。",
+    "cli.f2.title": "机器可读契约",
+    "cli.f2.body": "--json 是全局参数：stdout 是稳定 JSON；长时间运行的命令按行输出 NDJSON。失败写结构化 stderr，并使用稳定退出码 0/1/2/3/4/5/6/64。",
+    "cli.f3.title": "脚本友好",
+    "cli.f3.body": "除 plinth library remove 会在终端里确认一次外，其余命令不读 stdin；无终端时它会拒绝而不是等待。大文件写入和破坏性操作有 --dry-run、--yes 或 --confirm 等显式防线。",
+    "cli.f4.title": "同一个 Plinth",
+    "cli.f4.body": "CLI 与桌面应用读写同一个模型库和 settings.json，并默认使用应用保存的网关端口（未改时为 17870）。应用打开时，plinth status 能看到它的网关，stop --model-only 只卸载模型，不会关闭应用。",
 
     "gallery.title": "界面预览",
     "gallery.desc": "真实桌面截图：运行、监控、调参和测速。",
@@ -166,16 +186,17 @@ const I18N = {
   },
   en: {
     pageTitle: "Plinth — Check fit before you download a model",
-    pageDesc: "Plinth is an open-source local model desktop app for Windows and Linux. Check hardware fit before downloading, run models from a GUI, and serve one fixed local API at 127.0.0.1:17870/v1.",
+    pageDesc: "Plinth is an open-source local model desktop app and CLI for Windows and Linux. Check hardware fit before downloading, run models from the GUI or scripts, and serve one fixed local API at 127.0.0.1:17870/v1.",
     skip: "Skip to content",
     themeLabel: "Toggle light or dark theme",
     "nav.workflow": "How it works",
     "nav.benefits": "What you get",
+    "nav.cli": "CLI",
     "nav.interface": "Screenshots",
     "nav.download": "Download",
     "nav.details": "Technical details",
 
-    "hero.slabHeadline": "Run local models from your desktop",
+    "hero.slabHeadline": "Run local models from the GUI or CLI",
     "hero.ctaPrimary": "Download v0.1.8 (Windows x64)",
     "hero.ctaNote": "17.6 MB · Windows 10/11 x64 · per-user install, no admin",
     "hero.linuxNote": "Linux x86_64:",
@@ -186,8 +207,8 @@ const I18N = {
     "hero.badgeReleased": "Released · v0.1.8",
     "hero.badgeZero": "Zero telemetry · local by default",
     "hero.title": "Know whether a model fits before you download it",
-    "hero.lead": "Plinth is an open-source desktop app for Windows and Linux. It reads model headers to estimate hardware fit, downloads and starts a local inference engine, and gives chat apps and coding agents one fixed local API.",
-    "hero.who": "For people who want to run open models on their own PC without wiring commands, ports, and download verification together by hand.",
+    "hero.lead": "Plinth is an open-source desktop app and command line for Windows and Linux. It reads model headers to estimate hardware fit, downloads and starts a local inference engine, and gives chat apps and coding agents one fixed local API.",
+    "hero.who": "For people who want to run open models on their own PC without setting up commands, ports, and verification steps by hand.",
     "hero.apiLabel": "Fixed local endpoint",
     "hero.systemLabel": "System requirements",
     "hero.systemLine": "Windows 10/11 x64 · Linux x86_64 (Ubuntu 24.04+ / Debian 13+, glibc 2.39) · NVIDIA CUDA recommended · no macOS build",
@@ -212,7 +233,7 @@ const I18N = {
     "workflow.s2.body": "Reads only GGUF / safetensors headers, then compares the model with your VRAM, RAM, and free disk space.",
     "workflow.s3.badge": "Download",
     "workflow.s3.title": "Verified and resumable",
-    "workflow.s3.body": "Model downloads are SHA-256 hashed as they arrive, and bad files are quarantined. Engines download on demand and are integrity-checked before install; duplicate weights are deduplicated with hard links.",
+    "workflow.s3.body": "Model downloads are SHA-256 hashed as they arrive, and bad files are quarantined. Engines download on demand and are integrity-checked before installation; duplicate weights are deduplicated with hard links.",
     "workflow.s4.badge": "Connect",
     "workflow.s4.title": "Start once, use one address",
     "workflow.s4.body": "Start the model from the GUI; apps and agents keep using 127.0.0.1:17870/v1.",
@@ -224,16 +245,35 @@ const I18N = {
     "benefits.b1.body": "Know whether a model is likely to run, run slowly, or not fit before downloading tens of gigabytes, with a suitable quant suggested when one is available.",
     "benefits.b2.badge": "Desktop GUI",
     "benefits.b2.title": "No hand-built launch commands",
-    "benefits.b2.body": "Adjust the model, quant, context, GPU layers, and KV cache in the interface, then save more than one profile.",
+    "benefits.b2.body": "Adjust the model, quant, context, GPU layers, and KV cache in the interface, then save multiple profiles.",
     "benefits.b3.badge": "Engine choice",
     "benefits.b3.title": "Recommended, not forced",
     "benefits.b3.body": "Plinth recommends llama.cpp, Strata, PolyStrata, or Basalt for your GPU and model. You can override it and see the engine's real error if a start fails.",
     "benefits.b4.badge": "Downloads",
     "benefits.b4.title": "Resume, verify, deduplicate",
-    "benefits.b4.body": "Model downloads are resumable and SHA-256 hashed. Downloaded engines are integrity-checked before install. Damaged files are quarantined, and identical weights cost disk space only once.",
+    "benefits.b4.body": "Model downloads are resumable and SHA-256 hashed. Downloaded engines are integrity-checked before installation. Damaged files are quarantined, and identical weights cost disk space only once.",
     "benefits.b5.badge": "API & monitoring",
     "benefits.b5.title": "One address, visible state",
-    "benefits.b5.body": "OpenAI-compatible and Anthropic Messages endpoints share the same local port. The GUI shows speed, VRAM, and context use, while plinth CLI serves scripts and agents.",
+    "benefits.b5.body": "OpenAI-compatible and Anthropic Messages endpoints share the same local port. The GUI shows speed, VRAM, and context use.",
+    "benefits.b6.badge": "CLI / Agent",
+    "benefits.b6.title": "Scripts and agents included",
+    "benefits.b6.body": "The plinth CLI ships with the app; scripts can check hardware and model fit, download, start, or stop models, and read stable JSON output.",
+
+    "cli.title": "Beyond the desktop app: the plinth CLI",
+    "cli.desc": "plinth / plinth.exe ships with the app for shell scripts, Claude Code, Codex, Kiro, and automation. It shares the desktop app's model library, settings, and gateway port.",
+    "cli.tabs.probe": "Probe & fit",
+    "cli.tabs.download": "Dry-run & download",
+    "cli.tabs.run": "Run & stop",
+    "cli.docLink": "Full CLI contract",
+    "cli.skillLink": "Agent skill",
+    "cli.f1.title": "Installed with the app",
+    "cli.f1.body": "On Windows, plinth.exe sits beside the app in the install folder (default %LOCALAPPDATA%\\Plinth), and Settings can add it to the user PATH. The Linux deb installs /usr/bin/plinth; an AppImage carries usr/bin/plinth inside the package but does not provide a persistent PATH entry by itself.",
+    "cli.f2.title": "Machine-readable contract",
+    "cli.f2.body": "--json is global. stdout is stable JSON, or NDJSON one object per line for long-running commands; failures use structured stderr and stable exit codes 0/1/2/3/4/5/6/64.",
+    "cli.f3.title": "Script-friendly",
+    "cli.f3.body": "No command reads stdin except the single confirmation in plinth library remove; without a terminal it refuses instead of waiting. Large writes and destructive actions have explicit guardrails such as --dry-run, --yes, or --confirm.",
+    "cli.f4.title": "The same Plinth",
+    "cli.f4.body": "The CLI and desktop app read and write the same model library and settings.json, and commands use the app's saved gateway port (17870 unless changed). While the app is open, plinth status sees its gateway and stop --model-only unloads the model without closing the app.",
 
     "gallery.title": "Screenshots",
     "gallery.desc": "Real desktop captures covering running, monitoring, tuning, and benchmarking.",
@@ -246,7 +286,7 @@ const I18N = {
     "download.title": "Download and requirements",
     "download.desc": "The current release is v0.1.8. Verify the SHA-256 after downloading.",
     "download.win.title": "Windows 10/11 x64",
-    "download.win.body": "The 17.6 MB installer installs for the current user with no administrator prompt. It has no Authenticode signature, so SmartScreen may warn on first run.",
+    "download.win.body": "The 17.6 MB installer uses a per-user install with no administrator prompt. It has no Authenticode signature, so SmartScreen may warn on first run.",
     "download.win.cta": "Download for Windows",
     "download.win.hash": "SHA-256: 729b5b3d…2c3649b7 (the copy button uses the full value)",
     "download.linux.title": "Linux x86_64",
@@ -267,7 +307,7 @@ const I18N = {
     "details.linux.p2": "Without FUSE, run `./Plinth_0.1.8_amd64.AppImage --appimage-extract-and-run`; if that still fails, run `--appimage-extract` first and then `squashfs-root/AppRun`.",
     "details.engines.title": "Engine and model verification scope",
     "details.engines.kicker": "llama.cpp / Strata / PolyStrata / Basalt",
-    "details.engines.p1": "Engines are not bundled; they download on demand. Plinth checks integrity against compiled pins or the official GitHub API and refuses files no trusted source can vouch for. The three specialist engines have only really been run with Qwen4-35B-A3B on one RTX 5070 Ti 16 GB PC. The AMD, Intel, and CUDA 12 packages were downloaded, checked, and unpacked, but not run on matching hardware.",
+    "details.engines.p1": "Engines are not bundled; they download on demand. Plinth checks integrity against compiled pins or the official GitHub API and refuses files no trusted source can vouch for. The three specialist engines have only actually been run with Qwen4-35B-A3B on one RTX 5070 Ti 16 GB PC. The AMD, Intel, and CUDA 12 packages were downloaded, checked, and unpacked, but not run on matching hardware.",
     "details.engines.p2": "Other models and hardware are best-effort: Plinth warns before launch and surfaces the engine's own error on failure. Basalt's first conversion needs about 37 GB of extra disk; a Strata conversion is about 25 GB and 60 minutes. Both wait for explicit confirmation.",
     "details.sources.title": "Model sources, mirrors, and network",
     "details.sources.kicker": "Hugging Face / ModelScope / GitHub",
@@ -372,10 +412,68 @@ const GALLERY_DATA = {
   }
 };
 
+const CLI_DATA = {
+  probe: {
+    exitCode: "fit exit 0 / 2",
+    cmd: "plinth hw --json\nplinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json\nplinth models fit <model> --json",
+    zh: {
+      cmdTitle: "PowerShell / shell · 探测硬件与适配",
+      cmdNote: "先探测硬件，再只读模型文件头判断适配；models fit 的退出码可直接进脚本分支。",
+      outTitle: "机器可读字段（节选）",
+      outNote: "hub probe 是 schema 2；其他结果对象通常是 schema 1。",
+      out: "hw → os / cpu / memory / gpus[] / volumes[]\nhub probe → schema 2 · recommended_variant\nmodels fit → fits / engine / engine_order\nexit → 0 适配 · 2 不适配"
+    },
+    en: {
+      cmdTitle: "PowerShell / shell · Probe hardware and fit",
+      cmdNote: "Probe hardware first, then read only model headers to judge fit; the models fit exit code can drive script branches.",
+      outTitle: "Machine-readable fields (excerpt)",
+      outNote: "hub probe is schema 2; other result objects are normally schema 1.",
+      out: "hw → os / cpu / memory / gpus[] / volumes[]\nhub probe → schema 2 · recommended_variant\nmodels fit → fits / engine / engine_order\nexit → 0 fits · 2 does not fit"
+    }
+  },
+  download: {
+    exitCode: "guards · 0 / 2",
+    cmd: "plinth download Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf --dry-run --json\nplinth download Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf --json",
+    zh: {
+      cmdTitle: "PowerShell / shell · dry-run 后再下载",
+      cmdNote: "dry-run 会查询大小与哈希并检查磁盘和预算，不写任何文件；通过后再去掉它下载。",
+      outTitle: "机器可读字段（节选）",
+      outNote: "guards.ok false 或磁盘 / 预算守卫拒绝时退出 2。",
+      out: "dry-run → repo / file / bytes / sha256\nguards → disk / budget / ok\nexit → 0 允许 · 2 拒绝\nnote → --dry-run 不写磁盘"
+    },
+    en: {
+      cmdTitle: "PowerShell / shell · Dry-run before downloading",
+      cmdNote: "dry-run fetches size and hash, checks disk and budget, and writes nothing; remove it only after the guards pass.",
+      outTitle: "Machine-readable fields (excerpt)",
+      outNote: "Exit 2 when guards.ok is false or a disk / budget guard refuses.",
+      out: "dry-run → repo / file / bytes / sha256\nguards → disk / budget / ok\nexit → 0 allowed · 2 refused\nnote → --dry-run writes nothing"
+    }
+  },
+  run: {
+    exitCode: "NDJSON stream",
+    cmd: "plinth run <model.gguf> --json\nplinth status --json\nplinth stop --model-only --json",
+    zh: {
+      cmdTitle: "PowerShell / shell · 启动、查看与卸载模型",
+      cmdNote: "run 要保持进程运行；ready 一行出现后，应用和 Agent 使用同一个本地地址。stop --model-only 只卸载模型，不关闭桌面应用。",
+      outTitle: "机器可读字段（节选）",
+      outNote: "run、serve、gateway、quickstart 和 metrics live 按行输出 JSON；进度与错误在 stderr。",
+      out: "run ready → api_base / messages_url / model / port\nstatus → running / url / pid / model{...}\nstop → stopped / mode=model_only\nstatus exit → 0 有网关 · 3 无网关"
+    },
+    en: {
+      cmdTitle: "PowerShell / shell · Run, inspect, and unload",
+      cmdNote: "Keep run alive; once the ready line appears, apps and agents use the same local address. stop --model-only unloads the model without closing the desktop app.",
+      outTitle: "Machine-readable fields (excerpt)",
+      outNote: "run, serve, gateway, quickstart, and metrics live print one JSON object per line; progress and errors go to stderr.",
+      out: "run ready → api_base / messages_url / model / port\nstatus → running / url / pid / model{...}\nstop → stopped / mode=model_only\nstatus exit → 0 gateway up · 3 no gateway"
+    }
+  }
+};
+
 const state = {
   lang: document.documentElement.getAttribute("data-lang") === "en" ? "en" : "zh",
   theme: document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light",
-  gallery: "studio"
+  gallery: "studio",
+  cli: "probe"
 };
 
 let toastTimer = null;
@@ -507,6 +605,7 @@ function applyTranslations() {
   });
 
   renderGallery(false);
+  renderCli(false);
 }
 
 function setTheme(nextTheme) {
@@ -570,6 +669,36 @@ function renderGallery(animate) {
       }
     }
   }
+  if (animate) panelIn(panel);
+}
+
+function renderCli(animate) {
+  const item = CLI_DATA[state.cli] || CLI_DATA.probe;
+  const copy = item[state.lang] || item.zh;
+  const panel = document.getElementById("cli-panel");
+
+  document.querySelectorAll("[data-cli]").forEach((btn) => {
+    const selected = btn.getAttribute("data-cli") === state.cli;
+    btn.setAttribute("aria-selected", String(selected));
+    btn.setAttribute("tabindex", selected ? "0" : "-1");
+    if (selected && panel) panel.setAttribute("aria-labelledby", btn.id);
+  });
+
+  const cmdTitle = document.getElementById("cli-cmd-title");
+  const cmdCode = document.getElementById("cli-cmd-code");
+  const cmdNote = document.getElementById("cli-cmd-note");
+  const outTitle = document.getElementById("cli-out-title");
+  const outCode = document.getElementById("cli-out-code");
+  const outNote = document.getElementById("cli-out-note");
+  const exitBadge = document.getElementById("cli-exit-badge");
+
+  if (cmdTitle) cmdTitle.textContent = copy.cmdTitle;
+  if (cmdCode) cmdCode.textContent = item.cmd;
+  if (cmdNote) cmdNote.textContent = copy.cmdNote;
+  if (outTitle) outTitle.textContent = copy.outTitle;
+  if (outCode) outCode.textContent = copy.out;
+  if (outNote) outNote.textContent = copy.outNote;
+  if (exitBadge) exitBadge.textContent = item.exitCode;
   if (animate) panelIn(panel);
 }
 
@@ -685,6 +814,25 @@ function init() {
     state.gallery = btn.getAttribute("data-gallery");
     renderGallery(true);
   });
+
+  document.querySelectorAll("[data-cli]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.cli = btn.getAttribute("data-cli");
+      renderCli(true);
+    });
+  });
+  wireTabKeyboard("cli-tabs", "[data-cli]", (btn) => {
+    state.cli = btn.getAttribute("data-cli");
+    renderCli(true);
+  });
+
+  const cliCopyBtn = document.getElementById("cli-copy-btn");
+  if (cliCopyBtn) {
+    cliCopyBtn.addEventListener("click", () => {
+      const item = CLI_DATA[state.cli] || CLI_DATA.probe;
+      copyText(item.cmd, cliCopyBtn, "common.copyCmd", "toast.cmdCopied");
+    });
+  }
 
   applyTranslations();
   initScrollReveal();

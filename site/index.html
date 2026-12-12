@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Plinth — 先确认能跑，再下载大模型</title>
-  <meta name="description" content="Plinth 是 Windows 和 Linux 上的开源本地大模型桌面应用：下载前检查硬件适配，用图形界面运行模型，并提供固定本机 API 127.0.0.1:17870/v1" />
+  <meta name="description" content="Plinth 是 Windows 和 Linux 上的开源本地大模型桌面应用与命令行：下载前检查硬件适配，用图形界面或脚本运行模型，并提供固定本机 API 127.0.0.1:17870/v1" />
   <meta name="theme-color" content="#EEEFEF" />
   <link rel="canonical" href="https://plinth.sc117.org/" />
 
@@ -12,13 +12,13 @@
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://plinth.sc117.org/" />
   <meta property="og:title" content="Plinth — Local models, without the setup work" />
-  <meta property="og:description" content="Check whether a model fits before downloading, run it from a desktop GUI, and serve one fixed local API on Windows or Linux." />
+  <meta property="og:description" content="Check whether a model fits before downloading, run it from a desktop GUI or CLI, and serve one fixed local API on Windows or Linux." />
   <meta property="og:image" content="https://plinth.sc117.org/assets/brand/og-image.png" />
   <meta property="og:image:width" content="1280" />
   <meta property="og:image:height" content="640" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Plinth — Local models, without the setup work" />
-  <meta name="twitter:description" content="Check model fit before downloading, run local models from a desktop GUI, and connect apps to one fixed local API." />
+  <meta name="twitter:description" content="Check model fit before downloading, run local models from a desktop GUI or CLI, and connect apps to one fixed local API." />
   <meta name="twitter:image" content="https://plinth.sc117.org/assets/brand/og-image.png" />
 
   <!-- Adaptive Favicon -->
@@ -70,6 +70,7 @@
       <nav class="nav-links" aria-label="Primary navigation">
         <a class="nav-link" href="#workflow" data-i18n="nav.workflow">怎么开始</a>
         <a class="nav-link" href="#benefits" data-i18n="nav.benefits">你能得到什么</a>
+        <a class="nav-link" href="#cli" data-i18n="nav.cli">命令行</a>
         <a class="nav-link" href="#interface" data-i18n="nav.interface">界面预览</a>
         <a class="nav-link" href="#download" data-i18n="nav.download">下载</a>
         <a class="nav-link" href="#details" data-i18n="nav.details">技术细节</a>
@@ -111,7 +112,7 @@
             <rect x="112" y="360" width="288" height="56" rx="16" fill="#6E7072" />
           </svg>
           <p class="slab-eyebrow">LOCAL INFERENCE · WINDOWS / LINUX</p>
-          <p class="slab-headline" data-i18n="hero.slabHeadline">本地模型，桌面一键运行</p>
+          <p class="slab-headline" data-i18n="hero.slabHeadline">本地模型，桌面与命令行都能跑</p>
 
           <div class="slab-specs">
             <span class="slab-chip">Windows x64</span>
@@ -160,7 +161,7 @@
             </div>
 
             <h1 class="hero-title" data-i18n="hero.title">先确认能跑，再下载大模型</h1>
-            <p class="hero-lead" data-i18n="hero.lead">Plinth 是 Windows 和 Linux 上的开源桌面应用：读取模型文件头判断硬件适配，帮你下载并启动本地推理引擎，再把固定本机 API 交给聊天软件和编程 Agent。</p>
+            <p class="hero-lead" data-i18n="hero.lead">Plinth 是 Windows 和 Linux 上的开源桌面应用与命令行：读取模型文件头判断硬件适配，帮你下载并启动本地推理引擎，再把固定本机 API 交给聊天软件和编程 Agent。</p>
             <p class="hero-who" data-i18n="hero.who">适合想在个人电脑上跑开源模型，又不想手工拼命令、端口和下载校验的人。</p>
 
             <div class="api-bar">
@@ -322,8 +323,136 @@
               <span class="pill-badge pill-badge--mist" data-i18n="benefits.b5.badge">API 与监控</span>
             </div>
             <h3 class="card-title" data-i18n="benefits.b5.title">一个地址，状态可见</h3>
-            <p class="card-body" data-i18n="benefits.b5.body">OpenAI 兼容和 Anthropic Messages 使用同一本机端口；界面显示速度、显存、上下文占用，并附带给脚本和 Agent 用的 plinth CLI。</p>
+            <p class="card-body" data-i18n="benefits.b5.body">OpenAI 兼容和 Anthropic Messages 使用同一本机端口；界面显示速度、显存、上下文占用。</p>
           </article>
+
+          <article class="pebble-card">
+            <div class="card-head">
+              <div class="card-icon card-icon--rose" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2.5" /><path d="m7.5 10 3 2.5-3 2.5" /><path d="M12.5 15h4" /></svg>
+              </div>
+              <span class="pill-badge pill-badge--rose" data-i18n="benefits.b6.badge">CLI / Agent</span>
+            </div>
+            <h3 class="card-title" data-i18n="benefits.b6.title">脚本和 Agent 也能用</h3>
+            <p class="card-body" data-i18n="benefits.b6.body">plinth CLI 随应用安装；脚本可以检查硬件和模型适配、下载、启动或停止模型，并读取稳定的 JSON 输出。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- CLI for scripts and coding agents -->
+    <section class="section reveal" id="cli">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-heading-group">
+            <p class="section-eyebrow">CLI · AGENTS</p>
+            <h2 class="section-title" data-i18n="cli.title">桌面应用之外，还有 plinth 命令行</h2>
+          </div>
+          <p class="section-desc" data-i18n="cli.desc">plinth / plinth.exe 随应用一起安装，面向 shell 脚本、Claude Code、Codex、Kiro 和自动化；它与桌面应用共用同一个模型库、设置和网关端口。</p>
+        </div>
+
+        <div class="cli-deck">
+          <div class="cli-header">
+            <div class="segmented-bar" role="tablist" aria-label="CLI examples" id="cli-tabs">
+              <button type="button" class="seg-btn" role="tab" id="cli-tab-probe" aria-selected="true" aria-controls="cli-panel" data-cli="probe">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="4" y="4" width="16" height="16" rx="2" /><rect x="9" y="9" width="6" height="6" />
+                </svg>
+                <span data-i18n="cli.tabs.probe">探测与适配</span>
+              </button>
+              <button type="button" class="seg-btn" role="tab" id="cli-tab-download" aria-selected="false" aria-controls="cli-panel" data-cli="download" tabindex="-1">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+                <span data-i18n="cli.tabs.download">预检与下载</span>
+              </button>
+              <button type="button" class="seg-btn" role="tab" id="cli-tab-run" aria-selected="false" aria-controls="cli-panel" data-cli="run" tabindex="-1">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polygon points="5 3 19 12 5 21 5 3" />
+                </svg>
+                <span data-i18n="cli.tabs.run">运行与停止</span>
+              </button>
+            </div>
+
+            <div class="cli-doc-links">
+              <a class="icon-pill-btn" href="https://github.com/Scorp1o117/plinth/blob/main/docs/cli-for-agents.md" target="_blank" rel="noopener noreferrer">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                  <polyline points="14 2 14 8 20 8" />
+                </svg>
+                <span data-i18n="cli.docLink">完整 CLI 契约</span>
+              </a>
+              <a class="icon-pill-btn" href="https://github.com/Scorp1o117/plinth/blob/main/skills/plinth-cli/SKILL.md" target="_blank" rel="noopener noreferrer">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 2a7 7 0 0 1 7 7c0 2.4-1.2 4.2-2.6 5.7-.9 1-1.4 2-1.4 3.3H9c0-1.3-.5-2.3-1.4-3.3C6.2 13.2 5 11.4 5 9a7 7 0 0 1 7-7Z" />
+                  <path d="M9 21h6" />
+                </svg>
+                <span data-i18n="cli.skillLink">Agent 技能</span>
+              </a>
+            </div>
+          </div>
+
+          <div class="cli-panes" id="cli-panel" role="tabpanel" aria-labelledby="cli-tab-probe">
+            <div class="terminal-card">
+              <div class="terminal-bar">
+                <span class="terminal-title">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="4 17 10 11 4 5" /><line x1="12" y1="19" x2="20" y2="19" />
+                  </svg>
+                  <span id="cli-cmd-title">PowerShell / shell · 探测硬件与适配</span>
+                </span>
+                <button type="button" class="terminal-copy-btn" id="cli-copy-btn">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2" />
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                  </svg>
+                  <span data-i18n="common.copyCmd">复制命令</span>
+                </button>
+              </div>
+              <pre class="terminal-pre"><code id="cli-cmd-code">plinth hw --json
+plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json
+plinth models fit &lt;model&gt; --json</code></pre>
+              <div class="terminal-foot" id="cli-cmd-note">先探测硬件，再只读模型文件头判断适配；models fit 的退出码可直接进脚本分支。</div>
+            </div>
+
+            <div class="terminal-card">
+              <div class="terminal-bar">
+                <span class="terminal-title">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1" />
+                    <path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1" />
+                  </svg>
+                  <span id="cli-out-title">机器可读字段（节选）</span>
+                </span>
+                <span class="pill-badge pill-badge--mist mono" id="cli-exit-badge">fit exit 0 / 2</span>
+              </div>
+              <pre class="terminal-pre"><code id="cli-out-code">hw → os / cpu / memory / gpus[] / volumes[]
+hub probe → schema 2 · recommended_variant
+models fit → fits / engine / engine_order
+exit → 0 适配 · 2 不适配</code></pre>
+              <div class="terminal-foot mono" id="cli-out-note">hub probe 是 schema 2；其他结果对象通常是 schema 1。</div>
+            </div>
+          </div>
+
+          <div class="cli-facts">
+            <article class="cli-fact">
+              <strong data-i18n="cli.f1.title">随应用安装</strong>
+              <p data-i18n="cli.f1.body">Windows 的 plinth.exe 在应用安装目录中（默认 %LOCALAPPDATA%\Plinth），设置里可加入当前用户 PATH；Linux deb 装到 /usr/bin/plinth。AppImage 包内带 usr/bin/plinth，但自身不提供持久 PATH 项。</p>
+            </article>
+            <article class="cli-fact">
+              <strong data-i18n="cli.f2.title">机器可读契约</strong>
+              <p data-i18n="cli.f2.body">--json 是全局参数：stdout 是稳定 JSON；长时间运行的命令按行输出 NDJSON。失败写结构化 stderr，并使用稳定退出码 0/1/2/3/4/5/6/64。</p>
+            </article>
+            <article class="cli-fact">
+              <strong data-i18n="cli.f3.title">脚本友好</strong>
+              <p data-i18n="cli.f3.body">除 plinth library remove 会在终端里确认一次外，其余命令不读 stdin；无终端时它会拒绝而不是等待。大文件写入和破坏性操作有 --dry-run、--yes 或 --confirm 等显式防线。</p>
+            </article>
+            <article class="cli-fact">
+              <strong data-i18n="cli.f4.title">同一个 Plinth</strong>
+              <p data-i18n="cli.f4.body">CLI 与桌面应用读写同一个模型库和 settings.json，并默认使用应用保存的网关端口（未改时为 17870）。应用打开时，plinth status 能看到它的网关，stop --model-only 只卸载模型，不会关闭应用。</p>
+            </article>
+          </div>
         </div>
       </div>
     </section>
@@ -480,7 +609,7 @@
             </summary>
             <div class="details-body">
               <p data-i18n="details.linux.p1">Linux 已在 WSL2 的 Ubuntu 24.04 + RTX 4080 SUPER 上验证：release 构建、硬件识别、llama.cpp CUDA 冒烟、deb 安装和 AppImage 解包首屏。其他发行版与裸机 Linux 尚未验证。</p>
-              <p data-i18n="details.linux.p2">系统没有 FUSE 时，用 `./Plinth_0.1.8_amd64.AppImage --appimage-extract-and-run`；仍失败则先 `--appimage-extract`，再运行 `squashfs-root/AppRun`。</p>
+              <p data-i18n="details.linux.p2">系统没有 FUSE 时，用 <code>./Plinth_0.1.8_amd64.AppImage --appimage-extract-and-run</code>；仍失败则先 <code>--appimage-extract</code>，再运行 <code>squashfs-root/AppRun</code>。</p>
             </div>
           </details>
 

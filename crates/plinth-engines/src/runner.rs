@@ -46,7 +46,10 @@
 //!   at `max_attempts`, the reason kept in the per-instance log; a deliberate stop never restarts.
 //!   Giving up is `instance_restart_exhausted` with the engine's line verbatim. The attempt counter
 //!   resets once the instance has stayed `running` for `reset_after` (default 300 s in the design;
-//!   the instance file has no such field yet, so the runner's option is the owner).
+//!   the instance file has no such field yet, so the runner's option is the owner). A relaunch's
+//!   spawn is serialized with a person's start for the same alias; the relaunch publish gate then
+//!   runs outside that lock so a stop can interrupt it, while a later start joins the one starting
+//!   generation instead of spawning a parallel tree.
 //! * The exit watcher owns the child, the job and the runner from the spawn on — before the start
 //!   future awaits anything — so a dropped start future cannot leave a child running behind a
 //!   caller that thinks it failed: the watcher stops it.
@@ -410,7 +413,7 @@ pub struct InstanceRunner {
     inner: Arc<StdMutex<Shared>>,
     /// One operation at a time **for this alias** (a start never waits on another alias's load,
     /// and a stop of this alias never waits on a start of that one).
-    op: Mutex<()>,
+    op: Arc<Mutex<()>>,
     events: broadcast::Sender<RunnerEvent>,
     /// How long the publish gate polls health. Kept per runner so a test can shorten it without
     /// touching another runner.
@@ -444,6 +447,10 @@ struct Shared {
     /// The current launch's watcher identity: a stale watcher from a previous launch must not
     /// record its facts over a newer launch. Bumped at every spawn.
     generation: u64,
+    /// Whether the current `starting` generation is a crash relaunch with its own detached publish
+    /// gate. Only those starts may be joined by a later caller; a manual start's gate holds the
+    /// operation lock, so a free lock plus this bit is what makes joining safe.
+    relaunch_starting: bool,
     /// The current launch's job, kept so `view()` can read its pids and the ownership proof can
     /// read its claimed set. Dropped (closing a Windows job, killing its members) only by the
     /// watcher, after the tree is down and empty, or by the runner's own drop.
@@ -597,6 +604,7 @@ impl GateParts {
                             s.running_since = Some(Instant::now());
                             s.cleanup_stuck = false;
                             s.cleanup_active = None;
+                            s.relaunch_starting = false;
                             s.last_exit_line = None;
                             s.last_exit_code = None;
                         } else {
@@ -767,7 +775,7 @@ impl InstanceRunner {
             ports,
             http,
             inner: Arc::new(StdMutex::new(Shared::default())),
-            op: Mutex::new(()),
+            op: Arc::new(Mutex::new(())),
             events,
             poll_interval: Arc::new(StdMutex::new(Duration::from_millis(250))),
             ready_timeout: Arc::new(StdMutex::new(None)),
@@ -849,6 +857,17 @@ impl InstanceRunner {
         *self.ready_timeout.lock().unwrap_or_else(|p| p.into_inner()) = Some(ready_timeout);
     }
 
+    fn published_outcome(&self, v: InstanceView) -> RunnerOutcome {
+        RunnerOutcome {
+            alias: self.alias.clone(),
+            published: true,
+            port: v.port,
+            pid: v.pid,
+            run_dir: v.run_dir,
+            error: None,
+        }
+    }
+
     /// Starts this instance and waits for the publish gate. Idempotent while running (a second
     /// call returns the published view's outcome); refused while a previous launch's cleanup has
     /// not finished, with the stuck sentence — and that refusal never touches another runner.
@@ -861,15 +880,34 @@ impl InstanceRunner {
         let _op = self.op.lock().await;
         let current = self.view();
         if current.state == RunnerState::Running && current.is_published() {
-            let v = current;
-            return RunnerOutcome {
-                alias: self.alias.clone(),
-                published: true,
-                port: v.port,
-                pid: v.pid,
-                run_dir: v.run_dir,
-                error: None,
-            };
+            return self.published_outcome(current);
+        }
+        // One alias has one starting generation. A crash relaunch's publish gate deliberately runs
+        // outside the operation lock so a stop can interrupt it; therefore a start that arrives
+        // while that relaunch is starting joins it here instead of spawning a parallel tree. An
+        // orphaned non-restart `starting` launch is not joined: its live tree is refused by the
+        // cleanup check below rather than duplicated.
+        let starting_generation = {
+            let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            (s.state == RunnerState::Starting && s.relaunch_starting).then_some(s.generation)
+        };
+        if let Some(generation) = starting_generation {
+            let configured_poll = *self.poll_interval.lock().unwrap_or_else(|p| p.into_inner());
+            let wait_poll = std::cmp::max(configured_poll, Duration::from_millis(10));
+            loop {
+                let still_starting = {
+                    let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    s.generation == generation && s.state == RunnerState::Starting
+                };
+                if !still_starting {
+                    break;
+                }
+                tokio::time::sleep(wait_poll).await;
+            }
+            let current = self.view();
+            if current.state == RunnerState::Running && current.is_published() {
+                return self.published_outcome(current);
+            }
         }
         // The previous launch's tree must be empty before a new one starts (section 2.2): a stuck
         // cleanup refuses with the locks still held, per instance.
@@ -1234,25 +1272,61 @@ impl InstanceRunner {
     }
 
     /// The `failed`-cleanup refusal for a new start, if the previous launch has not finished
-    /// cleaning up. Per instance: another runner is never consulted.
+    /// cleaning up. Per instance: another runner is never consulted. The kernel's process count is
+    /// the decisive fact: a crash restart may keep its watcher alive for backoff after the tree is
+    /// empty, and that empty tree must not block a person's confirmed replacement start.
     async fn stuck_refusal(&self) -> Option<RunnerFailure> {
-        let (stuck, active, confirmed) = {
+        let (active, confirmed, job, cleanup_channel_open, starting, relaunch_starting) = {
             let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let confirmed = s
                 .cleanup_rx
                 .as_ref()
                 .is_some_and(|rx| *rx.borrow() == CleanupPhase::Done);
-            (s.cleanup_stuck, s.cleanup_active, confirmed)
+            (
+                s.cleanup_active,
+                confirmed,
+                s.job.clone(),
+                s.cleanup_rx.is_some(),
+                s.state == RunnerState::Starting,
+                s.relaunch_starting,
+            )
         };
-        if stuck && !confirmed {
-            return Some(RunnerFailure::CleanupStuck {
-                detail: format!(
-                    "instance {:?} stopped but {} of its processes are still being cleaned up; the model's files stay locked until they exit. Nothing was started on this instance; other instances are not affected.",
-                    self.alias,
-                    active.map_or("some".to_string(), |n| n.to_string())
+        // The kernel query can scan `/proc` on Linux; never hold the runner's state mutex for it.
+        let job_active = job.as_ref().map(|job| job.active_processes());
+        let mut active = active;
+        // A non-restart `starting` generation with a free operation lock belongs to a caller that
+        // went away. Even before the suspended child is visible inside its job it is not a safe
+        // launch slot: refuse it here; a stop remains the explicit way to tear that orphan down.
+        let starting_incomplete = starting && !relaunch_starting && job.is_some();
+        let processes_incomplete = starting_incomplete
+            || match job_active {
+                Some(Ok(0)) => {
+                    active = None;
+                    false
+                }
+                Some(Ok(n)) => {
+                    active = Some(n);
+                    true
+                }
+                Some(Err(_)) => true,
+                None => false,
+            };
+        // After the job handle is dropped there is a short tail in which the watcher is still
+        // releasing the reservation and locks. A crashed launch in restart backoff still has its
+        // job handle (already empty), so this case does not block a manual replacement start.
+        let tail_incomplete = job_active.is_none() && cleanup_channel_open && !confirmed;
+        if processes_incomplete || tail_incomplete {
+            let detail = match active {
+                Some(n) if n > 0 => format!(
+                    "instance {:?} cannot start yet because {n} of its previous launch's processes are still being cleaned up; the model's files stay locked until they exit. Nothing was started on this instance; other instances are not affected.",
+                    self.alias
                 ),
-                active,
-            });
+                _ => format!(
+                    "instance {:?} cannot start yet because its previous launch's cleanup has not finished; the model's files stay locked until they exit. Nothing was started on this instance; other instances are not affected.",
+                    self.alias
+                ),
+            };
+            return Some(RunnerFailure::CleanupStuck { detail, active });
         }
         None
     }
@@ -1369,6 +1443,16 @@ impl InstanceRunner {
             s.generation
         };
         let job = Arc::new(job);
+        // A crashed launch whose restart is still pending can be superseded by this confirmed
+        // manual start. Its tree is empty by the start refusal before spawn, so its candidate port
+        // is done with here; the old watcher cannot release it after the generation changes.
+        let (superseded, superseded_stop) = {
+            let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            (s.reservation.take(), s.stop_tx.clone())
+        };
+        if let Some(old) = superseded {
+            self.ports.release(&old);
+        }
         // Record this launch before the watcher runs: the view names its port, pid, job and locks
         // from the spawn on, and a dropped start future leaves the watcher to stop it.
         {
@@ -1389,7 +1473,14 @@ impl InstanceRunner {
             s.cleanup_rx = Some(cleanup_rx.clone());
             s.stdin = stdin;
             s.generation = generation;
+            s.relaunch_starting = false;
             s.restart_policy = Some(req.restart.clone());
+        }
+        // Replacing the stop sender would already wake the previous watcher when the old sender
+        // drops, but the cancellation is intentional rather than incidental: a confirmed manual
+        // start supersedes any crash relaunch still pending for the older generation.
+        if let Some(tx) = superseded_stop {
+            let _ = tx.send(true);
         }
         let watcher = WatcherArgs {
             runner: self.clone_handle(),
@@ -1480,6 +1571,7 @@ impl InstanceRunner {
             alias: self.alias.clone(),
             library: self.library.clone(),
             ports: self.ports.clone(),
+            op: self.op.clone(),
             events: self.events.clone(),
             gate: self.gate_parts(),
             run_dir_of: Arc::new(move |generation| {
@@ -1512,6 +1604,7 @@ pub struct RunnerHandle {
     alias: String,
     library: Library,
     ports: Arc<PortRegistry>,
+    op: Arc<Mutex<()>>,
     events: broadcast::Sender<RunnerEvent>,
     gate: GateParts,
     run_dir_of: Arc<dyn Fn(u64) -> Option<PathBuf> + Send + Sync>,
@@ -1528,27 +1621,59 @@ impl RunnerHandle {
     /// the first launch runs before the instance can become `Running` again.
     async fn relaunch_same(
         handle: RunnerHandle,
+        generation: u64,
+        attempt: u32,
+        mut stop_rx: watch::Receiver<bool>,
         spec: ContractLaunchSpec,
         engine: Arc<dyn Engine>,
         locks: Arc<Vec<FileLock>>,
         ready_timeout: Option<Duration>,
         poll_interval: Option<Duration>,
-    ) -> Result<(), String> {
-        // Only the port reservation is awaited here; everything after it is the synchronous
-        // `relaunch_spawn`, so no builder value is captured by this future across the await.
-        let reservation = handle
-            .ports
-            .acquire(&handle.alias)
-            .await
-            .map_err(|e| format!("no port could be reserved for the restart: {e}"))?;
-        let relaunched = handle.relaunch_spawn(
-            &spec,
-            &reservation,
-            engine.clone(),
-            locks,
-            ready_timeout,
-            poll_interval,
-        )?;
+    ) -> Result<bool, String> {
+        // A crash relaunch serializes its spawn with a person's start. The publish gate stays
+        // outside the operation lock so a stop remains responsive; a start that arrives during it
+        // joins the existing starting generation instead of spawning a parallel tree. If the
+        // person's start won the lock first, its spawn advanced the generation and this pending
+        // relaunch is superseded rather than retried as an error.
+        let relaunched = {
+            // While this waiter is queued behind a person's start or stop it owns nothing. A stop
+            // fact must still wake it: otherwise the stopper could hold the operation lock while
+            // waiting for this watcher to confirm cleanup, with both sides waiting on each other.
+            let op = tokio::select! {
+                _ = stop_rx.changed() => return Ok(false),
+                guard = handle.op.lock() => guard,
+            };
+            let _op = op;
+            let current = {
+                let s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+                s.generation == generation
+            };
+            if !current {
+                return Ok(false);
+            }
+            let reservation = handle
+                .ports
+                .acquire(&handle.alias)
+                .await
+                .map_err(|e| format!("no port could be reserved for the restart: {e}"))?;
+            let relaunched = handle.relaunch_spawn(
+                &spec,
+                &reservation,
+                attempt,
+                engine.clone(),
+                locks,
+                ready_timeout,
+                poll_interval,
+            )?;
+            // Announce the attempt only after its process and watcher really exist. The spawn has
+            // already recorded the generation's attempt count, so this only emits the event and
+            // can never overwrite a crash the fast watcher recorded first.
+            let _ = handle.events.send(RunnerEvent::Restarting {
+                view: view_of(&handle),
+                attempt,
+            });
+            relaunched
+        };
         let RelaunchSpawned {
             spawned,
             spec: resolved,
@@ -1564,7 +1689,7 @@ impl RunnerHandle {
                     ready_timeout,
                     poll_interval,
                 ));
-                Ok(())
+                Ok(true)
             }
             Ok(Err(e)) => Err(format!(
                 "the relaunched engine could not be put into its job/process group before it ran: {e}"
@@ -1594,6 +1719,7 @@ impl RunnerHandle {
         &self,
         spec: &ContractLaunchSpec,
         reservation: &Reservation,
+        attempt: u32,
         engine: Arc<dyn Engine>,
         locks: Arc<Vec<FileLock>>,
         ready_timeout: Option<Duration>,
@@ -1602,6 +1728,7 @@ impl RunnerHandle {
         match self.relaunch_spawn_inner(
             spec,
             reservation,
+            attempt,
             engine,
             locks,
             ready_timeout,
@@ -1621,6 +1748,7 @@ impl RunnerHandle {
         &self,
         spec: &ContractLaunchSpec,
         reservation: &Reservation,
+        attempt: u32,
         engine: Arc<dyn Engine>,
         locks: Arc<Vec<FileLock>>,
         ready_timeout: Option<Duration>,
@@ -1718,6 +1846,8 @@ impl RunnerHandle {
             s.cleanup_rx = Some(cleanup_rx.clone());
             s.stdin = stdin;
             s.generation = generation;
+            s.restart_attempts = attempt;
+            s.relaunch_starting = true;
         }
         let args = WatcherArgs {
             runner: next_handle,
@@ -2191,7 +2321,7 @@ async fn run_watcher(mut args: WatcherArgs) {
             Some(h) => args
                 .job
                 .assign(h)
-                .and_then(|()| crate::job::resume_process(args.child.id().unwrap_or(0))),
+                .and_then(|()| crate::job::resume_process(h)),
             None => Err(std::io::Error::other(
                 "the process handle was gone before it could be put into its job",
             )),
@@ -2358,10 +2488,12 @@ async fn restart_after_crash(
             finalize(handle, args, true).await;
             return used;
         }
-        mark_restarting(handle, args.generation, used);
         if std::env::var_os("PLINTH_RUNNER_DEBUG").is_some() {}
         match RunnerHandle::relaunch_same(
             handle.clone_parts(),
+            args.generation,
+            used,
+            args.stop_rx.clone(),
             args.spec.clone(),
             args.engine.clone(),
             args.locks.clone(),
@@ -2370,7 +2502,12 @@ async fn restart_after_crash(
         )
         .await
         {
-            Ok(()) => return used,
+            Ok(relaunched) => {
+                if !relaunched && *args.stop_rx.borrow() {
+                    finalize(handle, args, true).await;
+                }
+                return used;
+            }
             Err(why) => {
                 handle_log(
                     handle,
@@ -2588,20 +2725,6 @@ fn record_exhausted(handle: &RunnerHandle, generation: u64, line: &str) {
     let _ = handle.events.send(RunnerEvent::Crashed { view });
 }
 
-fn mark_restarting(handle: &RunnerHandle, generation: u64, attempt: u32) {
-    {
-        let mut s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if s.generation == generation {
-            s.restart_attempts = attempt;
-            s.state = RunnerState::Starting;
-        }
-    }
-    let _ = handle.events.send(RunnerEvent::Restarting {
-        view: view_of(handle),
-        attempt,
-    });
-}
-
 fn mark_stuck(handle: &RunnerHandle, generation: u64, active: Option<u32>) {
     let mut announce = false;
     {
@@ -2659,6 +2782,7 @@ impl RunnerHandle {
             alias: self.alias.clone(),
             library: self.library.clone(),
             ports: self.ports.clone(),
+            op: self.op.clone(),
             events: self.events.clone(),
             gate: self.gate.clone(),
             run_dir_of: self.run_dir_of.clone(),
@@ -2845,6 +2969,57 @@ mod tests {
         assert!(
             !new_exited,
             "the failed generation's teardown terminated the replacement generation's job"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_refusal_uses_the_jobs_live_process_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::new(dir.path().join("lib"));
+        let ports = Arc::new(PortRegistry::new());
+        let runner = InstanceRunner::new("cleanup-count", library, ports).unwrap();
+        let job = Arc::new(JobObject::new().unwrap());
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["runner::tests::gate_job_child", "--exact", "--nocapture"])
+            .env("PLINTH_RUNNER_JOB_CHILD", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = job.spawn(&mut cmd, 0x0800_0000).unwrap();
+        let (_cleanup_tx, cleanup_rx) = watch::channel(CleanupPhase::Running);
+        {
+            let mut s = runner.inner.lock().unwrap_or_else(|p| p.into_inner());
+            s.job = Some(job.clone());
+            s.cleanup_rx = Some(cleanup_rx);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(job.active_processes(), Ok(0)) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            job.active_processes().unwrap_or(1) > 0,
+            "the helper never entered the test job"
+        );
+        assert!(
+            runner.stuck_refusal().await.is_some(),
+            "a start was allowed beside the previous launch's live process"
+        );
+
+        let _ = job.terminate();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(job.active_processes(), Ok(0)) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = child_exited_within(&mut child, Duration::from_secs(5)).await;
+        assert_eq!(
+            job.active_processes().ok(),
+            Some(0),
+            "the test job did not empty"
+        );
+        assert!(
+            runner.stuck_refusal().await.is_none(),
+            "an empty crash-restart job still blocked a replacement start"
         );
     }
 

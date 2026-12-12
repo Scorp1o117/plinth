@@ -59,19 +59,26 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${PLINTH_UPDATE_SIGN_KEY:-}" ]; then
-            echo "::warning::PLINTH_UPDATE_SIGN_KEY is not set; /updates/ is not published"
-            exit 0
+            echo "::error::PLINTH_UPDATE_SIGN_KEY is not set; refusing to deploy without /updates/"
+            exit 1
           fi
           rm -rf _release
           mkdir -p _release _pages/updates
-          if ! gh release view --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::warning::no GitHub release yet; /updates/ is not published"
-            exit 0
+          # The newest release may be a data release (e.g. engine-manifest) with no app manifest.
+          # Pick the newest application release (v*) that actually carries latest.json.
+          manifest_release=""
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            if gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern latest.json --dir _release --clobber >/dev/null 2>&1; then
+              manifest_release="$tag"
+              break
+            fi
+          done < <(gh release list --repo "$GITHUB_REPOSITORY" --limit 30 --json tagName --jq '.[] | select(.tagName | startswith("v")) | .tagName')
+          if [ -z "$manifest_release" ]; then
+            echo "::error::no application release carries latest.json; refusing to deploy an empty /updates/"
+            exit 1
           fi
-          if ! gh release download --repo "$GITHUB_REPOSITORY" --pattern latest.json --dir _release --clobber; then
-            echo "::warning::the latest release has no latest.json asset; /updates/ is not published"
-            exit 0
-          fi
+          echo "manifest release: $manifest_release"
           cp _release/latest.json _pages/updates/latest.json
           node crates/plinth-desktop/tools/sign-latest-json.mjs _pages/updates/latest.json \
             --key-env PLINTH_UPDATE_SIGN_KEY \

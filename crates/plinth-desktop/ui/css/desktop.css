@@ -413,6 +413,22 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .est-raw summary { cursor: pointer; width: fit-content; }
 .est-raw p { margin-top: var(--space-4); overflow-wrap: anywhere; }
 
+/* ---- the parameter editor (js/screens/params.js, issue #219) ----
+   The launch file, its reset and the command preview answer for the bottom half of the page, so they sit behind one
+   labelled fold instead of pushing the context length and the preset off the first screen. The summary names what it
+   holds and shows the file's own badge, open or closed, so the fold is never hidden without a cue.
+   The short column ends on the line the tall one ends on without stretching its last card into a tall empty panel: a
+   quiet filler takes the room left over (the row audit reads a ragged column bottom as a layout failure). */
+.params-fill { flex: 1 1 auto; min-height: 0; }
+.params-file > summary { padding: var(--space-12) var(--space-16); background: var(--color-pebble); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-panel); }
+.params-file > summary:hover { background: var(--color-chip); }
+.params-file > summary .sum-row { display: flex; gap: var(--space-8); align-items: center; }
+.params-file > summary .sum-row > .grow { flex: 1; min-width: 0; display: flex; gap: var(--space-8); align-items: center; }
+.params-file > summary .sum-row > .grow .icon { flex: none; }
+.params-file > summary .sum-note { display: block; margin-top: var(--space-4); }
+.params-file[open] > summary { margin-bottom: 0; }
+.params-file > .grid { margin-top: var(--layout-card-gap); }
+
 /* the MTP update notice on a model's file row (screens/models.js): inside the card, never a modal or a toast */
 .mtp-notice { display: grid; gap: var(--space-8); margin-top: var(--space-8); padding: var(--space-12); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); background: var(--color-chip); }
 .mtp-notice .acts-row { display: flex; flex-wrap: wrap; gap: var(--space-8); }

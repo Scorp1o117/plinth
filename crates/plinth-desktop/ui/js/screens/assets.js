@@ -458,7 +458,9 @@ async function openParamsFor(l) {
     }
     await setCurrent(sel);
   }
-  go('prepare/config');
+  // The one launch-parameter page has its own model-level address (issue #219); `#/prepare/config` stays the
+  // Prepare entry to the same page for the current model.
+  go(f ? `models/params/${encodeURIComponent(f.id)}` : 'prepare/config');
 }
 
 function stillRunning(i) {

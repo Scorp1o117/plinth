@@ -1,0 +1,20 @@
+shot recovery-en-unreadable.png
+PASS  recovery-en: Tab reaches params-reload
+PASS  recovery-en: Tab reaches params-backup-reset
+PASS  recovery-en: cancel leaves the bytes intact
+PASS  recovery-en: a later edit stops recovery
+PASS  recovery-en: reset backs up the exact bytes and names the backup
+shot recovery-en-restored.png
+PASS  recovery-en: replace keeps both backups and saves the draft
+shot recovery-zh-CN-unreadable.png
+PASS  recovery-zh-CN: Tab reaches params-reload
+PASS  recovery-zh-CN: Tab reaches params-backup-reset
+PASS  recovery-zh-CN: cancel leaves the bytes intact
+PASS  recovery-zh-CN: a later edit stops recovery
+PASS  recovery-zh-CN: reset backs up the exact bytes and names the backup
+shot recovery-zh-CN-restored.png
+PASS  recovery-zh-CN: replace keeps both backups and saves the draft
+PASS  predownload-en: the pre-download preset editor is reachable
+PASS  predownload-zh-CN: the pre-download preset editor is reachable
+evidence in <temp>/params-proof
+all checks passed

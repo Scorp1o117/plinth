@@ -1015,6 +1015,14 @@ mod tests {
         // and the file a run names gets the id the listing gives the model
         assert_eq!(model_id_of_file(&lib, &d.path().join("elsewhere/keep/keep-Q4_K_M.gguf")).as_deref(), Some("local/keep/imported/keep-Q4_K_M.gguf"));
 
+        let params = d.path().join("params");
+        let id = model_id_of_file(&lib, &d.path().join("elsewhere/keep/keep-Q4_K_M.gguf")).unwrap();
+        let mut file = crate::launchfile::LaunchFile::new(&id, EngineId::LlamaCpp);
+        file.context = Some(16384);
+        crate::launchfile::LaunchFiles::new(&params).write(&id, &file, None, false).unwrap();
+        let launch = crate::modelmeta::resolve_launch_with_params(&lib, &id, None, false, Some(&params)).unwrap();
+        assert_eq!(launch.options.context, file.context);
+
         // the projector the import left beside the weights is offered as an override (it is not a model of its own)
         assert_eq!(list_projectors(&lib), ["local/keep/imported/mmproj-keep.gguf"]);
         assert!(l[0].vision, "a projector sits beside the weights");

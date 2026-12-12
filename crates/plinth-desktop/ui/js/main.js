@@ -12,6 +12,7 @@ import * as prepare from './screens/prepare.js';
 import * as downloads from './screens/downloads.js';
 import * as chat from './screens/chat.js';
 import * as tuning from './screens/tuning.js';
+import * as params from './screens/params.js';
 import * as assets from './screens/assets.js';
 import * as help from './screens/help.js';
 import * as monitor from './screens/monitor.js';
@@ -28,7 +29,7 @@ import { badgeView } from './updatebadge.js';
 import { downloadEntryView } from './downloadbadge.js';
 
 // Panels, by name. Which view and tab shows which panel is in js/routes.js.
-const SCREENS = { workspace, instances, models, engines, prepare, downloads, chat, tuning, assets, monitor, settings, feedback, help };
+const SCREENS = { workspace, instances, models, engines, prepare, downloads, chat, tuning, params, assets, monitor, settings, feedback, help };
 const q = new URLSearchParams(location.search);
 export const STILL = q.has('still');
 let current = null; // the panel on screen (see js/routes.js): a screen module's name
@@ -57,7 +58,12 @@ async function route(first) {
   let r = parse(location.hash);
   // An address from before the merge (#/tuning, #/assets, #/logs, #/feedback): show the new address instead of adding a history entry.
   if (r.moved) history.replaceState(null, '', hashOf(r));
-  const name = r.panel;
+  // Before download there is no library id for a launch file. Keep the selection's preset editor reachable.
+  const name = r.view === 'prepare' && r.tab === 'config' && S.current?.file && !params.currentId() ? 'tuning' : r.panel;
+  if (name === 'params' || name === 'tuning') {
+    const other = name === 'params' ? 'tuning' : 'params';
+    $(`[data-view="${other}"]`).replaceChildren();
+  }
   const sameView = currentView === r.view;
   const from = RAIL.findIndex((x) => x.id === currentView), to = RAIL.findIndex((x) => x.id === r.view);
   current = name; currentView = r.view;

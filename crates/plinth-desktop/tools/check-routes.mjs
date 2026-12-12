@@ -6,8 +6,8 @@ import { launch } from './drive.mjs';
 // --lang en | zh-CN: the same checks with the interface in that language (default zh-CN). The labels are the ones in the glossary.
 const lang = process.argv.includes('--lang') ? process.argv[process.argv.indexOf('--lang') + 1] : 'zh-CN';
 const L = lang === 'en'
-  ? { rail: 'Studio,Instances,Models,Engines,Chat,Monitor,Settings,Help', studio: 'Studio', instances: 'Instances', models: 'Models', engines: 'Engines', monitor: 'Monitor', help: 'Help', runOptions: 'Run options', prepare: 'Prepare', downloads: 'Downloads', servers: 'Running', library: 'Downloaded & imported', stale: ['“Parameters” page', '“Assets” page', '“Logs” page', '“Feedback” page', 'Assets page', 'Logs page', 'Feedback page'] }
-  : { rail: '工作台,运行管理,模型,引擎,对话,监控,设置,帮助与反馈', studio: '工作台', instances: '运行管理', models: '模型', engines: '引擎', monitor: '监控', help: '帮助与反馈', runOptions: '运行选项', prepare: '准备', downloads: '下载', servers: '正在运行', library: '已下载和导入', stale: ['“参数”页', '参数页', '“资产”页', '资产页', '“日志”页', '日志页', '“反馈”页', '反馈页'] };
+  ? { rail: 'Studio,Instances,Models,Engines,Chat,Monitor,Settings,Help', studio: 'Studio', instances: 'Instances', models: 'Models', engines: 'Engines', monitor: 'Monitor', help: 'Help', runOptions: 'Run options', params: 'Launch parameters', prepare: 'Prepare', downloads: 'Downloads', servers: 'Running', library: 'Downloaded & imported', stale: ['“Parameters” page', '“Assets” page', '“Logs” page', '“Feedback” page', 'Assets page', 'Logs page', 'Feedback page'] }
+  : { rail: '工作台,运行管理,模型,引擎,对话,监控,设置,帮助与反馈', studio: '工作台', instances: '运行管理', models: '模型', engines: '引擎', monitor: '监控', help: '帮助与反馈', runOptions: '运行选项', params: '启动参数', prepare: '准备', downloads: '下载', servers: '正在运行', library: '已下载和导入', stale: ['“参数”页', '参数页', '“资产”页', '资产页', '“日志”页', '日志页', '“反馈”页', '反馈页'] };
 const app = await launch({ port: 9295 });
 const { page } = app;
 const results = [];
@@ -55,8 +55,8 @@ try {
   check('rail labels', labels === L.rail, labels);
 
   // old addresses: they keep working, but their address is replaced by the object-first one
-  await expect('#/tuning -> prepare/config', '#/tuning', { hash: '#/prepare/config', nav: '', panels: 'tuning', tab: '', h1: L.runOptions, viewTabs: 0 });
-  await expect('#/workspace/tuning -> prepare/config', '#/workspace/tuning', { hash: '#/prepare/config', nav: '', panels: 'tuning', tab: '', h1: L.runOptions, viewTabs: 0 });
+  await expect('#/tuning -> prepare/config', '#/tuning', { hash: '#/prepare/config', nav: '', panels: 'params', tab: '', h1: L.params, viewTabs: 0 });
+  await expect('#/workspace/tuning -> prepare/config', '#/workspace/tuning', { hash: '#/prepare/config', nav: '', panels: 'params', tab: '', h1: L.params, viewTabs: 0 });
   await expect('#/assets -> models/downloaded', '#/assets', { hash: '#/models/downloaded', nav: 'models', panels: 'assets', tab: 'vt-models-downloaded', h1: L.models });
   await expect('#/logs -> monitor/logs', '#/logs', { hash: '#/monitor/logs', nav: 'monitor', panels: 'monitor', tab: 'vt-monitor-logs', h1: L.monitor, sub: 'm-logs' });
   await expect('#/feedback -> help/feedback', '#/feedback', { hash: '#/help/feedback', nav: 'help', panels: 'feedback', tab: 'vt-help-feedback', h1: L.help });
@@ -103,7 +103,8 @@ try {
   await expect('#/help defaults to help', '#/help', { nav: 'help', panels: 'help', tab: 'vt-help-help', h1: L.help });
   await expect('#/prepare is deep-linkable but not a rail page', '#/prepare', { nav: '', panels: 'prepare', tab: '', h1: L.prepare, viewTabs: 0 });
   await expect('#/prepare/confirm canonicalizes', '#/prepare/confirm', { hash: '#/prepare', nav: '', panels: 'prepare', tab: '', h1: L.prepare, viewTabs: 0 });
-  await expect('#/prepare/config opens custom configuration', '#/prepare/config', { nav: '', panels: 'tuning', tab: '', h1: L.runOptions, viewTabs: 0 });
+  await expect('#/prepare/config opens custom configuration', '#/prepare/config', { nav: '', panels: 'params', tab: '', h1: L.params, viewTabs: 0 });
+  await expect('#/models/params/<id> opens the same editor for one model', '#/models/params/demo%2Fmodel%2Fmain%2Fdemo.gguf', { hash: '#/models/params/demo%2Fmodel%2Fmain%2Fdemo.gguf', nav: 'models', panels: 'params', tab: '', h1: L.params, viewTabs: 0 });
   // The persistent Downloads entry (#235): a page under the top bar, not a rail object, reachable from every screen.
   await expect('#/downloads is one page behind the top bar', '#/downloads', { hash: '#/downloads', nav: '', panels: 'downloads', tab: '', h1: L.downloads, viewTabs: 0 });
   await expect('#/downloads/active canonicalizes', '#/downloads/active', { hash: '#/downloads', panels: 'downloads', h1: L.downloads, viewTabs: 0 });
@@ -241,12 +242,12 @@ try {
   await go('#/workspace');
   await clickAction('open-params');
   const wp = await where();
-  check('the open-params error action goes to prepare/config', wp.hash === '#/prepare/config' && wp.panels === 'tuning', wp.hash);
+  check('the open-params error action goes to prepare/config', wp.hash === '#/prepare/config' && wp.panels === 'params', wp.hash);
 
   // no stale text pointing at pages that no longer exist
   const stale = await page.evaluate(async (words) => {
     const bad = [];
-    for (const h of ['#/workspace', '#/models', '#/models/find', '#/engines', '#/prepare', '#/prepare/config', '#/downloads', '#/chat', '#/monitor', '#/monitor/api', '#/monitor/bench', '#/monitor/logs', '#/settings', '#/help', '#/help/feedback']) {
+    for (const h of ['#/workspace', '#/models', '#/models/find', '#/engines', '#/prepare', '#/prepare/config', '#/models/params/demo%2Fmodel%2Fmain%2Fdemo.gguf', '#/downloads', '#/chat', '#/monitor', '#/monitor/api', '#/monitor/bench', '#/monitor/logs', '#/settings', '#/help', '#/help/feedback']) {
       location.hash = h; await new Promise((r) => setTimeout(r, 450));
       const t = document.querySelector('[data-view]:not([hidden])')?.innerText || '';
       for (const w of words) if (t.includes(w)) bad.push(`${h}: ${w}`);

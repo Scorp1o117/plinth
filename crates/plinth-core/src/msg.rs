@@ -202,6 +202,13 @@ codes! {
     AlreadyLoading = "already_loading" ["model"] Text;
     StopFailed = "stop_failed" ["detail"] Text;
     InvalidModelSettings = "invalid_model_settings" ["detail"] Text;
+    // ---- the per-model launch file (issue #219): `params_file_invalid` is a file that is there but cannot be
+    // used (newer schemaVersion, unknown field, out-of-range value, another model's id); `params_file_conflict`
+    // is a save refused because the file changed outside Plinth (`path`, and the file as it is now in `disk`,
+    // data-only); `params_file_unwritable` is a path that cannot be read or written.
+    ParamsFileInvalid = "params_file_invalid" ["detail"] Text;
+    ParamsFileConflict = "params_file_conflict" ["path"] Text;
+    ParamsFileUnwritable = "params_file_unwritable" ["detail"] Text;
     // ---- instance definitions (docs/instances-v1.md section 1, 6): the store's own refusals. `instance_invalid`
     // is the bad-definition answer (bad alias, unresolvable model id, unknown field, out-of-range value);
     // `instance_unreadable` is a file that cannot be used at all (including a newer `schema`);

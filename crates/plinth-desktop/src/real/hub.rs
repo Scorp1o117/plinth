@@ -21,6 +21,10 @@ const ROUTES: &[(&str, &[&str])] = &[
     ("/models/settings", &["GET", "POST"]),
     ("/models/profiles", &["POST"]),
     ("/models/profiles/delete", &["POST"]),
+    ("/models/params", &["GET", "POST"]),
+    ("/models/params/reset", &["POST"]),
+    ("/models/params/profile", &["POST"]),
+    ("/params/catalog", &["GET"]),
     ("/models/projectors", &["GET"]),
     ("/models/fit", &["POST"]),
     ("/autoload", &["GET", "POST"]),
@@ -136,6 +140,10 @@ mod tests {
         assert!(route_allowed("GET", "/models"));
         assert!(route_allowed("POST", "/bench"));
         assert!(route_allowed("POST", "/models/fit"));
+        assert!(route_allowed("GET", "/models/params"));
+        assert!(route_allowed("POST", "/models/params"));
+        assert!(route_allowed("GET", "/params/catalog"));
+        assert!(!route_allowed("DELETE", "/models/params"));
         assert!(!route_allowed("POST", "/models"), "listing is read only");
         assert!(!route_allowed("POST", "/stop"));
         assert!(!route_allowed("POST", "/models/load"), "loading goes through instance_start");
