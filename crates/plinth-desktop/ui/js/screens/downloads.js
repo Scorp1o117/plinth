@@ -11,7 +11,7 @@ import { api } from '../api.js';
 import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
 import { runActive } from '../downloadbadge.js';
 import { clearRecords, loadRecords, RECENT_MAX } from '../downloadreg.js';
-import { t, th, ta, raw, msgText } from '../i18n.js';
+import { t, th, ta, raw } from '../i18n.js';
 
 const el = () => $('[data-view=downloads]');
 
@@ -47,7 +47,7 @@ const PHASE = {
   done: 'downloads.phase_done',
   error: 'downloads.outcome_failed',
 };
-const phaseText = (phase) => t(PHASE[phase] || PHASE.downloading);
+export const phaseText = (phase) => t(PHASE[phase] || PHASE.downloading);
 /** The tone of a phase: the row's stripe and the badge beside its name. */
 const PHASE_BADGE = { preparing: 'mist', queued: 'mist', connecting: 'sand', engine: 'sand', downloading: 'sand', verifying: 'lavender', importing: 'lavender', retrying: 'sand', paused: 'mist' };
 const PHASE_CLASS = { preparing: 'is-verifying', queued: 'is-paused', connecting: 'is-downloading', engine: 'is-downloading', downloading: 'is-downloading', verifying: 'is-verifying', importing: 'is-verifying', retrying: 'is-downloading', paused: 'is-paused' };
@@ -107,7 +107,6 @@ function activeRow(run) {
     </div>
     ${verifying ? `<div class="download-note-line">${ico('info')}<span>${t('downloads.verifying_note')}</span></div>` : ''}
     <footer class="download-actions">
-      <span class="row-scope">${t('downloads.row_scope')}</span>
       <div class="row-action-buttons" role="group" aria-label="${ta('downloads.row_actions', { name })}">
         ${paused ? `<button class="btn btn-primary sm" data-action="dl-resume" data-task="${esc(run.task_id)}">${ico('resume', true)}${t('downloads.resume')}</button>`
     : `<button class="btn btn-pebble sm" data-action="dl-pause" data-task="${esc(run.task_id)}">${ico('pause', true)}${t('downloads.pause')}</button>`}
@@ -119,20 +118,26 @@ function activeRow(run) {
 }
 
 /** One ended record's row: what happened, why, and the one next step that is real on today's backend. */
+function verificationFailed(phase, error) {
+  return phase === 'verifying' || ['download_hash_mismatch', 'download_size_mismatch'].includes(error?.code);
+}
+
 function recentRow(rec) {
   const o = OUTCOME[rec.outcome] || OUTCOME.failed;
   const name = rec.name || String(rec.repo || '').split('/').pop() || rec.file || t('downloads.this_download');
   const pct = rec.pct == null ? null : rec.pct;
   const failed = rec.outcome === 'failed' || rec.outcome === 'startup_failed';
   const startup = rec.outcome === 'startup_failed';
+  const verification = failed && !startup && verificationFailed(rec.phase, rec.error);
+  const next = startup ? t('downloads.startup_reason_lead') : verification ? t('downloads.verify_next') : t('downloads.failed_reason_lead');
   const bytes = amountText(rec.bytes_done, rec.bytes_total, pct);
-  const kept = rec.outcome === 'done' || startup ? t('downloads.metric_imported') : t('downloads.metric_partial_saved');
+  const kept = verification ? t('downloads.detail_bytes') : rec.outcome === 'done' || startup ? t('downloads.metric_imported') : t('downloads.metric_partial_saved');
   const when = rec.ended_ms ? fmtTime(rec.ended_ms) : '';
   return `<article class="download-row ${o.tone}" id="download-${esc(rec.id)}" data-record-id="${esc(rec.id)}">
     <div class="download-row-main">
       <span class="thumb ${o.badge === 'rose' ? 'sand' : o.badge}">${ico(o.icon)}</span>
       <div class="download-copy">
-        <div class="download-titleline"><strong>${esc(name)}</strong><span class="badge ${o.badge} plain">${t(o.key)}</span>${startup ? `<span class="badge sage plain">${t('downloads.outcome_download_finished')}</span>` : ''}</div>
+        <div class="download-titleline"><strong>${esc(name)}</strong><span class="badge ${o.badge} plain">${verification ? t('downloads.verify_failed') : t(o.key)}</span>${startup ? `<span class="badge sage plain">${t('downloads.outcome_download_finished')}</span>` : ''}</div>
         <span class="download-file mono">${esc(rec.file || '')}</span>
         <span class="t-meta">${th('downloads.recent_meta', { mode: raw(esc(modeText(rec.mode))), time: raw(esc(when)) })}</span>
       </div>
@@ -143,32 +148,20 @@ function recentRow(rec) {
       <div class="download-metrics">
         <span><b>${esc(bytes)}</b><small>${kept}</small></span>
         <span><b>${esc(rec.engine ? (ENGINE_NAME[rec.engine] || rec.engine) : '—')}</b><small>${t('downloads.metric_engine')}</small></span>
-        <span><b>${esc(rec.phase ? phaseText(rec.phase) : t(o.key))}</b><small>${t('downloads.metric_last_stage')}</small></span>
+        <span><b>${esc(startup ? t(o.key) : rec.phase ? phaseText(rec.phase) : t(o.key))}</b><small>${t('downloads.metric_last_stage')}</small></span>
       </div>
     </div>
-    ${failed ? `<div class="download-reason${startup ? ' startup' : ''}">${ico('warning')}<span><strong>${startup ? t('downloads.startup_reason_lead') : t('downloads.failed_reason_lead')}</strong>${esc(msgText(rec.error || { code: '' }))}</span></div>` : ''}
+    ${failed ? `<div class="download-reason${startup ? ' startup' : ''}">${ico('warning')}<span><strong>${next}</strong></span></div>` : ''}
     ${rec.outcome === 'cancelled' ? `<div class="download-note-line">${ico('info')}<span>${t('downloads.cancelled_note')}</span></div>` : ''}
     <footer class="download-actions">
-      <span class="row-scope">${t('downloads.row_scope')}</span>
       <div class="row-action-buttons" role="group" aria-label="${ta('downloads.row_actions', { name })}">
-        ${failed ? `<button class="btn btn-primary sm" data-action="dl-retry" data-record="${esc(rec.id)}">${ico('restart', true)}${startup ? t('downloads.retry_start') : t('downloads.retry')}</button>`
+        ${failed && !startup ? `<button class="btn btn-primary sm" data-action="dl-retry" data-record="${esc(rec.id)}">${ico('restart', true)}${t('downloads.retry')}</button>`
     : rec.outcome === 'cancelled' ? `<button class="btn btn-primary sm" data-action="dl-retry" data-record="${esc(rec.id)}">${ico('resume', true)}${t('downloads.resume_download')}</button>` : ''}
-        ${rec.outcome === 'done' || rec.outcome === 'startup_failed' ? `<button class="btn btn-outline sm" data-action="dl-open-model" data-record="${esc(rec.id)}">${ico('assets', true)}${t('downloads.open_model')}</button>` : ''}
+        ${rec.outcome === 'done' || rec.outcome === 'startup_failed' ? `<button class="btn ${startup ? 'btn-primary' : 'btn-outline'} sm" data-action="dl-open-model" data-record="${esc(rec.id)}">${ico('assets', true)}${t('downloads.open_model')}</button>` : ''}
         <button class="btn btn-ghost sm" data-action="dl-details" data-record="${esc(rec.id)}">${t('downloads.details')}</button>
       </div>
     </footer>
-    ${startup ? `<div class="in-use-guard">${ico('lock')}<span>${t('downloads.startup_guard')}</span></div>` : ''}
   </article>`;
-}
-
-/** The three facts under the page head: what a person can expect after leaving this page (each one is true here). */
-function factsHtml() {
-  const facts = [
-    ['refresh', 'downloads.fact_recover_title', 'downloads.fact_recover'],
-    ['clock', 'downloads.fact_recent_title', 'downloads.fact_recent'],
-    ['resume', 'downloads.fact_resume_title', 'downloads.fact_resume'],
-  ];
-  return `<div class="download-facts" aria-label="${ta('downloads.facts_label')}">${facts.map(([icon, title, body]) => `<div class="download-fact">${ico(icon)}<div><strong>${t(title)}</strong><span>${t(body)}</span></div></div>`).join('')}</div>`;
 }
 
 export function render() {
@@ -188,16 +181,13 @@ export function render() {
   el().innerHTML = `
   <div class="page-head">
     <div>
-      <p class="t-eyebrow">Downloads · ${t('downloads.eyebrow_scope')}</p>
       <div class="page-title-row"><h1 class="t-display" id="h-downloads" tabindex="-1">${t('common.downloads')}</h1>
       ${count.downloading ? `<span class="badge sand plain">${th('downloads.count_downloading', { n: raw(count.downloading) })}</span>` : ''}
       ${count.paused ? `<span class="badge mist plain">${th('downloads.count_paused', { n: raw(count.paused) })}</span>` : ''}
       ${count.verifying ? `<span class="badge lavender plain">${th('downloads.count_verifying', { n: raw(count.verifying) })}</span>` : ''}</div>
       <p class="t-meta">${t('downloads.intro')}${hint('mirror', '?')}</p>
     </div>
-    <div class="chips"><span class="chip">${t('downloads.scope_chip')}</span><span class="chip line">${t('downloads.scope_out')}</span></div>
   </div>
-  ${factsHtml()}
   ${dup ? `<div class="duplicate-note" id="dl-dup-note" role="status">${ico('info')}<span>${th('downloads.duplicate_note', { name: raw(esc(dup.name || '')) })}</span><button class="btn btn-ghost sm" data-action="dl-dup-close">${t('downloads.duplicate_dismiss')}</button></div>` : ''}
   <section class="download-section" aria-labelledby="h-download-active">
     <div class="download-section-head">
@@ -250,14 +240,14 @@ function detailHtml(row) {
     ['downloads.detail_file', live ? (dl.file || plan.file || '') : x.file || ''],
     ['downloads.detail_engine', live ? ENGINE_NAME[plan.engine] || plan.engine || '' : ENGINE_NAME[x.engine] || x.engine || ''],
     ['downloads.detail_mode', modeText(live ? x.mode : x.mode)],
-    ['downloads.detail_state', live ? phaseText(phaseOf(x)) : `${t(o?.key || 'downloads.outcome_failed')}${x.phase ? ` · ${phaseText(x.phase === 'starting' ? 'connecting' : x.phase)}` : ''}`],
+    ['downloads.detail_state', live ? phaseText(phaseOf(x)) : `${t(x.outcome === 'failed' && verificationFailed(x.phase, x.error) ? 'downloads.verify_failed' : o?.key || 'downloads.outcome_failed')}${x.phase ? ` · ${phaseText(x.phase === 'starting' ? 'connecting' : x.phase)}` : ''}`],
     ['downloads.detail_bytes', amountText(live ? dl.bytes_done : x.bytes_done, live ? dl.bytes_total : x.bytes_total, live ? dl.pct : x.pct)],
     ['downloads.detail_source', (live ? dl.endpoint : x.endpoint) || (live ? dl.source : x.source) || ''],
     ['downloads.detail_time', live ? (Number(x.started) ? fmtTime(x.started) : '') : (x.started_ms ? `${fmtTime(x.started_ms)} → ${fmtTime(x.ended_ms)}` : fmtTime(x.ended_ms))],
   ].filter(([, v]) => v !== '' && v != null);
   const error = live ? x.error : x.error;
   return `<div class="in">
-    <header class="dm-head"><div class="grow"><p class="t-eyebrow">Downloads</p><h2 class="t-section" id="dd-t">${t('downloads.detail_title')}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-download" aria-label="${ta('common.close')}">${ico('close')}</button></header>
+    <header class="dm-head"><div class="grow"><h2 class="t-section" id="dd-t">${t('downloads.detail_title')}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-download" aria-label="${ta('common.close')}">${ico('close')}</button></header>
     <div class="kv">${rows.map(([k, v]) => `<div><span class="kv-k">${t(k)}</span><span class="kv-v mono">${esc(v)}</span></div>`).join('')}</div>
     ${error ? errorBlock(error, {}) : ''}
     <p class="t-meta">${t('downloads.detail_note')}</p>
@@ -283,7 +273,8 @@ async function selectRowModel(x) {
 /** Opens the model of a row in the library, with that row selected (the page reads `S.modelsFocus` once). */
 function openModel(x) {
   if (!x?.repo) { go('models/downloaded'); return; }
-  S.modelsFocus = x.repo;
+  const match = S.library.find(l => l.repo === x.repo && (!x.revision || l.revision === x.revision) && l.files.some(f => f.name === x.file));
+  S.modelsFocus = match?.id || x.repo;
   go('models/downloaded');
 }
 
@@ -316,10 +307,12 @@ export const actions = {
     const row = taskOf(b);
     if (!row || row.kind !== 'record') return;
     const rec = row.rec;
+    if (runActive(S.run)) { toast(t('downloads.busy'), 'info'); return; }
+    if (rec.outcome === 'startup_failed') { openModel(rec); return; }
     if (!(await selectRowModel(rec))) { go('prepare'); return; }
     // A retry is a new run through the ordinary prepare page, not a hidden queue entry: the plan is made again from the
     // same selection, the downloader reuses the partial file it kept, and the person sees the sizes again before starting.
-    toast(t('downloads.retry_hint'));
+    if (!verificationFailed(rec.phase, rec.error)) toast(t('downloads.retry_hint'));
     go('prepare');
   },
   async 'dl-clear-history'() {

@@ -616,3 +616,46 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   .download-entry, .download-row { transition-property: background-color, color, border-color, box-shadow; }
   .download-meter > i { transition: none; }
 }
+
+/* Studio keeps the selected model and its next action together, even on compact windows. */
+.studio-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 29%); gap: var(--layout-card-gap); }
+.studio-grid .slab { min-height: 350px; padding: var(--space-26); }
+.studio-grid .slab h2 { max-width: 100%; overflow-wrap: anywhere; font-size: clamp(24px, 2.2vw, 34px); }
+.studio-grid .slab-model { max-width: 100%; overflow-wrap: anywhere; font: var(--type-meta); }
+.studio-grid .emblem { width: 48px; height: 48px; }
+.studio-grid .acts { margin-top: var(--space-8); }
+.studio-side { gap: var(--space-20); }
+.studio-fact { display: flex; align-items: center; gap: var(--space-14); overflow-wrap: anywhere; }
+.studio-fact > .icon { color: var(--color-secondary); flex: none; }
+[data-view=workspace] #alerts:empty { display: none; }
+[data-view=workspace] .alert-row { overflow-wrap: anywhere; }
+[data-view=workspace] .alert-row .btn-primary { background: var(--color-pebble); color: var(--color-ink); }
+#status-pill { min-width: 0; border: 0; padding-inline: var(--space-8); }
+#status-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.model-space .server-card.is-selected { box-shadow: none; }
+.model-space .library-row.is-selected { box-shadow: inset 3px 0 var(--color-ink); }
+.model-space .restart-note { background: transparent; color: var(--color-secondary); }
+.model-space .model-detail { position: static; }
+.model-space .object-select:focus-visible { outline-offset: -4px; }
+.download-section .download-actions { justify-content: flex-end; border: 0; padding-top: 0; }
+:is([data-view=workspace], .model-space, .download-section) button { scroll-margin-block: var(--space-20); }
+@media (max-width: 1040px) {
+  .studio-grid { grid-template-columns: minmax(0, 1fr); }
+  .studio-grid .slab { min-height: 300px; }
+  .studio-side { display: flex; flex-direction: row; align-items: center; flex-wrap: wrap; }
+  .studio-side h2 { flex-basis: 100%; }
+  .studio-side .pin-end { margin: 0; }
+  #status-live { display: none; }
+}
+#status-pill:focus-visible::after {
+  content: attr(title); position: absolute; left: var(--space-16); top: 90%; z-index: 1;
+  max-width: min(70vw, 560px); padding: var(--space-12); overflow-wrap: anywhere;
+  border-radius: var(--radius-row); color: var(--color-ink); background: var(--color-pebble);
+  box-shadow: var(--shadow-slab); pointer-events: none;
+}
+@media (max-width: 1040px) {
+  [data-view=workspace] .api-pill { border-radius: var(--radius-card); }
+  [data-view=workspace] .api-pill .grow { flex: 1 1 220px; }
+  [data-view=workspace] .api-pill code { flex-basis: 100%; }
+  .download-section .download-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}

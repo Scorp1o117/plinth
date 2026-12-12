@@ -96,14 +96,17 @@ function liveText() {
 function renderStatus() {
   const i = S.instance;
   const dot = { running: 'running', starting: 'starting', stopping: 'stopping', error: 'error' }[i.state] || 'stopped';
-  const run = S.run && !S.run.finished && !S.run.error && !S.run.cancelled;
   const txt = i.state === 'running' ? t('app.running', { name: i.name, port: i.port })
     : i.state === 'starting' ? t('app.starting', { name: i.name })
     : i.state === 'stopping' ? t('common.stopping')
     : i.state === 'error' ? t('app.failed_to_start', { name: i.name })
     : t('common.no_model_is_running');
   $('#status-dot').dataset.s = dot;
-  $('#status-text').textContent = `${S.gateway?.listening ? t('app.service_connected') : t('app.service_not_connected')} · ${txt}${run ? t('app.preparing') : ''}`;
+  const gateway = !S.gateway ? t('shell.connecting') : S.gateway.listening ? t('app.service_connected') : t('app.service_not_connected');
+  const status = `${gateway} · ${txt}`;
+  const label = $('#status-text');
+  if (label.textContent !== status) label.textContent = status;
+  $('#status-pill').title = [status, i.file, t('shell.open_monitor')].filter(Boolean).join(' · ');
   // While a model is generating, the pill also carries the live numbers and links to the monitor page.
   const live = liveText();
   const lv = $('#status-live');

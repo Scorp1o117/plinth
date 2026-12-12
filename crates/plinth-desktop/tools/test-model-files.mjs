@@ -150,11 +150,13 @@ test('a row lists every file with its role, and a companion is never counted as 
   assert.match(html, /data-action="asset-use"/, 'the use button is drawn');
 });
 
-test('a running engine turns the row action into an explicit switch', () => {
+test('running models distinguish choosing a quantization from switching files', () => {
   setup({ state: 'running', repo: 'local/Other', name: 'Other', file: 'o.gguf' });
   assets.render();
-  assert.match(viewEl.innerHTML, /Switch to this/, 'the row offers Switch to this');
-  assert.match(viewEl.innerHTML, /Choose another model to switch to/, 'the library says the running model is stopped first');
+  assert.match(viewEl.innerHTML, /data-action="asset-use"/);
+  S.library[0].files = S.library[0].files.filter((f) => f.name !== 'Qwen3-8B-Q4_K_M.gguf');
+  assets.render();
+  assert.match(viewEl.innerHTML, /Switch to this/);
   // the row of the running model itself is not offered as a switch again
   setup({ state: 'running', repo: REPO, name: 'Qwen3-8B', file: 'Qwen3-8B-Q4_K_M.gguf' });
   assets.render();
@@ -251,6 +253,9 @@ test('the same file on another engine is still a switch', async () => {
   S.current = { repo: REPO, file: 'Qwen3-8B-Q8_0.gguf', engine: 'llama_cpp', revision: 'main' };
   S.library[0].files = S.library[0].files.filter((f) => f.name !== 'Qwen3-8B-Q4_K_M.gguf');
   await assets.actions['asset-use'](button({ id: ROW.id }));
+  assert.equal(dialog('dlg-file').open, true, 'switching engines asks before stopping');
+  assert.ok(!calls.some(([c]) => c === 'instance_switch'));
+  await assets.actions['fp-go']();
   const sw = calls.find(([c]) => c === 'instance_switch');
   assert.ok(sw, 'a different engine stops the running one and starts the file on the chosen engine');
   assert.equal(sw[1].engine, 'llama_cpp');
@@ -307,4 +312,12 @@ test('a switch refusal keeps the picker open with the coded error', async () => 
   assert.equal(dlg.open, true, 'the picker stays open on a refusal');
   assert.match(dlg.innerHTML, /The model did not switch/);
   assert.match(dlg.innerHTML, /already_loading|still loading/, 'the coded reason is shown');
+});
+
+test('a different running process invalidates an open switch confirmation', async () => {
+  setup({ state: 'running', repo: 'local/Other', name: 'Other', file: 'o.gguf', pid: 10 });
+  await assets.actions['asset-use'](button({ id: ROW.id }));
+  S.instance = { ...S.instance, pid: 11 };
+  await assets.actions['fp-go']();
+  assert.ok(!calls.some(([c]) => c === 'instance_switch'));
 });
