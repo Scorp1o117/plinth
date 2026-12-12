@@ -10,6 +10,7 @@ import { S, setCurrent } from '../store.js';
 import { api } from '../api.js';
 import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
 import { runActive } from '../downloadbadge.js';
+import { launchNotice } from '../launchcheck.js';
 import { clearRecords, loadRecords, RECENT_MAX } from '../downloadreg.js';
 import { t, th, ta, raw } from '../i18n.js';
 
@@ -152,7 +153,8 @@ function recentRow(rec) {
         <span><b>${esc(startup ? t(o.key) : rec.phase ? phaseText(rec.phase) : t(o.key))}</b><small>${t('downloads.metric_last_stage')}</small></span>
       </div>
     </div>
-    ${failed ? `<div class="download-reason${startup ? ' startup' : ''}">${ico('warning')}<span><strong>${next}</strong></span></div>` : ''}
+    ${startup && rec.error?.step === 'launch' ? launchNotice(rec.error, { downloaded: true, button: false })
+    : failed ? `<div class="download-reason${startup ? ' startup' : ''}">${ico('warning')}<span><strong>${next}</strong></span></div>` : ''}
     ${rec.outcome === 'cancelled' ? `<div class="download-note-line">${ico('info')}<span>${t('downloads.cancelled_note')}</span></div>` : ''}
     <footer class="download-actions">
       <div class="row-action-buttons" role="group" aria-label="${ta('downloads.row_actions', { name })}">
@@ -253,7 +255,7 @@ function detailHtml(row) {
   return `<div class="in">
     <header class="dm-head"><div class="grow"><h2 class="t-section" id="dd-t">${t('downloads.detail_title')}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-download" aria-label="${ta('common.close')}">${ico('close')}</button></header>
     <div class="kv">${rows.map(([k, v]) => `<div><span class="kv-k">${t(k)}</span><span class="kv-v mono">${esc(v)}</span></div>`).join('')}</div>
-    ${error ? errorBlock(error, {}) : ''}
+    ${error?.step === 'launch' ? launchNotice(error, { downloaded: true, button: false }) : error ? errorBlock(error, {}) : ''}
     <p class="t-meta">${t('downloads.detail_note')}</p>
     <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-download">${t('common.close')}</button></div>
   </div>`;

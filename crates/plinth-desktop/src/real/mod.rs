@@ -17,6 +17,7 @@ mod hfupd;
 mod hub;
 mod hubmap;
 mod instances;
+mod launch_check;
 mod native_hub;
 mod hw;
 mod migrate;

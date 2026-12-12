@@ -39,7 +39,16 @@ button.link:active { transform: scale(var(--motion-press-scale)); transition-dur
 
 /* workspace extras */
 .slab-model { color: var(--color-on-slab-meta); }
-.slab-err { max-width: 36ch; text-align: center; font: var(--type-meta); color: var(--color-on-slab); }
+.launch-check { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-8) var(--space-16); text-align: left; padding: var(--space-14) var(--space-16); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); color: var(--color-text); background: var(--color-pebble); font: var(--type-meta); overflow-wrap: anywhere; min-width: 0; }
+.slab .launch-check { width: min(100%, 68ch); color: var(--color-on-slab); background: var(--color-on-slab-hover); border-color: var(--color-on-slab-hair); }
+.slab .launch-check :is(strong, summary, button) { color: var(--color-on-slab); }
+.slab .launch-check button { border-color: var(--color-on-slab-meta); background: transparent; }
+.slab .launch-check button:hover { background: var(--color-on-slab-hover); }
+.launch-check > div { flex: 1 1 30ch; min-width: 0; }
+.launch-check strong { font: var(--type-item-title); color: var(--color-ink); }
+.launch-check details { flex: 1 0 100%; min-width: 0; }
+.launch-check summary { cursor: pointer; color: var(--color-secondary); }
+.launch-check pre { white-space: pre-wrap; font: var(--type-code); margin-top: var(--space-8); max-height: 10em; overflow: auto; }
 
 /* discover */
 .search-row { margin-bottom: var(--space-4); }
@@ -170,6 +179,7 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 .model-name, .model-sub { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lib-list .file-tags { min-width: 0; }
 .hl-row .model-name, .hl-row .model-sub { flex: none; }
+[data-view=prepare] .hl-row .grow { min-width: 0; overflow-wrap: anywhere; }
 .ll { display: grid; grid-template-columns: auto auto auto 1fr; gap: var(--space-12); align-items: baseline; font: var(--type-code); color: var(--color-text); }
 .ll .t, .ll .src { color: var(--color-secondary); }
 .ll .lv { font-weight: 700; }

@@ -10,6 +10,7 @@ import { libraryFamilyIcon } from '../modelfamily.js';
 import { libraryIdentity, quantOf } from '../modelidentity.js';
 import { t, th, ta, raw } from '../i18n.js';
 import { runActive } from '../downloadbadge.js';
+import { launchNotice } from '../launchcheck.js';
 
 const el = () => $('[data-view=assets]');
 
@@ -354,7 +355,7 @@ function fileDlgHtml() {
     <p class="t-meta">${t('assets.every_file_with_its_role')}</p>
     <div class="file-list" role="radiogroup" aria-label="${ta('assets.model_files')}">${main.length ? main.map(row).join('') : `<p class="t-meta">${t('assets.no_model_file_here')}</p>`}</div>
     ${extra.length ? `<h3 class="t-card">${t('assets.attached_files')}</h3><ul class="items file-roles">${extra.map((f) => `<li>${ico(roleIcon(f), true)}<span class="grow"><span class="t-item mono">${esc(f.name)}</span><span class="t-meta">${esc(roleLabel(f))}${quantOf(f.name) ? ` · ${esc(quantOf(f.name))}` : ''} · ${fmtGb(f.size_gb)}</span></span><span class="badge mist plain">${esc(roleLabel(f))}</span></li>`).join('')}</ul>` : ''}
-    ${FP.error ? errorBlock({ what: t('assets.the_switch_failed'), why: FP.error, next: [] }) : ''}
+    ${FP.error?.code ? launchNotice(FP.error, { button: false }) : FP.error ? errorBlock({ what: t('assets.the_switch_failed'), why: FP.error, next: [] }) : ''}
     <div class="foot"><button class="btn btn-ghost" data-action="fp-close" ${FP.busy ? 'disabled' : ''}>${t('common.cancel')}</button><button class="btn btn-primary" data-action="fp-go" ${FP.busy || !FP.file ? 'aria-disabled="true"' : ''}>${ico(FP.switching ? 'refresh' : 'start', true)}${replacing ? t('assets.switch_now') : t('assets.use_this_file')}</button></div>
   </div>`;
 }
@@ -427,7 +428,7 @@ async function useFile(l, w, switching) {
       toast(t('assets.switched_to', { name: w.name }), 'success');
     } catch (e) {
       FP.busy = false;
-      FP.error = e.message;
+      FP.error = e.code === 'already_loading' ? e.message : e.coded || e.message;
       drawFiles();
     }
     return;
