@@ -104,11 +104,12 @@ export function downloadBlock(run, dl = run?.steps?.download) {
   const retryLine = retry
     ? `<p class="t-meta" id="prep-dl-retry">${ico('warning', true)}${th('prepare.retry_line', { from: raw(esc(retry.from || '')), to: raw(esc(retry.to || '')), reason: raw(esc(retry.reason || '')) })}</p>`
     : '';
-  const source = `${t('common.source')} ${src.endpoint ? esc(src.endpoint) : esc(src.name)}${dl.source === 'modelscope' && src.endpoint ? ` (${esc(t('prepare.source_modelscope'))})` : ''}${dl.switched && phase !== 'retrying' ? t('prepare.switched_to_the_official_source') : ''} ${hint('mirror', '?')}`;
+  const source = `${t('common.source')} ${src.endpoint ? esc(src.endpoint) : esc(src.name)}${dl.source === 'modelscope' && src.endpoint ? ` (${esc(t('prepare.source_modelscope'))})` : ''}${dl.switched && !dl.smart_source && phase !== 'retrying' ? t('prepare.switched_to_the_official_source') : ''} ${hint('mirror', '?')}`;
   return `<div class="dl-block">
     <div class="split"><span class="badge mist plain" id="prep-dl-phase" data-phase="${esc(phase)}">${phaseLabel(run, dl, phase)}</span><span class="t-meta mono">${esc(dl.file || '')}</span></div>
     ${bar}
-    <div class="split t-meta"><span id="prep-dl-text">${esc(dlLine(dl))}</span><span>${source}</span></div>
+    <div class="split t-meta"><span id="prep-dl-text">${esc(dlLine(dl))}</span><span id="prep-source" data-endpoint="${esc(dl.endpoint || '')}">${source}</span></div>
+    ${dl.smart_source ? `<p class="t-meta" id="prep-smart-source" data-code="${esc(dl.smart_source.code)}">${dl.smart_cross ? `${t('smart_source.cross')} · ` : ''}${esc(msgText(dl.smart_source))}</p>` : ''}
     ${retryLine}
   </div>`;
 }
@@ -497,6 +498,8 @@ export function patchRun(root, run, planRead) {
     const phaseEl = r.querySelector('#prep-dl-phase');
     const v = transferView(dl);
     if (!phaseEl || phaseEl.dataset.phase !== phase) ok = false;
+    if ((r.querySelector('#prep-source')?.dataset.endpoint || '') !== (dl.endpoint || '')) ok = false;
+    if (r.querySelector('#prep-smart-source')?.dataset.code !== dl.smart_source?.code) ok = false;
     if (!!r.querySelector('#prep-dl-retry') !== (phase === 'retrying' && !!dl.retry)) ok = false;
     if (v.pct != null) { if (!patchBar(bar, v.pct)) ok = false; }
     else if (bar) ok = false;

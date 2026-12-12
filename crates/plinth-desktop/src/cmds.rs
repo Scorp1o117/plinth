@@ -888,6 +888,7 @@ pub fn settings_set(app: AppHandle, m: M<'_>, req: SettingsReq) -> Value {
         // A reordered list is the person's own choice, as in the real backend (0.1.8 network card).
         if source_touched && !source_given {
             s["network_source"] = json!("manual");
+            s["smart_source"] = json!(false);
         }
         // A library path set from another screen (onboarding, Prepare) is the active root and one of the known roots,
         // exactly as the real settings file records it (issue #125).

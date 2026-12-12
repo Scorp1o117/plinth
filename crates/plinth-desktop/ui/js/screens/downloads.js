@@ -105,6 +105,7 @@ function activeRow(run) {
         <span><b>${esc(phaseText(phase))}</b><small>${t('downloads.metric_stage')}</small></span>
       </div>
     </div>
+    ${dl.smart_source ? `<div class="download-note-line">${ico('info')}<span>${dl.smart_cross ? `${t('smart_source.cross')} · ` : ''}${esc(msgText(dl.smart_source))}</span></div>` : ''}
     ${verifying ? `<div class="download-note-line">${ico('info')}<span>${t('downloads.verifying_note')}</span></div>` : ''}
     <footer class="download-actions">
       <span class="row-scope">${t('downloads.row_scope')}</span>

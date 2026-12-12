@@ -19,7 +19,7 @@ fs4.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, features = ["io"] }
 log.workspace = true
 getrandom = "0.4"
 tempfile.workspace = true

@@ -354,7 +354,7 @@ async function useModel(repo, file, then = 'prepare', engine = null) {
   // The specialist prepare routes require local GGUF files before conversion.
   const firstDownload = revision && !f.native_engine && !librarySelection({ repo, file: fileName, revision });
   const selectedEngine = f.native_engine || engine || (firstDownload ? 'llama_cpp' : remembered || c.engine_default || f.verdict.engine || c.engines[0]) || 'llama_cpp';
-  await setCurrent({ repo, file: fileName, engine: selectedEngine, ...(revision ? { revision } : {}), ...(c.source ? { source: c.source } : {}) });
+  await setCurrent({ repo, file: fileName, engine: selectedEngine, ...(revision ? { revision } : {}), ...(c.source && !(S.settings?.smart_source && c.source_explicit === false && !revision) ? { source: c.source } : {}) });
   toast(t('models.selected_2', { name: c.name, quant: quantLabel(f.quant) }), 'success');
   if (then) go(then);
   return true;
@@ -455,7 +455,7 @@ export const actions = {
   async 'imp-use'() {
     let c = null;
     for (const repo of [M.imp.repo, M.imp.local_repo, M.imp.guess_repo]) { if (repo && (c = await live(repo).catch(() => null))) break; }
-    if (c) { const f = c.files[c.recommended]; await setCurrent({ repo: c.repo, file: f.name, engine: c.engine_default || f.verdict.engine || 'llama_cpp', ...(c.source ? { source: c.source } : {}) }); go('prepare'); }
+    if (c) { const f = c.files[c.recommended]; await setCurrent({ repo: c.repo, file: f.name, engine: c.engine_default || f.verdict.engine || 'llama_cpp', ...(c.source && !(S.settings?.smart_source && c.source_explicit === false && !f.revision) ? { source: c.source } : {}) }); go('prepare'); }
     else { toast(t('models.this_model_wasnt_found_search'), 'info'); }
   },
 };

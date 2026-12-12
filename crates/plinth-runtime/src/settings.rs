@@ -303,6 +303,8 @@ pub struct Settings {
     /// every download on Hugging Face exactly as before; `ModelScopeFirst`/`ModelScopeOnly` are the
     /// person's explicit choice, shown in the UI as the order they will be tried.
     pub source_order: SourceOrder,
+    /// Explicit consent to compare public model mirrors within the preferred registry.
+    pub smart_source: bool,
     /// Where the source order and the lists around it came from (0.1.8 network check): the build's defaults, a
     /// suggestion the person applied, or a hand edit. Only recorded — a later suggestion never re-applies
     /// itself over either the person's own edit or a previous suggestion.
@@ -358,6 +360,7 @@ impl Default for Settings {
             hf_token: None,
             modelscope_endpoints: vec![],
             source_order: SourceOrder::default(),
+            smart_source: false,
             network_source: crate::netdiag::NetworkSource::Default,
             modelscope_token: None,
             gateway_port: DEFAULT_GATEWAY_PORT,

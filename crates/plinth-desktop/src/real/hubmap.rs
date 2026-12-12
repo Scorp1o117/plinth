@@ -416,7 +416,7 @@ pub fn card_from_entry(app: &Arc<App>, root: &std::path::Path, e: &CatalogEntry,
         "downloads": e.downloads, "likes": e.likes, "verified": false,
         "engines": fields["engines"].clone(), "engine_default": fields["engine_default"].clone(), "engine_order": fields["engine_order"].clone(),
         "files": files, "recommended": best, "verdict": verdict_v, "moe": moe, "offline": true,
-        "source": "huggingface", "source_label": "Hugging Face",
+        "source": "huggingface", "source_label": "Hugging Face", "source_explicit": false,
     })
 }
 
