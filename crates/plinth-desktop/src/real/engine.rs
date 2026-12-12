@@ -26,6 +26,8 @@ use std::{
 };
 use tauri::{AppHandle, Emitter};
 
+pub(super) mod last_good;
+
 /// Folders where an existing llama.cpp build may already live (read-only scan; a build found there is hardlinked, never moved).
 pub fn scan_dirs(app: &App, include_saved: bool) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = vec![];
@@ -554,6 +556,9 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     if opts.tuning.drafting == Some(plinth_engines::Drafting::Off) {
         opts.mtp = false;
     }
+    if let Some(id) = model_id.as_deref() {
+        last_good::apply_once(app, &lib, id, adapter_dyn.id(), preset_id, profile_used.as_deref(), &mut opts).map_err(fail)?;
+    }
     let facts = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.unwrap_or_default();
     // A **measurement**, not an estimate: the free video memory of the whole PC before the start and after it, so the difference is
     // what this start (on any number of cards) took. Which cards it will use, and every figure the plan shows, comes from the
@@ -580,6 +585,9 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
         .await
         .map_err(|e| errors::from_engines(&e))
         .map_err(|u| fail_with(u, offer.clone()))?;
+    if let Some(id) = model_id.as_deref() {
+        last_good::record(app, &lib, id, &rep, &opts);
+    }
     let cmd = rep.spec.command_line();
     app.log(handle, "info", "engines", format!("Command line: {cmd}"));
     for s in &rep.explanation_steps {

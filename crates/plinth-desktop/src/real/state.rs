@@ -256,6 +256,8 @@ pub struct App {
     /// model under the same single-switch rule as `/v1`; a second request is refused while it runs.
     pub switch_gate: tokio::sync::Mutex<()>,
     pub launch_spec: Mutex<Option<String>>,
+    /// Scope digest -> confirmed preview digest. No launch parameters are kept here.
+    pub pending_restore: Mutex<HashMap<String, String>>,
     pub run_dir: Mutex<Option<PathBuf>>,
     pub logs: Mutex<VecDeque<LogLine>>,
     pub plans: Mutex<HashMap<String, PlanRec>>,
@@ -648,6 +650,7 @@ impl App {
             instance: Mutex::new(Instance::stopped()),
             switch_gate: tokio::sync::Mutex::new(()),
             launch_spec: Mutex::new(None),
+            pending_restore: Mutex::new(HashMap::new()),
             run_dir: Mutex::new(None),
             logs: Mutex::new(VecDeque::new()),
             plans: Mutex::new(HashMap::new()),

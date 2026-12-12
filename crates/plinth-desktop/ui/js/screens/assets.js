@@ -9,6 +9,7 @@ import { libraryFamilyIcon } from '../modelfamily.js';
 import { libraryIdentity, quantOf } from '../modelidentity.js';
 import { t, th, ta, raw } from '../i18n.js';
 import { runActive } from '../downloadbadge.js';
+import { openLastGood } from '../lastgood.js';
 
 const el = () => $('[data-view=assets]');
 
@@ -212,6 +213,7 @@ function detailHtml(l) {
     <div class="detail-actions">
       <button class="btn btn-primary" data-action="asset-use" data-id="${esc(l.id)}">${ico(SERVER_STATES.includes(i?.state) ? 'refresh' : 'start', true)}${SERVER_STATES.includes(i?.state) ? t('assets.switch_to_this') : t('common.use_it')}</button>
       <button class="btn btn-outline" data-action="asset-params" data-id="${esc(l.id)}">${ico('tuning', true)}${t('assets.launch_params')}</button>
+      ${mainEntries(l).length ? `<button class="btn btn-outline" data-action="asset-last-good" data-id="${esc(l.id)}">${ico('reset', true)}${t('lastGood.title')}</button>` : ''}
       ${here ? `<button class="btn btn-pebble" data-action="goto" data-to="chat">${ico('chat', true)}${t('common.go_to_chat')}</button>` : ''}
     </div>
     <details class="fold" open><summary>${t('assets.detail_files')}</summary><div class="fold-body"><ul class="items file-roles">${fileLines(l)}</ul></div></details>
@@ -475,6 +477,10 @@ export const actions = {
     SEL.id = row.id;
     render();
     $(`[data-lib-id="${CSS.escape(row.id)}"] [data-action="asset-select"]`)?.focus();
+  },
+  'asset-last-good'(b) {
+    const row = S.library.find((x) => x.id === b.dataset.id);
+    if (row) openLastGood(row, mainEntries(row).map((e) => e.file), preferredFile(row), S.current, S.settings?.library_root);
   },
   // The one launch-parameter surface (0.1.9): `#/prepare/config`. It shows the selection the row stands for; switching
   // the selection away from a download that is still going cancels it, so that asks first (a deliberate, visible stop).
