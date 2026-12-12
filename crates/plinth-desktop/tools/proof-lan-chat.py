@@ -86,6 +86,7 @@ def mobile(browser, base):
     p.click('#compact')
     expect(p.locator('#notice')).to_contain_text('已保留')
     assert p.inner_text('#log') == before
+    expect(p.locator('#usage')).to_contain_text('1528 / 1536')
     p.screenshot(path=out/'mobile-failed.png')
     mode = 'slow'
     p.click('#compact')
@@ -93,17 +94,23 @@ def mobile(browser, base):
     p.wait_for_timeout(250)
     p.click('#send')
     assert p.inner_text('#log') == before
+    expect(p.locator('#usage')).to_contain_text('1528 / 1536')
     assert disconnected.wait(3)
     disconnected.clear()
     mode = 'ok'
     p.click('#compact')
     expect(p.locator('.system')).to_contain_text('北辰')
     expect(p.locator('#draft')).to_have_value('这个代号怎么写？')
+    print('mobile after compaction', p.inner_text('#usage'), flush=True)
+    assert '≈' in p.inner_text('#usage') and '1528' not in p.inner_text('#usage')
+    expect(p.locator('#notice')).to_be_empty()
+    p.screenshot(path=out/'mobile-compacted.png')
     p.click('#send')
     expect(p.locator('#send')).to_have_text('发送')
     history = requests[-1]['messages']
     assert [m['role'] for m in history] == ['system', 'user', 'assistant', 'user']
     assert history[1]['content'] == '我们刚才确定了什么？' and '请记住' not in str(history)
+    expect(p.locator('#usage')).to_have_text('上下文 96 / 1536 · 剩余 1440')
     p.screenshot(path=out/'mobile-followup.png')
     mode = 'slow'
     p.fill('#draft', '再说一次')
@@ -164,8 +171,13 @@ def desktop(browser, url):
     p.click('[data-action=chat-compact]')
     expect(p.locator('#chat-in')).to_have_value('How do you spell it?')
     expect(p.locator('#chat-list details')).to_have_count(1)
+    print('desktop after compaction', p.inner_text('#chat-space'), flush=True)
+    assert '≈' in p.inner_text('#chat-space') and '1528' not in p.inner_text('#chat-space')
+    expect(p.locator('#chat-list')).to_contain_text('1528')
+    p.screenshot(path=out/'desktop-compacted.png')
     p.click('#chat-send')
     assert p.evaluate('sent[1].messages.map(m=>m.role)') == ['system', 'user', 'assistant', 'user']
+    expect(p.locator('#chat-space')).to_contain_text('Context 96 / 1536 · 1440 left')
     p.screenshot(path=out/'desktop-followup.png')
     copied = p.evaluate("""async () => {
       const {S} = await import('/js/store.js');

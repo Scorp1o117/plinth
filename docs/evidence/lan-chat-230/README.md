@@ -4,8 +4,10 @@ The screenshots use synthetic messages and a fixture model. All listeners bound 
 
 | Edge viewport | Captures |
 | --- | --- |
-| 360 × 780, touch, zh-CN, real gateway and fake SSE upstream | [8 tokens left](mobile-warning.png) · [original retained](mobile-failed.png) · [follow-up](mobile-followup.png) |
-| 1280 × 850, en, desktop UI modules with fixture Tauri bridge | [copy address](desktop-address.png) · [8 tokens left](desktop-warning.png) · [follow-up](desktop-followup.png) |
+| 360 × 780, touch, zh-CN, real gateway and fake SSE upstream | [8 tokens left](mobile-warning.png) · [original retained](mobile-failed.png) · [after compaction](mobile-compacted.png) · [follow-up](mobile-followup.png) |
+| 1280 × 850, en, desktop UI modules with fixture Tauri bridge | [copy address](desktop-address.png) · [8 tokens left](desktop-warning.png) · [after compaction](desktop-compacted.png) · [follow-up](desktop-followup.png) |
+
+With different English and Chinese fixture texts, compaction changes the active usage to ≈114 (desktop) and ≈138 (mobile). The desktop reply retains its historical 1528-token footer. Both follow-ups receive 96 measured tokens and show 1440 left. Failed or cancelled compaction preserves 1528/1536.
 
 ## Reproduce
 

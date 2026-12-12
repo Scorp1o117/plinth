@@ -30,7 +30,14 @@ test('large Unicode turn splits safely and independent calls merge until draft a
   } });
   assert.ok(calls > 6 && pass === 2);
   assert.equal(input, 'user: ' + messages[0].content + '\nassistant: first\n');
-  assert.deepEqual(result.slice(1), messages.slice(-2));
+  assert.deepEqual(result.slice(1).map(m => m.content), messages.slice(-2).map(m => m.content));
+  assert.equal(result.at(-1).stats.total_tokens, 1528);
+  assert.equal(messages.at(-1).beforeCompaction, undefined);
+  const after = context(result, 1536, 'draft');
+  assert.ok(after.estimated && after.left > 1000 && !after.warn);
+  const next = context([...result, { role: 'user', content: 'draft' },
+    { role: 'assistant', content: 'reply', stats: { total_tokens: 96 } }], 1536);
+  assert.deepEqual(next, { used: 96, max: 1536, left: 1440, estimated: false, warn: false });
   assert.equal(result[0].role, 'system');
   assert.equal(result[0].content, 'merged\nmerged');
 });
@@ -51,5 +58,6 @@ test('failure, empty output, cancellation, late completion, lack of progress or 
       },
     }));
     assert.equal(JSON.stringify(messages), before);
+    assert.equal(context(messages, 1536).left, 8);
   }
 });

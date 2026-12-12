@@ -246,6 +246,7 @@ test('summary events are isolated, cancellation and a late result cannot change 
   const original = S.chat.messages = ['old', 'answer', 'recent', 'reply'].map((content, i) => ({
     role: i % 2 ? 'assistant' : 'user', done: true, content,
   }));
+  original.at(-1).stats = { total_tokens: 1528 };
   chatBehavior = () => {
     emit({id: 'summary-1', delta: 'partial'});
     emit({id: 'summary-1', error: {code:'chat_failed'}, done:true});
@@ -254,6 +255,14 @@ test('summary events are isolated, cancellation and a late result cannot change 
   await chat.summarize();
   assert.equal(S.chat.messages, original);
   assert.equal(S.chat.summaryError, 'chat.compact_fail');
+  assert.equal(S.chat.messages.at(-1).stats.total_tokens, 1528);
+  chatBehavior = () => 'cancelled-summary';
+  const stopped = chat.summarize();
+  chat.stopChat();
+  await stopped;
+  assert.equal(S.chat.messages, original);
+  assert.equal(original.at(-1).stats.total_tokens, 1528);
+  assert.equal(original.at(-1).beforeCompaction, undefined);
   let resolve;
   chatBehavior = () => new Promise(r => { resolve = r; });
   const pending = chat.summarize();

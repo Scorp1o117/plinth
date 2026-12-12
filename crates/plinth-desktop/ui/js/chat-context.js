@@ -9,7 +9,9 @@ const replySpace = limit => Math.min(256, Math.floor(limit / 6));
 
 export function context(messages, limit, draft = '') {
   const last = messages.at(-1);
-  const measured = last?.stats?.total_tokens;
+  // The retained reply still owns its original footer, but its request included
+  // the discarded prefix. The next reply belongs to the compacted transcript.
+  const measured = last?.beforeCompaction ? null : last?.stats?.total_tokens;
   const estimated = !valid(measured) && !!messages.length && !messages.some(m => m.attachments?.length);
   const used = valid(measured) ? measured : estimated ? cost(messages) : null;
   const max = valid(limit) ? limit : null;
@@ -75,7 +77,7 @@ export async function compact({ messages, limit, draft, current, generate, progr
     }
     const summary = notes.join('').trim();
     if (bytes(summary) <= available()) {
-      return [{ role: 'system', content: summary, done: true }, ...recent];
+      return [{ role: 'system', content: summary, done: true }, recent[0], { ...recent[1], beforeCompaction: true }];
     }
     if (bytes(notes.join('')) >= bytes(parts.join(''))) fail('space');
     parts = notes;
