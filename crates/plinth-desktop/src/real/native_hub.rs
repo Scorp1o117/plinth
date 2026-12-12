@@ -133,6 +133,9 @@ pub(super) fn ready_path(root: &Path, repo: &str, revision: &str, file: &str) ->
     if !is_commit(revision) { return None; }
     let (owner, name) = repo.split_once('/')?;
     if [owner, name].iter().any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains(['/', '\\', ':'])) { return None; }
+    // The file is a path inside the pack's own folder and nothing else: a separator Windows takes, a drive or a `..`
+    // would lead the answer out of the folder the manifest describes.
+    if file.is_empty() || file.contains(['\\', ':']) || !Path::new(file).components().all(|c| matches!(c, std::path::Component::Normal(_))) { return None; }
     let suffix = sha256_bytes(file.as_bytes());
     let dir = root.join("models").join(owner).join(name).join(format!("{revision}-{}", &suffix[..16]));
     let variant = native_hub_manifest(&dir)?;
