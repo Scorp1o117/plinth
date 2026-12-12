@@ -339,12 +339,12 @@ function paint() {
     const sp = document.getElementById(`sp-${k}`);
     if (sp) sparkUpdate(sp, ts, vs, opt);
   };
-  fill('vram', g?.vram_used_mib != null ? `${gib(g.vram_used_mib)} GB` : t('monitor.not_available'), vt && g.vram_used_mib != null ? t('monitor.gb_total_gb_free', { vt: gib(vt), vram_used_mib: gib(vt - g.vram_used_mib) }) : '', s?.gpus?.length > 1 ? 'GPU 0' : vt ? `${gib(vt)} GB` : 'GPU', series.vram, { min: 0, max: vt || null });
+  fill('vram', g?.vram_used_mib != null ? `${gib(g.vram_used_mib)} GB` : t('monitor.not_available'), vt && g.vram_used_mib != null ? t('monitor.gb_total_gb_free', { vt: gib(vt), vram_used_mib: gib(vt - g.vram_used_mib) }) : '', s?.gpus?.length > 1 ? `GPU ${g.index ?? 0}` : vt ? `${gib(vt)} GB` : 'GPU', series.vram, { min: 0, max: vt || null });
   // The sampled series belongs to the first GPU. Additional devices have snapshots only.
   setHtml('m-other-gpus', (s?.gpus || []).slice(1).map((gpu, i) => {
     const used = gpu.vram_used_mib == null ? t('monitor.not_available') : `${gib(gpu.vram_used_mib)} GB`;
     const total = gpu.vram_total_mib ? ` / ${gib(gpu.vram_total_mib)} GB` : '';
-    return `<p>GPU ${i + 1} · ${esc(gpu.name)} · ${used}${total}</p>`;
+    return `<p>GPU ${esc(gpu.index ?? i + 1)} · ${esc(gpu.name)} · ${used}${total}</p>`;
   }).join(''));
   const rt = s?.ram ? s.ram.total_bytes / 1048576 : null;
   fill('ram', s?.ram ? `${gib(s.ram.used_bytes / 1048576)} GB` : t('monitor.not_available'), rt ? t('monitor.gb_total_gb_free_2', { rt: gib(rt), used_bytes: gib(rt - s.ram.used_bytes / 1048576) }) : '', rt ? `${gib(rt)} GB` : 'RAM', series.ram, { min: 0, max: rt || null });
