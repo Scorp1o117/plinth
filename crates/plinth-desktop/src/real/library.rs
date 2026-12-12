@@ -224,13 +224,14 @@ pub fn find_model_path(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
     find_model_path_at(root, repo, None, file)
 }
 
-/// One folder name of the library layout (`models/<owner>/<repo>/<revision>/`): no separator, no drive letter and no
-/// `.`/`..`, so a name can never lead a lookup out of the folder it belongs to.
+/// One folder name of the library layout (`models/<owner>/<repo>/<revision>/`): a plain component and nothing else, so a
+/// name can never lead a lookup out of the folder it belongs to. What that rules out is what this platform's path rules
+/// make a way out: a separator, a drive prefix, `.` or `..`. A character that is an ordinary part of a folder name here
+/// (a colon or a backslash on Linux) is still one plain name there.
 fn one_folder(name: &str) -> bool {
     !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(std::path::is_separator)
+        && !matches!(name, "." | "..")
         && Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
