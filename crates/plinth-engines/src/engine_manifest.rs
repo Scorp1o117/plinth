@@ -69,12 +69,16 @@ pub fn urls(web: &str) -> Vec<String> {
 /// the same key scheme, and the same verifier, as the app's own signed update channel
 /// ([`plinth_core::appupdate::trust`]). The difference is the document and the rules around it, not the signature.
 ///
-/// **Test key.** This is the key the test fixtures are signed with, made by `scripts/engine-manifest.mjs gen-key
-/// --id 8B4C0D1E2F3A4B5C`. It is the one real placeholder left in this mechanism: the release build needs the
-/// project's own release key here (and it should still verify the documents the test fixtures do not cover — that is
-/// what the fixtures are for). Replacing it means replacing `crates/plinth-engines/tests/fixtures/engine-manifest`
-/// too, because their signatures are checked against these keys.
-pub const PINNED_KEYS: &[&str] = &["RUSLTA0eLzpLXOof2JSyCaWzj2nbTZUgHYAqAegoIfRbmiwhsll526yz"];
+/// **The release key.** Key id `A7C4E2D19B6F3058`, made on the release machine by `scripts/engine-manifest.mjs
+/// gen-key --id A7C4E2D19B6F3058`; its private half stays in `D:\Workspace\plinth\secrets\engine-manifest.key` and
+/// never enters the repository. It signs the published `engine-manifest.json` (release tag `engine-manifest`).
+///
+/// **The fixtures keep their own key.** `crates/plinth-engines/tests/fixtures/engine-manifest` is signed with test key
+/// `8B4C0D1E2F3A4B5C` (`keys/test-key-a.pub`, committed with its private half), and the tests check their documents
+/// against the fixture key (`FIXTURE_TEST_KEY` in the tests), never against this key: production and test keys must
+/// not be the same key, or a committed test key could sign a document a released Plinth would accept. See
+/// `docs/engine-manifest.md`.
+pub const PINNED_KEYS: &[&str] = &["RUSnxOLRm28wWMn0N9dgwBXgxs//sdqOzSuCDmqf7ImXRrPX2viZckHz"];
 
 /// The cache file the accepted `sequence` and the adopted keys live in, under `<library>/cache/engines/`.
 const TRUST_FILE: &str = "manifest-trust.json";
@@ -533,9 +537,24 @@ mod tests {
         String::from_utf8(fixture(name)).unwrap()
     }
 
+    /// The test key the fixtures are signed with (`keys/test-key-a.pub`, id `8B4C0D1E2F3A4B5C`). It is deliberately
+    /// **not** [`PINNED_KEYS`]: the production key signs published documents, this one signs the fixtures, and the two
+    /// must never be the same key.
+    const FIXTURE_TEST_KEY: &str = "RUSLTA0eLzpLXOof2JSyCaWzj2nbTZUgHYAqAegoIfRbmiwhsll526yz";
+
     fn trust() -> Trust {
-        // the key the fixtures are signed with (the same one PINNED_KEYS carries)
-        Trust::with_keys(PINNED_KEYS)
+        // the key the fixtures are signed with
+        Trust::with_keys(&[FIXTURE_TEST_KEY])
+    }
+
+    #[test]
+    fn the_production_key_is_not_the_fixture_key() {
+        let production = Trust::with_keys(PINNED_KEYS);
+        assert_eq!(production.key_ids(), vec!["A7C4E2D19B6F3058".to_string()], "the release key id compiled into Plinth");
+        assert!(
+            !production.key_ids().contains(&"8B4C0D1E2F3A4B5C".to_string()),
+            "the committed fixture key must never be a key a released Plinth accepts"
+        );
     }
 
     #[test]

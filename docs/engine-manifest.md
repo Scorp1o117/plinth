@@ -1,7 +1,9 @@
 # The signed engine manifest: what Plinth trusts when GitHub is not reachable
 
 Status: implemented in `crates/plinth-engines/src/engine_manifest.rs` and `crates/plinth-engines/src/update/trust.rs`,
-0.1.8. **The public key compiled into Plinth is a test key** — see "What is left" at the end.
+0.1.8. **The public key compiled into Plinth is the release key `A7C4E2D19B6F3058`**; the repository's test fixtures
+are signed with a different test key (`8B4C0D1E2F3A4B5C`) that no released Plinth accepts — see "What is left" at
+the end.
 
 ## Why it exists
 
@@ -99,8 +101,8 @@ signed list" path.
 ## Building and publishing a document
 
 ```sh
-# once: a key pair (keep the private key off every machine that is not the release machine)
-node scripts/engine-manifest.mjs gen-key --id 8B4C0D1E2F3A4B5C --out engine-manifest
+# once: the release key pair (its private half stays in D:\Workspace\plinth\secrets, never in the repository)
+node scripts/engine-manifest.mjs gen-key --id A7C4E2D19B6F3058 --out D:\Workspace\plinth\secrets\engine-manifest
 
 # write engine-manifest.json (the versions Plinth has verified, with the SHA-256 of every file) …
 # sign it (its 4-line .minisig is what Plinth reads)
@@ -116,15 +118,47 @@ writes the same format. `extras/` is not needed: the manifest is one small file.
 Publish both files as release assets under the `engine-manifest` tag (replacing the previous ones, with a higher
 `sequence`). Every mirror that proxies `github.com` carries them.
 
+### The published document (sequence 1)
+
+`engine-manifest.json` sequence 1 is signed by the release key `A7C4E2D19B6F3058` and lists 31 files of four engines:
+
+| Engine | Version | Release | Files |
+|---|---|---|---|
+| `llama_cpp` | `b12971` | `b12971` | all 12 pinned x64 assets: Windows CPU, Vulkan, CUDA 12.4 and CUDA 13.5 (binary and runtime each), Linux CPU, Vulkan, CUDA 12.8 and CUDA 13.5 (binary and runtime each) |
+| `strata` | `0.1.77` | `v0.2.29` | Windows and Linux CUDA 12/13 engine packages, Windows and Linux control bundles |
+| `strata` | `0.1.76` | `v0.2.28` | the three Windows HIP packages (RDNA 2, RDNA 3, rx9070) |
+| `strata` | `0.1.74` | `v0.2.27` | the Windows SYCL package |
+| `polystrata` | `0.1.66` | `v0.2.20-poly.12` | Windows CUDA 13 and the five Windows HIP packages, Linux CUDA 13 |
+| `basalt` | `v0.7.1` | `v0.7.1` | the Windows x64 and Linux x64 release archives |
+
+Every entry was checked twice before it was signed: its size and SHA-256 are exactly what the compiled pin in
+`llama_cpp::catalog` or `crate::assets` carries, and both are also what the GitHub release API publishes (`size` and
+the file's `digest`) for that tag. A pin that disagreed with the release would have been left out, not edited to
+match.
+
+What the document deliberately does **not** list, and why — none of it is a release asset whose digest a release
+actually publishes:
+
+* the files Plinth builds or fetches outside a release — `basalt` v0.6.2's locally built `basalt.exe`, the Basalt and
+  PolyStrata source zips from `codeload`, Strata's `make_profile.py` from `raw.githubusercontent.com`, and the CUDA
+  runtime redistributables from `developer.download.nvidia.com`. Those stay pinned by the binary only; the signed
+  list adds nothing it could not verify.
+* llama.cpp's upstream assets for platforms Plinth does not install (arm64, macOS, ROCm, SYCL, OpenVINO, the UI
+  archive, the XCFramework).
+
+An omitted file is `Verdict::NotListed`: the list changes nothing about it, and the pin or `api.github.com` still
+answers, so omission is a gap in coverage, never a failure.
+
 ## What is left
 
-* **The release key.** `PINNED_KEYS` in `crates/plinth-engines/src/engine_manifest.rs` currently holds a *test* key
-  (`8B4C0D1E2F3A4B5C`), so the fixtures can be signed in the repository. Before a release, the project's own key goes
-  there, and the fixtures are re-signed with a test key that stays in the repository — the two must not be the same
-  key.
-* **Publishing the list.** No document is published yet: the release asset tag `engine-manifest` has to exist and be
-  regenerated whenever an engine version is verified. Until it does, Plinth says "the signed engine list could not be
-  fetched" and falls back to `api.github.com` exactly as before — no regression, no new failure.
+* **The release key** is in place: `PINNED_KEYS` in `crates/plinth-engines/src/engine_manifest.rs` holds the release
+  key `A7C4E2D19B6F3058`, whose private half lives in `D:\Workspace\plinth\secrets` and never enters the repository.
+  The fixtures are signed with the test key `8B4C0D1E2F3A4B5C` (`crates/plinth-engines/tests/fixtures/engine-manifest/
+  keys/test-key-a.pub`) and the tests check them against that key, never against the release key;
+  `engine_manifest::tests::the_production_key_is_not_the_fixture_key` fails if the two ever become the same key.
+* **The list is published** under the release tag `engine-manifest` (sequence 1). It has to be regenerated, with a
+  higher `sequence`, whenever an engine version is verified; until then the published document keeps describing the
+  versions it was signed with, which is what the replay rule is for.
 * **The other three engines** get their checksums from the list when the release information came through a mirror
   (`strata`/`polystrata`/`basalt` sections). They have no signed-list-only *resolution* path yet (their release feed is
   still the source of "which package belongs to this release"); that is the next step if it is wanted.
