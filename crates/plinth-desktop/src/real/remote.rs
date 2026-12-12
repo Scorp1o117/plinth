@@ -326,6 +326,9 @@ impl AdminActions for DesktopAdmin {
                 let old = s.remote.clone();
                 if let Some(key) = management {
                     s.remote.set_management_key(key).map_err(|e| super::errors::from_runtime(&e).plain())?;
+                    if old.management_key == s.remote.management_key {
+                        return Err("choose a different management key".into());
+                    }
                 }
                 if let Some(key) = access {
                     if old.management_key.as_deref() == Some(key.trim()) {

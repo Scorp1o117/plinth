@@ -346,6 +346,37 @@ fn rule_names(rules: &[net::FirewallRule]) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn generated_keys_survive_a_stale_desktop_save() {
+        const CHILD: &str = "PLINTH_TEST_CLI_GENERATE_CHILD";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let args = RemoteArgs {
+                settings: Some(path.into()),
+                generate_key: true,
+                management_remote: true,
+                ..Default::default()
+            };
+            let sec = resolve(&args, "127.0.0.1:0".parse().unwrap()).unwrap();
+            assert!(sec.access_key.is_some() && sec.management_key.is_some());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let desktop = SettingsStore::at(&path);
+        let mut stale = desktop.load().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("remote::tests::generated_keys_survive_a_stale_desktop_save").arg("--exact")
+            .env(CHILD, &path).status().unwrap();
+        assert!(status.success());
+        let saved = std::fs::read(&path).unwrap();
+        stale.language = "en".into();
+        assert!(desktop.save(&stale).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        let restarted = SettingsStore::at(&path).load().unwrap();
+        assert!(restarted.remote.access_key.is_some() && restarted.remote.management_key.is_some());
+    }
+
+
     fn rule_for(program: &Path, port: u16) -> net::FirewallRule {
         net::FirewallRule {
             name: net::rule_name(port),

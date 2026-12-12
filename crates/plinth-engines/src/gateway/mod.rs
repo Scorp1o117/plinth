@@ -3325,6 +3325,13 @@ async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &
                 let sec = st.security.read().unwrap();
                 let new_access = patch.pointer("/secrets/access_key").and_then(Value::as_str).filter(|k| !k.is_empty());
                 let new_mgmt = patch.pointer("/secrets/management_key").and_then(Value::as_str).filter(|k| !k.is_empty());
+                if new_mgmt.is_some_and(|k| sec.management_key.as_deref() == Some(k)) {
+                    let e = admin_settings::PatchError {
+                        field: "secrets.management_key",
+                        why: "choose a different management key",
+                    };
+                    return json_response(400, e.json(), &mut g);
+                }
                 if new_mgmt.is_some_and(|k| sec.access_key.as_deref() == Some(k) || new_access == Some(k))
                     || new_access.is_some_and(|k| sec.management_key.as_deref() == Some(k))
                 {

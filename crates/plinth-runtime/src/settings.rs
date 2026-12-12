@@ -983,6 +983,8 @@ pub struct SettingsStore {
     secrets: Option<Arc<dyn SecretStore>>,
     /// Startup can fall back to defaults. Those defaults must never replace a profile we failed to load.
     load_failed: Arc<AtomicBool>,
+    // All clones belong to one editor. A stale editor must reopen before writing again.
+    baseline: Arc<std::sync::Mutex<Option<[u8; 32]>>>,
     /// Set when a secret could not be read: a save then leaves the stored entries alone instead of deleting what it never saw.
     unreadable: Arc<AtomicBool>,
 }
@@ -1004,6 +1006,7 @@ impl SettingsStore {
             path: path.into(),
             secrets: None,
             load_failed: Arc::new(AtomicBool::new(false)),
+            baseline: Default::default(),
             unreadable: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -1128,7 +1131,24 @@ impl SettingsStore {
     /// written to the store, read back, and only then removed from the file (a value that could not be moved stays where it was,
     /// nothing is lost); the other secrets are read from the store.
     pub fn load_report(&self) -> Result<(Settings, SecretsReport)> {
-        self.read_settings().inspect_err(|_| self.load_failed.store(true, Ordering::SeqCst))
+        self.profile_lock().and_then(|_lock| self.read_settings()).inspect_err(|_| self.load_failed.store(true, Ordering::SeqCst))
+    }
+
+    // Never remove this sidecar: renaming settings.json must not change the lock identity.
+    // Readers also migrate credentials and must not observe a partially applied save.
+    fn profile_lock(&self) -> Result<std::fs::File> {
+        let path = self.path.with_extension("json.lock");
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).at(dir)?;
+        }
+        let file = std::fs::File::options().read(true).write(true).create(true).truncate(false).open(&path).at(&path)?;
+        fs4::FileExt::lock(&file).at(&path)?;
+        Ok(file)
+    }
+
+    fn fingerprint(bytes: &[u8]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes).into()
     }
 
     fn read_settings(&self) -> Result<(Settings, SecretsReport)> {
@@ -1142,6 +1162,7 @@ impl SettingsStore {
             Some(b) => serde_json::from_slice(b).map_err(|source| Error::Json { path: self.path.clone(), source })?,
             None => Settings::default(),
         };
+        self.baseline.lock().unwrap().get_or_insert_with(|| Self::fingerprint(bytes.as_deref().unwrap_or_default()));
         let Some(store) = &self.secrets else {
             s.validate()?;
             return Ok((s, report));
@@ -1191,6 +1212,19 @@ impl SettingsStore {
     pub fn save(&self, settings: &Settings) -> Result<()> {
         let mut s = settings.clone();
         s.validate()?;
+        let _lock = self.profile_lock()?;
+        // Check before withdrawing confirmation or touching credentials. This covers a CLI
+        // generator racing a desktop save, and a later compensating save after gateway failure.
+        if let Some(expected) = *self.baseline.lock().unwrap() {
+            let bytes = match std::fs::read(&self.path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(Error::io(&self.path, e)),
+            };
+            if Self::fingerprint(&bytes) != expected {
+                return Err(Error::Settings("Settings changed in another process. Reopen the profile before saving.".into()));
+            }
+        }
         // The confirmation of "remote access is on" is withdrawn first, whatever this save says about it, and given back
         // only after the file is written (and only when the settings say on). If anything between fails or the process dies,
         // the next start finds no confirmation and starts with remote access closed. When the withdrawal cannot be written
@@ -1206,7 +1240,7 @@ impl SettingsStore {
         }
         if let Some(store) = &self.secrets {
             // A file write can still fail after the credential store accepted a rotation.
-            // Restore changed keys in reverse order, including a paired access-key change.
+            // Restore all changed credentials in reverse order while still holding the profile lock.
             let mut undo = Vec::new();
             let write = (|| {
                 for (name, field) in secret_fields(&mut s) {
@@ -1217,18 +1251,12 @@ impl SettingsStore {
                     if field.is_none() && self.unreadable.load(Ordering::SeqCst) {
                         continue;
                     }
-                    let old_key = if matches!(name, REMOTE_ACCESS_KEY | REMOTE_MANAGEMENT_KEY) {
-                        Some(previous?)
-                    } else {
-                        None
-                    };
+                    let old = previous?;
                     match field.as_deref() {
                         Some(v) => store.set(name, v)?,
                         None => store.delete(name)?,
                     }
-                    if let Some(old) = old_key {
-                        undo.push((name, old));
-                    }
+                    undo.push((name, old));
                 }
                 self.write_file(&s, &[])
             })();
@@ -1241,7 +1269,7 @@ impl SettingsStore {
                     }.is_ok();
                 }
                 if !restored {
-                    return Err(Error::Settings("Could not restore saved remote keys. Check credentials before enabling remote access.".into()));
+                    return Err(Error::Settings("Could not restore saved credentials. Check credentials before enabling remote access.".into()));
                 }
                 return Err(error);
             }
@@ -1269,9 +1297,20 @@ impl SettingsStore {
         let dir = self.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir).at(dir)?;
         let tmp = self.path.with_extension("json.tmp");
-        let data = serde_json::to_vec_pretty(&out).map_err(|source| Error::Json { path: self.path.clone(), source })?;
-        std::fs::write(&tmp, data).at(&tmp)?;
-        std::fs::rename(&tmp, &self.path).at(&self.path)
+        let json_error = |source| Error::Json { path: self.path.clone(), source };
+        let mut value = serde_json::to_value(&out).map_err(json_error)?;
+        if self.secrets.is_some() {
+            // A key-only rotation otherwise writes identical JSON. Use a fresh opaque
+            // revision, never a hash of the credentials, in the public file.
+            let mut revision = [0; 16];
+            getrandom::fill(&mut revision).map_err(|e| Error::Internal(format!("could not generate settings revision: {e}")))?;
+            value["_revision"] = hex::encode(revision).into();
+        }
+        let data = serde_json::to_vec_pretty(&value).map_err(json_error)?;
+        std::fs::write(&tmp, &data).at(&tmp)?;
+        std::fs::rename(&tmp, &self.path).at(&self.path)?;
+        *self.baseline.lock().unwrap() = Some(Self::fingerprint(&data));
+        Ok(())
     }
 }
 
@@ -2157,3 +2196,6 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+mod concurrent_save;

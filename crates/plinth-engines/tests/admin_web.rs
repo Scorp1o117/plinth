@@ -38,6 +38,7 @@ fn keyed() -> SecurityConfig {
 struct Program {
     /// Every patch the gateway accepted and passed on, in order.
     patches: Mutex<Vec<Value>>,
+    fail_save: std::sync::atomic::AtomicBool,
     /// Every engine action, as `(id, action, confirm)`.
     engine_actions: Mutex<Vec<(String, String, bool)>>,
     lan: Mutex<Option<(bool, bool)>>,
@@ -79,6 +80,9 @@ impl AdminActions for Program {
     }
 
     fn set_settings<'a>(&'a self, patch: Value) -> AdminFut<'a, std::result::Result<Value, String>> {
+        if self.fail_save.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(async { Err("fixture save failed".into()) });
+        }
         self.patches.lock().unwrap().push(patch);
         let out = self.settings_json();
         Box::pin(async move { Ok(out) })
@@ -461,6 +465,30 @@ async fn custom_management_invalid_values_never_reach_the_program() {
         assert!(!text.contains(KEY) && !text.contains("sample-management-key"));
     }
     assert!(program.patches.lock().unwrap().is_empty());
+    gw.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unchanged_or_failed_management_key_keeps_the_session() {
+    let (gw, program, _l, base) = open().await;
+    let c = client();
+    let (sid, csrf) = sign_in(&c, &base, MKEY).await;
+    let url = format!("{base}/plinth/v1/admin/settings");
+    for key in [MKEY, &format!(" {MKEY} ")] {
+        let r = c.post(&url).headers(browser(&base, Some(&sid), Some(&csrf)))
+            .json(&json!({"secrets":{"management_key":key}})).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        let body = r.text().await.unwrap();
+        assert!(body.contains("choose a different management key") && !body.contains(MKEY));
+    }
+    assert!(program.patches.lock().unwrap().is_empty());
+    program.fail_save.store(true, std::sync::atomic::Ordering::SeqCst);
+    let candidate = "fixture-management-key-123456789";
+    let response = c.post(&url).headers(browser(&base, Some(&sid), Some(&csrf)))
+        .json(&json!({"secrets":{"management_key":candidate}})).send().await.unwrap();
+    assert_eq!(response.status(), 400);
+    assert!(!response.text().await.unwrap().contains(candidate));
+    assert_eq!(c.get(&url).headers(browser(&base, Some(&sid), None)).send().await.unwrap().status(), 200);
     gw.shutdown().await;
 }
 
