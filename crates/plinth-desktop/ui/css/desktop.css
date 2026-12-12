@@ -89,6 +89,21 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 .how summary { cursor: pointer; padding: var(--space-8) 0; }
 
 /* prepare */
+.prepare-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); }
+/* The preview grows during launch. Keep the primary action next to the location field. */
+.prepare-grid [aria-labelledby=h-plan] > .chips:last-child { margin-top: 0; }
+.prepare-grid .card > header, .prepare-grid .hl-row, .prepare-grid .items > li { flex-wrap: wrap; }
+.prepare-grid .hl-row > .grow, .prepare-grid .items > li > .grow { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
+.prepare-grid .items .badge { margin-inline-start: auto; }
+.prepare-grid .dl-block .split { flex-wrap: wrap; overflow-wrap: anywhere; }
+.prepare-grid .badge, .prepare-grid .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.prepare-grid .badge { height: auto; min-height: 24px; }
+@media (max-width: 860px) {
+  .prepare-grid { grid-template-columns: minmax(0, 1fr); }
+  [data-view=prepare] .stages { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .prepare-grid .items > li:has(> .badge) { display: grid; grid-template-columns: auto minmax(0, 1fr); }
+  .prepare-grid .items .badge { grid-column: 2; justify-self: start; margin-inline-start: 0; }
+}
 .step-notes { display: grid; gap: var(--space-12); list-style: none; padding: 0; }
 .step-notes li { display: grid; gap: var(--space-2); padding: var(--space-8) var(--space-12); border-radius: var(--radius-row); transition: background-color var(--t-base); }
 .step-notes li.on { background: var(--color-chip); }

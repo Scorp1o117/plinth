@@ -113,6 +113,7 @@ function reset(engine = 'polystrata') {
   S.current = { repo, file: 'm.gguf', engine };
   S.settings = { library_root: 'D:\\Plinth' };
   S.library = [];
+  S.instance = { state: 'stopped' };
   S.hw = { volumes: [] };
   S.run = null;
   S.planRead = null;
@@ -198,6 +199,43 @@ test('choosing polystrata with an empty library shows plan_needs_files', async (
   assert.match(prepareEl.innerHTML, /PolyStrata/, 'with the engine it names');
   assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*aria-disabled="true"/, 'the buttons stay disabled, for the stated reason');
   assert.equal(prepare.currentPlan(), null);
+});
+
+test('Prepare follows live instance changes and a stale launch action cannot restart it', async () => {
+  reset();
+  planDelay = 0;
+  await prepare.render();
+  S.instance = { ...S.current, state: 'running' };
+  prepare.update('instance');
+  await sleep(0);
+  assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*data-to="chat"[^>]*>.*Start chatting/);
+  assert.doesNotMatch(prepareEl.innerHTML, /data-mode="prepare_and_start"/);
+  assert.match(prepareEl.innerHTML, /data-mode="download_only"/);
+  await prepare.actions['prep-run']({ dataset: { mode: 'prepare_and_start' } });
+  assert.equal(location.hash, '#/chat');
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 0);
+  for (const diff of [{ repo: 'other' }, { file: 'other.gguf' }, { engine: 'llama_cpp' }, { revision: 'other' }, { state: 'stopped' }]) {
+    S.instance = { ...S.current, state: 'running', ...diff };
+    prepare.update('instance');
+    await sleep(0);
+    assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*data-mode="prepare_and_start"/);
+  }
+});
+
+test('an instance becoming ready during planning prevents a second launch', async () => {
+  reset();
+  const pending = prepare.start();
+  S.instance = { ...S.current, state: 'running' };
+  assert.equal(await pending, 'running');
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 0);
+});
+
+test('two rapid presses submit one prepare task while the plan is in flight', async () => {
+  reset();
+  const button = { dataset: { mode: 'prepare_and_start' } };
+  await Promise.all([prepare.actions['prep-run'](button), prepare.actions['prep-run'](button)]);
+  assert.equal(planCalls.length, 1);
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 1);
 });
 
 test('an offline card variant resolves to the real file name', async () => {

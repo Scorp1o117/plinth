@@ -1,6 +1,6 @@
 // Downloaded models: what is on disk, where, whether its fingerprint is checked, and how much space is left.
 import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock, redrawKeepFocus, later, confirmDialog, ENGINE_NAME } from '../util.js';
-import { S, setCurrent, card } from '../store.js';
+import { S, setCurrent, card, instanceBusy, isRunningSelection, serverLibraryRow } from '../store.js';
 import { api } from '../api.js';
 import { pick, searchFromLibrary } from './models.js';
 import { hfNotices } from './workspace.js';
@@ -64,32 +64,10 @@ function runningRow(l) {
   return S.instance?.state === 'running' && serverLibraryRow()?.id === l.id;
 }
 
-/** Whether `sel` IS the model the engine has loaded now, revision included (issue #163). "Use" on it must not switch:
- *  there is nothing to stop, and stopping only to reload the same file pauses the model for nothing. Another file or
- *  another engine is a real switch. */
-function isRunningSelection(sel) {
-  const i = S.instance;
-  if (!sel || i?.state !== 'running') return false;
-  return i.repo === sel.repo && i.file === sel.file && i.engine === sel.engine && (serverLibraryRow()?.revision || '') === (sel.revision || '');
-}
-
 /** The object the right-hand context panel is about: the row picked last (kept across redraws and updates), else the
  *  running model's row, else the first row of the library. A stopped model is never a second server object: the server
  *  card is only what the engine has loaded right now, and it points at this same library row. */
 const SEL = { id: null };
-
-/** The instance states in which an engine really holds a model: a server card exists then (`error` holds no process). */
-const SERVER_STATES = ['running', 'starting', 'stopping'];
-
-/** The library row whose file the engine has loaded now (any of its files, a companion included). */
-function serverLibraryRow() {
-  const i = S.instance;
-  if (!SERVER_STATES.includes(i?.state) || !i.repo) return null;
-  const rows = S.library.filter((l) => l.repo === i.repo && (l.files || []).some((f) => f.name === i.file));
-  const revision = i.revision || (S.current?.repo === i.repo && S.current.file === i.file ? S.current.revision : null);
-  const matches = revision && rows.some(l => l.revision) ? rows.filter((l) => l.revision === revision) : rows;
-  return matches.find((l) => l.engine === i.engine) || matches[0] || null;
-}
 
 /** Which row the page shows in its context panel. `S.modelsFocus` is a repo another screen asked the page to open
  *  (the downloads rows' "open model"); it is read once and then dropped. */
@@ -251,7 +229,7 @@ export function render() {
   const query = $('#library-query')?.value || '';
   const sel = selectedRow();
   const server = serverLibraryRow();
-  const live = SERVER_STATES.includes(S.instance?.state);
+  const live = instanceBusy();
   el().innerHTML = `
   <div class="page-head">
     <div>
@@ -420,7 +398,7 @@ async function rememberFile(l, name) {
 async function useFile(l, w, switching) {
   if (!w) return;
   const target = FP.target;
-  if (!switching && SERVER_STATES.includes(S.instance?.state)) { closeFiles(); toast(t('assets.changed'), 'info'); return; }
+  if (!switching && instanceBusy()) { closeFiles(); toast(t('assets.changed'), 'info'); return; }
   if (switching && !stillRunning(target)) { closeFiles(); toast(t('assets.changed'), 'info'); return; }
   if (runActive(S.run)) { closeFiles(); toast(t('downloads.busy'), 'info'); go('downloads'); return; }
   await rememberFile(l, w.name);
@@ -520,9 +498,9 @@ export const actions = {
     go('models/find');
     const started = Date.now();
     const focusWhenReady = () => {
-      const input = document.getElementById('imp-path');
+      const input = $('[data-view=models]:not([hidden]) #imp-path');
       if (input) {
-        document.getElementById('h-imp')?.scrollIntoView({ block: 'center' });
+        input.closest('.input-row').scrollIntoView({ block: 'center' });
         input.focus({ preventScroll: true });
       } else if (Date.now() - started < 2000) later(focusWhenReady, 50);
     };

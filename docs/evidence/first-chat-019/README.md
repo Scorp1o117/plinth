@@ -45,10 +45,27 @@ The reference is the standalone HTML at e18e5cc. The previous desktop captures a
 | engines 860 | [reference](engines-860x900-reference.png) | [previous](engines-860x900-previous.png) | [zh](engines-860x900-zh.png) | [en](engines-860x900-en.png) |
 | help 860 | [reference](help-860x900-reference.png) | [previous](help-860x900-previous.png) | [zh](help-860x900-zh.png) | [en](help-860x900-en.png) |
 
+## Import focus and preparation
+
+The Windows WebView2 proof uses the mock backend with normal animations. It tests instant recommendations, then holds the response until the user has typed a path. The input keeps the path, caret and focus. The input, folder picker and check button must all be visible and hit-testable before Tab or scrolling.
+
+The proof starts the first recommended model once. It measures the primary button before clicking and after completion, without intervening scroll. The button stays within two CSS pixels of its original top-left corner and opens an enabled chat composer. The mock receives one prepare request. The test also checks that each file and badge occupy separate space, including the reuse state. Only the last capture in each row scrolls to the file list.
+
+| Window | Language | Delayed results | Before start | After launch | File list |
+| --- | --- | --- | --- | --- | --- |
+| 860×900 at 150% | Chinese, light | [Import](import-860x900-150-zh-CN.png) | [Prepare](prepare-860x900-150-zh-CN.png) | [Chat action](ready-860x900-150-zh-CN.png) | [Reuse](reuse-860x900-150-zh-CN.png) |
+| 860×900 at 150% | English, dark | [Import](import-860x900-150-en.png) | [Prepare](prepare-860x900-150-en.png) | [Chat action](ready-860x900-150-en.png) | [Reuse](reuse-860x900-150-en.png) |
+| 860×900 at 100% | Chinese, light | [Import](import-860x900-100-zh-CN.png) | [Prepare](prepare-860x900-100-zh-CN.png) | [Chat action](ready-860x900-100-zh-CN.png) | [Reuse](reuse-860x900-100-zh-CN.png) |
+| 860×900 at 100% | English, dark | [Import](import-860x900-100-en.png) | [Prepare](prepare-860x900-100-en.png) | [Chat action](ready-860x900-100-en.png) | [Reuse](reuse-860x900-100-en.png) |
+| 1600×900 at 100% | Chinese, light | [Import](import-1600x900-100-zh-CN.png) | [Prepare](prepare-1600x900-100-zh-CN.png) | [Chat action](ready-1600x900-100-zh-CN.png) | [Reuse](reuse-1600x900-100-zh-CN.png) |
+| 1600×900 at 100% | English, dark | [Import](import-1600x900-100-en.png) | [Prepare](prepare-1600x900-100-en.png) | [Chat action](ready-1600x900-100-en.png) | [Reuse](reuse-1600x900-100-en.png) |
+
+Run `node tools/proof-first-chat-019.mjs` from the desktop crate with the mock build and scratch environment below. The proof uses ports 19658 and 19659 and writes PNGs to `$PLINTH_WORK/tmp/first-chat-019`. It uses CDP device metrics for the 150% case, with a verified 573×600 CSS viewport and device pixel ratio 1.5. It does not change Windows display scaling.
+
 ## Checks
 
 - Both Windows builds completed with the locked dependency set. Only the mock build ran. The production backend was compiled in the dev profile.
-- All 272 Node tests and 9 Rust chat tests passed. Both catalogs passed check-i18n. Each language passed 60 route checks.
+- All 275 Node tests passed, including the new running-instance, planning race and double-press cases. Both catalogs passed check-i18n. The earlier baseline passed 9 Rust chat tests and 60 route checks per language.
 - Each theme and locale pair passed the row and control fit audits at both widths with reduced motion. Enter opened discovery, downloads and chat from Studio. Launch parameters opened and returned. Enter in the library search field opened discovery with the query intact. Stop was cancelled and task details were dismissed with Escape.
 - A separate isolated mock session used the real controls without seeding the page. Discovery, prepare and start, two completed replies with independent statistics, clearing chat, confirmed stop and restart passed at 860×900.
 - The text inset audit caught 40 metric and badge spacing violations on the pre-fix 1600×900 build. The updated controls passed at both widths in both languages.
