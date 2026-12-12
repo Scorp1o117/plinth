@@ -13,9 +13,10 @@ const match = (x) => { const q = H.q.toLowerCase(); return !q || [x.name, x.shor
 export function render() {
   const terms = TERMS.filter(match);
   el().innerHTML = `
-  <div class="page-head">
-    <div><h1 class="t-display" id="h-help" tabindex="-1">${t('common.help')}</h1></div>
-    <p class="t-meta">${t('help.every_term_you_dont_know')}</p>
+  <div class="page-head support-head">
+    <div><h1 class="t-display" id="h-help" tabindex="-1">${t('common.help')}</h1>
+      <p class="t-meta">${t('help.every_term_you_dont_know')}</p>
+    </div>
   </div>
   ${tabBar('help')}
   <div class="help-layout">
