@@ -3062,5 +3062,6 @@
   "params.kv_note.build_has_no_kv": "This build does not list --kv among its own flags, so it may refuse the word at start. Plinth passes it on and keeps the engine's own error.",
   "params.kv_note.build_unknown": "Plinth did not read this build's own flag list, so it cannot confirm that the build takes --kv. The request still goes out; the engine decides at start.",
   "params.kv_note.not_offered": "This precision is passed to Basalt as the engine's own word because the launch file asks for it; the Parameters screen offers nvfp4 for Basalt and leaves the default to fp16.",
-  "params.kv_note.kv_resident_conflict": "nvfp4 and kv-resident cannot run together: Basalt documents nvfp4 as \"on one card and not with kv-resident\" and its engine refuses the pair. This launch carries kv-resident, so Plinth writes fp16 instead."
+  "params.kv_note.kv_resident_conflict": "nvfp4 and kv-resident cannot run together: Basalt documents nvfp4 as \"on one card and not with kv-resident\" and its engine refuses the pair. This launch carries kv-resident, so Plinth writes fp16 instead.",
+  "params.file_own_value": "the file's own value"
 }

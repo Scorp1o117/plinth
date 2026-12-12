@@ -3062,5 +3062,6 @@
   "params.kv_note.build_has_no_kv": "该构建在自身标志列表中没有列出 --kv，启动时可能拒绝该写法。Plinth 照传，并保留引擎原错。",
   "params.kv_note.build_unknown": "Plinth 未读取该构建自身的标志列表，因此无法确认它接受 --kv。请求仍会下发，由引擎在启动时决定。",
   "params.kv_note.not_offered": "该精度按引擎自己的写法传给 Basalt，因为启动文件如此要求；参数页为 Basalt 提供 nvfp4，默认仍为 fp16。",
-  "params.kv_note.kv_resident_conflict": "nvfp4 与 kv-resident 不能同时使用：Basalt 文档写明 nvfp4 需“单卡且不与 kv-resident 同用”，引擎也会拒绝该组合。本次启动带有 kv-resident，因此 Plinth 改写 fp16。"
+  "params.kv_note.kv_resident_conflict": "nvfp4 与 kv-resident 不能同时使用：Basalt 文档写明 nvfp4 需“单卡且不与 kv-resident 同用”，引擎也会拒绝该组合。本次启动带有 kv-resident，因此 Plinth 改写 fp16。",
+  "params.file_own_value": "文件自身的值"
 }

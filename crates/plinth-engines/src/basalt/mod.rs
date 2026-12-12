@@ -1398,7 +1398,7 @@ pub(crate) fn config_json_kv(pack: &Path, alias: &str, ctx: u32, port: u16, budg
 /// runs no program of the engine, so the build's flag list is unknown here; the start reads it and says so again.
 fn kv_plan_warnings(build: &InstalledBuild, model: &ModelFiles, opts: &LaunchOptions) -> Vec<String> {
     let Some(requested) = opts.tuning.cache_type else { return Vec::new() };
-    let decision = kvsupport::decide(EngineId::Basalt, Some(requested), &kv_facts(build, model, false));
+    let decision = kv_decision_for(build, model, opts, false);
     let mut out = vec![match decision.word {
         Some(word) if decision.applied == Some(requested) => format!("The conversation cache precision is {word}: Plinth writes `kv: \"{word}\"` in the model entry of the generated basalt_config.json (the requested value; a running Basalt does not report the precision it uses over HTTP)."),
         Some(word) => format!("The conversation cache precision {} is not written: Plinth writes `kv: \"{word}\"` instead.", requested.as_str()),
@@ -1427,7 +1427,40 @@ pub fn kv_facts_of(lib: &Library, model: &ModelFiles) -> kvsupport::Facts {
 /// ([`crate::kvsupport`]). `probe` allows running the build's own `--list-flags` (which touches no GPU and is what the
 /// engine's own `serve` does); a preview passes `false` and gets `Unknown` instead, never a program.
 fn kv_decision(prepared: &Prepared, probe: bool) -> kvsupport::Decision {
-    kvsupport::decide(EngineId::Basalt, prepared.options.tuning.cache_type, &kv_facts(&prepared.build, &prepared.model, probe))
+    kv_decision_for(&prepared.build, &prepared.model, &prepared.options, probe)
+}
+
+/// The decision of one launch, from the same writer the config comes from, so a plan, the launch notes and the config
+/// cannot disagree about what is written.
+fn kv_decision_for(build: &InstalledBuild, model: &ModelFiles, opts: &LaunchOptions, probe: bool) -> kvsupport::Decision {
+    // The `kv-resident` fact is read from the **keys** of a config this same writer builds for this launch — never from
+    // its text, so a model path or an alias that happens to hold the word decides nothing.
+    let written = config_json_kv(model.first(), "", 2048, 0, None, has_parallel_key(&build.build.version), vision_on(opts), 0, control::thinking_off_by_default(), "fp16");
+    let facts = kvsupport::Facts { kv_resident: config_kv_resident(&written), ..kv_facts(build, model, probe) };
+    kvsupport::decide(EngineId::Basalt, opts.tuning.cache_type, &facts)
+}
+
+/// Whether a Basalt config carries an **effective** `kv-resident` setting: a real key of the engine block or of a model
+/// entry, in the engine's own spelling (`kv-resident`, or `kv_resident` as a file may write it), whose value turns it on.
+/// `0`, `false`, `off` and an empty word are off, as the engine reads them (`docs/configuration/index.md`: cells, or 0).
+/// The text of a path, an alias or any other value is never looked at: only a key decides.
+pub(crate) fn config_kv_resident(config: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(config) else { return false };
+    let on = |entry: Option<&Value>| {
+        let Some(value) = entry.and_then(|e| e.get("kv-resident").or_else(|| e.get("kv_resident"))) else { return false };
+        match value {
+            Value::Number(n) => n.as_f64().is_some_and(|x| x > 0.0),
+            Value::Bool(b) => *b,
+            Value::String(s) => {
+                let s = s.trim();
+                !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("off") && !s.eq_ignore_ascii_case("false") && !s.eq_ignore_ascii_case("none")
+            }
+            // a list or an object of cells is not something this engine documents; say so by treating it as on
+            Value::Array(_) | Value::Object(_) => true,
+            Value::Null => false,
+        }
+    };
+    on(v.get("engine")) || v.get("models").and_then(Value::as_array).is_some_and(|models| models.iter().any(|m| on(Some(m))))
 }
 
 /// What the judge is given for one Basalt launch: the build's own version, backend and flag list, and the pack's own
@@ -2253,7 +2286,10 @@ impl BasaltAdapter {
             )
         };
         let mut contents = write(decision.word.unwrap_or("fp16"));
-        if contents.contains("kv-resident") {
+        // The config this launch really writes is the authority on its own keys: if it carries an effective `kv-resident`
+        // and the word is `nvfp4`, the engine's own rule decides and the word is written again — never silently, because
+        // the decision's own note says what happened (and the plan read the same keys from the same writer).
+        if decision.word == Some("nvfp4") && config_kv_resident(&contents) {
             let facts = kvsupport::Facts { kv_resident: true, ..kv_facts(&prepared.build, &prepared.model, false) };
             decision = kvsupport::decide(EngineId::Basalt, prepared.options.tuning.cache_type, &facts);
             contents = write(decision.word.unwrap_or("fp16"));
@@ -2391,6 +2427,51 @@ mod tests {
         assert_eq!(v["models"][0]["kv"], "int8");
         let notes = a.launch_notes(&prepared, &HardwareFacts::default()).join("\n");
         assert!(notes.contains("Parameters screen offers nvfp4"), "{notes}");
+    }
+
+    #[test]
+    fn only_a_real_kv_resident_key_decides_never_the_text_of_a_path_or_an_alias() {
+        // the word inside a model path, an alias or any other value is not a setting
+        assert!(!config_kv_resident(&config_json_kv(Path::new(r"D:\packs\kv-resident-demo\m.basalt"), "kv-resident", 2048, 4000, None, true, false, 0, false, "nvfp4")));
+        let v: Value = serde_json::from_str(&config_json_kv(Path::new(r"D:\packs\kv-resident\m.basalt"), "kv-resident", 2048, 4000, None, true, false, 0, false, "nvfp4")).unwrap();
+        assert_eq!(v["models"][0]["kv"], "nvfp4", "the word is still written");
+        // and a real key is read by its value, in the engine's own spellings
+        let with = |block: &str| format!("{{\"version\":2,\"models\":[{{\"model\":\"m.basalt\",\"kv\":\"nvfp4\"}}],\"engine\":{block}}}");
+        assert!(config_kv_resident(&with("{\"kv-resident\":20480}")));
+        assert!(config_kv_resident(&with("{\"kv_resident\":20480}")));
+        assert!(config_kv_resident(&with("{\"kv-resident\":true}")));
+        assert!(config_kv_resident(&with("{\"kv-resident\":\"20480\"}")));
+        // off, as the engine reads it: 0 cells, false, off, none, an empty word, or no key at all
+        assert!(!config_kv_resident(&with("{\"kv-resident\":0}")));
+        assert!(!config_kv_resident(&with("{\"kv-resident\":false}")));
+        assert!(!config_kv_resident(&with("{\"kv-resident\":\"0\"}")));
+        assert!(!config_kv_resident(&with("{\"kv-resident\":\"off\"}")));
+        assert!(!config_kv_resident(&with("{\"kv-resident\":null}")));
+        assert!(!config_kv_resident(&with("{\"max-context\":2048}")));
+        // a model entry's own key counts as well
+        assert!(config_kv_resident("{\"models\":[{\"kv\":\"nvfp4\",\"kv-resident\":20480}]}"));
+        assert!(!config_kv_resident("{\"models\":[{\"kv\":\"nvfp4\",\"kv-resident\":0}]}"));
+        // a file that is not JSON is not a setting either
+        assert!(!config_kv_resident("kv-resident"));
+    }
+
+    #[test]
+    fn a_path_or_an_alias_holding_the_word_never_falls_back_from_nvfp4() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, mut prepared) = kv_fixture(t.path(), Some(CacheType::Nvfp4));
+        // the pack's own path and the launch alias both hold the word: neither is a kv-resident setting
+        let pack = t.path().join("kv-resident-demo.basalt");
+        std::fs::copy(&prepared.artifacts["pack"], &pack).unwrap();
+        prepared.artifacts.insert("pack".to_string(), pack.clone());
+        prepared.model.shards = vec![pack];
+        prepared.options.alias = Some("kv-resident".into());
+        let spec = a.launch_spec(&prepared, &a.presets()[0], &HardwareFacts::default());
+        let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+        assert_eq!(v["models"][0]["kv"], "nvfp4", "an explicit choice is not replaced because of a word in a path or an alias");
+        assert_eq!(v["models"][0]["alias"], "kv-resident");
+        // and the plan says the same as the config
+        let plan = kv_plan_warnings(&prepared.build, &prepared.model, &prepared.options).join("\n");
+        assert!(plan.contains("kv: \"nvfp4\""), "{plan}");
     }
 
     #[test]

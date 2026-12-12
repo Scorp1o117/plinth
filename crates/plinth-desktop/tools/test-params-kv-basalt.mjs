@@ -203,6 +203,39 @@ test('a value the catalog does not offer survives a save untouched', async () =>
   assert.equal(saveCalls[0].file.tuning.cache_type, 'q8_0', 'the file\'s own precision is written back');
 });
 
+test('a value the catalog does not offer is shown as itself, not as the default', async () => {
+  await open(launchFile(ID, { context: 8192, tuning: { cache_type: 'q8_0' } }));
+  const choices = kvChoices();
+  // the file's own value is drawn and selected, so the screen never says "default" while the start uses int8
+  assert.match(choices, /<option value="q8_0" selected>/, 'the file\'s own value is drawn and selected');
+  assert.ok(!/<option value="" selected>/.test(choices), 'Plinth\'s default is not shown as the current value');
+  has('q8_0', 'the word itself is on the page');
+  // and the preview says what the start will write
+  assert.match(params.argv(), /models\[0\]\.kv = "int8"/);
+});
+
+test('changing the alias keeps the file\'s own precision', async () => {
+  await open(launchFile(ID, { context: 8192, alias: 'old', tuning: { cache_type: 'q4_0' } }));
+  const box = { dataset: { p: 'alias' }, value: 'new', classList: { add() {}, remove() {}, contains: () => false } };
+  viewEl.contains = (x) => x === box;
+  params.onInput({ target: box });
+  await params.actions['params-save'](btn());
+  assert.equal(saveCalls[0].file.alias, 'new');
+  assert.equal(saveCalls[0].file.tuning.cache_type, 'q4_0', 'an alias change never drops the precision');
+});
+
+test('the default can be chosen again in one move, and the save drops the precision', async () => {
+  await open(launchFile(ID, { context: 8192, tuning: { cache_type: 'q8_0' } }));
+  const box = { dataset: { p: 'kv' }, value: '', classList: { add() {}, remove() {}, contains: () => false } };
+  viewEl.contains = (x) => x === box;
+  params.onInput({ target: box });
+  await params.actions['params-save'](btn());
+  assert.equal(saveCalls[0].file.tuning?.cache_type, undefined, 'the default is written as no precision at all');
+  // and what was saved is what a restart reads: the page draws the default, and the preview writes fp16
+  assert.match(kvChoices(), /<option value="" selected>/);
+  assert.match(params.argv(), /models\[0\]\.kv = "fp16"/);
+});
+
 test('choosing nvfp4 saves it, and the preview shows the model entry Plinth writes', async () => {
   await open(launchFile(ID, { context: 8192 }));
   const box = { dataset: { p: 'kv' }, value: 'nvfp4', classList: { add() {}, remove() {}, contains: () => false } };

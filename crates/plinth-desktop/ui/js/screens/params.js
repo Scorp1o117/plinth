@@ -238,11 +238,15 @@ function tuningOf(v) {
     else if (v.devices === 'cpu') tu.devices = 'cpu';
   }
   // A tuning field this engine's catalog does not offer (or an older API's catalog does not name) is written back exactly
-  // as the file had it: a save never drops a value the person cannot see.
+  // as the file had it: a save never drops a value the person cannot see. A control the person moved is theirs: an empty
+  // choice on it is the default they asked for, never the old value coming back.
   for (const [k, val] of Object.entries(T.keep.tuning || {})) {
     if (k in tu) continue;
     const p = specOf(`tuning.${k}`);
-    if (!p || !p.supported) tu[k] = val;
+    if (p && p.supported) continue;
+    const ui = UI_KEY[`tuning.${k}`];
+    if (ui && T.touched.has(ui)) continue;
+    tu[k] = val;
   }
   return tu;
 }
@@ -493,7 +497,17 @@ function controlFor(p, v, c, d) {
   }
   if (key === 'alias') return param(key, label, why, `<input class="input" id="p-alias" value="${esc(v.alias || '')}" maxlength="128" placeholder="${ta('params.alias_placeholder')}" data-p="alias" autocomplete="off" ${dis}>`);
   if (key === 'embedding') return param(key, label, why, `<select class="input" id="p-embedding" data-p="embedding" ${dis}><option value=""${!v.embedding ? ' selected' : ''}>${t('tuning.off')}</option><option value="on"${v.embedding ? ' selected' : ''}>${t('tuning.on')}</option></select>`);
-  if (key === 'tuning.cache_type') return param(key, label, why, `<select class="input" id="p-kv" data-p="kv" ${dis}><option value=""${v.kv === '' ? ' selected' : ''}>${t('params.default')}</option>${kvOptions(T.engine).map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, 'kv');
+  // The conversation cache precision: the catalog's choices, and the value the file already holds when that is not one of
+  // them. A select whose options do not hold the current value would show Plinth's default while the launch kept the old
+  // word, so the file's own value is drawn as its own choice: the screen says what the start uses, and the person can
+  // switch back to the default in one move.
+  if (key === 'tuning.cache_type') {
+    const offered = kvOptions(T.engine);
+    const own = v.kv && !offered.includes(v.kv)
+      ? `<option value="${esc(v.kv)}" selected>${esc(v.kv)} (${esc(t('params.file_own_value'))})</option>`
+      : '';
+    return param(key, label, why, `<select class="input" id="p-kv" data-p="kv" ${dis}><option value=""${v.kv === '' ? ' selected' : ''}>${t('params.default')}</option>${own}${offered.map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, 'kv');
+  }
   if (key === 'tuning.flash_attn') return param(key, label, why, boolControl('fa', v.fa, dis, t('tuning.on'), t('tuning.off')));
   if (key === 'tuning.batch') return param(key, label, why, `<select class="input" id="p-batch" data-p="batch" ${dis}><option value=""${v.batch === '' ? ' selected' : ''}>${t('params.default')}</option>${['128', '256', '512', '1024', '2048'].map((n) => `<option value="${n}"${String(v.batch) === n ? ' selected' : ''}>${n}</option>`).join('')}</select>`);
   if (key === 'tuning.threads') return param(key, label, why, `<input class="input" id="p-threads" type="number" min="0" max="64" value="${esc(v.threads)}" placeholder="${ta('params.all_cores')}" data-p="threads" ${dis}>`);
