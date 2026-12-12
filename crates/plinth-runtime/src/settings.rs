@@ -962,6 +962,8 @@ pub struct SecretsReport {
 pub struct SettingsStore {
     path: PathBuf,
     secrets: Option<Arc<dyn SecretStore>>,
+    /// Startup can fall back to defaults. Those defaults must never replace a profile we failed to load.
+    load_failed: Arc<AtomicBool>,
     /// Set when a secret could not be read: a save then leaves the stored entries alone instead of deleting what it never saw.
     unreadable: Arc<AtomicBool>,
 }
@@ -979,7 +981,12 @@ fn secret_fields(s: &mut Settings) -> [(&'static str, &mut Option<String>); 4] {
 impl SettingsStore {
     /// Settings in a plain file with the secrets inside it (tests, fixtures, tools given an explicit file).
     pub fn at(path: impl Into<PathBuf>) -> SettingsStore {
-        SettingsStore { path: path.into(), secrets: None, unreadable: Arc::new(AtomicBool::new(false)) }
+        SettingsStore {
+            path: path.into(),
+            secrets: None,
+            load_failed: Arc::new(AtomicBool::new(false)),
+            unreadable: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// Keep the token and the keys in `secrets` instead of in the file.
@@ -1102,6 +1109,10 @@ impl SettingsStore {
     /// written to the store, read back, and only then removed from the file (a value that could not be moved stays where it was,
     /// nothing is lost); the other secrets are read from the store.
     pub fn load_report(&self) -> Result<(Settings, SecretsReport)> {
+        self.read_settings().inspect_err(|_| self.load_failed.store(true, Ordering::SeqCst))
+    }
+
+    fn read_settings(&self) -> Result<(Settings, SecretsReport)> {
         let mut report = SecretsReport::default();
         let bytes = match std::fs::read(&self.path) {
             Ok(b) => Some(b),
@@ -1157,6 +1168,7 @@ impl SettingsStore {
 
     /// Write atomically (temp file in the same directory, then rename). With a secret store the token and the keys go to the store
     /// first (a failure there is an error and the file is not touched) and are left out of the file.
+    /// After a load error this store and its clones refuse saves. Open a fresh store and load the profile again to recover.
     pub fn save(&self, settings: &Settings) -> Result<()> {
         let mut s = settings.clone();
         s.validate()?;
@@ -1165,6 +1177,14 @@ impl SettingsStore {
         // the next start finds no confirmation and starts with remote access closed. When the withdrawal cannot be written
         // down the save does not go ahead: the old file would then still be confirmed.
         self.revoke_remote_confirmation()?;
+        // Keep the failed-save remote policy above, but leave the profile and its secrets alone.
+        // A clone can still hold fallback settings even if another caller retries the read.
+        if self.load_failed.load(Ordering::SeqCst) {
+            return Err(Error::Settings(format!(
+                "Could not load {}. Check the file and restart Plinth before saving changes.",
+                self.path.display()
+            )));
+        }
         if let Some(store) = &self.secrets {
             for (name, field) in secret_fields(&mut s) {
                 match field.as_deref() {
@@ -1478,6 +1498,49 @@ mod tests {
         assert_eq!(back.library_roots, vec![dir.path().join("lib")]);
         assert_eq!(back.hf_token.as_deref(), Some("hf_secret"));
         assert!(!format!("{back:?}").contains("hf_secret"));
+    }
+
+    #[test]
+    fn a_failed_load_keeps_fallback_settings_from_overwriting_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, mem, path) = with_memory_store(&dir);
+        let writer = store.clone();
+        mem.set(HF_TOKEN, "fixture").unwrap();
+        store.confirm_remote().unwrap();
+        assert!(store.remote_confirmed());
+        let truncated = br#"{"library_roots":["A","B"],"active_library":"B","language":"#;
+        std::fs::write(&path, truncated).unwrap();
+
+        // Like desktop startup, keep running on defaults after a read error.
+        assert!(matches!(store.load_report(), Err(Error::Json { .. })));
+        let result = writer.save(&Settings::default());
+        assert_eq!(std::fs::read(&path).unwrap(), truncated);
+        assert_eq!(mem.get(HF_TOKEN).unwrap().as_deref(), Some("fixture"));
+        assert!(result.is_err());
+        assert!(!store.remote_confirmed());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_load_while_locked_preserves_both_libraries_after_unlock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let (a, b) = (dir.path().join("A"), dir.path().join("B"));
+        let old = serde_json::json!({"schema": 1, "library_roots": [a, b], "active_library": b});
+        std::fs::write(&path, old.to_string()).unwrap();
+        let store = SettingsStore::at(&path);
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(matches!(store.load_report(), Err(Error::Io { .. })));
+        drop(lock);
+        let result = store.save(&Settings::default());
+
+        let restarted = SettingsStore::at(&path);
+        let loaded = restarted.load().unwrap();
+        assert_eq!(loaded.library_roots, [a, b.clone()]);
+        assert_eq!(loaded.active_library, Some(b));
+        assert!(result.is_err());
+        restarted.save(&loaded).unwrap();
     }
 
     /// Issue #125: adding a root is one entry however the folder is spelled, and switching the active root is a settings
