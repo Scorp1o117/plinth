@@ -961,4 +961,29 @@ export function onInput(e) {
     const n = ctxClamp(box.value, ctxCeiling());
     if (n == null) return;
     T.vals.ctx = n; setCtx(n);
-  } else if (k === 'cpu_moe' |
+  } else if (k === 'cpu_moe' || k === 'embedding') T.vals[k] = box.type === 'checkbox' ? box.checked : box.value === 'on';
+  else if (box.value === '') T.vals[k] = '';
+  else if (box.type === 'range' || box.type === 'number' || k === 'batch') T.vals[k] = +box.value;
+  else T.vals[k] = box.value;
+  if (box.type === 'checkbox') box.parentElement.lastElementChild.textContent = box.checked ? t('tuning.on') : t('tuning.off');
+  refresh();
+}
+
+export function onChange(e) {
+  const box = e.target;
+  if (!box || !T.vals || !el().contains(box)) return;
+  if (box.id === 'p-extra_args') { onExtra(box, true); return; }
+  if (box.id !== 'ctx-num') return;
+  const next = ctxCommit(box.value, ctxCeiling(), T.vals.ctx);
+  T.vals.ctx = next;
+  setCtx(next);
+  refresh();
+}
+
+export function update(what) {
+  if (what === 'hub') {
+    const a = document.activeElement;
+    if (a && /^p-|^ctx-num$|^params-/.test(a.id) && el().contains(a)) return;
+    render();
+  } else if (what === 'instance' || what === 'current' || what === 'refresh' || what === 'library') render();
+}
