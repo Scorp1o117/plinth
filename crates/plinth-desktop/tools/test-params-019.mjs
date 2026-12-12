@@ -58,7 +58,7 @@ globalThis.document = {
   addEventListener() {},
   // The page's own element for `[data-view=params]`, the toast host, and nothing else: `$('#p-extra_args')` must be
   // absent so the extra-arguments parser is not consulted on a save this test drives.
-  querySelector: (s) => (s.startsWith('[data-view=') ? viewEl : s === '#toasts' ? toasts : s === '#params-prof-name' ? profName : null),
+  querySelector: (s) => (s.startsWith('[data-view=') ? viewEl : s === '#toasts' ? toasts : s === '#params-prof-name' ? profName : s === '#dlg-confirm' ? dialog : s.startsWith('#dc-') ? fakeEl() : null),
   querySelectorAll: () => [],
   createElement: () => fakeEl(),
   body: fakeEl(),
@@ -76,6 +76,11 @@ const launchPath = (f) => `C:\\Users\\pc\\AppData\\Roaming\\Plinth\\params\\Qwen
 // What the page reads from disk (GET), and every write it really made (POST). A conflict stub answers 409 and leaves
 // `onDisk`/`writes` untouched, so "nothing was written" is checkable.
 const onDisk = new Map();
+let broken = null;
+let decision = false;
+const dialog = fakeEl({ innerHTML: 'Confirm', addEventListener(type, cb) {
+  if (type === 'close') queueMicrotask(() => { dialog.returnValue = decision ? 'ok' : ''; dialog.open = false; cb(); });
+} });
 const writes = [];
 const saveCalls = [];
 const profilePosts = [];
@@ -85,7 +90,7 @@ let conflictWith = null;
 let version = 0;
 
 const launchFile = (id, extra = {}) => ({ schemaVersion: 1, model: id, engine: 'llama_cpp', preset: 'balanced', ...extra });
-const fingerprint = () => ({ mtime_ms: 1000 + ++version, size: 100 + version, sha256: `sha-${version}` });
+const fingerprint = () => ({ identity: 'fixture', mtime_ms: 1000 + ++version, size: 100 + version, sha256: `sha-${version}` });
 
 // What `/params/catalog` says llama.cpp really has, in the shape the backend answers (crates/plinth-engines/src/params.rs):
 // `label`/`description` are i18n keys, so both languages draw the same controls in the same groups.
@@ -121,7 +126,7 @@ globalThis.window.__TAURI__ = {
         case 'hub_call': {
           const { method, path: p } = req;
           if (p === '/models') return { status: 200, body: { data: [] } };
-          if (p === '/params/catalog') return { status: 200, body: { schemaVersion: 1, engine: 'llama_cpp', native: false, params: CATALOG } };
+          if (p === '/params/catalog') return { status: 200, body: { schemaVersion: 1, engine: 'llama_cpp', native: false, owned_flags: ['-c', '--ctx-size', '--alias'], params: CATALOG } };
           if (p === '/models/fit') return { status: 200, body: { fits: true, estimated: true, need_vram_bytes: 8e9, need_ram_bytes: 2e9, offload: 'All on the GPU' } };
           if (p === '/models/settings' && method === 'GET') {
             if (profilesUnreadable) return { status: 500, body: { error: { code: 'internal', params: { detail: 'the store did not answer' }, message: 'the store did not answer' } } };
@@ -133,6 +138,14 @@ globalThis.window.__TAURI__ = {
             const list = savedProfiles.get(req.body.model) || [];
             savedProfiles.set(req.body.model, [...list.filter((x) => x.name !== req.body.profile.name), { name: req.body.profile.name }]);
             return { status: 200, body: { model: req.body.model, settings: { profiles: savedProfiles.get(req.body.model) } } };
+          }
+          if (p.startsWith('/models/params') && broken) {
+            if (!req.body?.recover || broken.reject) return { status: 422, body: { error: { code: 'params_file_invalid', params: broken } } };
+            writes.push(req.body);
+            if (req.body.file) onDisk.set(req.body.model, req.body.file);
+            else onDisk.delete(req.body.model);
+            broken = null;
+            return { status: 200, body: { backup: 'fixture.json.bak' } };
           }
           if (p === '/models/params' && method === 'GET') {
             const id = decodeURIComponent((req.query.match(/model=(.*)$/) || [])[1] || '');
@@ -287,7 +300,7 @@ test('a raw flag that duplicates a control blocks saving until one side is chose
   await open(f, { disk: launchFile(ID(f), { context: 8192, extra_args: ['-c', '4096'] }) });
   has('id="params-raw-conflict"', 'the duplicate is reported, not silently kept');
   has('data-action="params-raw-drop" data-k="ctx"', 'the person can remove their raw flag');
-  has('data-action="params-raw-use" data-k="ctx"', 'or keep the raw flag and drop the control');
+  lacks('data-action="params-raw-use" data-k="ctx"', 'the engine would refuse the reserved raw flag');
   assert.match(html(), /id="params-save"[\s\S]{0,150}?aria-disabled="true"/, 'saving is blocked while a raw flag and a control claim the same option');
   // Remove the raw flag: the control keeps the option, and the file no longer carries a second copy.
   params.actions['params-raw-drop']({ dataset: { k: 'ctx' }, classList: { add() {}, remove() {} } });
@@ -297,15 +310,14 @@ test('a raw flag that duplicates a control blocks saving until one side is chose
   assert.equal(saveCalls[0].file.context, 8192, 'the control still sets the context');
 });
 
-test('choosing the raw flag clears the control, and the file then carries only the raw flag', async () => {
+test('an owned flag is blocked even without a control and removing an inline value preserves its neighbour', async () => {
   const f = FILES[4];
-  await open(f, { disk: launchFile(ID(f), { context: 8192, extra_args: ['-c', '4096'] }) });
-  params.actions['params-raw-use']({ dataset: { k: 'ctx' }, classList: { add() {}, remove() {} } });
-  lacks('id="params-raw-conflict"', 'one winner ends the conflict');
+  await open(f, { disk: launchFile(ID(f), { extra_args: ['--ctx-size=4096', '--temp', '0.7'] }) });
   await params.actions['params-save'](btn());
-  const out = saveCalls[0].file;
-  assert.equal(out.context, null, 'the control is back to Plinth\'s default, so the file omits it');
-  assert.deepEqual(out.extra_args, ['-c', '4096'], 'the person\'s own flag is kept verbatim');
+  assert.equal(saveCalls.length, 0);
+  params.actions['params-raw-drop']({ dataset: { k: 'ctx' } });
+  await params.actions['params-save'](btn());
+  assert.deepEqual(saveCalls[0].file.extra_args, ['--temp', '0.7']);
 });
 
 test('the first screen holds the presets and the context length, and the file, reset and command are one labelled fold', async () => {
@@ -641,4 +653,84 @@ test('a native .strata pack asks the native capability table, not the GGUF route
   const out = saveCalls[0].file;
   assert.equal(out.engine, 'strata', 'the file names the native engine');
   assert.equal(out.model, id, 'and the native pack\'s own id');
+});
+
+test('a damaged file blocks ordinary saves and start, cancel writes nothing, a stale recovery requires reload', async () => {
+  const f = FILES[0], fp = fingerprint();
+  broken = { recoverable: true, detail: 'truncated <JSON>', path: launchPath(f), fingerprint: fp };
+  await open(f);
+  has('id="params-problem"', 'inline alert');
+  has('truncated &lt;JSON&gt;', 'escaped reason');
+  has('data-action="params-backup-reset"', 'recovery button');
+  lacks('data-action="params-backup-replace"', 'no draft on first open');
+  await params.actions['params-save-start'](btn());
+  await params.actions['params-backup-reset'](btn());
+  assert.equal(writes.length, 0);
+  assert.equal(calls.filter(([cmd]) => cmd === 'instance_start').length, 0);
+  decision = true;
+  broken.reject = true;
+  await params.actions['params-backup-reset'](btn());
+  has(EN['params.recovery_changed'], 'new version must be read');
+  lacks('data-action="params-backup-reset"', 'no blind retry');
+  broken.reject = false;
+  await params.actions['params-reload']();
+  await params.actions['params-backup-reset'](btn());
+  assert.deepEqual(writes, [{ model: ID(f), file: null, recover: true, expected: fp }]);
+  has('fixture.json.bak', 'backup location remains visible');
+  lacks('id="params-problem"', 'recovered');
+});
+
+test('an external break preserves a valid editor draft and replacement requires explicit confirmation', async () => {
+  const f = FILES[1];
+  await open(f, { disk: launchFile(ID(f), { context: 4096 }) });
+  broken = { recoverable: true, detail: 'bad context', path: launchPath(f), fingerprint: fingerprint() };
+  await params.actions['params-save'](btn());
+  has('data-action="params-backup-replace"', 'keep editor draft');
+  decision = false;
+  await params.actions['params-backup-replace'](btn());
+  assert.equal(writes.length, 0);
+  decision = true;
+  await params.actions['params-backup-replace'](btn());
+  assert.equal(writes[0].file.context, 4096);
+  assert.equal(writes[0].recover, true);
+});
+
+test('automatic profile applies only when the launch file is absent', async () => {
+  const f = FILES[2];
+  await open(f, { disk: launchFile(ID(f)) });
+  hub.H.meta.set(ID(f), { default_profile: 'default', profiles: [{ name: 'default', engine: 'llama_cpp' }] });
+  const choose = () => hub.defaultProfileFor(REPO, f, 'llama_cpp', REV);
+  assert.equal(await choose(), null);
+  broken = { detail: 'invalid' };
+  assert.equal(await choose(), null);
+  broken = null;
+  onDisk.delete(ID(f));
+  assert.equal(await choose(), 'default');
+});
+
+test('keep mine acknowledges only the latest disk version that was shown', async () => {
+  const f = FILES[3];
+  await open(f, { disk: launchFile(ID(f)) });
+  const first = { file: launchFile(ID(f), { context: 4096 }), fingerprint: fingerprint() };
+  conflictWith = first;
+  await params.actions['params-save'](btn());
+  const second = { file: launchFile(ID(f), { context: 8192 }), fingerprint: fingerprint() };
+  conflictWith = second;
+  await params.actions['params-force-save'](btn());
+  assert.deepEqual(saveCalls.at(-1).expected, first.fingerprint);
+  assert.equal(writes.length, 0);
+  has('id="params-conflict"', 'a second change needs a new choice');
+  conflictWith = null;
+  await params.actions['params-force-save'](btn());
+  assert.deepEqual(writes[0].expected, second.fingerprint);
+});
+
+test('a non-reserved raw option may still win over its matching control', async () => {
+  const f = FILES[4];
+  await open(f, { disk: launchFile(ID(f), { tuning: { threads: 4 }, extra_args: ['--threads', '8'] }) });
+  has('data-action="params-raw-use" data-k="threads"', 'available engine option');
+  params.actions['params-raw-use']({ dataset: { k: 'threads' } });
+  await params.actions['params-save'](btn());
+  assert.equal(writes[0].file.tuning?.threads, undefined);
+  assert.deepEqual(writes[0].file.extra_args, ['--threads', '8']);
 });

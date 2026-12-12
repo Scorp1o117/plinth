@@ -3,7 +3,7 @@
 // state (clean and dirty) and the conflict state — each shot in en and zh-CN at 1600x900 and 860x900.
 //   node tools/shoot-params-019.mjs <out dir>
 // Build first: cargo build -p plinth-desktop --features "custom-protocol mock-backend"
-import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { launch } from './drive.mjs';
 import { AUDIT, FIT } from './layout-audit.mjs';
@@ -191,6 +191,8 @@ const SELECTION = { repo: REPO, file: FILE, engine: 'llama_cpp', revision: 'main
 const SELECTION_Q8 = { repo: REPO, file: Q8, engine: 'llama_cpp', revision: PIN };
 const SELECTION_Q4 = { repo: REPO, file: Q4, engine: 'llama_cpp', revision: 'main' };
 const STATES = {
+  predownload: { seed: (lang) => seed({ lang, current: { repo: 'Qwen/Qwen2.5-0.5B-Instruct-GGUF', file: 'Qwen2.5-0.5B-Instruct-Q4_K_M.gguf', engine: 'llama_cpp' }, rows: [] }), sizes: [[980, 900]], hash: '#/prepare/config' },
+  recovery: { seed: (lang) => seed({ lang, current: SELECTION, file: '{"schemaVersion":' }), sizes: [[980, 900]] },
   normal: { seed: (lang) => seed({ lang, current: SELECTION }), sizes: [[1600, 900], [860, 900]] },
   advanced: { seed: (lang) => seed({ lang, current: SELECTION }), sizes: [[1600, 900], [860, 900]] },
   'running-clean': { seed: (lang) => seed({ lang, current: SELECTION, running: true }), sizes: [[1600, 900], [860, 900]] },
@@ -249,6 +251,18 @@ async function run({ state, lang, port }) {
     await page.setViewportSize({ width: meta.sizes[0][0], height: meta.sizes[0][1] });
     await page.waitForTimeout(400);
     await page.evaluate((h) => { location.hash = h; }, meta.hash || `#/models/params/${enc}`);
+    if (state === 'predownload') {
+      await page.waitForSelector('[data-view=tuning]:visible #ctx-num', { timeout: 10000 });
+      await page.fill('[data-view=tuning] #ctx-num', '4096');
+      await page.press('[data-view=tuning] #ctx-num', 'Tab');
+      await page.click('[data-view=tuning] [data-action="tune-save"]');
+      await page.waitForFunction(() => {
+        const s = window.__plinth.S;
+        return s.settings.presets?.[s.current.repo]?.[s.current.file]?.ctx === 4096;
+      });
+      check(`${tag}: the pre-download preset editor is reachable`, await page.isVisible('[data-view=tuning] [data-action="tune-save"]'));
+      return;
+    }
     try {
       await page.waitForFunction(() => !!document.querySelector('#h-params') && !!document.querySelector('#ctx-num'), null, { timeout: 15000 });
     } catch (e) {
@@ -259,6 +273,58 @@ async function run({ state, lang, port }) {
     await page.waitForTimeout(1200);
     await theme(page, 'light');
     await page.waitForTimeout(300);
+
+    if (state === 'recovery') {
+      // Redact only the temporary data root in evidence. Assertions below use the actual on-disk paths.
+      const recoveryShot = async (name) => {
+        const target = page.locator('#params-problem .mono, #params-backup .mono').first();
+        const text = await target.textContent();
+        await target.evaluate((el, root) => { el.textContent = el.textContent.replace(root, '<temp>'); }, path.normalize(app.dir));
+        try { await shot(page, name); }
+        finally { await target.evaluate((el, original) => { el.textContent = original; }, text); }
+      };
+      const reset = '#params-problem [data-action="params-backup-reset"]';
+      const dir = path.dirname(launchPath);
+      const backups = () => readdirSync(dir).filter((f) => f.endsWith('.json.bak'));
+      const original = readFileSync(launchPath);
+      await page.waitForSelector(reset);
+      await recoveryShot(tag + '-unreadable');
+      await page.focus('#params-problem [data-action="params-reveal"]');
+      for (const action of ['params-reload', 'params-backup-reset']) {
+        await page.keyboard.press('Tab');
+        check(`${tag}: Tab reaches ${action}`, await page.evaluate((a) => document.activeElement.dataset.action === a, action));
+      }
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('#dlg-confirm[open]');
+      await page.keyboard.press('Escape');
+      await page.waitForSelector('#dlg-confirm[open]', { state: 'hidden' });
+      check(`${tag}: cancel leaves the bytes intact`, readFileSync(launchPath).equals(original) && !backups().length);
+      await page.click(reset);
+      await page.waitForSelector('#dlg-confirm[open]');
+      const changed = Buffer.from(fileJson({ context: 1 }));
+      writeFileSync(launchPath, changed);
+      await page.click('#dc-ok');
+      await page.waitForSelector(reset, { state: 'detached' });
+      check(`${tag}: a later edit stops recovery`, readFileSync(launchPath).equals(changed) && !backups().length);
+      await page.click('#params-problem [data-action="params-reload"]');
+      await page.click(reset);
+      await page.click('#dc-ok');
+      await page.waitForSelector('#params-backup');
+      const backup = backups()[0];
+      check(`${tag}: reset backs up the exact bytes and names the backup`, !existsSync(launchPath) && backups().length === 1 &&
+        readFileSync(path.join(dir, backup)).equals(changed) && (await page.textContent('#params-backup')).includes(backup));
+      await recoveryShot(tag + '-restored');
+      await page.selectOption('#p-preset', 'long_context');
+      writeFileSync(launchPath, original);
+      await page.click('#params-save');
+      await page.click('[data-action="params-backup-replace"]');
+      await page.click('#dc-ok');
+      await page.waitForSelector('#params-backup');
+      check(`${tag}: replace keeps both backups and saves the draft`, backups().length === 2 &&
+        backups().some((f) => readFileSync(path.join(dir, f)).equals(original)) &&
+        JSON.parse(readFileSync(launchPath, 'utf8')).preset === 'long_context');
+      return;
+    }
 
     if (state === 'advanced') {
       // the way in is the head's own shortcut, from the top of the page
@@ -436,7 +502,7 @@ async function run({ state, lang, port }) {
 
 // An optional third argument runs a subset while a review is being worked on: `--states other-running,pinned-q8`.
 const only = (() => { const i = process.argv.indexOf('--states'); return i >= 0 ? new Set(String(process.argv[i + 1] || '').split(',')) : null; })();
-const ALL = ['normal', 'advanced', 'running-clean', 'running-dirty', 'conflict', 'other-running', 'pinned-q8', 'pinned-q8-after-q4'];
+const ALL = ['normal', 'advanced', 'running-clean', 'running-dirty', 'conflict', 'other-running', 'pinned-q8', 'pinned-q8-after-q4', 'recovery', 'predownload'];
 // One debug port per (state, language): a reused port can still be bound by WebView2 of the app that just closed,
 // and a run that attaches to that stale browser would drive the previous window (its own data folder and language).
 const LANGS = ['en', 'zh-CN'];
@@ -451,3 +517,5 @@ say(`evidence in ${out}`);
 if (failures) say(`${failures} check(s) failed`);
 else say('all checks passed');
 writeFileSync(path.join(out, 'checks.txt'), logLines.join(String.fromCharCode(10)) + String.fromCharCode(10));
+
+if (failures) process.exitCode = 1;

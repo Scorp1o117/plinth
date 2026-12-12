@@ -53,7 +53,7 @@ else `%APPDATA%\Plinth` on Windows, else `$XDG_CONFIG_HOME/Plinth` / `~/.config/
 ```
 
 * `schemaVersion` is `1` in 0.1.9. A file with a newer version is refused whole with the reason
-  (`params_file_invalid`); Plinth never partly applies or rewrites it.
+  (`params_file_invalid`); Plinth refuses to start with it.
 * The fields are the launch-profile fields (`LaunchProfile` in `crates/plinth-engines/src/modelmeta.rs`):
   engine, preset, context, layers, experts in RAM, alias, embeddings, draft model, PLE table, MTP, `tuning`
   (cache type, Flash Attention, batch, threads, parallel, the Strata/PolyStrata reserves, drafting, cards) and
@@ -69,11 +69,21 @@ else `%APPDATA%\Plinth` on Windows, else `$XDG_CONFIG_HOME/Plinth` / `~/.config/
 
 ## Conflict rule
 
-Disk is the source of truth. `GET /models/params` answers the file with a fingerprint (`mtime_ms`, `size`,
+Disk is the source of truth. `GET /models/params` answers the file with a fingerprint (`identity`, `mtime_ms`, `size`,
 `sha256`). `POST /models/params` sends the fingerprint back; when the file changed outside Plinth, nothing is
 written and the answer is `409 params_file_conflict` with the current disk file. The screen then offers
-"use the disk version", "keep my version" (a save with `force`), or cancel. `reset` follows the same rule.
-`reload` reads the disk again.
+"use the disk version", "keep my version" (send the fingerprint of the displayed disk version), or cancel.
+A second edit stops the save again. Reset follows the same rule. The legacy `force` flag cannot skip this check.
+
+For malformed JSON or invalid settings, the editor receives `422 params_file_invalid` with the path, reason and
+fingerprint of the original bytes. Reload after repairing the file externally, or explicitly confirm backup and
+reset or replacement. Both POST routes require `recover: true` and the matching `expected` fingerprint for
+recovery. Plinth saves a unique sibling `launch-*.json.bak`, checks the original again, then removes it or
+atomically replaces it. The response names the backup in `backup`. A failed backup, a different declared model
+or a read failure leaves the original untouched. See [the recovery checks](evidence/params-019/recovery.txt).
+
+Before download, Prepare opens the selection's preset controls until the model has a library id.
+The launch file takes precedence over an automatic default profile, including for imports stored on another volume.
 
 ## Which launch it drives
 
@@ -104,7 +114,8 @@ enum, text, cards, raw), `group`, `advanced`, i18n `label`/`description` keys, `
 A field an engine has no option for is returned with `supported: false` and
 `why_not: "engine_has_no_option"` (or `"format_only"`), and the screen draws it disabled with that reason. No
 flag is invented for an engine without a capability schema; `extra_args` remains the fallback, and a raw flag
-that duplicates a structured control is shown as a conflict that blocks saving until the person chooses.
+that duplicates a structured control blocks saving. Engine-owned flags must be removed. The catalog lists
+them in `owned_flags`, and the save route also checks the engine rules.
 
 ## UI entry points
 

@@ -58,7 +58,12 @@ async function route(first) {
   let r = parse(location.hash);
   // An address from before the merge (#/tuning, #/assets, #/logs, #/feedback): show the new address instead of adding a history entry.
   if (r.moved) history.replaceState(null, '', hashOf(r));
-  const name = r.panel;
+  // Before download there is no library id for a launch file. Keep the selection's preset editor reachable.
+  const name = r.view === 'prepare' && r.tab === 'config' && S.current?.file && !params.currentId() ? 'tuning' : r.panel;
+  if (name === 'params' || name === 'tuning') {
+    const other = name === 'params' ? 'tuning' : 'params';
+    $(`[data-view="${other}"]`).replaceChildren();
+  }
   const sameView = currentView === r.view;
   const from = RAIL.findIndex((x) => x.id === currentView), to = RAIL.findIndex((x) => x.id === r.view);
   current = name; currentView = r.view;

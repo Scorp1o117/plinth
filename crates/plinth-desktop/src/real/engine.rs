@@ -525,7 +525,9 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
             .map_err(fail)?;
     }
     let lib = EngLibrary::new(&root);
-    let model_id = super::hub::split_model_path(&root, &path).map(|t| t.2);
+    // A referenced import stays on its source volume. Its library id comes from the import sidecar.
+    let model_id = super::hub::split_model_path(&root, &path).map(|t| t.2)
+        .or_else(|| plinth_engines::manage::model_id_of_file(&lib, &path));
     let wanted = profile.as_deref().map(str::trim).filter(|p| !p.is_empty());
     let (preset_id, mut opts, profile_used) = match (model_id.as_deref(), wanted) {
         // A saved launch profile (the model's own folder keeps it): engine, preset and options come from it.

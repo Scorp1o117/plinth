@@ -73,7 +73,7 @@ function rowFor(id) {
  *  row that really holds the selected file can name it: the first entry of a row is NOT this model's file (a mixed
  *  family folder lists the quantization nobody selected), and the revision narrows the row. No row, no id: the page
  *  then answers with the pick-a-model state instead of inventing a model. */
-function currentId() {
+export function currentId() {
   const cur = S.current;
   if (!cur?.repo || !cur.file) return '';
   const rows = (S.library || []).filter((x) => x.repo === cur.repo);
@@ -225,7 +225,11 @@ function tuningOf(v) {
 /* ---------- reading and writing the file ---------- */
 
 async function load() {
-  T.loadedFor = T.id;
+  const model = T.id;
+  const request = T.reading = Symbol();
+  T.loadedFor = model;
+  T.problem = null;
+  T.backup = '';
   T.err = '';
   T.conflict = null;
   const row = rowFor(T.id);
@@ -238,13 +242,16 @@ async function load() {
     T.file = parts[parts.length - 1] || '';
     T.entry = null;
   }
-  T.probe = T.repo ? await api.probe(T.repo).catch(() => null) : null;
+  const probe = T.repo ? await api.probe(T.repo).catch(() => null) : null;
+  if (request !== T.reading) return;
+  T.probe = probe;
   let r = null;
   try { r = await ask('GET', '/models/params', null, `model=${encodeURIComponent(T.id)}`); }
-  catch (e) { T.err = e.message; }
+  catch (e) { if (request === T.reading) fileProblem(e); }
+  if (request !== T.reading) return;
   T.file_ = r?.file || null;
   T.fingerprint = r?.fingerprint || null;
-  T.path = r?.path || '';
+  T.path = r?.path || T.problem?.path || '';
   const fileEngine = T.file_?.engine;
   const inst = S.instance?.state === 'running' && S.instance?.repo === T.repo && S.instance?.file === T.file ? S.instance.engine : '';
   const rowEngine = S.cards.get(T.repo)?.engines?.[0] || S.current?.engine || 'llama_cpp';
@@ -256,14 +263,19 @@ async function load() {
   T.vals.embedding = !!T.file_?.embedding;
   T.saved = snapshot();
   await loadCatalog();
+  if (request === T.reading) T.reading = null;
 }
 
 async function loadCatalog() {
   T.catalog = [];
+  T.owned = [];
+  const model = T.id;
   try {
     const r = await ask('GET', '/params/catalog', null, `engine=${encodeURIComponent(T.engine)}&native=${nativeStrata() ? 'true' : 'false'}`);
+    if (model !== T.id) return;
+    T.owned = r?.owned_flags || [];
     T.catalog = r?.params || [];
-  } catch { T.catalog = []; }
+  } catch { /* the local catalog remains available */ }
 }
 
 function applyLoaded(r) {
@@ -280,17 +292,60 @@ function applyLoaded(r) {
   T.saved = snapshot();
 }
 
-async function save(force = false) {
-  if (T.busy) return false;
+function fileProblem(e) {
+  const p = e.params || {};
+  let reason = p.detail || e.message;
+  if (p.path && reason.startsWith(p.path)) reason = reason.slice(p.path.length).replace(/^[: ]+/, '');
+  if (p.syntax) reason = t('params.invalid_json', { line: p.syntax[0], column: p.syntax[1] });
+  else if (p.recoverable === false) reason = t('params.wrong_model');
+  else if (p.fingerprint) reason = t('params.invalid_values', { detail: reason.replace(/^is not valid: /, '') });
+  T.problem = { ...p, reason };
+  T.path = T.problem.path || T.path;
+  T.conflict = null;
+}
+
+async function recover(replace, button) {
+  const problem = T.problem, model = T.id;
+  if (T.busy || T.reading || !problem?.recoverable || !problem.fingerprint) return;
+  if (replace && (!(dirty() || T.file_) || !extraOk(button) || rawConflicts().length)) return;
+  const file = replace ? toFile() : null;
+  const title = replace ? t('params.backup_replace') : t('params.backup_reset');
+  const ok = await confirmDialog({ title, ok: title, danger: true,
+    body: `<p>${replace ? t('params.confirm_replace') : t('params.confirm_reset')}</p><p class="mono">${esc(problem.path)}</p>` });
+  if (!ok || model !== T.id || problem !== T.problem || T.busy) return;
   T.busy = true;
   T.err = '';
   try {
-    const r = await ask('POST', '/models/params', { model: T.id, file: toFile(), expected: T.fingerprint, force });
+    const result = await ask('POST', replace ? '/models/params' : '/models/params/reset',
+      { model, file, recover: true, expected: problem.fingerprint });
+    if (model !== T.id) return;
+    await load();
+    if (model === T.id) T.backup = result.backup;
+  } catch (e) {
+    if (model !== T.id) return;
+    if (e.params?.fingerprint || e.code === 'params_file_conflict') {
+      T.problem = { path: problem.path, reason: t('params.recovery_changed') };
+    } else T.err = e.message;
+  } finally { T.busy = false; }
+  await render();
+  ($('#params-backup') || $('#params-problem'))?.focus();
+}
+
+async function save(expected = T.fingerprint) {
+  if (T.busy || T.reading || T.problem) return false;
+  const model = T.id;
+  T.busy = true;
+  T.err = '';
+  try {
+    const r = await ask('POST', '/models/params', { model: T.id, file: toFile(), expected });
+    if (model !== T.id) return false;
     applyLoaded(r);
     toast(t('params.file_saved'), 'success');
     return true;
   } catch (e) {
-    if (e.code === 'params_file_conflict') {
+    if (model !== T.id) return false;
+    if (e.params?.fingerprint) fileProblem(e);
+    else if (e.code === 'params_file_conflict') {
       T.conflict = { disk: e.params?.disk || null, error: e.message };
       toast(t('params.file_conflict_title'), 'warning');
     } else T.err = e.message;
@@ -302,7 +357,7 @@ async function save(force = false) {
 // One flag pair naming the same option as a control is a conflict with no automatic winner: the person removes the
 // raw flag, or chooses the raw one and the control is cleared. Nothing is saved while one is open.
 const RAW_FLAGS = {
-  ctx: ['-c', '--ctx-size', '--context-length'],
+  ctx: ['--max-context', '--max-ctx', '-c', '--ctx-size', '--context-length'],
   ngl: ['-ngl', '--n-gpu-layers', '--ngl'],
   kv: ['--cache-type-k', '--cache-type-v', '--kv'],
   fa: ['-fa', '--flash-attn'],
@@ -318,7 +373,8 @@ const rawConflicts = () => {
   const args = T.vals?.extra_args || [], out = [];
   for (const [k, flags] of Object.entries(RAW_FLAGS)) {
     const hit = args.findIndex((a) => flags.some((f) => a === f || String(a).startsWith(`${f}=`)));
-    if (hit >= 0 && !isDefault(k)) out.push({ k, i: hit, flag: String(args[hit]).split('=')[0] });
+    const owned = args.some((a) => flags.includes(String(a).split('=')[0]) && T.owned.includes(String(a).split('=')[0]));
+    if (hit >= 0 && (owned || !isDefault(k))) out.push({ k, owned, flag: String(args[hit]).split('=')[0] });
   }
   return out;
 };
@@ -327,7 +383,7 @@ function dropRaw(k) {
   const args = [...T.vals.extra_args];
   for (let i = args.length - 1; i >= 0; i--) {
     if (RAW_FLAGS[k].some((f) => args[i] === f || String(args[i]).startsWith(`${f}=`))) {
-      const takesValue = !['--no-draft', '--no-mmproj-offload'].includes(args[i]);
+      const takesValue = !args[i].includes('=') && !['--no-draft', '--no-mmproj-offload'].includes(args[i]);
       if (takesValue && args[i + 1] != null && !String(args[i + 1]).startsWith('-')) args.splice(i, 2);
       else args.splice(i, 1);
     }
@@ -466,6 +522,21 @@ export function argv() {
 
 /* ---------- rendering ---------- */
 
+function recoveryHtml() {
+  const p = T.problem;
+  if (!p) return T.backup ? `<div class="notice" role="status" tabindex="-1" id="params-backup"><p class="grow">${t('params.backup_saved')} <span class="mono">${esc(T.backup)}</span></p></div>` : '';
+  return `<div class="notice caution" id="params-problem" role="alert" tabindex="-1">${ico('warning')}<div class="grow">
+    <p class="t-item">${t('params.unreadable')}</p><p class="t-meta">${esc(p.reason)}</p>
+    <p class="t-meta mono">${esc(p.path || '')}</p>
+    ${p.fingerprint ? `<p class="t-meta mono">SHA-256 · ${esc(p.fingerprint.sha256)}</p>` : ''}
+    <div class="chips">
+      ${p.path ? `<button class="btn btn-outline sm" data-action="params-reveal">${t('params.show_in_folder')}</button>` : ''}
+      <button class="btn btn-outline sm" data-action="params-reload">${t('params.reload')}</button>
+      ${p.recoverable ? `<button class="btn btn-outline sm" data-action="params-backup-reset">${t('params.backup_reset')}</button>
+        ${(dirty() || T.file_) && !rawConflicts().length ? `<button class="btn btn-outline sm" data-action="params-backup-replace">${t('params.backup_replace')}</button>` : ''}` : ''}
+    </div></div></div>`;
+}
+
 function conflictHtml() {
   const c = T.conflict;
   if (!c) return '';
@@ -485,7 +556,7 @@ function rawConflictHtml() {
   return `<div class="notice caution" id="params-raw-conflict" role="alert" tabindex="-1">${ico('warning')}<div class="grow">
     <p class="t-item">${t('params.raw_conflict_title')}</p>
     <p class="t-meta">${t('params.raw_conflict_body')}</p>
-    <ul class="items">${list.map((r) => `<li><span class="grow"><span class="t-item mono">${esc(r.flag)}</span><span class="t-meta">${esc(t(`params.field.${r.k}`))}</span></span><span class="chips"><button class="btn btn-ghost sm" data-action="params-raw-drop" data-k="${r.k}">${t('params.remove_raw')}</button><button class="btn btn-ghost sm" data-action="params-raw-use" data-k="${r.k}">${t('params.use_raw')}</button></span></li>`).join('')}</ul>
+    <ul class="items">${list.map((r) => `<li><span class="grow"><span class="t-item mono">${esc(r.flag)}</span><span class="t-meta">${esc(t(`params.field.${r.k}`))}</span></span><span class="chips"><button class="btn btn-ghost sm" data-action="params-raw-drop" data-k="${r.k}">${t('params.remove_raw')}</button>${r.owned ? '' : `<button class="btn btn-ghost sm" data-action="params-raw-use" data-k="${r.k}">${t('params.use_raw')}</button>`}</span></li>`).join('')}</ul>
   </div></div>`;
 }
 
@@ -524,6 +595,7 @@ export async function render() {
     return;
   }
   if (T.id !== id || T.loadedFor !== id) { T.id = id; await load(); }
+  if (T.reading || T.id !== id) return;
   const c = cardOf(T.repo), v = T.vals;
   const maxCtx = ctxCeiling(), ctx = ctxClamp(v.ctx, maxCtx);
   if (ctx != null) v.ctx = ctx;
@@ -535,8 +607,8 @@ export async function render() {
   const busyPort = Number(busy?.port) || 0;
   const rep = fitNow(T.id, { engine: T.engine, context: v.ctx, tuning: tuningOf(v) });
   const fv = fitText(rep), exr = extraRows(rep);
-  const rc = rawConflicts(), conflicted = !!T.conflict, blocked = conflicted || rc.length > 0;
-  const exists = !!T.file_;
+  const rc = rawConflicts(), conflicted = !!(T.problem || T.conflict), blocked = conflicted || rc.length > 0;
+  const exists = !!T.file_ && !T.problem;
   // The library has no row for this id: the page says so rather than showing another model's details as this model's.
   const noMeta = !T.entry;
   // A conflict outranks every other state: no green badge and no word that reads as usable while a save is refused.
@@ -555,7 +627,7 @@ export async function render() {
   const fileOpen = T.fileOpen;
   // The way out of a blocked save stays one click away at the top and in the bar, wherever the page was left.
   const resolveBtn = blocked ? `<button class="btn btn-outline sm" id="params-resolve" data-action="params-jump-conflict">${ico('warning', true)}${t('params.jump_to_conflict')}</button>` : '';
-  const barText = conflicted
+  const barText = T.problem ? t('params.unreadable') : conflicted
     ? t('params.conflict_bar')
     : rc.length
       ? t('params.raw_bar')
@@ -581,6 +653,7 @@ export async function render() {
   <p class="t-meta">${t('params.intro')}</p>
   ${running ? `<div class="notice" id="params-running">${ico('refresh')}<span class="grow">${port ? t('params.running_note_port', { port }) : t('params.running_note')}</span></div>` : ''}
   ${busy ? `<div class="notice" id="params-other-running">${ico('info')}<span class="grow">${t('params.other_running_note', { model: otherName(busy), port: busyPort })}</span></div>` : ''}
+  ${recoveryHtml()}
   ${conflictHtml()}
   ${rawConflictHtml()}
   ${noMeta ? `<div class="notice" id="params-nometa">${ico('info')}<div class="grow">
@@ -707,12 +780,12 @@ function extraOk(btn) {
 /* ---------- actions ---------- */
 export const actions = {
   async 'params-save'(b) {
-    if (!extraOk(b) || rawConflicts().length || T.conflict) return;
+    if (!extraOk(b) || rawConflicts().length || T.conflict || T.problem) return;
     const ok = await save();
     if (ok) { T.err = ''; render(); } else if (T.conflict) render(); else { bad(b); render(); }
   },
   async 'params-save-start'(b) {
-    if (!extraOk(b) || rawConflicts().length || T.conflict) return;
+    if (!extraOk(b) || rawConflicts().length || T.conflict || T.problem) return;
     // Never a start while the engine holds a model: this one's own would be a second start, another model's would stop
     // it first (there is no silent switch from a parameter page).
     if (liveState()) { const i = instOf(); T.err = t('params.start_over_running', { port: Number(i?.port) || 0 }); bad(b); return render(); }
@@ -722,7 +795,7 @@ export const actions = {
     try { await api.start(T.repo, T.file, T.engine, null, null, rowFor(T.id)?.revision); go('workspace'); } catch (e) { T.err = e.message; bad(b, e.message); render(); }
   },
   async 'params-save-profile'(b) {
-    if (rawConflicts().length || T.conflict) return;
+    if (rawConflicts().length || T.conflict || T.problem) return;
     const name = ($('#params-prof-name')?.value || '').trim();
     // The name is checked against the profiles the model has *on disk*, read fresh: a cached (or never read) list let a
     // new profile take an existing one's name and overwrite it. A list that cannot be read is not an empty list — then
@@ -765,16 +838,23 @@ export const actions = {
     if (!T.path) return;
     try { await api.reveal(T.path); } catch (e) { T.err = e.message; render(); }
   },
+  'params-backup-reset'(b) { return recover(false, b); },
+  'params-backup-replace'(b) { return recover(true, b); },
   async 'params-reset'() {
+    if (T.problem || T.reading || T.busy) return;
+    const model = T.id, expected = T.fingerprint;
     const ok = await confirmDialog({ title: t('params.reset_title'), body: `<p>${t('params.reset_body')}</p>`, ok: t('params.reset'), danger: true });
-    if (!ok) return;
+    if (!ok || model !== T.id || T.reading || T.busy) return;
     try {
-      await ask('POST', '/models/params/reset', { model: T.id, expected: T.fingerprint });
+      await ask('POST', '/models/params/reset', { model, expected });
+      if (model !== T.id) return;
       T.file_ = null; T.fingerprint = null; T.conflict = null;
       T.vals = fromFile(null); T.saved = snapshot();
       toast(t('params.reset_done'), 'reset');
     } catch (e) {
-      if (e.code === 'params_file_conflict') T.conflict = { disk: e.params?.disk || null, error: e.message };
+      if (model !== T.id) return;
+      if (e.params?.fingerprint) fileProblem(e);
+      else if (e.code === 'params_file_conflict') T.conflict = { disk: e.params?.disk || null, error: e.message };
       else T.err = e.message;
     }
     render();
@@ -786,8 +866,10 @@ export const actions = {
   },
   async 'params-force-save'(b) {
     if (!extraOk(b) || rawConflicts().length) return;
+    if (!T.conflict) return;
+    const expected = T.conflict.disk?.fingerprint || null;
     T.conflict = null;
-    const ok = await save(true);
+    const ok = await save(expected);
     render();
     if (!ok) bad(b);
   },
@@ -805,7 +887,7 @@ export const actions = {
   },
   // The way back to a blocked save, from wherever the page was left: the notice is focused as well as scrolled to.
   'params-jump-conflict'() {
-    const n = $('#params-conflict') || $('#params-raw-conflict');
+    const n = $('#params-problem') || $('#params-conflict') || $('#params-raw-conflict');
     if (!n) return;
     n.scrollIntoView({ block: 'center' });
     if (typeof n.focus === 'function') n.focus();

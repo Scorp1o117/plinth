@@ -127,18 +127,8 @@ fn mock_params_value(model: &str, path: &str, loaded: Option<plinth_engines::lau
 }
 
 fn mock_params_err(e: plinth_engines::launchfile::ParamError) -> (u16, Value) {
-    match e {
-        plinth_engines::launchfile::ParamError::Invalid(detail) => (422, json!({ "error": { "code": "params_file_invalid", "params": { "detail": detail }, "message": detail } })),
-        plinth_engines::launchfile::ParamError::Conflict { path, disk } => {
-            let mut params = json!({ "path": path });
-            if let Some(d) = disk {
-                params["disk"] = serde_json::to_value(*d).unwrap_or(Value::Null);
-            }
-            let message = format!("{path} changed outside Plinth");
-            (409, json!({ "error": { "code": "params_file_conflict", "params": params, "message": message } }))
-        }
-        plinth_engines::launchfile::ParamError::Io(detail) => (500, json!({ "error": { "code": "params_file_unwritable", "params": { "detail": detail }, "message": detail } })),
-    }
+    let e = e.into_manage();
+    (e.status, json!({ "error": { "code": e.code, "params": e.params, "message": e.message } }))
 }
 
 fn mock_bad(detail: impl Into<String>) -> (u16, Value) {
@@ -178,7 +168,8 @@ pub fn hub_call(m: M<'_>, req: MockHubReq) -> R<Value> {
                     Ok(id) => id,
                     Err(e) => return Err(mock_bad(e)),
                 };
-                Ok((200, json!({ "schemaVersion": plinth_engines::launchfile::SCHEMA_VERSION, "engine": id, "native": false, "params": plinth_engines::params::catalog(id, false) })))
+                let native = q_value(&req.query, "native").as_deref() == Some("true");
+                Ok((200, json!({ "schemaVersion": plinth_engines::launchfile::SCHEMA_VERSION, "engine": id, "native": native, "owned_flags": plinth_engines::types::extra_args::owned_flags(id), "params": plinth_engines::params::catalog(id, native) })))
             }
         },
         ("POST", "/models/fit") => Ok((200, json!({ "fits": true, "estimated": true, "need_vram_bytes": 8_000_000_000_u64, "need_ram_bytes": 2_000_000_000_u64, "offload": "All on the GPU" }))),
@@ -189,27 +180,19 @@ pub fn hub_call(m: M<'_>, req: MockHubReq) -> R<Value> {
             let loaded = files.read(&id).map_err(mock_params_err)?;
             Ok((200, mock_params_value(&id, &path.display().to_string(), loaded)))
         }
-        ("POST", "/models/params") => {
+        ("POST", "/models/params" | "/models/params/reset") => {
             let files = plinth_engines::launchfile::LaunchFiles::default_root().map_err(mock_unwritable)?;
             let b = req.body.unwrap_or(Value::Null);
-            let id = b.get("model").and_then(Value::as_str).ok_or_else(|| mock_bad("model is required"))?.to_string();
-            let file: plinth_engines::launchfile::LaunchFile = serde_json::from_value(b.get("file").cloned().ok_or_else(|| mock_bad("file is required"))?)
-                .map_err(|e| mock_params_err(plinth_engines::launchfile::ParamError::Invalid(e.to_string())))?;
-            let expected: Option<plinth_engines::launchfile::Fingerprint> = b.get("expected").and_then(|v| serde_json::from_value(v.clone()).ok());
-            let force = b.get("force").and_then(Value::as_bool).unwrap_or(false);
-            let path = files.path_for(&id).map_err(|e| mock_params_err(plinth_engines::launchfile::ParamError::Invalid(e)))?;
-            let saved = files.write(&id, &file, expected.as_ref(), force).map_err(mock_params_err)?;
-            Ok((200, mock_params_value(&id, &path.display().to_string(), Some(saved))))
-        }
-        ("POST", "/models/params/reset") => {
-            let files = plinth_engines::launchfile::LaunchFiles::default_root().map_err(mock_unwritable)?;
-            let b = req.body.unwrap_or(Value::Null);
-            let id = b.get("model").and_then(Value::as_str).ok_or_else(|| mock_bad("model is required"))?.to_string();
-            let expected: Option<plinth_engines::launchfile::Fingerprint> = b.get("expected").and_then(|v| serde_json::from_value(v.clone()).ok());
-            let force = b.get("force").and_then(Value::as_bool).unwrap_or(false);
-            files.remove(&id, expected.as_ref(), force).map_err(mock_params_err)?;
-            let path = files.path_for(&id).map_err(|e| mock_params_err(plinth_engines::launchfile::ParamError::Invalid(e)))?;
-            Ok((200, mock_params_value(&id, &path.display().to_string(), None)))
+            let id = b["model"].as_str().ok_or_else(|| mock_bad("model is required"))?;
+            let file = if req.path.ends_with("/reset") { None } else {
+                Some(serde_json::from_value(b["file"].clone()).map_err(|e| mock_bad(e.to_string()))?)
+            };
+            let expected: Option<plinth_engines::launchfile::Fingerprint> = serde_json::from_value(b["expected"].clone()).map_err(|e| mock_bad(e.to_string()))?;
+            let path = files.path_for(id).map_err(mock_bad)?;
+            let (saved, backup) = files.change(id, file.as_ref(), expected.as_ref(), b["recover"] == true).map_err(mock_params_err)?;
+            let mut reply = mock_params_value(id, &path.display().to_string(), saved);
+            reply["backup"] = json!(backup);
+            Ok((200, reply))
         }
         _ => Err((400, json!({ "error": { "code": "hub_route_not_allowed", "params": {}, "message": "the demo backend does not answer this route" } }))),
     })();

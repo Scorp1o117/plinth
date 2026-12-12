@@ -102,7 +102,10 @@ export async function defaultProfileFor(repo, file, engine, revision) {
   try {
     const set = H.meta.get(id) || await settingsOf(id);
     const p = set?.profiles?.find((x) => x.name === set.default_profile);
-    return p && (!p.engine || p.engine === engine) ? p.name : null;
+    if (!p || (p.engine && p.engine !== engine)) return null;
+    // Passing a name means an explicit choice to the desktop. Never mask a launch file, even an invalid one.
+    const launch = await ask('GET', '/models/params', null, `model=${encodeURIComponent(id)}`);
+    return launch.exists === false ? p.name : null;
   } catch { return null; }
 }
 

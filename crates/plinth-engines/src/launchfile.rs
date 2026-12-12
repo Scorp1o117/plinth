@@ -29,6 +29,7 @@ use plinth_core::msg::Code;
 use plinth_runtime::settings::data_dir;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::manage::ManageError;
@@ -195,6 +196,7 @@ fn check_library_id(what: &str, id: &str) -> Result<(), String> {
 /// What the editor read, so a later save can prove the file did not change underneath it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fingerprint {
+    pub identity: String,
     pub mtime_ms: u64,
     pub size: u64,
     pub sha256: String,
@@ -219,6 +221,7 @@ pub struct LaunchFiles {
 pub enum ParamError {
     /// The file exists but is not valid (the sentence is the reason).
     Invalid(String),
+    Damaged { path: String, detail: String, fingerprint: Fingerprint, recoverable: bool, syntax: Option<(usize, usize)> },
     /// The file changed on disk since the editor read it. `disk` is the file now, when it can still be parsed.
     Conflict { path: String, disk: Option<Box<Loaded>> },
     /// A path or read/write failure.
@@ -228,6 +231,10 @@ pub enum ParamError {
 impl ParamError {
     pub fn into_manage(self) -> ManageError {
         match self {
+            ParamError::Damaged { path, detail, fingerprint, recoverable, syntax } =>
+                ManageError::new(422, Code::ParamsFileInvalid, detail)
+                    .with("path", path).with("fingerprint", serde_json::json!(fingerprint)).with("recoverable", recoverable)
+                    .with("syntax", serde_json::json!(syntax)),
             ParamError::Invalid(detail) => ManageError::new(422, Code::ParamsFileInvalid, detail),
             ParamError::Conflict { path, disk } => {
                 let mut e = ManageError::new(409, Code::ParamsFileConflict, format!("{path} changed on disk since it was opened"));
@@ -240,6 +247,36 @@ impl ParamError {
             ParamError::Io(detail) => ManageError::new(500, Code::ParamsFileUnwritable, detail),
         }
     }
+}
+
+struct Snapshot {
+    bytes: Vec<u8>,
+    fingerprint: Fingerprint,
+    path: PathBuf,
+}
+
+impl Snapshot {
+    fn loaded(&self, id: &str) -> Result<Loaded, ParamError> {
+        let path = self.path.display().to_string();
+        let fingerprint = self.fingerprint.clone();
+        match parse(&self.bytes, &self.path, id) {
+            Ok(file) => Ok(Loaded { file, path, fingerprint }),
+            Err(ParamError::Invalid(detail)) => {
+                // A readable declaration of another model is never a recovery target.
+                let parsed = serde_json::from_slice::<serde_json::Value>(&self.bytes);
+                let syntax = parsed.as_ref().err().map(|e| (e.line(), e.column()));
+                let recoverable = parsed.ok().and_then(|v| v["model"].as_str().map(|m| m == id)).unwrap_or(true);
+                Err(ParamError::Damaged { path, detail, fingerprint, recoverable, syntax })
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn io(path: &Path, e: impl std::fmt::Display) -> ParamError {
+    ParamError::Io(format!("{}: {e}", path.display()))
 }
 
 impl LaunchFiles {
@@ -262,7 +299,7 @@ impl LaunchFiles {
         let mut parts = id.split('/');
         let mut segs: Vec<&str> = Vec::new();
         for s in parts.by_ref() {
-            if s.is_empty() || s == "." || s == ".." || s.contains('\\') || s.contains(':') {
+            if s.is_empty() || s.ends_with(['.', ' ']) || s.contains('\\') || s.contains(':') {
                 return Err(format!("the model id {id:?} is not a library id"));
             }
             segs.push(s);
@@ -282,72 +319,124 @@ impl LaunchFiles {
         Ok(p)
     }
 
-    /// Reads `id`'s file. `Ok(None)` when there is none; `Err` when it is there but not valid.
-    pub fn read(&self, id: &str) -> Result<Option<Loaded>, ParamError> {
+    // Read the identity, metadata and bytes through the same open handle. Only absence is a default.
+    fn snapshot(&self, id: &str) -> Result<Option<Snapshot>, ParamError> {
         let path = self.path_for(id).map_err(ParamError::Invalid)?;
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(ParamError::Io(format!("{} cannot be read: {e}", path.display()))),
-        };
-        let file = parse(&bytes, &path, id)?;
-        let meta = std::fs::metadata(&path).map_err(|e| ParamError::Io(format!("{} cannot be read: {e}", path.display())))?;
-        Ok(Some(Loaded { file, fingerprint: fingerprint_of(&bytes, &meta), path: path.display().to_string() }))
-    }
-
-    /// Writes `file` for `id`. `expected` is the fingerprint the editor read; when it no longer matches, nothing
-    /// is written and the current disk content is returned in the refusal, unless `force` says the person chose
-    /// their version deliberately.
-    pub fn write(&self, id: &str, file: &LaunchFile, expected: Option<&Fingerprint>, force: bool) -> Result<Loaded, ParamError> {
-        if file.model != id {
-            return Err(ParamError::Invalid(format!("this file belongs to {:?}, not {id:?}", file.model)));
-        }
-        file.validate().map_err(ParamError::Invalid)?;
-        let path = self.path_for(id).map_err(ParamError::Invalid)?;
-        let current = self.read(id)?;
-        if !force {
-            if let Some(cur) = &current {
-                if expected.is_none_or(|e| &cur.fingerprint != e) {
-                    return Err(ParamError::Conflict { path: path.display().to_string(), disk: Some(Box::new(cur.clone())) });
-                }
-            } else if expected.is_some() {
-                // the editor read a file that is no longer there: say so instead of silently recreating it
-                return Err(ParamError::Conflict { path: path.display().to_string(), disk: None });
+        let ancestors: Vec<_> = path.ancestors().take_while(|p| p.starts_with(&self.root)).collect();
+        for part in ancestors.into_iter().rev() {
+            match std::fs::symlink_metadata(part) {
+                #[cfg(windows)]
+                Ok(m) if std::os::windows::fs::MetadataExt::file_attributes(&m) & 0x400 != 0 =>
+                    return Err(io(part, "reparse points are not allowed in launch paths")),
+                Ok(m) if m.is_symlink() => return Err(io(part, "linked launch paths are not allowed")),
+                Ok(_) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(io(part, e)),
             }
         }
-        let mut bytes = serde_json::to_vec_pretty(file).map_err(|e| ParamError::Invalid(format!("the launch file cannot be written as JSON: {e}")))?;
-        // a trailing newline, so the file ends the way an editor saves it
-        bytes.push(10_u8);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| ParamError::Io(format!("{} cannot be created: {e}", dir.display())))?;
-        }
-        // one writer at a time, through a temporary file and a rename, the same rule the model settings use
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &bytes).map_err(|e| ParamError::Io(format!("{} cannot be written: {e}", tmp.display())))?;
-        std::fs::rename(&tmp, &path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            ParamError::Io(format!("{} cannot be replaced: {e}", path.display()))
-        })?;
-        let meta = std::fs::metadata(&path).map_err(|e| ParamError::Io(format!("{} cannot be read: {e}", path.display())))?;
-        Ok(Loaded { file: file.clone(), fingerprint: fingerprint_of(&bytes, &meta), path: path.display().to_string() })
+        let mut handle = match std::fs::File::open(&path) {
+            Ok(h) => h,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io(&path, e)),
+        };
+        let identity = plinth_runtime::filelock::file_identity(&handle).ok_or_else(|| io(&path, "unknown file identity"))?;
+        let mut bytes = Vec::new();
+        handle.read_to_end(&mut bytes).map_err(|e| io(&path, e))?;
+        let meta = handle.metadata().map_err(|e| io(&path, e))?;
+        let identity = hex::encode(Sha256::digest(format!("{id}:{identity:?}")));
+        let fingerprint = fingerprint_of(&bytes, &meta, identity).map_err(|e| io(&path, e))?;
+        Ok(Some(Snapshot { bytes, fingerprint, path }))
     }
 
-    /// Removes `id`'s file (reset to Plinth's defaults). A file changed outside Plinth is refused like a save.
-    pub fn remove(&self, id: &str, expected: Option<&Fingerprint>, force: bool) -> Result<bool, ParamError> {
-        let path = self.path_for(id).map_err(ParamError::Invalid)?;
-        let current = self.read(id)?;
-        let Some(cur) = current else { return Ok(false) };
-        if !force && expected.is_none_or(|e| &cur.fingerprint != e) {
-            return Err(ParamError::Conflict { path: path.display().to_string(), disk: Some(Box::new(cur)) });
+    pub fn read(&self, id: &str) -> Result<Option<Loaded>, ParamError> {
+        self.snapshot(id)?.map(|s| s.loaded(id)).transpose()
+    }
+
+    // A conflict choice acknowledges only the exact version shown in the dialog.
+    fn check(&self, id: &str, expected: Option<&Fingerprint>, recover: bool) -> Result<Option<Snapshot>, ParamError> {
+        let current = self.snapshot(id)?;
+        let disk = match &current {
+            Some(s) => match s.loaded(id) {
+                Err(ParamError::Damaged { recoverable: true, .. }) if recover && expected == Some(&s.fingerprint) => return Ok(current),
+                other => Some(Box::new(other?)),
+            },
+            None => None,
+        };
+        if recover || current.as_ref().map(|s| &s.fingerprint) != expected {
+            return Err(ParamError::Conflict { path: self.path_for(id).map_err(ParamError::Invalid)?.display().to_string(), disk });
         }
-        std::fs::remove_file(&path).map_err(|e| ParamError::Io(format!("{} cannot be removed: {e}", path.display())))?;
-        Ok(true)
+        Ok(current)
+    }
+
+    pub fn write(&self, id: &str, file: &LaunchFile, expected: Option<&Fingerprint>, _force: bool) -> Result<Loaded, ParamError> {
+        self.change(id, Some(file), expected, false).map(|r| r.0.expect("write returns the saved file"))
+    }
+
+    pub fn remove(&self, id: &str, expected: Option<&Fingerprint>, _force: bool) -> Result<bool, ParamError> {
+        self.change(id, None, expected, false).map(|_| expected.is_some())
+    }
+
+    /// Recovery requires both a separate opt-in and the fingerprint of the damaged original.
+    pub fn change(&self, id: &str, file: Option<&LaunchFile>, expected: Option<&Fingerprint>, recover: bool)
+        -> Result<(Option<Loaded>, Option<PathBuf>), ParamError>
+    {
+        self.change_with_backup(id, file, expected, recover, backup_bytes)
+    }
+
+    fn change_with_backup(&self, id: &str, file: Option<&LaunchFile>, expected: Option<&Fingerprint>, recover: bool,
+        backup_fn: impl FnOnce(&Path, &[u8]) -> Result<PathBuf, ParamError>) -> Result<(Option<Loaded>, Option<PathBuf>), ParamError>
+    {
+        let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.path_for(id).map_err(ParamError::Invalid)?;
+        if let Some(f) = file {
+            if f.model != id {
+                return Err(ParamError::Invalid(format!("this file belongs to {:?}, not {id:?}", f.model)));
+            }
+            f.validate().map_err(ParamError::Invalid)?;
+            crate::types::check_extra_args_for(f.engine, crate::qwen4::is_strata_native(Path::new(id)), &f.extra_args)
+                .map_err(ParamError::Invalid)?;
+        }
+        let original = self.check(id, expected, recover)?;
+        let dir = path.parent().ok_or_else(|| io(&path, "missing parent"))?;
+        let staged = if let Some(f) = file {
+            std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+            let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| io(dir, e))?;
+            serde_json::to_writer_pretty(&mut tmp, f).map_err(|e| io(&path, e))?;
+            tmp.write_all(b"\n").and_then(|_| tmp.as_file().sync_all()).map_err(|e| io(&path, e))?;
+            Some(tmp)
+        } else { None };
+        let backup = if recover {
+            let raw = original.as_ref().expect("recovery checked the original");
+            Some(backup_fn(dir, &raw.bytes)?)
+        } else { None };
+        self.check(id, expected, recover)?;
+        if let Some(tmp) = staged {
+            if original.is_some() {
+                tmp.persist(&path).map_err(|e| io(&path, e))?;
+            } else {
+                tmp.persist_noclobber(&path).map_err(|e| io(&path, e))?;
+            }
+            let saved = self.read(id)?.ok_or_else(|| io(&path, "saved file disappeared"))?;
+            Ok((Some(saved), backup))
+        } else {
+            if original.is_some() {
+                std::fs::remove_file(&path).map_err(|e| io(&path, e))?;
+            }
+            Ok((None, backup))
+        }
     }
 
     /// The file as it is now, for "reload" (same as `read`, named for the route).
     pub fn reload(&self, id: &str) -> Result<Option<Loaded>, ParamError> {
         self.read(id)
     }
+}
+
+fn backup_bytes(dir: &Path, bytes: &[u8]) -> Result<PathBuf, ParamError> {
+    let mut backup = tempfile::Builder::new().prefix("launch-").suffix(".json.bak")
+        .tempfile_in(dir).map_err(|e| io(dir, e))?;
+    backup.write_all(bytes).and_then(|_| backup.as_file().sync_all()).map_err(|e| io(dir, e))?;
+    backup.keep().map(|(_, path)| path).map_err(|e| io(dir, e))
 }
 
 fn parse(bytes: &[u8], path: &Path, id: &str) -> Result<LaunchFile, ParamError> {
@@ -373,14 +462,9 @@ fn parse(bytes: &[u8], path: &Path, id: &str) -> Result<LaunchFile, ParamError> 
     Ok(f)
 }
 
-fn fingerprint_of(bytes: &[u8], meta: &std::fs::Metadata) -> Fingerprint {
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    Fingerprint { mtime_ms, size: meta.len(), sha256: hex::encode(Sha256::digest(bytes)) }
+fn fingerprint_of(bytes: &[u8], meta: &std::fs::Metadata, identity: String) -> std::io::Result<Fingerprint> {
+    let mtime_ms = meta.modified()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    Ok(Fingerprint { identity, mtime_ms, size: meta.len(), sha256: hex::encode(Sha256::digest(bytes)) })
 }
 
 /// The code a refusal is worded with, so the screen can offer a next step.
@@ -391,7 +475,7 @@ pub fn is_conflict(e: &ParamError) -> bool {
 /// A message with the code of the launch-file store, for tests of the route layer.
 pub fn coded(e: ParamError) -> (Code, String) {
     match e {
-        ParamError::Invalid(d) => (Code::ParamsFileInvalid, d),
+        ParamError::Damaged { detail: d, .. } | ParamError::Invalid(d) => (Code::ParamsFileInvalid, d),
         ParamError::Conflict { path, .. } => (Code::ParamsFileConflict, path),
         ParamError::Io(d) => (Code::ParamsFileUnwritable, d),
     }
@@ -475,7 +559,8 @@ mod tests {
             other => panic!("expected a conflict, got {other:?}"),
         }
         // the person's explicit choice writes their version
-        s.write(ID, &f, Some(&first.fingerprint), true).unwrap();
+        assert!(s.write(ID, &f, Some(&first.fingerprint), true).is_err());
+        s.write(ID, &f, Some(&s.read(ID).unwrap().unwrap().fingerprint), true).unwrap();
         assert_eq!(s.read(ID).unwrap().unwrap().file.context, Some(4096));
     }
 
@@ -502,7 +587,7 @@ mod tests {
         let detail = coded(e).1;
         assert!(detail.contains("schemaVersion 2"), "{detail}");
         std::fs::write(&p, format!(r#"{{"schemaVersion": 1, "model": "{ID}", "invented": true}}"#)).unwrap();
-        assert!(matches!(s.read(ID).unwrap_err(), ParamError::Invalid(_)));
+        assert!(matches!(s.read(ID).unwrap_err(), ParamError::Damaged { .. }));
         std::fs::write(&p, format!(r#"{{"schemaVersion": 1, "model": "{ID}", "context": 12}}"#)).unwrap();
         assert!(coded(s.read(ID).unwrap_err()).1.contains("context"));
         std::fs::write(&p, format!(r#"{{"schemaVersion": 1, "model": "other/model/main/x.gguf"}}"#)).unwrap();
@@ -510,7 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_refuses_a_file_that_changed_and_force_removes_it() {
+    fn reset_requires_the_new_fingerprint_even_with_force() {
         let d = dir();
         let s = LaunchFiles::new(d.path());
         let f = LaunchFile::new(ID, EngineId::LlamaCpp);
@@ -519,7 +604,8 @@ mod tests {
         changed.context = Some(2048);
         std::fs::write(s.path_for(ID).unwrap(), serde_json::to_vec_pretty(&changed).unwrap()).unwrap();
         assert!(s.remove(ID, Some(&first.fingerprint), false).is_err());
-        assert!(s.remove(ID, Some(&first.fingerprint), true).unwrap());
+        assert!(s.remove(ID, Some(&first.fingerprint), true).is_err());
+        assert!(s.remove(ID, Some(&s.read(ID).unwrap().unwrap().fingerprint), true).unwrap());
         assert!(s.read(ID).unwrap().is_none());
     }
 
@@ -529,5 +615,71 @@ mod tests {
         assert_eq!(LaunchFiles::new(d.path()).root(), d.path());
         let def = LaunchFiles::default_root().unwrap();
         assert!(def.root().ends_with(DIR));
+    }
+
+    #[test]
+    fn invalid_bytes_need_explicit_recovery_and_a_matching_snapshot() {
+        let d = dir();
+        let s = LaunchFiles::new(d.path());
+        let f = LaunchFile::new(ID, EngineId::LlamaCpp);
+        let first = s.write(ID, &f, None, false).unwrap();
+        let path = s.path_for(ID).unwrap();
+        for raw in ["{".to_string(), "[]".into(), format!(r#"{{"schemaVersion":1,"model":"{ID}","context":1}}"#)] {
+            std::fs::write(&path, &raw).unwrap();
+            let ParamError::Damaged { fingerprint, path: shown, .. } = s.read(ID).unwrap_err() else { panic!() };
+            assert_eq!(shown, path.display().to_string());
+            assert_eq!(fingerprint.sha256, hex::encode(Sha256::digest(raw.as_bytes())));
+            for force in [false, true] {
+                assert!(matches!(s.write(ID, &f, Some(&first.fingerprint), force), Err(ParamError::Damaged { .. })));
+                assert!(matches!(s.remove(ID, Some(&first.fingerprint), force), Err(ParamError::Damaged { .. })));
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+            }
+            assert!(s.change(ID, None, Some(&first.fingerprint), true).is_err());
+            let (_, backup) = s.change(ID, Some(&f), Some(&fingerprint), true).unwrap();
+            assert_eq!(std::fs::read_to_string(backup.unwrap()).unwrap(), raw);
+            assert_eq!(s.read(ID).unwrap().unwrap().file, f);
+        }
+    }
+
+    #[test]
+    fn damaged_recovery_refuses_changes_wrong_models_io_and_valid_files() {
+        let d = dir();
+        let s = LaunchFiles::new(d.path());
+        let path = s.path_for(ID).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let damaged = || match s.read(ID).unwrap_err() {
+            ParamError::Damaged { fingerprint, .. } => fingerprint,
+            e => panic!("{e:?}"),
+        };
+        std::fs::write(&path, b"{").unwrap();
+        let old = damaged();
+        let failed = s.change_with_backup(ID, None, Some(&old), true, |dir, _| Err(io(dir, "backup refused")));
+        assert!(matches!(failed, Err(ParamError::Io(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        let race = s.change_with_backup(ID, None, Some(&old), true, |dir, raw| {
+            let backup = backup_bytes(dir, raw)?;
+            std::fs::write(&path, b"new edit").unwrap();
+            Ok(backup)
+        });
+        assert!(race.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new edit");
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        assert!(s.change(ID, None, Some(&old), true).is_err());
+        let (_, backup) = s.change(ID, None, Some(&damaged()), true).unwrap();
+        assert_eq!(std::fs::read(backup.unwrap()).unwrap(), [0xff, 0xfe]);
+        assert!(!path.exists());
+        assert!(s.change(ID, None, Some(&old), true).is_err());
+        std::fs::write(&path, br#"{"model":"other"}"#).unwrap();
+        assert!(s.change(ID, None, Some(&damaged()), true).is_err());
+        let mut f = LaunchFile::new(ID, EngineId::LlamaCpp);
+        std::fs::write(&path, serde_json::to_vec(&f).unwrap()).unwrap();
+        let valid = s.read(ID).unwrap().unwrap();
+        assert!(s.change(ID, None, Some(&valid.fingerprint), true).is_err());
+        f.extra_args = vec!["-c".into(), "512".into()];
+        assert!(s.write(ID, &f, Some(&valid.fingerprint), true).is_err());
+        assert_eq!(s.read(ID).unwrap().unwrap(), valid);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(s.read(ID), Err(ParamError::Io(_))));
     }
 }
