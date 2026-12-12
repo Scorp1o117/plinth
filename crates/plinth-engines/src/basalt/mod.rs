@@ -34,6 +34,7 @@ use crate::engine_build::{self, BuildMeta, LinkItem};
 use crate::error::{Error, Result};
 use crate::hardware::HardwareFacts;
 use crate::hwclass::{HwClass, NvidiaGen};
+use crate::kvsupport;
 use crate::library::Library;
 use crate::model_digest;
 use crate::native_step;
@@ -42,6 +43,7 @@ use crate::qwen4::{self, Gate, GGUF_SHARDS};
 pub mod mtp;
 pub mod native_pack;
 pub mod notice;
+pub mod pack_meta;
 pub mod requant;
 use crate::supervisor::free_port;
 use crate::types::*;
@@ -1355,7 +1357,15 @@ pub(crate) fn config_json(pack: &Path, alias: &str, ctx: u32, port: u16, budget_
 /// entry of Basalt's own config format from v0.4.1 on (`docs/changelog/0.4.1.md`), and every build Plinth accepts is newer
 /// (the pinned receipt v0.6.2, the releases v0.7.1/v0.7.2).
 pub(crate) fn config_json_for(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: Option<f64>, with_parallel: bool, vision: bool, gpu: usize, thinking_off: bool) -> String {
-    let mut model = json!({ "model": pack.to_string_lossy(), "alias": alias, "gpu": gpu.to_string(), "kv": "fp16" });
+    // Plinth's own default: the word every launch wrote before issue #279, byte for byte.
+    config_json_kv(pack, alias, ctx, port, budget_gib, with_parallel, vision, gpu, thinking_off, "fp16")
+}
+
+/// [`config_json_for`] with the model entry's `kv` word: the engine's own word for the conversation cache precision the
+/// launch asks for (`fp16`, `int8`, `q4_0`, `nvfp4`), decided by [`crate::kvsupport`] from the build, the pack and the
+/// launch. Nothing else about the entry changes: a launch that asks for nothing writes exactly what it always wrote.
+pub(crate) fn config_json_kv(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: Option<f64>, with_parallel: bool, vision: bool, gpu: usize, thinking_off: bool, kv: &str) -> String {
+    let mut model = json!({ "model": pack.to_string_lossy(), "alias": alias, "gpu": gpu.to_string(), "kv": kv });
     if with_parallel {
         model["parallel"] = json!(1);
     }
@@ -1381,6 +1391,110 @@ pub(crate) fn config_json_for(pack: &Path, alias: &str, ctx: u32, port: u16, bud
         "server": { "host": "127.0.0.1", "port": port },
     }))
     .expect("json")
+}
+
+/// What a plan says about the conversation cache precision this launch asks for: the engine's own word Plinth will write
+/// into the config's model entry, and every reason the judge has (issue #279). A plan reads the pack's own metadata but
+/// runs no program of the engine, so the build's flag list is unknown here; the start reads it and says so again.
+fn kv_plan_warnings(build: &InstalledBuild, model: &ModelFiles, opts: &LaunchOptions) -> Vec<String> {
+    let Some(requested) = opts.tuning.cache_type else { return Vec::new() };
+    let decision = kvsupport::decide(EngineId::Basalt, Some(requested), &kv_facts(build, model, false));
+    let mut out = vec![match decision.word {
+        Some(word) if decision.applied == Some(requested) => format!("The conversation cache precision is {word}: Plinth writes `kv: \"{word}\"` in the model entry of the generated basalt_config.json (the requested value; a running Basalt does not report the precision it uses over HTTP)."),
+        Some(word) => format!("The conversation cache precision {} is not written: Plinth writes `kv: \"{word}\"` instead.", requested.as_str()),
+        None => return Vec::new(),
+    }];
+    out.extend(decision.sentences());
+    out
+}
+
+/// What the parameter catalog can say about the conversation cache precision of one Basalt model: the build that would
+/// start it and the pack's own metadata, read without running any program of the engine (a catalog request never starts
+/// one, so the build's own flag list stays unknown here and the start reads it).
+pub fn kv_facts_of(lib: &Library, model: &ModelFiles) -> kvsupport::Facts {
+    match BasaltAdapter::new(lib.clone()).installed().into_iter().next() {
+        Some(build) => kv_facts(&build, model, false),
+        None => kvsupport::Facts {
+            pack: native_pack::is_basalt_pack(model).then(|| pack_meta::read(model.first()).ok()).flatten(),
+            native_pack: native_pack::is_basalt_pack(model),
+            cards: kvsupport::Evidence::Known(1),
+            ..kvsupport::Facts::default()
+        },
+    }
+}
+
+/// The model entry's `kv` word of the config a launch writes, and every reason, from the one judge
+/// ([`crate::kvsupport`]). `probe` allows running the build's own `--list-flags` (which touches no GPU and is what the
+/// engine's own `serve` does); a preview passes `false` and gets `Unknown` instead, never a program.
+fn kv_decision(prepared: &Prepared, probe: bool) -> kvsupport::Decision {
+    kvsupport::decide(EngineId::Basalt, prepared.options.tuning.cache_type, &kv_facts(&prepared.build, &prepared.model, probe))
+}
+
+/// What the judge is given for one Basalt launch: the build's own version, backend and flag list, and the pack's own
+/// `meta` section. Basalt's config names exactly one card and Plinth writes no `kv-resident` key, so those two facts are
+/// what this launch writes (the guard in [`BasaltAdapter::spec_with_budget`] proves the second one on the config itself).
+fn kv_facts(build: &InstalledBuild, model: &ModelFiles, probe: bool) -> kvsupport::Facts {
+    kvsupport::Facts {
+        build_version: Some(build.build.version.clone()),
+        backend: Some(build.build.backend),
+        kv_flag: build_kv_flag(build, probe),
+        pack: native_pack::is_basalt_pack(model).then(|| pack_meta::read(model.first()).ok()).flatten(),
+        native_pack: native_pack::is_basalt_pack(model),
+        cards: kvsupport::Evidence::Known(1),
+        kv_resident: false,
+    }
+}
+
+/// The build's own `--list-flags` answer, read once per executable and remembered for this process: `true` when the
+/// build lists `--kv`. `probe = false` reads only what was already answered (a preview runs no program of the engine);
+/// nothing is ever guessed from the version.
+fn build_kv_flag(build: &InstalledBuild, probe: bool) -> kvsupport::Evidence<bool> {
+    static ASKED: std::sync::OnceLock<std::sync::Mutex<BTreeMap<PathBuf, bool>>> = std::sync::OnceLock::new();
+    let cache = ASKED.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Some(known) = cache.lock().ok().and_then(|m| m.get(&build.server_exe).copied()) {
+        return kvsupport::Evidence::Known(known);
+    }
+    if !probe {
+        return kvsupport::Evidence::Unknown;
+    }
+    match list_flags_of(&build.server_exe) {
+        Some(flags) => {
+            let has = flags.iter().any(|f| f == "--kv");
+            if let Ok(mut m) = cache.lock() {
+                m.insert(build.server_exe.clone(), has);
+            }
+            kvsupport::Evidence::Known(has)
+        }
+        // the build could not be asked: unknown, never a "no"
+        None => kvsupport::Evidence::Unknown,
+    }
+}
+
+/// `basalt --list-flags` (the engine's own flag check, `serve/config.py: engine_flags_of`): the long flags it prints
+/// before anything touches CUDA. `None` when the program cannot be run or answers nothing.
+fn list_flags_of(exe: &Path) -> Option<Vec<String>> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(exe).arg("--list-flags").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                break;
+            }
+            Ok(None) if start.elapsed() < std::time::Duration::from_secs(15) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    let flags: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().filter(|w| w.starts_with("--")).map(str::to_string).collect();
+    (!flags.is_empty()).then_some(flags)
 }
 
 /// One folder the scan found, fully resolved.
@@ -1638,6 +1752,7 @@ impl EngineAdapter for BasaltAdapter {
             let verified = native_pack::is_verified(&self.library, model);
             let mut warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
             warnings.extend(missing_part_warnings(&build));
+            warnings.extend(kv_plan_warnings(&build, model, opts));
             let steps = vec![
                 if verified {
                     format!("Run {} as it is (the published SHA-256 is checked; no conversion, and no GGUF file is read).", native_pack::MODEL_NAME)
@@ -1688,10 +1803,10 @@ impl EngineAdapter for BasaltAdapter {
         let (dir, st) = self.pack_status_for(&build, model, projector.as_deref())?;
         let mut steps = vec!["Basalt reads the converted pack; the GGUF files are not needed while it runs.".to_string()];
         let mut warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
-        warnings.extend(model_warnings);
-        warnings.extend(missing_part_warnings(&build));
+        warnings.extend(model_warnings);        warnings.extend(missing_part_warnings(&build));
         warnings.extend(qwen4::content_warnings(&self.library, "Basalt", model));
         warnings.extend(other_build);
+        warnings.extend(kv_plan_warnings(&build, model, opts));
         // pictures: the tower is a *converter* input (the pack's own `vision/mmproj` section), so the plan says what the pack becomes
         // and what it costs - after the steps that make it, the way the Strata plans end with their picture sentence.
         // `--no-vision` is what every pack made before this was converted with, and an existing pack stays the pack it is:
@@ -1881,7 +1996,11 @@ impl EngineAdapter for BasaltAdapter {
     fn launch_notes(&self, prepared: &Prepared, hw: &HardwareFacts) -> Vec<String> {
         // No guessed budget means no budget note: the engine sizes the resident set itself and
         // says what it kept in its own log (`the hottest N GiB are kept in RAM`).
-        basalt_plan(&prepared.build, &prepared.options, hw).notes
+        let mut notes = basalt_plan(&prepared.build, &prepared.options, hw).notes;
+        // What this launch writes into the model entry's `kv` key, and why. The build's own flag list is only read when a
+        // start already asked it (`launch_spec`); a note computed on its own says so instead of running a program.
+        notes.extend(kv_decision(prepared, false).sentences());
+        notes
     }
 
     fn gpu_plan(&self, build: &InstalledBuild, _model: &ModelFiles, hw: &HardwareFacts, opts: &LaunchOptions) -> crate::gpuplan::GpuPlan {
@@ -1907,6 +2026,16 @@ impl EngineAdapter for BasaltAdapter {
 
     fn launch_spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchSpec {
         self.spec_with_budget(prepared, preset, hw, None)
+    }
+
+    /// A preview runs no program of the engine, so it does not ask the build for its flag list: the word is the same, and
+    /// `probes` says what a real start would find out.
+    fn launch_spec_preview(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchPreview {
+        LaunchPreview {
+            spec: self.spec(prepared, preset, hw, None, false),
+            plan: basalt_plan(&prepared.build, &prepared.options, hw),
+            probes: vec!["a start runs `<basalt> --list-flags` (no GPU) to read the build's own flags, so it can say whether this build takes `--kv`; this preview ran no program".into()],
+        }
     }
 }
 
@@ -2078,7 +2207,11 @@ fn basalt_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFac
 
 impl BasaltAdapter {
     fn spec_with_budget(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, budget_gib: Option<f64>) -> LaunchSpec {
-        let ctx = control::context_for(preset.id, &prepared.options, 2048);
+        self.spec(prepared, preset, hw, budget_gib, true)
+    }
+
+    /// The launch spec; `probe` allows asking the build for its own flag list (a real start may, a preview may not).
+    fn spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, budget_gib: Option<f64>, probe: bool) -> LaunchSpec {        let ctx = control::context_for(preset.id, &prepared.options, 2048);
         let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
         // The folders the engine loads its own libraries from, in front of the loader's search variable — `PATH` on Windows
         // (where a program's own folder is the loader's first rule and `PATH` the last), `LD_LIBRARY_PATH` on Linux. These are
@@ -2101,6 +2234,30 @@ impl BasaltAdapter {
                 env.insert("PATH".into(), v.to_string_lossy().into_owned());
             }
         }
+        // The model entry's `kv` word: the engine's own word for the precision this launch asks for (issue #279), or the
+        // default `fp16` when it asks for nothing. The guard after the config is written is the one rule that can change
+        // it: Basalt refuses `nvfp4` together with `kv-resident`, so a config carrying that key never gets `nvfp4`.
+        let mut decision = kv_decision(prepared, probe);
+        let write = |word: &str| {
+            config_json_kv(
+                &prepared.artifacts["pack"],
+                &alias,
+                ctx,
+                prepared.port,
+                budget_gib,
+                has_parallel_key(&prepared.build.build.version),
+                vision_on(&prepared.options),
+                basalt_gpu_number(prepared, hw),
+                control::thinking_off_by_default(),
+                word,
+            )
+        };
+        let mut contents = write(decision.word.unwrap_or("fp16"));
+        if contents.contains("kv-resident") {
+            let facts = kvsupport::Facts { kv_resident: true, ..kv_facts(&prepared.build, &prepared.model, false) };
+            decision = kvsupport::decide(EngineId::Basalt, prepared.options.tuning.cache_type, &facts);
+            contents = write(decision.word.unwrap_or("fp16"));
+        }
         LaunchSpec {
             engine: EngineId::Basalt,
             command: prepared.build.server_exe.clone(),
@@ -2108,7 +2265,7 @@ impl BasaltAdapter {
             env,
             cwd: PathBuf::from(RUN_DIR),
             endpoint: Endpoint { port: prepared.port, health_path: "/health".into(), alias: alias.clone() },
-            files: vec![SpecFile { name: "basalt_config.json".into(), contents: config_json_for(&prepared.artifacts["pack"], &alias, ctx, prepared.port, budget_gib, has_parallel_key(&prepared.build.build.version), vision_on(&prepared.options), basalt_gpu_number(prepared, hw), control::thinking_off_by_default()) }],
+            files: vec![SpecFile { name: "basalt_config.json".into(), contents }],
         }
     }
 }
@@ -2122,6 +2279,142 @@ fn basalt_gpu_number(prepared: &Prepared, hw: &HardwareFacts) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A build that never answers `--list-flags` (the fixture executable is not a program), a pack whose own `meta` says
+    /// what a Qwen4 pack says, and a launch that asks for a precision. Nothing here runs an engine, reads a model or
+    /// touches a card.
+    fn kv_fixture(dir: &Path, requested: Option<CacheType>) -> (BasaltAdapter, Prepared) {
+        let a = BasaltAdapter::new(Library::new(dir));
+        let exe = dir.join("basalt.exe");
+        std::fs::write(&exe, b"basalt").unwrap();
+        let build = InstalledBuild {
+            build: BuildRef { engine: EngineId::Basalt, version: "v0.7.1".into(), backend: Backend::Cuda13 },
+            root: dir.to_path_buf(),
+            bin_dir: dir.to_path_buf(),
+            server_exe: exe,
+            mode: InstallMode::Hardlinked,
+            commit: None,
+            components: Default::default(),
+        };
+        let pack = dir.join("m.basalt");
+        let meta = serde_json::json!({
+            "gguf_kv": { "general.architecture": "qwen4exp", "qwen4exp.attention.key_length": 256, "qwen4exp.attention.head_count_kv": 2, "qwen4exp.context_length": 1048576 },
+            "tensors": { "token_embd.weight": { "shape": [1, 2] } }
+        });
+        // a real container: the 64-byte header, the section table in the first 64 KiB, then the sections
+        {
+            use std::io::Write;
+            let body = serde_json::to_vec(&meta).unwrap();
+            let mut f = std::fs::File::create(&pack).unwrap();
+            f.write_all(&[0u8; 65_536]).unwrap();
+            let offset = f.stream_position().unwrap();
+            f.write_all(&body).unwrap();
+            let len = f.stream_position().unwrap();
+            let mut head = [0u8; 64];
+            head[..8].copy_from_slice(b"BASALTMF");
+            head[8..12].copy_from_slice(&2u32.to_le_bytes());
+            head[12..16].copy_from_slice(&1u32.to_le_bytes());
+            head[16..24].copy_from_slice(&len.to_le_bytes());
+            let mut entry = [0u8; 128];
+            entry[..4].copy_from_slice(b"meta");
+            entry[64..72].copy_from_slice(&offset.to_le_bytes());
+            entry[72..80].copy_from_slice(&(body.len() as u64).to_le_bytes());
+            use std::io::Seek;
+            f.seek(std::io::SeekFrom::Start(0)).unwrap();
+            f.write_all(&head).unwrap();
+            f.write_all(&entry).unwrap();
+        }
+        let model = ModelFiles { name: "m".into(), shards: vec![pack.clone()], total_bytes: 4, facts: Default::default(), companions: vec![] };
+        let prepared = Prepared {
+            engine: EngineId::Basalt,
+            model,
+            options: LaunchOptions { tuning: Tuning { cache_type: requested, ..Default::default() }, ..Default::default() },
+            build,
+            port: 4001,
+            fingerprint: "f".into(),
+            artifacts: BTreeMap::from([("pack".to_string(), pack)]),
+        };
+        (a, prepared)
+    }
+
+    #[test]
+    fn a_launch_that_asks_for_nothing_writes_exactly_what_it_always_wrote() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, prepared) = kv_fixture(t.path(), None);
+        let spec = a.launch_spec(&prepared, &a.presets()[0], &HardwareFacts::default());
+        let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+        assert_eq!(v["models"][0]["kv"], "fp16");
+        // byte for byte the config `config_json_for` writes
+        assert_eq!(spec.files[0].contents, config_json_for(&prepared.artifacts["pack"], "m", 2048, prepared.port, None, has_parallel_key("v0.7.1"), false, 0, control::thinking_off_by_default()));
+        assert!(a.launch_notes(&prepared, &HardwareFacts::default()).iter().all(|n| !n.contains("nvfp4")));
+    }
+
+    #[test]
+    fn nvfp4_reaches_the_model_entry_and_says_what_is_not_measured() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, prepared) = kv_fixture(t.path(), Some(CacheType::Nvfp4));
+        let spec = a.launch_spec(&prepared, &a.presets()[0], &HardwareFacts::default());
+        let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+        assert_eq!(v["models"][0]["kv"], "nvfp4");
+        // nothing else about the entry or the engine block changes
+        assert_eq!(v["models"][0]["gpu"], "0");
+        assert_eq!(v["engine"]["max-context"], 2048);
+        assert!(v["engine"].get("kv-resident").is_none());
+        let notes = a.launch_notes(&prepared, &HardwareFacts::default()).join("\n");
+        // the pack's own metadata is read (256-wide heads), and the build could not be asked, so that stays unknown
+        assert!(notes.contains("256 wide"), "{notes}");
+        assert!(notes.contains("did not read"), "{notes}");
+        assert!(notes.contains("not measured"), "{notes}");
+        assert!(notes.contains("take turns"), "{notes}");
+    }
+
+    #[test]
+    fn the_notes_say_the_value_is_the_requested_one_not_the_engines_report() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, prepared) = kv_fixture(t.path(), Some(CacheType::Nvfp4));
+        let notes = a.launch_notes(&prepared, &HardwareFacts::default()).join("\n");
+        assert!(notes.contains("requested value"), "{notes}");
+        // a plan reads the pack but runs no program, and says the same
+        let plan = kv_plan_warnings(&prepared.build, &prepared.model, &prepared.options).join("\n");
+        assert!(plan.contains("kv: \"nvfp4\"") && plan.contains("requested value"), "{plan}");
+        // and a plan of a launch that asks for nothing says nothing about the precision at all
+        let quiet = kv_plan_warnings(&prepared.build, &prepared.model, &LaunchOptions::default());
+        assert!(quiet.is_empty(), "{quiet:?}");
+    }
+
+    #[test]
+    fn a_word_the_screen_does_not_offer_is_still_written_as_the_engines_own() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, prepared) = kv_fixture(t.path(), Some(CacheType::Q8_0));
+        let spec = a.launch_spec(&prepared, &a.presets()[0], &HardwareFacts::default());
+        let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+        assert_eq!(v["models"][0]["kv"], "int8");
+        let notes = a.launch_notes(&prepared, &HardwareFacts::default()).join("\n");
+        assert!(notes.contains("Parameters screen offers nvfp4"), "{notes}");
+    }
+
+    #[test]
+    fn a_config_that_carries_kv_resident_never_gets_nvfp4() {
+        // the one hard rule: the engine refuses nvfp4 together with kv-resident, so the judge writes the default instead
+        let facts = kvsupport::Facts { kv_resident: true, ..kvsupport::Facts::default() };
+        let d = kvsupport::decide(EngineId::Basalt, Some(CacheType::Nvfp4), &facts);
+        assert_eq!((d.word, d.applied), (Some("fp16"), None));
+        // and the generated config of this adapter carries no such key, so the pair cannot be written by accident
+        let t = tempfile::tempdir().unwrap();
+        let (a, prepared) = kv_fixture(t.path(), Some(CacheType::Nvfp4));
+        let spec = a.launch_spec(&prepared, &a.presets()[0], &HardwareFacts::default());
+        assert!(!spec.files[0].contents.contains("kv-resident"));
+    }
+
+    #[test]
+    fn a_preview_runs_no_program_and_says_what_a_start_would_ask() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, prepared) = kv_fixture(t.path(), Some(CacheType::Nvfp4));
+        let p = a.launch_spec_preview(&prepared, &a.presets()[0], &HardwareFacts::default());
+        let v: Value = serde_json::from_str(&p.spec.files[0].contents).unwrap();
+        assert_eq!(v["models"][0]["kv"], "nvfp4", "the preview writes the same word");
+        assert!(p.probes.iter().any(|s| s.contains("--list-flags")), "{:?}", p.probes);
+    }
 
     /// A model that is exactly the verified file set: the sizes, and the published hashes on record for these versions of the files, as
     /// a download leaves them. The files hold nothing and no test reads them.

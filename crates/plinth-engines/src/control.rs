@@ -520,8 +520,9 @@ impl EngineTuning {
     }
 }
 
-/// The Strata or PolyStrata engine's own `--kv` word when nothing is set (Strata passes `int8`, PolyStrata `fp16`).
-fn default_kv(engine: EngineId) -> &'static str {
+/// The Strata or PolyStrata engine's own `--kv` word when nothing is set (Strata passes `int8`, PolyStrata `fp16`). The
+/// shared judge ([`crate::kvsupport`]) reads it for every engine that takes a `--kv`.
+pub(crate) fn default_kv(engine: EngineId) -> &'static str {
     if engine == EngineId::Polystrata { "fp16" } else { "int8" }
 }
 
@@ -1066,8 +1067,8 @@ mod tests {
         // and which fields an engine takes, so the screen can hide the rest with a reason
         assert!(Tuning::supported(EngineId::Polystrata, false).contains(&"threads"));
         assert!(!Tuning::supported(EngineId::Strata, false).contains(&"threads"));
-        // every engine can be told which cards to use; Basalt picks everything else itself
-        assert_eq!(Tuning::supported(EngineId::Basalt, false), &["devices"]);
+        // every engine can be told which cards to use; Basalt takes the conversation cache precision (issue #279) and picks everything else itself
+        assert_eq!(Tuning::supported(EngineId::Basalt, false), &["cache_type", "devices"]);
         assert!(Tuning::supported(EngineId::Strata, false).contains(&"devices"));
         let t = Tuning { batch: Some(128), ..Default::default() };
         assert!(t.ignored_warning(EngineId::Strata, false).unwrap().contains("batch"));

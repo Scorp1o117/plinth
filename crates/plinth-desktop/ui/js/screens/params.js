@@ -34,11 +34,18 @@ const TUNING_OF = {
   llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true, projector_on_cpu: true, drafting: true, devices: true },
   strata: { kv: true, vram_reserve_mib: true, ram_keep_gib: true, pool_workers: true, prefill: true, conversation_cache_mib: true, devices: true },
   polystrata: { kv: true, threads: true, vram_reserve_mib: true, conversation_cache_mib: true, drafting: true, devices: true },
-  basalt: { devices: true },
+  // Basalt reads the conversation cache precision from the model entry's `kv` key of the config Plinth generates (issue #279).
+  basalt: { kv: true, devices: true },
 };
 
-const KV_OPTIONS = { polystrata: ['f16', 'q8_0', 'q4_0', 'nvfp4'] };
-const kvOptions = (engine) => KV_OPTIONS[engine] || ['f16', 'q8_0', 'q4_0'];
+// The choices of the conversation cache precision come from the catalog (`GET /params/catalog`, the one judge the plans
+// and the launch use as well); this list is only what an older management API without a catalog answers.
+const KV_OPTIONS = { polystrata: ['f16', 'q8_0', 'q4_0', 'nvfp4'], basalt: ['nvfp4'] };
+const kvOptions = (engine) => {
+  const p = specOf('tuning.cache_type');
+  if (p && Array.isArray(p.options) && p.options.length) return p.options;
+  return KV_OPTIONS[engine] || ['f16', 'q8_0', 'q4_0'];
+};
 const cardsOf = () => (S.hw?.gpus || []).map((g, i) => ({ ...g, n: Number.isInteger(g.engine_index) ? g.engine_index : i })).filter((g) => Number.isInteger(g.engine_index)).sort((a, b) => a.n - b.n);
 const chosenOf = (v) => (Array.isArray(v) ? v : []);
 const deviceMode = (v) => (Array.isArray(v) ? 'chosen' : v === 'cpu' ? 'cpu' : '');
@@ -164,6 +171,8 @@ function fromFile(file) {
   v.extra_args = [...(file.extra_args || [])];
   // fields this editor does not draw are carried through a save untouched, never silently dropped
   Object.assign(T.keep, { draft_model: file.draft_model, ple_gguf: file.ple_gguf, mtp: file.mtp });
+  // the file's own tuning, for the fields this engine's catalog does not offer: they are written back exactly as they were
+  T.keep.tuning = { ...tu };
   T.preset = file.preset || 'balanced';
   return v;
 }
@@ -211,7 +220,7 @@ function toFile() {
 
 function tuningOf(v) {
   const sup = tuningSupport(), tu = {};
-  if (sup.kv && v.kv) tu.cache_type = v.kv;
+  if ((sup.kv || catOk('tuning.cache_type')) && v.kv) tu.cache_type = v.kv;
   if (sup.fa && v.fa) tu.flash_attn = v.fa === 'on';
   if (sup.projector_on_cpu && v.projector_on_cpu) tu.projector_on_cpu = v.projector_on_cpu === 'on';
   const nums = { batch: 'batch', threads: 'threads', parallel: 'parallel', vram_reserve_mib: 'vram_reserve_mib', ram_keep_gib: 'ram_keep_gib', pool_workers: 'pool_workers', prefill: 'prefill', conversation_cache_mib: 'conversation_cache_mib' };
@@ -227,6 +236,13 @@ function tuningOf(v) {
   if (sup.devices) {
     if (Array.isArray(v.devices) && v.devices.length) tu.devices = [...v.devices];
     else if (v.devices === 'cpu') tu.devices = 'cpu';
+  }
+  // A tuning field this engine's catalog does not offer (or an older API's catalog does not name) is written back exactly
+  // as the file had it: a save never drops a value the person cannot see.
+  for (const [k, val] of Object.entries(T.keep.tuning || {})) {
+    if (k in tu) continue;
+    const p = specOf(`tuning.${k}`);
+    if (!p || !p.supported) tu[k] = val;
   }
   return tu;
 }
@@ -281,7 +297,7 @@ async function loadCatalog() {
   T.owned = [];
   const model = T.id;
   try {
-    const r = await ask('GET', '/params/catalog', null, `engine=${encodeURIComponent(T.engine)}&native=${nativeStrata() ? 'true' : 'false'}`);
+    const r = await ask('GET', '/params/catalog', null, `engine=${encodeURIComponent(T.engine)}&native=${nativeStrata() ? 'true' : 'false'}&model=${encodeURIComponent(T.id)}`);
     if (model !== T.id) return;
     T.owned = r?.owned_flags || [];
     T.catalog = r?.params || [];
@@ -417,7 +433,13 @@ function param(key, label, why, control, term, forId, extra = '') {
   // exist is noise on a first screen full of real ones.
   const whyText = unsupported ? catWhy(key) : why || specWhy(key, '');
   const unit = unitOf(key);
-  return `<div class="param" data-pkey="${esc(key)}" ${extra}><div class="lbl"><label for="${forId || `p-${key}`}">${label}${unit ? ` <span class="t-meta">${esc(unit)}</span>` : ''}</label>${term ? hint(term, t('common.what_is_this')) : ''}</div>${control}<p class="why"${unsupported ? ` id="why-${esc(key)}" role="note"` : ''}>${esc(whyText)}</p></div>`;
+  // What the backend has to say beside this control (the conversation cache precision has it): each reason as an i18n key,
+  // so both interface languages say the same thing, with the backend's own English sentence as the fallback.
+  const notes = (p?.notes || []).map((n) => {
+    const text = t(n.key);
+    return `<p class="why" data-note="${esc(n.key)}">${esc(text === n.key ? n.text : text)}</p>`;
+  }).join('');
+  return `<div class="param" data-pkey="${esc(key)}" ${extra}><div class="lbl"><label for="${forId || `p-${key}`}">${label}${unit ? ` <span class="t-meta">${esc(unit)}</span>` : ''}</label>${term ? hint(term, t('common.what_is_this')) : ''}</div>${control}<p class="why"${unsupported ? ` id="why-${esc(key)}" role="note"` : ''}>${esc(whyText)}</p>${notes}</div>`;
 }
 function disabledFor(key, d) {
   return catOk(key) ? d : `${d} disabled`;
@@ -512,6 +534,14 @@ const ctxCeiling = () => ctxMax(T.probe, T.vals?.ctx);
 export function argv() {
   const v = T.vals, llama = T.engine === 'llama_cpp', f = T.entry;
   const name = f?.name || T.file || T.id.split('/').pop() || '';
+  // Basalt is started with a generated config file, not an argument line (`serve --config`), so the preview shows the
+  // model entry Plinth writes — the word of the conversation cache precision in the engine's own spelling — and says that
+  // it is the requested value.
+  if (T.engine === 'basalt') {
+    const word = { f16: 'fp16', q8_0: 'int8', q4_0: 'q4_0', nvfp4: 'nvfp4' };
+    const kv = catOk('tuning.cache_type') && v.kv ? (word[v.kv] || v.kv) : 'fp16';
+    return `basalt.exe serve --config basalt_config.json  # models[0].kv = "${kv}" (the requested value)`;
+  }
   const a = llama ? ['llama-server.exe', '-m', `"${name}"`, '-c', v.ctx] : [`${T.engine}.exe`, '--model', `"${name}"`, '--max-context', v.ctx];
   if (llama) {
     if (v.devices === 'cpu') a.push('-ngl', '0');

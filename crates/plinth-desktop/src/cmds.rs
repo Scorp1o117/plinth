@@ -169,6 +169,9 @@ pub fn hub_call(m: M<'_>, req: MockHubReq) -> R<Value> {
                     Err(e) => return Err(mock_bad(e)),
                 };
                 let native = q_value(&req.query, "native").as_deref() == Some("true");
+                // `model=` adds what can be read about that model's launch; this mock has no library, so it answers the
+                // engine's own catalog (the same list the real route gives for a model that cannot be read).
+                let _ = q_value(&req.query, "model");
                 Ok((200, json!({ "schemaVersion": plinth_engines::launchfile::SCHEMA_VERSION, "engine": id, "native": native, "owned_flags": plinth_engines::types::extra_args::owned_flags(id), "params": plinth_engines::params::catalog(id, native) })))
             }
         },
