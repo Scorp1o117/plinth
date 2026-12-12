@@ -222,6 +222,139 @@ async fn endpoint_failure_falls_back_and_resumes_across_endpoints() {
     assert!(ev.iter().any(|e| e.state == TaskState::Downloading && e.endpoint.as_deref() == Some(b.url.as_str())));
 }
 
+#[tokio::test]
+async fn recovery_keeps_a_truncated_prefix_when_a_mirror_ignores_range() {
+    let a = TestServer::start().await;
+    let b = TestServer::start().await;
+    let bytes = data(8192, 41);
+    let cut = 1234;
+    a.put("o/r", "m.bin", bytes.clone());
+    b.put("o/r", "m.bin", bytes.clone());
+    a.set_mode(|m| m.budget = Some(cut));
+    b.set_mode(|m| m.ignore_range = true);
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let dl = Downloader::new(lib.clone(), cfg(&[&a.url, &b.url]), Arc::new(NullSink)).unwrap();
+    let req = request("o/r", "m.bin", &bytes);
+    assert!(matches!(dl.download(req.clone()).await, Err(Error::AllEndpointsFailed { .. })));
+    assert_eq!(b.range_starts(), [cut as u64]);
+    assert!(lib.open_cas().unwrap().index().blobs.is_empty());
+
+    a.set_mode(|m| m.budget = None);
+    let out = dl.download(req).await.unwrap();
+    assert_eq!(out.resumed_bytes, cut as u64);
+    assert_eq!(a.served(), bytes.len());
+    assert!(out.verified);
+    assert_eq!(std::fs::read(out.blob).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn recovery_rejects_a_larger_200() {
+    let srv = TestServer::start().await;
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let dl = Downloader::new(lib.clone(), cfg(&[&srv.url]), Arc::new(NullSink)).unwrap();
+    let mut req = DownloadRequest::new("o/r", "m.bin");
+    req.expected_size = Some(4);
+    srv.put("o/r", "m.bin", b"abcdef".to_vec());
+    for omit_length in [false, true] {
+        srv.set_mode(|m| {
+            m.ignore_range = true;
+            m.omit_length = omit_length;
+        });
+        assert!(matches!(dl.download(req.clone()).await, Err(Error::AllEndpointsFailed { .. })));
+        assert!(lib.open_cas().unwrap().index().blobs.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn recovery_continues_from_a_server_capped_range_at_a_pinned_commit() {
+    let srv = TestServer::start().await;
+    let d = tempfile::tempdir().unwrap();
+    let dl = Downloader::new(library(&d), cfg(&[&srv.url]), Arc::new(NullSink)).unwrap();
+    let mut req = DownloadRequest::new("o/r", "m.bin");
+    req.revision = "a".repeat(40);
+    req.expected_size = Some(8);
+    let path = format!("/o/r/resolve/{}/m.bin", req.revision);
+    srv.state.files.lock().unwrap().insert(path, b"abcdefgh".to_vec());
+    srv.set_mode(|m| m.range_limit = Some(3));
+    let out = dl.download(req).await.unwrap();
+    assert_eq!(srv.range_starts(), [0, 3, 6]);
+    assert_eq!(std::fs::read(out.blob).unwrap(), b"abcdefgh");
+}
+
+#[tokio::test]
+async fn recovery_rejects_a_contradictory_206() {
+    let srv = TestServer::start().await;
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let dl = Downloader::new(lib.clone(), cfg(&[&srv.url]), Arc::new(NullSink)).unwrap();
+    let mut req = DownloadRequest::new("o/r", "m.bin");
+    req.expected_size = Some(4);
+    srv.put("o/r", "m.bin", b"abcd".to_vec());
+    srv.set_mode(|m| m.range_end = Some(1));
+    assert!(matches!(dl.download(req).await, Err(Error::AllEndpointsFailed { .. })));
+    assert!(lib.open_cas().unwrap().index().blobs.is_empty());
+}
+
+#[tokio::test]
+async fn recovery_restarts_an_unpinned_transfer_on_a_different_mirror() {
+    let a = TestServer::start().await;
+    let b = TestServer::start().await;
+    let bytes = data(2 * MIB + 5, 42);
+    a.put("o/r", "m.bin", data(bytes.len(), 43));
+    a.set_mode(|m| m.budget = Some(MIB + 7));
+    b.put("o/r", "m.bin", bytes.clone());
+    let d = tempfile::tempdir().unwrap();
+    let mut config = cfg(&[&a.url, &b.url]);
+    config.chunk_concurrency = 1;
+    let dl = Downloader::new(library(&d), config, Arc::new(NullSink)).unwrap();
+    let mut req = DownloadRequest::new("o/r", "m.bin");
+    req.expected_size = Some(bytes.len() as u64);
+    let out = dl.download(req).await.unwrap();
+    assert_eq!(a.range_starts(), [0, 0]);
+    assert_eq!(b.range_starts(), [0]);
+    assert_eq!(out.sha256, sha256_hex(&bytes));
+    assert_eq!(std::fs::read(out.blob).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn recovery_hash_failure_leaves_the_verified_file_intact() {
+    plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+    let srv = TestServer::start().await;
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let dl = Downloader::new(lib.clone(), cfg(&[&srv.url]), Arc::new(NullSink)).unwrap();
+    srv.put("o/r", "m.bin", b"good".to_vec());
+    let old = dl.download(request("o/r", "m.bin", b"good")).await.unwrap();
+    srv.put("o/r", "m.bin", b"oops".to_vec());
+    let req = request("o/r", "m.bin", b"next");
+    assert!(matches!(dl.download(req.clone()).await, Err(Error::HashMismatch { .. })));
+    assert_eq!(std::fs::read(&old.materialized).unwrap(), b"good");
+    assert_eq!(std::fs::read(&old.blob).unwrap(), b"good");
+    assert_eq!(lib.open_cas().unwrap().index().blobs.len(), 1);
+    srv.put("o/r", "m.bin", b"next".to_vec());
+    let new = dl.download(req).await.unwrap();
+    assert_eq!(std::fs::read(new.materialized).unwrap(), b"next");
+    assert_eq!(std::fs::read(old.blob).unwrap(), b"good");
+}
+
+#[tokio::test]
+async fn recovery_never_splices_two_versions_of_an_unpinned_file() {
+    let srv = TestServer::start().await;
+    let d = tempfile::tempdir().unwrap();
+    let dl = Downloader::new(library(&d), cfg(&[&srv.url]), Arc::new(NullSink)).unwrap();
+    let mut req = DownloadRequest::new("o/r", "m.bin");
+    req.expected_size = Some(8);
+    srv.put("o/r", "m.bin", b"abcdefgh".to_vec());
+    srv.set_mode(|m| m.budget = Some(3));
+    assert!(matches!(dl.download(req.clone()).await, Err(Error::AllEndpointsFailed { .. })));
+    srv.put("o/r", "m.bin", b"12345678".to_vec());
+    srv.set_mode(|m| m.budget = None);
+    let out = dl.download(req).await.unwrap();
+    assert_eq!(std::fs::read(out.blob).unwrap(), b"12345678");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn first_endpoint_unreachable_uses_the_second() {
     let b = TestServer::start().await;

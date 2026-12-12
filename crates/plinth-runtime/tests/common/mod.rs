@@ -24,6 +24,12 @@ pub struct Mode {
     pub throttle: Option<Duration>,
     /// Ignore `Range` and always answer 200 with the whole file.
     pub ignore_range: bool,
+    /// Override just the last byte in Content-Range, leaving the body untouched.
+    pub range_end: Option<usize>,
+    /// Limit each 206 to this many bytes, with matching headers.
+    pub range_limit: Option<usize>,
+    /// Delimit a response by closing the connection.
+    pub omit_length: bool,
 }
 
 #[derive(Default)]
@@ -294,14 +300,19 @@ async fn handle(mut sock: TcpStream, st: Arc<State>) {
             if a >= total {
                 return respond(&mut sock, 416, &[("Content-Range", format!("bytes */{total}"))], b"").await;
             }
-            (206, a, b.min(total - 1))
+            let last = mode.range_limit.map_or(b, |n| b.min(a + n - 1));
+            (206, a, last.min(total - 1))
         }
         _ => (200, 0, total.saturating_sub(1)),
     };
     let body = &file[start..=end];
     let guard = ConnGuard::new(&st, &path);
-    let mut head = format!("HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+    let mut head = format!("HTTP/1.1 {status} X\r\nConnection: close\r\n");
+    if !mode.omit_length {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
     if status == 206 {
+        let end = mode.range_end.unwrap_or(end);
         head.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
     }
     head.push_str("\r\n");
