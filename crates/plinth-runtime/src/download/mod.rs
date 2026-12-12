@@ -19,6 +19,7 @@
 //! * A hash mismatch moves the file to `downloads/quarantine/`. Nothing unverified enters the store.
 
 pub mod remote;
+mod smart;
 pub mod source;
 pub mod state;
 
@@ -79,6 +80,8 @@ pub struct DownloaderConfig {
     /// Which sources a model download may come from, and in which order. The default tries Hugging
     /// Face only.
     pub source_order: SourceOrder,
+    /// Opt-in from an unlocked model plan. Batch only its eligible paths for anonymous identity checks.
+    pub smart_source_files: Vec<String>,
     pub http: HttpConfig,
     pub max_parallel_files: usize,
     /// Parallel range requests per file.
@@ -99,6 +102,7 @@ impl Default for DownloaderConfig {
             endpoints: crate::settings::DEFAULT_ENDPOINTS.iter().map(|s| s.to_string()).collect(),
             modelscope_endpoints: vec![],
             source_order: SourceOrder::default(),
+            smart_source_files: Vec::new(),
             http: HttpConfig::default(),
             max_parallel_files: DEFAULT_PARALLEL_FILES,
             chunk_concurrency: DEFAULT_CHUNK_CONCURRENCY,
@@ -113,6 +117,9 @@ impl Default for DownloaderConfig {
 }
 
 impl DownloaderConfig {
+    /// Minimum outstanding model bytes before comparing mirrors is worthwhile.
+    pub const SMART_SOURCE_MIN_BYTES: u64 = smart::MIN_REMAINING;
+
     /// The (source, base) pairs a model download tries, in order: [`source_order`](Self::source_order)
     /// over the two endpoint lists above. A `ModelScopeFirst`/`ModelScopeOnly` order with no configured
     /// ModelScope base falls back to the official base — the UI said ModelScope would be tried, so it
@@ -418,6 +425,7 @@ struct Inner {
     /// Face authorizer, which allows it only if it happens to be the official Hugging Face origin —
     /// exactly as before.
     auth: SourceAuthorizer,
+    smart: smart::Selector,
     files: Arc<Semaphore>,
     sink: Arc<dyn ProgressSink>,
     /// PLINTH_MAX_NEW_BYTES guard of this library; None = no limit.
@@ -467,7 +475,7 @@ impl Downloader {
         let client = build_client(&cfg.http)?;
         let auth = SourceAuthorizer::new(&cfg.http)?;
         let files = Arc::new(Semaphore::new(cfg.max_parallel_files.max(1)));
-        Ok(Downloader { inner: Arc::new(Inner { library, cfg, client, auth, files, sink, budget }) })
+        Ok(Downloader { inner: Arc::new(Inner { library, cfg, client, auth, files, sink, budget, smart: Default::default() }) })
     }
 
     pub fn library(&self) -> &Library {
@@ -568,6 +576,7 @@ enum RoundEnd {
     /// The disk budget ran out while writing (the error is in Job::budget_err).
     Budget,
     Failed(String),
+    Slow,
 }
 
 #[derive(Clone, Copy)]
@@ -623,6 +632,7 @@ struct Job {
     last_emit: Instant,
     endpoint: Option<String>,
     message: Option<Coded>,
+    smart_reason: Option<Code>,
     /// Disk-budget accounting of this download.
     tally: Option<Tally>,
     /// The first budget overrun reported while writing.
@@ -755,11 +765,7 @@ impl Job {
                 plan.sort_by_key(|s| s.kind != preferred);
             }
         }
-        let endpoints: Vec<String> = plan.iter().map(|s| s.endpoint.clone()).collect();
         let mut failed: Vec<String> = Vec::new();
-        // (source kind, bare base) of every endpoint tried so far, for the outcome and the mismatch note.
-        let kind_of = |i: usize| -> SourceKind { plan.get(i).map(|s| s.kind).unwrap_or(SourceKind::HuggingFace) };
-        let failure_name = |i: usize| -> String { plan.get(i).map(|s| s.failure_name()).unwrap_or_else(|| endpoints[i].clone()) };
 
         // 2. Resume state, or probe the size and start fresh.
         let downloads = lib.downloads_dir();
@@ -788,15 +794,15 @@ impl Job {
                     Some(s) => s,
                     None => {
                         let mut found = None;
-                        for (i, _ep) in endpoints.iter().enumerate() {
-                            let url = source_url(&target, &plan[i], &req)?;
-                            match probe_size(inner.auth.for_kind(kind_of(i)), &inner.client, url).await {
+                        for (i, ep) in plan.iter().enumerate() {
+                            let url = source_url(&target, ep, &req)?;
+                            match probe_size(inner.auth.for_kind(ep.kind), &inner.client, url).await {
                                 Ok(p) => {
                                     found = Some(p.size);
                                     start_idx = i;
                                     break;
                                 }
-                                Err(e) => failed.push(format!("{}: {e}", failure_name(i))),
+                                Err(e) => failed.push(format!("{}: {e}", ep.failure_name())),
                             }
                         }
                         found.ok_or_else(|| Error::AllEndpointsFailed { attempts: failed.clone() })?
@@ -844,6 +850,19 @@ impl Job {
         let hasher = spawn_hasher(file.clone(), size, frontier.clone(), wake.clone());
 
         let done = state.done_total();
+        // CAS, the disk budget and complete partial files all take precedence over sampling.
+        let decision = if matches!(target, Target::Store) && size.saturating_sub(done) >= inner.smart.min_remaining {
+            inner.smart.choose(&inner.cfg, &inner.client, &req, &plan, &mut control).await
+        } else { None };
+        if decision.as_ref().is_some_and(|d| d.swap) {
+            plan.swap(0, 1);
+        }
+        let mut alternate = decision.as_ref().and_then(|d| d.alternate);
+        let endpoints: Vec<String> = plan.iter().map(|s| s.endpoint.clone()).collect();
+        // (source kind, bare base) of every endpoint tried so far, for the outcome and the mismatch note.
+        let kind_of = |i: usize| -> SourceKind { plan.get(i).map(|s| s.kind).unwrap_or(SourceKind::HuggingFace) };
+        let failure_name = |i: usize| -> String { plan.get(i).map(|s| s.failure_name()).unwrap_or_else(|| endpoints[i].clone()) };
+
         let mut job = Job {
             inner: inner.clone(),
             req: req.clone(),
@@ -863,6 +882,7 @@ impl Job {
             last_save: Instant::now(),
             last_emit: Instant::now() - Duration::from_secs(10),
             endpoint: None,
+            smart_reason: decision.map(|d| d.code),
             message: if resumed > 0 { Some(Coded::new(Code::ProgressResumed).with("bytes", resumed)) } else { None },
             tally,
             budget_err: None,
@@ -885,7 +905,16 @@ impl Job {
             job.meter.reset(job.done);
             job.emit(TaskState::Downloading);
             let before = job.done;
-            match job.round(&src).await {
+            match job.round(&src, alternate).await {
+                RoundEnd::Slow => {
+                    // The round has drained its workers. Only the verified peer may take over.
+                    inner.smart.mark_slow(&req, &src);
+                    alternate = None;
+                    idx = 1;
+                    job.message = None;
+                    job.smart_reason = Some(Code::SmartSourceSlow);
+                    continue;
+                }
                 RoundEnd::Complete => break Ok(()),
                 RoundEnd::Cancelled => break Err(Error::Cancelled),
                 RoundEnd::Budget => {
@@ -902,6 +931,8 @@ impl Job {
                     continue;
                 }
                 RoundEnd::Failed(why) => {
+                    alternate = None;
+                    job.smart_reason = None;
                     failed.push(format!("{}: {why}", failure_name(idx)));
                     job.save();
                     no_progress = if job.done > before { 0 } else { no_progress + 1 };
@@ -1062,6 +1093,7 @@ impl Job {
                     job.advance();
                     hasher = spawn_hasher(job.file.clone(), retry_size, job.frontier.clone(), job.wake_hasher.clone());
                     idx = next_idx;
+                    job.smart_reason = None;
                     let mut retry_no_progress = 0usize;
                     let retry_outcome = loop {
                         match job.gate().await {
@@ -1074,7 +1106,8 @@ impl Job {
                         job.meter.reset(job.done);
                         job.emit(TaskState::Downloading);
                         let before = job.done;
-                        match job.round(&src).await {
+                        match job.round(&src, None).await {
+                            RoundEnd::Slow => unreachable!("no comparison on a hash retry"),
                             RoundEnd::Complete => break Ok(()),
                             RoundEnd::Cancelled => break Err(Error::Cancelled),
                             RoundEnd::Budget => {
@@ -1354,7 +1387,7 @@ impl Job {
             rate_bps: rate,
             eta_secs: (rate > 0).then(|| remaining / rate),
             endpoint: self.endpoint.clone(),
-            message: self.message.clone(),
+            message: self.message.clone().or_else(|| self.smart_reason.map(Coded::new)),
         });
         self.last_emit = Instant::now();
     }
@@ -1368,7 +1401,8 @@ impl Job {
         }
     }
 
-    async fn round(&mut self, source: &SourceEndpoint) -> RoundEnd {
+    async fn round(&mut self, source: &SourceEndpoint, alternate: Option<Duration>) -> RoundEnd {
+        let mut slow = alternate.map(|time| smart::Slow::new(self.done, time));
         let url = match source_url(&self.target, source, &self.req) {
             Ok(u) => u,
             Err(e) => return RoundEnd::Failed(e.to_string()),
@@ -1442,7 +1476,13 @@ impl Job {
                     Some(Err(e)) if e.is_cancelled() => {}
                     Some(Err(e)) => { failure = Some(format!("worker crashed: {e}")); set.abort_all(); }
                 },
-                _ = tick.tick() => self.periodic(),
+                _ = tick.tick() => {
+                    self.periodic();
+                    if self.state.size.saturating_sub(self.done) >= self.inner.smart.min_remaining / 4
+                        && slow.as_mut().is_some_and(|s| s.sustained(self.done)) {
+                        break RoundEnd::Slow;
+                    }
+                },
             }
             if failure.is_some() && !set.is_empty() {
                 // Aborted workers finish quickly; keep draining below.

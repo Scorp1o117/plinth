@@ -742,6 +742,9 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                 // The phase the page words (issue #228), from the downloader's own state; the retry note names the endpoint
                 // that failed, the reason and where the bytes resume from — all of it the runtime's words, not a guess here.
                 let (phase, retry) = download_phase(p);
+                let smart_source = p.message.as_ref().filter(|m| matches!(m.code,
+                    Code::SmartSourceFaster | Code::SmartSourceOrder | Code::SmartSourceFallback |
+                    Code::SmartSourceCached | Code::SmartSourceSlow));
                 let eta = if rate > 0 { total.saturating_sub(done) as f64 / rate as f64 } else { 0.0 };
                 let msg = match p.state {
                     TaskState::Verifying => mp(Code::PrepVerifyingFile, &[("file", json!(p.label))]),
@@ -755,10 +758,17 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                 // served the bytes. `None` (an asset URL, a bare mirror) reads as Hugging Face.
                 let cur_ep = p.endpoint.clone().or_else(|| fe.lock().unwrap().clone());
                 let cur_source = cur_ep.as_deref().and_then(|ep| src_settings.source_plan().iter().find(|s| s.endpoint == ep).map(|s| s.kind.as_str().to_string()));
-                ev(&h2, &t2, "download", state, json!({ "phase": phase, "retry": retry, "bytes_done": done, "bytes_total": total, "pct": pct, "rate_bps": rate, "eta_s": eta, "endpoint": cur_ep, "source": cur_source, "switched": switched, "file": p.label, "message": msg }));
+                ev(&h2, &t2, "download", state, json!({ "phase": phase, "retry": retry, "smart_source": smart_source, "bytes_done": done, "bytes_total": total, "pct": pct, "rate_bps": rate, "eta_s": eta, "endpoint": cur_ep, "source": cur_source, "switched": switched, "file": p.label, "message": msg }));
             })
         };
-        let dl = match Downloader::new(lib.clone(), DownloaderConfig::from_settings(&settings), Arc::new(sink)) {
+        let mut cfg = DownloaderConfig::from_settings(&settings);
+        if settings.smart_source && !native_download && plan.json["source_locked"] == json!(false) {
+            cfg.smart_source_files = to_fetch.iter().filter(|(idx, (path, size, sha))| {
+                path.to_ascii_lowercase().ends_with(".gguf") && *size >= DownloaderConfig::SMART_SOURCE_MIN_BYTES
+                    && sha.is_some() && plan.json["downloads"][*idx]["reuse"] == json!(false)
+            }).map(|(_, (path, _, _))| path.clone()).collect();
+        }
+        let dl = match Downloader::new(lib.clone(), cfg, Arc::new(sink)) {
             Ok(d) => d,
             Err(e) => {
                 ev_err(&h, &task, "download", &errors::from_runtime(&e));
