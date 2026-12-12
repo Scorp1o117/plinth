@@ -286,6 +286,11 @@ codes! {
     BudgetExceeded = "budget_exceeded" ["what", "needed", "used", "limit", "remaining", "ledger"] WhatWhy;
     BudgetOverrun = "budget_overrun" ["what", "used", "limit", "ledger"] WhatWhy;
     BudgetLedger = "budget_ledger" ["path", "reason"] WhatWhy;
+    SmartSourceFaster = "smart_source_faster" [] Text;
+    SmartSourceOrder = "smart_source_order" [] Text;
+    SmartSourceFallback = "smart_source_fallback" [] Text;
+    SmartSourceCached = "smart_source_cached" [] Text;
+    SmartSourceSlow = "smart_source_slow" [] Text;
     ProgressResumed = "progress_resumed" ["bytes"] Text;
     ProgressPaused = "progress_paused" [] Text;
     ProgressSwitching = "progress_switching" ["from", "reason", "to"] Text;
@@ -376,6 +381,7 @@ codes! {
     PlanNoComplete = "plan_no_complete" [] Text;
     PlanUnsupported = "plan_unsupported" [] Text;
     PlanExpired = "plan_expired" [] Text;
+    DownloadTargetBusy = "download_target_busy" [] Text;
     PlanEngineChanged = "plan_engine_changed" ["engine"] Text;
     PlanRootGone = "plan_root_gone" ["path"] Text;
     PlanNeedsFiles = "plan_needs_files" ["engine"] Text;

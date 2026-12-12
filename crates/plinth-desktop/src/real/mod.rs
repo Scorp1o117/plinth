@@ -17,6 +17,7 @@ mod hfupd;
 mod hub;
 mod hubmap;
 mod instances;
+mod launch_check;
 mod native_hub;
 mod hw;
 mod migrate;
@@ -32,6 +33,7 @@ mod qeng;
 mod remote;
 mod settings;
 mod state;
+mod download_history;
 mod storage;
 mod updater;
 mod updchannel;
@@ -88,10 +90,12 @@ fn build_app() -> Arc<App> {
         instance: Mutex::new(state::Instance::stopped()),
         switch_gate: tokio::sync::Mutex::new(()),
         launch_spec: Mutex::new(None),
+        pending_restore: Mutex::new(HashMap::new()),
         run_dir: Mutex::new(None),
         logs: Mutex::new(VecDeque::new()),
         plans: Mutex::new(HashMap::new()),
         tasks: Mutex::new(HashMap::new()),
+        history_errors: Mutex::default(),
         runs: Mutex::new(HashMap::new()),
         chat_cancel: Mutex::new(HashSet::new()),
         seq: AtomicU64::new(0),
@@ -199,6 +203,8 @@ pub fn run() {
             cmds::download_pause,
             cmds::download_cancel,
             cmds::task_active,
+            cmds::download_history_clear,
+            cmds::download_retry_plan,
             cmds::engine_list,
             cmds::engine_scan_list,
             cmds::engine_scan_add,
@@ -222,6 +228,7 @@ pub fn run() {
             mtp::mtp_cancel,
             mtp::mtp_not_now,
             cmds::instance_start,
+            engine::last_good::last_good_config,
             cmds::instance_switch,
             cmds::instance_stop,
             cmds::instance_status,

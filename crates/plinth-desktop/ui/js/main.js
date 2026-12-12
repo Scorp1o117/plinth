@@ -1,7 +1,7 @@
 // Shell: routing, top bar, global actions. Screens live in js/screens/*.js.
 import { $, $$, esc, ico, toast, later, openDlg, closeDlg, copyButton, go, bad, autoPlainBadges, applyVars, fmtTps } from './util.js';
 import { slideView, glideRail, reduceMotion, syncSegs } from './motion.js';
-import { S, init, refresh, subscribe, running } from './store.js';
+import { S, liveDownloads, init, refresh, subscribe, running } from './store.js';
 import { inTauri, api } from './api.js';
 import { TERMS } from './glossary.js';
 import * as workspace from './screens/workspace.js';
@@ -131,7 +131,7 @@ function renderStatus() {
 function renderDownloadEntry() {
   const entry = $('#download-entry');
   if (!entry) return;
-  const v = downloadEntryView([S.run]);
+  const v = downloadEntryView(liveDownloads());
   const count = $('#download-count'), meter = $('#download-meter');
   if (count) {
     count.hidden = v.count === 0;
@@ -246,7 +246,7 @@ export const ACTIONS = {
   'choose-file'() { go(S.library.length ? 'models/downloaded' : 'models/find'); },
   'choose-model'() { go('models/find'); },
   'choose-engine'() { go('engines'); },
-  'open-params'() { go('prepare/config'); },
+  'open-params'() { const id = params.currentId(); go(id ? 'models/params/' + encodeURIComponent(id) : 'prepare/config'); },
   'open-workspace'() { go('workspace'); },
 };
 

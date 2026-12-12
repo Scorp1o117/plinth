@@ -180,6 +180,7 @@ pub async fn pick_ple_file(handle: AppHandle) -> Option<String> {
 
 #[derive(Deserialize)]
 pub struct PlanArgs {
+    smart_source_commit: Option<String>,
     #[serde(default)]
     confirm: bool,
     repo: String,
@@ -194,7 +195,7 @@ pub struct PlanArgs {
 
 impl From<PlanArgs> for PlanReq {
     fn from(a: PlanArgs) -> PlanReq {
-        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root, revision: a.revision, source: a.source }
+        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root, revision: a.revision, smart_source_commit: a.smart_source_commit, source: a.source }
     }
 }
 
@@ -264,6 +265,40 @@ pub fn download_cancel(app: A<'_>, req: TaskReq) -> R<()> {
 #[tauri::command]
 pub fn task_active(app: A<'_>) -> Value {
     app.active_runs_json()
+}
+
+#[tauri::command]
+pub fn download_history_clear(app: A<'_>) -> R<()> {
+    if let Some(root) = app.settings().active_library {
+        super::download_history::recent(&app, &root, true).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn download_retry_plan(handle: AppHandle, app: A<'_>, req: TaskReq) -> R<Value> {
+    let expired = || super::errors::err(plinth_core::msg::Code::PlanExpired, &[]);
+    let root = app.settings().active_library.ok_or_else(expired)?;
+    let record = super::download_history::recent(&app, &root, false).map_err(|e| e.to_string())?
+        .into_iter().find(|r| r["id"] == req.task_id && matches!(r["outcome"].as_str(), Some("failed" | "cancelled" | "interrupted")))
+        .ok_or_else(expired)?;
+    let field = |key: &str| record[key].as_str().map(str::to_owned);
+    let input = PlanReq {
+        repo: field("repo").ok_or_else(expired)?, file: field("file"), engine: field("engine"),
+        library_root: Some(root.to_string_lossy().into_owned()), revision: field("revision"),
+        source: field("authority"),
+        // ModelScope already uses the pinned revision as its local key. The separate
+        // network pin is only needed for an automatic HF download stored under main.
+        smart_source_commit: if record["revision"].is_null() { field("smart_source_commit") } else { None },
+    };
+    let result = prepare::plan(app.inner(), &handle, input).await?;
+    let mut plans = app.plans.lock().unwrap();
+    let plan = plans.get_mut(result["id"].as_str().ok_or_else(expired)?).ok_or_else(expired)?;
+    if plan.library_root != root || record["manifest"] != super::download_history::manifest(plan) {
+        return Err(expired());
+    }
+    plan.json["download_id"] = record["id"].clone();
+    Ok(plan.json.clone())
 }
 
 #[tauri::command]

@@ -96,7 +96,7 @@ impl Big {
             "required": self.required(),
             "download_bytes": self.download_bytes,
             "write_bytes": self.write_bytes,
-            "new_bytes": self.download_bytes + self.write_bytes,
+            "new_bytes": self.download_bytes.saturating_add(self.write_bytes),
             "target_disk": disk_label(&self.target),
             "target_path": self.target.to_string_lossy(),
             "ledger": ledger_label(&self.ledger_root),

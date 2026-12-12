@@ -19,6 +19,7 @@
 //! * A hash mismatch moves the file to `downloads/quarantine/`. Nothing unverified enters the store.
 
 pub mod remote;
+mod smart;
 pub mod source;
 pub mod state;
 
@@ -79,6 +80,10 @@ pub struct DownloaderConfig {
     /// Which sources a model download may come from, and in which order. The default tries Hugging
     /// Face only.
     pub source_order: SourceOrder,
+    /// Opt-in from an unlocked model plan. Batch only its eligible paths for anonymous identity checks.
+    pub smart_source_files: Vec<String>,
+    /// Set by an automatic plan, including same-registry mirrors. The authority's commit is independent of the peer's.
+    pub smart_authority: Option<(SourceEndpoint, String)>,
     pub http: HttpConfig,
     pub max_parallel_files: usize,
     /// Parallel range requests per file.
@@ -99,6 +104,8 @@ impl Default for DownloaderConfig {
             endpoints: crate::settings::DEFAULT_ENDPOINTS.iter().map(|s| s.to_string()).collect(),
             modelscope_endpoints: vec![],
             source_order: SourceOrder::default(),
+            smart_source_files: Vec::new(),
+            smart_authority: None,
             http: HttpConfig::default(),
             max_parallel_files: DEFAULT_PARALLEL_FILES,
             chunk_concurrency: DEFAULT_CHUNK_CONCURRENCY,
@@ -113,6 +120,9 @@ impl Default for DownloaderConfig {
 }
 
 impl DownloaderConfig {
+    /// Minimum outstanding model bytes before comparing mirrors is worthwhile.
+    pub const SMART_SOURCE_MIN_BYTES: u64 = smart::MIN_REMAINING;
+
     /// The (source, base) pairs a model download tries, in order: [`source_order`](Self::source_order)
     /// over the two endpoint lists above. A `ModelScopeFirst`/`ModelScopeOnly` order with no configured
     /// ModelScope base falls back to the official base — the UI said ModelScope would be tried, so it
@@ -350,6 +360,7 @@ enum Control {
     Run,
     Pause,
     Cancel,
+    CancelKeep,
 }
 
 /// Pause, resume or cancel a running download, or wait for it.
@@ -390,6 +401,12 @@ impl DownloadHandle {
         self.control.send_replace(Control::Cancel);
     }
 
+    /// End this attempt and keep resumable ranges for the model manager.
+    /// Unpinned transfers still discard the partial to avoid mixing revisions.
+    pub fn cancel_keep_partial(&self) {
+        self.control.send_replace(Control::CancelKeep);
+    }
+
     /// Stop at once without any cleanup or state save, as if the process had crashed. The
     /// `.part` file and the last saved `.part.json` stay; a later `start` resumes from them.
     pub fn abort(&self) {
@@ -418,6 +435,7 @@ struct Inner {
     /// Face authorizer, which allows it only if it happens to be the official Hugging Face origin —
     /// exactly as before.
     auth: SourceAuthorizer,
+    smart: smart::Selector,
     files: Arc<Semaphore>,
     sink: Arc<dyn ProgressSink>,
     /// PLINTH_MAX_NEW_BYTES guard of this library; None = no limit.
@@ -467,7 +485,7 @@ impl Downloader {
         let client = build_client(&cfg.http)?;
         let auth = SourceAuthorizer::new(&cfg.http)?;
         let files = Arc::new(Semaphore::new(cfg.max_parallel_files.max(1)));
-        Ok(Downloader { inner: Arc::new(Inner { library, cfg, client, auth, files, sink, budget }) })
+        Ok(Downloader { inner: Arc::new(Inner { library, cfg, client, auth, files, sink, budget, smart: Default::default() }) })
     }
 
     pub fn library(&self) -> &Library {
@@ -568,6 +586,7 @@ enum RoundEnd {
     /// The disk budget ran out while writing (the error is in Job::budget_err).
     Budget,
     Failed(String),
+    Slow,
 }
 
 #[derive(Clone, Copy)]
@@ -623,6 +642,7 @@ struct Job {
     last_emit: Instant,
     endpoint: Option<String>,
     message: Option<Coded>,
+    smart_reason: Option<Code>,
     /// Disk-budget accounting of this download.
     tally: Option<Tally>,
     /// The first budget overrun reported while writing.
@@ -755,11 +775,7 @@ impl Job {
                 plan.sort_by_key(|s| s.kind != preferred);
             }
         }
-        let endpoints: Vec<String> = plan.iter().map(|s| s.endpoint.clone()).collect();
         let mut failed: Vec<String> = Vec::new();
-        // (source kind, bare base) of every endpoint tried so far, for the outcome and the mismatch note.
-        let kind_of = |i: usize| -> SourceKind { plan.get(i).map(|s| s.kind).unwrap_or(SourceKind::HuggingFace) };
-        let failure_name = |i: usize| -> String { plan.get(i).map(|s| s.failure_name()).unwrap_or_else(|| endpoints[i].clone()) };
 
         // 2. Resume state, or probe the size and start fresh.
         let downloads = lib.downloads_dir();
@@ -788,15 +804,15 @@ impl Job {
                     Some(s) => s,
                     None => {
                         let mut found = None;
-                        for (i, _ep) in endpoints.iter().enumerate() {
-                            let url = source_url(&target, &plan[i], &req)?;
-                            match probe_size(inner.auth.for_kind(kind_of(i)), &inner.client, url).await {
+                        for (i, ep) in plan.iter().enumerate() {
+                            let url = source_url(&target, ep, &req)?;
+                            match probe_size(inner.auth.for_kind(ep.kind), &inner.client, url).await {
                                 Ok(p) => {
                                     found = Some(p.size);
                                     start_idx = i;
                                     break;
                                 }
-                                Err(e) => failed.push(format!("{}: {e}", failure_name(i))),
+                                Err(e) => failed.push(format!("{}: {e}", ep.failure_name())),
                             }
                         }
                         found.ok_or_else(|| Error::AllEndpointsFailed { attempts: failed.clone() })?
@@ -844,6 +860,45 @@ impl Job {
         let hasher = spawn_hasher(file.clone(), size, frontier.clone(), wake.clone());
 
         let done = state.done_total();
+        // CAS, the disk budget and complete partial files all take precedence over sampling.
+        let decision = if matches!(target, Target::Store) && size.saturating_sub(done) >= inner.smart.min_remaining {
+            inner.smart.choose(&inner.cfg, &inner.client, &req, &plan, &mut control).await
+        } else { None };
+        let mut pins = Vec::new();
+        if let Some((authority, commit)) = &inner.cfg.smart_authority {
+            if matches!(target, Target::Store) {
+                // An unverified peer cannot receive a partial file, even after an ordinary failure.
+                if let Some((pair, revisions)) = decision.as_ref().and_then(|d| d.cross.clone()) {
+                    // Probe only two bases, but keep configured mirrors as pinned failovers.
+                    plan.retain(|ep| !pair.contains(ep));
+                    plan.splice(0..0, pair.iter().cloned());
+                    start_idx = 0;
+                    pins.extend(pair.into_iter().zip(revisions).map(|(ep, pin)| (ep.kind, pin)));
+                } else {
+                    let locked = req.preferred_source.unwrap_or(authority.kind);
+                    plan.retain(|ep| ep.kind == locked);
+                    start_idx = 0;
+                    if plan.is_empty() { return Err(Error::InvalidRequest("missing model authority".into())); }
+                    if locked == authority.kind { pins.push((authority.kind, commit.clone())); }
+                }
+            }
+        }
+        let transfer = |ep: &SourceEndpoint| {
+            let mut request = req.clone();
+            if let Some((_, pin)) = pins.iter().find(|(kind, _)| *kind == ep.kind) {
+                request.revision = pin.clone();
+            }
+            request
+        };
+        if decision.as_ref().is_some_and(|d| d.swap) {
+            plan.swap(0, 1);
+        }
+        let mut alternate = decision.as_ref().and_then(|d| d.alternate);
+        let endpoints: Vec<String> = plan.iter().map(|s| s.endpoint.clone()).collect();
+        // (source kind, bare base) of every endpoint tried so far, for the outcome and the mismatch note.
+        let kind_of = |i: usize| -> SourceKind { plan.get(i).map(|s| s.kind).unwrap_or(SourceKind::HuggingFace) };
+        let failure_name = |i: usize| -> String { plan.get(i).map(|s| s.failure_name()).unwrap_or_else(|| endpoints[i].clone()) };
+
         let mut job = Job {
             inner: inner.clone(),
             req: req.clone(),
@@ -863,6 +918,7 @@ impl Job {
             last_save: Instant::now(),
             last_emit: Instant::now() - Duration::from_secs(10),
             endpoint: None,
+            smart_reason: decision.map(|d| d.code),
             message: if resumed > 0 { Some(Coded::new(Code::ProgressResumed).with("bytes", resumed)) } else { None },
             tally,
             budget_err: None,
@@ -885,7 +941,16 @@ impl Job {
             job.meter.reset(job.done);
             job.emit(TaskState::Downloading);
             let before = job.done;
-            match job.round(&src).await {
+            match job.round(&src, &transfer(&src), alternate).await {
+                RoundEnd::Slow => {
+                    // The round has drained its workers. Only the verified peer may take over.
+                    inner.smart.mark_slow(&req, &src);
+                    alternate = None;
+                    idx = 1;
+                    job.message = None;
+                    job.smart_reason = Some(Code::SmartSourceSlow);
+                    continue;
+                }
                 RoundEnd::Complete => break Ok(()),
                 RoundEnd::Cancelled => break Err(Error::Cancelled),
                 RoundEnd::Budget => {
@@ -902,6 +967,8 @@ impl Job {
                     continue;
                 }
                 RoundEnd::Failed(why) => {
+                    alternate = None;
+                    job.smart_reason = None;
                     failed.push(format!("{}: {why}", failure_name(idx)));
                     job.save();
                     no_progress = if job.done > before { 0 } else { no_progress + 1 };
@@ -918,6 +985,10 @@ impl Job {
         match outcome {
             Err(Error::Cancelled) => {
                 hasher.abort();
+                if *job.control.borrow() == Control::CancelKeep && req.can_resume() && !budget_abort {
+                    job.save();
+                    return Err(Error::Cancelled);
+                }
                 let (p, s) = (job.part.clone(), job.state_path.clone());
                 let tally = job.tally.take();
                 drop(job);
@@ -1024,7 +1095,7 @@ impl Job {
                     // announces the total), never assumed: with a pinned size it must match the
                     // plan's, or the retry refuses instead of forcing a different file.
                     let retry_ep = plan[next_idx].clone();
-                    let url = source_url(&target, &retry_ep, &req)?;
+                    let url = source_url(&target, &retry_ep, &transfer(&retry_ep))?;
                     let probe = probe_size(inner.auth.for_kind(retry_ep.kind), &inner.client, url).await
                         .map_err(|e| Error::AllEndpointsFailed { attempts: vec![format!("{}: {e}", retry_ep.failure_name())] })?;
                     if let Some(want_size) = req.expected_size {
@@ -1062,6 +1133,7 @@ impl Job {
                     job.advance();
                     hasher = spawn_hasher(job.file.clone(), retry_size, job.frontier.clone(), job.wake_hasher.clone());
                     idx = next_idx;
+                    job.smart_reason = None;
                     let mut retry_no_progress = 0usize;
                     let retry_outcome = loop {
                         match job.gate().await {
@@ -1074,7 +1146,8 @@ impl Job {
                         job.meter.reset(job.done);
                         job.emit(TaskState::Downloading);
                         let before = job.done;
-                        match job.round(&src).await {
+                        match job.round(&src, &transfer(&src), None).await {
+                            RoundEnd::Slow => unreachable!("no comparison on a hash retry"),
                             RoundEnd::Complete => break Ok(()),
                             RoundEnd::Cancelled => break Err(Error::Cancelled),
                             RoundEnd::Budget => {
@@ -1109,6 +1182,10 @@ impl Job {
                         Ok(()) => continue 'verify,
                         Err(Error::Cancelled) => {
                             hasher.abort();
+                            if *job.control.borrow() == Control::CancelKeep && req.can_resume() && !budget_abort {
+                                job.save();
+                                return Err(Error::Cancelled);
+                            }
                             let (p, s) = (job.part.clone(), job.state_path.clone());
                             let tally = job.tally.take();
                             drop(job);
@@ -1268,7 +1345,7 @@ impl Job {
         loop {
             let c = *self.control.borrow_and_update();
             match c {
-                Control::Cancel => return Gate::Cancelled,
+                Control::Cancel | Control::CancelKeep => return Gate::Cancelled,
                 Control::Run => {
                     if self.permit.is_none() {
                         self.emit(TaskState::Queued);
@@ -1354,7 +1431,7 @@ impl Job {
             rate_bps: rate,
             eta_secs: (rate > 0).then(|| remaining / rate),
             endpoint: self.endpoint.clone(),
-            message: self.message.clone(),
+            message: self.message.clone().or_else(|| self.smart_reason.map(Coded::new)),
         });
         self.last_emit = Instant::now();
     }
@@ -1368,8 +1445,9 @@ impl Job {
         }
     }
 
-    async fn round(&mut self, source: &SourceEndpoint) -> RoundEnd {
-        let url = match source_url(&self.target, source, &self.req) {
+    async fn round(&mut self, source: &SourceEndpoint, transfer: &DownloadRequest, alternate: Option<Duration>) -> RoundEnd {
+        let mut slow = alternate.map(|time| smart::Slow::new(self.done, time));
+        let url = match source_url(&self.target, source, transfer) {
             Ok(u) => u,
             Err(e) => return RoundEnd::Failed(e.to_string()),
         };
@@ -1425,7 +1503,7 @@ impl Job {
                     match c {
                         Control::Run => {}
                         Control::Pause => { set.abort_all(); break RoundEnd::Paused; }
-                        Control::Cancel => { set.abort_all(); break RoundEnd::Cancelled; }
+                        Control::Cancel | Control::CancelKeep => { set.abort_all(); break RoundEnd::Cancelled; }
                     }
                 }
                 msg = rx.recv(), if rx_open => match msg {
@@ -1442,7 +1520,13 @@ impl Job {
                     Some(Err(e)) if e.is_cancelled() => {}
                     Some(Err(e)) => { failure = Some(format!("worker crashed: {e}")); set.abort_all(); }
                 },
-                _ = tick.tick() => self.periodic(),
+                _ = tick.tick() => {
+                    self.periodic();
+                    if self.state.size.saturating_sub(self.done) >= self.inner.smart.min_remaining / 4
+                        && slow.as_mut().is_some_and(|s| s.sustained(self.done)) {
+                        break RoundEnd::Slow;
+                    }
+                },
             }
             if failure.is_some() && !set.is_empty() {
                 // Aborted workers finish quickly; keep draining below.
@@ -1466,7 +1550,7 @@ impl Job {
 
 async fn acquire(sem: &Arc<Semaphore>, control: &mut watch::Receiver<Control>) -> Option<OwnedSemaphorePermit> {
     loop {
-        if *control.borrow_and_update() == Control::Cancel {
+        if matches!(*control.borrow_and_update(), Control::Cancel | Control::CancelKeep) {
             return None;
         }
         tokio::select! {

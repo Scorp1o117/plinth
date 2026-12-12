@@ -1,22 +1,20 @@
-// Downloads (0.1.9, issue #235 v1): the page behind the persistent top-bar entry.
-//
-// It is a model download manager, not a task centre: the rows are model files (and the parts that arrive with them),
-// one row per task, and every action belongs to its own row. `进行中` is the live view of the run the backend still has
-// (`task_active` -> S.run); `最近记录` is the small registry of ended runs (js/downloadreg.js), because the backend
-// forgets a task the moment it ends. v1 deliberately leaves out a global queue and priority, engine installs, app
-// updates, MTP upgrades and library moves (see docs/ui-018-implementation-breakdown.md §7.3).
-import { $, esc, ico, toast, go, later, fmtEta, fmtTime, openDlg, confirmDialog, applyVars, hint, errorBlock, ENGINE_NAME } from '../util.js';
-import { S, setCurrent } from '../store.js';
+// task_active owns live attempts and per-library history. Older windows kept a small local list.
+import { partialsBlock } from './prepare.js';
+import { spaceRows } from '../prepare-space.js';
+import { confirmBig, $, esc, ico, toast, go, later, fmtEta, fmtTime, openDlg, confirmDialog, applyVars, hint, errorBlock, ENGINE_NAME } from '../util.js';
+import { S, setCurrent, liveDownloads, syncDownloads } from '../store.js';
 import { api } from '../api.js';
 import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
-import { runActive } from '../downloadbadge.js';
-import { clearRecords, loadRecords, RECENT_MAX } from '../downloadreg.js';
-import { t, th, ta, raw } from '../i18n.js';
+import { duplicateOf } from '../downloadreg.js';
+import { launchNotice } from '../launchcheck.js';
+import { clearRecords, loadRecords, saveRecords, upgradeRecords, RECENT_MAX } from '../downloadreg.js';
+import { sameLibrary } from '../libroot.js';
+import { t, th, ta, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=downloads]');
 
 /** What the page knows besides the state: the duplicate note of a repeated download, and the row to point at. */
-const D = { dup: null, highlight: null };
+const D = { limit: 20, dup: null, highlight: null };
 
 /** The ended task whose row the page must point at, and the sentence that says why (`prepare` calls this when the same
  *  file is asked for twice: no second task is created, the existing row is shown instead — the rule of #235). */
@@ -53,6 +51,7 @@ const PHASE_BADGE = { preparing: 'mist', queued: 'mist', connecting: 'sand', eng
 const PHASE_CLASS = { preparing: 'is-verifying', queued: 'is-paused', connecting: 'is-downloading', engine: 'is-downloading', downloading: 'is-downloading', verifying: 'is-verifying', importing: 'is-verifying', retrying: 'is-downloading', paused: 'is-paused' };
 
 const OUTCOME = {
+  interrupted: { badge: 'mist', key: 'downloads.interrupted', tone: 'is-cancelled', icon: 'stop' },
   done: { badge: 'sage', key: 'downloads.outcome_done', tone: 'is-complete', icon: 'success' },
   failed: { badge: 'rose', key: 'downloads.outcome_failed', tone: 'is-failed', icon: 'error' },
   cancelled: { badge: 'mist', key: 'downloads.outcome_cancelled', tone: 'is-cancelled', icon: 'stop' },
@@ -80,7 +79,7 @@ function barHtml(pct, label) {
 function activeRow(run) {
   const dl = run.steps?.download || {};
   const v = transferView(dl);
-  const phase = phaseOf(run);
+  const phase = phaseOf(run) === 'done' && !run.finished ? 'preparing' : phaseOf(run);
   const name = (run.plan?.name || String(run.plan?.repo || '').split('/').pop() || dl.file || t('downloads.this_download'));
   const source = dl.endpoint ? esc(dl.endpoint) : esc(dl.source === 'modelscope' ? t('prepare.source_modelscope') : t('prepare.source_huggingface'));
   const speed = v.speed.state === 'ok' ? fmtBps(v.speed.bps) : v.speed.state === 'stalled' ? t('downloads.speed_stalled') : v.speed.state === 'calculating' ? t('downloads.speed_calculating') : '—';
@@ -92,7 +91,7 @@ function activeRow(run) {
       <span class="thumb th-${PHASE_BADGE[phase] || 'mist'}">${ico(PHASE_BADGE[phase] === 'lavender' ? 'verify' : paused ? 'pause' : verifying ? 'cache' : 'download')}</span>
       <div class="download-copy">
         <div class="download-titleline"><strong>${esc(name)}</strong><span class="badge ${PHASE_BADGE[phase] || 'mist'} plain">${phaseText(phase)}</span>${run.mode ? `<span class="badge mist plain">${esc(modeText(run.mode))}</span>` : ''}</div>
-        <span class="download-file mono">${esc(dl.file || (run.plan?.file || '') || '')}</span>
+        <span class="download-file mono">${esc([run.plan?.quant, dl.file || run.plan?.file].filter(Boolean).join(' · '))}</span>
         <span class="t-meta">${th('downloads.active_meta', { source: raw(source) })}${dl.source ? ` · ${esc(t(dl.source === 'modelscope' ? 'prepare.source_modelscope' : 'prepare.source_huggingface'))}` : ''}</span>
       </div>
       <div class="download-percent"><strong>${v.percent == null ? '—' : `${v.percent}%`}</strong><span>${esc(amountText(v.done, v.total, v.percent))}</span></div>
@@ -105,12 +104,13 @@ function activeRow(run) {
         <span><b>${esc(phaseText(phase))}</b><small>${t('downloads.metric_stage')}</small></span>
       </div>
     </div>
+    ${dl.smart_source ? `<div class="download-note-line">${ico('info')}<span>${dl.smart_cross ? `${t('smart_source.cross')} · ` : ''}${esc(msgText(dl.smart_source))}</span></div>` : ''}
     ${verifying ? `<div class="download-note-line">${ico('info')}<span>${t('downloads.verifying_note')}</span></div>` : ''}
     <footer class="download-actions">
       <div class="row-action-buttons" role="group" aria-label="${ta('downloads.row_actions', { name })}">
         ${paused ? `<button class="btn btn-primary sm" data-action="dl-resume" data-task="${esc(run.task_id)}">${ico('resume', true)}${t('downloads.resume')}</button>`
     : `<button class="btn btn-pebble sm" data-action="dl-pause" data-task="${esc(run.task_id)}">${ico('pause', true)}${t('downloads.pause')}</button>`}
-        <button class="btn btn-outline sm" data-action="dl-cancel" data-task="${esc(run.task_id)}">${t('downloads.cancel')}</button>
+        <button class="btn btn-outline sm" data-action="dl-cancel" data-task="${esc(run.task_id)}">${t('prepare.cancel_keep_whats_downloaded')}</button>
         <button class="btn btn-ghost sm" data-action="dl-details" data-task="${esc(run.task_id)}">${t('downloads.details')}</button>
       </div>
     </footer>
@@ -133,12 +133,18 @@ function recentRow(rec) {
   const bytes = amountText(rec.bytes_done, rec.bytes_total, pct);
   const kept = verification ? t('downloads.detail_bytes') : rec.outcome === 'done' || startup ? t('downloads.metric_imported') : t('downloads.metric_partial_saved');
   const when = rec.ended_ms ? fmtTime(rec.ended_ms) : '';
+  // A finished transfer offers the one next step that is real: its model when the library on screen can be shown to
+  // hold that version, else the folder to look in — never a button that only reports a failure. While the library is
+  // still being read nothing is known yet, so the row says nothing rather than something untrue.
+  const openable = rec.outcome === 'done' || startup;
+  const verdict = openable ? historyVerdict(rec) : null;
+  const blocked = openable && !verdict.model && !S.libraryIndexing;
   return `<article class="download-row ${o.tone}" id="download-${esc(rec.id)}" data-record-id="${esc(rec.id)}">
     <div class="download-row-main">
       <span class="thumb th-${o.badge === 'rose' ? 'sand' : o.badge}">${ico(o.icon)}</span>
       <div class="download-copy">
         <div class="download-titleline"><strong>${esc(name)}</strong><span class="badge ${o.badge} plain">${verification ? t('downloads.verify_failed') : t(o.key)}</span>${startup ? `<span class="badge sage plain">${t('downloads.outcome_download_finished')}</span>` : ''}</div>
-        <span class="download-file mono">${esc(rec.file || '')}</span>
+        <span class="download-file mono">${esc([rec.quant, rec.file].filter(Boolean).join(' · '))}</span>
         <span class="t-meta">${th('downloads.recent_meta', { mode: raw(esc(modeText(rec.mode))), time: raw(esc(when)) })}</span>
       </div>
       <div class="download-percent"><strong>${pct == null ? '—' : `${Math.round(pct * 100)}%`}</strong><span>${esc(bytes)}</span></div>
@@ -151,31 +157,43 @@ function recentRow(rec) {
         <span><b>${esc(startup ? t(o.key) : rec.phase ? phaseText(rec.phase) : t(o.key))}</b><small>${t('downloads.metric_last_stage')}</small></span>
       </div>
     </div>
-    ${failed ? `<div class="download-reason${startup ? ' startup' : ''}">${ico('warning')}<span><strong>${next}</strong></span></div>` : ''}
+    ${startup && rec.error?.step === 'launch' ? launchNotice(rec.error, { downloaded: true, button: false })
+    : failed ? `<div class="download-reason${startup ? ' startup' : ''}">${ico('warning')}<span><strong>${next}</strong> ${esc(rec.error?.code || '')}</span></div>` : ''}
     ${rec.outcome === 'cancelled' ? `<div class="download-note-line">${ico('info')}<span>${t('downloads.cancelled_note')}</span></div>` : ''}
+    ${blocked ? `<div class="download-note-line">${ico('info')}<span>${t(verdict.reason)}</span></div>` : ''}
     <footer class="download-actions">
       <div class="row-action-buttons" role="group" aria-label="${ta('downloads.row_actions', { name })}">
         ${failed && !startup ? `<button class="btn btn-primary sm" data-action="dl-retry" data-record="${esc(rec.id)}">${ico('restart', true)}${t('downloads.retry')}</button>`
-    : rec.outcome === 'cancelled' ? `<button class="btn btn-primary sm" data-action="dl-retry" data-record="${esc(rec.id)}">${ico('resume', true)}${t('downloads.resume_download')}</button>` : ''}
-        ${rec.outcome === 'done' || rec.outcome === 'startup_failed' ? `<button class="btn ${startup ? 'btn-primary' : 'btn-outline'} sm" data-action="dl-open-model" data-record="${esc(rec.id)}">${ico('assets', true)}${t('downloads.open_model')}</button>` : ''}
+     : ['cancelled', 'interrupted'].includes(rec.outcome) ? `<button class="btn btn-primary sm" data-action="dl-retry" data-record="${esc(rec.id)}">${ico('resume', true)}${t('downloads.resume_download')}</button>` : ''}
+        ${openable && verdict.model ? `<button class="btn ${startup ? 'btn-primary' : 'btn-outline'} sm" data-action="dl-open-model" data-record="${esc(rec.id)}">${ico('assets', true)}${t('downloads.open_model')}</button>` : ''}
+        ${blocked ? `<button class="btn ${startup ? 'btn-primary' : 'btn-outline'} sm" data-action="dl-locate" data-record="${esc(rec.id)}">${ico('folder', true)}${t('downloads.locate_in_folder')}</button>` : ''}
         <button class="btn btn-ghost sm" data-action="dl-details" data-record="${esc(rec.id)}">${t('downloads.details')}</button>
       </div>
     </footer>
   </article>`;
 }
 
+function records() {
+  // The records of a build without per-library history name no library. The backend's own history of the library on
+  // screen vouches for some of them (same task id): those are stamped with the library the backend resolved and
+  // written back, so they open like any row of that library. Nothing else is touched and nothing is dropped.
+  const kept = loadRecords();
+  const { list, changed } = upgradeRecords(kept, { history: S.history, root: S.historyRootResolved, error: S.historyError });
+  if (changed) saveRecords(list);
+  const legacy = list.filter(r => !r.ended_ms || Date.now() - r.ended_ms <= 30 * 86400000);
+  return [...(S.history || []), ...legacy].sort((a,b) => b.ended_ms - a.ended_ms).slice(0, RECENT_MAX);
+}
+
 export function render() {
-  const run = S.run;
-  const active = run && runActive(run) ? run : null;
-  const recent = loadRecords();
-  const view = active ? transferView(active.steps?.download) : null;
-  const phase = active ? phaseOf(active) : '';
-  // The head counts what the page holds right now: only the states that are on screen get a badge.
+  const active = liveDownloads();
+  const all = records();
+  const recent = all.slice(0, D.limit);
   const count = { downloading: 0, paused: 0, verifying: 0 };
-  if (active) {
-    if (phase === 'paused') count.paused = 1;
-    else if (phase === 'verifying' || phase === 'importing') count.verifying = 1;
-    else count.downloading = 1;
+  for (const run of active) {
+    const phase = phaseOf(run);
+    if (phase === 'paused') count.paused++;
+    else if (phase === 'verifying' || phase === 'importing') count.verifying++;
+    else count.downloading++;
   }
   const dup = D.dup;
   el().innerHTML = `
@@ -185,6 +203,7 @@ export function render() {
       ${count.downloading ? `<span class="badge sand plain">${th('downloads.count_downloading', { n: raw(count.downloading) })}</span>` : ''}
       ${count.paused ? `<span class="badge mist plain">${th('downloads.count_paused', { n: raw(count.paused) })}</span>` : ''}
       ${count.verifying ? `<span class="badge lavender plain">${th('downloads.count_verifying', { n: raw(count.verifying) })}</span>` : ''}</div>
+      ${S.historyError ? `<p role="alert">${t('downloads.history_error')}</p>` : ''}
       <p class="t-meta">${t('downloads.intro')}${hint('mirror', '?')}</p>
     </div>
   </div>
@@ -195,11 +214,12 @@ export function render() {
   <section class="download-section" aria-labelledby="h-download-active">
     <div class="download-section-head">
       <div><h2 class="t-section" id="h-download-active">${t('downloads.active')}</h2><p class="t-meta">${t('downloads.active_hint')}</p></div>
-      ${active ? `<span class="badge mist plain">${th('downloads.count_active', { n: raw(1) })}</span>` : ''}
+      ${active.length ? `<span class="badge mist plain">${th('downloads.count_active', { n: raw(active.length) })}</span>` : ''}
     </div>
-    ${active ? `<div class="download-list">${activeRow(active)}</div>`
+    ${active.length ? `<div class="download-list">${active.map(activeRow).join('')}</div>`
     : `<div class="empty"><p class="t-item">${t('downloads.no_active')}</p><p class="t-meta">${t('downloads.no_active_hint')}</p><div class="chips"><button class="btn btn-primary sm" data-action="goto" data-to="prepare">${ico('start', true)}${t('common.prepare_and_start')}</button><button class="btn btn-outline sm" data-action="goto" data-to="models/downloaded">${ico('assets', true)}${t('downloads.open_models_page')}</button></div></div>`}
   </section>
+  ${partialsBlock()}
   <section class="download-section" aria-labelledby="h-download-recent">
     <div class="download-section-head">
       <div><h2 class="t-section" id="h-download-recent">${t('downloads.recent')}</h2><p class="t-meta">${t('downloads.recent_hint')}</p></div>
@@ -207,6 +227,7 @@ export function render() {
     </div>
     ${recent.length ? `<div class="download-list recent">${recent.map(recentRow).join('')}</div>`
     : `<div class="empty"><p class="t-item">${t('downloads.no_recent')}</p><p class="t-meta">${t('downloads.no_recent_hint', { max: RECENT_MAX })}</p></div>`}
+    ${all.length > recent.length ? `<button class="btn btn-outline" data-action="dl-more">${t('downloads.more')}</button>` : ''}
   </section>`;
   applyVars(el());
   // A row the page was asked to point at (a repeated download) is marked once, on the draw that shows it.
@@ -218,14 +239,17 @@ export function render() {
 }
 
 export function update(what) {
-  if (what === 'run' || what === 'refresh' || what === 'library') render();
+  if (what === 'run' || what === 'refresh' || what === 'library' || what === 'partials') render();
 }
 
 /** The row the person acted on: a live task by its id, or an ended record out of the registry. */
 function taskOf(btn) {
   const id = btn.dataset.task;
-  if (id) return S.run && S.run.task_id === id ? { kind: 'run', run: S.run } : null;
-  const rec = loadRecords().find((r) => r.id === btn.dataset.record);
+  if (id) {
+    const run = liveDownloads().find(r => r.task_id === id);
+    return run ? { kind: 'run', run } : null;
+  }
+  const rec = records().find((r) => r.id === btn.dataset.record);
   return rec ? { kind: 'record', rec } : null;
 }
 
@@ -239,20 +263,21 @@ function detailHtml(row) {
   const o = outcome ? OUTCOME[outcome] : null;
   const rows = [
     ['downloads.detail_id', live ? String(x.task_id) : String(x.id)],
+    ...(Array.isArray(x.attempts) ? x.attempts.filter(a => a && typeof a === 'object') : []).map(a => ['downloads.attempt', [fmtTime(a.started_ms), t(OUTCOME[a.outcome]?.key || 'downloads.interrupted'), a.code].filter(Boolean).join(' · ')]),
     ['downloads.detail_model', plan.repo || x.repo || ''],
     ['downloads.detail_file', live ? (dl.file || plan.file || '') : x.file || ''],
     ['downloads.detail_engine', live ? ENGINE_NAME[plan.engine] || plan.engine || '' : ENGINE_NAME[x.engine] || x.engine || ''],
     ['downloads.detail_mode', modeText(live ? x.mode : x.mode)],
     ['downloads.detail_state', live ? phaseText(phaseOf(x)) : `${t(x.outcome === 'failed' && verificationFailed(x.phase, x.error) ? 'downloads.verify_failed' : o?.key || 'downloads.outcome_failed')}${x.phase ? ` · ${phaseText(x.phase === 'starting' ? 'connecting' : x.phase)}` : ''}`],
     ['downloads.detail_bytes', amountText(live ? dl.bytes_done : x.bytes_done, live ? dl.bytes_total : x.bytes_total, live ? dl.pct : x.pct)],
-    ['downloads.detail_source', (live ? dl.endpoint : x.endpoint) || (live ? dl.source : x.source) || ''],
+    ['downloads.detail_source', (live ? dl.endpoint : x.endpoint) || (live ? dl.source : x.authority || x.source) || ''],
     ['downloads.detail_time', live ? (Number(x.started) ? fmtTime(x.started) : '') : (x.started_ms ? `${fmtTime(x.started_ms)} → ${fmtTime(x.ended_ms)}` : fmtTime(x.ended_ms))],
   ].filter(([, v]) => v !== '' && v != null);
   const error = live ? x.error : x.error;
   return `<div class="in">
     <header class="dm-head"><div class="grow"><h2 class="t-section" id="dd-t">${t('downloads.detail_title')}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-download" aria-label="${ta('common.close')}">${ico('close')}</button></header>
     <div class="kv">${rows.map(([k, v]) => `<div><span class="kv-k">${t(k)}</span><span class="kv-v mono">${esc(v)}</span></div>`).join('')}</div>
-    ${error ? errorBlock(error, {}) : ''}
+    ${error?.step === 'launch' ? launchNotice(error, { downloaded: true, button: false }) : error ? errorBlock(error, {}) : ''}
     <p class="t-meta">${t('downloads.detail_note')}</p>
     <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-download">${t('common.close')}</button></div>
   </div>`;
@@ -269,19 +294,78 @@ function drawDetails(row) {
 /** Selects the model of a row for the prepare page, so a retry continues the same plan (and the partial file it left). */
 async function selectRowModel(x) {
   if (!x?.repo || !x?.file) return false;
-  await setCurrent({ repo: x.repo, file: x.file, engine: x.engine || S.current?.engine || 'llama_cpp', ...(x.revision ? { revision: x.revision } : {}) });
+  await setCurrent({ repo: x.repo, file: x.file, engine: x.engine || S.current?.engine || 'llama_cpp', ...(!x.revision && x.smart_source_commit ? { smart_source_commit: x.smart_source_commit } : {}), ...(x.revision ? { revision: x.revision } : {}), ...(x.authority ? { source: x.authority } : {}) });
   return true;
 }
 
+/** The library a row belongs to, as the backend resolved it; `null` when nothing reliable says which library it is. */
+function rowLibrary(x) {
+  // The history the row would be checked against is unreadable: what the page shows then are old localStorage records,
+  // and neither their library nor the version they produced can be established.
+  if (S.historyError) return null;
+  // A record the upgrade stamped with the library the backend's own history vouched for.
+  if (x?.library_root_resolved) return x.library_root_resolved;
+  if (x?.library_root) {
+    // A row that names a library is trusted only through a spelling the backend resolved: the history root it came
+    // from, or one of the known roots of the storage card.
+    if (sameLibrary(x.library_root, S.historyRoot)) return S.historyRootResolved || null;
+    const known = (S.settings?.library_roots_info || []).find((r) => sameLibrary(r.path, x.library_root));
+    return known?.resolved || null;
+  }
+  // Only the backend's own per-library history says where a row came from; a legacy record names no library.
+  return Array.isArray(S.history) && S.history.some((r) => r.id === x?.id) ? (S.historyRootResolved || null) : null;
+}
+
 /** Opens the model of a row in the library, with that row selected (the page reads `S.modelsFocus` once). */
+export function historyModel(x) {
+  return historyVerdict(x).model;
+}
+
+/**
+ * The model a row opens, and the catalog key that says why it opens none. Every reason is one the row itself can show:
+ * the row stays in the list either way, and never keeps a button that only says "unavailable".
+ */
+export function historyVerdict(x) {
+  if (!x?.repo || !x.file) return { model: null, reason: 'downloads.row_incomplete' };
+  // Cross-library protection: a row of another library never opens a model of this one, and a row whose library cannot
+  // be established is treated the same way instead of being guessed.
+  if (S.historyError) return { model: null, reason: 'downloads.row_history_unreadable' };
+  const mine = rowLibrary(x);
+  const active = S.settings?.library_root || null;
+  if (!mine || !active) return { model: null, reason: 'downloads.row_library_unknown' };
+  if (!sameLibrary(mine, active)) return { model: null, reason: 'downloads.row_other_library' };
+  // Automatic commits share the mutable main directory. A newer completed
+  // transfer can supersede it, whereas explicit commits have their own paths.
+  if (!x.revision && S.history?.some(r => r.repo === x.repo && r.file === x.file && !r.revision
+    && ['done', 'startup_failed'].includes(r.outcome) && r.ended_ms >= x.ended_ms
+    && (r.smart_source_commit || '') !== (x.smart_source_commit || ''))) return { model: null, reason: 'downloads.row_superseded' };
+  const matches = S.library.filter(l => l.repo === x.repo && l.files.some(f => f.name === x.file)
+    && (x.revision ? l.revision === x.revision : !l.revision && l.id === x.repo + '@main'));
+  if (!matches.length) return { model: null, reason: 'downloads.row_missing' };
+  if (matches.length > 1) return { model: null, reason: 'downloads.row_ambiguous' };
+  return { model: matches[0], reason: null };
+}
+
+/** Where a person can look for a row's files by hand: the library the row came from when it is another one, else the
+ *  folder of the one model of the library on screen that matches it, else that library itself. */
+function locatePath(x, verdict) {
+  if (verdict?.reason === 'downloads.row_other_library') {
+    const other = rowLibrary(x);
+    if (other) return other;
+  }
+  const same = (S.library || []).filter((l) => l.repo === x?.repo && (l.files || []).some((f) => f.name === x?.file));
+  return (same.length === 1 && same[0].path) || S.settings?.library_root || '';
+}
+
 function openModel(x) {
-  if (!x?.repo) { go('models/downloaded'); return; }
-  const match = S.library.find(l => l.repo === x.repo && (!x.revision || l.revision === x.revision) && l.files.some(f => f.name === x.file));
-  S.modelsFocus = match?.id || x.repo;
+  const verdict = historyVerdict(x);
+  S.modelsFocus = verdict.model?.id || null;
+  if (!verdict.model) { toast(t(verdict.reason), 'info'); return; }
   go('models/downloaded');
 }
 
 export const actions = {
+  'dl-more'() { D.limit += 20; render(); },
   async 'dl-pause'(b) {
     const row = taskOf(b);
     if (!row || !row.run) return;
@@ -306,11 +390,42 @@ export const actions = {
     if (!row) return;
     openModel(row.kind === 'run' ? row.run.plan : row.rec);
   },
+  /** The folder to look in by hand when a row cannot open a model: the row stays, and its files can be found. */
+  async 'dl-locate'(b) {
+    const row = taskOf(b);
+    if (!row) return;
+    const x = row.kind === 'run' ? row.run.plan : row.rec;
+    const path = locatePath(x, historyVerdict(x));
+    if (!path) { toast(t('downloads.locate_failed'), 'error'); return; }
+    try { await api.reveal(path); } catch (e) { toast(e.message || t('downloads.locate_failed'), 'error'); }
+  },
   async 'dl-retry'(b) {
     const row = taskOf(b);
     if (!row || row.kind !== 'record') return;
     const rec = row.rec;
-    if (runActive(S.run)) { toast(t('downloads.busy'), 'info'); return; }
+    const active = duplicateOf(liveDownloads(), rec.repo, rec.file, { ...rec, library_root: S.historyRoot });
+    if (active) { jumpToDuplicate(active); return; }
+    if (rec.manifest) {
+      if (b.disabled) return;
+      b.disabled = true;
+      try {
+        const plan = await api.retryPlan(rec.id);
+        const existing = duplicateOf(liveDownloads(), plan.repo, plan.file, plan);
+        if (existing) { jumpToDuplicate(existing); return; }
+        const start = rec.mode === 'prepare_and_start' && plan.native_download;
+        const problem = (start ? start.start_problems : plan.problems)?.[0];
+        if (problem) throw new Error(msgText(problem));
+        const confirm = start?.start_confirm || plan.confirm;
+        if (confirm?.required && !await confirmBig(confirm, {
+          diskRows: plan.space && spaceRows(plan.space), title: t('downloads.retry'),
+          intro: confirm.reasons?.map(msgText).join(t('prepare.text_2')), ok: t('common.confirm_and_start'),
+        })) return;
+        await api.run(plan.id, rec.mode, !!confirm?.required);
+        await syncDownloads();
+      } catch (e) { toast(e.message, 'error'); }
+      finally { b.disabled = false; }
+      return;
+    }
     if (rec.outcome === 'startup_failed') { openModel(rec); return; }
     if (!(await selectRowModel(rec))) { go('prepare'); return; }
     // A retry is a new run through the ordinary prepare page, not a hidden queue entry: the plan is made again from the
@@ -321,6 +436,10 @@ export const actions = {
   async 'dl-clear-history'() {
     const yes = await confirmDialog({ title: t('downloads.clear_history_title'), body: t('downloads.clear_history_body'), ok: t('downloads.clear_history') });
     if (!yes) return;
+    if (S.history !== null) {
+      try { await api.clearDownloadHistory(); await syncDownloads(); }
+      catch (e) { toast(e.message, 'error'); return; }
+    }
     clearRecords();
     D.dup = null;
     render();

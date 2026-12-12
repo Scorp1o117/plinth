@@ -26,6 +26,8 @@ use std::{
 };
 use tauri::{AppHandle, Emitter};
 
+pub(super) mod last_good;
+
 /// Folders where an existing llama.cpp build may already live (read-only scan; a build found there is hardlinked, never moved).
 pub fn scan_dirs(app: &App, include_saved: bool) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = vec![];
@@ -111,6 +113,10 @@ fn internal_plain(detail: String) -> UiErr {
 
 /// Make sure a llama.cpp build is in the library: already there, hardlinked from an existing one, or downloaded (pinned, hash-checked).
 pub async fn ensure_build(app: &Arc<App>, handle: &AppHandle, root: &Path, on_progress: impl Fn(ProgressEvent) + Send + Sync + 'static) -> Result<InstalledBuild, UiErr> {
+    acquire_build(app, handle, root, true, on_progress).await
+}
+
+async fn acquire_build(app: &Arc<App>, handle: &AppHandle, root: &Path, allow_download: bool, on_progress: impl Fn(ProgressEvent) + Send + Sync + 'static) -> Result<InstalledBuild, UiErr> {
     let facts = engine_facts(&*app.hardware().await);
     let (app2, h2) = (app.clone(), handle.clone());
     let root2 = root.to_path_buf();
@@ -129,6 +135,10 @@ pub async fn ensure_build(app: &Arc<App>, handle: &AppHandle, root: &Path, on_pr
             app2.log(&h2, "info", "engines", format!("Found llama.cpp {} on this computer ({}). Hard-linking it instead of downloading", f.version, f.root.display()));
             return a.import(&f, &sink).map(|b| (b, "linked"));
         }
+        // Decide here, after the last scan. A previously discovered folder may have disappeared.
+        if !allow_download {
+            return Err(plinth_engines::Error::NoBuild { engine: "llama.cpp".into() });
+        }
         let want: BuildRef = want.ok_or_else(|| plinth_engines::Error::Unsupported("no llama.cpp build is available for this computer".into()))?;
         app2.log(&h2, "info", "engines", format!("Downloading llama.cpp {} ({}) to {}", want.version, want.backend.label(), root2.display()));
         a.install(&want, &sink).map(|b| (b, "downloaded"))
@@ -140,6 +150,7 @@ pub async fn ensure_build(app: &Arc<App>, handle: &AppHandle, root: &Path, on_pr
             app.log(handle, "info", "engines", format!("Engine ready ({how}): llama.cpp {} · {} · {}", b.build.version, b.build.backend.label(), b.server_exe.display()));
             Ok(b)
         }
+        Err(plinth_engines::Error::NoBuild { engine }) if !allow_download => Err(ui(Code::QengNotInstalled, &[("engine", json!(engine))], &[GO_PREPARE])),
         Err(e) => {
             let u = errors::from_engines(&e);
             app.log(handle, "error", "engines", format!("The engine could not be prepared: {e}"));
@@ -413,7 +424,7 @@ fn ple_choice(lib: &EngLibrary, id: &str, profile_ple: Option<&str>, side: plint
 
 /// Is there a per-model launch file for this model (issue #219)? A file that exists but cannot be parsed still counts,
 /// so the start refuses with its sentence instead of falling back to other options. `resolve_launch` reads and validates it.
-fn launch_file_of(lib: &EngLibrary, id: &str) -> Result<bool, UiErr> {
+fn launch_file_of(id: &str) -> Result<bool, UiErr> {
     let files = plinth_engines::launchfile::LaunchFiles::default_root()
         .map_err(|e| ui(Code::ParamsFileUnwritable, &[("detail", json!(e))], &[GO_PARAMS]))?;
     match files.read(id) {
@@ -435,9 +446,19 @@ fn arg_after(args: &[String], flag: &str) -> Option<String> {
 /// approval holds the start to the content recorded by a specialist engine's prepare plan.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>) -> Result<(), UiErr> {
+    start_resolved(app, handle, repo, file, engine, preset, profile, approved, revision, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, switching: bool) -> Result<(), UiErr> {
     let fail_with = |u: UiErr, offer: Option<FallbackOffer>| -> UiErr {
+        let u = super::launch_check::redacted(u);
         app.log(handle, "error", "engines", format!("Start failed: {}", u.english()));
         super::notify::send_coded(app, handle, "error", "model_failed", &u.coded);
+        // During switch validation the old resident still owns the status and port.
+        if switching && app.instance.lock().unwrap().state == "running" {
+            return u;
+        }
         let c = u.coded.clone();
         set_instance(app, handle, |i| {
             i.state = "error";
@@ -479,10 +500,29 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     };
     let eng_label = q4.map(qeng::label).unwrap_or("llama.cpp");
     let eng_id = q4.map(|i| i.as_str()).unwrap_or("llama_cpp");
-    set_instance(app, handle, |i| {
+    let show_starting = || set_instance(app, handle, |i| {
         *i = Instance { state: "starting", repo: repo.into(), revision: super::library::loaded_revision(&root, &path), name: name.clone(), file: file.into(), engine: eng_id.into(), message: Some(Coded::new(Code::InstPreparing)), ..Instance::stopped() };
     });
-    let host = ensure_host(app, handle, &root).await.map_err(fail)?;
+    if !switching { show_starting(); }
+    // A download can change the selected library while the old host still serves requests.
+    // Check its listener in place. Rebind only after validating the new model and options.
+    let cross_library = switching && matches!(&*app.slot.lock().await, Slot::Host(h) if h.library.root() != root);
+    let host = if cross_library {
+        if super::instances::busy(app).await {
+            return Err(fail(UiErr::new(Coded::new(Code::LibMoveBlockedRunning), &[GO_WORKSPACE])));
+        }
+        if let Slot::Host(h) = &*app.slot.lock().await {
+            super::launch_check::listener(&h.gateway).map_err(fail)?;
+            if Arc::strong_count(h) != 1 {
+                return Err(fail(UiErr::new(Coded::new(Code::LibMoveBlockedBusy), &[])));
+            }
+        }
+        None
+    } else {
+        let host = ensure_host(app, handle, &root).await.map_err(fail)?;
+        super::launch_check::listener(&host.gateway).map_err(fail)?;
+        Some(host)
+    };
     let adapter_dyn: Arc<dyn EngineAdapter> = if let Some(id) = q4 {
         let (a2, r2, p2) = (app.clone(), root.clone(), path.clone());
         let facts = engine_facts(&*app.hardware().await);
@@ -496,14 +536,8 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
         }
         pre.1
     } else {
-        // llama.cpp: an engine build over 1 GB would need a confirmation, so it is never fetched from here.
-        let facts = engine_facts(&*app.hardware().await);
-        let (a2, r2) = (app.clone(), root.clone());
-        let bi = tokio::task::spawn_blocking(move || build_info(&a2, &r2, &facts)).await.map_err(|e| internal_plain(e.to_string())).map_err(fail)?;
-        if !bi.installed && bi.found_existing.is_none() && bi.size_mb * 1_000_000 > super::guard::CONFIRM_DOWNLOAD_BYTES {
-            return Err(fail(ui(Code::EngineDownloadNeeded, &[("size", json!(bi.size_mb * 1_000_000))], &[GO_PREPARE])));
-        }
-        ensure_build(app, handle, &root, |_| {}).await.map_err(fail)?;
+        // Direct starts only reuse local builds. Prepare owns downloads and their confirmations.
+        acquire_build(app, handle, &root, false, |_| {}).await.map_err(fail)?;
         let (a2, r2) = (app.clone(), root.clone());
         let ad = tokio::task::spawn_blocking(move || adapter(&a2, &r2)).await.map_err(|e| internal_plain(e.to_string())).map_err(fail)?;
         Arc::new(ad)
@@ -529,6 +563,13 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     let model_id = super::hub::split_model_path(&root, &path).map(|t| t.2)
         .or_else(|| plinth_engines::manage::model_id_of_file(&lib, &path));
     let wanted = profile.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    // Match last_good::preview even for callers that did not supply the UI default.
+    let implicit = if let (Some(id), None) = (model_id.as_deref(), wanted) {
+        let has_file = launch_file_of(id).map_err(fail)?;
+        let l = resolve_launch(&lib, id, None, false)
+            .map_err(|e| fail(ui(Code::ParamsFileInvalid, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
+        (has_file || (l.profile.is_some() && l.engine.as_str() == eng_id)).then_some(l)
+    } else { None };
     let (preset_id, mut opts, profile_used) = match (model_id.as_deref(), wanted) {
         // A saved launch profile (the model's own folder keeps it): engine, preset and options come from it.
         (Some(id), Some(name)) => {
@@ -553,8 +594,8 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
         (None, Some(name)) => return Err(fail(ui(Code::ProfileNotInLibrary, &[("profile", json!(name))], &[]))),
         // The model's own launch file (issue #219) drives a start with no profile chosen. It is read as it is on disk,
         // and a file that cannot be used refuses the start instead of starting with different options.
-        (Some(id), None) if launch_file_of(&lib, id)? => {
-            let l = resolve_launch(&lib, id, None, false).map_err(|e| fail(ui(Code::ParamsFileInvalid, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
+        (Some(id), None) if implicit.is_some() => {
+            let l = implicit.unwrap();
             if l.engine.as_str() != eng_id {
                 let detail = format!("this model's launch file starts {}; this start uses {eng_label}. Change the engine in Prepare or edit the file.", l.engine.label());
                 return Err(fail(ui(Code::ParamsFileInvalid, &[("detail", json!(detail))], &[GO_PARAMS])));
@@ -587,6 +628,19 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     if opts.tuning.drafting == Some(plinth_engines::Drafting::Off) {
         opts.mtp = false;
     }
+    if let Some(id) = model_id.as_deref() {
+        last_good::apply_once(app, &lib, id, adapter_dyn.id(), preset_id, profile_used.as_deref(), &mut opts).map_err(fail)?;
+    }
+    // A stale restore must fail before stopping the running model. Validate the
+    // actual resolved options once, then use that same set for the new start.
+    if switching {
+        stop_instance(app, handle).await;
+        show_starting();
+    }
+    let host = match host {
+        Some(h) => h,
+        None => ensure_host(app, handle, &root).await.map_err(fail)?,
+    };
     let facts = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.unwrap_or_default();
     // A **measurement**, not an estimate: the free video memory of the whole PC before the start and after it, so the difference is
     // what this start (on any number of cards) took. Which cards it will use, and every figure the plan shows, comes from the
@@ -613,6 +667,9 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
         .await
         .map_err(|e| errors::from_engines(&e))
         .map_err(|u| fail_with(u, offer.clone()))?;
+    if let Some(id) = model_id.as_deref() {
+        last_good::record(app, &lib, id, &rep, &opts);
+    }
     let cmd = rep.spec.command_line();
     app.log(handle, "info", "engines", format!("Command line: {cmd}"));
     for s in &rep.explanation_steps {
@@ -774,8 +831,8 @@ pub async fn switch_instance(
     match switch_action(state) {
         Err(_) => return Err(busy(&name)),
         Ok(SwitchAction::StopThenStart) => {
-            app.log(handle, "info", "engines", format!("Switching models: stopping {name}, then loading {repo} ({file})"));
-            stop_instance(app, handle).await;
+            app.log(handle, "info", "engines", format!("Checking {repo} ({file}) before switching from {name}"));
+            return start_resolved(app, handle, repo, file, engine, preset, profile, None, revision, true).await;
         }
         Ok(SwitchAction::Start) => {}
     }

@@ -66,6 +66,7 @@ globalThis.window = {
           planCalls.push(req);
           await sleep(planDelay);
           if (planMode === 'needs') throw '{"code":"plan_needs_files","params":{"engine":"PolyStrata"}}';
+          if (typeof planMode === 'function') return planMode(req);
           return planFor(req);
         }
         if (cmd === 'settings_set') return { ...req.patch };
@@ -116,6 +117,7 @@ function reset(engine = 'polystrata') {
   S.library = [];
   S.instance = { state: 'stopped' };
   S.hw = { volumes: [] };
+  S.downloads.clear(); S.history = null;
   S.run = null;
   S.planRead = null;
   S.cards.set(repo, card);
@@ -125,6 +127,61 @@ function reset(engine = 'polystrata') {
   planDelay = 40;
   prepareEl.innerHTML = '';
 }
+
+function spaceFixture(free, estimated = false) {
+  return req => {
+    const minimum = estimated ? 1e9 : 4e9;
+    const ok = free == null || free >= minimum;
+    return {
+      ...planFor(req), ok,
+      problems: ok ? [] : [{ code: 'plan_disk_low', params: { drive: 'D:', free, needed: minimum } }],
+      space: {
+        reuse: 2e9, resumed: 1e9, remaining: 3e9,
+        volumes: [{ label: 'D:', temp: 3e9, cache_copy: 0, model_copy: 0, reserve: 0, extra: 1e9, peak: 4e9, minimum, free, estimated }],
+      },
+    };
+  };
+}
+
+test('confirmed shortage disables both choices before confirmation and a recheck unblocks them', async () => {
+  reset('llama_cpp');
+  planMode = spaceFixture(3e9);
+  await prepare.render();
+  assert.match(prepareEl.innerHTML, /Still needed[\s\S]*4\.00 GB[\s\S]*Free on D:[\s\S]*Reusable[\s\S]*3\.00 GB/);
+  assert.match(prepareEl.innerHTML, /<details><summary[^>]*>Space by drive/);
+  assert.match(prepareEl.innerHTML, /data-action="prep-space-recheck"/);
+  assert.equal(prepareEl.innerHTML.match(/data-action="prep-run"[^>]*aria-disabled="true"/g)?.length, 2);
+  await assert.rejects(prepare.start('download_only'));
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 0);
+  planMode = spaceFixture(4e9);
+  await prepare.actions['prep-space-recheck']();
+  assert.doesNotMatch(prepareEl.innerHTML, /data-action="prep-run"[^>]*aria-disabled/);
+  assert.equal(planCalls.length, 3);
+});
+
+test('unknown space and an estimate above free remain actionable in both languages', async () => {
+  try {
+    for (const [free, lang, note] of [[null, 'en', /unavailable/], [2e9, 'zh-CN', /仍可继续/]]) {
+      reset('llama_cpp');
+      i18n.setLanguage(lang);
+      planMode = spaceFixture(free, true);
+      await prepare.render();
+      assert.match(prepareEl.innerHTML, note);
+      assert.doesNotMatch(prepareEl.innerHTML, /data-action="prep-run"[^>]*aria-disabled/);
+      await prepare.start('download_only');
+      assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 1);
+    }
+  } finally { i18n.setLanguage('en'); }
+});
+
+test('a location change while refreshing cannot start the superseding plan', async () => {
+  reset('llama_cpp');
+  planMode = spaceFixture(5e9);
+  const starting = prepare.start('download_only');
+  S.settings.library_root = 'E:\\Plinth';
+  await Promise.all([assert.rejects(starting), prepare.ensurePlan()]);
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 0);
+});
 
 test('two ensurePlan calls in flight share one request and both get the plan', async () => {
   reset();
@@ -329,4 +386,72 @@ test('project links expire when the feedback repository changes or is cleared', 
   assert.equal(projectCacheMatches(host, { feedback_repo: 'org/new' }, 'en'), false);
   assert.equal(projectCacheMatches(host, {}, 'en'), false);
   assert.equal(projectCacheMatches(host, { feedback_repo: 'org/old' }, 'zh-CN'), false);
+});
+
+test('a missing cache entry stays visible alongside a cross-drive warning in both languages', async () => {
+  const { spacePanel } = await import('../ui/js/prepare-space.js');
+  const plan = spaceFixture(5e9)({ repo, file: 'x.gguf' });
+  Object.assign(plan.space, { cache_uncertain: true, cross_volume: true });
+  try {
+    for (const [lang, missing, cross] of [['en', /missing or unreadable/, /hard links/], ['zh-CN', /缓存文件缺失/, /跨卷/]]) {
+      i18n.setLanguage(lang);
+      const html = spacePanel(plan);
+      assert.match(html, missing);
+      assert.match(html, cross);
+    }
+  } finally { i18n.setLanguage('en'); }
+});
+
+test('the same live shard selection reason renders in Downloads and Prepare', async () => {
+  const downloads = await import('../ui/js/screens/downloads.js');
+  const previous = S.run;
+  const previousLookup = document.getElementById;
+  try {
+    document.getElementById = () => null;
+    const dl = { state: 'running', phase: 'downloading', file: 'm.gguf', bytes_done: 12, bytes_total: 100,
+      smart_source: { code: 'smart_source_faster', params: {} } };
+    S.run = { task_id: 'test', plan: { repo }, steps: { download: dl } };
+    downloads.render();
+    assert.match(prepareEl.innerHTML, /finished the sample faster/);
+    assert.match(prepare.downloadBlock(S.run), /finished the sample faster/);
+  } finally {
+    S.run = previous;
+    document.getElementById = previousLookup;
+  }
+});
+
+test('several downloads that match the selection are shown as several, not as one run', async () => {
+  reset('llama_cpp');
+  // An earlier test leaves its own bridge stub behind; this one asks for a plan again.
+  const previousInvoke = window.__TAURI__.core.invoke;
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    const req = args?.req || {};
+    calls.push([cmd, req]);
+    if (cmd === 'prepare_plan') { planCalls.push(req); return planFor(req); }
+    if (cmd === 'settings_set') return { ...req.patch };
+    return {};
+  };
+  const run = (task_id) => ({ task_id, plan: { repo, file: 'm.gguf', engine: 'llama_cpp' }, mode: 'download_only',
+    steps: { check: { state: 'done' }, download: { state: 'running' } }, error: null, finished: false, cancelled: false });
+  try {
+    S.downloads.set('task-7', run('task-7'));
+    S.downloads.set('task-8', run('task-8'));
+    S.ambiguousTasks = ['task-7', 'task-8'];
+    await prepare.render();
+    assert.match(prepareEl.innerHTML, /Several downloads match this selection\. Check their progress in Downloads\./);
+    assert.match(prepareEl.innerHTML, /data-action="goto" data-to="downloads"/);
+    assert.doesNotMatch(prepareEl.innerHTML, /data-action="prep-run"/, 'no start button is offered over an ambiguous selection');
+    // One of the two ends: the card goes away and the ordinary page is drawn again.
+    S.downloads.delete('task-8');
+    await prepare.render();
+    assert.doesNotMatch(prepareEl.innerHTML, /Several downloads match this selection/);
+    assert.match(prepareEl.innerHTML, /data-action="prep-run"/, 'the ordinary page offers its choices again');
+    // A task that ended since the page listed them is not one of the several either.
+    S.ambiguousTasks = ['task-7', 'task-9'];
+    await prepare.render();
+    assert.doesNotMatch(prepareEl.innerHTML, /Several downloads match this selection/);
+  } finally {
+    S.ambiguousTasks = [];
+    window.__TAURI__.core.invoke = previousInvoke;
+  }
 });

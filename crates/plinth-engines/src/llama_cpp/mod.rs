@@ -650,8 +650,8 @@ impl Basis<'_> {
         if self.cpu_only {
             return Placement { offload: Offload::CpuOnly, fit: Fit::Yes, notes: vec![] };
         }
-        if o.gpu_layers.is_some() || o.n_cpu_moe.is_some() {
-            let offload = Offload::Explicit { gpu_layers: Some(o.gpu_layers.unwrap_or(99)), cpu_moe: o.n_cpu_moe.map_or(CpuMoe::None, CpuMoe::FirstLayers) };
+        if o.gpu_layers.is_some() || o.n_cpu_moe.is_some() || o.cpu_moe_all {
+            let offload = Offload::Explicit { gpu_layers: Some(o.gpu_layers.unwrap_or(99)), cpu_moe: if o.cpu_moe_all { CpuMoe::All } else { o.n_cpu_moe.map_or(CpuMoe::None, CpuMoe::FirstLayers) } };
             return Placement { offload, fit: Fit::Unknown, notes: vec![] };
         }
         let Some(free) = self.free_mib else {
@@ -1065,6 +1065,16 @@ mod tests {
         assert!(s.contains("--n-cpu-moe "), "{s}");
         assert!(s.contains("-ot per_layer_token_embd=CPU"));
         assert!(s.ends_with("--no-webui"));
+    }
+
+    #[test]
+    fn restored_cpu_experts_keep_the_exact_llama_flags() {
+        for (all, n, expected) in [(true, None, "--cpu-moe"), (false, Some(7), "--n-cpu-moe 7")] {
+            let options = LaunchOptions { gpu_layers: Some(99), cpu_moe_all: all, n_cpu_moe: n, ..Default::default() };
+            let p = prepared(moe_facts(), 36_000 * MIB, Backend::Cuda12, options);
+            let args = build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ");
+            assert!(args.contains("-ngl 99") && args.contains(expected), "{args}");
+        }
     }
 
     #[test]

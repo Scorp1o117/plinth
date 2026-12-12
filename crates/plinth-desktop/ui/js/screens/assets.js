@@ -1,5 +1,6 @@
 // Downloaded models: what is on disk, where, whether its fingerprint is checked, and how much space is left.
 import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock, redrawKeepFocus, later, confirmDialog, ENGINE_NAME } from '../util.js';
+import { openLastGood, targetEngineFor } from '../lastgood.js';
 import { S, setCurrent, card, instanceBusy, isRunningSelection, serverLibraryRow } from '../store.js';
 import { api } from '../api.js';
 import { pick, searchFromLibrary } from './models.js';
@@ -9,6 +10,7 @@ import { libraryFamilyIcon } from '../modelfamily.js';
 import { libraryIdentity, quantOf } from '../modelidentity.js';
 import { t, th, ta, raw } from '../i18n.js';
 import { runActive } from '../downloadbadge.js';
+import { launchNotice } from '../launchcheck.js';
 
 const el = () => $('[data-view=assets]');
 
@@ -89,8 +91,7 @@ function selectedRow() {
  *  tag (issue #84). A folder named only after its quantization is not a model name. The row selects the object on the
  *  left and carries the one primary action at its end; the right-hand panel holds the full context. */
 function targetEngine(l, file) {
-  const current = S.current?.repo === l.repo && S.current.file === file ? S.current.engine : null;
-  return l.engine || current || (S.current?.repo === l.repo ? S.current.engine : null) || 'llama_cpp';
+  return targetEngineFor(l, file, S.current);
 }
 
 function useButton(l, primary = false) {
@@ -204,6 +205,7 @@ function detailHtml(l) {
       ${useButton(l, true)}
       <button class="btn btn-outline" data-action="asset-params" data-id="${esc(l.id)}">${ico('tuning', true)}${t('assets.launch_params')}</button>
     </div>
+    ${mainEntries(l).length ? `<div class="detail-actions"><button class="btn btn-outline" data-action="asset-last-good" data-id="${esc(l.id)}">${ico('reset', true)}${t('lastGood.title')}</button></div>` : ''}
     <details class="fold" open><summary>${t('assets.detail_files')}</summary><div class="fold-body"><ul class="items file-roles">${fileLines(l)}</ul></div></details>
   </aside>`;
 }
@@ -353,7 +355,7 @@ function fileDlgHtml() {
     <p class="t-meta">${t('assets.every_file_with_its_role')}</p>
     <div class="file-list" role="radiogroup" aria-label="${ta('assets.model_files')}">${main.length ? main.map(row).join('') : `<p class="t-meta">${t('assets.no_model_file_here')}</p>`}</div>
     ${extra.length ? `<h3 class="t-card">${t('assets.attached_files')}</h3><ul class="items file-roles">${extra.map((f) => `<li>${ico(roleIcon(f), true)}<span class="grow"><span class="t-item mono">${esc(f.name)}</span><span class="t-meta">${esc(roleLabel(f))}${quantOf(f.name) ? ` · ${esc(quantOf(f.name))}` : ''} · ${fmtGb(f.size_gb)}</span></span><span class="badge mist plain">${esc(roleLabel(f))}</span></li>`).join('')}</ul>` : ''}
-    ${FP.error ? errorBlock({ what: t('assets.the_switch_failed'), why: FP.error, next: [] }) : ''}
+    ${FP.error?.code ? launchNotice(FP.error, { button: false }) : FP.error ? errorBlock({ what: t('assets.the_switch_failed'), why: FP.error, next: [] }) : ''}
     <div class="foot"><button class="btn btn-ghost" data-action="fp-close" ${FP.busy ? 'disabled' : ''}>${t('common.cancel')}</button><button class="btn btn-primary" data-action="fp-go" ${FP.busy || !FP.file ? 'aria-disabled="true"' : ''}>${ico(FP.switching ? 'refresh' : 'start', true)}${replacing ? t('assets.switch_now') : t('assets.use_this_file')}</button></div>
   </div>`;
 }
@@ -426,14 +428,16 @@ async function useFile(l, w, switching) {
       toast(t('assets.switched_to', { name: w.name }), 'success');
     } catch (e) {
       FP.busy = false;
-      FP.error = e.message;
+      FP.error = e.code === 'already_loading' ? e.message : e.coded || e.message;
       drawFiles();
     }
     return;
   }
   closeFiles();
-  if (revision) {
-    await setCurrent(sel);
+  // A library main row already names the exact file. A fresh catalog
+  // lookup may recommend another version (or be unavailable offline).
+  if (revision || l.id === l.repo + '@main') {
+    await setCurrent(sel, { loadCard: false });
     go('workspace');
     return;
   }
@@ -481,6 +485,10 @@ export const actions = {
     SEL.id = row.id;
     render();
     $(`[data-lib-id="${CSS.escape(row.id)}"] [data-action="asset-select"]`)?.focus();
+  },
+  'asset-last-good'(b) {
+    const row = S.library.find((x) => x.id === b.dataset.id);
+    if (row) openLastGood(row, mainEntries(row).map((e) => e.file), preferredFile(row), S.current, S.settings?.library_root);
   },
   // The one launch-parameter surface (0.1.9): `#/prepare/config`. It shows the selection the row stands for; switching
   // the selection away from a download that is still going cancels it, so that asks first (a deliberate, visible stop).

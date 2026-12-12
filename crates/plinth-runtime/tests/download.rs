@@ -487,6 +487,31 @@ async fn paused_download_gives_its_slot_to_a_queued_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn manager_cancel_saves_ranges_for_a_new_attempt_with_the_same_digest() {
+    let srv = TestServer::start().await;
+    let bytes = data(8 * MIB, 12);
+    srv.put("o/r", "model.gguf", bytes.clone());
+    srv.set_mode(|m| m.throttle = Some(Duration::from_millis(10)));
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let sink = Arc::new(CollectSink::default());
+    let dl = Downloader::new(lib.clone(), cfg(&[&srv.url]), sink.clone()).unwrap();
+    let h = dl.start(request("o/r", "model.gguf", &bytes)).unwrap();
+    wait_for(|| sink.events().iter().any(|e| e.bytes_done >= MIB as u64), "1 MiB").await;
+    h.pause();
+    wait_for(|| sink.events().iter().any(|e| e.state == TaskState::Paused), "paused").await;
+    h.cancel_keep_partial();
+    assert!(matches!(h.wait().await, Err(Error::Cancelled)));
+    assert!(lib.open_cas().unwrap().index().blobs.is_empty());
+    drop(dl);
+    srv.set_mode(|m| m.throttle = None);
+    let fresh = Downloader::new(lib, cfg(&[&srv.url]), Arc::new(NullSink)).unwrap();
+    let result = fresh.download(request("o/r", "model.gguf", &bytes)).await.unwrap();
+    assert!(result.resumed_bytes >= MIB as u64);
+    assert_eq!(std::fs::read(result.materialized).unwrap(), bytes);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cancel_deletes_the_partial_files() {
     let srv = TestServer::start().await;
     let bytes = data(8 * MIB, 12);
