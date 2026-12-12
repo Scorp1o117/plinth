@@ -108,10 +108,11 @@ try {
   await page.waitForTimeout(1200);
   await page.screenshot({ path: `${shots}/installed-chat.png` });
   const about = await inv('about_info');
-  check('About (Help) knows the version, publisher and has the third-party notices', about.version === '0.1.0' && about.publisher === 'SC117' && about.notices.length > 100000 && about.notices_path.replace(/^\\\\\?\\/, '').toLowerCase().startsWith(inst.replace(/\//g, '\\').toLowerCase()), `${about.notices.length} chars from ${about.notices_path}`);
-  await page.evaluate(() => { location.hash = '#/help'; });
+  check('About (Settings) knows the version, publisher and has the third-party notices', about.version === '0.1.0' && about.publisher === 'SC117' && about.notices.length > 100000 && about.notices_path.replace(/^\\\\\?\\/, '').toLowerCase().startsWith(inst.replace(/\//g, '\\').toLowerCase()), `${about.notices.length} chars from ${about.notices_path}`);
+  await page.evaluate(() => { location.hash = '#/settings'; });
   await page.waitForTimeout(1500);
-  await page.locator('[data-action=help-notices]').click();
+  await page.click('.preferences-nav [data-group=project]');
+  await page.click('#project-notices summary');
   await page.waitForTimeout(500);
   await page.locator('#about-card').scrollIntoViewIfNeeded();
   await page.screenshot({ path: `${shots}/installed-about.png` });

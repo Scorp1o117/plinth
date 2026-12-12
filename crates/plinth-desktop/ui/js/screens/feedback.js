@@ -12,8 +12,13 @@ const notPublished = () => `<div class="notice" data-role="not-published">${ico(
 
 async function load() { try { F.info = await api.feedbackInfo(); } catch (e) { F.err = e.message; } }
 
-function starCard() {
-  const i = F.info || {}, g = S.gh;
+export async function projectInfo() {
+  const i = await api.feedbackInfo();
+  return { links: i?.links, star: i ? starCard(i) : '' };
+}
+
+function starCard(i) {
+  const g = S.gh, disabled = i.repo_published === false;
   let body = '';
   if (g?.state === 'pending') {
     body = `<div class="notice" id="gh-device">${ico('lock')}<div class="grow">
@@ -32,9 +37,9 @@ function starCard() {
   const oauth = !!(i.can_sign_in || i.signed_in);
   return `<section class="card" aria-labelledby="h-star">
     <header><h2 class="t-card" id="h-star">${t('feedback.give_plinth_a_star')}</h2>${oauth ? `<span class="badge ${i.signed_in ? 'sage' : 'mist'}">${i.signed_in ? `${t('feedback.signed_in')}${i.login ? ` · ${esc(i.login)}` : ''}` : t('feedback.not_signed_in')}</span>` : ''}</header>
-    <p class="t-meta">${t('feedback.if_plinth_is_useful_to')}${unpublished() ? '' : oauth ? t('feedback.after_you_sign_in_once') : t('feedback.github_sign_in_isnt_set')}</p>
-    ${unpublished() ? notPublished() : body}
-    <div class="chips"><button class="btn btn-primary" data-action="fb-star" ${unpublished() ? 'aria-disabled="true"' : ''}>${ico('check', true)}Star</button>${oauth ? `<button class="btn btn-outline sm" data-action="fb-star-page" ${unpublished() ? 'aria-disabled="true"' : ''}>${ico('external', true)}${t('feedback.open_the_repository_page_only')}</button>` : ''}${i.signed_in ? `<button class="btn btn-ghost sm" data-action="fb-signout">${t('feedback.sign_out_of_github')}</button>` : ''}</div>
+    <p class="t-meta">${t('feedback.if_plinth_is_useful_to')}${disabled ? '' : oauth ? t('feedback.after_you_sign_in_once') : t('feedback.github_sign_in_isnt_set')}</p>
+    ${disabled ? notPublished() : body}
+    <div class="chips"><button class="btn btn-primary" data-action="fb-star" ${disabled ? 'aria-disabled="true"' : ''}>${ico('check', true)}Star</button>${oauth ? `<button class="btn btn-outline sm" data-action="fb-star-page" ${disabled ? 'aria-disabled="true"' : ''}>${ico('external', true)}${t('feedback.open_the_repository_page_only')}</button>` : ''}${i.signed_in ? `<button class="btn btn-ghost sm" data-action="fb-signout">${t('feedback.sign_out_of_github')}</button>` : ''}</div>
   </section>`;
 }
 
@@ -55,7 +60,7 @@ function issueCard() {
 
 function linksCard() {
   const l = F.info?.links || {};
-  const rows = [['website', t('feedback.website'), t('feedback.the_project_site_with_the_latest')], ['feature', t('feedback.feature_request'), t('feedback.ask_for_one_more_thing')], ['discussions', t('feedback.discussions'), t('feedback.questions_about_usage_ideas_and')], ['hf_discussions', t('feedback.model_discussion_page_hugging_face'), t('feedback.questions_and_feedback_about_the')], ['issues', t('feedback.existing_issues'), t('feedback.see_what_others_ran_into')]];
+  const rows = [['feature', t('feedback.feature_request'), t('feedback.ask_for_one_more_thing')], ['discussions', t('feedback.discussions'), t('feedback.questions_about_usage_ideas_and')], ['hf_discussions', t('feedback.model_discussion_page_hugging_face'), t('feedback.questions_and_feedback_about_the')], ['issues', t('feedback.existing_issues'), t('feedback.see_what_others_ran_into')]];
   return `<section class="card" aria-labelledby="h-links">
     <header><h2 class="t-card" id="h-links">${t('feedback.other_places')}</h2></header>
     <ul class="items">${rows.map(([k, ttl, n]) => `<li>${ico('external', true)}<span class="grow"><span class="t-item">${ttl}</span><span class="t-meta">${n}${l[k] ? ` · <span class="mono">${esc(l[k])}</span>` : ''}</span></span><button class="btn btn-outline sm" data-action="fb-open" data-url="${esc(l[k] || '')}" data-link="${k}" ${l[k] ? '' : 'aria-disabled="true"'}>${t('feedback.open')}</button></li>`).join('')}</ul>
@@ -66,11 +71,11 @@ export async function render() {
   if (!F.info) await load();
   el().innerHTML = `
   <div class="page-head">
-    <div><p class="t-eyebrow">Help · Feedback</p><h1 class="t-display" id="h-feedback" tabindex="-1">${t('common.help')}</h1></div>
+    <div><h1 class="t-display" id="h-feedback" tabindex="-1">${t('common.help')}</h1></div>
     <p class="t-meta">${t('feedback.for_problems_ideas_or_just')}</p>
   </div>
   ${tabBar('help')}
-  <div class="grid g-2"><div class="stack">${starCard()}${linksCard()}</div><div class="stack">${issueCard()}</div></div>`;
+  <div class="grid g-2"><div class="stack">${linksCard()}</div><div class="stack">${issueCard()}</div></div>`;
 }
 
 export function update(what) {
@@ -124,7 +129,7 @@ export const actions = {
       else if (r.action === 'starred') { S.gh = { state: 'starred', ...r.result }; toast(t('feedback.starred_thank_you')); }
       else toast(t('feedback.opened_the_repository_page_in'), 'external');
       F.info = null; notify('github');
-    } catch (e) { bad(b, e.message); F.info = null; render(); }
+    } catch (e) { bad(b, e.message); F.info = null; notify('github'); }
   },
   async 'fb-star-page'(b) { try { await api.star('page'); toast(t('feedback.opened_the_repository_page_in_2'), 'external'); } catch (e) { bad(b, e.message); } },
   async 'fb-cancel-signin'() { await api.signinCancel(); S.gh = { state: 'cancelled', message: t('feedback.sign_in_cancelled') }; notify('github'); },

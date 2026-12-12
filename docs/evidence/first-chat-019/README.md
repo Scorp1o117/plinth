@@ -28,6 +28,23 @@ These images show the desktop WebView2 app with the demo backend and synthetic l
 
 The [wide](chat-1600x900-reference.png) and [narrow](chat-860x900-reference.png) HTML references come from e18e5cc. The desktop retains its navigation and real model controls. Generation controls follow the conversation on narrow windows. Stats below each assistant answer reflect that request alone. A dash means unavailable, and ≈ marks a local estimate. The totals include input and completion for that request.
 
+## Settings, Monitor, Engines and Help
+
+The reference is the standalone HTML at e18e5cc. The previous desktop captures are from deac97f2. Settings keeps existing controls in six disclosure groups with keyboard navigation. The project images show the section only, excluding the local data path in General. The demo build uses sample about information, project links and request history for these captures. No login, Star, external link, update or setting was submitted. The monitor still shows unavailable hardware measurements as unknown. The tutorial itself was left intact.
+
+| Surface | HTML | Previous desktop | Chinese, light | English, dark |
+| --- | --- | --- | --- | --- |
+| settings 1600 | [reference](settings-1600x900-reference.png) | [previous](settings-1600x900-previous.png) | [zh](settings-1600x900-zh.png) | [en](settings-1600x900-en.png) |
+| project 1600 | — | — | [zh](project-1600x900-zh.png) | [en](project-1600x900-en.png) |
+| monitor 1600 | [reference](monitor-1600x900-reference.png) | [previous](monitor-1600x900-previous.png) | [zh](monitor-1600x900-zh.png) | [en](monitor-1600x900-en.png) |
+| engines 1600 | [reference](engines-1600x900-reference.png) | [previous](engines-1600x900-previous.png) | [zh](engines-1600x900-zh.png) | [en](engines-1600x900-en.png) |
+| help 1600 | [reference](help-1600x900-reference.png) | [previous](help-1600x900-previous.png) | [zh](help-1600x900-zh.png) | [en](help-1600x900-en.png) |
+| settings 860 | [reference](settings-860x900-reference.png) | [previous](settings-860x900-previous.png) | [zh](settings-860x900-zh.png) | [en](settings-860x900-en.png) |
+| project 860 | — | — | [zh](project-860x900-zh.png) | [en](project-860x900-en.png) |
+| monitor 860 | [reference](monitor-860x900-reference.png) | [previous](monitor-860x900-previous.png) | [zh](monitor-860x900-zh.png) | [en](monitor-860x900-en.png) |
+| engines 860 | [reference](engines-860x900-reference.png) | [previous](engines-860x900-previous.png) | [zh](engines-860x900-zh.png) | [en](engines-860x900-en.png) |
+| help 860 | [reference](help-860x900-reference.png) | [previous](help-860x900-previous.png) | [zh](help-860x900-zh.png) | [en](help-860x900-en.png) |
+
 ## Checks
 
 - Both Windows builds completed with the locked dependency set. Only the mock build ran. The production backend was compiled in the dev profile.
@@ -40,3 +57,5 @@ The [wide](chat-1600x900-reference.png) and [narrow](chat-860x900-reference.png)
 ## Reproduction
 
 From the desktop crate, build with `cargo build --locked --features "custom-protocol mock-backend"`. Point `PLINTH_PLAYWRIGHT_FROM` at a package.json beside a node_modules containing playwright-core and set `PLINTH_WORK` to a scratch folder. Run `node tools/shoot-devin-019.mjs` with `PLINTH_SHOTS` set to a fresh output directory. Repeat with a separate directory and `--dark` for English. Run the two captures sequentially with ports 19312 and 19313 free.
+
+For the additional surfaces, run `node tools/proof-preferences-019.mjs` in the desktop crate with the same mock build and scratch environment. The proof uses loopback ports 19316 and 19317, sets the locale and theme, visits all six groups with Enter, checks the notices and update-source controls, and captures both window sizes.

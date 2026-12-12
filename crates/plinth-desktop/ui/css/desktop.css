@@ -221,17 +221,6 @@ details:not([open]) > :not(summary) { display: none; }
    validation jump) stops above the bar instead of behind it. Same height as the bar, from the tokens the bar is built with. */
 main { scroll-padding-bottom: calc(var(--layout-control-h) + 2 * var(--space-12) + var(--layout-hairline)); }
 .legacy { border-color: var(--color-ink); }
-/* ---- settings: two columns, each packing its own cards ----
-   The page was one flat grid, so every row was as tall as its tallest card and the short ones filled the difference: the
-   108px command-line card sat alone in a row with an empty half beside it, the 177px cache card was drawn at 448px beside
-   the engine card, the 266px diagnostics card at 1234px beside the network card, and at the bottom the right column ended
-   634px above the left one. Each column is a stack of its own now (updates, command line, chat-app settings, engines and
-   cache; start-up and tray, network, auto-load, diagnostics), so a card keeps the height its own content needs and the two
-   columns are balanced by which cards they hold, not by stretching. The last card of each column takes the room left over
-   (`.grid > .stack > .card:last-child`), so both columns end on the same line, and the advanced card keeps the full width
-   under both. Below 1100px there is not enough room for two readable columns and they become one. */
-.settings-cols > .stack { min-width: 0; }
-@media (max-width: 1100px) { .settings-cols { grid-template-columns: minmax(0, 1fr); } }
 .cache-list .mono { overflow-wrap: anywhere; }
 /* model family marks (issue #69): filled brand glyphs from ui/modelfamilies/sprite.svg, recoloured with
    currentColor. Plinth's own icons are stroked (svg.icon); a family mark is filled, so it opts out of the
@@ -685,3 +674,50 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   .chat-layout, .studio-overview, .studio-grid { grid-template-columns: minmax(0, 1fr); }
   .chat-layout .msg { max-width: 92%; }
 }
+
+.view:is([data-view=settings], [data-view=engines], [data-view=monitor], [data-view=help], [data-view=feedback]) {
+  --layout-content-max: 1240px;
+  --layout-card-gap: 14px;
+}
+.preferences { display: grid; grid-template-columns: 224px minmax(0, 1fr); gap: var(--space-20); align-items: start; }
+.preferences-nav { display: grid; gap: var(--space-4); position: sticky; top: var(--space-12); }
+.preferences-nav .btn { justify-content: flex-start; white-space: normal; height: auto; text-align: left; }
+.preferences-list, .engines-grid, .mon-top, .monitor-main, .performance-strip, .help-layout { display: grid; min-width: 0; gap: var(--layout-card-gap); }
+.preferences-group { border-radius: var(--radius-card); background: var(--color-pebble); min-width: 0; scroll-margin-top: var(--space-12); }
+.preferences-group > summary { display: flex; align-items: center; justify-content: space-between; padding: var(--space-18) var(--space-20); cursor: pointer; gap: var(--space-8); }
+.preferences-group > summary > span { display: grid; gap: var(--space-4); }
+.preferences-group[open] > summary .icon { transform: rotate(180deg); }
+.preferences-group .card { border-radius: 0; background: transparent; border-top: var(--layout-hairline) solid var(--color-hairline); }
+.preferences-group .card:last-child { border-radius: 0 0 var(--radius-card) var(--radius-card); }
+.preferences-group .card > header { flex-wrap: wrap; }
+#settings-sources summary, #project-notices summary { padding-block: var(--space-8); cursor: pointer; }
+#notices-text { max-height: 340px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: var(--type-meta); }
+#project-body { min-width: 0; }
+.engines-grid .engine-list { display: grid; gap: var(--space-10); }
+.engines-grid [aria-labelledby=h-englist] { background: transparent; padding: 0; }
+.engines-grid .engine-list .eng-card { background: var(--color-pebble); padding: var(--space-16) var(--space-20); border-radius: var(--radius-card); }
+.engines-grid .engine-list .eng-card:has([aria-checked=true]) { background: color-mix(in srgb, var(--color-pebble) 94%, var(--color-ink)); }
+.engines-grid [aria-labelledby=h-engcur] .empty { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-12); padding: 0; }
+.performance-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.performance-strip .t-num { font-size: clamp(19px, 1.7vw, 28px); overflow-wrap: anywhere; }
+.performance-strip p:empty, #m-empty:empty, #ms-cap:empty, #mx-cap:empty { display: none; }
+.monitor-main { grid-template-columns: minmax(0, 1.7fr) minmax(300px, 1fr); }
+.monitor-main .card { overflow-wrap: anywhere; }
+.help-layout { grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; }
+.help-layout .hl-row, .help-layout .card > header { display: grid; gap: var(--space-12); grid-template-columns: minmax(0, 1fr); }
+.help-layout .thumb { display: none; }
+.help-layout .input { width: 100%; }
+@media (max-width: 1100px) {
+  .preferences, .help-layout, .monitor-main { grid-template-columns: minmax(0, 1fr); }
+  .preferences-nav { position: static; display: flex; flex-wrap: wrap; }
+  .performance-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+.preferences-nav .btn[aria-current] { background: var(--color-pebble); font-weight: 600; }
+.preferences-group .card { padding-block: var(--space-14); gap: var(--space-10); }
+.preferences-group > summary { padding-block: var(--space-14); }
+.preferences-group > summary:focus-visible { border-radius: var(--radius-card); }
+.performance-strip .card { gap: var(--space-8); }
+.performance-strip .spark { height: var(--space-26); }
+#ms-chart .chart svg { height: 168px; }
+#mx-chart .chart svg { height: 84px; }

@@ -52,6 +52,9 @@ try {
   check('default build: the links point at that repository, the model-discussion link still works', info.links.repo === 'https://github.com/Scorp1o117/plinth' && info.links.issues === 'https://github.com/Scorp1o117/plinth/issues' && info.links.discussions === 'https://github.com/Scorp1o117/plinth/discussions' && info.links.bug.startsWith('https://github.com/Scorp1o117/plinth/issues/new') && info.links.hf_discussions.startsWith('https://huggingface.co/'), JSON.stringify(info.links));
   await go('#/help/feedback');
   check('the Help page does not say the repository is unpublished', (await page.locator('[data-role=not-published]').count()) === 0);
+  await go('#/settings');
+  await page.click('.preferences-nav [data-group=project]');
+  await page.waitForSelector('#h-star');
   check('without a sign-in the Star card shows one Star button, no sign-in badge and no second "repository page only" button', (await page.locator('[data-action=fb-star]').count()) === 1 && (await page.locator('[data-action=fb-star-page]').count()) === 0 && (await page.locator('#h-star + .badge').count()) === 0);
   await page.screenshot({ path: `${shots}/feedback-default.png` });
   const opens00 = opened().length;
