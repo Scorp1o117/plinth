@@ -13,18 +13,18 @@ const CHECK_SVG =
   '<polyline points="20 6 9 17 4 12"/>' +
   "</svg>";
 
-/* Published v0.1.8 assets. Links and checksums live here once so buttons cannot drift apart. */
+/* Published v0.1.9 assets. Links and checksums live here once so buttons cannot drift apart. */
 const INSTALLER = {
-  url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.8/Plinth_0.1.8_x64-setup.exe",
-  sha256: "729b5b3df49eb04d50273daeef078324977a17d4e843cb7b887f44e12c3649b7"
+  url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.9/Plinth_0.1.9_x64-setup.exe",
+  sha256: "72990f2e47f10a590e2aa57e7c171efb2b6e9504c470bb5e275ba33e1f2b6fc3"
 };
 
 const LINUX = {
   deb: {
-    url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.8/Plinth_0.1.8_amd64.deb"
+    url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.9/Plinth_0.1.9_amd64.deb"
   },
   appimage: {
-    url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.8/Plinth_0.1.8_amd64.AppImage"
+    url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.9/Plinth_0.1.9_amd64.AppImage"
   }
 };
 
@@ -42,14 +42,14 @@ const I18N = {
     "nav.details": "技术细节",
 
     "hero.slabHeadline": "本地模型，桌面与命令行都能跑",
-    "hero.ctaPrimary": "下载 v0.1.8（Windows x64）",
-    "hero.ctaNote": "17.6 MB · Windows 10/11 x64 · 按用户安装，免管理员",
+    "hero.ctaPrimary": "下载 v0.1.9（Windows x64）",
+    "hero.ctaNote": "19.9 MB · Windows 10/11 x64 · 按用户安装，免管理员",
     "hero.linuxNote": "Linux x86_64：",
     "hero.ctaHashLabel": "Windows SHA-256",
     "hero.ctaCopyHash": "复制 SHA-256",
-    "hero.ctaReleases": "查看 v0.1.8 发布页",
+    "hero.ctaReleases": "查看 v0.1.9 发布页",
     "hero.systemNote": "Ubuntu 24.04+ / Debian 13+（glibc 2.39）· 推荐 NVIDIA CUDA · 暂无 macOS",
-    "hero.badgeReleased": "已发布 · v0.1.8",
+    "hero.badgeReleased": "已发布 · v0.1.9",
     "hero.badgeZero": "零遥测 · 默认仅本机",
     "hero.title": "先确认能跑，再下载大模型",
     "hero.lead": "Plinth 是 Windows 和 Linux 上的开源桌面应用与命令行：读取模型文件头判断硬件适配，帮你下载并启动本地推理引擎，再把固定本机 API 交给聊天软件和编程 Agent。",
@@ -129,15 +129,15 @@ const I18N = {
     "gallery.liveBadge": "真实应用截图",
 
     "download.title": "下载与系统要求",
-    "download.desc": "当前发布版本是 v0.1.8。下载后请先核对 SHA-256。",
+    "download.desc": "当前发布版本是 v0.1.9。下载后请先核对 SHA-256。",
     "download.win.title": "Windows 10/11 x64",
-    "download.win.body": "17.6 MB 安装包，按当前用户安装，不需要管理员权限。安装包未做 Authenticode 签名，首次运行可能触发 SmartScreen。",
+    "download.win.body": "19.9 MB 安装包，按当前用户安装，不需要管理员权限。安装包未做 Authenticode 签名，首次运行可能触发 SmartScreen。",
     "download.win.cta": "下载 Windows 安装包",
-    "download.win.hash": "SHA-256：729b5b3d…2c3649b7（复制按钮取完整值）",
+    "download.win.hash": "SHA-256：72990f2e…1f2b6fc3（复制按钮取完整值）",
     "download.linux.title": "Linux x86_64",
     "download.linux.body": "Ubuntu 24.04+ 或 Debian 13+（glibc 2.39）。deb 会安装运行时依赖；AppImage 免安装，直接运行需要 FUSE。",
-    "download.linux.deb": ".deb · 19.9 MB",
-    "download.linux.appimage": "AppImage · 99.8 MB",
+    "download.linux.deb": ".deb · 22.4 MB",
+    "download.linux.appimage": "AppImage · 106.5 MB",
     "download.hardwareNote": "推荐 NVIDIA CUDA 显卡。AMD、Intel 或纯 CPU 机器可以经 llama.cpp 或相应引擎包尝试；实际速度取决于模型、显卡、内存和磁盘。",
 
     "details.title": "技术细节与限制",
@@ -149,7 +149,7 @@ const I18N = {
     "details.linux.title": "Linux 验证范围与 AppImage",
     "details.linux.kicker": "Ubuntu / Debian",
     "details.linux.p1": "Linux 已在 WSL2 的 Ubuntu 24.04 + RTX 4080 SUPER 上验证：release 构建、硬件识别、llama.cpp CUDA 冒烟、deb 安装和 AppImage 解包首屏。其他发行版与裸机 Linux 尚未验证。",
-    "details.linux.p2": "系统没有 FUSE 时，用 `./Plinth_0.1.8_amd64.AppImage --appimage-extract-and-run`；仍失败则先 `--appimage-extract`，再运行 `squashfs-root/AppRun`。",
+    "details.linux.p2": "系统没有 FUSE 时，用 `./Plinth_0.1.9_amd64.AppImage --appimage-extract-and-run`；仍失败则先 `--appimage-extract`，再运行 `squashfs-root/AppRun`。",
     "details.engines.title": "引擎与模型验证范围",
     "details.engines.kicker": "llama.cpp / Strata / PolyStrata / Basalt",
     "details.engines.p1": "引擎不随安装包分发，会在需要时下载。Plinth 用内置固定值或 GitHub 官方接口核对完整性；没有可信来源能担保的文件不会被安装。三套专用引擎只在一张 RTX 5070 Ti 16 GB 上真实运行过 Qwen4-35B-A3B；AMD、Intel 和 CUDA 12 包只经过下载、校验和解压，没有在对应显卡上实测。",
@@ -163,17 +163,17 @@ const I18N = {
     "details.privacy.p1": "Plinth 没有遥测、账号或崩溃上报；反馈前会预览并脱敏。默认只监听 127.0.0.1。",
     "details.privacy.p2": "可选局域网共享使用明文 HTTP，仅限私有网络地址，可要求访问密钥。跨不可信网络请使用 VPN 或其他加密链路；令牌和密钥保存在操作系统凭据库或 Linux 用户专用文件中。",
     "details.limits.title": "其他已知限制",
-    "details.limits.kicker": "v0.1.8",
-    "details.limits.p1": "显存和速度都是估算，不是性能承诺；下载暂不支持限速。Linux 还没有单实例锁，同一数据目录重复启动可能争抢端口。",
+    "details.limits.kicker": "v0.1.9",
+    "details.limits.p1": "显存和速度都是估算，不是性能承诺；下载暂不支持限速。",
     "details.limits.p2": "PolyStrata 的 nvfp4 缓存只做了代码测试，未在真机验证；双卡 Strata 的上下文计算仍可能超出模型训练窗口。",
-    "details.links.release": "0.1.8 发布说明",
+    "details.links.release": "0.1.9 发布说明",
     "details.links.linux": "README：Linux",
     "details.links.updates": "更新通道",
     "details.links.linuxUpdates": "Linux 更新细节",
     "details.links.security": "安全说明",
     "details.links.cli": "Agent CLI 文档",
 
-    "cta.badge": "v0.1.8 已发布",
+    "cta.badge": "v0.1.9 已发布",
     "cta.title": "下载 Plinth，或先看看源码",
     "cta.desc": "遇到问题请在 GitHub Issues 里带上系统、显卡、模型和引擎信息。",
     "cta.releases": "前往 Releases",
@@ -182,7 +182,7 @@ const I18N = {
 
     "footer.meta": "Apache-2.0 开源协议 · Resource Han Rounded（SIL OFL 1.1）· 纯静态零遥测",
     "footer.issues": "问题反馈",
-    "footer.notes": "0.1.8 发布说明"
+    "footer.notes": "0.1.9 发布说明"
   },
   en: {
     pageTitle: "Plinth — Check fit before you download a model",
@@ -197,14 +197,14 @@ const I18N = {
     "nav.details": "Technical details",
 
     "hero.slabHeadline": "Run local models from the GUI or CLI",
-    "hero.ctaPrimary": "Download v0.1.8 (Windows x64)",
-    "hero.ctaNote": "17.6 MB · Windows 10/11 x64 · per-user install, no admin",
+    "hero.ctaPrimary": "Download v0.1.9 (Windows x64)",
+    "hero.ctaNote": "19.9 MB · Windows 10/11 x64 · per-user install, no admin",
     "hero.linuxNote": "Linux x86_64:",
     "hero.ctaHashLabel": "Windows SHA-256",
     "hero.ctaCopyHash": "Copy SHA-256",
-    "hero.ctaReleases": "View the v0.1.8 release",
+    "hero.ctaReleases": "View the v0.1.9 release",
     "hero.systemNote": "Ubuntu 24.04+ / Debian 13+ (glibc 2.39) · NVIDIA CUDA recommended · no macOS build",
-    "hero.badgeReleased": "Released · v0.1.8",
+    "hero.badgeReleased": "Released · v0.1.9",
     "hero.badgeZero": "Zero telemetry · local by default",
     "hero.title": "Know whether a model fits before you download it",
     "hero.lead": "Plinth is an open-source desktop app and command line for Windows and Linux. It reads model headers to estimate hardware fit, downloads and starts a local inference engine, and gives chat apps and coding agents one fixed local API.",
@@ -284,15 +284,15 @@ const I18N = {
     "gallery.liveBadge": "Real app captures",
 
     "download.title": "Download and requirements",
-    "download.desc": "The current release is v0.1.8. Verify the SHA-256 after downloading.",
+    "download.desc": "The current release is v0.1.9. Verify the SHA-256 after downloading.",
     "download.win.title": "Windows 10/11 x64",
-    "download.win.body": "The 17.6 MB installer uses a per-user install with no administrator prompt. It has no Authenticode signature, so SmartScreen may warn on first run.",
+    "download.win.body": "The 19.9 MB installer uses a per-user install with no administrator prompt. It has no Authenticode signature, so SmartScreen may warn on first run.",
     "download.win.cta": "Download for Windows",
-    "download.win.hash": "SHA-256: 729b5b3d…2c3649b7 (the copy button uses the full value)",
+    "download.win.hash": "SHA-256: 72990f2e…1f2b6fc3 (the copy button uses the full value)",
     "download.linux.title": "Linux x86_64",
     "download.linux.body": "Ubuntu 24.04+ or Debian 13+ (glibc 2.39). The deb installs runtime dependencies; the AppImage runs without installing and needs FUSE for direct use.",
-    "download.linux.deb": ".deb · 19.9 MB",
-    "download.linux.appimage": "AppImage · 99.8 MB",
+    "download.linux.deb": ".deb · 22.4 MB",
+    "download.linux.appimage": "AppImage · 106.5 MB",
     "download.hardwareNote": "An NVIDIA CUDA GPU is recommended. AMD, Intel, and CPU-only machines can try llama.cpp or the matching engine packages; real speed depends on the model, GPU, RAM, and disk.",
 
     "details.title": "Technical details and limits",
@@ -304,7 +304,7 @@ const I18N = {
     "details.linux.title": "Linux verification scope and AppImage",
     "details.linux.kicker": "Ubuntu / Debian",
     "details.linux.p1": "Linux was verified on Ubuntu 24.04 in WSL2 with an RTX 4080 SUPER: release build, hardware detection, llama.cpp CUDA smoke test, deb install, and AppImage first screen after extraction. Other distributions and bare-metal Linux are not yet verified.",
-    "details.linux.p2": "Without FUSE, run `./Plinth_0.1.8_amd64.AppImage --appimage-extract-and-run`; if that still fails, run `--appimage-extract` first and then `squashfs-root/AppRun`.",
+    "details.linux.p2": "Without FUSE, run `./Plinth_0.1.9_amd64.AppImage --appimage-extract-and-run`; if that still fails, run `--appimage-extract` first and then `squashfs-root/AppRun`.",
     "details.engines.title": "Engine and model verification scope",
     "details.engines.kicker": "llama.cpp / Strata / PolyStrata / Basalt",
     "details.engines.p1": "Engines are not bundled; they download on demand. Plinth checks integrity against compiled pins or the official GitHub API and refuses files no trusted source can vouch for. The three specialist engines have only actually been run with Qwen4-35B-A3B on one RTX 5070 Ti 16 GB PC. The AMD, Intel, and CUDA 12 packages were downloaded, checked, and unpacked, but not run on matching hardware.",
@@ -318,17 +318,17 @@ const I18N = {
     "details.privacy.p1": "Plinth has no telemetry, accounts, or crash uploads. Feedback is previewed and redacted first. The gateway listens only on 127.0.0.1 by default.",
     "details.privacy.p2": "Optional LAN sharing uses plain HTTP, accepts only private network addresses, and can require an access key. Use a VPN or another encrypted path across untrusted networks. Tokens and keys live in the operating-system credential store or a user-only file on Linux.",
     "details.limits.title": "Other known limits",
-    "details.limits.kicker": "v0.1.8",
-    "details.limits.p1": "VRAM and speed figures are estimates, not performance promises; downloads have no rate-limit control yet. Linux has no single-instance lock, so a second start with the same data folder can compete for the port.",
+    "details.limits.kicker": "v0.1.9",
+    "details.limits.p1": "VRAM and speed figures are estimates, not performance promises; downloads have no rate-limit control yet.",
     "details.limits.p2": "PolyStrata's nvfp4 cache was code-tested but not run on real hardware; a two-card Strata start can still size context beyond the model's trained window.",
-    "details.links.release": "0.1.8 release notes",
+    "details.links.release": "0.1.9 release notes",
     "details.links.linux": "README: Linux",
     "details.links.updates": "Update channel",
     "details.links.linuxUpdates": "Linux update details",
     "details.links.security": "Security notes",
     "details.links.cli": "Agent CLI docs",
 
-    "cta.badge": "v0.1.8 released",
+    "cta.badge": "v0.1.9 released",
     "cta.title": "Download Plinth, or inspect the source first",
     "cta.desc": "When reporting a problem, include your OS, GPU, model, and engine in the GitHub issue.",
     "cta.releases": "Go to Releases",
@@ -337,7 +337,7 @@ const I18N = {
 
     "footer.meta": "Apache-2.0 License · Resource Han Rounded (SIL OFL 1.1) · Pure static, zero telemetry",
     "footer.issues": "Issues",
-    "footer.notes": "0.1.8 release notes"
+    "footer.notes": "0.1.9 release notes"
   }
 };
 
