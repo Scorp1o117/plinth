@@ -47,6 +47,7 @@ pub mod install;
 pub mod instances;
 pub mod gateway;
 pub mod gguf;
+pub mod gguf_meta;
 pub mod gpuplan;
 pub mod hardware;
 pub mod host;

@@ -2707,6 +2707,12 @@ Connection: close
         };
         assert_eq!(source_of(&digests("A", "M", "G")), plinth_core::hash::sha256_bytes(crate::gguf::identity_text_with("G").as_bytes()));
         assert_ne!(source_of(&digests("A", "M", "G")), source_of(&digests("A", "M", "H")));
+        // Issue #279, the positive half: reading metadata beside the reader (the context and rope keys the screens show)
+        // is not a source of the identity, so a change there leaves a made pack usable instead of silently re-converting it.
+        let inputs = ad.pack_inputs_with(&b, &digests("A", "M", "G"), None, None).unwrap();
+        assert!(inputs.sources.iter().all(|s| !s.role.contains("meta") && !s.role.contains("facts")), "metadata reading is not a source: {:?}", inputs.sources);
+        // and the pack made with those digests is still the one the running code looks for
+        assert!(fresh(&digests("A", "M", "G")), "nothing that only reads metadata makes the pack stale");
         assert_eq!(ad.pack_inputs(&b).unwrap().fingerprint().unwrap(), ad.pack_inputs_with(&b, &CodeDigests::current(), None, None).unwrap().fingerprint().unwrap());
         // the digest of source text ignores line endings and the tests that follow the code
         assert_eq!(source_digest("a

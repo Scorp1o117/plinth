@@ -767,6 +767,13 @@ pub struct Tuning {
     /// the plan rather than being ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devices: Option<crate::hardware::Devices>,
+    /// An explicit, on-demand extension of the context with YaRN (issue #279): the length the person asked for. Unset is the
+    /// model's own context, with no scaling of any kind — Plinth never adds one on its own. A value is written as llama.cpp's
+    /// `--rope-scaling yarn`, `--yarn-orig-ctx <the length the model states>` and `--rope-freq-scale <stated / target>`, and
+    /// the launch runs at that length. It is never stacked on a file that already scales positions, and a model that states no
+    /// length of its own is not given a guessed factor: pass the flags yourself in the extra arguments then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yarn_target: Option<u32>,
 }
 
 impl Tuning {
@@ -795,6 +802,7 @@ impl Tuning {
         keep(&mut self.conversation_cache_mib, other.conversation_cache_mib);
         keep(&mut self.projector_on_cpu, other.projector_on_cpu);
         keep(&mut self.drafting, other.drafting);
+        keep(&mut self.yarn_target, other.yarn_target);
         if other.devices.is_some() {
             self.devices = other.devices.clone();
         }
@@ -842,6 +850,9 @@ impl Tuning {
         if self.devices.is_some() {
             v.push("devices");
         }
+        if self.yarn_target.is_some() {
+            v.push("yarn_target");
+        }
         v
     }
 
@@ -851,7 +862,7 @@ impl Tuning {
     /// picks all of these itself; only the graphics cards are a choice there (its config's one card key).
     pub fn supported(engine: EngineId, strata_native: bool) -> &'static [&'static str] {
         match (engine, strata_native) {
-            (EngineId::LlamaCpp, _) => &["cache_type", "flash_attn", "batch", "threads", "parallel", "projector_on_cpu", "drafting", "devices"],
+            (EngineId::LlamaCpp, _) => &["cache_type", "flash_attn", "batch", "threads", "parallel", "projector_on_cpu", "drafting", "devices", "yarn_target"],
             (EngineId::Strata, true) => &["cache_type", "vram_reserve_mib", "devices"],
             (EngineId::Strata, false) => &["cache_type", "vram_reserve_mib", "ram_keep_gib", "pool_workers", "prefill", "conversation_cache_mib", "devices"],
             (EngineId::Polystrata, _) => &["cache_type", "threads", "vram_reserve_mib", "conversation_cache_mib", "drafting", "devices"],
@@ -873,7 +884,7 @@ impl Tuning {
 
     /// The rules a saved profile's tuning must meet; the message names the field.
     pub fn validate(&self) -> std::result::Result<(), String> {
-        let ranges: [(&str, Option<u32>, u32, u32); 7] = [
+        let ranges: [(&str, Option<u32>, u32, u32); 8] = [
             ("batch", self.batch, 1, 65_536),
             ("threads", self.threads, 1, 1024),
             ("parallel", self.parallel, 1, 64),
@@ -881,6 +892,8 @@ impl Tuning {
             ("vram_reserve_mib", self.vram_reserve_mib, 0, 1_048_576),
             ("pool_workers", self.pool_workers, 0, 1024),
             ("prefill", self.prefill, 1, 1_048_576),
+            // the launch file's own rule for a context (launchfile.rs), so an extension is bounded by the same numbers
+            ("yarn_target", self.yarn_target, 256, 4_194_304),
         ];
         for (name, value, lo, hi) in ranges {
             if let Some(n) = value {

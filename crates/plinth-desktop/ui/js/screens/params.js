@@ -4,6 +4,7 @@
 // built from the same values, so what is shown is what the start uses.
 import { $, esc, ico, toast, bad, go, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
 import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit, ctxFacts } from '../ctxlen.js';
+import { ROPE_FLAGS, yarnPreview } from '../yarn.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
 import { S, cardOf, card, loadLibrary } from '../store.js';
 import { H, ask, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, settingsOf, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
@@ -17,7 +18,7 @@ const ID_RE = /^#\/models\/params\/(.+)$/;
 // field out, so a file that sets nothing starts exactly what Plinth would choose for this PC and engine.
 const T = {
   id: '', repo: '', file: '', entry: null, engine: 'llama_cpp', preset: 'balanced', alias: '', embedding: false,
-  vals: null, saved: '', probe: null, catalog: [], loadedFor: '', file_: null, fingerprint: null, conflict: null,
+  vals: null, saved: '', probe: null, catalog: [], loadedFor: '', file_: null, fingerprint: null, conflict: null, revision: null,
   keep: {}, touched: new Set(), busy: false, err: '', q: '', path: '', fileOpen: false,
 };
 
@@ -26,12 +27,12 @@ const T = {
 const nativeStrata = () => T.engine === 'strata' && /\.strata$/i.test(T.file || '');
 const tuningSupport = () => TUNING_OF[!nativeStrata() || T.engine !== 'strata' ? T.engine : 'strata_native'] || {};
 
-const NUM_DEFAULTS = { ctx: null, ngl: 99, cpu_moe: false, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', projector_on_cpu: '', drafting: '', devices: '', alias: '', embedding: false, extra_args: [] };
+const NUM_DEFAULTS = { ctx: null, ngl: 99, cpu_moe: false, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', projector_on_cpu: '', drafting: '', devices: '', alias: '', embedding: false, yarn: '', extra_args: [] };
 
 // Which engines the catalog was made for, when the endpoint is not there (a management API of another build): the
 // adapter list of 0.1.9, so a screen never offers a control the engine does not have.
 const TUNING_OF = {
-  llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true, projector_on_cpu: true, drafting: true, devices: true },
+  llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true, projector_on_cpu: true, drafting: true, devices: true, yarn: true },
   strata: { kv: true, vram_reserve_mib: true, ram_keep_gib: true, pool_workers: true, prefill: true, conversation_cache_mib: true, devices: true },
   polystrata: { kv: true, threads: true, vram_reserve_mib: true, conversation_cache_mib: true, drafting: true, devices: true },
   basalt: { devices: true },
@@ -158,6 +159,7 @@ function fromFile(file) {
   v.conversation_cache_mib = tu.conversation_cache_mib ?? '';
   v.projector_on_cpu = tu.projector_on_cpu === true ? 'on' : tu.projector_on_cpu === false ? 'off' : '';
   v.drafting = tu.drafting || '';
+  v.yarn = tu.yarn_target ?? '';
   v.devices = Array.isArray(tu.devices) ? [...tu.devices] : tu.devices === 'cpu' ? 'cpu' : '';
   v.alias = file.alias || '';
   v.embedding = !!file.embedding;
@@ -224,6 +226,7 @@ function tuningOf(v) {
     } else if (/^\d+$/.test(text)) tu[field] = Number(text);
   }
   if (sup.drafting && v.drafting) tu.drafting = v.drafting;
+  if (sup.yarn && v.yarn !== '' && v.yarn != null && Number(v.yarn) > 0) tu.yarn_target = Number(v.yarn);
   if (sup.devices) {
     if (Array.isArray(v.devices) && v.devices.length) tu.devices = [...v.devices];
     else if (v.devices === 'cpu') tu.devices = 'cpu';
@@ -242,16 +245,20 @@ async function load() {
   T.err = '';
   T.conflict = null;
   const row = rowFor(T.id);
-  if (row) { T.repo = row.repo; T.file = row.entry.name; T.entry = row.entry; }
+  // A library file's id is `owner/repo/<revision>/<file>`: the revision folder is part of the identity of what is being
+  // edited, and every ask below (the probe, the preview, the save, the restart) is about that revision. A pinned commit
+  // that is not here is never answered from another revision (issue #279).
+  const idParts = String(T.id).split('/');
+  if (row) { T.repo = row.repo; T.file = row.entry.name; T.entry = row.entry; T.revision = row.revision || (idParts.length >= 3 ? idParts[2] : null); }
   else {
     // Not in the library listing (still indexing, or the row is gone): what the id says, exactly, and nothing else. The
     // file of *another* selection is never substituted for this model's own.
-    const parts = String(T.id).split('/');
-    T.repo = parts.length >= 2 ? `${parts[0]}/${parts[1]}` : '';
-    T.file = parts[parts.length - 1] || '';
+    T.repo = idParts.length >= 2 ? `${idParts[0]}/${idParts[1]}` : '';
+    T.file = idParts[idParts.length - 1] || '';
+    T.revision = idParts.length >= 3 ? idParts[2] : null;
     T.entry = null;
   }
-  const probe = T.repo ? await api.probe(T.repo, null, null, T.file || null).catch(() => null) : null;
+  const probe = T.repo ? await api.probe(T.repo, T.revision, null, T.file || null).catch(() => null) : null;
   if (request !== T.reading) return;
   T.probe = probe;
   let r = null;
@@ -377,6 +384,7 @@ const RAW_FLAGS = {
   parallel: ['-np', '--parallel'],
   devices: ['--device', '--devices'],
   drafting: ['--no-draft'],
+  yarn: ROPE_FLAGS,
   projector_on_cpu: ['--no-mmproj-offload'],
   alias: ['--alias'],
 };
@@ -487,6 +495,15 @@ function controlFor(p, v, c, d) {
   if (key === 'tuning.projector_on_cpu') return param(key, label, why, boolControl('projector_on_cpu', v.projector_on_cpu, dis, t('tuning.on'), t('tuning.off')));
   if (key === 'tuning.devices') return param(key, label, why, devicesControl(v, dis), 'devices', 'p-devices-mode');
   if (key === 'tuning.conversation_cache_mib') return param(key, label, why, `<input class="input" id="p-conversation_cache_mib" type="text" inputmode="numeric" value="${esc(v.conversation_cache_mib)}" placeholder="${ta('params.auto_or_mib')}" data-p="conversation_cache_mib" ${dis}>`);
+  if (key === 'tuning.yarn_target') {
+    // An explicit, on-demand extension (issue #279): the person's own target, with what it would be said beside it.
+    const p = yarnPreview(T.probe, v.yarn, v.extra_args);
+    const note = p.state === 'ok' ? t('params.yarn_preview', { from: p.declared, target: p.target, factor: p.factor.toFixed(2) })
+      : p.state === 'raw' ? t('params.yarn_raw')
+      : p.state === 'refused' ? t(`params.yarn_refused.${p.reason}`)
+      : t('params.yarn_off');
+    return param(key, label, why, `<input class="input" id="p-yarn" type="number" min="256" max="4194304" step="1024" value="${esc(String(v.yarn ?? ''))}" placeholder="${ta('params.yarn_placeholder')}" data-p="yarn" ${dis}><p class="why" id="yarn-note">${esc(note)}</p>`);
+  }
   if (key === 'tuning.vram_reserve_mib' || key === 'tuning.ram_keep_gib' || key === 'tuning.pool_workers' || key === 'tuning.prefill') {
     const ui = key.replace('tuning.', '');
     return param(key, label, why, `<input class="input" id="p-${ui}" type="number" min="0" step="1" value="${esc(String(v[ui] ?? ''))}" placeholder="${ta('params.default')}" data-p="${ui}" ${dis}>`);
@@ -502,7 +519,7 @@ const UI_KEY = {
   'tuning.cache_type': 'kv', 'tuning.flash_attn': 'fa', 'tuning.batch': 'batch', 'tuning.threads': 'threads',
   'tuning.parallel': 'parallel', 'tuning.vram_reserve_mib': 'vram_reserve_mib', 'tuning.ram_keep_gib': 'ram_keep_gib',
   'tuning.pool_workers': 'pool_workers', 'tuning.prefill': 'prefill', 'tuning.conversation_cache_mib': 'conversation_cache_mib',
-  'tuning.projector_on_cpu': 'projector_on_cpu', 'tuning.drafting': 'drafting', 'tuning.devices': 'devices',
+  'tuning.projector_on_cpu': 'projector_on_cpu', 'tuning.drafting': 'drafting', 'tuning.devices': 'devices', 'tuning.yarn_target': 'yarn',
   extra_args: 'extra_args',
 };
 

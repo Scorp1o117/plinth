@@ -78,6 +78,12 @@ pub struct HelpFlags {
     pub tensor_split: Option<ValueForm>,
     /// `--list-devices` exists: the build can list the devices a `--device` names.
     pub list_devices: bool,
+    /// `--rope-scaling` is documented by this build (issue #279).
+    pub rope_scaling: bool,
+    /// `--yarn-orig-ctx` is documented by this build.
+    pub yarn_orig_ctx: bool,
+    /// `--rope-freq-scale` is documented by this build.
+    pub rope_freq_scale: bool,
 }
 
 impl HelpFlags {
@@ -91,7 +97,18 @@ impl HelpFlags {
 }
 
 /// The flags whose documented form decides the cards, in the order a line that names several of them is read.
-const WANTED: [&str; 7] = ["--device", "--gpu", "--layer-split", "--split-device", "--tensor-split", "--main-gpu", "--list-devices"];
+const WANTED: [&str; 10] = [
+    "--device",
+    "--gpu",
+    "--layer-split",
+    "--split-device",
+    "--tensor-split",
+    "--main-gpu",
+    "--list-devices",
+    "--rope-scaling",
+    "--yarn-orig-ctx",
+    "--rope-freq-scale",
+];
 
 /// Reads the flags an engine's help text documents (see [`read_help`] for the file).
 ///
@@ -119,6 +136,9 @@ pub fn parse_help(text: &str) -> HelpFlags {
         }
         match name {
             "--list-devices" => flags.list_devices = true,
+            "--rope-scaling" => flags.rope_scaling = true,
+            "--yarn-orig-ctx" => flags.yarn_orig_ctx = true,
+            "--rope-freq-scale" => flags.rope_freq_scale = true,
             "--device" => flags.device = Some(form_of(&value, &desc)),
             "--gpu" => flags.gpu = Some(form_of(&value, &desc)),
             "--layer-split" => flags.layer_split = Some(split_of(&value, &desc)),

@@ -652,7 +652,8 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
 
 pub async fn probe_json(app: &Arc<App>, repo: &str, revision: Option<&str>, source: Option<&str>) -> Result<Value, String> {
     if repo.starts_with("local/") {
-        return super::library::local_probe(app, repo).await;
+        // The revision the caller named is the one that answers; a pinned commit that is not here is never answered from `main`.
+        return super::library::library_probe(app, repo, revision, None).await;
     }
     let source = source.and_then(RepoSource::parse);
     let (rep, ms) = probe_cached_source(app, repo, revision.unwrap_or("main"), source).await?;

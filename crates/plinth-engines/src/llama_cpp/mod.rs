@@ -214,6 +214,39 @@ impl EngineAdapter for LlamaCppAdapter {
         if model.facts.architecture.is_none() {
             warnings.push("The model file does not say what kind of model it is; llama.cpp may refuse to load it.".into());
         }
+        // An explicit, on-demand YaRN extension (issue #279): never on its own, never stacked, never a guessed factor.
+        if let Some(target) = opts.tuning.yarn_target {
+            if names_rope_flags(&opts.extra_args) {
+                warnings.push(format!(
+                    "The extra arguments already decide the rope scaling, so they are used as they are and Plinth writes no scaling of its own; the context is still {target} tokens as asked."
+                ));
+            } else {
+                let (declared, rope) = context_of(model);
+                if let Some(why) = yarn_refusal(declared, &rope, target) {
+                    return Err(Error::Unsupported(why));
+                }
+                // The build's own help is the evidence that it takes these flags. A help that was read and does not
+                // document them is a refusal; a help that could not be read is a warning, and llama.cpp decides.
+                match crate::multigpu::known_help_in(&build.root, &build.server_exe) {
+                    Some(h) if !(h.rope_scaling && h.yarn_orig_ctx && h.rope_freq_scale) => {
+                        return Err(Error::Unsupported(format!(
+                            "llama.cpp {} does not document the rope flags this extension needs (--rope-scaling, --yarn-orig-ctx, --rope-freq-scale), so Plinth does not pass them. Choose another build, or remove the extension",
+                            build.build.version
+                        )));
+                    }
+                    Some(_) => {}
+                    None => warnings.push(
+                        "This build's own help could not be read, so Plinth cannot confirm that it takes the rope flags; it passes them as written and llama.cpp decides.".to_string(),
+                    ),
+                }
+                if let Some(train) = context_of(model).0 {
+                    warnings.push(format!(
+                        "The context is extended from the {train} tokens this model states to {target} with YaRN (factor {:.2}). Every position's rotation changes, short prompts included, and the memory grows with the longer context; remove the extension to go back to the model's own length.",
+                        f64::from(target) / f64::from(train)
+                    ));
+                }
+            }
+        }
         let vision = vision::resolve(model.first(), opts.mmproj.as_ref());
         match (&vision.file, vision.source) {
             (Some(f), VisionSource::Override) => steps.push(format!("Use the vision projector {} (your choice), so the model can read images.", f.display())),
@@ -813,6 +846,15 @@ pub(crate) fn resolve_parts_on(model: &ModelFiles, o: &LaunchOptions, backend: B
             notes.push(format!("The model was trained for at most {train} tokens, so the context is capped there."));
         }
     }
+    // An explicit extension (issue #279) is the length this launch runs at: the person's own target, not the model's
+    // stated length and not a preset. The plan has already refused a target it cannot honour.
+    if let Some(target) = o.tuning.yarn_target {
+        context = target;
+        notes.push(format!(
+            "The context is {target} tokens: the length this launch extends to with YaRN (the model states {}).",
+            train.map_or_else(|| "no length of its own".to_string(), |t| format!("{t} tokens"))
+        ));
+    }
     let ple_to_cpu = f.has_per_layer_token_embd;
     let placed = basis.place(context);
     notes.extend(placed.notes);
@@ -911,9 +953,87 @@ fn build_args_on(p: &Prepared, preset: PresetId, hw: &HardwareFacts, plan: Optio
         a.extend(["--spec-type".into(), spec.join(",")]);
     }
     a.push("--no-webui".into());
+    // An explicit YaRN extension (issue #279), unless the person's own arguments already decide the rope scaling.
+    if let (Some(target), false) = (t.yarn_target, names_rope_flags(&p.options.extra_args)) {
+        if let Some(train) = context_of(&p.model).0 {
+            a.extend(rope_args(train, target));
+        }
+    }
     // the person's own extra arguments, last and verbatim (validated in the plan; one argv element each, no shell)
     a.extend(p.options.extra_args.iter().cloned());
     a
+}
+
+/// What the model states about its context and about positions: the GGUF header's own keys (`gguf_meta`), or a native
+/// pack's own header (`basalt::pack_meta`). Metadata only — nothing here decides a byte of any pack (issue #279).
+fn context_of(model: &ModelFiles) -> (Option<u32>, crate::context::RopeScaling) {
+    let first = model.first();
+    let meta = if crate::basalt::native_pack::is_basalt_pack(model) {
+        crate::basalt::pack_meta::facts(first).map(|f| crate::gguf_meta::GgufMeta {
+            architecture: f.architecture,
+            context_length: f.context_length,
+            rope_scaling_type: f.rope_scaling_type,
+            rope_scaling_factor: f.rope_scaling_factor,
+            rope_scaling_original_context: f.rope_scaling_original_context,
+            rope_freq_base: f.rope_freq_base,
+        })
+    } else {
+        crate::gguf_meta::read_meta(first)
+    };
+    match meta {
+        Some(m) => (
+            m.context_length.and_then(|c| u32::try_from(c).ok()).filter(|n| *n > 0),
+            crate::context::RopeScaling { kind: m.rope_scaling_type, factor: m.rope_scaling_factor, original_context: m.rope_scaling_original_context },
+        ),
+        None => (None, crate::context::RopeScaling::default()),
+    }
+}
+
+/// The flags an extension from `train` to `target` passes: `--rope-scaling yarn`, `--yarn-orig-ctx <the stated length>`
+/// and `--rope-freq-scale <stated / target>` (the raw ggml knob, 1 / factor).
+fn rope_args(train: u32, target: u32) -> Vec<String> {
+    vec![
+        "--rope-scaling".into(),
+        "yarn".into(),
+        "--yarn-orig-ctx".into(),
+        train.to_string(),
+        "--rope-freq-scale".into(),
+        rope_freq_scale(train, target),
+    ]
+}
+
+/// The rope flags llama.cpp takes for an extension; the person's own extra arguments naming any of them decide the
+/// scaling, and Plinth then writes none of its own (issue #279).
+fn names_rope_flags(args: &[String]) -> bool {
+    const ROPE: [&str; 6] = ["--rope-scaling", "--rope-scale", "--rope-freq-scale", "--yarn-orig-ctx", "--yarn-ext-factor", "--yarn-attn-factor"];
+    args.iter().any(|a| ROPE.iter().any(|f| a == f || a.strip_prefix(f).is_some_and(|rest| rest.starts_with('='))))
+}
+
+/// `--rope-freq-scale` for an extension from `train` to `target`: the raw ggml knob, 1 / factor.
+fn rope_freq_scale(train: u32, target: u32) -> String {
+    let v = f64::from(train) / f64::from(target);
+    let s = format!("{v:.6}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Why an explicit extension to `target` cannot be written, in one sentence; `None` when it can. `declared` is the
+/// length the model states and `rope` the scaling its own metadata already applies.
+fn yarn_refusal(declared: Option<u32>, rope: &crate::context::RopeScaling, target: u32) -> Option<String> {
+    if rope.is_active() {
+        return Some(format!(
+            "This model already scales positions in its own metadata ({}), and Plinth does not stack a second scaling on top of it. Remove the extension, or use a model file without one",
+            rope.kind.clone().unwrap_or_else(|| format!("factor {}", rope.factor.unwrap_or(1.0)))
+        ));
+    }
+    match declared {
+        None => Some(
+            "This model states no context length, so Plinth cannot work out the factor an extension needs and does not guess one. Pass --rope-scaling yarn, --yarn-orig-ctx <the length it was trained for> and --rope-freq-scale <that length / your target> yourself in the extra arguments, or remove the extension".to_string(),
+        ),
+        Some(train) if target <= train => Some(format!(
+            "The extension asks for {target} tokens, which is not longer than the {train} tokens this model states; an extension has to extend. Choose a longer target, or remove the extension"
+        )),
+        Some(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -1380,6 +1500,136 @@ mod tests {
         assert!(s.contains(r"-md D:\m\mtp-Qwen3-8B-Q8_0.gguf") && s.contains("--spec-type draft-mtp") && !s.contains("draft-simple"), "{s}");
         // Auto drafting is a real tuning field for llama.cpp, and Off is the only choice that stops it
         assert!(crate::types::Tuning { drafting: Some(crate::types::Drafting::Off), ..Default::default() }.ignored_warning(EngineId::LlamaCpp, false).is_none());
+    }
+
+    /// A GGUF header with `general.architecture` and the context/rope keys given, and no tensors.
+    fn write_meta_gguf(path: &std::path::Path, arch: &str, ctx: Option<u32>, rope: Option<(&str, u32)>) {
+        fn kv_str(out: &mut Vec<u8>, k: &str, v: &str) {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&8u32.to_le_bytes());
+            out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            out.extend_from_slice(v.as_bytes());
+        }
+        fn kv_u32(out: &mut Vec<u8>, k: &str, v: u32) {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut kvs: Vec<Vec<u8>> = Vec::new();
+        let mut a = Vec::new();
+        kv_str(&mut a, "general.architecture", arch);
+        kvs.push(a);
+        if let Some(c) = ctx {
+            let mut b = Vec::new();
+            kv_u32(&mut b, &format!("{arch}.context_length"), c);
+            kvs.push(b);
+        }
+        if let Some((kind, orig)) = rope {
+            let mut c = Vec::new();
+            kv_str(&mut c, &format!("{arch}.rope.scaling.type"), kind);
+            kvs.push(c);
+            let mut d = Vec::new();
+            kv_u32(&mut d, &format!("{arch}.rope.scaling.original_context_length"), orig);
+            kvs.push(d);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        for k in &kvs {
+            out.extend_from_slice(k);
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn an_explicit_extension_writes_the_rope_flags_and_runs_at_the_target() {
+        // Issue #279: an extension is written only when the person asks for one, and then exactly as asked.
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("m.gguf");
+        write_meta_gguf(&file, "llama", Some(262_144), None);
+        let f = GgufFacts { architecture: Some("llama".into()), block_count: Some(32), context_length: Some(262_144), ..Default::default() };
+        let opts = LaunchOptions { context: Some(8192), tuning: crate::types::Tuning { yarn_target: Some(524_288), ..Default::default() }, ..Default::default() };
+        let mut p = prepared(f, 36_000 * MIB, Backend::Cuda12, opts);
+        p.model.shards = vec![file.clone()];
+        let s = build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ");
+        assert!(s.contains("--rope-scaling yarn"), "{s}");
+        assert!(s.contains("--yarn-orig-ctx 262144"), "{s}");
+        assert!(s.contains("--rope-freq-scale 0.5"), "{s}");
+        assert!(s.contains("-c 524288"), "the launch runs at the target, not at the stated length: {s}");
+        // the preview and the real start write the same extension (they differ only in the device probe)
+        let dl: Arc<dyn Downloader> = Arc::new(crate::download::RuntimeDownloader::new(std::env::temp_dir().join("plinth-test-lib")).unwrap());
+        let a = LlamaCppAdapter::new(Library::new(r"D:\lib"), dl);
+        let preset = a.presets().remove(0);
+        for spec in [a.launch_spec(&p, &preset, &hw(13_700)), a.launch_spec_preview(&p, &preset, &hw(13_700)).spec] {
+            let line = spec.args.join(" ");
+            assert!(line.contains("--rope-scaling yarn --yarn-orig-ctx 262144 --rope-freq-scale 0.5"), "{line}");
+        }
+        // without one there is no rope flag at all, and the model's own length stands
+        let mut plain = prepared(GgufFacts { architecture: Some("llama".into()), block_count: Some(32), context_length: Some(262_144), ..Default::default() }, 36_000 * MIB, Backend::Cuda12, LaunchOptions { context: Some(262_144), ..Default::default() });
+        plain.model.shards = vec![file];
+        let s = build_args(&plain, PresetId::Balanced, &hw(13_700)).join(" ");
+        assert!(!s.contains("--rope-scaling") && !s.contains("--yarn-orig-ctx") && !s.contains("--rope-freq-scale"), "{s}");
+        assert!(s.contains("-c 262144"), "{s}");
+        // a file whose header states a scaling of its own is never given a second one
+        let scaled = t.path().join("scaled.gguf");
+        write_meta_gguf(&scaled, "llama", Some(262_144), Some(("yarn", 65_536)));
+        let mut q = prepared(GgufFacts { architecture: Some("llama".into()), block_count: Some(32), ..Default::default() }, 36_000 * MIB, Backend::Cuda12, LaunchOptions { tuning: crate::types::Tuning { yarn_target: Some(524_288), ..Default::default() }, ..Default::default() });
+        q.model.shards = vec![scaled];
+        let (declared, rope) = context_of(&q.model);
+        assert_eq!(declared, Some(262_144));
+        assert!(rope.is_active());
+        assert!(yarn_refusal(declared, &rope, 524_288).is_some());
+        // and the plan refuses it before anything starts
+        let dl: Arc<dyn Downloader> = Arc::new(crate::download::RuntimeDownloader::new(std::env::temp_dir().join("plinth-test-lib")).unwrap());
+        let a = LlamaCppAdapter::new(Library::new(r"D:\lib"), dl);
+        assert!(a.plan(&q.model, &q.options).is_err());
+    }
+
+    #[test]
+    fn an_extension_is_never_stacked_guessed_or_shorter_and_raw_arguments_win() {
+        let none = crate::context::RopeScaling::default();
+        let yarn = crate::context::RopeScaling { kind: Some("yarn".into()), factor: Some(4.0), original_context: Some(65_536) };
+        let off = crate::context::RopeScaling { kind: Some("none".into()), factor: None, original_context: None };
+        // a file that already scales positions: a second scaling is never stacked on it
+        assert!(yarn_refusal(Some(262_144), &yarn, 524_288).is_some());
+        // a file that says `none` does not scale, so an extension is allowed
+        assert!(yarn_refusal(Some(262_144), &off, 524_288).is_none());
+        // a model that states no length: no factor is guessed
+        assert!(yarn_refusal(None, &none, 524_288).is_some());
+        // a target that is not longer than the stated length is not an extension
+        assert!(yarn_refusal(Some(262_144), &none, 262_144).is_some());
+        assert!(yarn_refusal(Some(262_144), &none, 131_072).is_some());
+        assert!(yarn_refusal(Some(262_144), &none, 524_288).is_none());
+        // the person's own rope arguments decide the scaling; Plinth writes none of its own
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("m.gguf");
+        write_meta_gguf(&file, "llama", Some(262_144), None);
+        let f = GgufFacts { architecture: Some("llama".into()), block_count: Some(32), context_length: Some(262_144), ..Default::default() };
+        let opts = LaunchOptions {
+            tuning: crate::types::Tuning { yarn_target: Some(524_288), ..Default::default() },
+            extra_args: vec!["--rope-scaling".into(), "linear".into()],
+            ..Default::default()
+        };
+        let mut p = prepared(f, 36_000 * MIB, Backend::Cuda12, opts);
+        p.model.shards = vec![file];
+        let s = build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ");
+        assert!(!s.contains("--yarn-orig-ctx"), "their flags are the ones that run: {s}");
+        assert!(s.ends_with("--rope-scaling linear"), "{s}");
+        // the knob is 1 / factor, written without trailing zeros
+        assert_eq!(rope_freq_scale(262_144, 524_288), "0.5");
+        assert_eq!(rope_freq_scale(262_144, 1_048_576), "0.25");
+        assert_eq!(rope_freq_scale(65_536, 262_144), "0.25");
+        assert_eq!(rope_args(262_144, 524_288).join(" "), "--rope-scaling yarn --yarn-orig-ctx 262144 --rope-freq-scale 0.5");
+        // the field's own bounds are the launch file's rule for a context
+        assert!(crate::types::Tuning { yarn_target: Some(255), ..Default::default() }.validate().is_err());
+        assert!(crate::types::Tuning { yarn_target: Some(4_194_305), ..Default::default() }.validate().is_err());
+        assert!(crate::types::Tuning { yarn_target: Some(524_288), ..Default::default() }.validate().is_ok());
+        // an engine that has no option for it says so instead of writing a flag
+        assert!(crate::types::Tuning { yarn_target: Some(524_288), ..Default::default() }.ignored_warning(EngineId::Basalt, false).is_some());
     }
 
     #[test]

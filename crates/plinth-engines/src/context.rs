@@ -11,7 +11,7 @@
 //! A length that is not stated stays [`None`]. Plinth never answers an unknown length with a number of its own: the
 //! parameters screen used to fall back to 32768 tokens, which read as if the model stopped there (issue #279).
 
-use crate::gguf::GgufFacts;
+use crate::gguf_meta::GgufMeta;
 use serde::Serialize;
 
 /// Where a context answer came from.
@@ -71,17 +71,22 @@ pub struct ContextFacts {
 }
 
 impl ContextFacts {
-    /// The facts `facts` states, read from `source`.
-    pub fn of(facts: &GgufFacts, source: ContextSource) -> Self {
-        Self {
-            declared: facts.context_length.filter(|n| *n > 0),
-            rope: RopeScaling {
-                kind: facts.rope_scaling_type.clone(),
-                factor: facts.rope_scaling_factor,
-                original_context: facts.rope_scaling_original_context,
+    /// The facts a file states, read from `source`.
+    pub fn new(declared: Option<u64>, rope: RopeScaling, source: ContextSource) -> Self {
+        Self { declared: declared.filter(|n| *n > 0), rope, source }
+    }
+
+    /// The facts a GGUF header states (`gguf_meta`), read from `source`.
+    pub fn of_gguf(meta: &GgufMeta, source: ContextSource) -> Self {
+        Self::new(
+            meta.context_length,
+            RopeScaling {
+                kind: meta.rope_scaling_type.clone(),
+                factor: meta.rope_scaling_factor,
+                original_context: meta.rope_scaling_original_context,
             },
             source,
-        }
+        )
     }
 
     /// Nothing is known: the length stays unknown.
@@ -101,7 +106,7 @@ mod tests {
 
     #[test]
     fn an_unstated_length_stays_unknown_and_is_never_a_number() {
-        let f = ContextFacts::of(&GgufFacts::default(), ContextSource::GgufHeader);
+        let f = ContextFacts::of_gguf(&GgufMeta::default(), ContextSource::GgufHeader);
         assert_eq!(f.declared, None);
         assert_eq!(f.source, ContextSource::GgufHeader);
         assert!(f.covers(1_048_576), "an unknown length refuses nothing");
@@ -109,14 +114,14 @@ mod tests {
 
     #[test]
     fn the_declared_length_and_the_files_own_scaling_are_kept_apart() {
-        let facts = GgufFacts {
+        let meta = GgufMeta {
             context_length: Some(262_144),
             rope_scaling_type: Some("yarn".into()),
             rope_scaling_factor: Some(4.0),
             rope_scaling_original_context: Some(65_536),
             ..Default::default()
         };
-        let f = ContextFacts::of(&facts, ContextSource::NativePackHeader);
+        let f = ContextFacts::of_gguf(&meta, ContextSource::NativePackHeader);
         assert_eq!(f.declared, Some(262_144));
         assert!(f.rope.is_active());
         assert!(f.covers(262_144));

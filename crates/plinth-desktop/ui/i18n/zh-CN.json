@@ -3065,5 +3065,15 @@
   "verdict.level.insufficient": "显存不够",
   "verdict.level.slow": "能运行，但会慢一些",
   "verdict.level.smooth": "能流畅运行",
-  "verdict.level.unsupported": "暂不支持"
+  "verdict.level.unsupported": "暂不支持",
+  "params.field.yarn": "上下文扩展",
+  "params.yarn_off": "未启用：上下文就是模型自己的长度，不做任何缩放",
+  "params.yarn_placeholder": "留空即用模型自己的长度",
+  "params.yarn_preview": "把模型声明的 {from} token 扩展到 {target}（倍率 {factor}）。每个位置的旋转都会变，短提示也受影响，显存随上下文增长，超出声明长度后的质量没有实测。清空即可回到模型自己的长度",
+  "params.yarn_raw": "额外参数里已经写了 RoPE 相关参数，以你的为准，Plinth 不再写一份",
+  "params.yarn_refused.not_longer": "这个目标并不比模型声明的长度更长，所以不算扩展。请填更长的目标，或清空这一项",
+  "params.yarn_refused.stacked": "这个模型自己的元数据已经带缩放，Plinth 不再叠加第二层缩放。请清空这一项，或换一个本身不带缩放的模型文件",
+  "params.yarn_refused.unknown": "这个模型没有声明上下文长度，Plinth 算不出倍率，也不替你猜。请在额外参数里自己写 --rope-scaling yarn、--yarn-orig-ctx 和 --rope-freq-scale，或清空这一项",
+  "params.yarn_target": "扩展上下文（YaRN）",
+  "params.yarn_target_why": "仅按需使用：填一个超出模型声明长度的目标长度，Plinth 为它写 llama.cpp 的 RoPE 参数，自己从不主动加缩放"
 }

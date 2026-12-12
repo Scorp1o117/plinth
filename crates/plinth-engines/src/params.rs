@@ -104,6 +104,9 @@ pub fn catalog(engine: EngineId, strata_native: bool) -> Vec<ParamSpec> {
         spec("tuning.ram_keep_gib", "number", "memory", "params.ram_keep", "params.ram_keep_why", "GiB", json!(null), true, &["strata"], strata_formats, true),
         // ---- speed: makes a launch faster or smaller, never changes what it produces ----
         with_options(spec("tuning.cache_type", "enum", "speed", "params.cache_type", "params.cache_type_why", "none", json!(null), true, &["llama_cpp", "strata", "polystrata"], &["gguf", "strata"], false), &["f16", "q8_0", "q4_0"]),
+        // An explicit, on-demand YaRN extension (issue #279). llama.cpp is the one engine whose flags Plinth has read;
+        // the others are not offered here and a saved value for them is a plan warning, never a silent second scaling.
+        spec("tuning.yarn_target", "number", "speed", "params.yarn_target", "params.yarn_target_why", "tokens", json!(null), true, &["llama_cpp"], &["gguf"], true),
         with_options(spec("tuning.flash_attn", "bool", "speed", "params.flash_attn", "params.flash_attn_why", "none", json!(null), true, llama, &["gguf", "strata", "basalt"], false), &[]),
         with_options(spec("tuning.batch", "enum", "speed", "params.batch", "params.batch_why", "tokens", json!(null), true, llama, &["gguf", "strata", "basalt"], false), &["128", "256", "512", "1024", "2048"]),
         spec("tuning.threads", "number", "speed", "params.threads", "params.threads_why", "threads", json!(null), true, &["llama_cpp", "strata", "polystrata"], &["gguf", "strata"], false),
@@ -209,6 +212,7 @@ mod tests {
             projector_on_cpu: Some(true),
             drafting: Some(Drafting::Auto),
             devices: Some(crate::hardware::Devices::Auto),
+            yarn_target: Some(524_288),
         };
         f.extra_args = vec!["--temp".into()];
         let json = serde_json::to_value(&f).unwrap();
@@ -268,7 +272,7 @@ mod tests {
     fn the_supported_tuning_list_is_the_adapters_own() {
         assert_eq!(
             supported_fields(EngineId::LlamaCpp, false),
-            ["tuning.cache_type", "tuning.flash_attn", "tuning.batch", "tuning.threads", "tuning.parallel", "tuning.projector_on_cpu", "tuning.drafting", "tuning.devices"]
+            ["tuning.cache_type", "tuning.flash_attn", "tuning.batch", "tuning.threads", "tuning.parallel", "tuning.projector_on_cpu", "tuning.drafting", "tuning.devices", "tuning.yarn_target"]
         );
     }
 }
