@@ -43,19 +43,6 @@ pub struct GgufFacts {
     /// `<arch>.nextn_predict_layers`: layers at the end of `block_count` that are next-token (MTP) layers.
     pub nextn_predict_layers: Option<u64>,
     pub context_length: Option<u64>,
-    /// `<arch>.rope.scaling.type` (`none`, `linear` or `yarn`) when the file's own metadata already scales positions.
-    /// A run that adds scaling of its own must not stack a second one on top of this (issue #279).
-    #[serde(default)]
-    pub rope_scaling_type: Option<String>,
-    /// `<arch>.rope.scaling.factor`, when the file states one.
-    #[serde(default)]
-    pub rope_scaling_factor: Option<f64>,
-    /// `<arch>.rope.scaling.original_context_length` (or `.original_n`): the length that scaling was fitted to.
-    #[serde(default)]
-    pub rope_scaling_original_context: Option<u64>,
-    /// `<arch>.rope.freq_base`.
-    #[serde(default)]
-    pub rope_freq_base: Option<f64>,
     pub embedding_length: Option<u64>,
     pub expert_count: Option<u64>,
     pub expert_used_count: Option<u64>,
@@ -159,7 +146,6 @@ fn scalar_size(t: u32) -> Option<u64> {
 
 enum Value {
     Uint(u64),
-    Float(f64),
     Str(String),
     Other,
 }
@@ -194,17 +180,6 @@ fn read_value(r: &mut R, t: u32, want: bool) -> Result<Value> {
             Ok(if v >= 0 { Value::Uint(v as u64) } else { Value::Other })
         }
         8 if want => Ok(Value::Str(r.string()?)),
-        // FLOAT32 and FLOAT64: the rope keys are the only wanted values of these types
-        6 | 12 if want => {
-            let mut b = [0u8; 8];
-            if t == 6 {
-                r.exact(&mut b[..4])?;
-                Ok(Value::Float(f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))))
-            } else {
-                r.exact(&mut b)?;
-                Ok(Value::Float(f64::from_le_bytes(b)))
-            }
-        }
         8 => {
             r.skip_string()?;
             Ok(Value::Other)
@@ -279,11 +254,6 @@ pub fn read_facts(path: &Path) -> Result<GgufFacts> {
                     | "attention.head_count"
                     | "attention.head_count_kv"
                     | "attention.key_length"
-                    | "rope.scaling.type"
-                    | "rope.scaling.factor"
-                    | "rope.scaling.original_context_length"
-                    | "rope.scaling.original_n"
-                    | "rope.freq_base"
             )
         );
         // A vision declaration is a key of the architecture's own `vision`/`image` family, or of a
@@ -312,14 +282,6 @@ pub fn read_facts(path: &Path) -> Result<GgufFacts> {
             (_, Some("attention.head_count"), Value::Uint(n)) => facts.head_count = Some(n),
             (_, Some("attention.head_count_kv"), Value::Uint(n)) => facts.head_count_kv = Some(n),
             (_, Some("attention.key_length"), Value::Uint(n)) => facts.key_length = Some(n),
-            (_, Some("rope.scaling.type"), Value::Str(s)) => facts.rope_scaling_type = Some(s),
-            (_, Some("rope.scaling.factor"), Value::Float(f)) => facts.rope_scaling_factor = Some(f),
-            (_, Some("rope.scaling.factor"), Value::Uint(n)) => facts.rope_scaling_factor = Some(n as f64),
-            (_, Some("rope.scaling.original_context_length" | "rope.scaling.original_n"), Value::Uint(n)) => {
-                facts.rope_scaling_original_context = Some(n)
-            }
-            (_, Some("rope.freq_base"), Value::Float(f)) => facts.rope_freq_base = Some(f),
-            (_, Some("rope.freq_base"), Value::Uint(n)) => facts.rope_freq_base = Some(n as f64),
             _ => {}
         }
     }
@@ -617,5 +579,37 @@ mod tests {
         assert!(matches!(read_facts(&p), Err(Error::NotGguf { .. })));
         std::fs::write(&p, b"GGUF\x03\x00\x00\x00\x05\x00").unwrap();
         assert!(matches!(read_facts(&p), Err(Error::NotGguf { .. })));
+    }
+}
+
+/// Issue #279: this reader's code is hashed into a Basalt pack's identity, because the requantize and drafter steps plan
+/// with the tensor table it reads — where a tensor's bytes start, its type, its shape. Reading one more metadata key
+/// cannot change a single byte of a pack those steps make, so metadata that only the screens read lives in
+/// `gguf_meta.rs`, which is **not** hashed here: a change there cannot make a derived pack stale (a 34 GB
+/// re-conversion for nothing), and a change to the code above these tests still does.
+///
+/// The guard is structural rather than a pinned digest on purpose: the digest is taken over this file's text as it is
+/// checked out, so a pinned value would differ between a CRLF and an LF checkout and fail for a reason that has nothing
+/// to do with the packs. What must hold is that the hashed code decides bytes only.
+#[cfg(test)]
+mod identity_digest {
+    use super::*;
+
+    /// The code the digest is taken over: everything before the first test module.
+    fn hashed_code() -> &'static str {
+        include_str!("gguf.rs").split("
+#[cfg(test)]").next().expect("the code before the tests")
+    }
+
+    #[test]
+    fn the_hashed_code_decides_bytes_and_metadata_reading_stays_beside_it() {
+        let code = hashed_code();
+        assert!(!code.contains("gguf_meta"), "metadata-only reading must stay out of the hashed code");
+        assert!(!code.contains("rope_scaling"), "a key only the screens read must not enter the hashed code");
+        // the identity still names this reader, and a different reader is another pack
+        assert_ne!(identity_text_with("G"), identity_text_with("H"));
+        assert!(identity_text_with(code_digest()).contains(code_digest()));
+        // the metadata reader beside it has no digest of its own to be named by
+        assert!(!include_str!("gguf_meta.rs").contains("fn code_digest"), "the metadata reader has no digest of its own to be named by");
     }
 }

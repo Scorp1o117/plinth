@@ -510,6 +510,36 @@ mod tests {
     }
 
     #[test]
+    fn two_revisions_of_one_repository_keep_their_own_files() {
+        // Issue #279: a library file's id is `owner/repo/<revision>/<file>`, so the same repository and file name on
+        // `main` and on a pinned commit are two models with two launch files. Saving one (an alias, say) leaves the
+        // other's own values exactly as they were.
+        let d = dir();
+        let s = LaunchFiles::new(d.path());
+        let main_id = "SC117/repo/main/Qwen4-35B-A3B-abliterated-NVFP4.basalt";
+        let pinned_id = "SC117/repo/0123456789abcdef0123456789abcdef01234567/Qwen4-35B-A3B-abliterated-NVFP4.basalt";
+        assert_ne!(s.path_for(main_id).unwrap(), s.path_for(pinned_id).unwrap());
+        let mut on_main = LaunchFile::new(main_id, EngineId::Basalt);
+        on_main.context = Some(262_144);
+        s.write(main_id, &on_main, None, false).unwrap();
+        let mut pinned = LaunchFile::new(pinned_id, EngineId::Basalt);
+        pinned.context = Some(1_048_576);
+        let written = s.write(pinned_id, &pinned, None, false).unwrap();
+        // only the alias of the pinned one changes, saved over the file as it was read
+        let mut edited = pinned.clone();
+        edited.alias = Some("long".into());
+        s.write(pinned_id, &edited, Some(&written.fingerprint), false).unwrap();
+        let back_main = s.read(main_id).unwrap().unwrap().file;
+        let back_pinned = s.read(pinned_id).unwrap().unwrap().file;
+        assert_eq!(back_main.context, Some(262_144), "the other revision's length is untouched");
+        assert_eq!(back_main.alias, None);
+        assert_eq!(back_pinned.context, Some(1_048_576), "the edited revision keeps the length the person set");
+        assert_eq!(back_pinned.alias.as_deref(), Some("long"));
+        // a file written for one revision is never read as another's
+        assert!(s.read("SC117/repo/deadbeef/Qwen4-35B-A3B-abliterated-NVFP4.basalt").unwrap().is_none());
+    }
+
+    #[test]
     fn a_file_round_trips_and_keeps_the_fields_a_profile_holds() {
         let d = dir();
         let s = LaunchFiles::new(d.path());

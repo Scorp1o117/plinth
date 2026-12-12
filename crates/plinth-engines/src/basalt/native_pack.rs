@@ -242,10 +242,6 @@ pub fn model_files(pack: &Path) -> Result<ModelFiles> {
         head_count: own.and_then(|f| f.head_count),
         head_count_kv: own.and_then(|f| f.head_count_kv),
         key_length: own.and_then(|f| f.key_length),
-        rope_scaling_type: own.and_then(|f| f.rope_scaling_type.clone()),
-        rope_scaling_factor: own.and_then(|f| f.rope_scaling_factor),
-        rope_scaling_original_context: own.and_then(|f| f.rope_scaling_original_context),
-        rope_freq_base: own.and_then(|f| f.rope_freq_base),
         has_chat_template: own.is_some_and(|f| f.has_chat_template),
         ..Default::default()
     };

@@ -56,7 +56,8 @@ async function ensure() {
   if (T.repo !== `${cur.repo}|${cur.file}`) {
     T.repo = `${cur.repo}|${cur.file}`;
     const f = fileOf(c, cur.file);
-    T.probe = await api.probe(cur.repo, null, null, cur.file || null).catch(() => null);
+    // The revision of the model being tuned is part of the ask: a pinned commit is never answered from `main` (issue #279).
+    T.probe = await api.probe(cur.repo, cur.revision || null, null, cur.file || null).catch(() => null);
     T.vals = { ...defaults(c, f), ...(S.settings?.presets?.[cur.repo]?.[cur.file] || {}) };
     // "off" is a real choice now (it passes --no-draft), so it is shown as itself; an empty control is Plinth's default, which is
     // auto: the engine uses the model's own MTP when the file has it (issue #135)

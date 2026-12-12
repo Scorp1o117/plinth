@@ -221,10 +221,23 @@ fn prepared_file(path: PathBuf) -> PathBuf {
 
 /// The first shard (or only file) of a model in the library: by file name, then by variant id or quantisation.
 pub fn find_model_path(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
+    find_model_path_at(root, repo, None, file)
+}
+
+/// [`find_model_path`] for one revision folder: `revision` names the folder under `models/<owner>/<repo>/` the answer
+/// must come from (the id of a library file is `owner/repo/<revision>/<file>`). A revision that is not there is `None`:
+/// a pinned commit is never answered with another revision's file, and never silently with `main` (issue #279).
+pub fn find_model_path_at(root: &Path, repo: &str, revision: Option<&str>, file: &str) -> Option<PathBuf> {
     let (owner, name) = repo.split_once('/')?;
     let dir = root.join("models").join(owner).join(name);
     let mut best: Option<PathBuf> = None;
     let mut revisions: Vec<_> = std::fs::read_dir(&dir).ok()?.flatten().filter(|e| e.path().is_dir()).collect();
+    if let Some(want) = revision {
+        revisions.retain(|e| e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(want)));
+        if revisions.is_empty() {
+            return None;
+        }
+    }
     // Keep ordinary Hub selections on main when several unpinned revisions have the same name.
     revisions.sort_by_key(|rev| rev.file_name() != "main");
     for rev in revisions {
@@ -619,37 +632,42 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
 }
 
 pub async fn local_probe(app: &Arc<App>, repo: &str) -> Result<Value, String> {
-    library_probe(app, repo, None).await
+    library_probe(app, repo, None, None).await
 }
 
 /// What this PC's own copy of a model says about itself (issue #279): the file's own header, read from the file the
-/// start will really open. `file` names the exact file when the caller knows it (the parameters editor does, so a row
-/// that holds several files answers for the one being edited); otherwise the row's first weights file is read.
+/// start will really open. `revision` names the revision folder the answer must come from (a pinned commit is never
+/// answered from `main`), and `file` the exact file when the caller knows it (the parameters editor does, so a row that
+/// holds several files answers for the one being edited).
 ///
 /// This is the answer for every row whose model is on disk — an import (`local/<folder>`), a Hub download and a file
 /// the Hub route reused by hash — so the context a model states does not change with the entry it was reached from.
-pub async fn library_probe(app: &Arc<App>, repo: &str, file: Option<&str>) -> Result<Value, String> {
+pub async fn library_probe(app: &Arc<App>, repo: &str, revision: Option<&str>, file: Option<&str>) -> Result<Value, String> {
     let root = app.library_root().await;
-    let path = find_model_path(&root, repo, file.unwrap_or("")).ok_or_else(|| errors::err(Code::LibNotInLibrary, &[("repo", json!(repo))]))?;
+    let path = find_model_path_at(&root, repo, revision, file.unwrap_or("")).ok_or_else(|| errors::err(Code::LibNotInLibrary, &[("repo", json!(repo))]))?;
     let p2 = path.clone();
-    // A native pack has no GGUF header: its facts come from `ModelFiles::open`, which reads the pack's own `meta`
-    // section (`basalt::pack_meta`) and says nothing when that cannot be read. A GGUF keeps its own header reading.
-    let (facts, source) = tokio::task::spawn_blocking(move || -> Result<(plinth_engines::gguf::GgufFacts, plinth_engines::context::ContextSource), String> {
+    // A native pack has no GGUF header: its facts come from `ModelFiles::open`, and what it states about the context
+    // comes from the pack's own `meta` section (`basalt::pack_meta`). A GGUF keeps its own header reading, and its
+    // context and rope keys are read by `gguf_meta` (metadata only: it is not part of the pack identity's digest).
+    let (facts, ctx) = tokio::task::spawn_blocking(move || -> Result<(plinth_engines::gguf::GgufFacts, plinth_engines::context::ContextFacts), String> {
+        use plinth_engines::context::{ContextFacts, ContextSource, RopeScaling};
         if plinth_engines::EngineId::for_native_pack(&p2).is_some() {
             let m = super::qeng::model_files(&p2).map_err(|e| e.plain())?;
-            let source = if plinth_engines::basalt::pack_meta::facts(&p2).is_some() {
-                plinth_engines::context::ContextSource::NativePackHeader
-            } else {
-                plinth_engines::context::ContextSource::Unknown
+            let ctx = match plinth_engines::basalt::pack_meta::facts(&p2) {
+                Some(f) => ContextFacts::new(
+                    f.context_length,
+                    RopeScaling { kind: f.rope_scaling_type, factor: f.rope_scaling_factor, original_context: f.rope_scaling_original_context },
+                    ContextSource::NativePackHeader,
+                ),
+                None => ContextFacts::unknown(),
             };
-            Ok((m.facts, source))
+            Ok((m.facts, ctx))
         } else {
-            plinth_engines::gguf::read_facts(&p2)
-                .map(|f| (f, plinth_engines::context::ContextSource::GgufHeader))
-                .map_err(|e| errors::from_engines(&e).plain())
+            let f = plinth_engines::gguf::read_facts(&p2).map_err(|e| errors::from_engines(&e).plain())?;
+            let ctx = plinth_engines::gguf_meta::read_meta(&p2).map_or_else(ContextFacts::unknown, |m| ContextFacts::of_gguf(&m, ContextSource::GgufHeader));
+            Ok((f, ctx))
         }
     }).await.map_err(|e| e.to_string())??;
-    let ctx = plinth_engines::context::ContextFacts::of(&facts, source);
     Ok(json!({
         "repo": repo, "revision": "imported", "endpoint": "local", "took_ms": 0,
         "files": [{ "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), "size_bytes": std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0), "lfs_sha256_prefix": "" }],
@@ -816,6 +834,66 @@ mod tests {
         assert_eq!(card["files"][0]["name"], "Qwen3-8B-Q4_K_M.gguf", "{card}");
         assert_eq!(card["files"][0]["verdict"]["engine"], "llama_cpp", "{card}");
         assert_eq!(find_model_path(&library, "local/Qwen3 8B", "Qwen3-8B-Q4_K_M.gguf"), Some(rev.join("Qwen3-8B-Q4_K_M.gguf")));
+    }
+
+    /// A version 2 `.basalt` container whose `meta` section states `qwen4exp.context_length` (no tensors, no engine).
+    fn basalt_pack(ctx: u64) -> Vec<u8> {
+        let meta = serde_json::to_vec(&serde_json::json!({
+            "format": "basalt", "version": 2,
+            "gguf_kv": { "general.architecture": "qwen4exp", "qwen4exp.context_length": ctx, "qwen4exp.block_count": 41 }
+        }))
+        .unwrap();
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(b"BASALTMF");
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&((64 * 1024 + meta.len()) as u64).to_le_bytes());
+        b.extend_from_slice(&[0u8; 40]);
+        let mut name = [0u8; 64];
+        name[..4].copy_from_slice(b"meta");
+        b.extend_from_slice(&name);
+        b.extend_from_slice(&(64u64 * 1024).to_le_bytes());
+        b.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+        b.extend_from_slice(&[0u8; 48]);
+        b.resize(64 * 1024, 0);
+        b.extend_from_slice(&meta);
+        b
+    }
+
+    /// Issue #279: the revision of the row is part of the ask. The same repository and file name on `main` and on a
+    /// pinned commit are two models that state two different lengths, and a commit that is not here is never answered
+    /// with `main`'s file.
+    #[tokio::test]
+    async fn a_pinned_revision_is_never_answered_from_main() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let on_main = library.join("models").join("SC117").join("repo").join("main");
+        let on_commit = library.join("models").join("SC117").join("repo").join(commit);
+        write(&on_main.join("Qwen4-35B-A3B-abliterated-NVFP4.basalt"), &basalt_pack(32_768));
+        write(&on_commit.join("Qwen4-35B-A3B-abliterated-NVFP4.basalt"), &basalt_pack(1_048_576));
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(library.clone());
+        let file = "Qwen4-35B-A3B-abliterated-NVFP4.basalt";
+
+        let main = library_probe(&app, "SC117/repo", Some("main"), Some(file)).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(main["ctx_train"], 32_768, "{main}");
+        assert_eq!(main["ctx_source"], "native_pack_header", "{main}");
+        let pinned = library_probe(&app, "SC117/repo", Some(commit), Some(file)).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(pinned["ctx_train"], 1_048_576, "the pinned commit answers with its own file: {pinned}");
+        // a revision that is not here is an error, never main's file
+        assert!(library_probe(&app, "SC117/repo", Some("ffffffffffffffffffffffffffffffffffffffff"), Some(file)).await.is_err());
+        // and the path lookup agrees
+        assert_eq!(find_model_path_at(&library, "SC117/repo", Some(commit), file), Some(on_commit.join(file)));
+        assert_eq!(find_model_path_at(&library, "SC117/repo", Some("main"), file), Some(on_main.join(file)));
+        assert_eq!(find_model_path_at(&library, "SC117/repo", Some("ffffffffffffffffffffffffffffffffffffffff"), file), None);
+        // only a pinned revision exists: it answers, and `main` is not invented for it
+        let alone = d.path().join("lib2");
+        write(&alone.join("models").join("SC117").join("repo").join(commit).join(file), &basalt_pack(262_144));
+        assert_eq!(find_model_path_at(&alone, "SC117/repo", Some(commit), file).is_some(), true);
+        assert_eq!(find_model_path_at(&alone, "SC117/repo", Some("main"), file), None);
+        assert_eq!(find_model_path_at(&alone, "SC117/repo", None, file).is_some(), true, "no revision asked: the row's own file");
     }
 
     /// A folder holding one `.basalt` pack is a model of its own (issue #39): the card offers the pack, one file, and hands the
