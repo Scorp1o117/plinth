@@ -292,7 +292,21 @@ fn dirs(lib: &Library) -> Vec<String> {
 fn add_tiny_model(lib: &Library) {
     let d = lib.root().join("models").join("org").join("repo");
     std::fs::create_dir_all(&d).unwrap();
-    std::fs::write(d.join("tiny.gguf"), vec![1u8; 4096]).unwrap();
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend(3u32.to_le_bytes());
+    bytes.extend(2u64.to_le_bytes());
+    bytes.extend(0u64.to_le_bytes());
+    for (name,offset) in [("a.weight",0u64),("b.weight",64)] {
+        bytes.extend((name.len() as u64).to_le_bytes());
+        bytes.extend(name.as_bytes());
+        bytes.extend(2u32.to_le_bytes());
+        bytes.extend(4u64.to_le_bytes());
+        bytes.extend(4u64.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(offset.to_le_bytes());
+    }
+    bytes.resize(4096,0);
+    std::fs::write(d.join("tiny.gguf"), bytes).unwrap();
 }
 
 // ---- checks -------------------------------------------------------------------------------------

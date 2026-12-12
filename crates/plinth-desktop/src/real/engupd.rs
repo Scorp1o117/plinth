@@ -215,6 +215,8 @@ pub fn engine_update_cancel(app: A<'_>) {
 #[derive(Deserialize)]
 pub struct RunReq {
     engine: String,
+    #[serde(default)]
+    pick_sample: bool,
     /// The generation of the running instance the person saw in the confirm dialog (from `engine_update_prepare`) and agreed to
     /// stop. Absent: nothing was confirmed, and a running model is never stopped.
     #[serde(default)]
@@ -430,13 +432,21 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
 #[tauri::command]
 pub async fn engine_update_run(handle: AppHandle, app: A<'_>, req: RunReq) -> R<String> {
     let engine = parse_engine(&req.engine).map_err(|u| u.plain())?;
-    start_update(app.inner().clone(), handle, engine, req.confirmed_generation).await
+    let sample = if req.pick_sample && engine == EngineId::LlamaCpp {
+        let Some(path) = engine::pick_sample(&handle) else { return Ok(String::new()); };
+        Some(path)
+    } else { None };
+    start_update_with_sample(app.inner().clone(), handle, engine, req.confirmed_generation, sample).await
 }
 
 /// Starts the update job itself, with no Tauri command around it: the window and the gateway's `/admin` page both use it.
 /// `confirmed_generation` is the instance the person agreed may be stopped; `None` stops nothing and refuses a running
 /// model (see [`check_confirmation`]).
 pub(crate) async fn start_update(app: Arc<App>, handle: AppHandle, engine: EngineId, confirmed_generation: Option<u64>) -> Result<String, String> {
+    start_update_with_sample(app, handle, engine, confirmed_generation, None).await
+}
+
+async fn start_update_with_sample(app: Arc<App>, handle: AppHandle, engine: EngineId, confirmed_generation: Option<u64>, sample: Option<std::path::PathBuf>) -> Result<String, String> {
     if matches!(app.instance.lock().unwrap().state, "starting" | "stopping") {
         return Err(UiErr::new(Coded::new(Code::EngineUpdateBusy), &[]).plain());
     }
@@ -449,7 +459,7 @@ pub(crate) async fn start_update(app: Arc<App>, handle: AppHandle, engine: Engin
     let task = app.next_id("engupd");
     let t2 = task.clone();
     tauri::async_runtime::spawn(async move {
-        let outcome = run_update(&app, &handle, &t2, engine, cancel.clone(), live.is_some(), if_running).await;
+        let outcome = run_update(&app, &handle, &t2, engine, cancel.clone(), live.is_some(), if_running, sample).await;
         let payload = match outcome {
             Ok(result) => {
                 let state = match result["outcome"].as_str() {
@@ -468,7 +478,7 @@ pub(crate) async fn start_update(app: Arc<App>, handle: AppHandle, engine: Engin
     Ok(task)
 }
 
-async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: EngineId, cancel: Arc<AtomicBool>, model_up: bool, if_running: IfRunning) -> Result<Value, UiErr> {
+async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: EngineId, cancel: Arc<AtomicBool>, model_up: bool, if_running: IfRunning, sample: Option<std::path::PathBuf>) -> Result<Value, UiErr> {
     let root = app.library_root().await;
     let (a2, r2) = (app.clone(), root.clone());
     let updater = Arc::new(tokio::task::spawn_blocking(move || make_updater(&a2, &r2)).await.map_err(|e| UiErr::new(Coded::new(Code::InternalError).with("detail", e.to_string()), &[]))??);
@@ -491,7 +501,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     app.log(handle, "info", "engines", format!("Updating {}{}", engine.label(), if model_up { " (the running model is stopped and started again afterwards)" } else { "" }));
     let sink = Sink { app: app.clone(), handle: handle.clone(), task: task.to_string(), engine, cancel, stage: Mutex::new("lookup".into()), last_emit: Mutex::new(Instant::now() - Duration::from_secs(1)) };
     emit(app, handle, json!({ "task_id": task, "kind": "update", "engine": engine.as_str(), "state": "running", "stage": "lookup", "pct": Value::Null, "ts_ms": now_ms() }), false);
-    let res = host.update_engine(&updater, engine, &UpdateOptions::default(), if_running, &sink).await;
+    let res = host.update_engine(&updater, engine, &UpdateOptions { smoke_model: sample, ..Default::default() }, if_running, &sink).await;
     sync_instance(app, handle, &host, model_up).await;
     let r = res.map_err(|e| match &e {
         // a model the person did not agree to stop is running now: nothing was stopped

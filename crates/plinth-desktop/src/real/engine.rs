@@ -972,10 +972,17 @@ fn switch_after_smoke(lib: &EngLibrary, id: EngineId, build: InstalledBuild, smo
     }
 }
 
+pub(super) fn pick_sample(handle: &AppHandle) -> Option<PathBuf> {
+    use tauri_plugin_dialog::DialogExt;
+    handle.dialog().file().set_title(crate::i18n::tr("dialog.pick_smoke_model", &[]))
+        .add_filter(crate::i18n::tr("dialog.gguf_filter", &[]), &["gguf"])
+        .blocking_pick_file()?.into_path().ok()
+}
+
 /// "Use this build": bring a build found in one of the engine folders into the library (a hard link, or an in-place
 /// reference when it is on another disk), run the same start-up test an update runs, and make it the active build only
 /// when the test passed. The folder the build came from is never moved or changed.
-pub async fn use_found(app: &Arc<App>, handle: AppHandle, engine: String, root: String) -> Result<Value, String> {
+pub async fn use_found(app: &Arc<App>, handle: AppHandle, engine: String, root: String, sample: Option<PathBuf>, health_only: bool) -> Result<Value, String> {
     let id: EngineId = engine.parse().map_err(|_| errors::err(Code::InvalidRequest, &[("detail", json!(format!("unknown engine {engine:?}")))]) )?;
     {
         let inst = app.instance.lock().unwrap();
@@ -985,13 +992,13 @@ pub async fn use_found(app: &Arc<App>, handle: AppHandle, engine: String, root: 
     }
     let library = app.library_root().await;
     let app2 = app.clone();
-    tokio::task::spawn_blocking(move || use_found_blocking(&app2, &handle, id, &library, &root))
+    tokio::task::spawn_blocking(move || use_found_blocking(&app2, &handle, id, &library, &root, sample, health_only))
         .await
         .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
         .map_err(|e| e.plain())
 }
 
-fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library: &Path, root: &str) -> Result<Value, UiErr> {
+fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library: &Path, root: &str, sample: Option<PathBuf>, health_only: bool) -> Result<Value, UiErr> {
     let lib = EngLibrary::new(library);
     let a: Arc<dyn EngineAdapter> = match id {
         EngineId::LlamaCpp => Arc::new(scan_adapter(app, library, true)),
@@ -1037,7 +1044,7 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
     tell("test", None);
     let log_dir = library.join("logs").join("found").join(plinth_engines::active::dir_name(&build));
     let smoke = if id == EngineId::LlamaCpp {
-        let model = plinth_engines::update::smoke::find_tiny_model(&lib, 1_500_000_000);
+        let model = if health_only { None } else { sample.or_else(|| plinth_engines::update::smoke::find_tiny_model(&lib, 1_500_000_000)) };
         let on_step = |s: &SmokeStep| tell("test", Some(s));
         plinth_engines::update::smoke::run(&plinth_engines::update::smoke::SmokeOptions {
             exe: &build.server_exe,
@@ -1052,6 +1059,9 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
         let on_step = |s: &SmokeStep| tell("test", Some(s));
         plinth_engines::update::other::start_up_test_with(&build, &log_dir, &on_step)
     };
+    if smoke.passed {
+        let _ = plinth_engines::caps::record_build(&lib, &build);
+    }
     let out = switch_after_smoke(&lib, id, build, &smoke, previous, staging.is_some());
     app.log(
         handle,

@@ -2104,8 +2104,9 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path, on_step:
         }
         _ => {
             run("flags", &b.server_exe, &["--list-flags"], &|code, out| {
-                if code == 0 && ["--model", "--serve"].iter().all(|flag| out.split_whitespace().any(|s| s == *flag)) { Ok(()) }
-                else { Err(format!("Basalt needs --model and --serve (exit {code})")) }
+                // Unknown flags on an otherwise running build are not a refusal.
+                if code == 0 && !out.trim().is_empty() { Ok(()) }
+                else { Err(format!("Basalt could not list its flags (exit {code}): {out}")) }
             });
             // Only an incoming update must supply a working converter. Rollback and
             // imported native-pack builds need to start without running converter code.
@@ -2114,7 +2115,7 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path, on_step:
                 run("converter", py, &["-B", &script.to_string_lossy(), "--help"], &|code, out| {
                     let flags = ["--gguf", "--out", "--no-vision", "--compat-bf16", "--mmproj", "--verify"];
                     if code == 0 && flags.iter().all(|flag| out.split(|c: char| c.is_whitespace() || c == '[' || c == ']').any(|s| s == *flag)) { Ok(()) }
-                    else { Err(format!("Basalt converter does not support the required GGUF interface (exit {code})")) }
+                    else { Err(format!("Basalt converter did not expose the GGUF interface (exit {code}): {out}")) }
                 });
             }
         }

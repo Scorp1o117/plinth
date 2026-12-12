@@ -291,6 +291,10 @@ pub fn engine_scan_remove(app: A<'_>, req: PathReq) -> R<Value> {
 
 #[derive(Deserialize)]
 pub struct UseFoundReq {
+    #[serde(default)]
+    pick_sample: bool,
+    #[serde(default)]
+    health_only: bool,
     engine: String,
     root: String,
 }
@@ -298,7 +302,11 @@ pub struct UseFoundReq {
 /// Bring a build found in one of the engine folders into the library and use it, if its start-up test passes.
 #[tauri::command]
 pub async fn engine_use_found(app: A<'_>, handle: AppHandle, req: UseFoundReq) -> R<Value> {
-    engine::use_found(app.inner(), handle, req.engine, req.root).await
+    let sample = if req.pick_sample && req.engine == "llama_cpp" {
+        let Some(path) = engine::pick_sample(&handle) else { return Ok(serde_json::json!({"cancelled": true})); };
+        Some(path)
+    } else { None };
+    engine::use_found(app.inner(), handle, req.engine, req.root, sample, req.health_only).await
 }
 
 /// Marks a task finished when its future ends, whichever way it ends.

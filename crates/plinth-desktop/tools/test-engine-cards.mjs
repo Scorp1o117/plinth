@@ -214,3 +214,22 @@ test('switching either direction updates only the visible card and its progress 
     }
   } finally { document.querySelector = query; }
 });
+
+test('an unlisted build stays selectable and a sample failure offers another GGUF without losing engine output', () => {
+  setup();
+  S.engUpd = null; S.engUpdRun = { busy: false };
+  const root = 'D:/llama-b12971-bin-win-cuda-13.5-x64';
+  S.engines = [{ ...ENGINE, found: [{ root, engine: 'llama_cpp', name: 'llama.cpp', version: 'b12971', backend: 'CUDA 13', size_bytes: 1000 }] },
+    { ...POLY, id: 'basalt', name: 'Basalt', support: { level: 'unsupported', reasons: ['unverified'] } }];
+  S.foundUse = { state: 'done', root, result: { ok: false, smoke: { kind: 'model', passed: false, model: 'sample.gguf',
+    steps: [{ name: 'version', ok: true }, { name: 'ready', ok: false }], failure: 'token_embd.weight missing' } } };
+  for (const language of ['zh-CN', 'en']) {
+    i18n.setLanguage(language);
+    engines.render();
+    const html = viewEl.innerHTML;
+    assert.ok(html.includes(t('engupd.sample_failed_title')));
+    assert.ok(html.includes('token_embd.weight missing'));
+    assert.ok(html.includes('data-pick="true"') && html.includes('data-health="true"'));
+    assert.match(html, /data-action="select-engine" data-eng="basalt"\s*>/);
+  }
+});

@@ -134,10 +134,15 @@ fn start_fake() -> Fake {
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let mut first = String::new();
                 r.read_line(&mut first).unwrap();
+                let mut range = None;
                 loop {
                     let mut h = String::new();
                     if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
                         break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("range:") {
+                        range = v.trim().strip_prefix("bytes=").and_then(|v| v.split_once('-'))
+                            .and_then(|(a,b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok())));
                     }
                 }
                 let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
@@ -168,6 +173,14 @@ fn start_fake() -> Fake {
                 } else {
                     ("404 Not Found", vec![])
                 };
+                if let Some((start,end)) = range.filter(|_| code == "200 OK" && !body.is_empty()) {
+                    let end = end.unwrap_or(body.len()-1).min(body.len()-1);
+                    if start <= end {
+                        let _ = write!(s, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len(), end+1-start);
+                        let _ = s.write_all(&body[start..=end]);
+                        return;
+                    }
+                }
                 let _ = write!(s, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                 let _ = s.write_all(&body);
             });

@@ -31,3 +31,11 @@ The actual Engines page update component rendered in Chromium with simulated sta
 
 - The two synthetic Strata releases share a control filename and ZIP but supply different profile helpers. The control paths differ. Rolling back restores the previous script. A mismatched capability record on rollback and an unreadable record on reactivation are both rebuilt with the selected executable digest.
 - Chromium rendered both update cards in one document. Switching Settings → Engines → Settings → Engines preserved the hidden card, updated only the visible progress bar at 21% and 65%, and left no duplicate update IDs.
+
+### Local GGUF and CUDA reproduction
+
+The reported folder was named `llama-b12971-bin-win-cuda-13.5-x64`. The screenshot shows a successful version check followed by an engine error loading `GLM-5.3-Flash-vocab.gguf` (missing `token_embd.weight`). It does not establish the complete tensor directory or DLL contents. The old selector accepted any sufficiently small GGUF by name and size. The new unattended selector reads headers and tensor directories, considers all shards and their combined size, skips vocabulary-only exports and avoids a mandatory embedding name. Explicit selection through the native picker leaves unusual architectures to the engine. A server-only check leaves model support unverified.
+
+A folder with ggml-cuda.dll and no bundled CUDA runtime used to fall through to CUDA 12. The regression fixture now reports CUDA 13 for the release-style 13.5 directory and gives bundled CUDA runtime evidence precedence. This fallback is a package hint, not a driver or GPU probe.
+
+![Chromium fixture replaying the reported model error and retry choices](sample.png)

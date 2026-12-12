@@ -304,14 +304,39 @@ fn one_line(s: &str) -> String {
     if t.is_empty() { "(none)".into() } else { t.join(" | ") }
 }
 
-/// The smallest plain `.gguf` the library lists, at most `max_bytes`.
-///
-/// Every model folder is read through [`plinth_runtime::library::folder_files`], so a model imported from another
-/// volume - its folder holds the manifest and `plinth.import.json`, and the weights stay on the volume the user keeps
-/// them on - is found where its bytes are, and the path returned is that file's own. A referenced source that is gone
-/// is not offered at all (the reader leaves it out), so the start-up test never reads a file that is not there. Split
-/// files, `mmproj` projectors and other kinds of files are skipped. Folder entries and the import sidecars are read,
-/// never a model file.
+/// Prefer a small complete model for unattended tests. Explicit choices still go
+/// straight to llama.cpp. Vocabulary-only exports can have full model metadata but
+/// no weight data. Tensor names are architecture-specific, and a split's first
+/// shard need not contain its embeddings.
+fn sample_size(path: &Path, max: u64) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    if !name.to_ascii_lowercase().ends_with(".gguf") { return None; }
+    if plinth_core::shard::parse_shard_name(name).is_some_and(|s| s.index != 1 || s.renamed) { return None; }
+    let model = crate::types::ModelFiles::from_gguf(path).ok()?;
+    let facts = &model.facts;
+    if model.total_bytes > max || facts.tensor_count < 2 || facts.data_bytes == 0
+        || matches!(facts.architecture.as_deref(), Some("clip" | "mmproj"))
+        || facts.general_type.as_deref().is_some_and(|v| v != "model")
+        || facts.split_count.is_some_and(|count| count != model.shards.len() as u64)
+        || facts.split_no.is_some_and(|no| no != 0) { return None; }
+    let mut matrix = false;
+    for (i, shard) in model.shards.iter().enumerate() {
+        let part = crate::gguf::read_facts(shard).ok()?;
+        if part.split_no.is_some_and(|no| no != i as u64)
+            || part.split_count.is_some_and(|count| count != model.shards.len() as u64)
+            || (part.architecture.is_some() && facts.architecture.is_some() && part.architecture != facts.architecture) {
+            return None;
+        }
+        let table = crate::gguf::read_tensor_table(shard).ok()?;
+        for t in table.tensors {
+            if t.offset >= part.data_bytes || t.dims.contains(&0) { return None; }
+            matrix |= t.dims.len() >= 2 && !t.name.starts_with("tokenizer.") && !t.name.starts_with("vocab.");
+        }
+    }
+    matrix.then_some(model.total_bytes)
+}
+
+/// Imported models are checked at their actual source. Only headers are read.
 pub fn find_tiny_model(lib: &Library, max_bytes: u64) -> Option<PathBuf> {
     fn walk(dir: &Path, depth: u32, max: u64, best: &mut Option<(u64, PathBuf)>) {
         // The files this folder lists, wherever their bytes are kept: a link in the folder itself, or the source file
@@ -320,12 +345,11 @@ pub fn find_tiny_model(lib: &Library, max_bytes: u64) -> Option<PathBuf> {
             if f.size <= 1024 || f.size > max {
                 continue;
             }
-            let name = f.absolute.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-            if !name.ends_with(".gguf") || name.contains("-of-0") || name.contains("mmproj") {
-                continue;
-            }
-            if best.as_ref().is_none_or(|(l, _)| f.size < *l) {
-                *best = Some((f.size, f.absolute));
+            if best.as_ref().is_some_and(|(size, _)| *size <= f.size) { continue; }
+            if let Some(size) = sample_size(&f.absolute, max) {
+                if best.as_ref().is_none_or(|(l, _)| size < *l) {
+                    *best = Some((size, f.absolute));
+                }
             }
         }
         // A folder with an import sidecar is one model folder: the list above is all of it, wherever its files are.
@@ -362,13 +386,42 @@ mod tests {
     }
 
     #[test]
+    fn skips_vocab_and_accepts_a_complete_split_without_a_named_embedding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let vocab = d.join("ordinary.gguf");
+        std::fs::write(&vocab, Builder::new().str("general.architecture","glm").str_array("tokenizer.ggml.tokens", &["a","b"]).data(1800).build()).unwrap();
+        assert_eq!(sample_size(&vocab, 10000),None);
+        let first = d.join("a-00001-of-00002.gguf");
+        let second = d.join("a-00002-of-00002.gguf");
+        let part = |i| Builder::new().u32("split.count",2).u32("split.no",i).tensor("unlisted.matrix").data(1500).build();
+        std::fs::write(&first,part(0)).unwrap();
+        assert_eq!(sample_size(&first,10000),None);
+        std::fs::write(&second,part(1)).unwrap();
+        assert!(sample_size(&first,10000).is_some());
+        assert_eq!(sample_size(&first,2500),None);
+        assert_eq!(sample_size(&second,10000),None);
+        std::fs::write(&second,part(0)).unwrap();
+        assert_eq!(sample_size(&first,10000),None);
+        std::fs::write(d.join("real-vocab.gguf"), sample(3000)).unwrap();
+        assert_eq!(sample_size(&d.join("real-vocab.gguf"),10000),Some(3000));
+    }
+
+    use crate::gguf::testutil::Builder;
+    fn sample(size: usize) -> Vec<u8> {
+        let mut bytes = Builder::new().str("general.architecture","other").tensor("a.weight").tensor_at("b.weight",64).build();
+        bytes.resize(size,0);
+        bytes
+    }
+
+    #[test]
     fn finds_the_smallest_plain_gguf() {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path());
         let d = lib.root().join("models").join("a").join("b");
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("big.gguf"), vec![0u8; 5000]).unwrap();
-        std::fs::write(d.join("small.gguf"), vec![0u8; 3000]).unwrap();
+        std::fs::write(d.join("big.gguf"), sample(5000)).unwrap();
+        std::fs::write(d.join("small.gguf"), sample(3000)).unwrap();
         std::fs::write(d.join("tiny-00001-of-00002.gguf"), vec![0u8; 2000]).unwrap();
         std::fs::write(d.join("mmproj-x.gguf"), vec![0u8; 2000]).unwrap();
         std::fs::write(d.join("notes.txt"), vec![0u8; 2000]).unwrap();
@@ -387,12 +440,12 @@ mod tests {
         // a model of the library's own folder, larger than the imported one
         let own = lib.root().join("models").join("own").join("repo").join("main");
         std::fs::create_dir_all(&own).unwrap();
-        std::fs::write(own.join("kept-Q8_0.gguf"), vec![0u8; 6000]).unwrap();
+        std::fs::write(own.join("kept-Q8_0.gguf"), sample(6000)).unwrap();
         // the imported one, its bytes on the "other volume"
         let source = t.path().join("elsewhere").join("keep");
         std::fs::create_dir_all(&source).unwrap();
         let weights = source.join("imported-Q4_K_M.gguf");
-        std::fs::write(&weights, vec![0u8; 3000]).unwrap();
+        std::fs::write(&weights, sample(3000)).unwrap();
         let dir = lib.root().join("models").join("local").join("keep").join("imported");
         std::fs::create_dir_all(&dir).unwrap();
         let sidecar = plinth_runtime::library::ImportSidecar {

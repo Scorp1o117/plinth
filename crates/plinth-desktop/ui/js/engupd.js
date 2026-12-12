@@ -63,6 +63,7 @@ function buttons(e) {
     const label = e.download_bytes ? t('engupd.action.update', { version: e.latest_version, size: size(e.download_bytes) }) : t('engupd.action.update_nosize', { version: e.latest_version });
     out.push(`<button class="btn btn-primary sm" data-action="engupd-update" data-engine="${esc(e.id)}"${dis}>${ico('download', true)}${esc(label)}</button>`);
   }
+  if (e.can_update && e.id === 'llama_cpp') out.push(`<button class="btn btn-outline sm" data-action="engupd-update" data-pick="true" data-engine="llama_cpp"${dis}>${t('engupd.pick_update')}</button>`);
   if (e.problem || e.blocked || (S.engUpdRun?.last?.state === 'failed' && S.engUpdRun.last.engine === e.id)) out.push(`<button class="btn btn-outline sm" data-action="engupd-check" ${L.checking || busy() ? 'aria-disabled="true"' : ''}>${t('engupd.retry')}</button>`);
   if ((e.update_available || e.blocked) && e.notes_url) out.push(`<button class="btn btn-ghost sm" data-action="engupd-notes" data-url="${esc(e.notes_url)}">${ico('external', true)}${t('engupd.action.notes')}</button>`);
   const prev = e.previous?.version || null;
@@ -84,10 +85,11 @@ function progress(prefix) {
 export function smokeHtml(s, prefix = '') {
   if (!s) return '';
   const steps = (s.steps || []).map((x) => `<span class="badge ${x.ok ? 'sage' : 'rose'} plain" data-step="${esc(x.name)}" data-ok="${x.ok}">${ico(x.ok ? 'check' : 'close', true)}${esc(t(`engupd.smoke.step.${x.name}`))}</span>`).join('');
+  const sampleFailed = !s.passed && s.kind === 'model' && s.steps?.some((x) => !x.ok && ['ready', 'chat'].includes(x.name));
   const kind = s.kind === 'model' ? th('engupd.smoke.kind.model', { model: s.model || '' }) : t('engupd.smoke.kind.version_and_health');
   return `<div id="${prefix}engupd-smoke" data-passed="${!!s.passed}" data-kind="${esc(s.kind)}"><p class="t-item">${t('engupd.smoke.title')}: ${s.passed ? t('engupd.smoke.passed') : t('engupd.smoke.failed')}</p>
     <p class="t-meta">${kind}${s.version_line ? ` · <span class="mono">${esc(s.version_line)}</span>` : ''}</p>
-    <div class="chips">${steps}</div>${s.failure ? `<p class="t-meta">${esc(msgText(s.failure))}</p>` : ''}</div>`;
+    <div class="chips">${steps}</div>${sampleFailed ? `<p class="t-meta">${t('engupd.sample_failed')}</p>` : ''}${s.failure ? `<p class="t-meta">${esc(msgText(s.failure))}</p>` : ''}</div>`;
 }
 
 /** What became of the user's model when the update stopped it. */
@@ -183,7 +185,11 @@ export const engUpdActions = {
       L.error = null;
       S.engUpdRun = { busy: true, engine: id, progress: { stage: 'lookup', engine: id }, last: null };
       paintEngUpd();
-      try { await api.engineUpdateRun(id, model !== null ? live.generation : null); return; }
+      try {
+        const task = await api.engineUpdateRun(id, model !== null ? live.generation : null, b.dataset.pick === 'true');
+        if (task === '') { S.engUpdRun = { busy: false, progress: null, last: null }; paintEngUpd(); }
+        return;
+      }
       catch (err) {
         S.engUpdRun = { busy: false, progress: null, last: null };
         if (err.code === 'engine_update_needs_stop' && round < 2) {
