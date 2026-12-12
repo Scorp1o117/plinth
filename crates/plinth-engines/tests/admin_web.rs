@@ -516,6 +516,60 @@ async fn custom_management_rotation_revokes_sessions_and_keeps_inference_separat
     gw.shutdown().await;
 }
 
+/// A custom management key is saved through the page's settings form and the audit records the action, never the key
+/// (0.1.9). The same holds when the save fails: the refused value is not repeated in the answer and not written to the
+/// audit, while the audit still has the refusal line to show the attempt happened. Synthetic keys only; no real key.
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_management_key_saves_are_audited_without_the_key_on_success_and_failure() {
+    const NEW_KEY: &str = "SYNTH-AUDIT-MGMT-276-4c8d2b1a6e9f";
+    const FAILED_KEY: &str = "SYNTH-AUDIT-FAIL-276-9f8e7d6c5b4a";
+    let (gw, program, _l, base) = open().await;
+    let c = client();
+    let (sid, csrf) = sign_in(&c, &base, MKEY).await;
+    let url = format!("{base}/plinth/v1/admin/settings");
+    let audit_url = format!("{base}/plinth/v1/admin/audit");
+
+    // The normal path: the page saves a custom management key, the program gets it, and the answer never echoes it.
+    let r = c.post(&url).headers(browser(&base, Some(&sid), Some(&csrf)))
+        .json(&json!({ "secrets": { "management_key": NEW_KEY } })).send().await.unwrap();
+    assert_eq!(r.status(), 200, "a valid custom management key is accepted");
+    let body = r.text().await.unwrap();
+    assert!(!body.contains(NEW_KEY), "the answer never echoes the new key: {body}");
+    assert_eq!(program.patches.lock().unwrap()[0]["secrets"]["management_key"], json!(NEW_KEY), "the program got the key it was given");
+
+    // The rotation ended the old session; the new key signs in, and the audit has the save, without the key.
+    let mut live = keyed();
+    live.management_key = Some(NEW_KEY.into());
+    gw.set_security(live).unwrap();
+    let (sid2, csrf2) = sign_in(&c, &base, NEW_KEY).await;
+    let audit: Value = c.get(&audit_url).headers(browser(&base, Some(&sid2), None)).send().await.unwrap().json().await.unwrap();
+    let entries = audit["entries"].as_array().unwrap();
+    assert!(!entries.is_empty(), "the audit has entries: {audit}");
+    assert!(entries.iter().any(|e| e["action"] == "settings" && e["ok"] == true), "the save is audited: {audit}");
+    let text = audit.to_string();
+    for leak in [NEW_KEY, MKEY, KEY] {
+        assert!(!text.contains(leak), "the audit carries no key: {leak} in {text}");
+    }
+
+    // The failure path: another distinct synthetic key, a program that cannot save it; the refusal is audited, the
+    // candidate is in neither the answer nor the audit, and the session stays because the key did not change.
+    program.fail_save.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = c.post(&url).headers(browser(&base, Some(&sid2), Some(&csrf2)))
+        .json(&json!({ "secrets": { "management_key": FAILED_KEY } })).send().await.unwrap();
+    assert_eq!(r.status(), 400, "a failed save is refused");
+    let body = r.text().await.unwrap();
+    assert!(!body.contains(FAILED_KEY), "the refused key is not echoed: {body}");
+    assert_eq!(c.get(&url).headers(browser(&base, Some(&sid2), None)).send().await.unwrap().status(), 200, "the failed save keeps the session");
+    let audit: Value = c.get(&audit_url).headers(browser(&base, Some(&sid2), None)).send().await.unwrap().json().await.unwrap();
+    let entries = audit["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["action"] == "settings" && e["ok"] == false), "the refusal is audited: {audit}");
+    let text = audit.to_string();
+    for leak in [FAILED_KEY, NEW_KEY, MKEY, KEY] {
+        assert!(!text.contains(leak), "the audit carries no key: {leak} in {text}");
+    }
+    gw.shutdown().await;
+}
+
 /// 0.1.9: a custom LAN access key can be set from the managed `/admin` settings, and it takes effect at once. The test
 /// program applies the key to the gateway the way the desktop app does, so the old bearer key becomes a 401 and the new
 /// one works; every live `/admin` session ends too, because each proved a key that no longer exists.
