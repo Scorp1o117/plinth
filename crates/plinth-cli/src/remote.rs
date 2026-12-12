@@ -138,8 +138,9 @@ pub fn resolve(args: &RemoteArgs, listen: SocketAddr) -> Res<SecurityConfig> {
     Ok(sec)
 }
 
-/// Prints the URLs other devices can use and the Windows Firewall state for `listen`'s port.
-/// Reads the firewall, never changes it.
+/// Prints the URLs other devices can use and the firewall state of `listen`'s port. Reads the firewall,
+/// never changes it; on a platform whose firewall cannot be read (Linux) it says so and prints no
+/// Windows command.
 ///
 /// Every caller but `plinth net` runs while this CLI is the process listening on the port (`plinth run`,
 /// `plinth serve`, `plinth models`), so the rule it reports on is scoped to this executable: a Windows
@@ -160,7 +161,10 @@ fn cli_program() -> Option<PathBuf> {
 struct RemoteView {
     listen: SocketAddr,
     shown: Vec<net::LanAddress>,
-    firewall: net::FirewallStatus,
+    firewall: net::FirewallReport,
+    /// False when this platform's address probe could not run: the list is empty because nothing read it,
+    /// and the caller has already printed why, so "no address found" would be a second, wrong answer.
+    addresses_read: bool,
 }
 
 fn remote_view(listen: SocketAddr, program: Option<&Path>) -> RemoteView {
@@ -169,26 +173,41 @@ fn remote_view(listen: SocketAddr, program: Option<&Path>) -> RemoteView {
 
 /// The same view over rules the caller already has: `net_cmd` and the summaries pass what Windows
 /// reported, and the tests pass the rules they made up, so neither has to start PowerShell to ask
-/// whether a rule opens the port.
+/// whether a rule opens the port. On a platform without Windows Firewall the rules are ignored and
+/// the view says the firewall is unsupported there.
 fn remote_view_from(listen: SocketAddr, program: Option<&Path>, rules: Option<Vec<net::FirewallRule>>) -> RemoteView {
     let all = net::lan_ipv4_addresses();
-    let shown: Vec<_> = if listen.ip().is_unspecified() {
+    let shown = shown_for(&all, listen);
+    RemoteView { listen, shown, firewall: net::firewall_report_from(listen.port(), program, rules), addresses_read: true }
+}
+
+/// The addresses worth putting in front of a person: every recommended one for a wide listen address,
+/// or the one address the person asked for.
+fn shown_for(all: &[net::LanAddress], listen: SocketAddr) -> Vec<net::LanAddress> {
+    if listen.ip().is_unspecified() {
         all.iter().filter(|a| a.recommended()).cloned().collect()
     } else {
         all.iter().filter(|a| IpAddr::V4(a.ip) == listen.ip()).cloned().collect()
-    };
-    RemoteView { listen, shown, firewall: net::firewall_status(listen.port(), program, rules) }
+    }
 }
 
 fn print_remote_view(v: &RemoteView) {
     let port = v.listen.port();
-    if v.shown.is_empty() {
+    if v.shown.is_empty() && v.addresses_read {
         println!("No LAN address found for {}.", v.listen.ip());
     }
     for a in &v.shown {
         println!("  other devices: http://{}:{port}/v1   ({})", a.ip, a.adapter);
     }
-    let fw = &v.firewall;
+    match &v.firewall {
+        net::FirewallReport::Windows(fw) => print_windows_firewall(port, fw),
+        net::FirewallReport::Unsupported(u) => println!("Firewall ({}): {}", u.platform, u.detail),
+    }
+}
+
+/// The Windows Firewall half, unchanged: the state the query read and the `netsh` command that adds the
+/// rule. Only reached with a [`net::FirewallStatus`], which only Windows produces.
+fn print_windows_firewall(port: u16, fw: &net::FirewallStatus) {
     if !fw.checked {
         println!("Windows Firewall: could not be read. If other devices cannot connect, run this as administrator:");
         println!("  {}", fw.add_rule.command_line);
@@ -252,27 +271,66 @@ fn remote_json(v: &RemoteView) -> serde_json::Value {
     })
 }
 
-/// `plinth net`: LAN addresses and the firewall rule for the gateway port.
+/// `plinth net`: LAN addresses and the firewall state of the gateway port (Windows Firewall on Windows;
+/// on Linux, what this platform can honestly read, plus DNS and a real TCP/HTTP check of the port).
 pub fn net_cmd(args: NetArgs) -> Res<u8> {
     let port = crate::defaults::port(args.port);
     let program = net_program(args.program.as_deref(), cli_program().as_deref());
     let listen = SocketAddr::new(IpAddr::from([0, 0, 0, 0]), port);
-    let view = remote_view_from(listen, program.as_deref(), net::firewall_rules(port));
+    let report = net::net_report(port, program.as_deref());
     if crate::out::json() {
-        let v = serde_json::json!({
-            "addresses": net::lan_ipv4_addresses(),
-            "urls": net::base_urls(&view.shown, port),
-            "firewall": view.firewall,
-        });
-        crate::out::print_json(v)?;
+        crate::out::print_json(serde_json::to_value(&report)?)?;
         return Ok(0);
     }
     println!("LAN addresses of this PC:");
-    for a in net::lan_ipv4_addresses() {
-        println!("  {:<16} {}{}{}", a.ip, a.adapter, if a.default_route { "  (default route)" } else { "" }, if a.recommended() { "" } else { "  (virtual or link-local)" });
+    #[cfg(not(windows))]
+    if let Some(p) = &report.addresses_probe {
+        if !p.ok {
+            println!("  could not be read: {}", p.detail.as_deref().unwrap_or("the address probe failed"));
+        }
     }
+    // On Windows this is the list `plinth net` has always printed; the address probe only adds a line on
+    // platforms whose list can be empty because a tool is missing.
+    for a in &report.addresses {
+        let (ip, adapter) = (&a.ip, &a.adapter);
+        println!("  {ip:<16} {adapter}{}{}", if a.default_route { "  (default route)" } else { "" }, if a.recommended() { "" } else { "  (virtual or link-local)" });
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(d) = &report.dns {
+            println!("DNS: {}", dns_line(d));
+        }
+        if let Some(g) = &report.gateway {
+            print_gateway(g);
+        }
+    }
+    let addresses_read = report.addresses_probe.as_ref().is_none_or(|p| p.ok);
+    let view = RemoteView { listen, shown: shown_for(&report.addresses, listen), firewall: report.firewall.clone(), addresses_read };
     print_remote_view(&view);
     Ok(0)
+}
+
+/// The DNS answer in one line: the resolvers and where they were read, or why they could not be.
+#[cfg(not(windows))]
+fn dns_line(d: &net::DnsReport) -> String {
+    if d.ok {
+        format!("{} (from {})", d.nameservers.join(", "), d.source)
+    } else {
+        format!("could not be read: {}", d.detail.as_deref().unwrap_or("no DNS source answered"))
+    }
+}
+
+/// What the real TCP/HTTP check found, in one line: the gateway answering, or nothing there.
+#[cfg(not(windows))]
+fn print_gateway(g: &net::GatewayProbe) {
+    if g.tcp {
+        match g.http_status {
+            Some(status) => println!("Gateway {}: TCP open, HTTP {status}.", g.address),
+            None => println!("Gateway {}: TCP open, no HTTP answer: {}.", g.address, g.detail.as_deref().unwrap_or("no answer")),
+        }
+    } else {
+        println!("Gateway {}: no TCP connection: {}.", g.address, g.detail.as_deref().unwrap_or("nothing answers"));
+    }
 }
 
 /// At most three rule names, then "and N more".
@@ -297,10 +355,13 @@ mod tests {
         }
     }
 
+    /// Windows Firewall is per program (issue #201 review): a rule scoped to another executable does not
+    /// open this one's port. The rules are a Windows concept, so the test runs where they exist.
+    #[cfg(windows)]
     #[test]
     fn the_cli_summary_matches_a_rule_for_the_cli_and_not_a_desktop_one() {
         // `plinth run`, `serve` and `models` print this while the CLI itself listens on the port, so only a
-        // rule scoped to this executable opens it: a Windows Firewall rule is per program (issue #201 review).
+        // rule scoped to this executable opens it.
         let cli = cli_program().expect("the test binary has a path");
         let desktop = Path::new(r"D:\Plinth\plinth-desktop.exe");
         let listen = SocketAddr::new(IpAddr::from([0, 0, 0, 0]), 17870);
@@ -318,7 +379,27 @@ mod tests {
 
         // the printed summary reads the same view, so it cannot say anything else
         let view = remote_view_from(listen, Some(cli.as_path()), Some(vec![rule_for(desktop, 17870)]));
-        assert!(!view.firewall.rule_exists);
+        let net::FirewallReport::Windows(fw) = &view.firewall else { panic!("a Windows rule set on Windows") };
+        assert!(!fw.rule_exists);
+    }
+
+    /// No platform other than Windows may hand a person a `netsh`/PowerShell command: the remote summary
+    /// and `plinth net` say the firewall is unsupported there instead.
+    #[cfg(not(windows))]
+    #[test]
+    fn this_platform_never_offers_a_netsh_command() {
+        let cli = cli_program().expect("the test binary has a path");
+        let listen = SocketAddr::new(IpAddr::from([0, 0, 0, 0]), 17870);
+        // even when a caller passes Windows rules, the report cannot claim them here
+        let v = remote_info_from(listen, Some(vec![rule_for(cli.as_path(), 17870)]));
+        let text = v.to_string();
+        for forbidden in ["netsh", "Get-Net", "PowerShell", "HKEY"] {
+            assert!(!text.contains(forbidden), "{forbidden} must not reach a Linux user: {text}");
+        }
+        assert_eq!(v["firewall"]["code"], serde_json::json!("unsupported_on_this_platform"));
+        assert_eq!(v["firewall"]["checked"], serde_json::json!(false));
+        assert_eq!(v["firewall"]["rule_exists"], serde_json::json!(false));
+        assert_eq!(v["firewall"]["port"], serde_json::json!(17870));
     }
 
     #[test]
