@@ -185,6 +185,9 @@ test('Engines and Settings share four model-independent update rows, retry, prog
     assert.ok(card.includes('v0.7.3') && !card.includes('raw internal failure'));
     assert.equal((card.match(/data-action="engupd-update"/g) || []).length, 1);
     assert.ok(card.includes('data-action="engupd-back"'));
+    Object.assign(S.engUpd.engines[0], { blocked: null, upstream_version: 'b999999', verified_version: 'b13132', latest_version: 'b13132' });
+    assert.ok(engUpdCard().includes(t('engupd.badge.compatible')));
+    assert.ok(engUpdCard().includes(t('engupd.incomplete')));
     S.engUpdRun = { busy: true, engine: 'polystrata', progress: { stage: 'download', pct: 0.48 } };
     assert.match(engUpdCard(), /data-engine="polystrata"[^]*aria-valuenow="48"/);
   }

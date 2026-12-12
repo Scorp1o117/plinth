@@ -146,12 +146,17 @@ fn start_fake() -> Fake {
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let mut first = String::new();
                 r.read_line(&mut first).unwrap();
+                let mut range = None;
                 let mut inm = None;
                 let mut auth = None;
                 loop {
                     let mut h = String::new();
                     if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
                         break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("range:") {
+                        range = v.trim().strip_prefix("bytes=").and_then(|v| v.split_once('-'))
+                            .and_then(|(a,b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok())));
                     }
                     if let Some(v) = h.to_ascii_lowercase().strip_prefix("if-none-match:") {
                         inm = Some(v.trim().to_string());
@@ -188,7 +193,17 @@ fn start_fake() -> Fake {
                                 let m = z.len() / 2;
                                 z[m] ^= 0xFF;
                             }
-                            ("200 OK", String::new(), z)
+                            if let Some((start, end)) = range {
+                                let last = z.len().saturating_sub(1);
+                                let end = end.unwrap_or(last).min(last);
+                                if start > end || z.is_empty() {
+                                    ("416 Range Not Satisfiable", String::new(), vec![])
+                                } else {
+                                    ("206 Partial Content", format!("Content-Range: bytes {start}-{end}/{}\r\n", z.len()), z[start..=end].to_vec())
+                                }
+                            } else {
+                                ("200 OK", String::new(), z)
+                            }
                         }
                         None => ("404 Not Found", String::new(), vec![]),
                     }
@@ -1417,6 +1432,7 @@ fn numbered_builds_advance_beyond_a_stale_stable_pointer() {
         fake.publish(build, "ok");
         fake.st.lock().unwrap().latest = 12977;
         let i = u.check(EngineId::LlamaCpp, true);
+        assert_eq!(i.upstream_version.as_deref(), Some("b999999"));
         assert_eq!(i.latest_version, Some(format!("b{build}")));
         let rep = u.update(EngineId::LlamaCpp, &UpdateOptions::default(), &NoProgress).unwrap();
         assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);

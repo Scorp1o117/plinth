@@ -501,6 +501,8 @@
   "engupd.gpus.polystrata": "这台电脑下载对应显卡的包：NVIDIA 显卡用 CUDA 13，这块 Radeon 所属的家族（RDNA 1-4 或核显）用对应的 HIP 包",
   "engupd.gpus.strata": "这台电脑会下载与显卡架构和驱动匹配的包：NVIDIA 用 CUDA 12 或 13，受支持的 Radeon 用 HIP，Intel Arc Battlemage G31 用 SYCL。",
   "engupd.installed_version": "已安装 {version}",
+  "engupd.badge.compatible": "已是本机适配版",
+  "engupd.incomplete": "上游最新构建尚未提供本机所需的完整文件。",
   "engupd.intro": "按本机平台检查全部四款引擎。切换前会校验文件并试启动，保留原版本。",
   "engupd.latest_version": "最新 {version}",
   "engupd.model.old_build_not_restarted": "模型没能在旧版本上重新启动",

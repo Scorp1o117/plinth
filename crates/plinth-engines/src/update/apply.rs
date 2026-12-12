@@ -48,7 +48,7 @@ pub(super) struct Fail {
     step: &'static str,
     message: String,
     /// The same failure as a message code with parameters, for the UI.
-    coded: Coded,
+    pub(super) coded: Coded,
     smoke: Option<SmokeReport>,
 }
 
@@ -68,6 +68,7 @@ impl Updater {
     /// running, the download is over the limit, cancelled). Everything that goes wrong after the
     /// download begins comes back as `Ok(report)` with `outcome == Failed` and the old build active.
     pub fn update(&self, engine: EngineId, opts: &UpdateOptions, sink: &dyn Progress) -> Result<UpdateReport> {
+        if opts.force_refresh { self.clear_check_cache(); }
         if engine != EngineId::LlamaCpp {
             return self.update_other(engine, opts, sink);
         }

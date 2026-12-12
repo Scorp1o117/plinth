@@ -501,6 +501,8 @@
   "engupd.gpus.polystrata": "This PC gets the package for its card: CUDA 13 on an NVIDIA card, or the HIP package for this Radeon's family (RDNA 1 to 4, or the integrated one).",
   "engupd.gpus.strata": "This PC gets the package that matches its GPU target and driver: CUDA 12 or 13 on NVIDIA, HIP on supported Radeon cards, or SYCL on Intel Arc Battlemage G31.",
   "engupd.installed_version": "Installed {version}",
+  "engupd.badge.compatible": "Current for this device",
+  "engupd.incomplete": "The newest build lacks a complete package for this platform and backend.",
   "engupd.intro": "Checks all four engines for this system. Before switching, Plinth verifies the package and tests startup.",
   "engupd.latest_version": "Latest {version}",
   "engupd.model.old_build_not_restarted": "The model could not be started on the old build",

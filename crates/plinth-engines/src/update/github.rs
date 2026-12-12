@@ -400,7 +400,7 @@ impl GithubClient {
         .map_err(|reason| Error::Download { url: official_url.to_string(), reason })
     }
 
-    /// A small text file, from the first address that has it.
+    /// Fetch one exact address so metadata and its signature stay on the same origin.
     pub(crate) fn get_text_exact(&self, url: &str) -> std::result::Result<String, String> {
         let http = self.http.clone();
         let url = url.to_owned();

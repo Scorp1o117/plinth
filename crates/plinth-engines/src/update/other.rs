@@ -241,7 +241,11 @@ impl Updater {
     }
 
     fn file_from_asset(&self, rel: &github::GhRelease, a: &github::GhAsset, repo: &str, official: bool) -> TargetFile {
-        let url = if a.browser_download_url.is_empty() { format!("{}/{repo}/releases/download/{}/{}", self.gh.web, rel.tag_name, a.name) } else { a.browser_download_url.clone() };
+        let url = if a.browser_download_url.starts_with(&format!("{}/", self.gh.web)) {
+            a.browser_download_url.clone()
+        } else {
+            format!("{}/{repo}/releases/download/{}/{}", self.gh.web, rel.tag_name, a.name)
+        };
         let sha256 = a.sha256();
         let trust = match (&sha256, official) {
             (Some(_), true) => ChecksumTrust::GithubOfficial,
@@ -260,7 +264,11 @@ impl Updater {
                 return Ok(t);
             }
         }
-        let url = if a.browser_download_url.is_empty() { format!("{}/{STRATA_REPO}/releases/latest/download/{}", self.gh.web, a.name) } else { a.browser_download_url.clone() };
+        let url = if a.browser_download_url.starts_with(&format!("{}/", self.gh.web)) {
+            a.browser_download_url.clone()
+        } else {
+            format!("{}/{STRATA_REPO}/releases/latest/download/{}", self.gh.web, a.name)
+        };
         let text = self.gh.download_urls(&url).into_iter().filter_map(|u| self.gh.get_text_exact(&u).ok())
             .find(|body| sha256_hex(body.as_bytes()) == digest)
             .ok_or_else(|| Error::Unsupported("No available Strata feed matched the release checksum.".into()))?;
@@ -458,6 +466,7 @@ impl Updater {
                         ));
                     }
                     f.sha256 = Some(digest);
+                    if off.size > 0 { f.size = off.size; }
                     f.trust = ChecksumTrust::GithubOfficial;
                 }
             }
@@ -492,7 +501,7 @@ impl Updater {
             EngineId::Strata => issues::compare_versions(&t.version, &current.build.version) == Some(Ordering::Greater),
             EngineId::Polystrata => match release_of(current) {
                 Some(r) => issues::compare_versions(&t.release_tag, &r) == Some(Ordering::Greater),
-                None => true,
+                None => false,
             },
             _ => issues::compare_versions(&t.release_tag, &current.build.version) == Some(Ordering::Greater),
         }
@@ -509,7 +518,11 @@ impl Updater {
         match self.resolve_target(engine, current, force) {
             Ok(mut t) => {
                 if !t.checksum_trust().is_trusted() {
-                    let _ = self.establish_other_trust(&mut t);
+                    if let Err(failure) = self.establish_other_trust(&mut t) {
+                        if matches!(failure.coded.code, Code::UpdateMirrorMismatch | Code::UpdateChecksumConflict | Code::UpdateManifestRejected) {
+                            info.blocked = Some("conflict".into());
+                        }
+                    }
                 }
                 info.upstream_version = Some(t.release_tag.clone());
                 info.latest_version = Some(t.version.clone());

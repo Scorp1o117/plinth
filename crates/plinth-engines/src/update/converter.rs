@@ -105,9 +105,17 @@ impl Updater {
             {
                 return Ok(TargetFile {
                     name,
-                    url: if a.browser_download_url.starts_with(&format!("{}/", self.gh.web)) {
+                    url: if a
+                        .browser_download_url
+                        .starts_with(&format!("{}/", self.gh.web))
+                    {
                         a.browser_download_url.clone()
-                    } else { format!("{}/{BASALT_REPO}/releases/download/{tag}/{}", self.gh.web,a.name) },
+                    } else {
+                        format!(
+                            "{}/{BASALT_REPO}/releases/download/{tag}/{}",
+                            self.gh.web, a.name
+                        )
+                    },
                     size: a.size,
                     sha256: a.sha256(),
                     trust: ChecksumTrust::GithubOfficial,
@@ -136,6 +144,15 @@ impl Updater {
                 }
             }
         }
+        if let Some(file) = self
+            .converter_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .filter(|file| file.url == url)
+        {
+            return Ok(file.clone());
+        }
         let missing = || {
             Error::Unsupported(format!(
                 "Basalt {tag}: cannot verify the converter against GitHub's complete tag tree."
@@ -148,13 +165,18 @@ impl Updater {
         let tree = serde_json::from_str(&body).map_err(|_| missing())?;
         let bytes = self.gh.source_zip(url.clone()).ok_or_else(missing)?;
         verify(tree, &bytes).ok_or_else(missing)?;
-        Ok(TargetFile {
+        let file = TargetFile {
             name,
             url,
             size: bytes.len() as u64,
             sha256: Some(hex::encode(sha2::Sha256::digest(&bytes))),
             trust: ChecksumTrust::GithubOfficial,
-        })
+        };
+        *self
+            .converter_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(file.clone());
+        Ok(file)
     }
 }
 
@@ -163,8 +185,15 @@ impl Updater {
 fn verify_official_source() {
     let tree = std::fs::read(std::env::var("PLINTH_PROBE_TREE").unwrap()).unwrap();
     let zip = std::fs::read(std::env::var("PLINTH_PROBE_ZIP").unwrap()).unwrap();
-    verify(serde_json::from_slice(&tree).unwrap(), &zip).expect("release source did not match official Git tree");
+    verify(serde_json::from_slice(&tree).unwrap(), &zip)
+        .expect("release source did not match official Git tree");
     let mut tampered: Tree = serde_json::from_slice(&tree).unwrap();
-    tampered.tree.iter_mut().find(|b| b.path == "tools/convert/convert.py").unwrap().sha.clear();
+    tampered
+        .tree
+        .iter_mut()
+        .find(|b| b.path == "tools/convert/convert.py")
+        .unwrap()
+        .sha
+        .clear();
     assert!(verify(tampered, &zip).is_none());
 }

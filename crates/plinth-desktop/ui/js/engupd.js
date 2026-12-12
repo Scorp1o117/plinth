@@ -31,10 +31,12 @@ function derivedLine(d, extra = {}) {
 function row(e) {
   const upd = !!e.can_update;
   const blocked = e.blocked;
+  const partial = e.id === 'llama_cpp' && e.upstream_version?.startsWith('b') && e.verified_version && e.verified_version !== e.upstream_version;
   const badge = busy() && e.id === busyEngine() ? ['sand', t('engupd.badge.updating')]
     : blocked ? ['mist', t('engupd.badge.' + (['offline', 'ahead'].includes(blocked) ? blocked : 'blocked'))]
     : e.problem ? ['mist', t('engupd.badge.unknown')]
     : upd ? ['sand', t('engupd.badge.available')]
+    : partial && e.installed ? ['mist', t('engupd.badge.compatible')]
     : e.installed ? ['sage', t('engupd.badge.latest')] : ['mist', t('engupd.not_installed')];
   const name = ENGINE_NAME[e.id] || e.label;
   const inst = e.installed ? th('engupd.installed_version', { version: raw(ver(e.installed_version, e.installed_backend)) }) : t('engupd.not_installed');
@@ -42,8 +44,8 @@ function row(e) {
   const candidate = e.verified_version || (e.can_update ? e.latest_version : null);
   const latest = [[blocked === 'offline' ? 'cached' : 'upstream', blocked === 'manifest_only' ? null : upstream], ['verified', candidate]]
     .filter(([, v]) => v).map(([k, version]) => ' · ' + th('engupd.' + k, { version })).join('');
-  const trust = e.trust && (candidate || e.update_available) ? `<span class="t-meta" data-trust="${esc(e.trust)}">${esc(t(`engupd.trust.${e.trust}`))}</span>` : '';
-  const note = blocked ? esc(t(`engupd.blocked.${blocked}`)) : e.problem ? esc(t('engupd.retry_hint')) : '';
+  const trust = e.trust && blocked !== 'conflict' && (candidate || e.update_available) ? `<span class="t-meta" data-trust="${esc(e.trust)}">${esc(t(`engupd.trust.${e.trust}`))}</span>` : '';
+  const note = blocked ? esc(t(`engupd.blocked.${blocked}`)) : e.problem ? esc(t('engupd.retry_hint')) : partial ? esc(t('engupd.incomplete')) : '';
   const noteHtml = note ? `<span class="t-meta" data-why="${esc(e.blocked || 'problem')}">${note}</span>` : '';
   const derived = upd ? derivedLine(e.derived) : '';
   const gpus = e.other_gpus && e.latest_version ? `<span class="t-meta" data-gpus="${esc(e.id)}">${esc(t(`engupd.gpus.${e.id}`))}</span>` : '';
@@ -55,13 +57,13 @@ function row(e) {
 }
 
 function buttons(e) {
-  const dis = busy() ? ' aria-disabled="true"' : '';
+  const dis = busy() || L.checking ? ' aria-disabled="true"' : '';
   const out = [];
   if (e.can_update) {
     const label = e.download_bytes ? t('engupd.action.update', { version: e.latest_version, size: size(e.download_bytes) }) : t('engupd.action.update_nosize', { version: e.latest_version });
     out.push(`<button class="btn btn-primary sm" data-action="engupd-update" data-engine="${esc(e.id)}"${dis}>${ico('download', true)}${esc(label)}</button>`);
   }
-  if (e.problem || e.blocked) out.push(`<button class="btn btn-outline sm" data-action="engupd-check" ${L.checking || busy() ? 'aria-disabled="true"' : ''}>${t('engupd.retry')}</button>`);
+  if (e.problem || e.blocked || (S.engUpdRun?.last?.state === 'failed' && S.engUpdRun.last.engine === e.id)) out.push(`<button class="btn btn-outline sm" data-action="engupd-check" ${L.checking || busy() ? 'aria-disabled="true"' : ''}>${t('engupd.retry')}</button>`);
   if ((e.update_available || e.blocked) && e.notes_url) out.push(`<button class="btn btn-ghost sm" data-action="engupd-notes" data-url="${esc(e.notes_url)}">${ico('external', true)}${t('engupd.action.notes')}</button>`);
   const prev = e.previous?.version || null;
   if (prev) out.push(`<button class="btn btn-outline sm" data-action="engupd-back" data-engine="${esc(e.id)}"${dis}>${ico('restart', true)}${esc(t('engupd.action.back', { version: prev }))}</button>`);
@@ -166,7 +168,7 @@ export const engUpdActions = {
   async 'engupd-update'(b) {
     const id = b.dataset.engine || 'llama_cpp';
     const e = eng(id);
-    if (!e?.can_update || busy()) return;
+    if (!e?.can_update || busy() || L.checking) return;
     // The model that is named in the dialog is read from the backend when the dialog opens, and its generation goes back with the
     // confirmation: the consent belongs to that instance. If another one runs by the time the request is checked, the backend
     // answers `engine_update_needs_stop` and the dialog is shown again for the one that runs now.
