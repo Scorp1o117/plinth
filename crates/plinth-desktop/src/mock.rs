@@ -2,7 +2,7 @@
 
 use crate::catalog::Hw;
 use plinth_core::msg::{Code, Coded};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -49,6 +49,8 @@ pub struct LogLine {
 
 #[derive(Clone, Serialize)]
 pub struct LibFile {
+    /// The library id (`owner/repo/revision/file.gguf`): the per-model launch file and the page deep links are keyed by it.
+    pub id: String,
     pub name: String,
     pub size_gb: f64,
     pub hash_state: &'static str, // ok | unchecked
@@ -200,15 +202,113 @@ impl Mock {
                 }
             }
         }
+        // A proof can put a library and a running instance in the throw-away data folder before the app starts
+        // (`library.json`, `instance.json` in PLINTH_DATA_DIR), so the demo backend can draw a seeded model row and a
+        // running state without a download. Neither file exists in a normal run, so the demo stays empty.
+        #[derive(Deserialize)]
+        struct SeedFile {
+            #[serde(default)]
+            id: String,
+            name: String,
+            size_gb: f64,
+            #[serde(default = "default_hash_state")]
+            hash_state: String,
+            #[serde(default = "default_kind")]
+            kind: String,
+        }
+        fn default_hash_state() -> String { "ok".into() }
+        fn default_kind() -> String { "model".into() }
+        #[derive(Deserialize)]
+        struct SeedEntry {
+            id: String,
+            repo: String,
+            name: String,
+            #[serde(default = "default_source")]
+            source: String,
+            #[serde(default)]
+            path: String,
+            #[serde(default)]
+            files: Vec<SeedFile>,
+            #[serde(default)]
+            size_gb: f64,
+            #[serde(default)]
+            added_ms: u64,
+        }
+        fn default_source() -> String { "download".into() }
+        let library: Vec<LibEntry> = std::fs::read_to_string(dir.join("library.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<SeedEntry>>(&s).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| LibEntry {
+                id: e.id,
+                repo: e.repo,
+                name: e.name,
+                source: Box::leak(e.source.into_boxed_str()),
+                path: e.path,
+                files: e.files.into_iter().map(|f| LibFile { id: f.id, name: f.name, size_gb: f.size_gb, hash_state: Box::leak(f.hash_state.into_boxed_str()), kind: Box::leak(f.kind.into_boxed_str()) }).collect(),
+                size_gb: e.size_gb,
+                added_ms: e.added_ms,
+            })
+            .collect();
+        #[derive(Deserialize)]
+        struct SeedInstance {
+            #[serde(default = "default_state")]
+            state: String,
+            #[serde(default)]
+            repo: String,
+            #[serde(default)]
+            name: String,
+            #[serde(default)]
+            file: String,
+            #[serde(default)]
+            engine: String,
+            #[serde(default)]
+            port: u16,
+            #[serde(default)]
+            pid: u32,
+            #[serde(default)]
+            vram_mb: u32,
+            #[serde(default)]
+            ram_mb: u32,
+            #[serde(default)]
+            ctx: u32,
+            #[serde(default)]
+            started_ms: u64,
+            #[serde(default)]
+            tok_s_hint: f64,
+            #[serde(default)]
+            message: Value,
+        }
+        fn default_state() -> String { "stopped".into() }
+        let instance: Instance = std::fs::read_to_string(dir.join("instance.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<SeedInstance>(&s).ok())
+            .map(|i| Instance {
+                state: Box::leak(i.state.into_boxed_str()),
+                repo: i.repo,
+                name: i.name,
+                file: i.file,
+                engine: i.engine,
+                port: i.port,
+                pid: i.pid,
+                vram_mb: i.vram_mb,
+                ram_mb: i.ram_mb,
+                ctx: i.ctx,
+                started_ms: i.started_ms,
+                tok_s_hint: i.tok_s_hint,
+                message: i.message,
+            })
+            .unwrap_or_else(Instance::stopped);
         Mock {
             inner: Mutex::new(Inner {
                 settings,
                 settings_path,
-                library: vec![],
+                library,
+                instance,
                 engines_installed: HashSet::new(),
                 scan_dirs: Vec::new(),
                 found: Vec::new(),
-                instance: Instance::stopped(),
                 plans: HashMap::new(),
                 tasks: HashMap::new(),
                 runs: HashMap::new(),

@@ -82,6 +82,141 @@ pub fn hub_compat(m: M<'_>, req: CompatReq) -> R<Verdict> {
     Ok(f.verdict.clone())
 }
 
+/// The management routes the UI calls, for the demo backend: `/models` from the seeded library, the parameter
+/// catalog and the per-model launch file from the throw-away data folder. The real backend forwards these to the
+/// gateway; the demo answers them directly so the parameter page can be driven without an engine. The answer has
+/// the same `{status, body}` shape `hub_call` returns in the real backend.
+#[derive(Deserialize)]
+pub struct MockHubReq {
+    method: String,
+    path: String,
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    body: Option<Value>,
+}
+
+type MR = Result<(u16, Value), (u16, Value)>;
+
+fn q_value(query: &str, key: &str) -> Option<String> {
+    let dec = |s: &str| {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                if let Some(v) = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(if b[i] == b'+' { b' ' } else { b[i] });
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    query.split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| dec(v)))
+}
+
+fn mock_params_value(model: &str, path: &str, loaded: Option<plinth_engines::launchfile::Loaded>) -> Value {
+    match loaded {
+        None => json!({ "model": model, "path": path, "exists": false, "file": Value::Null, "fingerprint": Value::Null }),
+        Some(l) => json!({ "model": model, "path": l.path, "exists": true, "file": l.file, "fingerprint": l.fingerprint }),
+    }
+}
+
+fn mock_params_err(e: plinth_engines::launchfile::ParamError) -> (u16, Value) {
+    match e {
+        plinth_engines::launchfile::ParamError::Invalid(detail) => (422, json!({ "error": { "code": "params_file_invalid", "params": { "detail": detail }, "message": detail } })),
+        plinth_engines::launchfile::ParamError::Conflict { path, disk } => {
+            let mut params = json!({ "path": path });
+            if let Some(d) = disk {
+                params["disk"] = serde_json::to_value(*d).unwrap_or(Value::Null);
+            }
+            let message = format!("{path} changed outside Plinth");
+            (409, json!({ "error": { "code": "params_file_conflict", "params": params, "message": message } }))
+        }
+        plinth_engines::launchfile::ParamError::Io(detail) => (500, json!({ "error": { "code": "params_file_unwritable", "params": { "detail": detail }, "message": detail } })),
+    }
+}
+
+fn mock_bad(detail: impl Into<String>) -> (u16, Value) {
+    let detail = detail.into();
+    (400, json!({ "error": { "code": "invalid_request", "params": { "detail": detail }, "message": detail } }))
+}
+
+fn mock_unwritable(e: String) -> (u16, Value) {
+    (500, json!({ "error": { "code": "params_file_unwritable", "params": { "detail": e }, "message": e } }))
+}
+
+#[tauri::command]
+pub fn hub_call(m: M<'_>, req: MockHubReq) -> R<Value> {
+    let method = req.method.to_ascii_uppercase();
+    let r: MR = (|| match (method.as_str(), req.path.as_str()) {
+        ("GET", "/models") => {
+            let g = m.inner.lock().unwrap();
+            let running = g.instance.state == "running";
+            let rows: Vec<Value> = g
+                .library
+                .iter()
+                .map(|l| {
+                    let first = l.files.first().map(|f| f.name.clone()).unwrap_or_default();
+                    json!({
+                        "id": l.id, "name": l.name, "api_name": l.name, "vision": false, "mmproj": Value::Null,
+                        "auto_load": "deny", "profiles": [], "default_profile": Value::Null,
+                        "loaded": running && g.instance.file == first, "repo": l.repo, "files": l.files,
+                    })
+                })
+                .collect();
+            Ok((200, json!({ "object": "list", "data": rows })))
+        }
+        ("GET", "/params/catalog") => match q_value(&req.query, "engine") {
+            None => Ok((200, plinth_engines::params::catalog_all())),
+            Some(e) => {
+                let id: plinth_engines::types::EngineId = match e.parse() {
+                    Ok(id) => id,
+                    Err(e) => return Err(mock_bad(e)),
+                };
+                Ok((200, json!({ "schemaVersion": plinth_engines::launchfile::SCHEMA_VERSION, "engine": id, "native": false, "params": plinth_engines::params::catalog(id, false) })))
+            }
+        },
+        ("POST", "/models/fit") => Ok((200, json!({ "fits": true, "estimated": true, "need_vram_bytes": 8_000_000_000_u64, "need_ram_bytes": 2_000_000_000_u64, "offload": "All on the GPU" }))),
+        ("GET", "/models/params") => {
+            let files = plinth_engines::launchfile::LaunchFiles::default_root().map_err(mock_unwritable)?;
+            let id = q_value(&req.query, "model").ok_or_else(|| mock_bad("add ?model=<id>"))?;
+            let path = files.path_for(&id).map_err(|e| mock_params_err(plinth_engines::launchfile::ParamError::Invalid(e)))?;
+            let loaded = files.read(&id).map_err(mock_params_err)?;
+            Ok((200, mock_params_value(&id, &path.display().to_string(), loaded)))
+        }
+        ("POST", "/models/params") => {
+            let files = plinth_engines::launchfile::LaunchFiles::default_root().map_err(mock_unwritable)?;
+            let b = req.body.unwrap_or(Value::Null);
+            let id = b.get("model").and_then(Value::as_str).ok_or_else(|| mock_bad("model is required"))?.to_string();
+            let file: plinth_engines::launchfile::LaunchFile = serde_json::from_value(b.get("file").cloned().ok_or_else(|| mock_bad("file is required"))?)
+                .map_err(|e| mock_params_err(plinth_engines::launchfile::ParamError::Invalid(e.to_string())))?;
+            let expected: Option<plinth_engines::launchfile::Fingerprint> = b.get("expected").and_then(|v| serde_json::from_value(v.clone()).ok());
+            let force = b.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let path = files.path_for(&id).map_err(|e| mock_params_err(plinth_engines::launchfile::ParamError::Invalid(e)))?;
+            let saved = files.write(&id, &file, expected.as_ref(), force).map_err(mock_params_err)?;
+            Ok((200, mock_params_value(&id, &path.display().to_string(), Some(saved))))
+        }
+        ("POST", "/models/params/reset") => {
+            let files = plinth_engines::launchfile::LaunchFiles::default_root().map_err(mock_unwritable)?;
+            let b = req.body.unwrap_or(Value::Null);
+            let id = b.get("model").and_then(Value::as_str).ok_or_else(|| mock_bad("model is required"))?.to_string();
+            let expected: Option<plinth_engines::launchfile::Fingerprint> = b.get("expected").and_then(|v| serde_json::from_value(v.clone()).ok());
+            let force = b.get("force").and_then(Value::as_bool).unwrap_or(false);
+            files.remove(&id, expected.as_ref(), force).map_err(mock_params_err)?;
+            let path = files.path_for(&id).map_err(|e| mock_params_err(plinth_engines::launchfile::ParamError::Invalid(e)))?;
+            Ok((200, mock_params_value(&id, &path.display().to_string(), None)))
+        }
+        _ => Err((400, json!({ "error": { "code": "hub_route_not_allowed", "params": {}, "message": "the demo backend does not answer this route" } }))),
+    })();
+    let (status, body) = r.unwrap_or_else(|e| e);
+    Ok(json!({ "status": status, "body": body }))
+}
+
 #[derive(Deserialize)]
 pub struct TierReq {
     vram_gb: Option<f64>,
@@ -161,7 +296,8 @@ pub fn library_import_folder(m: M<'_>, req: ImportReq) -> R<Value> {
         let mut g = m.inner.lock().unwrap();
         let id = format!("lib-{}", g.library.len() + 1);
         let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "imported-model".into());
-        let lf: Vec<LibFile> = files.iter().map(|f| LibFile { name: f.0.clone(), size_gb: f.1 as f64 / 1e9, hash_state: "unchecked", kind: mock_file_kind(&f.0) }).collect();
+        let repo_for_id = guess.clone().unwrap_or_else(|| format!("local/{name}"));
+        let lf: Vec<LibFile> = files.iter().map(|f| LibFile { id: format!("{repo_for_id}/main/{}", f.0), name: f.0.clone(), size_gb: f.1 as f64 / 1e9, hash_state: "unchecked", kind: mock_file_kind(&f.0) }).collect();
         // The row's size is its model files only: a projector or a draft layer is attached, not part of the model (issue #163).
         let size_gb: f64 = lf.iter().filter(|f| f.kind == "model").map(|f| f.size_gb).sum();
         g.library.push(LibEntry { id, repo: guess.clone().unwrap_or_else(|| format!("local/{name}")), name, source: "import", path: req.path.clone(), files: lf, size_gb, added_ms: now_ms() });

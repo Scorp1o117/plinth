@@ -29,7 +29,10 @@ export const MOVED = { tuning: 'prepare/config', assets: 'models/downloaded', lo
 
 /** { view, tab, panel, moved } for a location hash. Unknown views fall back to the workspace, unknown tabs to the first tab. */
 export function parse(hash) {
-  const m = String(hash).match(/^#\/(\w+)(?:\/(\w+))?/) || [];
+  const m = String(hash).match(/^#\/(\w+)(?:\/(\w+))?(?:\/(.+))?/) || [];
+  // The model-level parameter editor (issue #219): `#/models/params/<library id>`. It is a page of its own
+  // under Models, not a third tab, so the id after the page name is kept for the screen to decode.
+  if (m[1] === 'models' && m[2] === 'params') return { view: 'models', tab: 'params', panel: 'params', model: m[3] || '', moved: false };
   let moved = !!MOVED[m[1]];
   let [view, tab] = moved ? MOVED[m[1]].split('/') : [m[1], m[2]];
 
@@ -52,8 +55,8 @@ export function parse(hash) {
   if (!TITLES[view]) { view = 'workspace'; tab = undefined; }
   const tabs = TABS[view];
   if (tabs && !tabs.some(([k]) => k === tab)) tab = tabs[0][0];
-  const panel = view === 'prepare' && tab === 'config' ? 'tuning' : tabs ? PANEL[view][tab] : view;
-  return { view, tab: tabs ? tab : tab, panel, moved };
+  const panel = view === 'prepare' && tab === 'config' ? 'params' : tabs ? PANEL[view][tab] : view;
+  return { view, tab: tabs ? tab : tab, panel, model: '', moved };
 }
 
 /** The hash a parsed route should show (used to replace an old address). */

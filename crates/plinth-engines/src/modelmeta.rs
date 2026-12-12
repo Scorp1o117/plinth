@@ -462,20 +462,52 @@ pub struct ResolvedLaunch {
     pub ple: Option<String>,
 }
 
-/// Works out the launch for `id`: the named profile, else the model's default profile, else llama.cpp with the
-/// Balanced preset. The vision setting of the model is applied either way. `embedding` forces an embeddings launch.
+/// Works out the launch for `id`: the named profile, else the model's per-model launch file, else the
+/// model's default profile, else llama.cpp with the Balanced preset. The vision setting of the model is applied
+/// either way. `embedding` forces an embeddings launch.
 pub fn resolve_launch(lib: &Library, id: &str, profile: Option<&str>, embedding: bool) -> Result<ResolvedLaunch, ManageError> {
+    resolve_launch_with_params(lib, id, profile, embedding, None)
+}
+
+/// [`resolve_launch`] with the per-model launch file's folder given. `None` is the Plinth data folder's
+/// `params` (production); tests and the CLI pass their own folder so a test never reads the person's files.
+pub fn resolve_launch_with_params(lib: &Library, id: &str, profile: Option<&str>, embedding: bool, params_root: Option<&Path>) -> Result<ResolvedLaunch, ManageError> {
     let store = ModelStore::new(lib);
     let model_path = resolve_model(lib, id)?;
     let meta = store.get(id)?;
-    let chosen = match profile {
-        Some(n) => Some(meta.profile(n).ok_or_else(|| ManageError::new(404, Code::ProfileNotFound, format!("this model has no profile {n:?}")).with("name", n.to_string()))?),
-        None => meta.selected_default(),
+    // A named profile is an explicit choice and wins. Without one, the model's own launch file drives the
+    // launch when it is there (issue #219); a file that cannot be used refuses the start instead of silently
+    // falling back to different options.
+    let from_file = match profile {
+        Some(_) => None,
+        None => {
+            let files = match params_root {
+                Some(root) => crate::launchfile::LaunchFiles::new(root),
+                None => crate::launchfile::LaunchFiles::default_root().map_err(|e| ManageError::new(500, Code::ParamsFileUnwritable, e))?,
+            };
+            match files.read(id) {
+                Ok(loaded) => loaded.map(|l| l.file.to_profile()),
+                Err(e) => {
+                    let (code, detail) = crate::launchfile::coded(e);
+                    return Err(ManageError::new(if code == Code::ParamsFileConflict { 409 } else { 422 }, code, detail).with("path", files.path_for(id).map(|p| p.display().to_string()).unwrap_or_default()));
+                }
+            }
+        }
+    };
+    let used_file = from_file.is_some();
+    let chosen: Option<LaunchProfile> = match (profile, from_file) {
+        (Some(n), _) => Some(
+            meta.profile(n)
+                .cloned()
+                .ok_or_else(|| ManageError::new(404, Code::ProfileNotFound, format!("this model has no profile {n:?}")).with("name", n.to_string()))?,
+        ),
+        (None, Some(p)) => Some(p),
+        (None, None) => meta.selected_default().cloned(),
     };
     let mut o = LaunchOptions::default();
     let mut draft = None;
     let mut ple = None;
-    let (engine, preset) = match chosen {
+    let (engine, preset) = match &chosen {
         Some(p) => {
             o.alias = p.alias.clone();
             o.context = p.context;
@@ -501,8 +533,15 @@ pub fn resolve_launch(lib: &Library, id: &str, profile: Option<&str>, embedding:
         // a file that is gone is passed on as it is: the plan then warns and the model runs without vision
         MmprojSetting::File { file } => Some(MmprojChoice::File(resolve_model_file(lib, file).unwrap_or_else(|_| lib.root().join("models").join(file)))),
     };
-    Ok(ResolvedLaunch { model_path, engine, preset, options: o, profile: chosen.map(|p| p.name.clone()), draft, ple })
+    // The profile a launch used, for the screens: the saved profile's name, or the per-model file's own marker,
+    // so a launch from the file is never shown as "no profile" and never has its engine re-chosen.
+    let used = if used_file { Some(PARAMS_FILE_PROFILE.to_string()) } else { chosen.as_ref().map(|p| p.name.clone()) };
+    Ok(ResolvedLaunch { model_path, engine, preset, options: o, profile: used, draft, ple })
 }
+
+/// The name a launch that read the model's own launch file reports (`ResolvedLaunch::profile`). It is not a
+/// saved profile name, so no `POST /models/profiles` call can collide with it.
+pub const PARAMS_FILE_PROFILE: &str = "params-file";
 
 /// The draft model to start with, from its saved reference: a file below the library's models, looked up only for an engine whose side
 /// inputs include a draft model ([`crate::adapter::SideInputs::draft`]). For every other engine the reference is dropped without a
@@ -572,6 +611,58 @@ mod tests {
     }
 
     const M: &str = "o/r/main/m-Q4_K_M.gguf";
+
+    #[test]
+    fn the_per_model_launch_file_drives_a_launch_and_a_named_profile_still_wins() {
+        let (d, lib) = lib_with(&[M]);
+        let params = tempfile::tempdir().unwrap();
+        let files = crate::launchfile::LaunchFiles::new(params.path());
+        let mut f = crate::launchfile::LaunchFile::new(M, EngineId::LlamaCpp);
+        f.context = Some(16384);
+        f.gpu_layers = Some(7);
+        f.tuning = Tuning { threads: Some(3), cache_type: Some(crate::types::CacheType::Q8_0), ..Tuning::default() };
+        f.extra_args = vec!["--temp".into(), "0.4".into()];
+        files.write(M, &f, None, false).unwrap();
+
+        let l = resolve_launch_with_params(&lib, M, None, false, Some(params.path())).unwrap();
+        assert_eq!(l.engine, EngineId::LlamaCpp);
+        assert_eq!(l.options.context, Some(16384));
+        assert_eq!(l.options.gpu_layers, Some(7));
+        assert_eq!(l.options.tuning.threads, Some(3));
+        assert_eq!(l.options.tuning.cache_type, Some(crate::types::CacheType::Q8_0));
+        assert_eq!(l.options.extra_args, ["--temp", "0.4"]);
+        assert_eq!(l.profile.as_deref(), Some(PARAMS_FILE_PROFILE));
+
+        // a saved profile is an explicit choice: it wins over the file
+        let s = ModelStore::new(&lib);
+        let mut p = LaunchProfile::new("Long chat");
+        p.context = Some(4096);
+        s.save_profile(M, p).unwrap();
+        s.set_default_profile(M, Some("Long chat")).unwrap();
+        let named = resolve_launch_with_params(&lib, M, Some("Long chat"), false, Some(params.path())).unwrap();
+        assert_eq!(named.options.context, Some(4096));
+        assert_eq!(named.profile.as_deref(), Some("Long chat"));
+
+        // without a file the model's default profile is used, as before
+        std::fs::remove_file(files.path_for(M).unwrap()).unwrap();
+        let plain = resolve_launch_with_params(&lib, M, None, false, Some(params.path())).unwrap();
+        assert_eq!(plain.options.context, Some(4096));
+        assert_eq!(plain.profile.as_deref(), Some("Long chat"));
+    }
+
+    #[test]
+    fn a_launch_file_that_cannot_be_used_refuses_the_start_and_names_the_file() {
+        let (d, lib) = lib_with(&[M]);
+        let _ = d;
+        let params = tempfile::tempdir().unwrap();
+        let files = crate::launchfile::LaunchFiles::new(params.path());
+        let p = files.path_for(M).unwrap();
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, format!(r#"{{"schemaVersion": 1, "model": "{M}", "context": 9}}"#)).unwrap();
+        let e = resolve_launch_with_params(&lib, M, None, false, Some(params.path())).unwrap_err();
+        assert_eq!(e.code, "params_file_invalid", "{e:?}");
+        assert!(e.message.contains("context"), "{}", e.message);
+    }
 
     #[test]
     fn a_chosen_ple_table_is_validated_saved_and_resolved_for_strata_only() {

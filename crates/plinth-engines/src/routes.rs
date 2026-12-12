@@ -9,6 +9,11 @@
 //! | `POST /models/settings` | `{model, auto_load?: "allow"\|"deny", mmproj?: {mode: "auto"\|"none"\|"file", file?}, default_profile?: name\|null}` | `{settings, model}` |
 //! | `POST /models/profiles` | `{model, profile: {name, engine?, preset?, context?, gpu_layers?, n_cpu_moe?, alias?, embedding?, draft_model?, mtp?, tuning?, extra_args?}}` | `{settings, model}` |
 //! | `POST /models/profiles/delete` | `{model, name}` | `{settings, model}` |
+//! | `GET /models/params?model=<id>` | | the per-model launch file (`params/<id>.launch.json`), or `exists: false` |
+//! | `POST /models/params` | `{model, file, expected?, force?}` | the file as saved; `409 params_file_conflict` when it changed outside Plinth |
+//! | `POST /models/params/reset` | `{model, expected?, force?}` | removes the file (back to Plinth's defaults) |
+//! | `POST /models/params/profile` | `{model, name, file?}` | saves the file's options as a named profile |
+//! | `GET /params/catalog?engine=&native=` | | the parameter catalog, grouped and typed |
 //! | `GET /models/projectors` | | `{data: [id ...]}` all `mmproj*.gguf` files, for the override |
 //! | `POST /models/fit` | `{model, profile?, engine?, preset?, context?, tuning?, embedding?}` | a [`FitReport`](crate::fit::FitReport) |
 //! | `GET /autoload`, `POST /autoload` | `{timeout_secs?, idle_unload_minutes?, allow_remote?, switch_on_request?}` | the settings |
@@ -90,6 +95,27 @@ pub(crate) async fn handle(me: &Arc<Inner>, method: &str, sub: &str, query: &str
         ("POST", "/models/settings") => set_settings(me, body).await,
         ("POST", "/models/profiles") => save_profile(me, body).await,
         ("POST", "/models/profiles/delete") => delete_profile(me, body).await,
+        ("GET", "/models/params") => match query_value(query, "model") {
+            Some(id) => params_reply(me, &id, None).await,
+            None => Err(bad("add ?model=<model id>")),
+        },
+        ("POST", "/models/params") => save_params(me, body).await,
+        ("POST", "/models/params/reset") => reset_params(me, body).await,
+        ("POST", "/models/params/profile") => params_as_profile(me, body).await,
+        ("GET", "/params/catalog") => {
+            let engine = query_value(query, "engine");
+            let native = query_value(query, "native").is_some_and(|v| v == "true" || v == "1");
+            Ok((200, match engine {
+                None => crate::params::catalog_all(),
+                Some(e) => {
+                    let id: crate::types::EngineId = match e.parse() {
+                        Ok(id) => id,
+                        Err(e) => return Some(Err(ManageError::new(400, Code::InvalidEngine, e))),
+                    };
+                    json!({ "schemaVersion": crate::launchfile::SCHEMA_VERSION, "engine": id, "native": native, "params": crate::params::catalog(id, native) })
+                }
+            }))
+        }
         ("POST", "/models/fit") => fit(me, body).await,
         ("GET", "/autoload") => Ok((200, json!(me.auto_cfg.read().unwrap().clone()))),
         ("POST", "/autoload") => set_autoload(me, body),
@@ -198,6 +224,101 @@ async fn delete_profile(me: &Arc<Inner>, body: Option<Value>) -> Result<(u16, Va
     let name = need_str(&body, "name")?;
     let id2 = id.clone();
     let meta = blocking_store(me, move |s| s.delete_profile(&id2, &name)).await?;
+    settings_reply(me, &id, Some(meta)).await
+}
+
+/// The reply every launch-file route answers with: the path, whether a file is there, and the file with the
+/// fingerprint an editor must send back to save (so a change outside Plinth is a conflict, never an overwrite).
+fn params_value(model: &str, path: &str, loaded: Option<crate::launchfile::Loaded>) -> Value {
+    match loaded {
+        None => json!({ "model": model, "path": path, "exists": false, "file": Value::Null, "fingerprint": Value::Null }),
+        Some(l) => json!({ "model": model, "path": l.path, "exists": true, "file": l.file, "fingerprint": l.fingerprint }),
+    }
+}
+
+async fn params_reply(me: &Arc<Inner>, id: &str, saved: Option<crate::launchfile::Loaded>) -> Result<(u16, Value), ManageError> {
+    let (lib, id2) = (me.library.clone(), id.to_string());
+    let (path, loaded) = tokio::task::spawn_blocking(move || {
+        // A model the library does not hold has no launch file: the same 404 its settings get.
+        ModelStore::new(&lib).get(&id2)?;
+        let files = crate::launchfile::LaunchFiles::default_root().map_err(|e| ManageError::new(500, Code::ParamsFileUnwritable, e))?;
+        let path = files.path_for(&id2).map_err(|e| ManageError::new(422, Code::ParamsFileInvalid, e))?;
+        let loaded = match saved {
+            Some(l) => Some(l),
+            None => files.read(&id2).map_err(crate::launchfile::ParamError::into_manage)?,
+        };
+        Ok::<_, ManageError>((path.display().to_string(), loaded))
+    })
+    .await
+    .map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))??;
+    Ok((200, params_value(id, &path, loaded)))
+}
+
+async fn save_params(me: &Arc<Inner>, body: Option<Value>) -> Result<(u16, Value), ManageError> {
+    let id = need_str(&body, "model")?;
+    let b = body.unwrap_or(Value::Null);
+    let file: crate::launchfile::LaunchFile = serde_json::from_value(b.get("file").cloned().ok_or_else(|| bad("the request needs a \"file\" object"))?)
+        .map_err(|e| ManageError::new(422, Code::ParamsFileInvalid, format!("the launch file is not valid: {e}")))?;
+    let expected: Option<crate::launchfile::Fingerprint> = match b.get("expected") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(format!("expected is not a fingerprint: {e}")))?),
+    };
+    let force = b.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let (lib, id2) = (me.library.clone(), id.clone());
+    let saved = tokio::task::spawn_blocking(move || {
+        ModelStore::new(&lib).get(&id2)?;
+        let files = crate::launchfile::LaunchFiles::default_root().map_err(|e| ManageError::new(500, Code::ParamsFileUnwritable, e))?;
+        files.write(&id2, &file, expected.as_ref(), force).map_err(crate::launchfile::ParamError::into_manage)
+    })
+    .await
+    .map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))??;
+    params_reply(me, &id, Some(saved)).await
+}
+
+async fn reset_params(me: &Arc<Inner>, body: Option<Value>) -> Result<(u16, Value), ManageError> {
+    let id = need_str(&body, "model")?;
+    let b = body.unwrap_or(Value::Null);
+    let expected: Option<crate::launchfile::Fingerprint> = match b.get("expected") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| bad(format!("expected is not a fingerprint: {e}")))?),
+    };
+    let force = b.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let (lib, id2) = (me.library.clone(), id.clone());
+    tokio::task::spawn_blocking(move || {
+        ModelStore::new(&lib).get(&id2)?;
+        let files = crate::launchfile::LaunchFiles::default_root().map_err(|e| ManageError::new(500, Code::ParamsFileUnwritable, e))?;
+        files.remove(&id2, expected.as_ref(), force).map_err(crate::launchfile::ParamError::into_manage)
+    })
+    .await
+    .map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))??;
+    params_reply(me, &id, None).await
+}
+
+/// Saves the options of a launch file as a named launch profile (the same store as the profiles screen), so a
+/// configuration worth keeping can be started by name and picked as the model's default.
+async fn params_as_profile(me: &Arc<Inner>, body: Option<Value>) -> Result<(u16, Value), ManageError> {
+    let id = need_str(&body, "model")?;
+    let name = need_str(&body, "name")?;
+    let b = body.unwrap_or(Value::Null);
+    let file: crate::launchfile::LaunchFile = match b.get("file") {
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| ManageError::new(422, Code::ParamsFileInvalid, format!("the launch file is not valid: {e}")))?,
+        None => {
+            let (lib, id2) = (me.library.clone(), id.clone());
+            tokio::task::spawn_blocking(move || {
+                let files = crate::launchfile::LaunchFiles::default_root().map_err(|e| ManageError::new(500, Code::ParamsFileUnwritable, e))?;
+                let _ = ModelStore::new(&lib).get(&id2)?;
+                Ok::<_, ManageError>(files.read(&id2).map_err(crate::launchfile::ParamError::into_manage)?)
+            })
+            .await
+            .map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))??
+            .ok_or_else(|| ManageError::new(404, Code::ParamsFileInvalid, format!("{id} has no launch file to save as a profile")))?
+            .file
+        }
+    };
+    let mut profile = file.to_profile();
+    profile.name = name;
+    let id2 = id.clone();
+    let meta = blocking_store(me, move |s| s.save_profile(&id2, profile)).await?;
     settings_reply(me, &id, Some(meta)).await
 }
 

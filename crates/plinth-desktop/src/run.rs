@@ -152,7 +152,7 @@ pub async fn run_prepare(app: AppHandle, mock: Arc<Mock>, task: String, plan: Pl
         Some(c) => {
             let f = c.files.iter().find(|f| f.name == plan.file).or(c.files.first());
             match f {
-                Some(f) => (vec![LibFile { name: f.name.clone(), size_gb: f.size_gb, hash_state: "ok", kind: "model" }], f.size_gb),
+                Some(f) => (vec![LibFile { id: format!("{}/main/{}", plan.repo, f.name), name: f.name.clone(), size_gb: f.size_gb, hash_state: "ok", kind: "model" }], f.size_gb),
                 None => (vec![], 0.0),
             }
         }

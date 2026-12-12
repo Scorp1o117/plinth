@@ -411,6 +411,21 @@ fn ple_choice(lib: &EngLibrary, id: &str, profile_ple: Option<&str>, side: plint
     resolve_ple(lib, &meta, profile_ple, side).map_err(|e| ui(Code::StrataNoPleSource, &[("model", json!(id)), ("tensor", json!(plinth_engines::qwen4::PLE_TENSOR)), ("file", json!(e.message.clone())), ("renamed", json!(""))], &[errors::GO_PREPARE]))
 }
 
+/// Is there a per-model launch file for this model (issue #219)? A file that exists but cannot be parsed still counts,
+/// so the start refuses with its sentence instead of falling back to other options. `resolve_launch` reads and validates it.
+fn launch_file_of(lib: &EngLibrary, id: &str) -> Result<bool, UiErr> {
+    let files = plinth_engines::launchfile::LaunchFiles::default_root()
+        .map_err(|e| ui(Code::ParamsFileUnwritable, &[("detail", json!(e))], &[GO_PARAMS]))?;
+    match files.read(id) {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(e) => {
+            let (code, detail) = plinth_engines::launchfile::coded(e);
+            Err(ui(code, &[("detail", json!(detail)), ("path", json!(files.path_for(id).map(|p| p.display().to_string()).unwrap_or_default()))], &[GO_PARAMS]))
+        }
+    }
+}
+
 fn arg_after(args: &[String], flag: &str) -> Option<String> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
 }
@@ -534,7 +549,22 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
             (l.preset, o, l.profile)
         }
         (None, Some(name)) => return Err(fail(ui(Code::ProfileNotInLibrary, &[("profile", json!(name))], &[]))),
-        // No profile: the options saved for this file in the parameters tab, plus the model's vision setting.
+        // The model's own launch file (issue #219) drives a start with no profile chosen. It is read as it is on disk,
+        // and a file that cannot be used refuses the start instead of starting with different options.
+        (Some(id), None) if launch_file_of(&lib, id)? => {
+            let l = resolve_launch(&lib, id, None, false).map_err(|e| fail(ui(Code::ParamsFileInvalid, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
+            if l.engine.as_str() != eng_id {
+                return Err(fail(ui(Code::ParamsFileInvalid, &[("detail", json!(format!("this model's launch file starts {}; this start uses {eng_label}. Change the engine in Prepare or edit the file.", l.engine.label()))], &[GO_PARAMS])));
+            }
+            let mut o = l.options;
+            o.draft_model = resolve_draft_with(&lib, l.draft.as_deref(), adapter_dyn.side_inputs(), &path, o.tuning.drafting)
+                .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
+            o.ple_gguf = ple_choice(&lib, id, l.ple.as_deref(), adapter_dyn.side_inputs()).map_err(fail)?;
+            plinth_engines::check_extra_args_for(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), qeng::is_strata_native_engine(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), &path), &o.extra_args)
+                .map_err(|e| fail(ui(Code::InvalidPreset, &[("detail", json!(e))], &[GO_PARAMS])))?;
+            (l.preset, o, l.profile)
+        }
+        // No profile and no launch file: the options saved for this file in the parameters tab, plus the model's vision setting.
         (id, None) => {
             let (p, mut o) = preset_options(&preset).map_err(|e| fail(ui(Code::InvalidPreset, &[("detail", json!(e))], &[GO_PARAMS])))?;
             if let Some(id) = id {
