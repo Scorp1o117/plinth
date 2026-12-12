@@ -570,7 +570,7 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, c
             plan.json["download_id"] = json!(format!("{}-{task}", now_ms()));
         }
     }
-    if let Some(existing) = app.track_run(super::state::RunRec {
+    match app.track_run(super::state::RunRec {
         task_id: task.clone(),
         mode: mode.to_string(),
         plan: plan.json.clone(),
@@ -583,8 +583,15 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, c
         steps: Mutex::new(HashMap::new()),
         ctl: ctl.clone(),
     }) {
-        ctl.done.store(true, Ordering::SeqCst);
-        return Ok(existing);
+        Ok(None) => {}
+        Ok(Some(existing)) => {
+            ctl.done.store(true, Ordering::SeqCst);
+            return Ok(existing);
+        }
+        Err(error) => {
+            ctl.done.store(true, Ordering::SeqCst);
+            return Err(error);
+        }
     }
     let (app2, t, mode) = (app.clone(), task.clone(), mode.to_string());
     tauri::async_runtime::spawn(async move {

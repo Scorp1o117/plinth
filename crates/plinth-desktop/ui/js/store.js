@@ -1,6 +1,6 @@
 // App state, filled from Rust commands and kept fresh by Rust events.
 import { api, listen } from './api.js';
-import { recordRun, ended } from './downloadreg.js';
+import { recordRun, ended, sameVersion } from './downloadreg.js';
 
 export const S = {
   hw: null, settings: null, instance: { state: 'stopped' }, launchSpec: null, gateway: null,
@@ -260,7 +260,7 @@ export async function setCurrent(sel) {
     sel = { ...sel };
     delete sel.source;
   }
-  const same = S.current && sel && S.current.repo === sel.repo && S.current.file === sel.file && S.current.engine === sel.engine && S.current.revision === sel.revision && (S.current.source || null) === (sel.source || null);
+  const same = S.current && sel && S.current.repo === sel.repo && S.current.file === sel.file && S.current.engine === sel.engine && sameVersion(S.current, sel) && (S.current.source || null) === (sel.source || null);
   if (!same) await abandonRun();
   S.current = sel;
   if (sel?.repo && !sel.revision) await card(sel.repo).catch(() => {});
@@ -270,6 +270,7 @@ export async function setCurrent(sel) {
 
 const STEP_ORDER = ['check', 'download', 'convert', 'launch'];
 export function newRun(task_id, plan, mode) {
+  ++generation; // Discard any snapshot requested before the new task existed.
   S.run = { task_id, plan, mode, steps: Object.fromEntries(STEP_ORDER.map((k) => [k, { state: 'todo' }])), error: null, finished: false, started: Date.now() };
   S.downloads.set(task_id, S.run);
   notify('run');
@@ -310,7 +311,7 @@ function runFromTask(t) {
   }
   return {
     task_id: t.task_id,
-    plan: t.plan || {},
+    plan: { ...t.plan, library_root: t.library_root || t.plan?.library_root },
     mode: t.mode || 'download_only',
     steps,
     error: null,
@@ -328,8 +329,11 @@ function bindTask(t) {
   S.run = runFromTask(t);
   const p = S.run.plan || {};
   // A page that has no model chosen yet takes the run's (a reload keeps S.current in the settings; this is the fallback).
-  // A pinned plan carries the commit as its revision; an unpinned one has none, and a selection has no revision then.
-  if (!S.current && p.repo) S.current = { repo: p.repo, file: p.file, engine: p.engine || t.engine, ...(/^[0-9a-f]{40}$/i.test(p.revision || '') ? { revision: p.revision } : {}) };
+  if (!S.current && p.repo) {
+    S.current = { repo: p.repo, file: p.file, engine: p.engine || t.engine };
+    if (p.revision) S.current.revision = p.revision;
+    else if (p.smart_source_commit) S.current.smart_source_commit = p.smart_source_commit;
+  }
   notify('run');
   return true;
 }
@@ -340,11 +344,22 @@ function bindTask(t) {
  * event of a task it no longer knows. The answer also carries the `.part.json` leftovers of runs that are gone, which
  * the prepare page shows read-only — they are files, not tasks, and nothing here claims otherwise.
  */
+function inCurrentLibrary(t, answer) {
+  const root = S.current?.library_root || answer?.library_root || S.settings?.library_root;
+  return !root || (t.library_root || t.plan?.library_root) === root;
+}
+
 function snapshot(answer) {
   S.partials = answer?.partials || [];
+  S.historyError = !!answer?.history_error;
   S.history = answer?.history ?? null;
   S.historyRoot = answer?.library_root;
   S.downloads = new Map((answer?.tasks || []).map(t => [t.task_id, runFromTask(t)]));
+  // A reload or a lost terminal event can leave Prepare holding a dead task.
+  if (S.run && !ended(S.run)) {
+    const live = S.downloads.get(S.run.task_id);
+    if (!live || !inCurrentLibrary(live, answer)) S.run = null;
+  }
 }
 
 let generation = 0;
@@ -357,22 +372,27 @@ export async function syncDownloads() {
 }
 
 export async function resumeRun() {
+  const ticket = ++generation;
   let answer;
-  try { answer = await api.taskActive(); } catch { return S.run; } // an older backend: the page keeps what it has
+  try { answer = await api.taskActive(); } catch { return S.run; }
+  if (ticket !== generation) return S.run;
   snapshot(answer);
-  const tasks = answer?.tasks || [];
-  const mine = S.run && !S.run.finished && !S.run.error && !S.run.cancelled ? tasks.find((t) => t.task_id === S.run.task_id) : null;
+  const matches = (t) => {
+    const p = t.plan || {};
+    if (!inCurrentLibrary(t, answer)) return false;
+    return !S.current || (p.repo === S.current.repo && p.file === S.current.file && sameVersion(p, S.current));
+  };
+  const tasks = (answer?.tasks || []).filter(matches);
+  const mine = tasks.find(t => t.task_id === S.run?.task_id);
   if (mine) {
-    // The run the page already has: take the backend's snapshot of it, which is newer than what survived the reload.
-    S.run = { ...runFromTask(mine), error: S.run.error, finished: S.run.finished, cancelled: S.run.cancelled };
+    S.run = S.downloads.get(mine.task_id);
     notify('run');
-  } else if (tasks.length) {
-    const match = tasks.find(t => !S.current || (t.plan?.repo === S.current.repo && t.plan?.file === S.current.file));
-    if (match) bindTask(match);
-    else notify('run');
   } else {
-    notify('partials');
+    if (S.run && !ended(S.run)) S.run = null;
+    if (tasks.length) bindTask(tasks[0]);
+    else notify('run');
   }
+  if (!answer?.tasks?.length) notify('partials');
   return S.run;
 }
 
@@ -387,7 +407,7 @@ function adoptTask(task_id) {
       if (ticket !== generation) return;
       snapshot(answer);
       const t = S.downloads.get(task_id);
-      if (t && !S.run && !S.current) S.run = t;
+      if (t && !S.run && !S.current && inCurrentLibrary(t, answer)) S.run = t;
       notify('run');
     })
     .catch(() => {}) // nothing to adopt: the task is gone, and its events are not the page's

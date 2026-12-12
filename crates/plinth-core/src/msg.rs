@@ -381,6 +381,7 @@ codes! {
     PlanNoComplete = "plan_no_complete" [] Text;
     PlanUnsupported = "plan_unsupported" [] Text;
     PlanExpired = "plan_expired" [] Text;
+    DownloadTargetBusy = "download_target_busy" [] Text;
     PlanEngineChanged = "plan_engine_changed" ["engine"] Text;
     PlanRootGone = "plan_root_gone" ["path"] Text;
     PlanNeedsFiles = "plan_needs_files" ["engine"] Text;

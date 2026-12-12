@@ -267,6 +267,8 @@ pub struct App {
     pub tasks: Mutex<HashMap<String, Arc<TaskCtl>>>,
     /// The prepare / download runs still going: what a reloaded page binds to again (issue #130).
     pub runs: Mutex<HashMap<String, Arc<RunRec>>>,
+    /// Libraries with a missed checkpoint during this session.
+    pub history_errors: Mutex<HashSet<PathBuf>>,
     pub chat_cancel: Mutex<HashSet<String>>,
     pub seq: AtomicU64,
     pub probes: Mutex<HashMap<String, (Instant, Arc<ProbeReport>, u64)>>,
@@ -387,25 +389,31 @@ impl App {
     }
 
     /// Remember a prepare / download run, so the page can find it again after a reload (issue #130).
-    pub fn track_run(&self, rec: RunRec) -> Option<String> {
-        let mut runs = self.runs.lock().unwrap();
+    pub fn track_run(&self, rec: RunRec) -> Result<Option<String>, String> {
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
         if !rec.plan["manifest"].is_null() {
             if let Some(old) = runs.values().find(|old| !old.ctl.done.load(Ordering::SeqCst)
                 && old.library_root == rec.library_root && old.repo == rec.repo
                 && old.revision == rec.revision && old.plan["file"] == rec.plan["file"]) {
-                return Some(old.task_id.clone());
+                // A smart HF pin changes the bytes, but still writes to main.
+                if old.plan["revision"] != rec.plan["revision"] || (rec.plan["revision"].is_null()
+                    && old.plan["smart_source_commit"] != rec.plan["smart_source_commit"]) {
+                    return Err(super::errors::err(Code::DownloadTargetBusy, &[]));
+                }
+                return Ok(Some(old.task_id.clone()));
             }
             if let Err(e) = super::download_history::checkpoint(&rec, &Value::Null) {
+                self.history_errors.lock().unwrap().insert(rec.library_root.clone());
                 eprintln!("Could not checkpoint download: {e}");
             }
         }
         runs.insert(rec.task_id.clone(), Arc::new(rec));
-        None
+        Ok(None)
     }
 
     /// Keep the latest progress event of each step of a tracked run (`prepare::ev` calls this for every event).
     pub fn note_run_step(&self, task: &str, event: &Value) {
-        let Some(rec) = self.runs.lock().unwrap().get(task).cloned() else { return };
+        let Some(rec) = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(task).cloned() else { return };
         if let Some(step) = event["step"].as_str() {
             let mut steps = rec.steps.lock().unwrap();
             let mut next = event.clone();
@@ -416,10 +424,21 @@ impl App {
                 }
             }
             let boundary = previous["state"] != next["state"] || previous["phase"] != next["phase"];
+            // Bound same-phase writes by time or a significant jump (including
+            // short transfers that complete within a single clock interval).
+            let bucket = |v: &Value| {
+                let done = v["bytes_done"].as_u64().unwrap_or_default() as u128;
+                let total = v["bytes_total"].as_u64().unwrap_or_default() as u128;
+                if total == 0 { 0 } else { done.min(total) * 20 / total }
+            };
+            let interval = |v: &Value| v["ts_ms"].as_u64().unwrap_or_default() / 5000;
+            let progress = step == "download" && next["bytes_done"] != previous["bytes_done"]
+                && (bucket(&next) != bucket(previous) || interval(&next) != interval(previous));
             steps.insert(step.to_string(), next);
             drop(steps);
-            if boundary || event["finished"] == true {
+            if boundary || progress || event["finished"] == true {
                 if let Err(e) = super::download_history::checkpoint(&rec, event) {
+                    self.history_errors.lock().unwrap().insert(rec.library_root.clone());
                     eprintln!("Could not update download history: {e}");
                 }
             }
@@ -430,7 +449,7 @@ impl App {
     /// longer exist. A leftover is a file only: the downloader resumes from it when the same file is downloaded again,
     /// but nothing in this process can take it over, and the page says so instead of pretending it can.
     pub fn active_runs_json(&self) -> Value {
-        let mut g = self.runs.lock().unwrap();
+        let mut g = self.runs.lock().unwrap_or_else(|e| e.into_inner());
         g.retain(|_, r| !r.ctl.done.load(Ordering::SeqCst));
         let mut tasks: Vec<Value> = g.values().filter(|r| !r.steps.lock().unwrap().values().any(|s|
             s["finished"] == true || matches!(s["state"].as_str(), Some("cancelled" | "error")))).map(|r| r.json()).collect();
@@ -442,7 +461,9 @@ impl App {
         // Nothing running (the usual case after a restart): the library that is chosen now is where leftovers are.
         let current = self.settings().active_library;
         roots.extend(current.clone());
-        let history = current.as_ref().and_then(|root| super::download_history::recent(self, root, false).ok()).unwrap_or_default();
+        let history = current.as_ref().map(|root| super::download_history::recent(self, root, false)).transpose();
+        let history_error = history.is_err() || current.as_ref().is_some_and(|root| self.history_errors.lock().unwrap().contains(root));
+        let history = history.ok().flatten().unwrap_or_default();
         roots.sort();
         roots.dedup();
         let mut partials: Vec<Value> = vec![];
@@ -462,7 +483,7 @@ impl App {
             }
         }
         partials.sort_by_key(|p| std::cmp::Reverse(p["updated_unix"].as_u64().unwrap_or(0)));
-        json!({ "tasks": tasks, "partials": partials, "history": history, "library_root": current })
+        json!({ "tasks": tasks, "partials": partials, "history": history, "history_error": history_error, "library_root": current })
     }
 
     pub fn log(&self, app: &AppHandle, level: &'static str, source: &'static str, text: impl Into<String>) {
@@ -682,6 +703,7 @@ impl App {
             logs: Mutex::new(VecDeque::new()),
             plans: Mutex::new(HashMap::new()),
             tasks: Mutex::new(HashMap::new()),
+            history_errors: Mutex::default(),
             runs: Mutex::new(HashMap::new()),
             chat_cancel: Mutex::new(HashSet::new()),
             seq: AtomicU64::new(0),
@@ -793,6 +815,80 @@ mod task_active_tests {
     }
 
     #[test]
+    fn download_target_serializes_pins_but_allows_distinct_revisions() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let app = App::for_test(root);
+        let job = |id: &str, revision: &str, pin: &str| {
+            let mut rec = run_rec(root, &Arc::new(TaskCtl::default()));
+            rec.task_id = id.into();
+            rec.revision = revision.into();
+            rec.plan["manifest"] = json!("digest");
+            rec.plan["download_id"] = json!(id);
+            rec.plan["smart_source_commit"] = json!(pin.repeat(40));
+            if revision != "main" { rec.plan["revision"] = json!(revision); }
+            rec
+        };
+        let first = job("one", "main", "a");
+        let ctl = first.ctl.clone();
+        assert_eq!(app.track_run(first), Ok(None));
+        assert_eq!(app.track_run(job("two", "main", "a")), Ok(Some("one".into())));
+        assert!(app.track_run(job("three", "main", "b")).unwrap_err().contains("download_target_busy"));
+        for id in ["a", "b"] {
+            assert_eq!(app.track_run(job(id, &id.repeat(40), id)), Ok(None));
+        }
+        assert_eq!(app.active_runs_json()["tasks"].as_array().unwrap().len(), 3);
+        ctl.done.store(true, Ordering::SeqCst);
+        assert_eq!(app.track_run(job("again", "main", "b")), Ok(None));
+    }
+
+    #[test]
+    fn history_failure_does_not_block_download_or_replace_a_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let path = root.join(".plinth-download-history.json");
+        std::fs::create_dir(&path).unwrap();
+        let marker = path.join("keep");
+        std::fs::write(&marker, "untouched").unwrap();
+        let app = App::for_test(root);
+        app.settings.lock().unwrap().active_library = Some(root.into());
+        let mut rec = run_rec(root, &Arc::new(TaskCtl::default()));
+        rec.plan["download_id"] = json!("new");
+        rec.plan["manifest"] = json!("digest");
+        assert_eq!(app.track_run(rec), Ok(None));
+        app.note_run_step("task-1", &json!({"step":"download","state":"running","bytes_done":73}));
+        let snapshot = app.active_runs_json();
+        assert_eq!(snapshot["history_error"], true);
+        assert_eq!(snapshot["tasks"][0]["progress"]["bytes_done"], 73);
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn history_recovers_partial_rows_and_saves_same_phase_progress() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let path = root.join(".plinth-download-history.json");
+        let damaged = br#"[{"id":"old","outcome":"active","attempts":["old",{"id":"ok"}]},null,{"id":"cut"#;
+        std::fs::write(&path, damaged).unwrap();
+        let app = App::for_test(root);
+        let mut rec = run_rec(root, &Arc::new(TaskCtl::default()));
+        rec.plan["download_id"] = json!("new");
+        rec.plan["manifest"] = json!("digest");
+        app.track_run(rec).unwrap();
+        for done in [1, 85] {
+            app.note_run_step("task-1", &json!({"step":"download","state":"running","bytes_done":done,"bytes_total":100}));
+        }
+        let restarted = App::for_test(root);
+        let rows = super::super::download_history::recent(&restarted, root, false).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().find(|r| r["id"]=="new").unwrap()["bytes_done"], 85);
+        let old = rows.iter().find(|r| r["id"]=="old").unwrap();
+        assert_eq!(old["attempts"].as_array().unwrap().len(), 1);
+        assert_eq!(old["attempts"][0]["id"], "ok");
+        assert!(std::fs::read_dir(root).unwrap().flatten().any(|e| std::fs::read(e.path()).is_ok_and(|b| b == damaged)));
+    }
+
+    #[test]
     fn downloads_survive_restart_and_clear_only_removes_history() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
@@ -808,15 +904,15 @@ mod task_active_tests {
             r.plan["manifest"] = json!("digest");
             r
         };
-        assert!(app.track_run(rec).is_none());
-        assert_eq!(app.track_run(second()).as_deref(), Some("task-1"));
+        assert!(app.track_run(rec).unwrap().is_none());
+        assert_eq!(app.track_run(second()).unwrap().as_deref(), Some("task-1"));
         app.note_run_step("task-1", &json!({"step":"download","state":"running","phase":"verifying","bytes_done":10,"bytes_total":10}));
         let restarted = App::for_test(root);
         let recent = |clear| super::super::download_history::recent(&restarted, root, clear).unwrap();
         assert_eq!(recent(false)[0]["outcome"],"interrupted");
         let mut retry = second();
         retry.mode = "prepare_and_start".into();
-        restarted.track_run(retry);
+        restarted.track_run(retry).unwrap();
         restarted.note_run_step("task-2", &json!({"step":"download","state":"done","bytes_done":10}));
         restarted.note_run_step("task-2", &json!({"step":"launch","state":"error","error":{"code":"start_failed","params":{"detail":"secret"}}}));
         let rows = recent(false);
@@ -837,7 +933,7 @@ mod task_active_tests {
         let d = tempfile::tempdir().unwrap();
         let app = App::for_test(d.path());
         let ctl = Arc::new(TaskCtl::default());
-        app.track_run(run_rec(d.path(), &ctl));
+        app.track_run(run_rec(d.path(), &ctl)).unwrap();
         // an engine or MTP task this build never tracked: recording its event is a no-op, not a panic
         app.note_run_step("task-other", &json!({ "step": "download", "state": "running" }));
         app.note_run_step("task-1", &json!({ "step": "check", "state": "done" }));
@@ -883,7 +979,7 @@ mod task_active_tests {
         let d = tempfile::tempdir().unwrap();
         let app = App::for_test(d.path());
         let ctl = Arc::new(TaskCtl::default());
-        app.track_run(run_rec(d.path(), &ctl));
+        app.track_run(run_rec(d.path(), &ctl)).unwrap();
         app.note_run_step(
             "task-1",
             &json!({
@@ -917,7 +1013,7 @@ mod task_active_tests {
             st.save(&state_file).unwrap();
         }
         let ctl = Arc::new(TaskCtl::default());
-        app.track_run(run_rec(d.path(), &ctl));
+        app.track_run(run_rec(d.path(), &ctl)).unwrap();
         app.note_run_step("task-1", &json!({ "step": "download", "state": "running", "pct": 0.1 }));
 
         let v = app.active_runs_json();

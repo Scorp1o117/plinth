@@ -122,18 +122,20 @@ export function recordRun(run, { storage = storageOf(), now = Date.now() } = {})
   return saveRecords(foldRecords(loadRecords(storage), rec), storage);
 }
 
-/**
- * The active task that is already downloading this exact model file (the duplicate rule of #235): pressing download
- * again must not create a second task. `repo` + `file` is the identity the backend's plan uses; an empty file is no
- * match, because it identifies nothing.
- */
+// Explicit revisions own separate local paths. Automatic HF plans share
+// main, but their network commit still identifies the requested bytes.
+export function sameVersion(a, b) {
+  return (a.revision || '') === (b.revision || '') &&
+    (!!a.revision || (a.smart_source_commit || '') === (b.smart_source_commit || ''));
+}
+
 export function duplicateOf(runs, repo, file, plan) {
   if (!repo || !file) return null;
   for (const r of Array.isArray(runs) ? runs : [runs]) {
     if (!r?.task_id || ended(r)) continue;
     const p = r.plan || {};
     if (p.repo === repo && p.file === file && (!plan ||
-      ((p.revision || '') === (plan.revision || '') && (p.library_root || '') === (plan.library_root || '')))) return r;
+      (sameVersion(p, plan) && (p.library_root || r.library_root || '') === (plan.library_root || '')))) return r;
   }
   return null;
 }

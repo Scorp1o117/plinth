@@ -188,6 +188,7 @@ export function render() {
       ${count.downloading ? `<span class="badge sand plain">${th('downloads.count_downloading', { n: raw(count.downloading) })}</span>` : ''}
       ${count.paused ? `<span class="badge mist plain">${th('downloads.count_paused', { n: raw(count.paused) })}</span>` : ''}
       ${count.verifying ? `<span class="badge lavender plain">${th('downloads.count_verifying', { n: raw(count.verifying) })}</span>` : ''}</div>
+      ${S.historyError ? `<p role="alert">${t('downloads.history_error')}</p>` : ''}
       <p class="t-meta">${t('downloads.intro')}${hint('mirror', '?')}</p>
     </div>
   </div>
@@ -247,7 +248,7 @@ function detailHtml(row) {
   const o = outcome ? OUTCOME[outcome] : null;
   const rows = [
     ['downloads.detail_id', live ? String(x.task_id) : String(x.id)],
-    ...(x.attempts || []).map(a => ['downloads.attempt', [fmtTime(a.started_ms), t(OUTCOME[a.outcome]?.key || 'downloads.interrupted'), a.code].filter(Boolean).join(' · ')]),
+    ...(Array.isArray(x.attempts) ? x.attempts.filter(a => a && typeof a === 'object') : []).map(a => ['downloads.attempt', [fmtTime(a.started_ms), t(OUTCOME[a.outcome]?.key || 'downloads.interrupted'), a.code].filter(Boolean).join(' · ')]),
     ['downloads.detail_model', plan.repo || x.repo || ''],
     ['downloads.detail_file', live ? (dl.file || plan.file || '') : x.file || ''],
     ['downloads.detail_engine', live ? ENGINE_NAME[plan.engine] || plan.engine || '' : ENGINE_NAME[x.engine] || x.engine || ''],

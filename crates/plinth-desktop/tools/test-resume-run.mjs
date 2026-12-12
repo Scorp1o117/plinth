@@ -223,3 +223,25 @@ test('two restored attempts stay independent after detaching Prepare and cancell
   assert.deepEqual(liveDownloads().map(r=>r.task_id),['task-8']);
   assert.equal(S.history[0].outcome,'cancelled');
 });
+
+test('reload matches root, revision and automatic commit, and drops missed terminal tasks', async () => {
+  const { liveDownloads, syncDownloads } = await import(url('store.js'));
+  const { duplicateOf } = await import(url('downloadreg.js'));
+  for (const key of ['revision', 'smart_source_commit']) {
+    reset();
+    const job = (task_id, library_root, pin) => task({ task_id, library_root,
+      plan: { ...task().plan, library_root, [key]: pin.repeat(40) } });
+    const a = job('A', 'X', 'a'), b = job('B', 'X', 'b');
+    S.current = { repo: b.plan.repo, file: b.plan.file, [key]: b.plan[key] };
+    answers.task_active = { library_root: 'X', tasks: [job('Y', 'Y', 'b'), a, b] };
+    await resumeRun();
+    assert.equal(S.run?.task_id, 'B');
+    assert.equal(duplicateOf([a], b.plan.repo, b.plan.file, b.plan), null);
+    answers.task_active.tasks = [a];
+    await syncDownloads();
+    assert.equal(S.run, null);
+    assert.deepEqual(liveDownloads().map(r => r.task_id), ['A']);
+    await resumeRun();
+    assert.equal(S.run, null);
+  }
+});

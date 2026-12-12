@@ -95,6 +95,7 @@ fn build_app() -> Arc<App> {
         logs: Mutex::new(VecDeque::new()),
         plans: Mutex::new(HashMap::new()),
         tasks: Mutex::new(HashMap::new()),
+        history_errors: Mutex::default(),
         runs: Mutex::new(HashMap::new()),
         chat_cancel: Mutex::new(HashSet::new()),
         seq: AtomicU64::new(0),

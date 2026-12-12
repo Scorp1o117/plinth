@@ -2,7 +2,12 @@
 //! A start checkpoint becomes an interrupted row if no live attempt claims it after restart.
 use super::state::{now_ms, App, PlanRec, RunRec};
 use serde_json::{json, Value};
-use std::{fs, io, path::Path, sync::Mutex};
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+    sync::Mutex,
+};
 
 static IO: Mutex<()> = Mutex::new(());
 const FILE: &str = ".plinth-download-history.json";
@@ -28,11 +33,67 @@ pub fn manifest(plan: &PlanRec) -> String {
 }
 
 fn read(root: &Path) -> io::Result<Vec<Value>> {
-    match fs::read(root.join(FILE)) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
-        Err(e) => Err(e),
+    let path = root.join(FILE);
+    let bytes = match fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() => fs::read(&path)?,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Not a history file",
+            ))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e),
+    };
+    let mut damaged = false;
+    let mut rows = serde_json::from_slice::<Vec<Value>>(&bytes).unwrap_or_else(|_| {
+        damaged = true;
+        // A truncated array can still have complete entries. Never guess the
+        // boundaries of a broken object or interpret its children as rows.
+        let mut rows = Vec::new();
+        if let Some(mut tail) = bytes.trim_ascii_start().strip_prefix(b"[") {
+            loop {
+                let mut stream = serde_json::Deserializer::from_slice(tail).into_iter::<Value>();
+                let Some(Ok(row)) = stream.next() else { break };
+                rows.push(row);
+                let Some(rest) = tail[stream.byte_offset()..]
+                    .trim_ascii_start()
+                    .strip_prefix(b",")
+                else {
+                    break;
+                };
+                tail = rest;
+            }
+        }
+        rows
+    });
+    rows.retain_mut(|r| {
+        if r["id"].as_str().is_none_or(str::is_empty) || !r["outcome"].is_string() {
+            damaged = true;
+            return false;
+        }
+        if let Some(attempts) = r["attempts"].as_array_mut() {
+            let n = attempts.len();
+            attempts.retain(Value::is_object);
+            damaged |= attempts.len() != n;
+        } else if !r["attempts"].is_null() {
+            damaged = true;
+            r["attempts"] = json!([]);
+        }
+        true
+    });
+    if damaged {
+        // Keep a unique, durable byte-for-byte copy before replacing anything.
+        let mut backup = tempfile::Builder::new()
+            .prefix(".plinth-download-history.corrupt-")
+            .suffix(".bak")
+            .tempfile_in(root)?;
+        backup.write_all(&bytes)?;
+        backup.as_file().sync_all()?;
+        backup.keep().map_err(|e| e.error)?;
+        save(root, &rows)?;
     }
+    Ok(rows)
 }
 
 fn save(root: &Path, rows: &[Value]) -> io::Result<()> {
@@ -63,7 +124,7 @@ pub fn checkpoint(r: &RunRec, event: &Value) -> io::Result<()> {
     if p["manifest"].is_null() {
         return Ok(());
     }
-    let _guard = IO.lock().unwrap();
+    let _guard = IO.lock().unwrap_or_else(|e| e.into_inner());
     let mut rows = read(&r.library_root)?;
     let dl = r.json()["steps"]["download"].clone();
     let outcome = match event["state"].as_str() {
@@ -110,8 +171,8 @@ pub fn checkpoint(r: &RunRec, event: &Value) -> io::Result<()> {
 }
 
 pub fn recent(app: &App, root: &Path, clear: bool) -> io::Result<Vec<Value>> {
-    let runs = app.runs.lock().unwrap();
-    let _guard = IO.lock().unwrap();
+    let runs = app.runs.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = IO.lock().unwrap_or_else(|e| e.into_inner());
     let mut rows = read(root)?;
     let old = rows.len();
     let mut changed = false;
@@ -127,7 +188,21 @@ pub fn recent(app: &App, root: &Path, clear: bool) -> io::Result<Vec<Value>> {
             continue;
         }
         r["outcome"] = json!("interrupted");
-        if let Some(a) = r["attempts"].as_array_mut().and_then(|v| v.last_mut()) {
+        if !r["ended_ms"].is_u64() {
+            r["ended_ms"] = json!(now_ms());
+        }
+        // A corrupt final attempt may have been removed. Never turn a
+        // completed earlier attempt into an interruption.
+        let current = r["attempt_id"].clone();
+        if let Some(a) = r["attempts"]
+            .as_array_mut()
+            .and_then(|v| v.last_mut())
+            .filter(|a| {
+                a.is_object()
+                    && a["outcome"] == "active"
+                    && (current.is_null() || current == a["id"])
+            })
+        {
             a["outcome"] = json!("interrupted");
         }
         changed = true;
@@ -146,6 +221,31 @@ pub fn recent(app: &App, root: &Path, clear: bool) -> io::Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn malformed_attempt_does_not_poison_queries_or_rewrite_earlier_outcomes() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let app = App::for_test(root);
+        let rows = json!([
+            {"id":"old","outcome":"active","attempts":["old"]},
+            {"id":"mixed","outcome":"active","attempts":[{"id":"first","outcome":"failed"},42]},
+            {"id":"legacy","outcome":"done","ended_ms":now_ms()},
+            {"id":"bad","outcome":"active","attempts":"invalid"}, false
+        ]);
+        fs::write(root.join(FILE), rows.to_string()).unwrap();
+        for _ in 0..2 {
+            let rows = recent(&app, root, false).unwrap();
+            assert_eq!(rows.len(), 4);
+            let find = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap();
+            assert_eq!(find("old")["outcome"], "interrupted");
+            assert_eq!(find("mixed")["attempts"][0]["outcome"], "failed");
+            assert_eq!(find("legacy")["outcome"], "done");
+            assert_eq!(find("bad")["attempts"], json!([]));
+        }
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+        assert!(recent(&app, root, true).unwrap().is_empty());
+    }
+
     #[test]
     fn retention_excludes_active_and_expires_old_rows() {
         let mut rows: Vec<_> = (0..250).map(|i| json!({"ended_ms": MONTH+i})).collect();
