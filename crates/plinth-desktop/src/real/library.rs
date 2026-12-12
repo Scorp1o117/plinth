@@ -800,7 +800,7 @@ mod tests {
         let mixed = lib.import_folder_with(cas, &src, &sink).unwrap();
         assert_eq!(mixed.bytes_referenced, 4);
         let path = find_model_path(&root, &rep.manifest_id, FIRST).unwrap();
-        assert_eq!(path, src.join(FIRST));
+        assert_eq!(std::fs::canonicalize(&path).unwrap(), std::fs::canonicalize(src.join(FIRST)).unwrap());
         assert_eq!(std::fs::read(path.with_file_name(LAST)).unwrap(), b"last");
         lib.import_folder(&src, &sink).unwrap();
         assert_eq!(find_model_path(&root, &rep.manifest_id, FIRST).unwrap(), rep.model_dir.join(FIRST));

@@ -1655,7 +1655,8 @@ mod cross_volume_tests {
         assert!(!first.model_dir.join(FIRST).exists());
         let resolved = folder_files(&first.model_dir);
         for name in [FIRST, LAST] {
-            assert!(resolved.iter().any(|f| f.path == name && f.absolute == src.join(name)));
+            let file = resolved.iter().find(|f| f.path == name).unwrap();
+            assert!(same_file::is_same_file(&file.absolute, src.join(name)).unwrap());
         }
         let cas = Cas::open_with_linker(lib.store_dir(), Box::new(FailLast { silent: false })).unwrap();
         let mixed = lib.import_folder_with(cas, &moved, &sink).unwrap();
