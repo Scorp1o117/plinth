@@ -470,11 +470,11 @@ struct GateParts {
 }
 
 impl GateParts {
-    /// The current launch's claimed pids for the ownership proof: the child pid plus every pid in
-    /// its job (Windows) or its process-group leader (Linux), recorded at spawn and re-read now.
-    /// Never "a pid that looks alive".
-    fn claimed_pids(&self) -> Vec<u32> {
-        claims_of(&self.inner.lock().unwrap_or_else(|p| p.into_inner()))
+    /// The launch's claimed pids for the ownership proof: the child pid plus every pid in its
+    /// job (Windows) or its process-group leader (Linux), recorded at spawn and re-read now.
+    /// Never "a pid that looks alive", and never the job of a newer generation.
+    fn claimed_pids(&self, spawned: &Spawned) -> Vec<u32> {
+        claims_for(spawned.pid, Some(&spawned.job))
     }
 
     /// The publish gate's three steps, in order. On success the runner is `Running` and published;
@@ -545,7 +545,7 @@ impl GateParts {
             match health.state.clone() {
                 Readiness::Ready => {
                     // Step 2: port ownership, proven against this launch's claimed pids.
-                    let claimed = self.claimed_pids();
+                    let claimed = self.claimed_pids(spawned);
                     let proof_port = spawned.port;
                     let ownership = tokio::task::spawn_blocking(move || {
                         prove_port_ownership(proof_port, &claimed)
@@ -558,7 +558,7 @@ impl GateParts {
                         return GateOutcome::Unowned(RunnerFailure::PortUnowned {
                             port: spawned.port,
                             owner_pid: ownership.owner_pid(),
-                            detail: ownership.describe(spawned.port, &self.claimed_pids()),
+                            detail: ownership.describe(spawned.port, &self.claimed_pids(spawned)),
                         });
                     }
                     // Step 3: the warm-up the contract asks for, sent by the runner itself. A
@@ -717,7 +717,8 @@ impl GateParts {
 }
 
 /// One launch's worth of things the main task needs after spawning, while the watcher owns the
-/// child, the job and the locks.
+/// child and the locks. The job handle is shared here too so a gate teardown terminates this
+/// generation's tree, never whichever newer generation the runner state may already name.
 struct Spawned {
     port: u16,
     reservation: Reservation,
@@ -726,6 +727,7 @@ struct Spawned {
     #[allow(dead_code)]
     started_at: String,
     generation: u64,
+    job: Arc<JobObject>,
     cleanup_rx: watch::Receiver<CleanupPhase>,
     stop_tx: watch::Sender<bool>,
 }
@@ -1000,19 +1002,11 @@ impl InstanceRunner {
         // A failed gate takes the tree down now (section 3): ask the watcher to stop, then kill
         // the job — a refused engine does not get a graceful deadline it never asked for here.
         let _ = spawned.stop_tx.send(true);
-        if let Some(job) = self
-            .inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .job
-            .clone()
-        {
-            if let Err(e) = job.terminate() {
-                eprintln!(
-                    "plinth: instance {:?} job could not be terminated: {e}",
-                    self.alias
-                );
-            }
+        if let Err(e) = spawned.job.terminate() {
+            eprintln!(
+                "plinth: instance {:?} job could not be terminated: {e}",
+                self.alias
+            );
         }
         let mut rx = spawned.cleanup_rx.clone();
         let _ = await_cleanup(&mut rx, CLEANUP_WAIT_MARGIN + Duration::from_secs(30)).await;
@@ -1425,6 +1419,7 @@ impl InstanceRunner {
                 run_dir,
                 started_at,
                 generation,
+                job,
                 cleanup_rx,
                 stop_tx,
             }),
@@ -1728,7 +1723,7 @@ impl RunnerHandle {
             runner: next_handle,
             generation,
             child,
-            job,
+            job: job.clone(),
             stop_rx,
             locks,
             cleanup_tx,
@@ -1749,6 +1744,7 @@ impl RunnerHandle {
                 run_dir,
                 started_at,
                 generation,
+                job,
                 cleanup_rx,
                 stop_tx,
             },
@@ -1758,12 +1754,12 @@ impl RunnerHandle {
     }
 }
 
-fn claims_of(s: &Shared) -> Vec<u32> {
+fn claims_for(pid: Option<u32>, job: Option<&JobObject>) -> Vec<u32> {
     let mut claimed: Vec<u32> = Vec::new();
-    if let Some(pid) = s.pid {
+    if let Some(pid) = pid {
         claimed.push(pid);
     }
-    if let Some(job) = &s.job {
+    if let Some(job) = job {
         for pid in job.pids() {
             if !claimed.contains(&pid) {
                 claimed.push(pid);
@@ -2124,19 +2120,11 @@ async fn teardown_failed_relaunch(
         return;
     }
     let _ = spawned.stop_tx.send(true);
-    if let Some(job) = handle
-        .inner
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .job
-        .clone()
-    {
-        if let Err(e) = job.terminate() {
-            eprintln!(
-                "plinth: instance {:?} job could not be terminated: {e}",
-                handle.alias
-            );
-        }
+    if let Err(e) = spawned.job.terminate() {
+        eprintln!(
+            "plinth: instance {:?} job could not be terminated: {e}",
+            handle.alias
+        );
     }
     let mut rx = spawned.cleanup_rx.clone();
     let _ = await_cleanup(&mut rx, CLEANUP_WAIT_MARGIN + Duration::from_secs(30)).await;
@@ -2766,6 +2754,97 @@ mod tests {
         assert!(
             cut.chars().take(LAST_EXIT_LINE_CAP - 1).all(|c| c == '错'),
             "a cut line keeps whole characters only"
+        );
+    }
+
+    /// The cross-process helper half of the generation-scoped job test: this test binary,
+    /// started again with `PLINTH_RUNNER_JOB_CHILD` set, simply stays alive as the job member.
+    #[test]
+    fn gate_job_child() {
+        if std::env::var_os("PLINTH_RUNNER_JOB_CHILD").is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(20));
+    }
+
+    async fn child_exited_within(child: &mut std::process::Child, within: Duration) -> bool {
+        let started = Instant::now();
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                return true;
+            }
+            if started.elapsed() >= within {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_gate_teardown_terminates_its_own_generations_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::new(dir.path().join("lib"));
+        let ports = Arc::new(PortRegistry::new());
+        let runner = InstanceRunner::new("gate-job", library, ports.clone()).unwrap();
+        let reservation = ports.acquire("gate-job").await.unwrap();
+        let old_job = Arc::new(JobObject::new().unwrap());
+        let new_job = Arc::new(JobObject::new().unwrap());
+        let spawn_child = |job: &JobObject| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["runner::tests::gate_job_child", "--exact", "--nocapture"])
+                .env("PLINTH_RUNNER_JOB_CHILD", "1")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            job.spawn(&mut cmd, 0x0800_0000).unwrap()
+        };
+        let mut old_child = spawn_child(&old_job);
+        let mut new_child = spawn_child(&new_job);
+        {
+            let mut s = runner.inner.lock().unwrap_or_else(|p| p.into_inner());
+            s.generation = 2;
+            s.state = RunnerState::Starting;
+            s.job = Some(new_job.clone());
+        }
+        let (_cleanup_tx, cleanup_rx) = watch::channel(CleanupPhase::Done);
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let spawned = Spawned {
+            port: reservation.port(),
+            reservation: reservation.clone(),
+            pid: Some(old_child.id()),
+            run_dir: dir.path().join("old-run"),
+            started_at: "test".into(),
+            generation: 1,
+            job: old_job.clone(),
+            cleanup_rx,
+            stop_tx,
+        };
+        let claimed = runner.gate_parts().claimed_pids(&spawned);
+        assert!(claimed.contains(&old_child.id()), "the launch's own pid is claimed");
+        assert!(
+            !claimed.contains(&new_child.id()),
+            "the replacement generation's pid leaked into the old launch's ownership proof"
+        );
+
+        runner
+            .teardown_failed_launch(
+                &spawned,
+                &RunnerFailure::Failed {
+                    detail: "the test gate failed".into(),
+                },
+            )
+            .await;
+
+        let old_exited = child_exited_within(&mut old_child, Duration::from_secs(5)).await;
+        let new_exited = child_exited_within(&mut new_child, Duration::from_secs(1)).await;
+        let _ = old_job.terminate();
+        let _ = new_job.terminate();
+        let _ = child_exited_within(&mut old_child, Duration::from_secs(5)).await;
+        let _ = child_exited_within(&mut new_child, Duration::from_secs(5)).await;
+        assert!(old_exited, "the failed generation's own job was not terminated");
+        assert!(
+            !new_exited,
+            "the failed generation's teardown terminated the replacement generation's job"
         );
     }
 
