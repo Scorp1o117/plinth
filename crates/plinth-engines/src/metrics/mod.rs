@@ -141,6 +141,11 @@ struct Tracker {
     port: Option<u16>,
     run_dir: Option<PathBuf>,
     started: Option<Instant>,
+    /// How many requests had been recorded when the engine instance that runs now was launched. The
+    /// ones recorded after it are its own; the earlier ones were served by a model that is gone (a
+    /// switch, a restart) or were read back from the history, so they say nothing about the context
+    /// and the speed of the instance that runs now. Counted, not timed: two events can share a millisecond.
+    requests_at_start: u64,
     error: Option<String>,
     progress: Option<f32>,
     /// llama.cpp: the furthest stage the log shows, and what was told about the file before the launch.
@@ -355,6 +360,7 @@ impl MetricsService {
             t.port = Some(status.port);
             t.run_dir = Some(status.run_dir.clone());
             t.started = Some(Instant::now());
+            t.requests_at_start = self.inner.requests_total.load(Ordering::SeqCst);
             t.error = None;
             t.progress = None;
             t.stage = probe::LoadStage::Starting;
@@ -560,8 +566,8 @@ impl Drop for Inner {
 // ---------------------------------------------------------------------------------------------
 // model status
 
-fn avg_speed(recent: &VecDeque<RequestRecord>) -> Speed {
-    let last: Vec<_> = recent.iter().rev().take(20).collect();
+fn avg_speed<'a>(recent: impl DoubleEndedIterator<Item = &'a RequestRecord>) -> Speed {
+    let last: Vec<&RequestRecord> = recent.rev().take(20).collect();
     let mean = |f: fn(&RequestRecord) -> Option<f64>| {
         let v: Vec<f64> = last.iter().filter_map(|r| f(r)).collect();
         (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
@@ -582,8 +588,18 @@ fn model_status(i: &Inner) -> ModelStatus {
         s => s,
     };
     let loaded = matches!(t.base, ModelState::Ready);
+    // what this instance served itself: a request of the model it replaced, of an earlier run of the same
+    // model, or of the history read back at start-up is not what the running engine holds or how fast it is.
+    // The records made since it started are the tail of `recent`; a record also names the model it was
+    // served by, so one that the replaced instance was still finishing does not count either.
+    let own = (i.requests_total.load(Ordering::SeqCst) - t.requests_at_start).min(recent.len() as u64) as usize;
+    let mine: Vec<&RequestRecord> = recent
+        .iter()
+        .skip(recent.len() - own)
+        .filter(|r| r.model.as_deref().is_none_or(|m| t.alias.as_deref() == Some(m)))
+        .collect();
     // context: a busy slot knows exactly; otherwise what the last request left in the cache
-    let last_ok = recent.iter().rev().find(|r| r.status < 400 && r.prompt_tokens.is_some());
+    let last_ok = mine.iter().rev().find(|r| r.status < 400 && r.prompt_tokens.is_some());
     let (ctx_used, ctx_source) = if !loaded {
         (None, None)
     } else if let Some(u) = slots.and_then(|s| s.ctx_used_busy) {
@@ -609,7 +625,7 @@ fn model_status(i: &Inner) -> ModelStatus {
         ),
         (true, None, _) => (None, None, None, None),
     };
-    let last_speed = recent.iter().rev().find(|r| r.decode_tps.is_some() || r.prefill_tps.is_some()).map_or(Speed::default(), |r| Speed { prefill_tps: r.prefill_tps, decode_tps: r.decode_tps });
+    let last_speed = mine.iter().rev().find(|r| r.decode_tps.is_some() || r.prefill_tps.is_some()).map_or(Speed::default(), |r| Speed { prefill_tps: r.prefill_tps, decode_tps: r.decode_tps });
     ModelStatus {
         state,
         engine: t.engine,
@@ -632,7 +648,7 @@ fn model_status(i: &Inner) -> ModelStatus {
         slots_total: slots.map(|s| s.total),
         slots_busy: slots.map(|s| s.busy),
         last_speed,
-        avg_speed: avg_speed(&recent),
+        avg_speed: avg_speed(mine.iter().copied()),
         engine_speed: t.probe.speed.filter(|s| s.prefill_tps.is_some() || s.decode_tps.is_some()),
         error: t.error.clone(),
     }
@@ -977,5 +993,108 @@ mod tests {
         // shutdown wrote the partial minute
         let rows = Store::open(d.path().join("metrics"), 30, now_ms()).unwrap().read_sample_rows(now_ms() - 3_600_000, now_ms() + 60_000);
         assert!(!rows.is_empty());
+    }
+
+    fn instance(id: &str, alias: &str) -> InstanceStatus {
+        InstanceStatus {
+            id: id.into(),
+            engine: EngineId::LlamaCpp,
+            alias: alias.into(),
+            port: 1,
+            pid: Some(42),
+            run_dir: PathBuf::from("."),
+            started_at: String::new(),
+            state: crate::supervisor::InstanceState::Starting,
+        }
+    }
+
+    /// What a freshly loaded engine reports: its context size, and no tokens held by any slot.
+    fn fresh_probe(m: &MetricsService, ctx_max: u32) {
+        m.inner.tracker.lock().unwrap().probe = probe::EngineProbe {
+            slots: Some(probe::SlotsInfo { total: 1, busy: 0, ctx_max: Some(ctx_max), ctx_used_busy: None, ctx_used_last: None }),
+            speed: None,
+        };
+    }
+
+    /// The context and the speed a monitor shows belong to the engine that runs now, not to the model
+    /// that was replaced, to an earlier run of the same model, or to the history read from disk.
+    #[test]
+    fn context_and_speed_belong_to_the_running_instance() {
+        let m = MetricsService::start(MetricsConfig { gpu: GpuMode::Off, probe_engine: false, ..Default::default() }).unwrap();
+        // model A serves one request
+        m.engine_started(&instance("a", "model-a"));
+        m.engine_ready();
+        m.record_request(RequestRecord {
+            ts_ms: now_ms(),
+            status: 200,
+            model: Some("model-a".into()),
+            prompt_tokens: Some(4000),
+            completion_tokens: Some(500),
+            decode_tps: Some(50.0),
+            prefill_tps: Some(400.0),
+            ..Default::default()
+        });
+        let s = m.model_status();
+        assert_eq!((s.ctx_used, s.ctx_source.as_deref()), (Some(4500), Some("last_request")), "the request of the instance that runs");
+        assert_eq!(s.last_speed.decode_tps, Some(50.0));
+
+        // switch to B: it has loaded and reports its context size, and has served nothing
+        m.engine_started(&instance("b", "model-b"));
+        m.engine_ready();
+        fresh_probe(&m, 8192);
+        let s = m.model_status();
+        assert_eq!(s.alias.as_deref(), Some("model-b"));
+        assert_eq!(s.ctx_max, Some(8192), "B's own context size");
+        assert_eq!((s.ctx_used, s.ctx_source.as_deref()), (Some(0), Some("slots")), "A's 4500 tokens are not B's context: {s:?}");
+        assert_eq!((s.last_speed.decode_tps, s.avg_speed.decode_tps), (None, None), "nor is A's speed B's: {s:?}");
+
+        // B answers: now the figures are B's own
+        m.record_request(RequestRecord { ts_ms: now_ms(), status: 200, model: Some("model-b".into()), prompt_tokens: Some(100), completion_tokens: Some(10), decode_tps: Some(30.0), ..Default::default() });
+        let s = m.model_status();
+        assert_eq!((s.ctx_used, s.ctx_source.as_deref()), (Some(110), Some("last_request")));
+        assert_eq!((s.last_speed.decode_tps, s.avg_speed.decode_tps), (Some(30.0), Some(30.0)));
+
+        // a request A was still finishing when B took over: newer than B's start, but not B's
+        m.record_request(RequestRecord { ts_ms: now_ms(), status: 200, model: Some("model-a".into()), prompt_tokens: Some(9000), completion_tokens: Some(900), decode_tps: Some(9.0), ..Default::default() });
+        let s = m.model_status();
+        assert_eq!((s.ctx_used, s.ctx_source.as_deref()), (Some(110), Some("last_request")), "the record names the model it was served by: {s:?}");
+        assert_eq!(s.last_speed.decode_tps, Some(30.0));
+
+        // the same model started again: its cache is empty, the earlier run's tokens are gone
+        m.engine_started(&instance("b2", "model-b"));
+        m.engine_ready();
+        fresh_probe(&m, 8192);
+        let s = m.model_status();
+        assert_eq!((s.ctx_used, s.ctx_source.as_deref()), (Some(0), Some("slots")), "a restart starts at zero: {s:?}");
+        assert_eq!(s.last_speed.decode_tps, None);
+
+        // idle: nothing runs, so there is nothing to show
+        m.engine_stopped();
+        let s = m.model_status();
+        assert_eq!((s.state, s.ctx_used, s.ctx_max, s.ctx_source.as_deref()), (ModelState::Idle, None, None, None));
+        m.shutdown();
+    }
+
+    /// The requests a restart reads back from the history are not the running instance's either.
+    #[test]
+    fn history_read_back_is_not_the_running_instances_context() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = || MetricsConfig { history_dir: Some(d.path().join("metrics")), gpu: GpuMode::Off, probe_engine: false, ..Default::default() };
+        let m = MetricsService::start(cfg()).unwrap();
+        m.engine_started(&instance("a", "model-a"));
+        m.engine_ready();
+        m.record_request(RequestRecord { ts_ms: now_ms(), status: 200, model: Some("model-a".into()), prompt_tokens: Some(4000), completion_tokens: Some(500), decode_tps: Some(50.0), ..Default::default() });
+        m.shutdown();
+        assert!(!m.recent_requests(10).is_empty());
+
+        let m = MetricsService::start(cfg()).unwrap();
+        assert_eq!(m.recent_requests(10).len(), 1, "the history is read back");
+        m.engine_started(&instance("a", "model-a"));
+        m.engine_ready();
+        fresh_probe(&m, 4096);
+        let s = m.model_status();
+        assert_eq!((s.ctx_used, s.ctx_source.as_deref()), (Some(0), Some("slots")), "a request from before the restart is not the context now: {s:?}");
+        assert_eq!(s.last_speed.decode_tps, None);
+        m.shutdown();
     }
 }
