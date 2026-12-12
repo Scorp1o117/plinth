@@ -1,0 +1,58 @@
+/* The guide bar's progress (item 365): the task rows, the rail their finished ones fly into, and the pieces that
+   travel. Only transform and opacity are animated, with the shared motion tokens. Every travelling piece is
+   `pointer-events: none` and `aria-hidden`, so the real controls underneath never lose a click. */
+.guide-rail { display: flex; align-items: center; gap: var(--space-4); flex: none; }
+.guide-dot {
+  display: grid; place-items: center; flex: none;
+  width: var(--space-22); height: var(--space-22); border-radius: var(--radius-full);
+  color: var(--color-tertiary); background-color: transparent;
+  transition: background-color var(--motion-short) var(--motion-ease-standard), color var(--motion-short) var(--motion-ease-standard);
+}
+.guide-dot.is-done { background-color: var(--color-ink); color: var(--color-on-action); }
+
+.guide-tasks { display: flex; flex-direction: column; gap: var(--space-4); flex: 1 1 320px; min-width: 0; }
+.guide-row {
+  display: flex; align-items: center; gap: var(--space-8); min-width: 0;
+  padding: var(--space-4) var(--space-10); border-radius: var(--radius-full);
+}
+.guide-row.is-current { background-color: var(--color-pebble); }
+/* While a row is finishing, the row that takes its place waits until the finished row's words are gone. */
+#guide[data-guide-in] .guide-row.is-current {
+  animation: guide-row-in var(--motion-medium) var(--motion-ease-enter) var(--motion-short) both;
+}
+@keyframes guide-row-in { from { opacity: 0; } to { opacity: 1; } }
+.guide-row.is-next { color: var(--color-secondary); }
+.guide-row.is-next p { margin: 0; }
+.guide-row .guide-text { flex: 1 1 auto; min-width: 0; }
+.guide-row-ico {
+  display: grid; place-items: center; flex: none;
+  width: var(--space-22); height: var(--space-22); border-radius: var(--radius-full);
+  color: var(--color-secondary);
+}
+.guide-row.is-next .guide-row-ico { color: var(--color-tertiary); }
+
+/* The pieces a flight is drawn with: they never take a click and never reach a screen reader. */
+.guide-ghost { position: fixed; z-index: 60; pointer-events: none; }
+.guide-ghost * { pointer-events: none; }
+.guide-ghost-row {
+  display: flex; align-items: center; gap: var(--space-8);
+  width: 100%; height: 100%; box-sizing: border-box; padding: var(--space-4) var(--space-10);
+}
+.guide-ghost-ground {
+  border-radius: var(--radius-full); background-color: var(--color-pebble); transform-origin: 0 0;
+}
+.guide-capsule { background-color: transparent; }
+.guide-capsule-cap, .guide-capsule-mid {
+  position: absolute; background-color: var(--color-ink); transform-origin: 0 0;
+}
+.guide-capsule-cap { border-radius: var(--radius-full); }
+.guide-capsule-check { position: absolute; display: grid; place-items: center; color: var(--color-on-action); }
+
+@media (max-width: 900px) {
+  .guide-row { padding: var(--space-2) var(--space-8); }
+  .guide-tasks { flex-basis: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .guide-dot { transition: none; }
+  #guide[data-guide-in] .guide-row.is-current { animation: none; }
+}

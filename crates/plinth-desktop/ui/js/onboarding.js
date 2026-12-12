@@ -7,12 +7,17 @@ import { parse } from './routes.js';
 import { autoOpen, nextStep, pageStep, replied, resumeStep, steps, topicStep, transferStep } from './tutorial.js';
 import { t } from './i18n.js';
 import { NET, diagnose, shortLine, suggestion, firstRunPending, remember, patchOf, markApplied } from './netdiag.js';
+import { advance, capture, iconOf, nextTask, railHtml, reset } from './guidemotion.js';
 
 const dlg = () => $('#onb');
 const dock = () => $('#guide');
 let active = null;
 let previousReply, returnFocus, highlighted;
 let replay = false;
+// A guide that was opened to look again (a help topic, or a profile whose first run is over) claims nothing and
+// shows no progress. The flag stays as the session was opened: reaching `done` stops saving, it does not turn a
+// real first run into a replay.
+let readOnlySession = false;
 const history = [];
 // Async list loads and live events can replace the target after the router has painted.
 const watch = new MutationObserver(() => {
@@ -87,8 +92,8 @@ export const actions = {
 
 const route = () => ({ ...parse(location.hash), panel: $('[data-view]:not([hidden])')?.dataset.view });
 const label = (key) => esc(t('guide.' + key));
-const button = (step, key, style = 'outline') =>
-  `<button class="btn btn-${style} sm" data-action="onb-next" data-step="${step}">${label(key)}</button>`;
+const button = (step, key, style = 'outline', primary = false) =>
+  `<button class="btn btn-${style} sm" data-action="onb-next" data-step="${step}"${primary ? ' data-guide-primary' : ''}>${label(key)}</button>`;
 
 let pending = Promise.resolve();
 function save(patch) {
@@ -102,9 +107,12 @@ function save(patch) {
 
 function begin(readOnly) {
   replay = readOnly;
+  readOnlySession = readOnly;
   history.length = 0;
   previousReply = S.chat.messages.at(-1);
   returnFocus = document.activeElement;
+  // A new guide starts from nothing: the rail only ever shows what this session does.
+  reset();
 }
 
 export function startFresh() {
@@ -158,6 +166,7 @@ function dismiss() {
   if (active.id !== 'done') save({ skipped: true, guide: active.id });
   active = null;
   clearTarget();
+  reset();
   if (dlg().open) dlg().close();
   dock().hidden = true;
   const target = returnFocus?.isConnected && returnFocus.getClientRects().length && returnFocus !== document.body
@@ -176,7 +185,10 @@ function show(id, path = steps[id]?.[0] || location.hash.slice(2), push = true) 
     save({ guide: id, skipped: false, step: Math.max(stage, S.settings.onboarding?.step || 0) });
   }
   if (path && location.hash !== '#/' + path) go(path);
+  const dockEl = dock();
+  capture(dockEl);
   paint();
+  advance(dockEl, id, { replay: readOnlySession });
   $('#guide-title').focus({ preventScroll: true });
   if (location.hash === '#/' + path) locate();
 }
@@ -185,15 +197,24 @@ function paint(missing = false) {
   const { id } = active;
   const next = sequence[id];
   const done = id === 'done';
+  const upcoming = nextTask(id);
   dock().hidden = false;
-  dock().innerHTML = `<div class="guide-text" aria-live="polite">
-    <h2 class="t-card" tabindex="-1" id="guide-title">${label(id + '.title')}</h2>
-    <p class="t-meta">${label(missing ? 'missing' : id + '.body')}</p></div>
+  dock().innerHTML = `${railHtml(readOnlySession)}
+    <div class="guide-tasks">
+      <div class="guide-row is-current" data-task="${id}">
+        <span class="guide-row-ico">${ico(iconOf(id), true)}</span>
+        <div class="guide-text" aria-live="polite">
+          <h2 class="t-card" tabindex="-1" id="guide-title">${label(id + '.title')}</h2>
+          <p class="t-meta">${label(missing ? 'missing' : id + '.body')}</p>
+        </div>
+      </div>
+      ${upcoming ? `<div class="guide-row is-next" data-task="${upcoming}" aria-hidden="true"><span class="guide-row-ico">${ico(iconOf(upcoming), true)}</span><p class="t-meta">${label(upcoming + '.title')}</p></div>` : ''}
+    </div>
     <div class="guide-actions">
       ${history.length && !done ? `<button class="btn btn-ghost sm" data-action="guide-back">${t('onb.back')}</button>` : ''}
-      ${done ? button('help', 'more') : missing ? button('find', 'start.find') :
+      ${done ? button('help', 'more', 'outline', true) : missing ? button('find', 'start.find') :
         `<button class="btn btn-outline sm" data-action="guide-focus">${label('locate')}</button>`}
-      ${!missing && next ? button(next, 'next', 'primary') : ''}
+      ${!missing && next ? button(next, 'next', 'primary', true) : ''}
       ${id === 'find' ? button('import', 'start.import') : ''}
       ${['logs', 'failed', 'downloads', 'libraryError'].includes(id) ? button('settings', 'diagnose') : ''}
       <button class="btn btn-ghost sm" data-action="onb-skip">${done ? t('common.close') : label('skip')}</button>
