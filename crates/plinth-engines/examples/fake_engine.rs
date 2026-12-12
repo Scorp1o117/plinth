@@ -12,7 +12,11 @@ fn main() {
             println!("usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,...)");
             std::process::exit(2);
         }
-        Some("--list-flags") => println!("--adapt-decay\n--adapt-every"),
+        Some("-B") => {
+            let script = std::fs::read_to_string(&args[1]).unwrap();
+            if !script.contains("incompatible") { println!("--gguf --out --no-vision --compat-bf16 --mmproj --verify"); }
+        }
+        Some("--list-flags") => println!("--model --serve --adapt-decay\n--adapt-every"),
         Some("-c") => println!("3"),
         _ => std::process::exit(1),
     }

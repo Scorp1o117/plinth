@@ -1,8 +1,8 @@
 // Engines: the programs that run model files — install state, the engine chosen for the current model,
 // update notes, extra engine folders and found builds. Studio keeps only the running state; this page owns engine management.
-import { $, esc, ico, toast, bad, go, fmtGb, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, patchBar, patchText, confirmBig, appControlNotice } from '../util.js';
+import { $, esc, ico, toast, bad, fmtGb, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, patchBar, patchText, confirmBig, appControlNotice } from '../util.js';
 import { S, selectedCard, setCurrent, instanceBusy, notify, refresh } from '../store.js';
-import { engUpdNote, smokeHtml } from '../engupd.js';
+import { engUpdActions, engUpdCard, paintEngUpd, smokeHtml } from '../engupd.js';
 import { foundTestView } from '../foundtest.js';
 import { api } from '../api.js';
 import { H, buildText } from '../hub.js';
@@ -73,26 +73,25 @@ function engineRows() {
     const o = (c?.engine_order || []).find((x) => x.engine === id);
     const compatible = !c || c.engines.includes(id);
     // The free-RAM figure is a label, never a refusal (audit row 22): the row stays usable and the engine decides.
-    const unsup = e.support?.level === 'unsupported' || !compatible;
-    const why = e.support?.level === 'unsupported' ? (e.support.reasons?.[0] || t('studio.this_pc_cant_run_it')) : !compatible ? t('engines.not_for_this_model') : '';
+    const why = e.support?.level === 'unsupported' ? (e.support.reasons?.[0] || t('engines.unverified')) : !compatible ? t('engines.not_for_this_model') : '';
     const ramNote = e.ram ? th('studio.needs_about_gb_of_free', { need_gb: raw(e.ram.need_gb.toFixed(0)), GB: raw(e.ram.free_gb == null ? t('common.unknown') : `${e.ram.free_gb.toFixed(1)} GB`) }) : '';
     // A GGUF on Basalt is converted first and runs slower than a native pack; a native .basalt pack is read as it is, no notice.
     const gguf = id === 'basalt' && /\.gguf$/i.test(cur?.file || '');
     const compat = gguf ? msgText({ code: 'basalt_gguf_compat' }) : '';
     const native = gguf ? msgText(nativePackMessage(e.native_pack)) : '';
     const busy = S.engineTask?.engine === id && installing;
-    const canInstall = !e.installed && id !== 'llama_cpp' && e.support?.level !== 'unsupported';
+    const canInstall = !e.installed && id !== 'llama_cpp';
     const plan = installPlanLine(e);
     const detail = [
       e.note ? `<p class="t-meta">${esc(msgText(e.note))}</p>` : '',
       ramNote || e.ram_note ? `<p class="t-meta">${ramNote}${e.ram_note ? ` · ${esc(msgText(e.ram_note))}` : ''}</p>` : '',
-      why ? `<p class="t-meta">${th('studio.cant_be_used_now', { why: esc(why) })}</p>` : '',
+      why ? `<p class="t-meta">${esc(why)}</p>` : '',
       o ? `<p class="t-meta"><b>${esc(t('studio.why_this_engine'))}</b> · ${esc(msgText(o.reason))}</p>` : '',
       compat ? `<p class="t-meta">${esc(compat)} ${esc(native)}</p>` : '',
       e.install_note ? `<p class="t-meta">${esc(e.install_note)}</p>` : '',
       installPackages(e),
     ].join('');
-    const cannotPick = lock || unsup || !cur;
+    const cannotPick = lock || !cur;
     return `<div class="row eng-card${sel ? ' sel' : ''}" data-eng="${id}">
       <button class="eng-pick" type="button" role="radio" aria-checked="${sel}" data-action="select-engine" data-eng="${id}" ${cannotPick ? 'aria-disabled="true"' : ''}>
         <span class="thumb th-${ENGINE_BADGE[id]}">${ico(ENGINE_ICON[id])}</span>
@@ -103,7 +102,7 @@ function engineRows() {
           ${id === recommended && compatible && e.support?.level !== 'unsupported' ? `<span class="badge sand">${t('studio.engine_recommended')}</span>` : ''}
           ${o?.fallback ? `<span class="badge mist">${t('studio.engine_fallback')}</span>` : ''}
           ${!compatible ? `<span class="badge mist">${t('engines.not_for_this_model_short')}</span>` : ''}
-          <span class="badge ${e.support?.level === 'unsupported' ? 'rose' : e.installed ? 'sage' : 'mist'}">${ico(e.support?.level === 'unsupported' ? 'warning' : e.installed ? 'check' : 'download', true)}${e.support?.level === 'unsupported' ? t('studio.this_pc_cant_run_it') : e.installed ? t('studio.installed') : t('studio.not_installed')}</span>
+          <span class="badge ${e.support?.level === 'unsupported' ? 'rose' : e.installed ? 'sage' : 'mist'}">${ico(e.support?.level === 'unsupported' ? 'warning' : e.installed ? 'check' : 'download', true)}${e.support?.level === 'unsupported' ? t('engines.unverified') : e.installed ? t('studio.installed') : t('studio.not_installed')}</span>
         </span>
       </span>
       ${busy ? '' : canInstall ? `<span class="eng-install">${plan ? `<span class="eng-plan-line">${plan}</span>` : ''}<button class="btn btn-outline sm" type="button" data-action="eng-install" data-eng="${id}" ${installing ? 'aria-disabled="true"' : ''}>${ico('download', true)}${t('studio.install')}</button></span>` : ''}
@@ -125,6 +124,7 @@ function startFoundClock() {
   }, 1000);
 }
 const foundStep = (x) => `<span class="badge ${x.ok ? 'sage' : 'rose'} plain" data-step="${esc(x.name)}" data-ok="${!!x.ok}">${ico(x.ok ? 'check' : 'close', true)}${esc(t(`engupd.smoke.step.${x.name}`))}</span>`;
+const sampleFailed = (s) => !s?.passed && s?.kind === 'model' && s.steps?.some((x) => !x.ok && ['ready', 'chat'].includes(x.name));
 function foundTestPanel(root) {
   const f = S.foundUse;
   if (!f || f.root !== root) return '';
@@ -136,11 +136,11 @@ function foundTestPanel(root) {
     return `<div class="notice" id="found-test" data-state="running" data-stage="${esc(v.stage)}" role="status" aria-live="polite">${ico('loader').replace('class="icon', 'class="icon spin')}<div class="grow"><p class="t-item">${esc(t('studio.found_test_running'))} · <span id="found-elapsed">${esc(t('studio.found_elapsed', { s: raw(v.elapsed_s) }))}</span></p><p class="t-meta">${esc(stage)}</p>${steps}${bar}<p class="t-meta">${esc(t('studio.found_test_note'))}</p></div></div>`;
   }
   if (v.state === 'passed') {
-    return `<div class="notice ok-note" id="found-test" data-state="passed" role="status">${ico('success')}<div class="grow"><p class="t-item">${esc(t('studio.found_passed'))}</p><p class="t-meta">${esc(t('studio.found_passed_note'))}</p>${smokeHtml(v.smoke)}</div></div>`;
+    return `<div class="notice ok-note" id="found-test" data-state="passed" role="status">${ico('success')}<div class="grow"><p class="t-item">${esc(t('studio.found_passed'))}</p><p class="t-meta">${esc(t('studio.found_passed_note'))}</p>${smokeHtml(v.smoke, 'found-')}</div></div>`;
   }
-  const title = v.smoke?.passed ? t('studio.found_activate_failed') : t('studio.found_failed');
+  const title = v.smoke?.passed ? t('studio.found_activate_failed') : sampleFailed(v.smoke) ? t('engupd.sample_failed_title') : t('studio.found_failed');
   const why = v.error ? `<p class="t-meta">${esc(msgText(v.error))}</p>` : '';
-  return `<div class="notice caution" id="found-test" data-state="failed" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${esc(title)}</p>${why}${smokeHtml(v.smoke)}</div></div>`;
+  return `<div class="notice caution" id="found-test" data-state="failed" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${esc(title)}</p>${why}${smokeHtml(v.smoke, 'found-')}</div></div>`;
 }
 
 /** The engine folders: where Plinth looks for engines that are already on this PC, read-only, and the builds it found. */
@@ -161,7 +161,11 @@ function engineFolders() {
       const exe = f.exe ? `<span class="t-meta mono">${esc(f.exe)}</span>` : '';
       return `<li>${ico(ENGINE_ICON[f.engine] || 'engine-llama', true)}<span class="grow"><span class="t-item">${esc(f.name)} <span class="badge mist">${t('studio.found_not_usable')}</span></span><span class="t-meta mono">${esc(f.root)}</span>${exe}<span class="t-meta">${esc(f.reason || '')}</span></span></li>`;
     }
-    return `<li>${ico(ENGINE_ICON[f.engine] || 'engine-llama', true)}<span class="grow"><span class="t-item">${esc(f.name)} ${esc(f.version)} <span class="badge mist">${esc(f.backend)}</span>${f.linked ? `<span class="badge sage">${t('studio.in_your_library')}</span>` : ''}</span><span class="t-meta mono">${esc(f.root)} · ${fmtGb(f.size_bytes / 1e9)}</span>${foundTestPanel(f.root)}</span>${f.linked ? '' : `<button class="btn btn-outline sm" data-action="found-use" data-eng="${f.engine}" data-root="${esc(f.root)}" ${busy ? 'aria-disabled="true"' : ''}>${busy && S.foundUse.root === f.root ? t('studio.found_testing') : t('studio.use_this_build')}</button>`}</li>`;
+    const sampleButtons = f.engine === 'llama_cpp' ? `<span class="chips">
+      <button class="btn btn-ghost sm" data-action="found-use" data-eng="llama_cpp" data-root="${esc(f.root)}" data-pick="true" ${busy ? 'aria-disabled="true"' : ''}>${t('engupd.pick_found')}</button>
+      ${!f.linked && S.foundUse?.root === f.root && sampleFailed(S.foundUse.result?.smoke) ? `<button class="btn btn-ghost sm" data-action="found-use" data-eng="llama_cpp" data-root="${esc(f.root)}" data-health="true">${t('engupd.health_only')}</button>` : ''}
+    </span>` : '';
+    return `<li>${ico(ENGINE_ICON[f.engine] || 'engine-llama', true)}<span class="grow"><span class="t-item">${esc(f.name)} ${esc(f.version)} <span class="badge mist">${esc(f.backend)}</span>${f.linked ? `<span class="badge sage">${t('studio.in_your_library')}</span>` : ''}</span><span class="t-meta mono">${esc(f.root)} · ${fmtGb(f.size_bytes / 1e9)}</span>${foundTestPanel(f.root)}${sampleButtons}</span>${f.linked ? '' : `<button class="btn btn-outline sm" data-action="found-use" data-eng="${f.engine}" data-root="${esc(f.root)}" ${busy ? 'aria-disabled="true"' : ''}>${busy && S.foundUse.root === f.root ? t('studio.found_testing') : t('studio.use_this_build')}</button>`}</li>`;
   };
   const rows = found.map(row).join('');
   return `<div class="eng-folders">
@@ -209,11 +213,12 @@ export function render() {
     <div class="engines-grid">
       ${currentHero()}
       <section class="card" aria-labelledby="h-englist">
-        <header><h2 class="t-card" id="h-englist">${t('engines.engine_objects')}</h2><span class="t-meta">${t('studio.only_one_instance_stays_loaded')}</span></header>
+        <header><h2 class="t-card" id="h-englist">${t('engines.engine_objects')}</h2></header>
         ${appControlNotice(S.settings)}
-        <div class="engine-list" role="radiogroup" aria-label="${ta('common.engine')}">${engineRows()}</div>${engUpdNote()}
+        <div class="engine-list" role="radiogroup" aria-label="${ta('common.engine')}">${engineRows()}</div>
         <p class="t-meta pin-end">${hint('engine')}</p>
       </section>
+      ${engUpdCard('engines')}
       <section class="card span-all" aria-labelledby="h-engfolders">
         <header><h2 class="t-card" id="h-engfolders">${t('studio.engine_folders')}</h2><span class="t-meta">${t('studio.engine_folders_note')}</span></header>
         ${engineFolders()}
@@ -242,11 +247,12 @@ export function update(what) {
     render();
     return;
   }
-  if (what === 'engupd' || what === 'refresh' || what === 'current' || what === 'instance') render();
+  if (what === 'engupd') { paintEngUpd(); return; }
+  if (what === 'refresh' || what === 'current' || what === 'instance') render();
 }
 
 export const actions = {
-  'engupd-go-settings'() { go('settings'); },
+  ...engUpdActions,
   async 'eng-install'(b) {
     const id = b.dataset.eng, e = S.engines.find((x) => x.id === id);
     try {
@@ -287,11 +293,12 @@ export const actions = {
   async 'found-use'(b) {
     if (S.foundUse?.state === 'running') return; // one test at a time; the buttons already say so
     const root = b.dataset.root, eng = b.dataset.eng;
+    const previous = S.foundUse;
     S.foundUse = { root, engine: eng, state: 'running', stage: 'import', started: Date.now(), steps: [] };
     render();
     startFoundClock();
     let r;
-    try { r = await api.engineUseFound(eng, root); }
+    try { r = await api.engineUseFound(eng, root, b.dataset.pick === 'true', b.dataset.health === 'true'); }
     catch (e) {
       stopFoundClock();
       S.foundUse = { ...S.foundUse, state: 'done', ended: Date.now(), error: e.coded || e.message };
@@ -300,9 +307,10 @@ export const actions = {
       return;
     }
     stopFoundClock();
+    if (r.cancelled) { S.foundUse = previous; render(); return; }
     S.foundUse = { ...S.foundUse, state: 'done', ended: Date.now(), result: r };
     if (r.ok) toast(t('studio.found_added'), 'engine');
-    else toast(t('studio.found_failed'), 'error');
+    else toast(t(sampleFailed(r.smoke) ? 'engupd.sample_failed_title' : 'studio.found_failed'), 'error');
     // The list has changed either way (linked on a pass, unchanged on a failure); a failed refresh must not lose the result.
     try { await refresh(['engines']); } catch { /* the result above stays on screen */ }
     render();
@@ -310,10 +318,7 @@ export const actions = {
   async 'select-engine'(btn) {
     if (!S.current) return bad(btn, t('common.pick_a_model_first'));
     if (instanceBusy()) return bad(btn, t('studio.stop_the_current_instance_first'));
-    const id = btn.dataset.eng, e = S.engines.find((x) => x.id === id);
-    if (e?.support?.level === 'unsupported') return bad(btn, e.support.reasons?.[0] || t('studio.this_pc_cant_run_this'));
-    const c = selectedCard(S.current);
-    if (c && !c.engines.includes(id)) return bad(btn, t('engines.not_for_this_model'));
+    const id = btn.dataset.eng;
     await setCurrent({ ...S.current, engine: id });
     toast(t('studio.selected', { id: ENGINE_NAME[id] }), 'engine-llama');
     render();

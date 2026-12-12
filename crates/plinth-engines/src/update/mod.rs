@@ -9,8 +9,7 @@
 //!   `active.json` at it. Any failure leaves the old build active. The old build is kept.
 //! * **Rollback** (`Updater::rollback`): points `active.json` back to the previous build.
 //!
-//! Strata and PolyStrata are checked against their GitHub releases but not updated automatically:
-//! their adapters are verified against one pinned build each. Basalt is "manual import only".
+//! The other three engines use the same staging and rollback rules in [`other`].
 //!
 //! Everything here is blocking. From async code call it through `spawn_blocking`
 //! (see [`crate::host::EngineHost::update_engine`]).
@@ -18,6 +17,7 @@
 pub mod apply;
 pub mod github;
 pub mod issues;
+mod converter;
 pub mod other;
 pub mod prune;
 pub mod remote_zip;
@@ -126,6 +126,10 @@ pub struct EngineUpdateInfo {
     /// The release the installed build was pinned to (Strata, PolyStrata), for comparison with `latest_version`.
     pub installed_release: Option<String>,
     pub latest_version: Option<String>,
+    #[serde(default)]
+    pub upstream_version: Option<String>,
+    #[serde(default)]
+    pub blocked: Option<String>,
     /// The GitHub release that carries it when it has another name (`v1.1.1` for build `b12977`).
     pub latest_release: Option<String>,
     pub release_notes_url: Option<String>,
@@ -286,6 +290,9 @@ pub struct TargetAsset {
 pub struct LlamaTarget {
     /// The build number tag, `b12977`.
     pub build_tag: String,
+    /// Newest numbered tag seen, even if it lacks this backend's complete asset set.
+    #[serde(default)]
+    pub newest_numbered: Option<String>,
     /// The GitHub release it belongs to (`v1.1.1`; equals `build_tag` for a plain build release).
     pub release_tag: String,
     pub notes_url: String,
@@ -366,6 +373,8 @@ pub struct Updater {
     default_dl: bool,
     /// Converter pins added by a test for a stand-in Basalt release (see [`with_basalt_converter_pin`](Self::with_basalt_converter_pin)).
     basalt_converter_pins: Vec<(String, assets::Asset)>,
+    // Reuse a checked tag within the preflight and installation of a single update.
+    converter_cache: std::sync::Mutex<Option<other::TargetFile>>,
 }
 
 impl Updater {
@@ -383,6 +392,7 @@ impl Updater {
             budget: None,
             default_dl: true,
             basalt_converter_pins: Vec::new(),
+            converter_cache: Default::default(),
             manifest: crate::engine_manifest::Cache::default(),
             manifest_trust: std::sync::Mutex::new(None),
             manifest_override: None,
@@ -486,15 +496,26 @@ impl Updater {
         self.basalt_converter_pins.iter().find(|(t, _)| t == release_tag).map(|(_, a)| *a).or_else(|| assets::basalt_converter_pin(release_tag))
     }
 
+    fn clear_check_cache(&self) {
+        self.manifest.clear();
+        *self.converter_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
     // ---- checking ------------------------------------------------------------------------
 
     /// One answer per engine, in the order llama.cpp, Strata, PolyStrata, Basalt. Never fails: a
     /// problem is written into the entry.
     pub fn check_all(&self, force: bool) -> Vec<EngineUpdateInfo> {
-        EngineId::ALL.iter().map(|e| self.check(*e, force)).collect()
+        if force { self.clear_check_cache(); }
+        EngineId::ALL.iter().map(|e| self.check_one(*e, force)).collect()
     }
 
     pub fn check(&self, engine: EngineId, force: bool) -> EngineUpdateInfo {
+        if force { self.clear_check_cache(); }
+        self.check_one(engine, force)
+    }
+
+    fn check_one(&self, engine: EngineId, force: bool) -> EngineUpdateInfo {
         match engine {
             EngineId::LlamaCpp => self.check_llama(force),
             other => self.check_other(other, force),
@@ -512,6 +533,8 @@ impl Updater {
             installed_backend: None,
             installed_release: None,
             latest_version: None,
+            upstream_version: None,
+            blocked: None,
             latest_release: None,
             release_notes_url: None,
             published_at: None,
@@ -540,7 +563,23 @@ impl Updater {
         info.previous_build = crate::active::read(&self.lib, EngineId::LlamaCpp).and_then(|p| p.previous);
         let backend = current.map(|b| b.build.backend).unwrap_or_else(|| catalog::choose(&HardwareFacts::probe_basic()).backend);
         match self.resolve_llama(None, backend, force) {
-            Ok(t) => {
+            Ok(mut t) => {
+                if t.assets.iter().any(|a| a.conflict.is_some()) {
+                    info.blocked = Some("conflict".into());
+                } else if t.assets_path.is_some() && !t.checksum_trust().is_trusted() {
+                    if let Err(failure) = self.establish_trust(&mut t) {
+                        if matches!(failure.coded.code, Code::UpdateMirrorMismatch | Code::UpdateChecksumConflict | Code::UpdateManifestRejected) {
+                            info.blocked = Some("conflict".into());
+                        }
+                    }
+                }
+                if t.assets_path.is_none() && t.checksum_trust() == ChecksumTrust::SignedManifest {
+                    info.blocked = Some("manifest_only".into());
+                } else {
+                    info.upstream_version = Some(t.newest_numbered.clone()
+                        .filter(|n| issues::compare_versions(n, &t.build_tag).is_some_and(|o| o.is_gt()))
+                        .unwrap_or_else(|| t.release_tag.clone()));
+                }
                 info.latest_version = Some(t.build_tag.clone());
                 info.latest_release = (t.release_tag != t.build_tag).then(|| t.release_tag.clone());
                 info.release_notes_url = Some(t.notes_url.clone());
@@ -670,6 +709,7 @@ impl Updater {
             return Err(Error::Unsupported(format!("The signed engine list does not carry {} of build {}.", a.name, picked.version)));
         }
         Ok(LlamaTarget {
+            newest_numbered: None,
             build_tag: picked.version.clone(),
             release_tag: picked.release.clone().unwrap_or_else(|| picked.version.clone()),
             notes_url: rel.html_url.clone(),
@@ -684,8 +724,28 @@ impl Updater {
     }
 
     fn resolve_llama_api(&self, to: Option<&str>, backend: Backend, force: bool) -> Result<LlamaTarget> {
+        let mut newest_numbered = None;
         let (rel, f) = match to {
-            None => self.gh.release_latest(LLAMA_REPO, force)?,
+            None => {
+                // /latest is a stable release whose notes can point at a weeks-old snapshot.
+                // Prefer a newer numbered build only if the complete host package exists.
+                let stable = self.gh.release_latest(LLAMA_REPO, force);
+                let floor = stable.as_ref().ok().and_then(|(r, _)| nightly_tag_of(r).or_else(|| Some(r.tag_name.clone())));
+                let recent = self.gh.get_json(&format!("/repos/{LLAMA_REPO}/releases?per_page=20"), force).ok().and_then(|f| {
+                    let rows: Vec<github::GhRelease> = serde_json::from_str(&f.body).ok()?;
+                    let official = f.via == self.gh.api;
+                    newest_numbered = rows.iter().filter_map(|r| r.tag_name.strip_prefix('b')?.parse::<u64>().ok())
+                        .max().map(|n| format!("b{n}"));
+                    let r = rows.into_iter().filter(|r| {
+                        let tag = &r.tag_name;
+                        tag.strip_prefix('b').and_then(|s| s.parse::<u64>().ok()).is_some()
+                            && floor.as_ref().is_none_or(|v| issues::compare_versions(tag, v).is_none_or(|o| o.is_gt()))
+                            && pick_assets_host(r, tag, backend, &self.gh.web, official).is_ok()
+                    }).max_by_key(|r| r.tag_name[1..].parse::<u64>().ok())?;
+                    Some((r, f))
+                });
+                match recent { Some(pair) => pair, None => stable? }
+            },
             Some(t) => self.gh.release_by_tag(LLAMA_REPO, &normalize_tag(t), force)?,
         };
         let (build_tag, assets_rel, assets_fetch) = if has_platform_builds(&rel) {
@@ -701,8 +761,10 @@ impl Updater {
         let mut assets = pick_assets_host(&assets_rel, &build_tag, backend, &self.gh.web, official)?;
         // The signed list is a source of the checksums as well (a pin and `api.github.com` stay the stronger ones), so a
         // check on a network where only a mirror answers can still offer the update.
-        if let Some(doc) = &self.signed_manifest().doc {
-            let _ = trust::apply_to_assets(&mut assets, EngineId::LlamaCpp, doc);
+        if assets.iter().any(|a| !a.trust.is_trusted()) {
+            if let Some(doc) = &self.signed_manifest().doc {
+                let _ = trust::apply_to_assets(&mut assets, EngineId::LlamaCpp, doc);
+            }
         }
         let mut note = f.note.clone();
         if let Some(n) = &assets_fetch.note {
@@ -712,6 +774,7 @@ impl Updater {
             });
         }
         Ok(LlamaTarget {
+            newest_numbered,
             build_tag: build_tag.clone(),
             release_tag: rel.tag_name.clone(),
             notes_url: rel.html_url.clone(),
@@ -748,6 +811,7 @@ impl Updater {
             assets.push(a);
         }
         Ok(LlamaTarget {
+            newest_numbered: None,
             notes_url: format!("{}/{LLAMA_REPO}/releases/tag/{release}", self.gh.web),
             build_tag,
             release_tag: release,

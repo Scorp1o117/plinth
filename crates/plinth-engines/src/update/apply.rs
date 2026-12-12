@@ -44,11 +44,11 @@ fn gb(n: u64) -> String {
     }
 }
 
-struct Fail {
+pub(super) struct Fail {
     step: &'static str,
     message: String,
     /// The same failure as a message code with parameters, for the UI.
-    coded: Coded,
+    pub(super) coded: Coded,
     smoke: Option<SmokeReport>,
 }
 
@@ -68,6 +68,7 @@ impl Updater {
     /// running, the download is over the limit, cancelled). Everything that goes wrong after the
     /// download begins comes back as `Ok(report)` with `outcome == Failed` and the old build active.
     pub fn update(&self, engine: EngineId, opts: &UpdateOptions, sink: &dyn Progress) -> Result<UpdateReport> {
+        if opts.force_refresh { self.clear_check_cache(); }
         if engine != EngineId::LlamaCpp {
             return self.update_other(engine, opts, sink);
         }
@@ -87,8 +88,32 @@ impl Updater {
         let to_ref = BuildRef { engine, version: target.build_tag.clone(), backend };
         let dest = self.lib.build_dir(engine, &to_ref.dir_name());
         let same_as_active = current.build.version == target.build_tag && current.build.backend == backend;
-        // Without an explicit --to, a build that is already newer than the latest stable one is left alone.
-        let not_newer = opts.to.is_none() && issues::compare_versions(&target.build_tag, &from).is_some_and(|o| o != Ordering::Greater);
+        // The check offers an update only when the newest build is *known* to be newer (`check_llama`: `== Some(Greater)`),
+        // and the update has to decide the same way. Without an explicit --to, a build that is already newer than the
+        // latest stable one is left alone ...
+        let order = issues::compare_versions(&target.build_tag, &from);
+        let not_newer = opts.to.is_none() && order.is_some_and(|o| o != Ordering::Greater);
+        // ... and a version Plinth cannot compare at all (the `unknown` of a build whose banner it cannot read, a version
+        // of another kind) is neither an update nor a downgrade: nothing is downloaded, nothing is switched, and the
+        // build stays exactly as it is. `--to` still installs the build the person named, and importing a build or
+        // switching to one found on this PC never goes through here.
+        if opts.to.is_none() && !same_as_active && order.is_none() {
+            return Ok(self.stopped(
+                UpdateOutcome::Failed,
+                &current,
+                Some(&target),
+                Fail::new(
+                    "lookup",
+                    Coded::new(Code::UpdateVersionUncomparable).with("engine", "llama.cpp").with("from", from.clone()).with("build", target.build_tag.clone()),
+                    format!(
+                        "llama.cpp {from} cannot be compared with the newest build {}, so Plinth neither updated nor went back: nothing was downloaded and no build was switched. Name the build you want with --to, or import it from a local folder.",
+                        target.build_tag
+                    ),
+                ),
+                t0,
+                None,
+            ));
+        }
         if same_as_active || not_newer {
             return Ok(UpdateReport {
                 engine,
@@ -453,7 +478,7 @@ impl Updater {
     /// `Ok`: every file has a checksum from a pin, the signed list or `api.github.com`. `Err`: nothing may be
     /// downloaded — a conflict, no source that could vouch, or a signature that did not verify (which ends the walk:
     /// no other source is asked after it). The message names every source that was asked and what it said.
-    fn establish_trust(&self, target: &mut LlamaTarget) -> std::result::Result<(), Fail> {
+    pub(super) fn establish_trust(&self, target: &mut LlamaTarget) -> std::result::Result<(), Fail> {
         let failed = |step: &'static str, coded: Coded, msg: String| Fail::new(step, coded, msg);
         if let Some(c) = target.assets.iter().find_map(|a| a.conflict.clone()) {
             return Err(failed("verify", Coded::new(Code::UpdateChecksumConflict).with("detail", c.clone()), format!("{c} Nothing was downloaded.")));
@@ -486,7 +511,7 @@ impl Updater {
             let mut answered = false;
             if let Some(path) = target.assets_path.clone() {
                 if let Some(body) = self.gh.official_get(&path) {
-                    if let Ok(rel) = github::parse_release(&body, "release") {
+                    if let Some(rel) = github::parse_release(&body, "release").ok().filter(|r| r.tag_name == target.build_tag) {
                         for a in target.assets.iter_mut().filter(|a| !a.trust.is_trusted()) {
                             let Some(off) = rel.assets.iter().find(|x| x.name == a.name) else { continue };
                             let Some(digest) = off.sha256() else { continue };
@@ -565,6 +590,9 @@ impl Updater {
             )));
         }
         let cur_dir = active::dir_name(current);
+        // The target owns its own capabilities. Revalidate its executable and control
+        // identity after the startup test, including a rollback to a legacy build.
+        let _ = crate::caps::record_build(&self.lib, prev);
         let note = format!("rollback {} -> {}", current.build.version, prev.build.version);
         active::write(&self.lib, engine, &prev_name, Some(&cur_dir), &note)?;
         Ok(RollbackReport {

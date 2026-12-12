@@ -101,7 +101,17 @@ pub(crate) fn engine_json(u: &Updater, i: &EngineUpdateInfo) -> Value {
     let automatic = i.support == UpdateSupport::Automatic;
     let trusted = i.checksum_trust.is_some_and(|t| t.is_trusted());
     // why the button is missing for an engine that is updated automatically
-    let blocked = if !automatic || i.problem.is_some() || !i.update_available {
+    let baseline = if i.engine == EngineId::Polystrata { i.installed_release.as_ref().or(i.installed_version.as_ref()) } else { i.installed_version.as_ref() };
+    let ordering = i.latest_version.as_ref().zip(baseline).and_then(|(new, old)| plinth_engines::update::issues::compare_versions(new, old));
+    let blocked = if i.source == Some(plinth_engines::update::FetchOrigin::StaleCache) {
+        Some("offline")
+    } else if let Some(reason) = &i.blocked {
+        Some(reason.as_str())
+    } else if ordering.is_some_and(|o| o.is_lt()) {
+        Some("ahead")
+    } else if installed && i.latest_version.is_some() && ordering.is_none() {
+        Some("unknown_version")
+    } else if !automatic || i.problem.is_some() || !i.update_available {
         None
     } else if !installed {
         Some("not_installed")
@@ -110,7 +120,7 @@ pub(crate) fn engine_json(u: &Updater, i: &EngineUpdateInfo) -> Value {
     } else {
         None
     };
-    let can_update = automatic && installed && i.update_available && trusted && i.problem.is_none();
+    let can_update = blocked.is_none() && automatic && installed && i.update_available && trusted && i.problem.is_none();
     let previous = u.builds(i.engine).into_iter().find(|b| b.previous).map(|b| json!({ "folder": b.folder, "version": b.version, "backend": b.backend.as_str() }));
     json!({
         "id": i.engine.as_str(),
@@ -121,6 +131,8 @@ pub(crate) fn engine_json(u: &Updater, i: &EngineUpdateInfo) -> Value {
         "installed_backend": i.installed_backend.map(|b| b.as_str()),
         "installed_release": i.installed_release,
         "latest_version": i.latest_version,
+        "upstream_version": i.upstream_version,
+        "verified_version": if trusted && i.problem.is_none() && i.blocked.as_deref() != Some("conflict") { i.latest_version.as_ref() } else { None },
         "latest_release": i.latest_release,
         "published_at": i.published_at,
         "notes_url": i.release_notes_url,
@@ -203,6 +215,8 @@ pub fn engine_update_cancel(app: A<'_>) {
 #[derive(Deserialize)]
 pub struct RunReq {
     engine: String,
+    #[serde(default)]
+    pick_sample: bool,
     /// The generation of the running instance the person saw in the confirm dialog (from `engine_update_prepare`) and agreed to
     /// stop. Absent: nothing was confirmed, and a running model is never stopped.
     #[serde(default)]
@@ -418,13 +432,21 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
 #[tauri::command]
 pub async fn engine_update_run(handle: AppHandle, app: A<'_>, req: RunReq) -> R<String> {
     let engine = parse_engine(&req.engine).map_err(|u| u.plain())?;
-    start_update(app.inner().clone(), handle, engine, req.confirmed_generation).await
+    let sample = if req.pick_sample && engine == EngineId::LlamaCpp {
+        let Some(path) = engine::pick_sample(&handle) else { return Ok(String::new()); };
+        Some(path)
+    } else { None };
+    start_update_with_sample(app.inner().clone(), handle, engine, req.confirmed_generation, sample).await
 }
 
 /// Starts the update job itself, with no Tauri command around it: the window and the gateway's `/admin` page both use it.
 /// `confirmed_generation` is the instance the person agreed may be stopped; `None` stops nothing and refuses a running
 /// model (see [`check_confirmation`]).
 pub(crate) async fn start_update(app: Arc<App>, handle: AppHandle, engine: EngineId, confirmed_generation: Option<u64>) -> Result<String, String> {
+    start_update_with_sample(app, handle, engine, confirmed_generation, None).await
+}
+
+async fn start_update_with_sample(app: Arc<App>, handle: AppHandle, engine: EngineId, confirmed_generation: Option<u64>, sample: Option<std::path::PathBuf>) -> Result<String, String> {
     if matches!(app.instance.lock().unwrap().state, "starting" | "stopping") {
         return Err(UiErr::new(Coded::new(Code::EngineUpdateBusy), &[]).plain());
     }
@@ -437,7 +459,7 @@ pub(crate) async fn start_update(app: Arc<App>, handle: AppHandle, engine: Engin
     let task = app.next_id("engupd");
     let t2 = task.clone();
     tauri::async_runtime::spawn(async move {
-        let outcome = run_update(&app, &handle, &t2, engine, cancel.clone(), live.is_some(), if_running).await;
+        let outcome = run_update(&app, &handle, &t2, engine, cancel.clone(), live.is_some(), if_running, sample).await;
         let payload = match outcome {
             Ok(result) => {
                 let state = match result["outcome"].as_str() {
@@ -456,14 +478,15 @@ pub(crate) async fn start_update(app: Arc<App>, handle: AppHandle, engine: Engin
     Ok(task)
 }
 
-async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: EngineId, cancel: Arc<AtomicBool>, model_up: bool, if_running: IfRunning) -> Result<Value, UiErr> {
+async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: EngineId, cancel: Arc<AtomicBool>, model_up: bool, if_running: IfRunning, sample: Option<std::path::PathBuf>) -> Result<Value, UiErr> {
     let root = app.library_root().await;
     let (a2, r2) = (app.clone(), root.clone());
     let updater = Arc::new(tokio::task::spawn_blocking(move || make_updater(&a2, &r2)).await.map_err(|e| UiErr::new(Coded::new(Code::InternalError).with("detail", e.to_string()), &[]))??);
     // Only a build with a trusted checksum is ever installed. This asks the saved answer first (no new request within 24 hours).
     let u2 = updater.clone();
     let info = tokio::task::spawn_blocking(move || u2.check(engine, false)).await.map_err(|e| UiErr::new(Coded::new(Code::InternalError).with("detail", e.to_string()), &[]))?;
-    if info.update_available && !info.checksum_trust.is_some_and(|t| t.is_trusted()) {
+    if info.problem.is_some() || info.blocked.is_some() || info.source == Some(plinth_engines::update::FetchOrigin::StaleCache)
+        || (info.update_available && !info.checksum_trust.is_some_and(|t| t.is_trusted())) {
         let via = if info.checksum_trust == Some(ChecksumTrust::MirrorOnly) { "a download mirror" } else { "nowhere" };
         return Err(UiErr::new(Coded::new(Code::UpdateUnverified).with("build", info.latest_version.clone().unwrap_or_default()).with("via", via).with("has_token", false), &[]));
     }
@@ -478,7 +501,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     app.log(handle, "info", "engines", format!("Updating {}{}", engine.label(), if model_up { " (the running model is stopped and started again afterwards)" } else { "" }));
     let sink = Sink { app: app.clone(), handle: handle.clone(), task: task.to_string(), engine, cancel, stage: Mutex::new("lookup".into()), last_emit: Mutex::new(Instant::now() - Duration::from_secs(1)) };
     emit(app, handle, json!({ "task_id": task, "kind": "update", "engine": engine.as_str(), "state": "running", "stage": "lookup", "pct": Value::Null, "ts_ms": now_ms() }), false);
-    let res = host.update_engine(&updater, engine, &UpdateOptions::default(), if_running, &sink).await;
+    let res = host.update_engine(&updater, engine, &UpdateOptions { smoke_model: sample, ..Default::default() }, if_running, &sink).await;
     sync_instance(app, handle, &host, model_up).await;
     let r = res.map_err(|e| match &e {
         // a model the person did not agree to stop is running now: nothing was stopped

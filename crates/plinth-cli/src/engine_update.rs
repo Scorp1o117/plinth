@@ -90,7 +90,7 @@ fn settings(path: &Option<PathBuf>) -> Res<Settings> {
     })
 }
 
-fn updater(lib: &LibraryArgs, settings_file: &Option<PathBuf>) -> Res<Updater> {
+pub(crate) fn updater(lib: &LibraryArgs, settings_file: &Option<PathBuf>) -> Res<Updater> {
     let s = settings(settings_file)?;
     let mirrors = if std::env::var_os("PLINTH_NO_MIRROR").is_some() { vec![] } else { s.github_mirrors.clone() };
     Ok(Updater::new(lib.library()?, &mirrors, s.proxy.as_deref())?.with_compat_tag(LlamaCppBuild::pinned().tag.clone()))

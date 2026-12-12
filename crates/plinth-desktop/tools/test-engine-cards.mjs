@@ -141,7 +141,7 @@ test('the summaries stay one-liners in both languages; the notes keep the verifi
     assert.doesNotMatch(en[key] + zh[key], /v0\.7\.1|no version lock|不锁版本/, `${key} leaves the version facts to the note`);
   }
   assert.match(zh['msg.engine_note_basalt'], /v0\.7\.1/, 'the Basalt note keeps the verified version');
-  assert.match(zh['msg.engine_note_basalt'], /不锁版本/, 'the Basalt note keeps "no version lock"');
+  assert.match(zh['msg.engine_note_basalt'], /同版转换器/, 'the Basalt note explains the pairing requirement');
   assert.match(en['msg.engine_note_basalt'], /v0\.7\.1/, 'the English Basalt note keeps the verified version');
 });
 
@@ -163,4 +163,73 @@ test('the current-engine hero does not call a failed start “in use”', () => 
   engines.render();
   html = viewEl.innerHTML;
   assert.ok(html.includes(t('engines.selected_for_model')), 'a stopped selected engine stays a selection');
+});
+
+test('Engines and Settings share four model-independent update rows, retry, progress and rollback', async () => {
+  setup();
+  const { engUpdCard, engUpdActions } = await import(file('engupd.js'));
+  for (const language of ['zh-CN', 'en']) {
+    i18n.setLanguage(language);
+    S.engUpd = { checked_ms: Date.now(), engines: [
+      { id: 'llama_cpp', installed: true, installed_version: 'b13132', latest_version: 'b12977', blocked: 'ahead', previous: { version: 'b12971' } },
+      { id: 'strata', installed: true, installed_version: '0.1.77', blocked: 'offline', latest_version: '0.1.78' },
+      { id: 'polystrata', installed: true, installed_version: 'poly.12', latest_version: 'poly.13', can_update: true, update_available: true },
+      { id: 'basalt', installed: true, installed_version: 'v0.7.1', upstream_version: 'v0.7.3', blocked: 'converter', problem: 'raw internal failure' },
+    ] };
+    S.engUpdRun = { busy: false };
+    engines.render();
+    const card = engUpdCard('engines');
+    assert.ok(card.includes('id="engines-sec-engupd"') && !card.includes('id="sec-engupd"'));
+    assert.ok(engUpdCard().includes('id="sec-engupd"'));
+    assert.ok(viewEl.innerHTML.includes(card));
+    assert.equal(engines.actions['engupd-check'], engUpdActions['engupd-check']);
+    for (const key of ['badge.ahead', 'badge.offline', 'blocked.converter', 'retry']) assert.ok(card.includes(t('engupd.' + key)));
+    assert.ok(card.includes('v0.7.3') && !card.includes('raw internal failure'));
+    assert.equal((card.match(/data-action="engupd-update"/g) || []).length, 1);
+    assert.ok(card.includes('data-action="engupd-back"'));
+    Object.assign(S.engUpd.engines[0], { blocked: null, upstream_version: 'b999999', verified_version: 'b13132', latest_version: 'b13132' });
+    assert.ok(engUpdCard().includes(t('engupd.badge.compatible')));
+    assert.ok(engUpdCard().includes(t('engupd.incomplete')));
+    S.engUpdRun = { busy: true, engine: 'polystrata', progress: { stage: 'download', pct: 0.48 } };
+    assert.match(engUpdCard(), /data-engine="polystrata"[^]*aria-valuenow="48"/);
+  }
+});
+
+test('switching either direction updates only the visible card and its progress bar', async () => {
+  const { paintEngUpd } = await import(file('engupd.js'));
+  const query = document.querySelector;
+  const cards = ['engines','settings'].map((surface) => ({
+    dataset: { updateCard: surface }, parentElement: fakeEl(), outerHTML: '', querySelector: () => null,
+  }));
+  try {
+    for (const index of [0, 1, 0]) {
+      const visible = cards[index], hidden = cards[1 - index];
+      hidden.outerHTML = 'untouched';
+      document.querySelector = (selector) => selector === '[data-view]:not([hidden]) [data-update-card]' ? visible : null;
+      S.engUpdRun = { busy: true, engine: 'basalt', progress: { stage: 'download', pct: 0.25 } };
+      assert.ok(paintEngUpd());
+      assert.ok(visible.outerHTML.includes('aria-valuenow="25"'));
+      assert.ok(visible.outerHTML.includes('data-update-card="' + visible.dataset.updateCard + '"'));
+      assert.equal(hidden.outerHTML, 'untouched');
+    }
+  } finally { document.querySelector = query; }
+});
+
+test('an unlisted build stays selectable and a sample failure offers another GGUF without losing engine output', () => {
+  setup();
+  S.engUpd = null; S.engUpdRun = { busy: false };
+  const root = 'D:/llama-b12971-bin-win-cuda-13.5-x64';
+  S.engines = [{ ...ENGINE, found: [{ root, engine: 'llama_cpp', name: 'llama.cpp', version: 'b12971', backend: 'CUDA 13', size_bytes: 1000 }] },
+    { ...POLY, id: 'basalt', name: 'Basalt', support: { level: 'unsupported', reasons: ['unverified'] } }];
+  S.foundUse = { state: 'done', root, result: { ok: false, smoke: { kind: 'model', passed: false, model: 'sample.gguf',
+    steps: [{ name: 'version', ok: true }, { name: 'ready', ok: false }], failure: 'token_embd.weight missing' } } };
+  for (const language of ['zh-CN', 'en']) {
+    i18n.setLanguage(language);
+    engines.render();
+    const html = viewEl.innerHTML;
+    assert.ok(html.includes(t('engupd.sample_failed_title')));
+    assert.ok(html.includes('token_embd.weight missing'));
+    assert.ok(html.includes('data-pick="true"') && html.includes('data-health="true"'));
+    assert.match(html, /data-action="select-engine" data-eng="basalt"\s*>/);
+  }
 });

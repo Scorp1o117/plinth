@@ -97,6 +97,16 @@ fn asset_name(build: u32) -> String {
 fn release_json(base: &str, st: &St, path: &str) -> Option<String> {
     let base = st.url_base.as_deref().unwrap_or(base);
     let latest = st.latest;
+    if path.ends_with("/releases?per_page=20") {
+        let mut list = vec![serde_json::json!({"tag_name":"b999999","assets":[]})];
+        for name in st.zips.keys() {
+            let Some(tag) = name.split('-').nth(1) else { continue };
+            if let Some(body) = release_json(base, st, &format!("/tags/{tag}")) {
+                list.push(serde_json::from_str(&body).unwrap());
+            }
+        }
+        return Some(serde_json::to_string(&list).unwrap());
+    }
     if path.ends_with("/releases/latest") {
         return Some(
             serde_json::json!({
@@ -136,12 +146,17 @@ fn start_fake() -> Fake {
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let mut first = String::new();
                 r.read_line(&mut first).unwrap();
+                let mut range = None;
                 let mut inm = None;
                 let mut auth = None;
                 loop {
                     let mut h = String::new();
                     if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
                         break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("range:") {
+                        range = v.trim().strip_prefix("bytes=").and_then(|v| v.split_once('-'))
+                            .and_then(|(a,b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok())));
                     }
                     if let Some(v) = h.to_ascii_lowercase().strip_prefix("if-none-match:") {
                         inm = Some(v.trim().to_string());
@@ -178,7 +193,17 @@ fn start_fake() -> Fake {
                                 let m = z.len() / 2;
                                 z[m] ^= 0xFF;
                             }
-                            ("200 OK", String::new(), z)
+                            if let Some((start, end)) = range {
+                                let last = z.len().saturating_sub(1);
+                                let end = end.unwrap_or(last).min(last);
+                                if start > end || z.is_empty() {
+                                    ("416 Range Not Satisfiable", String::new(), vec![])
+                                } else {
+                                    ("206 Partial Content", format!("Content-Range: bytes {start}-{end}/{}\r\n", z.len()), z[start..=end].to_vec())
+                                }
+                            } else {
+                                ("200 OK", String::new(), z)
+                            }
                         }
                         None => ("404 Not Found", String::new(), vec![]),
                     }
@@ -267,7 +292,21 @@ fn dirs(lib: &Library) -> Vec<String> {
 fn add_tiny_model(lib: &Library) {
     let d = lib.root().join("models").join("org").join("repo");
     std::fs::create_dir_all(&d).unwrap();
-    std::fs::write(d.join("tiny.gguf"), vec![1u8; 4096]).unwrap();
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend(3u32.to_le_bytes());
+    bytes.extend(2u64.to_le_bytes());
+    bytes.extend(0u64.to_le_bytes());
+    for (name,offset) in [("a.weight",0u64),("b.weight",64)] {
+        bytes.extend((name.len() as u64).to_le_bytes());
+        bytes.extend(name.as_bytes());
+        bytes.extend(2u32.to_le_bytes());
+        bytes.extend(4u64.to_le_bytes());
+        bytes.extend(4u64.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(offset.to_le_bytes());
+    }
+    bytes.resize(4096,0);
+    std::fs::write(d.join("tiny.gguf"), bytes).unwrap();
 }
 
 // ---- checks -------------------------------------------------------------------------------------
@@ -287,7 +326,7 @@ fn check_reports_versions_caches_for_a_day_and_uses_etags() {
     assert_eq!(i.download_bytes, Some(fake_zip(200, "ok").len() as u64));
     assert_eq!(i.source, Some(FetchOrigin::Network));
     let hits = fake.hits();
-    assert_eq!(hits, 2, "latest release, then the build's own release");
+    assert_eq!(hits, 3, "stable, numbered builds and the stable build assets");
 
     // within 24 hours nothing is asked
     let again = u.check(EngineId::LlamaCpp, false);
@@ -298,7 +337,7 @@ fn check_reports_versions_caches_for_a_day_and_uses_etags() {
     // a forced check sends the ETag and the server says "not modified"
     let forced = u.check(EngineId::LlamaCpp, true);
     assert_eq!(forced.source, Some(FetchOrigin::NotModified));
-    assert_eq!(fake.hits(), hits + 2);
+    assert_eq!(fake.hits(), hits + 3);
     assert_eq!(forced.latest_version.as_deref(), Some("b200"));
 }
 
@@ -370,6 +409,47 @@ fn update_installs_beside_the_old_build_tests_it_and_switches() {
     // a second call has nothing to do
     let again = fake.updater(&lib).update(EngineId::LlamaCpp, &UpdateOptions::default(), &NoProgress).unwrap();
     assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest);
+}
+
+/// A version Plinth cannot compare with the newest build (the `unknown` of a build whose banner it cannot read, a
+/// version of another kind) is neither an update nor a downgrade. The check does not offer one and the update does
+/// not make one: nothing is downloaded, no build is switched, and the installed build stays as it is. Naming the
+/// build with `--to` is the way out, and stays the person's own decision.
+#[test]
+fn a_version_that_cannot_be_compared_is_neither_updated_nor_rolled_back() {
+    let (_t, lib, fake) = setup(100);
+    fake.publish(200, "ok");
+    // the installed build says a version Plinth cannot compare (as `detect_static` does for a build it cannot read)
+    std::fs::write(
+        lib.build_dir(EngineId::LlamaCpp, "b100-cpu").join("engine.json"),
+        serde_json::json!({"engine": "llama_cpp", "version": "unknown", "backend": "cpu", "commit": null,
+            "mode": "downloaded", "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"})
+        .to_string(),
+    )
+    .unwrap();
+    let u = fake.updater(&lib);
+
+    // the check offers nothing
+    let i = u.check(EngineId::LlamaCpp, false);
+    assert_eq!(i.installed_version.as_deref(), Some("unknown"));
+    assert!(!i.update_available, "an uncomparable version is not an update");
+
+    // and the update refuses before anything is fetched: no download, no switch, no staging folder
+    let hits = fake.dl_hits();
+    let rep = u.update(EngineId::LlamaCpp, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}", rep.message);
+    assert_eq!(rep.failed_step.as_deref(), Some("lookup"));
+    assert_eq!(rep.result.code, plinth_core::msg::Code::UpdateVersionUncomparable, "{}", rep.message);
+    assert_eq!(rep.downloaded_bytes, 0);
+    assert_eq!(fake.dl_hits(), hits, "nothing was downloaded");
+    assert_eq!(dirs(&lib), vec!["b100-cpu"], "no staging folder, no new build");
+    assert_eq!(active_version(&lib), "unknown");
+    assert!(rep.message.contains("cannot be compared") && rep.message.contains("--to"), "{}", rep.message);
+
+    // the build the person names is still installed: an explicit choice is not an automatic decision
+    let rep = u.update(EngineId::LlamaCpp, &UpdateOptions { to: Some("b200".into()), ..Default::default() }, &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
+    assert_eq!(active_version(&lib), "b200");
 }
 
 /// The journey requirement: a mainland network reaches no `api.github.com` and no `github.com`, but a mirror serves
@@ -1397,4 +1477,20 @@ async fn a_restart_after_an_update_never_starts_a_conversion_nobody_approved() {
     assert_eq!(r.old_build_restarted, Some(false));
     assert!(host.supervisor.status().await.is_none(), "nothing runs: the model has to be started by the person");
     host.shutdown().await;
+}
+
+#[test]
+fn numbered_builds_advance_beyond_a_stale_stable_pointer() {
+    let (_t, lib, fake) = setup(13132);
+    let u = fake.updater(&lib);
+    for build in [13171, 13172] {
+        fake.publish(build, "ok");
+        fake.st.lock().unwrap().latest = 12977;
+        let i = u.check(EngineId::LlamaCpp, true);
+        assert_eq!(i.upstream_version.as_deref(), Some("b999999"));
+        assert_eq!(i.latest_version, Some(format!("b{build}")));
+        let rep = u.update(EngineId::LlamaCpp, &UpdateOptions::default(), &NoProgress).unwrap();
+        assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
+        assert_eq!(active_version(&lib), format!("b{build}"));
+    }
 }
