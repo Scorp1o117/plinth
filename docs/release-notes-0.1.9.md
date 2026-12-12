@@ -148,6 +148,10 @@ keeps its single-model flow in this version, and its instances are reached on th
   running instance and Prepare; `#/prepare/config`, `#/tuning` and `#/workspace/tuning` keep working. Controls are
   grouped and searchable, the context length and the preset are the first thing on the page, and the launch file,
   reset and command preview sit behind one labelled `Advanced` fold with a shortcut in the page head.
+- **Opening another model's parameters changes nothing.** The page is scoped to the model in its own address and
+  never rewrites the app's current model, abandons a download or touches the engine; the id (repo, revision, file)
+  is the identity in the title, the launch file, the command preview, the saved JSON and the start request, and a
+  pinned revision's quantization is never swapped for a sibling's.
 - **A running model is never restarted from the editor.** The bar offers "save for the next start", names the port
   the model serves on, and links to the Instances page where the restart is the person's own move; `Save and start`
   is only offered when nothing is running. A blocked save says why (a file changed outside Plinth, or extra
@@ -313,6 +317,9 @@ keeps its single-model flow in this version, and its instances are reached on th
   `#/models/params/<模型 id>`；`#/prepare/config`、`#/tuning`、`#/workspace/tuning` 继续可用。控件按组展示并可搜索，
   上下文长度和预设是页面上最先看到的两项，启动文件、恢复默认和命令预览收进一个标注清楚的「高级」折叠，
   页头还有直达入口。
+- **打开别的模型的参数页什么都不改。** 页面只认自己地址里的那个模型，不会改写当前模型、不会中断下载、也不会碰引擎；
+  标题、启动文件、命令预览、保存的 JSON 和启动请求用的是同一个 id（repo、revision、文件），固定 revision 的量化和
+  它的兄弟量化绝不会互换。
 - **运行中的模型不会从这个页面被重启。** 底栏提供「保存到下次启动」，说明模型所在端口，并链接到运行管理，
   重启由人自己在那里操作；只有没在运行时才出现「保存并启动」。保存被阻止时会说明原因（文件在 Plinth 之外被改，
   或额外参数和控件重复），页头和底栏都保留「处理冲突」，并且绝不显示绿色的已保存状态，不声称热更新。

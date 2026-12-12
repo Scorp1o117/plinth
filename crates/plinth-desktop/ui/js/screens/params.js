@@ -5,7 +5,7 @@
 import { $, esc, ico, toast, bad, go, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
 import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
-import { S, cardOf, setCurrent, loadLibrary } from '../store.js';
+import { S, cardOf, card, loadLibrary } from '../store.js';
 import { H, ask, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
 import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
@@ -46,6 +46,13 @@ const dirty = () => snapshot() !== T.saved;
 // keeps the bar and the start action from offering a second start for a model that already has one.
 const instOf = () => (S.instance && S.instance.repo === T.repo && S.instance.file === T.file ? S.instance : null);
 const liveState = () => { const i = instOf(); return !!i && ['running', 'starting', 'stopping'].includes(i.state); };
+/** The model the engine is holding that is NOT this one, or null. Starting this model would stop it, so this page
+ *  offers no start at all while one of these is there (the stop is the person's own move on 运行管理). */
+const otherLive = () => {
+  const i = S.instance;
+  return i && !instOf() && ['running', 'starting', 'stopping'].includes(i.state) ? i : null;
+};
+const otherName = (i) => i?.name || i?.file || i?.repo || '';
 const curLine = () => (T.vals ? `${T.engine}|${T.vals.ctx}|${T.vals.kv}|${T.vals.fa}|${T.vals.batch}|${T.vals.threads}|${T.vals.parallel}|${T.vals.drafting}|${T.vals.projector_on_cpu}|${T.vals.ngl}|${T.vals.cpu_moe}|${JSON.stringify(T.vals.devices)}|${JSON.stringify(T.vals.extra_args)}` : '');
 const elName = () => T.entry?.name || T.file || T.id;
 
@@ -55,6 +62,23 @@ function rowFor(id) {
     for (const f of l.files || []) if (f.id === id) return { repo: l.repo, revision: l.revision, entry: f, lib: l };
   }
   return null;
+}
+
+/** The library id of the model the app is looking at, for the `#/prepare/config` entry (no id in the address). Only a
+ *  row that really holds the selected file can name it: the first entry of a row is NOT this model's file (a mixed
+ *  family folder lists the quantization nobody selected), and the revision narrows the row. No row, no id: the page
+ *  then answers with the pick-a-model state instead of inventing a model. */
+function currentId() {
+  const cur = S.current;
+  if (!cur?.repo || !cur.file) return '';
+  const rows = (S.library || []).filter((x) => x.repo === cur.repo);
+  // A row with a revision that is *known and different* is another revision of this model: never that one. A row with
+  // no revision at all is a folder name (`main`, an import), so the file name is still the whole identity there.
+  for (const r of rows.filter((r) => cur.revision && r.revision === cur.revision).concat(rows.filter((r) => !r.revision))) {
+    const f = (r.files || []).find((y) => y.name === cur.file);
+    if (f) return f.id;
+  }
+  return '';
 }
 
 function deepId() {
@@ -188,7 +212,14 @@ async function load() {
   T.conflict = null;
   const row = rowFor(T.id);
   if (row) { T.repo = row.repo; T.file = row.entry.name; T.entry = row.entry; }
-  else { T.repo = S.current?.repo || ''; T.file = S.current?.file || ''; T.entry = null; }
+  else {
+    // Not in the library listing (still indexing, or the row is gone): what the id says, exactly, and nothing else. The
+    // file of *another* selection is never substituted for this model's own.
+    const parts = String(T.id).split('/');
+    T.repo = parts.length >= 2 ? `${parts[0]}/${parts[1]}` : '';
+    T.file = parts[parts.length - 1] || '';
+    T.entry = null;
+  }
   T.probe = T.repo ? await api.probe(T.repo).catch(() => null) : null;
   let r = null;
   try { r = await ask('GET', '/models/params', null, `model=${encodeURIComponent(T.id)}`); }
@@ -463,14 +494,12 @@ export async function render() {
   ensureModels();
   if (!libAsked && !(S.library || []).length && !S.libraryIndexing) { libAsked = 1; loadLibrary().catch(() => { /* the page words the failure */ }); }
   const link = deepId();
-  if (link) {
-    const row = rowFor(link);
-    if (row && (S.current?.repo !== row.repo || S.current?.file !== row.entry.name || S.current?.revision !== row.revision)) {
-      // The deep link chooses the model the whole app is looking at, so Studio and Prepare agree with this page.
-      try { await setCurrent({ repo: row.repo, file: row.entry.name, engine: S.current?.engine || S.cards.get(row.repo)?.engines?.[0] || 'llama_cpp', revision: row.revision }); } catch { /* keep the page usable */ }
-    }
-  }
-  const id = link || (S.current ? (() => { const l = (S.library || []).find((x) => x.repo === S.current.repo && (!S.current.revision || x.revision === S.current.revision)); const f = l?.files.find((y) => y.name === S.current.file); return f?.id || ''; })() : '');
+  // Opening a model's parameters is a *read*: the page is scoped to the id in its own address, so it never changes the
+  // app's current model. A change here would abandon a download run and rewrite `current_model` behind the running
+  // instance's back (issue #219 review): the model that runs must not be disturbed by looking at another one.
+  const linkRow = link ? rowFor(link) : null;
+  if (linkRow) card(linkRow.repo).catch(() => { /* the engine name falls back to the file's own */ });
+  const id = link || currentId();
   if (!id) {
     const indexing = S.libraryIndexing && !(S.library || []).length;
     el().innerHTML = `<div class="page-head"><div><p class="t-eyebrow">${t('params.eyebrow')}</p><h1 class="t-display" id="h-params" tabindex="-1">${t('params.title')}</h1></div><div class="chips">${link ? '' : `<button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button>`}</div></div><section class="card">${indexing ? `<div class="loading-row" role="status">${ico('loader').replace('class="icon', 'class="icon spin')}<span class="t-item">${t('assets.indexing_the_library')}</span></div>` : `<p class="t-item">${t('tuning.parameters_follow_the_model_pick')}</p>`}<div class="chips"><button class="btn btn-primary" data-action="goto" data-to="models/downloaded">${ico('discover', true)}${t('common.choose_a_model')}</button>${link ? `<button class="btn btn-ghost" data-action="goto" data-to="models/downloaded">${t('params.back_models')}</button>` : ''}</div></section>`;
@@ -483,11 +512,15 @@ export async function render() {
   const inst = instOf();
   const live = !!inst && ['running', 'starting', 'stopping'].includes(inst.state);
   const running = !!inst && inst.state === 'running';
+  const busy = otherLive();
   const port = Number(inst?.port) || 0;
+  const busyPort = Number(busy?.port) || 0;
   const rep = fitNow(T.id, { engine: T.engine, context: v.ctx, tuning: tuningOf(v) });
   const fv = fitText(rep), exr = extraRows(rep);
   const rc = rawConflicts(), conflicted = !!T.conflict, blocked = conflicted || rc.length > 0;
   const exists = !!T.file_;
+  // The library has no row for this id: the page says so rather than showing another model's details as this model's.
+  const noMeta = !T.entry;
   // A conflict outranks every other state: no green badge and no word that reads as usable while a save is refused.
   const stateBadge = conflicted
     ? `<span class="badge rose" id="params-dirty">${t('params.badge_conflict')}</span>`
@@ -510,13 +543,17 @@ export async function render() {
       ? t('params.raw_bar')
       : live
         ? (dirty() ? t('params.running_bar_dirty') : port ? t('params.running_bar_clean', { port }) : t('params.running_note'))
-        : dirty() ? t('params.changes_not_saved') : t('params.file_current');
+        : busy
+          ? t('params.other_running_bar', { model: otherName(busy), port: busyPort })
+          : dirty() ? t('params.changes_not_saved') : t('params.file_current');
   const revertBtn = `<button class="btn btn-ghost" data-action="params-revert" ${dirty() && !T.busy ? '' : 'aria-disabled="true"'}>${ico('reset', true)}${t('params.revert')}</button>`;
   // A running model is never started again from this page: the file can be saved for the next start, and the restart is
   // the person's own move on 运行管理, named there. Only a model that is not running gets the black "Save and start".
   const saveBtn = `<button class="btn btn-outline" id="params-save" data-action="params-save" ${blocked || !dirty() || T.busy ? 'aria-disabled="true"' : ''}>${ico('save', true)}${live ? t('params.save_for_next_start') : t('params.save')}</button>`;
-  const startBtn = live ? '' : `<button class="btn btn-primary" id="params-save-start" data-action="params-save-start" ${blocked || T.busy ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('params.save_and_start')}</button>`;
-  const instBtn = live ? `<button class="btn btn-ghost" data-action="goto" data-to="instances">${ico('terminal', true)}${t('params.restart_on_instances')}</button>` : '';
+  // No start on this page while the engine holds a model at all: this one's own start would be a second start, another
+  // model's would stop it first. `Save and start` is only for an engine that is not holding anything.
+  const startBtn = live || busy ? '' : `<button class="btn btn-primary" id="params-save-start" data-action="params-save-start" ${blocked || T.busy ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('params.save_and_start')}</button>`;
+  const instBtn = live || busy ? `<button class="btn btn-ghost" data-action="goto" data-to="instances">${ico('terminal', true)}${t('params.restart_on_instances')}</button>` : '';
   el().innerHTML = `
   <div class="page-head">
     <div><p class="t-eyebrow">${esc(elName())} · ${esc(T.entry?.quant || '')} · ${esc(ENGINE_NAME[T.engine] || T.engine)}</p>
@@ -525,8 +562,15 @@ export async function render() {
   </div>
   <p class="t-meta">${t('params.intro')}</p>
   ${running ? `<div class="notice" id="params-running">${ico('refresh')}<span class="grow">${port ? t('params.running_note_port', { port }) : t('params.running_note')}</span></div>` : ''}
+  ${busy ? `<div class="notice" id="params-other-running">${ico('info')}<span class="grow">${t('params.other_running_note', { model: otherName(busy), port: busyPort })}</span></div>` : ''}
   ${conflictHtml()}
   ${rawConflictHtml()}
+  ${noMeta ? `<div class="notice" id="params-nometa">${ico('info')}<div class="grow">
+    <p class="t-item">${t('params.metadata_missing')}</p>
+    <p class="t-meta mono">${esc(T.id)}</p>
+    <p class="t-meta">${t('params.metadata_missing_note')}</p>
+    <div class="chips"><button class="btn btn-outline sm" data-action="params-reload-library">${ico('refresh', true)}${t('params.reload_library')}</button></div>
+  </div></div>` : ''}
   ${T.err ? errorBlock({ what: t('params.problem'), why: T.err, next: [{ label: t('params.reload'), action: 'params-reload' }] }) : ''}
   <div class="grid g-7-5">
     <div class="stack">
@@ -538,8 +582,8 @@ export async function render() {
     </div>
     <div class="stack">
       <section class="card" aria-labelledby="h-restart" id="params-apply-card">
-        <header><h2 class="t-card" id="h-restart">${t('params.apply')}</h2><span class="badge ${live ? 'sand' : 'mist'}">${live ? t('params.restart_needed') : t('params.next_start')}</span></header>
-        <p class="t-meta" id="params-apply-note">${live ? (port ? t('params.running_apply', { port }) : t('params.running_note')) : t('params.restart_note')}</p>
+        <header><h2 class="t-card" id="h-restart">${t('params.apply')}</h2><span class="badge ${live || busy ? 'sand' : 'mist'}">${live ? t('params.restart_needed') : busy ? t('params.engine_busy') : t('params.next_start')}</span></header>
+        <p class="t-meta" id="params-apply-note">${live ? (port ? t('params.running_apply', { port }) : t('params.running_note')) : busy ? t('params.other_running_apply', { model: otherName(busy), port: busyPort }) : t('params.restart_note')}</p>
       </section>
       <section class="card" aria-labelledby="h-prof">
         <header><h2 class="t-card" id="h-prof">${t('params.save_profile')}</h2></header>
@@ -651,8 +695,11 @@ export const actions = {
   },
   async 'params-save-start'(b) {
     if (!extraOk(b) || rawConflicts().length || T.conflict) return;
-    // Never a second start for a model the engine is already holding: the bar offers "save for the next start" instead.
+    // Never a start while the engine holds a model: this one's own would be a second start, another model's would stop
+    // it first (there is no silent switch from a parameter page).
     if (liveState()) { const i = instOf(); T.err = t('params.start_over_running', { port: Number(i?.port) || 0 }); bad(b); return render(); }
+    const busy = otherLive();
+    if (busy) { T.err = t('params.start_over_other', { model: otherName(busy), port: Number(busy.port) || 0 }); bad(b); return render(); }
     if (!(await save())) { bad(b); return render(); }
     try { await api.start(T.repo, T.file, T.engine, null, null, rowFor(T.id)?.revision); go('workspace'); } catch (e) { T.err = e.message; bad(b, e.message); render(); }
   },
@@ -718,6 +765,8 @@ export const actions = {
   },
   'params-conflict-cancel'() { T.conflict = null; render(); },
   // The head's shortcut to the file and the command: open the fold, then put it on screen (never a hidden toggle).
+  // The library has no row for this model: read it again and redraw (the row may have arrived since the page opened).
+  'params-reload-library'() { loadLibrary().then(() => render()).catch(() => render()); },
   'params-open-file'() {
     // Open the element *before* re-rendering: `render` reads the fold's own state from the DOM, so a closed element
     // there would win over the one this action asks for.

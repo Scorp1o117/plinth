@@ -63,6 +63,11 @@ pub struct LibEntry {
     pub id: String,
     pub repo: String,
     pub name: String,
+    /// The pinned commit a download was taken at, when it is one: the real library listing sends it (`revision`) and
+    /// the parameter editor keys a fixed revision's launch file to it. Empty means "a folder name, not a commit" and is
+    /// left out of the answer, the same shape the real backend sends for `main` and imported folders.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub revision: String,
     pub source: &'static str, // download | import
     pub path: String,
     pub files: Vec<LibFile>,
@@ -233,6 +238,8 @@ impl Mock {
             size_gb: f64,
             #[serde(default)]
             added_ms: u64,
+            #[serde(default)]
+            revision: String,
         }
         fn default_source() -> String { "download".into() }
         let library: Vec<LibEntry> = std::fs::read_to_string(dir.join("library.json"))
@@ -244,6 +251,7 @@ impl Mock {
                 id: e.id,
                 repo: e.repo,
                 name: e.name,
+                revision: e.revision,
                 source: Box::leak(e.source.into_boxed_str()),
                 path: e.path,
                 files: e.files.into_iter().map(|f| LibFile { id: f.id, name: f.name, size_gb: f.size_gb, hash_state: Box::leak(f.hash_state.into_boxed_str()), kind: Box::leak(f.kind.into_boxed_str()) }).collect(),

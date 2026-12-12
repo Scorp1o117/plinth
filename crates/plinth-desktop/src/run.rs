@@ -163,7 +163,7 @@ pub async fn run_prepare(app: AppHandle, mock: Arc<Mock>, task: String, plan: Pl
         if !g.library.iter().any(|l| l.repo == plan.repo && l.files.iter().any(|f| files.iter().any(|x| x.name == f.name))) {
             let id = format!("lib-{}", g.library.len() + 1);
             let path = format!("{}\\models\\{}", plan.library_root, plan.repo.replace('/', "\\"));
-            g.library.push(LibEntry { id, repo: plan.repo.clone(), name: name.clone(), source: "download", path, files, size_gb, added_ms: now_ms() });
+            g.library.push(LibEntry { id, repo: plan.repo.clone(), name: name.clone(), revision: String::new(), source: "download", path, files, size_gb, added_ms: now_ms() });
         }
     }
 

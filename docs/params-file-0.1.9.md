@@ -125,10 +125,26 @@ the controls, and it is never hidden without a cue: the summary carries the file
 what is inside, and while it is collapsed the page head carries an `Advanced: file and command` shortcut that opens
 it and scrolls it into view. Its open state survives a control change (the panel is re-rendered on every edit).
 
+### One page, one model id, and never a substitution
+
+Opening a model's parameters is a read. The page is scoped to the id in its own address (`#/models/params/<id>`,
+or the id the current selection names for `#/prepare/config`), and it does **not** change what the app is looking
+at: no `current_model` write, no run abandoned, no engine touched. The `#/prepare/config` entry resolves the id
+through every row of that repo and takes the first row that really holds the selected file — the first entry of a
+row is not that model's file — and only a row whose revision is unknown or equal, never a known-different revision.
+The repo, the revision and the file are the identity all the way through: the page's own head, the launch file it
+reads and writes (`params/<id>.launch.json`), the command preview, the saved JSON and the `instance_start` it
+builds (which carries `revision`) all name the same model. A model the library has no row for shows an explicit
+"not in the library listing" state naming its id (with a reload action), never another selection's file.
+
 ### A running model
 
-While the engine is holding this model (running, starting or stopping) the bar never offers `Save and start`: the
-only save is labelled **save for the next start**, and nothing is applied to the running engine. The bar says
+While the engine is holding any model, this page offers no one-click start at all. For this model (running,
+starting or stopping) the only save is labelled **save for the next start** and nothing is applied to the running
+engine. For another model the page says which model and port the engine is holding (its top notice, the "when
+changes apply" card and the bar all name it), keeps a link to the Instances page, and the start action refuses
+with that model's name and port if it is reached anyway — starting here would stop it first, and that is never
+silent. Save-for-next-start's own facts are unchanged: The bar says
 whether anything is unsaved and names the port the model serves on; the `When changes apply` card switches to
 `Restart needed` and explains that the running engine keeps what it started with until it is restarted. The restart
 therefore stays the person's own move on the Instances page, where the bar links — this page never restarts or
@@ -179,8 +195,11 @@ filters the controls by name. A running model says the change takes effect after
   edit writes nothing and offers the three choices, a raw flag duplicating a control blocks saving until one side is
   chosen, the first screen holds the presets and the context length with the file/reset/command behind one labelled
   fold, a running model (clean, dirty and starting) never offers a second start and words the save for the next start,
-  a conflict keeps its jump action and no green badge, and the catalog decides the controls (including one drawn
-  disabled with its reason) in both languages.
+  a conflict keeps its jump action and no green badge, the catalog decides the controls (including one drawn
+  disabled with its reason) in both languages, and the two cross-model checks: opening another model's page asks
+  for no start/switch/stop and rewrites no selection (A), and a pinned revision's Q8 keeps its repo/revision/file
+  through the title, the command, the saved file and `instance_start` on a cold start, after a Q4 is on offer, and
+  with a row missing (B).
 * `crates/plinth-desktop/tools/shoot-params-019.mjs` — the evidence run in
   `docs/evidence/params-019/`, and the checks a unit test cannot make: presets and context length visible without
   expanding, the JSON path not on the first screen, a head shortcut that opens the fold, Tab reaching every bar

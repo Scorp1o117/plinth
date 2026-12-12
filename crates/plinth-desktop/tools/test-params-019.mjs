@@ -107,6 +107,9 @@ globalThis.window.__TAURI__ = {
       calls.push([cmd, req]);
       switch (cmd) {
         case 'settings_get': return { presets: {}, current_model: null, library_files: {} };
+        case 'hub_search': return [{ repo: String(req?.query || '').split('@')[0], engines: ['llama_cpp'], name: 'model' }];
+        case 'library': return [];
+        case 'download_cancel': return null;
         case 'settings_set': return req?.patch || {};
         case 'hub_probe': return { layers: 32, ctx_train: 32768, kv_heads: 8, head_dim: 64 };
         case 'hub_call': {
@@ -156,26 +159,39 @@ const ROW = {
 };
 const btn = () => ({ classList: { add() {}, remove() {} }, dataset: {}, addEventListener() {} });
 
-/** Open the editor for one file of the seeded library, the way `#/models/params/<id>` does. */
-async function open(f, { disk = null, hash = null, running = false, state = null } = {}) {
-  const id = ID(f);
+/** Open the editor for one library id, with the library, the app's current selection and the running instance the
+ *  test gives it. Everything the page is allowed to do is read through the stub above. */
+async function openAt(id, { disk = null, hash = null, rows = [ROW], current = null, instance = { state: 'stopped' }, cards = null } = {}) {
   if (disk) onDisk.set(id, disk);
   conflictWith = null;
   saveCalls.length = 0;
   writes.length = 0;
   calls.length = 0;
   viewEl.innerHTML = '';
-  S.library = [ROW];
-  S.cards = new Map([[REPO, { engines: ['llama_cpp'] }]]);
-  S.current = { repo: REPO, file: f, engine: 'llama_cpp', revision: REV };
-  const st = state || (running ? 'running' : 'stopped');
-  S.instance = st === 'stopped'
-    ? { state: 'stopped' }
-    : { state: st, repo: REPO, file: f, engine: 'llama_cpp', port: 18081 };
+  S.library = rows;
+  S.cards = cards ? new Map(cards) : new Map([[REPO, { engines: ['llama_cpp'] }]]);
+  S.current = current;
+  S.instance = instance;
   location.hash = hash || `#/models/params/${encodeURIComponent(id)}`;
   await params.render();
   return id;
 }
+
+/** Open the editor for one file of the first seeded library row. */
+async function open(f, opts = {}) {
+  const id = ID(f);
+  const st = opts.state || (opts.running ? 'running' : 'stopped');
+  return openAt(id, {
+    ...opts,
+    rows: opts.rows || [ROW],
+    current: opts.current || { repo: REPO, file: f, engine: 'llama_cpp', revision: REV },
+    instance: st === 'stopped'
+      ? { state: 'stopped' }
+      : { state: st, repo: REPO, file: f, engine: 'llama_cpp', port: 18081 },
+  });
+}
+/** How many times one Rust command was asked for. */
+const cmds = (name) => calls.filter(([c]) => c === name).length;
 const html = () => viewEl.innerHTML;
 const has = (needle, label) => assert.ok(html().includes(needle), `${label}: expected ${JSON.stringify(needle)} in the page`);
 const lacks = (needle, label) => assert.ok(!html().includes(needle), `${label}: ${JSON.stringify(needle)} must not be on the page`);
@@ -411,4 +427,115 @@ test('the catalog decides which controls exist, and an option the engine lacks i
   has(ZH['params.file_card'], 'and so is the file card');
   has(ZH['params.context'], 'and the context label');
   I.setLanguage('en');
+});
+
+/* ---------- the review's cross-model checks: another model's parameters must change nothing ---------- */
+
+const REPO_B = 'Qwen/Qwen3-4B-GGUF';
+const FILE_B = 'Qwen3-4B-Q4_K_M.gguf';
+const ID_B = `${REPO_B}/${REV}/${FILE_B}`;
+const ROW_B = { id: `${REPO_B}@${REV}`, repo: REPO_B, name: 'Qwen3-4B', revision: REV, path: 'X:\models\Qwen3-4B', size_gb: 2.5, source: 'download', files: [{ id: ID_B, name: FILE_B, size_gb: 2.5, kind: 'model', hash_state: 'ok' }] };
+const REPO_C = 'acme/other-GGUF';
+const FILE_C = 'other-Q5_K_M.gguf';
+const ID_C = `${REPO_C}/${REV}/${FILE_C}`;
+const ROW_C = { id: `${REPO_C}@${REV}`, repo: REPO_C, name: 'other', revision: REV, path: 'X:\models\other', size_gb: 3, source: 'download', files: [{ id: ID_C, name: FILE_C, size_gb: 3, kind: 'model', hash_state: 'ok' }] };
+const RUNNING = { state: 'running', repo: REPO, file: FILES[0], engine: 'llama_cpp', port: 18081 };
+
+test('A: a page for another model never disturbs the running one, and offers no start behind its back', async () => {
+  const rows = [ROW, ROW_B, ROW_C];
+  const engineCmds = () => cmds('instance_start') + cmds('instance_switch') + cmds('instance_stop');
+  const running = { ...RUNNING, name: 'Qwen3 8B' };
+  // 1. the model-level address for a model that is not the running one
+  await openAt(ID_B, { rows, current: { repo: REPO, file: FILES[0], engine: 'llama_cpp', revision: REV }, instance: running });
+  assert.equal(engineCmds(), 0, 'no start, switch or stop was asked for by looking at another model');
+  assert.equal(cmds('download_cancel'), 0, 'and no download run was abandoned');
+  assert.equal(cmds('settings_set'), 0, 'the current model of the app was not rewritten');
+  assert.equal(S.instance.state, 'running', 'the running model is still running');
+  assert.equal(S.instance.port, 18081, 'on its own port');
+  assert.equal(S.instance.repo, REPO, 'and it is still the same model');
+  assert.equal(S.current.repo, REPO, 'the app is still looking at the model it runs');
+  has(FILE_B, 'the page draws the model that was opened');
+  // The engine is busy with another model: this page never offers a one-click start that would stop it.
+  has('id="params-other-running"', 'the page says the engine is holding another model');
+  has(EN['params.other_running_note'].replace('{model}', 'Qwen3 8B').replace('{port}', '18081'), 'naming it and its port');
+  assert.equal(barText(), EN['params.other_running_bar'].replace('{model}', 'Qwen3 8B').replace('{port}', '18081'), 'the bar says what saving does and where the start is');
+  assert.ok(!html().includes('data-action="params-save-start"'), 'no Save and start while another model runs');
+  assert.ok(!html().includes('class="btn btn-primary"'), 'and no black primary action at all');
+  has('data-to="instances"', 'the move on Instances is the person own');
+  // Even reached directly, the start action refuses and asks for no engine command, naming the model in the way.
+  await params.actions['params-save-start'](btn());
+  assert.equal(cmds('instance_start'), 0, 'the start action asked for no start');
+  assert.equal(cmds('instance_stop'), 0, 'and stopped nothing');
+  has(EN['params.start_over_other'].replace('{model}', 'Qwen3 8B').replace('{port}', '18081'), 'it says which model has to move first');
+  // 2. the Prepare entry (`#/prepare/config`) for a third model: the id comes from that selection's own file, and
+  // the running model is untouched again.
+  await openAt(ID_C, {
+    rows,
+    current: { repo: REPO_C, file: FILE_C, engine: 'llama_cpp', revision: REV },
+    instance: running,
+    hash: '#/prepare/config',
+  });
+  assert.equal(engineCmds(), 0, 'the Prepare entry does not touch the engine either');
+  assert.equal(cmds('settings_set'), 0, 'and does not rewrite the selection it was given');
+  assert.equal(S.instance.port, 18081, 'A is still serving on its port');
+  const read = calls.filter(([c, r]) => c === 'hub_call' && r.path === '/models/params' && r.method === 'GET');
+  assert.equal(decodeURIComponent(read[0][1].query.match(/model=(.*)$/)[1]), ID_C, "the file read is the opened model's own");
+  has(FILE_C, 'the page draws the opened model');
+  assert.ok(!html().includes('data-action="params-save-start"'), 'still no start behind the running back');
+});
+
+/* ---------- B: a fixed revision keeps its own quantization ---------- */
+
+const PIN = 'rev-pinned';
+const Q8 = 'Qwen3-8B-Q8_0.gguf';
+const Q4 = 'Qwen3-8B-Q4_K_M.gguf';
+const ID_Q8 = `${REPO}/${PIN}/${Q8}`;
+const ROW_PIN = { id: `${REPO}@${PIN}`, repo: REPO, name: 'Qwen3-8B', revision: PIN, path: 'X:\models\Qwen3-8B-pinned', size_gb: 8.5, source: 'download', files: [{ id: ID_Q8, name: Q8, size_gb: 8.5, kind: 'model', hash_state: 'ok' }] };
+const ROW_MAIN = { id: `${REPO}@main`, repo: REPO, name: 'Qwen3-8B', revision: 'main', path: 'X:\models\Qwen3-8B', size_gb: 5, source: 'download', files: [{ id: `${REPO}/main/${Q4}`, name: Q4, size_gb: 5, kind: 'model', hash_state: 'ok' }] };
+
+test('B: a fixed revision\'s Q8 stays Q8 through the title, the command, the file and the start', async () => {
+  // A cold start: the pinned Q8 is the selection and the library lists the same repo's Q4 row first.
+  await openAt(ID_Q8, { rows: [ROW_MAIN, ROW_PIN], current: { repo: REPO, file: Q8, engine: 'llama_cpp', revision: PIN }, hash: '#/prepare/config' });
+  const read = calls.filter(([c, r]) => c === 'hub_call' && r.path === '/models/params' && r.method === 'GET');
+  assert.equal(read.length, 1, 'one read of one model\'s launch file');
+  assert.equal(decodeURIComponent(read[0][1].query.match(/model=(.*)$/)[1]), ID_Q8, 'the pinned Q8 is the model that was read, not the Q4 row');
+  has(Q8, 'the page names the pinned Q8 file');
+  assert.ok(!html().includes(Q4), 'and never the sibling quantization the library happens to list first');
+  has(`-m &quot;${Q8}&quot;`, 'the command preview launches the Q8 file');
+  // The saved file carries the same identity.
+  await params.actions['params-save'](btn());
+  assert.equal(saveCalls[0].model, ID_Q8, 'the save is written for the pinned Q8 id');
+  assert.equal(saveCalls[0].file.model, ID_Q8, 'and the file itself names that id');
+  // The start request carries repo, revision and file together.
+  await openAt(ID_Q8, { rows: [ROW_MAIN, ROW_PIN], current: { repo: REPO, file: Q8, engine: 'llama_cpp', revision: PIN } });
+  await params.actions['params-save-start'](btn());
+  const start = calls.find(([c]) => c === 'instance_start');
+  assert.ok(start, 'the start was asked for');
+  assert.equal(start[1].repo, REPO, 'the start names the repo');
+  assert.equal(start[1].file, Q8, 'the Q8 file');
+  assert.equal(start[1].revision, PIN, 'at the pinned revision');
+  assert.equal(start[1].engine, 'llama_cpp', 'on the engine the file was written for');
+});
+
+const PIN2 = 'rev-pinned-2';
+const PIN3 = 'rev-pinned-3';
+const ID_Q8B = `${REPO}/${PIN2}/${Q8}`;
+const ID_Q8C = `${REPO}/${PIN3}/${Q8}`;
+const ROW_PIN2 = { ...ROW_PIN, id: `${REPO}@${PIN2}`, revision: PIN2, files: [{ id: ID_Q8B, name: Q8, size_gb: 8.5, kind: 'model', hash_state: 'ok' }] };
+
+test('B: after a Q4 is on offer the pinned deep link still opens the Q8, and a missing row is an explicit state', async () => {
+  // The person browsed the same repo's Q4 (the library lists it first, and the app's selection is the Q4 now).
+  await openAt(ID_Q8B, { rows: [ROW_MAIN, ROW_PIN2], current: { repo: REPO, file: Q4, engine: 'llama_cpp', revision: 'main' } });
+  has(Q8, 'the deep link opens the pinned Q8');
+  assert.ok(!html().includes(Q4), 'the Q4 selection the app was left on is not substituted');
+  const read = calls.filter(([c, r]) => c === 'hub_call' && r.path === '/models/params' && r.method === 'GET');
+  assert.equal(decodeURIComponent(read[0][1].query.match(/model=(.*)$/)[1]), ID_Q8B, 'and the launch file read is the Q8\'s');
+  // No row at all (the library is still indexing, or the row is gone): the page says so, and still names the id it was
+  // given rather than the file of the app's selection.
+  await openAt(ID_Q8, { rows: [], current: { repo: REPO, file: Q4, engine: 'llama_cpp', revision: 'main' } });
+  has('id="params-nometa"', 'the page says the model is not in the library listing');
+  has(EN['params.metadata_missing'], 'with its own sentence');
+  has(Q8, 'the title still names the Q8 id it was handed');
+  assert.ok(!html().includes(Q4), 'and never the other selection\'s file');
+  has('data-action="params-reload-library"', 'with a way to read the library again');
 });

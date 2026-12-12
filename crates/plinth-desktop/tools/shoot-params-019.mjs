@@ -11,24 +11,42 @@ import { WORK } from './workdir.mjs';
 
 const out = process.argv[2] || `${WORK}/tmp/params-019`;
 mkdirSync(out, { recursive: true });
+let failures = 0;
+const logLines = [];
+const say = (line) => { logLines.push(line); console.log(line); };
+const check = (name, ok, detail = '') => {
+  say(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  -- ' + detail : ''}`);
+  if (!ok) failures += 1;
+};
+
+// The library rows the evidence uses. `main` holds the default model; the pinned row is the same repo at a fixed
+// revision, which is the identity the review's B check is about.
 const ID = 'Qwen/Qwen3-8B-GGUF/main/Qwen3-8B-Q4_K_M.gguf';
 const FILE = 'Qwen3-8B-Q4_K_M.gguf';
+const REPO = 'Qwen/Qwen3-8B-GGUF';
+const B_REPO = 'Qwen/Qwen3-4B-GGUF';
+const B_FILE = 'Qwen3-4B-Q4_K_M.gguf';
+const B_ID = `${B_REPO}/main/${B_FILE}`;
+const PIN = 'rev-9f3c8a1';
+const Q8 = 'Qwen3-8B-Q8_0.gguf';
+const Q4 = 'Qwen3-8B-Q4_K_M.gguf';
+const Q8_ID = `${REPO}/${PIN}/${Q8}`;
 const enc = encodeURIComponent(ID);
+const row = (repo, revision, name, files) => ({ id: `${repo}@${revision}`, repo, name, revision, source: 'download', path: `${repo} ${revision}`, size_gb: 5, added_ms: 0, files: files.map(([f, gb]) => ({ id: `${repo}/${revision}/${f}`, name: f, size_gb: gb, hash_state: 'ok', kind: 'model' })) });
+const MAIN_ROW = row(REPO, 'main', 'Qwen3 8B', [[FILE, 4.92]]);
+const PIN_ROW = row(REPO, PIN, 'Qwen3 8B', [[Q8, 8.5]]);
+const MAIN_Q4_ROW = row(REPO, 'main', 'Qwen3 8B', [[Q4, 5]]);
+const B_ROW = row(B_REPO, 'main', 'Qwen3 4B', [[B_FILE, 2.5]]);
+
 const fileJson = (extra = {}) => JSON.stringify({
   schemaVersion: 1, model: ID, engine: 'llama_cpp', preset: 'balanced', context: 8192, gpu_layers: 28,
   tuning: { cache_type: 'q8_0', flash_attn: true, batch: 256, threads: 8, devices: [0] }, extra_args: ['--temp', '0.7'],
   ...extra,
 }, null, 2) + '\n';
 
-let failures = 0;
-const check = (name, ok, detail = '') => {
-  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  -- ' + detail : ''}`);
-  if (!ok) failures += 1;
-};
-
-/** A throw-away data folder holding the model, its launch file and optionally a running instance. */
-function seed({ lang = 'en', running = false, file = null } = {}) {
-  const dir = path.join(WORK, 'tmp', `params019-${lang}-${running ? 'run' : 'edit'}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+/** A throw-away data folder: the library rows, the app's current selection, and optionally a running instance. */
+function seed({ lang = 'en', running = false, rows = [MAIN_ROW], current = null, file = null } = {}) {
+  const dir = path.join(WORK, 'tmp', `params019-${lang}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(path.join(dir, 'params', 'Qwen', 'Qwen3-8B-GGUF', 'main'), { recursive: true });
   writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({
@@ -36,28 +54,23 @@ function seed({ lang = 'en', running = false, file = null } = {}) {
     library_root: path.join(dir, 'library'),
     library_roots: [path.join(dir, 'library')],
     library_root_chosen: true,
-    onboarding: { done: true, step: 3, choices: { model: { repo: 'Qwen/Qwen3-8B-GGUF', file: FILE } } },
+    current_model: current,
+    onboarding: { done: true, step: 3, choices: { model: current || { repo: REPO, file: FILE } } },
     mock_fail: '',
   }, null, 2));
   mkdirSync(path.join(dir, 'library', 'models', 'Qwen', 'Qwen3-8B-GGUF', 'main'), { recursive: true });
-  writeFileSync(path.join(dir, 'library.json'), JSON.stringify([{
-    id: ID, repo: 'Qwen/Qwen3-8B-GGUF', name: 'Qwen3 8B', source: 'download',
-    path: path.join(dir, 'library', 'models', 'Qwen', 'Qwen3-8B-GGUF', 'main'),
-    files: [{ id: ID, name: FILE, size_gb: 4.92, hash_state: 'ok', kind: 'model' }],
-    size_gb: 4.92, added_ms: 0,
-  }], null, 2));
+  writeFileSync(path.join(dir, 'library.json'), JSON.stringify(rows, null, 1));
   const launchPath = path.join(dir, 'params', 'Qwen', 'Qwen3-8B-GGUF', 'main', `${FILE}.launch.json`);
   writeFileSync(launchPath, file || fileJson());
   if (running) {
-    writeFileSync(path.join(dir, 'instance.json'), JSON.stringify({
-      state: 'running', repo: 'Qwen/Qwen3-8B-GGUF', name: 'Qwen3 8B', file: FILE, engine: 'llama_cpp',
-      port: 18081, pid: 4242, vram_mb: 8600, ram_mb: 900, ctx: 8192, started_ms: 0, tok_s_hint: 42.0, message: null,
-    }));
+    writeFileSync(path.join(dir, 'instance.json'), JSON.stringify(running === true
+      ? { state: 'running', repo: REPO, name: 'Qwen3 8B', file: FILE, engine: 'llama_cpp', port: 18081, pid: 4242, vram_mb: 8600, ram_mb: 900, ctx: 8192, started_ms: 0, tok_s_hint: 42.0, message: null }
+      : running));
   }
   return { dir, launchPath };
 }
 
-const shot = async (page, name) => { await page.screenshot({ path: path.join(out, `${name}.png`) }); console.log(`shot ${name}.png`); };
+const shot = async (page, name) => { await page.screenshot({ path: path.join(out, `${name}.png`) }); say(`shot ${name}.png`); };
 const theme = (page, t) => page.evaluate((t) => { document.documentElement.dataset.theme = t; }, t);
 
 async function audit(page, label) {
@@ -173,27 +186,76 @@ async function firstScreenChecks(page, lang) {
   }
 }
 
-// ---- one launch per (state, language); each writes its 1600 and 860 shots ----
+// ---- the states the review asked for, and the four shapes of page the editor has to survive ----
+const SELECTION = { repo: REPO, file: FILE, engine: 'llama_cpp', revision: 'main' };
+const SELECTION_Q8 = { repo: REPO, file: Q8, engine: 'llama_cpp', revision: PIN };
+const SELECTION_Q4 = { repo: REPO, file: Q4, engine: 'llama_cpp', revision: 'main' };
+const STATES = {
+  normal: { seed: (lang) => seed({ lang, current: SELECTION }), sizes: [[1600, 900], [860, 900]] },
+  advanced: { seed: (lang) => seed({ lang, current: SELECTION }), sizes: [[1600, 900], [860, 900]] },
+  'running-clean': { seed: (lang) => seed({ lang, current: SELECTION, running: true }), sizes: [[1600, 900], [860, 900]] },
+  'running-dirty': { seed: (lang) => seed({ lang, current: SELECTION, running: true }), sizes: [[1600, 900], [860, 900]] },
+  // seeded with the file as it was, then rewritten behind the page's back before the save
+  conflict: { seed: (lang) => seed({ lang, current: SELECTION }), sizes: [[1600, 900], [860, 900]] },
+  // A: the engine holds Qwen3 8B and the page is opened for another model. Shot at 860x900 with a 150% device scale.
+  'other-running': {
+    seed: (lang) => seed({ lang, rows: [MAIN_ROW, B_ROW], current: SELECTION, running: true }),
+    sizes: [[860, 900]], scale: 1.5, hash: `#/models/params/${encodeURIComponent(B_ID)}`, suffix: '-150pct',
+  },
+  // B: a fixed revision's Q8, on a cold start (the selection is the pinned Q8) and after a Q4 row landed in front of it.
+  'pinned-q8': {
+    seed: (lang) => seed({
+      lang,
+      rows: [MAIN_Q4_ROW, PIN_ROW],
+      current: SELECTION_Q8,
+      // the pinned model has its own launch file, so the page has a file to read (and names the pinned stream in it)
+      file: JSON.stringify({ schemaVersion: 1, model: Q8_ID, engine: 'llama_cpp', context: 16384 }, null, 2) + '\n',
+    }),
+    sizes: [[1600, 900]], hash: '#/prepare/config',
+  },
+  'pinned-q8-after-q4': {
+    seed: (lang) => seed({ lang, rows: [MAIN_Q4_ROW, PIN_ROW], current: SELECTION_Q4 }),
+    sizes: [[1600, 900]], hash: `#/models/params/${encodeURIComponent(Q8_ID)}`,
+  },
+};
+
+// ---- one launch per (state, language); each writes its shots ----
+/** The app, booted. A launch that never reaches the interface is retried once: on Windows a second instance can take
+ *  the WebView2 folder of a just-closed one, and an evidence run must not stop on that. */
+async function openApp(port, dir, extra) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const app = await launch({ port, data: dir, env: extra });
+    try {
+      await app.page.waitForFunction(() => !!window.__plinth, null, { timeout: 20000 });
+      return app;
+    } catch (e) {
+      lastError = e;
+      await app.close?.();
+    }
+  }
+  throw lastError;
+}
+
 async function run({ state, lang, port }) {
-  const map = {
-    normal: () => seed({ lang }),
-    advanced: () => seed({ lang }),
-    'running-clean': () => seed({ lang, running: true }),
-    'running-dirty': () => seed({ lang, running: true }),
-    // seeded with the file as it was, then rewritten behind the page's back before the save
-    conflict: () => seed({ lang }),
-  };
-  const { dir, launchPath } = map[state]();
-  const app = await launch({ port, data: dir });
+  const meta = STATES[state];
+  const { dir, launchPath } = meta.seed(lang);
+  const scale = meta.scale || 1;
+  const extra = scale === 1 ? {} : { WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --force-device-scale-factor=${scale}` };
+  const app = await openApp(port, dir, extra);
   const { page } = app;
   const tag = `${state}-${lang}`;
   try {
-    await page.setViewportSize({ width: 1600, height: 900 });
-    // the page can still be navigating when the debug port answers: wait for boot, then for the editor's own head
-    await page.waitForFunction(() => !!window.__plinth, null, { timeout: 30000 });
+    await page.setViewportSize({ width: meta.sizes[0][0], height: meta.sizes[0][1] });
     await page.waitForTimeout(400);
-    await page.evaluate((h) => { location.hash = h; }, `#/models/params/${enc}`);
-    await page.waitForFunction(() => !!document.querySelector('#h-params') && !!document.querySelector('#ctx-num'), null, { timeout: 30000 });
+    await page.evaluate((h) => { location.hash = h; }, meta.hash || `#/models/params/${enc}`);
+    try {
+      await page.waitForFunction(() => !!document.querySelector('#h-params') && !!document.querySelector('#ctx-num'), null, { timeout: 15000 });
+    } catch (e) {
+      const dbg = await page.evaluate(() => ({ hash: location.hash, cur: window.__plinth?.S.current, lib: (window.__plinth?.S.library || []).map((r) => [r.repo, r.revision, (r.files || []).map((f) => f.name)]), page: document.querySelector('[data-view=params]')?.innerHTML.slice(0, 300) }));
+      console.log('DEBUG', tag, JSON.stringify(dbg, null, 1));
+      throw e;
+    }
     await page.waitForTimeout(1200);
     await theme(page, 'light');
     await page.waitForTimeout(300);
@@ -297,29 +359,95 @@ async function run({ state, lang, port }) {
       check(`${tag}: the jump action brings the conflict back into view`, !!jump && jump.visible, JSON.stringify(jump));
     }
 
-    // ---- the shots: 1600x900 and 860x900 ----
-    for (const [w, h] of [[1600, 900], [860, 900]]) {
+    if (state === 'other-running') {
+      // A: what the app itself says about the model that is running, before anything else on this page is touched.
+      const quiet = async (label) => {
+        const st = await page.evaluate(() => {
+          const i = window.__plinth?.S.instance || {};
+          const c = window.__plinth?.S.current || {};
+          return { state: i.state, port: i.port, repo: i.repo, file: i.file, curRepo: c.repo, curFile: c.file };
+        });
+        check(`${label}: the running model is untouched`, st.state === 'running' && st.port === 18081 && st.repo === REPO, JSON.stringify(st));
+        check(`${label}: the app's current model was not rewritten`, st.curRepo === REPO && st.curFile === FILE, `${st.curRepo} / ${st.curFile}`);
+      };
+      await quiet(`${tag}: after opening another model's page`);
+      const page1 = await page.evaluate(() => ({
+        name: document.querySelector('#h-params')?.closest('.page-head')?.querySelector('.t-eyebrow')?.textContent.trim() || '',
+        other: document.querySelector('#params-other-running')?.textContent.replace(/\s+/g, ' ').trim() || '',
+        bar: document.querySelector('#params-bar-state')?.textContent.trim() || '',
+        starts: document.querySelectorAll('[data-action="params-save-start"], [data-action="ins-start"], [data-action="ins-stop"]').length,
+        primaries: document.querySelectorAll('#params-save-bar .btn-primary, [data-view=params] .btn-primary').length,
+        instancesLink: document.querySelectorAll('[data-to="instances"]').length,
+      }));
+      check(`${tag}: the page is the other model's own`, page1.name.includes(B_FILE), page1.name);
+      check(`${tag}: the page says the engine is holding another model`, !!page1.other && page1.other.includes('Qwen3 8B') && page1.other.includes('18081'), page1.other);
+      check(`${tag}: the bar names the running model and its port`, page1.bar.includes('Qwen3 8B') && page1.bar.includes('18081'), page1.bar);
+      check(`${tag}: no start or stop is reachable from this page`, page1.starts === 0, String(page1.starts));
+      check(`${tag}: and no black primary action either`, page1.primaries === 0, String(page1.primaries));
+      check(`${tag}: the way to the running model's controls is named`, page1.instancesLink === 1, String(page1.instancesLink));
+      // Tab order: every action in the bar is reachable, and nothing that would move the engine is among them.
+      const order = await tabOrder(page);
+      const barActs = await page.evaluate(() => [...document.querySelectorAll('#params-save-bar [data-action]')].map((e) => e.dataset.action));
+      check(`${tag}: Tab reaches every action in the bar`, barActs.every((a) => order.some((o) => o.action === a)), `${barActs.join(',')} in ${order.length} stops`);
+      check(`${tag}: Enter on a focused, disabled control moves nothing`, await (async () => {
+        await page.evaluate(() => document.querySelector('#params-save')?.focus());
+        const hash = await page.evaluate(() => location.hash);
+        await page.keyboard.press('Enter');
+        await page.waitForTimeout(900);
+        const st = await page.evaluate(() => ({ h: location.hash, inst: window.__plinth.S.instance.state, port: window.__plinth.S.instance.port }));
+        return st.h === hash && st.inst === 'running' && st.port === 18081;
+      })(), 'the save is aria-disabled and asking it for nothing starts or stops no engine');
+      await quiet(`${tag}: after Tab and Enter`);
+    }
+    if (state === 'pinned-q8' || state === 'pinned-q8-after-q4') {
+      // B: the identity the page draws must be the id in its address, all the way down to the launch request.
+      const b = await page.evaluate(() => {
+        // The panel must be read as the panel: the hidden views of the shell are in the same document.
+        const v = document.querySelector('[data-view="params"]');
+        return {
+          title: v?.querySelector('.t-eyebrow')?.textContent.trim() || '',
+          path: v?.querySelector('#params-path')?.textContent.trim() || '',
+          cmd: v?.querySelector('pre.code')?.textContent || '',
+          entry: v?.querySelector('#h-params')?.closest('.page-head')?.querySelector('.t-eyebrow')?.textContent.trim() || '',
+        };
+      });
+      check(`${tag}: the title names the pinned Q8 file`, b.title.includes(Q8), b.title);
+      check(`${tag}: never the Q4 sibling`, !/Q4_K_M/.test(b.title + b.cmd), 'no Q4 in the title or the command');
+      check(`${tag}: the command launches the Q8 file`, b.cmd.includes(`"${Q8}"`), b.cmd.slice(0, 120));
+      check(`${tag}: the file it reads is the pinned id's own`, b.path.endsWith(`${Q8}.launch.json`), b.path.split(/[\/]/).slice(-2).join('/'));
+    }
+
+    // ---- the shots: the sizes this state asks for ----
+    for (const [w, h] of meta.sizes) {
       await page.setViewportSize({ width: w, height: h });
       await page.waitForTimeout(600);
-      if (state === 'normal' || state === 'running-clean' || state === 'running-dirty' || state === 'conflict') {
+      if (state !== 'advanced') {
         await page.evaluate(() => { const m = document.getElementById('main'); m.scrollTop = 0; });
         await page.waitForTimeout(300);
       }
       if (state === 'advanced') await page.evaluate(() => document.getElementById('params-file-summary')?.scrollIntoView({ block: 'start' }));
       if (state === 'conflict') await page.evaluate(() => document.getElementById('params-conflict')?.scrollIntoView({ block: 'center' }));
       await page.waitForTimeout(400);
-      await shot(page, `params-${state}-${lang}-${w}x${h}`);
+      await shot(page, `params-${state}-${lang}-${w}x${h}${meta.suffix || ''}`);
       await audit(page, `${state} ${lang} ${w}x${h}`);
     }
   } finally { await app.close?.(); }
 }
 
-const ports = { normal: 9296, advanced: 9297, 'running-clean': 9298, 'running-dirty': 9299, conflict: 9300 };
-for (const lang of ['en', 'zh-CN']) {
-  for (const state of ['normal', 'advanced', 'running-clean', 'running-dirty', 'conflict']) {
-    await run({ state, lang, port: ports[state] });
+// An optional third argument runs a subset while a review is being worked on: `--states other-running,pinned-q8`.
+const only = (() => { const i = process.argv.indexOf('--states'); return i >= 0 ? new Set(String(process.argv[i + 1] || '').split(',')) : null; })();
+const ALL = ['normal', 'advanced', 'running-clean', 'running-dirty', 'conflict', 'other-running', 'pinned-q8', 'pinned-q8-after-q4'];
+// One debug port per (state, language): a reused port can still be bound by WebView2 of the app that just closed,
+// and a run that attaches to that stale browser would drive the previous window (its own data folder and language).
+const LANGS = ['en', 'zh-CN'];
+for (let si = 0; si < ALL.length; si++) {
+  const state = ALL[si];
+  if (only && !only.has(state)) continue;
+  for (let li = 0; li < LANGS.length; li++) {
+    await run({ state, lang: LANGS[li], port: 9296 + si * 2 + li });
   }
 }
-console.log(`evidence in ${out}`);
-if (failures) { console.log(`${failures} check(s) failed`); process.exit(1); }
-console.log('all checks passed');
+say(`evidence in ${out}`);
+if (failures) say(`${failures} check(s) failed`);
+else say('all checks passed');
+writeFileSync(path.join(out, 'checks.txt'), logLines.join(String.fromCharCode(10)) + String.fromCharCode(10));

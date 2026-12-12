@@ -300,7 +300,7 @@ pub fn library_import_folder(m: M<'_>, req: ImportReq) -> R<Value> {
         let lf: Vec<LibFile> = files.iter().map(|f| LibFile { id: format!("{repo_for_id}/main/{}", f.0), name: f.0.clone(), size_gb: f.1 as f64 / 1e9, hash_state: "unchecked", kind: mock_file_kind(&f.0) }).collect();
         // The row's size is its model files only: a projector or a draft layer is attached, not part of the model (issue #163).
         let size_gb: f64 = lf.iter().filter(|f| f.kind == "model").map(|f| f.size_gb).sum();
-        g.library.push(LibEntry { id, repo: guess.clone().unwrap_or_else(|| format!("local/{name}")), name, source: "import", path: req.path.clone(), files: lf, size_gb, added_ms: now_ms() });
+        g.library.push(LibEntry { id, repo: guess.clone().unwrap_or_else(|| format!("local/{name}")), name, revision: String::new(), source: "import", path: req.path.clone(), files: lf, size_gb, added_ms: now_ms() });
     }
     Ok(json!({
         "path": req.path, "added": req.confirm, "total_gb": total, "same_volume": same_volume, "guess_repo": guess,
