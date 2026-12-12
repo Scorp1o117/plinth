@@ -2175,3 +2175,9 @@ pre,
     display: none;
   }
 }
+
+@media (max-width: 400px) {
+  .icon-pill-btn--github {
+    display: none;
+  }
+}

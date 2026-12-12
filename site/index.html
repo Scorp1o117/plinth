@@ -243,7 +243,7 @@
               <span class="pill-badge pill-badge--sand" data-i18n="workflow.s3.badge">下载</span>
             </div>
             <h3 class="card-title" data-i18n="workflow.s3.title">校验并断点续传</h3>
-            <p class="card-body" data-i18n="workflow.s3.body">模型下载边下边算 SHA-256，损坏文件会隔离；引擎按需下载并按可用校验值核对，重复权重硬链接去重。</p>
+            <p class="card-body" data-i18n="workflow.s3.body">模型下载边下边算 SHA-256，损坏文件会隔离；引擎按需下载、安装前核对完整性，重复权重硬链接去重。</p>
           </article>
 
           <article class="pebble-card">
@@ -311,7 +311,7 @@
               <span class="pill-badge pill-badge--sand" data-i18n="benefits.b4.badge">下载管理</span>
             </div>
             <h3 class="card-title" data-i18n="benefits.b4.title">续传、校验和去重</h3>
-            <p class="card-body" data-i18n="benefits.b4.body">模型下载可续传并计算 SHA-256；引擎按可用校验值核对。损坏文件会被隔离，相同权重只占一份磁盘。</p>
+            <p class="card-body" data-i18n="benefits.b4.body">模型下载可续传并计算 SHA-256；下载的引擎安装前也会核对完整性。损坏文件会被隔离，相同权重只占一份磁盘。</p>
           </article>
 
           <article class="pebble-card">
@@ -490,7 +490,7 @@
               <small data-i18n="details.engines.kicker">llama.cpp / Strata / PolyStrata / Basalt</small>
             </summary>
             <div class="details-body">
-              <p data-i18n="details.engines.p1">引擎不随安装包分发，会在需要时下载并按可用校验值核对。三套专用引擎只在一张 RTX 5070 Ti 16 GB 上真实运行过 Qwen4-35B-A3B；AMD、Intel 和 CUDA 12 包只经过下载、校验和解压，没有在对应显卡上实测。</p>
+              <p data-i18n="details.engines.p1">引擎不随安装包分发，会在需要时下载。Plinth 用内置固定值或 GitHub 官方接口核对完整性；没有可信来源能担保的文件不会被安装。三套专用引擎只在一张 RTX 5070 Ti 16 GB 上真实运行过 Qwen4-35B-A3B；AMD、Intel 和 CUDA 12 包只经过下载、校验和解压，没有在对应显卡上实测。</p>
               <p data-i18n="details.engines.p2">其他模型和硬件可以尝试，但属于尽力支持：启动前会提示验证范围，失败时展示引擎自己的报错。Basalt 首次转换约需 37 GB 额外磁盘，Strata 一次转换约 25 GB、约 60 分钟，都需要你确认后才开始。</p>
             </div>
           </details>
