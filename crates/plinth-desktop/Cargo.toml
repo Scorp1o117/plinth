@@ -39,6 +39,11 @@ reqwest = { workspace = true }
 rustls = { workspace = true }
 futures-util = { workspace = true }
 
+# `getuid` for the single-instance lock in the session's runtime folder (src/single_instance.rs). Nothing else here uses
+# libc, and nothing on Windows does.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 winreg = { workspace = true }
 windows-sys = { workspace = true, features = ["Win32_Security_Credentials", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Globalization", "Win32_System_DataExchange", "Win32_Graphics_Gdi"] }
