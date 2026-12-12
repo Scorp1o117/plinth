@@ -105,6 +105,10 @@ pub(crate) async fn handle(me: &Arc<Inner>, method: &str, sub: &str, query: &str
         ("GET", "/params/catalog") => {
             let engine = query_value(query, "engine");
             let native = query_value(query, "native").is_some_and(|v| v == "true" || v == "1");
+            // `model=<library id>` adds what can be read about that model's launch (the build that would start it and the
+            // model's own metadata), so the conversation cache precision is described from the actual build and file. It
+            // runs no program of the engine and touches no card; a model that cannot be read gets the engine's own list.
+            let model = query_value(query, "model").map(String::from);
             Ok((200, match engine {
                 None => crate::params::catalog_all(),
                 Some(e) => {
@@ -112,7 +116,20 @@ pub(crate) async fn handle(me: &Arc<Inner>, method: &str, sub: &str, query: &str
                         Ok(id) => id,
                         Err(e) => return Some(Err(ManageError::new(400, Code::InvalidEngine, e))),
                     };
-                    json!({ "schemaVersion": crate::launchfile::SCHEMA_VERSION, "engine": id, "native": native, "owned_flags": crate::types::extra_args::owned_flags(id), "params": crate::params::catalog(id, native) })
+                    let lib = me.library.clone();
+                    let facts = tokio::task::spawn_blocking(move || match model {
+                        None => crate::kvsupport::Facts::default(),
+                        Some(m) => match crate::modelmeta::resolve_launch(&lib, &m, None, false) {
+                            Ok(launch) => match crate::types::ModelFiles::open(&launch.model_path) {
+                                Ok(files) => crate::params::facts_for(id, &lib, Some(&files)),
+                                Err(_) => crate::kvsupport::Facts::default(),
+                            },
+                            Err(_) => crate::kvsupport::Facts::default(),
+                        },
+                    })
+                    .await
+                    .unwrap_or_default();
+                    json!({ "schemaVersion": crate::launchfile::SCHEMA_VERSION, "engine": id, "native": native, "owned_flags": crate::types::extra_args::owned_flags(id), "params": crate::params::catalog_with(id, native, &facts) })
                 }
             }))
         }

@@ -7,6 +7,7 @@ import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
 import { S, cardOf, card, loadLibrary } from '../store.js';
 import { H, ask, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, settingsOf, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
+import { kvOptions as kvOptionsOf, basaltPreview, notesHtml } from '../kv.js';
 import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
 
@@ -34,11 +35,14 @@ const TUNING_OF = {
   llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true, projector_on_cpu: true, drafting: true, devices: true },
   strata: { kv: true, vram_reserve_mib: true, ram_keep_gib: true, pool_workers: true, prefill: true, conversation_cache_mib: true, devices: true },
   polystrata: { kv: true, threads: true, vram_reserve_mib: true, conversation_cache_mib: true, drafting: true, devices: true },
-  basalt: { devices: true },
+  // Basalt reads the conversation cache precision from the model entry's `kv` key of the config Plinth generates (issue #279).
+  basalt: { kv: true, devices: true },
 };
 
-const KV_OPTIONS = { polystrata: ['f16', 'q8_0', 'q4_0', 'nvfp4'] };
-const kvOptions = (engine) => KV_OPTIONS[engine] || ['f16', 'q8_0', 'q4_0'];
+// The choices of the conversation cache precision come from the catalog (`GET /params/catalog`, the one judge the plans
+// and the launch use as well) through the mapping both screens share (js/kv.js); `kvOptionsOf` falls back to the adapter
+// list of 0.1.9 when an older management API answers no catalog.
+const kvOptions = (engine) => kvOptionsOf(T.catalog, engine);
 const cardsOf = () => (S.hw?.gpus || []).map((g, i) => ({ ...g, n: Number.isInteger(g.engine_index) ? g.engine_index : i })).filter((g) => Number.isInteger(g.engine_index)).sort((a, b) => a.n - b.n);
 const chosenOf = (v) => (Array.isArray(v) ? v : []);
 const deviceMode = (v) => (Array.isArray(v) ? 'chosen' : v === 'cpu' ? 'cpu' : '');
@@ -164,6 +168,8 @@ function fromFile(file) {
   v.extra_args = [...(file.extra_args || [])];
   // fields this editor does not draw are carried through a save untouched, never silently dropped
   Object.assign(T.keep, { draft_model: file.draft_model, ple_gguf: file.ple_gguf, mtp: file.mtp });
+  // the file's own tuning, for the fields this engine's catalog does not offer: they are written back exactly as they were
+  T.keep.tuning = { ...tu };
   T.preset = file.preset || 'balanced';
   return v;
 }
@@ -211,7 +217,7 @@ function toFile() {
 
 function tuningOf(v) {
   const sup = tuningSupport(), tu = {};
-  if (sup.kv && v.kv) tu.cache_type = v.kv;
+  if ((sup.kv || catOk('tuning.cache_type')) && v.kv) tu.cache_type = v.kv;
   if (sup.fa && v.fa) tu.flash_attn = v.fa === 'on';
   if (sup.projector_on_cpu && v.projector_on_cpu) tu.projector_on_cpu = v.projector_on_cpu === 'on';
   const nums = { batch: 'batch', threads: 'threads', parallel: 'parallel', vram_reserve_mib: 'vram_reserve_mib', ram_keep_gib: 'ram_keep_gib', pool_workers: 'pool_workers', prefill: 'prefill', conversation_cache_mib: 'conversation_cache_mib' };
@@ -227,6 +233,17 @@ function tuningOf(v) {
   if (sup.devices) {
     if (Array.isArray(v.devices) && v.devices.length) tu.devices = [...v.devices];
     else if (v.devices === 'cpu') tu.devices = 'cpu';
+  }
+  // A tuning field this engine's catalog does not offer (or an older API's catalog does not name) is written back exactly
+  // as the file had it: a save never drops a value the person cannot see. A control the person moved is theirs: an empty
+  // choice on it is the default they asked for, never the old value coming back.
+  for (const [k, val] of Object.entries(T.keep.tuning || {})) {
+    if (k in tu) continue;
+    const p = specOf(`tuning.${k}`);
+    if (p && p.supported) continue;
+    const ui = UI_KEY[`tuning.${k}`];
+    if (ui && T.touched.has(ui)) continue;
+    tu[k] = val;
   }
   return tu;
 }
@@ -281,7 +298,7 @@ async function loadCatalog() {
   T.owned = [];
   const model = T.id;
   try {
-    const r = await ask('GET', '/params/catalog', null, `engine=${encodeURIComponent(T.engine)}&native=${nativeStrata() ? 'true' : 'false'}`);
+    const r = await ask('GET', '/params/catalog', null, `engine=${encodeURIComponent(T.engine)}&native=${nativeStrata() ? 'true' : 'false'}&model=${encodeURIComponent(T.id)}`);
     if (model !== T.id) return;
     T.owned = r?.owned_flags || [];
     T.catalog = r?.params || [];
@@ -417,7 +434,10 @@ function param(key, label, why, control, term, forId, extra = '') {
   // exist is noise on a first screen full of real ones.
   const whyText = unsupported ? catWhy(key) : why || specWhy(key, '');
   const unit = unitOf(key);
-  return `<div class="param" data-pkey="${esc(key)}" ${extra}><div class="lbl"><label for="${forId || `p-${key}`}">${label}${unit ? ` <span class="t-meta">${esc(unit)}</span>` : ''}</label>${term ? hint(term, t('common.what_is_this')) : ''}</div>${control}<p class="why"${unsupported ? ` id="why-${esc(key)}" role="note"` : ''}>${esc(whyText)}</p></div>`;
+  // What the backend has to say beside this control (the conversation cache precision has it): each reason as an i18n key,
+  // so both interface languages say the same thing, with the backend's own English sentence as the fallback.
+  const notes = notesHtml(p, t, esc);
+  return `<div class="param" data-pkey="${esc(key)}" ${extra}><div class="lbl"><label for="${forId || `p-${key}`}">${label}${unit ? ` <span class="t-meta">${esc(unit)}</span>` : ''}</label>${term ? hint(term, t('common.what_is_this')) : ''}</div>${control}<p class="why"${unsupported ? ` id="why-${esc(key)}" role="note"` : ''}>${esc(whyText)}</p>${notes}</div>`;
 }
 function disabledFor(key, d) {
   return catOk(key) ? d : `${d} disabled`;
@@ -471,7 +491,17 @@ function controlFor(p, v, c, d) {
   }
   if (key === 'alias') return param(key, label, why, `<input class="input" id="p-alias" value="${esc(v.alias || '')}" maxlength="128" placeholder="${ta('params.alias_placeholder')}" data-p="alias" autocomplete="off" ${dis}>`);
   if (key === 'embedding') return param(key, label, why, `<select class="input" id="p-embedding" data-p="embedding" ${dis}><option value=""${!v.embedding ? ' selected' : ''}>${t('tuning.off')}</option><option value="on"${v.embedding ? ' selected' : ''}>${t('tuning.on')}</option></select>`);
-  if (key === 'tuning.cache_type') return param(key, label, why, `<select class="input" id="p-kv" data-p="kv" ${dis}><option value=""${v.kv === '' ? ' selected' : ''}>${t('params.default')}</option>${kvOptions(T.engine).map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, 'kv');
+  // The conversation cache precision: the catalog's choices, and the value the file already holds when that is not one of
+  // them. A select whose options do not hold the current value would show Plinth's default while the launch kept the old
+  // word, so the file's own value is drawn as its own choice: the screen says what the start uses, and the person can
+  // switch back to the default in one move.
+  if (key === 'tuning.cache_type') {
+    const offered = kvOptions(T.engine);
+    const own = v.kv && !offered.includes(v.kv)
+      ? `<option value="${esc(v.kv)}" selected>${esc(v.kv)} (${esc(t('params.file_own_value'))})</option>`
+      : '';
+    return param(key, label, why, `<select class="input" id="p-kv" data-p="kv" ${dis}><option value=""${v.kv === '' ? ' selected' : ''}>${t('params.default')}</option>${own}${offered.map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, 'kv');
+  }
   if (key === 'tuning.flash_attn') return param(key, label, why, boolControl('fa', v.fa, dis, t('tuning.on'), t('tuning.off')));
   if (key === 'tuning.batch') return param(key, label, why, `<select class="input" id="p-batch" data-p="batch" ${dis}><option value=""${v.batch === '' ? ' selected' : ''}>${t('params.default')}</option>${['128', '256', '512', '1024', '2048'].map((n) => `<option value="${n}"${String(v.batch) === n ? ' selected' : ''}>${n}</option>`).join('')}</select>`);
   if (key === 'tuning.threads') return param(key, label, why, `<input class="input" id="p-threads" type="number" min="0" max="64" value="${esc(v.threads)}" placeholder="${ta('params.all_cores')}" data-p="threads" ${dis}>`);
@@ -512,6 +542,10 @@ const ctxCeiling = () => ctxMax(T.probe, T.vals?.ctx);
 export function argv() {
   const v = T.vals, llama = T.engine === 'llama_cpp', f = T.entry;
   const name = f?.name || T.file || T.id.split('/').pop() || '';
+  // Basalt is started with a generated config file, not an argument line (`serve --config`), so the preview shows the
+  // model entry Plinth writes — the word of the conversation cache precision in the engine's own spelling — and says that
+  // it is the requested value.
+  if (T.engine === 'basalt') return basaltPreview(v.kv, catOk('tuning.cache_type'));
   const a = llama ? ['llama-server.exe', '-m', `"${name}"`, '-c', v.ctx] : [`${T.engine}.exe`, '--model', `"${name}"`, '--max-context', v.ctx];
   if (llama) {
     if (v.devices === 'cpu') a.push('-ngl', '0');

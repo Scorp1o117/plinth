@@ -110,7 +110,7 @@ globalThis.window.__TAURI__ = {
 
 // load the real modules from a temp copy (relative imports intact)
 const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-tuning-'));
-for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'hub.js', 'visionstate.js', 'ctxlen.js', 'extraargs.js']) {
+for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'hub.js', 'visionstate.js', 'ctxlen.js', 'extraargs.js', 'kv.js']) {
   writeFileSync(path.join(dir, f), readFileSync(path.join(js, f), 'utf8'));
 }
 cpSync(path.join(js, 'screens'), path.join(dir, 'screens'), { recursive: true });

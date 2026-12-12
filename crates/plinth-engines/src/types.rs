@@ -542,9 +542,13 @@ impl CacheType {
     /// the card can take it (Qwen4 on an NVIDIA CUDA SM80+ GPU) and says so clearly at load. The other engines' argument lines
     /// have no such format, so a saved profile that asks for it is refused in the plan, with a sentence that names the format
     /// rather than a launch that fails later.
+    ///
+    /// Basalt is **not** decided here: its config's `models[0].kv` takes the engine's own words, and what a launch may
+    /// write is judged from the actual build, the actual pack and the actual launch by [`crate::kvsupport`], which never
+    /// refuses a precision for lack of evidence. `nvfp4` is offered for Basalt (issue #279).
     pub fn check_for(self, engine: EngineId) -> std::result::Result<(), String> {
         match (self, engine) {
-            (CacheType::Nvfp4, EngineId::Polystrata) => Ok(()),
+            (CacheType::Nvfp4, EngineId::Polystrata) | (CacheType::Nvfp4, EngineId::Basalt) => Ok(()),
             (CacheType::Nvfp4, _) => Err(format!(
                 "{} has no nvfp4 conversation memory: `nvfp4` is PolyStrata's own cache format (its `--kv nvfp4`, Qwen4 on an NVIDIA CUDA SM80+ GPU, which the engine checks itself). Choose f16, q8_0 or q4_0 for {}.",
                 engine.label(),
@@ -715,8 +719,9 @@ impl FromStr for Drafting {
 /// Which fields an engine takes is [`Tuning::supported`]; a field the engine has no option for is ignored with a plan warning.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tuning {
-    /// Precision of the conversation memory (llama.cpp `--cache-type-k/v`, Strata and PolyStrata `--kv`). PolyStrata's own `nvfp4`
-    /// is offered for PolyStrata only: [`CacheType::check_for`] refuses it for the other engines in the plan.
+    /// Precision of the conversation memory (llama.cpp `--cache-type-k/v`, Strata, PolyStrata and Basalt `--kv`).
+    /// PolyStrata's own `nvfp4` is offered for PolyStrata; Basalt offers `nvfp4` too (issue #279), judged by
+    /// [`crate::kvsupport`] from the build, the pack and the launch rather than from a version or a model name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_type: Option<CacheType>,
     /// Flash Attention on or off (llama.cpp `-fa`). Unset leaves it to llama.cpp (auto).
@@ -848,14 +853,17 @@ impl Tuning {
     /// The fields an engine has an option for. `strata_native` is the Strata route of a `.strata` pack, whose engine program
     /// (`strata-q4-lite`) takes `--kv` and `--vram-reserve` and ignores the rest of what the GGUF route takes: its own serve
     /// path lists `--threads`, `--conversation-cache-mib` and `--ple-io` as ignored (`strata_control/qwen4_family.py`). Basalt
-    /// picks all of these itself; only the graphics cards are a choice there (its config's one card key).
+    /// picks all of these itself; the graphics cards and the conversation cache precision (the `kv` key of the config Plinth
+    /// generates, issue #279) are choices there.
     pub fn supported(engine: EngineId, strata_native: bool) -> &'static [&'static str] {
         match (engine, strata_native) {
             (EngineId::LlamaCpp, _) => &["cache_type", "flash_attn", "batch", "threads", "parallel", "projector_on_cpu", "drafting", "devices"],
             (EngineId::Strata, true) => &["cache_type", "vram_reserve_mib", "devices"],
             (EngineId::Strata, false) => &["cache_type", "vram_reserve_mib", "ram_keep_gib", "pool_workers", "prefill", "conversation_cache_mib", "devices"],
             (EngineId::Polystrata, _) => &["cache_type", "threads", "vram_reserve_mib", "conversation_cache_mib", "drafting", "devices"],
-            (EngineId::Basalt, _) => &["devices"],
+            // Basalt's generated config has a `kv` key of its own, so the precision is a choice there too (issue #279);
+            // what it may write is judged by `crate::kvsupport` from the build, the pack and the launch.
+            (EngineId::Basalt, _) => &["cache_type", "devices"],
         }
     }
 
