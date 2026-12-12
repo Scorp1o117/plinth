@@ -109,7 +109,7 @@ const readState = (page) => page.evaluate(() => {
     ctx: rect('#ctx-num'),
     preset: rect('#p-preset'),
     path: rect('#params-path'),
-    gotoInstances: [...document.querySelectorAll('[data-to="instances"]')].length,
+    gotoInstances: [...document.querySelectorAll('#params-save-bar [data-to="instances"]')].length,
     advancedJump: !!q('#params-advanced-jump'),
   };
 });
@@ -443,7 +443,7 @@ async function run({ state, lang, port }) {
         bar: document.querySelector('#params-bar-state')?.textContent.trim() || '',
         starts: document.querySelectorAll('[data-action="params-save-start"], [data-action="ins-start"], [data-action="ins-stop"]').length,
         primaries: document.querySelectorAll('#params-save-bar .btn-primary, [data-view=params] .btn-primary').length,
-        instancesLink: document.querySelectorAll('[data-to="instances"]').length,
+        instancesLink: document.querySelectorAll('#params-save-bar [data-to="instances"]').length,
       }));
       check(`${tag}: the page is the other model's own`, page1.name.includes(B_FILE), page1.name);
       check(`${tag}: the page says the engine is holding another model`, !!page1.other && page1.other.includes('Qwen3 8B') && page1.other.includes('18081'), page1.other);
