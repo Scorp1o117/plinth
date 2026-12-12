@@ -346,7 +346,7 @@ fn concurrent_writers_publish_the_latest_complete_record() {
             s.spawn(move || {
                 let values = Values::effective(&report(512 * i).spec, &[]).unwrap();
                 Snapshot {
-                    schema: 1,
+                    schema: 2,
                     scope: scope.clone(),
                     engine: LLAMA,
                     ready_ms: i.into(),
@@ -402,4 +402,142 @@ fn specialist_engines_take_only_adapter_fields_from_their_run_files() {
             (engine == EngineId::Strata).then_some(0)
         );
     }
+}
+#[test]
+fn cpu_experts_are_distinct_from_gpu_only() {
+    let mut r = report(2048);
+    r.spec.args[3] = "99".into();
+    let gpu = Values::effective(&r.spec, &[]).unwrap();
+    for args in [vec!["--cpu-moe"], vec!["--n-cpu-moe", "7"]] {
+        let mut s = r.spec.clone();
+        s.args.extend(args.into_iter().map(String::from));
+        let saved = Values::effective(&s, &[]).unwrap();
+        assert_ne!(saved, gpu);
+        let mut opts = LaunchOptions {
+            n_cpu_moe: Some(15),
+            ..Default::default()
+        };
+        saved.overlay(&mut opts);
+        assert_eq!(opts.gpu_layers, Some(99));
+        let all = s.args.last().unwrap() == "--cpu-moe";
+        assert_eq!(opts.cpu_moe_all, all);
+        assert_eq!(opts.n_cpu_moe, (!all).then_some(7));
+        gpu.overlay(&mut opts);
+        assert!(!opts.cpu_moe_all && opts.n_cpu_moe.is_none());
+    }
+}
+
+#[test]
+fn legacy_placement_cannot_pin_gpu_layers_or_erase_cpu_experts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, lib) = fixture(tmp.path());
+    let key = scope(&lib, ID, LLAMA).unwrap();
+    let mut values =
+        serde_json::to_value(Values::effective(&report(2048).spec, &[]).unwrap()).unwrap();
+    values.as_object_mut().unwrap().remove("cpu_experts");
+    values["gpu_layers"] = json!(99);
+    Snapshot {
+        schema: 1,
+        scope: key.clone(),
+        engine: LLAMA,
+        ready_ms: 1,
+        values: serde_json::from_value(values).unwrap(),
+    }
+    .save(&path(&app, &key))
+    .unwrap();
+    let mut opts = LaunchOptions {
+        n_cpu_moe: Some(8),
+        ..Default::default()
+    };
+    snapshot::read(&path(&app, &key), &key, LLAMA)
+        .unwrap()
+        .values
+        .overlay(&mut opts);
+    assert_eq!(
+        (opts.context, opts.gpu_layers, opts.n_cpu_moe),
+        (Some(2048), None, Some(8))
+    );
+}
+
+#[test]
+fn launch_file_overrides_wrong_engine_default_and_external_changes_are_preserved() {
+    use plinth_engines::launchfile::{LaunchFile, LaunchFiles};
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, lib) = fixture(tmp.path());
+    let store = ModelStore::new(&lib);
+    let mut other = LaunchProfile::new("other");
+    other.engine = EngineId::Strata;
+    store.save_profile(ID, other).unwrap();
+    store.set_default_profile(ID, Some("other")).unwrap();
+    record(&app, &lib, ID, &report(2048), &LaunchOptions::default());
+    let key = scope(&lib, ID, LLAMA).unwrap();
+    assert!(preview(&app, &lib, ID, LLAMA, &key)
+        .unwrap()
+        .profile
+        .is_none());
+    let files = LaunchFiles::new(tmp.path().join("params"));
+    let mut file = LaunchFile::new(ID, LLAMA);
+    file.context = Some(4096);
+    files.write(ID, &file, None, false).unwrap();
+    let p = preview(&app, &lib, ID, LLAMA, &key).unwrap();
+    assert_eq!(p.current.context, Some(4096));
+    stage(&app, &lib);
+    let target = files.path_for(ID).unwrap();
+    let edited = serde_json::to_string_pretty(&file).unwrap() + "  ";
+    fs::write(&target, &edited).unwrap();
+    let mut opts = LaunchOptions {
+        context: file.context,
+        ..Default::default()
+    };
+    assert!(apply_once(
+        &app,
+        &lib,
+        ID,
+        LLAMA,
+        p.preset,
+        p.profile.as_deref(),
+        &mut opts
+    )
+    .is_err());
+    assert_eq!(fs::read_to_string(target).unwrap(), edited);
+}
+
+#[test]
+fn imported_native_pack_can_be_previewed_and_noop_does_not_block_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, lib) = fixture(tmp.path());
+    let id = "local/pack/imported/main.strata";
+    let target = lib.root().join("models").join(id);
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(target, b"fixture").unwrap();
+    let engine = EngineId::Strata;
+    let mut run = report(2048);
+    run.spec.engine = engine;
+    run.status.engine = engine;
+    run.spec.files = vec![SpecFile {
+        name: "strata-run.json".into(),
+        contents: json!({"args":["--max-ctx","2048"]}).to_string(),
+    }];
+    record(&app, &lib, id, &run, &LaunchOptions::default());
+    let key = scope(&lib, id, engine).unwrap();
+    let p = preview(&app, &lib, id, engine, &key).unwrap();
+    request(
+        &app,
+        &lib,
+        Request {
+            model: id.into(),
+            engine,
+            ..req(Action::Apply, Some(p.token))
+        },
+    )
+    .unwrap();
+    let edited = json!({"presets":{"local/pack":{"main.strata":{"ctx":2048}}}});
+    fs::write(&app.ui_path, edited.to_string()).unwrap();
+    *app.ui.lock().unwrap() = edited;
+    let mut opts = LaunchOptions {
+        context: Some(2048),
+        ..Default::default()
+    };
+    apply_once(&app, &lib, id, engine, PresetId::Balanced, None, &mut opts).unwrap();
+    assert!(app.pending_restore.lock().unwrap().is_empty());
 }

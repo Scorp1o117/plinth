@@ -13,11 +13,21 @@ use std::{
     path::Path,
 };
 
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Experts {
+    None,
+    All,
+    First(u32),
+}
+
 #[derive(Default, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Values {
     pub context: Option<u32>,
     gpu_layers: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu_experts: Option<Experts>,
     batch: Option<u32>,
     threads: Option<u32>,
     parallel: Option<u32>,
@@ -32,6 +42,13 @@ impl Values {
         Self {
             context: o.context,
             gpu_layers: o.gpu_layers,
+            cpu_experts: if o.cpu_moe_all {
+                Some(Experts::All)
+            } else {
+                o.n_cpu_moe
+                    .map(Experts::First)
+                    .or_else(|| o.gpu_layers.map(|_| Experts::None))
+            },
             batch: t.batch,
             threads: t.threads,
             parallel: t.parallel,
@@ -95,6 +112,15 @@ impl Values {
             v.parallel = number("-np");
             v.threads = number("-t");
             v.gpu_layers = number("-ngl");
+            if v.gpu_layers.is_some() {
+                let count = |flag| args.iter().filter(|a| *a == flag).count();
+                v.cpu_experts = Some(match (count("--cpu-moe"), count("--n-cpu-moe")) {
+                    (0, 0) => Experts::None,
+                    (1, 0) => Experts::All,
+                    (0, 1) => Experts::First(number("--n-cpu-moe")?),
+                    _ => return None,
+                });
+            }
             v.flash_attn = match word("-fa") {
                 Some("on") => Some(true),
                 Some("off") => Some(false),
@@ -115,7 +141,14 @@ impl Values {
 
     pub fn overlay(&self, o: &mut LaunchOptions) {
         o.context = self.context.or(o.context);
-        o.gpu_layers = self.gpu_layers.or(o.gpu_layers);
+        if let Some(placement) = &self.cpu_experts {
+            o.gpu_layers = self.gpu_layers;
+            o.cpu_moe_all = matches!(placement, Experts::All);
+            o.n_cpu_moe = match placement {
+                Experts::First(n) => Some(*n),
+                _ => None,
+            };
+        }
         let t = &mut o.tuning;
         t.batch = self.batch.or(t.batch);
         t.threads = self.threads.or(t.threads);
@@ -133,6 +166,7 @@ impl Values {
         p.engine = engine;
         p.context = self.context;
         p.gpu_layers = self.gpu_layers;
+        p.n_cpu_moe = o.n_cpu_moe;
         p.tuning = o.tuning;
         self.context.is_some()
             && (self.gpu_layers.is_none() || engine == EngineId::LlamaCpp)
@@ -171,14 +205,25 @@ pub(super) fn read(path: &Path, scope: &str, engine: EngineId) -> io::Result<Sna
     if bytes.len() > 4096 {
         return Err(invalid());
     }
-    let Envelope { record, checksum } = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-    if record.schema != 1
+    let Envelope {
+        mut record,
+        checksum,
+    } = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if !matches!(record.schema, 1 | 2)
+        || (record.schema == 1 && record.values.cpu_experts.is_some())
+        || (record.schema == 2
+            && record.values.cpu_experts.is_some() != record.values.gpu_layers.is_some())
         || record.scope != scope
         || record.engine != engine
         || !record.values.valid(engine)
         || digest(&record) != checksum
     {
         return Err(invalid());
+    }
+    // v1 did not distinguish GPU-only launches from RAM experts. Verify the
+    // original checksum first, then drop the ambiguous override.
+    if record.schema == 1 {
+        record.values.gpu_layers = None;
     }
     Ok(record)
 }

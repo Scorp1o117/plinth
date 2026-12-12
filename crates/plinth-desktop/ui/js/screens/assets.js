@@ -1,5 +1,6 @@
 // Downloaded models: what is on disk, where, whether its fingerprint is checked, and how much space is left.
 import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock, redrawKeepFocus, later, confirmDialog, ENGINE_NAME } from '../util.js';
+import { openLastGood, targetEngineFor } from '../lastgood.js';
 import { S, setCurrent, card, instanceBusy, isRunningSelection, serverLibraryRow } from '../store.js';
 import { api } from '../api.js';
 import { pick, searchFromLibrary } from './models.js';
@@ -9,7 +10,6 @@ import { libraryFamilyIcon } from '../modelfamily.js';
 import { libraryIdentity, quantOf } from '../modelidentity.js';
 import { t, th, ta, raw } from '../i18n.js';
 import { runActive } from '../downloadbadge.js';
-import { openLastGood } from '../lastgood.js';
 
 const el = () => $('[data-view=assets]');
 
@@ -90,8 +90,7 @@ function selectedRow() {
  *  tag (issue #84). A folder named only after its quantization is not a model name. The row selects the object on the
  *  left and carries the one primary action at its end; the right-hand panel holds the full context. */
 function targetEngine(l, file) {
-  const current = S.current?.repo === l.repo && S.current.file === file ? S.current.engine : null;
-  return l.engine || current || (S.current?.repo === l.repo ? S.current.engine : null) || 'llama_cpp';
+  return targetEngineFor(l, file, S.current);
 }
 
 function useButton(l, primary = false) {

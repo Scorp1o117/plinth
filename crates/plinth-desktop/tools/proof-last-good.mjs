@@ -185,6 +185,22 @@ try {
   assert.equal((await inst()).ctx, 4096);
   assert.equal((await invoke('settings_get')).presets[repo][file].ctx, 4096);
   console.log('following start retained normal 4096');
+  const resident = await inst();
+  const good = snap();
+  await set(8192);
+  await stage();
+  const outside = JSON.parse(readFileSync(settingsFile, 'utf8'));
+  outside.presets[repo][file].ctx = 16384;
+  save(data, 'desktop-ui.json', outside);
+  await assert.rejects(invoke('instance_switch', { repo, file, engine: 'llama_cpp', preset: { ctx: 8192 } }));
+  const after = await inst();
+  assert.equal(after.state, 'running');
+  assert.equal(after.pid, resident.pid);
+  assert.equal(after.port, resident.port);
+  assert.equal((await fetch('http://127.0.0.1:' + after.port + '/health')).ok, true);
+  assert.equal(snap(), good);
+  assert.equal(JSON.parse(readFileSync(settingsFile, 'utf8')).presets[repo][file].ctx, 16384);
+  console.log('stale switch kept the original process healthy and preserved the external edit');
   await stop();
 } finally {
   try {

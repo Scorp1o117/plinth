@@ -5,22 +5,30 @@ import { t, ta, th, fmtDateTime } from './i18n.js';
 import { closeDlg, ENGINE_NAME, esc, ico, openDlg } from './util.js';
 
 const fields = {
-  context: 'tuning.context_length', gpu_layers: 'lastGood.layers', cache_type: 'tuning.chat_cache_precision',
+  context: 'tuning.context_length', gpu_layers: 'lastGood.layers', cpu_experts: 'lastGood.experts', cache_type: 'tuning.chat_cache_precision',
   flash_attn: 'lastGood.flash', batch: 'tuning.batch_size', threads: 'tuning.cpu_threads',
   parallel: 'tuning.requests_at_once', vram_reserve_mib: 'tuning.reserved_video_memory',
 };
-const label = (value) => value == null ? t('tuning.plinths_default')
+const label = (value, key) => key === 'cpu_experts' && value != null
+  ? value === 'all' ? t('lastGood.all') : value === 'none' ? t('tuning.off') : th('lastGood.first', { count: value.first })
+  : value == null ? t('tuning.plinths_default')
   : typeof value === 'boolean' ? t(value ? 'tuning.on' : 'tuning.off') : esc(String(value));
 
 export function comparison(p) {
   if (!p.saved) return '';
   const keys = Object.keys(fields);
   const absent = keys.filter((k) => p.saved[k] == null);
-  const changed = keys.filter((k) => p.saved[k] != null && p.saved[k] !== p.current[k]);
+  const changed = keys.filter((k) => p.saved[k] != null && (k === 'cpu_experts'
+    ? JSON.stringify(p.saved[k]) !== JSON.stringify(p.current[k]) : p.saved[k] !== p.current[k]));
   return `<p class="t-meta">${th('lastGood.ready', { time: fmtDateTime(p.ready_ms) })}</p>
     ${changed.length ? `<table><thead><tr class="t-meta"><th>${t('lastGood.field')}</th><th>${t('lastGood.current')}</th><th>${t('lastGood.saved')}</th></tr></thead>
-    <tbody>${changed.map((k) => `<tr><th scope="row" class="t-item">${t(fields[k])}</th><td class="mono">${label(p.current[k])}</td><td class="mono">${label(p.saved[k])}</td></tr>`).join('')}</tbody></table>` : ''}
+    <tbody>${changed.map((k) => `<tr><th scope="row" class="t-item">${t(fields[k])}</th><td class="mono">${label(p.current[k], k)}</td><td class="mono">${label(p.saved[k], k)}</td></tr>`).join('')}</tbody></table>` : ''}
     ${absent.length ? `<p class="t-meta">${th('lastGood.missing', { names: absent.map((k) => t(fields[k])).join(' · ') })}</p>` : ''}`;
+}
+
+export function targetEngineFor(row, file, current) {
+  const pack = file?.match(/\.(strata|basalt)$/i)?.[1].toLowerCase();
+  return pack || row.engine || (current?.repo === row.repo && current.engine) || 'llama_cpp';
 }
 
 export function openLastGood(row, files, preferred, current, root) {
@@ -29,7 +37,7 @@ export function openLastGood(row, files, preferred, current, root) {
   dlg.id = 'dlg-last-good';
   dlg.className = 'wide';
   dlg.setAttribute('aria-labelledby', 'last-good-title');
-  const initial = row.engine || (current?.repo === row.repo && current.engine) || 'llama_cpp';
+  const initial = targetEngineFor(row, preferred?.name || files[0].name, current);
   dlg.innerHTML = `<div class="in">
     <header class="dm-head"><div class="grow"><p class="t-meta mono">${esc(row.id)}</p><h2 class="t-section" id="last-good-title">${t('lastGood.title')}</h2></div>
     <button class="icon-btn" aria-label="${ta('common.close')}" data-dismiss>${ico('close')}</button></header>
@@ -74,6 +82,10 @@ export function openLastGood(row, files, preferred, current, root) {
       confirm.hidden = false;
     }
   }
-  file.onchange = engine.onchange = () => load();
+  engine.onchange = () => load();
+  file.onchange = () => {
+    engine.value = targetEngineFor(row, files[file.value]?.name, current);
+    return load();
+  };
   return load();
 }

@@ -5,8 +5,8 @@ mod snapshot;
 mod tests;
 
 use super::{
-    now_ms, preset_options, resolve_launch, ui, App, Code, EngLibrary, EngineId, InstanceState,
-    LaunchOptions, PresetId, UiErr, GO_PARAMS,
+    now_ms, preset_options, ui, App, Code, EngLibrary, EngineId, InstanceState, LaunchOptions,
+    PresetId, UiErr, GO_PARAMS,
 };
 use plinth_engines::host::RunReport;
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,7 @@ pub(super) fn record(
     };
     let target = path(app, &key);
     let snapshot = Snapshot {
-        schema: 1,
+        schema: 2,
         scope: key,
         engine,
         ready_ms: now_ms(),
@@ -103,38 +103,61 @@ fn preview(app: &App, lib: &EngLibrary, id: &str, engine: EngineId, key: &str) -
             "damaged"
         }
     })?;
-    let launch = resolve_launch(lib, id, None, false).map_err(|_| "unavailable")?;
-    let (preset, opts, profile) = if launch.profile.is_some() {
-        if launch.engine != engine {
-            return Err("unavailable");
-        }
-        (launch.preset, launch.options, launch.profile)
-    } else {
-        // Main's desktop fallback is keyed only by repo/file. Never write back to it.
-        // A disk edit invisible to the running desktop invalidates the preview.
-        let mut parts = id.splitn(4, '/');
-        let repo = format!(
-            "{}/{}",
-            parts.next().ok_or("unavailable")?,
-            parts.next().ok_or("unavailable")?
-        );
-        let file = parts.nth(1).ok_or("unavailable")?;
-        let disk: Value = match fs::read(&app.ui_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "changed")?,
-            Err(e) if e.kind() == ErrorKind::NotFound => Value::Null,
-            Err(_) => return Err("changed"),
-        };
-        let base = &disk["presets"][&repo][file];
-        if app.ui.lock().unwrap()["presets"][&repo][file] != *base {
-            return Err("changed");
-        }
-        let (preset, opts) = preset_options(base).map_err(|_| "unavailable")?;
-        (preset, opts, None)
+    use plinth_engines::launchfile::{LaunchFiles, DIR};
+    if EngineId::for_native_pack(std::path::Path::new(id)).is_some_and(|e| e != engine) {
+        return Err("unavailable");
+    }
+    let params = app.ui_path.with_file_name(DIR);
+    let files = LaunchFiles::new(&params);
+    let fingerprint = || {
+        files
+            .read(id)
+            .map(|entry| entry.map(|v| v.fingerprint))
+            .map_err(|_| "unavailable")
     };
+    let before = fingerprint()?;
+    let launch =
+        plinth_engines::modelmeta::resolve_launch_with_params(lib, id, None, false, Some(&params))
+            .map_err(|_| "unavailable")?;
+    if before != fingerprint()? {
+        return Err("changed");
+    }
+    // defaultProfileFor only selects a matching engine and never masks a launch file.
+    let (preset, opts, profile) =
+        if before.is_some() || (launch.profile.is_some() && launch.engine == engine) {
+            if launch.engine != engine {
+                return Err("unavailable");
+            }
+            (launch.preset, launch.options, launch.profile)
+        } else {
+            // Main's desktop fallback is keyed only by repo/file. Never write back to it.
+            // A disk edit invisible to the running desktop invalidates the preview.
+            let mut parts = id.splitn(4, '/');
+            let repo = format!(
+                "{}/{}",
+                parts.next().ok_or("unavailable")?,
+                parts.next().ok_or("unavailable")?
+            );
+            let file = parts.nth(1).ok_or("unavailable")?;
+            let disk: Value = match fs::read(&app.ui_path) {
+                Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "changed")?,
+                Err(e) if e.kind() == ErrorKind::NotFound => Value::Null,
+                Err(_) => return Err("changed"),
+            };
+            let base = &disk["presets"][&repo][file];
+            if app.ui.lock().unwrap()["presets"][&repo][file] != *base {
+                return Err("changed");
+            }
+            let (preset, opts) = preset_options(base).map_err(|_| "unavailable")?;
+            (preset, opts, None)
+        };
     // A profile can contain user-supplied paths and extra arguments. Do not expose
     // them in the preview or keep them in the pending map.
     let token = digest(&(
         &saved,
+        &before,
+        &launch.draft,
+        &launch.ple,
         preset,
         &profile,
         serde_json::to_value(&opts).map_err(|_| "unavailable")?,
@@ -233,6 +256,13 @@ pub(super) fn apply_once(
         )
     };
     let p = preview(app, lib, id, engine, &key).map_err(|_| stale())?;
+    // An external edit may already have applied every recorded value. Consume
+    // the confirmation without touching options or blocking a normal launch.
+    let mut restored = opts.clone();
+    p.saved.values.overlay(&mut restored);
+    if restored == *opts {
+        return Ok(());
+    }
     if token != p.token
         || p.blocked.is_some()
         || p.preset != preset
@@ -242,6 +272,6 @@ pub(super) fn apply_once(
     {
         return Err(stale());
     }
-    p.saved.values.overlay(opts);
+    *opts = restored;
     Ok(())
 }
