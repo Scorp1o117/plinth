@@ -301,6 +301,11 @@ pub fn requant_plan_lenient(version: &str, shards: &[PathBuf], trunk: Option<u64
 /// file is left out with a warning; only a file the converter cannot read at all is an error.
 fn pack_decisions(version: &str, model: &ModelFiles) -> Result<(bool, requant::Plan, Option<mtp::Plan>, Vec<String>)> {
     let mut warnings = qwen4::gguf_warnings("Basalt", model);
+    if !version_shape_known(version) {
+        warnings.push(format!(
+            "Plinth cannot tell which converter and config shape Basalt {version} takes (its version cannot be compared with v0.7.0), so it converts as it would for v0.7.0 and later: no `--no-draft` for the converter, and whole layer groups. If this build is older than v0.7.0 the engine says so in its own words; nothing is changed by Plinth."
+        ));
+    }
     if let Some(g) = layer_groups_problem(version, &model.facts) {
         warnings.push(format!("{} Plinth converts the file anyway and the engine decides at start.", layer_groups_sentence(version, g)));
     }
@@ -319,7 +324,24 @@ fn pack_decisions(version: &str, model: &ModelFiles) -> Result<(bool, requant::P
             warnings.push("This file needs no trunk adapter, so the MTP drafter is left out; the pack is made without one.".into());
             None
         }
-        None => None,
+        None => {
+            // The drafter step is proven for one build only ([`mtp::BUILD`]). A file that carries a next-token layer
+            // says so here, so a pack made without a drafter is never a silent loss: Plinth does not know whether this
+            // build takes one, and says that instead of claiming it does or that it cannot.
+            let nextn_layer = (model.facts.architecture.as_deref() == Some("qwen4exp"))
+                .then(|| model.facts.block_count.zip(model.facts.nextn_predict_layers))
+                .flatten()
+                .and_then(|(blocks, nextn)| mtp::layer_of(blocks, nextn));
+            if !mtp::for_build(version) {
+                if let Some(layer) = nextn_layer {
+                    warnings.push(format!(
+                        "This model file has a next-token layer (blk.{layer}), but Plinth's MTP drafter step is proven for Basalt {} only and {} is not that build, so the pack is made without a drafter. Plinth does not know whether {} takes one.",
+                        mtp::BUILD, version, version
+                    ));
+                }
+            }
+            None
+        }
     };
     Ok((adapter, rq, mtp, warnings))
 }
@@ -1337,6 +1359,19 @@ pub fn has_parallel_key(version: &str) -> bool {
     crate::update::issues::compare_versions(version, "v0.7.0") == Some(std::cmp::Ordering::Less)
 }
 
+/// Whether Plinth can tell from `version` which converter and config shape the build takes: `v0.7.0` and later dropped
+/// the `parallel` key of the config and the converter's `--no-draft`, and refuse a layer count that is not whole groups.
+///
+/// `false` for a version string that cannot be compared with `v0.7.0` at all (an unknown build, a hand-written
+/// `engine.json`, another version format). Then nothing is known, and [`has_parallel_key`] answers for the newer shape
+/// without the caller knowing it was a guess: every place that acts on that guess says so ([`pack_decisions`] for the
+/// converter flags and the layer groups, `launch_notes` for the config key), because the engine refuses the other
+/// shape in its own words. The official release route cannot produce such a string (its version comes from
+/// [`RELEASE_EXE_PINS`] and is checked against `basalt --version`, which answers `v` + digits and dots).
+pub fn version_shape_known(version: &str) -> bool {
+    crate::update::issues::compare_versions(version, "v0.7.0").is_some()
+}
+
 #[cfg(test)]
 pub(crate) fn config_json(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: f64) -> String {
     config_json_for(pack, alias, ctx, port, Some(budget_gib), true, false, 0, false)
@@ -1881,7 +1916,14 @@ impl EngineAdapter for BasaltAdapter {
     fn launch_notes(&self, prepared: &Prepared, hw: &HardwareFacts) -> Vec<String> {
         // No guessed budget means no budget note: the engine sizes the resident set itself and
         // says what it kept in its own log (`the hottest N GiB are kept in RAM`).
-        basalt_plan(&prepared.build, &prepared.options, hw).notes
+        let mut notes = basalt_plan(&prepared.build, &prepared.options, hw).notes;
+        if !version_shape_known(&prepared.build.build.version) {
+            notes.push(format!(
+                "Plinth cannot tell whether Basalt {} still takes the `parallel` key in its config (its version cannot be compared with v0.7.0), so it writes the config of v0.7.0 and later, without the key. If the engine refuses the config, it says so in its own words.",
+                prepared.build.build.version
+            ));
+        }
+        notes
     }
 
     fn gpu_plan(&self, build: &InstalledBuild, _model: &ModelFiles, hw: &HardwareFacts, opts: &LaunchOptions) -> crate::gpuplan::GpuPlan {
@@ -2251,6 +2293,77 @@ mod tests {
         // the converter of v0.7.0 has no --no-draft (a drafter needs --mtp-source), so asking for it would be refused
         assert_eq!(prep_flags_for("v0.7.0", false), ["--no-vision", "--compat-bf16"]);
         assert_eq!(prep_flags_for("v0.7.1", false), ["--no-vision", "--compat-bf16"]);
+    }
+
+    /// A version Plinth cannot compare with `v0.7.0` is not silently taken for a v0.7.0 or later build, and a next-token
+    /// layer is not dropped in silence for a build the drafter step was not proven for. Both are said; neither is
+    /// claimed as a capability of a build nothing was measured on.
+    #[test]
+    fn an_uncomparable_version_and_an_unproven_drafter_are_said_not_assumed() {
+        let t = tempfile::tempdir().unwrap();
+        // what the version string can and cannot tell
+        for v in ["v0.6.2", "v0.7.0", "v0.7.1", "v0.7.2", "v0.10.0"] {
+            assert!(version_shape_known(v), "{v}");
+        }
+        for v in ["unknown", "", "b12971"] {
+            assert!(!version_shape_known(v), "{v}");
+            // the guess itself is unchanged (v0.7.0 and later); what changed is that it is no longer silent
+            assert!(!has_parallel_key(v), "{v}");
+        }
+
+        // a file with the next-token layer: v0.7.1 is the build the step was proven for, v0.7.2 is not
+        let m = fake_qwen4exp_gguf(t.path(), 41, Some(4), Some(1), "qwen4exp");
+        assert!(mtp_layer_for("v0.7.1", &m.facts).is_some());
+        assert!(mtp_layer_for("v0.7.2", &m.facts).is_none(), "the step is proven for one build");
+        let w72 = pack_decisions("v0.7.2", &m).unwrap().3.join(" ");
+        assert!(w72.contains("next-token layer") && w72.contains("without a drafter") && w72.contains("v0.7.1"), "{w72}");
+        assert!(w72.contains("does not know whether"), "no claim either way: {w72}");
+        // the proven build says nothing of the kind (its own warning, when the file cannot give a drafter, is another one)
+        let w71 = pack_decisions("v0.7.1", &m).unwrap().3.join(" ");
+        assert!(!w71.contains("is not that build"), "{w71}");
+        // a file without a next-token layer has no drafter to lose
+        let plain = fake_qwen4exp_gguf(t.path(), 40, Some(4), Some(0), "qwen4exp");
+        assert!(!pack_decisions("v0.7.2", &plain).unwrap().3.join(" ").contains("without a drafter"));
+
+        // and a version Plinth cannot compare is converted as v0.7.0 and later, and says that this was a guess
+        let w = pack_decisions("b12971", &m).unwrap().3.join(" ");
+        assert!(w.contains("cannot tell which converter and config shape"), "{w}");
+        // the pack's identity is not touched by a warning: it is still the pack of that build's flags and steps
+        assert!(pack_decisions("b12971", &m).unwrap().2.is_none(), "no drafter is planned for a build the step is not proven for");
+    }
+
+    /// The config of a build whose version cannot be compared is the v0.7.0 one, and the launch says it was a guess.
+    #[test]
+    fn a_launch_of_an_uncomparable_version_says_the_config_shape_was_a_guess() {
+        let t = tempfile::tempdir().unwrap();
+        let a = BasaltAdapter::new(Library::new(t.path()));
+        let prepared = |version: &str| Prepared {
+            engine: EngineId::Basalt,
+            model: ModelFiles { name: "m".into(), shards: vec![PathBuf::from("m.gguf")], total_bytes: 1, facts: Default::default(), companions: vec![] },
+            options: Default::default(),
+            build: InstalledBuild {
+                build: BuildRef { engine: EngineId::Basalt, version: version.into(), backend: Backend::Cuda13 },
+                root: t.path().into(),
+                bin_dir: t.path().into(),
+                server_exe: t.path().join("basalt.exe"),
+                mode: InstallMode::Hardlinked,
+                commit: None,
+                components: Default::default(),
+            },
+            port: 4001,
+            fingerprint: "f".into(),
+            artifacts: BTreeMap::from([("pack".to_string(), PathBuf::from(r"D:\p\m.basalt"))]),
+        };
+        let hw = HardwareFacts { ram_free_bytes: Some(11 * GIB), ..Default::default() };
+        // a build Plinth can place says nothing
+        assert!(a.launch_notes(&prepared("v0.7.1"), &hw).is_empty());
+        // one it cannot place says the config was written for v0.7.0 and later
+        let notes = a.launch_notes(&prepared("unknown"), &hw);
+        assert!(notes.iter().any(|n| n.contains("cannot tell whether") && n.contains("parallel")), "{notes:?}");
+        // and the config it writes is still the v0.7.0 one: no `parallel` key
+        let spec = a.launch_spec(&prepared("unknown"), &a.presets()[0], &hw);
+        let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+        assert!(v["models"][0].get("parallel").is_none(), "{}", spec.files[0].contents);
     }
 
     #[test]

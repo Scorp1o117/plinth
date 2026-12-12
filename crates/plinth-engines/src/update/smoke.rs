@@ -308,9 +308,17 @@ fn one_line(s: &str) -> String {
 /// straight to llama.cpp. Vocabulary-only exports can have full model metadata but
 /// no weight data. Tensor names are architecture-specific, and a split's first
 /// shard need not contain its embeddings.
+///
+/// Only the header of each file is read (the metadata and the tensor directory), never tensor data, so a
+/// model of many gigabytes costs the same as a small one.
 fn sample_size(path: &Path, max: u64) -> Option<u64> {
     let name = path.file_name()?.to_str()?;
     if !name.to_ascii_lowercase().ends_with(".gguf") { return None; }
+    // A projector is published under these names (`mmproj`, `mm-proj`, `mm_proj`, `projector`): the same rule
+    // the repository listing and the launch pairing read (`plinth_core::projector`, the strong form, which
+    // needs no check of the file itself). The header alone cannot tell: a classic llava projector says
+    // `general.architecture = llava` with no `general.type`, which is not a family Plinth may rule out.
+    if plinth_core::projector::is_named_mmproj(name) { return None; }
     if plinth_core::shard::parse_shard_name(name).is_some_and(|s| s.index != 1 || s.renamed) { return None; }
     let model = crate::types::ModelFiles::from_gguf(path).ok()?;
     let facts = &model.facts;
@@ -330,6 +338,12 @@ fn sample_size(path: &Path, max: u64) -> Option<u64> {
         let table = crate::gguf::read_tensor_table(shard).ok()?;
         for t in table.tensors {
             if t.offset >= part.data_bytes || t.dims.contains(&0) { return None; }
+            // The bytes the tensor's own shape and type ask for have to be inside the data section: a file whose
+            // last tensor is cut short is not a model the test can load. A type this reader does not know cannot be
+            // checked, so the file is left out of the automatic choice (an explicit choice still goes to llama.cpp).
+            let (_, block, bytes) = plinth_hub::gguf::ggml_type_info(t.ggml_type)?;
+            let elements = t.dims.iter().try_fold(1u64, |n, d| n.checked_mul(*d))?;
+            if t.offset.checked_add(elements.div_ceil(block).checked_mul(bytes)?)? > part.data_bytes { return None; }
             matrix |= t.dims.len() >= 2 && !t.name.starts_with("tokenizer.") && !t.name.starts_with("vocab.");
         }
     }
@@ -414,6 +428,131 @@ mod tests {
         bytes
     }
 
+    /// A projector as the classic llava conversion writes it: `general.architecture = llava`, no `general.type`, and
+    /// two 2-D vision matrices. Nothing in the header says "projector"; only the name it is published under does.
+    fn projector(size: usize) -> Vec<u8> {
+        let mut bytes = Builder::new()
+            .str("general.architecture", "llava")
+            .tensor_typed("v.patch_embd.weight", &[8, 4], 0, 0)
+            .tensor_typed("v.blk.0.attn_q.weight", &[8, 8], 0, 128)
+            .build();
+        bytes.resize(size, 0);
+        bytes
+    }
+
+    /// The weights of a vision model: an architecture of its own, a vision key in its header, and real matrices.
+    fn vision_model(size: usize) -> Vec<u8> {
+        let mut bytes = Builder::new()
+            .str("general.architecture", "qwen3vl")
+            .u32("qwen3vl.vision.block_count", 24)
+            .tensor_typed("blk.0.attn_q.weight", &[8, 8], 0, 0)
+            .tensor_typed("token_embd.weight", &[8, 8], 0, 256)
+            .build();
+        bytes.resize(size, 0);
+        bytes
+    }
+
+    /// One part of a two-part split: a real GGUF with its split keys and one weight matrix.
+    fn split_part(no: u32, data: usize) -> Vec<u8> {
+        Builder::new().u32("split.count", 2).u32("split.no", no).tensor_typed("unlisted.matrix", &[8, 8], 0, 0).data(data).build()
+    }
+
+    /// A projector is never the sample, and no architecture is ruled out for being one.
+    #[test]
+    fn a_projector_is_never_the_sample_and_no_family_is_ruled_out() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let bytes = projector(2000);
+        // the names a projector is published under (`plinth_core::projector`, the strong form)
+        for name in ["mmproj-llava-f16.gguf", "mm_proj-model.gguf", "mm-proj-f16.gguf", "model-mmproj.gguf", "llava-projector.gguf", "MMPROJ-F16.GGUF"] {
+            let p = d.join(name);
+            std::fs::write(&p, &bytes).unwrap();
+            assert_eq!(sample_size(&p, 100_000), None, "{name}");
+        }
+        // the header's own word is enough, whatever the file is called
+        for (name, arch) in [("tower.gguf", "clip"), ("tower2.gguf", "mmproj")] {
+            let p = d.join(name);
+            let b = Builder::new().str("general.architecture", arch).tensor_typed("v.patch_embd.weight", &[8, 4], 0, 0).tensor_typed("v.blk.0.attn_q.weight", &[8, 8], 0, 128).data(2000).build();
+            std::fs::write(&p, b).unwrap();
+            assert_eq!(sample_size(&p, 100_000), None, "{name}");
+        }
+        // `general.type` says it too
+        let typed = d.join("typed.gguf");
+        std::fs::write(&typed, Builder::new().str("general.architecture", "llava").str("general.type", "projector").tensor_typed("v.patch_embd.weight", &[8, 4], 0, 0).tensor_typed("v.blk.0.attn_q.weight", &[8, 8], 0, 128).data(2000).build()).unwrap();
+        assert_eq!(sample_size(&typed, 100_000), None);
+        // the same header under a name that says nothing is still a candidate: Plinth rules out the published
+        // projector names and what the header itself declares, never an architecture
+        let plain = d.join("llava-f16.gguf");
+        std::fs::write(&plain, &bytes).unwrap();
+        assert!(sample_size(&plain, 100_000).is_some(), "a family is not ruled out");
+        // and the weights of a vision model are a model, however they declare their vision
+        let vision = d.join("qwen3vl-Q4_K_M.gguf");
+        std::fs::write(&vision, vision_model(2000)).unwrap();
+        assert!(sample_size(&vision, 100_000).is_some());
+    }
+
+    /// A file whose last tensor is cut short is not a model the test can load, and a type the reader cannot size is
+    /// not one it can vouch for either.
+    #[test]
+    fn a_file_whose_last_tensor_is_cut_short_is_not_the_sample() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("m.gguf");
+        // a.weight is 8*8 F32 = 256 bytes at 0, b.weight the same at 256: together 512 bytes of a 600 byte data section
+        let whole = Builder::new().str("general.architecture", "other").tensor_typed("a.weight", &[8, 8], 0, 0).tensor_typed("b.weight", &[8, 8], 0, 256).data(600).build();
+        std::fs::write(&p, &whole).unwrap();
+        assert!(sample_size(&p, 100_000).is_some());
+        // the same file with the data section cut inside the last tensor (its offset is still inside the data)
+        let mut cut = whole.clone();
+        cut.truncate(cut.len() - 300);
+        std::fs::write(&p, &cut).unwrap();
+        assert_eq!(sample_size(&p, 100_000), None);
+        // an offset past the end of the data was already refused
+        let mut past = whole.clone();
+        past.truncate(past.len() - 500);
+        std::fs::write(&p, &past).unwrap();
+        assert_eq!(sample_size(&p, 100_000), None);
+        // a ggml type this reader does not know cannot be checked, so the file is left out of the automatic choice
+        let odd = Builder::new().str("general.architecture", "other").tensor_typed("a.weight", &[8, 8], 0, 0).tensor_typed("b.weight", &[8, 8], 99, 256).data(600).build();
+        std::fs::write(&p, odd).unwrap();
+        assert_eq!(sample_size(&p, 100_000), None);
+    }
+
+    /// A split is the sample only when every part is there and every part is whole.
+    #[test]
+    fn a_split_is_the_sample_only_when_every_part_is_there_and_whole() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let first = d.join("m-00001-of-00002.gguf");
+        let second = d.join("m-00002-of-00002.gguf");
+        std::fs::write(&first, split_part(0, 400)).unwrap();
+        assert_eq!(sample_size(&first, 100_000), None, "the second part is not in the folder");
+        // the second part is there, but its own tensor is cut short (it needs 256 bytes of a 100 byte data section)
+        std::fs::write(&second, split_part(1, 100)).unwrap();
+        assert_eq!(sample_size(&first, 100_000), None, "the second part is cut short");
+        // whole: the normal control
+        std::fs::write(&second, split_part(1, 400)).unwrap();
+        assert!(sample_size(&first, 100_000).is_some());
+        // and the second part alone is never the sample
+        assert_eq!(sample_size(&second, 100_000), None);
+    }
+
+    /// A vocabulary-only export: the metadata of a whole model, tokenizer tensors and data, no weight matrix.
+    #[test]
+    fn a_vocabulary_only_export_is_not_the_sample() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("vocab.gguf");
+        let b = Builder::new()
+            .str("general.architecture", "glm")
+            .u32("glm.block_count", 40)
+            .str_array("tokenizer.ggml.tokens", &["a", "b"])
+            .tensor_typed("tokenizer.ggml.tokens", &[2], 0, 0)
+            .tensor_typed("tokenizer.ggml.scores", &[2], 0, 8)
+            .data(2000)
+            .build();
+        std::fs::write(&p, b).unwrap();
+        assert_eq!(sample_size(&p, 100_000), None);
+    }
+
     #[test]
     fn finds_the_smallest_plain_gguf() {
         let t = tempfile::tempdir().unwrap();
@@ -422,8 +561,10 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("big.gguf"), sample(5000)).unwrap();
         std::fs::write(d.join("small.gguf"), sample(3000)).unwrap();
-        std::fs::write(d.join("tiny-00001-of-00002.gguf"), vec![0u8; 2000]).unwrap();
-        std::fs::write(d.join("mmproj-x.gguf"), vec![0u8; 2000]).unwrap();
+        // both smaller than `small.gguf`, both real GGUF files, and neither is a model the test can load: a first
+        // part whose second part is not in the folder, and a projector
+        std::fs::write(d.join("tiny-00001-of-00002.gguf"), split_part(0, 2000)).unwrap();
+        std::fs::write(d.join("mmproj-x.gguf"), projector(2000)).unwrap();
         std::fs::write(d.join("notes.txt"), vec![0u8; 2000]).unwrap();
         assert_eq!(find_tiny_model(&lib, 10_000).unwrap().file_name().unwrap(), "small.gguf");
         assert!(find_tiny_model(&lib, 2500).is_none());

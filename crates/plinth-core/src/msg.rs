@@ -148,6 +148,9 @@ codes! {
     UpdateSwitched = "update_switched" ["engine", "to", "from", "removed", "reclaimed"] Text;
     UpdateAlreadyLatest = "update_already_latest" ["engine", "from", "tag"] Text;
     UpdateNewerThanRelease = "update_newer_than_release" ["engine", "from", "tag", "build"] Text;
+    // The installed version and the newest build cannot be compared at all (an `unknown` build, a version of another
+    // kind): the update is neither an update nor a downgrade, so nothing is downloaded and nothing is switched.
+    UpdateVersionUncomparable = "update_version_uncomparable" ["engine", "from", "build"] Text;
     UpdateLookupFailed = "update_lookup_failed" ["detail"] Text;
     UpdateLibraryUnusable = "update_library_unusable" ["detail"] Text;
     UpdateNoSpace = "update_no_space" ["needed", "free"] Text;

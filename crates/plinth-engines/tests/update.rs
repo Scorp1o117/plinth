@@ -411,6 +411,47 @@ fn update_installs_beside_the_old_build_tests_it_and_switches() {
     assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest);
 }
 
+/// A version Plinth cannot compare with the newest build (the `unknown` of a build whose banner it cannot read, a
+/// version of another kind) is neither an update nor a downgrade. The check does not offer one and the update does
+/// not make one: nothing is downloaded, no build is switched, and the installed build stays as it is. Naming the
+/// build with `--to` is the way out, and stays the person's own decision.
+#[test]
+fn a_version_that_cannot_be_compared_is_neither_updated_nor_rolled_back() {
+    let (_t, lib, fake) = setup(100);
+    fake.publish(200, "ok");
+    // the installed build says a version Plinth cannot compare (as `detect_static` does for a build it cannot read)
+    std::fs::write(
+        lib.build_dir(EngineId::LlamaCpp, "b100-cpu").join("engine.json"),
+        serde_json::json!({"engine": "llama_cpp", "version": "unknown", "backend": "cpu", "commit": null,
+            "mode": "downloaded", "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"})
+        .to_string(),
+    )
+    .unwrap();
+    let u = fake.updater(&lib);
+
+    // the check offers nothing
+    let i = u.check(EngineId::LlamaCpp, false);
+    assert_eq!(i.installed_version.as_deref(), Some("unknown"));
+    assert!(!i.update_available, "an uncomparable version is not an update");
+
+    // and the update refuses before anything is fetched: no download, no switch, no staging folder
+    let hits = fake.dl_hits();
+    let rep = u.update(EngineId::LlamaCpp, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}", rep.message);
+    assert_eq!(rep.failed_step.as_deref(), Some("lookup"));
+    assert_eq!(rep.result.code, plinth_core::msg::Code::UpdateVersionUncomparable, "{}", rep.message);
+    assert_eq!(rep.downloaded_bytes, 0);
+    assert_eq!(fake.dl_hits(), hits, "nothing was downloaded");
+    assert_eq!(dirs(&lib), vec!["b100-cpu"], "no staging folder, no new build");
+    assert_eq!(active_version(&lib), "unknown");
+    assert!(rep.message.contains("cannot be compared") && rep.message.contains("--to"), "{}", rep.message);
+
+    // the build the person names is still installed: an explicit choice is not an automatic decision
+    let rep = u.update(EngineId::LlamaCpp, &UpdateOptions { to: Some("b200".into()), ..Default::default() }, &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
+    assert_eq!(active_version(&lib), "b200");
+}
+
 /// The journey requirement: a mainland network reaches no `api.github.com` and no `github.com`, but a mirror serves
 /// the bytes. The build the *signed* engine list names is then a complete, trusted target — and the update installs it
 /// without ever asking GitHub for a checksum.

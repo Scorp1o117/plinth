@@ -88,8 +88,32 @@ impl Updater {
         let to_ref = BuildRef { engine, version: target.build_tag.clone(), backend };
         let dest = self.lib.build_dir(engine, &to_ref.dir_name());
         let same_as_active = current.build.version == target.build_tag && current.build.backend == backend;
-        // Without an explicit --to, a build that is already newer than the latest stable one is left alone.
-        let not_newer = opts.to.is_none() && issues::compare_versions(&target.build_tag, &from).is_some_and(|o| o != Ordering::Greater);
+        // The check offers an update only when the newest build is *known* to be newer (`check_llama`: `== Some(Greater)`),
+        // and the update has to decide the same way. Without an explicit --to, a build that is already newer than the
+        // latest stable one is left alone ...
+        let order = issues::compare_versions(&target.build_tag, &from);
+        let not_newer = opts.to.is_none() && order.is_some_and(|o| o != Ordering::Greater);
+        // ... and a version Plinth cannot compare at all (the `unknown` of a build whose banner it cannot read, a version
+        // of another kind) is neither an update nor a downgrade: nothing is downloaded, nothing is switched, and the
+        // build stays exactly as it is. `--to` still installs the build the person named, and importing a build or
+        // switching to one found on this PC never goes through here.
+        if opts.to.is_none() && !same_as_active && order.is_none() {
+            return Ok(self.stopped(
+                UpdateOutcome::Failed,
+                &current,
+                Some(&target),
+                Fail::new(
+                    "lookup",
+                    Coded::new(Code::UpdateVersionUncomparable).with("engine", "llama.cpp").with("from", from.clone()).with("build", target.build_tag.clone()),
+                    format!(
+                        "llama.cpp {from} cannot be compared with the newest build {}, so Plinth neither updated nor went back: nothing was downloaded and no build was switched. Name the build you want with --to, or import it from a local folder.",
+                        target.build_tag
+                    ),
+                ),
+                t0,
+                None,
+            ));
+        }
         if same_as_active || not_newer {
             return Ok(UpdateReport {
                 engine,

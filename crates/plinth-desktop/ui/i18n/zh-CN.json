@@ -1856,6 +1856,7 @@
   "msg.update_unverified": "没法核实构建 {build}：它的校验值只来自下载镜像（{via}）。{has_token, select, true {GitHub 自己的接口即使带了令牌也没有回答校验值。} other {GitHub 自己的接口没有回答（不带令牌时它会限制请求，把 GITHUB_TOKEN 设为你自己的 GitHub 令牌可以提高上限）。}}被篡改的镜像可以同时给出伪造的构建和匹配的校验值，所以没有下载任何文件。请稍后再试。自己下载的构建可以从本地文件夹导入安装",
   "msg.update_updated": "{engine} 已从 {from} 更新到 {to}，通过了启动测试{with_model, select, true {（用真实模型测过）} other {}}{removed, plural, =0 {} other {。已删除 # 个旧版本，释放了 {reclaimed, size}}}{unverified, select, true {。注意：这些文件只对照了下载镜像给的校验值，没有对照 GitHub 本身} other {}}",
   "msg.update_verify_failed": "下载的文件 {name} 没有通过 GitHub 给出的大小和校验值检查，已丢弃",
+  "msg.update_version_uncomparable": "{engine} {from} 无法和最新构建 {build} 比较，所以 Plinth 既没有更新也没有回退：没有下载任何文件，也没有切换任何构建。请用 --to 指名你要的构建，或从本地文件夹导入",
   "msg.verdict_arch_unsupported": "这个模型的结构（{arch}）不在当前 llama.cpp（{tag}）的支持名单里，下载了也跑不起来",
   "msg.verdict_audio": "这是语音相关的模型，不是聊天模型。Plinth 目前只运行聊天模型",
   "msg.verdict_cpu_only": "没有可用的显卡（或显存太小），只能用处理器运行，速度会很慢",
