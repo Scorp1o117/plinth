@@ -45,27 +45,38 @@ test('the instances screen is a rail entry between workspace and models, and the
 });
 
 test('legacy first-level routes land in their object-first homes', () => {
-  assert.deepEqual(route('#/tuning'), { view: 'prepare', tab: 'config', panel: 'tuning', moved: true, canonical: '#/prepare/config' });
-  assert.deepEqual(route('#/assets'), { view: 'models', tab: 'downloaded', panel: 'assets', moved: true, canonical: '#/models/downloaded' });
-  assert.deepEqual(route('#/logs'), { view: 'monitor', tab: 'logs', panel: 'monitor', moved: true, canonical: '#/monitor/logs' });
-  assert.deepEqual(route('#/feedback'), { view: 'help', tab: 'feedback', panel: 'feedback', moved: true, canonical: '#/help/feedback' });
+  assert.deepEqual(route('#/tuning'), { view: 'prepare', tab: 'config', panel: 'params', model: '', moved: true, canonical: '#/prepare/config' });
+  assert.deepEqual(route('#/assets'), { view: 'models', tab: 'downloaded', panel: 'assets', model: '', moved: true, canonical: '#/models/downloaded' });
+  assert.deepEqual(route('#/logs'), { view: 'monitor', tab: 'logs', panel: 'monitor', model: '', moved: true, canonical: '#/monitor/logs' });
+  assert.deepEqual(route('#/feedback'), { view: 'help', tab: 'feedback', panel: 'feedback', model: '', moved: true, canonical: '#/help/feedback' });
 });
 
 test('tab-specific legacy and compatibility routes canonicalize without losing functionality', () => {
-  assert.deepEqual(route('#/workspace/tuning'), { view: 'prepare', tab: 'config', panel: 'tuning', moved: true, canonical: '#/prepare/config' });
-  assert.deepEqual(route('#/workspace/overview'), { view: 'workspace', tab: undefined, panel: 'workspace', moved: true, canonical: '#/workspace' });
-  assert.deepEqual(route('#/prepare/confirm'), { view: 'prepare', tab: undefined, panel: 'prepare', moved: true, canonical: '#/prepare' });
-  assert.deepEqual(route('#/monitor/hist'), { view: 'monitor', tab: 'logs', panel: 'monitor', moved: true, canonical: '#/monitor/logs' });
+  assert.deepEqual(route('#/workspace/tuning'), { view: 'prepare', tab: 'config', panel: 'params', model: '', moved: true, canonical: '#/prepare/config' });
+  assert.deepEqual(route('#/workspace/overview'), { view: 'workspace', tab: undefined, panel: 'workspace', model: '', moved: true, canonical: '#/workspace' });
+  assert.deepEqual(route('#/prepare/confirm'), { view: 'prepare', tab: undefined, panel: 'prepare', model: '', moved: true, canonical: '#/prepare' });
+  assert.deepEqual(route('#/monitor/hist'), { view: 'monitor', tab: 'logs', panel: 'monitor', model: '', moved: true, canonical: '#/monitor/logs' });
+});
+
+test('the per-model parameter editor keeps the model id in its address', () => {
+  const r = parse('#/models/params/owner%2Frepo%2Fmain%2Ffile.gguf');
+  assert.equal(r.view, 'models');
+  assert.equal(r.tab, 'params');
+  assert.equal(r.panel, 'params');
+  assert.equal(r.model, 'owner%2Frepo%2Fmain%2Ffile.gguf');
+  assert.equal(r.moved, false);
+  // an unencoded id (a hand-written or prototype link) is kept whole and decoded by the screen
+  assert.equal(parse('#/models/params/owner/repo/main/file.gguf').model, 'owner/repo/main/file.gguf');
 });
 
 test('defaults and direct object routes resolve to the right panels', () => {
-  assert.deepEqual(route('#/models'), { view: 'models', tab: 'downloaded', panel: 'assets', moved: false, canonical: '#/models/downloaded' });
-  assert.deepEqual(route('#/models/find'), { view: 'models', tab: 'find', panel: 'models', moved: false, canonical: '#/models/find' });
-  assert.deepEqual(route('#/engines'), { view: 'engines', tab: undefined, panel: 'engines', moved: false, canonical: '#/engines' });
-  assert.deepEqual(route('#/instances'), { view: 'instances', tab: undefined, panel: 'instances', moved: false, canonical: '#/instances' });
-  assert.deepEqual(route('#/prepare'), { view: 'prepare', tab: undefined, panel: 'prepare', moved: false, canonical: '#/prepare' });
-  assert.deepEqual(route('#/monitor/api'), { view: 'monitor', tab: 'api', panel: 'monitor', moved: false, canonical: '#/monitor/api' });
-  assert.deepEqual(route('#/monitor/bench'), { view: 'monitor', tab: 'bench', panel: 'monitor', moved: false, canonical: '#/monitor/bench' });
+  assert.deepEqual(route('#/models'), { view: 'models', tab: 'downloaded', panel: 'assets', model: '', moved: false, canonical: '#/models/downloaded' });
+  assert.deepEqual(route('#/models/find'), { view: 'models', tab: 'find', panel: 'models', model: '', moved: false, canonical: '#/models/find' });
+  assert.deepEqual(route('#/engines'), { view: 'engines', tab: undefined, panel: 'engines', model: '', moved: false, canonical: '#/engines' });
+  assert.deepEqual(route('#/instances'), { view: 'instances', tab: undefined, panel: 'instances', model: '', moved: false, canonical: '#/instances' });
+  assert.deepEqual(route('#/prepare'), { view: 'prepare', tab: undefined, panel: 'prepare', model: '', moved: false, canonical: '#/prepare' });
+  assert.deepEqual(route('#/monitor/api'), { view: 'monitor', tab: 'api', panel: 'monitor', model: '', moved: false, canonical: '#/monitor/api' });
+  assert.deepEqual(route('#/monitor/bench'), { view: 'monitor', tab: 'bench', panel: 'monitor', model: '', moved: false, canonical: '#/monitor/bench' });
 });
 
 test('backend error actions land in the object-first shell', () => {
@@ -93,8 +104,8 @@ test('a coded gateway failure renders as words in both monitor API surfaces', ()
 test('the persistent downloads page is one view behind the top bar, and its old tab-shaped addresses canonicalize', () => {
   assert.ok(TITLES.downloads, 'downloads has a page title');
   assert.equal(TABS.downloads, undefined, 'one page, no tab strip');
-  assert.deepEqual(route('#/downloads'), { view: 'downloads', tab: undefined, panel: 'downloads', moved: false, canonical: '#/downloads' });
-  assert.deepEqual(route('#/downloads/active'), { view: 'downloads', tab: undefined, panel: 'downloads', moved: true, canonical: '#/downloads' });
+  assert.deepEqual(route('#/downloads'), { view: 'downloads', tab: undefined, panel: 'downloads', model: '', moved: false, canonical: '#/downloads' });
+  assert.deepEqual(route('#/downloads/active'), { view: 'downloads', tab: undefined, panel: 'downloads', model: '', moved: true, canonical: '#/downloads' });
   // The shell has the panel, the module and the top-bar entry, in that order (a route without them is a blank page).
   const html = readFileSync(path.join(ui, 'index.html'), 'utf8');
   assert.match(html, /<section class="view" data-view="downloads" hidden aria-labelledby="h-downloads"><\/section>/, 'index.html has the panel');
@@ -113,10 +124,11 @@ test('the rail and the old addresses are unchanged by the downloads entry, and t
     assert.equal(route(hash).canonical, canonical, `${hash} still lands on ${canonical}`);
   }
   assert.deepEqual(route('#/models').canonical, '#/models/downloaded', 'the model page opens on my models');
-  assert.deepEqual(route('#/models/find'), { view: 'models', tab: 'find', panel: 'models', moved: false, canonical: '#/models/find' });
-  // The object page is one view; the model-level parameter route belongs to the parameter-editor work and is not invented here.
+  assert.deepEqual(route('#/models/find'), { view: 'models', tab: 'find', panel: 'models', model: '', moved: false, canonical: '#/models/find' });
+  // The model-level parameter page is a page of the Models view (issue #219): it keeps the model id after the page name.
   assert.equal(route('#/models/params/qwen4').view, 'models');
-  assert.equal(route('#/models/params/qwen4').tab, 'downloaded');
+  assert.equal(route('#/models/params/qwen4').tab, 'params');
+  assert.equal(route('#/models/params/qwen4').panel, 'params');
 });
 
 test('every launch-parameter entry point lands on the one existing surface', () => {
@@ -127,7 +139,8 @@ test('every launch-parameter entry point lands on the one existing surface', () 
   // The model library row, the running server card and the right-hand context all go through the same action.
   assert.match(assets, /data-action="asset-params"/, 'library rows and the server card carry the parameter entry');
   assert.match(assets, /async 'asset-params'\(b\)/, 'the entry changes the selection, then opens the shared page');
-  assert.match(assets, /go\('prepare\/config'\)/, 'it lands on the existing custom run configuration');
+  assert.match(assets, /models\/params\//, 'it lands on the one editor, at the selected model');
+  assert.match(assets, /: 'prepare\/config'/, 'with no selected file it still lands on Prepare custom configuration');
   // A download in flight is cancelled by a selection change, so that case asks first instead of doing it silently.
   assert.match(assets, /params_stops_download/, 'switching the selection away from a live download asks');
   // Prepare's own custom-run-configuration button, and the workspace's entry to it.
@@ -135,5 +148,5 @@ test('every launch-parameter entry point lands on the one existing surface', () 
   assert.match(workspace, /data-action="goto" data-to="prepare\/config"/, 'the workspace current model opens it too');
   // One editor: the page says so, and no second page/JSON path exists in this release.
   assert.match(tuning, /shared_surface_note/, 'the shared page says it is the one surface');
-  assert.ok(!assets.includes('#/models/params'), 'no model-level parameter route is invented here, it belongs to the parameter-editor work');
+  assert.match(readFileSync(path.join(js, 'screens/params.js'), 'utf8'), /params\.intro/, 'the one editor says what the file is');
 });

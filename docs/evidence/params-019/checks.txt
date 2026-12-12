@@ -1,0 +1,204 @@
+PASS  normal-en: a stopped model keeps the black Save and start  -- The file matches this page
+PASS  normal-en: no running note while nothing runs
+PASS  normal-en: no conflict action on a clean page
+PASS  presets and context length are visible without expanding: en 1600x900  -- ctx={"top":363,"bottom":407} preset={"top":363,"bottom":407} bar=797
+PASS  the file/command fold names itself: en 1600x900  -- Advanced: the file on disk and the commandSaved Where this model's JSON lives, how to reset it, and the command a start builds from these values.
+PASS  the JSON path is not drawn on the first screen: en 1600x900  -- null
+PASS  the first screen offers a way to the file and command: en 1600x900  -- a head shortcut while the fold is collapsed
+PASS  Tab reaches every action in the bar: en 1600x900  --  missing from 26 stops: action:goto | #params-advanced-jump | #params-q | action:term | #ctx-num | #p-ctx | #p-preset | #p-alias | action:term | #p-ngl | action:term | #p-kv | #p-fa | #p-batch | #p-threads | #p-parallel | #p-drafting | action:term | #p-devices-mode | summary:More options | #params-prof-name | action:params-save-profile | #params-file-summary | action:params-revert | #params-save | #params-save-start
+PASS  the save-bar's last action is the last tab stop: en 1600x900  -- #params-save-start
+PASS  Tab reaches the file/command fold: en 1600x900
+PASS  the save bar does not cover the last field, fold closed: en 1600x900  -- {"barTop":797,"last":"button","lastBottom":-244,"covered":false}
+PASS  the save bar does not cover the last field, fold open: en 1600x900  -- {"barTop":797,"last":"pre","lastBottom":694,"covered":false}
+PASS  presets and context length are visible without expanding: en 860x900  -- ctx={"top":441,"bottom":485} preset={"top":582,"bottom":626} bar=797
+PASS  the file/command fold names itself: en 860x900  -- Advanced: the file on disk and the commandSaved Where this model's JSON lives, how to reset it, and the command a start builds from these values.
+PASS  the JSON path is not drawn on the first screen: en 860x900  -- null
+PASS  the first screen offers a way to the file and command: en 860x900  -- a head shortcut while the fold is collapsed
+PASS  Tab reaches every action in the bar: en 860x900  --  missing from 26 stops: action:goto | #params-advanced-jump | #params-q | action:term | #ctx-num | #p-ctx | #p-preset | #p-alias | action:term | #p-ngl | action:term | #p-kv | #p-fa | #p-batch | #p-threads | #p-parallel | #p-drafting | action:term | #p-devices-mode | summary:More options | #params-prof-name | action:params-save-profile | #params-file-summary | action:params-revert | #params-save | #params-save-start
+PASS  the save-bar's last action is the last tab stop: en 860x900  -- #params-save-start
+PASS  Tab reaches the file/command fold: en 860x900
+PASS  the save bar does not cover the last field, fold closed: en 860x900  -- {"barTop":797,"last":"button","lastBottom":649,"covered":false}
+PASS  the save bar does not cover the last field, fold open: en 860x900  -- {"barTop":797,"last":"pre","lastBottom":733,"covered":false}
+shot params-normal-en-1600x900.png
+PASS  row audit: normal en 1600x900
+PASS  one-line labels fit: normal en 1600x900
+shot params-normal-en-860x900.png
+PASS  row audit: normal en 860x900
+PASS  one-line labels fit: normal en 860x900
+PASS  normal-zh-CN: a stopped model keeps the black Save and start  -- 文件与本页一致
+PASS  normal-zh-CN: no running note while nothing runs
+PASS  normal-zh-CN: no conflict action on a clean page
+PASS  presets and context length are visible without expanding: zh-CN 1600x900  -- ctx={"top":363,"bottom":407} preset={"top":363,"bottom":407} bar=797
+PASS  the file/command fold names itself: zh-CN 1600x900  -- 高级：磁盘上的文件与实际命令已保存 这个模型的 JSON 在哪、怎么恢复默认，以及按这些值启动时会生成的命令。
+PASS  the JSON path is not drawn on the first screen: zh-CN 1600x900  -- null
+PASS  the first screen offers a way to the file and command: zh-CN 1600x900  -- a head shortcut while the fold is collapsed
+PASS  Tab reaches every action in the bar: zh-CN 1600x900  --  missing from 26 stops: action:goto | #params-advanced-jump | #params-q | action:term | #ctx-num | #p-ctx | #p-preset | #p-alias | action:term | #p-ngl | action:term | #p-kv | #p-fa | #p-batch | #p-threads | #p-parallel | #p-drafting | action:term | #p-devices-mode | summary:更多选项 | #params-prof-name | action:params-save-profile | #params-file-summary | action:params-revert | #params-save | #params-save-start
+PASS  the save-bar's last action is the last tab stop: zh-CN 1600x900  -- #params-save-start
+PASS  Tab reaches the file/command fold: zh-CN 1600x900
+PASS  presets and context length are visible without expanding: zh-CN 860x900  -- ctx={"top":363,"bottom":407} preset={"top":503,"bottom":547} bar=797
+PASS  the file/command fold names itself: zh-CN 860x900  -- 高级：磁盘上的文件与实际命令已保存 这个模型的 JSON 在哪、怎么恢复默认，以及按这些值启动时会生成的命令。
+PASS  the JSON path is not drawn on the first screen: zh-CN 860x900  -- null
+PASS  the first screen offers a way to the file and command: zh-CN 860x900  -- a head shortcut while the fold is collapsed
+PASS  Tab reaches every action in the bar: zh-CN 860x900  --  missing from 26 stops: action:goto | #params-advanced-jump | #params-q | action:term | #ctx-num | #p-ctx | #p-preset | #p-alias | action:term | #p-ngl | action:term | #p-kv | #p-fa | #p-batch | #p-threads | #p-parallel | #p-drafting | action:term | #p-devices-mode | summary:更多选项 | #params-prof-name | action:params-save-profile | #params-file-summary | action:params-revert | #params-save | #params-save-start
+PASS  the save-bar's last action is the last tab stop: zh-CN 860x900  -- #params-save-start
+PASS  Tab reaches the file/command fold: zh-CN 860x900
+shot params-normal-zh-CN-1600x900.png
+PASS  row audit: normal zh-CN 1600x900
+PASS  one-line labels fit: normal zh-CN 1600x900
+shot params-normal-zh-CN-860x900.png
+PASS  row audit: normal zh-CN 860x900
+PASS  one-line labels fit: normal zh-CN 860x900
+PASS  advanced-en: the head carries a shortcut to the file and the command
+PASS  advanced-en: one click opens the fold and puts it on screen  -- {"open":true,"top":457,"visible":true}
+PASS  advanced-en: the path, the reset and the command all sit inside the one fold  -- {"path":true,"reset":true,"cmd":true,"copy":true}
+PASS  advanced-en: the fold holds the path, the reset and the command  -- {"pathInFold":true,"cmdInFold":true,"resetInFold":true}
+shot params-advanced-en-1600x900.png
+PASS  row audit: advanced en 1600x900
+PASS  one-line labels fit: advanced en 1600x900
+shot params-advanced-en-860x900.png
+PASS  row audit: advanced en 860x900
+PASS  one-line labels fit: advanced en 860x900
+PASS  advanced-zh-CN: the head carries a shortcut to the file and the command
+PASS  advanced-zh-CN: one click opens the fold and puts it on screen  -- {"open":true,"top":474,"visible":true}
+PASS  advanced-zh-CN: the path, the reset and the command all sit inside the one fold  -- {"path":true,"reset":true,"cmd":true,"copy":true}
+PASS  advanced-zh-CN: the fold holds the path, the reset and the command  -- {"pathInFold":true,"cmdInFold":true,"resetInFold":true}
+shot params-advanced-zh-CN-1600x900.png
+PASS  row audit: advanced zh-CN 1600x900
+PASS  one-line labels fit: advanced zh-CN 1600x900
+shot params-advanced-zh-CN-860x900.png
+PASS  row audit: advanced zh-CN 860x900
+PASS  one-line labels fit: advanced zh-CN 860x900
+PASS  running-clean-en: no Save and start while the model is running
+PASS  running-clean-en: the bar never offers a black primary action
+PASS  running-clean-en: the save is named for the next start
+PASS  running-clean-en: the bar names the port the model serves on  -- Running on port 18081, nothing is unsaved. A change would apply at the next start.
+PASS  running-clean-en: the running note is on the page and names the port  -- This model is running on port 18081. Changes take effect after a restart; nothing is applied to the running engine.
+PASS  running-clean-en: the apply card says a restart is what applies it  -- Restart needed
+PASS  running-clean-en: a pointer to the restart on Instances  -- 1
+PASS  running-clean-en: saving while clean is nothing to press, not a start
+shot params-running-clean-en-1600x900.png
+PASS  row audit: running-clean en 1600x900
+PASS  one-line labels fit: running-clean en 1600x900
+shot params-running-clean-en-860x900.png
+PASS  row audit: running-clean en 860x900
+PASS  one-line labels fit: running-clean en 860x900
+PASS  running-clean-zh-CN: no Save and start while the model is running
+PASS  running-clean-zh-CN: the bar never offers a black primary action
+PASS  running-clean-zh-CN: the save is named for the next start
+PASS  running-clean-zh-CN: the bar names the port the model serves on  -- 正在端口 18081 运行，没有未保存的修改。改动会在下次启动生效。
+PASS  running-clean-zh-CN: the running note is on the page and names the port  -- 这个模型正在端口 18081 运行。改动在重启后生效，不会作用于正在运行的引擎。
+PASS  running-clean-zh-CN: the apply card says a restart is what applies it  -- 需要重启
+PASS  running-clean-zh-CN: a pointer to the restart on Instances  -- 1
+PASS  running-clean-zh-CN: saving while clean is nothing to press, not a start
+shot params-running-clean-zh-CN-1600x900.png
+PASS  row audit: running-clean zh-CN 1600x900
+PASS  one-line labels fit: running-clean zh-CN 1600x900
+shot params-running-clean-zh-CN-860x900.png
+PASS  row audit: running-clean zh-CN 860x900
+PASS  one-line labels fit: running-clean zh-CN 860x900
+PASS  running-dirty-en: the change is unsaved  -- Save for the next start. The running engine keeps the options it started with.
+PASS  running-dirty-en: the bar says where the change goes  -- Save for the next start. The running engine keeps the options it started with.
+PASS  running-dirty-en: still no Save and start
+PASS  running-dirty-en: the save on the bar is not the black action
+PASS  running-dirty-en: nothing started the engine while the preset changed  -- no start action, the page stayed where it was
+shot params-running-dirty-en-1600x900.png
+PASS  row audit: running-dirty en 1600x900
+PASS  one-line labels fit: running-dirty en 1600x900
+shot params-running-dirty-en-860x900.png
+PASS  row audit: running-dirty en 860x900
+PASS  one-line labels fit: running-dirty en 860x900
+PASS  running-dirty-zh-CN: the change is unsaved  -- 保存到下次启动。正在运行的引擎仍用启动时的选项。
+PASS  running-dirty-zh-CN: the bar says where the change goes  -- 保存到下次启动。正在运行的引擎仍用启动时的选项。
+PASS  running-dirty-zh-CN: still no Save and start
+PASS  running-dirty-zh-CN: the save on the bar is not the black action
+PASS  running-dirty-zh-CN: nothing started the engine while the preset changed  -- no start action, the page stayed where it was
+shot params-running-dirty-zh-CN-1600x900.png
+PASS  row audit: running-dirty zh-CN 1600x900
+PASS  one-line labels fit: running-dirty zh-CN 1600x900
+shot params-running-dirty-zh-CN-860x900.png
+PASS  row audit: running-dirty zh-CN 860x900
+PASS  one-line labels fit: running-dirty zh-CN 860x900
+PASS  conflict-en: the conflict is shown  -- Conflict
+PASS  conflict-en: the state badge is not the green Saved  -- badge rose plain / Conflict
+PASS  conflict-en: saving is blocked
+PASS  conflict-en: the bar states the reason  -- The launch file changed outside Plinth. Saving is blocked until you choose a version.
+PASS  conflict-en: the resolution action is in the head and in the bar  -- 2
+PASS  conflict-en: the jump action brings the conflict back into view  -- {"top":197,"visible":true}
+shot params-conflict-en-1600x900.png
+PASS  row audit: conflict en 1600x900
+PASS  one-line labels fit: conflict en 1600x900
+shot params-conflict-en-860x900.png
+PASS  row audit: conflict en 860x900
+PASS  one-line labels fit: conflict en 860x900
+PASS  conflict-zh-CN: the conflict is shown  -- 冲突
+PASS  conflict-zh-CN: the state badge is not the green Saved  -- badge rose plain / 冲突
+PASS  conflict-zh-CN: saving is blocked
+PASS  conflict-zh-CN: the bar states the reason  -- 启动文件在 Plinth 之外被修改，选好版本之前不能保存。
+PASS  conflict-zh-CN: the resolution action is in the head and in the bar  -- 2
+PASS  conflict-zh-CN: the jump action brings the conflict back into view  -- {"top":197,"visible":true}
+shot params-conflict-zh-CN-1600x900.png
+PASS  row audit: conflict zh-CN 1600x900
+PASS  one-line labels fit: conflict zh-CN 1600x900
+shot params-conflict-zh-CN-860x900.png
+PASS  row audit: conflict zh-CN 860x900
+PASS  one-line labels fit: conflict zh-CN 860x900
+PASS  other-running-en: after opening another model's page: the running model is untouched  -- {"state":"running","port":18081,"repo":"Qwen/Qwen3-8B-GGUF","file":"Qwen3-8B-Q4_K_M.gguf","curRepo":"Qwen/Qwen3-8B-GGUF","curFile":"Qwen3-8B-Q4_K_M.gguf"}
+PASS  other-running-en: after opening another model's page: the app's current model was not rewritten  -- Qwen/Qwen3-8B-GGUF / Qwen3-8B-Q4_K_M.gguf
+PASS  other-running-en: the page is the other model's own  -- Qwen3-4B-Q4_K_M.gguf ·  · llama.cpp
+PASS  other-running-en: the page says the engine is holding another model  -- Qwen3 8B is running on port 18081. This page is another model's, and starting it here would stop that one.
+PASS  other-running-en: the bar names the running model and its port  -- Saving writes this model's file only. Qwen3 8B is running on port 18081: start this one on Instances when you are ready.
+PASS  other-running-en: no start or stop is reachable from this page  -- 0
+PASS  other-running-en: and no black primary action either  -- 0
+PASS  other-running-en: the way to the running model's controls is named  -- 1
+PASS  other-running-en: Tab reaches every action in the bar  -- params-revert,params-save,goto in 26 stops
+PASS  other-running-en: Enter on a focused, disabled control moves nothing  -- the save is aria-disabled and asking it for nothing starts or stops no engine
+PASS  other-running-en: after Tab and Enter: the running model is untouched  -- {"state":"running","port":18081,"repo":"Qwen/Qwen3-8B-GGUF","file":"Qwen3-8B-Q4_K_M.gguf","curRepo":"Qwen/Qwen3-8B-GGUF","curFile":"Qwen3-8B-Q4_K_M.gguf"}
+PASS  other-running-en: after Tab and Enter: the app's current model was not rewritten  -- Qwen/Qwen3-8B-GGUF / Qwen3-8B-Q4_K_M.gguf
+shot params-other-running-en-860x900-150pct.png
+PASS  row audit: other-running en 860x900
+PASS  one-line labels fit: other-running en 860x900
+PASS  other-running-zh-CN: after opening another model's page: the running model is untouched  -- {"state":"running","port":18081,"repo":"Qwen/Qwen3-8B-GGUF","file":"Qwen3-8B-Q4_K_M.gguf","curRepo":"Qwen/Qwen3-8B-GGUF","curFile":"Qwen3-8B-Q4_K_M.gguf"}
+PASS  other-running-zh-CN: after opening another model's page: the app's current model was not rewritten  -- Qwen/Qwen3-8B-GGUF / Qwen3-8B-Q4_K_M.gguf
+PASS  other-running-zh-CN: the page is the other model's own  -- Qwen3-4B-Q4_K_M.gguf ·  · llama.cpp
+PASS  other-running-zh-CN: the page says the engine is holding another model  -- Qwen3 8B 正在端口 18081 运行。这一页属于另一个模型，从这里启动会把它停掉。
+PASS  other-running-zh-CN: the bar names the running model and its port  -- 这里保存只写这个模型自己的文件。Qwen3 8B 正在端口 18081 运行；准备好后到运行管理里启动这个模型。
+PASS  other-running-zh-CN: no start or stop is reachable from this page  -- 0
+PASS  other-running-zh-CN: and no black primary action either  -- 0
+PASS  other-running-zh-CN: the way to the running model's controls is named  -- 1
+PASS  other-running-zh-CN: Tab reaches every action in the bar  -- params-revert,params-save,goto in 26 stops
+PASS  other-running-zh-CN: Enter on a focused, disabled control moves nothing  -- the save is aria-disabled and asking it for nothing starts or stops no engine
+PASS  other-running-zh-CN: after Tab and Enter: the running model is untouched  -- {"state":"running","port":18081,"repo":"Qwen/Qwen3-8B-GGUF","file":"Qwen3-8B-Q4_K_M.gguf","curRepo":"Qwen/Qwen3-8B-GGUF","curFile":"Qwen3-8B-Q4_K_M.gguf"}
+PASS  other-running-zh-CN: after Tab and Enter: the app's current model was not rewritten  -- Qwen/Qwen3-8B-GGUF / Qwen3-8B-Q4_K_M.gguf
+shot params-other-running-zh-CN-860x900-150pct.png
+PASS  row audit: other-running zh-CN 860x900
+PASS  one-line labels fit: other-running zh-CN 860x900
+PASS  pinned-q8-en: the title names the pinned Q8 file  -- Qwen3-8B-Q8_0.gguf ·  · llama.cpp
+PASS  pinned-q8-en: never the Q4 sibling  -- no Q4 in the title or the command
+PASS  pinned-q8-en: the command launches the Q8 file  -- llama-server.exe -m "Qwen3-8B-Q8_0.gguf" -c 8192 -ngl 99 --host 127.0.0.1 --port 18081
+PASS  pinned-q8-en: the file it reads is the pinned id's own  -- F:\Workspace\plinth\tmp\params019-en-1797050449531-b5ik9hev595\params\Qwen\Qwen3-8B-GGUF\rev-9f3c8a1\Qwen3-8B-Q8_0.gguf.launch.json
+shot params-pinned-q8-en-1600x900.png
+PASS  row audit: pinned-q8 en 1600x900
+PASS  one-line labels fit: pinned-q8 en 1600x900
+PASS  pinned-q8-zh-CN: the title names the pinned Q8 file  -- Qwen3-8B-Q8_0.gguf ·  · llama.cpp
+PASS  pinned-q8-zh-CN: never the Q4 sibling  -- no Q4 in the title or the command
+PASS  pinned-q8-zh-CN: the command launches the Q8 file  -- llama-server.exe -m "Qwen3-8B-Q8_0.gguf" -c 8192 -ngl 99 --host 127.0.0.1 --port 18081
+PASS  pinned-q8-zh-CN: the file it reads is the pinned id's own  -- F:\Workspace\plinth\tmp\params019-zh-CN-1797050455502-gorbkx1h6xt\params\Qwen\Qwen3-8B-GGUF\rev-9f3c8a1\Qwen3-8B-Q8_0.gguf.launch.json
+shot params-pinned-q8-zh-CN-1600x900.png
+PASS  row audit: pinned-q8 zh-CN 1600x900
+PASS  one-line labels fit: pinned-q8 zh-CN 1600x900
+PASS  pinned-q8-after-q4-en: the title names the pinned Q8 file  -- Qwen3-8B-Q8_0.gguf ·  · llama.cpp
+PASS  pinned-q8-after-q4-en: never the Q4 sibling  -- no Q4 in the title or the command
+PASS  pinned-q8-after-q4-en: the command launches the Q8 file  -- llama-server.exe -m "Qwen3-8B-Q8_0.gguf" -c 8192 -ngl 99 --host 127.0.0.1 --port 18081
+PASS  pinned-q8-after-q4-en: the file it reads is the pinned id's own  -- F:\Workspace\plinth\tmp\params019-en-1797050461319-zej5kkjkzn\params\Qwen\Qwen3-8B-GGUF\rev-9f3c8a1\Qwen3-8B-Q8_0.gguf.launch.json
+shot params-pinned-q8-after-q4-en-1600x900.png
+PASS  row audit: pinned-q8-after-q4 en 1600x900
+PASS  one-line labels fit: pinned-q8-after-q4 en 1600x900
+PASS  pinned-q8-after-q4-zh-CN: the title names the pinned Q8 file  -- Qwen3-8B-Q8_0.gguf ·  · llama.cpp
+PASS  pinned-q8-after-q4-zh-CN: never the Q4 sibling  -- no Q4 in the title or the command
+PASS  pinned-q8-after-q4-zh-CN: the command launches the Q8 file  -- llama-server.exe -m "Qwen3-8B-Q8_0.gguf" -c 8192 -ngl 99 --host 127.0.0.1 --port 18081
+PASS  pinned-q8-after-q4-zh-CN: the file it reads is the pinned id's own  -- F:\Workspace\plinth\tmp\params019-zh-CN-1797050467161-7fozn2vy4o3\params\Qwen\Qwen3-8B-GGUF\rev-9f3c8a1\Qwen3-8B-Q8_0.gguf.launch.json
+shot params-pinned-q8-after-q4-zh-CN-1600x900.png
+PASS  row audit: pinned-q8-after-q4 zh-CN 1600x900
+PASS  one-line labels fit: pinned-q8-after-q4 zh-CN 1600x900
+evidence in <temp>/ev6
+all checks passed

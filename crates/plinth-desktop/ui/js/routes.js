@@ -23,13 +23,16 @@ export const TITLES = { workspace: lz('common.studio'), instances: lz('common.in
 /** Pages that used to have their own rail entry, and where they live now. Old links and bookmarks keep working. */
 export const MOVED = { tuning: 'prepare/config', assets: 'models/downloaded', logs: 'monitor/logs', feedback: 'help/feedback' };
 
-// The model-level parameter editor (`#/models/params/<model-id>`) and its per-model `params/<model-id>.launch.json` are the
-// parameter-editor work's own route and file (see that branch); until it lands, every parameter entry point in 0.1.9 lands on
-// the one existing surface, `#/prepare/config` (and `#/tuning` for old bookmarks), so there is never a second editor.
+// The model-level parameter editor (`#/models/params/<model-id>`) and its per-model `params/<model-id>.launch.json` are
+// the parameter-editor work's own route and file (issue #219). Every other parameter entry point of 0.1.9 lands on the same
+// surface, `#/prepare/config` (and `#/tuning` for old bookmarks), so there is never a second editor.
 
 /** { view, tab, panel, moved } for a location hash. Unknown views fall back to the workspace, unknown tabs to the first tab. */
 export function parse(hash) {
-  const m = String(hash).match(/^#\/(\w+)(?:\/(\w+))?/) || [];
+  const m = String(hash).match(/^#\/(\w+)(?:\/(\w+))?(?:\/(.+))?/) || [];
+  // The model-level parameter editor (issue #219): `#/models/params/<library id>`. It is a page of its own
+  // under Models, not a third tab, so the id after the page name is kept for the screen to decode.
+  if (m[1] === 'models' && m[2] === 'params') return { view: 'models', tab: 'params', panel: 'params', model: m[3] || '', moved: false };
   let moved = !!MOVED[m[1]];
   let [view, tab] = moved ? MOVED[m[1]].split('/') : [m[1], m[2]];
 
@@ -52,8 +55,8 @@ export function parse(hash) {
   if (!TITLES[view]) { view = 'workspace'; tab = undefined; }
   const tabs = TABS[view];
   if (tabs && !tabs.some(([k]) => k === tab)) tab = tabs[0][0];
-  const panel = view === 'prepare' && tab === 'config' ? 'tuning' : tabs ? PANEL[view][tab] : view;
-  return { view, tab: tabs ? tab : tab, panel, moved };
+  const panel = view === 'prepare' && tab === 'config' ? 'params' : tabs ? PANEL[view][tab] : view;
+  return { view, tab: tabs ? tab : tab, panel, model: '', moved };
 }
 
 /** The hash a parsed route should show (used to replace an old address). */
