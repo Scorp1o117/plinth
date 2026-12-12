@@ -32,7 +32,7 @@ Plinth is a desktop app and command line for Windows 10/11 x64 and Linux x86_64 
 
 - Follow the guided steps to your first chat or reopen help from individual pages.
 - Save launch settings per model. Choose a preset or expand advanced settings to tune it.
-- Try the dual-instance preview to reach two running models through one gateway using separate aliases.
+- To try the dual-instance preview, run `plinth serve --instances` to start the shared gateway and set `model` to the instance alias in each request. You can also reach desktop instances on their individual ports.
 
 [Release notes and checksums](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.9)
 
