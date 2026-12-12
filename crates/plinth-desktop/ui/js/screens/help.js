@@ -1,11 +1,9 @@
 // Help: replay the tutorial, the glossary, the FAQ.
 import { $, $$, esc, ico, tabBar } from '../util.js';
+import { topics } from '../tutorial.js';
 import { TERMS, faq } from '../glossary.js';
 import { S } from '../store.js';
-import { t, th, ta, raw } from '../i18n.js';
-
-// Step to continue from, or 0 when the tutorial was never started or is finished.
-const resumeStep = () => { const o = S.settings?.onboarding; return o && !o.done && o.step > 0 ? o.step : 0; };
+import { t, th, ta } from '../i18n.js';
 
 const el = () => $('[data-view=help]');
 const H = { q: '', open: new Set() };
@@ -22,7 +20,11 @@ export function render() {
   ${tabBar('help')}
   <div class="help-layout">
   <section class="card help-tour" aria-labelledby="h-tour">
-    <div class="hl-row"><span class="thumb th-sage">${ico('start')}</span><div class="grow"><h2 class="t-card" id="h-tour">${t('help.tutorial')}</h2><p class="t-meta">${t('help.step_by_step_look_at')}</p></div>${resumeStep() ? `<button class="btn btn-primary" data-action="resume-onboarding">${ico('start', true)}${th('help.continue_step', { resumeStep: raw(resumeStep() + 1) })}</button><button class="btn btn-outline" data-action="open-onboarding">${t('help.start_over')}</button>` : `<button class="btn btn-primary" data-action="open-onboarding">${ico('start', true)}${S.settings?.onboarding?.done ? t('help.replay_the_tutorial') : t('help.start_the_tutorial')}</button>`}</div>
+    <div class="hl-row"><span class="thumb th-sage">${ico('start')}</span><div class="grow"><h2 class="t-card" id="h-tour">${t('help.tutorial')}</h2><p class="t-meta">${t('guide.intro')}</p></div>
+      ${!S.settings.onboarding?.done && (S.settings.onboarding?.skipped || S.settings.onboarding?.step || S.settings.onboarding?.guide) ? `<button class="btn btn-primary" data-action="resume-onboarding">${t('guide.resume')}</button>` : ''}
+      <button class="btn btn-outline" data-action="open-onboarding">${t('help.replay_the_tutorial')}</button>
+    </div>
+    <div class="guide-topics">${Object.entries(topics).map(([id, icon]) => `<button class="btn btn-ghost sm" data-action="guide-topic" data-topic="${id}">${ico(icon, true)}${t('guide.topic.' + id)}</button>`).join('')}</div>
   </section>
   <section class="card" aria-labelledby="h-gl">
     <header><h2 class="t-card" id="h-gl">${t('help.glossary')}</h2><div class="input-row help-search"><span class="si">${ico('search')}</span><input class="input" id="help-q" type="search" placeholder="${ta('help.search_for_example_vram')}" value="${esc(H.q)}" aria-label="${ta('help.search_terms')}" autocomplete="off"></div></header>

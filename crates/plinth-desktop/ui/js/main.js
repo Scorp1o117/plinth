@@ -77,6 +77,7 @@ async function route(first) {
   await SCREENS[name].render();
   if (current !== name) return; // another route() took over while this panel was loading
   syncSegs($(`[data-view="${name}"]`));
+  onboarding.routed();
   // Moving to another tab of the same view keeps focus on the tab strip; moving to another view puts it on the page title.
   if (!first) {
     const tabFocus = sameView && r.tab ? $(`#vt-${r.view}-${r.tab}`, $(`[data-view="${name}"]`)) : null;
@@ -281,14 +282,14 @@ document.addEventListener('keydown', (e) => { for (const s of Object.values(SCRE
 // A dialog opened with showModal() closes on backdrop click; Esc (cancel) goes the same way, on the entry path.
 document.addEventListener('close', (e) => { if (e.target?.id === 'dlg-update') $('#update-badge')?.setAttribute('aria-expanded', 'false'); }, true);
 document.addEventListener('click', (e) => { if (e.target instanceof HTMLDialogElement && e.target.id !== 'onb') closeDlg(e.target); });
-document.addEventListener('cancel', (e) => { if (e.target instanceof HTMLDialogElement) { e.preventDefault(); closeDlg(e.target); } }, true);
+document.addEventListener('cancel', (e) => { if (e.target instanceof HTMLDialogElement && e.target.id !== 'onb') { e.preventDefault(); closeDlg(e.target); } }, true);
 // Escape always closes what is open (issue #78): the native `cancel` above is the first line, but a synthetic or
 // swallowed one must not leave a modal dialog — and its dim backdrop — up with nothing to close it. The onboarding
 // dialog is excluded here too: its own step handling owns Escape (it saves where you stopped).
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   const d = document.querySelector('dialog[open]:not(#onb)');
-  if (d) closeDlg(d);
+  if (d) { e.preventDefault(); closeDlg(d); }
 }, true);
 
 /* ---------- language ---------- */
@@ -349,7 +350,7 @@ async function boot() {
   renderStatus();
   window.addEventListener('hashchange', () => route(false));
   route(true);
-  if (!S.settings.onboarding?.done && !S.settings.onboarding?.skipped && !q.has('noonb')) onboarding.open(S.settings.onboarding?.step || 0);
+  if (!q.has('noonb') && !q.has('onb')) onboarding.startFresh();
   const od = q.get('onb'); if (od !== null) onboarding.open(+od, true);
   if (q.has('dev')) window.__plinth = { S, go, onboarding, api };
 }

@@ -1,7 +1,7 @@
 // Models: find any Hugging Face model, see in plain words whether this PC can run it, pick a file, import your own.
 import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, hint, openDlg, closeDlg, errorBlock, errParts, ENGINE_NAME, ENGINE_KIND, gb, importBar, applyVars, patchBar, patchText, authorLabel, quantLabel, candidateRows, setCandidateTicks } from '../util.js';
 import { flip } from '../motion.js';
-import { S, librarySelection, setCurrent, live, refresh, realFileName } from '../store.js';
+import { S, notify, librarySelection, setCurrent, live, refresh, realFileName } from '../store.js';
 import { ensureModels, idOf, rowOf, visionBadge, multimodalBadge, modelSettingsBlock } from '../hub.js';
 import { projectorNote } from '../visionstate.js';
 import { packInLibrary, packLine, publishedPack } from '../nativepack.js';
@@ -496,6 +496,7 @@ async function doImport(replace) {
     const r = await api.importFolder(M.imp.path, true, M.imp.selected || [], replace);
     M.imp = { ...r, path: M.imp.path, selected: M.imp.selected || [], conflict: null, error: null };
     await import('../store.js').then((m) => m.refresh(['library']));
+    notify('import-complete');
     toast(r.refreshed ? t('models.already_in_library') : t('models.added_to_the_model_library'));
   } catch (e) {
     // The id is already a model in the library with other files: name it, and let the person replace it or cancel.

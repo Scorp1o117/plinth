@@ -102,9 +102,9 @@ test('the screens patch in place on a tick instead of rebuilding (issue #70)', (
   assert.match(engines, /eng-bar-\$\{e\.id\}/, 'each install row bar is addressable');
   assert.match(engines, /patchBar\(bar, et\.pct\)/, 'an install tick patches in place');
 
-  // The tutorial reuses the same patcher for its run block.
+  // The guide leaves progress rendering to the original page.
   const onboarding = readFileSync(path.join(ui, 'js/onboarding.js'), 'utf8');
-  assert.match(onboarding, /patchRun\(r, S\.run, null\)/, 'the tutorial patches its run block in place');
+  assert.doesNotMatch(onboarding, /runBlock\(|patchRun\(/, 'the guide uses the actual download page without duplicating its progress UI');
 
   // Settings: the update download bar and the engine-updates card patch in place.
   const settings = readFileSync(path.join(ui, 'js/screens/settings.js'), 'utf8');
