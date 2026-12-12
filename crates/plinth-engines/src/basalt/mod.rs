@@ -42,6 +42,7 @@ use crate::qwen4::{self, Gate, GGUF_SHARDS};
 pub mod mtp;
 pub mod native_pack;
 pub mod notice;
+pub mod official;
 pub mod requant;
 use crate::supervisor::free_port;
 use crate::types::*;
@@ -1471,12 +1472,21 @@ impl BasaltAdapter {
     /// else about the import decision differs, and a release build ships only the real pins.
     fn import_with_pins(&self, found: &FoundBuild, pins: &[(&str, u64, &str)], sink: &dyn Progress) -> Result<InstalledBuild> {
         // Which route recognised this folder? The pinned receipt route keeps its exact check and layout; an official
-        // release folder is recognised by its pinned exe hash (and, on the real scan, its `--version` answer).
+        // release folder is recognised by its pinned exe hash (and, on the real scan, its `--version` answer), then by the
+        // library's own install records.
         let is_pinned = detect_build(&found.root).is_some();
         let release = if is_pinned { None } else { detect_release_with(&found.root, &found.server_exe, pins).or_else(|| self.detect_release_by_record(&found.root, &found.server_exe)) };
+        self.import_recognised(found, is_pinned, release, pins, sink)
+    }
+
+    /// The import itself, once a route has recognised the folder: `is_pinned` for the pinned build (its receipt and
+    /// executable hash), or the `release` a release route established — the pinned table, the library's own install
+    /// records, or an explicit verification against the official package ([`official`]). Nothing else about the import
+    /// differs between the routes: the same links, the same record, the same refusals.
+    pub(crate) fn import_recognised(&self, found: &FoundBuild, is_pinned: bool, release: Option<ReleaseFolder>, pins: &[(&str, u64, &str)], sink: &dyn Progress) -> Result<InstalledBuild> {
         if !is_pinned && release.is_none() {
             return Err(Error::Unsupported(format!(
-                "{} is neither the pinned Basalt {VERSION} build (BUILD-RECEIPT.json / executable hash) nor an official Basalt release (bin/basalt.exe SHA-256). Recognised releases: {}. A later official release is recognised once Plinth has installed that release itself from a checksum it trusts (`plinth engine update`), which records its executable in this library.",
+                "{} is neither the pinned Basalt {VERSION} build (BUILD-RECEIPT.json / executable hash) nor an official Basalt release (bin/basalt.exe SHA-256). Recognised releases: {}. A later official release is recognised once Plinth has installed that release itself from a checksum it trusts (`plinth engine update`), which records its executable in this library. A folder of a release Plinth has never installed here can be checked against the official package with `plinth engine import --engine basalt --verify-official <folder> --release <tag>`, which shows the release, where its checksum comes from and what fetching the package would transfer, and fetches nothing until you confirm.",
                 found.root.display(),
                 pins.iter().map(|(v, _, _)| *v).collect::<Vec<_>>().join(", ")
             )));
@@ -1656,6 +1666,19 @@ impl EngineAdapter for BasaltAdapter {
     /// it never starts a server. The read-only scan hashes and lists by what is on disk alone.
     fn discover_existing_readonly(&self) -> Vec<FoundBuild> {
         self.discover_with(false)
+    }
+
+    /// The folders that hold a `basalt.exe` no route recognises, each with the concrete reason (issue #124: a folder someone
+    /// pointed Plinth at is listed with what would make it usable, instead of being silently left out). Read-only: nothing
+    /// in such a folder is started, nothing is downloaded and nothing is imported.
+    fn discover_rejected(&self) -> Vec<RejectedBuild> {
+        self.scan_all(false).1
+    }
+
+    /// The builds and the folders that are not (yet) builds, in one pass: hashing an engine executable twice per refresh
+    /// would be paid by every refresh.
+    fn discover_with_rejected(&self) -> (Vec<FoundBuild>, Vec<RejectedBuild>) {
+        self.scan_all(false)
     }
 
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
@@ -2102,11 +2125,20 @@ impl BasaltAdapter {
     /// The official-release route of the scan (its own method so a test can give it a fixture pin, exactly as `import_with_pins`
     /// takes one): `<root>/bin/basalt.exe` whose size and SHA-256 are a pinned release exe, beside the serve tree and the profile.
     fn scan_release(&self, root: &Path, exe: &Path, run_version: bool, pins: &[(&str, u64, &str)]) -> Option<Scanned> {
+        let recognise = |rel_root: &Path, exe: &Path| detect_release_with(rel_root, exe, pins).or_else(|| self.detect_release_by_record(rel_root, exe));
+        self.scan_release_with(root, exe, run_version, &recognise)
+    }
+
+    /// [`scan_release`](Self::scan_release) with the route that establishes what the folder is handed in: the pinned table
+    /// and the library's install records here, the explicit verification against the official package in [`official`]. The
+    /// rest of the scan is the same for every route — the components it finds, the parts it names as missing, and, when
+    /// `run_version` is set, `basalt --version` as the second witness, which is reached only for a folder that already
+    /// matched.
+    pub(crate) fn scan_release_with(&self, root: &Path, exe: &Path, run_version: bool, recognise: &dyn Fn(&Path, &Path) -> Option<ReleaseFolder>) -> Option<Scanned> {
         let bin = exe.parent()?;
         if bin.file_name()?.to_string_lossy().eq_ignore_ascii_case("bin") {
             let rel_root = bin.parent()?.to_path_buf();
-            // the pinned table first (it is the stricter record where it has an answer), then the library's own install records
-            let found = detect_release_with(&rel_root, exe, pins).or_else(|| self.detect_release_by_record(&rel_root, exe))?;
+            let found = recognise(&rel_root, exe)?;
             let mut recognition = found.recognition;
             if run_version {
                 let said = basalt_version_of(exe)?;
@@ -2162,31 +2194,79 @@ impl BasaltAdapter {
     }
 
     fn discover_with(&self, run_version: bool) -> Vec<FoundBuild> {
-        let mut out: Vec<FoundBuild> = Vec::new();
-        for (root, origin) in &self.scan_dirs {
-            for exe in engine_build::find_files(root, "basalt.exe", 5) {
-                let Some(s) = self.scan_one(root, &exe, run_version) else { continue };
-                if out.iter().any(|f| f.root == s.root) {
-                    continue;
-                }
-                out.push(FoundBuild {
-                    engine: EngineId::Basalt,
-                    version: s.version,
-                    backend: Backend::Cuda13,
-                    root: s.root,
-                    server_exe: s.exe,
-                    commit: s.commit,
-                    origin: origin.clone(),
-                    size_bytes: s.size,
-                    components: s.components,
-                    recognition: Some(s.recognition),
-                    missing: s.missing,
-                });
-            }
-        }
-        out
+        self.scan_all(run_version).0
     }
 
+    /// One pass over the scanned folders: the builds, and the folders that hold a `basalt.exe` no route recognises, each with
+    /// the concrete reason (issue #124's "found, not yet usable"). `run_version` is the scan's second witness; the
+    /// read-only listing and the rejected list never start anything and never touch the network.
+    fn scan_all(&self, run_version: bool) -> (Vec<FoundBuild>, Vec<RejectedBuild>) {
+        let mut out: Vec<FoundBuild> = Vec::new();
+        let mut rejected: Vec<RejectedBuild> = Vec::new();
+        for (root, origin) in &self.scan_dirs {
+            for exe in engine_build::find_files(root, "basalt.exe", 5) {
+                match self.scan_one(root, &exe, run_version) {
+                    Some(s) => {
+                        if out.iter().any(|f| f.root == s.root) {
+                            continue;
+                        }
+                        out.push(FoundBuild {
+                            engine: EngineId::Basalt,
+                            version: s.version,
+                            backend: Backend::Cuda13,
+                            root: s.root,
+                            server_exe: s.exe,
+                            commit: s.commit,
+                            origin: origin.clone(),
+                            size_bytes: s.size,
+                            components: s.components,
+                            recognition: Some(s.recognition),
+                            missing: s.missing,
+                        });
+                    }
+                    None => {
+                        let dir = exe.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_else(|| root.clone());
+                        if rejected.iter().any(|r| r.root == dir) {
+                            continue;
+                        }
+                        rejected.push(RejectedBuild { engine: EngineId::Basalt, root: dir, exe: Some(exe.clone()), origin: origin.clone(), reason: Self::rejection_reason(&exe) });
+                    }
+                }
+            }
+        }
+        (out, rejected)
+    }
+
+    /// Why a folder that holds a `basalt.exe` is not a build Plinth can use, in one sentence a person can check. It reads
+    /// what is on disk only: no program is started, nothing is downloaded, and the folder is not imported.
+    fn rejection_reason(exe: &Path) -> String {
+        let bin = exe.parent().unwrap_or(exe);
+        let root = bin.parent().unwrap_or(bin);
+        let in_bin = bin.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("bin"));
+        if !in_bin {
+            return format!(
+                "{} is not in a bin folder, which is where an official Basalt release keeps its executable (bin/basalt.exe); Plinth does not guess a layout, so this folder is not a build.",
+                exe.display()
+            );
+        }
+        let absent: Vec<&str> = ["serve/__init__.py", "tools/model_file.py", "data/profiles/qwen4exp-40x256.prof"].into_iter().filter(|f| !root.join(f).is_file()).collect();
+        if !absent.is_empty() {
+            return format!(
+                "{} is not a whole official Basalt release: {} {} missing beside {}. Nothing in it was started and nothing was imported.",
+                root.display(),
+                absent.join(", "),
+                if absent.len() == 1 { "is" } else { "are" },
+                exe.display()
+            );
+        }
+        let size = std::fs::metadata(exe).map(|m| m.len()).unwrap_or(0);
+        format!(
+            "Plinth cannot tell which official Basalt release {} is: its executable ({} bytes) matches no release Plinth has pinned and no build this library's own install records vouch for, so it is listed and nothing more — nothing in it was started, nothing was downloaded and nothing was imported. To import it, check the folder against the official package first: `plinth engine import --engine basalt --verify-official {} --release <tag>` shows the release, where its checksum comes from and what fetching the package would transfer, and fetches nothing until you confirm.",
+            root.display(),
+            size,
+            root.display()
+        )
+    }
 }
 
 /// The graphics cards of one Basalt launch, and the sentences a plan shows about them (see [`crate::gpuplan`]).
@@ -3669,6 +3749,49 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         // route alone did not list either)
         assert!(found.iter().any(|f| f.root == rel && f.version == "v0.7.3"), "{:?}", found);
         assert_eq!(found.len(), 2, "{:?}", found);
+    }
+
+    /// A folder no route recognises is listed as "found, not yet usable" with the reason (issue #124), and the listing is
+    /// read-only: nothing in it is started, nothing is downloaded and nothing is imported. The sentence names the explicit
+    /// way to give the folder its evidence.
+    #[test]
+    fn a_folder_no_route_recognises_is_listed_with_its_reason_and_nothing_in_it_is_started() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let rel = t.path().join("basalt-v0.7.3-windows-x64");
+        release_layout(&rel, b"an executable nothing vouches for");
+        let ad = BasaltAdapter::new(lib).with_scan_dir(t.path(), "a folder you added");
+        assert!(ad.discover_existing_readonly().is_empty());
+        assert!(ad.discover_existing().is_empty());
+        let rejected = ad.discover_rejected();
+        assert_eq!(rejected.len(), 1, "{rejected:?}");
+        assert_eq!(rejected[0].root, rel);
+        assert_eq!(rejected[0].engine, EngineId::Basalt);
+        assert!(rejected[0].reason.contains("cannot tell which official Basalt release"), "{}", rejected[0].reason);
+        assert!(rejected[0].reason.contains("--verify-official"), "{}", rejected[0].reason);
+        // the one pass the engines page asks for is the same list, read-only
+        let (found, rej) = ad.discover_with_rejected();
+        assert!(found.is_empty());
+        assert_eq!(rej.len(), 1);
+        // a folder that is not a whole release says which part is missing, and one whose executable is not in bin/ says so
+        std::fs::remove_file(rel.join("data/profiles/qwen4exp-40x256.prof")).unwrap();
+        let why = ad.discover_rejected()[0].reason.clone();
+        assert!(why.contains("data/profiles/qwen4exp-40x256.prof") && why.contains("not a whole official Basalt release"), "{why}");
+        let elsewhere = t.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("basalt.exe"), b"an executable nothing vouches for").unwrap();
+        let why = ad.discover_rejected().into_iter().find(|r| r.root == elsewhere.parent().unwrap()).map(|r| r.reason).unwrap_or_default();
+        assert!(why.contains("not in a bin folder"), "{why}");
+        // a recognised folder is never in the rejected list
+        let lib = Library::new(t.path().join("lib2"));
+        let exe = b"the v0.7.3 executable".to_vec();
+        trusted_install(&lib, "v0.7.3", &exe, trusted_upstream("v0.7.3", crate::update::ChecksumTrust::SignedManifest));
+        let known = t.path().join("basalt-v0.7.3-windows-x64");
+        release_layout(&known, &exe);
+        let ad = BasaltAdapter::new(lib).with_scan_dir(t.path(), "a folder you added");
+        let (found, rej) = ad.discover_with_rejected();
+        assert!(found.iter().any(|f| f.root == known), "{found:?}");
+        assert!(rej.iter().all(|r| r.root != known), "{rej:?}");
     }
 
     /// Two versions in one library, an import and a rollback: the build recognised by a record is an ordinary build of the

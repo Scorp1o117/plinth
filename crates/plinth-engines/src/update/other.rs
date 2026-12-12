@@ -427,6 +427,97 @@ impl Updater {
         })
     }
 
+    /// The engine archive of one Basalt release, with its checksum settled by the chain an update uses: a pin, the signed
+    /// engine list, then api.github.com itself (a mirror's word never counts, and a signature that does not verify ends the
+    /// walk). `tag` names the release; without one it is the latest. **Nothing is downloaded here** — this only says what the
+    /// official package of that release is and which checksum it must have.
+    ///
+    /// It is what an explicit verification of a folder Plinth has never installed on this machine asks for: the archive
+    /// alone, not the converter an update installs beside it. Every file it names still has to be vouched for by a source
+    /// Plinth trusts; nothing about the trust walk is relaxed for it.
+    pub fn basalt_release_archive(&self, tag: Option<&str>, force: bool) -> Result<EngineTarget> {
+        let asked = tag.map(str::to_string);
+        let (rel, f) = match tag {
+            Some(t) => self.gh.release_by_tag(BASALT_REPO, t, force),
+            None => self.gh.release_latest(BASALT_REPO, force),
+        }
+        .map_err(|e| {
+            let mut params = serde_json::Map::new();
+            params.insert("release".into(), asked.clone().unwrap_or_else(|| "the latest release".into()).into());
+            params.insert("sources".into(), plain_error(&e).into());
+            Error::refused(Code::BasaltOfficialNoSource, format!("Plinth could not read the Basalt release, so nothing was downloaded and nothing was imported: {}", plain_error(&e)), params)
+        })?;
+        let official = f.via == self.gh.api;
+        let tag = &rel.tag_name;
+        if !super::converter::valid_tag(tag) { return Err(Error::Unsupported("Invalid Basalt release tag".into())); }
+        let a = rel
+            .assets
+            .iter()
+            .find(|a| a.name.starts_with(&format!("basalt-{tag}-")) && engine_asset_matches(EngineId::Basalt, &a.name))
+            .ok_or_else(|| Error::Unsupported(format!("The Basalt release {} has no {} x64 package.", rel.tag_name, crate::platform::HostPlatform::host().word())))?;
+        let mut file = self.file_from_asset(&rel, a, BASALT_REPO, official);
+        // Plinth's own pin for the version it has verified: the API has to agree with it.
+        let pin = assets::basalt_release_asset();
+        if a.name == pin.name {
+            if a.sha256().is_some_and(|d| d != pin.sha256) || (a.size != 0 && a.size != pin.size) {
+                return Err(Error::Unsupported(format!("GitHub's checksum or size for {} differs from the one pinned in Plinth, so nothing was offered.", a.name)));
+            }
+            file.sha256 = Some(pin.sha256.into());
+            file.size = pin.size;
+            file.trust = ChecksumTrust::Pinned;
+        }
+        let mut t = EngineTarget {
+            engine: EngineId::Basalt,
+            version: rel.tag_name.clone(),
+            release_tag: rel.tag_name.clone(),
+            notes_url: rel.html_url.clone(),
+            published_at: rel.published_at.clone(),
+            notes: rel.body.clone(),
+            files: vec![file],
+            backend: Backend::Cuda13,
+            other_gpus: other_gpus_note(EngineId::Basalt),
+            metadata_via: f.via.clone(),
+            origin: f.origin,
+            note: f.note.clone(),
+            repo: BASALT_REPO,
+        };
+        if let Err(fail) = self.establish_other_trust(&mut t) {
+            // the walk's own refusals stay what they are (a conflict between two sources is not a missing source); only
+            // "nothing could vouch for these files" becomes the sentence of this operation
+            if fail.coded.code == Code::UpdateNoSource {
+                let mut params = serde_json::Map::new();
+                params.insert("release".into(), t.release_tag.clone().into());
+                params.insert(
+                    "sources".into(),
+                    fail.coded.params.get("sources").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(|| fail.message.clone()).into(),
+                );
+                return Err(Error::refused(Code::BasaltOfficialNoSource, fail.message, params));
+            }
+            return Err(Error::Unsupported(fail.message));
+        }
+        Ok(t)
+    }
+
+    /// Fetches one file of a target into `dest` and checks it here again, whatever the downloader did: the file at `dest`
+    /// is there only when its size and SHA-256 are the ones the target's trusted source published. A file that is not
+    /// vouched for by a trusted source is never fetched.
+    pub(crate) fn fetch_release_file(&self, f: &TargetFile, dest: &Path, sink: &dyn Progress) -> Result<()> {
+        let Some(sha) = f.sha256.clone().filter(|_| f.trust.is_trusted()) else {
+            return Err(Error::Unsupported(format!("Plinth has no checksum it trusts for {}, so it was not downloaded.", f.name)));
+        };
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).at(parent)?;
+        }
+        self.dl.download(&DownloadRequest { urls: self.gh.download_urls(&f.url), dest: dest.to_path_buf(), expected_sha256: sha.clone(), expected_size: f.size }, sink)?;
+        let size = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+        let actual = sha256_file(dest).unwrap_or_default();
+        if size != f.size || actual != sha {
+            let _ = std::fs::remove_file(dest);
+            return Err(Error::HashMismatch { path: dest.to_path_buf(), expected: sha, actual });
+        }
+        Ok(())
+    }
+
     /// Settles where the checksums come from, strongest first (see `super::trust`): a pin, the signed engine list, and
     /// then api.github.com itself. A mirror's word does not count, and a signature that does not verify ends the walk.
     fn establish_other_trust(&self, t: &mut EngineTarget) -> std::result::Result<(), OFail> {

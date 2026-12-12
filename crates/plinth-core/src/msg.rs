@@ -106,6 +106,15 @@ codes! {
     BasaltNativePackSoon = "basalt_native_pack_soon" [] Text;
     BasaltNativePackLink = "basalt_native_pack_link" ["repo", "file", "size", "sha256"] Text;
     BasaltPackUnverified = "basalt_pack_unverified" ["file", "size", "sha256"] Text;
+    // An official Basalt release folder Plinth has never installed on this machine, checked against the official package
+    // through the update chain's own sources and checksums (nothing is fetched before the person confirms it). `source` is
+    // where the checksum came from, `size` the traffic the operation would cause, `files` how many files of the folder were
+    // compared with the package.
+    BasaltOfficialOffer = "basalt_official_offer" ["release", "source", "size"] Text;
+    BasaltOfficialNoSource = "basalt_official_no_source" ["release", "sources"] WhatWhy;
+    BasaltOfficialPackageMismatch = "basalt_official_package_mismatch" ["name", "expected", "actual"] WhatWhy;
+    BasaltOfficialFolderDiffers = "basalt_official_folder_differs" ["path", "detail"] WhatWhy;
+    BasaltOfficialVerified = "basalt_official_verified" ["release", "folder", "files"] Text;
     StrataNoPleSource = "strata_no_ple_source" ["model", "tensor", "file", "renamed"] WhatWhy;
     // A native Strata package whose companions are not where Plinth looked (issues #75 and #94): the file that is
     // missing, every place it was looked for, and the fix. `pack_dir` is the folder the files belong in, so the error
