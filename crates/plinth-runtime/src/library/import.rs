@@ -482,6 +482,20 @@ fn refresh_placement(root: &Path, cas: &mut Cas, target: &ImportTarget, abs: &Pa
     }
 }
 
+/// The file `rel` names inside `dir`: a path made of plain names only, so a recorded path can never leave the folder
+/// it belongs to (`..`, a drive prefix or a root is refused). `None` when `rel` is not such a path.
+fn inside(dir: &Path, rel: &str) -> Option<PathBuf> {
+    let mut out = dir.to_path_buf();
+    for part in Path::new(rel).components() {
+        match part {
+            std::path::Component::Normal(name) => out.push(name),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (out != dir).then_some(out)
+}
+
 /// Write `.plinth-import.json`: the folder this import's files came from, when, and the files that stay there (another
 /// volume, referenced in place).
 fn write_sidecar(model_dir: &Path, target: &ImportTarget, files: &[ImportedFile]) -> Result<()> {
@@ -501,22 +515,42 @@ fn write_sidecar(model_dir: &Path, target: &ImportTarget, files: &[ImportedFile]
             })
             .collect(),
     };
-    // Check the complete set immediately before replacing the old references. Use the same
-    // directory walk as desktop lookup, without letting the old sidecar mask a missing link.
-    let local: BTreeMap<_, _> = super::walk_folder_files(model_dir).0.into_iter().map(|f| (f.path, f.absolute)).collect();
+    // Check the complete set immediately before replacing the old references: every destination the import recorded
+    // is read back where the import put it. The listing `walk_folder_files` returns is a display listing (a folder is
+    // cut at `FOLDER_MAX_FILES` and nothing below six levels is looked into), so it cannot prove that a file the
+    // scanner accepted is missing; the old sidecar is not consulted either, so it can never mask a link that is not
+    // there.
+    let library_root = fs::canonicalize(model_dir).at(model_dir)?;
+    let mut source_root: Option<PathBuf> = None;
     for f in files {
-        let path = if f.placement == ImportPlacement::ReferencedInPlace {
-            if local.contains_key(&f.path) {
-                return Err(CoreError::DestinationExists { path: model_dir.join(&f.path) }.into());
+        let dest = inside(model_dir, &f.path).ok_or_else(|| Error::io(model_dir.join(&f.path), std::io::ErrorKind::NotFound.into()))?;
+        let (path, root) = if f.placement == ImportPlacement::ReferencedInPlace {
+            // A file that stays where the person keeps it must not also be a file of the library.
+            if fs::symlink_metadata(&dest).is_ok() {
+                return Err(CoreError::DestinationExists { path: dest }.into());
             }
-            target.dir.join(&f.path)
+            let path = inside(&target.dir, &f.path).ok_or_else(|| Error::io(target.dir.join(&f.path), std::io::ErrorKind::NotFound.into()))?;
+            if source_root.is_none() {
+                source_root = Some(fs::canonicalize(&target.dir).at(&target.dir)?);
+            }
+            (path, source_root.as_ref().expect("the source folder was just canonicalized"))
         } else {
-            local.get(&f.path).cloned().ok_or_else(|| Error::io(model_dir.join(&f.path), std::io::ErrorKind::NotFound.into()))?
+            // The link the library holds: a file of its own, never a symlink standing in for one.
+            match fs::symlink_metadata(&dest) {
+                Ok(m) if m.is_file() => (dest, &library_root),
+                _ => return Err(Error::io(dest, std::io::ErrorKind::NotFound.into())),
+            }
         };
         let file = fs::File::open(&path).at(&path)?;
         let meta = file.metadata().at(&path)?;
         if !meta.is_file() || meta.len() != f.size {
             return Err(Error::io(path, std::io::ErrorKind::InvalidData.into()));
+        }
+        // The bytes are read from the folder they belong to: nothing along the way (a symlinked folder, a junction)
+        // may lead out of it, which is what listing the folder's own entries used to guarantee.
+        let real = fs::canonicalize(&path).at(&path)?;
+        if !real.starts_with(root) {
+            return Err(Error::io(path, std::io::ErrorKind::NotFound.into()));
         }
     }
     let data = serde_json::to_vec_pretty(&sidecar).map_err(|source| Error::Json { path: sidecar_path.clone(), source })?;
@@ -1768,5 +1802,199 @@ mod cross_volume_tests {
             "the normalized path names the library link, not the source file"
         );
         assert!(!resolves_to_source_in_place(&model_dir, &src, FIRST_SHARD), "a link left in the library is not the source path");
+    }
+}
+
+/// Issue #277 (review): the sidecar is written only after every destination the import recorded was read back. That
+/// check looked the files up in the listing `walk_folder_files` returns, which is a display listing: a folder is cut
+/// at [`crate::library::FOLDER_MAX_FILES`] and nothing deeper than six levels is looked into. A model the import
+/// scanner accepts (up to [`SCAN_MAX_FILES`] files, [`SCAN_MAX_DEPTH`] levels) was therefore refused after its links
+/// and manifest had already been written, and every retry failed the same way.
+#[cfg(test)]
+mod sidecar_verification_tests {
+    use super::*;
+    use crate::library::{folder_files_reported, FOLDER_MAX_FILES};
+    use plinth_core::cas::Linker;
+
+    fn write(p: &Path, bytes: &[u8]) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, bytes).unwrap();
+    }
+
+    /// The names of one folder of shards, each with bytes of its own (the store keys files by content).
+    fn shard_names(count: usize) -> Vec<String> {
+        (1..=count).map(|i| format!("m-{i:05}-of-{count:05}.gguf")).collect()
+    }
+
+    /// Every link fails: the model is referenced in place, as on another volume.
+    struct NoLinks;
+    impl Linker for NoLinks {
+        fn hard_link(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+        }
+    }
+
+    /// Reports one file linked but leaves no file behind, the way a link that silently did not happen looks.
+    struct SkipOne {
+        name: String,
+    }
+    impl Linker for SkipOne {
+        fn hard_link(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            if to.file_name().map(|n| n.to_string_lossy() == self.name).unwrap_or(false) {
+                return Ok(());
+            }
+            fs::hard_link(from, to)
+        }
+    }
+
+    /// The check reads each destination itself and keeps the boundaries it had when it looked them up in a listing: a
+    /// recorded path may not leave the folder it belongs to, only a file of the library counts as a link, and a file
+    /// that stays where the person keeps it must not also be a file of the library.
+    #[test]
+    fn the_check_reads_each_destination_itself_and_keeps_its_boundaries() {
+        let d = tempfile::tempdir().unwrap();
+        let model_dir = d.path().join("lib/models/local/Keep/imported");
+        let src = d.path().join("Keep");
+        write(&model_dir.join("kept.gguf"), b"weights");
+        write(&model_dir.join("sub/kept.txt"), b"sub");
+        write(&src.join("far.gguf"), b"elsewhere");
+        fs::create_dir_all(model_dir.join("folder.gguf")).unwrap();
+        write(&d.path().join("outside.gguf"), b"outside");
+        let target = ImportTarget { dir: src.clone(), repo: "Keep".into(), id: "local/Keep".into(), files: Vec::new(), folder: "Keep".into() };
+        let entry = |path: &str, placement: ImportPlacement| ImportedFile {
+            path: path.to_string(),
+            size: 0,
+            sha256: "0".repeat(64),
+            role: guess_role(path),
+            placement,
+            source_link_count: None,
+            store_blob: None,
+            materialized: None,
+            note: None,
+        };
+        let refuse = |files: Vec<ImportedFile>, why: &str| {
+            let err = write_sidecar(&model_dir, &target, &files).unwrap_err();
+            assert!(!model_dir.join(IMPORT_SIDECAR).exists(), "{why}: no record is written for a set that does not check out");
+            err
+        };
+        // a link that is not there, and a name that is a folder in the library
+        refuse(vec![entry("gone.gguf", ImportPlacement::Hardlinked)], "a link that is not there");
+        refuse(vec![entry("folder.gguf", ImportPlacement::Hardlinked)], "a folder is not a file of the model");
+        // a path that leaves the library folder, and one that leaves the source folder
+        refuse(vec![entry("../outside.gguf", ImportPlacement::Hardlinked)], "a link may not be read outside the library");
+        refuse(vec![entry("../outside.gguf", ImportPlacement::ReferencedInPlace)], "a reference may not be read outside the source folder");
+        // a file that stays where the person keeps it must not also be a file of the library
+        let err = refuse(vec![entry("kept.gguf", ImportPlacement::ReferencedInPlace)], "a referenced file is not also a library file");
+        assert!(matches!(err, Error::Core(CoreError::DestinationExists { .. })), "{err}");
+        // a file whose bytes are not the ones the manifest recorded
+        let mut wrong = entry("kept.gguf", ImportPlacement::Hardlinked);
+        wrong.size = 99;
+        refuse(vec![wrong], "the size the manifest records must match");
+
+        // the set that checks out: one link in the library, one file that stays where the person keeps it
+        let mut linked = entry("kept.gguf", ImportPlacement::Hardlinked);
+        linked.size = 7;
+        let mut sub = entry("sub/kept.txt", ImportPlacement::Hardlinked);
+        sub.size = 3;
+        let mut referenced = entry("far.gguf", ImportPlacement::ReferencedInPlace);
+        referenced.size = 9;
+        write_sidecar(&model_dir, &target, &[linked, sub, referenced]).unwrap();
+        let side = import_sidecar(&model_dir).unwrap();
+        assert_eq!(side.referenced.len(), 1);
+        assert_eq!(side.referenced[0].path, "far.gguf");
+        assert_eq!(fs::read(&side.referenced[0].absolute).unwrap(), b"elsewhere");
+    }
+
+    /// A folder of more files than the display listing keeps is imported whole: every recorded destination is read
+    /// back where the import put it, not looked up in a listing that was cut.
+    #[test]
+    fn a_folder_larger_than_the_listing_cap_is_imported_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("lib")).unwrap();
+        let src = d.path().join("Many");
+        let names = shard_names(FOLDER_MAX_FILES + 1);
+        for (i, name) in names.iter().enumerate() {
+            write(&src.join(name), format!("shard {i} of the model").as_bytes());
+        }
+        let rep = lib.import_folder(&src, &crate::progress::NullSink).unwrap();
+        assert_eq!(rep.files.len(), names.len());
+        assert!(rep.files.iter().all(|f| f.placement == ImportPlacement::Hardlinked), "one folder on the library's own volume is linked");
+        assert!(import_sidecar(&rep.model_dir).unwrap().referenced.is_empty());
+        for name in &names {
+            assert_eq!(
+                fs::read(rep.model_dir.join(name)).unwrap(),
+                fs::read(src.join(name)).unwrap(),
+                "{name} is readable in the library"
+            );
+        }
+        // The listing the check used to trust really is cut here: it keeps the cap and names the folder it cut.
+        let (listed, caps) = folder_files_reported(&rep.model_dir);
+        assert_eq!(listed.len(), FOLDER_MAX_FILES, "the display listing keeps {} entries", FOLDER_MAX_FILES);
+        assert_eq!(caps.len(), 1, "the folder over the cap is reported: {caps:?}");
+        assert_eq!(caps[0].listed, FOLDER_MAX_FILES);
+    }
+
+    /// A file deeper than the display listing walks is importable (the scan goes to [`SCAN_MAX_DEPTH`]), so it is
+    /// imported and verified like any other.
+    #[test]
+    fn a_file_deeper_than_the_listing_walks_is_imported_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("lib")).unwrap();
+        let src = d.path().join("Deep");
+        write(&src.join("deep-Q4_K_M.gguf"), b"weights of the deep model");
+        // seven folders below the model folder: one level deeper than the display listing looks
+        let deep = (0..7).fold(src.clone(), |p, i| p.join(format!("level{i}")));
+        write(&deep.join("notes.txt"), b"notes kept with the model");
+        let rel = "level0/level1/level2/level3/level4/level5/level6/notes.txt";
+        assert!(scan_import(&src).unwrap().candidates[0].files.iter().any(|f| f == rel), "the scan takes the file");
+        let rep = lib.import_folder(&src, &crate::progress::NullSink).unwrap();
+        assert_eq!(rep.files.len(), 2);
+        assert_eq!(fs::read(rep.model_dir.join(rel)).unwrap(), b"notes kept with the model");
+        assert!(import_sidecar(&rep.model_dir).unwrap().referenced.is_empty());
+        assert!(
+            !folder_files(&rep.model_dir).iter().any(|f| f.path == rel),
+            "the display listing does not reach it, which is why the check cannot rely on it"
+        );
+    }
+
+    /// A destination that really is missing still fails the import, and it fails the way it must: the old references
+    /// stay, the links this attempt made are gone, and the source files are untouched. The retry then succeeds.
+    #[test]
+    fn a_destination_that_is_really_missing_still_fails_and_keeps_the_sources() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("lib")).unwrap();
+        let src = d.path().join("Many");
+        let names = shard_names(FOLDER_MAX_FILES + 1);
+        for (i, name) in names.iter().enumerate() {
+            write(&src.join(name), format!("shard {i} of the model").as_bytes());
+        }
+        let sink = crate::progress::NullSink;
+        // On another volume first: every file stays where the person keeps it and the sidecar names it.
+        let cas = Cas::open_with_linker(lib.store_dir(), Box::new(NoLinks)).unwrap();
+        let first = lib.import_folder_with(cas, &src, &sink).unwrap();
+        assert!(first.files.iter().all(|f| f.placement == ImportPlacement::ReferencedInPlace));
+        let side = first.model_dir.join(IMPORT_SIDECAR);
+        let manifest = first.model_dir.join(MANIFEST_FILE);
+        let side_before = fs::read(&side).unwrap();
+        let manifest_before = fs::read(&manifest).unwrap();
+        // The same folder again is a refresh; the linker reports the last shard linked and leaves nothing there.
+        let missing = names.last().unwrap().clone();
+        let cas = Cas::open_with_linker(lib.store_dir(), Box::new(SkipOne { name: missing.clone() })).unwrap();
+        let err = lib.import_folder_with(cas, &src, &sink).unwrap_err();
+        assert!(err.to_string().contains(&missing), "the failure names the file that is not there: {err}");
+        assert_eq!(fs::read(&side).unwrap(), side_before, "the old references are kept");
+        assert_eq!(fs::read(&manifest).unwrap(), manifest_before, "the model record is kept");
+        for name in &names {
+            assert!(!first.model_dir.join(name).exists(), "{name} left no link in the library");
+            assert!(src.join(name).is_file(), "the source file is untouched: {name}");
+        }
+        // The retry, with links that really land, imports the whole folder.
+        let retry = lib.import_folder(&src, &sink).unwrap();
+        assert!(retry.refreshed);
+        assert_eq!(retry.files.len(), names.len());
+        assert!(import_sidecar(&retry.model_dir).unwrap().referenced.is_empty());
+        for name in &names {
+            assert_eq!(fs::read(retry.model_dir.join(name)).unwrap(), fs::read(src.join(name)).unwrap(), "{name}");
+        }
     }
 }
