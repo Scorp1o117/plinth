@@ -137,3 +137,11 @@ filters the controls by name. A running model says the change takes effect after
   tuning list matches, unsupported fields are marked not invented.
 * `crates/plinth-desktop/tools/test-routes.mjs` and `check-routes.mjs` — the deep link, the Prepare alias and the
   editor panel; `check-i18n.mjs` — both languages; `layout-audit.mjs` — 1600/860 layout.
+* `crates/plinth-desktop/tools/test-params-019.mjs` — the screen itself, in Node with the management routes stubbed:
+  the deep link reads that model's file, a save sends the fingerprint it read and omits what nobody set, an external
+  edit writes nothing and offers the three choices, a raw flag duplicating a control blocks saving until one side is
+  chosen, a running model says the change applies at the next start, and the catalog decides the controls (including
+  one drawn disabled with its reason) in both languages.
+* `crates/plinth-desktop/tools/shoot-params-019.mjs` — `docs/evidence/params-019/`: the editor, the file card,
+  an external-edit conflict, a raw-flag conflict and a running model, at 1600x900 and 860x900, with the row audit and
+  the one-line label fit run on the same page and viewport as each shot.

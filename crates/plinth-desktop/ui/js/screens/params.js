@@ -5,7 +5,7 @@
 import { $, esc, ico, toast, bad, go, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
 import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
-import { S, cardOf, setCurrent, refresh as refreshStore } from '../store.js';
+import { S, cardOf, setCurrent, loadLibrary } from '../store.js';
 import { H, ask, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
 import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
@@ -291,12 +291,15 @@ function param(key, label, why, control, term, forId, extra = '') {
   const p = specOf(key);
   const whyText = why || specWhy(key, '');
   const unit = unitOf(key);
-  return `<div class="param" data-pkey="${esc(key)}" ${extra}><div class="lbl"><label for="${forId || `p-${key}`}">${label}${unit ? ` <span class="t-meta">${esc(unit)}</span>` : ''}</label>${term ? hint(term, t('common.what_is_this')) : ''}</div>${control}<p class="why">${esc(whyText)}</p></div>`;
+  return `<div class="param" data-pkey="${esc(key)}" ${extra}><div class="lbl"><label for="${forId || `p-${key}`}">${label}${unit ? ` <span class="t-meta">${esc(unit)}</span>` : ''}</label>${term ? hint(term, t('common.what_is_this')) : ''}</div>${control}<p class="why">${esc(whyText)}</p>${catNote(key)}</div>`;
 }
 function disabledFor(key, d) {
   return catOk(key) ? d : `${d} disabled`;
 }
-function catNote(key) { const w = catWhy(key); return w ? `<p class="why" role="note">${esc(w)}</p>` : ''; }
+function catNote(key) {
+  const w = catWhy(key);
+  return w ? `<p class="why" id="why-${esc(key)}" role="note">${esc(w)}</p>` : '';
+}
 
 function boolControl(key, val, d, onLabel, offLabel) {
   return `<select class="input" id="p-${key}" data-p="${key}" ${d}>
@@ -447,9 +450,13 @@ function controlsHtml() {
     + `<details class="more" id="params-advanced"><summary class="t-meta">${t('params.group_advanced')}</summary><div class="param-grid">${advanced}${extra}</div></details>`;
 }
 
+// The library is read once, in the background (issue #137): a read from inside `render` answers with a `refresh`
+// notification, which draws this page again — an endless loop while the library is empty (issue #219).
+let libAsked = 0;
+
 export async function render() {
   ensureModels();
-  if (!(S.library || []).length) await refreshStore(['library']);
+  if (!libAsked && !(S.library || []).length && !S.libraryIndexing) { libAsked = 1; loadLibrary().catch(() => { /* the page words the failure */ }); }
   const link = deepId();
   if (link) {
     const row = rowFor(link);
@@ -460,7 +467,8 @@ export async function render() {
   }
   const id = link || (S.current ? (() => { const l = (S.library || []).find((x) => x.repo === S.current.repo && (!S.current.revision || x.revision === S.current.revision)); const f = l?.files.find((y) => y.name === S.current.file); return f?.id || ''; })() : '');
   if (!id) {
-    el().innerHTML = `<div class="page-head"><div><p class="t-eyebrow">${t('params.eyebrow')}</p><h1 class="t-display" id="h-params" tabindex="-1">${t('params.title')}</h1></div><div class="chips">${link ? '' : `<button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button>`}</div></div><section class="card"><p class="t-item">${t('tuning.parameters_follow_the_model_pick')}</p><div class="chips"><button class="btn btn-primary" data-action="goto" data-to="models/downloaded">${ico('discover', true)}${t('common.choose_a_model')}</button>${link ? `<button class="btn btn-ghost" data-action="goto" data-to="models/downloaded">${t('params.back_models')}</button>` : ''}</div></section>`;
+    const indexing = S.libraryIndexing && !(S.library || []).length;
+    el().innerHTML = `<div class="page-head"><div><p class="t-eyebrow">${t('params.eyebrow')}</p><h1 class="t-display" id="h-params" tabindex="-1">${t('params.title')}</h1></div><div class="chips">${link ? '' : `<button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button>`}</div></div><section class="card">${indexing ? `<div class="loading-row" role="status">${ico('loader').replace('class="icon', 'class="icon spin')}<span class="t-item">${t('assets.indexing_the_library')}</span></div>` : `<p class="t-item">${t('tuning.parameters_follow_the_model_pick')}</p>`}<div class="chips"><button class="btn btn-primary" data-action="goto" data-to="models/downloaded">${ico('discover', true)}${t('common.choose_a_model')}</button>${link ? `<button class="btn btn-ghost" data-action="goto" data-to="models/downloaded">${t('params.back_models')}</button>` : ''}</div></section>`;
     return;
   }
   if (T.id !== id || T.loadedFor !== id) { T.id = id; await load(); }
@@ -722,5 +730,5 @@ export function update(what) {
     const a = document.activeElement;
     if (a && /^p-|^ctx-num$|^params-/.test(a.id) && el().contains(a)) return;
     render();
-  } else if (what === 'instance' || what === 'current' || what === 'refresh') render();
+  } else if (what === 'instance' || what === 'current' || what === 'refresh' || what === 'library') render();
 }

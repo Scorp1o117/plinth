@@ -554,7 +554,8 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
         (Some(id), None) if launch_file_of(&lib, id)? => {
             let l = resolve_launch(&lib, id, None, false).map_err(|e| fail(ui(Code::ParamsFileInvalid, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
             if l.engine.as_str() != eng_id {
-                return Err(fail(ui(Code::ParamsFileInvalid, &[("detail", json!(format!("this model's launch file starts {}; this start uses {eng_label}. Change the engine in Prepare or edit the file.", l.engine.label()))], &[GO_PARAMS])));
+                let detail = format!("this model's launch file starts {}; this start uses {eng_label}. Change the engine in Prepare or edit the file.", l.engine.label());
+                return Err(fail(ui(Code::ParamsFileInvalid, &[("detail", json!(detail))], &[GO_PARAMS])));
             }
             let mut o = l.options;
             o.draft_model = resolve_draft_with(&lib, l.draft.as_deref(), adapter_dyn.side_inputs(), &path, o.tuning.drafting)

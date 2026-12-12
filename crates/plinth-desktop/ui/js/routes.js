@@ -23,9 +23,9 @@ export const TITLES = { workspace: lz('common.studio'), instances: lz('common.in
 /** Pages that used to have their own rail entry, and where they live now. Old links and bookmarks keep working. */
 export const MOVED = { tuning: 'prepare/config', assets: 'models/downloaded', logs: 'monitor/logs', feedback: 'help/feedback' };
 
-// The model-level parameter editor (`#/models/params/<model-id>`) and its per-model `params/<model-id>.launch.json` are the
-// parameter-editor work's own route and file (see that branch); until it lands, every parameter entry point in 0.1.9 lands on
-// the one existing surface, `#/prepare/config` (and `#/tuning` for old bookmarks), so there is never a second editor.
+// The model-level parameter editor (`#/models/params/<model-id>`) and its per-model `params/<model-id>.launch.json` are
+// the parameter-editor work's own route and file (issue #219). Every other parameter entry point of 0.1.9 lands on the same
+// surface, `#/prepare/config` (and `#/tuning` for old bookmarks), so there is never a second editor.
 
 /** { view, tab, panel, moved } for a location hash. Unknown views fall back to the workspace, unknown tabs to the first tab. */
 export function parse(hash) {
