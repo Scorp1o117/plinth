@@ -2012,13 +2012,10 @@ impl BasaltAdapter {
         if !exe.parent()?.file_name()?.to_string_lossy().eq_ignore_ascii_case("bin") {
             return None;
         }
-        if exe.file_name()?.to_str()? != crate::assets::basalt_exe_name() {
-            return None;
-        }
         if !release_layout_ok(root) {
             return None;
         }
-        let rel = format!("bin/{}", crate::assets::basalt_exe_name());
+        let rel = format!("bin/{}", exe.file_name()?.to_string_lossy());
         let size = std::fs::metadata(exe).ok()?.len();
         let (sha, _) = sha256_file(exe).ok()?;
         for b in engine_build::installed_builds(&self.library, EngineId::Basalt) {
@@ -2032,6 +2029,12 @@ impl BasaltAdapter {
                 continue;
             }
             if m.upstream.repo != crate::update::BASALT_REPO || !m.upstream.trust.is_trusted() {
+                continue;
+            }
+            // the folder's executable has to be where that build's own executable is recorded, so a file beside it (the probe
+            // helper a release also ships) can never stand in for the engine
+            let Some(recorded_rel) = b.server_exe.strip_prefix(&b.root).ok() else { continue };
+            if recorded_rel.to_string_lossy().replace('\\', "/") != rel {
                 continue;
             }
             let Some(f) = m.files.iter().find(|f| f.path == rel) else { continue };
