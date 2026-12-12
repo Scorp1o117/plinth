@@ -96,6 +96,14 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 .run-block { display: grid; gap: var(--space-12); }
 .thumb.th-sage { background: var(--color-badge-sage); } .thumb.th-lavender { background: var(--color-badge-lavender); } .thumb.th-mist { background: var(--color-badge-mist); }
 
+[data-view=prepare] .hl-row .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+[data-view=prepare] .card > .prep-space + .chips { margin-top: 0; }
+.prep-space { display: grid; gap: var(--space-8); min-width: 0; overflow-wrap: anywhere; }
+.prep-space .stat-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-8); }
+.prep-space .stat { align-content: space-between; }
+.prep-space details[open] { flex-basis: 100%; }
+.prep-space details .t-item { margin-top: var(--space-8); }
+
 /* chat */
 .chat-card { gap: var(--space-14); }
 .chat-list { display: grid; gap: var(--space-12); align-content: start; min-height: 260px; max-height: calc(100vh - 380px); overflow: auto; padding: var(--space-4); }

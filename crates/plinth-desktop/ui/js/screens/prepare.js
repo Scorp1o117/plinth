@@ -1,5 +1,6 @@
 // Prepare: check, download or reuse, convert, launch. Also exports the run view the tutorial reuses.
 import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, copyText, ENGINE_NAME, quantLabel, mediaLabel, driveLetter, appControlNotice } from '../util.js';
+import { spacePanel, spaceRows } from '../prepare-space.js';
 import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
 import { downloadLinks, huggingFaceLinks, linksText, planFileSource, planFirstSource, planSource } from '../links.js';
 import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify } from '../store.js';
@@ -268,13 +269,17 @@ export function planHtml(plan) {
   const hfLinks = msChosen ? huggingFaceLinks(plan) : [];
   const fbName = hfLinks.length ? t('prepare.source_huggingface') : '';
   return `<dl class="stat-grid">
+    ${plan.space ? `<div class="stat"><span class="t-meta">${t('prepare_space.remaining')}</span><b>${plan.space.unknown_size ? t('common.unknown') : fmtBytes(plan.space.remaining)}</b></div>
+    <div class="stat"><span class="t-meta">${t('prepare_space.resumed')}</span><b>${fmtBytes(plan.space.resumed)}</b></div>` : `
     <div class="stat"><span class="t-meta">${t('common.to_download')}</span><b>${fmtGb(plan.download_gb)}</b></div>
-    <div class="stat"><span class="t-meta">${t('prepare.reuse_as_is')}</span><b>${fmtGb(plan.reuse_gb)}</b></div>
+    <div class="stat"><span class="t-meta">${t('prepare.reuse_as_is')}</span><b>${fmtGb(plan.reuse_gb)}</b></div>`}
     ${plan.q4 ? `<div class="stat"><span class="t-meta">${t('common.to_write_converted_files')}</span><b>${fmtGb((plan.confirm?.write_bytes || 0) / 1e9)}${plan.q4.write_exact ? '' : t('prepare.approx')}</b></div>` : ''}
     ${plan.q4?.ram ? `<div class="stat"><span class="t-meta">${t('prepare.free_memory_needed')}</span><b>${th('prepare.about_gb_now', { need_gb: raw(plan.q4.ram.need_gb.toFixed(0)), GB: raw(plan.q4.ram.free_gb == null ? t('common.unknown') : `${plan.q4.ram.free_gb.toFixed(1)} GB`) })}</div>` : ''}
+    ${plan.space ? '' : `
     <div class="stat"><span class="t-meta">${t('prepare.space_needed_approx')}</span><b>${fmtGb(plan.disk_needed_gb)}</b></div>
-    <div class="stat"><span class="t-meta">${th('prepare.free_on', { slice: driveLetter(plan.library_root) })}</span><b>${fmtGb(plan.free_gb)}</b></div>
+    <div class="stat"><span class="t-meta">${th('prepare.free_on', { slice: driveLetter(plan.library_root) })}</span><b>${fmtGb(plan.free_gb)}</b></div>`}
   </dl>
+  ${plan.space?.resumed ? `<p class="t-meta">${t('prepare_space.upper')}</p>` : ''}
   <ul class="items">${plan.downloads.map((d) => `<li>${ico(d.reuse ? 'link' : 'download', true)}<span class="grow"><span class="t-item mono">${esc(d.name)}</span><span class="t-meta">${d.reuse ? t('prepare.already_here_fingerprint_matches_reused') : t('prepare.needs_download')}${fileSourceLine(plan, d) ? ` · ${esc(fileSourceLine(plan, d))}` : ''}</span></span><span class="badge ${d.reuse ? 'sage' : 'mist'}">${d.reuse ? t('common.reuse') : t('prepare.download')} · ${fmtGb(d.size_gb)}</span></li>`).join('')}
   ${plan.engine_install.needed ? `<li>${ico('engine-llama', true)}<span class="grow"><span class="t-item">${esc(plan.engine_install.label)}</span><span class="t-meta">${t('prepare.the_engine_that_runs_this')}${hint('engine', t('prepare.what_is_an_engine'))}</span></span><span class="badge mist">${t('prepare.download_mb', { size_mb: plan.engine_install.size_mb })}</span></li>` : ''}</ul>
   ${links.length ? `<div class="chips"><button class="btn btn-outline sm" data-action="prep-copy-links">${ico('copy', true)}${t('prepare.copy_download_links')}</button>${hfLinks.length ? `<button class="btn btn-ghost sm" data-action="prep-copy-hf-links">${ico('copy', true)}${t('prepare.copy_huggingface_links')}</button>` : ''}</div>
@@ -359,7 +364,9 @@ export async function ensurePlan(force = false) {
 export const currentPlan = () => P.plan;
 
 export async function start(mode = 'prepare_and_start') {
+  const requested = planKeyOf(S.current);
   const plan = await ensurePlan(true);
+  if (plan?.space && requested !== planKeyOf(S.current)) throw new Error(t('prepare.no_preparation_plan_available_yet'));
   if (!plan) throw new Error(P.err || t('prepare.no_preparation_plan_available_yet'));
   if (!plan.ok) { const e = new Error(msgText(plan.problems[0])); e.plan = plan; throw e; }
   const nativeStart = mode === 'prepare_and_start' && plan.native_download;
@@ -375,8 +382,9 @@ export async function start(mode = 'prepare_and_start') {
   }
   let confirmed = false;
   if (confirm?.required) {
-    const yes = await confirmBig(confirm, { title: mode === 'download_only' ? t('prepare.there_is_a_lot_to') : t('prepare.this_preparation_is_large'), intro: confirm.reasons?.map(msgText).join(t('prepare.text_2')), ok: t('common.confirm_and_start') });
+    const yes = await confirmBig(confirm, { diskRows: plan.space && spaceRows(plan.space), title: mode === 'download_only' ? t('prepare.there_is_a_lot_to') : t('prepare.this_preparation_is_large'), intro: confirm.reasons?.map(msgText).join(t('prepare.text_2')), ok: t('common.confirm_and_start') });
     if (!yes) throw new Error(t('prepare.not_started_you_cancelled_the'));
+    if (plan.space && (plan !== P.plan || P.key !== planKeyOf(S.current))) throw new Error(t('prepare.no_preparation_plan_available_yet'));
     confirmed = true;
   }
   const task = await api.run(plan.id, mode, confirmed);
@@ -455,6 +463,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       ${appControlNotice(S.settings)}
       ${multimodalHtml(plan, true)}
       <div class="field"><label for="loc">${t('common.location')} <span class="hint">${t('prepare.models_and_temporary_download_files')}</span></label><select class="input" id="loc" ${busy ? 'disabled' : ''}>${volumeOptions(root)}</select></div>
+      ${busy ? '' : spacePanel(plan)}
       <div class="chips">
         <button class="btn btn-primary" id="btn-run" data-action="prep-run" data-mode="prepare_and_start" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''} ${P.loading && !plan ? 'disabled' : ''}>${ico('start', true)}${t('common.prepare_and_start')}</button>
         <button class="btn btn-outline" data-action="prep-run" data-mode="download_only" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''} ${P.loading && !plan ? 'disabled' : ''}>${ico('download', true)}${t('prepare.download_only')}</button>
@@ -561,6 +570,11 @@ export const actions = {
     render();
   },
   'prep-vision-later'() { P.visionFetch = 'later'; render(); },
+  async 'prep-space-recheck'() {
+    invalidatePlan();
+    await render();
+    $('[data-action="prep-space-recheck"]')?.focus?.();
+  },
   'prep-focus-loc'() { $('#loc')?.focus(); },
   async 'prep-copy-links'() {
     // The addresses of the plan's files on the chosen source, one per line, model file first (issue #80):
