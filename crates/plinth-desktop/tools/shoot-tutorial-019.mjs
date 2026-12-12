@@ -83,6 +83,13 @@ for (const scale of process.argv.includes('--chat-only') ? [] : [1.5, 1]) {
           await page.keyboard.press('Escape');
           await page.waitForSelector('#guide', { state: 'hidden' });
           assert.equal(await page.evaluate(() => document.activeElement.id), 'guide-open');
+          await page.evaluate(() => window.__plinth.onboarding.open(0, true));
+          await click('#onb [data-step="find"]');
+          await page.waitForSelector('#q.guide-target');
+          await go('chat');
+          assert.equal(await page.evaluate(() => location.hash), '#/chat');
+          await page.waitForSelector('#guide', { state: 'hidden' });
+          await go('workspace');
           continue;
         }
         await page.evaluate(() => window.__plinth.onboarding.open(0, true));

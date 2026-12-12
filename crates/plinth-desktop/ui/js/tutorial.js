@@ -1,3 +1,5 @@
+import { outcomeOf } from './downloadreg.js';
+
 // Pure decisions shared by the first conversation and the independent Help topics.
 export const topics = {
   choose: 'discover', acquire: 'download', launch: 'start', chat: 'chat',
@@ -16,10 +18,24 @@ export function replied(chat, previous) {
     && m.done && !m.failed && !m.cancelled && !chat.stopPending && !!m.content?.trim();
 }
 
+export function transferStep(run) {
+  const result = outcomeOf(run);
+  if (run?.error || run?.cancelled || ['failed', 'cancelled', 'startup_failed'].includes(result)) return 'failed';
+  if (!run?.task_id || run.finished) return null;
+  return result === 'done' ? 'waiting' : 'progress';
+}
+
+export function resumeStep(s, step) {
+  const next = nextStep(s);
+  if (!['find', 'library'].includes(next)) return next;
+  if (s.settings?.onboarding?.guide === 'import') return 'import';
+  return s.current?.file && step >= 3 ? 'prepare' : next;
+}
+
 export function nextStep(s) {
   if (s.instance?.state === 'running') return 'chat';
-  if (s.run?.error || s.run?.cancelled) return 'failed';
-  if (s.run?.task_id && !s.run.finished) return 'progress';
+  const transfer = transferStep(s.run);
+  if (transfer) return transfer;
   if (s.instance?.state === 'failed' || s.instance?.state === 'error') return 'logs';
   if (['starting', 'stopping'].includes(s.instance?.state)) return 'waiting';
   if (s.libraryIndexing) return 'indexing';
@@ -31,7 +47,7 @@ export function topicStep(topic, s) {
   const next = nextStep(s);
   switch (topic) {
     case 'choose': return 'find';
-    case 'acquire': return ['progress', 'failed'].includes(next) ? next : 'find';
+    case 'acquire': return transferStep(s.run) || 'find';
     case 'launch': return next === 'chat' ? 'running' : s.current?.file && ['library', 'find'].includes(next) ? 'prepare' : next;
     case 'chat': return next;
     case 'params': return s.library.length ? 'paramPick' : next === 'chat' ? 'find' : next;
@@ -45,7 +61,7 @@ export function topicStep(topic, s) {
 export const steps = {
   find: ['models/find', '#q'],
   import: ['models/find', '#imp-path'],
-  library: ['models/downloaded', '[data-lib-id] [data-action="asset-use"]'],
+  library: ['models/downloaded', '[data-lib-id] [data-action="asset-use"], [data-lib-id] [data-action="goto"][data-to="chat"]'],
   prepare: ['prepare', '#btn-run'],
   progress: ['downloads', '#h-download-active'],
   failed: ['downloads', '[data-action="dl-details"]'],
@@ -82,7 +98,7 @@ export function pageStep({ panel, tab }, s) {
     case 'assets': return ['progress', 'failed'].includes(next) ? next : s.library.length ? 'library' : 'import';
     case 'models': return 'find';
     case 'prepare': return ['failed', 'progress'].includes(next) ? next : s.current?.file ? 'prepare' : next;
-    case 'downloads': return ['failed', 'progress'].includes(next) ? next : 'downloads';
+    case 'downloads': return transferStep(s.run) || 'downloads';
     case 'params': return 'preset';
     case 'monitor': return tab === 'live' ? 'overview' : tab;
     case 'instances': return s.instances?.rows.some((row) => row.definition && ['running', 'starting'].includes(row.state)) ? 'stop' : 'instances';

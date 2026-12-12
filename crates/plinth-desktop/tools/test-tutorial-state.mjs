@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { autoOpen, nextStep, pageStep, replied, steps, topics, topicStep } from '../ui/js/tutorial.js';
+import { autoOpen, nextStep, pageStep, replied, resumeStep, steps, topics, topicStep } from '../ui/js/tutorial.js';
 import { parse, TABS, TITLES } from '../ui/js/routes.js';
 
 const empty = { library: [], instance: { state: 'stopped' } };
@@ -75,4 +75,25 @@ test('transfer and failed-task guides lead to Downloads without starting another
     assert.equal(pageStep(parse('#/downloads'), state), target);
     assert.equal(steps[target][0], 'downloads');
   }
+});
+
+test('download completion hands off to startup even before the run ends', () => {
+  for (const state of ['done', 'skipped']) {
+    const s = { ...empty, run: { task_id: 1, steps: { download: { state } } } };
+    assert.equal(nextStep(s), 'waiting');
+    assert.equal(steps[nextStep(s)][0], 'workspace');
+  }
+});
+
+test('download help follows the transfer even while a different model serves chat', () => {
+  const s = { ...empty, instance: { state: 'running' }, run: { task_id: 42 } };
+  assert.equal(nextStep(s), 'chat');
+  assert.equal(topicStep('acquire', s), 'progress');
+  assert.equal(pageStep(parse('#/downloads'), s), 'progress');
+});
+
+test('a paused import takes priority over existing files and a stale step number', () => {
+  const s = { ...empty, library: [{}], current: { file: 'old.gguf' }, settings: { onboarding: { guide: 'import' } } };
+  assert.equal(resumeStep(s, 3), 'import');
+  assert.match(steps.library[1], /data-to="chat"/);
 });

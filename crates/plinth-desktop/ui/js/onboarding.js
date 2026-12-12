@@ -4,7 +4,7 @@ import { $, esc, ico, toast, go } from './util.js';
 import { S } from './store.js';
 import { api } from './api.js';
 import { parse } from './routes.js';
-import { autoOpen, nextStep, pageStep, replied, steps, topicStep } from './tutorial.js';
+import { autoOpen, nextStep, pageStep, replied, resumeStep, steps, topicStep, transferStep } from './tutorial.js';
 import { t } from './i18n.js';
 import { NET, diagnose, shortLine, suggestion, firstRunPending, remember, patchOf, markApplied } from './netdiag.js';
 
@@ -114,10 +114,7 @@ export function startFresh() {
 export function open(step = 0, readOnly = false) {
   begin(readOnly || !!S.settings.onboarding?.done);
   if (step || (!readOnly && S.settings.onboarding?.guide)) {
-    const saved = S.settings.onboarding?.guide;
-    const next = nextStep(S);
-    return show(saved === 'import' && next === 'find' ? 'import'
-      : S.current?.file && ['find', 'library'].includes(next) && step >= 3 ? 'prepare' : next);
+    return show(resumeStep(S, step));
   }
   welcome();
 }
@@ -231,7 +228,7 @@ export function routed() {
   const r = route();
   if (r.panel === 'help') return dismiss();
   if (r.panel === 'workspace') return show('studio', 'workspace');
-  if (r.panel === 'chat' && S.instance?.state !== 'running') return show(nextStep(S));
+  if (r.panel === 'chat' && S.instance?.state !== 'running') return dismiss();
   // Follow manual navigation without redirecting the user away from their chosen page.
   show(pageStep(r, S), location.hash.slice(2));
 }
@@ -258,11 +255,18 @@ export function update(what) {
     if (id !== active.id) show(id, 'instances', false);
     return;
   }
+  if (active.id === 'import') {
+    if (what === 'import-complete') return show(S.libraryError ? 'libraryError' : 'library');
+    if (!highlighted?.isConnected) requestAnimationFrame(() => locate());
+    return;
+  }
   if (!['library', 'refresh', 'instance', 'run', 'import'].includes(what)) return;
-  const next = nextStep(S);
-  if (['studio', 'prepare', 'progress', 'waiting', 'failed', 'indexing', 'import', 'chat'].includes(active.id)
+  // Keep a guide on the selected transfer while a different model serves chat.
+  const transfer = transferStep(S.run);
+  const next = active.id === 'progress' && transfer ? transfer : nextStep(S);
+  if (['studio', 'prepare', 'progress', 'waiting', 'failed', 'indexing', 'chat'].includes(active.id)
       && next !== active.id && (['progress', 'failed', 'waiting', 'chat', 'logs'].includes(next)
-        || ['indexing', 'waiting', 'chat'].includes(active.id) || (next === 'library' && ['progress', 'import'].includes(active.id)))) {
+        || ['indexing', 'waiting', 'chat'].includes(active.id) || (next === 'library' && active.id === 'progress'))) {
     show(next);
   } else if (!highlighted?.isConnected) requestAnimationFrame(() => locate());
 }
