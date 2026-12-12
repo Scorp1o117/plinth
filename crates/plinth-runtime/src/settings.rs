@@ -857,6 +857,16 @@ impl RemoteSettings {
         Ok(())
     }
 
+    /// A management key must never grant control to a holder of the chat key.
+    pub fn set_management_key(&mut self, typed: &str) -> Result<()> {
+        let key = custom_management_key(typed)?;
+        if self.access_key.as_deref() == Some(key.as_str()) {
+            return Err(Error::Settings("remote.management_key must differ from remote.access_key".into()));
+        }
+        self.management_key = Some(key);
+        Ok(())
+    }
+
     /// Replaces the management key with a new one and returns it.
     pub fn rotate_management_key(&mut self) -> Result<String> {
         let k = generate_access_key()?;
@@ -922,6 +932,15 @@ pub fn custom_access_key(typed: &str) -> Result<String> {
         return Err(Error::Settings("remote.access_key must be printable ASCII characters without spaces or control characters".into()));
     }
     Ok(key.to_string())
+}
+
+/// Keep the admin page's stronger minimum and the access key's HTTP header restrictions.
+pub fn custom_management_key(typed: &str) -> Result<String> {
+    let key = typed.trim();
+    if !(20..=128).contains(&key.len()) || !key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(Error::Settings("remote.management_key must be 20 to 128 printable ASCII characters without spaces".into()));
+    }
+    Ok(key.to_owned())
 }
 
 /// 32 random bytes from the operating system, base64url without padding (43 characters).
@@ -1186,22 +1205,49 @@ impl SettingsStore {
             )));
         }
         if let Some(store) = &self.secrets {
-            for (name, field) in secret_fields(&mut s) {
-                match field.as_deref() {
-                    Some(v) => {
-                        if !matches!(store.get(name), Ok(Some(cur)) if cur == v) {
-                            store.set(name, v)?;
-                        }
+            // A file write can still fail after the credential store accepted a rotation.
+            // Restore changed keys in reverse order, including a paired access-key change.
+            let mut undo = Vec::new();
+            let write = (|| {
+                for (name, field) in secret_fields(&mut s) {
+                    let previous = store.get(name);
+                    if matches!(&previous, Ok(old) if old == field) {
+                        continue;
                     }
-                    None => {
-                        if !self.unreadable.load(Ordering::SeqCst) {
-                            store.delete(name)?;
-                        }
+                    if field.is_none() && self.unreadable.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    let old_key = if matches!(name, REMOTE_ACCESS_KEY | REMOTE_MANAGEMENT_KEY) {
+                        Some(previous?)
+                    } else {
+                        None
+                    };
+                    match field.as_deref() {
+                        Some(v) => store.set(name, v)?,
+                        None => store.delete(name)?,
+                    }
+                    if let Some(old) = old_key {
+                        undo.push((name, old));
                     }
                 }
+                self.write_file(&s, &[])
+            })();
+            if let Err(error) = write {
+                let mut restored = true;
+                for (name, old) in undo.into_iter().rev() {
+                    restored &= match old {
+                        Some(v) => store.set(name, &v),
+                        None => store.delete(name),
+                    }.is_ok();
+                }
+                if !restored {
+                    return Err(Error::Settings("Could not restore saved remote keys. Check credentials before enabling remote access.".into()));
+                }
+                return Err(error);
             }
+        } else {
+            self.write_file(&s, &[])?;
         }
-        self.write_file(&s, &[])?;
         if settings.remote.enabled {
             // A failure here leaves the settings saved and unconfirmed: this run keeps what the user switched on, the next
             // start does not (see `remote_confirmed`, which callers show as "survives a restart").
@@ -1749,6 +1795,36 @@ mod tests {
         assert_eq!(mem.get(REMOTE_ACCESS_KEY).unwrap().as_deref(), Some("custom-lan-key-0123456789"));
         let after_migration = store.load().unwrap();
         assert_eq!(after_migration.remote.access_key.as_deref(), Some("custom-lan-key-0123456789"));
+    }
+
+    #[test]
+    fn custom_management_key_is_distinct_redacted_and_restored_after_failed_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, mem, path) = with_memory_store(&dir);
+        let mut s = Settings::default();
+        let access = s.remote.rotate_access_key().unwrap();
+        let old = s.remote.rotate_management_key().unwrap();
+        store.save(&s).unwrap();
+        for bad in ["", " ", "short", &"a".repeat(19), &"b".repeat(129), "1234567890 1234567890", "1234567890中1234567890", "1234567890\n1234567890", &access] {
+            let e = s.remote.set_management_key(bad).unwrap_err();
+            assert!(bad.trim().is_empty() || !e.to_string().contains(bad));
+            assert!(s.remote.management_key.as_ref() == Some(&old));
+        }
+        let new = "test-new-admin-12345";
+        s.remote.set_management_key(&format!("  {new}  ")).unwrap();
+        assert!(!format!("{:?}", s.remote).contains(new));
+        assert!(s.remote.set_access_key(new).is_err());
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(store.save(&s).is_err());
+        assert!(mem.get(REMOTE_MANAGEMENT_KEY).unwrap() == Some(old));
+        std::fs::remove_dir(tmp).unwrap();
+        store.save(&s).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(new));
+        let restarted = SettingsStore::at(path).with_secrets(mem).load().unwrap();
+        assert!(restarted.remote.management_key.as_deref() == Some(new));
+        assert!(restarted.remote.access_key == Some(access));
+        assert!(custom_management_key(&"x".repeat(128)).is_ok());
     }
 
     #[test]

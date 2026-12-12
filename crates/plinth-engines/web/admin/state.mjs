@@ -152,7 +152,10 @@ const ZH = {
   invalid_url: '地址必须以 http:// 或 https:// 开头。',
   invalid_endpoint: '更新地址必须留空或是 https:// 地址。',
   invalid_path: '模型库必须是一个已存在的文件夹的完整路径。',
-  invalid_key: '管理密钥至少 20 个字符。',
+  invalid_key: '管理密钥需要 20 到 128 个可打印的 ASCII 字符，不能有空格。',
+  separate_management: '请将局域网设置和管理密钥分开保存。',
+  confirm_management: '替换管理密钥？旧密钥将立即失效，所有管理会话都会结束。',
+  management_changed: '管理密钥已替换，请用新密钥重新登录。',
   invalid_access_key: '访问密钥需要 16 到 128 个可打印字符，不能有空格。',
   invalid_order: '来源顺序不对。',
   error_generic: '保存没有成功：{message}',
@@ -321,7 +324,10 @@ const EN = {
   invalid_url: 'An address must start with http:// or https://.',
   invalid_endpoint: 'The update address must be empty or an https:// address.',
   invalid_path: 'The library must be the full path of an existing folder.',
-  invalid_key: 'The management key is at least 20 characters.',
+  invalid_key: 'Use 20 to 128 printable ASCII characters without spaces for the management key.',
+  separate_management: 'Save LAN changes separately from the management key.',
+  confirm_management: 'Replace the management key? The old key will stop working immediately and all admin sessions will end.',
+  management_changed: 'Management key replaced. Sign in again with the new key.',
   invalid_access_key: 'An access key needs 16 to 128 printable characters, without spaces.',
   invalid_order: 'That source order is not one of the three.',
   error_generic: 'The save did not work: {message}',
@@ -744,7 +750,7 @@ export function validateSettings(form) {
   if (endpoint && !/^https:\/\/[^\s/]+/i.test(endpoint)) errors.endpoint = 'invalid_endpoint';
   if (form?.library !== undefined && !looksLikeFolderPath(form.library)) errors.library = 'invalid_path';
   const mk = String(form?.managementKey || '');
-  if (mk && mk.trim().length < 20) errors.managementKey = 'invalid_key';
+  if (mk && !/^[\x21-\x7e]{20,128}$/u.test(mk.trim())) errors.managementKey = 'invalid_key';
   const ak = String(form?.accessKey || '').trim();
   if (ak && (ak.length < 16 || ak.length > 128 || !/^[\x21-\x7e]+$/.test(ak))) errors.accessKey = 'invalid_access_key';
   return errors;

@@ -14,7 +14,7 @@ import { NET, diagnose, sourcesHtml, summaryLines, suggestionHtml, nextHtml, lin
 import { projectInfo } from './feedback.js';
 
 const el = () => $('[data-view=settings]');
-const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customAccess: false, customShow: false, customDraft: '', notesOpen: false };
+const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false };
 // Settings → Storage (issue #125): the two choices for a new root, the plan of a move, and the move running now.
 const MOVE = { target: null, plan: null, busy: false, err: null, errCode: null, run: null, adding: false };
 
@@ -317,19 +317,21 @@ function keyRow(which, label, term, custom = false) {
       <button class="btn btn-pebble sm" data-action="rk-copy" data-k="${which}" ${k ? '' : 'aria-disabled="true"'}>${ico('copy', true)}<span>${t('common.copy')}</span></button>
       <button class="btn btn-outline sm" data-action="rk-regen" data-k="${which}" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('settings.regenerate')}</button>
     </div>
-    ${custom ? `<div class="chips"><button class="btn btn-outline sm" data-action="rk-custom" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('key', true)}${t('settings.use_your_own_key')}</button><span class="hint">${t('settings.the_old_key_stops_at_once')}</span></div>` : ''}</div>`;
+    ${custom ? `<div class="chips"><button class="btn btn-outline sm" data-action="rk-custom" data-k="${which}" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('key', true)}${t('settings.use_your_own_key')}</button><span class="hint">${t('settings.the_old_key_stops_at_once')}</span></div>` : ''}</div>`;
 }
 
-/** Entering a LAN access key of the person's own (0.1.9). Masked while typing, reveal without re-rendering, and the
- *  typed value is never kept in state or shown again once saved. "Regenerate" above stays the quick way to a random one. */
+const customInputId = () => `s-${T.customRole}-custom`;
+const customLabel = () => t(T.customRole === 'management' ? 'settings.your_own_management_key' : 'settings.your_own_access_key');
 function customKeyEditor() {
-  return `<div class="field key-field" id="f-access-custom">
-    <label for="s-access-custom">${t('settings.your_own_access_key')} <span class="hint">${t('settings.access_key_rule')}</span></label>
-    <div class="input-row"><input class="input mono" id="s-access-custom" type="${T.customShow ? 'text' : 'password'}" value="${esc(T.customDraft)}" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="${esc(t('settings.access_key_rule'))}">
-      <button class="icon-btn" data-action="rk-custom-toggle" aria-pressed="${T.customShow}" aria-label="${T.customShow ? t('settings.hide') : t('settings.show')}${t('settings.your_own_access_key')}">${ico(T.customShow ? 'eye-off' : 'eye')}</button></div>
-    <div class="chips"><button class="btn btn-primary sm" data-action="rk-custom-save" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('save', true)}${t('settings.save_access_key')}</button>
+  const admin = T.customRole === 'management';
+  const rule = t(admin ? 'settings.management_key_rule' : 'settings.access_key_rule');
+  return `<div class="field key-field" id="f-${T.customRole}-custom">
+    <label for="${customInputId()}">${customLabel()} <span class="hint">${rule}</span></label>
+    <div class="input-row"><input class="input mono" id="${customInputId()}" type="${T.customShow ? 'text' : 'password'}" autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="${esc(rule)}">
+      <button class="icon-btn" data-action="rk-custom-toggle" aria-pressed="${T.customShow}" aria-label="${T.customShow ? t('settings.hide') : t('settings.show')}${customLabel()}">${ico(T.customShow ? 'eye-off' : 'eye')}</button></div>
+    <div class="chips"><button class="btn btn-primary sm" data-action="rk-custom-save" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('save', true)}${t(admin ? 'settings.save_management_key' : 'settings.save_access_key')}</button>
       <button class="btn btn-ghost sm" data-action="rk-custom-cancel">${t('settings.cancel')}</button></div>
-    <span class="hint">${t('settings.the_old_key_stops_at_once')}</span></div>`;
+    </div>`;
 }
 
 const SAFETY = () => `<p class="t-meta remote-safety">${ico('lock', true)}<span>${t('settings.this_switch_is_only_for')}</span></p>`;
@@ -379,7 +381,7 @@ function remoteBlock() {
     ? `<div class="rule"><h3 class="t-section" id="h-mgmt">${t('settings.remote_management')}</h3>${mg ? rpill('rose', t('settings.other_devices_can_control_the'), 'warning') : rpill('mist', t('common.close'), 'lock')}</div>
     <label class="switch"><input type="checkbox" data-r="management" ${mg ? 'checked' : ''} ${busy ? 'disabled' : ''}><span class="track"></span><span>${t('settings.allow_other_devices_to_load')}</span></label>
     <p class="t-meta">${t('settings.off_by_default_when_on')}</p>
-    ${mg ? `<div class="notice caution" id="mgmt-warn">${ico('warning')}<div class="grow"><p class="t-item">${t('settings.the_admin_key_is_like')}</p><p class="t-meta">${t('settings.whoever_has_it_can_take')}</p></div></div>${keyRow('management', t('settings.admin_key'), 'accesskey')}<p class="t-meta">${t('settings.the_admin_key_is_not_a_chat_key')}</p>` : ''}`
+    ${mg ? `<div class="notice caution" id="mgmt-warn">${ico('warning')}<div class="grow"><p class="t-item">${t('settings.the_admin_key_is_like')}</p><p class="t-meta">${t('settings.whoever_has_it_can_take')}</p></div></div>${keyRow('management', t('settings.admin_key'), 'accesskey', true) + (T.customRole === 'management' ? customKeyEditor() : '')}<p class="t-meta">${t('settings.the_admin_key_is_not_a_chat_key')}</p>` : ''}`
     : `<div class="rule"><h3 class="t-section" id="h-mgmt">${t('settings.remote_management')}</h3>${rpill('rose', t('settings.other_devices_can_control_the'), 'warning')}</div>
     <p class="t-meta">${t('settings.lan_no_key_warning_body')}</p>`;
   return `<div class="remote stack-sm" id="remote">${head}${sw1}
@@ -390,7 +392,7 @@ function remoteBlock() {
     <div class="field"><span class="lbl">${t('settings.address_for_other_devices')} ${hint('lan', '?')}<button class="btn btn-ghost sm" data-action="remote-refresh">${ico('refresh', true)}${t('common.refresh')}</button></span>${urls}${more}
       <ul class="items remote-urls" aria-label="${ta('settings.admin_page')}">${adminRow}</ul>
       <span class="hint">${r.bound ? `${t('settings.plinth_is_listening_on')} <span class="mono">${esc(r.bound)}</span>${t('common.text')}` : ''}${keyOn ? `${t('settings.if_you_use_it_on')} <span class="mono">${esc(r.loopback_url)}</span>${t('settings.and_include_the_key_too')}` : t('settings.admin_page_hint')}</span></div>
-    ${keyOn ? keyRow('access', t('settings.access_key'), 'accesskey', true) + (T.customAccess ? customKeyEditor() : '') : ''}
+    ${keyOn ? keyRow('access', t('settings.access_key'), 'accesskey', true) + (T.customRole === 'access' ? customKeyEditor() : '') : ''}
     <div class="field fw" id="rk-fw">${fwHtml()}</div>
     ${mgmtBlock}
     <h3 class="t-section">${t('settings.connected_devices')}</h3>
@@ -723,6 +725,9 @@ export function render() {
       <summary><span><strong class="t-card">${t('settings.group_' + id)}</strong><span class="t-meta">${t('settings.note_' + id)}</span></span>${ico('chevron-down', true)}</summary>
       ${body()}</details>`).join('')}</div>
   </div>`;
+  const draft = document.getElementById(customInputId());
+  if (draft) draft.value = T.customDraft;
+  else { T.customRole = null; T.customShow = false; T.customDraft = ''; }
   if (existing) $('#project-body').replaceWith(existing);
   for (const d of el().querySelectorAll('details[id]:not(.preferences-group)')) if (open.has(d.id)) d.open = open.get(d.id);
   const project = $('#settings-project');
@@ -901,31 +906,42 @@ export const actions = {
     copyButton(b, key, t('common.copied'));
   },
   'rk-custom'(b) {
-    T.customAccess = true; T.customShow = false; T.customDraft = ''; render();
-    document.getElementById('s-access-custom')?.focus();
+    T.customRole = b.dataset.k; T.customShow = false; T.customDraft = ''; render();
+    document.getElementById(customInputId())?.focus();
   },
   'rk-custom-toggle'(b) {
     T.customShow = !T.customShow;
-    const inp = document.getElementById('s-access-custom');
+    const inp = document.getElementById(customInputId());
     if (inp) inp.type = T.customShow ? 'text' : 'password';
     b.setAttribute('aria-pressed', String(T.customShow));
-    b.setAttribute('aria-label', `${T.customShow ? t('settings.hide') : t('settings.show')}${t('settings.your_own_access_key')}`);
+    b.setAttribute('aria-label', `${T.customShow ? t('settings.hide') : t('settings.show')}${customLabel()}`);
     b.innerHTML = ico(T.customShow ? 'eye-off' : 'eye');
   },
-  'rk-custom-cancel'() { T.customAccess = false; T.customShow = false; T.customDraft = ''; render(); },
+  'rk-custom-cancel'() { T.customRole = null; T.customShow = false; T.customDraft = ''; render(); },
   async 'rk-custom-save'(b) {
-    const v = (document.getElementById('s-access-custom')?.value || '').trim();
-    // the same rule the backend and the admin page use: 16 to 128 printable ASCII characters, no spaces
-    if (v.length < 16 || v.length > 128 || !/^[\x21-\x7e]+$/u.test(v)) return bad(b, t('settings.an_access_key_needs'));
-    if (!(await confirmDialog({ title: t('settings.replace_access_key_title'), body: `<p>${t('settings.replace_access_key_body')}</p>`, ok: t('settings.replace_access_key'), cancel: t('settings.keep_the_old_one'), danger: true }))) return;
-    T.busy = 'access'; render();
+    const v = (document.getElementById(customInputId())?.value || '').trim();
+    const role = T.customRole;
+    if (!role || T.busy) return;
+    const admin = role === 'management';
+    if (v.length < (admin ? 20 : 16) || v.length > 128 || !/^[\x21-\x7e]+$/u.test(v)) {
+      return bad(b, t(admin ? 'settings.management_key_rule' : 'settings.an_access_key_needs'));
+    }
+    if (admin && (v === S.remoteKeys?.access_key || v === S.remoteKeys?.management_key)) return bad(b, t('settings.management_key_distinct'));
+    const title = t(admin ? 'settings.replace_management_key_title' : 'settings.replace_access_key_title');
+    const body = t(admin ? 'settings.replace_management_key_body' : 'settings.replace_access_key_body');
+    const ok = t(admin ? 'settings.save_management_key' : 'settings.replace_access_key');
+    if (!(await confirmDialog({ title, body: `<p>${body}</p>`, ok, cancel: t('settings.keep_the_old_one'), danger: true }))) return;
+    T.busy = role; T.customDraft = ''; T.customShow = false; T.show[role] = false; render();
     try {
-      T.customDraft = '';
-      await api.remoteSetAccessKey(v, true);
-      T.customAccess = false; T.customShow = false;
+      if (admin) await api.remoteSetManagementKey(v, true);
+      else await api.remoteSetAccessKey(v, true);
+      T.customRole = null;
       await refreshRemote();
-      toast(t('settings.access_key_replaced'), 'success');
-    } catch (e) { T.customDraft = v; bad(document.getElementById('s-access-custom'), e.message || String(e)); }
+      toast(t(admin ? 'settings.management_key_replaced' : 'settings.access_key_replaced'), 'success');
+    } catch (e) {
+      await refreshRemote().catch(() => {});
+      toast(admin ? t('settings.management_key_failed') : e.message || String(e), 'error');
+    }
     T.busy = null; T.fw = undefined; render();
   },
   async 'rk-regen'(b) {
@@ -1033,8 +1049,8 @@ export const actions = {
   async 'legacy-dismiss'() { await api.legacyDismiss(); S.legacy = { show: false }; notify('legacy'); },
 };
 
-export function onInput(e) { if (e.target?.id === 's-hf-token') T.tokDraft = e.target.value; if (e.target?.id === 's-ms-token') T.msTokDraft = e.target.value; if (e.target?.id === 's-access-custom') T.customDraft = e.target.value; }
-export function onKey(e) { if (e.key === 'Enter' && e.target?.id === 's-hf-token') { e.preventDefault(); actions['tok-save'](document.querySelector('[data-action="tok-save"]')); } if (e.key === 'Enter' && e.target?.id === 's-ms-token') { e.preventDefault(); actions['mstok-save'](document.querySelector('[data-action="mstok-save"]')); } if (e.key === 'Enter' && e.target?.id === 's-access-custom') { e.preventDefault(); actions['rk-custom-save'](document.querySelector('[data-action="rk-custom-save"]')); } }
+export function onInput(e) { if (e.target?.id === 's-hf-token') T.tokDraft = e.target.value; if (e.target?.id === 's-ms-token') T.msTokDraft = e.target.value; if (e.target?.id === customInputId()) T.customDraft = e.target.value; }
+export function onKey(e) { if (e.key === 'Enter' && e.target?.id === 's-hf-token') { e.preventDefault(); actions['tok-save'](document.querySelector('[data-action="tok-save"]')); } if (e.key === 'Enter' && e.target?.id === 's-ms-token') { e.preventDefault(); actions['mstok-save'](document.querySelector('[data-action="mstok-save"]')); } if (e.key === 'Enter' && e.target?.id === customInputId()) { e.preventDefault(); actions['rk-custom-save'](document.querySelector('[data-action="rk-custom-save"]')); } }
 export async function onChange(e) {
   const box = e.target;
   if (!el().contains(box) && !box.closest?.('[data-view=workspace]')) return;

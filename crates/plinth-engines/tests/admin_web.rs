@@ -438,6 +438,56 @@ async fn settings_are_validated_here_and_secrets_never_come_back() {
     gw.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_management_invalid_values_never_reach_the_program() {
+    let (gw, program, _l, base) = open().await;
+    let c = client();
+    let (sid, csrf) = sign_in(&c, &base, MKEY).await;
+    let url = format!("{base}/plinth/v1/admin/settings");
+    for bad in ["", " ", "short", "management key with spaces", "management-key-你好123456", &"x".repeat(129)] {
+        let r = c.post(&url).headers(browser(&base, Some(&sid), Some(&csrf)))
+            .json(&json!({"secrets":{"management_key":bad}})).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert!(bad.trim().is_empty() || !r.text().await.unwrap().contains(bad));
+    }
+    for patch in [
+        json!({"secrets":{"management_key":KEY}}),
+        json!({"secrets":{"management_key":"sample-management-key-012345","access_key":"sample-management-key-012345"}}),
+        json!({"secrets":{"management_key":"sample-management-key-012345"},"lan":{"port":17871}}),
+    ] {
+        let r = c.post(&url).headers(browser(&base, Some(&sid), Some(&csrf))).json(&patch).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        let text = r.text().await.unwrap();
+        assert!(!text.contains(KEY) && !text.contains("sample-management-key"));
+    }
+    assert!(program.patches.lock().unwrap().is_empty());
+    gw.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_management_rotation_revokes_sessions_and_keeps_inference_separate() {
+    let (gw, _program, _l, base) = open().await;
+    let c = client();
+    let (sid, _) = sign_in(&c, &base, MKEY).await;
+    let (other, _) = sign_in(&c, &base, MKEY).await;
+    let url = format!("{base}/plinth/v1/admin/settings");
+    let new = "replacement-management-01234567";
+    let mut live = keyed();
+    live.management_key = Some(new.into());
+    gw.set_security(live).unwrap();
+    for session in [sid, other] {
+        assert_eq!(c.get(&url).headers(browser(&base, Some(&session), None)).send().await.unwrap().status(), 401);
+    }
+    for key in [MKEY, KEY] {
+        assert_eq!(c.get(&url).bearer_auth(key).send().await.unwrap().status(), 401);
+    }
+    assert_eq!(c.get(&url).bearer_auth(new).send().await.unwrap().status(), 200);
+    assert_eq!(c.get(format!("{base}/health")).bearer_auth(new).send().await.unwrap().status(), 401);
+    assert_eq!(c.get(format!("{base}/health")).bearer_auth(KEY).send().await.unwrap().status(), 200);
+    sign_in(&c, &base, new).await;
+    gw.shutdown().await;
+}
+
 /// 0.1.9: a custom LAN access key can be set from the managed `/admin` settings, and it takes effect at once. The test
 /// program applies the key to the gateway the way the desktop app does, so the old bearer key becomes a 401 and the new
 /// one works; every live `/admin` session ends too, because each proved a key that no longer exists.

@@ -317,53 +317,24 @@ impl AdminActions for DesktopAdmin {
             if !flat.is_empty() {
                 super::settings::set(&app, Value::Object(flat)).await?;
             }
-            // A new management key is written where the login reads it. Turning the LAN key mode on generates one when
-            // there is none; a key set here is kept as it is typed (the gateway checked its shape).
-            if let Some(key) = patch.pointer("/secrets/management_key").and_then(Value::as_str) {
+            // Validate both roles against the previous pair before publishing either change.
+            let management = patch.pointer("/secrets/management_key").and_then(Value::as_str);
+            let access = patch.pointer("/secrets/access_key").and_then(Value::as_str);
+            if management.is_some() || access.is_some() {
                 let _gate = app.settings_gate.lock().await;
                 let mut s = app.settings();
-                let key = key.trim();
-                let want = if key.is_empty() { None } else { Some(key.to_string()) };
-                if want != s.remote.management_key {
-                    if want.is_some() && want == s.remote.access_key {
-                        return Err("the management key must differ from the access key".to_string());
-                    }
-                    s.remote.management_key = want;
-                    let sec = SecurityConfig::from_settings(&s).map_err(|e| err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]))?;
-                    {
-                        let g = app.slot.lock().await;
-                        match with_gateway(&g, |gw| gw.set_security(sec)) {
-                            Some(Ok(())) => {}
-                            Some(Err(e)) => return Err(err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))])),
-                            None => return Err(err(Code::RemoteGatewayDown, &[])),
-                        }
-                    }
-                    if let Err(f) = save_or_close(&app.store, &app.settings, &app.slot, s).await {
-                        return Err(save_failed(f));
-                    }
+                let old = s.remote.clone();
+                if let Some(key) = management {
+                    s.remote.set_management_key(key).map_err(|e| super::errors::from_runtime(&e).plain())?;
                 }
-            }
-            // A custom access key from the admin page (0.1.9): checked with the same rule as the app's own settings
-            // screen, made live before it is saved, and every `/admin` session that proved the old key is ended by
-            // `Gateway::set_security`. A device's next request with the old key answers 401.
-            if let Some(key) = patch.pointer("/secrets/access_key").and_then(Value::as_str) {
-                let _gate = app.settings_gate.lock().await;
-                let mut s = app.settings();
-                let before = s.remote.access_key.clone();
-                s.remote.set_access_key(key).map_err(|e| err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]))?;
-                if s.remote.access_key != before {
-                    let sec = SecurityConfig::from_settings(&s).map_err(|e| err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]))?;
-                    {
-                        let g = app.slot.lock().await;
-                        match with_gateway(&g, |gw| gw.set_security(sec)) {
-                            Some(Ok(())) => {}
-                            Some(Err(e)) => return Err(err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))])),
-                            None => return Err(err(Code::RemoteGatewayDown, &[])),
-                        }
+                if let Some(key) = access {
+                    if old.management_key.as_deref() == Some(key.trim()) {
+                        return Err("the access key must differ from the previous management key".into());
                     }
-                    if let Err(f) = save_or_close(&app.store, &app.settings, &app.slot, s).await {
-                        return Err(save_failed(f));
-                    }
+                    s.remote.set_access_key(key).map_err(|e| super::errors::from_runtime(&e).plain())?;
+                }
+                if old.management_key != s.remote.management_key || old.access_key != s.remote.access_key {
+                    apply_security(&app, s).await?;
                 }
             }
             let port = patch.pointer("/lan/port").and_then(Value::as_u64).map(|p| p as u16);
@@ -550,16 +521,31 @@ pub(crate) async fn save_or_close(
             Ok(())
         }
         Err(e) => {
-            with_slot_gateway(slot, |gw| gw.refuse_remote()).await;
-            let c = closed(&s);
-            let closing = rebind_slot(slot, &c).await;
-            if closing.is_err() {
-                with_slot_gateway(slot, |gw| gw.close_listener()).await;
-            }
-            *published.lock().unwrap() = c;
+            let closing = close_after_save_failure(published, slot, &s).await;
             Err((e, closing))
         }
     }
+}
+
+async fn close_after_save_failure(
+    published: &std::sync::Mutex<plinth_runtime::Settings>,
+    slot: &tokio::sync::Mutex<Slot>,
+    s: &plinth_runtime::Settings,
+) -> Result<(), String> {
+    with_slot_gateway(slot, |gw| gw.refuse_remote()).await;
+    let mut c = closed(s);
+    // A rejected key must not become active on a later re-enable.
+    {
+        let old = published.lock().unwrap();
+        c.remote.management_key.clone_from(&old.remote.management_key);
+        c.remote.access_key.clone_from(&old.remote.access_key);
+    }
+    let closing = rebind_slot(slot, &c).await;
+    if closing.is_err() {
+        with_slot_gateway(slot, |gw| gw.close_listener()).await;
+    }
+    *published.lock().unwrap() = c;
+    closing
 }
 
 /// The text of a failed [`save_or_close`].
@@ -571,18 +557,46 @@ fn save_failed((e, closing): (plinth_runtime::Error, Result<(), String>)) -> Str
     }
 }
 
-/// Makes the new keys and flags live on the running gateway and writes them to `settings.json`. The caller holds the gate.
+/// Validate before saving. Hold the slot until publication so a rejected key never
+/// has a window of authority and a replacement gateway cannot miss the rotation.
 async fn apply_security(app: &Arc<App>, s: plinth_runtime::Settings) -> R<()> {
+    persist_security(&app.store, &app.settings, &app.slot, s).await
+}
+
+async fn persist_security(
+    store: &plinth_runtime::SettingsStore,
+    published: &std::sync::Mutex<plinth_runtime::Settings>,
+    slot: &tokio::sync::Mutex<Slot>,
+    s: plinth_runtime::Settings,
+) -> R<()> {
     let sec = SecurityConfig::from_settings(&s).map_err(|e| err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]))?;
-    {
-        let g = app.slot.lock().await;
-        match with_gateway(&g, |gw| gw.set_security(sec)) {
-            Some(Ok(())) => {}
-            Some(Err(e)) => return Err(err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))])),
-            None => return Err(err(Code::RemoteGatewayDown, &[])),
-        }
+    super::diag::track_secrets(&s);
+    let guard = slot.lock().await;
+    let gw = match &*guard {
+        Slot::Host(h) => &h.gateway,
+        Slot::Pending(g) => g,
+        _ => return Err(err(Code::RemoteGatewayDown, &[])),
+    };
+    if !sec.remote && !gw.addr().ip().is_loopback() {
+        return Err(err(Code::RemoteGatewayDown, &[]));
     }
-    save_or_close(&app.store, &app.settings, &app.slot, s).await.map_err(save_failed)
+    if let Err(e) = store.save(&s) {
+        drop(guard);
+        let closing = close_after_save_failure(published, slot, &s).await;
+        return Err(save_failed((e, closing)));
+    }
+    if gw.set_security(sec).is_err() {
+        let previous = published.lock().unwrap().clone();
+        let rollback = store.save(&previous);
+        drop(guard);
+        let closing = close_after_save_failure(published, slot, &previous).await;
+        if let Err(e) = rollback {
+            return Err(save_failed((e, closing)));
+        }
+        return Err(err(Code::RemoteGatewayDown, &[]));
+    }
+    *published.lock().unwrap() = s;
+    Ok(())
 }
 
 /// Builds the engine host (and with it the metrics sampler) again around a gateway that was just started.
@@ -847,8 +861,8 @@ pub struct AccessKeyReq {
 }
 
 /// Replaces the LAN access key with one the person typed (0.1.9). Saving takes effect at once and the old key stops
-/// working before this returns: the gateway's security is replaced first (which also ends every `/admin` session that
-/// proved the old key), then the settings are written. A device that used the old key gets 401 on its next request and
+/// working before this returns: settings are persisted before publishing the key and revoking admin sessions.
+/// A device that used the old key gets 401 on its next request and
 /// has to be given the new one; there is no overlap window. `confirm: true` is required, like every other key change.
 #[tauri::command]
 pub async fn remote_set_access_key(handle: AppHandle, app: A<'_>, req: AccessKeyReq) -> R<Value> {
@@ -862,6 +876,27 @@ pub async fn remote_set_access_key(handle: AppHandle, app: A<'_>, req: AccessKey
     apply_security(app, s).await?;
     drop(gate);
     app.log(&handle, "info", "gateway", "The access key was replaced with a custom key: the old key stopped working and devices must enter the new one");
+    Ok(status(app).await)
+}
+
+#[tauri::command]
+pub async fn remote_set_management_key(app: A<'_>, req: AccessKeyReq) -> R<Value> {
+    if !req.confirm {
+        return Err(needs_confirm());
+    }
+    let app = app.inner();
+    let gate = app.settings_gate.lock().await;
+    let mut s = app.settings();
+    if !s.remote.enabled || !s.remote.management_remote {
+        return Err(err(Code::RemoteMgmtTurnOnFirst, &[]));
+    }
+    let old = s.remote.management_key.clone();
+    s.remote.set_management_key(&req.key).map_err(|e| super::errors::from_runtime(&e).plain())?;
+    if old == s.remote.management_key {
+        return Err(err(Code::SettingsInvalid, &[("detail", json!("choose a different management key"))]));
+    }
+    apply_security(app, s).await?;
+    drop(gate);
     Ok(status(app).await)
 }
 
@@ -1057,6 +1092,67 @@ mod tests {
             Slot::Pending(g) => g.addr(),
             _ => panic!("no gateway"),
         }
+    }
+
+    #[tokio::test]
+    async fn custom_management_rotation_survives_restart_and_keeps_chat_separate() {
+        let (slot, mut open) = open_gateway_and_settings().await;
+        open.remote.management_remote = true;
+        let old = open.remote.rotate_management_key().unwrap();
+        let access = open.remote.access_key.clone().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let secrets = Arc::new(plinth_runtime::secrets::MemorySecrets::default());
+        let store = plinth_runtime::SettingsStore::at(path.clone()).with_secrets(secrets.clone());
+        let published = std::sync::Mutex::new(open.clone());
+        persist_security(&store, &published, &slot, open.clone()).await.unwrap();
+        let base = format!("http://{}", bound(&slot).await);
+        let url = format!("{base}/plinth/v1/admin/session");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let login = |key: &str| client.post(format!("{base}/plinth/v1/admin/login"))
+            .header("origin", &base).json(&json!({"key":key})).send();
+        let response = login(&old).await.unwrap();
+        assert_eq!(response.status(), 200);
+        let cookie = response.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+        let new = "custom-test-management-abcdefgh";
+        open.remote.set_management_key(new).unwrap();
+        persist_security(&store, &published, &slot, open).await.unwrap();
+        let session: Value = client.get(&url).header("cookie", cookie).send().await.unwrap().json().await.unwrap();
+        assert_eq!(session["authenticated"], false);
+        assert_eq!(login(&old).await.unwrap().status(), 401);
+        assert_eq!(login(&access).await.unwrap().status(), 401);
+        assert_eq!(login(new).await.unwrap().status(), 200);
+        assert_eq!(client.get(format!("{base}/health")).bearer_auth(&access).send().await.unwrap().status(), 200);
+        assert!(store.remote_confirmed());
+        shutdown_slot(slot).await;
+        let reloaded = plinth_runtime::SettingsStore::at(path).with_secrets(secrets).load().unwrap();
+        assert!(reloaded.remote.management_key.as_deref() == Some(new));
+        let gw = Gateway::start(GatewayConfig {
+            listen: base.trim_start_matches("http://").parse().unwrap(),
+            security: SecurityConfig::from_settings(&reloaded).unwrap(),
+            ..GatewayConfig::default()
+        }).await.unwrap();
+        assert_eq!(login(&old).await.unwrap().status(), 401);
+        assert_eq!(login(new).await.unwrap().status(), 200);
+        gw.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn custom_management_failed_save_keeps_previous_keys_and_closes_remote() {
+        let (slot, mut open) = open_gateway_and_settings().await;
+        let old = open.remote.rotate_management_key().unwrap();
+        open.remote.management_remote = true;
+        let published = std::sync::Mutex::new(open.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, b"x").unwrap();
+        let store = plinth_runtime::SettingsStore::at(blocker.join("settings.json"));
+        open.remote.set_management_key("rejected-admin-key-012345").unwrap();
+        assert!(persist_security(&store, &published, &slot, open).await.is_err());
+        let after = published.lock().unwrap().clone();
+        assert!(!after.remote.enabled && !after.remote.management_remote);
+        assert!(after.remote.management_key == Some(old));
+        shutdown_slot(slot).await;
     }
 
     #[tokio::test]

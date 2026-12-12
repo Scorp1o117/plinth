@@ -277,6 +277,13 @@ async function saveSettings(event) {
   }
   $('settings-invalid').hidden = true;
   const patch = buildPatch(form, state.loaded);
+  const replacedManagementKey = typeof patch.secrets?.management_key === 'string';
+  if (replacedManagementKey && patch.lan) {
+    $('settings-invalid').textContent = label('separate_management');
+    $('settings-invalid').hidden = false;
+    return;
+  }
+  if (replacedManagementKey && !window.confirm(label('confirm_management'))) return;
   if (!Object.keys(patch).length) {
     state.notice = 'nothing_changed';
     render();
@@ -312,8 +319,8 @@ async function saveSettings(event) {
     return;
   }
   await Promise.all([refreshSession(), refreshStatus(), refreshNet(), refreshAudit()]);
-  if (replacedAccessKey && !state.session?.authenticated) {
-    state.notice = 'access_key_changed';
+  if ((replacedAccessKey || replacedManagementKey) && !state.session?.authenticated) {
+    state.notice = replacedManagementKey ? 'management_changed' : 'access_key_changed';
     render();
   }
 }
