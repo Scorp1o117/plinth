@@ -137,9 +137,12 @@ const ZH = {
   hf_token: 'Hugging Face 令牌',
   ms_token: 'ModelScope 令牌',
   mgmt_key: '管理密钥',
+  access_key: '访问密钥',
+  access_key_hint: '留空不改。16 到 128 个可打印字符，不能有空格；保存后旧密钥立刻失效，正在使用的设备要重新输入。',
   secret_set: '已设置；留空不改',
   secret_unset: '未设置',
   write_only: '这些值只会写进设置，页面不会读回来。',
+  access_key_changed: '访问密钥已替换，请用新密钥重新登录。',
   save: '保存设置',
   saving: '正在保存…',
   saved: '已保存。',
@@ -150,6 +153,7 @@ const ZH = {
   invalid_endpoint: '更新地址必须留空或是 https:// 地址。',
   invalid_path: '模型库必须是一个已存在的文件夹的完整路径。',
   invalid_key: '管理密钥至少 20 个字符。',
+  invalid_access_key: '访问密钥需要 16 到 128 个可打印字符，不能有空格。',
   invalid_order: '来源顺序不对。',
   error_generic: '保存没有成功：{message}',
 
@@ -302,9 +306,12 @@ const EN = {
   hf_token: 'Hugging Face token',
   ms_token: 'ModelScope token',
   mgmt_key: 'Management key',
+  access_key: 'Access key',
+  access_key_hint: 'Leave empty to keep it. 16 to 128 printable characters, no spaces. After saving, the old key stops working at once and devices have to enter the new one.',
   secret_set: 'Set; leave empty to keep it',
   secret_unset: 'Not set',
   write_only: 'These values are only written; the page never reads them back.',
+  access_key_changed: 'The access key was replaced. Sign in again with the new key.',
   save: 'Save settings',
   saving: 'Saving…',
   saved: 'Saved.',
@@ -315,6 +322,7 @@ const EN = {
   invalid_endpoint: 'The update address must be empty or an https:// address.',
   invalid_path: 'The library must be the full path of an existing folder.',
   invalid_key: 'The management key is at least 20 characters.',
+  invalid_access_key: 'An access key needs 16 to 128 printable characters, without spaces.',
   invalid_order: 'That source order is not one of the three.',
   error_generic: 'The save did not work: {message}',
 
@@ -633,6 +641,7 @@ export function mapSettings(raw) {
       hfTokenSet: secretsSet(secrets.hf_token),
       modelscopeTokenSet: secretsSet(secrets.modelscope_token),
       managementKeySet: secretsSet(secrets.management_key),
+      accessKeySet: secretsSet(secrets.access_key),
     },
     language: p.language === 'en' ? 'en' : 'zh-CN',
     addresses: r.addresses && typeof r.addresses === 'object' ? r.addresses : { lan: [], admin_urls: [] },
@@ -696,6 +705,7 @@ export function buildPatch(form, original) {
   if (String(form.hfToken || '').length) secrets.hf_token = String(form.hfToken);
   if (String(form.modelscopeToken || '').length) secrets.modelscope_token = String(form.modelscopeToken);
   if (String(form.managementKey || '').length) secrets.management_key = String(form.managementKey);
+  if (String(form.accessKey || '').length) secrets.access_key = String(form.accessKey);
   if (form.clearHfToken) secrets.hf_token = '';
   if (form.clearModelscopeToken) secrets.modelscope_token = '';
   if (Object.keys(secrets).length) patch.secrets = secrets;
@@ -735,6 +745,8 @@ export function validateSettings(form) {
   if (form?.library !== undefined && !looksLikeFolderPath(form.library)) errors.library = 'invalid_path';
   const mk = String(form?.managementKey || '');
   if (mk && mk.trim().length < 20) errors.managementKey = 'invalid_key';
+  const ak = String(form?.accessKey || '').trim();
+  if (ak && (ak.length < 16 || ak.length > 128 || !/^[\x21-\x7e]+$/.test(ak))) errors.accessKey = 'invalid_access_key';
   return errors;
 }
 

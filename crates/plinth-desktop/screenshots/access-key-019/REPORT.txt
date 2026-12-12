@@ -1,0 +1,26 @@
+PASS the LAN mode is on with a generated key -- 43 characters
+PASS the generated key opens the gateway -- HTTP 200
+PASS no request is admitted without a key -- HTTP 401
+PASS the key is masked by default and not in the visible text -- 24 mask characters
+PASS the "use your own key" action is offered beside reveal, copy and regenerate
+PASS reveal shows the current key without saving it anywhere
+PASS the field for a custom key is masked while typing -- type=password
+PASS the eye reveals what was typed, without losing it
+PASS saving asks first: the old key stops at once, with no overlap -- 所有还在用旧密钥的设备和已登录的管理页面都会立刻失去访问：没有重叠期。请把新密钥发给你还想连接的设备。
+PASS the typed key is the one in use
+PASS the previous key is refused and the new one accepted, at once -- old HTTP 401, new HTTP 200
+PASS the replaced key is masked again and never in the visible text
+PASS the admin page signs in with the new access key (no management key is set) -- HTTP 200
+PASS the session reads the managed settings -- HTTP 200
+PASS without the CSRF token the admin page cannot change the key -- HTTP 403
+PASS a weak key is refused with the field named, never the value -- HTTP 400
+PASS the admin page saves a second custom key -- HTTP 200
+PASS the admin answer never echoes the key
+PASS every admin session ends at once (the old session is 401) -- HTTP 401
+PASS the admin-page key took effect at once and the old one stopped -- old HTTP 401, new HTTP 200
+PASS no key is in settings.json, desktop-ui.json or any log in the profile
+PASS no key is in the page console
+PASS the custom key is the one after a restart -- 31 characters
+PASS after the restart the generated key stays refused and the custom one works -- old HTTP 401, custom HTTP 200
+PASS the custom key is still out of every profile file after the restart
+PASS after the restart the key is masked again

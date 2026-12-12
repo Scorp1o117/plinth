@@ -13,7 +13,7 @@ import { cliPathState } from '../clipath.js';
 import { NET, diagnose, sourcesHtml, summaryLines, suggestionHtml, nextHtml, linkText, suggestion, sourceWord, patchOf, markApplied } from '../netdiag.js';
 
 const el = () => $('[data-view=settings]');
-const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', notesOpen: false };
+const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customAccess: false, customShow: false, customDraft: '', notesOpen: false };
 // Settings → Storage (issue #125): the two choices for a new root, the plan of a move, and the move running now.
 const MOVE = { target: null, plan: null, busy: false, err: null, errCode: null, run: null, adding: false };
 
@@ -305,7 +305,7 @@ function fwHtml() {
   </div>`;
 }
 
-function keyRow(which, label, term) {
+function keyRow(which, label, term, custom = false) {
   const k = S.remoteKeys?.[which === 'access' ? 'access_key' : 'management_key'];
   const shown = T.show[which];
   return `<div class="field key-field"><span class="lbl">${label} ${hint(term, '?')}</span>
@@ -314,7 +314,20 @@ function keyRow(which, label, term) {
       <button class="icon-btn" data-action="rk-toggle" data-k="${which}" aria-pressed="${shown}" aria-label="${shown ? t('settings.hide') : t('settings.show')}${label}" ${k ? '' : 'aria-disabled="true"'}>${ico(shown ? 'eye-off' : 'eye')}</button>
       <button class="btn btn-pebble sm" data-action="rk-copy" data-k="${which}" ${k ? '' : 'aria-disabled="true"'}>${ico('copy', true)}<span>${t('common.copy')}</span></button>
       <button class="btn btn-outline sm" data-action="rk-regen" data-k="${which}" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('settings.regenerate')}</button>
-    </div></div>`;
+    </div>
+    ${custom ? `<div class="chips"><button class="btn btn-outline sm" data-action="rk-custom" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('key', true)}${t('settings.use_your_own_key')}</button><span class="hint">${t('settings.the_old_key_stops_at_once')}</span></div>` : ''}</div>`;
+}
+
+/** Entering a LAN access key of the person's own (0.1.9). Masked while typing, reveal without re-rendering, and the
+ *  typed value is never kept in state or shown again once saved. "Regenerate" above stays the quick way to a random one. */
+function customKeyEditor() {
+  return `<div class="field key-field" id="f-access-custom">
+    <label for="s-access-custom">${t('settings.your_own_access_key')} <span class="hint">${t('settings.access_key_rule')}</span></label>
+    <div class="input-row"><input class="input mono" id="s-access-custom" type="${T.customShow ? 'text' : 'password'}" value="${esc(T.customDraft)}" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="${esc(t('settings.access_key_rule'))}">
+      <button class="icon-btn" data-action="rk-custom-toggle" aria-pressed="${T.customShow}" aria-label="${T.customShow ? t('settings.hide') : t('settings.show')}${t('settings.your_own_access_key')}">${ico(T.customShow ? 'eye-off' : 'eye')}</button></div>
+    <div class="chips"><button class="btn btn-primary sm" data-action="rk-custom-save" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('save', true)}${t('settings.save_access_key')}</button>
+      <button class="btn btn-ghost sm" data-action="rk-custom-cancel">${t('settings.cancel')}</button></div>
+    <span class="hint">${t('settings.the_old_key_stops_at_once')}</span></div>`;
 }
 
 const SAFETY = () => `<p class="t-meta remote-safety">${ico('lock', true)}<span>${t('settings.this_switch_is_only_for')}</span></p>`;
@@ -375,7 +388,7 @@ function remoteBlock() {
     <div class="field"><span class="lbl">${t('settings.address_for_other_devices')} ${hint('lan', '?')}<button class="btn btn-ghost sm" data-action="remote-refresh">${ico('refresh', true)}${t('common.refresh')}</button></span>${urls}${more}
       <ul class="items remote-urls" aria-label="${ta('settings.admin_page')}">${adminRow}</ul>
       <span class="hint">${r.bound ? `${t('settings.plinth_is_listening_on')} <span class="mono">${esc(r.bound)}</span>${t('common.text')}` : ''}${keyOn ? `${t('settings.if_you_use_it_on')} <span class="mono">${esc(r.loopback_url)}</span>${t('settings.and_include_the_key_too')}` : t('settings.admin_page_hint')}</span></div>
-    ${keyOn ? keyRow('access', t('settings.access_key'), 'accesskey') : ''}
+    ${keyOn ? keyRow('access', t('settings.access_key'), 'accesskey', true) + (T.customAccess ? customKeyEditor() : '') : ''}
     <div class="field fw" id="rk-fw">${fwHtml()}</div>
     ${mgmtBlock}
     <h3 class="t-section">${t('settings.connected_devices')}</h3>
@@ -816,6 +829,34 @@ export const actions = {
     if (!key) return bad(b, t('settings.cant_read_the_key'));
     copyButton(b, key, t('common.copied'));
   },
+  'rk-custom'(b) {
+    T.customAccess = true; T.customShow = false; T.customDraft = ''; render();
+    document.getElementById('s-access-custom')?.focus();
+  },
+  'rk-custom-toggle'(b) {
+    T.customShow = !T.customShow;
+    const inp = document.getElementById('s-access-custom');
+    if (inp) inp.type = T.customShow ? 'text' : 'password';
+    b.setAttribute('aria-pressed', String(T.customShow));
+    b.setAttribute('aria-label', `${T.customShow ? t('settings.hide') : t('settings.show')}${t('settings.your_own_access_key')}`);
+    b.innerHTML = ico(T.customShow ? 'eye-off' : 'eye');
+  },
+  'rk-custom-cancel'() { T.customAccess = false; T.customShow = false; T.customDraft = ''; render(); },
+  async 'rk-custom-save'(b) {
+    const v = (document.getElementById('s-access-custom')?.value || '').trim();
+    // the same rule the backend and the admin page use: 16 to 128 printable ASCII characters, no spaces
+    if (v.length < 16 || v.length > 128 || !/^[\x21-\x7e]+$/u.test(v)) return bad(b, t('settings.an_access_key_needs'));
+    if (!(await confirmDialog({ title: t('settings.replace_access_key_title'), body: `<p>${t('settings.replace_access_key_body')}</p>`, ok: t('settings.replace_access_key'), cancel: t('settings.keep_the_old_one'), danger: true }))) return;
+    T.busy = 'access'; render();
+    try {
+      T.customDraft = '';
+      await api.remoteSetAccessKey(v, true);
+      T.customAccess = false; T.customShow = false;
+      await refreshRemote();
+      toast(t('settings.access_key_replaced'), 'success');
+    } catch (e) { T.customDraft = v; bad(document.getElementById('s-access-custom'), e.message || String(e)); }
+    T.busy = null; T.fw = undefined; render();
+  },
   async 'rk-regen'(b) {
     const k = b.dataset.k, name = k === 'access' ? t('settings.access_key') : t('settings.admin_key');
     if (!(await confirmDialog({ title: t('settings.regenerate_2', { name }), body: `<p>${t('settings.the_old_key_stops_working', { name })}</p><p>${k === 'access' ? t('settings.plinth_on_this_pc_picks') : t('settings.the_new_admin_key_is')}</p>`, ok: t('settings.regenerate_3'), cancel: t('settings.keep_the_old_one'), danger: true }))) return;
@@ -921,8 +962,8 @@ export const actions = {
   async 'legacy-dismiss'() { await api.legacyDismiss(); S.legacy = { show: false }; notify('legacy'); },
 };
 
-export function onInput(e) { if (e.target?.id === 's-hf-token') T.tokDraft = e.target.value; if (e.target?.id === 's-ms-token') T.msTokDraft = e.target.value; }
-export function onKey(e) { if (e.key === 'Enter' && e.target?.id === 's-hf-token') { e.preventDefault(); actions['tok-save'](document.querySelector('[data-action="tok-save"]')); } if (e.key === 'Enter' && e.target?.id === 's-ms-token') { e.preventDefault(); actions['mstok-save'](document.querySelector('[data-action="mstok-save"]')); } }
+export function onInput(e) { if (e.target?.id === 's-hf-token') T.tokDraft = e.target.value; if (e.target?.id === 's-ms-token') T.msTokDraft = e.target.value; if (e.target?.id === 's-access-custom') T.customDraft = e.target.value; }
+export function onKey(e) { if (e.key === 'Enter' && e.target?.id === 's-hf-token') { e.preventDefault(); actions['tok-save'](document.querySelector('[data-action="tok-save"]')); } if (e.key === 'Enter' && e.target?.id === 's-ms-token') { e.preventDefault(); actions['mstok-save'](document.querySelector('[data-action="mstok-save"]')); } if (e.key === 'Enter' && e.target?.id === 's-access-custom') { e.preventDefault(); actions['rk-custom-save'](document.querySelector('[data-action="rk-custom-save"]')); } }
 export async function onChange(e) {
   const box = e.target;
   if (!el().contains(box) && !box.closest?.('[data-view=workspace]')) return;

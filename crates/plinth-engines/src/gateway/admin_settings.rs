@@ -45,6 +45,10 @@ const MAX_SECRET: usize = 300;
 const MAX_ENDPOINTS: usize = 8;
 /// A management key must be long enough to be one; the access key the app generates is 43 characters.
 const MIN_MANAGEMENT_KEY: usize = 20;
+/// The custom access key the settings page accepts (0.1.9): 16 to 128 printable ASCII characters without spaces, the
+/// same rule as `plinth_runtime::settings::custom_access_key`. The generated key (43 characters) always passes.
+const MIN_ACCESS_KEY: usize = 16;
+const MAX_ACCESS_KEY: usize = 128;
 
 fn bad(field: &'static str, why: &'static str) -> PatchError {
     PatchError::new(field, why)
@@ -127,6 +131,18 @@ fn check_secret(map: &Map<String, Value>, key: &str, field: &'static str, out: &
     if !s.is_empty() && (s.len() < min || s.len() > MAX_SECRET || s.chars().any(|c| c.is_control())) {
         // the sentence never repeats the value: it may be a secret somebody pasted by mistake
         return Err(bad(field, if min > 1 { "must be 20 to 300 characters without control characters" } else { "must be at most 300 characters without control characters" }));
+    }
+    out.insert(key.into(), json!(s));
+    Ok(())
+}
+
+/// The access key a person types (0.1.9). Unlike the other secrets, an empty value is refused: key mode cannot run
+/// without one. The sentence names the rule, never the typed value (it may be a secret somebody pasted by mistake).
+fn check_access_key(map: &Map<String, Value>, key: &str, field: &'static str, out: &mut Map<String, Value>) -> Result<(), PatchError> {
+    let Some(v) = map.get(key) else { return Ok(()) };
+    let s = v.as_str().ok_or_else(|| bad(field, "must be a string"))?.trim().to_string();
+    if s.len() < MIN_ACCESS_KEY || s.len() > MAX_ACCESS_KEY || !s.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(bad(field, "must be 16 to 128 printable characters without spaces"));
     }
     out.insert(key.into(), json!(s));
     Ok(())
@@ -242,6 +258,7 @@ pub fn validate_patch(body: &Value) -> Result<Value, PatchError> {
                     check_secret(m, k, field, &mut s, 1)?;
                 }
                 check_secret(m, "management_key", "secrets.management_key", &mut s, MIN_MANAGEMENT_KEY)?;
+                check_access_key(m, "access_key", "secrets.access_key", &mut s)?;
                 if !s.is_empty() {
                     out.insert("secrets".into(), Value::Object(s));
                 }
@@ -374,6 +391,40 @@ mod tests {
         // and a control character is not a path
         let e = validate_patch(&json!({"library": {"active": format!("{lib}\u{7}")}})).unwrap_err();
         assert_eq!(e.field, "library.active");
+    }
+
+    #[test]
+    fn a_custom_access_key_is_accepted_only_when_it_passes_the_rule() {
+        // 16 to 128 printable ASCII characters, no spaces; the generated 43-character key passes.
+        let good = ["abcdefghijklmnop".to_string(), "0123456789abcdef".to_string(), "my-own_key.0123456789".to_string(), "k".repeat(128)];
+        for g in &good {
+            let p = validate_patch(&json!({ "secrets": { "access_key": format!("  {g}  ") } })).unwrap();
+            assert_eq!(p["secrets"]["access_key"], json!(g), "trimmed and passed on");
+        }
+        // the gateway uses the same rule as the runtime: both accept the generated key of an older version
+        let generated = plinth_runtime::settings::generate_access_key().unwrap();
+        assert!(validate_patch(&json!({ "secrets": { "access_key": generated } })).is_ok());
+
+        let bad = [
+            "".to_string(),
+            "     ".to_string(),
+            "short".to_string(),
+            "abcdefghijklmno".to_string(),
+            "abcdefgh ijklmnop".to_string(),
+            "abcdefghijkl\nmnop".to_string(),
+            "abcdefghijklmnop\u{4e2d}".to_string(),
+            "k".repeat(129),
+        ];
+        for b in &bad {
+            let e = validate_patch(&json!({ "secrets": { "access_key": b } })).expect_err(b);
+            assert_eq!(e.field, "secrets.access_key");
+            assert_eq!(e.why, "must be 16 to 128 printable characters without spaces");
+            let body = e.json().to_string();
+            // the error names the field and the rule, never the value that was refused
+            if !b.trim().is_empty() {
+                assert!(!body.contains(b.trim()), "the refused value was repeated: {body}");
+            }
+        }
     }
 
     #[test]

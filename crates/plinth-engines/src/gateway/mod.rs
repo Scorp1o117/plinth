@@ -556,12 +556,23 @@ impl Gateway {
     /// Replaces the keys and limits while the gateway runs. The listen address does not change here
     /// (see [`Gateway::rebind`]); turning remote mode on while bound to loopback is fine,
     /// turning it off while bound to another address is refused.
+    ///
+    /// A replaced (or removed) access or management key ends every `/admin` session at once: a session proved the old
+    /// key at login, so it must not keep management rights for a key that no longer works (0.1.9). The next request that
+    /// changes something answers 401 and the page asks for the new key; nothing overlaps.
     pub fn set_security(&self, cfg: SecurityConfig) -> Result<()> {
         cfg.validate()?;
         if !cfg.remote && !self.addr().ip().is_loopback() {
             return Err(Error::Gateway("remote access cannot be switched off while the gateway listens on a non-loopback address; use rebind to move it to 127.0.0.1".into()));
         }
+        let keys_changed = {
+            let cur = self.state.security.read().unwrap();
+            keys_changed(&cur, &cfg)
+        };
         *self.state.security.write().unwrap() = Arc::new(cfg);
+        if keys_changed {
+            self.state.sessions.clear();
+        }
         Ok(())
     }
 
@@ -584,8 +595,12 @@ impl Gateway {
         let old_addr = self.addr();
         let old_security = self.state.security.read().unwrap().clone();
         let new_security = Arc::new(security);
+        let keys_changed = keys_changed(&old_security, &new_security);
         if listen == old_addr && self.is_listening() {
             *self.state.security.write().unwrap() = new_security;
+            if keys_changed {
+                self.state.sessions.clear();
+            }
             self.state.refuse_remote.store(false, Ordering::SeqCst);
             return Ok(old_addr);
         }
@@ -676,6 +691,9 @@ impl Gateway {
         *self.state.listen.write().unwrap() = new_addr;
         if !stricter_first {
             *self.state.security.write().unwrap() = new_security;
+        }
+        if keys_changed {
+            self.state.sessions.clear();
         }
         self.closed.store(false, Ordering::SeqCst);
         self.state.refuse_remote.store(false, Ordering::SeqCst);
@@ -3159,6 +3177,11 @@ fn invalid_definition(detail: String) -> ManageError {
     ManageError::new(400, Code::InstanceInvalid, format!("this is not an instance definition this version accepts: {detail}")).with("detail", detail)
 }
 
+/// True when either key is not the one the gateway had: live `/admin` sessions then proved a key that no longer works.
+fn keys_changed(old: &SecurityConfig, new: &SecurityConfig) -> bool {
+    old.access_key != new.access_key || old.management_key != new.management_key
+}
+
 /// The settings the `/admin` page may edit: what the program behind the gateway offers, masked, plus the gateway's own
 /// live facts (port, LAN state, addresses), which the page shows beside them and which no settings file decides.
 fn settings_view(st: &Arc<GwState>) -> Value {
@@ -3288,8 +3311,16 @@ async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &
             let Some(hook) = st.admin.read().unwrap().clone() else {
                 return openai_error(501, Coded::new(Code::NotImplementedHere).with("what", "changing the settings from the admin page"), "changing the settings from the admin page is not available in this mode; use the Plinth app", "not_implemented", &mut g);
             };
-            // A new management key invalidates every browser: whoever holds the old key must not keep a live session.
-            let key_changed = patch.pointer("/secrets/management_key").and_then(Value::as_str).is_some_and(|k| !k.is_empty());
+            // A new access key or management key invalidates every browser at once: a live session proved the old key,
+            // so it must not keep management rights for a key that no longer works (0.1.9). External API clients simply
+            // get 401 with the old key on their next request; nothing overlaps.
+            let key_changed = {
+                let sec = st.security.read().unwrap();
+                let new_access = patch.pointer("/secrets/access_key").and_then(Value::as_str).filter(|k| !k.is_empty());
+                let new_mgmt = patch.pointer("/secrets/management_key").and_then(Value::as_str).filter(|k| !k.is_empty());
+                new_access.is_some_and(|k| sec.access_key.as_deref() != Some(k))
+                    || new_mgmt.is_some_and(|k| sec.management_key.as_deref() != Some(k))
+            };
             match hook.set_settings(patch).await {
                 Ok(v) => {
                     let v = compose_settings_view(st, v, true);

@@ -844,6 +844,19 @@ impl RemoteSettings {
         Ok(k)
     }
 
+    /// Stores the access key the person typed (0.1.9), after [`custom_access_key`] has checked and normalised it. The
+    /// same rule as the settings screens: 16 to 128 printable ASCII characters without spaces. A key equal to the
+    /// management key is refused, as a settings load would refuse it. Nothing is logged: the error names the rule, never
+    /// the value.
+    pub fn set_access_key(&mut self, typed: &str) -> Result<()> {
+        let key = custom_access_key(typed)?;
+        if self.management_key.as_deref() == Some(key.as_str()) {
+            return Err(Error::Settings("remote.access_key must differ from remote.management_key".into()));
+        }
+        self.access_key = Some(key);
+        Ok(())
+    }
+
     /// Replaces the management key with a new one and returns it.
     pub fn rotate_management_key(&mut self) -> Result<String> {
         let k = generate_access_key()?;
@@ -878,6 +891,37 @@ impl RemoteSettings {
         }
         Ok(())
     }
+}
+
+/// Shortest custom access key the settings screens accept. The generated key is 43 characters, so an auto-generated
+/// key always passes.
+pub const MIN_CUSTOM_ACCESS_KEY: usize = 16;
+/// Longest custom access key accepted: a bound on a pasted blob, well above any key shaped like the generated one.
+pub const MAX_CUSTOM_ACCESS_KEY: usize = 128;
+
+/// Checks and normalises a key a person typed for the LAN access key (0.1.9).
+///
+/// The rule is deliberately strict and easy to explain: **16 to 128 printable ASCII characters (0x21–0x7E), no spaces**.
+/// It keeps the key a single HTTP header token (`Authorization: Bearer …`, `x-api-key: …`), so nothing can mangle it on
+/// the way (a space, a line break, a non-ASCII character or a control character would), and 16 characters is far more
+/// than a guessable value while staying easy to type. Weak values (empty, whitespace only, too short) are refused, and
+/// the error names the rule only: the typed value is never repeated, logged or stored on failure.
+pub fn custom_access_key(typed: &str) -> Result<String> {
+    let key = typed.trim();
+    if key.len() < MIN_CUSTOM_ACCESS_KEY {
+        return Err(Error::Settings(format!(
+            "remote.access_key must be at least {MIN_CUSTOM_ACCESS_KEY} printable characters without spaces"
+        )));
+    }
+    if key.len() > MAX_CUSTOM_ACCESS_KEY {
+        return Err(Error::Settings(format!(
+            "remote.access_key must be at most {MAX_CUSTOM_ACCESS_KEY} characters"
+        )));
+    }
+    if !key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(Error::Settings("remote.access_key must be printable ASCII characters without spaces or control characters".into()));
+    }
+    Ok(key.to_string())
 }
 
 /// 32 random bytes from the operating system, base64url without padding (43 characters).
@@ -1562,6 +1606,86 @@ mod tests {
         assert_eq!(mem.get(HF_TOKEN).unwrap(), None);
         assert_eq!(store.load().unwrap().hf_token, None);
         assert_eq!(mem.get(REMOTE_ACCESS_KEY).unwrap().as_deref(), Some(key.as_str()), "the key stays");
+    }
+
+    #[test]
+    fn a_custom_access_key_is_checked_without_ever_repeating_it() {
+        for good in [
+            "abcdefghijklmnop",
+            "0123456789abcdef",
+            "my-own_key.0123456789",
+            "!\"#$%&'()*+,-./0",
+        ] {
+            assert_eq!(custom_access_key(good).unwrap(), good);
+            assert_eq!(custom_access_key(&format!("  {good}  ")).unwrap(), good, "surrounding space is trimmed");
+        }
+        let long = "k".repeat(MAX_CUSTOM_ACCESS_KEY);
+        assert_eq!(custom_access_key(&long).unwrap(), long, "the longest accepted");
+        let too_long = "k".repeat(MAX_CUSTOM_ACCESS_KEY + 1);
+        for (bad, _why) in [
+            ("", "empty"),
+            ("     ", "whitespace only"),
+            ("short-key", "15 characters"),
+            ("abcdefghijklmno", "15 characters"),
+            ("abcdefgh ijklmnop", "a space inside"),
+            ("abcdefgh\tijklmnop", "a tab inside"),
+            ("abcdefghijkl\nmnop", "a line break inside"),
+            ("abcdefghijklmnop\u{7f}", "a DEL control character"),
+            ("abcdefghijklmnop\u{e9}", "not ASCII"),
+            ("abcdefghijklmnop\u{4e2d}", "a CJK character"),
+            (too_long.as_str(), "too long"),
+        ] {
+            let e = custom_access_key(bad).expect_err(bad);
+            let why = e.to_string();
+            // the sentence names the rule, and never echoes the value that was refused
+            assert!(why.contains("remote.access_key"), "{why}");
+            let shown = bad.trim();
+            if shown.len() >= 4 && !shown.contains('\u{4e2d}') {
+                assert!(!why.contains(shown), "the refused value was repeated: {why}");
+            }
+        }
+        // a key equal to the management key is refused, as a load would refuse it
+        let mut r = RemoteSettings::default();
+        r.management_key = Some("management-key-0123456789".into());
+        let e = r.set_access_key("management-key-0123456789").unwrap_err();
+        assert!(e.to_string().contains("must differ"), "{e}");
+        r.set_access_key("my-access-key-0123456789").unwrap();
+        assert_eq!(r.access_key.as_deref(), Some("my-access-key-0123456789"));
+    }
+
+    #[test]
+    fn a_custom_access_key_survives_a_save_and_a_restart_and_leaves_other_settings_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::at(&path);
+        // An auto-generated key of an older version stays valid: loading it changes nothing.
+        let mut s = Settings::default();
+        s.enable_lan(true, true).unwrap();
+        let generated = s.remote.access_key.clone().unwrap();
+        store.save(&s).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.remote.access_key.as_deref(), Some(generated.as_str()), "the generated key is kept");
+        // A custom key replaces it and is kept across a restart; the unrelated settings are the same.
+        let mut s = loaded.clone();
+        s.remote.set_access_key("custom-lan-key-0123456789").unwrap();
+        let language = s.language.clone();
+        let port = s.gateway_port;
+        let endpoints = s.endpoints.clone();
+        store.save(&s).unwrap();
+        let again = store.load().unwrap();
+        assert_eq!(again.remote.access_key.as_deref(), Some("custom-lan-key-0123456789"));
+        assert_ne!(again.remote.access_key.as_deref(), Some(generated.as_str()), "the old key is no longer the setting");
+        assert_eq!((again.language, again.gateway_port, again.endpoints), (language, port, endpoints));
+        assert!(again.lan.enabled && again.lan.require_key && again.remote.enabled);
+        // With a secret store the same key is read back from the store, and nothing secret is left in the file.
+        let mem = std::sync::Arc::new(crate::secrets::MemorySecrets::default());
+        let store = SettingsStore::at(&path).with_secrets(mem.clone());
+        store.save(&s).unwrap();
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(!file.contains("custom-lan-key-0123456789"), "the key is in the store, not the file: {file}");
+        assert_eq!(mem.get(REMOTE_ACCESS_KEY).unwrap().as_deref(), Some("custom-lan-key-0123456789"));
+        let after_migration = store.load().unwrap();
+        assert_eq!(after_migration.remote.access_key.as_deref(), Some("custom-lan-key-0123456789"));
     }
 
     #[test]

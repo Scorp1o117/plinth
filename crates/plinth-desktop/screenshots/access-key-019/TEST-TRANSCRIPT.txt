@@ -1,0 +1,146 @@
+# Custom LAN access key (0.1.9) — test transcript
+# Generated 2026-12-12T00:14:56Z on MINGW64_NT-10.0-26300 with Rust 1.100.1, Node v24.16.0
+# Commit cdb2335 on Scorp1o117/access-key-019; base origin/main f1305af
+
+$ cargo test -p plinth-runtime --lib
+     Running unittests src\lib.rs (target\debug\build\plinth-runtime/d91a1882d3f80a45\out\plinth_runtime-d91a1882d3f80a45.exe)
+running 194 tests
+test result: ok. 194 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.33s
+
+$ cargo test -p plinth-engines --lib gateway::
+running 42 tests
+test gateway::admin::tests::only_the_page_and_its_assets_are_served ... ok
+test gateway::admin::tests::the_page_is_chinese_and_english_and_fits_a_phone ... ok
+test gateway::admin::tests::the_page_names_only_assets_this_module_serves ... ok
+test gateway::admin_settings::tests::an_already_masked_view_is_stable ... ok
+test gateway::admin_settings::tests::a_secret_is_masked_on_the_way_out_whatever_the_program_returned ... ok
+test gateway::admin_settings::tests::the_engine_list_is_the_four_the_program_knows ... ok
+test gateway::anthropic::tests::response_maps_reasoning_to_a_thinking_block_before_the_text ... ok
+test gateway::anthropic::tests::response_maps_text_tool_calls_usage_and_stop_reason ... ok
+test gateway::admin::tests::the_page_holds_no_key_and_loads_nothing_from_elsewhere ... ok
+test gateway::admin_settings::tests::a_custom_access_key_is_accepted_only_when_it_passes_the_rule ... ok
+test gateway::anthropic::tests::bad_requests_are_reported ... ok
+test gateway::anthropic::tests::crlf_separators_work ... ok
+test gateway::anthropic::tests::stream_tool_calls_become_tool_use_blocks ... ok
+test gateway::anthropic::tests::a_reasoning_only_stream_closes_cleanly ... ok
+test gateway::anthropic::tests::stream_text_is_translated_in_order_and_survives_split_chunks ... ok
+test gateway::anthropic::tests::stream_without_done_is_still_closed_by_finish ... ok
+test gateway::anthropic::tests::stream_reasoning_becomes_a_thinking_block_that_closes_before_the_text ... ok
+test gateway::anthropic::tests::request_maps_system_text_images_tools_and_stop ... ok
+test gateway::security::tests::default_mode_needs_no_key_and_refuses_foreign_clients ... ok
+test gateway::security::tests::key_comparison_does_not_care_about_length_or_prefix ... ok
+test gateway::security::tests::config_validation_and_secrets_stay_out_of_debug ... ok
+test gateway::admin_settings::tests::a_good_patch_is_normalised_field_by_field ... ok
+test gateway::security::tests::private_ranges_match_the_three_blocks_the_owner_named ... ok
+test gateway::security::tests::no_key_lan_mode_admits_private_addresses_and_refuses_the_public_internet ... ok
+test gateway::security::tests::loopback_exemption_is_a_separate_opt_in ... ok
+test gateway::security::tests::management_is_closed_to_other_devices_until_enabled_and_has_its_own_key ... ok
+test gateway::security::tests::key_mode_keeps_the_old_rules_and_still_refuses_public_sources ... ok
+test gateway::security::tests::only_a_request_that_passed_management_auth_has_management_rights ... ok
+test gateway::security::tests::wrong_keys_are_rate_limited_per_ip ... ok
+test gateway::security::tests::remote_mode_needs_the_key_for_everyone_including_this_pc ... ok
+test gateway::security::tests::the_other_class_of_key_is_named_but_changes_no_decision ... ok
+test gateway::session::tests::constant_comparison_ignores_length_and_prefix ... ok
+test gateway::session::tests::a_session_lives_until_it_is_not_used_or_its_lifetime_ends ... ok
+test gateway::security::tests::settings_coherence_between_lan_and_remote ... ok
+test gateway::session::tests::a_short_test_policy_works_too ... ok
+test gateway::session::tests::the_cookie_is_http_only_strict_and_secure_only_over_https ... ok
+test gateway::session::tests::login_attempts_are_limited_per_address_and_a_correct_key_clears_them ... ok
+test gateway::security::tests::classification ... ok
+test gateway::admin_settings::tests::a_rejected_field_names_the_field_and_never_the_value ... ok
+test gateway::session::tests::at_most_the_configured_number_of_sessions_exists_and_the_oldest_goes ... ok
+test gateway::session::tests::an_unknown_wrong_or_absent_cookie_is_no_session ... ok
+test gateway::session::tests::the_audit_keeps_the_newest_lines_and_never_a_key ... ok
+test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 784 filtered out; finished in 0.01s
+
+$ cargo test -p plinth-engines --test admin_web
+running 12 tests
+test a_login_must_come_from_the_pages_own_origin ... ok
+test a_foreign_page_cannot_drive_a_session_and_a_foreign_host_is_refused ... ok
+test engine_actions_are_validated_and_forwarded ... ok
+test the_page_itself_is_served_without_a_key_and_the_login_route_never_carries_one ... ok
+test models_load_switch_and_stop_with_the_engine_the_page_chose ... ok
+test the_bearer_management_key_still_works_for_scripts_with_no_csrf_token ... ok
+test the_management_key_becomes_a_session_cookie_and_the_page_needs_the_csrf_token_to_change_anything ... ok
+test a_custom_access_key_can_be_set_from_the_page_and_the_old_key_stops_at_once ... ok
+test settings_are_validated_here_and_secrets_never_come_back ... ok
+test no_key_lan_mode_keeps_working_without_a_sign_in ... ok
+test a_session_expires_when_it_is_idle ... ok
+test wrong_login_attempts_are_rate_limited_and_a_good_one_clears_the_count ... ok
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.15s
+
+$ cargo test -p plinth-engines --test remote
+running 25 tests
+test fake_engine_process ... ignored
+test a_client_on_the_lan_address_is_remote_and_management_stays_local ... ok
+test refusing_remote_turns_other_devices_away_before_the_key_is_looked_at_and_a_rebind_lifts_it ... ok
+test a_move_to_this_pc_that_cannot_bind_leaves_the_gateway_closed_and_never_returns_to_the_remote_address ... ok
+test a_rebind_that_only_widens_the_address_keeps_the_port ... ok
+test a_remote_gateway_holds_its_port_exclusively_and_can_restart_on_it ... ok
+test remote_mode_never_starts_without_a_key ... ok
+test ten_wrong_keys_a_minute_then_429_even_for_the_right_key ... ok
+test a_management_key_closes_management_to_the_access_key ... ok
+test shutdown_asks_the_host_to_stop_and_answers_501_when_nobody_listens ... ok
+test a_failed_rebind_changes_nothing_and_the_same_address_only_swaps_the_settings ... ok
+test management_is_split_from_inference ... ok
+test the_history_is_written_to_disk_and_survives_a_restart ... ok
+test finished_requests_are_ok_and_refused_ones_are_errors ... ok
+test the_body_limit_answers_413_before_the_engine_sees_anything ... ok
+test loopback_is_exempt_only_when_that_setting_is_on ... ok
+test every_request_needs_the_key_in_remote_mode_and_the_answer_is_plain_json ... ok
+test a_stream_that_breaks_after_it_started_is_recorded_as_an_error_with_the_tokens_so_far ... ok
+test a_client_that_leaves_mid_stream_is_recorded_as_cancelled_with_the_tokens_so_far ... ok
+test requests_are_recorded_with_the_engines_token_counts ... ok
+test a_streaming_request_shows_its_decode_speed_while_it_runs ... ok
+test rebind_turns_remote_access_on_and_off_and_the_model_keeps_running ... ok
+test a_request_in_flight_finishes_after_the_gateway_moved ... ok
+test a_client_that_leaves_before_the_engine_answers_is_recorded_as_cancelled_499 ... ok
+test the_loading_estimate_follows_the_log_stages_and_the_load_is_remembered ... ok
+test result: ok. 24 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 12.80s
+
+$ cargo test -p plinth-engines --test lan_admin
+running 4 tests
+test key_mode_keeps_the_page_open_but_asks_every_api_request_for_the_key ... ok
+test no_key_lan_mode_admits_a_private_client_and_a_foreign_origin_is_still_refused ... ok
+test the_admin_page_is_served_without_a_key_and_nothing_else_below_it_is ... ok
+test a_foreign_host_on_loopback_is_refused_beside_the_admin_page ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+$ node crates/plinth-engines/tests/admin_state.mjs
+admin state: ok
+
+$ node crates/plinth-desktop/tools/check-i18n.mjs
+check-i18n: ok, 2727 keys in both languages, 1734 used by name, 24 key prefixes, no CJK literal in 47 files
+
+$ cargo build -p plinth-desktop --features custom-protocol
+   Finished dev profile [unoptimized + debuginfo]
+
+$ PLINTH_PLAYWRIGHT_FROM=<playwright-core> node crates/plinth-desktop/tools/proof-access-key-019.mjs
+[6.1s] PASS  the LAN mode is on with a generated key  -- 43 characters
+[6.1s] PASS  the generated key opens the gateway  -- HTTP 200
+[6.1s] PASS  no request is admitted without a key  -- HTTP 401
+[8.3s] PASS  the key is masked by default and not in the visible text  -- 24 mask characters
+[8.3s] PASS  the "use your own key" action is offered beside reveal, copy and regenerate
+[8.4s] PASS  reveal shows the current key without saving it anywhere
+[8.5s] PASS  the field for a custom key is masked while typing  -- type=password
+[9.9s] PASS  the eye reveals what was typed, without losing it
+[10.0s] PASS  saving asks first: the old key stops at once, with no overlap  -- 所有还在用旧密钥的设备和已登录的管理页面都会立刻失去访问：没有重叠期。请把新密钥发给你还想连接的设备。
+[12.5s] PASS  the typed key is the one in use
+[12.5s] PASS  the previous key is refused and the new one accepted, at once  -- old HTTP 401, new HTTP 200
+[12.5s] PASS  the replaced key is masked again and never in the visible text
+[12.5s] PASS  the admin page signs in with the new access key (no management key is set)  -- HTTP 200
+[12.5s] PASS  the session reads the managed settings  -- HTTP 200
+[12.5s] PASS  without the CSRF token the admin page cannot change the key  -- HTTP 403
+[12.5s] PASS  a weak key is refused with the field named, never the value  -- HTTP 400
+[12.5s] PASS  the admin page saves a second custom key  -- HTTP 200
+[12.5s] PASS  the admin answer never echoes the key
+[12.5s] PASS  every admin session ends at once (the old session is 401)  -- HTTP 401
+[12.5s] PASS  the admin-page key took effect at once and the old one stopped  -- old HTTP 401, new HTTP 200
+[12.6s] PASS  no key is in settings.json, desktop-ui.json or any log in the profile
+[12.6s] PASS  no key is in the page console
+[17.7s] PASS  the custom key is the one after a restart  -- 31 characters
+[17.7s] PASS  after the restart the generated key stays refused and the custom one works  -- old HTTP 401, custom HTTP 200
+[17.8s] PASS  the custom key is still out of every profile file after the restart
+[19.9s] PASS  after the restart the key is masked again
+[20.3s] 26/26 checks passed
+clean-up: deleted 3 throw-away credentials under Plinth/test-019-access-key: Plinth/test-019-access-key/secret/remote_access_key, Plinth/test-019-access-key/secret/local_management_token, Plinth/test-019-access-key/secret/remote_revoke
