@@ -11,6 +11,8 @@ import { api } from '../api.js';
 import { t, th, ta, lz, raw } from '../i18n.js';
 import { ATTACH, IMAGE_EXT, TEXT_EXT, kindOf, problemOf, addToList, removeAt, sizeLabel, chipHtml, messageHtml, wire } from '../attachments.js';
 
+import { compact, context, canCompact } from '../chat-context.js';
+
 const el = () => $('[data-view=chat]');
 const SUGGEST = [lz('common.introduce_yourself_in_three_sentences'), lz('chat.help_me_translate_the_weather'), lz('chat.write_a_python_function_that')];
 /** The chat settings as saved: no number means no limit from Plinth, and thinking is on unless switched off. */
@@ -57,6 +59,7 @@ export function msgHtml(m) {
   // plain text before the answer, quiet, and never mixed into what the conversation sends back.
   const think = m.thinking ? `<p class="think">${esc(m.thinking)}</p>` : '';
   // _new is set once, when the message is pushed: the bubble rises as it arrives, and a streamed patch never re-enters.
+  if (m.role === 'system') return `<details class="msg assistant"><summary>${t('chat.summary')}</summary><p>${esc(m.content)}</p></details>`;
   return `<div class="msg ${m.role}${m.done === false ? ' live' : ''}${m._new ? ' enter' : ''}"><span class="who">${m.role === 'user' ? t('chat.you') : esc(m.model || S.instance.name || t('common.models'))}</span>${think}<p>${esc(m.content) || (m.done === false ? '<span class="caret"></span>' : '')}${m.done === false && m.content ? '<span class="caret"></span>' : ''}${m.cancelled ? t('chat.stopped') : ''}</p>${attachmentsHtml(m)}</div>`;
 }
 
@@ -110,6 +113,19 @@ function composerHtml(on) {
     </div>`;
 }
 
+const modelKey = () => JSON.stringify([S.instance?.alias, S.instance?.file, S.instance?.pid, S.instance?.started_ms]);
+function spaceHtml() {
+  const c = S.chat;
+  const same = !c.modelKey || c.modelKey === modelKey();
+  const info = context(same ? c.messages : [], S.instance.ctx, draft);
+  const n = v => raw(v ?? '—');
+  return `<p class="t-meta">${th('chat.space_line', { used: n((info.estimated ? '≈' : '') + (info.used ?? '—')), max: n(info.max), left: n(info.left) })}</p>
+    ${info.warn ? `<p class="t-item">${t('chat.space_warn')}</p>` : ''}
+    ${c.summary ? `<p role="status">${esc(c.progress || '')}</p>` : ''}
+    ${c.summaryError ? `<p role="alert">${t(c.summaryError)}</p>` : ''}
+    ${same && canCompact(c.messages) ? `<button class="btn btn-pebble sm" data-action="chat-compact" ${c.busy || !info.max ? 'disabled' : ''}>${t('chat.compact')}</button>` : ''}`;
+}
+
 export function render() {
   const c = S.chat, on = running(), i = S.instance;
   if (on) ensureCaps();
@@ -142,6 +158,7 @@ export function render() {
     <aside class="chat-side">
       <section class="card chat-opts">
         <header><h2 class="t-card">${t('chat.controls')}</h2><span id="chat-stats" class="chat-stats">${hint('toks', '?')}</span></header>
+        ${on ? `<div id="chat-space">${spaceHtml()}</div>` : ''}
         <label class="switch"><input type="checkbox" id="chat-thinking" data-chat="thinking" ${chatSet().thinking !== false ? 'checked' : ''}><span class="track"></span><span>${t('chat.thinking')}</span></label>
         <label class="chat-limit"><span>${t('chat.longest_answer')}</span><input class="input mono" id="chat-max" type="number" min="1" max="1048576" data-chat="max_tokens" value="${chatSet().max_tokens ?? ''}" placeholder="${ta('chat.no_limit')}"></label>
         <details id="chat-settings" ${expanded ? 'open' : ''}><summary>${t('chat.context')}</summary>
@@ -185,6 +202,7 @@ export function update(what) {
 /** Stop the pending reply: tell the backend to drop the stream (it then stops generating). Also used by onboarding. */
 export function stopChat() {
   const c = S.chat;
+  if (c.summary) { c.summary.cancel(); return; }
   if (c.id && c.busy) api.chatCancel(c.id).catch(() => {});
   else if (c.busy) c.stopPending = true;
   // No id yet (the command is still out): the request is already registered backend-side, and its first event
@@ -206,6 +224,8 @@ export async function send(text, ui = { list: '#chat-list', stats: '#chat-stats'
   if (!text.trim() && !atts.length) return;
   if (c.busy) return;
   if (!running()) return false;
+  c.summaryError = null;
+  c.modelKey = modelKey();
   c.error = null;
   c.stats = null;
   c.id = null;
@@ -318,6 +338,52 @@ document.addEventListener('paste', (e) => {
   addFiles(files);
 });
 
+// Summary streams are isolated from applyChat. Buffer bridge events until the id arrives.
+export async function summarize() {
+  const c = S.chat, key = modelKey(), original = c.messages, limit = S.instance?.ctx;
+  if (c.busy || !running() || (c.modelKey && key !== c.modelKey)) return;
+  const job = { cancelled: false, receive() {}, cancel() {
+    this.cancelled = true;
+    if (this.id) api.chatCancel(this.id).catch(() => {});
+    this.reject?.(new Error('cancelled'));
+  } };
+  const current = () => !job.cancelled && S.chat === c && c.summary === job && c.messages === original && running() && key === modelKey() && limit === S.instance.ctx;
+  const draw = () => { if (S.chat === c && el() && !el().hidden) render(); };
+  c.summary = job;
+  c.busy = true;
+  c.summaryError = c.progress = null;
+  try {
+    const result = await compact({
+      messages: original, limit, draft: () => draft, current,
+      progress(pass, part, total) { c.progress = t('chat.compacting', { pass, part, total }); draw(); },
+      async generate(messages, max) {
+        const early = [];
+        job.receive = p => early.push(p);
+        job.id = await api.chat(messages, max);
+        if (!current()) { job.cancel(); throw new Error('cancelled'); }
+        return new Promise((resolve, reject) => {
+          let text = '';
+          job.reject = reject;
+          job.receive = p => {
+            if (p.id !== job.id) return;
+            if (p.error || p.cancelled || !current()) return reject(new Error('failed'));
+            text += p.delta || '';
+            if (p.done) resolve(text);
+          };
+          early.forEach(job.receive);
+        });
+      },
+    });
+    if (current()) { c.messages = result; c.stats = c.error = null; }
+  } catch (error) {
+    if (!job.cancelled) c.summaryError = error.message === 'space' ? 'chat.compact_space' : 'chat.compact_fail';
+  } finally {
+    c.busy = false;
+    c.summary = null;
+    draw();
+  }
+}
+
 export const actions = {
   async 'chat-send'(b) {
     if (S.chat.busy) return;
@@ -333,6 +399,7 @@ export const actions = {
     await request;
     if (!el().hidden) render();
   },
+  'chat-compact'() { return summarize(); },
   'chat-stop'() { stopChat(); },
   'chat-clear'() { clearChat(); render(); },
   async 'chat-suggest'(b) {
@@ -375,7 +442,11 @@ export function onChange(e) {
 
 /** Keeps what was typed across a redraw (attaching a file rebuilds the card). */
 export function onInput(e) {
-  if (e.target?.id === 'chat-in') draft = e.target.value;
+  if (e.target?.id === 'chat-in') {
+    draft = e.target.value;
+    const box = $('#chat-space');
+    if (box) box.innerHTML = spaceHtml();
+  }
 }
 
 async function save(chat) {

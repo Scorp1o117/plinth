@@ -651,6 +651,7 @@ pub fn logs_tail(app: A<'_>, req: TailReq) -> Vec<LogLine> {
 #[derive(Deserialize)]
 pub struct ChatReq {
     messages: Vec<Value>,
+    summary_tokens: Option<u32>,
 }
 
 #[tauri::command]
@@ -661,7 +662,7 @@ pub fn chat_send(handle: AppHandle, app: A<'_>, req: ChatReq) -> String {
     // already finds the id in the set, so the stream is dropped at its first cancel check instead of running on.
     app.chat_cancel.lock().unwrap().remove(&id);
     let i = id.clone();
-    tauri::async_runtime::spawn(async move { chat::run_chat(app, handle, i, req.messages).await });
+    tauri::async_runtime::spawn(async move { chat::run_chat(app, handle, i, req.messages, req.summary_tokens).await });
     id
 }
 

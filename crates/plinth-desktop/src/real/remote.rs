@@ -234,6 +234,12 @@ impl DesktopAdmin {
 }
 
 impl AdminActions for DesktopAdmin {
+    fn chat_context(&self, alias: &str) -> Option<u32> {
+        let app = self.app.upgrade()?;
+        let i = app.instance.lock().unwrap();
+        (i.state == "running" && i.alias == alias && i.ctx > 0).then_some(i.ctx)
+    }
+
     fn program_settings(&self) -> Value {
         let Some(app) = self.app.upgrade() else { return Value::Null };
         let s = app.settings();

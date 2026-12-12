@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Plinth · Chat</title>
+<link rel="stylesheet" href="/chat/chat.css">
+<script type="module" src="/chat/chat.js"></script>
+<main>
+  <header>
+    <svg width="40" height="40" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7"/><path fill="white" fill-rule="evenodd" d="M10 5H17A6.5 6.5 0 0 1 17 18H14V21H10Z M14 9H17A2.5 2.5 0 0 1 17 14H14Z"/><rect fill="white" x="6" y="22" width="20" height="4" rx="1"/></svg>
+    <div><strong>Plinth</strong><div id="model"></div></div>
+    <button id="reset"></button>
+  </header>
+  <section id="log" role="log"></section>
+  <footer>
+    <div id="notice" role="status"></div>
+    <button id="retry" hidden></button>
+    <form id="login" hidden autocomplete="off">
+      <input id="key" type="password" autocomplete="off" required>
+      <button id="unlock" class="primary"></button>
+    </form>
+    <div id="usage"></div>
+    <button id="compact" hidden></button>
+    <div id="composer"><textarea rows="2" id="draft"></textarea><button id="send" class="primary"></button></div>
+  </footer>
+</main>
+</html>

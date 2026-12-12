@@ -169,7 +169,7 @@ fn sse_pieces(v: &Value) -> (&str, &str, Option<u64>) {
     (think, delta, usage)
 }
 
-pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Value>) {
+pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Value>, summary_tokens: Option<u32>) {
     let inst = app.instance.lock().unwrap().clone();
     if inst.state != "running" {
         return done_err(&h, &id, ui(Code::ChatNoModel, &[], &[GO_LAUNCH]));
@@ -188,7 +188,11 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
         }
     };
     let addr = app.gateway_addr.lock().unwrap().clone();
-    let body = chat_body(&inst.alias, &messages, &app.settings().chat);
+    let mut body = chat_body(&inst.alias, &messages, &app.settings().chat);
+    if let Some(n) = summary_tokens {
+        body["max_tokens"] = json!(n.clamp(1, 512));
+        body["chat_template_kwargs"] = json!({"enable_thinking":false});
+    }
     let started = Instant::now();
     // The request proves that it comes from this Windows user (the gateway proves the same first) and carries no access key: the
     // gateway admits a valid proof from this PC without one, so a program in the middle finds no key to read. The reply is
@@ -226,6 +230,7 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
     let vram = inst.vram_mb;
     let mut clock = GenClock::new();
     let mut bytes: Vec<u8> = Vec::new();
+    let mut complete = false;
     loop {
         if app.chat_cancel.lock().unwrap().remove(&id) {
             let _ = h.emit("chat://delta", json!({ "id": id, "delta": "", "done": true, "cancelled": true, "tokens": tokens }));
@@ -255,9 +260,14 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
             let Some(data) = line.strip_prefix("data:") else { continue };
             let data = data.trim();
             if data == "[DONE]" {
+                complete = true;
                 continue;
             }
             let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+            if summary_tokens.is_some() && (v.get("error").is_some() || v["choices"][0]["finish_reason"] == "length") {
+                return done_err(&h, &id, ui(Code::ChatInterrupted, &[], &[RETRY]));
+            }
+            complete |= v["choices"][0]["finish_reason"] == "stop";
             reply.observe(&v);
             let (think, delta, usage) = sse_pieces(&v);
             if let Some(n) = usage {
@@ -277,6 +287,9 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
             let el = started.elapsed().as_millis() as u64;
             let _ = h.emit("chat://delta", json!({ "id": id, "delta": delta, "done": false, "tokens": tokens, "tok_s": clock.speed(tokens), "vram_mb": vram, "elapsed_ms": el }));
         }
+    }
+    if summary_tokens.is_some() && !complete {
+        return done_err(&h, &id, ui(Code::ChatInterrupted, &[], &[RETRY]));
     }
     // One numerator and one clock (issue #83): when the engine sent its usage total, the speed is that total over the
     // generation time measured from the first chunk of either kind; without it, the counted answer chunks. A turn

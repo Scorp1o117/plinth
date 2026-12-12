@@ -26,6 +26,7 @@
 
 pub mod admin;
 pub mod admin_settings;
+mod chat;
 pub mod anthropic;
 pub mod security;
 pub mod session;
@@ -131,6 +132,11 @@ pub struct GatewayConfig {
 /// What the `/admin` page can ask the program that hosts the gateway. Only the desktop implements it; without one the
 /// page still shows the gateway's own status, models and LAN state read-only.
 pub trait AdminActions: Send + Sync {
+    /// Effective launch context for the running engine, if known.
+    fn chat_context(&self, _alias: &str) -> Option<u32> {
+        None
+    }
+
     /// The library path, engines, proxy and version, without secrets. `Value::Null` means "not available here".
     fn program_settings(&self) -> Value {
         Value::Null
@@ -252,6 +258,7 @@ impl BackendHandle {
 
 struct GwState {
     backend: RwLock<Option<ActiveBackend>>,
+    chat_generation: AtomicU64,
     log: Mutex<Option<File>>,
     mode: AtomicU8,
     http: reqwest::Client,
@@ -306,6 +313,8 @@ struct GwState {
     start_flights: Mutex<HashMap<String, StartFlight>>,
     /// Logged-in `/admin` pages (0.1.8): the cookie, the CSRF token, the timeouts.
     sessions: session::Sessions,
+    chat_sessions: session::Sessions,
+    chat_login: session::LoginLimiter,
     /// Wrong management keys per client address, for the login route.
     login: session::LoginLimiter,
     /// What changed through the management API, newest last.
@@ -350,6 +359,14 @@ const MAX_CLIENTS: usize = 256;
 const MAX_RECENT_LINES: usize = 50;
 
 impl GwState {
+    fn replace_security(&self, next: Arc<SecurityConfig>) {
+        let mut current = self.security.write().unwrap();
+        if keys_changed(&current, &next) || current.remote != next.remote || current.lan_require_key != next.lan_require_key {
+            self.chat_sessions.clear();
+        }
+        *current = next;
+    }
+
     fn note_client(&self, ip: IpAddr, remote: bool, path: &str) {
         let mut m = self.clients.lock().unwrap();
         if m.len() >= MAX_CLIENTS && !m.contains_key(&ip) {
@@ -462,6 +479,7 @@ impl Gateway {
         let addr = listener.local_addr().map_err(|e| Error::Gateway(e.to_string()))?;
         let state = Arc::new(GwState {
             backend: RwLock::new(None),
+            chat_generation: AtomicU64::new(0),
             log: Mutex::new(None),
             mode: AtomicU8::new(cfg.messages_mode as u8),
             http: crate::download::http_client_builder()
@@ -492,12 +510,15 @@ impl Gateway {
             auto_load: RwLock::new(GatewayAutoLoad::default()),
             start_flights: Mutex::new(HashMap::new()),
             sessions: session::Sessions::default(),
+            chat_sessions: session::Sessions::default(),
+            chat_login: session::LoginLimiter::default(),
             login: session::LoginLimiter::default(),
             audit: session::Audit::default(),
             gpu_cache: Mutex::new(None),
         });
         if let Some((idle, life)) = cfg.session_timings {
             state.sessions.set_timings(idle, life);
+            state.chat_sessions.set_timings(idle, life);
         }
         let app = Router::new().fallback(handle).with_state(state.clone());
         let serving = spawn_serving(listener, app.clone())?;
@@ -569,7 +590,7 @@ impl Gateway {
             let cur = self.state.security.read().unwrap();
             keys_changed(&cur, &cfg)
         };
-        *self.state.security.write().unwrap() = Arc::new(cfg);
+        self.state.replace_security(Arc::new(cfg));
         if keys_changed {
             self.state.sessions.clear();
         }
@@ -597,7 +618,7 @@ impl Gateway {
         let new_security = Arc::new(security);
         let keys_changed = keys_changed(&old_security, &new_security);
         if listen == old_addr && self.is_listening() {
-            *self.state.security.write().unwrap() = new_security;
+            self.state.replace_security(new_security);
             if keys_changed {
                 self.state.sessions.clear();
             }
@@ -607,11 +628,11 @@ impl Gateway {
         // Keys first when the new settings are the stricter ones; the old listener stays fine under them.
         let stricter_first = new_security.remote;
         if stricter_first {
-            *self.state.security.write().unwrap() = new_security.clone();
+            self.state.replace_security(new_security.clone());
         }
         let restore = |gw: &Self| {
             if stricter_first {
-                *gw.state.security.write().unwrap() = old_security.clone();
+                gw.state.replace_security(old_security.clone());
             }
         };
         let (new_serving, closed_old) = match self.bind_for_rebind(listen) {
@@ -690,7 +711,7 @@ impl Gateway {
         }
         *self.state.listen.write().unwrap() = new_addr;
         if !stricter_first {
-            *self.state.security.write().unwrap() = new_security;
+            self.state.replace_security(new_security);
         }
         if keys_changed {
             self.state.sessions.clear();
@@ -709,7 +730,9 @@ impl Gateway {
     }
     /// Points the gateway at a (new) engine instance, or at nothing.
     pub fn set_backend(&self, b: Option<ActiveBackend>) {
-        *self.state.backend.write().unwrap() = b;
+        let mut backend = self.state.backend.write().unwrap();
+        self.state.chat_generation.fetch_add(1, Ordering::SeqCst);
+        *backend = b;
     }
 
     /// A cheap handle that can detach a backend from another task, for example one that listens to
@@ -1286,6 +1309,14 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
         return openai_error(403, Coded::new(Code::LocalOnly), "requests that change something must use this PC's address as Host", "forbidden", &mut g);
     }
     // The page itself: served without a key (in key mode it asks for one), same reachability rule as the API.
+    if method == Method::GET && chat::asset(&path).is_some()
+        || path == "/chat/session" || headers.contains_key("x-plinth-chat")
+    {
+        if !host_ok || !from_this_pc && (!sec.remote || !security::is_private_lan(peer.ip())) {
+            return json_response(403, json!({}), &mut g);
+        }
+        return chat::handle(&st, g, req, peer.ip(), &host_header, sec).await;
+    }
     if admin::is_asset(&method, &path) {
         if !from_this_pc && (!sec.remote || !security::is_private_lan(peer.ip())) {
             g.entry.auth = Some("denied");
@@ -1743,6 +1774,9 @@ async fn route(
         g.describe_live(g.entry.stream, g.entry.prompt_chars);
     }
 
+    if g.entry.auth == Some("chat_session") && backend.as_ref().map(|b| &b.alias) != g.entry.model.as_ref() {
+        return no_model_running(&mut g);
+    }
     // Auto-load: the request names a model that is not the running one and that is allowed to start on request.
     if let (true, Some(mg), Some(name)) = (is_post_api, &mg, g.entry.model.clone()) {
         if backend.as_ref().is_none_or(|b| b.alias != name) {
@@ -2034,7 +2068,7 @@ async fn route_instances(
     // request from another device — when the gateway's own switch agrees (`gateway.auto_load_remote`,
     // which a management-authenticated request also satisfies). Nothing else starts an instance,
     // and nothing here ever stops one (section 9, invariant 2).
-    let auto_load_ok = is_post_api
+    let auto_load_ok = is_post_api && g.entry.auth != Some("chat_session")
         && inst.definition.auto_load == AutoLoad::Allow
         && (!g.entry.remote || st.auto_load().remote || admitted.is_some_and(|a| a.is_management()));
     let Some(q) = reg.queue_handle(&alias).await else {

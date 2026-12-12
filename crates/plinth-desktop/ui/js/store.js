@@ -457,6 +457,7 @@ export async function wire() {
     // first chunk can beat it. Buffer those (by id) until send() learns the id, then replay them in order; an event
     // for no pending request — a finished or cleared conversation (issue #83) — is dropped.
     const c = S.chat;
+    if (c.summary) { c.summary.receive(p); return; }
     if (p.id === c.id) return applyChat(p);
     if (c.busy && p.id && !c.id) { (c.early ||= []).push(p); return; }
   });
