@@ -101,6 +101,12 @@ pub struct Instance {
     /// late metrics event of an older instance cannot act on this one. Empty while nothing is known. Not serialized.
     #[serde(skip)]
     pub instance_id: String,
+    /// The vision choice **this instance was started with** (`RunInfo::options::mmproj`): `None` is automatic, and it is
+    /// never the saved setting, which belongs to the next start. A chat on the running model reads this, so turning
+    /// pictures off (or on) in the settings cannot change what the engine that is running right now was given
+    /// (issue #282). Not serialized: the page does not need it.
+    #[serde(skip)]
+    pub mmproj: Option<plinth_engines::types::MmprojChoice>,
 }
 
 /// The engine a failed start offers next, in words the UI can show in either language.
@@ -134,6 +140,7 @@ impl Instance {
             fallback: None,
             owner: Owner::None,
             instance_id: String::new(),
+            mmproj: None,
         }
     }
 }

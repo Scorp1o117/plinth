@@ -370,6 +370,8 @@ fn instance_from_parts(info: &RunInfo, repo: String, file: String, name: String,
         alias: info.alias.clone(),
         origin: if auto { "auto" } else { "manual" },
         message: Some(Coded::new(if auto { Code::InstAutoRunning } else { Code::InstRemoteRunning })),
+        // what this start was given, so the chat reads this run's own choice and never the saved setting (issue #282)
+        mmproj: info.options.mmproj.clone(),
         ..Instance::stopped()
     }
 }

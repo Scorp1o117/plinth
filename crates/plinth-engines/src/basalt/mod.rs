@@ -170,6 +170,47 @@ fn vision_on(opts: &LaunchOptions) -> bool {
     matches!(opts.mmproj, Some(MmprojChoice::File(_)))
 }
 
+/// What a start of a **native** `.basalt` pack writes into the run config's `vision` key, and the sentence that says why.
+///
+/// A native pack is used as it is — Plinth does not convert it — so pictures come from the pack's own `vision/mmproj`
+/// section (`pack_meta::vision_tower`), never from the extension and never from a projector file beside it. The
+/// person's own choice is on top of that fact (issue #282):
+///
+/// * turned off — the key is left out whatever the pack holds;
+/// * a projector chosen by hand — a manual attempt: it asks the engine for pictures, and the engine decides;
+/// * otherwise the pack's own table decides, and a pack nobody could read asks for nothing rather than guessing.
+///
+/// `choice` is the person's setting (`None` = automatic).
+pub(crate) fn native_vision_written(pack: &Path, choice: Option<&MmprojChoice>) -> (bool, String) {
+    use pack_meta::{VisionTower, VISION_SECTION};
+    if matches!(choice, Some(MmprojChoice::Off)) {
+        return (false, "you turned pictures off for this model, so the run config says nothing about `vision` and Basalt's own default (off) applies: this pack runs text only.".to_string());
+    }
+    let asked = matches!(choice, Some(MmprojChoice::File(_)));
+    match pack_meta::vision_tower(pack) {
+        VisionTower::Tower { size } => (
+            true,
+            format!("the pack's own section table names a `{VISION_SECTION}` section of {size} bytes, so the run config sets \"vision\": \"dynamic\" and Basalt reads the tower from the pack itself (its own encoder, no separate program, and no video memory at rest)."),
+        ),
+        VisionTower::NoTower if asked => (
+            true,
+            format!("the pack's own section table has no `{VISION_SECTION}` section, but you asked for pictures yourself, so the run config sets \"vision\": \"dynamic\" and Basalt decides at load (this pack has no tower for it to read)."),
+        ),
+        VisionTower::NoTower => (
+            false,
+            format!("the pack's own section table has no `{VISION_SECTION}` section, so the run config says nothing about `vision` and Basalt's own default (off) applies: this pack runs text only."),
+        ),
+        VisionTower::Unknown if asked => (
+            true,
+            "Plinth could not read this pack's section table, so it cannot tell whether the pack holds the vision tower; you asked for pictures yourself, so the run config sets \"vision\": \"dynamic\" and Basalt decides at load.".to_string(),
+        ),
+        VisionTower::Unknown => (
+            false,
+            "Plinth could not read this pack's section table, so it cannot tell whether the pack holds the vision tower; the run config says nothing about `vision` and Basalt's own default (off) applies.".to_string(),
+        ),
+    }
+}
+
 /// The projector of a plan that is being carried out: the file the plan pinned, which has to be there still. A projector that was
 /// there when the plan was approved and is gone now would turn the same approval into a text-only pack, converted again for
 /// nobody, so it is a refusal.
@@ -1343,10 +1384,10 @@ pub(crate) fn config_json(pack: &Path, alias: &str, ctx: u32, port: u16, budget_
     config_json_for(pack, alias, ctx, port, Some(budget_gib), true, false, 0, false)
 }
 
-/// The run config. `vision` puts `"vision": "dynamic"` in the model entry: the pack holds the vision tower (it was converted
-/// with the projector) and the engine encodes pictures itself, inside the engine, on the main card, with no sidecar program.
-/// Without it the key is left out, and Basalt's own default (`off`) applies: a pack converted without the tower has no pictures
-/// to read, and the engine would refuse an image request anyway.
+/// The run config. `vision` puts `"vision": "dynamic"` in the model entry: the pack holds the vision tower (a pack
+/// converted with the projector, or a native pack whose own section table names `vision/mmproj`) and the engine encodes
+/// pictures itself, inside the engine, on the main card, with no sidecar program. Without it the key is left out, and
+/// Basalt's own default (`off`) applies: a pack with no tower has no pictures to read.
 /// `gpu` is the graphics card the engine is told to use, as the number it knows (`0`, `1`, ...): the card Plinth's plan names, not
 /// always the first one. Basalt's config has one card key, so a launch that may use several is started on the first of them and says
 /// so in its notes ([`BasaltAdapter::launch_notes`]); nothing is refused.
@@ -1639,7 +1680,7 @@ impl EngineAdapter for BasaltAdapter {
             let verified = native_pack::is_verified(&self.library, model);
             let mut warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
             warnings.extend(missing_part_warnings(&build));
-            let steps = vec![
+            let mut steps = vec![
                 if verified {
                     format!("Run {} as it is (the published SHA-256 is checked; no conversion, and no GGUF file is read).", native_pack::MODEL_NAME)
                 } else {
@@ -1652,15 +1693,19 @@ impl EngineAdapter for BasaltAdapter {
                 let sha = model_digest::known(&self.library, &pack);
                 warnings.push(native_pack::unverified_sentence(&pack, size, sha.as_deref()));
             }
-            // A pack is used as it is: Plinth does not convert it, so it cannot put a tower in it, and Plinth says nothing
-            // about its `vision` key (the engine's own default, `off`, applies)
-            let mut plan_options = opts.clone();
-            if vision_on(opts) {
+            // A pack is used as it is: Plinth does not convert it, so it cannot put a tower in it, and a projector file
+            // beside it or chosen by hand is not what the engine reads. What the start writes into the run config's
+            // `vision` key is the pack's own fact (its section table) with the person's own choice on top — never the
+            // extension (issue #282).
+            let plan_options = opts.clone();
+            let (_, why) = native_vision_written(&pack, opts.mmproj.as_ref());
+            if let Some(MmprojChoice::File(p)) = &opts.mmproj {
                 warnings.push(format!(
-                    "This pack is used as it is: Plinth does not convert it, so the vision projector you chose is not used for it (the pack has whatever pictures its publisher converted in)."
+                    "This pack is used as it is: Plinth does not convert it, so the vision projector {} you chose is not put into it (the pack has whatever pictures its publisher converted in). {why}",
+                    p.display()
                 ));
             }
-            plan_options.mmproj = Some(MmprojChoice::Off);
+            steps.push(format!("Pictures: {why}"));
             return Ok(PrepPlan {
                 engine: EngineId::Basalt,
                 model: model.clone(),
@@ -1793,10 +1838,14 @@ impl EngineAdapter for BasaltAdapter {
     }
 
     fn resolve_inputs(&self, plan: PrepPlan, sink: &dyn Progress) -> Result<PrepPlan> {
-        // the projector is a converter input like the model files: its content is part of the pack's identity, so it is read once
-        // (900 MB at worst) before the plan is carried out. A plan made before that has a preview identity, which finds no pack.
-        if let Some(p) = checked_projector(&plan)? {
-            model_digest::ensure(&self.library, "the vision projector", &p, sink)?;
+        // A native pack is used as it is: the projector is not an input of this start (the engine reads the pack's own
+        // tower, or nothing), so no projector file is looked for or read for it.
+        if plan.native_pack.is_none() {
+            // the projector is a converter input like the model files: its content is part of the pack's identity, so it is read once
+            // (900 MB at worst) before the plan is carried out. A plan made before that has a preview identity, which finds no pack.
+            if let Some(p) = checked_projector(&plan)? {
+                model_digest::ensure(&self.library, "the vision projector", &p, sink)?;
+            }
         }
         qwen4::resolve_plan(&self.library, plan, |m, o| self.plan(m, o), sink)
     }
@@ -1882,7 +1931,15 @@ impl EngineAdapter for BasaltAdapter {
     fn launch_notes(&self, prepared: &Prepared, hw: &HardwareFacts) -> Vec<String> {
         // No guessed budget means no budget note: the engine sizes the resident set itself and
         // says what it kept in its own log (`the hottest N GiB are kept in RAM`).
-        basalt_plan(&prepared.build, &prepared.options, hw).notes
+        let mut notes = basalt_plan(&prepared.build, &prepared.options, hw).notes;
+        // A native pack says in its own notes what the run config says about pictures, so the plan and the start
+        // cannot describe the same launch differently (issue #282).
+        if native_pack::is_basalt_pack(&prepared.model) {
+            if let Some(pack) = prepared.artifacts.get("pack") {
+                notes.push(format!("Pictures: {}", native_vision_written(pack, prepared.options.mmproj.as_ref()).1));
+            }
+        }
+        notes
     }
 
     fn gpu_plan(&self, build: &InstalledBuild, _model: &ModelFiles, hw: &HardwareFacts, opts: &LaunchOptions) -> crate::gpuplan::GpuPlan {
@@ -2102,6 +2159,14 @@ impl BasaltAdapter {
                 env.insert("PATH".into(), v.to_string_lossy().into_owned());
             }
         }
+        // What the config says about pictures. A converted pack: the projector the plan pinned. A native pack: the
+        // pack's own section table with the person's own choice on top ([`native_vision_written`]) — never the
+        // extension, and never "off" just because Plinth does not convert the pack (issue #282).
+        let vision = if native_pack::is_basalt_pack(&prepared.model) {
+            native_vision_written(&prepared.artifacts["pack"], prepared.options.mmproj.as_ref()).0
+        } else {
+            vision_on(&prepared.options)
+        };
         LaunchSpec {
             engine: EngineId::Basalt,
             command: prepared.build.server_exe.clone(),
@@ -2109,7 +2174,7 @@ impl BasaltAdapter {
             env,
             cwd: PathBuf::from(RUN_DIR),
             endpoint: Endpoint { port: prepared.port, health_path: "/health".into(), alias: alias.clone() },
-            files: vec![SpecFile { name: "basalt_config.json".into(), contents: config_json_for(&prepared.artifacts["pack"], &alias, ctx, prepared.port, budget_gib, has_parallel_key(&prepared.build.build.version), vision_on(&prepared.options), basalt_gpu_number(prepared, hw), control::thinking_off_by_default()) }],
+            files: vec![SpecFile { name: "basalt_config.json".into(), contents: config_json_for(&prepared.artifacts["pack"], &alias, ctx, prepared.port, budget_gib, has_parallel_key(&prepared.build.build.version), vision, basalt_gpu_number(prepared, hw), control::thinking_off_by_default()) }],
         }
     }
 }
@@ -2455,6 +2520,78 @@ Connection: close
         assert!(!vision_on(&LaunchOptions::default()));
         assert!(!vision_on(&LaunchOptions { mmproj: Some(MmprojChoice::Off), ..LaunchOptions::default() }));
         assert!(vision_on(&LaunchOptions { mmproj: Some(MmprojChoice::File(PathBuf::from(r"D:\p\mmproj-F16.gguf"))), ..LaunchOptions::default() }));
+    }
+
+    /// A version 2 `BASALTMF` container with the sections given, the way `tools/model_file.py` lays one out.
+    fn write_v2_pack(path: &Path, sections: &[(&str, Vec<u8>)]) {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(&[0u8; 64 * 1024]).unwrap();
+        let mut entries = Vec::new();
+        for (name, data) in sections {
+            let off = f.stream_position().unwrap();
+            let aligned = off.div_ceil(2 << 20) * (2 << 20);
+            f.write_all(&vec![0u8; (aligned - off) as usize]).unwrap();
+            f.write_all(data).unwrap();
+            entries.push((name.to_string(), aligned, data.len() as u64));
+        }
+        let end = f.stream_position().unwrap();
+        let mut head = Vec::new();
+        head.extend_from_slice(b"BASALTMF");
+        head.extend_from_slice(&2u32.to_le_bytes());
+        head.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        head.extend_from_slice(&end.to_le_bytes());
+        head.extend_from_slice(&[0u8; 40]);
+        for (name, off, size) in &entries {
+            let mut n = [0u8; 64];
+            n[..name.len()].copy_from_slice(name.as_bytes());
+            head.extend_from_slice(&n);
+            head.extend_from_slice(&off.to_le_bytes());
+            head.extend_from_slice(&size.to_le_bytes());
+            head.extend_from_slice(&[0u8; 48]);
+        }
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&head).unwrap();
+    }
+
+    /// Issue #282: a native pack is configured from its own section table with the person's own choice on top. The
+    /// extension never decides, a pack nobody could read asks for nothing rather than guessing, an explicit "off"
+    /// wins over a tower that is there, and a projector chosen by hand stays a manual attempt.
+    #[test]
+    fn a_native_pack_is_configured_from_its_own_section_table_and_the_persons_choice() {
+        let d = tempfile::tempdir().unwrap();
+        let with = d.path().join("with-tower.basalt");
+        write_v2_pack(&with, &[("experts", vec![1u8; 8]), (pack_meta::VISION_SECTION, vec![2u8; 64])]);
+        let without = d.path().join("no-tower.basalt");
+        write_v2_pack(&without, &[("experts", vec![1u8; 8])]);
+        let junk = d.path().join("junk.basalt");
+        std::fs::write(&junk, b"not a pack at all").unwrap();
+        let chosen = MmprojChoice::File(d.path().join("mmproj-F16.gguf"));
+
+        // the default: what the pack's own table says
+        assert!(native_vision_written(&with, None).0, "a pack that names the tower asks for the engine's own encoder");
+        assert!(!native_vision_written(&without, None).0, "a pack with no tower section says nothing about pictures");
+        assert!(!native_vision_written(&junk, None).0, "a file that is not a readable pack is never assumed to see");
+        // the person turned pictures off: that wins over a tower that is there
+        assert!(!native_vision_written(&with, Some(&MmprojChoice::Off)).0);
+        // the person asked for pictures themselves: a manual attempt, whatever the pack says
+        assert!(native_vision_written(&without, Some(&chosen)).0);
+        assert!(native_vision_written(&junk, Some(&chosen)).0);
+
+        // the sentence says why, and a pack nobody could read is never described as text only
+        assert!(native_vision_written(&junk, None).1.contains("could not read"), "{}", native_vision_written(&junk, None).1);
+        assert!(native_vision_written(&with, None).1.contains(pack_meta::VISION_SECTION));
+        assert!(native_vision_written(&without, None).1.contains("no `vision/mmproj` section"));
+        assert!(native_vision_written(&with, Some(&MmprojChoice::Off)).1.contains("you turned pictures off"));
+
+        // and the config written from it is the engine's own contract: the key is there or it is not, and nothing
+        // else about the entry changes (the cache precision stays what it was)
+        let on: Value = serde_json::from_str(&config_json_for(&with, "m", 2048, 17870, Some(20.0), false, native_vision_written(&with, None).0, 0, false)).unwrap();
+        assert_eq!(on["models"][0]["vision"], "dynamic");
+        assert_eq!(on["models"][0]["kv"], "fp16", "the cache precision is not this change's business");
+        let off: Value = serde_json::from_str(&config_json_for(&without, "m", 2048, 17870, Some(20.0), false, native_vision_written(&without, None).0, 0, false)).unwrap();
+        assert!(off["models"][0].get("vision").is_none(), "{off}");
+        assert_eq!(off["models"][0]["kv"], "fp16");
     }
 
     /// A library with Basalt v0.6.2 and v0.7.0 (both write pack format 2) and a stamped pack made by v0.6.2, the shape of the real one.

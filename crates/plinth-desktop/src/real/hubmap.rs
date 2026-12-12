@@ -221,11 +221,13 @@ fn task_label(pipeline: Option<&str>, multimodal: bool) -> &'static str {
 /// this PC's disk, so `files_local` is false and the state words the two remaining answers apart — the
 /// repository ships a projector the download will bring (`vision_projector_available`) or the repository has
 /// none (`vision_without_projector`). The prepare page refines the same state once its plan knows
-/// which of these files are here. A native pack file answers from its extension and never warns about a
-/// projector.
+/// which of these files are here.
+///
+/// A native pack file on a card is not read here, so its tower is [`PackVision::Unknown`]: a card never says a
+/// pack can see because of its extension (issue #282). The library's own card reads the pack's own files.
 fn multimodal_json(pipeline: Option<&str>, repository_has_projector: bool, files_local: bool, native_pack: bool) -> Value {
     if native_pack {
-        let state = plinth_engines::vision::MultimodalState { understands_images: true, turned_off: false, projector_present: false, projector_fetchable: false, kind: plinth_engines::vision::VisionKind::NativePack, projector: None };
+        let state = plinth_engines::vision::MultimodalState { understands_images: false, turned_off: false, projector_present: false, projector_fetchable: false, kind: plinth_engines::vision::VisionKind::NativePack, projector: None, pack_vision: Some(plinth_engines::vision::PackVision::Unknown) };
         return serde_json::to_value(&state).unwrap_or(Value::Null);
     }
     serde_json::to_value(&plinth_engines::vision::multimodal_state_declared(pipeline, repository_has_projector, files_local)).unwrap_or(Value::Null)
@@ -836,9 +838,11 @@ mod tests {
         let none = multimodal_json(Some("image-text-to-text"), false, false, false);
         assert_eq!(none["projector_fetchable"], json!(false), "{none}");
         assert_eq!(multimodal_state_declared(Some("image-text-to-text"), false, false).label(), "vision_without_projector");
-        // a native pack answers from its extension and never mentions a projector
+        // a native pack on a card is not read here, so it says nothing about pictures rather than claiming them
         let pack = multimodal_json(None, false, false, true);
         assert_eq!(pack["kind"], json!("native_pack"), "{pack}");
         assert_eq!(pack["projector_fetchable"], json!(false), "{pack}");
+        assert_eq!(pack["pack_vision"], json!("unknown"), "{pack}");
+        assert_eq!(pack["understands_images"], json!(false), "{pack}");
     }
 }

@@ -593,6 +593,26 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: Option<&Path>, profi
     a
 }
 
+/// The decision of a native pack start whose person turned pictures off: the one place that rule lives, so the plan,
+/// the prepare and the launch cannot answer differently (issue #282). `None` for every other pairing — automatic and an
+/// explicit projector file are the route's own decision.
+pub(crate) fn native_off_decision(pairing: &crate::vision::Vision) -> Option<crate::vision::VisionDecision> {
+    (pairing.source == crate::vision::VisionSource::Off)
+        .then(|| crate::vision::VisionDecision::Off("you turned pictures off for this model, so the engine is started without --vision and this pack runs text only".to_string()))
+}
+
+/// The pairing of a **native pack** start. A native pack has no projector file to pair — its picture file is the pack's
+/// own companion and needs no reader program — but the person's own choice still counts, and an explicit "off" is passed
+/// on to the execution layer instead of being dropped (issue #282). A projector file chosen by hand is not what this
+/// route reads (the engine opens the pack's own picture file), and automatic has nothing to look for: both leave the
+/// route's own decision alone.
+pub(crate) fn native_pairing(choice: Option<&MmprojChoice>) -> crate::vision::Vision {
+    match choice {
+        Some(MmprojChoice::Off) => crate::vision::Vision { file: None, source: crate::vision::VisionSource::Off, warnings: Vec::new() },
+        _ => crate::vision::Vision { file: None, source: crate::vision::VisionSource::None, warnings: Vec::new() },
+    }
+}
+
 /// What this start does with the model's pictures, from the one pairing Plinth made ([`crate::vision::resolve`]). The GGUF route
 /// hands the projector to `strata-vision.exe` through the run config's `"vision"` section, and the control server keeps the bare
 /// `--vision` only for a build it can place (the family name Plinth writes) or a usable section, and only while the engine says it
@@ -600,6 +620,12 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: Option<&Path>, profi
 /// opens the pack's picture file itself.
 pub(crate) fn vision_decision(lib: &Library, build: &InstalledBuild, model: &ModelFiles, pairing: &crate::vision::Vision) -> crate::vision::VisionDecision {
     if qwen4::is_strata_native(model.first()) {
+        // The person's own "off" is a choice about this start, and it reaches the execution layer here: a native pack
+        // started with pictures off carries no `--vision` at all (issue #282). Automatic and "on" are the route's own
+        // decision, as before.
+        if let Some(off) = native_off_decision(pairing) {
+            return off;
+        }
         return native_vision_decision(lib, build, model);
     }
     crate::vision::reader_decision(
@@ -1180,7 +1206,7 @@ impl EngineAdapter for StrataAdapter {
         // is the pack's own companion and needs no reader program.
         let pairing = match route {
             Route::Gguf => crate::vision::resolve(model.first(), opts.mmproj.as_ref()),
-            Route::Native => crate::vision::Vision { file: None, source: crate::vision::VisionSource::None, warnings: Vec::new() },
+            Route::Native => native_pairing(opts.mmproj.as_ref()),
         };
         warnings.extend(pairing.warnings.iter().cloned());
         warnings.extend(other_build);
@@ -1363,7 +1389,7 @@ impl EngineAdapter for StrataAdapter {
         // only (see `control::check_vision_at_prepare`); whether a run config's section would end the start is the engine's answer
         // (`caps_shim::vision_section_fatal`), never a comparison here.
         let pairing = match qwen4::is_strata_native(plan.model.first()) {
-            true => crate::vision::Vision { file: None, source: crate::vision::VisionSource::None, warnings: Vec::new() },
+            true => native_pairing(plan.options.mmproj.as_ref()),
             false => crate::vision::resolve(plan.model.first(), plan.options.mmproj.as_ref()),
         };
         let decision = vision_decision(&self.library, &plan.build, &plan.model, &pairing);
@@ -2877,5 +2903,50 @@ mod tests {
         let e = a.prepare(&plan, &crate::adapter::NoProgress).unwrap_err().to_string();
         assert!(e.contains("was there when the plan was made") && e.contains("text only"), "{e}");
         assert!(e.contains("mmproj-F16.gguf"), "the sentence names the file: {e}");
+    }
+
+    /// Issue #282: an explicit "off" on a native pack reaches the execution layer — the start carries no `--vision` at
+    /// all — while automatic and "on" keep the route's own decision.
+    #[test]
+    fn an_explicit_off_on_a_native_pack_reaches_the_start_and_the_argument_line() {
+        let t = tempfile::tempdir().unwrap();
+        let m = native_pack_set(&t.path().join("model"));
+        let companion = m.first().parent().unwrap().join(qwen4::NATIVE_VISION.file_name());
+        std::fs::write(&companion, b"picture shard").unwrap();
+        let build = native_build("0.1.77", Backend::Cuda13);
+
+        // the person's own choice is what the pairing carries
+        assert_eq!(native_pairing(Some(&MmprojChoice::Off)).source, crate::vision::VisionSource::Off);
+        assert_eq!(native_pairing(None).source, crate::vision::VisionSource::None);
+        assert_eq!(native_pairing(Some(&MmprojChoice::File(PathBuf::from("mmproj-F16.gguf")))).source, crate::vision::VisionSource::None);
+
+        // off: the decision is off, and the start's argument line is the one without the flag
+        let off = vision_decision_for(&m, &build, &native_pairing(Some(&MmprojChoice::Off)));
+        assert!(!off.is_on() && off.projector().is_none(), "{off:?}");
+        assert!(off.sentence().contains("you turned pictures off"), "{}", off.sentence());
+        let mut artifacts = std::collections::BTreeMap::new();
+        control::check_vision_at_prepare(None, caps_shim::vision_section_fatal(&build.build), &off, &mut artifacts).expect("off is not a refusal");
+        assert!(artifacts.is_empty(), "nothing is pinned for a start without pictures: {artifacts:?}");
+        assert_eq!(
+            native_args(&m.shards[0], &qwen4::native_ple(&m), 1536, &device(0), &verified(), off.projector(), &[]),
+            native_args(&m.shards[0], &qwen4::native_ple(&m), 1536, &device(0), &verified(), None, &[]),
+            "pictures off is the argument line without --vision"
+        );
+
+        // automatic and an explicit file: the route's own decision, unchanged
+        for pairing in [native_pairing(None), native_pairing(Some(&MmprojChoice::File(PathBuf::from("mmproj-F16.gguf"))))] {
+            let on = vision_decision_for(&m, &build, &pairing);
+            assert!(on.is_on(), "{pairing:?}: {on:?}");
+            assert_eq!(on.projector(), Some(companion.as_path()));
+        }
+    }
+
+    /// [`vision_decision`] with the facts a test already holds (the library is not read here). The "off" rule is the
+    /// same one the real path uses, so the test cannot pass against a copy of it.
+    fn vision_decision_for(model: &ModelFiles, build: &InstalledBuild, pairing: &crate::vision::Vision) -> crate::vision::VisionDecision {
+        if qwen4::is_strata_native(model.first()) {
+            return native_off_decision(pairing).unwrap_or_else(|| native_vision_decision_of(&said_yes(), &|| kept_yes(), build, model));
+        }
+        crate::vision::reader_decision(pairing, None, None, false)
     }
 }

@@ -22,7 +22,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::gguf;
 use crate::types::{EngineId, MmprojChoice};
@@ -153,7 +153,7 @@ pub enum VisionRoute {
 /// The model files' vision route, from the file itself: a native `.strata`/`.basalt` pack reads pictures
 /// through the engine (its own picture companion, or the tower converted into the pack, see [`VisionRoute`]),
 /// GGUF weights need a projector beside them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VisionKind {
     /// GGUF weights: pictures need an `mmproj-*.gguf` (this folder's or the user's chosen one).
@@ -162,15 +162,47 @@ pub enum VisionKind {
     NativePack,
 }
 
+/// What a native pack's own files say about pictures — the fact the start configures the engine from, and the one the
+/// screens word. A pack is never called a vision pack because of its extension (issue #282): the tower is read from the
+/// pack's own section table (`.basalt`, `basalt::pack_meta::vision_tower`) or from the picture companion beside it
+/// (`.strata`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackVision {
+    /// The pack carries the tower: a start asks the engine for pictures.
+    Tower,
+    /// The pack's own files were read and carry no tower: a start asks for text only.
+    NoTower,
+    /// The pack's own files could not be read, so nothing is known — and nothing is assumed.
+    Unknown,
+}
+
+/// Whether a start of a native pack asks the engine for pictures: what the pack's own files say, with the user's own
+/// choice on top of it. The three answers are kept apart:
+///
+/// * the user turned pictures off — that wins over everything, and it is a choice, not a missing tower;
+/// * the user asked for pictures themselves (a projector file chosen by hand) — that is a manual attempt, and it wins
+///   over what the pack's files say, because the person asked for it;
+/// * otherwise the pack's own files decide, and a pack whose files could not be read asks for nothing.
+pub fn pack_vision_requested(tower: PackVision, choice: Option<&MmprojChoice>) -> bool {
+    match choice {
+        Some(MmprojChoice::Off) => false,
+        Some(MmprojChoice::File(_)) => true,
+        None => tower == PackVision::Tower,
+    }
+}
+
 /// What a model can do with pictures, from the facts a launch uses: whether the metadata says the model
 /// understands images, whether a projector is there for it, and whether the engine supplies vision itself.
 ///
 /// This is the one answer the model card, the library row and the prepare page show (issue #73), so the label
 /// on screen and the launch agree: `vision` is the capability, `projector_missing` is the warning case.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MultimodalState {
-    /// The model's metadata says it understands images (a GGUF header declaration, a vision architecture, or
-    /// a Hub pipeline tag), or it is a native pack the engine reads pictures through.
+    /// What a start of this model asks the engine for: pictures, or text only. For GGUF weights it is the header's own
+    /// declaration (or the pairing that found a projector); for a native pack it is [`pack_vision_requested`] — the
+    /// pack's own files with the user's choice on top. It is a request, never a proof: what the running engine says it
+    /// can read is [`crate::modality::InputModalities`], read from this run's own `/v1/models`.
     pub understands_images: bool,
     /// The user turned vision off for this model: it runs text-only on purpose, so no warning fires.
     pub turned_off: bool,
@@ -183,6 +215,11 @@ pub struct MultimodalState {
     pub kind: VisionKind,
     /// The projector file the launch would use, when there is one.
     pub projector: Option<PathBuf>,
+    /// What a native pack's own files say about the tower (`None` for a model that is not a native pack). The three
+    /// answers are kept apart on purpose: a pack with no tower, a pack whose files could not be read, and a pack the
+    /// user turned pictures off for are three different sentences on screen (issue #282).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_vision: Option<PackVision>,
 }
 
 impl MultimodalState {
@@ -204,6 +241,9 @@ impl MultimodalState {
     /// ([`MultimodalState::projector_can_be_fetched`]), `vision_without_projector` when the repository has none
     /// at all. The screen words the two differently (js/visionstate.js mirrors this), so it never claims a file
     /// is missing that the repository publishes.
+    ///
+    /// A native pack whose own files could not be read says `native_pack_unknown`: that is not "text only", it is
+    /// nothing known, and the screens word it as such instead of calling a pack blind that nobody has read (issue #282).
     pub fn label(&self) -> &'static str {
         if self.projector_missing() {
             if self.projector_fetchable {
@@ -213,6 +253,8 @@ impl MultimodalState {
             }
         } else if self.understands_images {
             "text_vision"
+        } else if self.pack_vision == Some(PackVision::Unknown) {
+            "native_pack_unknown"
         } else {
             "text"
         }
@@ -232,13 +274,58 @@ pub fn is_vision_architecture(architecture: &str) -> bool {
     VISION_ARCHITECTURES.iter().any(|a| a.eq_ignore_ascii_case(architecture))
 }
 
+/// What a native pack's own files say about its vision tower: the `.basalt` section table Basalt reads
+/// ([`crate::basalt::pack_meta::vision_tower`]), or the picture companion beside a `.strata` pack. A file whose
+/// extension says `.strata`/`.basalt` and nothing else answers [`PackVision::Unknown`] — the extension says which
+/// reader to use, never that the pack can see.
+pub fn pack_vision_of(pack: &Path) -> PackVision {
+    let name = pack.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if name.ends_with(".basalt") {
+        return match crate::basalt::pack_meta::vision_tower(pack) {
+            crate::basalt::pack_meta::VisionTower::Tower { .. } => PackVision::Tower,
+            crate::basalt::pack_meta::VisionTower::NoTower => PackVision::NoTower,
+            crate::basalt::pack_meta::VisionTower::Unknown => PackVision::Unknown,
+        };
+    }
+    if !name.ends_with(".strata") {
+        return PackVision::Unknown;
+    }
+    // A file that is not there is not a pack whose pictures were looked for: nothing is known about it.
+    if !pack.is_file() {
+        return PackVision::Unknown;
+    }
+    // A Strata pack reads pictures from a companion pack beside it (`Qwen4-35B-A3B-Vision.strata`, or any pack of the
+    // package whose role is the picture file). A folder that cannot be read says nothing.
+    let Some(dir) = pack.parent() else { return PackVision::Unknown };
+    let Ok(entries) = std::fs::read_dir(dir) else { return PackVision::Unknown };
+    let companion = entries.flatten().any(|e| {
+        let p = e.path();
+        p.is_file() && p != pack && plinth_core::native::is_pack(&p.to_string_lossy()) && plinth_core::native::pack_role(&p.to_string_lossy()) == plinth_core::native::PackRole::Vision
+    });
+    if companion { PackVision::Tower } else { PackVision::NoTower }
+}
+
 /// The multimodal state of the model file at `model_first`, for a launch with the user's choice (`None` =
 /// automatic, the sibling projector). The same pairing [`resolve`] makes for the launch, plus the capability
-/// the header and the file name declare; a native pack answers from its extension, never from a projector.
+/// the header and the file name declare.
+///
+/// A native pack is never answered from its extension (issue #282): its own files are read — the `.basalt` section
+/// table, or the picture companion beside a `.strata` pack — and the user's own choice is applied on top
+/// ([`pack_vision_requested`]), so "the pack has no tower", "the pack could not be read" and "the user turned
+/// pictures off" stay three different answers.
 pub fn multimodal_state(model_first: &Path, choice: Option<&MmprojChoice>) -> MultimodalState {
     let name = model_first.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
     if name.ends_with(".strata") || name.ends_with(".basalt") {
-        return MultimodalState { understands_images: true, turned_off: false, projector_present: false, projector_fetchable: false, kind: VisionKind::NativePack, projector: None };
+        let tower = pack_vision_of(model_first);
+        return MultimodalState {
+            understands_images: pack_vision_requested(tower, choice),
+            turned_off: matches!(choice, Some(MmprojChoice::Off)),
+            projector_present: false,
+            projector_fetchable: false,
+            kind: VisionKind::NativePack,
+            projector: None,
+            pack_vision: Some(tower),
+        };
     }
     let declared = gguf::read_facts(model_first).map(|f| {
         f.declares_vision || f.architecture.as_deref().is_some_and(is_vision_architecture)
@@ -251,6 +338,7 @@ pub fn multimodal_state(model_first: &Path, choice: Option<&MmprojChoice>) -> Mu
         projector_fetchable: false,
         kind: VisionKind::Projector,
         projector: pairing.file,
+        pack_vision: None,
     }
 }
 
@@ -268,6 +356,7 @@ pub fn multimodal_state_declared(pipeline_tag: Option<&str>, repository_has_proj
         projector_fetchable: repository_has_projector,
         kind: VisionKind::Projector,
         projector: None,
+        pack_vision: None,
     }
 }
 
@@ -424,20 +513,101 @@ mod tests {
         assert!(is_vision_architecture("Qwen3VL") && !is_vision_architecture("llama"));
     }
 
-    /// A native pack gets vision from the engine itself: it understands images, and a missing `mmproj` is
-    /// never a warning for it (issue #73).
+    /// A native pack is never a vision pack because of its extension (issue #282): a `.basalt` pack answers from its
+    /// own section table, a `.strata` pack from the picture companion beside it, and a pack nobody can read says so.
     #[test]
-    fn a_native_pack_never_warns_about_a_missing_projector() {
+    fn a_native_pack_answers_from_its_own_files_never_from_its_extension() {
         let d = tempfile::tempdir().unwrap();
-        for name in ["Qwen4-35B-A3B-Vision.strata", "qwen4.basalt"] {
-            let p = d.path().join(name);
-            std::fs::write(&p, b"pack").unwrap();
-            let state = multimodal_state(&p, None);
-            assert!(state.understands_images, "{name}: {state:?}");
-            assert_eq!(state.kind, VisionKind::NativePack);
-            assert!(!state.projector_missing(), "{name}: {state:?}");
-            assert_eq!(state.label(), "text_vision");
+        // a `.strata` pack with no picture companion beside it: text only, and it never warns about a projector
+        let plain = d.path().join("Qwen4-35B-A3B-Compact-abliterated.strata");
+        std::fs::write(&plain, b"pack").unwrap();
+        let state = multimodal_state(&plain, None);
+        assert!(!state.understands_images, "{state:?}");
+        assert_eq!(state.pack_vision, Some(PackVision::NoTower));
+        assert_eq!(state.kind, VisionKind::NativePack);
+        assert!(!state.projector_missing(), "{state:?}");
+        assert_eq!(state.label(), "text");
+
+        // the picture companion beside it is the fact: the engine reads it itself, so no projector is ever missing
+        std::fs::write(d.path().join(plinth_core::native::VISION_PACK), b"pictures").unwrap();
+        let state = multimodal_state(&plain, None);
+        assert!(state.understands_images && state.pack_vision == Some(PackVision::Tower), "{state:?}");
+        assert!(!state.projector_missing(), "{state:?}");
+        assert_eq!(state.label(), "text_vision");
+
+        // the user's own choice is applied on top: off wins, and it is a choice rather than a missing tower
+        let off = multimodal_state(&plain, Some(&MmprojChoice::Off));
+        assert!(!off.understands_images && off.turned_off && off.pack_vision == Some(PackVision::Tower), "{off:?}");
+        // a projector chosen by hand is a manual attempt: it asks for pictures whatever the pack says
+        let asked = multimodal_state(&plain, Some(&MmprojChoice::File(d.path().join("mmproj-F16.gguf"))));
+        assert!(asked.understands_images && !asked.turned_off, "{asked:?}");
+
+        // a file that is not there at all: nothing is known, and nothing is assumed
+        let gone = multimodal_state(&d.path().join("not-here.strata"), None);
+        assert_eq!(gone.pack_vision, Some(PackVision::Unknown));
+        assert!(!gone.understands_images && !gone.turned_off, "{gone:?}");
+        assert_eq!(gone.label(), "native_pack_unknown", "unknown is never called text only");
+    }
+
+    /// A `.basalt` pack answers from its own section table (issue #282): the tower, no tower, and a file that is not
+    /// a readable pack are three different answers.
+    #[test]
+    fn a_basalt_pack_answers_from_its_own_section_table() {
+        let d = tempfile::tempdir().unwrap();
+        let pack = d.path().join("Qwen4-35B-A3B-abliterated-NVFP4.basalt");
+        write_basalt(&pack, &[("experts", vec![1u8; 8]), (crate::basalt::pack_meta::VISION_SECTION, vec![2u8; 64])]);
+        let state = multimodal_state(&pack, None);
+        assert!(state.understands_images && state.pack_vision == Some(PackVision::Tower), "{state:?}");
+        assert_eq!(state.kind, VisionKind::NativePack);
+
+        let text = d.path().join("text.basalt");
+        write_basalt(&text, &[("experts", vec![1u8; 8])]);
+        let state = multimodal_state(&text, None);
+        assert!(!state.understands_images && state.pack_vision == Some(PackVision::NoTower), "{state:?}");
+        assert_eq!(state.label(), "text");
+
+        // the extension alone says nothing: a file that is not a readable v2 pack is unknown, never "on"
+        let junk = d.path().join("junk.basalt");
+        std::fs::write(&junk, b"not a pack at all").unwrap();
+        let state = multimodal_state(&junk, None);
+        assert!(!state.understands_images && state.pack_vision == Some(PackVision::Unknown), "{state:?}");
+        assert_eq!(state.label(), "native_pack_unknown");
+        // ... unless the person asks for pictures themselves: that manual attempt is honoured, and it is the engine's
+        // own answer afterwards that says whether the pack can really see
+        let asked = multimodal_state(&junk, Some(&MmprojChoice::File(d.path().join("mmproj-F16.gguf"))));
+        assert!(asked.understands_images && asked.pack_vision == Some(PackVision::Unknown), "{asked:?}");
+    }
+
+    /// A version 2 `BASALTMF` container with the sections given, the way `tools/model_file.py` lays one out.
+    fn write_basalt(path: &Path, sections: &[(&str, Vec<u8>)]) {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(&[0u8; 64 * 1024]).unwrap();
+        let mut entries = Vec::new();
+        for (name, data) in sections {
+            let off = f.stream_position().unwrap();
+            let aligned = off.div_ceil(2 << 20) * (2 << 20);
+            f.write_all(&vec![0u8; (aligned - off) as usize]).unwrap();
+            f.write_all(data).unwrap();
+            entries.push((name.to_string(), aligned, data.len() as u64));
         }
+        let end = f.stream_position().unwrap();
+        let mut head = Vec::new();
+        head.extend_from_slice(b"BASALTMF");
+        head.extend_from_slice(&2u32.to_le_bytes());
+        head.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        head.extend_from_slice(&end.to_le_bytes());
+        head.extend_from_slice(&[0u8; 40]);
+        for (name, off, size) in &entries {
+            let mut n = [0u8; 64];
+            n[..name.len()].copy_from_slice(name.as_bytes());
+            head.extend_from_slice(&n);
+            head.extend_from_slice(&off.to_le_bytes());
+            head.extend_from_slice(&size.to_le_bytes());
+            head.extend_from_slice(&[0u8; 48]);
+        }
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&head).unwrap();
     }
 
     /// What a repository declares: an image-to-text pipeline, or a projector shipped in the repository.

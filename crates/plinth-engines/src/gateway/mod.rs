@@ -2378,10 +2378,12 @@ async fn instances_models_listing(st: &Arc<GwState>, reg: &InstanceRegistry, map
     for e in map.entries() {
         let inst = listed.iter().find(|i| i.definition.alias.eq_ignore_ascii_case(&e.alias));
         let loaded = inst.is_some_and(|i| i.view.is_published());
-        // Probed once per instance, not once per id: the probe is display only (section 4.2).
-        let engine_model = match inst.and_then(|i| i.view.port) {
-            Some(port) if loaded => probe_engine_model(st, port).await,
-            _ => None,
+        // Probed once per instance, not once per id: the probe is display only (section 4.2). The row it reads is the
+        // one whose `id` is one of **this** entry's ids — never the first row of the engine's list, which may belong
+        // to something else entirely (issue #282).
+        let (engine_model, engine_architecture) = match inst.and_then(|i| i.view.port) {
+            Some(port) if loaded => probe_engine_facts(st, port, &e.ids()).await,
+            _ => (None, None),
         };
         for (n, id) in e.ids().iter().enumerate() {
             // A duplicated id routes nowhere and is therefore not listed (sections 4.1, 4.2).
@@ -2400,6 +2402,11 @@ async fn instances_models_listing(st: &Arc<GwState>, reg: &InstanceRegistry, map
             }
             if loaded {
                 o.insert("engine_model".into(), json!(engine_model.clone().unwrap_or_else(|| "unknown".to_string())));
+                // the engine's own `architecture` object, passed on as it was answered: what it says it can read is
+                // the engine's fact, not Plinth's, and an engine that says nothing adds nothing (issue #282)
+                if let Some(a) = &engine_architecture {
+                    o.insert("architecture".into(), a.clone());
+                }
             }
             data.push(row);
         }
@@ -2427,14 +2434,48 @@ async fn instance_models_for(map: &RoutingMap, reg: &InstanceRegistry, alias: &s
 /// Probes one running instance's self-reported model id for display (section 4.2). Any failure
 /// — unreachable, non-JSON, no `data[0].id` — is `None`, which the listing renders `unknown`.
 /// The probed id never enters the map and never routes.
-async fn probe_engine_model(st: &Arc<GwState>, port: u16) -> Option<String> {
+/// What the running engine answers about **this target**, display only (section 4.2): the id it names, and the
+/// `architecture` object of its own model row — the place its `input_modalities` lives (issue #282).
+///
+/// The row is found by identity, the way the routing map matches an id (trimmed, case-insensitive): the row whose
+/// `id` is one of `ids`. The first row of the list is never taken as the target's, so a list that holds no row for
+/// this target, or two rows that both claim its name, answers nothing — and an annotation that is not known is
+/// omitted, never guessed. A probe that fails or times out answers nothing too.
+async fn probe_engine_facts(st: &Arc<GwState>, port: u16, ids: &[&str]) -> (Option<String>, Option<Value>) {
     let url = format!("http://127.0.0.1:{port}/v1/models");
-    let r = st.http.get(&url).timeout(Duration::from_secs(2)).send().await.ok()?;
+    let Ok(r) = st.http.get(&url).timeout(Duration::from_secs(2)).send().await else { return (None, None) };
     if !r.status().is_success() {
+        return (None, None);
+    }
+    let Ok(v) = r.json::<Value>().await else { return (None, None) };
+    let Some(data) = v.get("data").and_then(Value::as_array) else { return (None, None) };
+    let Some(row) = target_row(data, ids) else { return (None, None) };
+    (row.get("id").and_then(Value::as_str).map(str::to_string), row.get("architecture").cloned())
+}
+
+/// The row of an engine's `/v1/models` list that belongs to the target whose ids are `ids`, matched the way the
+/// routing map matches an id (trimmed, case-insensitive).
+///
+/// `None` when no row carries one of the ids, and `None` when two rows both claim them: neither is an answer about
+/// this target, and the first row of the list is never taken as its own. A row without an `id` is nobody's.
+fn target_row<'a>(data: &'a [Value], ids: &[&str]) -> Option<&'a Value> {
+    let wanted: Vec<String> = ids.iter().map(|id| id.trim().to_ascii_lowercase()).filter(|id| !id.is_empty()).collect();
+    if wanted.is_empty() {
         return None;
     }
-    let v: Value = r.json().await.ok()?;
-    v.get("data")?.as_array()?.first()?.get("id")?.as_str().map(str::to_string)
+    let mut found: Option<&'a Value> = None;
+    for row in data {
+        let Some(id) = row.get("id").and_then(Value::as_str) else { continue };
+        if !wanted.iter().any(|w| w == &id.trim().to_ascii_lowercase()) {
+            continue;
+        }
+        if found.is_some() {
+            // two rows claim this target's name: which one is its own answer is not something this reader can say
+            return None;
+        }
+        found = Some(row);
+    }
+    found
 }
 
 /// Forwards to one instance (section 4.3: one shared HTTP client, streaming pass-through, the
@@ -3533,5 +3574,56 @@ async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &
                 None => not_found(&mut g),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(id: &str, modalities: Value) -> Value {
+        json!({ "id": id, "object": "model", "architecture": { "input_modalities": modalities } })
+    }
+
+    /// Issue #282: the listing's annotations come from **this** target's own row, found by identity — never from the
+    /// first row of the engine's list, and never from a list that does not name the target or names it twice.
+    #[test]
+    fn the_listing_reads_the_targets_own_row_and_never_the_first_one() {
+        let second = vec![row("other", json!(["text", "image"])), row("ours", json!(["text"]))];
+        assert_eq!(target_row(&second, &["ours"]), Some(&second[1]), "the target is the second row");
+        let reversed = vec![row("ours", json!(["text"])), row("other", json!(["text", "image"]))];
+        assert_eq!(target_row(&reversed, &["ours"]), Some(&reversed[0]), "the same list the other way round");
+        // no row is ours: the first row is not taken as ours
+        let none = vec![row("other", json!(["text", "image"])), row("another", json!(["text", "image"]))];
+        assert_eq!(target_row(&none, &["ours"]), None);
+        // one row only, and it is not ours
+        let single = vec![row("engine-name", json!(["text", "image"]))];
+        assert_eq!(target_row(&single, &["ours"]), None);
+        // two rows claim the target's name: ambiguous, so nothing is claimed
+        let ambiguous = vec![row("ours", json!(["text", "image"])), row("OURS", json!(["text"]))];
+        assert_eq!(target_row(&ambiguous, &["ours"]), None);
+        // matched the way the routing map matches: trimmed and case-insensitive
+        let spaced = vec![row("  OURS ", json!(["text", "image"]))];
+        assert_eq!(target_row(&spaced, &["ours"]), Some(&spaced[0]));
+        // either of the target's ids names its row
+        let two = vec![row("alias", json!(["text"])), row("model-alias", json!(["text", "image"]))];
+        assert_eq!(target_row(&two, &["alias", "model-alias"]), None, "two rows claiming two of its ids is ambiguous");
+        assert_eq!(target_row(&two, &["model-alias"]), Some(&two[1]));
+        // a row without an id, and an empty id list, are nobody's
+        let noid = vec![json!({ "object": "model" }), row("ours", json!(["text"]))];
+        assert_eq!(target_row(&noid, &["ours"]), Some(&noid[1]));
+        assert_eq!(target_row(&noid, &[]), None);
+    }
+
+    /// And what the listing passes on is that row's own `architecture` object, unchanged; a row that has none adds none.
+    #[test]
+    fn the_architecture_passed_on_is_the_targets_own_and_nothing_else() {
+        let data = vec![row("other", json!(["text", "image"])), json!({ "id": "ours", "object": "model" })];
+        let r = target_row(&data, &["ours"]).expect("the target's own row");
+        assert_eq!(r.get("architecture"), None, "an engine that states nothing adds nothing");
+        let stated = vec![row("ours", json!(["text", "image"]))];
+        let r = target_row(&stated, &["ours"]).expect("the target's own row");
+        assert_eq!(r["architecture"]["input_modalities"], json!(["text", "image"]));
     }
 }
