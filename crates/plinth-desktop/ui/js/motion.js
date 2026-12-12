@@ -91,11 +91,11 @@ export function flip(root, selector, keyAttr, mutate) {
 // Only the scrollport participates. The live rail remains clickable, and no copies of inputs,
 // ids or dialogs are inserted into the DOM. Older WebViews use the same atomic commit and slide.
 let transition;
-export function swapView(first, commit) {
+export function swapView(first, commit, wholeWindow = false) {
   transition?.skipTransition();
   if (first || reduceMotion() || !document.startViewTransition || document.hidden) return commit();
   const root = document.documentElement;
-  root.classList.add('panel-transition');
+  root.classList.toggle('panel-transition', !wholeWindow);
   let next;
   try { next = document.startViewTransition(commit); }
   catch { root.classList.remove('panel-transition'); return commit(); }
@@ -111,10 +111,12 @@ export function swapView(first, commit) {
 }
 
 let viewAnim;
-export function slideView(el, dir, tab = false) {
+export function viewPosition() {
   const prior = viewAnim?.effect?.target;
   const moving = prior && viewAnim.playState === 'running';
-  const start = moving ? getComputedStyle(prior).transform : 'none';
+  return moving ? getComputedStyle(prior).transform : 'none';
+}
+export function slideView(el, dir, tab, start) {
   viewAnim?.cancel();
   viewAnim = null;
   if (!el?.animate || (!dir && !tab) || reduceMotion()) return;
@@ -122,7 +124,7 @@ export function slideView(el, dir, tab = false) {
   const y = tab ? px('--motion-shift-sm') : 0;
   const offset = tab ? `translate3d(0, ${y}px, 0)` : `translate3d(${x}px, 0, 0)`;
   viewAnim = el.animate([
-    { transform: start !== 'none' ? start : offset },
+    { transform: start && start !== 'none' ? start : offset },
     { transform: 'none' },
   ], { duration: ms(tab ? '--motion-short' : '--motion-base'), easing: curve('--motion-ease-standard') });
 }

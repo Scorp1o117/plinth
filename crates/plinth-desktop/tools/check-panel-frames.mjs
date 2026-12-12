@@ -42,7 +42,7 @@ try {
     window.events = {};
     window.__TAURI__ = {
       core: { async invoke(cmd, args) {
-        if (cmd === 'settings_get') await new Promise(r => setTimeout(r, 200));
+        if (cmd === 'settings_get') await new Promise(r => { window.finishBoot = r; });
         if (cmd === 'settings_set') return Object.assign(settings, args.req.patch);
         if (cmd === 'feedback_info') return new Promise(resolve => { window.release = () => resolve({ links: {} }); });
         if (cmd in answers) return answers[cmd];
@@ -55,6 +55,8 @@ try {
   await page.waitForSelector('#main[aria-busy=true]');
   assert.equal(await page.locator('#main').evaluate(el => getComputedStyle(el, '::before').content), '"Plinth"');
   await page.screenshot({ path: resolve(out, 'startup.png') });
+  await page.waitForFunction(() => !!window.finishBoot);
+  await page.evaluate(() => finishBoot());
   await page.waitForSelector('#help-q');
   await page.evaluate(async () => {
     await document.fonts.ready;
@@ -73,8 +75,8 @@ try {
     sample();
   });
   const cdp = await page.context().newCDPSession(page);
-  const pixels = [];
-  cdp.on('Page.screencastFrame', ({ sessionId, data }) => {
+  const pixels = [], timestamps = [];
+  cdp.on('Page.screencastFrame', ({ sessionId, data, metadata }) => {
     cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
     const buf = Buffer.from(data, 'base64');
     const { width, height, data: rgba } = PNG.sync.read(buf);
@@ -86,6 +88,7 @@ try {
       }
     }
     pixels.push(ink);
+    timestamps.push(metadata.timestamp);
     writeFileSync(resolve(out, String(pixels.length).padStart(4, '0') + '.png'), buf);
   });
   await cdp.send('Page.startScreencast', { format: 'png', maxWidth: 640, maxHeight: 400, everyNthFrame: 1 });
@@ -135,6 +138,14 @@ try {
   await page.locator('input[name=theme][value=light]').evaluate(el => el.click());
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
   await page.waitForTimeout(300);
+  await page.evaluate(() => {
+    const theme = document.querySelector('#btn-theme');
+    theme.click();
+    theme.click();
+    theme.click();
+  });
+  await page.waitForTimeout(350);
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'light');
   const toggle = page.locator('input[data-s=notifications]');
   await toggle.focus();
   await page.keyboard.press('Space');
@@ -179,12 +190,19 @@ try {
   assert(await page.evaluate(async () => {
     const input = document.querySelector('#chat-in');
     input.focus();
+    input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    input.value = 'draft';
+    (await import('/js/store.js')).notify('refresh');
     for (const delta of 'streaming') {
       events['chat://delta']({ id: 'mock', delta });
       events['update://progress']({ pct: .4 });
       await new Promise(requestAnimationFrame);
     }
-    return input === document.activeElement && document.querySelector('#chat-list').innerText.includes('streaming');
+    events['chat://delta']({ id: 'mock', done: true });
+    const kept = input === document.activeElement && document.querySelector('#chat-list').innerText.includes('streaming');
+    input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+    await new Promise(requestAnimationFrame);
+    return kept && document.activeElement.value === 'draft';
   }));
   await page.evaluate(async () => {
     for (const path of ['settings', 'help', 'engines', 'monitor', 'help']) {
@@ -212,7 +230,7 @@ try {
   const report = { browser: browser.version(), frames: pixels.length, minInk: Math.min(...pixels),
     samples: samples.length, blank, shifts, errors };
   console.log(JSON.stringify({ ...report, shifts: shifts.filter(e => !e.input) }));
-  writeFileSync(resolve(out, 'frames.json'), JSON.stringify({ report, pixels, samples }, null, 2));
+  writeFileSync(resolve(out, 'frames.json'), JSON.stringify({ report, pixels, timestamps, samples }, null, 2));
   assert.deepEqual(errors, []);
   assert.deepEqual(blank, []);
   assert(pixels.length > 30 && report.minInk > 100);

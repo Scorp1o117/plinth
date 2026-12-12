@@ -1,6 +1,6 @@
 // Shell: routing, top bar, global actions. Screens live in js/screens/*.js.
 import { $, $$, esc, ico, toast, later, openDlg, closeDlg, copyButton, go, bad, autoPlainBadges, applyVars, fmtTps } from './util.js';
-import { followControl, swapView, slideView, glideRail, reduceMotion, syncSegs } from './motion.js';
+import { followControl, swapView, viewPosition, slideView, glideRail, syncSegs } from './motion.js';
 import { S, init, refresh, subscribe, running } from './store.js';
 import { inTauri, api } from './api.js';
 import { TERMS } from './glossary.js';
@@ -23,7 +23,7 @@ import * as hub from './hub.js';
 import { renderRail, RAIL } from './rail.js';
 import { TITLES, parse, hashOf } from './routes.js';
 import { t, th, ta, lz, raw, loadCatalogs, resolve, applyStatic, msgText } from './i18n.js';
-import { watchInput } from './compose.js';
+import { composing, watchInput } from './compose.js';
 import { notesHtml, notesView, releaseUrl } from './updatenotes.js';
 import { badgeView } from './updatebadge.js';
 import { downloadEntryView } from './downloadbadge.js';
@@ -47,10 +47,15 @@ function paintTheme(mode) {
   $$('input[name=theme]').forEach((r) => { r.checked = r.value === mode; });
 }
 export function setTheme(mode, silent = true) {
-  paintTheme(mode);
   if (S.settings) S.settings.theme = mode;
   api.setSettings({ theme: mode });
-  if (!silent) toast(t('app.appearance', { TH_NAME: TH_NAME[mode] }), TH_ICON[mode]);
+  if (silent) return paintTheme(mode);
+  return swapView(false, () => {
+    if (S.settings?.theme !== mode) return;
+    paintTheme(mode);
+    syncSegs($('#main'));
+    toast(t('app.appearance', { TH_NAME: TH_NAME[mode] }), TH_ICON[mode]);
+  }, true);
 }
 
 /* ---------- router ---------- */
@@ -92,6 +97,7 @@ async function route(first) {
   if (!valid()) return;
   await swapView(first, () => {
     if (!valid()) return;
+    const start = viewPosition();
     if (name === 'params' || name === 'tuning') {
       const other = name === 'params' ? 'tuning' : 'params';
       $(`[data-view="${other}"]`).replaceChildren();
@@ -104,7 +110,7 @@ async function route(first) {
     // Synchronous panels measure live layout (notably the chat scroll position).
     if (!staged) SCREENS[name].render();
     syncSegs(target);
-    slideView(target, from < 0 || to < 0 ? 0 : Math.sign(to - from), !first && sameView);
+    slideView(target, from < 0 || to < 0 ? 0 : Math.sign(to - from), !first && sameView, start);
   });
   if (!valid()) return;
   onboarding.routed();
@@ -243,9 +249,7 @@ function syncUpdatePanel() {
 export const ACTIONS = {
   theme() {
     const next = THEMES[(THEMES.indexOf(S.settings?.theme || 'system') + 1) % 3];
-    // The whole window changes colour at once: cross-fade the two schemes rather than cutting between them.
-    if (document.startViewTransition && !reduceMotion()) document.startViewTransition(() => setTheme(next, false));
-    else setTheme(next, false);
+    setTheme(next, false);
   },
   async 'refresh-all'(el) {
     const i = el.querySelector('svg'); i.classList.add('spin');
@@ -372,6 +376,16 @@ async function boot() {
   applyStatic();
   renderRail();
   setTheme(S.settings.theme || 'system');
+  // A final chat delta or an instance notification can rebuild the composer. Keep native
+  // composition intact and apply the latest state after watchInput has committed the text.
+  let deferredComposer = null;
+  document.addEventListener('compositionend', (e) => {
+    if (e.target !== deferredComposer) return;
+    deferredComposer = null;
+    queueMicrotask(() => {
+      if (current === 'chat' && e.target.isConnected) chat.render();
+    });
+  }, true);
   subscribe((what) => {
     // Live samples come once a second: touch only the text that changed, never rebuild a screen.
     if (what === 'sample' || what === 'mstate' || what === 'mrequest') {
@@ -388,6 +402,10 @@ async function boot() {
     // The glossary has no live data. Background jobs must not replace its search field or FAQ.
     // Chat renders on instance/settings changes and patches its own deltas.
     if (current === 'chat' && !['chat', 'instance', 'refresh'].includes(what)) return;
+    if (current === 'chat' && document.activeElement?.id === 'chat-in' && composing(null, document.activeElement) && (what !== 'chat' || !S.chat.busy)) {
+      deferredComposer = document.activeElement;
+      return;
+    }
     SCREENS[current]?.update?.(what);
   });
   // The pill is drawn from the instance and the gateway alone, which are in by now. The library is still being read in the

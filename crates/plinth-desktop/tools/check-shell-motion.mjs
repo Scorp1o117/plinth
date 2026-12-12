@@ -53,6 +53,8 @@ try {
   await go('#/settings');
   const forward = (await anims()).find((a) => a.cls === 'view');
   check('forward rail travel enters the next view from the right', !!forward && /translate3d\(14px, 0, 0\)/.test(forward.keyframes?.[0]?.transform || ''), JSON.stringify(forward));
+  // Measure direction from rest. A reversal during the slowed first slide inherits its current offset.
+  await page.waitForFunction(() => !document.querySelector('[data-view=settings]').getAnimations().length);
   await installAnimRecorder();
   await go('#/workspace');
   const backward = (await anims()).find((a) => a.cls === 'view');
