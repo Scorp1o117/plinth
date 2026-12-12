@@ -3,18 +3,20 @@
 // models, and every fact on screen is drawn from that state, not from text baked into the screenshot.
 //   node tools/shoot-devin-019.mjs        build first: cargo build -p plinth-desktop --features "custom-protocol mock-backend"
 // Output: docs/evidence/ui-devin-019/ (1600x900 and 860x900, zh-CN, light theme).
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { launch } from './drive.mjs';
 import { AUDIT, FIT } from './layout-audit.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const out = path.join(here, '..', '..', '..', 'docs', 'evidence', 'ui-devin-019');
+const out = process.env.PLINTH_SHOTS || path.join(here, '..', '..', '..', 'docs', 'evidence', 'ui-devin-019');
 mkdirSync(out, { recursive: true });
 
 const SIZES = [[1600, 900], [860, 900]];
-const app = await launch({ port: 9312 });
+const data = mkdtempSync(path.join(out, '.capture-'));
+writeFileSync(path.join(data, 'settings.json'), JSON.stringify({ gateway_port: 19313, library_root: data, library_roots: [data] }));
+const app = await launch({ port: 19312, data });
 const { page } = app;
 
 /** The library, the running server and the transfer the shots show. Files, sizes and states are a plausible machine. */
@@ -42,7 +44,7 @@ const FIXTURE = {
       ],
     },
   ],
-  instance: { state: 'running', repo: 'local/Qwen4-35B-A3B', name: 'Qwen4-35B-A3B', file: 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf', engine: 'polystrata', port: 17870 },
+  instance: { state: 'running', repo: 'local/Qwen4-35B-A3B', name: 'Qwen4-35B-A3B', file: 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf', engine: 'polystrata', port: 19313 },
   // What the hub card of each row would carry: the shared run-options page reads the file's verdict and the engine list.
   cards: {
     'local/Qwen4-35B-A3B': { name: 'Qwen4-35B-A3B', author: 'local', engines: ['polystrata'], engine_order: [{ engine: 'polystrata' }], files: [{ name: 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf', quant: 'UD Q4_K_XL', size_gb: 23.9, verdict: { ctx: 32768, gpu_layers: 99, cpu_moe: false, level: 'smooth', level_label: 'verified', vram_gb: 24.5 } }] },
@@ -75,6 +77,7 @@ const ended = (over) => ({
   error: over.error || null, finished: over.finished || false, cancelled: over.cancelled || false, started: Date.now() - 3e6,
 });
 const RECORDS = [
+  ...(process.env.PLINTH_SHOTS ? [ended({ task_id: 'r-verify', repo: 'demo/Example', file: 'Example-Q4_K_M.gguf', name: 'Example', dlState: 'error', phase: 'verifying', done: 2e9, total: 2e9, error: { code: 'download_size_mismatch', params: { expected: 2000000001, actual: 2000000000 }, step: 'download' } })] : []),
   ended({ task_id: 'r-failed', repo: 'Qwen/Qwen3.5-32B-Instruct-GGUF', file: 'Qwen3.5-32B-Instruct-Q4_K_M.gguf', name: 'Qwen3.5-32B Instruct', dlState: 'error', phase: 'downloading', done: 12.1e9, total: 17.2e9, endpoint: 'https://huggingface.co/Qwen/Qwen3.5-32B-Instruct-GGUF', error: { code: 'all_endpoints_failed', params: { last: 'modelscope.cn: TLS connection reset' }, step: 'download' } }),
   ended({ task_id: 'r-start', repo: 'Qwen/Qwen3.8-VL-12B-Instruct-GGUF', file: 'Qwen3.8-VL-12B-Q5_K_M.gguf', name: 'Qwen3.8-VL-12B Instruct', done: 9.8e9, total: 9.8e9, error: { code: 'gateway_port_taken', params: { port: 17871 }, step: 'launch' } }),
   ended({ task_id: 'r-cancel', mode: 'download_only', repo: 'Qwen/Qwen3.5-7B-Chat-GGUF', file: 'Qwen3.5-7B-Chat-Q4_K_M.gguf', name: 'Qwen3.5-7B Chat', done: 1.95e9, total: 4.4e9, phase: 'downloading', cancelled: true }),
@@ -122,10 +125,19 @@ const audit = async (label) => {
 
 try {
   await page.waitForTimeout(2200);
+  page.setDefaultTimeout(4000);
   await page.click('#onb [data-action="onb-skip"]', { timeout: 8000 }).catch(() => {});
   await page.waitForTimeout(400);
   await page.evaluate(async () => { const m = await import('/js/main.js'); await m.changeLanguage('zh-CN'); });
   await page.waitForTimeout(400);
+  if (process.env.PLINTH_SHOTS) {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    if (!await page.evaluate(() => window.__plinth?.S.gateway?.listening && window.__plinth.S.gateway.mock)) throw new Error('Expected the isolated demo gateway');
+    if (process.argv.includes('--dark')) await page.evaluate(async () => {
+      await (await import('/js/main.js')).changeLanguage('en');
+      document.documentElement.dataset.theme = 'dark';
+    });
+  }
 
   let problems = 0;
   for (const [w, h] of SIZES) {
@@ -133,12 +145,84 @@ try {
     await page.waitForTimeout(500);
     const tag = `${w}x${h}`;
 
+    if (process.env.PLINTH_SHOTS) {
+      for (const state of ['empty', 'selected', 'transfer', 'running', 'error']) {
+        await page.evaluate(async ({ state, data, run }) => {
+          const { S, notify } = await import('/js/store.js');
+          const i = data.instance;
+          // The demo backend has no /running API. Supply the matching synthetic run with the instance.
+          const { H } = await import('/js/hub.js');
+          H.running = state === 'running' ? { engine: i.engine, options: { context: 32768 } } : null;
+          S.library = state === 'empty' ? [] : data.library;
+          for (const l of S.library) S.cards.set(l.repo, data.cards[l.repo]);
+          S.current = state === 'empty' ? null : { repo: i.repo, file: i.file, engine: i.engine };
+          S.run = state === 'transfer' ? run : null;
+          if (S.run) S.current = { ...run.plan };
+          S.instance = ['running', 'error'].includes(state) ? { ...i, state, vram_mb: 12000, ram_mb: 1400, pid: 1234 } : { state: 'stopped' };
+          location.hash = '#/workspace';
+          notify('refresh');
+          document.getElementById('main').scrollTop = 0;
+        }, { state, data: FIXTURE, run: ACTIVE_RUN });
+        await page.waitForTimeout(500);
+        problems += await audit(state + tag);
+        await page.screenshot({ path: path.join(out, state + '-' + tag + '.png') });
+        if (state === 'running') {
+          await page.click('#ws-stop');
+          await page.waitForSelector('#dlg-confirm[open]');
+          await page.click('#dc-cancel');
+          await page.waitForSelector('#dlg-confirm[open]', { state: 'hidden' });
+        }
+        if (state === 'selected') {
+          await page.click('#ws-params');
+          await page.waitForFunction(() => location.hash === '#/prepare/config');
+          await page.waitForSelector('[data-view=tuning]:not([hidden]) #h-tuning, [data-view=params]:not([hidden]) #h-params');
+          await page.evaluate(() => { location.hash = '#/workspace'; });
+          await page.waitForSelector('[data-view=workspace]:not([hidden]) #ws-params');
+          console.log('PASS launch parameters', tag);
+        }
+        const route = { empty: 'models/find', transfer: 'downloads', running: 'chat' }[state];
+        if (route) {
+          await page.focus('#slab-main');
+          await page.keyboard.press('Enter');
+          await page.waitForFunction(r => location.hash === '#/' + r, route);
+          await page.waitForTimeout(350);
+          if (route === 'chat') {
+            await page.evaluate(async (en) => {
+              const { S, notify } = await import('/js/store.js');
+              const user = content => ({ role: 'user', content });
+              const answer = (content, stats) => ({ role: 'assistant', content, stats, done: true });
+              S.chat.messages = [
+                user(en ? 'What is local inference?' : '用一句话解释什么是本地推理。'),
+                answer(en ? 'Your computer runs the model and generates the reply locally.' : '本地推理就是在自己的电脑上运行模型，让输入和回答都留在本机。',
+                  { ttft_ms: 512.087, total_tokens: 188, completion_tokens: 122, prefill_tps: 29.64, decode_tps: 35.2 }),
+                user(en ? 'How do I get started?' : '那我该如何开始？'),
+                answer(en ? 'Choose a model in Studio, start it and send a message here.' : '在工作台选一个模型，启动后就能在这里试着问一句。',
+                  { ttft_ms: 493.344, total_tokens: 394, completion_tokens: 92, prefill_tps: 31.98, decode_tps: 32.4 }),
+              ];
+              notify('refresh');
+            }, process.argv.includes('--dark'));
+            await page.waitForSelector('.reply-stats');
+            problems += await audit(`chat-${tag}`);
+            await page.screenshot({ path: path.join(out, `chat-${tag}.png`) });
+          }
+          console.log('PASS keyboard', tag, state, route);
+        }
+      }
+    }
+
     // 1. Models: 模型服务器 above 模型库, the selected object's context beside them.
     await seed({ library: true, instance: true, run: null, records: false, view: 'models/downloaded' });
     await page.evaluate(() => { const m = document.getElementById('main'); m.scrollTop = 0; });
     await page.waitForTimeout(200);
     problems += await audit(`models-${tag}`);
     await page.screenshot({ path: path.join(out, `models-${tag}-zh.png`) });
+    await page.fill('#library-query', 'Qwen');
+    await page.press('#library-query', 'Enter');
+    await page.waitForFunction(() => location.hash === '#/models/find' && document.querySelector('#q')?.value === 'Qwen');
+    console.log('PASS library search', tag);
+    await page.evaluate(() => { location.hash = '#/models/downloaded'; });
+    await page.waitForSelector('#library-query');
+
 
     // 2. Downloads, 进行中: one real run's phase, bytes, speed and its own actions.
     await seed({ run: true, records: false, view: 'downloads' });
@@ -159,6 +243,24 @@ try {
     problems += await audit(`downloads-recent-${tag}`);
     await page.screenshot({ path: path.join(out, `downloads-recent-${tag}-zh.png`) });
 
+    if (process.env.PLINTH_SHOTS) {
+      await page.evaluate(() => {
+        document.getElementById('download-r-verify').scrollIntoView({ block: 'end' });
+      });
+      await page.waitForTimeout(400);
+      await page.screenshot({ path: path.join(out, `failures-${tag}.png`) });
+      if (w === 860) {
+        await page.evaluate(() => document.getElementById('download-r-start').scrollIntoView({ block: 'center' }));
+        await page.waitForTimeout(400);
+        await page.screenshot({ path: path.join(out, `startup-${tag}.png`) });
+      }
+      await page.click('#download-r-start [data-action="dl-details"]');
+      await page.waitForSelector('#dlg-download[open]');
+      await page.keyboard.press('Escape');
+      await page.waitForSelector('#dlg-download[open]', { state: 'hidden' });
+      console.log('PASS stop cancellation and download details', tag);
+      continue;
+    }
     // 4. A failed row on its own, with the duplicate note of a repeated download above it.
     await seed({ run: true, records: true, view: 'downloads' });
     await page.evaluate(async () => {
@@ -189,6 +291,7 @@ try {
     await page.evaluate(() => { document.getElementById('main').scrollTop = 0; });
   }
   console.log(problems ? `${problems} layout/fit problem(s)` : 'layout audit: ok');
+  if (process.env.PLINTH_SHOTS && (problems || app.logs.some(l => l.includes('[pageerror]')))) process.exitCode = 1;
   console.log(app.logs.join('\n'));
 } finally {
   await app.close();

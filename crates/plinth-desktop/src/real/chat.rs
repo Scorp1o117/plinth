@@ -116,6 +116,48 @@ impl GenClock {
     }
 }
 
+// Usage and timings may arrive on separate events, including a final event with no choices.
+#[derive(Default)]
+struct ReplyUsage {
+    prompt: Option<u64>,
+    total: Option<u64>,
+    prefill: Option<f64>,
+    decode: Option<f64>,
+    first_ms: Option<f64>,
+    prompt_ms: Option<f64>,
+    predicted_ms: Option<f64>,
+}
+
+impl ReplyUsage {
+    fn observe(&mut self, v: &Value) {
+        let usage = &v["usage"];
+        let timings = &v["timings"];
+        self.prompt = usage["prompt_tokens"].as_u64().or(self.prompt);
+        self.total = usage["total_tokens"].as_u64().or(self.total);
+        let positive = |k: &str| timings[k].as_f64().filter(|n| *n > 0.0 && n.is_finite());
+        self.first_ms = positive("ttft_ms").or(self.first_ms);
+        self.prefill = positive("prompt_per_second").or(self.prefill);
+        self.decode = positive("predicted_per_second").or(self.decode);
+        self.prompt_ms = positive("prompt_ms").or(self.prompt_ms);
+        self.predicted_ms = positive("predicted_ms").or(self.predicted_ms);
+    }
+
+    fn finish(&self, event: &mut Value, completion: Option<u64>, ttft_ms: Option<f64>) {
+        let total = self.total.or_else(|| self.prompt?.checked_add(completion?));
+        event["ttft_ms"] = json!(self.first_ms.or(ttft_ms));
+        event["ttft_source"] = json!(self.first_ms.map(|_| "engine").or(ttft_ms.map(|_| "desktop")));
+        event["speed_source"] = json!(if self.decode.is_some() { Some("engine") } else if ttft_ms.is_some() { Some("desktop") } else { None });
+        event["prompt_tokens"] = json!(self.prompt);
+        event["completion_tokens"] = json!(completion);
+        event["total_tokens"] = json!(total);
+        event["tokens_estimated"] = json!(completion.is_none());
+        event["prefill_tps"] = json!(self.prefill);
+        event["decode_tps"] = json!(self.decode);
+        event["prompt_ms"] = json!(self.prompt_ms);
+        event["predicted_ms"] = json!(self.predicted_ms);
+    }
+}
+
 /// Split one SSE `data:` payload into (thinking, answer, usage completion tokens). Pure, so the speed test below
 /// needs no model. Both text fields default to empty when the shape does not carry them.
 fn sse_pieces(v: &Value) -> (&str, &str, Option<u64>) {
@@ -180,6 +222,7 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
     let mut buf = String::new();
     let mut tokens: u64 = 0;
     let mut usage_tokens: Option<u64> = None;
+    let mut reply = ReplyUsage::default();
     let vram = inst.vram_mb;
     let mut clock = GenClock::new();
     let mut bytes: Vec<u8> = Vec::new();
@@ -215,6 +258,7 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
                 continue;
             }
             let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+            reply.observe(&v);
             let (think, delta, usage) = sse_pieces(&v);
             if let Some(n) = usage {
                 usage_tokens = Some(n);
@@ -240,13 +284,37 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
     let total = usage_tokens.unwrap_or(tokens);
     let el = started.elapsed().as_millis() as u64;
     let tok_s = if clock.any() { clock.speed(total) } else { 0.0 };
-    let _ = h.emit("chat://delta", json!({ "id": id, "delta": "", "done": true, "tokens": total, "tok_s": tok_s, "vram_mb": vram, "elapsed_ms": el }));
+    let mut event = json!({ "id": id, "delta": "", "done": true, "tokens": total, "tok_s": tok_s, "vram_mb": vram, "elapsed_ms": el });
+    let ttft = clock.first.map(|first| first.duration_since(started).as_secs_f64() * 1000.0);
+    reply.finish(&mut event, usage_tokens, ttft);
+    let _ = h.emit("chat://delta", event);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use plinth_runtime::settings::ChatSettings;
+
+    #[test]
+    fn reply_usage_keeps_split_frames_and_marks_missing_counts() {
+        let mut r = ReplyUsage::default();
+        let mut e = json!({});
+        r.observe(&json!({"timings":{"prompt_per_second":42.5,"predicted_per_second":-1}}));
+        r.observe(&json!({"usage":{"prompt_tokens":18}}));
+        r.finish(&mut e, Some(7), Some(123.456));
+        assert_eq!(e["total_tokens"], 25);
+        assert_eq!(e["ttft_ms"], 123.456);
+        assert_eq!(e["ttft_source"], "desktop");
+        assert_eq!(e["prefill_tps"], 42.5);
+        assert!(e["decode_tps"].is_null());
+        r.finish(&mut e, None, None);
+        assert_eq!(e["tokens_estimated"], true);
+        assert!(e["total_tokens"].is_null() && e["ttft_ms"].is_null());
+        r.observe(&json!({"timings":{"ttft_ms":111.5}}));
+        r.finish(&mut e, None, Some(123.456));
+        assert_eq!(e["ttft_source"], "engine");
+        assert_eq!(e["ttft_ms"], 111.5);
+    }
 
     /// A loopback listener that notes whether anything connected to it.
     fn watched() -> (std::net::TcpListener, String) {

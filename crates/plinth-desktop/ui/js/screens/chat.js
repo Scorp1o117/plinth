@@ -5,7 +5,7 @@
 // engine, through the gateway the chat has always used. js/attachments.js holds the rules (what a file is, how big it
 // may be, what the chip says); this screen reads the file, keeps one copy in the message and asks the backend whether
 // the running model can see (the same facts the library card shows).
-import { $, esc, ico, bad, toast, gb, hint, errorBlock } from '../util.js';
+import { $, esc, ico, bad, toast, gb, hint, errorBlock, redrawKeepFocus } from '../util.js';
 import { S, running, applyChat } from '../store.js';
 import { api } from '../api.js';
 import { t, th, ta, lz, raw } from '../i18n.js';
@@ -36,13 +36,15 @@ function ensureCaps() {
   const key = `${S.instance?.state}|${S.instance?.name || ''}|${S.instance?.file || ''}`;
   if (capsFor === key) return;
   capsFor = key;
+  S.chat.caps = null;
   api.chatCapabilities()
     .then((c) => {
+      if (capsFor !== key) return;
       const changed = S.chat.caps?.model !== c.model || S.chat.caps?.vision !== c.vision;
       S.chat.caps = c;
-      if (changed) update('chat');
+      if (changed && el() && !el().hidden) render();
     })
-    .catch(() => { S.chat.caps = null; });
+    .catch(() => { if (capsFor === key) S.chat.caps = null; });
 }
 
 /** One attachment of a message: the picture once (the same `data:` URL the request carries), or a file's text. */
@@ -55,7 +57,31 @@ export function msgHtml(m) {
   // plain text before the answer, quiet, and never mixed into what the conversation sends back.
   const think = m.thinking ? `<p class="think">${esc(m.thinking)}</p>` : '';
   // _new is set once, when the message is pushed: the bubble rises as it arrives, and a streamed patch never re-enters.
-  return `<div class="msg ${m.role}${m.done === false ? ' live' : ''}${m._new ? ' enter' : ''}"><span class="who">${m.role === 'user' ? t('chat.you') : esc(S.instance.name || t('common.models'))}</span>${think}<p>${esc(m.content) || (m.done === false ? '<span class="caret"></span>' : '')}${m.done === false && m.content ? '<span class="caret"></span>' : ''}${m.cancelled ? t('chat.stopped') : ''}</p>${attachmentsHtml(m)}</div>`;
+  return `<div class="msg ${m.role}${m.done === false ? ' live' : ''}${m._new ? ' enter' : ''}"><span class="who">${m.role === 'user' ? t('chat.you') : esc(m.model || S.instance.name || t('common.models'))}</span>${think}<p>${esc(m.content) || (m.done === false ? '<span class="caret"></span>' : '')}${m.done === false && m.content ? '<span class="caret"></span>' : ''}${m.cancelled ? t('chat.stopped') : ''}</p>${attachmentsHtml(m)}</div>`;
+}
+
+// Keep the global stats strip for onboarding only. Each desktop answer owns its footer.
+export function replyHtml(m) {
+  const bubble = msgHtml(m);
+  if (m.role !== 'assistant') return bubble;
+  const s = m.stats || {};
+  const number = (v, digits, unit) => Number.isFinite(v) ? `${v.toFixed(digits)} ${unit}` : '—';
+  const approx = (v, digits, unit) => Number.isFinite(v) && v > 0 ? '≈ ' + number(v, digits, unit) : '—';
+  const speed = s.decode_tps == null ? approx(s.tok_s, 2, 'token/s') : number(s.decode_tps, 2, 'token/s');
+  const generated = s.completion_tokens == null ? approx(s.tokens, 0, 'token') : number(s.completion_tokens, 0, 'token');
+  const metrics = [
+    [t('chat.ttft'), number(s.ttft_ms, 3, 'ms')],
+    [t('chat.total'), number(s.total_tokens, 0, 'token')],
+    [t('chat.prefill'), number(s.prefill_tps, 2, 'token/s')],
+    [t('chat.decode'), speed],
+    [t('chat.generated'), generated],
+  ];
+  const estimated = speed.startsWith('≈') || generated.startsWith('≈');
+  const label = !m.done ? t('common.generating') : estimated ? t('chat.approx') : t('studio.measured');
+  const footer = !m.stats || metrics.every(([,v]) => v === '—')
+    ? (m.done ? t('chat.unavailable') : t('common.generating'))
+    : `<span class="badge ${estimated ? 'mist' : 'sage'} plain">${label}</span>${metrics.map(([k, v]) => `<span>${k} <strong>${v}</strong></span>`).join('')}`;
+  return `<div class="reply-block">${bubble}<div class="reply-stats" aria-label="${ta('chat.reply_stats')}" title="${ta('chat.stats_note')}">${footer}</div></div>`;
 }
 
 export function statsHtml() {
@@ -75,11 +101,7 @@ function composerHtml(on) {
     : '';
   // The refusal stays on screen until the next file that works: a toast alone disappears before it can be read twice.
   const err = c.attachError ? `<p class="attach-error" role="alert">${ico('warning', true)}<span>${esc(t(c.attachError.key, c.attachError.params))}</span></p>` : '';
-  // A text-only model says so once, quietly, instead of letting a picture be refused with no explanation. Only once the
-  // backend has answered for this same model: a redraw before the answer must not claim the model cannot see.
-  const known = S.chat.caps && S.chat.caps.model === S.instance?.name;
-  const noVision = on && known && !vision() ? `<p class="t-meta attach-hint">${ico('eye-off', true)}<span>${t('chat.pictures_need_a_vision_model')}</span></p>` : '';
-  return `${chips}${err}${noVision}
+  return `${chips}${err}
     <div class="composer">
       <input type="file" id="chat-file" hidden multiple accept="${esc(ACCEPT)}">
       <button type="button" class="icon-btn" data-action="chat-attach" aria-label="${ta('chat.attach_a_file')}" title="${ta('chat.attach_a_file')}" ${on ? '' : 'aria-disabled="true"'}>${ico('attach')}</button>
@@ -91,24 +113,55 @@ function composerHtml(on) {
 export function render() {
   const c = S.chat, on = running(), i = S.instance;
   if (on) ensureCaps();
-  el().innerHTML = `
-  <div class="page-head">
-    <div><p class="t-eyebrow">${on ? esc(i.name) : t('common.no_model_is_running')}</p><h1 class="t-display" id="h-chat" tabindex="-1">${t('common.chat')}</h1></div>
-    <div class="chips">${on ? `<span class="chip">${ico('lock', true)}${t('chat.processed_on_this_pc_only')}</span>` : ''}${on ? `<button class="btn btn-outline sm" data-action="goto" data-to="models/downloaded">${ico('refresh', true)}${t('chat.switch_model')}</button>` : ''}<button class="btn btn-ghost sm" data-action="chat-clear" ${c.messages.length ? '' : 'aria-disabled="true"'}>${ico('reset', true)}${t('chat.clear_conversation')}</button></div>
-  </div>
-  <section class="card chat-card" aria-label="${ta('common.chat')}">
-    <p class="attach-drop" aria-hidden="true">${ico('attach', true)}<span>${t('chat.drop_to_attach')}</span></p>
-    ${on ? '' : `<div class="notice">${ico('info')}<span>${t('chat.start_a_model_first_to')}<button class="link" data-action="goto" data-to="workspace">${t('chat.go_to_studio_to_start')}</button></span></div>`}
-    <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${c.messages.length ? c.messages.map(msgHtml).join('') : `<div class="chat-empty"><p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.click_an_example_below_to')}</p><div class="chips">${SUGGEST.map((s) => `<button class="chip tier" data-action="chat-suggest" data-text="${esc(s)}" ${on ? '' : 'aria-disabled="true"'}>${esc(s)}</button>`).join('')}</div></div>`}</div>
-    ${c.error ? errorBlock(c.error) : ''}
-    <div class="chips chat-opts">
-      <label class="switch"><input type="checkbox" data-chat="thinking" ${chatSet().thinking !== false ? 'checked' : ''}><span class="track"></span><span>${t('chat.thinking')}<span class="hint"> ${t('chat.thinking_hint')}</span></span></label>
-      <label class="field chat-max"><span class="lbl">${t('chat.longest_answer')}</span><input class="input mono" id="chat-max" type="number" min="1" max="1048576" data-chat="max_tokens" value="${chatSet().max_tokens ?? ''}" placeholder="${ta('chat.no_limit')}"><span class="hint">${t('chat.no_limit_means_the_engine')}</span></label>
+  else { capsFor = null; c.caps = null; }
+  const known = on && c.caps?.model === i.name && !!c.caps;
+  const expanded = $('#chat-settings')?.open;
+  const badge = (enabled, pending = false) => `<span class="badge ${enabled ? 'sage' : 'mist'} plain">${pending ? '—' : enabled ? t('chat.available') : t('chat.unsupported')}</span>`;
+  const old = $('#chat-list');
+  const scroll = old && old.clientHeight && old.scrollHeight - old.scrollTop - old.clientHeight > 36 ? old.scrollTop : null;
+  redrawKeepFocus(el(), () => {
+    el().innerHTML = `
+    <div class="page-head">
+      <div><div class="page-title-row"><h1 class="t-display" id="h-chat" tabindex="-1">${t('common.chat')}</h1>
+        ${on ? `<span class="badge ink">${t('downloads.server_running')}</span>` : ''}</div>
+        <p class="t-meta">${on ? t('chat.intro') : t('common.no_model_is_running')}</p></div>
+      ${on ? `<div class="chips"><span class="chip chat-name" title="${esc(i.file)}">${esc(i.name)}</span><span class="chip">${ico('lock', true)}${t('chat.processed_on_this_pc_only')}</span></div>` : ''}
     </div>
-    <div id="chat-stats">${statsHtml()}</div>
-    ${composerHtml(on)}
-  </section>`;
-  const l = $('#chat-list'); if (l) l.scrollTop = l.scrollHeight;
+    <div class="chat-layout">
+    <section class="card chat-card" aria-label="${ta('common.chat')}">
+      <p class="attach-drop" aria-hidden="true">${ico('attach', true)}<span>${t('chat.drop_to_attach')}</span></p>
+      <header><h2 class="t-card">${t('chat.conversation')}</h2>
+        <div class="chips"><button class="btn btn-ghost sm" data-action="chat-clear" ${c.messages.length ? '' : 'disabled'}>${t('chat.clear_conversation')}</button>
+        ${on ? `<button class="btn btn-pebble sm" data-action="goto" data-to="models/downloaded">${t('chat.switch_model')}</button>` : ''}</div>
+      </header>
+      ${on ? '' : `<div class="notice">${ico('info')}<span>${t('chat.start_a_model_first_to')} <button class="link" data-action="goto" data-to="workspace">${t('chat.go_to_studio_to_start')}</button></span></div>`}
+      <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${c.messages.length ? c.messages.map(replyHtml).join('') : `<div class="chat-empty"><p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p></div>`}</div>
+      ${c.error ? errorBlock(c.error) : ''}
+      ${composerHtml(on)}
+    </section>
+    <aside class="chat-side">
+      <section class="card chat-opts">
+        <header><h2 class="t-card">${t('chat.controls')}</h2><span id="chat-stats" class="chat-stats">${hint('toks', '?')}</span></header>
+        <label class="switch"><input type="checkbox" id="chat-thinking" data-chat="thinking" ${chatSet().thinking !== false ? 'checked' : ''}><span class="track"></span><span>${t('chat.thinking')}</span></label>
+        <label class="chat-limit"><span>${t('chat.longest_answer')}</span><input class="input mono" id="chat-max" type="number" min="1" max="1048576" data-chat="max_tokens" value="${chatSet().max_tokens ?? ''}" placeholder="${ta('chat.no_limit')}"></label>
+        <details id="chat-settings" ${expanded ? 'open' : ''}><summary>${t('chat.context')}</summary>
+          <p class="t-meta">${t('chat.stats_note')}</p><p class="t-meta">${t('chat.no_limit_means_the_engine')}</p><p class="t-meta">${t('chat.thinking_hint')}</p>
+          ${on && i.ctx > 0 ? `<p class="t-item">${th('hub.context', { context: i.ctx })}</p>` : ''}
+          <button class="btn btn-ghost sm" data-action="goto" data-to="monitor">${t('common.monitor')}</button>
+        </details>
+      </section>
+      <section class="card"><h2 class="t-card">${t('chat.capabilities')}</h2>
+        <div class="split">${t('chat.text')}${badge(on, !on)}</div>
+        <div class="split">${t('chat.image')}${badge(known && vision(), !known)}</div>
+        ${known && !vision() ? `<p class="t-meta attach-hint">${t('chat.pictures_need_a_vision_model')}</p>` : ''}
+      </section>
+      <section class="card"><h2 class="t-card">${t('chat.examples')}</h2>
+        <div class="chips">${SUGGEST.map((s,j) => `<button class="btn btn-pebble sm" id="chat-example-${j}" data-action="chat-suggest" data-text="${esc(s)}" ${on && !c.busy ? '' : 'disabled'}>${t('chat.example_' + j)}</button>`).join('')}</div>
+      </section>
+    </aside>
+    </div>`;
+  });
+  const l = $('#chat-list'); if (l) l.scrollTop = scroll ?? l.scrollHeight;
   // every message was on screen at that point: only a message pushed later rises in
   for (const m of c.messages) delete m._new;
 }
@@ -123,16 +176,17 @@ export function update(what) {
   if (!c.messages.length) return render();
   const msgs = [...l.querySelectorAll('.msg')];
   if (msgs.length !== c.messages.length) return render();
-  l.lastElementChild.outerHTML = msgHtml(c.messages[c.messages.length - 1]);
-  l.scrollTop = l.scrollHeight;
-  $('#chat-stats').innerHTML = statsHtml();
+  const follow = l.scrollHeight - l.scrollTop - l.clientHeight < 36;
+  l.lastElementChild.outerHTML = replyHtml(c.messages.at(-1));
+  if (follow) l.scrollTop = l.scrollHeight;
   if (!c.busy) render();
 }
 
 /** Stop the pending reply: tell the backend to drop the stream (it then stops generating). Also used by onboarding. */
 export function stopChat() {
   const c = S.chat;
-  if (c.id) api.chatCancel(c.id).catch(() => {});
+  if (c.id && c.busy) api.chatCancel(c.id).catch(() => {});
+  else if (c.busy) c.stopPending = true;
   // No id yet (the command is still out): the request is already registered backend-side, and its first event
   // arrives after the id is known — send()'s finally releases busy either way once the id lands, and the
   // cancelled turn's done event finds c.id still set for it.
@@ -161,7 +215,9 @@ export async function send(text, ui = { list: '#chat-list', stats: '#chat-stats'
   c.messages.push({ role: 'user', content: text, done: true, _new: true, ...(atts.length ? { attachments: atts } : {}) });
   c.attachments = [];
   c.attachError = null;
-  c.messages.push({ role: 'assistant', content: '', thinking: '', done: false, _new: true });
+  const reply = { role: 'assistant', model: S.instance.name, content: '', thinking: '', done: false, _new: true };
+  c.messages.push(reply);
+  c.stopPending = false;
   c.busy = true;
   // The request goes out now and the id comes back over the same bridge the events arrive on (issue #83): an early
   // error or first chunk can reach the listener before `await api.chat` resolves. The listener buffers those in
@@ -172,7 +228,9 @@ export async function send(text, ui = { list: '#chat-list', stats: '#chat-stats'
       .filter((m) => m.content || m.role === 'user')
       .map((m) => ({ role: m.role, content: m.content, ...(m.attachments?.length ? { attachments: m.attachments.map(wire) } : {}) }));
     const id = await api.chat(history);
-    c.id = id;
+    if (S.chat !== c || c.stopPending) api.chatCancel(id).catch(() => {});
+    if (S.chat !== c) return false;
+    c.id = reply.requestId = id;
     // Replay what arrived early, in arrival order, and only what belongs to this request.
     const early = (c.early || []).filter((p) => p.id === id);
     c.early = [];
@@ -180,6 +238,7 @@ export async function send(text, ui = { list: '#chat-list', stats: '#chat-stats'
     return true;
   } catch (e) {
     // No id came back, so no event will ever finish this turn: say why here, and drop whatever was buffered.
+    reply.done = reply.failed = true;
     c.error = e && e.code ? { code: e.code, params: e.params || {}, next: e.next || [] } : { what: e?.message || String(e), why: '' };
     c.early = [];
     return false;
@@ -261,17 +320,29 @@ document.addEventListener('paste', (e) => {
 
 export const actions = {
   async 'chat-send'(b) {
+    if (S.chat.busy) return;
     const box = $('#chat-in'); const text = box.value;
     if (!text.trim() && !(S.chat.attachments || []).length) return bad(box);
     if (!running()) { bad(b, t('chat.no_model_is_running_yet')); return; }
     draft = '';
     box.value = '';
-    if ((await send(text)) === false) { bad(b, t('chat.no_model_is_running_yet')); return; }
-    render(); $('#chat-in').focus();
+    const request = send(text);
+    render();
+    $('#chat-list').scrollTop = $('#chat-list').scrollHeight;
+    $('#chat-in').focus();
+    await request;
+    if (!el().hidden) render();
   },
   'chat-stop'() { stopChat(); },
   'chat-clear'() { clearChat(); render(); },
-  async 'chat-suggest'(b) { if (await send(b.dataset.text)) render(); },
+  async 'chat-suggest'(b) {
+    const request = send(b.dataset.text);
+    render();
+    $('#chat-list').scrollTop = $('#chat-list').scrollHeight;
+    $('#chat-in')?.focus();
+    await request;
+    if (!el().hidden) render();
+  },
   'chat-attach'() { $('#chat-file')?.click(); },
   'chat-unattach'(b) {
     S.chat.attachments = removeAt(S.chat.attachments, Number(b.dataset.i));
@@ -319,5 +390,5 @@ async function save(chat) {
 }
 
 export function onKey(e) {
-  if (e.target.id === 'chat-in' && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); actions['chat-send']($('#chat-send')); }
+  if (e.target.id === 'chat-in' && e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); actions['chat-send']($('#chat-send')); }
 }

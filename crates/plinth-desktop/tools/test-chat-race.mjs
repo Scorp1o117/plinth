@@ -212,3 +212,30 @@ test('events for a finished conversation are ignored', async () => {
   assert.equal(S.chat.messages[0].content, 'done already more');
   assert.equal(S.chat.busy, false);
 });
+
+test('each reply owns usage including early thinking, independent of later turns', async () => {
+  reset();
+  chatBehavior = async () => {
+    emit({ id: 'a', thinking: 'thought', elapsed_ms: 132 });
+    return 'a';
+  };
+  await send('one');
+  const first = S.chat.messages.at(-1);
+  assert.equal(first.stats.ttft_ms, 132);
+  emit({ id: 'a', done: true, delta: 'first', ttft_ms: 132.321, total_tokens: 81, completion_tokens: 29, prefill_tps: 42, decode_tps: 10 });
+  const html = chat.replyHtml(first);
+  assert.match(html, /132.321 ms/);
+  assert.match(html, /81 token/);
+  assert.match(html, /42.00 token\/s/);
+  assert.match(html, /10.00 token\/s/);
+  assert.match(html, /29 token/);
+  chatBehavior = async () => 'b';
+  await send('two');
+  emit({ id: 'a', done: true, total_tokens: 999 });
+  emit({ id: 'b', done: true, delta: 'second', tokens: 7, tok_s: 12 });
+  assert.equal(chat.replyHtml(first), html);
+  const second = chat.replyHtml(S.chat.messages.at(-1));
+  assert.match(second, /≈ 7 token/);
+  assert.doesNotMatch(second, /81 token|999 token/);
+  assert.doesNotMatch(chat.replyHtml({ role: 'assistant', content: 'old', done: true }), /0 token/);
+});

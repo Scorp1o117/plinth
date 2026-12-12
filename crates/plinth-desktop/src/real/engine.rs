@@ -480,7 +480,7 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     let eng_label = q4.map(qeng::label).unwrap_or("llama.cpp");
     let eng_id = q4.map(|i| i.as_str()).unwrap_or("llama_cpp");
     set_instance(app, handle, |i| {
-        *i = Instance { state: "starting", repo: repo.into(), name: name.clone(), file: file.into(), engine: eng_id.into(), message: Some(Coded::new(Code::InstPreparing)), ..Instance::stopped() };
+        *i = Instance { state: "starting", repo: repo.into(), revision: super::library::loaded_revision(&root, &path), name: name.clone(), file: file.into(), engine: eng_id.into(), message: Some(Coded::new(Code::InstPreparing)), ..Instance::stopped() };
     });
     let host = ensure_host(app, handle, &root).await.map_err(fail)?;
     let adapter_dyn: Arc<dyn EngineAdapter> = if let Some(id) = q4 {

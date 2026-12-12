@@ -16,14 +16,22 @@ const M = { tab: 'rec', tier: null, query: '', list: [], picks: null, loading: f
 const TIERS = [[4, '4 GB'], [8, '8 GB'], [12, '12 GB'], [16, '16 GB'], [24, lz('models.24_gb_and_up')]];
 let started = false;
 
+let searchVersion = 0;
 async function load() {
+  const version = ++searchVersion;
   M.loading = true; M.error = null; draw();
   try {
-    if (M.query.trim()) { M.list = await api.search(M.query.trim(), 'trending'); M.picks = null; }
-    else if (M.tab === 'rec') { M.picks = await api.starters(M.tier); M.list = M.picks.picks.map((p) => ({ ...p.card, _role: p.role })); }
-    else { M.list = await api.search('', M.tab === 'dl' ? 'downloads' : 'trending'); M.picks = null; }
+    const query = M.query.trim();
+    const recommended = !query && M.tab === 'rec';
+    const result = recommended ? await api.starters(M.tier) : await api.search(query, !query && M.tab === 'dl' ? 'downloads' : 'trending');
+    if (version !== searchVersion) return;
+    M.picks = recommended ? result : null;
+    M.list = recommended ? result.picks.map((p) => ({ ...p.card, _role: p.role })) : result;
     M.list.forEach((c) => S.cards.set(c.repo, c));
-  } catch (e) { M.error = { what: t('models.no_results'), why: e.message, next: [{ label: t('models.see_recommendations'), action: 'models-reset' }] }; M.list = []; }
+  } catch (e) {
+    if (version !== searchVersion) return;
+    M.error = { what: t('models.no_results'), why: e.message, next: [{ label: t('models.see_recommendations'), action: 'models-reset' }] }; M.list = [];
+  }
   M.loading = false; draw();
 }
 
@@ -182,13 +190,14 @@ function mtpChip(c, f) {
 }
 function importHtml() {
   const i = M.imp;
+  const path = $('#imp-path')?.value ?? i?.path ?? '';
   const sel = i?.selected || [];
   const total = i?.candidates?.length || 0;
   const all = total > 0 && sel.length === total;
   return `<section class="card" aria-labelledby="h-imp">
     <header><h2 class="t-card" id="h-imp">${t('common.i_already_have_model_files')}</h2>${ico('folder')}</header>
     <p class="t-meta">${t('models.choose_the_folder_that_holds')}${hint('hardlink', t('common.what_is_a_hard_link'))}</p>
-    <div class="input-row"><input class="input mono" id="imp-path" placeholder="${ta('common.d_models_some_model')}" value="${esc(i?.path || '')}" aria-label="${ta('models.model_folder_path')}" autocomplete="off"><button class="btn btn-outline" data-action="imp-pick">${ico('folder', true)}${t('models.choose_folder')}</button><button class="btn btn-primary" data-action="imp-scan">${ico('search', true)}${t('common.check')}</button></div>
+    <div class="input-row"><input class="input mono" id="imp-path" placeholder="${ta('common.d_models_some_model')}" value="${esc(path)}" aria-label="${ta('models.model_folder_path')}" autocomplete="off"><button class="btn btn-outline" id="imp-pick" data-action="imp-pick">${ico('folder', true)}${t('models.choose_folder')}</button><button class="btn btn-primary" id="imp-scan" data-action="imp-scan">${ico('search', true)}${t('common.check')}</button></div>
     ${i?.error ? errorBlock({ what: t('common.this_folder_cant_be_used'), why: i.error, next: [{ label: t('models.choose_again'), action: 'imp-pick' }] }) : ''}
     ${i?.conflict ? `<div class="err-block" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${esc(i.conflict.what)}</p><p class="t-meta">${esc(i.conflict.why)}</p><div class="chips"><button class="btn btn-primary sm" data-action="imp-replace" ${S.importing ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('models.replace_existing')}</button><button class="btn btn-ghost sm" data-action="imp-conflict-back">${t('common.cancel')}</button></div></div></div>` : ''}
     ${total ? `<div class="imp-res">
@@ -204,6 +213,10 @@ function importHtml() {
 
 function draw() {
   if (!started) return;
+  // In a single column the recommendations grow above the form. Preserve the row's position
+  // while flip restores its focused control, without pulling someone back after they tab away.
+  const row = document.activeElement?.closest?.('[aria-labelledby=h-imp] .input-row');
+  const top = row?.getBoundingClientRect().top;
   const tabs = [['rec', t('models.recommended_for_this_pc')], ['trend', t('models.trending')], ['dl', t('models.most_downloaded')]];
   const gpu = S.hw?.gpus?.[0];
   const tierNow = M.tier ?? S.hw?.gpus?.[0]?.vram_gb ?? 16;
@@ -235,6 +248,7 @@ function draw() {
     </div></div>`;
   });
   applyVars(el());
+  if (row) $('#main').scrollTop += $('#imp-path').closest('.input-row').getBoundingClientRect().top - top;
 }
 
 let mtpWired = false;
@@ -266,6 +280,14 @@ function wireMtp() {
     drawDetail();
   });
 }
+export function searchFromLibrary(query) {
+  M.query = query.trim();
+  M.tab = 'rec';
+  M.list = [];
+  if (M.loading) { searchVersion++; M.loading = false; }
+  go('models/find');
+}
+
 export function render() { started = true; wireMtp(); ensureModels(); if (!M.list.length && !M.loading) load(); else draw(); }
 export function update(what) {
   // The library is read in the background (issue #137): when it lands, the pack line, the vision state and the per-file

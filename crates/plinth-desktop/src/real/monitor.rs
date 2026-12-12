@@ -345,6 +345,7 @@ async fn instance_from_host(app: &Arc<App>, info: &RunInfo, st: &metrics::ModelS
     let mut i = instance_from_parts(info, repo, file, name, port, pid, st.ctx_max, ram_mb);
     // This instance is the monitor's, for the generation and the engine it was published for: the Host's publish going
     // away (or a newer publish) ends it, and a metrics event of an older engine cannot act on it.
+    i.revision = super::library::loaded_revision(&root, &info.model_path);
     i.owner = Owner::Monitor { generation: info.generation };
     i.instance_id = info.instance.clone();
     i

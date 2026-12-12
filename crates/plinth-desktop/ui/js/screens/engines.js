@@ -203,18 +203,17 @@ export function render() {
   const paint = () => {
     el().innerHTML = `
     <div class="page-head">
-      <div><p class="t-eyebrow">${t('engines.eyebrow')}</p><h1 class="t-display" id="h-engines" tabindex="-1">${t('common.engines')}</h1></div>
+      <div><h1 class="t-display" id="h-engines" tabindex="-1">${t('common.engines')}</h1></div>
       <p class="t-meta">${t('engines.intro')}</p>
     </div>
-    <div class="grid g-7-5 engines-grid">
+    <div class="engines-grid">
+      ${currentHero()}
       <section class="card" aria-labelledby="h-englist">
         <header><h2 class="t-card" id="h-englist">${t('engines.engine_objects')}</h2><span class="t-meta">${t('studio.only_one_instance_stays_loaded')}</span></header>
         ${appControlNotice(S.settings)}
-        ${S.current ? '' : `<p class="t-meta">${t('engines.no_model_note')}</p>`}
         <div class="engine-list" role="radiogroup" aria-label="${ta('common.engine')}">${engineRows()}</div>${engUpdNote()}
         <p class="t-meta pin-end">${hint('engine')}</p>
       </section>
-      ${currentHero()}
       <section class="card span-all" aria-labelledby="h-engfolders">
         <header><h2 class="t-card" id="h-engfolders">${t('studio.engine_folders')}</h2><span class="t-meta">${t('studio.engine_folders_note')}</span></header>
         ${engineFolders()}

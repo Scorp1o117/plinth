@@ -1,11 +1,15 @@
 // Studio: the current model and engine, start/stop, API address, memory, savings, things that need attention.
-import { $, esc, ico, toast, bad, go, fmtGb, gb, ringHtml, legendHtml, verdictBadge, hint, ENGINE_NAME, errorBlock, applyVars, fmtTps, setVar } from '../util.js';
+import { $, esc, ico, toast, bad, go, fmtGb, gb, redrawKeepFocus, hint, ENGINE_NAME, errorBlock, applyVars, fmtTps, setVar } from '../util.js';
 import { S, selectedCard, librarySelection, fileOf, setCurrent, notify } from '../store.js';
 import { legacyBanner } from './settings.js';
 import { api } from '../api.js';
-import { H, ensureModels, ensureRunning, ensureBench, rowOf, idOf, visionBadge, autoBadge, benchPanel, patchBench, loadInfo, liveTps, isLiveTps, fitNow, defaultProfileFor, extraRows, optionsText, engineName, buildText } from '../hub.js';
+import { H, ensureModels, ensureRunning, ensureBench, rowOf, idOf, visionBadge, autoBadge, benchPanel, patchBench, loadInfo, liveTps, isLiveTps, defaultProfileFor, optionsText, engineName, buildText } from '../hub.js';
 import { tweenText } from '../motion.js';
 import { t, th, ta, raw, msgText } from '../i18n.js';
+
+import { runActive } from '../downloadbadge.js';
+import { phaseOf } from '../downloadphase.js';
+import { phaseText } from './downloads.js';
 
 const el = () => $('[data-view=workspace]');
 let lastHead = '', lastState = '';
@@ -15,20 +19,32 @@ const haveFiles = (cur) => !!librarySelection(cur);
 function head() {
   const i = S.instance, cur = S.current, c = selectedCard(cur);
   const eng = ENGINE_NAME[i.state !== 'stopped' ? i.engine : cur?.engine] || '';
-  if (i.state === 'running') return { state: 'running', eyebrow: t('studio.running', { eng }), title: t('studio.running_api_ready'), main: ['stop', t('common.stop')], second: true };
-  if (i.state === 'starting') return { state: 'starting', eyebrow: t('studio.starting', { eng }), title: t('studio.starting_2'), main: ['loader', t('studio.starting_3')], busy: true };
+  if (i.state === 'running' && S.gateway?.listening === false) return { state: 'running', eyebrow: t('app.service_not_connected'), title: i.name || i.repo, main: ['settings', t('studio.open_settings')], to: 'settings' };
+  if (i.state === 'running') return { state: 'running', eyebrow: t('studio.running', { eng }), title: i.name || i.repo, main: ['chat', t('studio.chat_now')], to: 'chat' };
+  if (i.state === 'starting') return { state: 'starting', eyebrow: t('studio.starting', { eng }), title: i.name || i.repo, main: ['download', t('studio.view_downloads')], busy: true, to: 'downloads' };
   if (i.state === 'stopping') return { state: 'stopping', eyebrow: t('studio.stopping', { eng }), title: t('common.stopping'), main: ['loader', t('studio.stopping_2')], busy: true };
-  if (i.state === 'error') return { state: 'error', eyebrow: t('studio.error', { eng }), title: t('studio.didnt_start'), main: ['restart', t('studio.try_again')], err: true };
-  if (!cur || !c) return { state: 'stopped', eyebrow: t('studio.no_model_yet'), title: t('common.pick_a_model_first'), main: ['discover', t('common.choose_a_model')] };
-  if (!haveFiles(cur)) return { state: 'stopped', eyebrow: t('studio.not_downloaded', { eng }), title: t('studio.not_downloaded_yet'), main: ['prepare', t('common.prepare_and_start')] };
-  return { state: 'stopped', eyebrow: t('studio.ready', { eng }), title: t('studio.ready_2'), main: ['start', t('common.start')] };
+  const stage = ['convert', 'launch'].find(k => S.run?.steps?.[k]?.state === 'running');
+  if (stage && !S.run.finished && !S.run.error && !S.run.cancelled) return { state: 'transfer', eyebrow: t('prepare.step.' + stage), title: S.run.plan?.name || S.run.plan?.repo, main: ['prepare', t('common.go_to_prepare')], to: 'prepare' };
+  if (runActive(S.run)) return { state: 'transfer', eyebrow: phaseText(phaseOf(S.run)), title: S.run.plan?.name || S.run.plan?.repo || t('common.downloads'), main: ['download', t('studio.view_downloads')], to: 'downloads' };
+  if (i.state === 'error' && cur && (!i.repo || (i.repo === cur.repo && i.file === cur.file))) return { state: 'error', eyebrow: t('studio.error', { eng }), title: t('studio.didnt_start'), main: ['restart', t('studio.try_again')], err: true };
+  if (cur && S.run?.error && S.run.plan?.repo === cur.repo && S.run.plan.file === cur.file && !haveFiles(cur)) {
+    const failed = ['launch', 'convert'].includes(S.run.error.step) ? 'downloads.outcome_startup_failed'
+      : S.run.steps?.download?.phase === 'verifying' ? 'downloads.verify_failed' : 'downloads.outcome_failed';
+    return { state: 'transfer', eyebrow: t(failed), title: S.run.plan.name || cur.repo, main: ['download', t('studio.view_downloads')], to: 'downloads' };
+  }
+  if (!cur) return { state: 'empty', title: t('studio.first_chat'), eyebrow: S.library.length ? t('assets.model_library') : t('studio.no_model_yet'), main: S.library.length ? ['assets', t('studio.see_downloaded')] : ['discover', t('studio.find_fit')], to: S.library.length ? 'models/downloaded' : 'models/find' };
+  if (S.gateway?.listening === false && haveFiles(cur)) return { state: 'stopped', eyebrow: t('app.service_not_connected'), title: c?.name || cur.repo, main: ['settings', t('studio.open_settings')], to: 'settings' };
+  if (!haveFiles(cur)) return { state: 'stopped', eyebrow: t('studio.not_downloaded', { eng }), title: c?.name || cur.repo, main: ['prepare', t('common.prepare_and_start')] };
+  return { state: 'stopped', eyebrow: t('studio.ready', { eng }), title: c?.name || cur.repo, main: ['start', t('studio.start_model')] };
 }
 
 function meta(h) {
   const i = S.instance, cur = S.current, c = selectedCard(cur), f = c && fileOf(c, cur.file);
-  const vram = S.hw?.gpus?.[0]?.vram_gb ?? 16;
-  if (i.state === 'running') return `<span>${ico('gpu', true)}${th('studio.vram_gb', { vram_mb: raw(gb(i.vram_mb / 1024, 2)), vram: raw(vram) })}</span><span>${ico('link', true)}${th('studio.port', { port: raw(i.port) })}</span><span>${ico('terminal', true)}PID <b>${i.pid}</b></span>`;
-  if (f && h.state === 'stopped' && cur) return `${f.verdict.vram_gb == null ? '' : `<span>${ico('gpu', true)}${th('studio.estimated_vram_gb', { vram_gb: raw(gb(f.verdict.vram_gb)), estimate: raw(f.verdict.estimate ? t('studio.estimate') : t('studio.measured')) })}</span>`}${f.size_gb == null ? '' : `<span>${ico('disk', true)}${th('studio.file', { size_gb: raw(fmtGb(f.size_gb)) })}</span>`}<span>${esc(ENGINE_NAME[f.native_engine] || f.quant)}</span>`;
+  if (i.state === 'running') {
+    const memory = i.vram_mb != null ? `<span>${ico('gpu', true)}${fmtGb(i.vram_mb / 1024)}</span>` : '';
+    return memory + (i.port ? `<span>${ico('link', true)}:${esc(i.port)}</span>` : '');
+  }
+  if (f && h.state === 'stopped' && cur) return `${f.verdict?.vram_gb == null ? '' : `<span>${ico('gpu', true)}${th('studio.estimated_vram_gb', { vram_gb: raw(gb(f.verdict?.vram_gb)), estimate: raw(f.verdict.estimate === false ? t('studio.measured') : t('studio.estimate')) })}</span>`}${f.size_gb == null ? '' : `<span>${ico('disk', true)}${th('studio.file', { size_gb: raw(fmtGb(f.size_gb)) })}</span>`}<span>${esc(ENGINE_NAME[f.native_engine] || f.quant)}</span>`;
   return '';
 }
 
@@ -129,102 +145,108 @@ function benchRow() {
   </div>`;
 }
 
+// Only retain sessions actually observed in this window. A library listing has no usage order.
+const recent = [];
+function rememberRun(i) {
+  const key = JSON.stringify([i.repo, i.file, i.engine]);
+  const at = recent.findIndex(row => row.key === key);
+  if (at >= 0) recent.splice(at, 1);
+  recent.unshift({ key, name: i.name || i.repo, file: i.file, repo: i.repo });
+  recent.length = Math.min(recent.length, 3);
+}
+
+function nextSteps(h, url) {
+  const steps = [];
+  const link = (to, label) => `<button class="btn btn-ghost sm" data-action="goto" data-to="${to}">${label}</button>`;
+  if (h.to === 'chat') {
+    steps.push([t('studio.ask'), t('studio.ask_hint'), link('chat', t('common.chat'))]);
+    if (url) steps.push([t('studio.connect'), t('studio.connect_hint'), `<button class="btn btn-ghost sm" data-action="copy" data-copy="${esc(url)}">${t('common.copy_address')}</button>`]);
+  } else if (h.state === 'transfer' || h.busy) {
+    steps.push([t('studio.view_downloads'), t('downloads.active_hint'), link('downloads', t('common.downloads'))]);
+  } else if (h.err || h.to === 'settings') {
+    steps.push([t('studio.view_logs'), t('studio.review_hint'), link('monitor/logs', t('studio.view_logs'))]);
+  } else if (h.state === 'empty') {
+    steps.push([t('studio.find_fit'), t('studio.find_hint'), link('models/find', t('nav.find_models'))]);
+  } else {
+    steps.push([t('assets.launch_params'), t('studio.params_hint'), link('prepare/config', t('assets.launch_params'))]);
+  }
+  if (h.to !== 'chat') steps.push([t('common.models'), t('studio.local_hint'), link('models/downloaded', t('studio.see_downloaded'))]);
+  steps.push([t('studio.monitor'), t('studio.monitor_hint'), link('monitor', t('common.monitor'))]);
+  return `<section class="card next-card"><h2 class="t-card">${t('studio.next')}</h2>
+    ${steps.map(([name, note, action], n) => `<div class="next-step"><b>${n + 1}</b><div><strong>${name}</strong><p class="t-meta">${note}</p></div>${action}</div>`).join('')}
+  </section>`;
+}
+
 export function render() {
   const h = head(), i = S.instance, cur = S.current, c = selectedCard(cur), f = c && fileOf(c, cur.file);
-  const name = i.state !== 'stopped' ? i.name : c?.name;
-  const vram = S.hw?.gpus?.[0]?.vram_gb ?? 16, ram = S.hw?.ram?.total_gb ?? 32;
-  const on = i.state === 'running';
-  const url = S.gateway?.base_url || 'http://127.0.0.1:17870/v1';
+  const on = i.state === 'running', transfer = h.state === 'transfer';
+  const file = transfer ? S.run.plan?.file : i.state !== 'stopped' && (on || h.busy || h.err) ? i.file : cur?.file;
+  const gpus = S.hw?.gpus || [], ram = S.hw?.ram?.total_gb;
+  if (on) rememberRun(i);
+  const url = S.gateway?.listening && S.gateway.base_url;
   const verdict = f?.verdict;
   const saved = S.savedGb || 0;
-  // Video memory split: weights and chat cache as before, plus what the projector, draft model and MTP blocks add (from the engine's own resource check).
   ensureModels(); ensureRunning(); ensureBench();
-  // A running model's card asks with the tuning it was started with, so the estimate is of that launch. The engine options are
-  // flat on the running options (LaunchOptions flattens Tuning): only the ones it was started with are there, and an absent one
-  // stays out of the request so the profile's value is used.
-  const ro = H.running?.options || {};
-  const tuned = { cache_type: ro.cache_type, flash_attn: ro.flash_attn, batch: ro.batch, threads: ro.threads, parallel: ro.parallel, ram_keep_gib: ro.ram_keep_gib, vram_reserve_mib: ro.vram_reserve_mib, pool_workers: ro.pool_workers, prefill: ro.prefill, conversation_cache_mib: ro.conversation_cache_mib, projector_on_cpu: ro.projector_on_cpu };
-  const rep = on ? fitNow(idOf(i.repo, i.file), { engine: i.engine, preset: H.running?.preset || undefined, context: ro.context || undefined, tuning: tuned }) : null;
-  const exRows = on ? extraRows(rep) : [];
-  const exGb = exRows.reduce((a, r) => a + Number(r[2]), 0);
-  const usedGb = i.vram_mb / 1024, wGb = Math.max(0, usedGb * 0.85 - exGb);
-  const vramSegs = on ? [['r1', wGb], ['r2', usedGb * 0.15], ...(exGb ? [['r4', exGb]] : [])] : [['r3', 0.9]];
-  const vramRows = on ? [['c1', t('common.model_weights'), gb(wGb, 2)], ['c2', t('common.chat_cache'), gb(usedGb * 0.15, 2)], ...exRows, ['c3', t('studio.reserved_by_the_system'), '0.90']] : [['c1', t('common.model_weights'), '0.00'], ['c2', t('common.chat_cache'), '0.00'], ['c3', t('studio.reserved_by_the_system'), '0.90']];
   const attention = [];
-  if (i.state === 'error') attention.push({ what: t('studio.the_engine_didnt_start'), why: msgText(i.message), next: [{ label: t('studio.try_again'), action: 'ws-main' }, { label: t('studio.view_logs'), action: 'open-logs' }] });
+  if (h.err) attention.push({ what: t('studio.the_engine_didnt_start'), why: msgText(i.message), next: [{ label: t('studio.view_logs'), action: 'open-logs' }] });
   // A failed start offers the next engine of the order ([`plinth_engines::recommend`], one button, never automatic): the Studio shows
   // it before the logs line, so the way forward is the first thing seen.
-  if (i.state === 'error' && i.fallback) attention.push({ what: th('studio.try_engine_offer', { engine: i.fallback.name }), why: msgText(i.fallback.reason), next: [{ label: t('studio.try_engine', { engine: i.fallback.name }), action: 'start-fallback' }] });
-  if (S.gateway && !S.gateway.listening) attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-settings' }] });
-  if (verdict?.level === 'slow' && cur && !on) attention.push({ what: t('studio.this_combination_will_be_slower'), why: msgText(verdict.reason), next: [{ label: t('studio.see_smaller_versions'), action: 'choose-file' }] });
-  if (cur && !haveFiles(cur) && !on) attention.push({ what: t('studio.the_model_file_isnt_downloaded'), why: t('studio.click_prepare_and_start_and'), next: [{ label: t('common.go_to_prepare'), action: 'choose-location' }] });
+  if (h.err && i.fallback && i.engine === cur?.engine) attention.push({ what: th('studio.try_engine_offer', { engine: i.fallback.name }), why: msgText(i.fallback.reason), next: [{ label: t('studio.try_engine', { engine: i.fallback.name }), action: 'start-fallback' }] });
+  if (S.gateway?.listening === false && h.state !== 'empty') attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-settings' }] });
+  if (verdict?.level === 'slow' && cur && h.state === 'stopped') attention.push({ what: t('studio.this_combination_will_be_slower'), why: msgText(verdict.reason), next: [{ label: t('studio.see_smaller_versions'), action: 'choose-file' }] });
+  const expanded = el().querySelector('.studio-more')?.open;
   const paint = () => {
   el().innerHTML = `
-  ${legacyBanner()}${hfNotices()}
+  ${legacyBanner()}
   <div class="page-head">
-    <div><p class="t-eyebrow">${esc(cur?.repo || t('studio.no_model_chosen'))}</p><h1 class="t-display" id="h-workspace" tabindex="-1">${t('common.studio')}</h1></div>
-    <div class="chips"><span class="chip">${ico('lock', true)}${t('common.this_pc')}</span><span class="chip">${ico('cache', true)}${t('studio.one_instance_at_a_time')}</span>${c ? `<span class="chip">${esc(t(`task.${c.task}`))}</span>` : ''}${c?.verified ? `<span class="chip line">${ico('verify', true)}${t('common.verified')}</span>` : c ? `<span class="chip line">${ico('flask', true)}${t('common.not_verified')}</span>` : ''}</div>
+    <div><div class="page-title-row"><h1 class="t-display" id="h-workspace" tabindex="-1">${t('common.studio')}</h1>
+      ${on ? `<span class="badge sage plain">${t('downloads.server_running')}</span>` : ''}</div>
+      <p class="t-meta">${t('studio.intro')}</p></div>
+    <button id="ws-manage" class="btn btn-ghost sm" data-action="goto" data-to="instances">${ico('tuning', true)}${t('common.instances')}</button>
   </div>
-  <div class="stack">
+  <div class="studio-grid">
     <section class="slab" id="slab" data-state="${h.state}" aria-label="${ta('studio.current_model_and_engine')}">
       <svg class="emblem" viewBox="88 88 336 336" aria-hidden="true"><path class="e1" fill-rule="evenodd" d="M158 96H254A100 100 0 0 1 254 296H222V352H158Z M222 156H254A40 40 0 0 1 254 236H222Z"/><rect class="e2" x="112" y="360" width="288" height="56" rx="16"/></svg>
-      <p class="t-eyebrow">${esc(h.eyebrow)}</p>
-      <h2 id="slab-title">${esc(h.title)}</h2>
-      ${name ? `<p class="t-meta slab-model">${esc(name)}${cur && !on && f ? ` · ${esc(f.quant)}` : ''}</p>` : ''}
-      <div class="meta">${meta(h)}</div>
-      ${slabTags()}
+      <p class="slab-model" role="status">${esc(h.eyebrow)}</p>
+      <h2 id="slab-title">${h.to === 'chat' ? t('studio.chat_ready') : esc(h.title)}</h2>
+      ${h.to === 'chat' ? `<strong class="studio-model-name">${esc(h.title)}</strong>` : ''}
+      ${file ? `<p class="t-meta slab-model">${esc(file)}</p>` : ''}
+      ${transfer || !cur && !on ? '' : `<div class="meta">${meta(h)}</div>${slabTags()}`}
       ${on ? stripHtml() : ''}
       ${slabLoad()}
-      ${h.err ? `<p class="slab-err">${esc(msgText(i.message))}</p>` : ''}
       <div class="acts">
-        <button class="btn btn-slab" id="slab-main" data-action="ws-main" ${h.busy ? 'aria-disabled="true"' : ''}>${ico(h.main[0], true).replace('class="icon', h.busy ? 'class="icon spin' : 'class="icon')}<span>${esc(h.main[1])}</span></button>
-        ${on ? `<button class="btn btn-slab-ghost btn" data-action="goto" data-to="chat">${ico('chat', true)}${t('common.go_to_chat')}</button>` : cur ? `<button class="btn btn-slab-ghost btn" data-action="choose-file">${ico('discover', true)}${t('studio.choose_another_model')}</button>` : ''}
+        <button class="btn btn-slab" id="slab-main" data-action="ws-main" ${h.busy && !h.to ? 'aria-disabled="true"' : ''}>${ico(h.main[0], true)}<span>${esc(h.main[1])}</span></button>
+        ${h.state === 'empty' ? `<button id="ws-import" class="btn btn-slab-ghost" data-action="import-open">${ico('folder', true)}${t('studio.import_local')}</button>` : ''}
+        ${!transfer && !h.busy && cur && (!on || (cur.repo === i.repo && cur.file === i.file)) ? `<button id="ws-params" class="btn btn-slab-ghost" data-action="goto" data-to="prepare/config">${ico('tuning', true)}${t('assets.launch_params')}</button>` : ''}
+        ${on ? `<button id="ws-stop" class="btn btn-slab-ghost" data-action="asset-stop">${ico('stop', true)}${t('common.stop')}</button>` : ''}
+        ${transfer && h.to === 'prepare' ? `<button id="ws-downloads" class="btn btn-slab-ghost" data-action="goto" data-to="downloads">${t('studio.view_downloads')}</button>` : ''}
       </div>
-      ${saved > 0 ? `<p class="proof">${ico('dedup', true)}${t('studio.reusing_existing_files_saves', { saved: fmtGb(saved) })}</p>` : ''}
     </section>
+    ${nextSteps(h, url)}
   </div>
-  <div class="api-pill">
+  ${url ? `<div class="api-pill">
     ${ico('api')}
     <div class="grow"><span class="t-meta">${t('studio.unified_api_this_pc_only')} ${hint('api')}</span><code id="api-url">${esc(url)}</code></div>
-    <button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(url)}">${ico('copy', true)}<span>${t('common.copy_address')}</span></button>
-  </div>
-  <div class="grid g-3">
-    <section class="card" aria-labelledby="h-vram">
-      <header><h2 class="t-card" id="h-vram">${t('studio.vram')}</h2><span class="chip">${ico('gpu', true)}${esc((S.hw?.gpus?.[0]?.name || 'GPU').replace('NVIDIA GeForce ', ''))}</span></header>
-      <div class="ring-wrap"><div class="ring">${ringHtml(vramSegs, vram, 'GB')}</div><ul class="legend">${legendHtml(vramRows)}</ul></div>
-      <p class="t-meta pin-end">${hint('vram')}</p>
+    <button id="ws-copy" class="btn btn-pebble sm" data-action="copy" data-copy="${esc(url)}">${ico('copy', true)}<span>${t('common.copy_address')}</span></button>
+  </div>` : ''}
+  <div class="studio-overview">
+    <section class="card"><h2 class="t-card">${t('studio.this_pcs_hardware')}</h2>
+      ${gpus.map((g, n) => `<div class="studio-fact">${ico('gpu')}<div>GPU ${n} · ${esc(g.name || '—')}<p class="t-meta">${t('studio.vram')} · ${g.vram_gb != null ? fmtGb(g.vram_gb) : '—'}</p></div></div>`).join('')}
+      <div class="studio-fact">${ico('ram')}${t('common.memory')} · ${ram != null ? fmtGb(ram) : '—'}</div>
     </section>
-    <section class="card" aria-labelledby="h-ram">
-      <header><h2 class="t-card" id="h-ram">${t('common.memory')}</h2><span class="chip">${ico('ram', true)}${ram} GB</span></header>
-      <div class="ring-wrap"><div class="ring">${ringHtml(on ? [['r1', i.ram_mb / 1024], ['r3', 5]] : [['r3', 5]], ram, 'GB')}</div><ul class="legend">${legendHtml(on ? [['c1', t('studio.part_kept_in_memory'), gb(i.ram_mb / 1024, 2)], ['c3', t('studio.system_and_other_programs'), '5.00']] : [['c1', t('studio.part_kept_in_memory'), '0.00'], ['c3', t('studio.system_and_other_programs'), '5.00']])}</ul></div>
-      <p class="t-meta pin-end">${hint('ram')}</p>
+    <section class="card"><header><h2 class="t-card">${t('studio.recent')}</h2><button class="btn btn-ghost sm" id="ws-library" data-action="choose-file">${t('common.models')}</button></header>
+      ${recent.length ? recent.map((r,n) => `<div class="studio-recent"><div><strong>${esc(r.name)}</strong><p class="t-meta">${esc(r.file)}</p></div>${on && !n ? `<span class="badge ink">${t('downloads.server_running')}</span>` : `<button class="btn btn-pebble sm" data-action="ws-recent" data-repo="${esc(r.repo)}" data-file="${esc(r.file)}">${t('downloads.open_model')}</button>`}</div>`).join('') : `<p class="t-meta">${t('studio.no_recent')}</p>`}
+      ${saved > 0 ? `<p class="t-meta">${t('studio.reusing_existing_files_saves', { saved: fmtGb(saved) })}</p>` : ''}
     </section>
-    <section class="card" aria-labelledby="h-dedup">
-      <header><h2 class="t-card" id="h-dedup">${t('studio.saved_by_deduplication')}</h2><span class="badge sage">${t('common.reuse')}</span></header>
-      <div class="stack-sm"><p class="t-num">${fmtGb(saved)}</p><p class="t-meta">${t('studio.identical_files_are_stored_once')}${hint('hash', t('common.what_is_a_fingerprint'))}</p></div>
-      <div class="stack-sm pin-end"><div class="bar" data-p="${S.library.length ? 1 : 0}"><i></i></div><div class="split t-meta">${S.libraryIndexing
-        ? `<span>${t('assets.indexing_the_library')}</span>`
-        : `<span>${t('studio.other_in_the_library', { library: S.library.length })}</span><span>${t('studio.total')} ${fmtGb(S.library.reduce((a, l) => a + l.size_gb, 0))}</span>`}</div></div>
+    <section class="card"><h2 class="t-card">${t('studio.needs_attention')}</h2>
+      <div id="alerts">${attention.map((a) => `<div class="alert-row">${errorBlock(a)}</div>`).join('')}</div>
+      ${runActive(S.run) ? `<button class="btn btn-pebble sm" data-action="goto" data-to="downloads">${esc(phaseText(phaseOf(S.run)))} · ${t('studio.view_downloads')}</button>` : !attention.length ? `<p class="t-meta">${t('studio.all_good')}</p>` : ''}
     </section>
   </div>
-  ${benchRow()}
-  <div class="grid g-8-4">
-    <section class="card" aria-labelledby="h-model">
-      <header><h2 class="t-card" id="h-model">${t('common.models')}</h2><span class="chips">${c ? `<button class="btn btn-ghost sm" data-action="goto" data-to="prepare/config">${ico('tuning', true)}${t('assets.launch_params')}</button>` : ''}${on ? `<button class="btn btn-outline sm" data-action="goto" data-to="models/downloaded">${ico('refresh', true)}${t('studio.switch_model')}</button>` : ''}<button class="btn btn-ghost sm" data-action="goto" data-to="models/downloaded">${ico('folder', true)}${t('studio.see_downloaded')}</button></span></header>
-      ${c ? `<dl class="stat-grid">
-        <div class="stat"><span class="t-meta">${t('common.models')}</span><b>${esc(c.name)}</b></div>
-        <div class="stat"><span class="t-meta">${th('studio.file_quantization', { quant: raw(hint('quant', '?')) })}</span><b>${esc(f?.quant || '')} · ${fmtGb(f?.size_gb || 0)}</b></div>
-        <div class="stat"><span class="t-meta">${t('studio.verdict')}</span><b>${verdict ? verdictBadge(verdict) : ''}</b></div>
-        <div class="stat"><span class="t-meta">${t('studio.this_pcs_hardware')}</span><b>${esc((S.hw?.gpus?.[0]?.name || '').replace('NVIDIA GeForce ', ''))} ${th('studio.gb_vram_gb_memory', { vram: raw(vram), ram: raw(ram) })}</div>
-      </dl>` : `<p class="t-meta">${t('studio.no_model_chosen_yet_search')}</p><div><button class="btn btn-primary sm" data-action="goto" data-to="models/find">${ico('discover', true)}${t('common.choose_a_model')}</button></div>`}
-    </section>
-    <section class="card" aria-labelledby="h-attn">
-      <header><h2 class="t-card" id="h-attn">${t('studio.needs_attention')}</h2><span class="badge mist">${attention.length}</span></header>
-      <div id="alerts">${attention.length ? attention.map((a) => `<div class="alert-row">${errorBlock(a)}</div>`).join('') : `<p class="t-meta">${ico('success', true)} ${t('studio.all_good')}</p>`}</div>
-    </section>
-  </div>`;
+  ${hfNotices()}
+  ${on ? `<details class="studio-more" ${expanded ? 'open' : ''}><summary>${t('common.benchmark')} · ${t('studio.current_run_profile')}</summary>${benchRow()}</details>` : ''}`;
   };
-  paint();
+  redrawKeepFocus(el(), paint);
   applyVars(el());
   if (lastHead !== h.title) { const box = $('#slab-title'); box.classList.add('swap'); lastHead = h.title; }
   if (lastState && lastState !== h.state) { const em = $('#slab .emblem'); em.classList.add('bump'); }
@@ -232,10 +254,17 @@ export function render() {
 }
 
 export const actions = {
+  'ws-recent'(b) {
+    const row = S.library.find(l => l.repo === b.dataset.repo && l.files.some(f => f.name === b.dataset.file));
+    if (!row) { toast(t('studio.unavailable'), 'info'); return; }
+    S.modelsFocus = row.id;
+    go('models/downloaded');
+  },
   async 'hf-dismiss'(b) { try { await api.hfDismiss(b.dataset.repo); S.settings = await api.settings(); notify('refresh'); } catch (e) { toast(e.message, 'error'); } },
   async 'ws-main'(btn) {
     const i = S.instance, cur = S.current;
-    if (i.state === 'running') { api.stop(); return; }
+    const h = head();
+    if (h.to) return go(h.to);
     if (i.state === 'starting' || i.state === 'stopping') return;
     if (!cur) return go('models/find');
     if (!haveFiles(cur)) return go('prepare');

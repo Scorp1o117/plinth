@@ -1,8 +1,8 @@
 // Downloaded models: what is on disk, where, whether its fingerprint is checked, and how much space is left.
 import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock, redrawKeepFocus, later, confirmDialog, ENGINE_NAME } from '../util.js';
-import { S, setCurrent, card } from '../store.js';
+import { S, setCurrent, card, instanceBusy, isRunningSelection, serverLibraryRow } from '../store.js';
 import { api } from '../api.js';
-import { pick } from './models.js';
+import { pick, searchFromLibrary } from './models.js';
 import { hfNotices } from './workspace.js';
 import { ensureModels, rowOf, visionBadge, multimodalBadge, modelSettingsBlock, defaultProfileFor } from '../hub.js';
 import { libraryFamilyIcon } from '../modelfamily.js';
@@ -61,16 +61,7 @@ function preferredFile(l) {
 
 /** The row whose model is the one loaded now (any of its files, a companion included). */
 function runningRow(l) {
-  return S.instance?.state === 'running' && S.instance.repo === l.repo && (l.files || []).some((f) => f.name === S.instance.file);
-}
-
-/** Whether `sel` IS the model the engine has loaded now, revision included (issue #163). "Use" on it must not switch:
- *  there is nothing to stop, and stopping only to reload the same file pauses the model for nothing. Another file or
- *  another engine is a real switch. */
-function isRunningSelection(sel) {
-  const i = S.instance;
-  if (!sel || i?.state !== 'running') return false;
-  return i.repo === sel.repo && i.file === sel.file && i.engine === sel.engine && (S.current?.revision || null) === (sel.revision || null);
+  return S.instance?.state === 'running' && serverLibraryRow()?.id === l.id;
 }
 
 /** The object the right-hand context panel is about: the row picked last (kept across redraws and updates), else the
@@ -78,22 +69,11 @@ function isRunningSelection(sel) {
  *  card is only what the engine has loaded right now, and it points at this same library row. */
 const SEL = { id: null };
 
-/** The instance states in which an engine really holds a model: a server card exists then (`error` holds no process). */
-const SERVER_STATES = ['running', 'starting', 'stopping'];
-
-/** The library row whose file the engine has loaded now (any of its files, a companion included). */
-function serverLibraryRow() {
-  const i = S.instance;
-  if (!SERVER_STATES.includes(i?.state) || !i.repo) return null;
-  return S.library.find((l) => l.repo === i.repo && (l.files || []).some((f) => f.name === i.file))
-    || S.library.find((l) => l.repo === i.repo) || null;
-}
-
 /** Which row the page shows in its context panel. `S.modelsFocus` is a repo another screen asked the page to open
  *  (the downloads rows' "open model"); it is read once and then dropped. */
 function selectedRow() {
   if (S.modelsFocus) {
-    const focused = S.library.find((l) => l.repo === S.modelsFocus);
+    const focused = S.library.find((l) => l.id === S.modelsFocus) || S.library.find((l) => l.repo === S.modelsFocus);
     S.modelsFocus = null;
     if (focused) SEL.id = focused.id;
   }
@@ -108,22 +88,35 @@ function selectedRow() {
 /** One library row: the model's own name first, the file or folder it is stored under second, and the quantization as a
  *  tag (issue #84). A folder named only after its quantization is not a model name. The row selects the object on the
  *  left and carries the one primary action at its end; the right-hand panel holds the full context. */
+function targetEngine(l, file) {
+  const current = S.current?.repo === l.repo && S.current.file === file ? S.current.engine : null;
+  return l.engine || current || (S.current?.repo === l.repo ? S.current.engine : null) || 'llama_cpp';
+}
+
+function useButton(l, primary = false) {
+  const i = S.instance;
+  const multi = mainEntries(l).length > 1;
+  const same = runningRow(l) && !multi && targetEngine(l, i.file) === i.engine;
+  const style = primary ? 'btn-primary' : 'btn-outline sm';
+  if (same) return `<button class="btn ${style}" data-action="goto" data-to="chat">${ico('chat', true)}${t('studio.chat_now')}</button>`;
+  const live = i?.state === 'running';
+  const label = multi ? t('assets.choose_a_model_file') : live ? t('assets.switch_to_this') : t('common.use_it');
+  return `<button class="btn ${style}" data-action="asset-use" data-id="${esc(l.id)}" ${['starting', 'stopping'].includes(i?.state) ? 'disabled' : ''}>${ico(live ? 'refresh' : 'start', true)}${label}</button>`;
+}
+
 function libraryRow(l, selected) {
   const id = libraryIdentity(l, S.cards.get(l.repo)?.name || '');
-  const quant = id.quant ? `<span class="badge mist plain" title="${ta('glossary.quant.name')}">${esc(id.quant)}</span>` : '';
+  const quant = mainEntries(l).length === 1 && id.quant ? `<span class="badge mist plain" title="${ta('glossary.quant.name')}">${esc(id.quant)}</span>` : '';
   const here = runningRow(l);
-  // A running engine makes every row a switch, the running model's own row included: another file of the same family (a
-  // different quant) is a switch too, and the picker says what will be stopped (issue #163).
-  const live = SERVER_STATES.includes(S.instance?.state);
   const roles = l.files.map((f) => `<span class="badge mist plain">${esc(roleLabel(f))}</span>`).join('');
   return `<li class="library-row${selected ? ' is-selected' : ''}" data-lib-id="${esc(l.id)}">
     <button class="object-select" type="button" data-action="asset-select" data-id="${esc(l.id)}" aria-pressed="${selected}">
-      <span class="thumb th-sand fam-thumb">${libraryFamilyIcon(l)}</span>
+      <span class="thumb th-sand fam-thumb">${libraryFamilyIcon(l)}${selected ? `<span class="selection-mark" aria-hidden="true">${ico('check', true)}</span>` : ''}</span>
       <span class="object-copy"><strong class="model-name" title="${esc(id.name)}">${esc(id.name)}</strong><span class="t-meta mono model-sub" title="${esc(l.path)}">${esc(id.secondary)}</span></span>
-      <span class="row-badges">${here ? `<span class="badge ink">${ico('check', true)}${t('assets.running_this')}</span>` : ''}<span class="badge mist plain">${fmtGb(id.sizeGb || l.size_gb)}</span>${quant}${mainEntries(l).length > 1 ? `<span class="badge mist plain">${th('assets.file_count', { n: raw(mainEntries(l).length) })}</span>` : ''}</span>
+      <span class="row-badges">${here ? `<span class="badge ink">${t('assets.running_this')}</span>` : ''}<span class="badge mist plain">${fmtGb(id.sizeGb || l.size_gb)}</span>${quant}${mainEntries(l).length > 1 ? `<span class="badge mist plain">${th('assets.file_count', { n: raw(mainEntries(l).length) })}</span>` : ''}</span>
     </button>
     <div class="object-actions">
-      <button class="btn btn-outline sm" data-action="asset-use" data-id="${esc(l.id)}">${ico(live ? 'refresh' : 'start', true)}${live ? t('assets.switch_to_this') : t('common.use_it')}</button>
+      ${useButton(l)}
       <button class="btn btn-ghost sm" data-action="asset-params" data-id="${esc(l.id)}" title="${ta('assets.launch_params_hint')}">${ico('tuning', true)}${t('assets.launch_params')}</button>
       <button class="btn btn-ghost sm" data-action="asset-remove" data-id="${esc(l.id)}" aria-label="${ta('assets.remove_model')}">${ico('minus', true)}${t('common.remove')}</button>
     </div>
@@ -156,21 +149,20 @@ function perFileTags(l) {
  *  belongs to; stopping it removes the card, not the model (that stays in 模型库). */
 function serverCardHtml(l, selected) {
   const i = S.instance;
-  const id = l ? libraryIdentity(l, S.cards.get(l.repo)?.name || '') : null;
   const name = i.name || l?.name || i.repo || '';
   const engine = ENGINE_NAME[i.engine || l?.engine] || i.engine || '';
   const stateWord = t(i.state === 'starting' ? 'downloads.server_starting' : i.state === 'stopping' ? 'downloads.server_stopping' : 'downloads.server_running');
-  const quant = id?.quant ? `<span class="badge mist plain">${esc(id.quant)}</span>` : '';
+  const quant = quantOf(i.file || '') ? `<span class="badge mist plain">${esc(quantOf(i.file))}</span>` : '';
   return `<article class="server-card${selected ? ' is-selected' : ''}" data-server-id="${esc(i.repo || '')}">
     <button class="object-select" type="button" data-action="asset-select" data-id="${esc(l?.id || '')}" aria-pressed="${selected}" ${l ? '' : 'aria-disabled="true"'}>
       <span class="thumb th-sage">${ico('pulse')}</span>
-      <span class="object-copy"><strong class="model-name" title="${esc(name)}">${esc(name)}</strong><span class="t-meta mono model-sub">${esc(i.file || '')}</span></span>
+      <span class="object-copy"><strong class="model-name" title="${esc(name)}">${esc(name)}</strong><span class="t-meta mono model-sub" title="${esc(i.file)}">${esc(i.file || '')}</span></span>
       <span class="row-badges"><span class="badge ink">${esc(stateWord)}</span>${i.port ? `<span class="badge mist plain">:${esc(i.port)}</span>` : ''}</span>
     </button>
     <div class="object-actions">
-      <button class="btn btn-primary sm" data-action="goto" data-to="chat">${ico('chat', true)}${t('common.go_to_chat')}</button>
+      <button class="btn btn-primary sm" data-action="goto" data-to="chat" ${i.state === 'running' ? '' : 'disabled'}>${ico('chat', true)}${t('studio.chat_now')}</button>
       ${l ? `<button class="btn btn-outline sm" data-action="asset-params" data-id="${esc(l.id)}" title="${ta('assets.launch_params_hint')}">${ico('tuning', true)}${t('assets.launch_params')}</button>` : ''}
-      <button class="btn btn-pebble sm" data-action="asset-stop">${ico('stop', true)}${t('common.stop')}</button>
+      <button class="btn btn-pebble sm" data-action="asset-stop" ${i.state === 'running' ? '' : 'disabled'}>${ico('stop', true)}${t('common.stop')}</button>
     </div>
     <div class="restart-note">${ico('info')}<span>${th('assets.server_params_note', { engine })}</span>${quant}</div>
   </article>`;
@@ -190,7 +182,7 @@ function detailHtml(l) {
   const here = runningRow(l);
   const server = here && l.id === (serverLibraryRow()?.id || '');
   const engine = ENGINE_NAME[i.engine || l.engine] || i.engine || '';
-  const quant = id.quant ? `<span class="badge mist plain" title="${ta('glossary.quant.name')}">${esc(id.quant)}</span>` : '';
+  const quant = mainEntries(l).length === 1 && id.quant ? `<span class="badge mist plain" title="${ta('glossary.quant.name')}">${esc(id.quant)}</span>` : '';
   const total = (l.files || []).reduce((a, f) => a + (Number(f.size_gb) || 0), 0);
   const rows = [
     ['assets.detail_state', here ? th('assets.detail_running', { port: raw(esc(i.port || '')), engine: raw(esc(engine)) }) : t(l.source === 'import' ? 'assets.import_in_place' : 'assets.detail_stopped')],
@@ -208,11 +200,9 @@ function detailHtml(l) {
     </div>
     <div class="file-tags">${quant}<span class="badge mist plain">${fmtGb(id.sizeGb || l.size_gb)}</span>${mainEntries(l).length > 1 ? `<span class="badge mist plain">${th('assets.file_count', { n: raw(mainEntries(l).length) })}</span>` : ''}</div>
     <div class="kv">${rows.map(([k, v]) => `<div><span class="kv-k">${t(k)}</span><span class="kv-v mono">${esc(v)}</span></div>`).join('')}</div>
-    ${here ? `<div class="notice"><span class="grow">${t('assets.detail_next_start_note')}</span></div>` : ''}
     <div class="detail-actions">
-      <button class="btn btn-primary" data-action="asset-use" data-id="${esc(l.id)}">${ico(SERVER_STATES.includes(i?.state) ? 'refresh' : 'start', true)}${SERVER_STATES.includes(i?.state) ? t('assets.switch_to_this') : t('common.use_it')}</button>
+      ${useButton(l, true)}
       <button class="btn btn-outline" data-action="asset-params" data-id="${esc(l.id)}">${ico('tuning', true)}${t('assets.launch_params')}</button>
-      ${here ? `<button class="btn btn-pebble" data-action="goto" data-to="chat">${ico('chat', true)}${t('common.go_to_chat')}</button>` : ''}
     </div>
     <details class="fold" open><summary>${t('assets.detail_files')}</summary><div class="fold-body"><ul class="items file-roles">${fileLines(l)}</ul></div></details>
   </aside>`;
@@ -236,36 +226,35 @@ function storageCards() {
 export function render() {
   ensureModels();
   const total = S.library.reduce((a, l) => a + l.size_gb, 0);
+  const query = $('#library-query')?.value || '';
   const sel = selectedRow();
   const server = serverLibraryRow();
-  const live = SERVER_STATES.includes(S.instance?.state);
+  const live = instanceBusy();
   el().innerHTML = `
   <div class="page-head">
     <div>
-      <p class="t-eyebrow">Models · ${t('assets.eyebrow_objects')}</p>
       <div class="page-title-row"><h1 class="t-display" id="h-assets" tabindex="-1">${t('common.models')}</h1>
-        ${server ? `<span class="badge ink plain">${th('assets.server_count', { n: raw(1) })}</span>` : ''}
         <span class="badge mist plain">${th('assets.library_count', { n: raw(S.library.length) })}</span></div>
-      <p class="t-meta">${t('assets.object_page_intro')}${hint('hash', t('common.what_is_a_fingerprint'))}</p>
     </div>
     <div class="chips"><button class="btn btn-outline sm" data-action="import-open">${ico('folder', true)}${t('common.i_already_have_model_files')}</button><button class="btn btn-ghost sm" data-action="goto" data-to="models/find">${ico('discover', true)}${t('nav.find_models')}</button></div>
   </div>
+  <div class="input-row grow-row library-search"><span class="si">${ico('search')}</span>
+    <input class="input" id="library-query" type="search" value="${esc(query)}" placeholder="${ta('models.search_a_model_name_or')}" aria-label="${ta('common.search_models')}" autocomplete="off">
+    <button class="btn btn-primary" data-action="asset-search">${t('common.search')}</button>
+  </div>
   ${tabBar('models')}
   ${hfNotices()}
-  ${live ? `<div class="notice" id="lib-switch-note">${ico('refresh')}<span class="grow">${th('assets.choose_another_model_to_switch', { name: S.instance.name || S.instance.repo })}</span></div>` : ''}
   <div class="model-space">
     <div class="model-index" aria-label="${ta('assets.object_list')}">
       <section class="model-index-section" aria-labelledby="h-model-servers">
-        <div class="section-rule"><strong id="h-model-servers">${t('assets.model_servers')}</strong><span class="t-meta">${server ? th('assets.server_count_note', { n: raw(1) }) : t('assets.no_server_note')}</span></div>
-        ${server ? serverCardHtml(server, sel?.id === server.id) : `<div class="empty"><p class="t-meta">${t('assets.no_server')}</p></div>`}
-        <div class="object-note">${ico('info')}<span>${t('assets.model_servers_note')}</span></div>
+        <div class="section-rule"><strong id="h-model-servers">${t('assets.model_servers')}</strong><span class="t-meta">${S.instance?.state === 'running' ? th('assets.server_count_note', { n: raw(1) }) : ''}</span></div>
+        ${live ? serverCardHtml(server, !!server && sel?.id === server.id) : `<div class="empty"><p class="t-meta">${t('assets.no_server')}</p></div>`}
       </section>
       <section class="model-index-section" aria-labelledby="h-model-library">
         <div class="section-rule"><strong id="h-model-library">${t('assets.model_library')}</strong><span class="t-meta">${S.libraryIndexing ? t('assets.indexing_the_library') : th('assets.library_rule_note', { total: raw(fmtGb(total)) })}</span><button class="btn btn-ghost sm" data-action="hf-check">${ico('refresh', true)}${t('assets.check_for_new_model_versions')}</button></div>
         ${S.library.length ? `<ul class="items lib-list">${S.library.map((l) => libraryRow(l, l.id === sel?.id)).join('')}</ul>`
       : S.libraryIndexing ? `<div class="loading-row" role="status">${ico('loader').replace('class="icon', 'class="icon spin')}<span class="t-item">${t('assets.indexing_the_library')}</span></div>`
       : `<div class="empty"><p class="t-item">${t('assets.the_library_is_empty')}</p><p class="t-meta">${t('assets.download_one_on_the_models')}</p><div class="chips"><button class="btn btn-primary sm" data-action="goto" data-to="models/find">${ico('discover', true)}${t('common.choose_a_model')}</button><button class="btn btn-outline sm" data-action="import-open">${ico('folder', true)}${t('common.i_already_have_model_files')}</button></div></div>`}
-        <div class="object-note">${ico('info')}<span>${t('assets.model_library_note')}</span></div>
       </section>
     </div>
     <div class="stack"><div class="model-space-side">${detailHtml(sel)}</div>${storageCards()}</div>
@@ -348,6 +337,7 @@ function fileDlgHtml() {
   const main = mainEntries(l);
   const extra = (l.files || []).filter((f) => !isMain(f));
   const cur = FP.file?.name;
+  const replacing = FP.switching && !(runningRow(l) && S.instance.file === cur && targetEngine(l, S.instance.file) === S.instance.engine);
   const row = (e) => {
     const f = e.file;
     const q = quantOf(f.name);
@@ -358,13 +348,13 @@ function fileDlgHtml() {
   };
   return `<div class="in">
     <header class="dm-head"><div class="grow"><p class="t-meta mono">${esc(l.repo)}</p><h2 class="t-section" id="df-t">${t('assets.choose_a_model_file')}</h2></div><button class="icon-btn" data-action="fp-close" aria-label="${ta('common.close')}">${ico('close')}</button></header>
-    ${FP.switching ? `<div class="notice" id="fp-switch-note">${ico('refresh')}<div class="grow"><p class="t-item">${th('assets.switch_stops_the_running', { name: S.instance.name || S.instance.repo })}</p><p class="t-meta">${t('assets.the_new_model_loads_after')}</p></div></div>` : ''}
+    ${replacing ? `<div class="notice" id="fp-switch-note">${ico('refresh')}<div class="grow"><p class="t-item">${th('assets.switch_stops_the_running', { name: [S.instance.name || S.instance.repo, S.instance.file, S.instance.port].filter(Boolean).join(' · ') })}</p><p class="t-meta">${t('assets.the_new_model_loads_after')}</p></div></div>` : ''}
     ${FP.busy ? `<div class="notice" id="fp-busy" role="status">${ico('loader').replace('class="icon', 'class="icon spin')}<span class="grow">${t('assets.switching_and_loading')}</span></div>` : ''}
     <p class="t-meta">${t('assets.every_file_with_its_role')}</p>
     <div class="file-list" role="radiogroup" aria-label="${ta('assets.model_files')}">${main.length ? main.map(row).join('') : `<p class="t-meta">${t('assets.no_model_file_here')}</p>`}</div>
     ${extra.length ? `<h3 class="t-card">${t('assets.attached_files')}</h3><ul class="items file-roles">${extra.map((f) => `<li>${ico(roleIcon(f), true)}<span class="grow"><span class="t-item mono">${esc(f.name)}</span><span class="t-meta">${esc(roleLabel(f))}${quantOf(f.name) ? ` · ${esc(quantOf(f.name))}` : ''} · ${fmtGb(f.size_gb)}</span></span><span class="badge mist plain">${esc(roleLabel(f))}</span></li>`).join('')}</ul>` : ''}
     ${FP.error ? errorBlock({ what: t('assets.the_switch_failed'), why: FP.error, next: [] }) : ''}
-    <div class="foot"><button class="btn btn-ghost" data-action="fp-close" ${FP.busy ? 'disabled' : ''}>${t('common.cancel')}</button><button class="btn btn-primary" data-action="fp-go" ${FP.busy || !FP.file ? 'aria-disabled="true"' : ''}>${ico(FP.switching ? 'refresh' : 'start', true)}${FP.switching ? t('assets.switch_now') : t('assets.use_this_file')}</button></div>
+    <div class="foot"><button class="btn btn-ghost" data-action="fp-close" ${FP.busy ? 'disabled' : ''}>${t('common.cancel')}</button><button class="btn btn-primary" data-action="fp-go" ${FP.busy || !FP.file ? 'aria-disabled="true"' : ''}>${ico(FP.switching ? 'refresh' : 'start', true)}${replacing ? t('assets.switch_now') : t('assets.use_this_file')}</button></div>
   </div>`;
 }
 
@@ -381,6 +371,7 @@ export function chooseFiles(l, switching) {
   FP.lib = l;
   FP.file = preferredFile(l);
   FP.switching = !!switching;
+  FP.target = { ...S.instance };
   FP.busy = false;
   FP.error = null;
   drawFiles();
@@ -406,10 +397,13 @@ async function rememberFile(l, name) {
  *  shows the switch's own progress and error on the Studio's slab. */
 async function useFile(l, w, switching) {
   if (!w) return;
+  const target = FP.target;
+  if (!switching && instanceBusy()) { closeFiles(); toast(t('assets.changed'), 'info'); return; }
+  if (switching && !stillRunning(target)) { closeFiles(); toast(t('assets.changed'), 'info'); return; }
+  if (runActive(S.run)) { closeFiles(); toast(t('downloads.busy'), 'info'); go('downloads'); return; }
   await rememberFile(l, w.name);
   const revision = l.revision;
-  const remembered = S.current?.repo === l.repo && S.current.file === w.name && S.current.revision === revision ? S.current.engine : null;
-  const engine = l.engine || remembered || (S.current?.repo === l.repo ? S.current.engine : null) || 'llama_cpp';
+  const engine = targetEngine(l, w.name);
   const sel = { repo: l.repo, file: w.name, engine, ...(revision ? { revision } : {}) };
   // The running row and the running file of the picker land here too: go to the Studio and start nothing.
   if (isRunningSelection(sel)) {
@@ -425,6 +419,7 @@ async function useFile(l, w, switching) {
       const preset = S.settings?.presets?.[l.repo]?.[w.name] ?? null;
       const profile = await defaultProfileFor(l.repo, w.name, engine, revision);
       await setCurrent(sel);
+      if (!stillRunning(target)) { closeFiles(); toast(t('assets.changed'), 'info'); return; }
       await api.switchTo(l.repo, w.name, engine, preset, profile, revision);
       closeFiles();
       go('workspace');
@@ -452,7 +447,7 @@ async function useFile(l, w, switching) {
  *  that surface always draws the model that is selected. Changing it while a download is still going cancels that task
  *  (store.js `abandonRun`), so that case asks — never silently. */
 async function openParamsFor(l) {
-  const f = preferredFile(l);
+  const f = runningRow(l) ? l.files.find(x => x.name === S.instance.file) : preferredFile(l);
   const revision = l.revision;
   const sel = f ? { repo: l.repo, file: f.name, engine: l.engine || S.current?.engine || 'llama_cpp', ...(revision ? { revision } : {}) } : null;
   const same = !sel || (S.current?.repo === sel.repo && S.current.file === sel.file && (S.current.revision || null) === (sel.revision || null));
@@ -468,7 +463,16 @@ async function openParamsFor(l) {
   go(f ? `models/params/${encodeURIComponent(f.id)}` : 'prepare/config');
 }
 
+function stillRunning(i) {
+  return S.instance.state === 'running' && ['repo', 'file', 'engine', 'pid', 'port'].every((key) => S.instance[key] === i[key]);
+}
+
+export function onKey(e) {
+  if (e.target.id === 'library-query' && e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) actions['asset-search']();
+}
+
 export const actions = {
+  'asset-search'() { searchFromLibrary($('#library-query').value); },
   // The object on the left is what the right-hand panel describes. A row that is still there keeps the selection when
   // the library is redrawn, so an update does not jump the panel to another model.
   'asset-select'(b) {
@@ -485,14 +489,20 @@ export const actions = {
     if (row) await openParamsFor(row);
     else go('prepare/config');
   },
-  'asset-stop'() { api.stop(); },
+  async 'asset-stop'() {
+    const i = { ...S.instance };
+    if (i.state !== 'running') return;
+    const yes = await confirmDialog({ title: t('assets.stop_title'), body: th('assets.stop_body', { name: i.file || i.name, engine: ENGINE_NAME[i.engine] || i.engine, port: i.port }), ok: t('common.stop'), danger: true });
+    if (!yes || !stillRunning(i)) return;
+    try { await api.stop(); } catch (e) { toast(e.message, 'error'); }
+  },
   'import-open'() {
     go('models/find');
     const started = Date.now();
     const focusWhenReady = () => {
-      const input = document.getElementById('imp-path');
+      const input = $('[data-view=models]:not([hidden]) #imp-path');
       if (input) {
-        document.getElementById('h-imp')?.scrollIntoView({ block: 'center' });
+        input.closest('.input-row').scrollIntoView({ block: 'center' });
         input.focus({ preventScroll: true });
       } else if (Date.now() - started < 2000) later(focusWhenReady, 50);
     };
@@ -505,10 +515,11 @@ export const actions = {
   // file with its role, size and quantization; a companion (a GGUF projector, an MTP draft layer) is never the model.
   async 'asset-use'(b) {
     const l = S.library.find((x) => x.id === b.dataset.id);
-    if (!l) return;
+    if (!l || ['starting', 'stopping'].includes(S.instance?.state)) return;
     const switching = S.instance?.state === 'running';
     const main = mainEntries(l);
-    if (main.length > 1) { chooseFiles(l, switching); return; }
+    if (main.length > 1 || (switching && !(runningRow(l) && targetEngine(l, S.instance.file) === S.instance.engine))) { chooseFiles(l, switching); return; }
+    if (switching) { go('workspace'); return; }
     await useFile(l, main[0]?.file || preferredFile(l), switching);
   },
   'fp-file'(b) {

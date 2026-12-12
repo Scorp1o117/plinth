@@ -374,8 +374,14 @@ function adoptTask(task_id) {
 export function applyChat(p) {
   const c = S.chat;
   const last = c.messages[c.messages.length - 1];
-  if (!last) return;
-  if (p.error) { c.error = p.error; c.busy = false; notify('chat'); return; }
+  if (!last || last.role !== 'assistant' || p.id !== c.id || (last.requestId && (last.requestId !== p.id || last.done))) return;
+  if (p.error) { last.done = true; last.failed = true; c.error = p.error; c.busy = false; notify('chat'); return; }
+  // Counts on live events are chunks. Only final usage/timings are engine figures.
+  const stats = last.stats ||= {};
+  if ((p.thinking || p.delta) && stats.ttft_ms == null && Number.isFinite(p.elapsed_ms)) stats.ttft_ms = p.elapsed_ms;
+  for (const key of ['ttft_ms', 'total_tokens', 'completion_tokens', 'prompt_tokens', 'prefill_tps', 'decode_tps', 'tokens', 'tok_s', 'elapsed_ms', 'vram_mb']) {
+    if (Number.isFinite(p[key]) && p[key] >= 0) stats[key] = p[key];
+  }
   if (p.thinking) last.thinking = (last.thinking || '') + p.thinking;
   if (p.delta) last.content += p.delta;
   if (p.tok_s) c.stats = { tok_s: p.tok_s, vram_mb: p.vram_mb, tokens: p.tokens, elapsed_ms: p.elapsed_ms };
@@ -481,4 +487,21 @@ export const running = () => S.instance?.state === 'running';
 /** Whether an engine really holds resources: `starting`, `running` or `stopping`. An `error` record has no process, no PID and no
  *  video memory (a start that failed leaves it behind), so it must not lock the engine list, the start or the Parameters page. */
 export const instanceBusy = () => ['starting', 'running', 'stopping'].includes(S.instance?.state);
+
+/** The library row whose file the engine has loaded now (any of its files, a companion included). */
+export function serverLibraryRow() {
+  const i = S.instance;
+  if (!instanceBusy() || !i.repo) return null;
+  const rows = S.library.filter((l) => l.repo === i.repo && (l.files || []).some((f) => f.name === i.file));
+  // Selection changes independently of the running process. Never infer a commit from it.
+  const matches = rows.filter(l => (l.revision || '') === (i.revision || ''));
+  return matches.find((l) => l.engine === i.engine) || matches[0] || null;
+}
+
+/** Both the library and Prepare must avoid restarting the file already in use (#163). */
+export function isRunningSelection(sel) {
+  const i = S.instance;
+  return !!sel && running() && i.repo === sel.repo && i.file === sel.file && i.engine === sel.engine
+    && (i.revision || '') === (sel.revision || '');
+}
 

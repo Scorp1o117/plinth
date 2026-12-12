@@ -6,8 +6,8 @@ import { launch } from './drive.mjs';
 // --lang en | zh-CN: the same checks with the interface in that language (default zh-CN). The labels are the ones in the glossary.
 const lang = process.argv.includes('--lang') ? process.argv[process.argv.indexOf('--lang') + 1] : 'zh-CN';
 const L = lang === 'en'
-  ? { rail: 'Studio,Instances,Models,Engines,Chat,Monitor,Settings,Help', studio: 'Studio', instances: 'Instances', models: 'Models', engines: 'Engines', monitor: 'Monitor', help: 'Help', runOptions: 'Run options', params: 'Launch parameters', prepare: 'Prepare', downloads: 'Downloads', servers: 'Model servers', library: 'Model library', stale: ['“Parameters” page', '“Assets” page', '“Logs” page', '“Feedback” page', 'Assets page', 'Logs page', 'Feedback page'] }
-  : { rail: '工作台,运行管理,模型,引擎,对话,监控,设置,帮助与反馈', studio: '工作台', instances: '运行管理', models: '模型', engines: '引擎', monitor: '监控', help: '帮助与反馈', runOptions: '运行选项', params: '启动参数', prepare: '准备', downloads: '下载', servers: '模型服务器', library: '模型库', stale: ['“参数”页', '参数页', '“资产”页', '资产页', '“日志”页', '日志页', '“反馈”页', '反馈页'] };
+  ? { rail: 'Studio,Instances,Models,Engines,Chat,Monitor,Settings,Help', studio: 'Studio', instances: 'Instances', models: 'Models', engines: 'Engines', monitor: 'Monitor', help: 'Help', runOptions: 'Run options', params: 'Launch parameters', prepare: 'Prepare', downloads: 'Downloads', servers: 'Running', library: 'Downloaded & imported', stale: ['“Parameters” page', '“Assets” page', '“Logs” page', '“Feedback” page', 'Assets page', 'Logs page', 'Feedback page'] }
+  : { rail: '工作台,运行管理,模型,引擎,对话,监控,设置,帮助与反馈', studio: '工作台', instances: '运行管理', models: '模型', engines: '引擎', monitor: '监控', help: '帮助与反馈', runOptions: '运行选项', params: '启动参数', prepare: '准备', downloads: '下载', servers: '正在运行', library: '已下载和导入', stale: ['“参数”页', '参数页', '“资产”页', '资产页', '“日志”页', '日志页', '“反馈”页', '反馈页'] };
 const app = await launch({ port: 9295 });
 const { page } = app;
 const results = [];
@@ -89,7 +89,7 @@ try {
   check('...and no raw error object or code reaches the page', !ins.raw, ins.address);
   check('...and it says whether /v1 routes the instances yet', ['on', 'off'].includes(ins.routing), ins.routing);
   await expect('#/models defaults to my models', '#/models', { nav: 'models', panels: 'assets', tab: 'vt-models-downloaded', h1: L.models });
-  const importOpen = await page.$('[data-action="import-open"]');
+  const importOpen = await page.$('[data-view=assets] [data-action="import-open"]');
   check('the empty library keeps an import action', !!importOpen);
   if (importOpen) {
     await importOpen.click(); await page.waitForTimeout(700);
@@ -132,7 +132,7 @@ try {
         params: view?.querySelectorAll('[data-action="asset-params"]').length || 0,
       };
     });
-    check('models keeps 模型服务器 and 模型库 apart', objects.servers === L.servers && objects.library === L.library, JSON.stringify(objects));
+    check('models separates running and local files', objects.servers === L.servers && objects.library === L.library, JSON.stringify(objects));
     check('...with the selected object context beside the list', objects.detail, JSON.stringify(objects));
     check('...no server card while nothing runs, and every library row reaches the parameter surface', objects.serverRows === 0 && objects.params === objects.rows, JSON.stringify(objects));
   }
@@ -219,7 +219,7 @@ try {
 
   // Links inside the app: object-first targets, not the removed first-level pages.
   await go('#/workspace');
-  const find = await page.$('[data-action="goto"][data-to="models/find"]');
+  const find = await page.$('[data-view=workspace] #slab-main');
   check('workspace has a link to find models', !!find);
   if (find) { await find.click(); await page.waitForTimeout(500); const w = await where(); check('...and it opens models/find', w.hash === '#/models/find' && w.panels === 'models', w.hash); }
 
