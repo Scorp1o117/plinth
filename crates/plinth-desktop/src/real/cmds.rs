@@ -61,10 +61,20 @@ pub struct RepoReq {
     /// `huggingface` / `modelscope`, from the card the detail dialog opened.
     #[serde(default)]
     source: Option<String>,
+    /// The exact file the caller is asking about, when it knows one (the parameters editor). The library answer is then
+    /// about that file, never about another file of the same row (issue #279).
+    #[serde(default)]
+    file: Option<String>,
 }
 
 #[tauri::command]
 pub async fn hub_probe(app: A<'_>, req: RepoReq) -> R<Value> {
+    // What this PC holds comes first, whatever the row is called: an import, a Hub download and a file the Hub route
+    // reused by hash are the same bytes, and the file's own header is the only answer that is about those bytes
+    // (issue #279). A repo that is not in the library is asked on the Hub as before.
+    if let Ok(v) = library::library_probe(app.inner(), &req.repo, req.file.as_deref()).await {
+        return Ok(v);
+    }
     if req.repo.starts_with("local/") {
         return local_probe(app.inner(), &req.repo).await;
     }

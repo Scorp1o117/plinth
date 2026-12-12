@@ -619,24 +619,46 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
 }
 
 pub async fn local_probe(app: &Arc<App>, repo: &str) -> Result<Value, String> {
+    library_probe(app, repo, None).await
+}
+
+/// What this PC's own copy of a model says about itself (issue #279): the file's own header, read from the file the
+/// start will really open. `file` names the exact file when the caller knows it (the parameters editor does, so a row
+/// that holds several files answers for the one being edited); otherwise the row's first weights file is read.
+///
+/// This is the answer for every row whose model is on disk — an import (`local/<folder>`), a Hub download and a file
+/// the Hub route reused by hash — so the context a model states does not change with the entry it was reached from.
+pub async fn library_probe(app: &Arc<App>, repo: &str, file: Option<&str>) -> Result<Value, String> {
     let root = app.library_root().await;
-    let path = find_model_path(&root, repo, "").ok_or_else(|| errors::err(Code::LibNotInLibrary, &[("repo", json!(repo))]))?;
+    let path = find_model_path(&root, repo, file.unwrap_or("")).ok_or_else(|| errors::err(Code::LibNotInLibrary, &[("repo", json!(repo))]))?;
     let p2 = path.clone();
-    // A native pack has no GGUF header to read: its facts come from `ModelFiles::open`, which states the pinned
-    // model's trained length for the published Basalt pack (issue #72), so the parameters screen does not cap the
-    // slider at the unknown-length fallback. A GGUF keeps its own header reading.
-    let facts = tokio::task::spawn_blocking(move || -> Result<plinth_engines::gguf::GgufFacts, String> {
+    // A native pack has no GGUF header: its facts come from `ModelFiles::open`, which reads the pack's own `meta`
+    // section (`basalt::pack_meta`) and says nothing when that cannot be read. A GGUF keeps its own header reading.
+    let (facts, source) = tokio::task::spawn_blocking(move || -> Result<(plinth_engines::gguf::GgufFacts, plinth_engines::context::ContextSource), String> {
         if plinth_engines::EngineId::for_native_pack(&p2).is_some() {
-            Ok(super::qeng::model_files(&p2).map_err(|e| e.plain())?.facts)
+            let m = super::qeng::model_files(&p2).map_err(|e| e.plain())?;
+            let source = if plinth_engines::basalt::pack_meta::facts(&p2).is_some() {
+                plinth_engines::context::ContextSource::NativePackHeader
+            } else {
+                plinth_engines::context::ContextSource::Unknown
+            };
+            Ok((m.facts, source))
         } else {
-            plinth_engines::gguf::read_facts(&p2).map_err(|e| errors::from_engines(&e).plain())
+            plinth_engines::gguf::read_facts(&p2)
+                .map(|f| (f, plinth_engines::context::ContextSource::GgufHeader))
+                .map_err(|e| errors::from_engines(&e).plain())
         }
     }).await.map_err(|e| e.to_string())??;
+    let ctx = plinth_engines::context::ContextFacts::of(&facts, source);
     Ok(json!({
         "repo": repo, "revision": "imported", "endpoint": "local", "took_ms": 0,
         "files": [{ "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), "size_bytes": std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0), "lfs_sha256_prefix": "" }],
         "arch": facts.architecture.clone().unwrap_or_default(), "layers": facts.block_count.unwrap_or(0), "kv_heads": facts.head_count_kv.unwrap_or(0), "head_dim": facts.key_length.unwrap_or(0),
-        "ctx_train": facts.context_length.unwrap_or(0),
+        // The length the file itself states, and where that came from. `0` means nothing stated it: the screen then
+        // says the length is unknown instead of showing a ceiling that looks like the model's own.
+        "ctx_train": ctx.declared.unwrap_or(0),
+        "ctx_source": ctx.source.as_str(),
+        "ctx_rope_scaling": if ctx.rope.is_active() { json!({ "kind": ctx.rope.kind, "factor": ctx.rope.factor, "original_context": ctx.rope.original_context }) } else { Value::Null },
         "experts": match (facts.expert_count, facts.expert_used_count) { (Some(a), Some(b)) if a > 1 => json!([a, b]), _ => Value::Null },
         "chat_template": facts.has_chat_template, "header_bytes_read": 0, "weights_downloaded_bytes": 0,
         "supported": facts.architecture.as_deref().map(|a| plinth_hub::compat::LlamaCppBuild::pinned().supports(a)).unwrap_or(false),

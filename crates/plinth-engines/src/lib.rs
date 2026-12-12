@@ -27,6 +27,7 @@ pub mod build_manifest;
 pub mod cache;
 pub mod caps;
 pub mod contract;
+pub mod context;
 pub mod control;
 pub mod convert;
 pub mod cuda_arch;

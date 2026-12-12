@@ -3,7 +3,7 @@
 // /params/catalog); the file says what this model starts with (GET/POST /models/params); the command preview is
 // built from the same values, so what is shown is what the start uses.
 import { $, esc, ico, toast, bad, go, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
-import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
+import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit, ctxFacts } from '../ctxlen.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
 import { S, cardOf, card, loadLibrary } from '../store.js';
 import { H, ask, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, settingsOf, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
@@ -251,7 +251,7 @@ async function load() {
     T.file = parts[parts.length - 1] || '';
     T.entry = null;
   }
-  const probe = T.repo ? await api.probe(T.repo).catch(() => null) : null;
+  const probe = T.repo ? await api.probe(T.repo, null, null, T.file || null).catch(() => null) : null;
   if (request !== T.reading) return;
   T.probe = probe;
   let r = null;
@@ -430,7 +430,11 @@ function boolControl(key, val, d, onLabel, offLabel) {
 }
 
 function ctxControl(v, maxCtx, d) {
-  return `<div class="ctx-set"><div class="input-row"><input class="input ctx-num" id="ctx-num" type="number" inputmode="numeric" min="${CTX_MIN}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" ${d}><span class="ctx-unit t-meta">${t('params.unit.tokens')}</span></div><input id="p-ctx" type="range" min="${CTX_MIN}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" aria-label="${ta('params.context')}" ${d}></div>`;
+  // Where the ceiling comes from (issue #279): the length this model states, or nothing at all. An unknown length is
+  // said to be unknown; it is never shown as a number that looks like the model's own.
+  const f = ctxFacts(T.probe);
+  const note = f.known ? t('params.ctx_declared', { tokens: f.declared, source: t(`params.ctx_source.${f.source}`) }) : t('params.ctx_unknown');
+  return `<div class="ctx-set"><div class="input-row"><input class="input ctx-num" id="ctx-num" type="number" inputmode="numeric" min="${CTX_MIN}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" ${d}><span class="ctx-unit t-meta">${t('params.unit.tokens')}</span></div><input id="p-ctx" type="range" min="${CTX_MIN}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" aria-label="${ta('params.context')}" ${d}><p class="why" id="ctx-note">${esc(note)}</p></div>`;
 }
 function setCtx(n) {
   const field = $('#ctx-num'), range = $('#p-ctx');

@@ -2,28 +2,43 @@
 // model was trained for (32768, 262144) took a lucky drag and there was no readout to type into; a listener on the
 // Bilibili post asked for a field above the slider, both bound to the same value. This module is the one place that
 // decides what the number may be, so a typed value is judged exactly like a dragged one: a whole number of slider steps
-// from CTX_MIN, never above what the loaded model was trained for. The screen (js/screens/tuning.js) keeps the field and
-// the slider in step; tests: tools/test-context-input.mjs.
+// from CTX_MIN, never above what the model itself states. The screen (js/screens/tuning.js, js/screens/params.js) keeps
+// the field and the slider in step; tests: tools/test-context-input.mjs.
+//
+// Issue #279: when nothing states how long a model's context is, Plinth used to fall back to 32768 tokens, which read
+// as if the model stopped there (a native `.basalt` pack has no GGUF header, so a Hub row answered 0 and the slider
+// stopped at 32768). An unknown length is now unknown: the only bound left is Plinth's own launch-file rule, and the
+// screen says so instead of showing a number that is not the model's.
 export const CTX_MIN = 2048;
 export const CTX_STEP = 1024;
-/** The ceiling when the model's trained length is unknown: the fixed maximum the slider had before issue #53. */
-export const CTX_MAX_UNKNOWN = 32768;
+/** Plinth's own rule for a launch file (`launchfile.rs`: 256 to 4194304 tokens). It is a file rule, not a claim about any model. */
+export const CTX_MAX_FILE = 4194304;
 
 /**
- * The largest context this model was trained for, or the fallback when the header gave no answer. Never below CTX_MIN.
- * `keep` is the number the field already holds: a probe that failed says nothing about this model, so a larger saved value
- * is not cut down to the fallback and lost.
+ * What the probe says about this model's context: the length the model's own metadata states, whether anything stated
+ * it, and where the answer came from (`gguf_header`, `native_pack_header`, `hub_config` or `unknown`).
  */
-export function ctxMax(probe, keep) {
-  const train = Math.floor(Number(probe?.ctx_train));
-  if (Number.isFinite(train) && train > 0) return Math.max(CTX_MIN, train);
-  return Math.max(CTX_MAX_UNKNOWN, Number(keep) || 0);
+export function ctxFacts(probe) {
+  const declared = Math.floor(Number(probe?.ctx_train));
+  const known = Number.isFinite(declared) && declared > 0;
+  return { declared: known ? Math.max(CTX_MIN, declared) : null, known, source: String(probe?.ctx_source || (known ? 'model' : 'unknown')) };
 }
 
-/** The highest value both controls can hold: the largest step at or below `max` (a trained length need not be a step). */
+/**
+ * The most the two controls may hold. A model that states a length is believed over any saved number: that length is
+ * the limit. A model that states none is not given one: the bound is Plinth's own launch-file rule, and a value the
+ * field already holds (`keep`) is never cut down.
+ */
+export function ctxMax(probe, keep) {
+  const f = ctxFacts(probe);
+  if (f.known) return f.declared;
+  return Math.max(CTX_MIN, CTX_MAX_FILE, Number(keep) || 0);
+}
+
+/** The highest value both controls can hold: the largest step at or below `max` (a stated length need not be a step). */
 function top(max) {
   const n = Math.floor(Number(max));
-  const hi = Math.max(CTX_MIN, Number.isFinite(n) && n > 0 ? n : CTX_MAX_UNKNOWN);
+  const hi = Math.max(CTX_MIN, Number.isFinite(n) && n > 0 ? n : CTX_MAX_FILE);
   return CTX_MIN + Math.floor((hi - CTX_MIN) / CTX_STEP) * CTX_STEP;
 }
 

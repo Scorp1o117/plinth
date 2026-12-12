@@ -11,29 +11,66 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ui = path.join(here, '..', 'ui');
 const source = readFileSync(path.join(ui, 'js/ctxlen.js'), 'utf8');
-const { CTX_MIN, CTX_STEP, CTX_MAX_UNKNOWN, ctxMax, ctxClamp, ctxCommit } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+const { CTX_MIN, CTX_STEP, CTX_MAX_FILE, ctxFacts, ctxMax, ctxClamp, ctxCommit } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 
 const onGrid = (n) => n >= CTX_MIN && (n - CTX_MIN) % CTX_STEP === 0;
 // what the slider itself can hold: min, max and step from the field's attributes (ui/js/screens/tuning.js)
 const sliderCeiling = (max) => CTX_MIN + Math.floor((max - CTX_MIN) / CTX_STEP) * CTX_STEP;
 
-test('the ceiling is the context the model was trained for, and the old 32768 when the header says nothing', () => {
+test('the ceiling is the length the model states, and never a number Plinth made up', () => {
   assert.equal(ctxMax({ ctx_train: 262144 }), 262144);
   assert.equal(ctxMax({ ctx_train: 131072 }), 131072);
-  assert.equal(ctxMax(null), CTX_MAX_UNKNOWN);
-  assert.equal(ctxMax({}), CTX_MAX_UNKNOWN);
-  assert.equal(ctxMax({ ctx_train: 0 }), CTX_MAX_UNKNOWN);
+  assert.equal(ctxMax({ ctx_train: 1048576 }), 1048576);
   // nothing the engines offer is below the smallest step
   assert.equal(ctxMax({ ctx_train: 512 }), CTX_MIN);
-  // a probe that gave no answer does not cut a larger number the field already holds
-  assert.equal(ctxMax(null, 131072), 131072);
-  assert.equal(ctxMax({ ctx_train: 0 }, 65536), 65536);
-  assert.equal(ctxMax(null, '32768'), 32768);
-  // a model that does answer is believed over the number: it is the limit the start would hit
+  // a model that does answer is believed over the number the field already holds: it is the limit the start would hit
   assert.equal(ctxMax({ ctx_train: 32768 }, 131072), 32768);
 });
 
-test('an exact trained length is reachable by typing it', () => {
+test('issue #279: a model that states no length is unknown, not 32768', () => {
+  // A native pack reached through a Hub row used to answer `ctx_train: 0`, and the slider then stopped at 32768 as if
+  // the model did. Nothing states a length now, so Plinth states none either: the only bound left is its own launch-file
+  // rule, and a value the field already holds is kept.
+  for (const probe of [null, undefined, {}, { ctx_train: 0 }, { ctx_train: 'nope' }, { ctx_train: NaN }]) {
+    const f = ctxFacts(probe);
+    assert.equal(f.known, false, `${JSON.stringify(probe)} must stay unknown`);
+    assert.equal(f.declared, null);
+    assert.equal(ctxMax(probe), CTX_MAX_FILE, 'the file rule, not a model length');
+  }
+  assert.equal(ctxFacts({ ctx_train: 0 }).source, 'unknown');
+  assert.equal(ctxMax(null, 131072), CTX_MAX_FILE, 'a saved value is never cut down, and never below the file rule');
+  // 256K, 512K and 1M are all reachable when nothing states a length; the engine decides what it can start
+  for (const n of [262144, 524288, 1048576]) assert.equal(ctxClamp(n, ctxMax({ ctx_train: 0 })), n);
+});
+
+test('issue #279: a pack that states 1M reaches 256K, 512K and 1M without any scaling', () => {
+  // The pack's own header states the length it was built for (`native_pack_header`). Every value inside it is the
+  // model's own context: none of them is past the stated length, so none of them asks for a scaling of its own.
+  const probe = { ctx_train: 1048576, ctx_source: 'native_pack_header' };
+  const f = ctxFacts(probe);
+  assert.equal(f.known, true);
+  assert.equal(f.declared, 1048576);
+  assert.equal(f.source, 'native_pack_header');
+  const max = ctxMax(probe);
+  for (const n of [262144, 524288, 1048576]) {
+    assert.equal(ctxClamp(String(n), max), n, `${n} is inside what the pack states`);
+    assert.equal(ctxCommit(String(n), max, 8192), n);
+  }
+  assert.equal(ctxClamp(2097152, max), 1048576, 'past the stated length the ceiling is the stated length');
+});
+
+test('the same file answers the same way from every entry it is reached from', () => {
+  // A local import, a Hub download and a file the Hub route reused by hash are the same bytes: the backend answers from
+  // the file (`library_probe`), so the probe shape is the same whatever the row is called and the ceiling cannot change.
+  const local = { ctx_train: 1048576, ctx_source: 'native_pack_header' };
+  const hub = { ctx_train: 1048576, ctx_source: 'native_pack_header' };
+  assert.equal(ctxMax(local), ctxMax(hub));
+  assert.equal(ctxFacts(local).source, ctxFacts(hub).source);
+  // a Hub answer about a repository that holds no readable header stays unknown instead of borrowing another row's number
+  assert.equal(ctxFacts({ ctx_train: 0, ctx_source: 'unknown' }).known, false);
+});
+
+test('an exact stated length is reachable by typing it', () => {
   // the two numbers the listener named
   assert.equal(ctxClamp('262144', ctxMax({ ctx_train: 262144 })), 262144);
   assert.equal(ctxClamp('32768', ctxMax({ ctx_train: 32768 })), 32768);
@@ -42,7 +79,7 @@ test('an exact trained length is reachable by typing it', () => {
 });
 
 test('a typed value is clamped to what the loaded model supports, like the slider', () => {
-  // above the trained length: the ceiling, never a number the start command would have to cut anyway
+  // above the stated length: the ceiling, never a number the start command would have to cut anyway
   assert.equal(ctxClamp(999999, 32768), 32768);
   assert.equal(ctxClamp(65536, 32768), 32768);
   assert.equal(ctxCommit('999999', 32768, 8192), 32768);
@@ -56,16 +93,16 @@ test('a typed value is clamped to what the loaded model supports, like the slide
 });
 
 test('every value is one the slider can show: a whole number of steps from the smallest', () => {
-  for (const v of [2048, 2049, 3000, 4096, 5000, 8191, 10000, 32767, 32768, 65536, 131072, 262144]) {
-    const n = ctxClamp(v, 262144);
+  for (const v of [2048, 2049, 3000, 4096, 5000, 8191, 10000, 32767, 32768, 65536, 131072, 262144, 524288, 1048576]) {
+    const n = ctxClamp(v, 1048576);
     assert.ok(onGrid(n), `${v} -> ${n} is not on the slider's step`);
-    assert.ok(n >= CTX_MIN && n <= 262144, `${v} -> ${n} is outside 2048..262144`);
+    assert.ok(n >= CTX_MIN && n <= 1048576, `${v} -> ${n} is outside 2048..1048576`);
   }
   assert.equal(ctxClamp(5000, 32768), 5120);
   assert.equal(ctxClamp(4600, 32768), 4096);
 });
 
-test('a trained length that is not a step keeps the slider usable', () => {
+test('a stated length that is not a step keeps the slider usable', () => {
   const max = ctxMax({ ctx_train: 10000 });
   assert.equal(max, 10000);
   assert.equal(ctxClamp(10000, max), sliderCeiling(max));
@@ -100,23 +137,12 @@ test('a context saved in a launch profile survives save and load', () => {
   const loaded = JSON.parse(JSON.stringify(profile));   // plinth.model.json, and the settings presets beside it
   assert.equal(loaded.context, 131072);
   assert.equal(ctxClamp(loaded.context, max), 131072);
-  // opened under a model trained for less, the same profile shows the smaller limit instead of a number that would be cut
+  // opened under a model that states less, the same profile shows the smaller limit instead of a number that would be cut
   const smaller = ctxMax({ ctx_train: 32768 });
   assert.equal(ctxClamp(loaded.context, smaller), 32768);
+  // an old record written when the ceiling was 32768 is not cut down by a model that states nothing
+  const old = JSON.parse(JSON.stringify({ context: 262144 }));
+  assert.equal(ctxClamp(old.context, ctxMax({ ctx_train: 0 })), 262144);
   // a profile saved with a value between two steps opens on a step
   assert.equal(ctxClamp(JSON.parse(JSON.stringify({ context: 5000 })).context, 32768), 5120);
-});
-
-test('issue #72: a native Basalt pack carries its trained length, so the ceiling is not the unknown fallback', () => {
-  // The pack has no GGUF header; the backend states the pinned model's trained length in the probe facts
-  // (`ctx_train`, from `PINNED_CONTEXT_LENGTH` = the pinned GGUF's `qwen4exp.context_length`). The ceiling decision
-  // is then the model's own length, and an exact typed value at that length is reachable.
-  const nativePackProbe = { ctx_train: 262144 };
-  assert.equal(ctxMax(nativePackProbe), 262144);
-  assert.equal(ctxClamp('262144', ctxMax(nativePackProbe)), 262144);
-  assert.equal(ctxCommit('262144', ctxMax(nativePackProbe), 8192), 262144);
-  assert.equal(ctxClamp(999999, ctxMax(nativePackProbe)), 262144, 'above the trained length still clamps to it');
-  // the GGUF path is unchanged: a header that says nothing still falls back, and a saved larger value is kept
-  assert.equal(ctxMax({ ctx_train: 0 }), CTX_MAX_UNKNOWN);
-  assert.equal(ctxMax(null, 131072), 131072);
 });

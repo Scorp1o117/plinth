@@ -42,6 +42,7 @@ use crate::qwen4::{self, Gate, GGUF_SHARDS};
 pub mod mtp;
 pub mod native_pack;
 pub mod notice;
+pub mod pack_meta;
 pub mod requant;
 use crate::supervisor::free_port;
 use crate::types::*;

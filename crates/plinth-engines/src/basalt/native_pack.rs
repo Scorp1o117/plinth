@@ -219,21 +219,34 @@ pub fn matches_model(name: &str, size: u64, sha: Option<&str>) -> bool {
 }
 
 /// The model a native pack file is, for a plan, a start and the approval: its own name, one shard (the pack) and the facts of the
-/// model it holds. The file is only measured here; its content is named by a digest record or read once by the caller.
-/// A pack whose name is the published file keeps the published model's name; any other `.basalt` file — an upstream
-/// or third-party pack — is named by its own stem, because its weight facts (the pinned model's) are a best-effort
-/// guess for it, not a claim about what it holds.
+/// model it holds. The file is only measured here (its header and `meta` section, never its tensors); its content is named by a
+/// digest record or read once by the caller. A pack whose name is the published file keeps the published model's name; any other
+/// `.basalt` file — an upstream or third-party pack — is named by its own stem.
 pub fn model_files(pack: &Path) -> Result<ModelFiles> {
     let len = std::fs::metadata(pack).at(pack)?.len();
+    // What the pack itself states, read from its own header (`basalt::pack_meta`): the context length it was built
+    // for, the rope keys and the widths. Nothing here is assumed from a name: a pack whose header cannot be read
+    // keeps the pinned model's *shape* (the widths the kernels are built for) and says nothing about the context,
+    // so an unknown length stays unknown instead of being answered with a number (issue #279).
+    let own = super::pack_meta::facts(pack);
+    let own = own.as_ref();
     let facts = crate::gguf::GgufFacts {
-        architecture: Some("qwen4exp".into()),
-        block_count: Some(crate::qwen4::PINNED_BLOCK_COUNT),
-        full_attention_interval: Some(crate::qwen4::PINNED_ATTENTION_INTERVAL),
-        nextn_predict_layers: Some(crate::qwen4::PINNED_NEXTN_LAYERS),
-        // The pack holds the pinned model's weights, so its trained length is the pinned GGUF header's (issue #72):
-        // a `.basalt` file has no header to read it from, and without this the parameters screen caps the slider at
-        // the unknown-length fallback.
-        context_length: Some(crate::qwen4::PINNED_CONTEXT_LENGTH),
+        architecture: own.and_then(|f| f.architecture.clone()).or_else(|| Some(crate::qwen4::ARCH.into())),
+        block_count: own.and_then(|f| f.block_count).or(Some(crate::qwen4::PINNED_BLOCK_COUNT)),
+        full_attention_interval: own.and_then(|f| f.full_attention_interval).or(Some(crate::qwen4::PINNED_ATTENTION_INTERVAL)),
+        nextn_predict_layers: own.and_then(|f| f.nextn_predict_layers).or(Some(crate::qwen4::PINNED_NEXTN_LAYERS)),
+        context_length: own.and_then(|f| f.context_length),
+        embedding_length: own.and_then(|f| f.embedding_length),
+        expert_count: own.and_then(|f| f.expert_count),
+        expert_used_count: own.and_then(|f| f.expert_used_count),
+        head_count: own.and_then(|f| f.head_count),
+        head_count_kv: own.and_then(|f| f.head_count_kv),
+        key_length: own.and_then(|f| f.key_length),
+        rope_scaling_type: own.and_then(|f| f.rope_scaling_type.clone()),
+        rope_scaling_factor: own.and_then(|f| f.rope_scaling_factor),
+        rope_scaling_original_context: own.and_then(|f| f.rope_scaling_original_context),
+        rope_freq_base: own.and_then(|f| f.rope_freq_base),
+        has_chat_template: own.is_some_and(|f| f.has_chat_template),
         ..Default::default()
     };
     let name = match pack.file_name().and_then(|n| n.to_str()) {

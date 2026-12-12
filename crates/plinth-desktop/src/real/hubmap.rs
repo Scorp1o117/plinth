@@ -668,7 +668,20 @@ pub async fn probe_json(app: &Arc<App>, repo: &str, revision: Option<&str>, sour
         "repo": rep.repo, "revision": rep.revision, "source": rep.source.as_str(), "endpoint": rep.endpoint, "took_ms": ms,
         "files": files, "arch": arch,
         "layers": m.map(|m| m.layers).unwrap_or(0), "kv_heads": m.and_then(|m| m.kv_heads).unwrap_or(0), "head_dim": m.and_then(|m| m.head_dim).unwrap_or(0),
+        // What the Hub could read, and from what: a GGUF header, a `config.json` (`text_config.max_position_embeddings`
+        // included), or nothing — a repository of native packs has no header to read, so its length stays unknown
+        // instead of being answered with a number (issue #279).
         "ctx_train": m.and_then(|m| m.context_length).unwrap_or(0),
+        "ctx_source": match rep.kind {
+            RepoKind::Gguf => "gguf_header",
+            RepoKind::Safetensors => "hub_config",
+            _ => "unknown",
+        },
+        "ctx_rope_scaling": m.and_then(|m| {
+            let r = &m.rope;
+            let active = r.scaling_type.as_deref().is_some_and(|t| t != "none") || r.scaling_factor.is_some_and(|f| f > 1.0);
+            active.then(|| json!({ "kind": r.scaling_type, "factor": r.scaling_factor, "original_context": r.original_context }))
+        }),
         "experts": m.and_then(|m| match (m.experts, m.experts_used) { (Some(a), Some(b)) if a > 1 => Some(json!([a, b])), _ => None }),
         "chat_template": m.and_then(|m| m.has_chat_template).unwrap_or(false),
         "header_bytes_read": rep.usage.bytes_read, "weights_downloaded_bytes": 0,
