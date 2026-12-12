@@ -8,6 +8,7 @@ import { packInLibrary, packLine, publishedPack } from '../nativepack.js';
 import { cardFamilyIcon } from '../modelfamily.js';
 import { currentPlan } from './prepare.js';
 import { api, listen } from '../api.js';
+import { importStorageHtml } from '../importstorage.js';
 import { imeKeystroke } from '../compose.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
 
@@ -205,7 +206,7 @@ function importHtml() {
         ${total > 1 ? `<button class="btn btn-ghost sm" data-action="imp-toggle" data-mode="${all ? 'none' : 'all'}">${ico(all ? 'check' : 'plus', true)}${all ? t('models.select_none') : t('models.select_all')}</button>` : ''}</div>
       <ul class="items imp-cands">${candidateRows(i.candidates, sel)}</ul>
       ${i.depth_limited ? `<p class="t-meta">${ico('info', true)} ${t('models.scan_depth_limited')}</p>` : ''}
-      <p class="t-meta">${esc(msgText(i.note))}</p>
+      ${importStorageHtml(i)}
       ${importBar(S.importing)}
       <div class="foot-row">${i.added ? `<span class="badge sage">${ico('success', true)}${i.refreshed ? t('models.already_in_library') : t('models.added_to_the_model_library')}</span><button class="btn btn-primary sm" data-action="imp-use">${ico('start', true)}${t('models.use_it_to_prepare')}</button>` : `<button class="btn btn-primary sm" data-action="imp-add" ${S.importing || !sel.length ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('models.add_to_library')}</button>`}</div></div>` : ''}
   </section>`;
