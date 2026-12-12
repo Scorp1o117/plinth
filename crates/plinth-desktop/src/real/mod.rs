@@ -289,6 +289,7 @@ pub fn run() {
             remote::remote_management,
             remote::remote_lan_key,
             remote::remote_set_access_key,
+            remote::remote_set_management_key,
             remote::remote_regenerate,
             remote::firewall_check,
             remote::firewall_open,

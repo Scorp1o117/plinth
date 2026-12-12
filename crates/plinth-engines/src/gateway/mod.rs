@@ -1594,11 +1594,18 @@ async fn admin_auth_route(
                 }
                 return r;
             }
+            // A rotation may have finished while the login body was being read. Keep
+            // the read lock through session creation so a stale login cannot outlive it.
+            let current = st.security.read().unwrap();
+            if keys_changed(&sec, &current) {
+                return openai_error(401, Coded::new(Code::KeyRequired), "the key changed during login", "unauthorized", &mut g);
+            }
             st.login.clear(peer);
             let Some((id, csrf)) = st.sessions.create(peer, now) else {
                 g.entry.auth = Some("denied");
                 return openai_error(503, Coded::new(Code::InternalError), "the system random number generator failed, so no session could be made", "internal_error", &mut g);
             };
+            drop(current);
             st.audit.record(session::Entry { action: "login", model: None, remote: Some(peer), actor: "session", ok: true, detail: None });
             let (idle, life) = st.sessions.timings();
             let r = json_response(
@@ -3318,6 +3325,22 @@ async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &
                 let sec = st.security.read().unwrap();
                 let new_access = patch.pointer("/secrets/access_key").and_then(Value::as_str).filter(|k| !k.is_empty());
                 let new_mgmt = patch.pointer("/secrets/management_key").and_then(Value::as_str).filter(|k| !k.is_empty());
+                if new_mgmt.is_some_and(|k| sec.management_key.as_deref() == Some(k)) {
+                    let e = admin_settings::PatchError {
+                        field: "secrets.management_key",
+                        why: "choose a different management key",
+                    };
+                    return json_response(400, e.json(), &mut g);
+                }
+                if new_mgmt.is_some_and(|k| sec.access_key.as_deref() == Some(k) || new_access == Some(k))
+                    || new_access.is_some_and(|k| sec.management_key.as_deref() == Some(k))
+                {
+                    let e = admin_settings::PatchError {
+                        field: "secrets.management_key",
+                        why: "management and access keys must be different",
+                    };
+                    return json_response(400, e.json(), &mut g);
+                }
                 new_access.is_some_and(|k| sec.access_key.as_deref() != Some(k))
                     || new_mgmt.is_some_and(|k| sec.management_key.as_deref() != Some(k))
             };
