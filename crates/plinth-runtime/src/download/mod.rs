@@ -360,6 +360,7 @@ enum Control {
     Run,
     Pause,
     Cancel,
+    CancelKeep,
 }
 
 /// Pause, resume or cancel a running download, or wait for it.
@@ -398,6 +399,12 @@ impl DownloadHandle {
     /// Stop and delete the partial file and its state.
     pub fn cancel(&self) {
         self.control.send_replace(Control::Cancel);
+    }
+
+    /// End this attempt and keep resumable ranges for the model manager.
+    /// Unpinned transfers still discard the partial to avoid mixing revisions.
+    pub fn cancel_keep_partial(&self) {
+        self.control.send_replace(Control::CancelKeep);
     }
 
     /// Stop at once without any cleanup or state save, as if the process had crashed. The
@@ -978,6 +985,10 @@ impl Job {
         match outcome {
             Err(Error::Cancelled) => {
                 hasher.abort();
+                if *job.control.borrow() == Control::CancelKeep && req.can_resume() && !budget_abort {
+                    job.save();
+                    return Err(Error::Cancelled);
+                }
                 let (p, s) = (job.part.clone(), job.state_path.clone());
                 let tally = job.tally.take();
                 drop(job);
@@ -1171,6 +1182,10 @@ impl Job {
                         Ok(()) => continue 'verify,
                         Err(Error::Cancelled) => {
                             hasher.abort();
+                            if *job.control.borrow() == Control::CancelKeep && req.can_resume() && !budget_abort {
+                                job.save();
+                                return Err(Error::Cancelled);
+                            }
                             let (p, s) = (job.part.clone(), job.state_path.clone());
                             let tally = job.tally.take();
                             drop(job);
@@ -1330,7 +1345,7 @@ impl Job {
         loop {
             let c = *self.control.borrow_and_update();
             match c {
-                Control::Cancel => return Gate::Cancelled,
+                Control::Cancel | Control::CancelKeep => return Gate::Cancelled,
                 Control::Run => {
                     if self.permit.is_none() {
                         self.emit(TaskState::Queued);
@@ -1488,7 +1503,7 @@ impl Job {
                     match c {
                         Control::Run => {}
                         Control::Pause => { set.abort_all(); break RoundEnd::Paused; }
-                        Control::Cancel => { set.abort_all(); break RoundEnd::Cancelled; }
+                        Control::Cancel | Control::CancelKeep => { set.abort_all(); break RoundEnd::Cancelled; }
                     }
                 }
                 msg = rx.recv(), if rx_open => match msg {
@@ -1535,7 +1550,7 @@ impl Job {
 
 async fn acquire(sem: &Arc<Semaphore>, control: &mut watch::Receiver<Control>) -> Option<OwnedSemaphorePermit> {
     loop {
-        if *control.borrow_and_update() == Control::Cancel {
+        if matches!(*control.borrow_and_update(), Control::Cancel | Control::CancelKeep) {
             return None;
         }
         tokio::select! {

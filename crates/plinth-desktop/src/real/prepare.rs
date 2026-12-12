@@ -842,7 +842,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                 Ok(hd) => handles.push((path.clone(), hd)),
                 Err(e) => {
                     for (_, hd) in &handles {
-                        hd.cancel();
+                        hd.cancel_keep_partial();
                     }
                     for (_, hd) in handles { let _ = hd.wait().await; }
                     ev_err(&h, &task, "download", &errors::from_runtime(&e));
@@ -860,7 +860,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
             let (p, c) = (ctl.paused.load(Ordering::SeqCst), ctl.cancelled.load(Ordering::SeqCst));
             if c && !cancelled {
                 cancelled = true;
-                handles.iter().for_each(|(_, hd)| hd.cancel());
+                handles.iter().for_each(|(_, hd)| hd.cancel_keep_partial());
             } else if p != was_paused && !c {
                 was_paused = p;
                 handles.iter().for_each(|(_, hd)| if p { hd.pause() } else { hd.resume() });
@@ -901,7 +901,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         }
         if cancelled || ctl.cancelled.load(Ordering::SeqCst) {
             app.log(&h, "warn", "prepare", "The download was cancelled");
-            ev(&h, &task, "download", "cancelled", json!({ "message": m(Code::PrepCancelledCleaned) }));
+            ev(&h, &task, "download", "cancelled", json!({ "message": m(Code::PrepCancelled) }));
             return;
         }
         if let Some(e) = first_err {
@@ -923,7 +923,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         }).await;
         let identity = match prepared {
             Ok(Ok(identity)) => identity,
-            Ok(Err(u)) if u.coded.code == Code::DownloadCancelled => { ev(&h, &task, "download", "cancelled", json!({ "message": m(Code::PrepCancelledCleaned) })); return; }
+            Ok(Err(u)) if u.coded.code == Code::DownloadCancelled => { ev(&h, &task, "download", "cancelled", json!({ "message": m(Code::PrepCancelled) })); return; }
             Ok(Err(u)) => { ev_err(&h, &task, "download", &u); return; }
             Err(e) => { ev_err(&h, &task, "download", &UiErr::of(Coded::new(Code::InternalError).with("detail", e.to_string()))); return; }
         };
