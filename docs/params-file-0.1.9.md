@@ -98,10 +98,13 @@ maps the same fields into `LaunchOptions`, so the preview matches what the next 
 
 ## Catalog: real vs fallback
 
-`GET /params/catalog?engine=<id>&native=<true|false>` returns `{schemaVersion, engine, native, params:[...]}`;
+`GET /params/catalog?engine=<id>&native=<true|false>&model=<library id>` returns `{schemaVersion, engine, native, params:[...]}`;
 without `engine` it returns every engine. Each entry has `key` (a real launch-file field), `kind` (bool, number,
 enum, text, cards, raw), `group`, `advanced`, i18n `label`/`description` keys, `unit`, `default`,
-`options`, `requires_restart`, `engines`, `formats`, `supported`, `why_not`.
+`options`, `requires_restart`, `engines`, `formats`, `supported`, `why_not`, and `notes` (what has to be said beside the
+control, each reason as an i18n key and as the English sentence; empty for a control with nothing to say). `model` adds
+what can be read about that model's launch (the build that would start it and the model's own metadata); it runs no
+program of the engine and touches no card, and a model that cannot be read gets the engine's own list.
 
 | Engine | What 0.1.9 offers | Source of truth |
 |---|---|---|
@@ -109,7 +112,7 @@ enum, text, cards, raw), `group`, `advanced`, i18n `label`/`description` keys, `
 | Strata (GGUF route) | context, preset, alias, cards, cache type, video-memory reserve, model kept in RAM, pool workers, prefill, conversation cache, extra args | `Tuning::supported(Strata, false)` and the GGUF route's own flags |
 | Strata (`.strata` native) | context, preset, alias, cards, cache type, video-memory reserve, extra args | `Tuning::supported(Strata, true)`; the native route ignores the rest |
 | PolyStrata | context, preset, alias, cards, cache type plus its own `nvfp4`, threads, video-memory reserve, conversation cache, drafting, extra args | `Tuning::supported(Polystrata, false)` and the adapter |
-| Basalt | context, preset, alias, cards, extra args | `Tuning::supported(Basalt, false)`: it picks everything else itself |
+| Basalt | context, preset, alias, cards, cache type (`nvfp4` beside the default `fp16`, issue #279), extra args | `Tuning::supported(Basalt, false)` and `crates/plinth-engines/src/kvsupport.rs`: the precision is the `kv` key of the model entry of the config Plinth generates, and the word is judged from the build, the pack and the launch |
 
 A field an engine has no option for is returned with `supported: false` and
 `why_not: "engine_has_no_option"` (or `"format_only"`), and the screen draws it disabled with that reason. No
