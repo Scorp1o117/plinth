@@ -1550,6 +1550,32 @@ mod cross_volume_tests {
         fs::write(p, bytes).unwrap();
     }
 
+    const FIRST_SHARD: &str = "m-00001-of-00002.gguf";
+    const SECOND_SHARD: &str = "m-00002-of-00002.gguf";
+
+    /// A linker that reports the second shard linked but leaves no file behind, or reports the refusal instead
+    /// (`silent: false`). Both must abort the sidecar update (issue #277).
+    struct FailLast { silent: bool }
+    impl plinth_core::cas::Linker for FailLast {
+        fn hard_link(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            if to.ends_with(SECOND_SHARD) {
+                if self.silent { return Ok(()); }
+                return Err(std::io::ErrorKind::CrossesDevices.into());
+            }
+            fs::hard_link(from, to)
+        }
+    }
+
+    /// True when the model folder still resolves `name` to the file in `src`, and holds no link of its own for it:
+    /// the two things a failed refresh must leave behind. File identity is not enough — a link in the library and its
+    /// source are the same inode, so the resolved paths are compared after `fs::canonicalize`, which also tolerates
+    /// Windows' 8.3 and junction aliases.
+    fn resolves_to_source_in_place(model_dir: &Path, src: &Path, name: &str) -> bool {
+        let resolved = folder_files(model_dir);
+        let Some(file) = resolved.iter().find(|f| f.path == name) else { return false };
+        !model_dir.join(name).exists() && fs::canonicalize(&file.absolute).unwrap() == fs::canonicalize(src.join(name)).unwrap()
+    }
+
     #[test]
     fn a_chosen_model_on_another_volume_is_referenced_in_place_and_the_other_is_untouched() {
         let d = tempfile::tempdir().unwrap();
@@ -1625,17 +1651,6 @@ mod cross_volume_tests {
     fn refresh_checks_every_shard_before_committing_and_retries_partial_links() {
         const FIRST: &str = "m-00001-of-00002.gguf";
         const LAST: &str = "m-00002-of-00002.gguf";
-        struct FailLast { silent: bool }
-        impl plinth_core::cas::Linker for FailLast {
-            fn hard_link(&self, from: &Path, to: &Path) -> std::io::Result<()> {
-                if to.ends_with(LAST) {
-                    // A missing target even after apparent success must abort the sidecar update.
-                    if self.silent { return Ok(()); }
-                    return Err(std::io::ErrorKind::CrossesDevices.into());
-                }
-                fs::hard_link(from, to)
-            }
-        }
         let d = tempfile::tempdir().unwrap();
         let lib = Library::open(d.path().join("lib")).unwrap();
         let src = d.path().join("old/Keep");
@@ -1653,10 +1668,11 @@ mod cross_volume_tests {
         assert!(lib.import_folder_with(cas, &moved, &sink).is_err());
         assert_eq!(fs::read(&side).unwrap(), before);
         assert!(!first.model_dir.join(FIRST).exists());
-        let resolved = folder_files(&first.model_dir);
         for name in [FIRST, LAST] {
-            let file = resolved.iter().find(|f| f.path == name).unwrap();
-            assert!(same_file::is_same_file(&file.absolute, src.join(name)).unwrap());
+            assert!(
+                resolves_to_source_in_place(&first.model_dir, &src, name),
+                "{name} must still resolve to the source file, with no link left in the library"
+            );
         }
         let cas = Cas::open_with_linker(lib.store_dir(), Box::new(FailLast { silent: false })).unwrap();
         let mixed = lib.import_folder_with(cas, &moved, &sink).unwrap();
@@ -1672,5 +1688,85 @@ mod cross_volume_tests {
         for name in [FIRST, LAST] {
             assert_eq!(fs::read(retry.model_dir.join(name)).unwrap(), fs::read(src.join(name)).unwrap());
         }
+    }
+
+    /// Issue #277 (F5): refreshing the *same* folder fails after the first shard was already linked. The old sidecar
+    /// must keep naming the source file, the failed attempt must leave no link in the library for either shard, and it
+    /// must not take the source files or the model record that were there before.
+    #[test]
+    fn failed_refresh_of_the_same_folder_leaves_the_sidecar_on_the_source_and_no_link() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("lib")).unwrap();
+        let src = d.path().join("old/Keep");
+        write(&src.join(FIRST_SHARD), b"first");
+        write(&src.join(SECOND_SHARD), b"last");
+        let sink = crate::progress::NullSink;
+        let cas = Cas::open_with_linker(lib.store_dir(), Box::new(NoLinks)).unwrap();
+        let first = lib.import_folder_with(cas, &src, &sink).unwrap();
+        assert!(first.files.iter().all(|f| f.placement == ImportPlacement::ReferencedInPlace), "{:?}", first.files);
+        let side = first.model_dir.join(IMPORT_SIDECAR);
+        let manifest = first.model_dir.join(MANIFEST_FILE);
+        let side_before = fs::read(&side).unwrap();
+        let manifest_before = fs::read(&manifest).unwrap();
+        // The same folder again: its files match the manifest, so this is a refresh; the linker fails the last shard
+        // after the first was linked, before the sidecar is replaced.
+        let cas = Cas::open_with_linker(lib.store_dir(), Box::new(FailLast { silent: true })).unwrap();
+        assert!(lib.import_folder_with(cas, &src, &sink).is_err(), "a refresh that linked the first shard aborts");
+        assert_eq!(fs::read(&side).unwrap(), side_before, "the old sidecar is kept");
+        assert_eq!(fs::read(&manifest).unwrap(), manifest_before, "the model record is kept");
+        for name in [FIRST_SHARD, SECOND_SHARD] {
+            assert!(
+                resolves_to_source_in_place(&first.model_dir, &src, name),
+                "{name} must still resolve to the source file, with no link left in the library"
+            );
+            assert!(src.join(name).is_file(), "the source file is untouched: {name}");
+        }
+    }
+
+    /// A failed refresh rolls back only the links it made: a link an earlier import made stays, and so do the source
+    /// files.
+    #[test]
+    fn a_failed_refresh_keeps_the_link_an_earlier_import_made() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("lib")).unwrap();
+        let src = d.path().join("old/Keep");
+        write(&src.join(FIRST_SHARD), b"first");
+        write(&src.join(SECOND_SHARD), b"last");
+        let sink = crate::progress::NullSink;
+        let first = lib.import_folder(&src, &sink).unwrap();
+        assert!(first.files.iter().all(|f| f.placement == ImportPlacement::Hardlinked), "{:?}", first.files);
+        let side = first.model_dir.join(IMPORT_SIDECAR);
+        let side_before = fs::read(&side).unwrap();
+        // The second shard's link is gone; the refresh links it again and fails before the sidecar is replaced.
+        fs::remove_file(first.model_dir.join(SECOND_SHARD)).unwrap();
+        let cas = Cas::open_with_linker(lib.store_dir(), Box::new(FailLast { silent: true })).unwrap();
+        assert!(lib.import_folder_with(cas, &src, &sink).is_err());
+        assert_eq!(fs::read(&side).unwrap(), side_before, "the old sidecar is kept");
+        let kept = first.model_dir.join(FIRST_SHARD);
+        assert!(kept.exists(), "the link made by the earlier import is kept");
+        assert!(same_file::is_same_file(&kept, src.join(FIRST_SHARD)).unwrap(), "the kept link still holds the source bytes");
+        assert!(!first.model_dir.join(SECOND_SHARD).exists(), "the failed attempt left no link");
+        assert!(src.join(FIRST_SHARD).is_file() && src.join(SECOND_SHARD).is_file(), "both source files are untouched");
+    }
+
+    /// The check above is a normalized path comparison on purpose: a link in the library and the source file are the
+    /// same inode, so file identity cannot see the difference (the masked case F5 reported). Planted the way a broken
+    /// rollback would leave one, the check catches it.
+    #[test]
+    fn a_link_left_in_the_library_is_not_the_source_path() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("old/Keep");
+        write(&src.join(FIRST_SHARD), b"first");
+        let model_dir = d.path().join("lib/models/local/Keep/imported");
+        fs::create_dir_all(&model_dir).unwrap();
+        let link = model_dir.join(FIRST_SHARD);
+        fs::hard_link(src.join(FIRST_SHARD), &link).unwrap();
+        assert!(same_file::is_same_file(&link, src.join(FIRST_SHARD)).unwrap(), "file identity is blind to this");
+        assert_ne!(
+            fs::canonicalize(&link).unwrap(),
+            fs::canonicalize(src.join(FIRST_SHARD)).unwrap(),
+            "the normalized path names the library link, not the source file"
+        );
+        assert!(!resolves_to_source_in_place(&model_dir, &src, FIRST_SHARD), "a link left in the library is not the source path");
     }
 }
