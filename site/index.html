@@ -337,7 +337,7 @@
             <p class="section-eyebrow">CLI · AGENTS</p>
             <h2 class="section-title" data-i18n="cli.title">桌面应用之外，还有 plinth 命令行</h2>
           </div>
-          <p class="section-desc" data-i18n="cli.desc">`plinth` / `plinth.exe` 随应用一起安装，面向 shell 脚本、Claude Code、Codex、Kiro 和自动化；它与桌面应用共用同一个模型库、设置和网关端口。</p>
+          <p class="section-desc" data-i18n="cli.desc">plinth / plinth.exe 随应用一起安装，面向 shell 脚本、Claude Code、Codex、Kiro 和自动化；它与桌面应用共用同一个模型库、设置和网关端口。</p>
         </div>
 
         <div class="cli-deck">
@@ -427,19 +427,19 @@ exit → 0 适配 · 2 不适配</code></pre>
           <div class="cli-facts">
             <article class="cli-fact">
               <strong data-i18n="cli.f1.title">随应用安装</strong>
-              <p data-i18n="cli.f1.body">Windows 的 `plinth.exe` 在应用安装目录中（默认 `%LOCALAPPDATA%\Plinth`），设置里可加入当前用户 PATH；Linux deb 装到 `/usr/bin/plinth`。AppImage 包内带 `usr/bin/plinth`，但自身不提供持久 PATH 项。</p>
+              <p data-i18n="cli.f1.body">Windows 的 plinth.exe 在应用安装目录中（默认 %LOCALAPPDATA%\Plinth），设置里可加入当前用户 PATH；Linux deb 装到 /usr/bin/plinth。AppImage 包内带 usr/bin/plinth，但自身不提供持久 PATH 项。</p>
             </article>
             <article class="cli-fact">
               <strong data-i18n="cli.f2.title">机器可读契约</strong>
-              <p data-i18n="cli.f2.body">`--json` 是全局参数：stdout 是稳定 JSON；长时间运行的命令按行输出 NDJSON。失败写结构化 stderr，并使用稳定退出码 0/1/2/3/4/5/6/64。</p>
+              <p data-i18n="cli.f2.body">--json 是全局参数：stdout 是稳定 JSON；长时间运行的命令按行输出 NDJSON。失败写结构化 stderr，并使用稳定退出码 0/1/2/3/4/5/6/64。</p>
             </article>
             <article class="cli-fact">
               <strong data-i18n="cli.f3.title">脚本友好</strong>
-              <p data-i18n="cli.f3.body">除 `plinth library remove` 会在终端里确认一次外，其余命令不读 stdin；无终端时它会拒绝而不是等待。大文件写入和破坏性操作有 `--dry-run`、`--yes` 或 `--confirm` 等显式防线。</p>
+              <p data-i18n="cli.f3.body">除 plinth library remove 会在终端里确认一次外，其余命令不读 stdin；无终端时它会拒绝而不是等待。大文件写入和破坏性操作有 --dry-run、--yes 或 --confirm 等显式防线。</p>
             </article>
             <article class="cli-fact">
               <strong data-i18n="cli.f4.title">同一个 Plinth</strong>
-              <p data-i18n="cli.f4.body">CLI 与桌面应用读写同一个模型库和 `settings.json`，并默认使用应用保存的网关端口（未改时为 17870）。应用打开时，`plinth status` 能看到它的网关，`stop --model-only` 只卸载模型，不会关闭应用。</p>
+              <p data-i18n="cli.f4.body">CLI 与桌面应用读写同一个模型库和 settings.json，并默认使用应用保存的网关端口（未改时为 17870）。应用打开时，plinth status 能看到它的网关，stop --model-only 只卸载模型，不会关闭应用。</p>
             </article>
           </div>
         </div>
@@ -598,7 +598,7 @@ exit → 0 适配 · 2 不适配</code></pre>
             </summary>
             <div class="details-body">
               <p data-i18n="details.linux.p1">Linux 已在 WSL2 的 Ubuntu 24.04 + RTX 4080 SUPER 上验证：release 构建、硬件识别、llama.cpp CUDA 冒烟、deb 安装和 AppImage 解包首屏。其他发行版与裸机 Linux 尚未验证。</p>
-              <p data-i18n="details.linux.p2">系统没有 FUSE 时，用 `./Plinth_0.1.8_amd64.AppImage --appimage-extract-and-run`；仍失败则先 `--appimage-extract`，再运行 `squashfs-root/AppRun`。</p>
+              <p data-i18n="details.linux.p2">系统没有 FUSE 时，用 <code>./Plinth_0.1.8_amd64.AppImage --appimage-extract-and-run</code>；仍失败则先 <code>--appimage-extract</code>，再运行 <code>squashfs-root/AppRun</code>。</p>
             </div>
           </details>
 
