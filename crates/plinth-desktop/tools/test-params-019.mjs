@@ -66,7 +66,7 @@ globalThis.location = { hash: '#/models/downloaded' };
 const REPO = 'Qwen/Qwen3-8B-GGUF';
 const REV = 'main';
 // One file per scenario: the screen loads a model's file once and keeps it, so every test opens a model it alone uses.
-const FILES = ['Qwen3-8B-Q2_K.gguf', 'Qwen3-8B-Q3_K_S.gguf', 'Qwen3-8B-Q4_K_M.gguf', 'Qwen3-8B-Q5_K_M.gguf', 'Qwen3-8B-Q6_K.gguf', 'Qwen3-8B-Q8_0.gguf', 'Qwen3-8B-IQ4_XS.gguf'];
+const FILES = ['Qwen3-8B-Q2_K.gguf', 'Qwen3-8B-Q3_K_S.gguf', 'Qwen3-8B-Q4_K_M.gguf', 'Qwen3-8B-Q5_K_M.gguf', 'Qwen3-8B-Q6_K.gguf', 'Qwen3-8B-Q8_0.gguf', 'Qwen3-8B-IQ4_XS.gguf', 'Qwen3-8B-Q4_0.gguf'];
 const ID = (f) => `${REPO}/${REV}/${f}`;
 const launchPath = (f) => `C:\\Users\\pc\\AppData\\Roaming\\Plinth\\params\\Qwen\\Qwen3-8B-GGUF\\main\\${f}.launch.json`;
 
@@ -157,7 +157,7 @@ const ROW = {
 const btn = () => ({ classList: { add() {}, remove() {} }, dataset: {}, addEventListener() {} });
 
 /** Open the editor for one file of the seeded library, the way `#/models/params/<id>` does. */
-async function open(f, { disk = null, hash = null, running = false } = {}) {
+async function open(f, { disk = null, hash = null, running = false, state = null } = {}) {
   const id = ID(f);
   if (disk) onDisk.set(id, disk);
   conflictWith = null;
@@ -168,7 +168,10 @@ async function open(f, { disk = null, hash = null, running = false } = {}) {
   S.library = [ROW];
   S.cards = new Map([[REPO, { engines: ['llama_cpp'] }]]);
   S.current = { repo: REPO, file: f, engine: 'llama_cpp', revision: REV };
-  S.instance = running ? { state: 'running', repo: REPO, file: f, engine: 'llama_cpp', port: 18081 } : { state: 'stopped' };
+  const st = state || (running ? 'running' : 'stopped');
+  S.instance = st === 'stopped'
+    ? { state: 'stopped' }
+    : { state: st, repo: REPO, file: f, engine: 'llama_cpp', port: 18081 };
   location.hash = hash || `#/models/params/${encodeURIComponent(id)}`;
   await params.render();
   return id;
@@ -176,6 +179,13 @@ async function open(f, { disk = null, hash = null, running = false } = {}) {
 const html = () => viewEl.innerHTML;
 const has = (needle, label) => assert.ok(html().includes(needle), `${label}: expected ${JSON.stringify(needle)} in the page`);
 const lacks = (needle, label) => assert.ok(!html().includes(needle), `${label}: ${JSON.stringify(needle)} must not be on the page`);
+/** The sentence the bottom bar carries, exactly as drawn. */
+const barText = () => (html().match(/id="params-bar-state">([^<]*)</) || [])[1] || '';
+const EN_BAR = (key, port) => EN[key].replace('{port}', String(port));
+const primary = () => (html().match(/class="btn btn-primary"[^>]*data-action="(\w*(?:-\w+)*)"/) || [])[1] || '';
+const hasAction = (a) => html().includes(`data-action="${a}"`);
+/** A field the page will take for its own: `onInput` only accepts a target the view contains. */
+const field = (props) => { const box = { dataset: {}, classList: { add() {}, remove() {}, contains: () => false }, ...props }; viewEl.contains = (x) => x === box; return box; };
 
 test('the deep link names one model, and the page draws that model\'s file and command', async () => {
   const f = FILES[0];
@@ -263,18 +273,126 @@ test('choosing the raw flag clears the control, and the file then carries only t
   assert.deepEqual(out.extra_args, ['-c', '4096'], 'the person\'s own flag is kept verbatim');
 });
 
+test('the first screen holds the presets and the context length, and the file, reset and command are one labelled fold', async () => {
+  const f = FILES[5];
+  await open(f, { disk: launchFile(ID(f), { context: 8192 }) });
+  // The controls card is the first card of the page, and its basics group is not folded: the two choices a person comes for.
+  has('id="params-controls-card"', 'the controls card is the page\'s own card');
+  has('data-group="basics"', 'the basics group is drawn open');
+  has('id="ctx-num"', 'the context length is a control on that page');
+  has('id="p-preset"', 'and so is the preset picker');
+  has('long_context', 'with the common presets in it');
+  // Everything that answers for the file is behind ONE summary that names it, never a card above the controls.
+  const fold = html().split('id="params-file-fold"')[1] || '';
+  has('id="params-file-fold"', 'the file, reset and command live in one fold');
+  has('id="params-file-summary"', 'and that fold has a summary to open it from');
+  has(EN['params.advanced_file'], 'the summary names what it holds');
+  has(EN['params.advanced_file_note'], 'and says where the file is, how to reset it and what the command is');
+  assert.ok(fold.includes('id="params-path"'), 'the JSON path sits inside the fold, not above the controls');
+  assert.ok(fold.includes('data-action="params-reset"'), 'so does reset-to-defaults');
+  assert.ok(fold.includes('id="h-cmd"'), 'so does the command preview');
+  const beforeFold = html().split('id="params-file-fold"')[0];
+  assert.ok(!beforeFold.includes('id="params-path"'), 'the path is not drawn before the fold');
+  assert.ok(!beforeFold.includes('data-action="params-copy"'), 'and neither is the command copy');
+});
+
+test('when the model is running the bar never offers a second start, and saving is named for the next start', async () => {
+  const f = FILES[5];
+  // Clean: nothing unsaved, so the bar says so and carries no black action at all.
+  await open(f, { disk: launchFile(ID(f), { context: 8192 }), hash: '#/prepare/config', state: 'running' });
+  has('id="params-running"', 'the running note is on the page');
+  has(EN_BAR('params.running_note_port', 18081), 'the note names the port the model serves on');
+  has(EN_BAR('params.running_bar_clean', 18081), 'the bar says what state the running model is in');
+  has('id="params-apply-note"', 'the "when changes apply" card has its own line');
+  has(EN_BAR('params.running_apply', 18081), 'and says a restart is what applies the change');
+  has('data-to="instances"', 'the restart is the person\'s own move on Instances, named there');
+  assert.ok(hasAction('params-save'), 'the save is still there');
+  has(EN['params.save_for_next_start'], 'and it is named for the next start, not for starting');
+  assert.ok(!primary(), 'no black primary action while the model is running and clean');
+  lacks('data-action="params-save-start"', 'there is no Save and start to restart or duplicate the start');
+  assert.ok(!/btn-primary"[^>]*data-action="params-save"/.test(html()), 'the save is not the black action either');
+  // Dirty: the next-start save becomes the one to press, still never a start.
+  await open(f, { disk: launchFile(ID(f), { context: 8192 }), state: 'running' });
+  params.onInput({ target: field({ id: 'p-preset', value: 'long_context' }) });
+  has(EN['params.running_bar_dirty'], 'a running model with unsaved changes says where they go');
+  has('id="params-save"', 'the next-start save is enabled');
+  assert.match(html(), /id="params-save"[^>]*>/, 'the save button is drawn');
+  assert.ok(!/aria-disabled="true"[^>]*id="params-save"/.test(html()) && !/id="params-save"[^>]*aria-disabled="true"/.test(html()), 'and it is not blocked');
+  lacks('data-action="params-save-start"', 'still no Save and start');
+  // Starting counts as occupied too: a start in progress must not be duplicated from here.
+  await open(f, { disk: launchFile(ID(f), { context: 8192 }), state: 'starting' });
+  lacks('data-action="params-save-start"', 'a model that is starting is not started a second time');
+  // And the start action itself refuses, from any caller: no engine is asked to start.
+  const starts = calls.filter(([cmd]) => cmd === 'instance_start').length;
+  await params.actions['params-save-start'](btn());
+  assert.equal(calls.filter(([cmd]) => cmd === 'instance_start').length, starts, 'Save and start asked for no start while the model is running');
+  has(EN['params.start_over_running'].replace('{port}', '18081'), 'and it says why, naming the port');
+  assert.equal(saveCalls.length, 0, 'and it did not save either: the guard runs first');
+});
+
+test('a running model that is not dirty still offers no start, and a stopped one keeps Save and start', async () => {
+  const f = FILES[5];
+  await open(f, { disk: launchFile(ID(f), { context: 8192 }), state: 'stopped' });
+  has('data-action="params-save-start"', 'a stopped model gets the one-press Save and start');
+  assert.equal(primary(), 'params-save-start', 'and it is the black action');
+  has(EN['params.restart_note'], 'the apply card explains the file/next-start rule');
+  lacks('id="params-running"', 'no running note when nothing runs');
+  // Dirtying the preset counts: the preset is in the file, so it must reach the Save button.
+  params.onInput({ target: field({ id: 'p-preset', value: 'low_vram' }) });
+  has(EN['params.changes_not_saved'], 'a changed preset is an unsaved change');
+  assert.ok(!/id="params-save"[^>]*aria-disabled="true"/.test(html()), 'and the Save button can be pressed');
+  await params.actions['params-save'](btn());
+  assert.equal(saveCalls[0].file.preset, 'low_vram', 'the preset reaches the file');
+});
+
+test('a conflicting file keeps a jump action and never shows a green Saved state', async () => {
+  const f = FILES[2];
+  await open(f, { disk: launchFile(ID(f), { context: 8192 }) });
+  const disk = { path: launchPath(f), file: launchFile(ID(f), { context: 4096 }), fingerprint: fingerprint() };
+  onDisk.set(ID(f), disk.file);
+  conflictWith = disk;
+  await params.actions['params-save'](btn());
+  assert.equal(writes.length, 0, 'the refused save wrote nothing');
+  // The state badge is the conflict, not "Saved": nothing may read as usable while saving is blocked.
+  assert.match(html(), /class="badge rose" id="params-dirty">/, 'the state badge is the conflict');
+  has(EN['params.badge_conflict'], 'and it says conflict');
+  assert.ok(!/id="params-dirty">Saved</.test(html()), 'no green Saved badge while conflicted');
+  assert.ok(!/class="badge sage" id="params-dirty"/.test(html()), 'and no sage badge at all');
+  assert.equal((html().match(/<span class="badge rose">/g) || []).length, 2, 'the state badge and the file badge both say conflict');
+  assert.ok(!/badge sage\">Saved/.test(html()), 'no plain "Saved" badge anywhere on a conflicted page');
+  // The way out is a persistent action at the top and in the bar, and the bar words the block with the reason.
+  has('id="params-resolve"', 'a jump action sits in the page head');
+  assert.equal((html().match(/data-action="params-jump-conflict"/g) || []).length, 2, 'both the head and the bar carry it');
+  has(EN['params.jump_to_conflict'], 'and it is labelled as the resolution');
+  assert.equal(barText(), EN['params.conflict_bar'], 'the bar states the reason saving is blocked');
+  assert.match(html(), /id="params-save"[^>]*aria-disabled="true"/, 'save stays blocked');
+  has('id="params-conflict"', 'the notice is on the page');
+  assert.match(html(), /id="params-conflict" role="alert" tabindex="-1"/, 'and it can take focus for the jump');
+  params.actions['params-jump-conflict']();
+  lacks('aria-invalid', 'nothing throws when the jump has no real notice to focus in this harness');
+});
+
+test('a raw flag that duplicates a control also keeps the jump action and its own bar sentence', async () => {
+  const f = FILES[6];
+  await open(f, { disk: launchFile(ID(f), { context: 8192, extra_args: ['-c', '4096'] }) });
+  assert.match(html(), /class="badge sand" id="params-dirty">/, 'the state badge is the raw conflict, never "Saved"');
+  has(EN['params.badge_raw_conflict'], 'and it says what is duplicated');
+  assert.equal(barText(), EN['params.raw_bar'], 'the bar states the reason saving is blocked');
+  assert.equal((html().match(/data-action="params-jump-conflict"/g) || []).length, 2, 'the jump action is in the head and the bar');
+  assert.match(html(), /id="params-save"[^>]*aria-disabled="true"/, 'save stays blocked');
+});
+
 test('a running model says the change takes effect after a restart, and claims no hot apply', async () => {
   const f = FILES[5];
-  // `#/prepare/config` is the Prepare entry to the same page for the model the app is looking at.
   await open(f, { disk: launchFile(ID(f), { context: 8192 }), running: true, hash: '#/prepare/config' });
   has('id="params-running"', 'the running note is on the page');
-  has(EN['params.running_note'], 'and it says the change applies at the next start');
+  has(EN_BAR('params.running_note_port', 18081), 'and it says the change applies at the next start');
   has(EN['params.intro'], 'the page intro says nothing here changes a running engine');
   assert.ok(!/params-apply-now|apply now/.test(html()), 'no control offers to apply a change to the running engine');
 });
 
 test('the catalog decides which controls exist, and an option the engine lacks is disabled with its reason', async () => {
-  const f = FILES[6];
+  const f = FILES[7];
   await open(f, { disk: launchFile(ID(f), { context: 8192 }) });
   const reads = calls.filter(([cmd, req]) => cmd === 'hub_call' && req.path === '/params/catalog');
   assert.equal(reads.length, 1, 'the catalog is read once for this engine');

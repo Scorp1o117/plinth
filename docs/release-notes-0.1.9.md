@@ -146,8 +146,13 @@ keeps its single-model flow in this version, and its instances are reached on th
   fallback; a raw flag that duplicates a control blocks saving until one side is chosen.
 - **One editor, several doors.** `#/models/params/<model id>` from the model library, Studio's current model, a
   running instance and Prepare; `#/prepare/config`, `#/tuning` and `#/workspace/tuning` keep working. Controls are
-  grouped and searchable, advanced options are one fold down, and a running model says the change takes effect after
-  a restart — there is no hot apply.
+  grouped and searchable, the context length and the preset are the first thing on the page, and the launch file,
+  reset and command preview sit behind one labelled `Advanced` fold with a shortcut in the page head.
+- **A running model is never restarted from the editor.** The bar offers "save for the next start", names the port
+  the model serves on, and links to the Instances page where the restart is the person's own move; `Save and start`
+  is only offered when nothing is running. A blocked save says why (a file changed outside Plinth, or extra
+  arguments that duplicate a control), keeps a `Resolve the conflict` action in the head and in the bar, and never
+  shows the green "Saved" state — there is no hot apply.
 - **Not in this change:** the model download manager/page (its own workstream), a file watcher, and automatic
   migration of `settings.json` presets into launch files.
 
@@ -306,7 +311,11 @@ keeps its single-model flow in this version, and its instances are reached on th
   `extra_args` 仍是回退；和控件重复的原始参数会阻止保存，直到选定一侧。
 - **一个编辑器，多个入口。** 从模型库、工作台当前模型、运行中的实例和准备页都能进入
   `#/models/params/<模型 id>`；`#/prepare/config`、`#/tuning`、`#/workspace/tuning` 继续可用。控件按组展示并可搜索，
-  高级选项折叠一层，运行中的模型明确说明重启后生效，不声称热更新。
+  上下文长度和预设是页面上最先看到的两项，启动文件、恢复默认和命令预览收进一个标注清楚的「高级」折叠，
+  页头还有直达入口。
+- **运行中的模型不会从这个页面被重启。** 底栏提供「保存到下次启动」，说明模型所在端口，并链接到运行管理，
+  重启由人自己在那里操作；只有没在运行时才出现「保存并启动」。保存被阻止时会说明原因（文件在 Plinth 之外被改，
+  或额外参数和控件重复），页头和底栏都保留「处理冲突」，并且绝不显示绿色的已保存状态，不声称热更新。
 - **本次不包含：** 模型下载管理器和下载页（属于另一条工作线）、文件监听，以及把 `settings.json` 里的预设自动迁移成
   启动文件。
 

@@ -18,7 +18,7 @@ const ID_RE = /^#\/models\/params\/(.+)$/;
 const T = {
   id: '', repo: '', file: '', entry: null, engine: 'llama_cpp', preset: 'balanced', alias: '', embedding: false,
   vals: null, saved: '', probe: null, catalog: [], loadedFor: '', file_: null, fingerprint: null, conflict: null,
-  keep: {}, busy: false, err: '', q: '', path: '',
+  keep: {}, busy: false, err: '', q: '', path: '', fileOpen: false,
 };
 
 const NUM_DEFAULTS = { ctx: null, ngl: 99, cpu_moe: false, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', projector_on_cpu: '', drafting: '', devices: '', alias: '', embedding: false, extra_args: [] };
@@ -38,7 +38,14 @@ const cardsOf = () => (S.hw?.gpus || []).map((g, i) => ({ ...g, n: Number.isInte
 const chosenOf = (v) => (Array.isArray(v) ? v : []);
 const deviceMode = (v) => (Array.isArray(v) ? 'chosen' : v === 'cpu' ? 'cpu' : '');
 
-const dirty = () => JSON.stringify(T.vals) !== T.saved;
+// The preset is a launch choice of its own (it is in the file), so a page is unsaved when either the preset or a value
+// changed: comparing only `T.vals` left a new preset with no Save to press (it was never written).
+const snapshot = () => JSON.stringify([T.preset, T.vals]);
+const dirty = () => snapshot() !== T.saved;
+// The model the engine is holding right now (running, starting or stopping), or null. `liveState` is the guard that
+// keeps the bar and the start action from offering a second start for a model that already has one.
+const instOf = () => (S.instance && S.instance.repo === T.repo && S.instance.file === T.file ? S.instance : null);
+const liveState = () => { const i = instOf(); return !!i && ['running', 'starting', 'stopping'].includes(i.state); };
 const curLine = () => (T.vals ? `${T.engine}|${T.vals.ctx}|${T.vals.kv}|${T.vals.fa}|${T.vals.batch}|${T.vals.threads}|${T.vals.parallel}|${T.vals.drafting}|${T.vals.projector_on_cpu}|${T.vals.ngl}|${T.vals.cpu_moe}|${JSON.stringify(T.vals.devices)}|${JSON.stringify(T.vals.extra_args)}` : '');
 const elName = () => T.entry?.name || T.file || T.id;
 
@@ -198,7 +205,7 @@ async function load() {
   T.vals = fromFile(T.file_);
   T.vals.alias = T.file_?.alias || '';
   T.vals.embedding = !!T.file_?.embedding;
-  T.saved = JSON.stringify(T.vals);
+  T.saved = snapshot();
   await loadCatalog();
 }
 
@@ -221,7 +228,7 @@ function applyLoaded(r) {
     T.vals.alias = r.file.alias || '';
     T.vals.embedding = !!r.file.embedding;
   }
-  T.saved = JSON.stringify(T.vals);
+  T.saved = snapshot();
 }
 
 async function save(force = false) {
@@ -289,18 +296,16 @@ function useRaw(k) {
 function isOn(v) { return v === true || v === 'on'; }
 function param(key, label, why, control, term, forId, extra = '') {
   const p = specOf(key);
-  const whyText = why || specWhy(key, '');
+  const unsupported = !!p && !p.supported;
+  // A control the engine has no option for says that and nothing else: the long description of an option that does not
+  // exist is noise on a first screen full of real ones.
+  const whyText = unsupported ? catWhy(key) : why || specWhy(key, '');
   const unit = unitOf(key);
-  return `<div class="param" data-pkey="${esc(key)}" ${extra}><div class="lbl"><label for="${forId || `p-${key}`}">${label}${unit ? ` <span class="t-meta">${esc(unit)}</span>` : ''}</label>${term ? hint(term, t('common.what_is_this')) : ''}</div>${control}<p class="why">${esc(whyText)}</p>${catNote(key)}</div>`;
+  return `<div class="param" data-pkey="${esc(key)}" ${extra}><div class="lbl"><label for="${forId || `p-${key}`}">${label}${unit ? ` <span class="t-meta">${esc(unit)}</span>` : ''}</label>${term ? hint(term, t('common.what_is_this')) : ''}</div>${control}<p class="why"${unsupported ? ` id="why-${esc(key)}" role="note"` : ''}>${esc(whyText)}</p></div>`;
 }
 function disabledFor(key, d) {
   return catOk(key) ? d : `${d} disabled`;
 }
-function catNote(key) {
-  const w = catWhy(key);
-  return w ? `<p class="why" id="why-${esc(key)}" role="note">${esc(w)}</p>` : '';
-}
-
 function boolControl(key, val, d, onLabel, offLabel) {
   return `<select class="input" id="p-${key}" data-p="${key}" ${d}>
     <option value=""${val === '' ? ' selected' : ''}>${t('params.default')}</option>
@@ -415,7 +420,7 @@ export function argv() {
 function conflictHtml() {
   const c = T.conflict;
   if (!c) return '';
-  return `<div class="notice caution" id="params-conflict" role="alert">${ico('warning')}<div class="grow">
+  return `<div class="notice caution" id="params-conflict" role="alert" tabindex="-1">${ico('warning')}<div class="grow">
     <p class="t-item">${t('params.file_conflict_title')}</p>
     <p class="t-meta">${t('params.file_conflict_body')}</p>
     ${c.disk?.file ? `<p class="t-meta mono">${esc(c.disk.path || T.path)}</p>` : `<p class="t-meta">${t('params.file_conflict_gone')}</p>`}
@@ -428,7 +433,7 @@ function conflictHtml() {
 function rawConflictHtml() {
   const list = rawConflicts();
   if (!list.length) return '';
-  return `<div class="notice caution" id="params-raw-conflict" role="alert">${ico('warning')}<div class="grow">
+  return `<div class="notice caution" id="params-raw-conflict" role="alert" tabindex="-1">${ico('warning')}<div class="grow">
     <p class="t-item">${t('params.raw_conflict_title')}</p>
     <p class="t-meta">${t('params.raw_conflict_body')}</p>
     <ul class="items">${list.map((r) => `<li><span class="grow"><span class="t-item mono">${esc(r.flag)}</span><span class="t-meta">${esc(t(`params.field.${r.k}`))}</span></span><span class="chips"><button class="btn btn-ghost sm" data-action="params-raw-drop" data-k="${r.k}">${t('params.remove_raw')}</button><button class="btn btn-ghost sm" data-action="params-raw-use" data-k="${r.k}">${t('params.use_raw')}</button></span></li>`).join('')}</ul>
@@ -475,42 +480,89 @@ export async function render() {
   const c = cardOf(T.repo), v = T.vals;
   const maxCtx = ctxCeiling(), ctx = ctxClamp(v.ctx, maxCtx);
   if (ctx != null) v.ctx = ctx;
-  const running = S.instance?.state === 'running' && S.instance?.repo === T.repo && S.instance?.file === T.file;
+  const inst = instOf();
+  const live = !!inst && ['running', 'starting', 'stopping'].includes(inst.state);
+  const running = !!inst && inst.state === 'running';
+  const port = Number(inst?.port) || 0;
   const rep = fitNow(T.id, { engine: T.engine, context: v.ctx, tuning: tuningOf(v) });
   const fv = fitText(rep), exr = extraRows(rep);
-  const rc = rawConflicts(), blocked = !!T.conflict || rc.length > 0;
+  const rc = rawConflicts(), conflicted = !!T.conflict, blocked = conflicted || rc.length > 0;
   const exists = !!T.file_;
+  // A conflict outranks every other state: no green badge and no word that reads as usable while a save is refused.
+  const stateBadge = conflicted
+    ? `<span class="badge rose" id="params-dirty">${t('params.badge_conflict')}</span>`
+    : rc.length
+      ? `<span class="badge sand" id="params-dirty">${t('params.badge_raw_conflict')}</span>`
+      : `<span class="badge ${dirty() ? 'sand' : 'sage'}" id="params-dirty">${dirty() ? t('tuning.unsaved_changes') : t('common.saved')}</span>`;
+  const fileBadge = conflicted
+    ? `<span class="badge rose">${t('params.badge_conflict')}</span>`
+    : exists ? `<span class="badge sage">${t('params.file_exists')}</span>` : `<span class="badge mist">${t('params.no_file_yet')}</span>`;
+  // The fold's own state is kept in the page state: a control change re-renders this panel, and closing the file the
+  // person was reading on every keystroke would be a new bug. The old element is still in the DOM while it is built.
+  const domFold = $('#params-file-fold');
+  T.fileOpen = domFold ? !!domFold.open : !!T.fileOpen;
+  const fileOpen = T.fileOpen;
+  // The way out of a blocked save stays one click away at the top and in the bar, wherever the page was left.
+  const resolveBtn = blocked ? `<button class="btn btn-outline sm" id="params-resolve" data-action="params-jump-conflict">${ico('warning', true)}${t('params.jump_to_conflict')}</button>` : '';
+  const barText = conflicted
+    ? t('params.conflict_bar')
+    : rc.length
+      ? t('params.raw_bar')
+      : live
+        ? (dirty() ? t('params.running_bar_dirty') : port ? t('params.running_bar_clean', { port }) : t('params.running_note'))
+        : dirty() ? t('params.changes_not_saved') : t('params.file_current');
+  const revertBtn = `<button class="btn btn-ghost" data-action="params-revert" ${dirty() && !T.busy ? '' : 'aria-disabled="true"'}>${ico('reset', true)}${t('params.revert')}</button>`;
+  // A running model is never started again from this page: the file can be saved for the next start, and the restart is
+  // the person's own move on 运行管理, named there. Only a model that is not running gets the black "Save and start".
+  const saveBtn = `<button class="btn btn-outline" id="params-save" data-action="params-save" ${blocked || !dirty() || T.busy ? 'aria-disabled="true"' : ''}>${ico('save', true)}${live ? t('params.save_for_next_start') : t('params.save')}</button>`;
+  const startBtn = live ? '' : `<button class="btn btn-primary" id="params-save-start" data-action="params-save-start" ${blocked || T.busy ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('params.save_and_start')}</button>`;
+  const instBtn = live ? `<button class="btn btn-ghost" data-action="goto" data-to="instances">${ico('terminal', true)}${t('params.restart_on_instances')}</button>` : '';
   el().innerHTML = `
   <div class="page-head">
     <div><p class="t-eyebrow">${esc(elName())} · ${esc(T.entry?.quant || '')} · ${esc(ENGINE_NAME[T.engine] || T.engine)}</p>
       <h1 class="t-display" id="h-params" tabindex="-1">${t('params.title')}</h1></div>
-    <div class="chips">${link ? `<button class="btn btn-ghost sm" data-action="goto" data-to="models/downloaded">${t('params.back_models')}</button>` : `<button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button>`}<span class="badge ${dirty() ? 'sand' : 'sage'}" id="params-dirty">${dirty() ? t('tuning.unsaved_changes') : t('common.saved')}</span></div>
+    <div class="chips">${link ? `<button class="btn btn-ghost sm" data-action="goto" data-to="models/downloaded">${t('params.back_models')}</button>` : `<button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button>`}${fileOpen ? '' : `<button class="btn btn-ghost sm" id="params-advanced-jump" data-action="params-open-file">${ico('folder', true)}${t('params.advanced_file_short')}</button>`}${resolveBtn}${stateBadge}</div>
   </div>
   <p class="t-meta">${t('params.intro')}</p>
-  ${running ? `<div class="notice" id="params-running">${ico('refresh')}<span class="grow">${t('params.running_note')}</span></div>` : ''}
+  ${running ? `<div class="notice" id="params-running">${ico('refresh')}<span class="grow">${port ? t('params.running_note_port', { port }) : t('params.running_note')}</span></div>` : ''}
   ${conflictHtml()}
   ${rawConflictHtml()}
   ${T.err ? errorBlock({ what: t('params.problem'), why: T.err, next: [{ label: t('params.reload'), action: 'params-reload' }] }) : ''}
   <div class="grid g-7-5">
     <div class="stack">
-      <section class="card" aria-labelledby="h-file">
-        <header><h2 class="t-card" id="h-file">${t('params.file_card')}</h2><span class="badge ${exists ? 'sage' : 'mist'}">${exists ? t('params.file_exists') : t('params.no_file_yet')}</span></header>
-        <p class="t-meta mono" id="params-path">${esc(T.path || '')}</p>
-        <div class="chips"><button class="btn btn-pebble sm" data-action="params-reveal">${ico('folder', true)}${t('params.show_in_folder')}</button>
-        <button class="btn btn-outline sm" data-action="params-reload">${ico('refresh', true)}${t('params.reload')}</button>
-        <button class="btn btn-ghost sm" data-action="params-reset" ${exists ? '' : 'aria-disabled="true"'}>${ico('reset', true)}${t('params.reset')}</button></div>
-        <p class="t-meta">${t('params.file_note')}</p>
-      </section>
-      <section class="card" aria-labelledby="h-par">
+      <section class="card" aria-labelledby="h-par" id="params-controls-card">
         <header><h2 class="t-card" id="h-par">${t('params.controls')}</h2><span class="badge mist">${esc(t(`params.catalog.${T.catalog.length ? 'real' : 'fallback'}`, { engine: ENGINE_NAME[T.engine] || T.engine }))}</span></header>
         <div class="input-row grow-row" id="params-search-row"><span class="si">${ico('search')}</span><label class="sr" for="params-q">${t('params.search')}</label><input class="input" id="params-q" type="search" value="${esc(T.q)}" placeholder="${ta('params.search_placeholder')}" autocomplete="off"></div>
         ${controlsHtml()}
       </section>
     </div>
     <div class="stack">
-      <section class="card" aria-labelledby="h-restart">
-        <header><h2 class="t-card" id="h-restart">${t('params.apply')}</h2><span class="badge mist">${t('params.next_start')}</span></header>
-        <p class="t-meta">${t('params.restart_note')}</p>
+      <section class="card" aria-labelledby="h-restart" id="params-apply-card">
+        <header><h2 class="t-card" id="h-restart">${t('params.apply')}</h2><span class="badge ${live ? 'sand' : 'mist'}">${live ? t('params.restart_needed') : t('params.next_start')}</span></header>
+        <p class="t-meta" id="params-apply-note">${live ? (port ? t('params.running_apply', { port }) : t('params.running_note')) : t('params.restart_note')}</p>
+      </section>
+      <section class="card" aria-labelledby="h-prof">
+        <header><h2 class="t-card" id="h-prof">${t('params.save_profile')}</h2></header>
+        <p class="t-meta">${t('params.save_profile_note')}</p>
+        <div class="field"><label for="params-prof-name">${t('tuning.name_of_the_new_profile')}</label><input class="input" id="params-prof-name" maxlength="96" placeholder="${ta('tuning.for_example_long_chats')}" autocomplete="off"></div>
+        <button class="btn btn-outline" data-action="params-save-profile" ${blocked ? 'aria-disabled="true"' : ''}>${ico('save', true)}${t('params.save_as_profile')}</button>
+      </section>
+      <div class="params-fill" aria-hidden="true"></div>
+    </div>
+  </div>
+  <details class="params-file" id="params-file-fold"${fileOpen ? ' open' : ''}>
+    <summary id="params-file-summary">
+      <span class="sum-row"><span class="grow">${ico('folder', true)}${t('params.advanced_file')}</span>${fileBadge}</span>
+      <span class="t-meta sum-note">${t('params.advanced_file_note')}</span>
+    </summary>
+    <div class="grid g-7-5">
+      <section class="card" aria-labelledby="h-file">
+        <header><h2 class="t-card" id="h-file">${t('params.file_card')}</h2>${fileBadge}</header>
+        <p class="t-meta mono" id="params-path">${esc(T.path || '')}</p>
+        <div class="chips"><button class="btn btn-pebble sm" data-action="params-reveal">${ico('folder', true)}${t('params.show_in_folder')}</button>
+        <button class="btn btn-outline sm" data-action="params-reload">${ico('refresh', true)}${t('params.reload')}</button>
+        <button class="btn btn-ghost sm" data-action="params-reset" ${exists ? '' : 'aria-disabled="true"'}>${ico('reset', true)}${t('params.reset')}</button></div>
+        <p class="t-meta">${t('params.file_note')}</p>
       </section>
       <section class="card" aria-labelledby="h-cmd">
         <header><h2 class="t-card" id="h-cmd">${t('tuning.launch_command')}</h2><button class="btn btn-pebble sm" data-action="params-copy">${ico('copy', true)}<span>${t('common.copy')}</span></button></header>
@@ -519,18 +571,10 @@ export async function render() {
         ${fv ? `<p class="t-meta" id="est-engine">${ico(fv.fits ? 'success' : 'warning', true)}${th('tuning.engines_own_verdict', { text: fv.text })}${fv.estimated ? t('common.estimate') : ''}</p>${rawDetails('est-raw', fv.raw)}` : ''}
         ${exr.length ? `<ul class="legend">${exr.map((r) => `<li><i class="c4"></i>${esc(r[1])}<b>${gb(Number(r[2]), 2)} GB</b></li>`).join('')}</ul>` : ''}
       </section>
-      <section class="card" aria-labelledby="h-prof">
-        <header><h2 class="t-card" id="h-prof">${t('params.save_profile')}</h2></header>
-        <p class="t-meta">${t('params.save_profile_note')}</p>
-        <div class="field"><label for="params-prof-name">${t('tuning.name_of_the_new_profile')}</label><input class="input" id="params-prof-name" maxlength="96" placeholder="${ta('tuning.for_example_long_chats')}" autocomplete="off"></div>
-        <button class="btn btn-outline" data-action="params-save-profile" ${blocked ? 'aria-disabled="true"' : ''}>${ico('save', true)}${t('params.save_as_profile')}</button>
-      </section>
     </div>
-  </div>
-  <div class="save-bar"><span class="t-meta">${blocked ? t('params.save_blocked') : dirty() ? t('params.changes_not_saved') : t('params.file_current')}</span><span class="chips">
-    <button class="btn btn-ghost" data-action="params-revert" ${dirty() && !T.busy ? '' : 'aria-disabled="true"'}>${ico('reset', true)}${t('params.revert')}</button>
-    <button class="btn btn-outline" id="params-save" data-action="params-save" ${blocked || !dirty() || T.busy ? 'aria-disabled="true"' : ''}>${ico('save', true)}${t('params.save')}</button>
-    <button class="btn btn-primary" data-action="params-save-start" ${blocked || T.busy ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('params.save_and_start')}</button></span></div>`;
+  </details>
+  <div class="save-bar" id="params-save-bar"><span class="t-meta" id="params-bar-state">${barText}</span><span class="chips">
+    ${revertBtn}${resolveBtn}${saveBtn}${startBtn}${instBtn}</span></div>`;
   applyVars(el());
   applyFilter();
 }
@@ -607,6 +651,8 @@ export const actions = {
   },
   async 'params-save-start'(b) {
     if (!extraOk(b) || rawConflicts().length || T.conflict) return;
+    // Never a second start for a model the engine is already holding: the bar offers "save for the next start" instead.
+    if (liveState()) { const i = instOf(); T.err = t('params.start_over_running', { port: Number(i?.port) || 0 }); bad(b); return render(); }
     if (!(await save())) { bad(b); return render(); }
     try { await api.start(T.repo, T.file, T.engine, null, null, rowFor(T.id)?.revision); go('workspace'); } catch (e) { T.err = e.message; bad(b, e.message); render(); }
   },
@@ -629,6 +675,7 @@ export const actions = {
     const ok = await confirmDialog({ title: t('params.revert_title'), body: `<p>${t('params.revert_body')}</p>`, ok: t('params.revert') });
     if (!ok) return;
     T.vals = fromFile(T.file_);
+    T.preset = T.file_?.preset || 'balanced';
     T.vals.alias = T.file_?.alias || '';
     T.vals.embedding = !!T.file_?.embedding;
     T.err = ''; T.conflict = null;
@@ -649,7 +696,7 @@ export const actions = {
     try {
       await ask('POST', '/models/params/reset', { model: T.id, expected: T.fingerprint });
       T.file_ = null; T.fingerprint = null; T.conflict = null;
-      T.vals = fromFile(null); T.saved = JSON.stringify(T.vals);
+      T.vals = fromFile(null); T.saved = snapshot();
       toast(t('params.reset_done'), 'reset');
     } catch (e) {
       if (e.code === 'params_file_conflict') T.conflict = { disk: e.params?.disk || null, error: e.message };
@@ -670,6 +717,22 @@ export const actions = {
     if (!ok) bad(b);
   },
   'params-conflict-cancel'() { T.conflict = null; render(); },
+  // The head's shortcut to the file and the command: open the fold, then put it on screen (never a hidden toggle).
+  'params-open-file'() {
+    // Open the element *before* re-rendering: `render` reads the fold's own state from the DOM, so a closed element
+    // there would win over the one this action asks for.
+    const f = $('#params-file-fold');
+    if (f) f.open = true;
+    T.fileOpen = true;
+    render().then(() => { $('#params-file-summary')?.scrollIntoView({ block: 'start' }); });
+  },
+  // The way back to a blocked save, from wherever the page was left: the notice is focused as well as scrolled to.
+  'params-jump-conflict'() {
+    const n = $('#params-conflict') || $('#params-raw-conflict');
+    if (!n) return;
+    n.scrollIntoView({ block: 'center' });
+    if (typeof n.focus === 'function') n.focus();
+  },
   'params-raw-drop'(b) { dropRaw(b.dataset.k); T.err = ''; render(); },
   'params-raw-use'(b) { useRaw(b.dataset.k); T.err = ''; render(); },
   'params-copy'(b) { copyButton(b, argv()); },
