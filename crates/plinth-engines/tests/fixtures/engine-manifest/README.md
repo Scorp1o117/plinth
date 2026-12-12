@@ -1,12 +1,13 @@
 # Test keys and fixtures of the signed engine manifest
 
 **Test key only.** Nothing here is a release key, and none of it may be used to sign a document a released Plinth will
-accept. The production key goes into `PINNED_KEYS` in `crates/plinth-engines/src/engine_manifest.rs` (see
+accept. The release key `A7C4E2D19B6F3058` is what `PINNED_KEYS` in `crates/plinth-engines/src/engine_manifest.rs`
+carries; the tests here check their documents against test key A below, never against it (see
 `docs/engine-manifest.md`, "What is left").
 
 | File | What it is |
 |---|---|
-| `keys/test-key-a.pub` / `.key` | the key `PINNED_KEYS` carries (id `8B4C0D1E2F3A4B5C`) and its private half, committed so the fixtures can be reproduced |
+| `keys/test-key-a.pub` / `.key` | the key the fixtures are signed with (id `8B4C0D1E2F3A4B5C`, `FIXTURE_TEST_KEY` in the module's tests) and its private half, committed so the fixtures can be reproduced. It is **not** the release key and no released Plinth accepts it |
 | `keys/test-key-b.pub` / `.key` | a second key, used to prove that a document signed by an unknown key is refused and that a rotation is adopted only from a trusted document |
 | `engine-manifest.json` + `.minisig` | the good document: key A, sequence 7, a llama.cpp, a Strata, a PolyStrata and a Basalt version. Its llama.cpp CUDA 13 files carry exactly the sizes and SHA-256 of `llama_cpp::catalog`, which `engine_manifest::tests::the_fixture_carries_the_pins_plinth_itself_has` asserts |
 | `tampered.json` | `engine-manifest.json` with one checksum changed, signed by A — the signature no longer matches (what a mirror must not be able to do) |

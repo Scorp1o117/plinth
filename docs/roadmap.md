@@ -165,8 +165,9 @@ ModelScope as a full model source, and one screen that checks every network sour
   empty): the unsigned manifest is accepted and the card says so.
 - **Engines through mirrors, and a signed engine list (#214).** Every engine file is fetched through the
   mirrors before the official address, and `engine-manifest.json` is a signature-first source of verified
-  versions and checksums (rotation, replay and expiry checked; a contradiction is a conflict). Pinned here
-  with a **test** key and no published document yet, so the signed list falls back to `api.github.com`.
+  versions and checksums (rotation, replay and expiry checked; a contradiction is a conflict). It is signed with
+  the release key `A7C4E2D19B6F3058` and published under the `engine-manifest` release tag (sequence 1: 31 files
+  of llama.cpp, Strata, PolyStrata and Basalt); the repository's fixtures use their own test key.
 - **ModelScope (#215).** Search, repository detail and files, shards/companions/quantisation on its layout,
   `modelscope:`/`modelrepo:`/page addresses, and Hugging Face as identity authority while it answers — a
   ModelScope file serves bytes only when path, size and SHA-256 agree, otherwise the plan falls back with a

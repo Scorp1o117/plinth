@@ -141,6 +141,12 @@ keeps its single-model flow in this version, and its instances are reached on th
   probe answers already written down for the build file, and nothing had asked for them: an instance created with
   `devices: "0"` started with no `--device`, and llama.cpp took every card it saw. A start now asks the build's own
   device set first, as the publish-gate section describes. Both were found by the two-instance acceptance run.
+- **The signed engine list is real now.** `PINNED_KEYS` holds the project's release key `A7C4E2D19B6F3058`, not the
+  test key, and `engine-manifest.json` sequence 1 is published under the `engine-manifest` release tag: 31 files of
+  llama.cpp `b12971`, Strata `0.1.77`/`0.1.76`/`0.1.74`, PolyStrata `0.1.66` and Basalt `v0.7.1`, each size and
+  SHA-256 checked against the compiled pin and against the GitHub release API's own digest before it was signed. The
+  repository's fixtures keep their own test key (`8B4C0D1E2F3A4B5C`), and a test fails if the two keys ever become the
+  same key.
 
 ### Known limitations
 
@@ -271,6 +277,10 @@ keeps its single-model flow in this version, and its instances are reached on th
 - **启动会绑定记录点名的卡。** 契约桥的启动是从一份预览生成的，而预览只读已经为那个构建文件写下来的探测答案——可从来没有人去问过。
   于是一个用 `devices: "0"` 建出来的实例启动时没有 `--device`，llama.cpp 把它看得见的每一张卡都吃掉了。现在启动会先问构建自己的
   设备集合，见上文发布闸门一节。这两件事都是双实例验收跑出来的。
+- **签名引擎清单现在是真的了。** `PINNED_KEYS` 里放的是项目的发布密钥 `A7C4E2D19B6F3058`，不是测试密钥；`engine-manifest.json`
+  第 1 号已经发布在 `engine-manifest` 这个发布标签下：llama.cpp `b12971`、Strata `0.1.77`/`0.1.76`/`0.1.74`、PolyStrata
+  `0.1.66` 和 Basalt `v0.7.1` 共 31 个文件，每个的大小和 SHA-256 在签名之前都对照过编译进二进制里的固定值和 GitHub 发布接口
+  自己公布的摘要。仓库里的固定样本仍用自己的测试密钥（`8B4C0D1E2F3A4B5C`），两把密钥一旦变成同一把，测试就会失败。
 
 ### 已知限制
 
