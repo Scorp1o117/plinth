@@ -29,6 +29,7 @@ pub mod caps;
 pub mod contract;
 pub mod control;
 pub mod convert;
+pub mod cuda_arch;
 pub mod derived;
 pub mod devices;
 pub mod download;

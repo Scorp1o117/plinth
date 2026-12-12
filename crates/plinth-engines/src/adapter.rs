@@ -197,6 +197,16 @@ pub trait EngineAdapter: Send + Sync {
                 }
             }
         }
+        // A build whose kernels were compiled for another card says so before the start, naming both sides. A warning, never a
+        // refusal: the engine's own error stays the last word if it still fails ([`crate::cuda_arch`]).
+        if !opts.force_cpu {
+            if let Some(w) = crate::cuda_arch::warning(&plan.build, hw) {
+                let note = w.english();
+                if !plan.warnings.contains(&note) {
+                    plan.warnings.push(note);
+                }
+            }
+        }
         Ok(plan)
     }
 

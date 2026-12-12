@@ -110,6 +110,11 @@ pub struct Record {
     /// Per model, by content id.
     #[serde(default)]
     pub models: BTreeMap<String, ModelRecord>,
+    /// The CUDA architectures the build's kernels were compiled for ([`crate::cuda_arch`]), read once from the build's own metadata or
+    /// its fatbin: `None` when the build states none. A record written before this field existed has none either, and a reader reads
+    /// the build's files again — the field is optional, so those records stay valid (no [`RULES`] bump for a warning-only fact).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda: Option<crate::cuda_arch::Target>,
 }
 
 impl Record {
@@ -124,6 +129,7 @@ impl Record {
             raw: BTreeMap::new(),
             features: None,
             models: BTreeMap::new(),
+            cuda: None,
         }
     }
 
