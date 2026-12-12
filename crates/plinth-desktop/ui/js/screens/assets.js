@@ -1,5 +1,6 @@
 // Downloaded models: what is on disk, where, whether its fingerprint is checked, and how much space is left.
 import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock, redrawKeepFocus, later, confirmDialog, ENGINE_NAME } from '../util.js';
+import { openLastGood, targetEngineFor } from '../lastgood.js';
 import { S, setCurrent, card, instanceBusy, isRunningSelection, serverLibraryRow } from '../store.js';
 import { api } from '../api.js';
 import { pick, searchFromLibrary } from './models.js';
@@ -89,8 +90,7 @@ function selectedRow() {
  *  tag (issue #84). A folder named only after its quantization is not a model name. The row selects the object on the
  *  left and carries the one primary action at its end; the right-hand panel holds the full context. */
 function targetEngine(l, file) {
-  const current = S.current?.repo === l.repo && S.current.file === file ? S.current.engine : null;
-  return l.engine || current || (S.current?.repo === l.repo ? S.current.engine : null) || 'llama_cpp';
+  return targetEngineFor(l, file, S.current);
 }
 
 function useButton(l, primary = false) {
@@ -204,6 +204,7 @@ function detailHtml(l) {
       ${useButton(l, true)}
       <button class="btn btn-outline" data-action="asset-params" data-id="${esc(l.id)}">${ico('tuning', true)}${t('assets.launch_params')}</button>
     </div>
+    ${mainEntries(l).length ? `<div class="detail-actions"><button class="btn btn-outline" data-action="asset-last-good" data-id="${esc(l.id)}">${ico('reset', true)}${t('lastGood.title')}</button></div>` : ''}
     <details class="fold" open><summary>${t('assets.detail_files')}</summary><div class="fold-body"><ul class="items file-roles">${fileLines(l)}</ul></div></details>
   </aside>`;
 }
@@ -481,6 +482,10 @@ export const actions = {
     SEL.id = row.id;
     render();
     $(`[data-lib-id="${CSS.escape(row.id)}"] [data-action="asset-select"]`)?.focus();
+  },
+  'asset-last-good'(b) {
+    const row = S.library.find((x) => x.id === b.dataset.id);
+    if (row) openLastGood(row, mainEntries(row).map((e) => e.file), preferredFile(row), S.current, S.settings?.library_root);
   },
   // The one launch-parameter surface (0.1.9): `#/prepare/config`. It shows the selection the row stands for; switching
   // the selection away from a download that is still going cancels it, so that asks first (a deliberate, visible stop).
