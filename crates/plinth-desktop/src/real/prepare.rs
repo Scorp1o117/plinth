@@ -1,6 +1,8 @@
 //! Prepare = check, download or reuse, convert, launch. The plan comes from a live probe (exact file names, sizes and
 //! SHA-256), the download from plinth-runtime, the engine from plinth-engines. Progress goes out as `task://progress`.
 
+mod space;
+
 use super::{
     engine,
     errors::{self, err, m, mp, UiErr, OPEN_LOGS},
@@ -321,26 +323,11 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         let (a, r, f) = (app.clone(), root.clone(), facts.clone());
         tokio::task::spawn_blocking(move || engine::build_info(&a, &r, &f)).await.map_err(|e| e.to_string())?
     };
-    let (owner, rname) = req.repo.split_once('/').unwrap_or(("_", &req.repo));
-    let model_dir = root.join("models").join(owner).join(rname).join(&revision);
-    // Reuse: the file is already linked in place, or the store already holds the same content.
-    let cas = if root.join("store").is_dir() { Library::open(&root).ok().and_then(|l| l.open_cas().ok()) } else { None };
+    let engine_dl = if bi.installed || bi.found_existing.is_some() { 0 } else { bi.size_mb.saturating_mul(1_000_000) };
+    let space = space::plan(&root, &req.repo, &revision, &files, None, engine_dl);
+    let (dl_bytes, reuse_bytes) = (space.fetch, space.reuse);
     let mut downloads = vec![];
-    let (mut dl_bytes, mut reuse_bytes) = (0u64, 0u64);
-    for (path, size, sha) in &files {
-        let local_file = model_dir.join(path);
-        let here = if req.revision.is_some() {
-            sha.as_deref().is_some_and(|s| plinth_runtime::digests::recorded(&root, &local_file).as_deref() == Some(s))
-        } else {
-            std::fs::metadata(local_file).is_ok_and(|m| m.len() == *size)
-        };
-        let stored = sha.as_deref().map(|h| cas.as_ref().map(|c| c.has_blob(h, *size)).unwrap_or(false)).unwrap_or(false);
-        let reuse = req.repo.starts_with("local/") || here || stored;
-        if reuse {
-            reuse_bytes += size;
-        } else {
-            dl_bytes += size;
-        }
+    for ((path, size, _), reuse) in files.iter().zip(&space.hits) {
         let origin = source_info.as_ref().and_then(|s| s.origins.get(path));
         let fallback = origin.and_then(|o| o.fallbacks.first()).map(|f| json!({
             "from": f.from.as_str(), "to": f.to.as_str(), "reason": f.reason
@@ -353,16 +340,9 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             "fallback": fallback,
         }));
     }
-    let engine_dl: u64 = if bi.installed || bi.found_existing.is_some() { 0 } else { bi.size_mb * 1_000_000 };
-    let needed = dl_bytes + engine_dl;
-    let free = free_bytes_for(&hw, &root);
-    let mut problems = vec![];
-    if let Some(free) = free {
-        if free < needed + (1 << 30) {
-            problems.push(Coded::new(Code::PlanDiskLow).with("drive", root.to_string_lossy().chars().next().unwrap_or('D').to_ascii_uppercase().to_string()).with("free", free).with("needed", needed));
-        }
-    }
-    let big = Big { download_bytes: dl_bytes + engine_dl, write_bytes: 0, target: root.clone(), ledger_root: root.clone(), free_bytes: free };
+    let free = space.volumes[0].free;
+    let mut problems: Vec<_> = space.problem().into_iter().collect();
+    let big = Big { download_bytes: dl_bytes.saturating_add(engine_dl), write_bytes: 0, target: root.clone(), ledger_root: root.clone(), free_bytes: free };
     if let Some(r) = big.refused() {
         problems.push(r);
     }
@@ -388,7 +368,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         "smart_source_commit": source_info.as_ref().and_then(|s| s.automatic_commit.as_deref()),
         "source_notes": source_info.as_ref().map(|s| s.notes.clone()).unwrap_or_default(),
         "library_root": root.to_string_lossy(), "downloads": downloads, "download_gb": gb(dl_bytes), "reuse_gb": gb(reuse_bytes),
-        "disk_needed_gb": gb(needed), "free_gb": free.map(gb).unwrap_or(0.0), "ok": problems.is_empty(), "problems": problems,
+        "space": space, "disk_needed_gb": gb(space.volumes[0].peak), "free_gb": free.map(gb), "ok": problems.is_empty(), "problems": problems,
         "needs_convert": false, "verdict": verdict, "confirm": big.json(),
         // The multimodal state (issue #73): whether the model understands images and whether its local files
         // hold the projector. A projector this repository ships but the plan does not reuse becomes a fetch
@@ -492,24 +472,18 @@ async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::Hardw
     let (a, r, f) = (app.clone(), root.to_path_buf(), facts.clone());
     let install = tokio::task::spawn_blocking(move || qeng::install_plan_blocking(&a, &r, id, &f, free)).await.map_err(|e| e.to_string())?.map_err(|e| e.plain())?;
     let engine_bytes = install["download_bytes"].as_u64().unwrap_or(0);
-    let cas = if root.join("store").is_dir() { Library::open(root).ok().and_then(|lib| lib.open_cas().ok()) } else { None };
-    let (mut fetch, mut reuse) = (0u64, 0u64);
-    let downloads: Vec<Value> = pack.files.iter().map(|f| {
-        let here = f.sha256.as_deref().is_some_and(|s| cas.as_ref().is_some_and(|c| c.has_blob(s, f.size)));
-        if here { reuse += f.size } else { fetch += f.size }
-        json!({ "name": f.path, "size_gb": gb(f.size), "reuse": here })
+    let files: Vec<_> = pack.files.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect();
+    let space = space::plan(root, &rep.repo, &rep.revision, &files, Some(file), 0);
+    let (fetch, reuse, free) = (space.fetch, space.reuse, space.volumes[0].free);
+    let downloads: Vec<Value> = files.iter().zip(&space.hits).map(|((name, size, _), hit)| {
+        json!({ "name": name, "size_gb": gb(*size), "reuse": hit })
     }).collect();
     let write = if id == plinth_engines::EngineId::Strata {
-        plinth_engines::write_estimate::native_tokenizer_upper_bound(pack.files.iter().skip(2).map(|f| f.size).sum())
+        plinth_engines::write_estimate::native_tokenizer_upper_bound(pack.files.iter().skip(2).map(|f| f.size).fold(0, u64::saturating_add))
     } else { 0 };
     let big = Big { download_bytes: fetch, write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
-    let start_big = Big { download_bytes: fetch + engine_bytes, write_bytes: write, ..big.clone() };
-    let problems = |b: &Big| {
-        let need = b.download_bytes + b.write_bytes;
-        b.refused().into_iter().chain(free.filter(|f| *f < need + (1 << 30)).map(|f| {
-            Coded::new(Code::PlanDiskLow).with("drive", root.display().to_string()).with("free", f).with("needed", need)
-        })).map(|c| c.to_json()).collect::<Vec<_>>()
-    };
+    let start_big = Big { download_bytes: fetch.saturating_add(engine_bytes), write_bytes: write, ..big.clone() };
+    let problems = |b: &Big| b.refused().into_iter().chain(space.problem()).map(|c| c.to_json()).collect::<Vec<_>>();
     let start_problems = problems(&start_big);
     let problems = problems(&big);
     let key = app.next_id("plan");
@@ -520,7 +494,7 @@ async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::Hardw
         "source_order": "huggingface_only", "source_plan": [],
         "source_authority": "huggingface", "source_authority_endpoint": rep.endpoint.clone(), "source_explicit": false, "source_locked": false, "source_notes": [],
         "library_root": root.to_string_lossy(), "downloads": downloads, "download_gb": gb(fetch), "reuse_gb": gb(reuse),
-        "disk_needed_gb": gb(fetch + engine_bytes + write), "free_gb": free.map(gb).unwrap_or(0.0),
+        "space": space, "disk_needed_gb": gb(space.volumes[0].peak), "free_gb": free.map(gb),
         "native_download": { "engine_bytes": engine_bytes, "start_confirm": start_big.json(), "start_problems": start_problems },
         "ok": problems.is_empty(), "problems": problems, "confirm": big.json(), "engine_install": {
             "needed": install["installed"] == false, "label": id.label(), "size_mb": engine_bytes / 1_000_000
@@ -532,7 +506,6 @@ async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::Hardw
             { "key": "launch", "label_key": "prepare.step.launch", "detail": m(Code::PlanStepLaunch) },
         ]
     });
-    let files = pack.files.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect();
     app.plans.lock().unwrap().insert(key.clone(), PlanRec { id: key, repo: rep.repo.clone(), revision: rep.revision.clone(), file_label: file.into(), engine: id.as_str().into(), library_root: root.to_path_buf(), files, json: pj.clone() });
     Ok(pj)
 }
@@ -545,7 +518,7 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, c
         plan.json["problems"] = plan.json["native_download"]["start_problems"].clone();
         plan.json["ok"] = json!(plan.json["problems"].as_array().is_some_and(Vec::is_empty));
     }
-    if native_download {
+    if native_download || !plan.json["space"].is_null() {
         if let Some(problem) = plan.json["problems"].as_array().and_then(|p| p.first()).and_then(|p| serde_json::from_value::<Coded>(p.clone()).ok()) {
             return Err(errors::coded_string(&problem));
         }
@@ -670,16 +643,14 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
     // 1. check: space again (it changes), and remember the library choice.
     ev(&h, &task, "check", "running", json!({ "message": m(Code::PrepChecking) }));
     let hw = app.refresh_hardware().await;
-    let need: u64 = if native_download { plan.json["confirm"]["new_bytes"].as_u64().unwrap_or(0) } else {
-        plan.files.iter().zip(plan.json["downloads"].as_array().cloned().unwrap_or_default()).filter(|(_, d)| d["reuse"] != json!(true)).map(|(f, _)| f.1).sum()
-    };
-    if let Some(free) = free_bytes_for(&hw, &plan.library_root) {
-        if free < need + (1 << 30) {
-            let u = errors::from_runtime(&plinth_runtime::Error::InsufficientSpace { dir: plan.library_root.clone(), needed: need, available: free });
-            app.log(&h, "error", "prepare", format!("The check failed: {}", u.english()));
-            ev_err(&h, &task, "check", &u);
-            return;
-        }
+    // Refresh the download plan after confirmation. Whole-file estimates
+    // would refuse already allocated parts and fully cached downloads.
+    let space = space::plan(&plan.library_root, &plan.repo, &plan.revision, &plan.files, native_download.then_some(plan.file_label.as_str()), 0);
+    if let Some(problem) = space.problem() {
+        let u = UiErr::of(problem);
+        app.log(&h, "error", "prepare", format!("The check failed: {}", u.english()));
+        ev_err(&h, &task, "check", &u);
+        return;
     }
     {
         if app.settings().active_library.as_deref() != Some(plan.library_root.as_path()) {
@@ -725,7 +696,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         .enumerate()
         .filter(|(i, _)| plan.json["downloads"][*i]["reuse"] != json!(true) || !local)
         .collect();
-    let total: u64 = plan.files.iter().enumerate().filter(|(i, _)| plan.json["downloads"][*i]["reuse"] != json!(true)).map(|(_, f)| f.1).sum();
+    let total: u64 = plan.files.iter().enumerate().filter(|(i, _)| plan.json["downloads"][*i]["reuse"] != json!(true)).map(|(_, f)| f.1).fold(0, u64::saturating_add);
     let counted: std::collections::HashSet<String> = plan.files.iter().enumerate().filter(|(i, _)| plan.json["downloads"][*i]["reuse"] != json!(true)).map(|(_, f)| format!("download:{}", key_of(&plan, &f.0))).collect();
     let mut model_path: Option<PathBuf> = None;
     let stage = if native_download {
