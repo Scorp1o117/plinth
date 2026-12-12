@@ -142,7 +142,20 @@ async fn scoped_session_rotation_origin_and_no_key() {
             .status(),
         503
     );
-    let mut next = SecurityConfig::remote_with_key("new-access-key-0123456789abcdef");
+    // Only the access key authorizes chat. Rotating management alone cannot revoke it.
+    let mut next = SecurityConfig::remote_with_key(KEY);
+    next.management_key = Some("new-manage-key-0123456789abcdef".into());
+    gw.set_security(next.clone()).unwrap();
+    assert_eq!(
+        post(url, id)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    next.access_key = Some("new-access-key-0123456789abcdef".into());
     gw.set_security(next.clone()).unwrap();
     assert_eq!(
         post(url, id)

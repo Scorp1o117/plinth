@@ -62,6 +62,14 @@ async fn slot_context(st: &GwState, port: u16) -> Option<u32> {
         .filter(|n| *n > 0)
 }
 
+// Chat sessions are issued exclusively against the access key. Management policy
+// changes must not invalidate a chat session or interrupt a chat upload.
+pub(super) fn access_changed(old: &SecurityConfig, new: &SecurityConfig) -> bool {
+    old.access_key != new.access_key
+        || old.remote != new.remote
+        || old.lan_require_key != new.lan_require_key
+}
+
 fn authorize(
     st: &GwState,
     sec: &Arc<SecurityConfig>,
@@ -71,7 +79,10 @@ fn authorize(
 ) -> std::result::Result<Option<String>, u16> {
     // Hold the policy read lock across both check and issuance, paired with replace_security.
     let policy = st.security.read().unwrap();
-    if !Arc::ptr_eq(&policy, sec) {
+    if access_changed(&policy, sec)
+        || (ip.to_canonical().is_loopback() && policy.loopback_exempt != sec.loopback_exempt)
+        || policy.max_body_bytes < sec.max_body_bytes
+    {
         return Err(401);
     }
     if !sec.remote

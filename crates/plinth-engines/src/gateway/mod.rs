@@ -361,7 +361,7 @@ const MAX_RECENT_LINES: usize = 50;
 impl GwState {
     fn replace_security(&self, next: Arc<SecurityConfig>) {
         let mut current = self.security.write().unwrap();
-        if keys_changed(&current, &next) || current.remote != next.remote || current.lan_require_key != next.lan_require_key {
+        if chat::access_changed(&current, &next) {
             self.chat_sessions.clear();
         }
         *current = next;
