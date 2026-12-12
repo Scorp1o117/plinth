@@ -22,6 +22,7 @@ const errors = {
   changed: t('模型已更换，请重新连接。', 'Model changed. Reconnect.'),
 };
 let session = '-', model = null, messages = [], job = null, status = '', needsKey = false;
+const unsent = [];
 const draft = () => $('draft').value;
 function paint() {
   $('model').textContent = model?.name || t('本地聊天', 'Local chat');
@@ -33,7 +34,9 @@ function paint() {
   $('compact').hidden = !!job || needsKey || !model?.context || !canCompact(messages);
   const { used, max, left, estimated, warn } = context(messages, model?.context, draft());
   const counts = (estimated ? '≈ ' : '') + (used ?? '—') + ' / ' + (max ?? '—');
-  $('usage').textContent = !model ? '' : t('上下文 ' + counts + ' · 剩余 ' + (left ?? '—'), 'Context ' + counts + ' · ' + (left ?? '—') + ' left');
+  $('usage').textContent = !model ? '' : !max
+    ? t('上下文上限未知，无法总结。', 'Context limit unknown. Summarizing unavailable.')
+    : t('上下文 ' + counts + ' · 剩余 ' + (left ?? '—'), 'Context ' + counts + ' · ' + (left ?? '—') + ' left');
   $('notice').textContent = status || (warn ? t('下一轮可能放不下。', 'The next turn may not fit.') : '');
 }
 function bubble(m) {
@@ -53,6 +56,16 @@ function bubble(m) {
 function redraw() {
   $('log').replaceChildren();
   messages.forEach(bubble);
+  for (const item of unsent) {
+    const article = bubble({role:'user', content:item.prompt}).parentElement;
+    article.classList.add('unsent');
+    const retry = document.createElement('button');
+    retry.textContent = t('重试此问题', 'Retry this question');
+    retry.disabled = !!job || needsKey || !model;
+    retry.onclick = () => run('send', undefined, item);
+    article.append(document.createElement('br'), retry);
+  }
+  $('log').scrollTop = $('log').scrollHeight;
 }
 async function post(path, data, signal) {
   const r = await fetch(path, {
@@ -102,22 +115,33 @@ async function stream(history, signal, max_tokens, append) {
   if (!finished || !text.trim()) throw new Error(finished ? 'failed' : 'offline');
   return { text, total };
 }
+function restore(op) {
+  if (!op?.prompt) return;
+  if (!draft()) $('draft').value = op.prompt;
+  else unsent.push({prompt:op.prompt});
+}
 function stop() {
-  if (job?.prompt && !draft()) $('draft').value = job.prompt;
+  restore(job);
   job?.abort();
   job = null;
   status = '';
   redraw();
   paint();
 }
-async function run(kind, key) {
+async function run(kind, key, retry) {
   if (job) return;
   const op = job = new AbortController();
   op.kind = kind;
   const { signal } = op;
   status = '';
+  // Capture before the asynchronous session refresh so edits during it are a new draft.
+  if (kind === 'send') {
+    op.prompt = retry ? retry.prompt : draft();
+    if (retry) unsent.splice(unsent.indexOf(retry), 1);
+    else $('draft').value = '';
+  }
+  redraw();
   paint();
-  let prompt;
   try {
     await refresh(signal, key);
     signal.throwIfAborted();
@@ -139,10 +163,8 @@ async function run(kind, key) {
       messages = result;
       status = '';
     } else {
-      prompt = op.prompt = draft();
-      if (!prompt.trim()) return;
-      $('draft').value = '';
-      const user = {role:'user', content:prompt};
+      if (!op.prompt.trim()) return;
+      const user = {role:'user', content:op.prompt};
       bubble(user);
       const live = bubble({role:'assistant', content:'…'});
       const history = [...messages, user].map(({role, content}) => ({role, content}));
@@ -152,7 +174,7 @@ async function run(kind, key) {
       });
       signal.throwIfAborted();
       messages.push(user, {role:'assistant', name:model.name, content:text, stats:{total_tokens:total}});
-      prompt = null;
+      op.prompt = null;
     }
   } catch (error) {
     if (job !== op) return;
@@ -161,7 +183,7 @@ async function run(kind, key) {
     if (kind === 'compact') status += t(' 原对话已保留。', ' Original chat retained.');
   } finally {
     if (job === op) {
-      if (prompt && !draft()) $('draft').value = prompt;
+      restore(op);
       job = null;
       redraw();
       paint();
@@ -175,7 +197,7 @@ $('login').onsubmit = e => {
   run('connect', key);
 };
 $('retry').onclick = () => run('connect');
-$('reset').onclick = () => { messages = []; stop(); run('connect'); };
+$('reset').onclick = () => { messages = []; stop(); unsent.length = 0; run('connect'); };
 $('compact').onclick = () => run('compact');
 $('send').onclick = () => job ? stop() : run('send');
 $('draft').oninput = paint;

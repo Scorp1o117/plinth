@@ -41,6 +41,11 @@ class Engine(SimpleHTTPRequestHandler):
             self.wfile.flush()
 
         try:
+            if mode == 'reply-error':
+                emit({'choices': [{'delta': {'content': '等待失败'}}]})
+                time.sleep(.7)
+                emit({'error': {'message': 'fixture'}})
+                return
             if mode == 'fail' and summary:
                 emit({'error': {'message': 'fixture'}})
                 return
@@ -116,14 +121,37 @@ def mobile(browser, base):
     p.fill('#draft', '再说一次')
     p.click('#send')
     expect(p.locator('#log')).to_contain_text('正在生成')
+    p.fill('#draft', '新草稿')
     p.click('#send')
     assert disconnected.wait(3)
+    expect(p.locator('#draft')).to_have_value('新草稿')
+    expect(p.locator('.unsent')).to_contain_text('再说一次')
+    p.screenshot(path=out/'mobile-retry.png')
+    mode = 'reply-error'
+    p.click('.unsent button')
+    expect(p.locator('#log')).to_contain_text('等待失败')
+    p.fill('#draft', '更新后的草稿')
+    expect(p.locator('#notice')).to_contain_text('生成失败')
+    expect(p.locator('.unsent')).to_contain_text('再说一次')
+    expect(p.locator('#draft')).to_have_value('更新后的草稿')
+    mode = 'ok'
+    p.click('.unsent button')
+    expect(p.locator('.unsent')).to_have_count(0)
+    expect(p.locator('#send')).to_have_text('发送')
+    assert requests[-1]['messages'][-1]['content'] == '再说一次'
+    expect(p.locator('#draft')).to_have_value('更新后的草稿')
     expect(p.locator('#send')).to_have_text('发送')
     p.context.set_offline(True)
     expect(p.locator('#notice')).to_contain_text('同一网络')
     p.context.set_offline(False)
     p.click('#retry')
     expect(p.locator('#notice')).to_be_empty()
+    # A gateway without a reported limit must never offer a guessed summary budget.
+    p.route('**/chat/session', lambda route: route.fulfill(json={
+        'model': {'id': 'unknown', 'name': 'Unknown', 'generation': '2', 'context': None}}))
+    p.click('#reset')
+    expect(p.locator('#usage')).to_contain_text('上下文上限未知')
+    expect(p.locator('#compact')).to_be_hidden()
     p.close()
     print('Mobile login, streaming, cancellation, rollback, reconnect and follow-up passed.')
 

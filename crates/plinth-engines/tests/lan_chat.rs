@@ -47,6 +47,42 @@ async fn scoped_session_rotation_origin_and_no_key() {
             .header("x-plinth-chat", token)
     };
     let url = "/chat/session";
+    // Withhold the entire advertised body. Authorization must already answer.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut socket = tokio::net::TcpStream::connect(gw.addr()).await.unwrap();
+    let headers = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nOrigin: {base}\r\nx-plinth-chat: invalid\r\nContent-Length: 100000\r\n\r\n",
+        gw.addr()
+    );
+    socket.write_all(headers.as_bytes()).await.unwrap();
+    let mut status = [0u8; 12];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        socket.read_exact(&mut status),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&status, b"HTTP/1.1 401");
+    // Invalid inference bodies must not reach the JSON parser before session validation.
+    assert_eq!(
+        post("/v1/chat/completions", "-")
+            .body("{")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        post(url, "-")
+            .body(" ".repeat(4097))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        413
+    );
     let wrong = post(url, "-")
         .json(&json!({"key": ADMIN}))
         .send()

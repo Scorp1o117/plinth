@@ -40,6 +40,28 @@ async fn current(st: &GwState) -> Option<(String, u16, String)> {
     })
 }
 
+async fn slot_context(st: &GwState, port: u16) -> Option<u32> {
+    let mut response = st
+        .http
+        .get(format!("http://127.0.0.1:{port}/slots"))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    crate::metrics::probe::parse_slots(std::str::from_utf8(&bytes).ok()?)?
+        .ctx_max
+        .filter(|n| *n > 0)
+}
+
 fn authorize(
     st: &GwState,
     sec: &Arc<SecurityConfig>,
@@ -121,6 +143,13 @@ pub(super) async fn handle(
         .get("x-plinth-chat")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
+    // Reject untrusted inference before polling the body. Recheck after reading in
+    // case the key rotated or the session expired during a slow upload.
+    if !session {
+        if let Err(status) = authorize(st, &sec, ip, token, None) {
+            return json_response(status, json!({}), &mut g);
+        }
+    }
     let limit = sec.max_body_bytes;
     let Ok(bytes) = axum::body::to_bytes(body, if session { 4096 } else { limit }).await else {
         return json_response(413, json!({}), &mut g);
@@ -142,22 +171,30 @@ pub(super) async fn handle(
     let target = current(st).await;
     if session {
         let model = if let Some((alias, port, generation)) = target {
-            let launch = st
-                .admin
-                .read()
-                .unwrap()
-                .as_ref()
-                .and_then(|a| a.chat_context(&alias));
-            let context = st
-                .metrics
-                .read()
-                .unwrap()
-                .as_ref()
-                .map(|m| m.model_status())
-                .filter(|s| s.alias.as_deref() == Some(&alias))
-                .and_then(|s| s.ctx_max)
-                .filter(|n| *n > 0)
-                .or(launch);
+            let registry = st.registry.read().unwrap().clone();
+            let context = if let Some(reg) = registry {
+                // CLI multi-instance gateways have no desktop admin or global model sampler.
+                match slot_context(st, port).await {
+                    Some(n) => Some(n),
+                    None => reg.launch_context(&alias, port).await,
+                }
+            } else {
+                let launch = st
+                    .admin
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|a| a.chat_context(&alias));
+                st.metrics
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .map(|m| m.model_status())
+                    .filter(|s| s.alias.as_deref() == Some(&alias))
+                    .and_then(|s| s.ctx_max)
+                    .filter(|n| *n > 0)
+                    .or(launch)
+            };
             let name = if alias == DEFAULT_ALIAS {
                 probe_engine_model(st, port).await
             } else {

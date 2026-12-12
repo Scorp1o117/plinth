@@ -194,6 +194,7 @@
   "chat.compact": "总结旧消息并继续",
   "chat.compacting": "正在总结 · 第 {pass} 轮 · {part}/{total}",
   "chat.compact_fail": "总结失败，原对话已保留。请重试或新建对话。",
+  "chat.compact_files": "待发附件未计入上下文，已暂停总结。移除附件后可继续。",
   "chat.compact_space": "空间不足，无法安全容纳摘要、最近一轮、草稿和回复。原文已保留，请缩短草稿或新建对话。",
   "chat.summary": "摘要",
   "settings.chat_address": "聊天地址",

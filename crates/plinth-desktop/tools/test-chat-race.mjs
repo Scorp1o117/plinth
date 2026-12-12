@@ -247,6 +247,13 @@ test('summary events are isolated, cancellation and a late result cannot change 
     role: i % 2 ? 'assistant' : 'user', done: true, content,
   }));
   original.at(-1).stats = { total_tokens: 1528 };
+  const pendingFiles = S.chat.attachments = [{ name: 'draft.txt', text: 'x'.repeat(2000) }];
+  const before = calls.length;
+  await chat.summarize();
+  assert.equal(S.chat.attachments, pendingFiles);
+  assert.equal(S.chat.messages, original);
+  assert.equal(calls.length, before);
+  S.chat.attachments = [];
   chatBehavior = () => {
     emit({id: 'summary-1', delta: 'partial'});
     emit({id: 'summary-1', error: {code:'chat_failed'}, done:true});

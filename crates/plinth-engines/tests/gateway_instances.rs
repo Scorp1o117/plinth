@@ -240,6 +240,37 @@ async fn wait_for_snapshot(queue: &plinth_engines::instances::InstanceQueue, wha
     }
 }
 
+#[tokio::test]
+async fn chat_uses_the_published_launch_context_without_desktop_metrics() {
+    let q = QueueParams::default();
+    let rig = rig(
+        &[definition("default", None, q), definition("coder", None, q)],
+        false,
+    )
+    .await;
+    let engine = engine_for("test");
+    let helper = FakeEngine::new(helper());
+    let a = prepared_for(&helper, rig.dir.path(), "default");
+    let mut b = prepared_for(&helper, rig.dir.path(), "coder");
+    b.options.context = Some(1536);
+    start(&rig, &engine, &a, "default").await;
+    start(&rig, &engine, &b, "coder").await;
+    let c = client();
+    for (alias, limit) in [("default", Some(512)), ("coder", Some(1536)), ("coder", None)] {
+        if limit.is_none() {
+            b.options.context = None;
+            start(&rig, &engine, &b, "coder").await;
+        }
+        let model = c.post(format!("{}/chat/session", rig.base))
+            .header("origin", &rig.base).header("x-plinth-chat", "-")
+            .json(&serde_json::json!({})).send().await.unwrap()
+            .json::<serde_json::Value>().await.unwrap()["model"].clone();
+        let _ = rig.reg.stop(alias).await;
+        assert_eq!(model["id"], alias);
+        assert_eq!(model["context"].as_u64(), limit);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn each_model_routes_to_the_instance_that_declares_it() {
     let q = QueueParams::default();

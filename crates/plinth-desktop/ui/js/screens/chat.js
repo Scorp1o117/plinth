@@ -117,13 +117,15 @@ const modelKey = () => JSON.stringify([S.instance?.alias, S.instance?.file, S.in
 function spaceHtml() {
   const c = S.chat;
   const same = !c.modelKey || c.modelKey === modelKey();
+  const pendingFiles = !!c.attachments?.length;
   const info = context(same ? c.messages : [], S.instance.ctx, draft);
   const n = v => raw(v ?? '—');
   return `<p class="t-meta">${th('chat.space_line', { used: n((info.estimated ? '≈' : '') + (info.used ?? '—')), max: n(info.max), left: n(info.left) })}</p>
     ${info.warn ? `<p class="t-item">${t('chat.space_warn')}</p>` : ''}
     ${c.summary ? `<p role="status">${esc(c.progress || '')}</p>` : ''}
     ${c.summaryError ? `<p role="alert">${t(c.summaryError)}</p>` : ''}
-    ${same && canCompact(c.messages) ? `<button class="btn btn-pebble sm" data-action="chat-compact" ${c.busy || !info.max ? 'disabled' : ''}>${t('chat.compact')}</button>` : ''}`;
+    ${pendingFiles ? `<p role="status">${t('chat.compact_files')}</p>` : ''}
+    ${same && canCompact(c.messages) ? `<button class="btn btn-pebble sm" data-action="chat-compact" ${pendingFiles || c.busy || !info.max ? 'disabled' : ''}>${t('chat.compact')}</button>` : ''}`;
 }
 
 export function render() {
@@ -341,13 +343,13 @@ document.addEventListener('paste', (e) => {
 // Summary streams are isolated from applyChat. Buffer bridge events until the id arrives.
 export async function summarize() {
   const c = S.chat, key = modelKey(), original = c.messages, limit = S.instance?.ctx;
-  if (c.busy || !running() || (c.modelKey && key !== c.modelKey)) return;
+  if (c.attachments?.length || c.busy || !running() || (c.modelKey && key !== c.modelKey)) return;
   const job = { cancelled: false, receive() {}, cancel() {
     this.cancelled = true;
     if (this.id) api.chatCancel(this.id).catch(() => {});
     this.reject?.(new Error('cancelled'));
   } };
-  const current = () => !job.cancelled && S.chat === c && c.summary === job && c.messages === original && running() && key === modelKey() && limit === S.instance.ctx;
+  const current = () => !c.attachments?.length && !job.cancelled && S.chat === c && c.summary === job && c.messages === original && running() && key === modelKey() && limit === S.instance.ctx;
   const draw = () => { if (S.chat === c && el() && !el().hidden) render(); };
   c.summary = job;
   c.busy = true;

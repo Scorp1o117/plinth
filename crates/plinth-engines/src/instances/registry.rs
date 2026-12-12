@@ -730,6 +730,7 @@ struct Entry {
 }
 
 struct Started {
+    context: Option<u32>,
     engine: Arc<dyn Engine>,
     spec: LaunchSpec,
 }
@@ -809,6 +810,7 @@ impl Entry {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
             .map(|s| Started {
+                context: s.context,
                 engine: s.engine.clone(),
                 spec: s.spec.clone(),
             })
@@ -895,6 +897,14 @@ impl InstanceRegistry {
     async fn entry(&self, alias: &str) -> Option<Arc<Entry>> {
         let key = alias.trim().to_ascii_lowercase();
         self.inner.entries.lock().await.get(&key).cloned()
+    }
+
+    /// Use the published launch, never an edited definition for the next launch.
+    pub(crate) async fn launch_context(&self, alias: &str, port: u16) -> Option<u32> {
+        let entry = self.entry(alias).await?;
+        let started = entry.started.lock().unwrap_or_else(|p| p.into_inner());
+        let run = started.as_ref()?;
+        run.context.filter(|n| *n > 0 && run.spec.endpoint.port == port)
     }
 
     /// The runner handle for `alias` (case-insensitive), to forward to and to read state from.
@@ -1120,6 +1130,7 @@ impl InstanceRegistry {
                         mem_err(502, Code::EngineError, detail)
                     })?;
                 *entry.started.lock().unwrap_or_else(|p| p.into_inner()) = Some(Started {
+                    context: args.prepared.options.context,
                     engine: args.engine.clone(),
                     spec,
                 });
