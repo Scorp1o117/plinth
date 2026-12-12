@@ -6,7 +6,8 @@
 //! `models/<owner>/<repo>/<revision>/`. Progress survives a crash in `<name>.part.json`.
 //!
 //! * Endpoints are tried in order. A failure that exhausts the retries of one endpoint moves the
-//!   download to the next one, keeping every byte already written (the state is endpoint-neutral).
+//!   download to the next one. A SHA-256 or commit pin lets us keep the bytes already written.
+//!   A moving revision without a hash must come from one response to avoid mixing versions.
 //! * Sources are tried in the order [`source::SourceOrder`] says (issue #80): by default Hugging Face
 //!   only, exactly as before; a person who chooses ModelScope first (or only) gets ModelScope bases
 //!   before — or instead of — the Hugging Face endpoints, with the same byte-keeping switch. A file
@@ -218,6 +219,11 @@ impl DownloadRequest {
             plinth_core::hash::check_sha256(h)?;
         }
         Ok(())
+    }
+
+    fn can_resume(&self) -> bool {
+        self.expected_sha256.is_some()
+            || (self.revision.len() == 40 && self.revision.bytes().all(|b| b.is_ascii_hexdigit()))
     }
 
     fn label(&self) -> String {
@@ -552,6 +558,7 @@ impl Downloader {
 
 enum Msg {
     Written { idx: usize, n: u64 },
+    Restart,
 }
 
 enum RoundEnd {
@@ -760,7 +767,8 @@ impl Job {
         let (part, state_path) = part_paths(&downloads, &req.repo, &req.revision, &req.file);
         let part_len = std::fs::metadata(&part).map(|m| m.len()).ok();
         let existing = PartState::load(&state_path).filter(|s| {
-            s.belongs_to(&req.repo, &req.revision, &req.file, req.expected_size, req.expected_sha256.as_deref())
+            req.can_resume()
+                && s.belongs_to(&req.repo, &req.revision, &req.file, req.expected_size, req.expected_sha256.as_deref())
                 && part_len == Some(s.size)
         });
 
@@ -806,6 +814,9 @@ impl Job {
                 f.set_len(size).at(&part)?;
                 drop(f);
                 let mut chunk = plan_chunk_size(size, inner.cfg.chunk_size);
+                if !req.can_resume() {
+                    chunk = size.max(1);
+                }
                 // A pinned asset may sit behind a server that ignores `Range` (GitHub source
                 // archives). It then has to arrive as one request, so make it one chunk.
                 if let Target::Asset { urls, .. } = &target {
@@ -932,16 +943,17 @@ impl Job {
             }
             Err(e) => {
                 hasher.abort();
-                let no_ranges = matches!(&e, Error::AllEndpointsFailed { attempts } if attempts.iter().any(|a| a.contains("ignored the Range header")));
-                if no_ranges {
-                    // Such a server cannot resume, so a half file is of no use: start over next time.
+                // A mirror that ignores Range says nothing about the other endpoints.
+                let no_ranges = matches!(&e, Error::AllEndpointsFailed { attempts }
+                    if attempts.iter().all(|a| a.contains("ignored the Range header")));
+                if no_ranges || !req.can_resume() {
                     let (p, s) = (job.part.clone(), job.state_path.clone());
                     let tally = job.tally.take();
                     drop(job);
                     let freed = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                     if really_deleted(&p) {
                         let _ = std::fs::remove_file(&s);
-                        give_the_part_back(&inner, &p, freed, tally.as_ref(), "the partial file of a server that cannot resume");
+                        give_the_part_back(&inner, &p, freed, tally.as_ref(), "a partial file that cannot resume");
                     }
                 } else {
                     job.save();
@@ -1281,6 +1293,10 @@ impl Job {
         while self.first_open < st.chunks.len() && st.chunks[self.first_open] == st.chunk_len(self.first_open) {
             self.first_open += 1;
         }
+        // A retry may overwrite an unpinned prefix. Let the verification step start hashing it.
+        if !self.req.can_resume() {
+            return;
+        }
         let f = if self.first_open < st.chunks.len() {
             st.chunk_start(self.first_open) + st.chunks[self.first_open]
         } else {
@@ -1290,7 +1306,15 @@ impl Job {
         self.wake_hasher.notify_one();
     }
 
-    fn on_written(&mut self, idx: usize, n: u64) {
+    fn on_msg(&mut self, msg: Msg) {
+        let Msg::Written { idx, n } = msg else {
+            // Only a single, unpinned chunk restarts. Its previous writes still count for the budget.
+            self.state.chunks.fill(0);
+            self.done = 0;
+            self.first_open = 0;
+            self.meter.reset(0);
+            return;
+        };
         if let Some(m) = &self.tally {
             // The bytes are charged on the partial file as they are written: the record then holds exactly what this run charged,
             // a resumed file adds its own bytes to the record an earlier run left on the same path (and none to bytes that were on
@@ -1371,6 +1395,7 @@ impl Job {
             url,
             file: self.file.clone(),
             size: self.state.size,
+            can_resume: self.req.can_resume(),
             retries: self.inner.cfg.retries_per_endpoint,
             backoff: self.inner.cfg.retry_backoff,
         });
@@ -1404,8 +1429,8 @@ impl Job {
                     }
                 }
                 msg = rx.recv(), if rx_open => match msg {
-                    Some(Msg::Written { idx, n }) => {
-                        self.on_written(idx, n);
+                    Some(msg) => {
+                        self.on_msg(msg);
                         if self.budget_err.is_some() { set.abort_all(); break RoundEnd::Budget; }
                         self.periodic();
                     }
@@ -1428,8 +1453,11 @@ impl Job {
         // Count what the workers wrote before they stopped, then make sure they are gone.
         set.abort_all();
         while set.join_next().await.is_some() {}
-        while let Ok(Msg::Written { idx, n }) = rx.try_recv() {
-            self.on_written(idx, n);
+        while let Ok(msg) = rx.try_recv() {
+            self.on_msg(msg);
+        }
+        if !ctx.can_resume && !matches!(end, RoundEnd::Complete) {
+            self.on_msg(Msg::Restart);
         }
         self.save();
         end
@@ -1454,6 +1482,7 @@ struct WorkerCtx {
     url: Url,
     file: Arc<File>,
     size: u64,
+    can_resume: bool,
     retries: u32,
     backoff: Duration,
 }
@@ -1507,13 +1536,17 @@ async fn fetch_chunk(ctx: &WorkerCtx, job: ChunkJob, tx: &mpsc::Sender<Msg>) -> 
         match one_request(ctx, job.idx, &mut pos, job.end, tx).await {
             Ok(()) => {}
             Err(e) => {
-                if pos > before {
+                if ctx.can_resume && pos > before {
                     failures = 0;
                 }
                 failures += 1;
                 let allowed = if e.connect { ctx.retries.min(1) } else { ctx.retries };
                 if e.fatal || failures > allowed {
                     return Err(e.msg);
+                }
+                if !ctx.can_resume && pos > 0 {
+                    pos = 0;
+                    tx.send(Msg::Restart).await.map_err(|_| "download stopped")?;
                 }
                 tokio::time::sleep(ctx.backoff * 2u32.saturating_pow(failures - 1)).await;
             }
@@ -1532,39 +1565,55 @@ async fn one_request(ctx: &WorkerCtx, idx: usize, pos: &mut u64, end: u64, tx: &
         .await
         .map_err(from_send)?;
     let status = resp.status().as_u16();
-    match status {
+    let end = match status {
         206 => {
             let cr = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(parse_content_range);
             match cr {
-                Some((start, _, total)) if start == *pos && total == ctx.size => {}
-                Some((start, _, total)) => {
+                // A server may cap a range. Only a pinned transfer can fetch the rest separately.
+                Some((start, last, total))
+                    if start == *pos && total == ctx.size && (start..=end).contains(&last)
+                        && (ctx.can_resume || last == end) => last,
+                Some((start, last, total)) => {
                     return Err(fatal(format!(
-                        "Content-Range says start {start} of {total} bytes, expected start {} of {}",
+                        "Content-Range says {start}-{last} of {total} bytes, expected {}-{end} of {}",
                         *pos, ctx.size
                     )))
                 }
                 None => return Err(fatal("206 response without a usable Content-Range")),
             }
         }
-        200 if *pos == 0 && end + 1 == ctx.size => {}
+        200 if *pos == 0 && end + 1 == ctx.size => end,
         200 => return Err(fatal(format!("the server ignored the Range header at {}", plinth_core::redact::url_shape_for_diagnostics(resp.url().as_str())))),
         408 | 425 | 429 | 500..=599 => return Err(transient(format!("HTTP {status} at {}", plinth_core::redact::url_shape_for_diagnostics(resp.url().as_str())))),
         s => return Err(fatal(format!("HTTP {s} at {}", plinth_core::redact::url_shape_for_diagnostics(resp.url().as_str())))),
-    }
+    };
 
+    let expected = end + 1 - *pos;
+    if let Some(len) = resp.content_length() {
+        if len != expected {
+            return Err(fatal(format!("response length is {len} bytes, expected {expected}")));
+        }
+    }
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::with_capacity(WRITE_BUF);
     let mut result = Ok(());
-    while *pos + (buf.len() as u64) <= end {
+    loop {
         match stream.next().await {
             Some(Ok(bytes)) => {
-                let room = (end + 1 - *pos - buf.len() as u64) as usize;
-                buf.extend_from_slice(&bytes[..bytes.len().min(room)]);
-                if buf.len() >= WRITE_BUF {
+                let room = end + 1 - *pos - buf.len() as u64;
+                if bytes.len() as u64 > room {
+                    return Err(fatal("response exceeded the requested range"));
+                }
+                buf.extend_from_slice(&bytes);
+                // Hold the last buffer until EOF, including on responses without Content-Length.
+                if buf.len() >= WRITE_BUF && (bytes.len() as u64) < room {
                     flush(ctx, idx, pos, &mut buf, tx).await?;
                 }
             }
             Some(Err(e)) => {
+                if *pos + buf.len() as u64 == end + 1 {
+                    return Err(transient(e));
+                }
                 result = Err(transient(e));
                 break;
             }
