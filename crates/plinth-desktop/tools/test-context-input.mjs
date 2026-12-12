@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ui = path.join(here, '..', 'ui');
 const source = readFileSync(path.join(ui, 'js/ctxlen.js'), 'utf8');
-const { CTX_MIN, CTX_STEP, CTX_MAX_FILE, ctxFacts, ctxMax, ctxClamp, ctxCommit } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+const { CTX_MIN, CTX_STEP, CTX_MAX_FILE, ctxFacts, ctxMax, ctxClamp, ctxCommit, ctxExact, ctxCommitExact } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 
 const onGrid = (n) => n >= CTX_MIN && (n - CTX_MIN) % CTX_STEP === 0;
 // what the slider itself can hold: min, max and step from the field's attributes (ui/js/screens/tuning.js)
@@ -145,4 +145,31 @@ test('a context saved in a launch profile survives save and load', () => {
   assert.equal(ctxClamp(old.context, ctxMax({ ctx_train: 0 })), 262144);
   // a profile saved with a value between two steps opens on a step
   assert.equal(ctxClamp(JSON.parse(JSON.stringify({ context: 5000 })).context, 32768), 5120);
+});
+
+test('issue #279 review: an explicit length that is not a slider step is kept exactly', () => {
+  // The field is where an exact length is written (100000 from another tool, a length a model was trained for); the
+  // slider's steps are the slider's own, so nothing rewrites a number nobody moved into a step.
+  const max = ctxMax({ ctx_train: 1048576 });
+  for (const v of [100000, 100352, 262144, 100001, '100000', 4096]) {
+    assert.equal(ctxExact(v, max), Number(v), `${v} is kept as it is`);
+    assert.equal(ctxCommitExact(String(v), max, 8192), Number(v), `${v} survives leaving the field`);
+  }
+  // it is still bounded by what the model states and by the smallest context the engines offer
+  assert.equal(ctxExact(2097152, max), 1048576, 'past the stated length the ceiling is the stated length');
+  assert.equal(ctxExact(0, max), CTX_MIN);
+  assert.equal(ctxExact(-4096, max), CTX_MIN);
+  assert.equal(ctxCommitExact('256', max, 8192), CTX_MIN);
+  // text that is not a number leaves the value it had, as the stepped commit does
+  for (const text of ['', '   ', 'abc', '8192abc', NaN, Infinity, null, undefined]) {
+    assert.equal(ctxExact(text, max), null, `${JSON.stringify(text)}`);
+    assert.equal(ctxCommitExact(text, max, 100000), 100000, `${JSON.stringify(text)} keeps the exact value it had`);
+  }
+  // groups of digits are one number here too
+  assert.equal(ctxCommitExact(' 100,000 ', max, 8192), 100000);
+  // an unknown length is still bounded by Plinth's own launch-file rule, never by a number it made up
+  assert.equal(ctxExact(100000, ctxMax({ ctx_train: 0 })), 100000);
+  assert.equal(ctxExact(8388608, ctxMax({ ctx_train: 0 })), CTX_MAX_FILE);
+  // the slider itself keeps its grid: a drag is a move on the steps
+  assert.equal(ctxClamp(5000, 32768), 5120);
 });

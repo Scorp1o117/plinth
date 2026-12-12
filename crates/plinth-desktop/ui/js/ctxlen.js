@@ -65,3 +65,24 @@ export function ctxCommit(text, max, current) {
   const typed = ctxClamp(String(text ?? '').replace(/[\s,]/g, ''), max);
   return typed ?? ctxClamp(current, max) ?? CTX_MIN;
 }
+
+/**
+ * `value` as the number field holds it: a whole number of tokens inside CTX_MIN..max, with no step of the slider's grid
+ * applied. The field is where an exact length is written — the 100000 another tool saved, the length a model was
+ * trained for — and the slider's steps are the slider's own, so a value nobody moved is never rewritten into a step
+ * (issue #279 review). `null` when the input is not a number at all, like [`ctxClamp`].
+ */
+export function ctxExact(value, max) {
+  if (value == null || (typeof value === 'string' && value.trim() === '')) return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  const m = Math.floor(Number(max));
+  const hi = Math.max(CTX_MIN, Number.isFinite(m) && m > 0 ? m : CTX_MAX_FILE);
+  return Math.min(hi, Math.max(CTX_MIN, Math.floor(n)));
+}
+
+/** [`ctxCommit`] for an exact value: bounded like [`ctxExact`], never stepped to the slider's grid. */
+export function ctxCommitExact(text, max, current) {
+  const typed = ctxExact(String(text ?? '').replace(/[\s,]/g, ''), max);
+  return typed ?? ctxExact(current, max) ?? CTX_MIN;
+}
