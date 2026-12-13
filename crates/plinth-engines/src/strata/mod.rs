@@ -506,7 +506,9 @@ pub(crate) fn native_args(pack: &Path, ple: &Path, ctx: u32, device_args: &[Stri
     if let Some(kv) = t.kv {
         a.extend(["--kv".to_string(), kv.to_string()]);
     }
-    a.extend(["--vram-reserve", &t.vram_reserve_mib.to_string()].map(String::from));
+    if let Some(reserve) = t.vram_reserve_mib {
+        a.extend(["--vram-reserve", &reserve.to_string()].map(String::from));
+    }
     if let Some(file) = vision {
         // a value, not a switch: the engine opens the shard itself, so the control server keeps the pair as it is
         a.extend(["--vision".to_string(), absolute(file).to_string_lossy().into_owned()]);
@@ -532,7 +534,10 @@ fn absolute(p: &Path) -> PathBuf {
 /// picture reader - and it is appended **last** on purpose: the control server removes it with a walker that eats the following
 /// token when it does not start with `--` (`serve/qwen4_kind.py::_without`), so nothing may follow it. That is what
 /// [`caps_shim::bare_vision_last`] says for every engine Plinth pins. `ple` is the model's per-layer table file when it has one
-/// (issues #62, #165): `None` adds no `--ple-gguf`, and the engine is left to report for itself.
+/// (issues #62, #165): `None` adds no `--ple-gguf`, and the engine is left to report for itself. A flag in `extra` that one of
+/// these values names is left out of Plinth's half: the person's copy follows, last, and the engine gets one value. `--mmap-experts`
+/// is there while `t.mmap_experts` says so (Plinth's default) and nobody named it: off leaves the whole flag absent, and the engine
+/// then loads every expert into RAM (issue #377).
 pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: Option<&Path>, profile: &Path, ctx: u32, device_args: &[String], t: &control::EngineTuning, vision: bool, extra: &[String]) -> Vec<String> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let mut a: Vec<String> = vec![
@@ -548,38 +553,52 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: Option<&Path>, profi
     if let Some(ple) = ple {
         a.extend(["--ple-gguf".to_string(), s(ple)]);
     }
-    a.extend([
-        "--expert-profile".into(),
-        s(profile),
-        "--expert-cache".into(),
-        "auto".into(),
-        "--spec".into(),
-        "2".into(),
-        "--max-context".into(),
-        ctx.to_string(),
-    ]);
+    a.extend(["--expert-profile".into(), s(profile)]);
+    // Plinth writes one value for each of these; a person's own copy in their extra arguments is the one that runs, so Plinth's
+    // is left out rather than written twice (the extra list follows this line). The path above is the prepared profile's and stays
+    // Plinth's: the model files and the prepared pack are owned inputs.
+    let own = |flag: &str| control::extra_flag_word(extra, flag).is_some();
+    let own_switch = |flag: &str| extra.iter().any(|a| a == flag || a.starts_with(&format!("{flag}=")));
+    if !own("--expert-cache") {
+        a.extend(["--expert-cache".into(), "auto".into()]);
+    }
+    if !own("--spec") {
+        a.extend(["--spec".into(), "2".into()]);
+    }
+    a.extend(["--max-context".into(), ctx.to_string()]);
     a.extend(device_args.iter().cloned());
     // `--kv` and `--conversation-cache-mib` only when Plinth's value is the one that runs: a person's own copy in their extra
     // arguments is passed once, theirs, and Plinth writes none
     if let Some(kv) = t.kv {
         a.extend(["--kv".to_string(), kv.to_string()]);
     }
-    a.extend(
-        [
-            "--vram-reserve-mib",
-            &t.vram_reserve_mib.to_string(),
-            "--pool-workers",
-            &t.pool_workers.to_string(),
-            "--prefill",
-            &t.prefill.to_string(),
-            "--ple-io",
-            "direct",
-            "--ram-keep-gib",
-            &t.ram_keep_gib.to_string(),
-            "--mmap-experts",
-        ]
-        .map(String::from),
-    );
+    if let Some(reserve) = t.vram_reserve_mib {
+        a.extend(["--vram-reserve-mib".into(), reserve.to_string()]);
+    }
+    if !own("--pool-workers") {
+        a.extend(["--pool-workers".into(), t.pool_workers.to_string()]);
+    }
+    if !own("--prefill") {
+        if let Some(prefill) = t.prefill {
+            a.extend(["--prefill".into(), prefill.to_string()]);
+        }
+    }
+    if !own("--ple-io") {
+        a.extend(["--ple-io".into(), "direct".into()]);
+    }
+    if !own("--ram-keep-gib") {
+        if let Some(keep) = t.ram_keep_gib {
+            a.extend(["--ram-keep-gib".into(), keep.to_string()]);
+        }
+    }
+    // the switch the route has always passed: the expert weights are mapped from the model files through the OS file cache instead
+    // of loaded into RAM. A person's off leaves it out, and the engine then loads every expert into RAM (issue #377). A person's own
+    // switch in the extra arguments is written once and is the one that runs (the extra list follows this line), so Plinth writes
+    // no second copy of it. `own_switch` is #362's helper; the merged rule is Plinth's switch only while the person wants it and
+    // named no switch of their own.
+    if t.mmap_experts && !own_switch("--mmap-experts") {
+        a.push("--mmap-experts".into());
+    }
     if let Some(cache) = t.conversation_cache {
         a.extend(["--conversation-cache-mib".to_string(), cache.word()]);
     }
@@ -593,6 +612,26 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: Option<&Path>, profi
     a
 }
 
+/// The decision of a native pack start whose person turned pictures off: the one place that rule lives, so the plan,
+/// the prepare and the launch cannot answer differently (issue #282). `None` for every other pairing — automatic and an
+/// explicit projector file are the route's own decision.
+pub(crate) fn native_off_decision(pairing: &crate::vision::Vision) -> Option<crate::vision::VisionDecision> {
+    (pairing.source == crate::vision::VisionSource::Off)
+        .then(|| crate::vision::VisionDecision::Off("you turned pictures off for this model, so the engine is started without --vision and this pack runs text only".to_string()))
+}
+
+/// The pairing of a **native pack** start. A native pack has no projector file to pair — its picture file is the pack's
+/// own companion and needs no reader program — but the person's own choice still counts, and an explicit "off" is passed
+/// on to the execution layer instead of being dropped (issue #282). A projector file chosen by hand is not what this
+/// route reads (the engine opens the pack's own picture file), and automatic has nothing to look for: both leave the
+/// route's own decision alone.
+pub(crate) fn native_pairing(choice: Option<&MmprojChoice>) -> crate::vision::Vision {
+    match choice {
+        Some(MmprojChoice::Off) => crate::vision::Vision { file: None, source: crate::vision::VisionSource::Off, warnings: Vec::new() },
+        _ => crate::vision::Vision { file: None, source: crate::vision::VisionSource::None, warnings: Vec::new() },
+    }
+}
+
 /// What this start does with the model's pictures, from the one pairing Plinth made ([`crate::vision::resolve`]). The GGUF route
 /// hands the projector to `strata-vision.exe` through the run config's `"vision"` section, and the control server keeps the bare
 /// `--vision` only for a build it can place (the family name Plinth writes) or a usable section, and only while the engine says it
@@ -600,6 +639,12 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: Option<&Path>, profi
 /// opens the pack's picture file itself.
 pub(crate) fn vision_decision(lib: &Library, build: &InstalledBuild, model: &ModelFiles, pairing: &crate::vision::Vision) -> crate::vision::VisionDecision {
     if qwen4::is_strata_native(model.first()) {
+        // The person's own "off" is a choice about this start, and it reaches the execution layer here: a native pack
+        // started with pictures off carries no `--vision` at all (issue #282). Automatic and "on" are the route's own
+        // decision, as before.
+        if let Some(off) = native_off_decision(pairing) {
+            return off;
+        }
         return native_vision_decision(lib, build, model);
     }
     crate::vision::reader_decision(
@@ -1180,13 +1225,25 @@ impl EngineAdapter for StrataAdapter {
         // is the pack's own companion and needs no reader program.
         let pairing = match route {
             Route::Gguf => crate::vision::resolve(model.first(), opts.mmproj.as_ref()),
-            Route::Native => crate::vision::Vision { file: None, source: crate::vision::VisionSource::None, warnings: Vec::new() },
+            Route::Native => native_pairing(opts.mmproj.as_ref()),
         };
         warnings.extend(pairing.warnings.iter().cloned());
         warnings.extend(other_build);
         // a tuning field this route's engine has no option for is said, never silently dropped
         if let Some(w) = opts.tuning.ignored_warning(EngineId::Strata, route == Route::Native) {
             warnings.push(w);
+        }
+        // The extra arguments are appended last and are the effective ones: a person's own `--mmap-experts` there is the one that
+        // runs, so a saved "off" is contradicted by their own switch. Said in the plan instead of quietly splitting the answer
+        // (the command line already carries one copy of their switch, `gguf_args`).
+        if route == Route::Gguf
+            && opts.tuning.mmap_experts == Some(false)
+            && opts.extra_args.iter().any(|a| a == "--mmap-experts" || a.starts_with("--mmap-experts="))
+        {
+            warnings.push(
+                "Your own --mmap-experts in the extra arguments is the one that runs: the extra arguments come last, so the experts are mapped even though the expert switch is off. Set the switch to on, or remove the flag, to make the setting and the command line one answer."
+                    .to_string(),
+            );
         }
         let mut extra = 0u64;
         let mut derived_plan = None;
@@ -1232,9 +1289,10 @@ impl EngineAdapter for StrataAdapter {
         }
         steps.push(format!("Start Strata engine {} through its control server.", build.build.version));
         // what this start does with the model's pictures: the GGUF route reads them through `strata-vision.exe` (the run config's
-        // "vision" section, on the CPU), the native route's engine reads the pack's picture file itself (when the capability record says it can, NVIDIA)
+        // "vision" section, on the CPU unless the parameters chose the card), the native route's engine reads the pack's picture file
+        // itself (when the capability record says it can, NVIDIA)
         let vision = vision_decision(&self.library, &build, model, &pairing);
-        steps.push(vision.sentence());
+        steps.push(vision.sentence_with(opts.tuning.vision_gpu.unwrap_or(false)));
         // the plan's projector becomes an explicit choice: the prepare and the launch use the very file this plan showed, and a
         // file that disappeared in between is a refusal, not a silent start without pictures
         let mut plan_options = opts.clone();
@@ -1363,7 +1421,7 @@ impl EngineAdapter for StrataAdapter {
         // only (see `control::check_vision_at_prepare`); whether a run config's section would end the start is the engine's answer
         // (`caps_shim::vision_section_fatal`), never a comparison here.
         let pairing = match qwen4::is_strata_native(plan.model.first()) {
-            true => crate::vision::Vision { file: None, source: crate::vision::VisionSource::None, warnings: Vec::new() },
+            true => native_pairing(plan.options.mmproj.as_ref()),
             false => crate::vision::resolve(plan.model.first(), plan.options.mmproj.as_ref()),
         };
         let decision = vision_decision(&self.library, &plan.build, &plan.model, &pairing);
@@ -1462,6 +1520,7 @@ impl StrataAdapter {
             // the native route always has its table: the pack's second file, or the one next to it
             let ple = prepared.artifacts.get("ple").cloned().unwrap_or_else(|| qwen4::native_ple(&prepared.model));
             ControlConfig {
+                backend: control::control_backend(prepared.build.build.backend),
                 exe: prepared.build.server_exe.clone(),
                 args: native_args(&prepared.model.shards[0], &ple, ctx, device_args, &t, vision_file.as_deref(), &prepared.options.extra_args),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
@@ -1491,11 +1550,13 @@ impl StrataAdapter {
             };
             let layer_split = (!split_cards.is_empty()).then_some("auto");
             // the reader's `model` is the trunk the engine reads as its text model, as Strata's setup writes it; the section itself is
-            // dropped when either of its files is gone (see `VisionSection::of_prepared`)
-            let section = control::VisionSection::of_prepared(prepared, prepared.artifacts["trunk"].clone());
+            // dropped when either of its files is gone (see `VisionSection::of_prepared`). The device and the image limit are the
+            // person's two parameters choices, with Plinth's old values (CPU, 300) when nothing is set (issue #377)
+            let section = control::VisionSection::of_prepared_with(prepared, prepared.artifacts["trunk"].clone(), t.vision_gpu, t.vision_max_tokens);
             // the bare switch, and only where the engine takes it as one (caps_shim::bare_vision_last)
             let vision_flag = section.is_some() && caps_shim::bare_vision_last(&prepared.build.build);
             ControlConfig {
+                backend: control::control_backend(prepared.build.build.backend),
                 exe: gguf_exe,
                 args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], ple_of(prepared).as_deref(), &prepared.artifacts["profile"], ctx, device_args, &t, vision_flag, &prepared.options.extra_args),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
@@ -1540,11 +1601,22 @@ impl StrataAdapter {
             return Vec::new();
         }
         match vision_files(prepared) {
-            Some((projector, reader)) => vec![format!(
-                "Images are on: {} reads the vision projector {} on the CPU, so it takes no video memory; the first picture of a conversation takes a moment longer than a text-only turn.",
-                reader.file_name().and_then(|n| n.to_str()).unwrap_or("the picture reader"),
-                projector.display()
-            )],
+            Some((projector, reader)) => {
+                let reader = reader.file_name().and_then(|n| n.to_str()).unwrap_or("the picture reader");
+                // where the reader runs is the person's choice, and its memory is the reader's own either way (issue #377): the
+                // model's figures do not change, and a GPU reader asks the card for its own video memory when it starts
+                if prepared.options.tuning.vision_gpu.unwrap_or(false) {
+                    vec![format!(
+                        "Images are on: {reader} reads the vision projector {} on the card, so it uses its own video memory (not counted in the model's figures); the control server falls back to the CPU reader by itself if it cannot start.",
+                        projector.display()
+                    )]
+                } else {
+                    vec![format!(
+                        "Images are on: {reader} reads the vision projector {} on the CPU, so it takes no video memory; the first picture of a conversation takes a moment longer than a text-only turn.",
+                        projector.display()
+                    )]
+                }
+            }
             None => vec!["Images are off for this start: the vision projector or the picture reader was removed between the plan and the launch, and a run config that names a file Strata cannot open ends the whole start. Load it again to run with pictures.".into()],
         }
     }
@@ -1630,6 +1702,11 @@ fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFac
     if cards.is_empty() {
         return GpuPlan::cpu(requested, supported).with_user_args(hw, &user);
     }
+    // The binding of a **subset** to the cards it names belongs to the build's own runtime: a CUDA engine reads
+    // `CUDA_VISIBLE_DEVICES`, a HIP engine `HIP_VISIBLE_DEVICES`, a SYCL engine `ZE_AFFINITY_MASK` (see `GpuPlan::visibility`).
+    // The numbers are the vendor ordinals the plan and the engine's own flags use, never the probe's indices when another
+    // vendor's card sits between them.
+    let visibility = |set: &GpuSet| GpuPlan::visibility(build.build.backend, &hw.vendor_indices(set));
     let mut plan = match &policy {
         // a list flag: every card of the request is named in it, in the form the help shows
         Policy::DeviceList { flag, enable } => {
@@ -1640,21 +1717,17 @@ fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFac
             GpuPlan::cards(requested.clone(), supported.clone(), cards.clone(), DeviceArgs::list(flag, &[], &numbers, ValueForm::Repeated).args)
         }
         Policy::OneDevice { flag } => GpuPlan::one_of(requested.clone(), supported.clone(), best.unwrap_or(0), DeviceArgs::one(flag, &one_number).args),
-        // the help names a list of cards and no spread, but the build itself accepts `--layer-split auto`: the list names the chosen
-        // cards, the split spreads the model over them, and every figure (context, offload, estimate) is theirs. This is the owner's
-        // own two-card start (`"gpu": [0,1]`, `"layer_split": "auto"`), reached here through the engine's own flags.
+        // the help names a list of cards and no spread, but the build itself accepts `--layer-split auto`: the chosen cards
+        // are bound with the runtime's visibility variable, the split spreads the model over exactly them, and every figure
+        // (context, offload, estimate) is theirs. This is the owner's own two-card start (`"gpu": [0,1]`,
+        // `"layer_split": "auto"`, and no `--gpu` in the arguments). The list flag is not written here: the binding makes the
+        // chosen cards the engine's 0..N-1, so passing the original ordinals again would name devices it cannot see.
         Policy::ListSelectsOne { flag } if split == Some(true) => {
             let form = flag_of(flag).unwrap_or(ValueForm::Comma);
             let listable = numbers.len() == cards.len();
             if cards.is_multi() && listable {
-                let mut args = vec!["--layer-split".to_string(), "auto".to_string()];
-                // the list flag names the chosen cards when its help shows a list form (its `--gpu` sets CUDA_VISIBLE_DEVICES inside
-                // the engine). A flag documented for one card is left out: the environment binding is then what the engine sees.
-                if form.takes_several() {
-                    args.extend(DeviceArgs::list(flag, &[], &numbers, form).args);
-                }
-                GpuPlan::cards(requested.clone(), Supported::ListAndSplit { flag, form }, cards.clone(), args)
-                    .with_env(GpuPlan::cuda_visibility(&hw.vendor_indices(&cards)))
+                GpuPlan::cards(requested.clone(), Supported::ListAndSplit { flag, form }, cards.clone(), vec!["--layer-split".to_string(), "auto".to_string()])
+                    .with_env(visibility(&cards))
             } else if cards.is_multi() {
                 // the chosen cards cannot all be named to this build: one card, and a note that says why, rather than a spread of
                 // cards Plinth cannot confirm the engine sees
@@ -1723,7 +1796,8 @@ fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFac
             Supported::TensorSplit => "in proportion to their video memory (the `--layer-split auto --tensor-split` this build documents)",
             Supported::ListAndSplit { .. } => {
                 "with `--layer-split auto`: the build accepts it although its `--help` never prints it (Plinth asked the build), and the \
-                 cards are bound with CUDA_VISIBLE_DEVICES/CUDA_DEVICE_ORDER so the engine sees exactly them"
+                 chosen cards are bound with the runtime's own visibility variable (CUDA_VISIBLE_DEVICES, HIP_VISIBLE_DEVICES or \
+                 ZE_AFFINITY_MASK, according to the build) so the engine sees exactly them"
             }
             _ => "by the flag this build's `--help` documents",
         };
@@ -1775,7 +1849,126 @@ mod tests {
 
     /// The values the verified run passed, as a person could set them (and as the audit's "old values" name them).
     fn verified() -> control::EngineTuning {
-        control::EngineTuning { kv: Some("int8"), kv_bytes: control::kv_word_bytes("int8"), threads: 8, vram_reserve_mib: 1536, conversation_cache: Some(ConversationCache::Mib(0)), ram_keep_gib: 8, pool_workers: 0, prefill: 256 }
+        control::EngineTuning {
+            kv: Some("int8"),
+            kv_bytes: control::kv_word_bytes("int8"),
+            threads: 8,
+            vram_reserve_mib: Some(1536),
+            vram_reserve_from_extra: false,
+            reserve_floor_mib: 0,
+            conversation_cache: Some(ConversationCache::Mib(0)),
+            ram_keep_gib: Some(8),
+            pool_workers: 0,
+            prefill: Some(256),
+            mmap_experts: true,
+            vision_gpu: false,
+            vision_max_tokens: 300,
+        }
+    }
+
+    #[test]
+    fn the_control_server_is_told_the_build_s_own_backend_word() {
+        // The control server picks its device binding (CUDA/HIP/ZE) and its backend-only rules from `"backend"`; every package
+        // Plinth offers for Strata must write its own word rather than the CUDA default.
+        assert_eq!(control::control_backend(Backend::Cuda13), "cuda");
+        assert_eq!(control::control_backend(Backend::Cuda12), "cuda");
+        for hip in [Backend::HipRdna2, Backend::HipRdna3, Backend::HipRdna4] {
+            assert_eq!(control::control_backend(hip), "hip", "{hip:?}");
+        }
+        assert_eq!(control::control_backend(Backend::Sycl), "sycl");
+        assert_eq!(control::control_backend(Backend::Cpu), "cuda", "no CPU build is offered: the control's own default");
+    }
+
+    #[test]
+    fn a_hip_or_sycl_build_writes_its_own_backend_into_the_run_config() {
+        // The whole path, not only the word helper: `spec_of` must put the build's backend into the file the control server reads.
+        // The control uses it to set HIP_VISIBLE_DEVICES / ZE_AFFINITY_MASK instead of the CUDA variables and for its backend-only
+        // engine rules. A native pack is enough; it names one card either way.
+        use std::collections::BTreeMap;
+
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let engine = t.path().join("engine");
+        std::fs::create_dir_all(&engine).unwrap();
+        let python = t.path().join("python.exe");
+        std::fs::write(&python, b"py").unwrap();
+        let control = t.path().join("control");
+        std::fs::create_dir_all(control.join("serve")).unwrap();
+        std::fs::create_dir_all(control.join("tools")).unwrap();
+        std::fs::write(control.join("serve").join("server.py"), b"# control").unwrap();
+        std::fs::write(control.join("tools").join("strata_tokenizer.py"), b"# tokenizer").unwrap();
+        let tokenizer = t.path().join("tokenizer");
+        std::fs::create_dir_all(&tokenizer).unwrap();
+        let m = native_pack_set(&t.path().join("model"));
+        let a = StrataAdapter::new(lib);
+        let preset = a.presets().remove(0);
+        for (backend, word) in [(Backend::Cuda13, "cuda"), (Backend::HipRdna2, "hip"), (Backend::HipRdna4, "hip"), (Backend::Sycl, "sycl")] {
+            let server = engine.join("strata-q4-lite.exe");
+            std::fs::write(&server, b"exe").unwrap();
+            let mut components = BTreeMap::new();
+            components.insert("python".to_string(), python.clone());
+            components.insert("control_dir".to_string(), control.clone());
+            let build = InstalledBuild {
+                build: BuildRef { engine: EngineId::Strata, version: "0.1.76".into(), backend },
+                root: engine.clone(),
+                bin_dir: engine.clone(),
+                server_exe: server,
+                mode: InstallMode::Downloaded,
+                commit: None,
+                components,
+            };
+            let mut artifacts = BTreeMap::new();
+            artifacts.insert("tokenizer".to_string(), tokenizer.clone());
+            let prepared = Prepared { engine: EngineId::Strata, model: m.clone(), options: LaunchOptions::default(), build, port: 4242, fingerprint: String::new(), artifacts };
+            let cfg = run_config(&a.spec_of(&prepared, &preset, &HardwareFacts::default(), false));
+            assert_eq!(cfg["backend"], word, "{backend:?}: {cfg}");
+        }
+    }
+
+    /// The whole path for a HIP GGUF subset start: the run config the control reads and the environment Plinth hands that
+    /// control must agree. `backend` is `hip`, the run config's `gpu` names the chosen vendor ordinals, and the control's
+    /// environment carries `HIP_VISIBLE_DEVICES` for the same pair (and no CUDA variable). This is the check the two halves
+    /// (JSON word and plan binding) are easy to let drift apart on.
+    #[test]
+    fn a_hip_gguf_subset_start_writes_the_hip_word_and_the_same_hip_visibility_to_the_control() {
+        use std::collections::BTreeMap;
+        let t = tempfile::tempdir().unwrap();
+        let mut b = sample_build(t.path(), Backend::HipRdna3, "strata.exe");
+        let python = t.path().join("python.exe");
+        std::fs::write(&python, b"py").unwrap();
+        let control = t.path().join("control");
+        std::fs::create_dir_all(control.join("serve")).unwrap();
+        std::fs::create_dir_all(control.join("tools")).unwrap();
+        std::fs::write(control.join("serve/server.py"), b"# control").unwrap();
+        std::fs::write(control.join("tools/strata_tokenizer.py"), b"# tokenizer").unwrap();
+        b.components.insert("python".into(), python);
+        b.components.insert("control_dir".into(), control);
+        let hw = three_amd_cards();
+        gguf_help_of_0_1_77(&b.server_exe);
+        crate::multigpu::remember_split(&b.server_exe, true);
+        let pack = t.path().join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let trunk = t.path().join("trunk40.gguf");
+        std::fs::write(&trunk, b"trunk").unwrap();
+        let profile = t.path().join("profile.bin");
+        std::fs::write(&profile, b"profile").unwrap();
+        let tokenizer = t.path().join("tokenizer");
+        std::fs::create_dir_all(&tokenizer).unwrap();
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert("pack".to_string(), pack);
+        artifacts.insert("trunk".to_string(), trunk);
+        artifacts.insert("profile".to_string(), profile);
+        artifacts.insert("tokenizer".to_string(), tokenizer);
+        let opts = LaunchOptions { tuning: Tuning { devices: Some(crate::hardware::Devices::Cards(vec![1, 2])), ..Default::default() }, ..Default::default() };
+        let prepared = Prepared { engine: EngineId::Strata, model: qwen4_set(&t.path().join("model"), "UD-Q4_K_XL"), options: opts, build: b, port: 4242, fingerprint: String::new(), artifacts };
+        let a = StrataAdapter::new(Library::new(t.path().join("lib")));
+        let preset = a.presets().remove(0);
+        let spec = a.spec_of(&prepared, &preset, &hw, false);
+        let cfg = run_config(&spec);
+        assert_eq!(cfg["backend"], "hip", "{cfg}");
+        assert_eq!(cfg["gpu"], serde_json::json!([1, 2]), "the run config names the same vendor ordinals as the binding: {cfg}");
+        assert_eq!(spec.env.get("HIP_VISIBLE_DEVICES").map(String::as_str), Some("1,2"), "the control child sees the chosen pair: {:?}", spec.env);
+        assert!(!spec.env.contains_key("CUDA_VISIBLE_DEVICES"), "a HIP start does not carry a CUDA binding: {:?}", spec.env);
     }
 
     #[test]
@@ -1788,7 +1981,7 @@ mod tests {
     #[test]
     fn the_reserve_and_the_cache_type_follow_the_setting() {
         let mut t = verified();
-        t.vram_reserve_mib = 512;
+        t.vram_reserve_mib = Some(512);
         t.kv = Some("q4_0");
         let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(0), &t, None, &[]).join(" ");
         assert!(a.ends_with("--kv q4_0 --vram-reserve 512"), "{a}");
@@ -1861,6 +2054,24 @@ mod tests {
         }
     }
 
+    /// Three AMD cards of one architecture, in the probe's order: the HIP build's own vendor ordinals are 0,1,2.
+    fn three_amd_cards() -> HardwareFacts {
+        use crate::hardware::{GpuFacts, GpuVendor};
+        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Amd, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((11, 0)), driver_version: None };
+        HardwareFacts {
+            gpus: vec![card("RX 7600", 8192, 7000), card("RX 7800 XT", 16384, 15000), card("RX 7900 XTX", 24576, 22000)],
+            ram_total_bytes: 64 << 30,
+            ram_free_bytes: Some(48 << 30),
+        }
+    }
+
+    /// Two Intel Arc cards: the SYCL build's Level Zero ordinals are 0 and 1.
+    fn two_intel_cards() -> HardwareFacts {
+        use crate::hardware::{GpuFacts, GpuVendor};
+        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Intel, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: None, driver_version: None };
+        HardwareFacts { gpus: vec![card("Arc A770", 16384, 15000), card("Arc B580", 12288, 11000)], ram_total_bytes: 32 << 30, ram_free_bytes: Some(20 << 30) }
+    }
+
     /// The GGUF route's real `--help` (`strata.exe` 0.1.77): `--gpu LIST` and no `--layer-split` on a line of its own.
     fn gguf_help_of_0_1_77(exe: &Path) {
         crate::multigpu::remember_help(
@@ -1893,7 +2104,7 @@ mod tests {
         let plan = device_plan(&b, &LaunchOptions::default(), &hw, false, false);
         assert_eq!(plan.supported.as_str(), "list_and_split", "{plan:?}");
         assert_eq!(plan.effective.indices, [0, 1], "both cards are the effective set: {plan:?}");
-        assert_eq!(plan.args, ["--layer-split", "auto", "--gpu", "0,1"], "{plan:?}");
+        assert_eq!(plan.args, ["--layer-split", "auto"], "the binding names the cards; the list flag is not written beside it: {plan:?}");
         assert_eq!(
             plan.env,
             [("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()), ("CUDA_VISIBLE_DEVICES".to_string(), "0,1".to_string())],
@@ -1902,9 +2113,11 @@ mod tests {
         assert_eq!(plan.memory(&hw), crate::gpuplan::GpuMemory::Known { total_mib: 8_192 + 16_303, free_mib: Some(7_000 + 15_000) });
         assert_eq!(plan.estimate_set(&hw).indices, [0, 1], "the estimate is the pair's, never one card's: {plan:?}");
         assert!(plan.notes.iter().any(|n| n.contains("--layer-split auto") && n.contains("CUDA_VISIBLE_DEVICES")), "{:?}", plan.notes);
-        // the command line the plan hands the engine carries both, so an `--gpu 0,1` on its own can never be the launch again
+        // the command line the plan hands the engine carries the split, while the cards are the visibility binding's: an
+        // `--gpu 0,1` on its own can never be the launch again
         let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 1024, &plan.args, &verified(), false, &[]).join(" ");
-        assert!(j.contains("--layer-split auto --gpu 0,1 --kv"), "{j}");
+        assert!(j.contains("--layer-split auto --kv"), "{j}");
+        assert!(!j.contains("--gpu 0,1"), "the visibility binding names the pair, not a second list: {j}");
         // a preview and a start read the same written-down answers and decide the same two-card launch
         let launch = device_plan(&b, &LaunchOptions::default(), &hw, false, true);
         let preview = device_plan(&b, &LaunchOptions::default(), &hw, false, false);
@@ -1952,10 +2165,12 @@ mod tests {
         assert!(plan.notes.iter().any(|n| n.contains("does not take it")), "the note carries the build's own answer: {:?}", plan.notes);
     }
 
-    /// Two of three cards chosen on a build that takes the split: the pair is named, the pair is bound, and the third card is in
-    /// neither the arguments nor the figure.
+    /// Two of three cards chosen on a build that takes the split: the pair is bound through the runtime's visibility variable,
+    /// and the third card is in neither the arguments nor the figure. The original ordinals are not passed again beside the
+    /// binding: after `CUDA_VISIBLE_DEVICES=0,2` the engine sees two devices numbered 0 and 1, so `--gpu 0,2` would name a
+    /// device it cannot see.
     #[test]
-    fn a_split_over_a_strict_subset_of_three_cards_names_binds_and_sizes_only_the_chosen_pair() {
+    fn a_split_over_a_strict_subset_of_three_cards_binds_and_sizes_only_the_chosen_pair() {
         use crate::hardware::Devices;
         let t = tempfile::tempdir().unwrap();
         let b = sample_build(t.path(), Backend::Cuda12, "strata.exe");
@@ -1965,10 +2180,63 @@ mod tests {
         let opts = LaunchOptions { tuning: Tuning { devices: Some(Devices::Cards(vec![0, 2])), ..Default::default() }, ..Default::default() };
         let plan = device_plan(&b, &opts, &hw, false, false);
         assert_eq!(plan.effective.indices, [0, 2], "{plan:?}");
-        assert_eq!(plan.args, ["--layer-split", "auto", "--gpu", "0,2"], "{plan:?}");
-        assert_eq!(plan.env.last().map(|(_, v)| v.as_str()), Some("0,2"), "the third card is invisible to the engine: {plan:?}");
+        assert_eq!(plan.args, ["--layer-split", "auto"], "{plan:?}");
+        assert_eq!(plan.env, [("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()), ("CUDA_VISIBLE_DEVICES".to_string(), "0,2".to_string())], "the third card is invisible to the engine: {plan:?}");
         assert!(!plan.args.iter().any(|a| a == "1" || a.contains(",1")), "the card that was not chosen is in no argument: {plan:?}");
         assert_eq!(plan.memory(&hw), crate::gpuplan::GpuMemory::Known { total_mib: 8_192 + 16_303, free_mib: Some(7_000 + 15_000) });
+    }
+
+    /// A HIP Strata GGUF build is an AMD engine: its subset binding belongs on `HIP_VISIBLE_DEVICES`, never on the CUDA
+    /// variable, and after the binding the engine sees the chosen cards as 0..N-1, so the original ordinals are not passed
+    /// again in `--gpu`. A non-zero single card is still named by the engine's own flag and needs no binding.
+    #[test]
+    fn a_hip_gguf_build_binds_hip_visible_devices_and_keeps_single_card_selection_on_its_own_flag() {
+        use crate::hardware::Devices;
+        let t = tempfile::tempdir().unwrap();
+        let b = sample_build(t.path(), Backend::HipRdna3, "strata.exe");
+        let hw = three_amd_cards();
+        gguf_help_of_0_1_77(&b.server_exe);
+        crate::multigpu::remember_split(&b.server_exe, true);
+        // default: every AMD card, bound through the HIP runtime's own variable
+        let plan = device_plan(&b, &LaunchOptions::default(), &hw, false, false);
+        assert_eq!(plan.args, ["--layer-split", "auto"], "{plan:?}");
+        assert_eq!(plan.env, [("HIP_VISIBLE_DEVICES".to_string(), "0,1,2".to_string())], "{plan:?}");
+        assert!(!plan.env.iter().any(|(k, _)| k == "CUDA_VISIBLE_DEVICES"), "an AMD build is not bound by the CUDA variable: {plan:?}");
+        assert_eq!(plan.effective.indices, [0, 1, 2]);
+        // one chosen card, not card 0: the engine's own flag names the vendor ordinal; no visibility binding is needed
+        let one = LaunchOptions { tuning: Tuning { devices: Some(Devices::Cards(vec![2])), ..Default::default() }, ..Default::default() };
+        let plan = device_plan(&b, &one, &hw, false, false);
+        assert_eq!(plan.args, ["--gpu", "2"], "{plan:?}");
+        assert!(plan.env.is_empty(), "one card needs no binding: {plan:?}");
+        assert_eq!(plan.effective.indices, [2]);
+        // a strict subset: the pair is bound as HIP ordinals; after the binding the engine numbers them 0,1, so `--gpu 1,2`
+        // (the original ordinals) would name a device it cannot see and must not be written beside the binding
+        let pair = LaunchOptions { tuning: Tuning { devices: Some(Devices::Cards(vec![1, 2])), ..Default::default() }, ..Default::default() };
+        let plan = device_plan(&b, &pair, &hw, false, false);
+        assert_eq!(plan.args, ["--layer-split", "auto"], "{plan:?}");
+        assert_eq!(plan.env, [("HIP_VISIBLE_DEVICES".to_string(), "1,2".to_string())], "{plan:?}");
+        assert_eq!(plan.effective.indices, [1, 2]);
+        assert!(!plan.args.iter().any(|a| a == "1,2" || a == "2"), "no second, remapped list: {plan:?}");
+    }
+
+    /// A SYCL Strata GGUF build is a Level Zero/SYCL engine: its cards are bound with `ZE_AFFINITY_MASK` (and the
+    /// level-zero selector), never with the CUDA or HIP variables. The same subset rule as HIP applies.
+    #[test]
+    fn a_sycl_gguf_build_binds_ze_affinity_mask_and_never_the_cuda_or_hip_variables() {
+        let t = tempfile::tempdir().unwrap();
+        let b = sample_build(t.path(), Backend::Sycl, "strata.exe");
+        let hw = two_intel_cards();
+        gguf_help_of_0_1_77(&b.server_exe);
+        crate::multigpu::remember_split(&b.server_exe, true);
+        let plan = device_plan(&b, &LaunchOptions::default(), &hw, false, false);
+        assert_eq!(plan.args, ["--layer-split", "auto"], "{plan:?}");
+        assert_eq!(
+            plan.env,
+            [("ZE_AFFINITY_MASK".to_string(), "0,1".to_string()), ("ONEAPI_DEVICE_SELECTOR".to_string(), "level_zero:gpu".to_string())],
+            "{plan:?}"
+        );
+        assert!(!plan.env.iter().any(|(k, _)| k == "CUDA_VISIBLE_DEVICES" || k == "HIP_VISIBLE_DEVICES"), "{plan:?}");
+        assert_eq!(plan.effective.indices, [0, 1]);
     }
 
     /// The dual-GPU acceptance evidence for a build that answers no (or could not be asked), as a test: Strata `0.1.77` documents
@@ -2162,12 +2430,265 @@ mod tests {
     }
 
     #[test]
+    fn an_unset_strata_memory_setting_keeps_the_engine_default_and_a_set_one_is_written() {
+        // The engine's own policy is the authority when nobody set a value: the native route writes no `--vram-reserve` (the
+        // engine's 640 / the control's WDDM value stands), and the GGUF route writes no reserve, prefill, RAM-keep or
+        // conversation-cache flag (the engine's floor/the control's Windows rule/the engine's auto sizing stand). A saved
+        // number is kept and written exactly once.
+        let hw = HardwareFacts::default();
+        let t = control::EngineTuning::for_engine(EngineId::Strata, &LaunchOptions::default(), &hw);
+        let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(0), &t, None, &[]).join(" ");
+        assert!(!n.contains("--vram-reserve"), "unset native reserve leaves the engine policy: {n}");
+        let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 1024, &gpu(0), &t, false, &[]).join(" ");
+        for absent in ["--vram-reserve-mib", "--prefill", "--ram-keep-gib", "--conversation-cache-mib"] {
+            assert!(!g.contains(absent), "{absent} is not Plinth's when nobody set it: {g}");
+        }
+        // a saved `0` is a choice too (cache off, reserve 0), and a number is passed as it is, never replaced by Plinth's default
+        let set = LaunchOptions { tuning: Tuning { vram_reserve_mib: Some(0), conversation_cache_mib: Some(ConversationCache::Mib(0)), ram_keep_gib: Some(3), prefill: Some(512), ..Default::default() }, ..Default::default() };
+        let t = control::EngineTuning::for_engine(EngineId::Strata, &set, &hw);
+        let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(0), &t, None, &[]).join(" ");
+        assert!(n.ends_with("--vram-reserve 0"), "a saved reserve is not dropped: {n}");
+        let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 1024, &gpu(0), &t, false, &[]).join(" ");
+        for want in ["--vram-reserve-mib 0", "--prefill 512", "--ram-keep-gib 3", "--conversation-cache-mib 0"] {
+            assert_eq!(g.matches(want).count(), 1, "{want} is written once: {g}");
+        }
+    }
+
+    #[test]
+    fn a_build_s_backend_comes_from_its_own_manifest_and_is_never_guessed_from_the_card() {
+        // Custom/imported engine folders are recognised from their own `engine-component.json`/`BUILD.json`: the backend
+        // word is the folder's, not inferred from a card or a DLL name. An unknown backend word is not recognised, so no
+        // build is invented. The control word is that same backend (HIP -> hip, SYCL -> sycl, CUDA -> cuda).
+        let cuda12 = serde_json::json!({"backend":"cuda","variant":"cuda12"});
+        let cuda13 = serde_json::json!({"backend":"cuda"});
+        let hip2 = serde_json::json!({"backend":"hip","archs":["gfx1030"]});
+        let hip3 = serde_json::json!({"backend":"hip","archs":["gfx1100"]});
+        let hip4 = serde_json::json!({"backend":"hip","archs":["gfx1200"]});
+        let sycl = serde_json::json!({"backend":"sycl"});
+        for (comp, want) in [(&cuda12, Backend::Cuda12), (&cuda13, Backend::Cuda13), (&hip2, Backend::HipRdna2), (&hip3, Backend::HipRdna3), (&hip4, Backend::HipRdna4), (&sycl, Backend::Sycl)] {
+            assert_eq!(component_backend(comp, &Value::Null), Some(want), "{comp}");
+        }
+        assert_eq!(component_backend(&serde_json::json!({"backend":"vulkan"}), &Value::Null), None, "an unknown backend is not guessed");
+        assert_eq!(component_backend(&serde_json::json!({"backend":"hip","archs":["sm_89"]}), &Value::Null), None, "a HIP folder without a known gfx family is not guessed");
+        for hip in [Backend::HipRdna1, Backend::HipRdna2, Backend::HipRdna3, Backend::HipRdna4, Backend::HipIgpu] {
+            assert_eq!(control::control_backend(hip), "hip", "{hip:?}");
+        }
+        assert_eq!((control::control_backend(Backend::Cuda12), control::control_backend(Backend::Cuda13), control::control_backend(Backend::Sycl)), ("cuda", "cuda", "sycl"));
+    }
+
+    #[test]
+    fn native_parallel_and_mtp_are_reachable_through_the_validated_layer_and_fp8_k8v4_are_refused() {
+        // Native `--parallel`/`--mtp` are engine features with no Plinth control: the plan's own extra-argument layer accepts
+        // them and the builder appends them last, verbatim. `--kv` is different: `STRATA_OWNED` refuses it in extra
+        // arguments, and Plinth's `CacheType` has no `fp8`/`k8v4`, so those two words are NOT reachable for Strata today.
+        // That is an evidence gap, not a hidden feature: the refusal is explicit and no start is silently changed.
+        let hw = HardwareFacts::default();
+        for extra in [
+            vec!["--parallel".to_string(), "4".to_string()],
+            vec!["--mtp".to_string(), "Qwen4-35B-A3B-MTP.strata".to_string(), "--spec".to_string(), "2".to_string()],
+        ] {
+            check_extra_args_for(EngineId::Strata, true, &extra).expect("the plan accepts the native extra argument");
+            let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(0), &verified(), None, &extra);
+            assert_eq!(&a[a.len() - extra.len()..], extra.as_slice(), "the person's arguments are last: {a:?}");
+        }
+        for (native, word) in [(true, "fp8"), (true, "k8v4"), (false, "fp8"), (false, "k8v4")] {
+            let extra = vec!["--kv".to_string(), word.to_string()];
+            let e = check_extra_args_for(EngineId::Strata, native, &extra).expect_err("--kv is owned for Strata, so an extra word is refused");
+            assert!(e.contains("--kv"), "the refusal names the flag: {e}");
+            let _ = word;
+        }
+        // Plinth has no cache type or control for these words/features; parallel is not a Tuning field either
+        assert!("fp8".parse::<CacheType>().is_err());
+        assert!("k8v4".parse::<CacheType>().is_err());
+        assert!(!Tuning::supported(EngineId::Strata, true).contains(&"parallel"));
+        // owned reserves cannot be re-decided in the extra arguments; the conversation cache can, and then Plinth writes none
+        assert!(check_extra_args_for(EngineId::Strata, true, &["--vram-reserve".into(), "1024".into()]).is_err());
+        assert!(check_extra_args_for(EngineId::Strata, false, &["--vram-reserve-mib".into(), "1024".into()]).is_err());
+        let own = vec!["--conversation-cache-mib".to_string(), "2048".to_string()];
+        assert!(check_extra_args_for(EngineId::Strata, false, &own).is_ok());
+        let t = control::EngineTuning::for_engine(EngineId::Strata, &LaunchOptions { extra_args: own.clone(), ..Default::default() }, &hw);
+        assert_eq!(t.conversation_cache, None);
+        assert!(gguf_args(Path::new("pk"), Path::new("t.gguf"), None, Path::new("prof.bin"), 1024, &gpu(0), &t, false, &own).join(" ").ends_with("--conversation-cache-mib 2048"));
+    }
+
+    #[test]
+    fn the_experts_are_mapped_unless_an_explicit_off_leaves_the_flag_out() {
+        // The one place the choice is decided: unset is Plinth's default, which is the mapping every earlier start had.
+        let hw = HardwareFacts::default();
+        assert!(control::EngineTuning::for_engine(EngineId::Strata, &LaunchOptions::default(), &hw).mmap_experts);
+        let off = LaunchOptions { tuning: Tuning { mmap_experts: Some(false), ..Default::default() }, ..Default::default() };
+        assert!(!control::EngineTuning::for_engine(EngineId::Strata, &off, &hw).mmap_experts);
+        let on = LaunchOptions { tuning: Tuning { mmap_experts: Some(true), ..Default::default() }, ..Default::default() };
+        assert!(control::EngineTuning::for_engine(EngineId::Strata, &on, &hw).mmap_experts);
+        // On is the verified line; off is the same line without the switch (the engine then loads every expert into RAM,
+        // Strata's own control words), so exactly one flag moves.
+        let mut t = verified();
+        t.mmap_experts = true;
+        let yes = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 1024, &gpu(0), &t, false, &[]).join(" ");
+        let mut t = verified();
+        t.mmap_experts = false;
+        let no = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 1024, &gpu(0), &t, false, &[]).join(" ");
+        assert!(!no.contains("--mmap-experts"), "{no}");
+        assert_eq!(no, yes.replace(" --mmap-experts", ""), "off changes one flag and nothing else");
+        // A person's own switch comes last and is the one that runs; Plinth writes none of its own in that case either, so the
+        // engine gets exactly one copy. The same holds when the control would otherwise write the flag (the default), which is the
+        // no-doubling rule the other GGUF flags follow (issue #362's `gguf_args`).
+        let extra = ["--mmap-experts".to_string()];
+        let mut t = verified();
+        t.mmap_experts = false;
+        let theirs = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 1024, &gpu(0), &t, false, &extra).join(" ");
+        assert_eq!(theirs, format!("{no} --mmap-experts"), "their switch is appended as any other extra argument");
+        let mut t = verified();
+        t.mmap_experts = true;
+        let both = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 1024, &gpu(0), &t, false, &extra).join(" ");
+        assert_eq!(both.matches("--mmap-experts").count(), 1, "one switch, not two: {both}");
+        assert_eq!(both, format!("{} --mmap-experts", yes.replace(" --mmap-experts", "")));
+    }
+
+    #[test]
+    fn an_off_switch_with_the_persons_own_flag_says_in_the_plan_which_one_runs() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        engine_with_reader(&lib, t.path());
+        let m = qwen4_set(&t.path().join("model"), "UD-Q4_K_XL");
+        let a = StrataAdapter::new(lib);
+        let opts = LaunchOptions {
+            tuning: Tuning { mmap_experts: Some(false), ..Default::default() },
+            extra_args: vec!["--mmap-experts".into()],
+            ..Default::default()
+        };
+        let plan = a.plan(&m, &opts).unwrap();
+        let w = plan.warnings.iter().find(|w| w.contains("--mmap-experts")).unwrap_or_else(|| panic!("{:?}", plan.warnings));
+        assert!(w.contains("extra arguments") && w.contains("off"), "the plan says which one runs: {w}");
+    }
+
+    #[test]
+    fn a_hip_gguf_start_keeps_the_backend_the_readers_choices_and_one_expert_switch() {
+        // The cross point of #362 and #377 in one start, which neither branch alone could show: the control server is told the
+        // build's own backend, the run config carries the reader's device and image limit, and the command line carries the
+        // person's own `--mmap-experts` exactly once. The saved switch says off while their flag says mapped; the launch is
+        // theirs, and the two values stay two values (the file keeps both, the start has one answer).
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        engine_with_reader(&lib, t.path());
+        let dir = t.path().join("model");
+        let m = qwen4_set(&dir, "UD-Q4_K_XL");
+        let _projector = projector_next_to(&dir);
+        let opts = LaunchOptions {
+            tuning: Tuning { mmap_experts: Some(false), vision_gpu: Some(true), vision_max_tokens: Some(0), ..Default::default() },
+            extra_args: vec!["--mmap-experts".into()],
+            ..Default::default()
+        };
+        let (_plan, mut prepared, _spec) = crate::qwen4_tests::plan_prepare_and_launch_with_opts(&lib, t.path(), &m, &opts).unwrap();
+        // the same start on a HIP card: this is the word the control server reads for its own device binding
+        prepared.build.build.backend = Backend::HipRdna4;
+        let a = StrataAdapter::new(lib.clone());
+        let preset = a.presets().remove(0);
+        let cfg = run_config(&a.spec_of(&prepared, &preset, &HardwareFacts::default(), false));
+        assert_eq!(cfg["backend"], "hip", "the control server is told the build's own backend: {cfg}");
+        assert_eq!(cfg["arch"], "qwen4exp_q4_lite", "and still the route's own arch: {cfg}");
+        assert_eq!(
+            (cfg["vision"]["gpu"].as_bool(), cfg["vision"]["max_tokens"].as_u64()),
+            (Some(true), Some(0)),
+            "the reader's card and the engine's own no-limit word, never Plinth's 300: {cfg}"
+        );
+        assert_eq!(cfg["vision"]["threads"].as_u64(), Some(u64::from(crate::hardware::physical_cores())), "the thread count stays Plinth's own: {cfg}");
+        let args = args_of(&cfg);
+        assert_eq!(args.iter().filter(|a| a.as_str() == "--mmap-experts").count(), 1, "one switch, never two: {args:?}");
+        assert_eq!(args.last().map(String::as_str), Some("--vision"), "the bare flag is still last: {args:?}");
+        assert_eq!(args[args.len() - 2], "--mmap-experts", "their own switch is the one that runs, and it comes last: {args:?}");
+    }
+
+    #[test]
+    fn the_vision_section_takes_the_readers_device_and_image_budget_and_nothing_set_is_the_old_start() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        engine_with_reader(&lib, t.path());
+        let dir = t.path().join("model");
+        let m = qwen4_set(&dir, "UD-Q4_K_XL");
+        let _projector = projector_next_to(&dir);
+
+        // Nothing set: the CPU reader with 300 image tokens and every physical core, exactly as before, and the same engine line.
+        let (_plan0, _prepared0, spec0) = crate::qwen4_tests::plan_prepare_and_launch_with_opts(&lib, t.path(), &m, &LaunchOptions::default()).unwrap();
+        let plain = run_config(&spec0);
+        assert_eq!((plain["vision"]["gpu"].as_bool(), plain["vision"]["max_tokens"].as_u64(), plain["vision"]["threads"].as_u64()), (Some(false), Some(300), Some(u64::from(crate::hardware::physical_cores()))));
+        let args0 = args_of(&plain);
+
+        // GPU and a budget: the section the control reads, the same threads, and the engine's own line untouched.
+        let opts = LaunchOptions { tuning: Tuning { vision_gpu: Some(true), vision_max_tokens: Some(1024), ..Default::default() }, ..Default::default() };
+        let (plan, prepared, spec) = crate::qwen4_tests::plan_prepare_and_launch_with_opts(&lib, t.path(), &m, &opts).unwrap();
+        let cfg = run_config(&spec);
+        assert_eq!((cfg["vision"]["gpu"].as_bool(), cfg["vision"]["max_tokens"].as_u64()), (Some(true), Some(1024)));
+        assert_eq!(cfg["vision"]["threads"].as_u64(), Some(u64::from(crate::hardware::physical_cores())), "the reader's thread count stays Plinth's own");
+        assert_eq!(args_of(&cfg), args0, "the engine's own arguments do not move for the reader's device");
+        let step = plan.steps.iter().find(|s| s.starts_with("Images are on:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        assert!(step.contains("on the card"), "the plan says where the reader runs: {step}");
+        let notes = StrataAdapter::new(lib.clone()).launch_notes(&prepared, &HardwareFacts::default());
+        let note = notes.iter().find(|n| n.contains("Images are on")).expect("the launch note");
+        assert!(note.contains("on the card") && !note.contains("no video memory"), "the launch note says the same: {note}");
+
+        // 0 is the engine's own "no limit", written as itself and never turned into Plinth's 300.
+        let zero = LaunchOptions { tuning: Tuning { vision_max_tokens: Some(0), ..Default::default() }, ..Default::default() };
+        let (_p, _pr, spec) = crate::qwen4_tests::plan_prepare_and_launch_with_opts(&lib, t.path(), &m, &zero).unwrap();
+        assert_eq!(run_config(&spec)["vision"]["max_tokens"].as_u64(), Some(0));
+
+        // Pictures off: no section even when the device choice is still saved (a saved choice never turns pictures on).
+        let off = LaunchOptions { mmproj: Some(MmprojChoice::Off), tuning: Tuning { vision_gpu: Some(true), ..Default::default() }, ..Default::default() };
+        let (_p, _pr, spec) = crate::qwen4_tests::plan_prepare_and_launch_with_opts(&lib, t.path(), &m, &off).unwrap();
+        assert!(run_config(&spec).get("vision").is_none());
+
+        // The other combination: pictures on (the projector is there) and the expert switch off. The engine's own line is the one
+        // without `--mmap-experts`, and the bare `--vision` is still last (the control server's walker eats what follows it).
+        let off_mmap = LaunchOptions { tuning: Tuning { mmap_experts: Some(false), ..Default::default() }, ..Default::default() };
+        let (_p, _pr, spec) = crate::qwen4_tests::plan_prepare_and_launch_with_opts(&lib, t.path(), &m, &off_mmap).unwrap();
+        let args = args_of(&run_config(&spec));
+        assert!(!args.iter().any(|a| a == "--mmap-experts"), "{args:?}");
+        assert_eq!(args.last().map(String::as_str), Some("--vision"), "{args:?}");
+    }
+
+    #[test]
+    fn a_persons_own_engine_values_are_written_once_and_win() {
+        // The extra arguments are appended last and are the effective ones. Plinth must not write a second copy of a flag the
+        // person already named: each value is present once, and it is theirs (the same rule `--kv` and the conversation cache
+        // already follow). This is the line a start really hands the engine.
+        let extra = [
+            "--expert-cache".to_string(), "12".to_string(),
+            "--spec".to_string(), "4".to_string(),
+            "--pool-workers".to_string(), "4".to_string(),
+            "--prefill".to_string(), "512".to_string(),
+            "--ple-io".to_string(), "mmap".to_string(),
+            "--ram-keep-gib".to_string(), "3".to_string(),
+            "--mmap-experts".to_string(),
+        ];
+        // The plan's own extra-argument layer, not only the builder: all seven are accepted for the GGUF route, so a person
+        // can reach them through the real editor/profile path.
+        check_extra_args_for(EngineId::Strata, false, &extra).expect("the plan's extra-argument layer accepts all seven");
+        let a = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 2048, &gpu(0), &verified(), false, &extra);
+        let j = a.join(" ");
+        for (flag, value) in [
+            ("--expert-cache", "12"),
+            ("--spec", "4"),
+            ("--pool-workers", "4"),
+            ("--prefill", "512"),
+            ("--ple-io", "mmap"),
+            ("--ram-keep-gib", "3"),
+        ] {
+            assert_eq!(a.iter().filter(|x| x.as_str() == flag).count(), 1, "{flag} must be written once: {j}");
+            assert!(j.contains(&format!("{flag} {value}")), "the person's {flag} {value} is the one that runs: {j}");
+        }
+        assert_eq!(a.iter().filter(|x| x.as_str() == "--mmap-experts").count(), 1, "a switch the person named is not doubled: {j}");
+        for plinths in ["--expert-cache auto", "--spec 2", "--pool-workers 0", "--prefill 256", "--ple-io direct", "--ram-keep-gib 8"] {
+            assert!(!j.contains(plinths), "Plinth's {plinths} is left out: {j}");
+        }
+    }
+
+    #[test]
     fn the_gguf_route_takes_the_settings_the_engine_has_options_for() {
         let mut t = verified();
-        t.vram_reserve_mib = 512;
-        t.ram_keep_gib = 3;
+        t.vram_reserve_mib = Some(512);
+        t.ram_keep_gib = Some(3);
         t.pool_workers = 2;
-        t.prefill = 512;
+        t.prefill = Some(512);
         t.conversation_cache = Some(ConversationCache::Mib(4096));
         t.kv = Some("fp16");
         let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 2048, &gpu(0), &t, false, &[]).join(" ");
@@ -2877,5 +3398,50 @@ mod tests {
         let e = a.prepare(&plan, &crate::adapter::NoProgress).unwrap_err().to_string();
         assert!(e.contains("was there when the plan was made") && e.contains("text only"), "{e}");
         assert!(e.contains("mmproj-F16.gguf"), "the sentence names the file: {e}");
+    }
+
+    /// Issue #282: an explicit "off" on a native pack reaches the execution layer — the start carries no `--vision` at
+    /// all — while automatic and "on" keep the route's own decision.
+    #[test]
+    fn an_explicit_off_on_a_native_pack_reaches_the_start_and_the_argument_line() {
+        let t = tempfile::tempdir().unwrap();
+        let m = native_pack_set(&t.path().join("model"));
+        let companion = m.first().parent().unwrap().join(qwen4::NATIVE_VISION.file_name());
+        std::fs::write(&companion, b"picture shard").unwrap();
+        let build = native_build("0.1.77", Backend::Cuda13);
+
+        // the person's own choice is what the pairing carries
+        assert_eq!(native_pairing(Some(&MmprojChoice::Off)).source, crate::vision::VisionSource::Off);
+        assert_eq!(native_pairing(None).source, crate::vision::VisionSource::None);
+        assert_eq!(native_pairing(Some(&MmprojChoice::File(PathBuf::from("mmproj-F16.gguf")))).source, crate::vision::VisionSource::None);
+
+        // off: the decision is off, and the start's argument line is the one without the flag
+        let off = vision_decision_for(&m, &build, &native_pairing(Some(&MmprojChoice::Off)));
+        assert!(!off.is_on() && off.projector().is_none(), "{off:?}");
+        assert!(off.sentence().contains("you turned pictures off"), "{}", off.sentence());
+        let mut artifacts = std::collections::BTreeMap::new();
+        control::check_vision_at_prepare(None, caps_shim::vision_section_fatal(&build.build), &off, &mut artifacts).expect("off is not a refusal");
+        assert!(artifacts.is_empty(), "nothing is pinned for a start without pictures: {artifacts:?}");
+        assert_eq!(
+            native_args(&m.shards[0], &qwen4::native_ple(&m), 1536, &device(0), &verified(), off.projector(), &[]),
+            native_args(&m.shards[0], &qwen4::native_ple(&m), 1536, &device(0), &verified(), None, &[]),
+            "pictures off is the argument line without --vision"
+        );
+
+        // automatic and an explicit file: the route's own decision, unchanged
+        for pairing in [native_pairing(None), native_pairing(Some(&MmprojChoice::File(PathBuf::from("mmproj-F16.gguf"))))] {
+            let on = vision_decision_for(&m, &build, &pairing);
+            assert!(on.is_on(), "{pairing:?}: {on:?}");
+            assert_eq!(on.projector(), Some(companion.as_path()));
+        }
+    }
+
+    /// [`vision_decision`] with the facts a test already holds (the library is not read here). The "off" rule is the
+    /// same one the real path uses, so the test cannot pass against a copy of it.
+    fn vision_decision_for(model: &ModelFiles, build: &InstalledBuild, pairing: &crate::vision::Vision) -> crate::vision::VisionDecision {
+        if qwen4::is_strata_native(model.first()) {
+            return native_off_decision(pairing).unwrap_or_else(|| native_vision_decision_of(&said_yes(), &|| kept_yes(), build, model));
+        }
+        crate::vision::reader_decision(pairing, None, None, false)
     }
 }

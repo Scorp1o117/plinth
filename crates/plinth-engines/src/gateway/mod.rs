@@ -26,6 +26,7 @@
 
 pub mod admin;
 pub mod admin_settings;
+mod chat;
 pub mod anthropic;
 pub mod security;
 pub mod session;
@@ -131,6 +132,11 @@ pub struct GatewayConfig {
 /// What the `/admin` page can ask the program that hosts the gateway. Only the desktop implements it; without one the
 /// page still shows the gateway's own status, models and LAN state read-only.
 pub trait AdminActions: Send + Sync {
+    /// Effective launch context for the running engine, if known.
+    fn chat_context(&self, _alias: &str) -> Option<u32> {
+        None
+    }
+
     /// The library path, engines, proxy and version, without secrets. `Value::Null` means "not available here".
     fn program_settings(&self) -> Value {
         Value::Null
@@ -252,6 +258,7 @@ impl BackendHandle {
 
 struct GwState {
     backend: RwLock<Option<ActiveBackend>>,
+    chat_generation: AtomicU64,
     log: Mutex<Option<File>>,
     mode: AtomicU8,
     http: reqwest::Client,
@@ -306,6 +313,8 @@ struct GwState {
     start_flights: Mutex<HashMap<String, StartFlight>>,
     /// Logged-in `/admin` pages (0.1.8): the cookie, the CSRF token, the timeouts.
     sessions: session::Sessions,
+    chat_sessions: session::Sessions,
+    chat_login: session::LoginLimiter,
     /// Wrong management keys per client address, for the login route.
     login: session::LoginLimiter,
     /// What changed through the management API, newest last.
@@ -350,6 +359,14 @@ const MAX_CLIENTS: usize = 256;
 const MAX_RECENT_LINES: usize = 50;
 
 impl GwState {
+    fn replace_security(&self, next: Arc<SecurityConfig>) {
+        let mut current = self.security.write().unwrap();
+        if chat::access_changed(&current, &next) {
+            self.chat_sessions.clear();
+        }
+        *current = next;
+    }
+
     fn note_client(&self, ip: IpAddr, remote: bool, path: &str) {
         let mut m = self.clients.lock().unwrap();
         if m.len() >= MAX_CLIENTS && !m.contains_key(&ip) {
@@ -462,6 +479,7 @@ impl Gateway {
         let addr = listener.local_addr().map_err(|e| Error::Gateway(e.to_string()))?;
         let state = Arc::new(GwState {
             backend: RwLock::new(None),
+            chat_generation: AtomicU64::new(0),
             log: Mutex::new(None),
             mode: AtomicU8::new(cfg.messages_mode as u8),
             http: crate::download::http_client_builder()
@@ -492,12 +510,15 @@ impl Gateway {
             auto_load: RwLock::new(GatewayAutoLoad::default()),
             start_flights: Mutex::new(HashMap::new()),
             sessions: session::Sessions::default(),
+            chat_sessions: session::Sessions::default(),
+            chat_login: session::LoginLimiter::default(),
             login: session::LoginLimiter::default(),
             audit: session::Audit::default(),
             gpu_cache: Mutex::new(None),
         });
         if let Some((idle, life)) = cfg.session_timings {
             state.sessions.set_timings(idle, life);
+            state.chat_sessions.set_timings(idle, life);
         }
         let app = Router::new().fallback(handle).with_state(state.clone());
         let serving = spawn_serving(listener, app.clone())?;
@@ -569,7 +590,7 @@ impl Gateway {
             let cur = self.state.security.read().unwrap();
             keys_changed(&cur, &cfg)
         };
-        *self.state.security.write().unwrap() = Arc::new(cfg);
+        self.state.replace_security(Arc::new(cfg));
         if keys_changed {
             self.state.sessions.clear();
         }
@@ -597,7 +618,7 @@ impl Gateway {
         let new_security = Arc::new(security);
         let keys_changed = keys_changed(&old_security, &new_security);
         if listen == old_addr && self.is_listening() {
-            *self.state.security.write().unwrap() = new_security;
+            self.state.replace_security(new_security);
             if keys_changed {
                 self.state.sessions.clear();
             }
@@ -607,11 +628,11 @@ impl Gateway {
         // Keys first when the new settings are the stricter ones; the old listener stays fine under them.
         let stricter_first = new_security.remote;
         if stricter_first {
-            *self.state.security.write().unwrap() = new_security.clone();
+            self.state.replace_security(new_security.clone());
         }
         let restore = |gw: &Self| {
             if stricter_first {
-                *gw.state.security.write().unwrap() = old_security.clone();
+                gw.state.replace_security(old_security.clone());
             }
         };
         let (new_serving, closed_old) = match self.bind_for_rebind(listen) {
@@ -690,7 +711,7 @@ impl Gateway {
         }
         *self.state.listen.write().unwrap() = new_addr;
         if !stricter_first {
-            *self.state.security.write().unwrap() = new_security;
+            self.state.replace_security(new_security);
         }
         if keys_changed {
             self.state.sessions.clear();
@@ -709,7 +730,9 @@ impl Gateway {
     }
     /// Points the gateway at a (new) engine instance, or at nothing.
     pub fn set_backend(&self, b: Option<ActiveBackend>) {
-        *self.state.backend.write().unwrap() = b;
+        let mut backend = self.state.backend.write().unwrap();
+        self.state.chat_generation.fetch_add(1, Ordering::SeqCst);
+        *backend = b;
     }
 
     /// A cheap handle that can detach a backend from another task, for example one that listens to
@@ -1286,6 +1309,14 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
         return openai_error(403, Coded::new(Code::LocalOnly), "requests that change something must use this PC's address as Host", "forbidden", &mut g);
     }
     // The page itself: served without a key (in key mode it asks for one), same reachability rule as the API.
+    if method == Method::GET && chat::asset(&path).is_some()
+        || path == "/chat/session" || headers.contains_key("x-plinth-chat")
+    {
+        if !host_ok || !from_this_pc && (!sec.remote || !security::is_private_lan(peer.ip())) {
+            return json_response(403, json!({}), &mut g);
+        }
+        return chat::handle(&st, g, req, peer.ip(), &host_header, sec).await;
+    }
     if admin::is_asset(&method, &path) {
         if !from_this_pc && (!sec.remote || !security::is_private_lan(peer.ip())) {
             g.entry.auth = Some("denied");
@@ -1349,7 +1380,8 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
             return admin_auth_route(&st, g, &method, sub, &headers, &host_header, origin.as_deref(), from_this_pc, body, limit).await;
         }
     }
-    // A valid session cookie from `/admin` (checked here, used by the access decision below).
+    // A valid session cookie from `/admin` (checked here, used by the access decision below: on a management route it
+    // stands in for the key, so the page's own reads are never counted as wrong keys).
     let active_session = st.sessions.check(session::cookie(&headers, session::COOKIE), Instant::now());
 
     // A request from this PC that proves it knows the Windows user's local management token (header `x-plinth-local-proof`,
@@ -1381,7 +1413,7 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
 
     // access control (a CORS preflight carries no credentials and gets no data)
     if method != Method::OPTIONS && admitted.is_none() {
-        let decision = security::decide(&sec, &st.limiter, peer.ip(), class, &headers, Instant::now());
+        let decision = security::decide(&sec, &st.limiter, peer.ip(), class, &headers, Instant::now(), active_session.is_some());
         match decision {
             Decision::Allow(a) if !a.is_management() && active_session.is_some() && class == RouteClass::Management => {
                 // A logged-in `/admin` page is a management admission: the key was proved at login and is not in the browser
@@ -1390,7 +1422,8 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
                 admitted = Some(security::Auth::AdminSession);
             }
             Decision::Unauthorized if active_session.is_some() && class == RouteClass::Management => {
-                // No key in the request, but a live session cookie: the same management admission.
+                // A wrong key beside a live session cookie (`decide` counted it like any other): the session still admits
+                // the read, and the CSRF token is required below for anything that changes something.
                 g.entry.auth = Some(security::Auth::AdminSession.as_str());
                 admitted = Some(security::Auth::AdminSession);
             }
@@ -1534,6 +1567,12 @@ async fn admin_auth_route(
                     // What the page needs to word the login form, never the keys themselves.
                     "login_available": sec.management_key.is_some() || sec.access_key.is_some(),
                     "key_required": sec.remote && sec.lan_require_key,
+                    // The management reads (status, net, models, audit) that this very request may make with no key and
+                    // no session, from the same rule as the access decision above. One Boolean: it names no switch, and
+                    // it grants no right to change anything. The page uses it so the local read-only panel loads before a
+                    // sign-in where those reads are free (the loopback exemption), and sends nothing where they would be
+                    // refused and counted as wrong keys.
+                    "read_without_session": sec.reads_without_credentials(peer),
                     "no_key_lan": sec.lan_without_key(),
                     "management_key_set": sec.management_key.is_some(),
                     "management_from_here": from_this_pc,
@@ -1594,11 +1633,18 @@ async fn admin_auth_route(
                 }
                 return r;
             }
+            // A rotation may have finished while the login body was being read. Keep
+            // the read lock through session creation so a stale login cannot outlive it.
+            let current = st.security.read().unwrap();
+            if keys_changed(&sec, &current) {
+                return openai_error(401, Coded::new(Code::KeyRequired), "the key changed during login", "unauthorized", &mut g);
+            }
             st.login.clear(peer);
             let Some((id, csrf)) = st.sessions.create(peer, now) else {
                 g.entry.auth = Some("denied");
                 return openai_error(503, Coded::new(Code::InternalError), "the system random number generator failed, so no session could be made", "internal_error", &mut g);
             };
+            drop(current);
             st.audit.record(session::Entry { action: "login", model: None, remote: Some(peer), actor: "session", ok: true, detail: None });
             let (idle, life) = st.sessions.timings();
             let r = json_response(
@@ -1743,6 +1789,9 @@ async fn route(
         g.describe_live(g.entry.stream, g.entry.prompt_chars);
     }
 
+    if g.entry.auth == Some("chat_session") && backend.as_ref().map(|b| &b.alias) != g.entry.model.as_ref() {
+        return no_model_running(&mut g);
+    }
     // Auto-load: the request names a model that is not the running one and that is allowed to start on request.
     if let (true, Some(mg), Some(name)) = (is_post_api, &mg, g.entry.model.clone()) {
         if backend.as_ref().is_none_or(|b| b.alias != name) {
@@ -2034,7 +2083,7 @@ async fn route_instances(
     // request from another device — when the gateway's own switch agrees (`gateway.auto_load_remote`,
     // which a management-authenticated request also satisfies). Nothing else starts an instance,
     // and nothing here ever stops one (section 9, invariant 2).
-    let auto_load_ok = is_post_api
+    let auto_load_ok = is_post_api && g.entry.auth != Some("chat_session")
         && inst.definition.auto_load == AutoLoad::Allow
         && (!g.entry.remote || st.auto_load().remote || admitted.is_some_and(|a| a.is_management()));
     let Some(q) = reg.queue_handle(&alias).await else {
@@ -2378,10 +2427,12 @@ async fn instances_models_listing(st: &Arc<GwState>, reg: &InstanceRegistry, map
     for e in map.entries() {
         let inst = listed.iter().find(|i| i.definition.alias.eq_ignore_ascii_case(&e.alias));
         let loaded = inst.is_some_and(|i| i.view.is_published());
-        // Probed once per instance, not once per id: the probe is display only (section 4.2).
-        let engine_model = match inst.and_then(|i| i.view.port) {
-            Some(port) if loaded => probe_engine_model(st, port).await,
-            _ => None,
+        // Probed once per instance, not once per id: the probe is display only (section 4.2). The row it reads is the
+        // one whose `id` is one of **this** entry's ids — never the first row of the engine's list, which may belong
+        // to something else entirely (issue #282).
+        let (engine_model, engine_architecture) = match inst.and_then(|i| i.view.port) {
+            Some(port) if loaded => probe_engine_facts(st, port, &e.ids()).await,
+            _ => (None, None),
         };
         for (n, id) in e.ids().iter().enumerate() {
             // A duplicated id routes nowhere and is therefore not listed (sections 4.1, 4.2).
@@ -2400,6 +2451,11 @@ async fn instances_models_listing(st: &Arc<GwState>, reg: &InstanceRegistry, map
             }
             if loaded {
                 o.insert("engine_model".into(), json!(engine_model.clone().unwrap_or_else(|| "unknown".to_string())));
+                // the engine's own `architecture` object, passed on as it was answered: what it says it can read is
+                // the engine's fact, not Plinth's, and an engine that says nothing adds nothing (issue #282)
+                if let Some(a) = &engine_architecture {
+                    o.insert("architecture".into(), a.clone());
+                }
             }
             data.push(row);
         }
@@ -2424,17 +2480,48 @@ async fn instance_models_for(map: &RoutingMap, reg: &InstanceRegistry, alias: &s
     json_response(200, json!({"object": "list", "data": data}), &mut g)
 }
 
-/// Probes one running instance's self-reported model id for display (section 4.2). Any failure
-/// — unreachable, non-JSON, no `data[0].id` — is `None`, which the listing renders `unknown`.
-/// The probed id never enters the map and never routes.
-async fn probe_engine_model(st: &Arc<GwState>, port: u16) -> Option<String> {
+/// What the running engine answers about **this target**, display only (section 4.2): the id it names, and the
+/// `architecture` object of its own model row — the place its `input_modalities` lives (issue #282).
+///
+/// The row is found by identity, the way the routing map matches an id (trimmed, case-insensitive): the row whose
+/// `id` is one of `ids`. The first row of the list is never taken as the target's, so a list that holds no row for
+/// this target, or two rows that both claim its name, answers nothing — and an annotation that is not known is
+/// omitted, never guessed. A probe that fails, times out or answers non-JSON answers nothing too.
+async fn probe_engine_facts(st: &Arc<GwState>, port: u16, ids: &[&str]) -> (Option<String>, Option<Value>) {
     let url = format!("http://127.0.0.1:{port}/v1/models");
-    let r = st.http.get(&url).timeout(Duration::from_secs(2)).send().await.ok()?;
+    let Ok(r) = st.http.get(&url).timeout(Duration::from_secs(2)).send().await else { return (None, None) };
     if !r.status().is_success() {
+        return (None, None);
+    }
+    let Ok(v) = r.json::<Value>().await else { return (None, None) };
+    let Some(data) = v.get("data").and_then(Value::as_array) else { return (None, None) };
+    let Some(row) = target_row(data, ids) else { return (None, None) };
+    (row.get("id").and_then(Value::as_str).map(str::to_string), row.get("architecture").cloned())
+}
+
+/// The row of an engine's `/v1/models` list that belongs to the target whose ids are `ids`, matched the way the
+/// routing map matches an id (trimmed, case-insensitive).
+///
+/// `None` when no row carries one of the ids, and `None` when two rows both claim them: neither is an answer about
+/// this target, and the first row of the list is never taken as its own. A row without an `id` is nobody's.
+fn target_row<'a>(data: &'a [Value], ids: &[&str]) -> Option<&'a Value> {
+    let wanted: Vec<String> = ids.iter().map(|id| id.trim().to_ascii_lowercase()).filter(|id| !id.is_empty()).collect();
+    if wanted.is_empty() {
         return None;
     }
-    let v: Value = r.json().await.ok()?;
-    v.get("data")?.as_array()?.first()?.get("id")?.as_str().map(str::to_string)
+    let mut found: Option<&'a Value> = None;
+    for row in data {
+        let Some(id) = row.get("id").and_then(Value::as_str) else { continue };
+        if !wanted.iter().any(|w| w == &id.trim().to_ascii_lowercase()) {
+            continue;
+        }
+        if found.is_some() {
+            // two rows claim this target's name: which one is its own answer is not something this reader can say
+            return None;
+        }
+        found = Some(row);
+    }
+    found
 }
 
 /// Forwards to one instance (section 4.3: one shared HTTP client, streaming pass-through, the
@@ -3318,6 +3405,22 @@ async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &
                 let sec = st.security.read().unwrap();
                 let new_access = patch.pointer("/secrets/access_key").and_then(Value::as_str).filter(|k| !k.is_empty());
                 let new_mgmt = patch.pointer("/secrets/management_key").and_then(Value::as_str).filter(|k| !k.is_empty());
+                if new_mgmt.is_some_and(|k| sec.management_key.as_deref() == Some(k)) {
+                    let e = admin_settings::PatchError {
+                        field: "secrets.management_key",
+                        why: "choose a different management key",
+                    };
+                    return json_response(400, e.json(), &mut g);
+                }
+                if new_mgmt.is_some_and(|k| sec.access_key.as_deref() == Some(k) || new_access == Some(k))
+                    || new_access.is_some_and(|k| sec.management_key.as_deref() == Some(k))
+                {
+                    let e = admin_settings::PatchError {
+                        field: "secrets.management_key",
+                        why: "management and access keys must be different",
+                    };
+                    return json_response(400, e.json(), &mut g);
+                }
                 new_access.is_some_and(|k| sec.access_key.as_deref() != Some(k))
                     || new_mgmt.is_some_and(|k| sec.management_key.as_deref() != Some(k))
             };
@@ -3533,5 +3636,56 @@ async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &
                 None => not_found(&mut g),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(id: &str, modalities: Value) -> Value {
+        json!({ "id": id, "object": "model", "architecture": { "input_modalities": modalities } })
+    }
+
+    /// Issue #282: the listing's annotations come from **this** target's own row, found by identity — never from the
+    /// first row of the engine's list, and never from a list that does not name the target or names it twice.
+    #[test]
+    fn the_listing_reads_the_targets_own_row_and_never_the_first_one() {
+        let second = vec![row("other", json!(["text", "image"])), row("ours", json!(["text"]))];
+        assert_eq!(target_row(&second, &["ours"]), Some(&second[1]), "the target is the second row");
+        let reversed = vec![row("ours", json!(["text"])), row("other", json!(["text", "image"]))];
+        assert_eq!(target_row(&reversed, &["ours"]), Some(&reversed[0]), "the same list the other way round");
+        // no row is ours: the first row is not taken as ours
+        let none = vec![row("other", json!(["text", "image"])), row("another", json!(["text", "image"]))];
+        assert_eq!(target_row(&none, &["ours"]), None);
+        // one row only, and it is not ours
+        let single = vec![row("engine-name", json!(["text", "image"]))];
+        assert_eq!(target_row(&single, &["ours"]), None);
+        // two rows claim the target's name: ambiguous, so nothing is claimed
+        let ambiguous = vec![row("ours", json!(["text", "image"])), row("OURS", json!(["text"]))];
+        assert_eq!(target_row(&ambiguous, &["ours"]), None);
+        // matched the way the routing map matches: trimmed and case-insensitive
+        let spaced = vec![row("  OURS ", json!(["text", "image"]))];
+        assert_eq!(target_row(&spaced, &["ours"]), Some(&spaced[0]));
+        // either of the target's ids names its row
+        let two = vec![row("alias", json!(["text"])), row("model-alias", json!(["text", "image"]))];
+        assert_eq!(target_row(&two, &["alias", "model-alias"]), None, "two rows claiming two of its ids is ambiguous");
+        assert_eq!(target_row(&two, &["model-alias"]), Some(&two[1]));
+        // a row without an id, and an empty id list, are nobody's
+        let noid = vec![json!({ "object": "model" }), row("ours", json!(["text"]))];
+        assert_eq!(target_row(&noid, &["ours"]), Some(&noid[1]));
+        assert_eq!(target_row(&noid, &[]), None);
+    }
+
+    /// And what the listing passes on is that row's own `architecture` object, unchanged; a row that has none adds none.
+    #[test]
+    fn the_architecture_passed_on_is_the_targets_own_and_nothing_else() {
+        let data = vec![row("other", json!(["text", "image"])), json!({ "id": "ours", "object": "model" })];
+        let r = target_row(&data, &["ours"]).expect("the target's own row");
+        assert_eq!(r.get("architecture"), None, "an engine that states nothing adds nothing");
+        let stated = vec![row("ours", json!(["text", "image"]))];
+        let r = target_row(&stated, &["ours"]).expect("the target's own row");
+        assert_eq!(r["architecture"]["input_modalities"], json!(["text", "image"]));
     }
 }

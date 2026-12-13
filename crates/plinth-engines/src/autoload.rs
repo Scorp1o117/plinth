@@ -27,14 +27,14 @@
 //! 4. Another model is loading for a request: `409 another_model_loading` with `Retry-After`, unless the request names that
 //!    same model, in which case it shares the one load (single flight) below.
 //! 5. The model loads with its saved launch (default profile, vision setting; embeddings models are started as such
-//!    for `/v1/embeddings`). First [`crate::fit::check`] compares the estimate (video memory and RAM for the chosen
-//!    engine and options, the PolyStrata RAM floor, preparation that would be needed) with what is free now and
-//!    refuses with `not_enough_vram`, `not_enough_ram`, `ram_floor`, `needs_preparation`, `estimate_unavailable` or
-//!    `engine_unavailable` and a sentence. Nothing starts then. A request never starts a model with no estimate at all
-//!    (`estimated: false` gets `estimate_unavailable`, 422); an estimate Plinth could not **confirm** (an unread free-RAM or
-//!    free-video-memory figure, a device list it cannot match) is a warning in the report and the engine decides. The start
-//!    itself repeats the engine's fixed RAM floor (PolyStrata,
-//!    [`crate::POLYSTRATA_FREE_RAM_BYTES`]) under the host's lock, before the running model is touched.
+//!    for `/v1/embeddings`). First [`crate::fit::check_auto`] works out the estimate (video memory and RAM for the chosen
+//!    engine and options, the PolyStrata RAM floor, preparation that would be needed) against what is free now. The estimate is
+//!    a **diagnostic**: `not_enough_vram`, `not_enough_ram` and `estimate_unavailable` are said in the report and never stop a
+//!    start (owner's rule — an estimate is shown, it is not a gate), and the engine's own answer is what a person gets. What
+//!    still refuses is structural: `needs_preparation` (409, a request never converts), `engine_unavailable` and
+//!    `vram_unreadable` (503, a build that is not installed or a card this build cannot run on). The start itself repeats the
+//!    engine's fixed RAM floor (PolyStrata, [`crate::POLYSTRATA_FREE_RAM_BYTES`]) under the host's lock, before the running
+//!    model is touched — as a note, never a refusal.
 //! 6. The request waits up to [`AutoLoadConfig::timeout_secs`] (default 120) for the model to be ready, then it is
 //!    forwarded. At the timeout it gets `504 load_timeout`; **the load goes on in the background** and the next
 //!    request finds the model ready.
@@ -364,10 +364,9 @@ async fn wait_for_manual_load(me: &Arc<Inner>, id: &str, wait: Duration) -> Auto
 /// nothing left to convert (a request never converts), so llama.cpp when nothing better can start right now. `None` when the
 /// order has no such entry, and the caller keeps the saved default.
 /// [`recommended_start_engine`] with the one exclusion a request must keep even when the engine is allowed here: a
-/// native Basalt pack (`is_basalt_pack`) is never *chosen* by a request. Its fit cannot be measured (the estimator
-/// reports `estimated: false`), so auto-load would refuse it with `estimate_unavailable` in any case, and silently
-/// picking Basalt for a pack nobody measured could start a 15 GB pack on a guess. A saved profile that names Basalt
-/// is not affected: it is the person's own choice, made with the pack known, and the estimate check still applies.
+/// native Basalt pack (`is_basalt_pack`) is never *chosen* by a request: silently picking Basalt for a pack nobody measured
+/// could start a 15 GB pack on a guess, and a request never converts. A saved profile that names Basalt is not affected: it
+/// is the person's own choice, made with the pack known.
 pub(crate) async fn recommended_start_engine(factory: AdapterFactory, hw: crate::hardware::HardwareFacts, model: ModelFiles, opts: LaunchOptions) -> Option<EngineId> {
     let is_pack = crate::fit::is_basalt_pack(&model);
     tokio::task::spawn_blocking(move || {
@@ -379,6 +378,13 @@ pub(crate) async fn recommended_start_engine(factory: AdapterFactory, hw: crate:
     .await
     .ok()
     .flatten()
+}
+
+/// Whether a report's code is a structural answer about this start rather than the estimate's own opinion of the memory: a
+/// conversion that has to run first, a build that is not installed, a card this build cannot run on. Everything else it says —
+/// not enough video memory, not enough RAM, no estimate at all — is a diagnostic and never stops a start.
+fn structural_refusal(code: Code) -> bool {
+    matches!(code, Code::NeedsPreparation | Code::EngineUnavailable | Code::VramUnreadable)
 }
 
 /// The load itself: the saved launch, the resource check, then the start. With `replace`, the model that runs now is
@@ -434,38 +440,30 @@ async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool, replace: bool) -> 
             .map_err(|e| ManageError::new(422, Code::ModelUnreadable, e))?
     };
 
-    // the resource check, with the same estimator the model hub uses
+    // The resource check, with the same estimator the model hub uses. Its answer is a **diagnostic**: what it says stays in the
+    // report (`POST /plinth/v1/models/fit`, `plinth models fit`, the app's verdict card) and never stops a start — not when the
+    // estimate says the memory is not enough, and not when it could not be made at all (owner's rule: an estimate is shown, it
+    // is not a gate). The engine's own answer is what a person gets.
     let report = {
         let (a, m, o, h, i) = (adapter.clone(), model.clone(), launch.options.clone(), hw.clone(), inputs.clone());
         let preset = launch.preset;
         tokio::task::spawn_blocking(move || crate::fit::check_auto(&*a, &m, &o, preset, &h, &i)).await.map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))?
     };
+    // What still refuses is structural, and is not the estimate's opinion: a conversion that has to run first, a build that is
+    // not installed, a card this build cannot run on. Authorization, the model's locks, idle unload, the processor fallback
+    // below and the identity checks are untouched by this.
     if !report.fits {
-        let code = report.code.as_deref().and_then(Code::parse).unwrap_or(Code::NotEnoughRam);
-        let status = match code {
-            Code::NeedsPreparation => 409,
-            Code::EstimateUnavailable => 422,
-            _ => 503,
-        };
-        let mut e = ManageError::new(status, code, report.message);
-        e.params = report.params;
-        return Err(e);
+        if let Some(code) = report.code.as_deref().and_then(Code::parse).filter(|c| structural_refusal(*c)) {
+            let status = if code == Code::NeedsPreparation { 409 } else { 503 };
+            let mut e = ManageError::new(status, code, report.message);
+            e.params = report.params;
+            return Err(e);
+        }
     }
     // The approved plan is the plan that launches: an estimate that settled on the processor means a launch with
-    // nothing on the card (`-ngl 0`, no draft model or vision projector offloaded).
+    // nothing on the card (`-ngl 0`, no draft model or vision projector offloaded). That downgrade rule is unchanged.
     if report.cpu_fallback {
         launch.options.force_cpu = true;
-    }
-    // A model whose resources cannot be estimated at all is not started for a request (its file cannot be read as the engine's
-    // model — a confirmed no). An estimate the check merely could **not confirm** (a free-RAM or free-video-memory reading the
-    // system would not give, a device list that cannot be matched) is already a warning in the report, with `fits: true`: the
-    // engine decides, and a refusal is for a confirmed no.
-    if !report.estimated {
-        return Err(ManageError::new(
-            422,
-            Code::EstimateUnavailable,
-            "Plinth could not estimate what this model needs, so it will not load it for a request. Load it once from the models page.",
-        ));
     }
 
     // The estimate is done; a download's same-name replace may happen from here on, and the Host must not start the new file on the

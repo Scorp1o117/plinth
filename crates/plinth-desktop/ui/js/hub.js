@@ -6,7 +6,7 @@ import { api, ApiError } from './api.js';
 import { S, notify, subscribe } from './store.js';
 import { esc, ico, toast, fmtGb, fmtTps, fmtMs, patchBar, ENGINE_NAME } from './util.js';
 import { t, th, ta, lz, raw, hasKey, msgText } from './i18n.js';
-import { visionBadgeHtml, visionState, projectorName } from './visionstate.js';
+import { visionBadgeHtml, visionState, visionAutoKey, visionSummaryKey, projectorName } from './visionstate.js';
 
 export const H = {
   models: new Map(),   // library id -> row of GET /models (api_name, vision, mmproj, auto_load, profiles, default_profile, loaded ...)
@@ -47,12 +47,18 @@ export async function ask(method, path, body, query) {
 }
 
 /* ---------- which library file is which ---------- */
-/** The library id (`owner/repo/revision/file.gguf`) of a model the app knows by repo and file name, or null. */
+/** The library id (`owner/repo/revision/file.gguf`) of a model the app knows by repo and file name, or null.
+ *  A revisionless selection is the backend's own ask: `find_model_path_at` reads an unpinned folder and prefers the
+ *  one named `main` when several hold the same file (issue #378), so this id must name that row too. */
 export function idOf(repo, file, revision) {
   if (revision) return S.library.find((l) => l.repo === repo && l.revision === revision && l.files.some((f) => f.name === file))?.files.find((f) => f.name === file)?.id || null;
-  const l = S.library.find((x) => x.repo === repo);
-  if (!l) return null;
+  if (!repo || !file) return null;
   const base = (n) => String(n).split('/').pop().toLowerCase();
+  const holds = (l) => (l.files || []).some((x) => x.name === file || (x.kind !== 'mmproj' && base(x.name) === base(file)));
+  const rows = S.library.filter((x) => x.repo === repo);
+  const main = rows.find((l) => !l.revision && l.id === `${repo}@main` && holds(l));
+  const l = main || rows.find(holds);
+  if (!l) return null;
   const f = l.files.find((x) => x.name === file) || l.files.find((x) => x.kind !== 'mmproj' && base(x.name) === base(file));
   return f?.id || null;
 }
@@ -96,8 +102,10 @@ function keep(id, r) {
 }
 
 /** The model's default launch profile, when it exists and was saved for the engine that is about to start; else null (start with the plain options). */
-export async function defaultProfileFor(repo, file, engine, revision) {
-  const id = idOf(repo, file, revision);
+export async function defaultProfileFor(repo, file, engine, revision, library_id = null) {
+  // The exact row the selection keeps, when it has one: a profile lives in the model's own folder, so `v2` must read
+  // the profile of `v2`, not of `main` just because both hold a file with this name.
+  const id = library_id || idOf(repo, file, revision);
   if (!id) return null;
   try {
     const set = H.meta.get(id) || await settingsOf(id);
@@ -261,7 +269,11 @@ export function fitText(r) {
   if (!r) return null;
   const num = (v) => (v != null ? `${gbOf(v)} GB` : '—');
   let text;
-  if (r.fits) {
+  if (r.fits && r.estimated === false) {
+    // No figure was made (a cache word Plinth cannot size, a launch it cannot estimate): say unknown, never
+    // "Fits: needs about 0.00 GB". The engine's own limits were checked and a start is not stopped.
+    text = t('hub.no_estimate_unknown');
+  } else if (r.fits) {
     text = `${t('hub.fits_needs_about_of_vram', { need_vram_bytes: num(r.need_vram_bytes), need_ram_bytes: num(r.need_ram_bytes) })}${offloadText(r.offload) ? t('hub.text', { offload: offloadText(r.offload) }) : ''}`;
   } else {
     const why = r.code && (hasKey(`msg.${r.code}`) || hasKey(`msg.${r.code}.what`)) ? msgText({ code: r.code, params: r.params || {} }) : t('hub.doesnt_fit_like_this');
@@ -394,17 +406,29 @@ const projSize = (id) => { for (const l of S.library) { const f = l.files.find((
 
 /** One sentence about the vision projector of a model row: which file, from where, how big. A native pack
  *  never warns about a projector (issue #73): the engine reads its pictures itself. A row that cannot name its
- *  projector never prints the word "null" (issue #104 item 2). */
+ *  projector never prints the word "null" (issue #104 item 2).
+ *
+ *  A native pack's sentence is the pack's own fact (issue #282) — its tower, no tower, a pack nobody could read,
+ *  or the user's own choice — never its extension. */
 export function visionText(row) {
   const name = projectorName(row.mmproj);
   const sz = name && row.vision ? projSize(row.mmproj) : null;
   const size = sz != null ? t('hub.text_2', { sz: fmtGb(sz) }) : '';
+  if (row.multimodal?.kind === 'native_pack') {
+    if (row.mmproj_source === 'override' && name) return t('hub.vision_state_native_pack_manual', { mmproj: name });
+    switch (visionState(row.multimodal)) {
+      case 'native_pack_off': return t('hub.vision_state_native_pack_off');
+      case 'native_pack_no_tower': return t('hub.vision_state_native_pack_no_tower');
+      case 'native_pack_unknown': return t('hub.vision_state_native_pack_unknown');
+      default: return t('hub.vision_state_native_pack');
+    }
+  }
   switch (row.mmproj_source) {
     case 'folder': return name ? t('hub.uses_from_the_same_folder', { mmproj: name, size }) : t('hub.no_vision_projector_file_found');
     // a chosen file that is gone: the setting names it and says where it can come back from, instead of "null"
     case 'override': return name ? (row.vision ? t('hub.uses_your_chosen', { mmproj: name, size }) : t('hub.chosen_projector_not_here', { mmproj: name })) : t('hub.no_vision_projector_file_found');
     case 'off': return t('hub.turned_off_this_model_is');
-    default: return row.multimodal?.kind === 'native_pack' ? t('hub.vision_state_native_pack') : t('hub.no_vision_projector_file_found');
+    default: return t('hub.no_vision_projector_file_found');
   }
 }
 
@@ -419,7 +443,7 @@ function visionControl(id, row) {
   const missing = name && row.mmproj_source === 'override' && !projs.includes(row.mmproj) ? `<option value="file:${esc(row.mmproj)}" selected>${th('hub.file_not_found', { mmproj: name })}</option>` : '';
   return `<div class="field ms-vision"><label for="${n}">${t('hub.vision_image_input')}</label>
     <select class="input" id="${n}" data-hub="mmproj" data-id="${esc(id)}">
-      <option value="auto"${cur === 'auto' ? ' selected' : ''}>${t('hub.automatic_use_the_one_in')}</option>
+      <option value="auto"${cur === 'auto' ? ' selected' : ''}>${t(visionAutoKey(row.multimodal, row.name || row.id))}</option>
       <optgroup label="${ta('hub.choose_file')}">${files || `<option disabled>${t('hub.no_other_vision_projector_files')}</option>`}${missing}</optgroup>
       <option value="none"${cur === 'none' ? ' selected' : ''}>${t('hub.off_use_as_a_text')}</option>
     </select><span class="hint">${esc(visionText(row))}</span></div>`;
@@ -431,14 +455,18 @@ export function modelSettingsBlock(id) {
   if (!row) return '';
   if (H.projectors == null) { H.projectors = []; loadProjectors(); }
   const auto = row.auto_load === 'allow';
-  // A native pack reads pictures through the engine itself: never warn about a missing projector (#73).
+  // A native pack reads pictures through the engine itself: never warn about a missing projector (#73). Its own
+  // files say whether it has a tower at all (issue #282), and the setting stays reachable so the person can turn
+  // pictures off or ask for them by hand.
   const nativePack = row.multimodal?.kind === 'native_pack';
-  const showVision = !nativePack && (row.mmproj_source !== 'none' || (H.projectors || []).length > 0);
+  const showVision = nativePack || row.mmproj_source !== 'none' || (H.projectors || []).length > 0;
   // js/visionstate.js decides: a library row's files are here, so the case that warns is one whose repository has
   // no projector at all (a repository that ships one is only ever "not downloaded yet", and the setting offers it).
   const missingProjector = visionState(row.multimodal) === 'vision_without_projector';
+  const wordKey = visionSummaryKey(row.multimodal, row);
+  const word = wordKey ? t(wordKey) : '';
   return `<details class="model-set" data-id="${esc(id)}"${H.open.has(id) ? ' open' : ''}>
-    <summary class="t-meta">${t('hub.model_settings')} ${auto ? t('common.allow_auto_load') : t('hub.dont_auto_load')}${row.vision || nativePack ? t('hub.vision_on') : row.mmproj_source === 'off' ? t('hub.vision_off_2') : ''}</summary>
+    <summary class="t-meta">${t('hub.model_settings')} ${auto ? t('common.allow_auto_load') : t('hub.dont_auto_load')}${word}</summary>
     <div class="ms-body">
       <div class="ms-auto">${switchHtml(`data-hub="autoload" data-id="${esc(id)}"`, auto, t('common.allow_auto_load'))}<p class="t-meta">${AUTO_NOTE}</p></div>
       ${missingProjector ? `<div class="notice caution" role="alert">${ico('warning')}<div class="grow"><p class="t-meta">${t('hub.vision_state_projector_missing')}</p></div></div>` : ''}

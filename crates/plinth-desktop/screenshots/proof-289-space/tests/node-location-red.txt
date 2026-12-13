@@ -1,0 +1,21 @@
+✔ a Linux root volume proposes the person's folder, never the filesystem root (1.0578ms)
+✔ the proposed folder shows its own free space, not the volume it happens to sit on (0.1428ms)
+✔ a folder whose free space cannot be read says so and borrows no volume figure (0.1538ms)
+✔ a Windows drive proposes the folder the backend names, as one folder (0.1613ms)
+✔ a library chosen earlier stays in the list beside the proposal (0.1684ms)
+✔ a disk with no proposal adds no option, and nothing is invented (0.1534ms)
+✔ the proposal is escaped like every path on the page (0.1507ms)
+✔ a persisted /Plinth stays current and a writable proposal is still offered (0.1619ms)
+✖ choosing another folder saves it and makes the saved answer the page's copy of the settings (2.0698ms)
+✔ choosing an engine still saves nothing itself and leaves the location alone (1.3573ms)
+ℹ tests 10
+ℹ suites 0
+ℹ pass 9
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 125.2219
+✖ failing tests:
+test at tools\test-library-location.mjs:114:1
+✖ choosing another folder saves it and makes the saved answer the page's copy of the settings (2.0698ms)

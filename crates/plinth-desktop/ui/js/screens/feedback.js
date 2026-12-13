@@ -63,19 +63,20 @@ function linksCard() {
   const rows = [['feature', t('feedback.feature_request'), t('feedback.ask_for_one_more_thing')], ['discussions', t('feedback.discussions'), t('feedback.questions_about_usage_ideas_and')], ['hf_discussions', t('feedback.model_discussion_page_hugging_face'), t('feedback.questions_and_feedback_about_the')], ['issues', t('feedback.existing_issues'), t('feedback.see_what_others_ran_into')]];
   return `<section class="card" aria-labelledby="h-links">
     <header><h2 class="t-card" id="h-links">${t('feedback.other_places')}</h2></header>
-    <ul class="items">${rows.map(([k, ttl, n]) => `<li>${ico('external', true)}<span class="grow"><span class="t-item">${ttl}</span><span class="t-meta">${n}${l[k] ? ` · <span class="mono">${esc(l[k])}</span>` : ''}</span></span><button class="btn btn-outline sm" data-action="fb-open" data-url="${esc(l[k] || '')}" data-link="${k}" ${l[k] ? '' : 'aria-disabled="true"'}>${t('feedback.open')}</button></li>`).join('')}</ul>
+    <ul class="items">${rows.map(([k, ttl, n]) => `<li>${ico('external', true)}<span class="grow"><span class="t-item">${ttl}</span><span class="t-meta">${n}${l[k] ? `<span class="mono">${esc(l[k])}</span>` : ''}</span></span><button class="btn btn-outline sm" data-action="fb-open" data-url="${esc(l[k] || '')}" data-link="${k}" ${l[k] ? '' : 'aria-disabled="true"'}>${t('feedback.open')}</button></li>`).join('')}</ul>
   </section>`;
 }
 
 export async function render() {
   if (!F.info) await load();
   el().innerHTML = `
-  <div class="page-head">
-    <div><h1 class="t-display" id="h-feedback" tabindex="-1">${t('common.help')}</h1></div>
-    <p class="t-meta">${t('feedback.for_problems_ideas_or_just')}</p>
+  <div class="page-head support-head">
+    <div><h1 class="t-display" id="h-feedback" tabindex="-1">${t('common.help')}</h1>
+      <p class="t-meta">${t('feedback.for_problems_ideas_or_just')}</p>
+    </div>
   </div>
   ${tabBar('help')}
-  <div class="grid g-2"><div class="stack">${linksCard()}</div><div class="stack">${issueCard()}</div></div>`;
+  <div class="grid feedback-layout">${issueCard()}${linksCard()}</div>`;
 }
 
 export function update(what) {

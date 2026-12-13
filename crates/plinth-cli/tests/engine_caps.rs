@@ -35,6 +35,11 @@ fn root(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("engine-caps-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    // The settings profile lock (issue #276) is a sidecar a read opens by design. Create it before the
+    // snapshot so `engine caps` is still compared for every real write, not for the lock itself.
+    let profile = dir.join("app-data");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("settings.json.lock"), b"").unwrap();
     dir
 }
 

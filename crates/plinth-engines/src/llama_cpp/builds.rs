@@ -100,7 +100,16 @@ fn backend_of(dir: &Path) -> Backend {
     // Windows DLLs and Linux shared objects name the same libraries differently (`ggml-cuda.dll` /
     // `libggml-cuda.so`, `cudart64_13.dll` / `libcudart.so.13`): either spelling identifies the build.
     if has("ggml-cuda.dll") || has("libggml-cuda.so") {
-        if any_with("64_13.dll") || has("libcudart.so.13") || has("libggml-cuda.so.13") {
+        // The Windows engine ZIP and cudart ZIP are separate. An otherwise complete
+        // engine may resolve its CUDA libraries from PATH. Use the package label only
+        // as a fallback when the folder carries no versioned CUDA runtime.
+        let package_13 = [dir.file_name(), dir.parent().and_then(Path::file_name)]
+            .into_iter().flatten().any(|n| {
+                let n = n.to_string_lossy().to_ascii_lowercase();
+                n.starts_with("llama-b") && n.contains("-bin-win-cuda-13.") && n.ends_with("-x64")
+            });
+        if any_with("64_13.dll") || has("libcudart.so.13") || has("libggml-cuda.so.13")
+            || (package_13 && !any_with("64_12.dll")) {
             Backend::Cuda13
         } else {
             Backend::Cuda12
@@ -671,6 +680,12 @@ mod tests {
     fn backend_from_files() {
         let d = tempfile::tempdir().unwrap();
         assert_eq!(backend_of(d.path()), Backend::Cpu);
+        let standalone = d.path().join("llama-b12971-bin-win-cuda-13.5-x64");
+        std::fs::create_dir(&standalone).unwrap();
+        std::fs::write(standalone.join("ggml-cuda.dll"), b"x").unwrap();
+        assert_eq!(backend_of(&standalone), Backend::Cuda13);
+        std::fs::write(standalone.join("cudart64_12.dll"), b"x").unwrap();
+        assert_eq!(backend_of(&standalone), Backend::Cuda12);
         std::fs::write(d.path().join("ggml-cuda.dll"), b"x").unwrap();
         std::fs::write(d.path().join("cudart64_12.dll"), b"x").unwrap();
         assert_eq!(backend_of(d.path()), Backend::Cuda12);

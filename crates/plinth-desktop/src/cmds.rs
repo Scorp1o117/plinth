@@ -169,6 +169,9 @@ pub fn hub_call(m: M<'_>, req: MockHubReq) -> R<Value> {
                     Err(e) => return Err(mock_bad(e)),
                 };
                 let native = q_value(&req.query, "native").as_deref() == Some("true");
+                // `model=` adds what can be read about that model's launch; this mock has no library, so it answers the
+                // engine's own catalog (the same list the real route gives for a model that cannot be read).
+                let _ = q_value(&req.query, "model");
                 Ok((200, json!({ "schemaVersion": plinth_engines::launchfile::SCHEMA_VERSION, "engine": id, "native": native, "owned_flags": plinth_engines::types::extra_args::owned_flags(id), "params": plinth_engines::params::catalog(id, native) })))
             }
         },
@@ -387,14 +390,12 @@ pub fn prepare_plan(m: M<'_>, req: PlanReq) -> R<Value> {
     let (ename, elabel, emb, needs_convert) = engine_label(&engine);
     let installed = m.inner.lock().unwrap().engines_installed.contains(&engine);
     let disk_needed = download_gb + if needs_convert { f.size_gb * 0.3 } else { 0.0 } + if installed { 0.0 } else { emb as f64 / 1024.0 };
-    let vols = volumes();
     let letter = root.chars().next().unwrap_or('D').to_ascii_uppercase();
-    let mut free = vols.iter().find(|v| v["mount"].as_str().map(|s| s.starts_with(letter)).unwrap_or(false)).and_then(|v| v["free_gb"].as_f64()).unwrap_or(100.0);
-    if m.fail_mode() == "space" {
-        free = 2.0;
-    }
+    let free = crate::mock::plan_free_gb(&root, &m.fail_mode());
     let mut problems: Vec<Value> = vec![];
-    if free < disk_needed * 1.05 {
+    // `free_gb` is null when the folder cannot be read (the real backend's #289 rule) and the plan carries no disk
+    // problem for a figure nobody measured: unknown is shown as unknown, never as room to start on.
+    if let Some(free) = free.filter(|f| *f < disk_needed * 1.05) {
         problems.push(mp(Code::PlanDiskLow, &[("drive", json!(letter.to_string())), ("free", json!((free * 1e9) as u64)), ("needed", json!((disk_needed * 1e9) as u64))]));
     }
     let id = m.next_id("plan");
@@ -424,6 +425,13 @@ pub struct RunReq {
 
 fn spawn_prepare(app: AppHandle, m: &Arc<Mock>, plan_id: &str, mode: &str) -> R<String> {
     let plan = m.inner.lock().unwrap().plans.get(plan_id).cloned().ok_or_else(|| err(Code::PlanExpired, &[]))?;
+    // The demo's start guard: the disk that holds the plan's folder must be there. The real start refuses a plan whose
+    // folder is gone (`plan_root_gone`, asked before a task exists); the demo writes no files, so it asks the question its
+    // simulated disks can answer (`mock::root_usable`), not `is_dir` on a folder it never makes, and never free space.
+    // Without this the demo walked a run into a missing disk to "done" (the false success #289 left open).
+    if !crate::mock::root_usable(&plan.library_root) {
+        return Err(err(Code::PlanRootGone, &[("path", json!(plan.library_root.clone()))]));
+    }
     let task = m.next_id("task");
     let ctl = Arc::new(TaskCtl::default());
     // The run a reloaded page binds to again (issue #130), shaped like the real backend's `task_active` answer. The
@@ -684,14 +692,23 @@ pub fn metrics_history(_req: Value) -> Value {
 
 #[tauri::command]
 pub fn settings_get(m: M<'_>) -> Value {
-    let mut s = m.inner.lock().unwrap().settings.clone();
-    s["ui_language_effective"] = json!(crate::i18n::lang());
-    s["library_roots_info"] = roots_info(&s);
-    s["library_move"] = Value::Null;
+    settings_view(&m.inner.lock().unwrap().settings.clone())
+}
+
+/// The settings as the page reads them: the stored object plus the fields the backend computes for it (the storage
+/// card's roots with their active flag and free space, the move slot, the plan the download walks, the effective
+/// language). `settings_get` answers it, and `settings_set` answers it too — the real backend answers a patch with
+/// `get(app)`, and every screen takes a saved answer as its copy of the settings (`S.settings = await
+/// api.setSettings(...)`). A field only a read adds would otherwise disappear from the page after any save.
+fn settings_view(s: &Value) -> Value {
+    let mut out = s.clone();
+    out["ui_language_effective"] = json!(crate::i18n::lang());
+    out["library_roots_info"] = roots_info(&out);
+    out["library_move"] = Value::Null;
     // The plan the download would walk, worked out from the order the screen shows, so a demo reorder reads back the
     // way the real settings file's `source_plan` does (0.1.8 network card).
-    s["source_plan"] = source_plan_of(&s);
-    s
+    out["source_plan"] = source_plan_of(&out);
+    out
 }
 
 /// The demo backend's `Settings::source_plan`: the chosen order over the two base lists, the official ModelScope base
@@ -984,42 +1001,13 @@ pub fn model_settings_set(_app: AppHandle, _m: M<'_>, _req: ModelSettingsReq) ->
 #[tauri::command]
 pub fn settings_set(app: AppHandle, m: M<'_>, req: SettingsReq) -> Value {
     let lang_changed = req.patch.get("ui_language").is_some();
-    let source_touched = ["endpoints", "modelscope_endpoints", "github_mirrors", "source_order"]
-        .iter()
-        .any(|k| req.patch.get(*k).is_some());
-    let source_given = req.patch.get("network_source").is_some();
     let out = {
         let mut g = m.inner.lock().unwrap();
-        let mut s = g.settings.clone();
-        // like the real backend: the Hugging Face token is never kept as a value, only whether there is one
-        let mut patch = req.patch.clone();
-        if let Value::Object(m) = &mut patch {
-            for k in ["hf_token", "token"] {
-                if let Some(v) = m.remove(k) {
-                    s["token_set"] = Value::Bool(v.as_str().map(|t| !t.trim().is_empty()).unwrap_or(false));
-                }
-            }
-            if let Some(v) = m.remove("modelscope_token") {
-                s["modelscope_token_set"] = Value::Bool(v.as_str().map(|t| !t.trim().is_empty()).unwrap_or(false));
-            }
-        }
-        merge(&mut s, &patch);
-        // A reordered list is the person's own choice, as in the real backend (0.1.8 network card).
-        if source_touched && !source_given {
-            s["network_source"] = json!("manual");
-        }
-        // A library path set from another screen (onboarding, Prepare) is the active root and one of the known roots,
-        // exactly as the real settings file records it (issue #125).
-        if let Some(root) = patch.get("library_root").and_then(|v| v.as_str()).map(str::to_string) {
-            let mut roots = s["library_roots"].as_array().cloned().unwrap_or_default();
-            if !roots.iter().any(|v| v.as_str().is_some_and(|r| r.eq_ignore_ascii_case(&root))) {
-                roots.push(json!(root));
-            }
-            s["library_roots"] = Value::Array(roots);
-            s["library_root_chosen"] = json!(true);
-        }
+        let s = patched_settings(g.settings.clone(), &req);
         g.settings = s.clone();
-        s
+        // What is stored and what the page reads back are the same settings: the answer carries the fields a read adds
+        // (see `settings_view`), as the real backend answers a patch with `get(app)`.
+        settings_view(&s)
     };
     m.save_settings();
     let mut out = out;
@@ -1030,6 +1018,45 @@ pub fn settings_set(app: AppHandle, m: M<'_>, req: SettingsReq) -> Value {
     }
     out["ui_language_effective"] = json!(crate::i18n::lang());
     out
+}
+
+/// The settings a patch makes: the stored object with the secret flags, the merged patch, the person's own network
+/// order (0.1.8 network card) and the active library root (issue #125). Saving it and answering with it are
+/// `settings_set`'s.
+fn patched_settings(mut s: Value, req: &SettingsReq) -> Value {
+    // like the real backend: the Hugging Face token is never kept as a value, only whether there is one
+    let mut patch = req.patch.clone();
+    if let Value::Object(m) = &mut patch {
+        for k in ["hf_token", "token"] {
+            if let Some(v) = m.remove(k) {
+                s["token_set"] = Value::Bool(v.as_str().map(|t| !t.trim().is_empty()).unwrap_or(false));
+            }
+        }
+        if let Some(v) = m.remove("modelscope_token") {
+            s["modelscope_token_set"] = Value::Bool(v.as_str().map(|t| !t.trim().is_empty()).unwrap_or(false));
+        }
+    }
+    merge(&mut s, &patch);
+    // A reordered list is the person's own choice, as in the real backend (0.1.8 network card).
+    let source_touched = ["endpoints", "modelscope_endpoints", "github_mirrors", "source_order"]
+        .iter()
+        .any(|k| req.patch.get(*k).is_some());
+    let source_given = req.patch.get("network_source").is_some();
+    if source_touched && !source_given {
+        s["network_source"] = json!("manual");
+        s["smart_source"] = json!(false);
+    }
+    // A library path set from another screen (onboarding, Prepare) is the active root and one of the known roots,
+    // exactly as the real settings file records it (issue #125).
+    if let Some(root) = patch.get("library_root").and_then(|v| v.as_str()).map(str::to_string) {
+        let mut roots = s["library_roots"].as_array().cloned().unwrap_or_default();
+        if !roots.iter().any(|v| v.as_str().is_some_and(|r| r.eq_ignore_ascii_case(&root))) {
+            roots.push(json!(root));
+        }
+        s["library_roots"] = Value::Array(roots);
+        s["library_root_chosen"] = json!(true);
+    }
+    s
 }
 
 #[derive(Deserialize)]
@@ -1167,4 +1194,35 @@ pub fn mtp_cancel(_m: M<'_>, _req: Value) -> R<()> {
 #[tauri::command]
 pub fn mtp_not_now(_m: M<'_>, _req: Value) -> R<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{patched_settings, settings_view, SettingsReq};
+    use serde_json::json;
+
+    /// The page takes a saved settings answer as its own copy (`S.settings = await api.setSettings(...)` in every
+    /// screen's handler), so the demo must answer a save with what it answers a read, as the real backend answers a
+    /// patch with `get(app)`. Before this, saving a location dropped `library_roots_info` from the page's copy, and the
+    /// storage card and the cross-library checks lost the roots they read the rows against (#289's observation on the
+    /// prepare page: the list, the plan and the run request follow the chosen folder, the page's copy did not).
+    #[test]
+    fn a_saved_settings_answer_carries_what_a_read_answers_and_names_the_saved_root_active() {
+        let stored = json!({
+            "library_root": r"I:\Plinth",
+            "library_roots": [r"I:\Plinth"],
+            "source_order": "huggingface_only",
+            "endpoints": ["https://hf-mirror.com"],
+        });
+        let saved = patched_settings(stored, &SettingsReq { patch: json!({ "library_root": r"E:\Plinth" }) });
+        let answer = settings_view(&saved);
+        for key in ["ui_language_effective", "library_roots_info", "library_move", "source_plan"] {
+            assert!(answer.get(key).is_some(), "a read answers {key}: {answer}");
+        }
+        assert_eq!(answer["library_root"], json!(r"E:\Plinth"), "the saved folder is the location: {answer}");
+        let roots = answer["library_roots_info"].as_array().expect("the storage card's roots");
+        assert!(roots.iter().any(|r| r["path"] == json!(r"E:\Plinth") && r["active"] == json!(true)), "the saved folder is the active root: {answer}");
+        assert!(!roots.iter().any(|r| r["path"] == json!(r"I:\Plinth") && r["active"] == json!(true)), "the one it had before is not: {answer}");
+        assert!(roots.iter().any(|r| r["path"] == json!(r"I:\Plinth")), "a folder chosen earlier stays a known root: {answer}");
+    }
 }

@@ -188,6 +188,53 @@ impl Rig {
         }
         self
     }
+
+    /// A gateway in the desktop's default shape: **no registry is attached**, so it takes no `.gateway.lock` and
+    /// `/plinth/v1/instances` answers 404, and its program settings name `reported` — this library's own root when
+    /// nothing is given.
+    fn with_single_model_gateway(self, reported: Option<PathBuf>) -> Rig {
+        let reported = reported.unwrap_or_else(|| self.lib.clone());
+        let port = self.port;
+        let token = fixture_token();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                let gw = Gateway::start(GatewayConfig {
+                    listen: format!("127.0.0.1:{port}").parse().unwrap(),
+                    local_token: Some(token),
+                    ..Default::default()
+                })
+                .await
+                .expect("the gateway listens on the test's port");
+                gw.set_admin_actions(Some(Arc::new(FakeProgram { library: reported })));
+                tx.send(()).unwrap();
+                std::future::pending::<()>().await;
+            });
+        });
+        rx.recv_timeout(Duration::from_secs(30)).expect("the gateway started");
+        let t = std::time::Instant::now();
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(t.elapsed() < Duration::from_secs(10), "the gateway never answered on {port}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self
+    }
+}
+
+/// The desktop's program settings, as the gateway's status answer carries them: the library the app is serving.
+struct FakeProgram {
+    library: PathBuf,
+}
+
+impl plinth_engines::gateway::AdminActions for FakeProgram {
+    fn program_settings(&self) -> Value {
+        json!({ "version": "0.1.9", "library": self.library.display().to_string(), "engines": [] })
+    }
+
+    fn set_lan<'a>(&'a self, enabled: bool, require_key: bool) -> plinth_engines::gateway::AdminFut<'a, std::result::Result<Value, String>> {
+        Box::pin(async move { Ok(json!({ "lan": { "enabled": enabled, "require_key": enabled && require_key } })) })
+    }
 }
 
 fn free_port() -> u16 {
@@ -959,6 +1006,65 @@ fn lock_contention_leaves_the_instance_files_alone() {
     }
 }
 
+/// The tuning a script needs is on the command line (issue #288, item 4): `--help` lists the flags, `create` writes them into
+/// the record as the schema's own fields, and a value the engine does not take is a usage error that writes nothing.
+#[test]
+fn create_takes_the_tuning_flags_and_writes_them_into_the_record() {
+    let rig = Rig::new(); // no gateway: the command line writes the file itself
+    let help = run(&rig, &["instance", "create", "--help"]);
+    assert_eq!(help.code, 0, "{}{}", help.stdout, help.stderr);
+    for flag in ["--threads", "--cache-type", "--drafting", "--vram-reserve-mib", "--conversation-cache-mib"] {
+        assert!(help.stdout.contains(flag), "{flag} is on the command line: {}", help.stdout);
+    }
+
+    let o = instance(
+        &rig,
+        &[
+            "create",
+            "coder",
+            "--model",
+            "owner/repo/rev/model.gguf",
+            "--threads",
+            "8",
+            "--cache-type",
+            "q8_0",
+            "--drafting",
+            "mtp",
+            "--vram-reserve-mib",
+            "512",
+            "--conversation-cache-mib",
+            "auto",
+        ],
+    );
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    // the record on disk: the two fixed fields, and the rest in the verbatim tuning object
+    let record: Value = serde_json::from_str(&std::fs::read_to_string(rig.lib.join("instances").join("coder.json")).unwrap()).unwrap();
+    assert_eq!(record["launch"]["threads"], 8, "{record}");
+    assert_eq!(record["launch"]["cache_type"], "q8_0", "{record}");
+    assert_eq!(record["launch"]["tuning"]["drafting"], "mtp", "{record}");
+    assert_eq!(record["launch"]["tuning"]["vram_reserve_mib"], 512, "{record}");
+    assert_eq!(record["launch"]["tuning"]["conversation_cache_mib"], "auto", "{record}");
+    // and the store reads the same record back
+    let shown = instance(&rig, &["show", "coder"]);
+    assert_eq!(shown.code, 0, "{}{}", shown.stdout, shown.stderr);
+    assert_eq!(shown.json()["alias"], "coder", "{}", shown.stdout);
+
+    // a value the engine does not take is refused before anything is written
+    for (flag, value) in [("--conversation-cache-mib", "12x"), ("--cache-type", "not-a-type"), ("--drafting", "maybe"), ("--threads", "0")] {
+        let bad = instance(&rig, &["create", "other", "--model", "owner/repo/rev/model.gguf", flag, value]);
+        assert_eq!(bad.code, 64, "{flag} {value}: {}{}", bad.stdout, bad.stderr);
+        assert!(!rig.lib.join("instances").join("other.json").exists(), "{flag} {value} wrote a record");
+    }
+
+    // nothing is invented for a record that names none of them
+    let plain = instance(&rig, &["create", "plain", "--model", "owner/repo/rev/model.gguf"]);
+    assert_eq!(plain.code, 0, "{}{}", plain.stdout, plain.stderr);
+    let record: Value = serde_json::from_str(&std::fs::read_to_string(rig.lib.join("instances").join("plain.json")).unwrap()).unwrap();
+    assert!(record["launch"].get("threads").is_none(), "{record}");
+    assert!(record["launch"].get("cache_type").is_none(), "{record}");
+    assert!(record["launch"].get("tuning").is_none(), "{record}");
+}
+
 /// The two proofs are kept apart (section 8): a gateway that answers on the configured port while this library's
 /// own lock is free is serving **another** library, so it is not this library's gateway. `list` says which proof
 /// said what, `create` writes the definition itself and says why, and `start` does not ask a stranger to start it.
@@ -994,4 +1100,42 @@ fn a_gateway_answering_for_another_library_does_not_serve_this_one() {
     assert_eq!(o.error()["error"]["code"], "gateway_unreachable", "{}", o.stderr);
     // and library A is exactly as it was
     assert_eq!(model_ids(served.port), ids, "the other library's gateway was not disturbed");
+}
+
+/// The desktop's default shape (issue #288, item 1): a gateway that serves **this** library in single-model mode holds no
+/// `.gateway.lock` and serves no instance registry, so `plinth instance` used to call it another library's. The two proofs do
+/// not move — the lock is free, the port answers — but the note now says what that gateway is and what can drive it, and a
+/// gateway that names another library is still a stranger.
+#[test]
+fn a_single_model_gateway_for_this_library_is_named_for_what_it_is_and_another_librarys_is_not() {
+    let rig = Rig::new().with_single_model_gateway(None);
+    assert!(!rig.lib.join("instances").join(".gateway.lock").exists(), "a single-model gateway takes no lock");
+
+    let listed = instance(&rig, &["list"]);
+    assert_eq!(listed.code, 0, "{}{}", listed.stdout, listed.stderr);
+    let v = listed.json();
+    // the proofs are exactly what they were
+    assert_eq!(v["gateway"]["told_by"], "port", "{v}");
+    assert_eq!(v["gateway"]["running"], false, "{v}");
+    assert_eq!(v["gateway"]["port_answers"], true, "{v}");
+    // and the note says which gateway this is, and what can drive it
+    assert!(listed.stderr.contains("single-model mode"), "{}", listed.stderr);
+    assert!(listed.stderr.contains("plinth serve --instances"), "{}", listed.stderr);
+    assert!(!listed.stderr.contains("is not this library's own"), "a gateway that names this library is not a stranger: {}", listed.stderr);
+
+    // nothing can drive it from here, and nothing was started
+    let created = instance(&rig, &["create", "coder", "--model", "owner/repo/rev/model.gguf"]);
+    assert_eq!(created.code, 0, "{}{}", created.stdout, created.stderr);
+    assert_eq!(created.json()["written_by"], "cli", "{}", created.stdout);
+    let started = instance(&rig, &["start", "coder"]);
+    assert_eq!(started.code, 3, "{}{}", started.stdout, started.stderr);
+    assert_eq!(started.error()["error"]["code"], "gateway_unreachable", "{}", started.stderr);
+
+    // a gateway whose program settings name another library is still not this library's own
+    let other = Rig::new().with_single_model_gateway(Some(Rig::new().lib));
+    let listed = instance(&other, &["list"]);
+    assert_eq!(listed.code, 0, "{}{}", listed.stdout, listed.stderr);
+    assert_eq!(listed.json()["gateway"]["told_by"], "port", "{}", listed.stdout);
+    assert!(listed.stderr.contains("is not this library's own"), "{}", listed.stderr);
+    assert!(!listed.stderr.contains("single-model mode"), "{}", listed.stderr);
 }

@@ -47,7 +47,8 @@ test('the top-bar entry counts active tasks and only draws a bar from a total th
   assert.equal(two.count, 2);
   assert.equal(two.percent, 67);
   // An ended task is not active: it becomes a recent record instead.
-  assert.equal(downloadEntryView([run({ state: 'done' })]).count, 0);
+  assert.equal(downloadEntryView([run({ state: 'done' })]).count, 1, 'launch is pending');
+  assert.equal(downloadEntryView([run({ state: 'done' }, { finished: true })]).count, 0);
   // Every task paused reads as paused; one moving task makes the entry active again.
   const paused = run({ state: 'paused', phase: 'paused', bytes_done: 5e8, bytes_total: 1e9 });
   assert.equal(downloadEntryView([paused]).state, 'paused');
@@ -128,4 +129,40 @@ test('the page, the entry and the registry are drawn in both languages, never in
   const keys = [...page.matchAll(/t\('([\w.]+)'\)/g)].map((m) => m[1]);
   for (const k of keys) assert.ok(zh[k] !== undefined, `${k} is in the catalog`);
   for (const k of ['downloads.phase_preparing', 'downloads.phase_verifying', 'downloads.outcome_startup_failed', 'downloads.mode_prepare_and_start']) assert.ok(zh[k] !== undefined, `${k} is in the catalog`);
+});
+
+test('retry retains the locked authority and revision independently of the serving endpoint', () => {
+  const plan = { repo: 'o/r', file: 'a.gguf', revision: 'a'.repeat(40), source_locked: true, source_authority: 'huggingface' };
+  const rec = reg.recordOf(run({ state: 'error', source: 'modelscope' }, { plan, error: { step: 'download' } }));
+  assert.equal(rec.authority, 'huggingface');
+  assert.equal(rec.revision, plan.revision);
+  assert.equal(rec.source, 'modelscope');
+  assert.equal(reg.recordOf(run({ state: 'error' }, { plan, error: {} })).source, 'huggingface');
+});
+
+test('automatic HF retries pin the network without changing the main library key', () => {
+  const smart_source_commit = 'd'.repeat(40);
+  const rec = reg.recordOf({ task_id: 't', cancelled: true, plan: { repo:'org/model', file:'q.gguf', smart_source_commit } });
+  assert.equal(rec.smart_source_commit, smart_source_commit);
+  assert.equal(rec.revision, undefined);
+});
+
+test('a record of a build without per-library history is stamped only when the backend history vouches for it', () => {
+  const old = { id: 'A', repo: 'o/r', file: 'f.gguf', outcome: 'done', ended_ms: 10 };
+  const other = { id: 'B', repo: 'o/r', file: 'g.gguf', outcome: 'done', ended_ms: 20 };
+  // The backend's own history of the library on screen names the same task: that row is this library's.
+  const vouched = reg.upgradeRecords([old, other], { history: [{ id: 'A' }], root: 'D:\\Plinth' });
+  assert.equal(vouched.changed, true);
+  assert.deepEqual(vouched.list[0], { ...old, library_root: 'D:\\Plinth', library_root_resolved: 'D:\\Plinth' });
+  assert.deepEqual(vouched.list[1], other, 'a record nothing vouches for is left exactly as it is');
+  // Nothing is dropped: a record without evidence is still a record.
+  assert.equal(vouched.list.length, 2);
+  // A history the backend could not read vouches for nothing, and a page with no library stamps nothing.
+  assert.deepEqual(reg.upgradeRecords([old], { history: [], root: 'D:\\Plinth', error: true }), { list: [old], changed: false });
+  assert.deepEqual(reg.upgradeRecords([old], { history: [{ id: 'A' }], root: null }), { list: [old], changed: false });
+  assert.deepEqual(reg.upgradeRecords([old], { history: null, root: 'D:\\Plinth' }), { list: [old], changed: false });
+  assert.deepEqual(reg.upgradeRecords(null, { history: [], root: 'D:\\Plinth' }), { list: [], changed: false });
+  // A record that already names its library is not stamped again.
+  const stamped = { ...old, library_root: 'E:\\Other', library_root_resolved: 'E:\\Other' };
+  assert.deepEqual(reg.upgradeRecords([stamped], { history: [{ id: 'A' }], root: 'D:\\Plinth' }), { list: [stamped], changed: false });
 });

@@ -70,15 +70,46 @@ pub enum KvType {
     /// PolyStrata's native NVFP4-G16 cache (`--kv nvfp4`): E2M1 nibbles plus one UE4M3 scale per 16 values, half a byte per
     /// element and a sixteenth of a byte of scale, so 0.5625 bytes per element per K or V plane.
     Nvfp4,
+    // The other seven words llama.cpp b12971 takes for its K/V cache. They are mapped only for llama.cpp; the specialist
+    // engines keep their own lists and never see these variants.
+    #[serde(rename = "f32")]
+    F32,
+    #[serde(rename = "bf16")]
+    BF16,
+    #[serde(rename = "f8_e4m3")]
+    F8E4M3,
+    #[serde(rename = "q4_1")]
+    Q4_1,
+    #[serde(rename = "iq4_nl")]
+    IQ4NL,
+    #[serde(rename = "q5_0")]
+    Q5_0,
+    #[serde(rename = "q5_1")]
+    Q5_1,
 }
 
 impl KvType {
+    /// The variant with exactly this figure, when one has it (the estimator's inverse for a word it read elsewhere).
+    pub fn of_bytes(bytes: f64) -> Option<KvType> {
+        [KvType::F32, KvType::F16, KvType::BF16, KvType::F8E4M3, KvType::Q8_0, KvType::Q4_0, KvType::Q4_1, KvType::IQ4NL, KvType::Q5_0, KvType::Q5_1, KvType::Nvfp4]
+            .into_iter()
+            .find(|t| (t.bytes_per_element() - bytes).abs() < 1e-12)
+    }
+
     pub fn bytes_per_element(self) -> f64 {
         match self {
             KvType::F16 => 2.0,
             KvType::Q8_0 => 34.0 / 32.0,
             KvType::Q4_0 => 18.0 / 32.0,
             KvType::Nvfp4 => 9.0 / 16.0,
+            // `sizeof(block)` / `ggml_blck_size` at b12971 (`ggml/src/ggml-common.h`, `ggml/src/ggml.c`).
+            KvType::F32 => 4.0,
+            KvType::BF16 => 2.0,
+            KvType::F8E4M3 => 1.0,
+            KvType::Q4_1 => 20.0 / 32.0,
+            KvType::IQ4NL => 18.0 / 32.0,
+            KvType::Q5_0 => 22.0 / 32.0,
+            KvType::Q5_1 => 24.0 / 32.0,
         }
     }
 }

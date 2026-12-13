@@ -608,6 +608,10 @@ Lists **every ID in the routing map** — each instance's `alias` and its `model
   added to the map even when it looks like a name a client would use. Today's `models_listing` (`gateway/mod.rs:1420`)
   asks the engine and falls back to the backend's alias; 0.1.9 asks each running instance and merges the answers into
   this field only.
+* The engine's own `architecture` object is passed on beside it, unchanged, when the engine answered one: that is where
+  the engine states its `input_modalities`, and a client that has to know what a run can really read (issue #282) reads
+  it there. It is an annotation like `engine_model` — display only, never an `id`, never routable — and an engine that
+  answers no `architecture` adds no field at all, so "not stated" stays "not stated" instead of becoming a claim.
 * **Liveness is an annotation, never a source of IDs.** `loaded`, `engine_model` and the other liveness fields are
   obtained by **probing** each running instance, and a probe can fail, time out, or answer something unexpected. Each
   of those outcomes yields `unknown` (or omits the annotation) for that field and nothing more: it can never **add,

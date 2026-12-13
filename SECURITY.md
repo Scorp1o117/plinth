@@ -27,9 +27,9 @@ Plinth runs as you, on your PC, and opens a local HTTP gateway (`127.0.0.1:17870
 | Who | Inference API (`/v1/...`) | Management API: reads (`/plinth/v1/status`, `/models`, `/metrics`) | Management API: anything that changes something |
 |---|---|---|---|
 | You (the Windows user who runs Plinth): the app, `plinth.exe` | yes | yes | yes, by proving that you know your local management token (no key, also in remote mode) |
-| **Another Windows user on the same PC**, or a program running as another account | yes while Remote access is off (any local TCP client can reach loopback; nothing in the request says who sent it) | yes | **no**: `401` without a proof of the token, which they cannot read. If they take the port while Plinth is not running, `plinth` refuses to talk to them (below) |
+| **Another Windows user on the same PC**, or a program running as another account | yes while Remote access is off (any local TCP client can reach loopback; nothing in the request says who sent it) | yes | **no** by default: `401` without a proof of the token, which they cannot read (the loopback exemption below is the one opt-in exception). If they take the port while Plinth is not running, `plinth` refuses to talk to them (below) |
 | Another program running as you | yes | yes | yes, if it reads your Credential Manager. This is the boundary: a program that already runs as you can do what you can. Out of scope. |
-| A web page in your browser (any origin) | only pages on `localhost` / `127.0.0.1`; other origins get `403` | only the app's own origin (`tauri.localhost`) | only the app's own origin, and still with a proof of the token |
+| A web page in your browser (any origin) | only pages on `localhost` / `127.0.0.1`; other origins get `403` | only the app's own origin (`tauri.localhost`) or the gateway's own `/admin` page | the app's own origin, or the gateway's `/admin` page after a sign-in (the local exemption below is the exception) |
 | A web page on another localhost port (a dev server, a chat web UI) | yes, as before | `403` | `403` |
 | Another device on the network | only with Remote access on, and the access key | only with remote management on, and the management key | the same, with the management key. `shutdown` is never remote. |
 
@@ -71,10 +71,24 @@ What this does not give you: the proof is not encryption. A program that sits be
 the traffic and pass the one request you made on once (it cannot make another, and it never learns the token). Another program
 that runs as you can read your Credential Manager entry, which is out of scope.
 
+### The loopback exemption
+
+`remote.loopback_exempt` is **off by default**. It is turned on for a run by `--loopback-exempt` on `plinth run`,
+`plinth serve` or `plinth gateway` when remote access is on and requires keys, or read from a settings file that carries
+the field whenever the gateway builds its security from those settings; the desktop app has no switch for it. In that key
+mode it lets this PC skip the access key, and the gateway admits a same-origin management request from this PC as the
+`/admin` page's own request (`Auth::Exempt`) without the local management token. **A program on this PC that can send what
+the local admin page can send may therefore start, switch or stop the running model, or change settings, with no key and no
+`/admin` sign-in; the exemption does not add a way to edit model files.** This is the switch's pre-existing behaviour,
+kept deliberately. It is not the no-key LAN mode
+(private LAN clients admitted without a key are a different switch), no other device gets the local exemption, and the
+unsigned `/admin` page still disables every write control, so its read-only panel does not become a write page. Keep it on
+only when you trust every other user and program on this PC; on a shared PC, leave it off.
+
 What is **not** protected: the inference API on loopback while Remote access is off. Another Windows user on the same PC can
 send chat requests to the model you loaded (they use your GPU, they cannot read your files or change your settings). If that
 matters on a shared PC, do not leave a model loaded, or turn Remote access on and use an access key (then also loopback needs
-the key, unless you switched on the loopback exemption).
+the key, unless you switched on the loopback exemption, which reopens the local model-management boundary described above).
 
 Command-line output you must treat as a secret: `--show-key` prints the access key and the management key in clear text.
 

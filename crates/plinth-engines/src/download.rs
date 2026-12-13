@@ -84,6 +84,15 @@ pub fn engine_asset_config() -> plinth_runtime::DownloaderConfig {
     cfg
 }
 
+/// [`engine_asset_config`] with the proxy the settings name. The engine package goes through the same address the
+/// release metadata does, so a proxy that answers the preview cannot be bypassed by the download itself (and an error
+/// from that proxy is the download's error, never a silent fall-back to a direct connection).
+pub fn engine_asset_config_with_proxy(proxy: Option<&str>) -> plinth_runtime::DownloaderConfig {
+    let mut cfg = engine_asset_config();
+    cfg.http.proxy = proxy.map(|p| p.to_string());
+    cfg
+}
+
 /// [`RuntimeDownloader`] for engine files: one source at a time, bounded, as [`engine_asset_config`] describes (the
 /// method [`RuntimeDownloader::for_engine_assets`] is the usual entry).
 ///
@@ -426,6 +435,86 @@ mod tests {
         assert!(matches!(e, Error::Cancelled), "{e}");
         assert!(!req.dest.exists());
         drop(l);
+    }
+
+    // ---- the proxy the settings name ----
+
+    /// A loopback HTTP proxy: it records every request line it is asked for and answers with `status` and `body`. It
+    /// never connects anywhere itself, so a request only reaches this process when the client went through it.
+    fn serve_proxy(status: u16, body: Vec<u8>) -> (String, Seen) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let seen: Seen = Default::default();
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                let (body, seen) = (body.clone(), seen2.clone());
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    let (mut first, mut head) = (String::new(), false);
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if first.is_empty() {
+                            head = line.starts_with("HEAD");
+                            first = line.trim().to_string();
+                        }
+                    }
+                    seen.lock().unwrap().push((first, None));
+                    let reason = if status == 200 { "OK" } else { "Bad Gateway" };
+                    let _ = write!(s, "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    if status == 200 && !head {
+                        let _ = s.write_all(&body);
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// A port nothing listens on: an asset URL has to be `https` unless it is loopback, and a request that bypassed
+    /// the proxy would be refused here at once.
+    fn dead_origin() -> String {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        format!("http://{addr}/a.bin")
+    }
+
+    /// The engine package is fetched through the proxy the settings name, like the release metadata is: the address
+    /// below is a dead one, so the bytes can only arrive through the proxy.
+    #[test]
+    fn an_engine_asset_goes_through_the_proxy_the_settings_name() {
+        let good = vec![9u8; 20_000];
+        let (proxy, seen) = serve_proxy(200, good.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let origin = dead_origin();
+        let req = DownloadRequest { urls: vec![origin.clone()], dest: dir.path().join("a.bin"), expected_sha256: sha(&good), expected_size: good.len() as u64 };
+        let cfg = engine_asset_config_with_proxy(Some(&proxy));
+        assert_eq!(cfg.http.proxy.as_deref(), Some(proxy.as_str()), "the engine asset config carries the settings proxy");
+        assert_eq!((cfg.retries_per_endpoint, cfg.http.connect_timeout, cfg.http.read_timeout), (1, Duration::from_secs(10), crate::mirrors::SOURCE_READ_TIMEOUT), "and keeps the budget every engine install uses");
+        RuntimeDownloader::with_config(dir.path(), cfg).unwrap().download(&req, &NoProgress).unwrap();
+        assert_eq!(std::fs::read(&req.dest).unwrap(), good);
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty() && seen.iter().all(|(l, _)| l.contains(&origin)), "every request went through the proxy, for the address it was asked for: {seen:?}");
+    }
+
+    /// An error from that proxy is the download's error: the origin is a real server here that would serve the bytes
+    /// to anyone asking it directly, and it is never asked.
+    #[test]
+    fn a_proxy_error_is_the_downloads_error_and_never_a_direct_fall_back() {
+        let good = vec![6u8; 20_000];
+        let (direct, _, direct_seen) = serve_recording(good.clone(), None);
+        let (proxy, proxy_seen) = serve_proxy(502, Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let req = DownloadRequest { urls: vec![direct], dest: dir.path().join("a.bin"), expected_sha256: sha(&good), expected_size: good.len() as u64 };
+        let e = RuntimeDownloader::with_config(dir.path(), engine_asset_config_with_proxy(Some(&proxy))).unwrap().download(&req, &NoProgress).unwrap_err();
+        assert!(!req.dest.exists(), "nothing is written when the proxy refuses: {e}");
+        assert!(!proxy_seen.lock().unwrap().is_empty(), "the proxy was asked");
+        assert!(direct_seen.lock().unwrap().is_empty(), "and the origin was never asked directly: {:?}", direct_seen.lock().unwrap());
     }
 
     // ---- credentials ----

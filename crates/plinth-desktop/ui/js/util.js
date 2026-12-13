@@ -1,11 +1,13 @@
 import { TABS, TITLES, parse } from './routes.js';
-import { cancelClose, closeDlg, clearDialogMotion, rememberDialogFocus, redrawKeepFocus, reduceMotion, ms, px, num, curve } from './motion.js';
+import { cancelClose, closeDlg, clearDialogMotion, rememberDialogFocus, redrawKeepFocus, reduceMotion, ms, px, curve, frames, travel } from './motion.js';
 export { closeDlg, redrawKeepFocus };
 import { t, th, ta, lz, raw, msgText, msgParts, parseCoded, isEn, fmtNum as groupNum, fmtTime as fmtClock } from './i18n.js';
 // Small DOM helpers and formatters shared by every screen.
 export const $ = (s, r = document) => r.querySelector(s);
 export const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+/** The unified API address only while the gateway is listening: a leftover address from a failed bind can point at another program. */
+export const gatewayBase = (g) => (g?.listening && typeof g?.base_url === 'string' ? g.base_url : '');
 
 export const ico = (n, sm) => `<svg class="icon${sm ? ' sm' : ''}" aria-hidden="true" focusable="false"><use href="vendor/sprite.svg#i-${n}"/></svg>`;
 
@@ -89,13 +91,15 @@ export function toast(msg, icon = 'success') {
 
 /* A toast falls in from above and lets gravity take it away: slow as it lands, faster as it drops away. */
 function dropIn(el) {
+  if (!el.animate) return;
   if (reduceMotion()) return el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: ms('--motion-short') });
-  return el.animate([
-    { opacity: 0, transform: `translateY(${-px('--motion-shift-lg')}px) scale(${num('--motion-scale-in')})` },
-    { opacity: 1, transform: 'none' },
-  ], { duration: ms('--motion-short'), easing: curve('--motion-ease-enter') });
+  const lift = px('--motion-shift-lg');
+  const path = travel(0, lift, { dock: true, bendX: px('--motion-shift-xs') });
+  return el.animate(frames(path, 0, -lift).map(k => ({ ...k, opacity: Math.min(1, k.offset * 2) })),
+    { duration: ms('--motion-medium') });
 }
 function dropOut(el) {
+  if (!el.animate) return Promise.resolve();
   const done = el.animate(reduceMotion()
     ? [{ opacity: 1 }, { opacity: 0 }]
     : [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: `translateY(${px('--motion-shift-xl')}px)` }],
@@ -255,7 +259,7 @@ export const gbOf = (n) => (n / 1e9).toFixed(2);
  * The confirm step for a big action. `c` is the plan's `confirm` block: exact bytes to download and to write, the target
  * disk and how much is free on it. Resolves true only on the explicit button; Esc, the backdrop and Cancel resolve false.
  */
-export function confirmBig(c, { title = lz('common.this_is_a_big_action'), intro = '', ok = lz('common.confirm_and_start') } = {}) {
+export function confirmBig(c, { diskRows, title = lz('common.this_is_a_big_action'), intro = '', ok = lz('common.confirm_and_start') } = {}) {
   const dlg = $('#dlg-big');
   const after = c.free_bytes != null ? c.free_bytes - (c.download_bytes || 0) - (c.write_bytes || 0) : null;
   $('#db-t').textContent = title;
@@ -264,8 +268,11 @@ export function confirmBig(c, { title = lz('common.this_is_a_big_action'), intro
   if (c.download_bytes > 0) rows.push([t('common.to_download'), bytesExact(c.download_bytes)]);
   if (c.write_bytes > 0) rows.push([t('common.to_write_converted_files'), bytesExact(c.write_bytes)]);
   rows.push([t('common.location'), t('common.drive', { target_disk: driveLetter(c.target_disk), target_path: c.target_path })]);
-  rows.push([t('common.free_space_on_drive', { target_disk: driveLetter(c.target_disk) }), c.free_bytes != null ? bytesExact(c.free_bytes) : t('common.cant_read')]);
-  if (after != null) rows.push([t('common.free_after_finishing_approx'), after > 0 ? bytesExact(after) : t('common.not_enough_to_finish')]);
+  if (diskRows) rows.push(...diskRows);
+  else {
+    rows.push([t('common.free_space_on_drive', { target_disk: driveLetter(c.target_disk) }), c.free_bytes != null ? bytesExact(c.free_bytes) : t('common.cant_read')]);
+    if (after != null) rows.push([t('common.free_after_finishing_approx'), after > 0 ? bytesExact(after) : t('common.not_enough_to_finish')]);
+  }
   if (c.hard_limit) rows.push([t('common.safety_limit'), t('common.stops_automatically_if_exceeded', { hard_limit: bytesExact(c.hard_limit) })]);
   $('#db-kv').innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
   $('#db-reasons').innerHTML = (c.reasons || []).map((r) => `<li>${ico('warning', true)}<span>${esc(msgText(r))}</span></li>`).join('');

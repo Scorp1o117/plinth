@@ -678,17 +678,18 @@ fn a_partial_that_could_not_be_deleted_keeps_its_bytes_and_its_record() {
 }
 
 #[test]
-fn the_native_pack_carries_the_pinned_models_trained_length() {
-    // Issue #72: a `.basalt` pack has no GGUF header, so its facts state the pinned model's trained length (the
-    // `qwen4exp.context_length` of SC117's GGUF files) explicitly; the parameters screen reads `ctx_train` from these
-    // facts and must not fall back to the unknown-length ceiling for the pack.
+fn the_native_pack_states_its_own_length_and_never_an_assumed_one() {
+    // Issue #279: a `.basalt` pack states the context it was built for in its own `meta` section, and Plinth reads that
+    // instead of assuming a number. A pack whose header cannot be read keeps the pinned model's shape and says nothing
+    // about the context, so the parameters screen shows an unknown length rather than a ceiling that looks like the
+    // model's own.
     let t = tempfile::tempdir().unwrap();
     let p = t.path().join(FILE);
     std::fs::write(&p, b"pack").unwrap();
     let m = model_files(&p).unwrap();
-    assert_eq!(m.facts.context_length, Some(crate::qwen4::PINNED_CONTEXT_LENGTH));
-    assert_eq!(m.facts.context_length, Some(262144), "the pinned GGUF header's trained length");
+    assert_eq!(m.facts.context_length, None, "a pack that states nothing states no length");
     assert_eq!(m.facts.architecture.as_deref(), Some("qwen4exp"));
+    assert_eq!(m.facts.block_count, Some(crate::qwen4::PINNED_BLOCK_COUNT));
 }
 
 #[test]

@@ -1,0 +1,64 @@
+Commands and results of this pass, in the order they were run. Serial; throw-away PLINTH_DATA_DIR / PLINTH_LOCK_DIR
+for every Rust run; no engine, no package, no GPU, no network service, no user setting, no real library, no credential.
+
+Windows, worktree `combo-motion-289-345` (HEAD 2863ea3, branch local/proof-289-space), Node 24.16.0, cargo 1.100.1.
+
+build, demo desktop (the red build, before any change)
+  cargo build --locked -p plinth-desktop --features "custom-protocol mock-backend" -j 8
+  finished in 50.71 s; target/debug/plinth-desktop.exe SHA-256 871768f6a4c7aa2815ec4511bde94ac4642a437f05d5f36576a9d52a4f6b0b39
+  (the exe of the recorded runs is kept outside the tree while the work runs: plinth-desktop-red.exe)
+
+demo rule, before the fix (red)
+  cargo test --locked -p plinth-desktop --lib --features mock-backend -- mock::tests
+  3 passed; 1 failed: `a_folder_on_a_disk_that_is_not_there_is_unknown_never_a_hundred_gb`
+  assertion `left == right` failed: a disk that is not there has no free space to report: H:\Plinth  (left Some(100.0))
+
+real WebView2 window, demo backend, red build (proof-289-space.mjs, 3 throw-away profiles)
+  13 passed, 4 failed:
+    the plan for a folder on a disk that is not there reports the free space as unknown  -- free_gb 100, stat "H 盘剩余 100 GB"
+    the page's own copy of the settings names the folder the backend saved  -- page copy I:\Plinth, backend E:\Plinth
+    ...and the page copy still carries the storage-card roots  -- roots []
+    the storage card marks the disk the backend holds  -- marked on I:, line names I:\Plinth while the backend holds E:\Plinth
+
+build, first fix (mock rule + handler), no settings-answer change yet
+  finished in 13.68 s; SHA-256 3320add624cdce0c02441b9fa847b699fe2c6f5148edcbf91ef91b1e1cc1b758
+  (kept outside the tree as plinth-desktop-ui-fix.exe)
+
+real WebView2 window, that build (the proof's A case passes, one check fails)
+  16 passed, 1 failed: the page copy still carries the storage-card roots  -- roots []   (the demo answered a save with
+  less than a read; the storage card and the cross-library checks would lose the roots after any save)
+
+node handler tests, before the handler change (red)
+  node --test tools/test-library-location.mjs
+  9 passed, 1 failed: "choosing another folder saves it and makes the saved answer the page's copy of the settings"
+  AssertionError: the page's copy names the folder the backend saved: actual 'I:\Plinth', expected 'E:\Plinth'
+
+nodes / rust after the whole fix (green)
+  node --test tools/test-library-location.mjs                         10 passed, 0 failed
+  node --test --test-concurrency=1 tools/test-*.mjs                   502 passed, 0 failed, 6 suites (500 before this pass)
+  cargo test --locked -p plinth-desktop --lib --features mock-backend -- mock::tests cmds::tests
+                                                                      5 passed, 0 failed (mock + cmds::tests)
+  cargo test --locked -p plinth-desktop --lib -- real::hw::tests real::prepare::space::tests --test-threads=1
+                                                                      16 passed, 0 failed (the real backend's rule on
+                                                                      temporary folders: the folder's own reading, the
+                                                                      Windows fallback, unknown is not zero)
+  cargo test --locked -p plinth-runtime --lib -- library:: --test-threads=1
+                                                                      71 passed, 0 failed (146 s; the library's own tests)
+
+build, final (same sources as the green build, rebuilt once after the test files were settled)
+  finished in 20.29 s; SHA-256 b787f048e03e08193f9beb7965d38fd6fa257104384caa83263f147c0acf1893
+  (kept outside the tree as plinth-desktop-final.exe)
+
+real WebView2 window, final build (proof-289-space.mjs, 3 throw-away profiles)
+  17 passed, 0 failed; screenshots under final/;  the red screenshots are the same proof on the red build.
+
+WSL, `Plinth-Linux` (Ubuntu 24.04, 20 cores, webkit2gtk-4.1 and gtk+-3.0 present), source read from the same worktree,
+CARGO_TARGET_DIR /root/proof289-target (outside every repository), serial:
+  cargo test --locked -p plinth-runtime --lib -- library:: --test-threads=1            75 passed, 0 failed (102 s)
+  cargo test --locked -j 20 -p plinth-desktop --lib --features mock-backend -- mock::tests cmds::tests --test-threads=1
+                                                                                       5 passed, 0 failed
+  cargo test --locked -j 20 -p plinth-desktop --lib -- real::hw::tests real::prepare::space::tests --test-threads=1
+                                                                                       16 passed, 0 failed (incl. the
+                                                                                       /dev/shm folder case)
+  (the first Linux run of the desktop crate compiled in 1 m 05 s and wrote a linux-schema.json under gen/schemas,
+  which was removed again: it is a build artifact, not part of this pass.)

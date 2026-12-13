@@ -60,7 +60,7 @@ const en = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
 i18n.setCatalogs({ 'zh-CN': zh, en });
 i18n.setLanguage('zh-CN');
 const { t, msgText } = i18n;
-const { esc } = await import(file('util.js'));
+const { esc, gatewayBase } = await import(file('util.js'));
 const store = await import(file('store.js'));
 const { S } = store;
 const screen = await import(file(path.join('screens', 'instances.js')));
@@ -304,6 +304,33 @@ test('routing on: the current presentation, every alias on the unified address',
   assert.ok(out.includes(t('instances.routing_on')), 'and says each alias answers on /v1 under its own name');
   assert.ok(out.includes(t('instances.api_note')), 'with the one-gateway sentence');
   assert.ok(!out.includes(t('instances.routing_off')) && !out.includes(esc(t('instances.api_note_off'))), 'the off sentences are gone');
+});
+
+test('gatewayBase is the one rule: an address only while the gateway listens', () => {
+  const live = { listening: true, base_url: 'http://127.0.0.1:17972/v1' };
+  assert.equal(gatewayBase(live), live.base_url, 'a listening gateway publishes its own address');
+  assert.equal(gatewayBase({ ...live, listening: false }), '', 'a closed gateway has none, even with a leftover base_url');
+  assert.equal(gatewayBase({ listening: true, base_url: '' }), '', 'no empty address is an address');
+  assert.equal(gatewayBase(null), '', 'no answer yet is not an address');
+});
+
+test('a gateway that is not listening is said in words and never copied as an API address', () => {
+  // While the gateway is still starting, or after a failed bind (the port may belong to another program), the page
+  // must not draw or copy an address. Only a listening gateway's own `base_url` is an address.
+  const notListening = [
+    { listening: false, address: '', base_url: '', error: null },
+    { listening: false, address: '127.0.0.1:17971', base_url: 'http://127.0.0.1:17971/v1', error: { code: 'gateway_port_taken', params: { port: 17971 } } },
+  ];
+  for (const gateway of notListening) {
+    setup();
+    S.gateway = gateway;
+    const out = html();
+    assert.ok(out.includes(esc(t('instances.api_no_gateway'))), 'the card says the gateway is not listening yet');
+    assert.ok(!out.includes(':17971'), "no foreign port is drawn as this app's API");
+    assert.ok(!out.includes('http:///v1'), 'an empty address is not turned into http:///v1');
+    assert.ok(!/data-action="copy"[^>]*data-copy="http:\/\//.test(out), 'no copy button carries an API address');
+    if (gateway.error) assert.ok(out.includes(esc(msgText(gateway.error))), 'a failed bind is worded, with its port');
+  }
 });
 
 test('the backend answer carries the switch as {enabled, source}, and the state reads it that way', async () => {

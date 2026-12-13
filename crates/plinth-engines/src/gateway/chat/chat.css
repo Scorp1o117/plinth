@@ -1,0 +1,77 @@
+* { box-sizing: border-box }
+html, body { height: 100% }
+body { margin: 0; overflow: hidden; background: #eeefef; color: #161718; font: 16px/1.55 system-ui, sans-serif }
+/* The shell follows the visible viewport, not the screen: on a phone in landscape the browser chrome leaves
+   less room than 100vh, and a keyboard leaves less again. chat.js keeps --app-height on visualViewport.height. */
+main { display: flex; flex-direction: column; margin: 0 auto; max-width: 860px; height: 100vh; height: 100svh; height: var(--app-height, 100svh); padding: 20px 20px max(20px, env(safe-area-inset-bottom)); overflow: hidden }
+header, form, #composer { display: flex; gap: 12px; align-items: center }
+header { margin: 0 4px 18px; flex: none }
+header div { min-width: 0 }
+header svg, button { flex: none }
+#model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+#model, #usage, small { color: #66696b; font-size: 14px }
+#reset { margin-left: auto; background: white }
+section, footer { background: white; padding: 20px; border-radius: 24px }
+section { flex: 1 1 0; min-height: 0; overflow: auto; overscroll-behavior: contain }
+article { margin: 0 0 22px; width: fit-content; max-width: 92%; white-space: pre-wrap; overflow-wrap: anywhere }
+.user { margin-left: auto; padding: 12px 16px; background: #edeeee; border-radius: 20px 20px 4px 20px }
+small { display: block; margin-bottom: 4px }
+/* The composer is never inside the scrollable part: a short viewport may scroll the notice and summary, but
+   the input and Send stay inside the shell at their 46px touch size. */
+footer { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; margin-top: 12px; max-height: 65%; overflow: hidden }
+#brief { min-height: 0; overflow-y: auto; overscroll-behavior: contain }
+#composer { flex: none }
+#notice { color: #88451c; overflow-wrap: anywhere }
+button, input, textarea { font: inherit; color: inherit; background: #edeeee; border: 0; border-radius: 16px; padding: 10px 14px; min-height: 46px }
+button { font-size: 14px; font-weight: 600; cursor: pointer }
+.primary { background: #1c1d1e; color: white }
+button:disabled { opacity: .5; cursor: default }
+textarea, input { resize: none; flex: 1; min-width: 0; width: 100% }
+#composer, form, #compact, #retry { margin-top: 10px }
+@media(max-height: 480px) {
+  main { padding: 8px 10px max(8px, env(safe-area-inset-bottom)) }
+  header { margin: 0 2px 8px }
+  header svg { width: 32px; height: 32px }
+  section, footer { padding: 10px; border-radius: 16px }
+  footer { margin-top: 8px; max-height: 62% }
+  #composer, form, #compact, #retry { margin-top: 8px }
+  #draft { height: 46px }
+  article { margin-bottom: 12px }
+}
+@media(max-height: 260px) {
+  main { padding: 4px 8px max(4px, env(safe-area-inset-bottom)) }
+  header { margin: 0 2px 4px }
+  section, footer { padding: 8px; border-radius: 14px }
+  footer { margin-top: 4px; max-height: none }
+  #composer, form, #compact, #retry { margin-top: 4px }
+}
+/* A landscape IME can leave less than the header plus one 46px composer. The header (New chat and the model
+   name) steps out of the way while the keyboard covers the screen, so the input and Send keep their full size;
+   it comes back when the keyboard closes. */
+@media(max-height: 150px) {
+  main { padding: 2px 6px 2px }
+  header { display: none }
+  section, footer { padding: 4px 6px; border-radius: 10px }
+  footer { margin-top: 2px; max-height: none }
+  #composer, form, #compact, #retry { margin-top: 4px }
+  #draft { height: 46px }
+}
+[hidden] { display: none }
+@media(max-width: 600px) {
+  main { padding: 14px 10px max(10px, env(safe-area-inset-bottom)) }
+  header { margin-bottom: 12px }
+  footer, section { padding: 14px; border-radius: 20px }
+}
+
+/* Keep the LAN page standalone. History can be rebuilt on any reply, so only
+   deliberate input receives motion, never a log entry or a token. */
+@media (prefers-reduced-motion: no-preference) {
+  :root {
+    --motion-press: 90ms cubic-bezier(.2, 0, 0, 1);
+    --motion-hover: 160ms cubic-bezier(.2, 0, 0, 1);
+    --motion-release: 200ms cubic-bezier(.25, 1.15, .45, 1);
+  }
+  button { transition: opacity var(--motion-hover), transform var(--motion-release) }
+  button:hover:not(:disabled) { opacity: .88 }
+  button:active:not(:disabled) { transform: scale(.97); transition: transform var(--motion-press) }
+}

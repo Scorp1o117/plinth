@@ -199,6 +199,13 @@ pub fn status(a: StatusArgs) -> Res<u8> {
         if body["remote"]["enabled"].as_bool().unwrap_or(false) {
             println!("  remote access is ON");
         }
+        if let Some(line) = crate::remote::exemption_status_line(
+            body["remote"]["enabled"].as_bool().unwrap_or(false),
+            body["lan"]["require_key"].as_bool().unwrap_or(false),
+            body["remote"]["loopback_exempt"].as_bool().unwrap_or(false),
+        ) {
+            println!("  {line}");
+        }
         Ok(exit::OK)
     })
 }

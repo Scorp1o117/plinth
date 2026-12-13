@@ -1,18 +1,23 @@
 // The welcome dialog keeps the original network consent and migration notice.
 // After a choice, a non-modal guide shares the existing screens and their controls.
 import { $, esc, ico, toast, go } from './util.js';
-import { S } from './store.js';
+import { S, notify } from './store.js';
 import { api } from './api.js';
 import { parse } from './routes.js';
 import { autoOpen, nextStep, pageStep, replied, resumeStep, steps, topicStep, transferStep } from './tutorial.js';
 import { t } from './i18n.js';
 import { NET, diagnose, shortLine, suggestion, firstRunPending, remember, patchOf, markApplied } from './netdiag.js';
+import { advance, capture, interrupt, iconOf, nextTask, railHtml, reset } from './guidemotion.js';
 
 const dlg = () => $('#onb');
 const dock = () => $('#guide');
 let active = null;
 let previousReply, returnFocus, highlighted;
 let replay = false;
+// A guide that was opened to look again (a help topic, or a profile whose first run is over) claims nothing and
+// shows no progress. The flag stays as the session was opened: reaching `done` stops saving, it does not turn a
+// real first run into a replay.
+let readOnlySession = false;
 const history = [];
 // Async list loads and live events can replace the target after the router has painted.
 const watch = new MutationObserver(() => {
@@ -87,8 +92,8 @@ export const actions = {
 
 const route = () => ({ ...parse(location.hash), panel: $('[data-view]:not([hidden])')?.dataset.view });
 const label = (key) => esc(t('guide.' + key));
-const button = (step, key, style = 'outline') =>
-  `<button class="btn btn-${style} sm" data-action="onb-next" data-step="${step}">${label(key)}</button>`;
+const button = (step, key, style = 'outline', primary = false) =>
+  `<button class="btn btn-${style} sm" data-action="onb-next" data-step="${step}"${primary ? ' data-guide-primary' : ''}>${label(key)}</button>`;
 
 let pending = Promise.resolve();
 function save(patch) {
@@ -97,14 +102,20 @@ function save(patch) {
   pending = pending.then(async () => {
     const seen = patch.done && S.settings.migration && !S.settings.migration.seen;
     S.settings = await api.setSettings({ onboarding: patch, ...(seen ? { migration: { seen: true } } : {}) });
+    // The guide moved under whatever page is on screen, and this save is the only thing that announces it: no other
+    // store event follows. main.js hands 'guide' to the Help page's resume button alone and redraws nothing else.
+    notify('guide');
   }).catch((e) => toast(e.message, 'error'));
 }
 
 function begin(readOnly) {
   replay = readOnly;
+  readOnlySession = readOnly;
   history.length = 0;
   previousReply = S.chat.messages.at(-1);
   returnFocus = document.activeElement;
+  // A new guide starts from nothing: the rail only ever shows what this session does.
+  reset();
 }
 
 export function startFresh() {
@@ -120,6 +131,7 @@ export function open(step = 0, readOnly = false) {
 }
 
 function welcome() {
+  interrupt(dock());
   clearTarget();
   dock().hidden = true;
   active = { id: 'welcome' };
@@ -158,6 +170,7 @@ function dismiss() {
   if (active.id !== 'done') save({ skipped: true, guide: active.id });
   active = null;
   clearTarget();
+  reset();
   if (dlg().open) dlg().close();
   dock().hidden = true;
   const target = returnFocus?.isConnected && returnFocus.getClientRects().length && returnFocus !== document.body
@@ -172,32 +185,53 @@ function show(id, path = steps[id]?.[0] || location.hash.slice(2), push = true) 
   clearTarget();
   active = { id, path };
   if (id !== 'done') {
-    const stage = { find: 2, import: 2, library: 2, prepare: 3, progress: 4, failed: 4, chat: 5 }[id] || 1;
+    const stage = { find: 2, import: 2, library: 2, prepare: 3, progress: 4, failed: 4, recovery: 4, chat: 5 }[id] || 1;
     save({ guide: id, skipped: false, step: Math.max(stage, S.settings.onboarding?.step || 0) });
   }
   if (path && location.hash !== '#/' + path) go(path);
+  const dockEl = dock();
+  capture(dockEl);
   paint();
+  advance(dockEl, id, { replay: readOnlySession });
   $('#guide-title').focus({ preventScroll: true });
   if (location.hash === '#/' + path) locate();
 }
 
-function paint(missing = false) {
+function paint(missing = false, patch = false) {
   const { id } = active;
   const next = sequence[id];
   const done = id === 'done';
+  const upcoming = nextTask(id);
   dock().hidden = false;
-  dock().innerHTML = `<div class="guide-text" aria-live="polite">
-    <h2 class="t-card" tabindex="-1" id="guide-title">${label(id + '.title')}</h2>
-    <p class="t-meta">${label(missing ? 'missing' : id + '.body')}</p></div>
+  const html = `<div class="guide-track">
+      ${railHtml(readOnlySession)}
+      ${done ? button('help', 'more', 'primary', true) : ''}
+    </div>
+    <div class="guide-tasks">
+      <div class="guide-row is-current" data-task="${id}">
+        <span class="guide-row-ico">${ico(iconOf(id), true)}</span>
+        <div class="guide-text" aria-live="polite">
+          <h2 class="t-card" tabindex="-1" id="guide-title">${label(id + '.title')}</h2>
+          <p class="t-meta">${label(missing ? 'missing' : id + '.body')}</p>
+        </div>
+      </div>
+    </div>
+    ${upcoming ? `<div class="guide-row is-next" data-task="${upcoming}" aria-hidden="true"><span class="guide-row-ico">${ico('chevron-right', true)}</span><p class="t-meta">${label(upcoming + '.title')}</p></div>` : ''}
     <div class="guide-actions">
       ${history.length && !done ? `<button class="btn btn-ghost sm" data-action="guide-back">${t('onb.back')}</button>` : ''}
-      ${done ? button('help', 'more') : missing ? button('find', 'start.find') :
+      ${done ? '' : missing ? button('find', 'start.find') :
         `<button class="btn btn-outline sm" data-action="guide-focus">${label('locate')}</button>`}
-      ${!missing && next ? button(next, 'next', 'primary') : ''}
+      ${!missing && next ? button(next, 'next', 'primary', true) : ''}
       ${id === 'find' ? button('import', 'start.import') : ''}
       ${['logs', 'failed', 'downloads', 'libraryError'].includes(id) ? button('settings', 'diagnose') : ''}
       <button class="btn btn-ghost sm" data-action="onb-skip">${done ? t('common.close') : label('skip')}</button>
     </div>`;
+  if (!patch) { dock().innerHTML = html; return; }
+  // Async target discovery must preserve title focus and the incoming row's timeline.
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  dock().querySelector('.guide-text p').textContent = template.content.querySelector('.guide-text p').textContent;
+  dock().querySelector('.guide-actions').replaceWith(template.content.querySelector('.guide-actions'));
 }
 
 function locate(focus = false) {
@@ -209,7 +243,7 @@ function locate(focus = false) {
   highlighted = [...panel.querySelectorAll(selector)].find((el) => el.getClientRects().length);
   const missing = !highlighted;
   const wasMissing = !dock().querySelector('[data-action="guide-focus"]');
-  if (missing !== wasMissing) paint(missing);
+  if (missing !== wasMissing) paint(missing, true);
   if (missing) return;
   highlighted.classList.add('guide-target');
   if (focus) {
@@ -219,13 +253,16 @@ function locate(focus = false) {
     }
     highlighted.focus({ preventScroll: true });
   }
-  highlighted.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+  // Automatic hints must not scroll the page heading out of view. Explicit Locate still reveals the target.
+  if (focus) highlighted.scrollIntoView({ block: 'nearest', behavior: 'instant' });
 }
 
 export function routed() {
   if (!active || ['welcome', 'done'].includes(active.id)) return;
   if (location.hash === '#/' + active.path) return locate();
   const r = route();
+  // Follow the recovery action without routing the user back to the failed run.
+  if (active.id === 'recovery') return dismiss();
   if (r.panel === 'help') return dismiss();
   if (r.panel === 'workspace') return show('studio', 'workspace');
   if (r.panel === 'chat' && S.instance?.state !== 'running') return dismiss();
@@ -264,8 +301,9 @@ export function update(what) {
   // Keep a guide on the selected transfer while a different model serves chat.
   const transfer = transferStep(S.run);
   const next = active.id === 'progress' && transfer ? transfer : nextStep(S);
+  if (active.id === 'recovery' && transfer === 'progress') return show('progress');
   if (['studio', 'prepare', 'progress', 'waiting', 'failed', 'indexing', 'chat'].includes(active.id)
-      && next !== active.id && (['progress', 'failed', 'waiting', 'chat', 'logs'].includes(next)
+      && next !== active.id && (['progress', 'failed', 'recovery', 'waiting', 'chat', 'logs'].includes(next)
         || ['indexing', 'waiting', 'chat'].includes(active.id) || (next === 'library' && active.id === 'progress'))) {
     show(next);
   } else if (!highlighted?.isConnected) requestAnimationFrame(() => locate());
@@ -273,7 +311,7 @@ export function update(what) {
 
 export function relang() {
   if (active?.id === 'welcome') render();
-  else if (active) { paint(); locate(); }
+  else if (active) { interrupt(dock()); paint(); locate(); }
 }
 
 export function onKey(e) {

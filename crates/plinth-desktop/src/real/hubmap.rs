@@ -221,11 +221,13 @@ fn task_label(pipeline: Option<&str>, multimodal: bool) -> &'static str {
 /// this PC's disk, so `files_local` is false and the state words the two remaining answers apart — the
 /// repository ships a projector the download will bring (`vision_projector_available`) or the repository has
 /// none (`vision_without_projector`). The prepare page refines the same state once its plan knows
-/// which of these files are here. A native pack file answers from its extension and never warns about a
-/// projector.
+/// which of these files are here.
+///
+/// A native pack file on a card is not read here, so its tower is [`PackVision::Unknown`]: a card never says a
+/// pack can see because of its extension (issue #282). The library's own card reads the pack's own files.
 fn multimodal_json(pipeline: Option<&str>, repository_has_projector: bool, files_local: bool, native_pack: bool) -> Value {
     if native_pack {
-        let state = plinth_engines::vision::MultimodalState { understands_images: true, turned_off: false, projector_present: false, projector_fetchable: false, kind: plinth_engines::vision::VisionKind::NativePack, projector: None };
+        let state = plinth_engines::vision::MultimodalState { understands_images: false, turned_off: false, projector_present: false, projector_fetchable: false, kind: plinth_engines::vision::VisionKind::NativePack, projector: None, pack_vision: Some(plinth_engines::vision::PackVision::Unknown) };
         return serde_json::to_value(&state).unwrap_or(Value::Null);
     }
     serde_json::to_value(&plinth_engines::vision::multimodal_state_declared(pipeline, repository_has_projector, files_local)).unwrap_or(Value::Null)
@@ -416,7 +418,7 @@ pub fn card_from_entry(app: &Arc<App>, root: &std::path::Path, e: &CatalogEntry,
         "downloads": e.downloads, "likes": e.likes, "verified": false,
         "engines": fields["engines"].clone(), "engine_default": fields["engine_default"].clone(), "engine_order": fields["engine_order"].clone(),
         "files": files, "recommended": best, "verdict": verdict_v, "moe": moe, "offline": true,
-        "source": "huggingface", "source_label": "Hugging Face",
+        "source": "huggingface", "source_label": "Hugging Face", "source_explicit": false,
     })
 }
 
@@ -650,7 +652,8 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
 
 pub async fn probe_json(app: &Arc<App>, repo: &str, revision: Option<&str>, source: Option<&str>) -> Result<Value, String> {
     if repo.starts_with("local/") {
-        return super::library::local_probe(app, repo).await;
+        // The revision the caller named is the one that answers; a pinned commit that is not here is never answered from `main`.
+        return super::library::library_probe(app, repo, revision, None).await;
     }
     let source = source.and_then(RepoSource::parse);
     let (rep, ms) = probe_cached_source(app, repo, revision.unwrap_or("main"), source).await?;
@@ -668,7 +671,20 @@ pub async fn probe_json(app: &Arc<App>, repo: &str, revision: Option<&str>, sour
         "repo": rep.repo, "revision": rep.revision, "source": rep.source.as_str(), "endpoint": rep.endpoint, "took_ms": ms,
         "files": files, "arch": arch,
         "layers": m.map(|m| m.layers).unwrap_or(0), "kv_heads": m.and_then(|m| m.kv_heads).unwrap_or(0), "head_dim": m.and_then(|m| m.head_dim).unwrap_or(0),
+        // What the Hub could read, and from what: a GGUF header, a `config.json` (`text_config.max_position_embeddings`
+        // included), or nothing — a repository of native packs has no header to read, so its length stays unknown
+        // instead of being answered with a number (issue #279).
         "ctx_train": m.and_then(|m| m.context_length).unwrap_or(0),
+        "ctx_source": match rep.kind {
+            RepoKind::Gguf => "gguf_header",
+            RepoKind::Safetensors => "hub_config",
+            _ => "unknown",
+        },
+        "ctx_rope_scaling": m.and_then(|m| {
+            let r = &m.rope;
+            let active = r.scaling_type.as_deref().is_some_and(|t| t != "none") || r.scaling_factor.is_some_and(|f| f > 1.0);
+            active.then(|| json!({ "kind": r.scaling_type, "factor": r.scaling_factor, "original_context": r.original_context }))
+        }),
         "experts": m.and_then(|m| match (m.experts, m.experts_used) { (Some(a), Some(b)) if a > 1 => Some(json!([a, b])), _ => None }),
         "chat_template": m.and_then(|m| m.has_chat_template).unwrap_or(false),
         "header_bytes_read": rep.usage.bytes_read, "weights_downloaded_bytes": 0,
@@ -822,9 +838,11 @@ mod tests {
         let none = multimodal_json(Some("image-text-to-text"), false, false, false);
         assert_eq!(none["projector_fetchable"], json!(false), "{none}");
         assert_eq!(multimodal_state_declared(Some("image-text-to-text"), false, false).label(), "vision_without_projector");
-        // a native pack answers from its extension and never mentions a projector
+        // a native pack on a card is not read here, so it says nothing about pictures rather than claiming them
         let pack = multimodal_json(None, false, false, true);
         assert_eq!(pack["kind"], json!("native_pack"), "{pack}");
         assert_eq!(pack["projector_fetchable"], json!(false), "{pack}");
+        assert_eq!(pack["pack_vision"], json!("unknown"), "{pack}");
+        assert_eq!(pack["understands_images"], json!(false), "{pack}");
     }
 }

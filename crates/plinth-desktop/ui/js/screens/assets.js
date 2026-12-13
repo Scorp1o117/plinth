@@ -1,14 +1,16 @@
 // Downloaded models: what is on disk, where, whether its fingerprint is checked, and how much space is left.
 import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock, redrawKeepFocus, later, confirmDialog, ENGINE_NAME } from '../util.js';
-import { S, setCurrent, card, instanceBusy, isRunningSelection, serverLibraryRow } from '../store.js';
+import { openLastGood, targetEngineFor } from '../lastgood.js';
+import { S, setCurrent, card, instanceBusy, isRunningSelection, serverLibraryRow, currentSaveMessage, realFileName } from '../store.js';
 import { api } from '../api.js';
-import { pick, searchFromLibrary } from './models.js';
+import { searchFromLibrary } from './models.js';
 import { hfNotices } from './workspace.js';
-import { ensureModels, rowOf, visionBadge, multimodalBadge, modelSettingsBlock, defaultProfileFor } from '../hub.js';
+import { ensureModels, rowOf, visionBadge, multimodalBadge, modelSettingsBlock, defaultProfileFor, ask, idOf } from '../hub.js';
 import { libraryFamilyIcon } from '../modelfamily.js';
 import { libraryIdentity, quantOf } from '../modelidentity.js';
 import { t, th, ta, raw } from '../i18n.js';
 import { runActive } from '../downloadbadge.js';
+import { launchNotice } from '../launchcheck.js';
 
 const el = () => $('[data-view=assets]');
 
@@ -89,8 +91,7 @@ function selectedRow() {
  *  tag (issue #84). A folder named only after its quantization is not a model name. The row selects the object on the
  *  left and carries the one primary action at its end; the right-hand panel holds the full context. */
 function targetEngine(l, file) {
-  const current = S.current?.repo === l.repo && S.current.file === file ? S.current.engine : null;
-  return l.engine || current || (S.current?.repo === l.repo ? S.current.engine : null) || 'llama_cpp';
+  return targetEngineFor(l, file, S.current);
 }
 
 function useButton(l, primary = false) {
@@ -204,6 +205,7 @@ function detailHtml(l) {
       ${useButton(l, true)}
       <button class="btn btn-outline" data-action="asset-params" data-id="${esc(l.id)}">${ico('tuning', true)}${t('assets.launch_params')}</button>
     </div>
+    ${mainEntries(l).length ? `<div class="detail-actions"><button class="btn btn-outline" data-action="asset-last-good" data-id="${esc(l.id)}">${ico('reset', true)}${t('lastGood.title')}</button></div>` : ''}
     <details class="fold" open><summary>${t('assets.detail_files')}</summary><div class="fold-body"><ul class="items file-roles">${fileLines(l)}</ul></div></details>
   </aside>`;
 }
@@ -353,7 +355,7 @@ function fileDlgHtml() {
     <p class="t-meta">${t('assets.every_file_with_its_role')}</p>
     <div class="file-list" role="radiogroup" aria-label="${ta('assets.model_files')}">${main.length ? main.map(row).join('') : `<p class="t-meta">${t('assets.no_model_file_here')}</p>`}</div>
     ${extra.length ? `<h3 class="t-card">${t('assets.attached_files')}</h3><ul class="items file-roles">${extra.map((f) => `<li>${ico(roleIcon(f), true)}<span class="grow"><span class="t-item mono">${esc(f.name)}</span><span class="t-meta">${esc(roleLabel(f))}${quantOf(f.name) ? ` · ${esc(quantOf(f.name))}` : ''} · ${fmtGb(f.size_gb)}</span></span><span class="badge mist plain">${esc(roleLabel(f))}</span></li>`).join('')}</ul>` : ''}
-    ${FP.error ? errorBlock({ what: t('assets.the_switch_failed'), why: FP.error, next: [] }) : ''}
+    ${FP.error?.code ? launchNotice(FP.error, { button: false }) : FP.error ? errorBlock({ what: t('assets.the_switch_failed'), why: FP.error, next: [] }) : ''}
     <div class="foot"><button class="btn btn-ghost" data-action="fp-close" ${FP.busy ? 'disabled' : ''}>${t('common.cancel')}</button><button class="btn btn-primary" data-action="fp-go" ${FP.busy || !FP.file ? 'aria-disabled="true"' : ''}>${ico(FP.switching ? 'refresh' : 'start', true)}${replacing ? t('assets.switch_now') : t('assets.use_this_file')}</button></div>
   </div>`;
 }
@@ -384,27 +386,53 @@ function closeFiles() {
   closeDlg($('#dlg-file'));
 }
 
-/** Persists the row's chosen file in the desktop settings, so the next "use" or switch opens with the same file. */
+/** Persists the row's chosen file in the desktop settings, so the next "use" or switch opens with the same file.
+ *  The writes are queued like the model selection: two quick picks cannot lose the first row's addition, and the
+ *  map is built when the write runs, from the settings the previous answer left. A failure is answered, not
+ *  thrown: the file is a convenience, the model choice below is the one that decides what the page does. */
+let libraryFilesWrite = Promise.resolve();
 async function rememberFile(l, name) {
-  const map = { ...(S.settings?.library_files || {}), [l.id]: name };
+  const write = libraryFilesWrite.then(() => {
+    const map = { ...(S.settings?.library_files || {}), [l.id]: name };
+    return api.setSettings({ library_files: map });
+  });
+  libraryFilesWrite = write.catch(() => {});
   try {
-    const saved = await api.setSettings({ library_files: map });
-    if (saved && typeof saved === 'object') S.settings = saved;
-  } catch { /* the choice still applies now: the settings save is a convenience, never a refusal */ }
+    const saved = await write;
+    if (saved && typeof saved === 'object') S.settings = { ...(S.settings || {}), ...saved };
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error };
+  }
 }
+
+let filePickTicket = 0;
 
 /** Prepares (or switches to) one file of a library row. A live engine is stopped by the backend first; the page then
  *  shows the switch's own progress and error on the Studio's slab. */
-async function useFile(l, w, switching) {
+export async function useFile(l, w, switching) {
   if (!w) return;
   const target = FP.target;
   if (!switching && instanceBusy()) { closeFiles(); toast(t('assets.changed'), 'info'); return; }
   if (switching && !stillRunning(target)) { closeFiles(); toast(t('assets.changed'), 'info'); return; }
   if (runActive(S.run)) { closeFiles(); toast(t('downloads.busy'), 'info'); go('downloads'); return; }
+  const revision = l.revision || null;
+  // The row's own file id is the identity that names *this folder*: `main` and `v2` can hold a file with the same name,
+  // and the old lookup without an identity reads `main` (or the first folder) for both. The listed entry supplies the id
+  // (the picker passes the entry, a caller may pass only the name); a row without one cannot be told apart, so the action
+  // stops here: nothing is written and no other folder is named.
+  const entry = (l.files || []).find((x) => x.name === w.name) || w;
+  const library_id = revision ? null : (entry.id || w.id || null);
+  if (!revision && !library_id) {
+    closeFiles();
+    toast(t('assets.row_not_identified'), 'info');
+    return;
+  }
+  const ticket = ++filePickTicket;
   await rememberFile(l, w.name);
-  const revision = l.revision;
+  if (ticket !== filePickTicket) return;
   const engine = targetEngine(l, w.name);
-  const sel = { repo: l.repo, file: w.name, engine, ...(revision ? { revision } : {}) };
+  const sel = { repo: l.repo, file: w.name, engine, ...(revision ? { revision } : { library_id }) };
   // The running row and the running file of the picker land here too: go to the Studio and start nothing.
   if (isRunningSelection(sel)) {
     closeFiles();
@@ -417,50 +445,110 @@ async function useFile(l, w, switching) {
     drawFiles();
     try {
       const preset = S.settings?.presets?.[l.repo]?.[w.name] ?? null;
-      const profile = await defaultProfileFor(l.repo, w.name, engine, revision);
-      await setCurrent(sel);
+      const profile = await defaultProfileFor(l.repo, w.name, engine, revision, library_id);
+      const saved = await setCurrent(sel, { report: false });
+      if (!saved.ok) {
+        // The selection is still the saved one; the dialog stays open with the reason, so the same button retries.
+        FP.busy = false;
+        FP.error = currentSaveMessage(saved.error);
+        drawFiles();
+        return;
+      }
       if (!stillRunning(target)) { closeFiles(); toast(t('assets.changed'), 'info'); return; }
-      await api.switchTo(l.repo, w.name, engine, preset, profile, revision);
+      await api.switchTo(l.repo, w.name, engine, preset, profile, revision, library_id);
       closeFiles();
       go('workspace');
       toast(t('assets.switched_to', { name: w.name }), 'success');
     } catch (e) {
       FP.busy = false;
-      FP.error = e.message;
+      FP.error = e.code === 'already_loading' ? e.message : e.coded || e.message;
       drawFiles();
     }
     return;
   }
   closeFiles();
-  if (revision) {
-    await setCurrent(sel);
-    go('workspace');
-    return;
+  // Resolve only the engine. A card may recommend a different quant or omit this file entirely.
+  const previous = S.current;
+  const sameFile = previous?.repo === l.repo && previous.file === w.name
+    && (previous.revision || null) === revision
+    && (previous.library_id ? previous.library_id === entry.id : revision || l.id === l.repo + '@main');
+  if (!sameFile && /\.gguf$/i.test(w.name)) {
+    const id = entry.id || library_id || idOf(l.repo, w.name, revision);
+    if (id) sel.engine = await paramsEngineFor(l, entry, revision, id);
+    if (ticket !== filePickTicket || S.current !== previous || instanceBusy() || runActive(S.run)) return;
   }
-  try {
-    await card(l.repo);
-    await pick(l.repo, w.name, 'workspace');
-  } catch { toast(t('assets.plinth_couldnt_tell_which_model'), 'info'); go('models/downloaded'); }
+  const saved = await setCurrent(sel, { loadCard: false });
+  if (saved.ok) {
+    // The confirmation the models page made for the rows that came through it; a main row or a pinned row was saved
+    // directly before and stays quiet, as it was.
+    if (!revision && l.id !== `${l.repo}@main`) toast(t('models.selected_2', { name: l.name || l.repo, quant: quantOf(w.name) }), 'success');
+    go('workspace');
+  }
 }
 
-/** Opens the one launch-parameter surface (`#/prepare/config`) for a library row. The selection is changed first, because
- *  that surface always draws the model that is selected. Changing it while a download is still going cancels that task
+/** The engine this row's file is bound to when it is not the current selection. Explicit bindings come first: the
+ *  file's own launch file (the same value the Parameters page reads), a native pack row's engine, and the engine an
+ *  instance is already serving. Without one, the card's own recommendation decides (the same order a model pick
+ *  uses: the card's default, the file's verdict, then the first engine the card lists). Another model's selection is
+ *  never borrowed, and a `.gguf` never picks an engine from its extension. */
+async function paramsEngineFor(l, f, revision, id) {
+  // The launch file is the strongest binding: a page and a start that read it must agree with the selection.
+  try {
+    const r = await ask('GET', '/models/params', null, `model=${encodeURIComponent(id)}`);
+    if (r?.exists !== false && r?.file?.engine) return r.file.engine;
+  } catch { /* an unreadable file is the page's own problem; the selection still needs an engine */ }
+  if (l.engine) return l.engine;
+  if (S.instance?.repo === l.repo && S.instance.file === f.name && S.instance.engine) return S.instance.engine;
+  const c = S.cards.get(l.repo) || await card(l.repo).catch(() => null);
+  const cf = c ? (c.files || []).find((x) => x.name === f.name || x.variant_id === f.name || realFileName(c, x) === f.name) : null;
+  if (cf?.native_engine) return cf.native_engine;
+  if (c?.engine_default) return c.engine_default;
+  if (cf?.verdict?.engine) return cf.verdict.engine;
+  if (c?.engines?.[0]) return c.engines[0];
+  return targetEngineFor(l, f.name, null);
+}
+
+/** Opens the one launch-parameter surface (`#/models/params/<id>`) for a library row. The selection is changed first, because
+ *  that surface draws the model that is selected. Changing it while a download is still going cancels that task
  *  (store.js `abandonRun`), so that case asks — never silently. */
 async function openParamsFor(l) {
   const f = runningRow(l) ? l.files.find(x => x.name === S.instance.file) : preferredFile(l);
-  const revision = l.revision;
-  const sel = f ? { repo: l.repo, file: f.name, engine: l.engine || S.current?.engine || 'llama_cpp', ...(revision ? { revision } : {}) } : null;
-  const same = !sel || (S.current?.repo === sel.repo && S.current.file === sel.file && (S.current.revision || null) === (sel.revision || null));
-  if (!same) {
+  const revision = l.revision || null;
+  // The clicked row's own file id is the identity this page writes under: `v2` and `main` can hold the same file name,
+  // and only the id says which folder the page, the save and the start mean. Without one the operation is stopped and
+  // nothing is written — an id is never invented from repo/file/revision (that is the old `main`-first lookup).
+  const id = f ? (f.id || (revision ? idOf(l.repo, f.name, revision) : '')) : '';
+  if (!f || !id) {
+    toast(t('assets.row_not_identified'), 'info');
+    return;
+  }
+  const isTarget = () => {
+    const cur = S.current;
+    return !!f && cur?.repo === l.repo && cur.file === f.name && (cur.revision || null) === revision
+      // A selection saved before file ids existed is the old default: an unpinned start reads the folder named `main`,
+      // so only that row is already the selection. Any other folder is an explicit choice and gets its own id.
+      && (cur.library_id ? cur.library_id === f.id : revision != null || l.id === `${l.repo}@main`);
+  };
+  if (!isTarget()) {
     if (S.run && runActive(S.run)) {
       const yes = await confirmDialog({ title: t('assets.params_stops_download'), body: t('assets.params_stops_download_body'), ok: t('assets.params_stops_download_ok') });
       if (!yes) return;
     }
-    await setCurrent(sel);
+    // A click on another model's row must not write another model's engine into this one. Resolve the target's own
+    // binding (or its card's recommendation), and leave the current selection alone if it has become this one while
+    // the card was read.
+    if (!isTarget()) {
+      const engine = await paramsEngineFor(l, f, revision, id);
+      // The current selection became this one while the engine was read: it is the person's choice and is kept.
+      if (!isTarget()) {
+        const saved = await setCurrent({ repo: l.repo, file: f.name, engine, ...(revision ? { revision } : { library_id: f.id }) }, { loadCard: false });
+        if (!saved.ok) return;
+      }
+    }
   }
   // The one launch-parameter page has its own model-level address (issue #219); `#/prepare/config` stays the
   // Prepare entry to the same page for the current model.
-  go(f ? `models/params/${encodeURIComponent(f.id)}` : 'prepare/config');
+  go(f ? `models/params/${encodeURIComponent(id)}` : 'prepare/config');
 }
 
 function stillRunning(i) {
@@ -481,6 +569,10 @@ export const actions = {
     SEL.id = row.id;
     render();
     $(`[data-lib-id="${CSS.escape(row.id)}"] [data-action="asset-select"]`)?.focus();
+  },
+  'asset-last-good'(b) {
+    const row = S.library.find((x) => x.id === b.dataset.id);
+    if (row) openLastGood(row, mainEntries(row).map((e) => e.file), preferredFile(row), S.current, S.settings?.library_root);
   },
   // The one launch-parameter surface (0.1.9): `#/prepare/config`. It shows the selection the row stands for; switching
   // the selection away from a download that is still going cancels it, so that asks first (a deliberate, visible stop).

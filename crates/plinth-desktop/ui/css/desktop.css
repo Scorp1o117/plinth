@@ -39,7 +39,16 @@ button.link:active { transform: scale(var(--motion-press-scale)); transition-dur
 
 /* workspace extras */
 .slab-model { color: var(--color-on-slab-meta); }
-.slab-err { max-width: 36ch; text-align: center; font: var(--type-meta); color: var(--color-on-slab); }
+.launch-check { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-8) var(--space-16); text-align: left; padding: var(--space-14) var(--space-16); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); color: var(--color-text); background: var(--color-pebble); font: var(--type-meta); overflow-wrap: anywhere; min-width: 0; }
+.slab .launch-check { width: min(100%, 68ch); color: var(--color-on-slab); background: var(--color-on-slab-hover); border-color: var(--color-on-slab-hair); }
+.slab .launch-check :is(strong, summary, button) { color: var(--color-on-slab); }
+.slab .launch-check button { border-color: var(--color-on-slab-meta); background: transparent; }
+.slab .launch-check button:hover { background: var(--color-on-slab-hover); }
+.launch-check > div { flex: 1 1 30ch; min-width: 0; }
+.launch-check strong { font: var(--type-item-title); color: var(--color-ink); }
+.launch-check details { flex: 1 0 100%; min-width: 0; }
+.launch-check summary { cursor: pointer; color: var(--color-secondary); }
+.launch-check pre { white-space: pre-wrap; font: var(--type-code); margin-top: var(--space-8); max-height: 10em; overflow: auto; }
 
 /* discover */
 .search-row { margin-bottom: var(--space-4); }
@@ -75,6 +84,13 @@ button.link:active { transform: scale(var(--motion-press-scale)); transition-dur
    the height here and keep the footer at the bottom edge. */
 dialog { max-height: calc(100vh - var(--space-34)); overflow: auto; overscroll-behavior: contain; }
 dialog.wide { width: min(720px, calc(100vw - var(--space-34))); }
+#dlg-last-good .in { grid-template-columns: minmax(0, 1fr); }
+#dlg-last-good .choices { display: grid; grid-template-columns: minmax(0, 1fr) minmax(10rem, 30%); gap: var(--space-12); }
+#dlg-last-good table { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: start; }
+#dlg-last-good th, #dlg-last-good td { padding: var(--space-8); text-align: start; border-bottom: var(--layout-outline-w) solid var(--color-outline); }
+#dlg-last-good th:first-child { width: 42%; }
+#dlg-last-good td:last-child { background: var(--color-badge-sage); }
+@media (max-width: 560px) { #dlg-last-good .choices { grid-template-columns: minmax(0, 1fr); } }
 /* the dialog's own bottom padding moves onto the footer, so the buttons sit exactly where they sat and can stick to the
    bottom edge of the dialog while the rest of the body scrolls behind them */
 dialog .in { overflow-wrap: anywhere; padding-block-end: 0; }
@@ -111,6 +127,14 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 .step-notes li.done { opacity: var(--motion-hover-opacity); }
 .run-block { display: grid; gap: var(--space-12); }
 .thumb.th-sage { background: var(--color-badge-sage); } .thumb.th-lavender { background: var(--color-badge-lavender); } .thumb.th-mist { background: var(--color-badge-mist); }
+
+[data-view=prepare] .hl-row .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+[data-view=prepare] .card > .prep-space + .chips { margin-top: 0; }
+.prep-space { display: grid; gap: var(--space-8); min-width: 0; overflow-wrap: anywhere; }
+.prep-space .stat-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-8); }
+.prep-space .stat { align-content: space-between; }
+.prep-space details[open] { flex-basis: 100%; }
+.prep-space details .t-item { margin-top: var(--space-8); }
 
 /* chat */
 .chat-card { gap: var(--space-14); }
@@ -155,6 +179,7 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 .model-name, .model-sub { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lib-list .file-tags { min-width: 0; }
 .hl-row .model-name, .hl-row .model-sub { flex: none; }
+[data-view=prepare] .hl-row .grow { min-width: 0; overflow-wrap: anywhere; }
 .ll { display: grid; grid-template-columns: auto auto auto 1fr; gap: var(--space-12); align-items: baseline; font: var(--type-code); color: var(--color-text); }
 .ll .t, .ll .src { color: var(--color-secondary); }
 .ll .lv { font-weight: 700; }
@@ -581,7 +606,7 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .download-count { display: inline-grid; place-items: center; min-width: 24px; height: 24px; padding: 0 var(--space-8); border-radius: var(--radius-full); background: var(--color-badge-sand); color: var(--color-badge-ink); font: var(--type-badge-plain); font-weight: 800; font-variant-numeric: tabular-nums; }
 .download-count[hidden], .download-meter[hidden] { display: none; }
 .download-meter { width: 34px; height: 5px; overflow: hidden; border-radius: var(--radius-full); background: var(--color-bar-rest); }
-.download-meter > i { display: block; width: var(--w, 0%); height: 100%; border-radius: inherit; background: currentColor; transition: width var(--t-base); }
+.download-meter > i { display: block; width: 100%; height: 100%; border-radius: inherit; background: currentColor; transform-origin: left; transform: scaleX(var(--progress, 0)); transition: transform var(--t-base); }
 
 /* ---- Downloads page (0.1.9, screens/downloads.js): 进行中 and 最近记录 as object rows, every action scoped to its row ---- */
 .download-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--layout-card-gap); margin-top: var(--space-12); }
@@ -640,11 +665,49 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 }
 
 /* Studio keeps the selected model and its next action together, even on compact windows. */
-.studio-grid { display: grid; grid-template-columns: minmax(0, 1.42fr) minmax(330px, .88fr); gap: var(--layout-card-gap); }
-.studio-grid .slab { min-height: 340px; padding: var(--space-20); gap: var(--space-10); }
+/* At the two-column breakpoint, allow the next-step labels to wrap at
+   word boundaries without stretching the adjacent launch panel. */
+.studio-grid { display: grid; grid-template-columns: minmax(0, 1.42fr) minmax(396px, .88fr); gap: var(--layout-card-gap); }
+.studio-grid .slab { min-height: var(--layout-slab-height); padding: var(--space-18) var(--space-20); gap: var(--space-8); }
+/* Keep the launch target anchored through loading, running and recovery.
+   The second track reserves room even when there are no secondary controls. */
+.studio-grid .slab .emblem, .studio-grid .slab .acts { margin-block-start: auto; }
+.studio-grid .slab .acts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, max-content));
+  grid-template-rows: auto minmax(var(--layout-control-h-sm), auto);
+  gap: var(--space-8);
+  justify-items: center;
+  width: 100%;
+}
+.studio-grid .acts .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+#slab-main, #slab-main + :last-child { grid-column: 1 / -1; }
+#slab-main { width: 13em; }
+#slab-main:lang(zh) { width: 10em; }
+.studio-grid .acts .btn-slab-ghost { min-height: var(--layout-control-h-sm); padding: 0 var(--space-14); font: var(--type-meta); font-weight: 600; }
 .studio-grid .slab h2 { max-width: 100%; overflow-wrap: anywhere; font-size: clamp(24px, 2.2vw, 34px); }
 .studio-grid .slab-model { max-width: 100%; overflow-wrap: anywhere; font: var(--type-meta); }
 .studio-grid .emblem { width: 48px; height: 48px; }
+/* Recovery keeps the actions in place. Give the notice the remaining
+   space and let diagnostics scroll inside it when expanded. */
+.studio-grid .slab[data-state="error"] { gap: var(--space-4); }
+.studio-grid .slab[data-state="error"] .emblem { width: 24px; height: 24px; }
+.studio-grid .slab[data-state="error"] .launch-check {
+  flex: 1 0 7em;
+  overflow: auto;
+  align-content: safe center;
+  padding: var(--space-8);
+}
+/* A wrapped running badge or monitor strip would move the target even
+   before a failed start interrupts the transition on narrow windows. */
+@media (max-width: 600px) {
+  [data-view=workspace] .page-head { flex-direction: column; align-items: start; gap: var(--space-8); }
+  .studio-grid .slab { padding-inline: var(--space-12); }
+  .studio-grid .slab[data-state="running"] { gap: var(--space-4); }
+  .studio-grid .slab[data-state="running"] .emblem { width: 24px; height: 24px; }
+  .studio-grid .slab-live { gap: var(--space-4) var(--space-8); }
+  .studio-grid .acts .btn-slab-ghost { gap: var(--space-4); padding-inline: var(--space-4); }
+}
 .studio-model-name { overflow-wrap: anywhere; max-width: 100%; }
 .studio-fact { display: flex; align-items: center; gap: var(--space-14); overflow-wrap: anywhere; }
 .studio-fact > .icon { color: var(--color-secondary); flex: none; }
@@ -660,7 +723,6 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 :is([data-view=workspace], .model-space, .download-section) button { scroll-margin-block: var(--space-20); }
 @media (max-width: 1040px) {
   .studio-grid { grid-template-columns: minmax(0, 1fr); }
-  .studio-grid .slab { min-height: 300px; }
   #status-live { display: none; }
 }
 #status-pill:focus-visible::after {
@@ -729,19 +791,40 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .engines-grid .engine-list .eng-card { background: var(--color-pebble); padding: var(--space-16) var(--space-20); border-radius: var(--radius-card); }
 .engines-grid .engine-list .eng-card:has([aria-checked=true]) { background: color-mix(in srgb, var(--color-pebble) 94%, var(--color-ink)); }
 .engines-grid [aria-labelledby=h-engcur] .empty { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-12); padding: 0; }
-.performance-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.performance-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .performance-strip .t-num { font-size: clamp(19px, 1.7vw, 28px); overflow-wrap: anywhere; }
-.performance-strip p:empty, #m-empty:empty, #ms-cap:empty, #mx-cap:empty { display: none; }
+#m-name:empty, #ms-note:empty, #m-other-gpus:empty, .performance-strip p:empty, #m-empty:empty, #ms-cap:empty, #mx-cap:empty { display: none; }
 .monitor-main { grid-template-columns: minmax(0, 1.7fr) minmax(300px, 1fr); }
 .monitor-main .card { overflow-wrap: anywhere; }
-.help-layout { grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; }
-.help-layout .hl-row, .help-layout .card > header { display: grid; gap: var(--space-12); grid-template-columns: minmax(0, 1fr); }
-.help-layout .thumb { display: none; }
+#m-other-gpus { overflow-wrap: anywhere; }
+.support-head > div { display: grid; gap: var(--space-8); }
+.support-head .t-meta { max-width: 80ch; }
+.help-layout, .feedback-layout { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); align-items: start; }
+.help-tour { grid-column: 1 / -1; }
+.help-tour .grow { flex: 1 1 260px; }
+.help-tour .guide-topics { margin-top: 0; }
+@media (max-width: 900px) {
+  .help-tour .grow { flex-basis: calc(100% - 80px); }
+}
+.help-layout .card > header, .feedback-layout .card > header { flex-wrap: wrap; }
+.help-layout .help-search { flex: 1 1 220px; min-width: 0; }
 .help-layout .input { width: 100%; }
+.help-layout .acc-head { text-align: start; padding-block: var(--space-12); }
+.help-layout .acc-head > span { display: grid; gap: var(--space-4); min-width: 0; overflow-wrap: anywhere; }
+.help-layout .acc-head .icon { flex: none; }
+.feedback-layout .items .grow { min-width: 0; overflow-wrap: anywhere; }
+.feedback-layout .items .mono { display: block; margin-top: var(--space-4); }
+.feedback-layout .field label { flex-wrap: wrap; }
+@media (max-width: 1000px) {
+  .help-layout, .feedback-layout { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 680px) {
+  .performance-strip, #m-cards { grid-template-columns: minmax(0, 1fr); }
+  [data-view=monitor] .page-head { align-items: start; flex-direction: column; }
+}
 @media (max-width: 1100px) {
-  .preferences, .help-layout, .monitor-main { grid-template-columns: minmax(0, 1fr); }
+  .preferences, .monitor-main { grid-template-columns: minmax(0, 1fr); }
   .preferences-nav { position: static; display: flex; flex-wrap: wrap; }
-  .performance-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 .preferences-nav .btn[aria-current] { background: var(--color-pebble); font-weight: 600; }
@@ -762,13 +845,6 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8);
 }
 .guide-topics { margin-top: var(--space-12); }
-#guide:not([hidden]) {
-  flex: none; display: flex; align-items: center; flex-wrap: wrap;
-  gap: var(--space-12); padding: var(--space-14) var(--space-16);
-  margin: 0 var(--space-16) var(--space-8); border: 1px solid var(--color-hairline);
-  border-radius: var(--radius-tile); background: var(--color-chip);
-  max-height: 34vh; overflow: auto;
-}
 #guide-title:focus, #onb-t:focus { outline: none; }
 .guide-text { flex: 1 1 320px; }
 .guide-text p { margin-top: var(--space-4); }
@@ -780,8 +856,117 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   .topbar { gap: var(--space-4); flex-wrap: wrap; }
   .top-actions { margin-left: auto; flex-wrap: wrap; gap: var(--space-4); }
   .help-tour .hl-row { flex-wrap: wrap; }
-  #guide:not([hidden]) { gap: var(--space-8); padding: var(--space-12); }
 }
 @media (prefers-reduced-motion: reduce) {
   #onb.onb[open], .guide-target { animation: none; transition: none; }
+}
+
+/* Nothing is captured any more (js/motion.js): the panel swap is an atomic commit plus the panel's own slide, so the rail,
+   the title bar, the modal top layer and every control under the pointer stay live through a navigation. */
+@media (prefers-reduced-motion: no-preference) {
+  :root {
+    --t-fast: var(--motion-short) var(--motion-ease-standard);
+    --t-select: var(--motion-base) var(--motion-ease-standard);
+    --t-release: var(--motion-base) var(--motion-spring-soft);
+  }
+
+  body, .main-col, .rail, .card { transition: background-color var(--t-select), color var(--t-select); }
+  dialog[open], #onb.onb[open] { animation-timing-function: var(--motion-spring-soft); }
+  .view-tabs .tab:active, .btn:active:not(:disabled), .icon-btn:active, .rail-item:active {
+    transition-duration: var(--motion-instant);
+    transition-timing-function: var(--motion-ease-standard);
+  }
+  .view-tabs .tab:active { transform: scale(var(--motion-press-scale)); }
+  .seg-pill, .rail-ind { transition-timing-function: var(--motion-spring-selection), var(--motion-ease-standard); }
+
+  .preferences-group > summary .icon { transition: transform var(--t-release); }
+  /* One line on purpose: the motion checker reads the whole value of a transition, so nothing in it can hide. */
+  .preferences-group > summary, .acc-head, .download-entry { transition: background-color var(--t-fast), color var(--t-fast), border-color var(--t-select), opacity var(--t-fast), scale var(--t-release); }
+  :is(.preferences-group > summary, .acc-head, .download-entry):active {
+    scale: var(--motion-press-scale);
+    transition-duration: var(--motion-instant);
+  }
+  .acc-body, .acc-body:not(.open) { transition-timing-function: var(--motion-ease-standard), var(--motion-ease-enter), step-end; }
+  .view-tabs .tab { font-weight: 600; }
+  :is(.library-row, .download-row, .server-card, .engine-list .row) {
+    transition: background-color var(--t-base), box-shadow var(--t-select), border-color var(--t-select), transform var(--t-release);
+  }
+
+  /* Native details stays keyboard-accessible. Older engines retain the shared opacity entrance. */
+  @supports selector(details::details-content) {
+    /* The WebView2 layout guard above must take effect after the collapse, not on its first frame. */
+    details:not([open]) > :not(summary) { transition: display var(--motion-medium) allow-discrete; }
+    /* The collapse is the one documented layout animation (grid rows). The summary, the gap it opens and the content
+       are three tracks of the details itself, so the gap travels with the content instead of popping in, and the
+       content stays one item however many children it holds. */
+    details {
+      display: grid;
+      grid-template-rows: auto 0px 0fr;
+      transition: grid-template-rows var(--motion-medium) var(--motion-ease-move);
+    }
+    details[open] { grid-template-rows: auto var(--space-8) 1fr; }
+    details > summary { grid-row: 1; }
+    details::before { content: ""; grid-row: 2; }
+    details::details-content { grid-row: 3; overflow: clip; min-height: 0; opacity: 0; }
+    /* Its own line, so the motion checker reads the whole value of the transition. */
+    details::details-content { transition: opacity var(--t-select), content-visibility var(--motion-medium) allow-discrete; }
+    details[open]::details-content { opacity: 1; }
+    details[open] > :not(summary) { animation: none; }
+    /* The gap is the middle track now: the summary's own margin would open a second one. */
+    details[open] > summary, .engine-list .eng-card .eng-more[open] > summary { margin-bottom: 0; }
+    /* The content box is its own formatting context now, so a first child's top margin would add to the gap instead
+       of folding into it. This is the one element in the app that brings one. */
+    .est-raw > p { margin-block-start: 0; }
+    .params-file[open] { grid-template-rows: auto 0px 1fr; }
+    .engine-list .eng-card .eng-more[open] { grid-template-rows: auto var(--space-4) 1fr; }
+  }
+}
+
+/* A cold webview can paint before the catalogs and initial IPC replies arrive. */
+#main[aria-busy="true"]::before {
+  content: "Plinth";
+  display: grid;
+  place-items: center;
+  min-height: 60vh;
+  font: var(--type-display-title);
+  color: var(--color-secondary);
+}
+
+/* The guide resume slot is patched in place (js/screens/help.js): keep its button the row's own flex or grid item. */
+.help-tour [data-role="help-resume"] { display: contents; }
+
+/* A separate surface follows the label. Never scale the text or the link. */
+#status-pill, .slab-status { position: relative; isolation: isolate; }
+.pill-plate { position: absolute; inset: 0; pointer-events: none; z-index: -1; border-radius: var(--radius-full); background: var(--color-chip); }
+#status-pill .pill-plate { transform-origin: left center; background: var(--color-pebble); }
+@media (max-width: 900px) {
+  /* A longer status should not push the entire toolbar down mid-flight. */
+  #status-pill { flex: 1 1 8em; max-width: fit-content; }
+}
+#status-pill:hover .pill-plate { background: var(--color-hover); }
+.slab-status { display: inline-flex; align-items: center; gap: var(--space-8); padding: var(--space-4) var(--space-12); color: var(--color-on-slab); }
+.slab-status .pill-plate { background: var(--color-on-slab-hover); border: var(--layout-hairline) solid var(--color-on-slab-hair); }
+.studio-grid .slab > * { flex-shrink: 0; }
+.studio-grid .slab h2.swap { animation-name: fade-in; }
+
+.studio-grid .slab-live { position: relative; max-width: 100%; border-color: transparent; }
+.strip-plate { position: absolute; inset: 0; border-radius: inherit; border: var(--layout-hairline) solid var(--color-on-slab-hair); pointer-events: none; }
+
+/* Reserve every hit target even at rest. Only pointer users see the
+   secondary actions tuck in. Keyboard and touch retain full contrast. */
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  :where(.mcard .acts-row .chips, .library-row .object-actions, .row-action-buttons) > .btn {
+    transition: background-color var(--t-fast), color var(--t-fast), border-color var(--t-fast), transform var(--t-release), translate var(--t-select) var(--reveal-delay, 0s), opacity var(--t-fast) var(--reveal-delay, 0s);
+  }
+  :is(.mcard, .library-row, .download-row):not(:hover, :focus-within) :is(.acts-row .chips, .object-actions, .row-action-buttons) > button:not(.btn-primary, .btn-pebble, :disabled, [aria-disabled=true]) {
+    opacity: var(--motion-press-opacity);
+    translate: var(--motion-shift-sm) 0;
+  }
+  :is(.mcard, .library-row, .download-row):hover :is(.acts-row .chips, .object-actions, .row-action-buttons) > button:nth-child(3) {
+    --reveal-delay: var(--motion-stagger-tight);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .studio-grid .slab h2.swap, .studio-grid .slab .emblem.bump,
+  .studio-grid .slab .emblem.bump .e1, .slab-status .dot { animation: none; }
 }

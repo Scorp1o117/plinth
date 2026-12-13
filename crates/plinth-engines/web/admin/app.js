@@ -6,7 +6,7 @@
 // every request that changes something, so a page on another site can drive nothing with the browser's cookie.
 import {
   detectLang, otherLang, t, mapStatus, mapNet, mapModels, mapSession, mapSettings, mapAudit,
-  buildPatch, validateSettings, needsLogin, canChange, gpuLine, ctxLine, tputLine, clientLine,
+  buildPatch, validateSettings, needsLogin, canChange, canRead, loginNoteKey, gpuLine, ctxLine, tputLine, clientLine,
   showLanWarning, modelState, auditLine, fmtUptime,
 } from './state.mjs';
 
@@ -128,6 +128,16 @@ async function refreshAudit() {
 
 async function refreshAll() {
   await refreshSession();
+  // A page that has not signed in yet on a gateway in key mode must send nothing to the management routes: each refused
+  // request used to be counted as a wrong key, and four opened tabs (status and net, and each browser asking for
+  // /favicon.ico) were enough to limit the address, so the sign-in's own first refresh got 429 for the rest of the minute.
+  // The reads stay open on a local-only gateway, in the no-key LAN mode, and on this PC under the loopback exemption;
+  // `canRead` reads the gateway's own answer for this request (`read_without_session`) for the last one, and that is the
+  // local read-only panel. Write controls stay closed until a sign-in: the hint is only about reading.
+  if (!canRead(state.session)) {
+    render();
+    return;
+  }
   // Reading the dashboard is open on this PC even when nothing may be changed (0.1.7 rules); the login form is what turns
   // the switches, the model buttons and the settings on.
   await Promise.all([refreshStatus(), refreshNet()]);
@@ -171,6 +181,9 @@ async function signOut() {
   state.audit = [];
   state.notice = 'logged_out';
   await refreshSession();
+  // The reads may still be open without a session (the local-only gateway, the no-key LAN mode, or this PC under the
+  // loopback exemption): show that read-only panel again, rather than an empty page until a shown tab asks again.
+  if (canRead(state.session)) await Promise.all([refreshStatus(), refreshNet()]);
 }
 
 /* ---------- settings form ---------- */
@@ -277,6 +290,13 @@ async function saveSettings(event) {
   }
   $('settings-invalid').hidden = true;
   const patch = buildPatch(form, state.loaded);
+  const replacedManagementKey = typeof patch.secrets?.management_key === 'string';
+  if (replacedManagementKey && patch.lan) {
+    $('settings-invalid').textContent = label('separate_management');
+    $('settings-invalid').hidden = false;
+    return;
+  }
+  if (replacedManagementKey && !window.confirm(label('confirm_management'))) return;
   if (!Object.keys(patch).length) {
     state.notice = 'nothing_changed';
     render();
@@ -312,8 +332,8 @@ async function saveSettings(event) {
     return;
   }
   await Promise.all([refreshSession(), refreshStatus(), refreshNet(), refreshAudit()]);
-  if (replacedAccessKey && !state.session?.authenticated) {
-    state.notice = 'access_key_changed';
+  if ((replacedAccessKey || replacedManagementKey) && !state.session?.authenticated) {
+    state.notice = replacedManagementKey ? 'management_changed' : 'access_key_changed';
     render();
   }
 }
@@ -346,7 +366,8 @@ function render() {
 
   const login = needsLogin(session);
   $('login').hidden = !login;
-  $('login-note').textContent = session?.noKeyLan ? label('login_open') : session?.managementFromHere ? label('login_hint_local') : '';
+  const loginNote = loginNoteKey(session);
+  $('login-note').textContent = loginNote ? label(loginNote) : '';
   if (session?.authenticated) {
     $('session-pill').hidden = false;
     $('session-pill').dataset.state = 'ok';
@@ -356,6 +377,13 @@ function render() {
     $('session-pill').hidden = true;
     $('logout').hidden = true;
   }
+
+  // The buttons that fetch a management route are offered only when this page may read one: before a sign-in on a key
+  // gateway that is not yet, and the buttons must not send what the page may not ask for.
+  const readable = canRead(session);
+  $('refresh').disabled = !readable;
+  $('audit-refresh').disabled = !readable;
+  $('stop').disabled = !canChange(session) || !state.status?.model;
 
   if (!state.status) {
     $('model-pill').dataset.state = 'wait';
@@ -584,8 +612,14 @@ $('lang').addEventListener('click', () => {
   // The selects and the secret states are worded here, not by `data-i18n`.
   if (state.settings) fillSettingsForm();
 });
-$('refresh').addEventListener('click', () => Promise.all([refreshStatus(), refreshModels()]));
-$('audit-refresh').addEventListener('click', refreshAudit);
+$('refresh').addEventListener('click', () => {
+  if (!canRead(state.session)) return;
+  return Promise.all([refreshStatus(), refreshModels()]);
+});
+$('audit-refresh').addEventListener('click', () => {
+  if (!canRead(state.session)) return;
+  return refreshAudit();
+});
 $('stop').addEventListener('click', stopModel);
 $('loginform').addEventListener('submit', signIn);
 $('logout').addEventListener('click', signOut);
@@ -594,6 +628,20 @@ $('settingsform').addEventListener('submit', saveSettings);
 applyLanguage();
 drawEngineSelect();
 refreshAll();
+
+// A tab that is shown again may have been hidden across a sign-in (the shared cookie) or a sign-out/session end in
+// another tab. Ask the session now (that route is never counted), and load the dashboard only when this page may read
+// it; nothing polls while the tab is hidden. A tab that could only read before (the local read-only panel) has to load
+// the model list, the settings and the audit when a sign-in elsewhere makes it able to change too.
+document.addEventListener('visibilitychange', async () => {
+  if (document.hidden) return;
+  const wasReadable = canRead(state.session);
+  const couldChange = canChange(state.session);
+  await refreshSession();
+  if (!canRead(state.session)) return;
+  if (!wasReadable || (!couldChange && canChange(state.session))) await refreshAll();
+  else await Promise.all([refreshStatus(), refreshNet()]);
+});
 
 // The dashboard keeps itself current; nothing polls while the tab is hidden.
 setInterval(() => {
@@ -608,6 +656,14 @@ setInterval(() => {
 setInterval(() => {
   if (!document.hidden && canChange(state.session)) refreshAudit();
 }, 15000);
-setInterval(() => {
-  if (!document.hidden) refreshSession();
+setInterval(async () => {
+  if (document.hidden) return;
+  const readable = canRead(state.session);
+  const couldChange = canChange(state.session);
+  await refreshSession();
+  // A sign-in in another tab lives in the same cookie, so this page learns of it on its next session answer. Load the
+  // dashboard then instead of waiting for the four-second timer, so a tab opened before the sign-in catches up too —
+  // also when it could read all along (the local panel) and only the change controls became available.
+  const nowReadable = canRead(state.session);
+  if ((!readable && nowReadable) || (!couldChange && canChange(state.session))) await refreshAll();
 }, 60000);

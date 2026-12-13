@@ -262,6 +262,11 @@ desktop window in front of it, with a signed-in session instead of a key in the 
   for Strata's GGUF route. `models fit` maps the effective KV format and counts only the layers that keep a cache (a
   Qwen4 file contributes its ten attention layers of forty; a hybrid header without the interval key is a note, not a
   guess). See the caveat below: this path was not run on real hardware.
+  > **Correction (issue #288).** The sentence above about an *unset* conversation cache is wrong: PolyStrata does **not** size the
+  > cache when the flag is absent. On `0.1.66-cuda13` — and on the `v0.2.20-poly.10/.11/.12` sources, which read the same — an absent
+  > `--conversation-cache-mib` leaves the engine's own default, which is the cache **off**; only the word `auto` asks the engine to
+  > size one. What Plinth does is unchanged: unset writes no flag, so the engine keeps its own default. Write `auto` when you want the
+  > engine to size it.
 
 ### What is not in this version
 
@@ -490,6 +495,9 @@ ModelScope（`modelscope.cn`）现在是 Hugging Face 旁边的完整模型来�
   PolyStrata 不写这个参数（引擎按模型加载后剩下的内存自己定），Strata 保留它验证过的 `0`，而 `auto` 在 Strata 的 GGUF 路线上被拒绝。
   `models fit` 按生效的 KV 格式映射，并且只计保留缓存的层（一个 Qwen4 文件在四十层里贡献它的十个注意力层；没有区间键的混合头是一条提示，
   不是猜测）。注意下面的说明：这条路径没有在真实硬件上跑过。
+  > **更正（issue #288）。** 上面关于*不设*对话缓存的那句话是错的：PolyStrata 在参数缺失时**不会**自己分配缓存。在 `0.1.66-cuda13`
+  > 以及源码一致的 `v0.2.20-poly.10/.11/.12` 上，缺少 `--conversation-cache-mib` 时引擎保持自己的默认值，也就是缓存**关闭**；只有写
+  > `auto` 才会让引擎自己分配。Plinth 的行为没有变：不设就不写这个参数，引擎沿用自己的默认值。想让引擎自己分配，就显式写 `auto`。
 
 ### 这个版本没有的
 

@@ -3,8 +3,8 @@
 import assert from 'node:assert/strict';
 import {
   LANGS, ORDERS, ENGINE_IDS, detectLang, otherLang, t, fmtUptime, fmtBytes, fmtMib, fmtAgo, mapStatus, mapNet, mapModels,
-  mapSession, mapSettings, mapAudit, buildPatch, validateSettings, looksLikeFolderPath, needsLogin, canChange,
-  gpuLine, ctxLine, tputLine, auditLine, modelState, needsKey, clientLine, clientSummary, showLanWarning,
+  mapSession, mapSettings, mapAudit, buildPatch, validateSettings, looksLikeFolderPath, needsLogin, canChange, canRead,
+  loginNoteKey, gpuLine, ctxLine, tputLine, auditLine, modelState, needsKey, clientLine, clientSummary, showLanWarning,
 } from '../web/admin/state.mjs';
 
 /* language detection and both catalogs complete */
@@ -19,7 +19,7 @@ const keys = [
   'settings', 'library', 'engine_section', 'secrets', 'save', 'audit', 'audit_empty', 'footer', 'gpu', 'f_engine', 'f_ctx',
   'invalid_port', 'invalid_proxy', 'invalid_path', 'invalid_key', 'invalid_access_key', 'session_expired', 'engine_update',
   'access_key', 'access_key_hint', 'access_key_changed',
-  'settings_locked', 'settings_readonly', 'lan_pill_no_key', 'lan_pill_key', 'lan_pill_off',
+  'settings_locked', 'settings_readonly', 'lan_pill_no_key', 'lan_pill_key', 'lan_pill_off', 'login_hint_exempt',
 ];
 for (const k of keys) {
   assert.ok(t('zh-CN', k) !== k, `zh-CN has ${k}`);
@@ -27,6 +27,18 @@ for (const k of keys) {
 }
 assert.ok(/[\u4e00-\u9fff]/.test(t('zh-CN', 'title')), 'Chinese is really Chinese');
 assert.ok(!/[\u4e00-\u9fff]/.test(t('en', 'title')), 'English has no CJK');
+// The loopback exemption's own note says what local programs may do and what does not change, in both languages.
+const exemptNoteEn = t('en', 'login_hint_exempt');
+assert.ok(!/[\u4e00-\u9fff]/.test(exemptNoteEn), 'the English exemption note has no CJK');
+for (const needle of ['loopback exemption', 'switch or stop the running model', 'without a key', 'does not change model files', 'Other devices still need the key', 'Management actions on this page require a sign-in', 'trust local users and programs']) {
+  assert.ok(exemptNoteEn.includes(needle), `the English exemption note names ${needle}`);
+}
+assert.ok(!exemptNoteEn.includes('change models'), 'the English note must not say "change models" (it reads as editing model files)');
+const exemptNoteZh = t('zh-CN', 'login_hint_exempt');
+for (const needle of ['本机豁免', '切换或停止正在运行的模型', '这不是改模型文件', '其他设备仍需密钥', '本页管理操作需登录', '信任本机用户和程序']) {
+  assert.ok(exemptNoteZh.includes(needle), `the Chinese exemption note names ${needle}`);
+}
+assert.ok(!exemptNoteZh.includes('不用密钥、也不用这里的登录就能改模型'), 'the Chinese note must not say "改模型" (it reads as editing model files)');
 assert.equal(t('en', 'requests', { n: 3 }), '3 requests');
 assert.equal(t('zh-CN', 'loading_pct', { pct: 40 }), '加载中 40%');
 
@@ -114,14 +126,41 @@ assert.equal(session.csrf.length, 43);
 assert.equal(session.expiresLabel, '2 h 0 min');
 assert.equal(needsLogin(session), false);
 assert.equal(canChange(session), true);
+assert.equal(canRead(session), true, 'a signed-in page may read the dashboard');
 const anon = mapSession({ authenticated: false, login_available: true, key_required: true }, 'zh-CN');
 assert.equal(anon.authenticated, false);
 assert.equal(needsLogin(anon), true);
 assert.equal(canChange(anon), false);
+// Before a sign-in on a key gateway, not one management read may be sent: each refused one is counted as a wrong key.
+assert.equal(canRead(anon), false, 'the page must wait for the sign-in before reading status, net or models');
 const openLan = mapSession({ authenticated: false, login_available: false, no_key_lan: true }, 'en');
 assert.equal(needsLogin(openLan), false, 'nothing to sign in with in no-key mode');
 assert.equal(canChange(openLan), true, 'but the page may change things, as in 0.1.7');
+assert.equal(canRead(openLan), true, 'and the no-key LAN mode is the open read-only panel');
+// A local-only gateway (no LAN mode) leaves the reads open too: key_required is the LAN key mode, not "this request".
+const local = mapSession({ authenticated: false, login_available: true, key_required: false, management_from_here: true }, 'en');
+assert.equal(needsLogin(local), true, 'it still offers the sign-in for the settings');
+assert.equal(canRead(local), true, 'but its status and network view are readable without one');
+assert.equal(canRead(null), false, 'an unanswered session is not a reason to guess and send a refused read');
 assert.equal(mapSession(null, 'en').authenticated, false);
+// The gateway's own answer for this very request: under the loopback exemption an unsigned key-mode page is readable,
+// and the page is the local read-only panel (reads yes, writes no) — the one case the mode words cannot tell apart.
+const exempt = mapSession({ authenticated: false, login_available: true, key_required: true, no_key_lan: false, read_without_session: true, management_from_here: true }, 'en');
+assert.equal(exempt.readWithoutSession, true);
+assert.equal(needsLogin(exempt), true, 'the sign-in is still offered for the settings');
+assert.equal(canRead(exempt), true, 'the local read-only panel loads before a sign-in under the exemption');
+assert.equal(canChange(exempt), false, 'but nothing may be changed from it without a sign-in');
+assert.equal(exempt.keyRequired, true, 'the key mode switch itself is unchanged');
+assert.equal(loginNoteKey(exempt), 'login_hint_exempt', 'the exemption gets its own risk note');
+assert.equal(loginNoteKey(local), 'login_hint_local', 'a local key-mode page without the exemption keeps the old note');
+assert.equal(loginNoteKey(anon), null, 'a page with no local hint from the gateway gets no note');
+assert.equal(loginNoteKey(openLan), 'login_open', 'the no-key LAN mode keeps its own note');
+assert.equal(loginNoteKey(null), null, 'no session answer, no note');
+const sealed = mapSession({ authenticated: false, login_available: true, key_required: true, read_without_session: false }, 'en');
+assert.equal(sealed.readWithoutSession, false);
+assert.equal(canRead(sealed), false, 'the gateway says those reads would be refused and counted: send none');
+assert.equal(loginNoteKey(sealed), null, 'a page that is not on this PC gets no local note');
+assert.equal(mapSession({ authenticated: false, key_required: true }, 'en').readWithoutSession, null, 'an older gateway does not send the hint and the page keeps its old answer');
 
 /* the settings view, its form values and the patch a save sends */
 const program = {

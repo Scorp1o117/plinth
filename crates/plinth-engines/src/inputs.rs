@@ -69,6 +69,10 @@ pub struct ResolvedInputs {
     ple: Option<InputFile>,
     /// What the engine this set was resolved for reads besides the model's own weights.
     side: SideInputs,
+    /// A native `.basalt` pack carries its tower inside the pack: the Basalt *converted* route's projector is not a side
+    /// input of this launch, so an automatic setting stays automatic (the pack's own section table decides) and a
+    /// sibling `mmproj` is not locked or turned into a chosen file.
+    native_basalt: bool,
     /// What the pairing had to say (a missing override, a projector that is not a GGUF file, ...); shown with the estimate.
     warnings: Vec<String>,
 }
@@ -101,7 +105,11 @@ impl ResolvedInputs {
                 model.name
             )));
         }
-        let (projector, warnings) = if side.projector {
+        let native_basalt = crate::basalt::native_pack::is_basalt_pack(model);
+        // A native `.basalt` pack's tower is a section inside the file, not the projector a converted Basalt pack is built
+        // from. Resolving the side projector for it would turn automatic into Off (or a sibling into a chosen file) before
+        // `native_vision_written` ever reads the pack. Every other engine and the GGUF route keep the side input.
+        let (projector, warnings) = if side.projector && !native_basalt {
             let vision = vision::resolve(model.first(), opts.mmproj.as_ref());
             let projector = match vision.file {
                 Some(path) => Some(InputFile { identity: identity_of(&path)?, path }),
@@ -141,7 +149,7 @@ impl ResolvedInputs {
             }
             _ => None,
         };
-        Ok(Self { model_files, projector, mmproj: opts.mmproj.clone(), draft, ple, side, warnings })
+        Ok(Self { model_files, projector, mmproj: opts.mmproj.clone(), draft, ple, side, native_basalt, warnings })
     }
 
     /// Opens `path` for a launch: the identities are read from the first opening and the model (the headers and sizes the estimate
@@ -198,7 +206,9 @@ impl ResolvedInputs {
     /// the plan still reports that the side input is not used.
     pub fn options(&self, opts: &LaunchOptions) -> LaunchOptions {
         let mut effective = opts.clone();
-        if self.side.projector {
+        // A native .basalt pack is not given a projector file: its own section table (with the person's Off/File on top)
+        // is what the launch config reads, so an automatic setting is left automatic.
+        if self.side.projector && !self.native_basalt {
             effective.mmproj = Some(match &self.projector {
                 Some(p) => MmprojChoice::File(p.path.clone()),
                 None => MmprojChoice::Off,
@@ -318,6 +328,36 @@ mod tests {
         assert!(!none.lock_paths().contains(&mmproj));
         assert_eq!(none.options(&opts).mmproj, None);
         none.check(&model).unwrap();
+    }
+
+    /// A native `.basalt` pack carries its tower inside the file: it is not a projector beside the model, so the
+    /// `SideInputs` that says the *converted* Basalt route reads one must not turn its automatic setting into Off (or
+    /// a sibling projector into a chosen one). The pack's own settings decide, and an explicit Off/File stays the person's.
+    #[test]
+    fn a_native_basalt_pack_resolves_no_projector_side_input_and_keeps_its_setting() {
+        let d = tempfile::tempdir().unwrap();
+        let pack = d.path().join("native.basalt");
+        std::fs::write(&pack, b"BASALTMF a fixture pack, never read by this test").unwrap();
+        let model = ModelFiles {
+            name: "native".into(),
+            shards: vec![pack.clone()],
+            total_bytes: std::fs::metadata(&pack).unwrap().len(),
+            facts: crate::gguf::GgufFacts::default(),
+            companions: vec![],
+        };
+        // a projector beside it is not read by the native pack either
+        std::fs::write(d.path().join("mmproj-F16.gguf"), b"not a projector the pack reads").unwrap();
+        let opts = LaunchOptions::default();
+        let inputs = ResolvedInputs::resolve(&model, &opts, SideInputs::for_engine(EngineId::Basalt)).unwrap();
+        assert!(inputs.projector().is_none(), "a native pack reads its own tower, not a side file");
+        assert!(!inputs.lock_paths().iter().any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mmproj"))));
+        assert_eq!(inputs.options(&opts).mmproj, None, "automatic stays automatic for the pack's own section table");
+        // the person's own choice is not overwritten
+        let off = LaunchOptions { mmproj: Some(MmprojChoice::Off), ..Default::default() };
+        assert_eq!(ResolvedInputs::resolve(&model, &off, SideInputs::for_engine(EngineId::Basalt)).unwrap().options(&off).mmproj, Some(MmprojChoice::Off));
+        let chosen = d.path().join("mmproj-F16.gguf");
+        let file = LaunchOptions { mmproj: Some(MmprojChoice::File(chosen.clone())), ..Default::default() };
+        assert_eq!(ResolvedInputs::resolve(&model, &file, SideInputs::for_engine(EngineId::Basalt)).unwrap().options(&file).mmproj, Some(MmprojChoice::File(chosen)));
     }
 
     #[test]

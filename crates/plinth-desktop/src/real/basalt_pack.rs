@@ -42,7 +42,7 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, confirmed: bo
         started_ms: super::state::now_ms(),
         steps: std::sync::Mutex::new(std::collections::HashMap::new()),
         ctl: ctl.clone(),
-    });
+    })?;
     let (a, h, t, c) = (app.clone(), handle, task.clone(), ctl.clone());
     tauri::async_runtime::spawn(async move {
         // `done` is set however the future ends (return, early error, panic), so the task never stays busy

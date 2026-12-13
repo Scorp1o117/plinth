@@ -990,6 +990,20 @@ fn help_has_the_exit_table_and_a_real_description() {
     }
 }
 
+/// The flag that changes the local management boundary says so where a person reads it (issue #374): the help of every
+/// command that takes it names what a local program may then do, the trust it needs, and what does not change.
+#[test]
+fn the_loopback_exemption_help_names_the_local_risk() {
+    for c in ["run", "serve", "gateway"] {
+        let h = plinth(&[c, "--help"]).stdout;
+        assert!(h.contains("--loopback-exempt"), "`plinth {c} --help` does not offer it:\n{h}");
+        let flat = h.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in ["local program", "switch or stop the running model", "without a key", "does not change model files", "Other devices still need the key", "require a sign-in", "trust the local users and programs", "no-key LAN mode"] {
+            assert!(flat.contains(needle), "{needle:?} missing from the flattened `plinth {c} --help`:\n{flat}");
+        }
+    }
+}
+
 /// Every command, at any depth, takes `--json` and has a description.
 #[test]
 fn every_command_takes_json() {

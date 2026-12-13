@@ -112,7 +112,8 @@ or closing the console window.
   model's training length, the launch takes the longest context at which the same layers stay on the card
   (within a tenth), the conversation memory fits the free video memory beside them, and the cache takes a
   quarter of the free RAM at most. Without a training length or a free-VRAM reading it stays at 4096; a
-  context someone gave always wins, capped at the training length.
+  context someone gave always wins as it is (a number past the stated length is said, and no scaling is
+  added on its own); a preset nobody chose is capped at the training length.
 * **Tuning is a setting.** Cache type (`--cache-type-k/-v`), Flash Attention (`-fa`), batch (`-b`, with
   `-ub` pulled down when it is smaller), threads (`-t`) and parallel slots (`-np`, default 1) come from the
   settings screen, the model's launch profile (`plinth models profile save --cache-type/--flash-attn/
@@ -232,7 +233,12 @@ this PC's. `Gateway::set_security` changes keys and limits while it runs.
   (SHA-256 of both sides, then a fold). Wrong or missing: 401 with `{"error": {"message", "type", "code"}}`
   and `WWW-Authenticate`. This includes `/health` and `/plinth/status`. `OPTIONS` preflights carry no
   credentials and get no data. Requests from this PC (loopback) need the key too unless
-  `loopback_exempt` is set.
+  `loopback_exempt` is set. That switch is opt-in and changes more than the key: the local-proof gate also
+  admits a same-origin management request from this PC as the `/admin` page's own request (`Auth::Exempt`),
+  so a program on this PC that can send what the local page can send may stop or load models, switch models
+  or change settings with no key and no sign-in. No other device gets it, and the unsigned page's write
+  controls stay disabled. It is not the no-key LAN mode (`lan_require_key = false`, which admits private LAN
+  clients without a key). Only enable it when every other user and program on this PC is trusted.
 * Per-address limit on wrong keys: 10 in 60 s, then 429 with `Retry-After`, also for the right key
   while the window lasts.
 * Request bodies over `max_body_mib` get 413 before anything is read (by `Content-Length`; the
@@ -278,7 +284,9 @@ browser never stores the key: nothing is written to `localStorage` or `sessionSt
 in an error, or part of any answer. Sessions are 32 random bytes, compared in constant time, live in this process only
 (8 h idle / 12 h at most by default, `GatewayConfig::session_timings` for tests), and a restart forgets them. A new
 management key ends every session. Wrong keys are limited per client address (5 in 5 minutes, then a 5-minute lockout with
-`Retry-After`).
+`Retry-After`). A signed-in page sends no key: on the management routes its session stands in for the key, and the page's
+own reads are not counted against the limit on wrong keys above (which stays as it is, and holds for a limited address's
+session too).
 
 **CSRF.** Every request that changes something through a session must carry `x-plinth-csrf` with the token the login
 answer handed out; the gateway compares it in constant time, and the page sends nothing else. A foreign `Origin` is refused
@@ -333,6 +341,8 @@ desktop shows it and may run it elevated after the user agrees.
 plinth gateway --listen 0.0.0.0:17870 --backend-port <p> --access-key <key>   # or PLINTH_ACCESS_KEY, or --generate-key
 plinth run <model.gguf> --library <dir> --listen 0.0.0.0:17870 --settings <settings.json> --generate-key
    options: --show-key  --require-key  --loopback-exempt  --management-remote [--management-key K]  --max-body-mib N
+   (--loopback-exempt keeps the key optional for this PC and also admits the local admin page's own kind of
+   management request without the local token: local programs may then change models without a key or sign-in)
 plinth metrics live [--interval-ms 1000] [--count N] [--json] [--pid P] [--gpu auto|nvml|nvidia-smi|pdh|off]
 plinth metrics history --library <dir> --since 1h [--bucket minute|hour|day] [--resources] [--csv] [--json] [--out FILE]
 plinth net [--port 17870] [--json]                                              # LAN addresses + firewall state + the netsh command
@@ -432,8 +442,10 @@ prepare already carries an approved plan identity, which the Host checks the sam
 
 **Per-model settings** live in `plinth.model.json` next to the model (schema 1, keyed by file name, written
 atomically, validated when read; one bad entry does not hide the others): `auto_load`, `mmproj`
-(`auto` | `none` | a library file), up to 32 named launch profiles, a default profile, and `basalt_down_experts`
-(`as_is` | `q5_1` | `q8_0`, the Basalt conversion's choice for a file's Q5_K down experts; absent = `as_is`).
+(`auto` | `none` | a library file), up to 32 named launch profiles, a default profile, `basalt_down_experts`
+(`as_is` | `q5_1` | `q8_0`, the Basalt conversion's choice for a file's Q5_K down experts; absent = `as_is`), and
+`basalt_mtp` (`auto` | `off` | `on`: what the Basalt conversion does about the MTP drafter when the GGUF carries a
+next-token layer; absent = `auto`, the step on the build it was run on, and a note with the way to ask on the others).
 Global settings are in
 `<library>/autoload.json`. `modelmeta::resolve_launch` turns a profile (or the default, or plain llama.cpp/Balanced)
 into launch options; `POST /models/load` takes `profile` and still lets `engine`, `preset`, `context` and `alias`
@@ -451,8 +463,7 @@ when the `vision` section names a file it cannot open). **Strata's native pack r
 none of that: the engine opens the pack's own picture file itself, `Qwen4-35B-A3B-Vision.strata`, and Plinth passes
 `--vision <its absolute path>` (`strata::native_args`). An engine that does not say so (the pinned 0.1.74 accepts `--vision` and reads nothing; its verified-table entry says No) or cannot be asked (Unknown) gets pictures off, with the caps record's own sentence as the reason and the version shown as evidence only; on an AMD card the plan says why pictures stay off (upstream measured the reader pushing experts off an RX 7900
 XT); with the file missing the plan names it and the model's repository and starts without pictures - Plinth downloads no
-model files beside the model. Which engine does which is one table, `strata::caps_shim`: the Python-side facts are `true` for every build Plinth pins (with the control self-test findings as the reason), and the native picture reader is `native_vision(lib, build) -> Fact`, read from the capability record (`caps`), so no adapter compares a version itself. `Plan.steps` says for every start whether images are on (the reader runs on the CPU, no
-video memory) or why they are off. The engine saying yes is not enough on this route: Strata's control server (0.1.77) drops `--vision` unless the run config's `model_name` is one of its own family names and the control sees an engine of 0.1.75 or newer in its component folder. So the native run config carries `model_name` = the control's name for the pack (`qwen4-35b-a3b-compact`; asked from the control's `build_of_file`, else Plinth's own name for the one pinned pack when the control reads it as one of its builds) with Plinth's alias in `aliases`, and the child's environment has `STRATA_COMPONENTS_DIR` set to a folder Plinth owns, `<library>/derived/strata-components/<build folder>/components` (`strata::components`). The folder holds one hard link: the build's own `engine-component.json` under `shapes/q4_lite/engine/<version>/`; no exe, so the control cannot start another engine, and the run config's `exe` is the build's. The control reads that manifest and writes nothing there. It is made only for a start that reads pictures; the GGUF route gets none of this. The new fact `NativeVisionKeptByControl` (`caps`, from the control, per model, kept in the record) is the control's own `extra_args` run on the config Plinth will write; pictures are on only when `NativeVision` and `NativeVisionKeptByControl` both say yes, and the plan names the side that said no (or unknown, which is off and never a refusal). A Basalt pack is
+model files beside the model. Which engine does which is one table, `strata::caps_shim`: the Python-side facts are `true` for every build Plinth pins (with the control self-test findings as the reason), and the native picture reader is `native_vision(lib, build) -> Fact`, read from the capability record (`caps`), so no adapter compares a version itself. `Plan.steps` says for every start whether images are on (the reader runs on the CPU or, when the person chose the card, on the GPU) or why they are off. **The Strata GGUF route's reader options (issue #377).** The run config's `"vision"` section takes `gpu` and `max_tokens`, which the control server turns into the reader's own `--gpu` and `--max-tokens` (`serve/server.py::Vision.reader_args`; its `DEFAULT_MAX_TOKENS` is 1024 on the GPU and 300 on the CPU). Plinth writes the CPU reader, 300 image tokens per picture, and every physical core as threads when nothing is set — exactly the start every earlier build made — and the parameter page's `tuning.vision_gpu`/`tuning.vision_max_tokens` change only those two keys. No card number is written (the section has none; a GPU reader that cannot start falls back to the CPU by itself, `strata_control/vision_reader.py::cpu_fallback`, keeping the image limit), `0` is passed as the engine's own "no limit", and the image limit is per picture — never the conversation's context and never turned into a video memory figure. The native pack route reads pictures inside the engine and has no section, so those two fields are not offered for it (the catalog marks them `engine_has_no_option`), and PolyStrata keeps its CPU section unchanged. The engine saying yes is not enough on this route: Strata's control server (0.1.77) drops `--vision` unless the run config's `model_name` is one of its own family names and the control sees an engine of 0.1.75 or newer in its component folder. So the native run config carries `model_name` = the control's name for the pack (`qwen4-35b-a3b-compact`; asked from the control's `build_of_file`, else Plinth's own name for the one pinned pack when the control reads it as one of its builds) with Plinth's alias in `aliases`, and the child's environment has `STRATA_COMPONENTS_DIR` set to a folder Plinth owns, `<library>/derived/strata-components/<build folder>/components` (`strata::components`). The folder holds one hard link: the build's own `engine-component.json` under `shapes/q4_lite/engine/<version>/`; no exe, so the control cannot start another engine, and the run config's `exe` is the build's. The control reads that manifest and writes nothing there. It is made only for a start that reads pictures; the GGUF route gets none of this. The new fact `NativeVisionKeptByControl` (`caps`, from the control, per model, kept in the record) is the control's own `extra_args` run on the config Plinth will write; pictures are on only when `NativeVision` and `NativeVisionKeptByControl` both say yes, and the plan names the side that said no (or unknown, which is off and never a refusal). A Basalt pack is
 another matter: the engine reads pictures from the pack's own `vision/mmproj` section, so the projector is a *converter* input
 (`convert.py --mmproj <file>` instead of `--no-vision`) and its content is part of the pack's identity (the `vision:projector`
 source, so a pack converted with the tower is another pack: about the projector's size bigger, and a pack converted before is
@@ -465,7 +476,9 @@ checked to parse with llama-server b12971; they were not run with a real draft m
 
 **Estimator.** `plinth_hub::estimate` takes `ExtraModel` (mmproj, draft, MTP) and reports them in `Plan.extras`. The
 reader engines' projector is not an `ExtraModel`: `strata-vision.exe` holds it on the CPU, so the fit names its RAM in a note
-and the model's video-memory figures do not move. The
+and the model's video-memory figures do not move. When the Strata GGUF route puts the reader on the card (issue #377), its
+video memory is the reader's own as well: the fit says so in a note and still counts none of it (the estimate is a hint, not a
+refusal), exactly as the CPU case names the projector's RAM without adding it to the model. The
 caller sets the whole parameter set from the launch the adapter resolved, in one place (`fit::launch_overhead`):
 `Estimator::flash_attention` and `Estimator::ubatch` come from `-fa` and `-ub` for llama.cpp, and for the Strata family
 the Strata overhead table comes with the micro-batch that table is the conservative value for (512), or with the
@@ -555,7 +568,7 @@ see the tests in each module): Strata native `--device 0 --kv <cache> --vram-res
 Strata GGUF `--gpu 0 --kv <cache> --vram-reserve-mib <reserve> --pool-workers <0> --prefill <256>
 --ple-io direct --ram-keep-gib <free RAM less the OS room> --mmap-experts --conversation-cache-mib <0>
 --max-context N`; PolyStrata `--threads <all physical cores> --vram-reserve-mib <reserve> --kv <cache>
---conversation-cache-mib 0 --max-context N`; Basalt `kv fp16, parallel 1, mmap-experts, expert-cache auto` (no resident budget: the engine sizes it). The reserved video memory is 512 MiB unless set; `--ram-keep-gib` is the free
+--conversation-cache-mib 0 --max-context N`; Basalt `kv fp16, mmap-experts, expert-cache auto, max-context N` (no resident budget: the engine sizes it). A v0.6.2 config keeps `parallel: 1`; v0.7.0 and later write no request-slot key, so the engine's own default applies (v0.7.1: the model's most, up to 64; v0.7.2 and later: 1). `max-running` is written only when the person sets Requests at once (1..64): one instance's concurrent slots, never the number of model instances, and Plinth never guesses a number or video memory from it. The reserved video memory is 512 MiB unless set; `--ram-keep-gib` is the free
 RAM less the larger of 3 GiB and 15 % of the installed RAM, never below 1 GiB (8 GiB when free RAM cannot
 be read); `--threads` is every physical core; the conversation cache stays off unless set, because nothing
 documents it for this build on Windows. Basalt takes none of these: it works its own out. The context of a
@@ -578,7 +591,7 @@ the audit found, with the source of each engine default in the pinned trees:
 | KV type, `--kv` / `-ctk -ctv` | PolyStrata `fp16` (`docs/Q8_KV.md`), Strata `int8` (`docs/DETAILS.md`), llama.cpp `f16` | each engine's own word, or the person's |
 | Batch and micro-batch, `-b`/`-ub` | llama.cpp 2048/512 | Plinth's estimate, which the launch and the memory plan share; a person's `batch` wins |
 | Expert cache | `auto` (`docs/DETAILS.md`) | `auto` on both routes (never an explicit count unless set) |
-| Experts mapped (`--mmap-experts`, Basalt `mmap-experts`) | Basalt's own choice | Strata GGUF `--mmap-experts` (the route's verified command), Basalt `mmap-experts: true` (measured good), PolyStrata: no flag (it maps the model in place) |
+| Experts mapped (`--mmap-experts`, Basalt `mmap-experts`) | Basalt's own choice | Strata GGUF `--mmap-experts` (the route's verified command) unless a person turns it off: the parameter page offers on, off and Plinth's default (on), and **off is the flag absent** — the engine then loads every expert into RAM, which its own control words as the other side of the mapping (`serve/server_parts/engines.py::experts_loading_words`: "otherwise all of them go into RAM"). Basalt `mmap-experts: true` (measured good), PolyStrata: no flag (it maps the model in place) |
 | Threads (`--threads`, `-t`, `--pool-workers`) | PolyStrata 70 % of the usable CPUs (`docs/BACKENDS.md`) | every physical core, measured faster than every logical CPU (`docs/RADEON_PRO_5500M.md`); `--pool-workers 0` unless set |
 | Conversation cache (`--conversation-cache-mib`) | `0` — off (`docs/bench-results/2026-10-02-community-rtx-5090-iq3s/README.md`, `src/program/generate.cpp`) | `0`, as the verified run; a person's value wins |
 | Prompt chunk (`--prefill`) and draft depth (`--spec`) | `--prefill auto`, `--spec 4` (`docs/DETAILS.md`) | the Strata GGUF route's verified `--prefill 256 --spec 2` (left as the run that was measured; a change needs its own measured start) |
@@ -764,6 +777,17 @@ side file that the adapter shows to the unchanged `convert.py`; the file is dele
 drafter step. A file whose layer count or expert types a build is known to refuse is converted anyway
 with a warning; the engine decides at start. Basalt is not built from source.
 
+**The MTP drafter: the person's choice on the builds Plinth has not measured.** The step was run and its pack loaded on
+v0.7.1 only. v0.7.2 and v0.7.3 take the same converter options (`--mtp-source`, `--draft-vocab`) and write the same
+`mtp/*` sections (the audit found no option or section removed or renamed), so an explicit `"basalt_mtp": "on"` in the
+model's `plinth.model.json` runs the step on them too: the plan says which build was measured, and before the step the
+installed converter's own `convert.py`/`model_sections.py` are read for those options, sections and widths — a converter
+that does not show them stops the run before anything is converted, instead of a pack that quietly lacks the drafter.
+`"off"` never makes one, and the plan says the person asked for that. `auto` (absent) keeps Plinth's default: the step on
+v0.7.1, and on v0.7.2/v0.7.3 a note that names the build, says no load was measured there, and shows the setting that asks
+for it. A native `.basalt` pack is used as it is: it carries whatever drafter its publisher put in it, and the setting
+changes only a GGUF conversion (the plan says so when it is set for a native pack).
+
 **What happens to the Q5_K downs: the model's choice, left as they are by default.** The Q6_K downs have no
 choice: the engine refuses them at start, so they are always Q8_0. The Q5_K downs only switch the
 device-planned MoE tail on, and turning it on was measured slower on this PC, so the default
@@ -800,7 +824,7 @@ Parts land in `<library>/components/<id>/` (shared by every build that needs the
 |---|---|---|
 | `strata-control` | Python 3.12, `serve/`, `tools/`, the pinned `make_profile.py` | 63 MB |
 | `engine` | `strata.exe`, `strata-q4-lite.exe` (Strata CUDA 13) or `strata-poly.exe` | 590 MB / 90 MB |
-| `polystrata-control` | PolyStrata control server source at commit df2c3ff3 | 57 MB |
+| `polystrata-control` | PolyStrata control server source at commit 461eeedf | 57 MB |
 | `polystrata-cuda` | cudart 13.0.96, cuBLAS 13.1.0.3 | 406 MB |
 | `basalt-source` | Basalt `serve/`, `tools/`, converter at commit 5772b8e8 | 9 MB |
 | `basalt-cuda` | cudart 13.2.51, cuBLAS 13.3.0.5 | 390 MB |

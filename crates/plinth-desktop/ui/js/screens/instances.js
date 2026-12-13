@@ -3,10 +3,11 @@
 // the run folder's own log. The list is read when the page opens and again after every operation: the answer is the
 // state after the operation, never a promise. Creating and removing definitions is the next slice (the CLI writes them
 // today, `plinth instance create`), so this page never fakes a form for it.
-import { $, esc, ico, toast, bad, applyVars, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON } from '../util.js';
+import { $, esc, ico, toast, bad, applyVars, hint, gatewayBase, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON } from '../util.js';
 import { S, loadInstances, loadInstanceLogs } from '../store.js';
 import { api } from '../api.js';
 import { t, raw, th, msgText } from '../i18n.js';
+import { gatewayErrorHtml } from './logs.js';
 
 const el = () => $('[data-view=instances]');
 
@@ -141,7 +142,13 @@ const ALIAS_PATH = '<alias>';
  *  the line is never drawn as a route to these aliases. */
 function apiCard() {
   const i = S.instances;
-  const base = S.gateway?.base_url || (S.gateway?.address ? `http://${S.gateway.address}/v1` : '');
+  const g = S.gateway;
+  // Only a listening gateway has an address. `address` alone is not enough: while a start failed, the port belongs to
+  // whatever program holds it, and neither the page nor a copy button may hand that address out as Plinth's API.
+  const base = gatewayBase(g);
+  const failure = g?.error
+    ? `<div class="notice">${ico('warning')}<span>${gatewayErrorHtml(g.error)}</span></div>`
+    : '';
   const address = base
     ? `<span class="keybox mono">${esc(base)}</span><button class="btn btn-ghost sm" type="button" data-action="copy" data-copy="${esc(base)}" data-done="${esc(t('common.copied'))}">${ico('copy', true)}${esc(t('common.copy_address'))}</button>`
     : `<span class="keybox mono" data-none="true">${esc(t('instances.api_no_gateway'))}</span>`;
@@ -163,6 +170,7 @@ function apiCard() {
     <header><h2 class="t-card" id="h-insapi">${t('instances.api_title')}</h2>${hint('api')}</header>
     ${i.refused ? refusalBlock(i.refused) : ''}
     <div class="key-row">${address}</div>
+    ${failure}
     ${route}
   </section>`;
 }
@@ -223,7 +231,7 @@ function load() {
 
 /** Anything else that changed: the definitions, their logs, or the gateway address the header shows. */
 export function update(what) {
-  if (what === 'instances' || what === 'refresh' || what === 'instlogs') render();
+  if (what === 'instances' || what === 'refresh' || what === 'instlogs' || what === 'gateway') render();
 }
 
 /** What the toast says when an operation settled, and the glyph it carries. */

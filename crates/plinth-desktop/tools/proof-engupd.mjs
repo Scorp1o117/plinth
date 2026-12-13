@@ -35,12 +35,17 @@ mkdirSync(b100, { recursive: true });
 copyFileSync(`${ex}/fake_llama_server.exe`, `${b100}/llama-server.exe`);
 writeFileSync(`${b100}/fake.txt`, 'build=100\nmode=ok\n');
 writeFileSync(`${b100}/engine.json`, JSON.stringify({ engine: 'llama_cpp', version: 'b100', backend: 'cpu', commit: null, mode: 'downloaded', external_dir: null, imported_from: null, created_at: '2026-01-01T00:00:00.000Z' }));
-// the user's model: a tiny GGUF header (version 3, no tensors, general.architecture = llama) the fake server accepts without reading it
+// the user's model: a tiny GGUF header (version 3, two matrices, general.architecture = llama) the fake server accepts without reading it
 function gguf() {
   const s = (x) => { const b = Buffer.from(x); const l = Buffer.alloc(8); l.writeBigUInt64LE(BigInt(b.length)); return Buffer.concat([l, b]); };
-  const h = Buffer.alloc(24); h.write('GGUF'); h.writeUInt32LE(3, 4); h.writeBigUInt64LE(0n, 8); h.writeBigUInt64LE(1n, 16);
+  const h = Buffer.alloc(24); h.write('GGUF'); h.writeUInt32LE(3, 4); h.writeBigUInt64LE(2n, 8); h.writeBigUInt64LE(1n, 16);
   const ty = Buffer.alloc(4); ty.writeUInt32LE(8);
-  const body = Buffer.concat([h, s('general.architecture'), ty, s('llama')]);
+  const matrix = (name, offset) => {
+    const info = Buffer.alloc(32);
+    info.writeUInt32LE(2); info.writeBigUInt64LE(4n, 4); info.writeBigUInt64LE(4n, 12); info.writeBigUInt64LE(offset, 24);
+    return Buffer.concat([s(name), info]);
+  };
+  const body = Buffer.concat([h, s('general.architecture'), ty, s('llama'), matrix('a.weight', 0n), matrix('b.weight', 64n)]);
   return Buffer.concat([body, Buffer.alloc(4096 - body.length)]);
 }
 const tiny = `${lib}/models/org/tiny-GGUF/main/tiny.gguf`;

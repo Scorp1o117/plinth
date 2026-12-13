@@ -312,7 +312,7 @@ async fn autoload_refuses_a_draft_model_replaced_after_its_estimate() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_split_draft_model_is_estimated_as_all_of_its_parts() {
+async fn a_split_draft_model_is_estimated_as_all_of_its_parts_and_the_estimate_never_stops_the_start() {
     let t = tempfile::tempdir().unwrap();
     // a CUDA build and one probed card, so the draft's weights have to fit the card's free memory
     let r = rig_full(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::LlamaCpp), plinth_engines::Backend::Cuda12, Some(vec![device("CUDA0", "Test GPU")])).await;
@@ -325,17 +325,25 @@ async fn a_split_draft_model_is_estimated_as_all_of_its_parts() {
     put_sparse_model(t.path(), "o/shared/main/draft-single.gguf", 2 << 30);
     r.m.set_hardware_override(Some(gpu_pc(Some(3000))));
     draft_profile(&c, &r.base, "Split", "o/shared/main/draft-00001-of-00002.gguf").await;
+    // the estimate counts every part the engine's loader opens: it says the start does not fit the 3000 MiB that are free
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/fit", r.base), &json!({"model": ALPHA, "profile": "Split", "engine": "llama_cpp"})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!((v["report"]["fits"].as_bool(), v["report"]["code"].as_str()), (Some(false), Some("not_enough_vram")), "{v}");
+    // and it is a diagnostic: the request still reaches the engine, which answers (owner's rule: an estimate is shown, it is
+    // not a gate)
     let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
-    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("not_enough_vram")), "{v}");
-    assert_eq!(r.loads.load(Ordering::SeqCst), 0, "the split draft was started on the estimate of its first part");
-    assert!(r.h.running().is_none());
-    assert!(r.h.supervisor.status().await.is_none());
+    assert_eq!(s, 200, "the estimate does not stop a start: {v}");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 1, "the split draft was started on the estimate of its first part");
+    r.h.stop().await.unwrap();
 
-    // one part of that size alone fits and starts: it was the second part that was not counted
+    // one part of that size alone: the estimate says it fits, and it starts
     draft_profile(&c, &r.base, "Single", "o/shared/main/draft-single.gguf").await;
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/fit", r.base), &json!({"model": ALPHA, "profile": "Single", "engine": "llama_cpp"})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["report"]["fits"], true, "{v}");
     let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
     assert_eq!(s, 200, "{v}");
-    assert_eq!(r.loads.load(Ordering::SeqCst), 1);
+    assert_eq!(r.loads.load(Ordering::SeqCst), 2);
     r.h.stop().await.unwrap();
 }
 
@@ -594,21 +602,18 @@ async fn with_switching_off_another_running_model_is_never_unloaded() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_model_that_does_not_fit_is_refused_for_a_request_and_only_warned_when_a_person_asks() {
+async fn a_model_that_does_not_fit_is_still_started_for_a_request_and_the_estimate_says_so() {
     let t = tempfile::tempdir().unwrap();
     let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
     let c = client();
     allow(&c, &r.base, ALPHA).await;
     r.m.set_hardware_override(Some(HardwareFacts { gpus: vec![], ram_total_bytes: 32 << 30, ram_free_bytes: Some(200 << 20) }));
+    // the estimate says the private memory does not fit — and it is a diagnostic, so the request reaches the engine and is
+    // answered (owner's rule: an estimate is shown, it is not a gate)
     let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
-    assert_eq!(s, 503, "{v}");
-    assert_eq!(v["error"]["type"], "not_enough_ram");
-    assert!(v["error"]["message"].as_str().unwrap().contains("RAM"), "{v}");
-    assert_eq!(v["error"]["code"], "not_enough_ram", "{v}");
-    assert_eq!(v["error"]["params"]["available"], 200u64 << 20, "{v}");
-    assert!(v["error"]["params"]["needed"].as_u64().unwrap() > 0, "{v}");
-    assert!(r.h.running().is_none());
-    assert!(r.h.supervisor.status().await.is_none(), "no process was started");
+    assert_eq!(s, 200, "the estimate does not stop a start: {v}");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 1);
+    r.h.stop().await.unwrap();
     // the same model through the estimate route: a person's question is answered with a warning, never a refusal (the
     // engine decides whether it runs; audit row 25)
     let (s, v) = post(&c, format!("{}/plinth/v1/models/fit", r.base), &json!({"model": ALPHA})).await;
@@ -654,6 +659,42 @@ async fn the_fit_route_estimates_the_tuning_that_will_start_and_refuses_a_bad_on
 
     // a cache type no engine has is refused with its own code, never silently estimated as f16
     let (s, bad) = post(&c, url, &json!({"model": ALPHA, "tuning": {"cache_type": "q5_1"}})).await;
+    assert_eq!(s, 422, "{bad}");
+    assert_eq!(bad["error"]["type"], "invalid_model_settings", "{bad}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fit_route_reads_the_persons_extra_arguments_like_the_start() {
+    // A hand-typed `-ctk q3_k` is what the start runs; the estimate must not be made for f16 KV at the control's context
+    // while the launch uses the person's. A word Plinth cannot size is `estimated: false` with no invented figure, and
+    // the report still fits: an estimate is never a gate.
+    let t = tempfile::tempdir().unwrap();
+    let r = rig_full(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::LlamaCpp), plinth_engines::Backend::Cpu, None).await;
+    let c = client();
+    let url = format!("{}/plinth/v1/models/fit", r.base);
+
+    let (s, plain) = post(&c, url.clone(), &json!({"model": ALPHA, "engine": "llama_cpp", "context": 2048})).await;
+    assert_eq!(s, 200, "{plain}");
+    assert_eq!(plain["report"]["estimated"].as_bool(), Some(true), "{plain}");
+
+    let (s, unknown) = post(&c, url.clone(), &json!({"model": ALPHA, "engine": "llama_cpp", "context": 2048, "extra_args": ["-ctk", "q3_k"]})).await;
+    assert_eq!(s, 200, "{unknown}");
+    assert_eq!(unknown["report"]["fits"].as_bool(), Some(true), "an estimate never stops a start: {unknown}");
+    assert_eq!(unknown["report"]["estimated"].as_bool(), Some(false), "an unsizable cache word has no figure: {unknown}");
+    assert_eq!(unknown["report"]["need_vram_bytes"].as_u64(), Some(0), "no figure is invented: {unknown}");
+    assert!(unknown["report"]["notes"].as_array().is_some_and(|n| n.iter().any(|x| x.as_str().is_some_and(|s| s.contains("cannot size q3_k")))), "{unknown}");
+
+    // the person's own `-c` is the context the estimate is made for, not the control's 2048
+    let (s, long) = post(&c, url.clone(), &json!({"model": ALPHA, "engine": "llama_cpp", "context": 2048, "extra_args": ["-c", "4096"]})).await;
+    assert_eq!(s, 200, "{long}");
+    assert_eq!(long["report"]["context"].as_u64(), Some(4096), "{long}");
+
+    // a word the pinned engine lists is sized, and an extra argument that is not a list is refused with the route's own code
+    let (s, sized) = post(&c, url.clone(), &json!({"model": ALPHA, "engine": "llama_cpp", "context": 2048, "extra_args": ["-ctk", "q5_0"]})).await;
+    assert_eq!(s, 200, "{sized}");
+    assert_eq!(sized["report"]["estimated"].as_bool(), Some(true), "{sized}");
+    assert!(sized["report"]["need_ram_bytes"].as_u64().unwrap_or(0) > 0, "a sized word has a memory figure: {sized}");
+    let (s, bad) = post(&c, url, &json!({"model": ALPHA, "engine": "llama_cpp", "extra_args": "-ctk q3_k"})).await;
     assert_eq!(s, 422, "{bad}");
     assert_eq!(bad["error"]["type"], "invalid_model_settings", "{bad}");
 }
@@ -1234,7 +1275,7 @@ fn put_unestimable(root: &std::path::Path, id: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn auto_load_refuses_with_its_own_code_for_a_missing_estimate_and_too_little_memory_and_warns_for_an_unreadable_one() {
+async fn auto_load_starts_what_the_estimate_cannot_confirm_and_never_stops_a_start_for_it() {
     let t = tempfile::tempdir().unwrap();
     let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
     put_unestimable(t.path(), GAMMA);
@@ -1243,10 +1284,14 @@ async fn auto_load_refuses_with_its_own_code_for_a_missing_estimate_and_too_litt
     allow(&c, &r.base, GAMMA).await;
     let url = format!("{}/v1/chat/completions", r.base);
 
-    // the file reads but no estimate can be made: refused, not started on a guess
+    // the file reads but no estimate can be made: the report says so, and the start goes on to the engine (owner's rule)
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/fit", r.base), &json!({"model": GAMMA})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["report"]["estimated"], false, "{v}");
     let (s, v) = post(&c, url.clone(), &chat("gamma")).await;
-    assert_eq!((s, v["error"]["type"].as_str()), (422, Some("estimate_unavailable")), "{v}");
-    assert!(r.h.supervisor.status().await.is_none() && r.h.running().is_none(), "nothing was started");
+    assert_eq!(s, 200, "a missing estimate does not stop a start: {v}");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 1);
+    r.h.stop().await.unwrap();
 
     // the system will not say how much memory is free: an unknown, warned about in the estimate, and the start goes ahead
     // (a refusal is for a confirmed no, never for a reading the system would not give)
@@ -1255,11 +1300,11 @@ async fn auto_load_refuses_with_its_own_code_for_a_missing_estimate_and_too_litt
     assert_eq!(s, 200, "an unread free-RAM figure is a warning, never a refusal: {v}");
     r.h.stop().await.unwrap();
 
-    // not enough memory
+    // not enough memory: said in the estimate, and still started
     r.m.set_hardware_override(Some(HardwareFacts { ram_free_bytes: Some(200 << 20), ..roomy_pc() }));
     let (s, v) = post(&c, url.clone(), &chat("alpha")).await;
-    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("not_enough_ram")), "{v}");
-    assert!(r.h.supervisor.status().await.is_none() && r.h.running().is_none(), "nothing was started");
+    assert_eq!(s, 200, "the estimate does not stop a start: {v}");
+    r.h.stop().await.unwrap();
 
     // a real estimate and a readable free-RAM number that is big enough: it starts
     r.m.set_hardware_override(Some(roomy_pc()));
@@ -1305,11 +1350,15 @@ async fn auto_load_of_a_gpu_start_needs_a_real_free_video_memory_reading_and_a_c
     assert_eq!((s, v["error"]["type"].as_str()), (503, Some("vram_unreadable")), "{v}");
     assert!(nothing_started());
 
-    // a real reading that is too low is a confirmed no as well
+    // a real reading that is too low: the estimate says the start does not fit, and the start goes on to the engine anyway
+    // (owner's rule: an estimate is shown, it is not a gate)
     r.m.set_hardware_override(Some(gpu_pc(Some(50))));
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/fit", r.base), &json!({"model": ALPHA})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!((v["report"]["fits"].as_bool(), v["report"]["code"].as_str()), (Some(false), Some("not_enough_vram")), "{v}");
     let (s, v) = post(&c, url.clone(), &chat("alpha")).await;
-    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("not_enough_vram")), "{v}");
-    assert!(nothing_started());
+    assert_eq!(s, 200, "the estimate does not stop a start: {v}");
+    r.h.stop().await.unwrap();
 
     // a real reading that is big enough: it starts
     r.m.set_hardware_override(Some(gpu_pc(Some(12000))));
@@ -1491,4 +1540,120 @@ async fn a_request_load_of_an_unprepared_model_is_refused_without_converting_or_
     assert_eq!(after.model_name, running_before.model_name);
     assert_eq!(after.generation, running_before.generation);
     h.stop().await.unwrap();
+}
+
+/// A Qwen4-shaped header (the family of issue #288: 41 blocks, one full-attention layer every 4) with `len` bytes of
+/// (unwritten, sparse) tail, so a model of a real size costs nothing on disk: the estimate reads the header and the length.
+fn put_sparse_qwen4(root: &std::path::Path, id: &str, len: u64) {
+    use std::io::Write;
+    let mut b = GgufBuilder::new()
+        .kv("general.architecture", V::Str("qwen4exp".into()))
+        .kv("qwen4exp.block_count", V::U32(41))
+        .kv("qwen4exp.nextn_predict_layers", V::U32(1))
+        .kv("qwen4exp.embedding_length", V::U32(2048))
+        .kv("qwen4exp.attention.head_count", V::U32(16))
+        .kv("qwen4exp.attention.head_count_kv", V::U32(2))
+        .kv("qwen4exp.attention.key_length", V::U32(256))
+        .kv("qwen4exp.attention.value_length", V::U32(256))
+        .kv("qwen4exp.context_length", V::U32(262_144))
+        .kv("qwen4exp.full_attention_interval", V::U32(4))
+        .tensor("token_embd.weight", &[2048, 32_000], 1)
+        .tensor("output_norm.weight", &[2048], 0);
+    // tensors of a real size (about 11.7 GiB in all), so the estimator's weights are the model's own and not a guess
+    for i in 0..40 {
+        b = b.tensor(&format!("blk.{i}.attn_q.weight"), &[2048, 2048], 1).tensor(&format!("blk.{i}.ffn_up.weight"), &[2048, 73_728], 1);
+    }
+    let p = root.join("lib").join("models").join(id.replace('/', std::path::MAIN_SEPARATOR_STR));
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let mut f = std::fs::File::create(&p).unwrap();
+    f.write_all(&b.build(1024)).unwrap();
+    f.set_len(len).unwrap();
+}
+
+/// The saved profile of a PolyStrata start at 192K with the engine's own nvfp4 conversation memory, made the default.
+async fn polystrata_nvfp4_profile(c: &reqwest::Client, base: &str) {
+    let (s, v) = post(c, format!("{base}/plinth/v1/models/profiles"), &json!({"model": ALPHA, "profile": {"name": "Poly", "engine": "polystrata", "context": 196608, "tuning": {"cache_type": "nvfp4"}}})).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = post(c, format!("{base}/plinth/v1/models/settings"), &json!({"model": ALPHA, "auto_load": "allow", "default_profile": "Poly"})).await;
+    assert_eq!(s, 200, "{v}");
+}
+
+/// Issue #288 and the owner's rule: the unified estimate asks for more video memory than the old, llama.cpp-shaped one did for
+/// a PolyStrata start (the old bound put every expert in RAM). That must not become a refusal: the estimate is shown, the
+/// verdict is not faked, and the request reaches the engine.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_polystrata_start_the_unified_estimate_says_does_not_fit_still_reaches_the_engine() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig_full(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::Polystrata), plinth_engines::Backend::Cuda12, Some(vec![device("CUDA0", "Test GPU")])).await;
+    let c = client();
+    // a Qwen4-shaped model of 12 GiB on a card with 8 GiB free
+    put_sparse_qwen4(t.path(), ALPHA, 13 << 30);
+    r.m.set_hardware_override(Some(gpu_pc(Some(6000))));
+    polystrata_nvfp4_profile(&c, &r.base).await;
+
+    // the estimate says the start does not fit, and does not pretend otherwise
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/fit", r.base), &json!({"model": ALPHA, "profile": "Poly", "engine": "polystrata"})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!((v["report"]["fits"].as_bool(), v["report"]["code"].as_str()), (Some(false), Some("not_enough_vram")), "{v}");
+    assert!(v["report"]["need_vram_bytes"].as_u64().unwrap() > 6000 * (1 << 20), "the unified placement asks for weights on the card: {v}");
+
+    // and the request still reaches the engine, which answers
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 200, "an estimate is shown, it is not a gate: {v}");
+    assert_eq!(r.h.running().unwrap().engine, EngineId::Polystrata);
+    assert_eq!(r.loads.load(Ordering::SeqCst), 1);
+    r.h.stop().await.unwrap();
+}
+
+/// The same start with an engine that answers `/health` and then refuses its first request over a resident budget and exits:
+/// what a person gets is the engine's own line, never the estimate's answer in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_estimate_that_says_no_does_not_replace_the_engines_own_error() {
+    let t = tempfile::tempdir().unwrap();
+    put_sparse_qwen4(t.path(), ALPHA, 13 << 30);
+    let lib = Library::new(t.path().join("lib"));
+    let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), security: SecurityConfig::default(), local_token: Some(local_token()), ..Default::default() }).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", gw.addr().port());
+    let h = Arc::new(EngineHost::new(lib.clone(), gw));
+    let loads = Arc::new(AtomicUsize::new(0));
+    let (l2, lib2) = (loads.clone(), lib.clone());
+    let factory: AdapterFactory = Arc::new(move |_| {
+        let mut a = FakeAdapter::new(&lib2, "refuses-first-request");
+        a.engine = Some(EngineId::Polystrata);
+        a.backend = plinth_engines::Backend::Cuda12;
+        a.devices = Some(vec![device("CUDA0", "Test GPU")]);
+        a.exit_on_first_chat = true;
+        a.starts = Some(l2.clone());
+        Ok(Arc::new(a))
+    });
+    let m = HostManager::attach(&h, factory);
+    m.set_hardware_override(Some(gpu_pc(Some(6000))));
+    let c = client();
+    polystrata_nvfp4_profile(&c, &base).await;
+
+    let (s, v) = post(&c, format!("{base}/v1/chat/completions"), &chat("alpha")).await;
+    assert_eq!(loads.load(Ordering::SeqCst), 1, "the engine was really started: {v}");
+    assert_ne!(v["error"]["type"].as_str(), Some("not_enough_vram"), "the estimate's answer never takes the engine's place: {v}");
+    assert!(v.to_string().contains("resident-budget-gib"), "the engine's own line is what a person gets: {s} {v}");
+    assert!(h.running().is_none(), "nothing was published for a start the engine refused");
+}
+
+/// An explicit choice of layers and context is the person's own: the estimate is shown beside it and does not stop it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_explicit_layer_and_context_choice_is_started_even_when_the_estimate_says_no() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig_full(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::LlamaCpp), plinth_engines::Backend::Cuda12, Some(vec![device("CUDA0", "Test GPU")])).await;
+    let c = client();
+    put_sparse_qwen4(t.path(), ALPHA, 13 << 30);
+    r.m.set_hardware_override(Some(gpu_pc(Some(6000))));
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/profiles", r.base), &json!({"model": ALPHA, "profile": {"name": "Explicit", "engine": "llama_cpp", "context": 32768, "gpu_layers": 99}})).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/settings", r.base), &json!({"model": ALPHA, "auto_load": "allow", "default_profile": "Explicit"})).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/fit", r.base), &json!({"model": ALPHA, "profile": "Explicit", "engine": "llama_cpp"})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!((v["report"]["fits"].as_bool(), v["report"]["code"].as_str()), (Some(false), Some("not_enough_vram")), "{v}");
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 200, "an explicit choice is started; the estimate is only shown: {v}");
+    r.h.stop().await.unwrap();
 }

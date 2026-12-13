@@ -6,11 +6,17 @@
 //!   addresses are refused either way, even when the socket is bound wide.
 //! * **Key mode** (`lan_require_key`): every request from another device needs the access key, as
 //!   `Authorization: Bearer <key>` or `x-api-key: <key>` (Anthropic clients). The key is compared in
-//!   constant time. Requests from this PC are exempt only when `loopback_exempt` is set.
+//!   constant time. Requests from this PC are exempt only when `loopback_exempt` is set. That exemption is opt-in
+//!   and default false; in key mode it also admits a same-origin management request from this PC as the `/admin`
+//!   page's own (`Auth::Exempt`), so a local program that can send one may switch or stop the running model, or change
+//!   settings, without the local token. No other device gets it, and the unsigned page's write controls stay disabled.
 //! * Two classes of routes: **inference** (`/v1/...`, `/health`, `/plinth/status`) and
 //!   **management** (`/plinth/v1/...`: list, load, switch and stop models, metrics). Management is not
 //!   reachable from other devices unless `management_remote` is on, and then it needs its own key.
 //! * Wrong keys are counted per client IP; past the limit the IP gets 429 for the rest of the minute.
+//! * A live `/admin` session (the cookie the login route sets, see [`session`]) stands in for the key on the management
+//!   routes, and only there. It is not a wrong key: a signed-in page's own polling neither uses up the failure count nor
+//!   starts it over, and a limited address stays limited for its session too.
 //!
 //! Keys are never logged, never put in an error message and hidden from `Debug`.
 
@@ -97,6 +103,31 @@ impl SecurityConfig {
     /// True when private LAN clients are admitted with no key at all (the convenience mode of 0.1.7).
     pub fn lan_without_key(&self) -> bool {
         self.remote && !self.lan_require_key
+    }
+
+    /// Whether a management read (status, net, models, audit) from `peer` is admitted with neither a key nor an `/admin`
+    /// session: this PC on a local-only gateway, every admitted client in the no-key LAN mode, or this PC under
+    /// `loopback_exempt`. It is the same admission [`decide`] gives a credential-free management request, without a key
+    /// check, a session or a failure count; it says nothing about changing anything and never names a reason. The `/admin`
+    /// session answer hands this one Boolean to the page, so an unsigned local page knows whether the read-only panel may
+    /// load before a sign-in (in key mode without the exemption those reads would be refused and counted as wrong keys).
+    pub fn reads_without_credentials(&self, peer: IpAddr) -> bool {
+        let peer = peer.to_canonical();
+        let here = peer.is_loopback();
+        if !self.remote {
+            // The socket is loopback only here; a foreign peer is refused before any read.
+            return here;
+        }
+        if !here && !is_private_lan(peer) {
+            // A public source is refused whatever any switch says.
+            return false;
+        }
+        if !self.lan_require_key {
+            // The no-key LAN mode: this PC and private LAN clients read freely.
+            return true;
+        }
+        // Key mode: only this PC, and only with the exemption on.
+        here && self.loopback_exempt
     }
 
     /// Key mode refuses to start without a key (and management over the network without its own).
@@ -303,8 +334,10 @@ pub fn is_private_lan(ip: IpAddr) -> bool {
     }
 }
 
-/// The access decision for one request. `peer` is the client address of the TCP connection.
-pub fn decide(cfg: &SecurityConfig, limiter: &FailureLimiter, peer: IpAddr, class: RouteClass, headers: &HeaderMap, now: Instant) -> Decision {
+/// The access decision for one request. `peer` is the client address of the TCP connection. `admin_session` says the
+/// request carried a live `/admin` session (the gateway checks the cookie itself): it stands in for the key on the
+/// management routes, and on no other route.
+pub fn decide(cfg: &SecurityConfig, limiter: &FailureLimiter, peer: IpAddr, class: RouteClass, headers: &HeaderMap, now: Instant, admin_session: bool) -> Decision {
     let peer = peer.to_canonical();
     let from_other_device = !peer.is_loopback();
     if !cfg.remote {
@@ -330,6 +363,9 @@ pub fn decide(cfg: &SecurityConfig, limiter: &FailureLimiter, peer: IpAddr, clas
         return Decision::RateLimited(wait);
     }
     let ok = match presented_key(headers) {
+        // No key, but a live `/admin` session on a management route: the page proved the key when it signed in and no
+        // longer has it. That is not a wrong key, so it neither uses up the failure count nor starts it over.
+        None if admin_session && class == RouteClass::Management => Some(Auth::AdminSession),
         None => None,
         Some(k) => {
             // compare against every acceptable key, without stopping at the first match
@@ -382,7 +418,12 @@ mod tests {
     }
 
     fn d(cfg: &SecurityConfig, lim: &FailureLimiter, ip: &str, class: RouteClass, hdr: &HeaderMap) -> Decision {
-        decide(cfg, lim, ip.parse().unwrap(), class, hdr, Instant::now())
+        decide(cfg, lim, ip.parse().unwrap(), class, hdr, Instant::now(), false)
+    }
+
+    /// [`decide`] for a request that carried a live `/admin` session.
+    fn ds(cfg: &SecurityConfig, lim: &FailureLimiter, ip: &str, class: RouteClass, hdr: &HeaderMap) -> Decision {
+        decide(cfg, lim, ip.parse().unwrap(), class, hdr, Instant::now(), true)
     }
 
     #[test]
@@ -415,6 +456,37 @@ mod tests {
         let lim = FailureLimiter::default();
         assert_eq!(d(&cfg, &lim, "127.0.0.1", RouteClass::Inference, &h(&[])), Decision::Allow(Auth::Exempt));
         assert_eq!(d(&cfg, &lim, LAN, RouteClass::Inference, &h(&[])), Decision::Unauthorized, "other devices still need it");
+    }
+
+    /// The read-only hint the `/admin` session answer carries is exactly the admission [`decide`] gives a credential-free
+    /// management read from the same peer: true wherever that read is allowed, false wherever it would be refused (and,
+    /// in key mode without the exemption, counted as a wrong key). It is false for every other device in key mode, also
+    /// when this PC is exempt.
+    #[test]
+    fn the_read_only_hint_matches_the_management_read_admission_per_peer() {
+        let local = SecurityConfig::default();
+        let no_key = SecurityConfig { remote: true, lan_require_key: false, ..Default::default() };
+        let keyed = SecurityConfig::remote_with_key(KEY);
+        let exempt = SecurityConfig { loopback_exempt: true, ..SecurityConfig::remote_with_key(KEY) };
+        for (cfg, case) in [(&local, "local-only"), (&no_key, "no-key LAN"), (&keyed, "key mode"), (&exempt, "loopback exemption")] {
+            for peer in ["127.0.0.1", "::ffff:127.0.0.1", "::1", LAN, "8.8.8.8"] {
+                let ip: IpAddr = peer.parse().unwrap();
+                let lim = FailureLimiter::default();
+                let admission = decide(cfg, &lim, ip, RouteClass::Management, &h(&[]), Instant::now(), false);
+                let readable = matches!(admission, Decision::Allow(_));
+                assert_eq!(cfg.reads_without_credentials(ip), readable, "{case}: {peer} -> {admission:?}");
+                // an admission that is not allowed is a failure count for the peer: the page must never send that read
+                assert!(!readable || lim.blocked(ip, cfg.auth_failures_per_minute, Instant::now()).is_none(), "{case}: {peer}");
+            }
+        }
+        // the exemption is this PC's only: another device still needs the key and the hint says no
+        assert!(exempt.reads_without_credentials("127.0.0.1".parse().unwrap()));
+        assert!(!exempt.reads_without_credentials(LAN.parse::<IpAddr>().unwrap()));
+        assert!(!exempt.reads_without_credentials("8.8.8.8".parse::<IpAddr>().unwrap()));
+        // and the no-key LAN mode is the one that opens the reads to the private LAN
+        assert!(no_key.reads_without_credentials(LAN.parse::<IpAddr>().unwrap()));
+        assert!(!no_key.reads_without_credentials("8.8.8.8".parse::<IpAddr>().unwrap()));
+        assert!(!keyed.reads_without_credentials(LAN.parse::<IpAddr>().unwrap()));
     }
 
     #[test]
@@ -512,18 +584,95 @@ mod tests {
         let t0 = Instant::now();
         let bad = h(&[("authorization", "Bearer wrong")]);
         let good = h(&[("authorization", &format!("Bearer {KEY}"))]);
+        let lan: IpAddr = LAN.parse().unwrap();
         for i in 0..10 {
-            assert_eq!(decide(&cfg, &lim, LAN.parse().unwrap(), RouteClass::Inference, &bad, t0 + Duration::from_secs(i)), Decision::Unauthorized);
+            assert_eq!(decide(&cfg, &lim, lan, RouteClass::Inference, &bad, t0 + Duration::from_secs(i), false), Decision::Unauthorized);
         }
         // the 11th attempt is limited, even with the right key
-        match decide(&cfg, &lim, LAN.parse().unwrap(), RouteClass::Inference, &good, t0 + Duration::from_secs(11)) {
+        match decide(&cfg, &lim, lan, RouteClass::Inference, &good, t0 + Duration::from_secs(11), false) {
             Decision::RateLimited(w) => assert!((1..=60).contains(&w)),
             o => panic!("{o:?}"),
         }
         // another address is not affected
-        assert_eq!(decide(&cfg, &lim, "192.168.1.51".parse().unwrap(), RouteClass::Inference, &good, t0), Decision::Allow(Auth::Key));
+        assert_eq!(decide(&cfg, &lim, "192.168.1.51".parse().unwrap(), RouteClass::Inference, &good, t0, false), Decision::Allow(Auth::Key));
         // a minute after the first failure the window has moved on
-        assert_eq!(decide(&cfg, &lim, LAN.parse().unwrap(), RouteClass::Inference, &good, t0 + Duration::from_secs(61)), Decision::Allow(Auth::Key));
+        assert_eq!(decide(&cfg, &lim, lan, RouteClass::Inference, &good, t0 + Duration::from_secs(61), false), Decision::Allow(Auth::Key));
+    }
+
+    /// A live `/admin` session stands in for the key on the management routes, and only there.
+    #[test]
+    fn a_live_session_opens_the_management_routes_and_only_them() {
+        let mut cfg = SecurityConfig { management_key: Some(MKEY.into()), ..SecurityConfig::remote_with_key(KEY) };
+        let lim = FailureLimiter::default();
+        let with = |k: &str| h(&[("authorization", &format!("Bearer {k}"))]);
+        // this PC, no key in the request: the session is the credential
+        assert_eq!(ds(&cfg, &lim, "127.0.0.1", RouteClass::Management, &h(&[])), Decision::Allow(Auth::AdminSession));
+        assert!(Auth::AdminSession.is_management());
+        // it changes nothing about who may reach management: another device is refused until remote management is on ...
+        assert_eq!(ds(&cfg, &lim, LAN, RouteClass::Management, &h(&[])), Decision::Forbidden("management_remote_disabled"));
+        cfg.management_remote = true;
+        assert_eq!(ds(&cfg, &lim, LAN, RouteClass::Management, &h(&[])), Decision::Allow(Auth::AdminSession));
+        // ... a public source is refused before anything is looked at ...
+        assert_eq!(ds(&cfg, &lim, "8.8.8.8", RouteClass::Management, &h(&[])), Decision::Forbidden("public_address"));
+        // ... and the chat routes never take the cookie: there it is a missing key, counted like one
+        let t0 = Instant::now();
+        let lan: IpAddr = LAN.parse().unwrap();
+        for i in 0..10 {
+            assert_eq!(decide(&cfg, &lim, lan, RouteClass::Inference, &h(&[]), t0 + Duration::from_secs(i), true), Decision::Unauthorized, "{i}");
+        }
+        assert!(matches!(decide(&cfg, &lim, lan, RouteClass::Inference, &h(&[]), t0 + Duration::from_secs(11), true), Decision::RateLimited(_)));
+        // on the management routes the access key beside the cookie is still the wrong class of key
+        let lim = FailureLimiter::default();
+        assert_eq!(ds(&cfg, &lim, LAN, RouteClass::Management, &with(KEY)), Decision::Unauthorized);
+        // while the management key beside it is admitted as itself, as for a script
+        assert_eq!(ds(&cfg, &lim, LAN, RouteClass::Management, &with(MKEY)), Decision::Allow(Auth::ManagementKey));
+    }
+
+    /// The session is not a wrong key, and it is not a correct one either: its requests neither use up the failure count
+    /// nor start it over, and an address that is already limited stays limited for its session.
+    #[test]
+    fn a_sessions_requests_neither_use_up_nor_clear_the_failure_count() {
+        let cfg = SecurityConfig::remote_with_key(KEY);
+        let lim = FailureLimiter::default();
+        let t0 = Instant::now();
+        // a management route from this PC (another device would be refused before any key is looked at)
+        let here: IpAddr = "127.0.0.1".parse().unwrap();
+        let bad = h(&[("authorization", "Bearer wrong")]);
+        let wrong = |t: u64| decide(&cfg, &lim, here, RouteClass::Inference, &bad, t0 + Duration::from_secs(t), false);
+        let read = |t: u64| decide(&cfg, &lim, here, RouteClass::Management, &h(&[]), t0 + Duration::from_secs(t), true);
+        for i in 0..9 {
+            assert_eq!(wrong(i), Decision::Unauthorized);
+        }
+        // the page reads as often as it likes in between: every read is admitted ...
+        for i in 0..50 {
+            assert_eq!(read(i), Decision::Allow(Auth::AdminSession), "read {i}");
+        }
+        // ... and the count is still nine, so the tenth wrong key is only the tenth ...
+        assert_eq!(wrong(55), Decision::Unauthorized);
+        // ... the one after it is limited ...
+        assert!(matches!(wrong(56), Decision::RateLimited(_)));
+        // ... and the limit holds for the session of that address as for its right key
+        assert!(matches!(read(57), Decision::RateLimited(_)), "a limited address stays limited, session or not");
+        let good = h(&[("authorization", &format!("Bearer {KEY}"))]);
+        assert!(matches!(decide(&cfg, &lim, here, RouteClass::Management, &good, t0 + Duration::from_secs(58), false), Decision::RateLimited(_)));
+        // a minute after the first failures the window has moved on, for the session as for the key
+        assert_eq!(read(70), Decision::Allow(Auth::AdminSession));
+        assert_eq!(decide(&cfg, &lim, here, RouteClass::Inference, &good, t0 + Duration::from_secs(70), false), Decision::Allow(Auth::Key));
+    }
+
+    /// A wrong key presented beside the session cookie is counted like any other: the session does not make a wrong key
+    /// right, and it does not hide one from the count.
+    #[test]
+    fn a_wrong_key_beside_a_session_is_still_counted() {
+        let cfg = SecurityConfig::remote_with_key(KEY);
+        let lim = FailureLimiter::default();
+        let t0 = Instant::now();
+        let here: IpAddr = "127.0.0.1".parse().unwrap();
+        let bad = h(&[("authorization", "Bearer wrong")]);
+        for i in 0..10 {
+            assert_eq!(decide(&cfg, &lim, here, RouteClass::Management, &bad, t0 + Duration::from_secs(i), true), Decision::Unauthorized, "{i}");
+        }
+        assert!(matches!(decide(&cfg, &lim, here, RouteClass::Management, &h(&[]), t0 + Duration::from_secs(11), true), Decision::RateLimited(_)));
     }
 
     #[test]

@@ -177,6 +177,22 @@ mod tests {
     }
 
     #[test]
+    fn a_context_length_that_only_the_nested_text_config_states_is_read() {
+        // Qwen4's config keeps the text model's length in `text_config` and leaves the top level without one: reading
+        // only the top level would answer "unknown" for a model that states 1M (issue #279).
+        let c = HfConfig::parse(
+            br#"{"architectures":["Qwen4ForConditionalGeneration"],"model_type":"qwen4","vision_config":{"hidden_size":1},
+            "text_config":{"hidden_size":2048,"num_hidden_layers":40,"num_attention_heads":16,"num_key_value_heads":2,
+            "head_dim":256,"max_position_embeddings":1048576,"rope_parameters":{"rope_theta":1000000.0}}}"#,
+        )
+        .unwrap();
+        assert!(c.nested_text_config);
+        assert_eq!(c.max_position_embeddings, Some(1_048_576));
+        assert_eq!(c.num_key_value_heads, Some(2));
+        assert_eq!(c.head_dim, Some(256));
+    }
+
+    #[test]
     fn rejects_non_object() {
         assert!(HfConfig::parse(b"[1]").is_err());
         assert!(HfConfig::parse(b"nope").is_err());

@@ -157,3 +157,15 @@ test('per-file sources: each file is linked on the registry the plan chose for i
     `${HF}/o/r/resolve/abc123/config.json`,
   ]);
 });
+
+test('a locked HF plan names its own endpoint and keeps every shard at the same commit', () => {
+  const pin = 'a'.repeat(40);
+  const files = ['m-00002-of-00002.gguf', 'm-00001-of-00002.gguf'];
+  const plan = { repo: 'o/r', file: files[1], source_locked: true, source_authority: 'huggingface',
+    source_authority_endpoint: HF, source_plan: [{ kind: 'modelscope', endpoint: 'https://modelscope.cn' }],
+    revision: pin, downloads: files.map(name => ({ name })) };
+  assert.equal(planFirstSource(plan).endpoint, HF);
+  const expected = files.reverse().map(name => HF + '/o/r/resolve/' + pin + '/' + name);
+  assert.deepEqual(downloadLinks(plan), expected);
+  assert.deepEqual(downloadLinks({ ...plan, revision: null, smart_source_commit: pin }), expected);
+});

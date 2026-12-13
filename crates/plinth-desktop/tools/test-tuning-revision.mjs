@@ -47,11 +47,12 @@ const viewEl = {
   contains: () => false,
   closest: () => null,
 };
+const toastHost = { children: [], append() {}, matches: () => false, showPopover() {}, hidePopover() {} };
 globalThis.document = {
   documentElement: { lang: 'en', style: { setProperty() {} } },
   hidden: false, activeElement: null,
   addEventListener() {},
-  querySelector: (s) => (s === '[data-view=tuning]' ? viewEl : null),
+  querySelector: (s) => (s === '[data-view=tuning]' ? viewEl : s === '#toasts' ? toastHost : null),
   querySelectorAll: () => [],
   createElement: () => fakeEl(),
   body: fakeEl(),
@@ -110,7 +111,7 @@ globalThis.window.__TAURI__ = {
 
 // load the real modules from a temp copy (relative imports intact)
 const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-tuning-'));
-for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'hub.js', 'visionstate.js', 'ctxlen.js', 'extraargs.js']) {
+for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'hub.js', 'visionstate.js', 'ctxlen.js', 'extraargs.js', 'kv.js', 'compose.js', 'numinput.js', 'yarn.js']) {
   writeFileSync(path.join(dir, f), readFileSync(path.join(js, f), 'utf8'));
 }
 cpSync(path.join(js, 'screens'), path.join(dir, 'screens'), { recursive: true });
@@ -119,6 +120,7 @@ const file = (n) => new URL(`file:///${path.join(dir, n).replace(/\\/g, '/')}`);
 const store = await import(file('store.js'));
 const hub = await import(file('hub.js'));
 const tuning = await import(file(path.join('screens', 'tuning.js')));
+const params = await import(file(path.join('screens', 'params.js')));
 const { S } = store;
 const { actions } = tuning;
 
@@ -186,6 +188,25 @@ test('tune-start passes the current revision as the 6th start argument', async (
   assert.equal(starts.length, 1, `expected one start, got ${JSON.stringify(starts)}`);
   assert.equal(starts[0][1].revision, REV_B);
   assert.equal(starts[0][1].engine, 'llama_cpp');
+});
+
+test('the old tuning surface is still reachable for a selection no library id names, and saves presets only', async () => {
+  setup();
+  // The selected file is not in the one row of its repo: idOf/currentId cannot name it, which is the old surface's case.
+  S.library = [{ id: `${REPO}@${REV_A}`, repo: REPO, revision: REV_A, files: [{ name: 'another.gguf', id: `${REPO}/${REV_A}/another.gguf` }] }];
+  S.current = { repo: REPO, file: FILE, engine: 'llama_cpp' };
+  S.cards.set(REPO, { repo: REPO, name: 'R', recommended: 0, files: [{ name: 'another.gguf', size_gb: 4, quant: 'q4', verdict: { ctx: 8192, gpu_layers: 99, cpu_moe: false } }] });
+  assert.equal(params.currentId(), '', 'the Prepare entry route naming the selection has no id and lands on tuning');
+  await tuning.render();
+  assert.match(viewEl.innerHTML, /tuning.this_models_files_arent_in/, 'the old tuning surface is drawn with its own message');
+  assert.ok(viewEl.innerHTML.includes('id="profile-bar"'), 'with its profile bar and its own message');
+  // Saving there writes the older settings.presets only; no launch file is asked for.
+  await actions['tune-save'](btn(''));
+  const presetWrites = calls.filter(([c, req]) => c === 'settings_set' && req?.patch && 'presets' in req.patch);
+  assert.equal(presetWrites.length, 1, 'the options go to settings.presets');
+  assert.ok(settings.presets[REPO]?.[FILE], 'under the selection repo and file');
+  assert.equal(hubCalls.filter((c) => c.path === '/models/params').length, 0, 'no model launch file is written or read');
+  assert.equal(calls.filter(([c]) => c === 'instance_start').length, 0, 'and nothing starts');
 });
 
 test('an unpinned current model still starts, with an undefined revision', async () => {

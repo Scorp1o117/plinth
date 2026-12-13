@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="css/fonts.css">
 <link rel="stylesheet" href="vendor/mockup.css">
 <link rel="stylesheet" href="css/desktop.css">
+<link rel="stylesheet" href="css/guide.css">
 <script type="module" src="js/main.js"></script>
 </head>
 <body>
@@ -23,7 +24,7 @@
 
   <div class="main-col">
     <header class="topbar">
-      <a class="status-pill" id="status-pill" href="#/monitor" data-i18n-title="shell.open_monitor"><span class="dot" id="status-dot" data-s="stopped"></span><span id="status-text" role="status" aria-live="polite" data-i18n="shell.connecting"></span><span id="status-live"></span></a>
+      <a class="status-pill" id="status-pill" href="#/monitor" data-i18n-title="shell.open_monitor"><span class="pill-plate" aria-hidden="true"></span><span class="dot" id="status-dot" data-s="stopped"></span><span id="status-text" role="status" aria-live="polite" data-i18n="shell.connecting"></span><span id="status-live"></span></a>
       <div class="top-actions">
         <!-- the persistent Downloads entry (js/downloadbadge.js `downloadEntryView`): always there, count and one
              aggregate bar for the totals the backend really reported -->
@@ -44,7 +45,7 @@
     </header>
     <aside id="guide" hidden aria-labelledby="guide-title"></aside>
 
-    <main id="main" data-scroll tabindex="-1">
+    <main id="main" aria-busy="true" data-scroll tabindex="-1">
       <section class="view" data-view="workspace" hidden aria-labelledby="h-workspace"></section>
       <section class="view" data-view="instances" hidden aria-labelledby="h-instances"></section>
       <section class="view" data-view="models" hidden aria-labelledby="h-models"></section>
@@ -101,6 +102,8 @@
     <div class="foot"><button class="btn btn-ghost" id="db-cancel" data-action="dlg-close" data-dlg="dlg-big" data-i18n="shell.cancel_do_nothing"></button><button class="btn btn-primary" id="db-ok" data-action="big-ok"></button></div>
   </div>
 </dialog>
+
+<dialog id="dlg-official" class="wide" aria-labelledby="do-t"></dialog>
 
 <dialog id="dlg-info" aria-labelledby="di-t">
   <div class="in">

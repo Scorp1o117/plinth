@@ -590,6 +590,7 @@ pub(crate) fn pinned_layer_tensors(layer: u64) -> Vec<(String, Vec<u64>, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::{mtp_converter_can_draft, mtp_takes_drafter, MtpChoice, MTP_DRAFTER_BUILDS};
     use crate::gguf::TensorEntry;
 
     struct Fixture {
@@ -734,6 +735,52 @@ mod tests {
         let t = identity_text();
         assert!(t.contains(&format!("step {STEP_VERSION} code {} build v0.7.1", code_digest())) && t.contains(DRAFT_VOCAB_TXT_SHA256) && t.contains("nextn.eh_proj.weight[0+2048,2048+2048]"));
         assert!(for_build("v0.7.1") && !for_build("v0.7.0") && !for_build("v0.6.2"));
+    }
+
+    #[test]
+    fn the_step_names_the_build_it_was_proven_on_and_the_ones_that_share_its_interface() {
+        // one build was run and its pack loaded; the two after it add no option and remove or rename no section
+        assert_eq!(MTP_DRAFTER_BUILDS.iter().filter(|v| for_build(v)).copied().collect::<Vec<_>>(), [BUILD]);
+        for v in MTP_DRAFTER_BUILDS {
+            assert!(mtp_takes_drafter(v), "{v}");
+        }
+        for v in ["v0.6.2", "v0.7.0", "v0.7.4", "v0.8.0", "v0.10.0", "unknown", ""] {
+            assert!(!mtp_takes_drafter(v), "{v} is not a build whose drafter interface was checked");
+            assert!(!for_build(v), "{v} is not the proven build");
+        }
+        // the identity text still names the proven build (the mapping is the one that build was checked with)
+        assert!(identity_text().contains("build v0.7.1"));
+        // the words a model setting holds
+        assert_eq!((MtpChoice::Auto.as_str(), MtpChoice::Off.as_str(), MtpChoice::On.as_str()), ("auto", "off", "on"));
+        assert_eq!(MtpChoice::default(), MtpChoice::Auto);
+    }
+
+    #[test]
+    fn the_converter_check_reads_the_installed_files_not_the_builds_version() {
+        let t = tempfile::tempdir().unwrap();
+        let pinned = |dir: &Path| {
+            std::fs::write(dir.join("convert.py"), "ap.add_argument(\"--mtp-source\", metavar=\"DIR\")\nap.add_argument(\"--draft-vocab\", metavar=\"FILE\")\njob.chunks(\"mtp/dense\", c)\njob.bytes(\"mtp/experts.layout\", x)\n").unwrap();
+            std::fs::write(dir.join("model_sections.py"), "MTP_H, MTP_FF, MTP_NE = 2560, 640, 512\n").unwrap();
+        };
+        pinned(t.path());
+        assert!(mtp_converter_can_draft(t.path()).is_ok());
+        // a converter without the draft-vocabulary option cannot make the drafter this step was written for
+        std::fs::write(t.path().join("convert.py"), "ap.add_argument(\"--mtp-source\", metavar=\"DIR\")\njob.chunks(\"mtp/dense\", c)\njob.bytes(\"mtp/experts.layout\", x)\n").unwrap();
+        let e = mtp_converter_can_draft(t.path()).unwrap_err().to_string();
+        assert!(e.contains("--draft-vocab") && e.contains("did not convert anything"), "{e}");
+        // a converter whose sections are not the ones the engine reads is not taken on the version's word either
+        pinned(t.path());
+        std::fs::write(t.path().join("convert.py"), "ap.add_argument(\"--mtp-source\", metavar=\"DIR\")\nap.add_argument(\"--draft-vocab\", metavar=\"FILE\")\njob.chunks(\"draft/dense\", c)\n").unwrap();
+        let e = mtp_converter_can_draft(t.path()).unwrap_err().to_string();
+        assert!(e.contains("mtp/dense") && e.contains("mtp/experts"), "{e}");
+        // and without the constants the trunk adapter patches, the widths would be the other model's
+        pinned(t.path());
+        std::fs::write(t.path().join("model_sections.py"), "MTP_H, MTP_FF = 2560, 640\n").unwrap();
+        let e = mtp_converter_can_draft(t.path()).unwrap_err().to_string();
+        assert!(e.contains("MTP_NE"), "{e}");
+        // a folder that is not a converter at all is refused, not read as empty
+        let empty = tempfile::tempdir().unwrap();
+        assert!(mtp_converter_can_draft(empty.path()).unwrap_err().to_string().contains("convert.py"));
     }
 
     // ---- writing --------------------------------------------------------------------------------------------------------
