@@ -2,14 +2,6 @@
 
 [English](#english) · [中文](#中文)
 
-> Notes for the 0.1.10 code tree: the four-engine 0.1.10 combination with the explicit-context,
-> Prepare-row, conversation-cache and estimate corrections described below. This document is part of that
-> source tree. It does not name release assets, checksums or download links, and it
-> makes no availability claim; those are filled in at release time. The version files still say `0.1.9`, so it
-> describes the 0.1.10 source, not a published build. Everything below is written from what that source does and from
-> records that are in it; nothing here promises a speed or a memory figure measured on a real card, and nothing
-> here promises that a context longer than the length the model states will run.
-
 ---
 
 ## English
