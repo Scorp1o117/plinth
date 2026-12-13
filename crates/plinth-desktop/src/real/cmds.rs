@@ -626,13 +626,19 @@ pub struct TailReq {
 
 /// App log plus the tail of the running engine's own stderr (`source: "engine"`).
 #[tauri::command]
-pub fn logs_tail(app: A<'_>, req: TailReq) -> Vec<LogLine> {
+pub async fn logs_tail(app: A<'_>, req: TailReq) -> R<Vec<LogLine>> {
     let n = if req.n == 0 { 200 } else { req.n };
+    let app = app.inner().clone();
+    tokio::task::spawn_blocking(move || read_logs_tail(&app, n)).await.map_err(|e| e.to_string())
+}
+
+fn read_logs_tail(app: &App, n: usize) -> Vec<LogLine> {
     let mut out: Vec<LogLine> = {
         let g = app.logs.lock().unwrap();
         g.iter().cloned().collect()
     };
-    if let Some(dir) = app.run_dir.lock().unwrap().clone() {
+    let run_dir = app.run_dir.lock().unwrap().clone();
+    if let Some(dir) = run_dir {
         let f = dir.join("stderr.log");
         if let Ok(text) = std::fs::read_to_string(&f) {
             let ts = std::fs::metadata(&f).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or_else(now_ms);
