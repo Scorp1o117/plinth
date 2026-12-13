@@ -503,6 +503,13 @@ pub fn instance_start(handle: AppHandle, app: A<'_>, req: StartReq) -> R<()> {
     }
     let app = app.inner().clone();
     tauri::async_runtime::spawn(async move {
+        // A recorded instance already pins this model's engine build and launch parameters; start it as-is, so the
+        // workbench and the prepare wizard cannot disagree about what starting this model means.
+        let root = app.library_root().await;
+        if let Some(alias) = super::prepare::match_instance_for(&root, &req.repo, &req.file) {
+            let _ = super::prepare::start_adopted(&app, &handle, &alias, &req.engine, &req.repo, &req.file).await;
+            return;
+        }
         // On failure `start_instance` has already put the instance into the error state and written the log.
         let _ = engine::start_instance_approved(&app, &handle, &req.repo, &req.file, &req.engine, req.preset, req.profile, None, req.revision.as_deref(), req.library_id.as_deref()).await;
     });

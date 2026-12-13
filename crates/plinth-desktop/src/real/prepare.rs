@@ -1234,6 +1234,85 @@ fn strip_model_ext(name: &str) -> String {
     n
 }
 
+/// Find the instance that already describes this model (same library id, or same file name), so the workbench's
+/// "start" hands the job to that instance and uses exactly its engine build and launch parameters.
+pub(crate) fn match_instance_for(root: &Path, repo: &str, file: &str) -> Option<String> {
+    let want_name = strip_model_ext(file);
+    let want_id = format!("{repo}/imported/{file}");
+    let entries = std::fs::read_dir(root.join("instances")).ok()?;
+    let mut fallback: Option<String> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else { continue; };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue; };
+        let id = v["model"]["library_id"].as_str().unwrap_or_default();
+        let name = v["model"]["name"].as_str().unwrap_or_default();
+        let alias = v["alias"].as_str().unwrap_or_default();
+        if alias.is_empty() {
+            continue;
+        }
+        if id != want_id && strip_model_ext(name) != want_name {
+            continue;
+        }
+        if alias != "default" {
+            return Some(alias.to_string());
+        }
+        fallback.get_or_insert(alias.to_string());
+    }
+    fallback
+}
+
+/// Start a recorded instance and publish it as the desktop's single `/v1` backend (the same hand-off the prepare
+/// wizard performs), so a workbench start answers on the unified port and shows up in the monitor and speed test.
+pub(crate) async fn start_adopted(
+    app: &Arc<App>,
+    h: &tauri::AppHandle,
+    alias: &str,
+    engine: &str,
+    repo: &str,
+    file_label: &str,
+) -> Result<(), UiErr> {
+    let layer = super::instances::ensure(app, h).await?;
+    let row = super::instances::start(&layer, alias).await?;
+    let port = row["port"].as_u64().unwrap_or(0) as u16;
+    if port != 0 {
+        let root = app.library_root().await;
+        let host = super::engine::ensure_host(app, h, &root).await.ok();
+        if let Some(host) = host.as_ref() {
+            host.gateway.set_backend(Some(plinth_engines::gateway::ActiveBackend {
+                port,
+                alias: alias.to_string(),
+                native_messages: false,
+                engine: engine.parse().ok(),
+            }));
+        }
+        let ctx = row["definition"]["launch"]["context"].as_u64().unwrap_or(0) as u32;
+        let name = repo.rsplit('/').next().unwrap_or("").to_string();
+        super::engine::set_instance(app, h, |i| {
+            i.state = "running";
+            i.port = port;
+            i.alias = alias.to_string();
+            i.engine = engine.to_string();
+            i.repo = repo.to_string();
+            i.name = name;
+            i.file = file_label.to_string();
+            i.ctx = ctx;
+        });
+        if let Ok(def) = layer.store.get(alias) {
+            let lib = plinth_engines::library::Library::new(&root);
+            if let Ok(info) = plinth_engines::manage::run_info_for_instance(&lib, &def, port) {
+                if let Some(host) = host.as_ref() {
+                    host.adopt_run(info);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The plan for a model that already has an instance: nothing is downloaded, converted or re-planned — the run starts
 /// that instance, so the engine, build and launch parameters are exactly the ones recorded in `instances/<alias>.json`.
 fn plan_adopt(app: &Arc<App>, req: &PlanReq, root: &Path, card: &Value, files: &[(String, u64, Option<String>)], name: String, quant: String, alias: &str, first: String) -> Value {
