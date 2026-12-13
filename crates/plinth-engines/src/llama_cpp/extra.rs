@@ -255,7 +255,7 @@ pub(crate) fn parse(extra: &[String]) -> UserArgs {
         if !out.named.contains(&label) {
             out.named.push(label);
         }
-        let (value, skip) = next_value(extra, i, inline);
+        let (value, skip) = if takes_value(kind) { next_value(extra, i, inline) } else { (None, 0) };
         match kind {
             Kind::Context => out.context = value.and_then(number),
             Kind::Batch => out.batch = value.and_then(number),
@@ -350,6 +350,17 @@ mod tests {
         // no option appears twice with two answers
         for (flag, count) in [("-c", 1), ("-fa", 1), ("--spec-type", 1), ("-ctk", 1)] {
             assert_eq!(base.iter().filter(|a| **a == *flag || a.starts_with(&format!("{flag}="))).count(), count, "{flag}: {base:?}");
+        }
+    }
+
+    #[test]
+    fn bare_flags_leave_the_next_context_override_intact() {
+        for flag in ["--cpu-moe", "-cmoe", "--no-mmproj-offload", "--mmproj-offload"] {
+            let user = over(&[flag, "-c", "8192"]);
+            assert_eq!(user.context, Some(8192), "{flag}");
+            let mut generated = ["-c", "4096", "--no-webui"].map(String::from).to_vec();
+            filter(&mut generated, &user);
+            assert_eq!(generated, ["--no-webui"], "{flag}");
         }
     }
 
