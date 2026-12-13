@@ -690,7 +690,17 @@ fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<cra
     // NInfer only accepts a pack whose path ends in `.ninfer`; the content-store blob has no extension, so for NInfer the
     // library file (a hardlink to the very same bytes, digest already verified by `resolve` above) is what the engine gets.
     let path = if engine_id == crate::types::EngineId::Ninfer {
-        crate::manage::resolve_model(&inner.library, &def.model.library_id)?
+        let p = crate::manage::resolve_model(&inner.library, &def.model.library_id)?;
+        // The content-store blob has no extension, so NInfer gets the library file — but only when its bytes are the
+        // model the record names: a .ninfer replaced in place must be refused, never started as another model.
+        if let Some(expected) = def.model.sha256.as_deref() {
+            let got = crate::model_digest::ensure(&inner.library, "model", &p, &NoProgress)
+                .map_err(|e| manage_error(&e, 400, Code::InstanceInvalid))?;
+            if !got.eq_ignore_ascii_case(expected) {
+                return Err(ManageError::new(422, Code::InstanceModelMismatch, format!("instance {:?} names a model whose bytes are not the .ninfer in the library", def.alias)).with("alias", def.alias.clone()).with("engine", engine_id.as_str()));
+            }
+        }
+        p
     } else {
         ident.path
     };

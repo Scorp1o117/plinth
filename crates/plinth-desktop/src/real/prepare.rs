@@ -213,6 +213,11 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     // A downloaded Hub pack can be prepared offline; a pinned selection requires its own commit.
     if let Some(file) = req.file.as_deref() {
         if let Some(id) = native_hub::engine(file) {
+            // NInfer is a native pack too, but its plan is the instance/local one (no download, no Q4 conversion):
+            // letting it fall through to the local branch keeps the adopt and .ninfer handling in one place.
+            if id == plinth_engines::EngineId::Ninfer {
+                // fall through
+            } else {
             check_pack_engine(&req, id, file)?;
             let existing = match req.revision.as_deref() {
                 Some(revision) => native_hub::ready_path(&root, &req.repo, revision, file),
@@ -220,6 +225,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             };
             if existing.is_some() {
                 return plan_q4(app, h, &req, id, &hw, &root, file.to_string(), id.label().into(), Value::Null).await;
+            }
             }
         }
     }
@@ -665,7 +671,36 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
             ev(&h, &task, "launch", "running", json!({ "message": mp(Code::PrepStarting, &[("name", json!(alias))]) }));
             match super::instances::ensure(&app, &h).await {
                 Ok(layer) => match super::instances::start(&layer, &alias).await {
-                    Ok(_) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
+                    Ok(row) => {
+                        // `/v1` is the desktop's 0.1.7 single-backend route and instances are not attached to it by
+                        // default (PLINTH_INSTANCE_ROUTING is off). Publish this adopted instance as that backend, so
+                        // "started" really answers on the unified port exactly like a normal start.
+                        let port = row["port"].as_u64().unwrap_or(0) as u16;
+                        if port != 0 {
+                            let root = app.library_root().await;
+                            if let Ok(host) = super::engine::ensure_host(&app, &h, &root).await {
+                                host.gateway.set_backend(Some(plinth_engines::gateway::ActiveBackend {
+                                    port,
+                                    alias: alias.clone(),
+                                    native_messages: false,
+                                    engine: plan.engine.parse().ok(),
+                                }));
+                            }
+                            let ctx = row["definition"]["launch"]["context"].as_u64().unwrap_or(0) as u32;
+                            let name = plan.repo.rsplit('/').next().unwrap_or("").to_string();
+                            super::engine::set_instance(&app, &h, |i| {
+                                i.state = "running";
+                                i.port = port;
+                                i.alias = alias.clone();
+                                i.engine = plan.engine.clone();
+                                i.repo = plan.repo.clone();
+                                i.name = name;
+                                i.file = plan.file_label.clone();
+                                i.ctx = ctx;
+                            });
+                        }
+                        ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true }))
+                    }
                     Err(u) => ev_err(&h, &task, "launch", &u),
                 },
                 Err(u) => ev_err(&h, &task, "launch", &u),
@@ -1034,14 +1069,19 @@ pub fn plan_read_event(e: &plinth_engines::adapter::ProgressEvent, shards: &[Pat
 /// only used when nothing else records the folder: the named instances are the ones a person configured on purpose.
 fn instance_alias_for(root: &Path, repo: &str, want_name: &str, want_size: u64) -> Option<String> {
     let mut fallback: Option<String> = None;
+    let want = strip_model_ext(want_name);
+    // The very file the wizard selected, under the library's imported folder: a same-repo prefix alone is not enough
+    // (one repo can hold several quants or revisions, and adopting the wrong one would start a different model).
+    let want_id = format!("{repo}/imported/{want_name}");
     let rd = std::fs::read_dir(root.join("instances")).ok()?;
     for e in rd.flatten() {
         let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
         let libid = v["model"]["library_id"].as_str().unwrap_or("");
-        let same_file = v["model"]["name"].as_str() == Some(want_name)
-            && v["model"]["size_bytes"].as_u64() == Some(want_size);
-        if same_file || libid == repo || libid.starts_with(&format!("{repo}/")) {
+        let inst_name = strip_model_ext(v["model"]["name"].as_str().unwrap_or(""));
+        let same_file = inst_name == want && v["model"]["size_bytes"].as_u64() == Some(want_size);
+        let same_id = !libid.is_empty() && libid == want_id;
+        if same_file || same_id {
             if let Some(a) = v["alias"].as_str() {
                 if a != "default" {
                     return Some(a.to_string());
@@ -1051,6 +1091,18 @@ fn instance_alias_for(root: &Path, repo: &str, want_name: &str, want_size: u64) 
         }
     }
     fallback
+}
+
+/// A model's file name without its weight extension, lowercased: the library records `x.gguf` while an instance's
+/// `model.name` may record `x`, and both name the same file.
+fn strip_model_ext(name: &str) -> String {
+    let n = name.to_lowercase();
+    for ext in [".gguf", ".ninfer", ".strata", ".basalt", ".safetensors"] {
+        if let Some(stem) = n.strip_suffix(ext) {
+            return stem.to_string();
+        }
+    }
+    n
 }
 
 /// The plan for a model that already has an instance: nothing is downloaded, converted or re-planned — the run starts
@@ -1063,7 +1115,9 @@ fn plan_adopt(app: &Arc<App>, req: &PlanReq, root: &Path, card: &Value, files: &
     let downloads: Vec<Value> = files.iter().map(|(p, s, _)| json!({ "name": p, "size_gb": gb(*s), "reuse": true })).collect();
     let pj = json!({
         "id": id, "repo": req.repo, "name": name, "file": first, "quant": quant,
-        "engine": engine, "engine_name": label, "adopt_instance": true, "adopt_alias": alias,
+        "engine": engine, "engine_name": label.clone(),
+        "engine_install": { "needed": false, "label": label, "size_mb": 0 },
+        "adopt_instance": true, "adopt_alias": alias,
         "ok": true, "library_root": root.to_string_lossy(), "downloads": downloads,
         "download_gb": 0.0, "reuse_gb": gb(total), "disk_needed_gb": 0.0, "free_gb": 0.0, "problems": [],
         "engine_order": json!([{ "engine": engine, "name": label, "tier": "native", "fallback": false,
@@ -1078,6 +1132,7 @@ fn plan_adopt(app: &Arc<App>, req: &PlanReq, root: &Path, card: &Value, files: &
 
 /// The plan for the NInfer engine: its `.ninfer` artifact is already in the library, so nothing is downloaded or
 /// converted — the plan only records the model and lets the start run the engine (a native pack, like Strata/Basalt).
+#[allow(dead_code)]
 fn plan_ninfer(app: &Arc<App>, req: &PlanReq, root: &Path, card: &Value, files: &[(String, u64, Option<String>)], name: String, quant: String, free: Option<u64>) -> Value {
     let id_s = app.next_id("plan");
     let total: u64 = files.iter().map(|f| f.1).sum();
@@ -1085,7 +1140,9 @@ fn plan_ninfer(app: &Arc<App>, req: &PlanReq, root: &Path, card: &Value, files: 
     let first = files.first().map(|f| f.0.clone()).unwrap_or_default();
     let pj = json!({
         "id": id_s, "repo": req.repo, "name": name, "file": first, "quant": quant,
-        "engine": "ninfer", "engine_name": "NInfer", "size_gb": gb(total),
+        "engine": "ninfer", "engine_name": "NInfer",
+        "engine_install": { "needed": false, "label": "NInfer", "size_mb": 0 },
+        "size_gb": gb(total),
         "ok": true, "library_root": root.to_string_lossy(),
         "downloads": downloads,
         "engine_order": card["engine_order"].clone(), "engine_default": card["engine_default"].clone(),

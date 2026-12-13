@@ -278,7 +278,7 @@ pub(super) fn proc_mem_mb(pid: u32) -> u32 {
     0
 }
 
-fn set_instance(app: &Arc<App>, handle: &AppHandle, f: impl FnOnce(&mut Instance)) {
+pub(crate) fn set_instance(app: &Arc<App>, handle: &AppHandle, f: impl FnOnce(&mut Instance)) {
     {
         let mut g = app.instance.lock().unwrap();
         f(&mut g);

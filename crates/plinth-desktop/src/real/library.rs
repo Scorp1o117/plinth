@@ -563,7 +563,7 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
     // The engine the card offers: the order's first entry ([`plinth_engines::recommend`]), or, for a native pack the adapters
     // here could not judge (this PC has no build for its engine, or the pack is not the published one), the one engine that reads
     // that pack: `.basalt` is Basalt's, `.strata` is Strata's.
-    let mut engine = fields["engine_default"].as_str().map(str::to_string).or_else(|| packs.first().and_then(|f| pack_engine(&lower(f)).map(str::to_string)));
+    let engine = fields["engine_default"].as_str().map(str::to_string).or_else(|| packs.first().and_then(|f| pack_engine(&lower(f)).map(str::to_string)));
     let Some(mut engine) = engine else { return Err(errors::err(Code::LibStrataRefused, &[])) };
     if order.is_empty() {
         fields["engines"] = json!([engine]);

@@ -613,6 +613,7 @@ pub enum ModelFormat {
     Safetensors,
     Strata,
     Basalt,
+    Ninfer,
 }
 
 impl ModelFormat {
@@ -622,13 +623,16 @@ impl ModelFormat {
             ModelFormat::Safetensors => "safetensors",
             ModelFormat::Strata => "strata",
             ModelFormat::Basalt => "basalt",
+            ModelFormat::Ninfer => "ninfer",
         }
     }
 
     /// The format a file's name gives, when it is a weight file at all.
     pub fn of(name: &str) -> Option<ModelFormat> {
         let n = name.to_ascii_lowercase();
-        if n.ends_with(".basalt") {
+        if n.ends_with(".ninfer") {
+            Some(ModelFormat::Ninfer)
+        } else if n.ends_with(".basalt") {
             Some(ModelFormat::Basalt)
         } else if n.ends_with(".strata") {
             Some(ModelFormat::Strata)
