@@ -519,6 +519,12 @@ pub fn offline_error(e: &str) -> bool {
     e.contains("\"hub_unreachable\"")
 }
 
+/// Hits asked of each registry for one free-text search. More than the page shows, so a hit that
+/// fails to probe can be replaced by the next match instead of leaving the page short (#294).
+const SEARCH_HITS_PER_REGISTRY: usize = 20;
+/// Cards one search page shows.
+const SEARCH_CARDS: usize = 6;
+
 pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value>, String> {
     let prof = app.hardware().await;
     let hw = hub_hardware(&prof);
@@ -588,11 +594,11 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
     for kind in kinds {
         let hits = match kind {
             RepoSource::HuggingFace => match app.hub_client() {
-                Ok(c) => discovery::search_gguf(&c, q, 10).await.map_err(|e| errors::from_hub(&e)),
+                Ok(c) => discovery::search_gguf(&c, q, SEARCH_HITS_PER_REGISTRY).await.map_err(|e| errors::from_hub(&e)),
                 Err(e) => Err(e),
             },
             RepoSource::ModelScope => match app.ms_client() {
-                Ok(c) => c.search(q, 10).await.map_err(|e| errors::from_hub(&e)),
+                Ok(c) => c.search(q, SEARCH_HITS_PER_REGISTRY).await.map_err(|e| errors::from_hub(&e)),
                 Err(e) => Err(e),
             },
         };
@@ -624,23 +630,38 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
         }
         return Err(errors::from_hub(&HubError::NotFound { what: q.into() }));
     }
-    let mut set = tokio::task::JoinSet::new();
-    for (i, (h, kind)) in listed.iter().take(6).enumerate() {
-        let (app, repo, kind) = (app.clone(), h.id.clone(), *kind);
-        set.spawn(async move { (i, probe_cached_source(&app, &repo, "main", Some(kind)).await) });
-    }
+    // Probe in batches until the page is full or the hits run out: a hit that fails to probe
+    // must not shrink the page when later matches were never tried (#294). One deadline bounds
+    // the whole search, however many batches it takes.
     let mut got: Vec<(usize, Value)> = vec![];
     let mut last_err = String::new();
+    let mut attempted = 0;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
-    loop {
-        match tokio::time::timeout_at(deadline, set.join_next()).await {
-            Ok(Some(Ok((i, Ok((rep, _)))))) => match card_from_probe(app, &root, &rep, &hw, &facts) {
-                Ok(c) => got.push((i, c)),
-                Err(e) => last_err = e,
-            },
-            Ok(Some(Ok((_, Err(e))))) => last_err = e,
-            Ok(Some(Err(_))) => {}
-            Ok(None) | Err(_) => break,
+    while let Some(batch) = discovery::next_probe_batch(attempted, listed.len(), got.len(), SEARCH_CARDS) {
+        attempted = batch.end;
+        let mut set = tokio::task::JoinSet::new();
+        for i in batch {
+            let (h, kind) = &listed[i];
+            let (app, repo, kind) = (app.clone(), h.id.clone(), *kind);
+            set.spawn(async move { (i, probe_cached_source(&app, &repo, "main", Some(kind)).await) });
+        }
+        loop {
+            match tokio::time::timeout_at(deadline, set.join_next()).await {
+                Ok(Some(Ok((i, Ok((rep, _)))))) => match card_from_probe(app, &root, &rep, &hw, &facts) {
+                    Ok(c) => got.push((i, c)),
+                    Err(e) => last_err = e,
+                },
+                Ok(Some(Ok((_, Err(e))))) => last_err = e,
+                Ok(Some(Err(_))) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    set.abort_all();
+                    break;
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
         }
     }
     got.sort_by_key(|g| g.0);

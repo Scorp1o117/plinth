@@ -84,6 +84,23 @@ pub async fn search_gguf(client: &HfClient, query: &str, limit: usize) -> Result
     list(client, &format!("filter=gguf&search={}&sort=downloads&limit={limit}", pct_encode(query, false))).await
 }
 
+/// The next slice of search hits worth probing, as a range into the hit list.
+///
+/// A search page shows `target` cards, but a hit can fail to probe (no runnable
+/// files, an unsupported architecture, a registry error). Probing only the first
+/// `target` hits and dropping the failures can leave a single card on screen
+/// even when the registries returned plenty of matches (issue #294), so the
+/// caller probes in batches and asks again until the page is full or the hits
+/// run out. Each batch probes at most the number of cards still missing, so a
+/// page that fills on the first batch costs no extra probes.
+pub fn next_probe_batch(attempted: usize, total: usize, collected: usize, target: usize) -> Option<std::ops::Range<usize>> {
+    if collected >= target || attempted >= total {
+        return None;
+    }
+    let end = (attempted + (target - collected)).min(total);
+    Some(attempted..end)
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct QuantizedVariants {
     /// GGUF repositories of the model (runnable by llama.cpp), most downloaded first.
@@ -166,5 +183,19 @@ mod tests {
         assert_eq!(g.len(), 2);
         assert_eq!(g["q/a"][0].id, "b/a-GGUF");
         assert!(g.contains_key("z/z"));
+    }
+    #[test]
+    fn probe_batches_backfill_past_failed_hits() {
+        // First batch: probe as many hits as the page wants.
+        assert_eq!(next_probe_batch(0, 20, 0, 6), Some(0..6));
+        // Five of the first six failed to probe: ask for five more instead of
+        // showing the one card that survived.
+        assert_eq!(next_probe_batch(6, 20, 1, 6), Some(6..11));
+        // The last batch is clipped to the hits there are.
+        assert_eq!(next_probe_batch(18, 20, 1, 6), Some(18..20));
+        // A full page, or no hits left, stops probing.
+        assert_eq!(next_probe_batch(6, 20, 6, 6), None);
+        assert_eq!(next_probe_batch(20, 20, 1, 6), None);
+        assert_eq!(next_probe_batch(0, 0, 0, 6), None);
     }
 }
