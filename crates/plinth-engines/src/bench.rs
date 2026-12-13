@@ -403,7 +403,8 @@ fn bench_body(kind: BenchKind, alias: &str, prompt: &str, max_tokens: u32) -> Va
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": max_tokens,
             "temperature": 0,
-            "stream": false,
+            "stream": true,
+            "stream_options": {"include_usage": true},
             "cache_prompt": false,
             "ignore_eos": true,
             // The engine's own default is to think (PolyStrata/Strata with Qwen4 at `high`), and a
@@ -573,6 +574,87 @@ async fn one_request(c: &reqwest::Client, port: u16, engine: EngineId, alias: &s
 /// them, prefill is worked out from the prompt size over the total time and decode is left unset
 /// rather than guessed from a request that arrived in one piece.
 async fn chat_request(resp: reqwest::Response, t0: Instant, prompt: &str, cancel: &mut watch::Receiver<bool>) -> Result<Measured, Stop> {
+    let sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.contains("text/event-stream"))
+        .unwrap_or(false);
+    if !sse {
+        return chat_request_json(resp, t0, prompt, cancel).await;
+    }
+    let mut stream = resp.bytes_stream();
+    let mut parser = SseParser::default();
+    let mut m = Measured::default();
+    let (mut first, mut last): (Option<Instant>, Option<Instant>) = (None, None);
+    let mut chunks = 0u64;
+    let mut timings: Option<Value> = None;
+    loop {
+        let next = tokio::select! {
+            n = stream.next() => n,
+            _ = cancel.wait_for(|v| *v) => return Err(Stop::Cancelled),
+        };
+        let Some(chunk) = next else { break };
+        let chunk = chunk.map_err(|e| Stop::Failed(format!("the stream broke: {e}")))?;
+        for ev in parser.push(&chunk) {
+            let Some(v) = ev else { continue };
+            if v.get("error").is_some() {
+                return Err(Stop::Failed(format!("the engine reported an error: {}", v["error"])));
+            }
+            let text = v.pointer("/choices/0/delta/content").and_then(Value::as_str).unwrap_or("");
+            if !text.is_empty() {
+                let now = Instant::now();
+                first.get_or_insert(now);
+                last = Some(now);
+                chunks += 1;
+            }
+            if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+                m.prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(m.prompt_tokens);
+                m.generated_tokens = u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(m.generated_tokens);
+            }
+            if let Some(t) = v.get("timings").filter(|t| t.is_object()) {
+                timings = Some(t.clone());
+            }
+        }
+    }
+    let end = Instant::now();
+    m.total_ms = end.duration_since(t0).as_secs_f64() * 1000.0;
+    if m.generated_tokens == 0 {
+        m.generated_tokens = chunks;
+    }
+    if m.prompt_tokens == 0 {
+        m.prompt_tokens = (prompt.split_whitespace().count() as f64 * 1.3).round() as u64;
+    }
+    m.ttft_ms = first.map(|f| f.duration_since(t0).as_secs_f64() * 1000.0);
+    if let Some(t) = &timings {
+        let p = t.get("prompt_per_second").and_then(Value::as_f64).filter(|x| *x > 0.0);
+        let d = t.get("predicted_per_second").and_then(Value::as_f64).filter(|x| *x > 0.0);
+        if p.is_some() || d.is_some() {
+            m.prefill_tps = p;
+            m.decode_tps = d;
+            m.from_engine = true;
+        }
+    }
+    if m.prefill_tps.is_none() {
+        if let Some(t) = m.ttft_ms.filter(|t| *t > 0.0) {
+            m.prefill_tps = Some(m.prompt_tokens as f64 / (t / 1000.0));
+        }
+    }
+    if m.decode_tps.is_none() {
+        if let (Some(f), Some(l)) = (first, last) {
+            let secs = l.duration_since(f).as_secs_f64();
+            if secs > 0.0 && m.generated_tokens > 1 {
+                m.decode_tps = Some((m.generated_tokens - 1) as f64 / secs);
+            }
+        }
+    }
+    if m.generated_tokens == 0 {
+        return Err(Stop::Failed("the engine generated no text".into()));
+    }
+    Ok(m)
+}
+
+async fn chat_request_json(resp: reqwest::Response, t0: Instant, prompt: &str, cancel: &mut watch::Receiver<bool>) -> Result<Measured, Stop> {
     let reading = resp.json::<Value>();
     let v = tokio::select! {
         r = reading => r.map_err(|e| Stop::Failed(format!("the engine's reply could not be read: {e}")))?,
