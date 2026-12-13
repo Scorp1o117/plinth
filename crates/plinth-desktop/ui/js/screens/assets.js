@@ -406,6 +406,8 @@ async function rememberFile(l, name) {
   }
 }
 
+let filePickTicket = 0;
+
 /** Prepares (or switches to) one file of a library row. A live engine is stopped by the backend first; the page then
  *  shows the switch's own progress and error on the Studio's slab. */
 export async function useFile(l, w, switching) {
@@ -426,7 +428,9 @@ export async function useFile(l, w, switching) {
     toast(t('assets.row_not_identified'), 'info');
     return;
   }
+  const ticket = ++filePickTicket;
   await rememberFile(l, w.name);
+  if (ticket !== filePickTicket) return;
   const engine = targetEngine(l, w.name);
   const sel = { repo: l.repo, file: w.name, engine, ...(revision ? { revision } : { library_id }) };
   // The running row and the running file of the picker land here too: go to the Studio and start nothing.
@@ -463,8 +467,16 @@ export async function useFile(l, w, switching) {
     return;
   }
   closeFiles();
-  // The library row names the exact file and (for a folder without a commit) the exact folder: this is the selection.
-  // A card is not consulted here, so an offline card or a recommended quantisation cannot replace what was clicked.
+  // Resolve only the engine. A card may recommend a different quant or omit this file entirely.
+  const previous = S.current;
+  const sameFile = previous?.repo === l.repo && previous.file === w.name
+    && (previous.revision || null) === revision
+    && (previous.library_id ? previous.library_id === entry.id : revision || l.id === l.repo + '@main');
+  if (!sameFile && /\.gguf$/i.test(w.name)) {
+    const id = entry.id || library_id || idOf(l.repo, w.name, revision);
+    sel.engine = await paramsEngineFor(l, entry, revision, id);
+    if (ticket !== filePickTicket || S.current !== previous || instanceBusy() || runActive(S.run)) return;
+  }
   const saved = await setCurrent(sel, { loadCard: false });
   if (saved.ok) {
     // The confirmation the models page made for the rows that came through it; a main row or a pinned row was saved

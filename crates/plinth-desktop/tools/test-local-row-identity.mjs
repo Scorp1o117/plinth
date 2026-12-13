@@ -305,3 +305,12 @@ test('a refused save leaves the page on the saved row and starts nothing', async
   assert.equal(startCalls.length, 0);
   assert.ok(toasts.some((x) => /The model choice was not saved/.test(x.textContent)));
 });
+
+test('a downloaded GGUF uses its own recommended engine without replacing the clicked quant or folder', async () => {
+  for (const engine of ['polystrata', 'strata']) {
+    reset({ current: { repo: 'other/model', file: Q4, engine: 'llama_cpp' } });
+    S.cards.set(REPO, { ...CARD, engine_default: engine, engines: [engine] });
+    await assets.useFile(V2, V2.files[0], false);
+    assert.deepEqual(settings.current_model, { repo: REPO, file: Q8, library_id: V2.files[0].id, engine });
+  }
+});
