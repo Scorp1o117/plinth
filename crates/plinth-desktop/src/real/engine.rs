@@ -891,6 +891,9 @@ pub fn engine_list_json(app: &App, root: &Path, facts: &HardwareFacts) -> Value 
     for id in qeng::Q4 {
         v.push(qeng::info(app, root, facts, id));
     }
+    // NInfer is imported from its own folder rather than downloaded, so it is not one of Q4's downloadable engines;
+    // show it beside them so an imported build (and the models that need it) can be seen and trusted.
+    v.push(qeng::info(app, root, facts, plinth_engines::EngineId::Ninfer));
     Value::Array(v)
 }
 

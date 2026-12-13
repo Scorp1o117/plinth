@@ -155,12 +155,13 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
     let note = match id {
         EngineId::Strata => m(Code::EngineNoteStrata),
         EngineId::Polystrata => m(Code::EngineNotePolystrata),
+        EngineId::Ninfer => Value::Null,
         _ => m(Code::EngineNoteBasalt),
     };
     json!({
         "id": id.as_str(), "name": name, "role": role, "note": note,
         "build": installed.first().map(|b| format!("{} {} · {}", name, b.build.version, b.build.backend.label())).unwrap_or_default(),
-        "size_mb": missing / 1_000_000, "needs_convert": id != EngineId::Polystrata, "installed": !installed.is_empty(),
+        "size_mb": missing / 1_000_000, "needs_convert": id != EngineId::Polystrata && id != EngineId::Ninfer, "installed": !installed.is_empty(),
         "draft_vocab": draft_vocab,
         "ram": ram_json(id, ram_now(id)),
         // The plain sentence of the RAM figure when it is below the verified one: a label beside the engine, never a refusal.
