@@ -1679,6 +1679,7 @@
   "msg.lib_folder_missing": "The folder \"{path}\" was not found. Choose it again.",
   "msg.lib_folder_unusable.what": "That folder cannot be used",
   "msg.lib_folder_unusable.why": "{path} does not resolve to a folder Plinth can open: a link may point at itself, or the path may be too long. Choose another folder.",
+  "msg.lib_import_inside": "This folder is inside Plinth's model library. If you can already see the model under Downloaded models, open it there. Otherwise choose the original model folder outside the library.",
   "msg.lib_import_panic": "Something went wrong during the import: {detail}",
   "msg.lib_move_bad_target": "{path} is not a folder Plinth can move the library into. Choose a folder on a disk, not the disk itself.",
   "msg.lib_move_blocked_busy.what": "The library location cannot be changed now",

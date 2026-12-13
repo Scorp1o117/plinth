@@ -1679,6 +1679,7 @@
   "msg.lib_folder_missing": "找不到文件夹“{path}”，请重新选择",
   "msg.lib_folder_unusable.what": "这个文件夹不能用",
   "msg.lib_folder_unusable.why": "“{path}”无法解析成一个能打开的文件夹：可能是链接指向自己，或者路径太长。请换一个文件夹",
+  "msg.lib_import_inside": "这个文件夹位于 Plinth 模型库内。如果「已下载的模型」里已经有这个模型，可以直接打开；否则请从模型库外选择原始模型文件夹。",
   "msg.lib_import_panic": "导入时程序出错：{detail}",
   "msg.lib_move_bad_target": "不能把模型库放进“{path}”，请选磁盘上的一个文件夹，而不是磁盘本身",
   "msg.lib_move_blocked_busy.what": "现在不能换模型库位置",

@@ -104,7 +104,7 @@ impl Library {
         }
         let lib_root = strip_verbatim(fs::canonicalize(&self.root).at(&self.root)?);
         if src.starts_with(&lib_root) {
-            return Err(Error::InvalidRequest("the folder to import is inside the library itself".into()));
+            return Err(Error::ImportInsideLibrary);
         }
         Ok(src)
     }
@@ -1082,6 +1082,23 @@ mod tests {
     fn write(p: &Path, bytes: &[u8]) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, bytes).unwrap();
+    }
+
+    #[test]
+    fn the_library_and_its_children_get_an_actionable_import_error() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let lib = Library::open(&root).unwrap();
+        let child = root.join("manual-model");
+        let outside = d.path().join("library-source");
+        write(&child.join("model.gguf"), b"keep this file");
+        write(&outside.join("model.gguf"), b"outside");
+        let sink = crate::progress::NullSink;
+        for folder in [&root, &child] {
+            assert!(matches!(lib.import_folder(folder, &sink), Err(Error::ImportInsideLibrary)));
+        }
+        assert_eq!(fs::read(child.join("model.gguf")).unwrap(), b"keep this file");
+        assert!(lib.import_source(&outside).is_ok());
     }
 
     fn ids(scan: &ImportScan) -> Vec<&str> {

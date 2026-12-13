@@ -554,6 +554,7 @@ codes! {
     EngineNoteLlama = "engine_note_llama" [] Text;
 
     LibFolderMissing = "lib_folder_missing" ["path"] Text;
+    LibImportInside = "lib_import_inside" [] Text;
     LibNoWeights = "lib_no_weights" [] Text;
     LibNoGguf = "lib_no_gguf" [] Text;
     LibNotInLibrary = "lib_not_in_library" ["repo"] Text;
