@@ -16,7 +16,7 @@ export const fmtEta = (s) => (s < 60 ? t('common.s', { s: Math.ceil(s) }) : t('c
 export const fmtTime = (ms) => fmtClock(ms);
 export const fmtNum = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : String(n));
 
-export const ENGINE_NAME = { llama_cpp: 'llama.cpp', strata: 'Strata', polystrata: 'PolyStrata', basalt: lz('common.basalt_engine') };
+export const ENGINE_NAME = { llama_cpp: 'llama.cpp', strata: 'Strata', polystrata: 'PolyStrata', basalt: lz('common.basalt_engine'), ninfer: 'NInfer' };
 export const ENGINE_BADGE = { llama_cpp: 'sand', strata: 'sage', polystrata: 'lavender', basalt: 'mist' };
 /** Badge colour for an engine name on a model card: the Qwen4 specialist engines are lavender, the rest are plain info. */
 export const ENGINE_KIND = { llama_cpp: 'mist', strata: 'mist', polystrata: 'lavender', basalt: 'lavender' };

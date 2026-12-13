@@ -15,6 +15,7 @@ use plinth_engines::gateway::{self, ActiveBackend, Gateway, GatewayConfig, Messa
 use plinth_engines::host::EngineHost;
 use plinth_engines::basalt::{native_pack, BasaltAdapter};
 use plinth_engines::llama_cpp::LlamaCppAdapter;
+use plinth_engines::ninfer::NInferAdapter;
 use plinth_engines::polystrata::PolyStrataAdapter;
 use plinth_engines::strata::StrataAdapter;
 use plinth_engines::supervisor::StartOptions;
@@ -65,6 +66,7 @@ pub(crate) enum Adapter {
     Strata(Arc<StrataAdapter>),
     Poly(Arc<PolyStrataAdapter>),
     Basalt(Arc<BasaltAdapter>),
+    NInfer(Arc<NInferAdapter>),
 }
 
 impl Adapter {
@@ -74,6 +76,7 @@ impl Adapter {
             Adapter::Strata(a) => a.clone(),
             Adapter::Poly(a) => a.clone(),
             Adapter::Basalt(a) => a.clone(),
+            Adapter::NInfer(a) => a.clone(),
         }
     }
 
@@ -83,6 +86,7 @@ impl Adapter {
             Adapter::Strata(a) => a.library().clone(),
             Adapter::Poly(a) => a.library().clone(),
             Adapter::Basalt(a) => a.library().clone(),
+            Adapter::NInfer(a) => a.library().clone(),
         }
     }
 }
@@ -163,6 +167,13 @@ impl LibraryArgs {
                     a = a.with_converter_dir(p);
                 }
                 Adapter::Basalt(Arc::new(a))
+            }
+            EngineId::Ninfer => {
+                let mut a = NInferAdapter::new(lib);
+                for d in self.scan_dirs() {
+                    a = a.with_scan_dir(d, origin);
+                }
+                Adapter::NInfer(Arc::new(a))
             }
         })
     }
@@ -682,6 +693,7 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
                 Adapter::Poly(a) => a.adopt_tokenizer(&ready_json, verify, &progress()),
                 Adapter::Basalt(a) => a.adopt_pack(&ready_json, verify, &progress()),
                 Adapter::Llama(_) => unreachable!(),
+                Adapter::NInfer(_) => unreachable!(),
             };
             match r {
                 Ok(rep) => {
@@ -1375,6 +1387,7 @@ fn derived_line(ad: &Adapter) -> Option<String> {
             Err(e) => format!(".basalt pack: cannot be checked ({e})"),
         }),
         Adapter::Llama(_) => None,
+        Adapter::NInfer(_) => None,
     }
 }
 

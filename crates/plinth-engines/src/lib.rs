@@ -65,6 +65,7 @@ pub mod model_digest;
 pub mod mtp;
 pub mod modelmeta;
 pub mod net;
+pub mod ninfer;
 pub mod nvml;
 pub mod platform;
 pub mod polystrata;

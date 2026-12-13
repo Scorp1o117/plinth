@@ -453,7 +453,8 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     }
     let engine = pack_engine.map(|id| id.as_str()).unwrap_or(engine);
     let q4 = qeng::engine_id(engine).filter(|i| qeng::Q4.contains(i));
-    if !engine.is_empty() && engine != "llama_cpp" && q4.is_none() {
+    let ninfer = qeng::engine_id(engine) == Some(plinth_engines::EngineId::Ninfer);
+    if !engine.is_empty() && engine != "llama_cpp" && q4.is_none() && !ninfer {
         return Err(fail(ui(Code::EngineUnknown, &[("engine", json!(engine))], &[GO_WORKSPACE])));
     }
     // Nothing here refuses a start on a RAM figure: PolyStrata's 11.5 GB table is mapped and pageable, and the engine
@@ -477,8 +478,8 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     let Some(path) = path else {
         return Err(fail(ui(Code::ModelFilesMissing, &[("path", json!(root.display().to_string())), ("repo", json!(repo))], &[GO_PREPARE])));
     };
-    let eng_label = q4.map(qeng::label).unwrap_or("llama.cpp");
-    let eng_id = q4.map(|i| i.as_str()).unwrap_or("llama_cpp");
+    let eng_label = if ninfer { "NInfer" } else { q4.map(qeng::label).unwrap_or("llama.cpp") };
+    let eng_id = if ninfer { "ninfer" } else { q4.map(|i| i.as_str()).unwrap_or("llama_cpp") };
     set_instance(app, handle, |i| {
         *i = Instance { state: "starting", repo: repo.into(), revision: super::library::loaded_revision(&root, &path), name: name.clone(), file: file.into(), engine: eng_id.into(), message: Some(Coded::new(Code::InstPreparing)), ..Instance::stopped() };
     });
@@ -495,6 +496,8 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
             app.log(handle, "warn", "engines", w.clone());
         }
         pre.1
+    } else if ninfer {
+        qeng::make(app, &root, plinth_engines::EngineId::Ninfer).map_err(fail)?
     } else {
         // llama.cpp: an engine build over 1 GB would need a confirmation, so it is never fetched from here.
         let facts = engine_facts(&*app.hardware().await);
@@ -509,7 +512,7 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
         Arc::new(ad)
     };
     let p2 = path.clone();
-    let model = tokio::task::spawn_blocking(move || if q4.is_some() { qeng::model_files(&p2).map_err(|u| plinth_engines::Error::Unsupported(u.english())) } else { ModelFiles::from_gguf(&p2) })
+    let model = tokio::task::spawn_blocking(move || if q4.is_some() || ninfer { qeng::model_files(&p2).map_err(|u| plinth_engines::Error::Unsupported(u.english())) } else { ModelFiles::from_gguf(&p2) })
         .await
         .map_err(|e| internal_plain(e.to_string()))
         .map_err(fail)?

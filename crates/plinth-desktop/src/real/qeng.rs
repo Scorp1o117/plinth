@@ -55,6 +55,7 @@ pub fn label(id: EngineId) -> &'static str {
         EngineId::Strata => "Strata",
         EngineId::Polystrata => "PolyStrata",
         EngineId::Basalt => "Basalt",
+        EngineId::Ninfer => "NInfer",
     }
 }
 
@@ -110,6 +111,13 @@ pub(super) fn make_with_scan(app: &App, root: &Path, id: EngineId, include_saved
             Arc::new(a)
         }
         EngineId::LlamaCpp => return Err(ui(Code::InternalError, &[("detail", json!("llama.cpp does not use this path"))], &[])),
+        EngineId::Ninfer => {
+            let mut a = plinth_engines::ninfer::NInferAdapter::new(lib);
+            for s in scans {
+                a = a.with_scan_dir(s, origin);
+            }
+            Arc::new(a)
+        }
     })
 }
 

@@ -205,6 +205,7 @@ fn other_gpus_note(engine: EngineId) -> Option<String> {
         EngineId::Polystrata => Some("An update replaces the package this PC runs: CUDA 13 for an NVIDIA card, or the HIP package for this Radeon's family (RDNA 1 to 4, or the integrated one).".into()),
         EngineId::Basalt => Some("Basalt needs an NVIDIA Blackwell card (RTX 50 series for Qwen4-35B-A3B); the release has no build for other cards on Windows.".into()),
         EngineId::LlamaCpp => None,
+        EngineId::Ninfer => None,
     }
 }
 
@@ -223,6 +224,7 @@ impl Updater {
             EngineId::Polystrata => self.poly_target(force, backend),
             EngineId::Basalt => self.basalt_target(force),
             EngineId::LlamaCpp => Err(Error::Unsupported("llama.cpp is resolved by its own lookup.".into())),
+            EngineId::Ninfer => Err(Error::Unsupported("NInfer is imported from a folder and is not updated by Plinth.".into())),
         }?;
         // The signed engine list is a source of the checksums too, and the one that works where `api.github.com` does
         // not (see `super::trust`). A file it disagrees about stops the update right here, before anything is
@@ -550,6 +552,7 @@ impl Updater {
             }
             EngineId::Basalt => Some(self.basalt_preview(current, t)),
             EngineId::LlamaCpp => None,
+            EngineId::Ninfer => None,
         }
     }
 
@@ -1246,6 +1249,7 @@ impl Updater {
                 })
             }
             EngineId::LlamaCpp => None,
+            EngineId::Ninfer => None,
         }
     }
 
@@ -1599,6 +1603,7 @@ fn loader_note(engine: EngineId, build: &InstalledBuild, code: i32) -> Option<St
         EngineId::Basalt => &["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll", "nvblas64_13.dll"],
         EngineId::Strata | EngineId::Polystrata => &["cudart64_13.dll", "cudart64_12.dll", "cublas64_13.dll", "cublasLt64_13.dll"],
         EngineId::LlamaCpp => &[],
+        EngineId::Ninfer => &["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"],
     };
     let missing = crate::engine_build::missing_runtime_dlls(build, known);
     let dirs: Vec<String> = crate::engine_build::dll_search_dirs(build).iter().map(|d| d.display().to_string()).collect();
@@ -1606,6 +1611,7 @@ fn loader_note(engine: EngineId, build: &InstalledBuild, code: i32) -> Option<St
         EngineId::Basalt => "Install the pinned CUDA 13 runtime with `plinth engine install --engine basalt --only basalt-cuda`, which provides all four, or put the named file beside basalt.exe.",
         EngineId::Strata | EngineId::Polystrata => "These are the CUDA libraries of the engine package: install the engine again so its package is whole, or put the DLLs beside the executable.",
         EngineId::LlamaCpp => "Install the build again, or put the libraries it needs beside the executable.",
+        EngineId::Ninfer => "Put the CUDA libraries the NInfer executable needs beside it, or import the engine folder again.",
     };
     Some(if missing.is_empty() {
         format!(

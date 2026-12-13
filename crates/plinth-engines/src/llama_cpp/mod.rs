@@ -511,7 +511,7 @@ fn launch_cards(backend: Backend, hw: &HardwareFacts, opts: &LaunchOptions) -> c
     hw.select_gpus(opts.tuning.devices.as_ref().unwrap_or(&crate::hardware::Devices::Auto), backend.gpu_vendor())
 }
 
-fn fingerprint(plan: &PrepPlan, artifacts: &BTreeMap<String, PathBuf>) -> Result<String> {
+pub(crate) fn fingerprint(plan: &PrepPlan, artifacts: &BTreeMap<String, PathBuf>) -> Result<String> {
     #[derive(serde::Serialize)]
     struct Inputs<'a> {
         engine: &'static str,

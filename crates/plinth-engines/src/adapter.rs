@@ -63,6 +63,8 @@ impl SideInputs {
             EngineId::LlamaCpp => SideInputs { projector: true, draft: true, ple: false },
             EngineId::Strata => SideInputs { projector: true, draft: false, ple: true },
             EngineId::Polystrata | EngineId::Basalt => SideInputs { projector: true, draft: false, ple: false },
+            // NInfer serves a single native `.ninfer` pack; it takes no projector, draft or PLE input.
+            EngineId::Ninfer => SideInputs::NONE,
         }
     }
 }

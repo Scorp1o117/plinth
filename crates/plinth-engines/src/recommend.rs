@@ -335,6 +335,8 @@ fn reads(engine: EngineId, shape: &ModelShape) -> bool {
         EngineId::Polystrata => !shape.native_pack && !shape.basalt_pack,
         // Basalt reads its own `.basalt` pack, and converts any GGUF it is given once.
         EngineId::Basalt => shape.basalt_pack || !shape.native_pack,
+        // NInfer reads its own `.ninfer` pack only.
+        EngineId::Ninfer => !shape.native_pack && !shape.basalt_pack,
     }
 }
 

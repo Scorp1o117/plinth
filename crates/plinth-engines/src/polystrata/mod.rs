@@ -29,6 +29,8 @@ use crate::qwen4::{self, Gate, GGUF_SHARDS};
 use crate::supervisor::free_port;
 use crate::types::*;
 
+pub mod bridge;
+
 const WHAT: &str = "the UD-Q4_K_XL GGUF files, read directly";
 /// The gate is informational for the memory figures: a shortfall is a warning, never `Unsupported`, because the free-memory
 /// check at start and the engine itself decide whether the model runs (audit rows 6 and 7). The driver is still a refusal
@@ -362,6 +364,31 @@ pub(crate) fn engine_args(shard1: &Path, ctx: u32, device_args: &[String], t: &c
         a.extend(["--draft-vocab-file".to_string(), vocab.to_string_lossy().into_owned(), "--draft-head-q4".to_string()]);
     }
     // the person's own extra arguments, last and verbatim (validated in the plan)
+    a.extend(extra.iter().cloned());
+    a
+}
+
+/// Whether this build is a **pack-style** Strata build: its `engine-component.json` names `strata.exe` as the
+/// entrypoint (the Q4Light 0.1.75.1 build and the plain `strata-engine` 0.1.66 build that reads `--pack`). Those
+/// command lines take `--pack`/`--native`/`--ple-gguf`/`--expert-profile` (all from the person's own arguments),
+/// name no `--model`, and have no `--threads`.
+fn is_pack_build(build: &InstalledBuild) -> bool {
+    let Ok(s) = std::fs::read_to_string(build.root.join("engine-component.json")) else { return false };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) else { return false };
+    v.get("entrypoint").and_then(|e| e.as_str()) == Some("strata.exe")
+}
+
+/// The command line for a pack-style Strata engine: `--pack` and its friends arrive in the person's `extra` arguments, so Plinth writes
+/// neither `--model` (the engine has no such flag) nor `--threads`; it only sizes the context and the VRAM reserve.
+pub(crate) fn engine_args_pack(ctx: u32, t: &control::EngineTuning, extra: &[String]) -> Vec<String> {
+    let mut a = vec!["--max-context".to_string(), ctx.to_string()];
+    a.extend(["--vram-reserve-mib", &t.vram_reserve_mib.to_string()].map(String::from));
+    if let Some(kv) = t.kv {
+        a.extend(["--kv".to_string(), kv.to_string()]);
+    }
+    if let Some(cache) = t.conversation_cache {
+        a.extend(["--conversation-cache-mib".to_string(), cache.word()]);
+    }
     a.extend(extra.iter().cloned());
     a
 }
@@ -871,7 +898,11 @@ impl PolyStrataAdapter {
         let section = control::VisionSection::of_prepared(prepared, prepared.model.first().to_path_buf());
         let cfg = ControlConfig {
             exe: prepared.build.server_exe.clone(),
-            args: engine_args(prepared.model.first(), ctx, &device.args, &t, draft_vocab.as_deref(), &prepared.options.extra_args),
+            args: if is_pack_build(&prepared.build) {
+                engine_args_pack(ctx, &t, &prepared.options.extra_args)
+            } else {
+                engine_args(prepared.model.first(), ctx, &device.args, &t, draft_vocab.as_deref(), &prepared.options.extra_args)
+            },
             tokenizer: prepared.artifacts["tokenizer"].clone(),
             model_name: alias.clone(),
             family_model_name: None,

@@ -277,6 +277,7 @@ pub fn route_of(engine: EngineId) -> VisionRoute {
         EngineId::LlamaCpp => VisionRoute::EngineArgument,
         EngineId::Strata | EngineId::Polystrata => VisionRoute::Reader,
         EngineId::Basalt => VisionRoute::Pack,
+        EngineId::Ninfer => VisionRoute::EngineArgument,
     }
 }
 

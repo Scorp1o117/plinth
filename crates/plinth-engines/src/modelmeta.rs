@@ -177,7 +177,7 @@ fn check_id(what: &str, id: &str) -> Result<(), String> {
         || id.contains('\\')
         || id.starts_with('/')
         || has_control(id)
-        || !id.to_ascii_lowercase().ends_with(".gguf");
+        || !(id.to_ascii_lowercase().ends_with(".gguf") || id.to_ascii_lowercase().ends_with(".ninfer"));
     if bad {
         Err(format!("{what} {id:?} must be a .gguf file inside the library's models folder, given as owner/repo/revision/file.gguf"))
     } else {

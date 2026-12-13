@@ -146,10 +146,10 @@ impl ResolvedInputs {
 
     /// Opens `path` for a launch: the identities are read from the first opening and the model (the headers and sizes the estimate
     /// reads) from a second one, so a file replaced in between is refused by the Host rather than started on the old facts.
-    pub fn open(path: &Path, opts: &LaunchOptions, side: SideInputs) -> Result<(ModelFiles, Self)> {
-        let first = ModelFiles::open(path)?;
+    pub fn open(engine: crate::types::EngineId, path: &Path, opts: &LaunchOptions, side: SideInputs) -> Result<(ModelFiles, Self)> {
+        let first = ModelFiles::open_as(engine, path)?;
         let model_files = Self::model_identities(&first)?;
-        let model = ModelFiles::open(path)?;
+        let model = ModelFiles::open_as(engine, path)?;
         let inputs = Self::resolve_with(&model, opts, side, model_files)?;
         Ok((model, inputs))
     }

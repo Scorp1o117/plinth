@@ -181,7 +181,7 @@ async fn plan_sources(app: &Arc<App>, rep: &plinth_hub::ProbeReport, explicit: O
 }
 
 pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Value, String> {
-    if let Some(e) = req.engine.as_deref().filter(|e| !e.is_empty() && *e != "llama_cpp" && qeng::engine_id(e).filter(|i| qeng::Q4.contains(i)).is_none()) {
+    if let Some(e) = req.engine.as_deref().filter(|e| !e.is_empty() && *e != "llama_cpp" && !e.eq_ignore_ascii_case("ninfer") && qeng::engine_id(e).filter(|i| qeng::Q4.contains(i)).is_none()) {
         return Err(err(Code::PlanUnknownEngine, &[("engine", json!(e))]));
     }
     let hw = app.refresh_hardware().await;
@@ -296,6 +296,17 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     let engine = asked.or_else(|| {
         if req.revision.is_some() { None } else { card["engine_default"].as_str().map(str::to_string) }
     }).unwrap_or_else(|| "llama_cpp".to_string());
+    let is_ninfer = qeng::engine_id(&engine) == Some(plinth_engines::EngineId::Ninfer);
+    // An imported model that already has an instance is started through it, so the wizard, the model page and the
+    // instance manager all use the engine and the launch parameters that were tuned in the instance.
+    {
+        let first_path = files.first().map(|f| f.0.clone()).unwrap_or_default();
+        let first_name = Path::new(&first_path).file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        let first_size = files.first().map(|f| f.1).unwrap_or(0);
+        if let Some(alias) = instance_alias_for(&root, &req.repo, &first_name, first_size) {
+            return Ok(plan_adopt(app, &req, &root, &card, &files, name.clone(), quant.clone(), &alias, first_path));
+        }
+    }
     if let Some(id) = qeng::engine_id(&engine).filter(|i| qeng::Q4.contains(i)) {
         let mut pj = plan_q4(app, h, &req, id, &hw, &root, name, quant, verdict).await?;
         // the same order the card and the Studio list, so the engine choice shows why it is first and which one is the fallback
@@ -339,7 +350,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             "fallback": fallback,
         }));
     }
-    let engine_dl: u64 = if bi.installed || bi.found_existing.is_some() { 0 } else { bi.size_mb * 1_000_000 };
+    let engine_dl: u64 = if is_ninfer { 0 } else if bi.installed || bi.found_existing.is_some() { 0 } else { bi.size_mb * 1_000_000 };
     let needed = dl_bytes + engine_dl;
     let free = free_bytes_for(&hw, &root);
     let mut problems = vec![];
@@ -355,8 +366,29 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     let problems: Vec<Value> = problems.iter().map(|c| c.to_json()).collect();
     let id = app.next_id("plan");
     let first = files.first().map(|f| f.0.clone()).unwrap_or_default();
+    // A model that already has an instance in this library is started through that instance, so the wizard and the
+    // instance manager agree on the engine and on every launch parameter (the toolbox tuning lives in the instance).
+    let first_name = Path::new(&first).file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+    let first_size = files.first().map(|f| f.1).unwrap_or(0);
+    if let Some(alias) = instance_alias_for(&root, &req.repo, &first_name, first_size) {
+        return Ok(plan_adopt(app, &req, &root, &card, &files, name.clone(), quant.clone(), &alias, first));
+    }
+    // NInfer is an imported native pack: the file is already in the library, so it reuses in place (no download, no
+    // conversion) and the engine build is already imported. Keep the same plan shape as a local llama.cpp plan so the
+    // prepare page renders it with no special casing, and only override the engine identity, install and order.
+    let engine_id_str = if is_ninfer { "ninfer" } else { "llama_cpp" };
+    let engine_label_str = if is_ninfer { "NInfer" } else { "llama.cpp" };
+    let engine_install = if is_ninfer { json!({ "needed": false, "label": "NInfer", "size_mb": 0 }) } else { json!({ "needed": !bi.installed, "label": bi.label, "size_mb": bi.size_mb }) };
+    let engine_order = if is_ninfer {
+        let mut o = vec![json!({ "engine": "ninfer", "name": "NInfer", "tier": "native", "fallback": false, "reason": { "code": "engine_choice_unlisted", "params": { "engine": "NInfer" } } })];
+        if let Some(a) = card["engine_order"].as_array() { o.extend(a.iter().cloned()); }
+        Value::Array(o)
+    } else { card["engine_order"].clone() };
+    let engine_default = if is_ninfer { json!("ninfer") } else { card["engine_default"].clone() };
+    let mut verdict = verdict;
+    if is_ninfer && verdict.is_object() { verdict["engine"] = json!("ninfer"); }
     let pj = json!({
-        "id": id, "repo": req.repo, "name": name, "file": first, "quant": quant, "engine": "llama_cpp", "engine_name": "llama.cpp",
+        "id": id, "repo": req.repo, "name": name, "file": first, "quant": quant, "engine": engine_id_str, "engine_name": engine_label_str,
         "revision": req.revision,
         // The sources this download will try, in order (issue #80) — the prepare page shows the first
         // one as the current source and offers copy-links for the chosen source.
@@ -379,8 +411,8 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         // hold the projector. A projector this repository ships but the plan does not reuse becomes a fetch
         // offer on the prepare page; a native pack never warns about one.
         "multimodal": multimodal_state_for_plan(&card, &downloads),
-        "engine_install": { "needed": !bi.installed, "label": bi.label, "size_mb": bi.size_mb },
-        "engine_order": card["engine_order"].clone(), "engine_default": card["engine_default"].clone(),
+        "engine_install": engine_install,
+        "engine_order": engine_order, "engine_default": engine_default,
         "steps": [
             { "key": "check", "label_key": "prepare.step.check", "detail": m(Code::PlanStepCheck) },
             { "key": "download", "label_key": "prepare.step.download", "detail": if dl_bytes == 0 { m(Code::PlanStepDlReuse) } else { mp(Code::PlanStepDownload, &[("size", json!(dl_bytes))]) } },
@@ -388,7 +420,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             { "key": "launch", "label_key": "prepare.step.launch", "detail": m(Code::PlanStepLaunch) },
         ],
     });
-    app.plans.lock().unwrap().insert(id.clone(), PlanRec { id, repo: req.repo, revision, file_label: first, engine: "llama_cpp".into(), library_root: root, files, json: pj.clone() });
+    app.plans.lock().unwrap().insert(id.clone(), PlanRec { id, repo: req.repo, revision, file_label: first, engine: engine_id_str.into(), library_root: root, files, json: pj.clone() });
     Ok(pj)
 }
 
@@ -525,6 +557,7 @@ async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::Hardw
 pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, confirmed: bool) -> Result<String, String> {
     let mut plan = app.plans.lock().unwrap().get(plan_id).cloned().ok_or_else(|| err(Code::PlanExpired, &[]))?;
     let native_download = !plan.json["native_download"].is_null();
+    let adopt = plan.json["adopt_instance"].as_bool() == Some(true);
     if native_download && mode == "prepare_and_start" {
         plan.json["confirm"] = plan.json["native_download"]["start_confirm"].clone();
         plan.json["problems"] = plan.json["native_download"]["start_problems"].clone();
@@ -542,11 +575,11 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, c
         app.log(&handle, "info", "prepare", format!("Big action confirmed: download {} bytes, write {} bytes, location {} ({} bytes free)", c["download_bytes"], c["write_bytes"], c["target_path"].as_str().unwrap_or(""), c["free_bytes"]));
     }
     // Validate everything that can refuse BEFORE a task entry exists: a refused plan must never leave a busy task behind.
-    if qeng::is_q4(&plan.engine) && qeng::engine_id(&plan.engine).is_none() {
+    if !adopt && qeng::is_q4(&plan.engine) && qeng::engine_id(&plan.engine).is_none() {
         return Err(err(Code::PlanEngineChanged, &[("engine", json!(plan.engine))]));
     }
     // A plan is approved by the identity of its model files, by content: a plan without one is not approved, whatever it shows.
-    if qeng::is_q4(&plan.engine) && !native_download {
+    if !adopt && qeng::is_q4(&plan.engine) && !native_download {
         let stem = std::path::Path::new(&plan.file_label).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         qeng::check_approvable(&plan.json, &stem).map_err(|u| u.plain())?;
     }
@@ -575,7 +608,7 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, c
     tauri::async_runtime::spawn(async move {
         // `done` is set however the future ends (return, early error, panic), so the task never stays "busy".
         let _done = DoneOnDrop(ctl.clone());
-        if qeng::is_q4(&plan.engine) && !native_download {
+        if !adopt && qeng::is_q4(&plan.engine) && !native_download {
             qeng::run(app2, handle, t, plan, mode, ctl).await
         } else {
             run(app2, handle, t, plan, mode, ctl).await
@@ -622,6 +655,26 @@ fn download_phase(p: &TaskProgress) -> (&'static str, Option<Value>) {
 }
 
 async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode: String, ctl: Arc<TaskCtl>) {
+    // An adopt plan starts the recorded instance verbatim: no download, no conversion, no re-planning.
+    if plan.json["adopt_instance"].as_bool() == Some(true) {
+        let alias = plan.json["adopt_alias"].as_str().unwrap_or_default().to_string();
+        ev(&h, &task, "check", "done", json!({ "message": m(Code::PrepCheckDone) }));
+        ev(&h, &task, "download", "done", json!({ "pct": 1.0, "message": m(Code::PrepAllReused) }));
+        ev(&h, &task, "convert", "skipped", json!({ "message": m(Code::PrepNoConvert) }));
+        if mode == "prepare_and_start" {
+            ev(&h, &task, "launch", "running", json!({ "message": mp(Code::PrepStarting, &[("name", json!(alias))]) }));
+            match super::instances::ensure(&app, &h).await {
+                Ok(layer) => match super::instances::start(&layer, &alias).await {
+                    Ok(_) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
+                    Err(u) => ev_err(&h, &task, "launch", &u),
+                },
+                Err(u) => ev_err(&h, &task, "launch", &u),
+            }
+        } else {
+            ev(&h, &task, "launch", "ready", json!({ "message": m(Code::PrepReadyAnytime), "finished": true }));
+        }
+        return;
+    }
     let name = plan.repo.rsplit('/').next().unwrap_or(&plan.repo).to_string();
     app.log(&h, "info", "prepare", format!("Preparing {} · {} · task {task}", plan.repo, plan.engine));
     let local = plan.repo.starts_with("local/");
@@ -893,7 +946,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
             Some(_) => plan.file_label.clone(),
             None => model_path.as_deref().and_then(|p| path_rel(&lib, p, &plan)).unwrap_or_else(|| plan.file_label.clone()),
         };
-        match engine::start_instance_approved(&app, &h, &plan.repo, &file, "llama_cpp", Value::Null, None, None, revision).await {
+        match engine::start_instance_approved(&app, &h, &plan.repo, &file, plan.engine.as_str(), Value::Null, None, None, revision).await {
             Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
             Err(u) => ev_err(&h, &task, "launch", &u),
         }
@@ -977,6 +1030,72 @@ pub fn plan_read_event(e: &plinth_engines::adapter::ProgressEvent, shards: &[Pat
 
 /// The plan for Strata, PolyStrata or Basalt. The model files must already be in the library (imported or downloaded):
 /// the conversion reads them in place and writes only into `derived/` of the library.
+/// The alias of the instance that records this library folder, if one does. An instance whose alias is `default` is
+/// only used when nothing else records the folder: the named instances are the ones a person configured on purpose.
+fn instance_alias_for(root: &Path, repo: &str, want_name: &str, want_size: u64) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    let rd = std::fs::read_dir(root.join("instances")).ok()?;
+    for e in rd.flatten() {
+        let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        let libid = v["model"]["library_id"].as_str().unwrap_or("");
+        let same_file = v["model"]["name"].as_str() == Some(want_name)
+            && v["model"]["size_bytes"].as_u64() == Some(want_size);
+        if same_file || libid == repo || libid.starts_with(&format!("{repo}/")) {
+            if let Some(a) = v["alias"].as_str() {
+                if a != "default" {
+                    return Some(a.to_string());
+                }
+                fallback.get_or_insert_with(|| a.to_string());
+            }
+        }
+    }
+    fallback
+}
+
+/// The plan for a model that already has an instance: nothing is downloaded, converted or re-planned — the run starts
+/// that instance, so the engine, build and launch parameters are exactly the ones recorded in `instances/<alias>.json`.
+fn plan_adopt(app: &Arc<App>, req: &PlanReq, root: &Path, card: &Value, files: &[(String, u64, Option<String>)], name: String, quant: String, alias: &str, first: String) -> Value {
+    let id = app.next_id("plan");
+    let engine = card["engine_default"].as_str().unwrap_or("llama_cpp").to_string();
+    let label = engine.parse::<plinth_engines::EngineId>().map(|i| i.label().to_string()).unwrap_or_else(|_| engine.clone());
+    let total: u64 = files.iter().map(|f| f.1).sum();
+    let downloads: Vec<Value> = files.iter().map(|(p, s, _)| json!({ "name": p, "size_gb": gb(*s), "reuse": true })).collect();
+    let pj = json!({
+        "id": id, "repo": req.repo, "name": name, "file": first, "quant": quant,
+        "engine": engine, "engine_name": label, "adopt_instance": true, "adopt_alias": alias,
+        "ok": true, "library_root": root.to_string_lossy(), "downloads": downloads,
+        "download_gb": 0.0, "reuse_gb": gb(total), "disk_needed_gb": 0.0, "free_gb": 0.0, "problems": [],
+        "engine_order": json!([{ "engine": engine, "name": label, "tier": "native", "fallback": false,
+            "reason": { "code": "engine_choice_instance", "params": { "alias": alias } } }]),
+        "engine_default": engine,
+        "confirm": { "download_bytes": 0, "write_bytes": 0, "target": root.to_string_lossy(), "ledger_root": root.to_string_lossy(), "free_bytes": 0 },
+        "steps": [], "warnings": [], "notices": [], "derived": Value::Null,
+    });
+    app.plans.lock().unwrap().insert(id.clone(), PlanRec { id: id.clone(), repo: req.repo.clone(), revision: "main".into(), file_label: first, engine: engine.clone(), library_root: root.to_path_buf(), files: files.to_vec(), json: pj.clone() });
+    pj
+}
+
+/// The plan for the NInfer engine: its `.ninfer` artifact is already in the library, so nothing is downloaded or
+/// converted — the plan only records the model and lets the start run the engine (a native pack, like Strata/Basalt).
+fn plan_ninfer(app: &Arc<App>, req: &PlanReq, root: &Path, card: &Value, files: &[(String, u64, Option<String>)], name: String, quant: String, free: Option<u64>) -> Value {
+    let id_s = app.next_id("plan");
+    let total: u64 = files.iter().map(|f| f.1).sum();
+    let downloads: Vec<Value> = files.iter().map(|(p, s, _)| json!({ "name": p, "size_gb": gb(*s), "reuse": true })).collect();
+    let first = files.first().map(|f| f.0.clone()).unwrap_or_default();
+    let pj = json!({
+        "id": id_s, "repo": req.repo, "name": name, "file": first, "quant": quant,
+        "engine": "ninfer", "engine_name": "NInfer", "size_gb": gb(total),
+        "ok": true, "library_root": root.to_string_lossy(),
+        "downloads": downloads,
+        "engine_order": card["engine_order"].clone(), "engine_default": card["engine_default"].clone(),
+        "confirm": { "download_bytes": 0, "write_bytes": 0, "target": root.to_string_lossy(), "ledger_root": root.to_string_lossy(), "free_bytes": free.unwrap_or(0) },
+        "steps": [], "warnings": [], "notices": [], "derived": Value::Null,
+    });
+    app.plans.lock().unwrap().insert(id_s.clone(), PlanRec { id: id_s.clone(), repo: req.repo.clone(), revision: "main".into(), file_label: first, engine: "ninfer".into(), library_root: root.to_path_buf(), files: files.to_vec(), json: pj.clone() });
+    pj
+}
+
 async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engines::EngineId, hw: &Arc<plinth_runtime::HardwareProfile>, root: &Path, name: String, quant: String, verdict: Value) -> Result<Value, String> {
     let file = req.file.clone().unwrap_or_default();
     let model_path = match req.revision.as_deref() {

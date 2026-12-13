@@ -17,15 +17,19 @@ pub enum EngineId {
     Strata,
     Polystrata,
     Basalt,
+    /// NInfer (`ninfer-serve`): a flat `.exe` that serves a native `.ninfer` pack over an
+    /// OpenAI-compatible API. Added locally for the Qwen3.8-27B pack the toolbox already ships.
+    Ninfer,
 }
 
 impl EngineId {
-    pub const ALL: [EngineId; 4] = [EngineId::LlamaCpp, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt];
+    pub const ALL: [EngineId; 5] = [EngineId::LlamaCpp, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::Ninfer];
 
     pub fn for_native_pack(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?;
         if ext.eq_ignore_ascii_case("strata") { Some(Self::Strata) }
         else if ext.eq_ignore_ascii_case("basalt") { Some(Self::Basalt) }
+        else if ext.eq_ignore_ascii_case("ninfer") { Some(Self::Ninfer) }
         else { None }
     }
 
@@ -35,6 +39,7 @@ impl EngineId {
             EngineId::Strata => "strata",
             EngineId::Polystrata => "polystrata",
             EngineId::Basalt => "basalt",
+            EngineId::Ninfer => "ninfer",
         }
     }
 
@@ -44,6 +49,7 @@ impl EngineId {
             EngineId::Strata => "Strata",
             EngineId::Polystrata => "PolyStrata",
             EngineId::Basalt => "Basalt",
+            EngineId::Ninfer => "NInfer",
         }
     }
 }
@@ -62,7 +68,8 @@ impl FromStr for EngineId {
             "strata" => Ok(EngineId::Strata),
             "polystrata" => Ok(EngineId::Polystrata),
             "basalt" => Ok(EngineId::Basalt),
-            other => Err(format!("unknown engine {other:?}; expected llama_cpp, strata, polystrata or basalt")),
+            "ninfer" => Ok(EngineId::Ninfer),
+            other => Err(format!("unknown engine {other:?}; expected llama_cpp, strata, polystrata, basalt or ninfer")),
         }
     }
 }
@@ -384,12 +391,30 @@ impl ModelFiles {
         match EngineId::for_native_pack(path) {
             Some(EngineId::Strata) => crate::strata::native_model(path),
             Some(EngineId::Basalt) => crate::basalt::native_pack::model_files(path),
+            // A `.ninfer` pack is opaque: its own engine reads it, Plinth only needs the path and size.
+            Some(EngineId::Ninfer) => {
+                let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
+                let total_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                Ok(Self { name, shards: vec![path.to_path_buf()], total_bytes, facts: GgufFacts::default(), companions: Vec::new() })
+            }
             _ => Self::from_gguf(path),
         }
     }
 
     pub fn first(&self) -> &Path {
         &self.shards[0]
+    }
+
+    /// Opens a model with the engine known. A `.ninfer` pack is opaque and is reached through a content-store blob whose
+    /// path carries no extension, so `open` (which decides by extension) cannot recognise it; when the engine is NInfer the
+    /// path is taken as the pack itself without a GGUF parse.
+    pub fn open_as(engine: EngineId, path: &Path) -> Result<Self> {
+        if engine == EngineId::Ninfer {
+            let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
+            let total_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            return Ok(Self { name, shards: vec![path.to_path_buf()], total_bytes, facts: GgufFacts::default(), companions: Vec::new() });
+        }
+        Self::open(path)
     }
 }
 
@@ -856,6 +881,7 @@ impl Tuning {
             (EngineId::Strata, false) => &["cache_type", "vram_reserve_mib", "ram_keep_gib", "pool_workers", "prefill", "conversation_cache_mib", "devices"],
             (EngineId::Polystrata, _) => &["cache_type", "threads", "vram_reserve_mib", "conversation_cache_mib", "drafting", "devices"],
             (EngineId::Basalt, _) => &["devices"],
+            (EngineId::Ninfer, _) => &[],
         }
     }
 
@@ -1349,6 +1375,7 @@ pub mod extra_args {
             EngineId::Strata => STRATA_OWNED,
             EngineId::Polystrata => POLYSTRATA_OWNED,
             EngineId::Basalt => &[],
+            EngineId::Ninfer => &[],
         }
     }
 

@@ -101,6 +101,8 @@ pub fn route_of(engine: Option<EngineId>) -> ThinkingRoute {
         // The Strata family's control server reads `chat_template_kwargs`/`reasoning_effort` per request, and applies
         // its run config's level only when the request names neither (serve/server.py: `with_shared`).
         Some(EngineId::Strata) | Some(EngineId::Polystrata) => ThinkingRoute::ChatTemplate,
+        // NInfer's serve is OpenAI-compatible: the template field is what it reads.
+        Some(EngineId::Ninfer) => ThinkingRoute::ChatTemplate,
         // A Basalt pack fixes reasoning at launch: nothing in the body can change it.
         Some(EngineId::Basalt) => ThinkingRoute::LaunchOnly,
     }

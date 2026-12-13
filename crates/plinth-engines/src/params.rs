@@ -142,6 +142,7 @@ fn annotate(v: &mut [ParamSpec], engine: EngineId, strata_native: bool) {
             EngineId::Basalt => p.formats.contains(&"basalt"),
             // `.gguf` is what llama.cpp and PolyStrata launch
             EngineId::LlamaCpp | EngineId::Polystrata => p.formats.contains(&"gguf"),
+            EngineId::Ninfer => p.formats.contains(&"ninfer"),
         };
         p.supported = engine_ok && format_ok;
         p.why_not = if !engine_ok {

@@ -351,6 +351,9 @@ export async function ensurePlan(force = false) {
       return ensurePlan(true);
     }
     P.loading = false;
+    // ensurePlan() succeeds without the caller redrawing (the incremental update path does not await it), so paint
+    // the plan here. render() reads the cached plan now that P.key is published, so this does not re-request.
+    render();
     return P.plan;
   })();
   P.flight = { key, token, promise };
@@ -403,7 +406,28 @@ export async function render() {
   // A model in the library that has no Hub card (the native Basalt pack is one) is still a model to prepare: build the little the
   // page needs from the library row, so choosing it there starts it like any other.
   const libRow = librarySelection(cur);
-  let c = selectedCard(cur) || (libRow ? { name: libRow.name, repo: libRow.repo, engines: ['basalt'], files: libRow.files } : null);
+  let c = selectedCard(cur) || (libRow ? { name: libRow.name, repo: libRow.repo, engines: [libRow.engine || 'basalt'], files: libRow.files } : null);
+  // A .ninfer native pack is read only by the NInfer engine. The Hub/library defaults pick llama.cpp or Basalt,
+  // so when the chosen file is a .ninfer artifact offer NInfer alone and point S.current at it — ensurePlan()
+  // reads S.current to build its key and request. Mutate S.current synchronously: awaiting setCurrent() here
+  // would re-enter render() mid-flight and leave P.loading stuck while P.plan is already set, so the plan area
+  // never redraws. The run itself uses plan.engine, so no persisted selection is needed for this step.
+  {
+    const files = c?.files || [];
+    const isNinfer = (n) => String(n || '').toLowerCase().includes('.ninfer');
+    if (c && files.some((f) => isNinfer(f.name)) && !c.engines.includes('ninfer')) c = { ...c, engines: ['ninfer'] };
+    // A single-engine card (the .ninfer native pack is one) has exactly one right engine and one right file, so point
+    // the page and S.current at them. ensurePlan() reads S.current to build its key and request; the selection is
+    // written synchronously because awaiting setCurrent() here re-enters render() and strands the plan preview.
+    if (c && c.engines.length === 1) {
+      const want = c.engines[0];
+      const file = files.length === 1 ? files[0].name : (files.some((x) => x.name === cur?.file) ? cur.file : (files[0]?.name || cur?.file));
+      if (!S.current || S.current.repo !== c.repo || S.current.engine !== want || S.current.file !== file) {
+        S.current = { ...(S.current || {}), repo: c.repo, file, engine: want };
+        cur = S.current;
+      }
+    }
+  }
   // A run the backend still has is this page's subject, whatever else the saved selection says: after a reload or a
   // page switch, the top-bar entry's one click lands on the running task and its phase, not on "no model chosen".
   if (busy && run?.plan?.repo && !c) {
@@ -423,7 +447,9 @@ export async function render() {
       // preview until it lands (issue #76), then redraw once it settles.
       drawPlanPage(c, f, cur, run, busy, null);
       await pending;
-      if (!P.loading) drawPlanPage(c, f, cur, run, busy, P.plan);
+      // Draw whatever the flight produced. A superseded request can leave P.loading true while P.plan is already
+      // set (the newer answer won); gating this on !P.loading then never redraws and the page stays on "making a plan".
+      drawPlanPage(c, f, cur, run, busy, P.plan);
       return;
     }
     await pending;

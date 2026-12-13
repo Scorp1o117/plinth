@@ -826,6 +826,7 @@ fn engine_asset_matches(engine: EngineId, name: &str) -> bool {
             _ => name.starts_with("basalt-") && name.ends_with("-windows-x64.zip"),
         },
         EngineId::LlamaCpp => false,
+        EngineId::Ninfer => false,
     }
 }
 

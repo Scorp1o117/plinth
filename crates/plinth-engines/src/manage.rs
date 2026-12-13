@@ -230,7 +230,7 @@ fn collect(root: &Path, out: &mut Vec<LibraryModel>) {
             let lower = name.to_ascii_lowercase();
             // A family's companions are never models of their own (issues #75, #94, #163): a GGUF projector, a
             // `*-MTP.gguf` draft layer, a native pack's `Vision`/`MTP` companion.
-            if !(lower.ends_with(".gguf") || lower.ends_with(".basalt")) || is_projector_file(&lower) || plinth_core::native::is_companion(&lower) {
+            if !(lower.ends_with(".gguf") || lower.ends_with(".basalt") || lower.ends_with(".ninfer")) || is_projector_file(&lower) || plinth_core::native::is_companion(&lower) {
                 continue;
             }
             let (shards, size) = match shard_of(name) {
@@ -389,7 +389,7 @@ fn check_id(id: &str) -> Result<(), ManageError> {
 }
 
 fn is_model_name(path: &str) -> bool {
-    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("basalt"))
+    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("basalt") || e.eq_ignore_ascii_case("ninfer"))
 }
 
 /// The id a file has in the library: its path below `<library>/models` when it is there, else the id of the model
@@ -467,6 +467,7 @@ pub fn library_factory(lib: Library) -> AdapterFactory {
             EngineId::LlamaCpp => Arc::new(crate::llama_cpp::LlamaCppAdapter::new(lib.clone(), dl)) as Arc<dyn EngineAdapter>,
             EngineId::Strata => Arc::new(crate::strata::StrataAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,
             EngineId::Polystrata => Arc::new(crate::polystrata::PolyStrataAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,
+            EngineId::Ninfer => Arc::new(crate::ninfer::NInferAdapter::new(lib.clone())) as Arc<dyn EngineAdapter>,
             EngineId::Basalt => Arc::new(crate::basalt::BasaltAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,
         })
     })
@@ -685,14 +686,21 @@ fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<cra
     if !def.engine.has_build_selected() {
         return Err(ManageError::new(400, Code::InstanceInvalid, format!("instance {:?} names no installed {} build yet; select one before starting it", def.alias, engine_id.label())).with("alias", def.alias.clone()).with("engine", engine_id.as_str()));
     }
-    let path = crate::instances::model::resolve(&inner.library, &def.model, &NoProgress)?.path;
+    let ident = crate::instances::model::resolve(&inner.library, &def.model, &NoProgress)?;
+    // NInfer only accepts a pack whose path ends in `.ninfer`; the content-store blob has no extension, so for NInfer the
+    // library file (a hardlink to the very same bytes, digest already verified by `resolve` above) is what the engine gets.
+    let path = if engine_id == crate::types::EngineId::Ninfer {
+        crate::manage::resolve_model(&inner.library, &def.model.library_id)?
+    } else {
+        ident.path
+    };
     let options = instance_options(def)?;
     let adapter = (inner.factory)(engine_id).map_err(|e| ManageError::new(400, Code::EngineUnavailable, plain(&e)))?;
     let hw = match inner.hw_override.lock().unwrap_or_else(|p| p.into_inner()).clone() {
         Some(hw) => hw,
         None => HardwareFacts::probe_basic(),
     };
-    let (model, inputs) = ResolvedInputs::open(&path, &options, adapter.side_inputs()).map_err(|e| manage_error(&e, 400, Code::InstanceInvalid))?;
+    let (model, inputs) = ResolvedInputs::open(engine_id, &path, &options, adapter.side_inputs()).map_err(|e| manage_error(&e, 400, Code::InstanceInvalid))?;
     // The model's occupancy locks, as every start takes them: the launch keeps them until it stops.
     let locks = crate::mtp::lock_paths(&inputs.lock_paths()).map_err(|e| manage_error(&e, 409, Code::InstanceInvalid))?;
     let plan = adapter.plan_for_hardware(&model, &options, &hw).map_err(|e| manage_error(&e, 400, Code::InstanceInvalid))?;
@@ -707,6 +715,14 @@ fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<cra
             adapter.clone(),
             &build,
             Some(Arc::new(crate::contract::runner::ProcessProbeRunner::new())),
+        )),
+        EngineId::Polystrata => Arc::new(crate::polystrata::bridge::PolystrataEngine::for_build_shared(
+            adapter.clone(),
+            &build,
+        )),
+        EngineId::Ninfer => Arc::new(crate::ninfer::bridge::NInferEngine::for_build_shared(
+            adapter.clone(),
+            &build,
         )),
         other => {
             return Err(ManageError::new(400, Code::EngineUnavailable, format!("{} has no launch bridge yet: in this release an instance can start llama.cpp only", other.label())).with("engine", other.as_str()));
@@ -751,6 +767,11 @@ fn instance_options(def: &crate::instances::Instance) -> Result<LaunchOptions, M
     o.n_cpu_moe = def.launch.n_cpu_moe;
     o.embedding = def.launch.embedding;
     o.extra_args = def.launch.extra_args.clone();
+    // The instance selection is exactly the build it names: without this the adapter would pick whichever build
+    // its own list returns first (a newer PolyStrata build would run a model it was not chosen for).
+    if let (Some(v), Some(b)) = (&def.engine.version, def.engine.backend) {
+        o.build = Some(crate::types::BuildRef { engine: def.engine.id, version: v.clone(), backend: b });
+    }
     let mut tuning: crate::types::Tuning = match &def.launch.tuning {
         Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| invalid(format!("launch.tuning is not valid for this version: {e}")))?,
         _ => crate::types::Tuning::default(),
@@ -769,6 +790,11 @@ fn instance_options(def: &crate::instances::Instance) -> Result<LaunchOptions, M
     }
     let devices: crate::hardware::Devices = def.launch.devices.parse().map_err(|e: String| invalid(format!("launch.devices {e}")))?;
     tuning.devices = Some(devices);
+    // An instance that asks for MTP drafting (`drafting: "mtp"`) turns on llama.cpp's own MTP blocks the same way a
+    // saved profile's `mtp` flag does; PolyStrata reads the same choice from its control config.
+    if tuning.drafting == Some(crate::types::Drafting::Mtp) {
+        o.mtp = true;
+    }
     o.tuning = tuning;
     Ok(o)
 }
@@ -828,6 +854,7 @@ impl Management for HostManager {
             let state_me = me.clone();
             let model_id = req.model.clone();
             let ResolvedParts { path, preset, opts } = ResolvedParts { path: launch.model_path, preset: launch.preset, opts: launch.options };
+            let eng = adapter.id();
             let task = tokio::spawn(async move {
                 let result: Result<(Option<String>, Vec<String>), ManageError> = async {
                     let load_failed = |e: String| ManageError::new(500, Code::LoadFailed, e);
@@ -837,7 +864,7 @@ impl Management for HostManager {
                         let hw = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.map_err(|e| load_failed(e.to_string()))?;
                         // the launch's files (the model, its projector or the decision that there is none, the draft model) are resolved
                         // once here; the Host locks and checks the same files before it starts anything
-                        let (model, estimates) = tokio::task::spawn_blocking(move || ResolvedInputs::open(&p, &o, side)).await.map_err(|e| load_failed(e.to_string()))?.map_err(|e| load_failed(plain(&e)))?;
+                        let (model, estimates) = tokio::task::spawn_blocking(move || ResolvedInputs::open(eng, &p, &o, side)).await.map_err(|e| load_failed(e.to_string()))?.map_err(|e| load_failed(plain(&e)))?;
                         (hw, model, estimates)
                     };
                     // a refusal (the engine's RAM floor, another model, unprepared files) keeps its own code; nothing is installed or converted for a request

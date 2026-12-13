@@ -25,10 +25,11 @@ pub enum EngineId {
     #[serde(rename = "polystrata")]
     PolyStrata,
     Basalt,
+    Ninfer,
 }
 
 impl EngineId {
-    pub const ALL: [EngineId; 4] = [EngineId::LlamaCpp, EngineId::Strata, EngineId::PolyStrata, EngineId::Basalt];
+    pub const ALL: [EngineId; 5] = [EngineId::LlamaCpp, EngineId::Strata, EngineId::PolyStrata, EngineId::Basalt, EngineId::Ninfer];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -36,6 +37,7 @@ impl EngineId {
             EngineId::Strata => "strata",
             EngineId::PolyStrata => "polystrata",
             EngineId::Basalt => "basalt",
+            EngineId::Ninfer => "ninfer",
         }
     }
 
@@ -45,6 +47,7 @@ impl EngineId {
             EngineId::Strata => "Strata",
             EngineId::PolyStrata => "PolyStrata",
             EngineId::Basalt => "Basalt",
+            EngineId::Ninfer => "NInfer",
         }
     }
 }
