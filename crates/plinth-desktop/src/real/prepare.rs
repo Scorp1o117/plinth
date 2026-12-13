@@ -794,6 +794,8 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                                 i.name = alias.clone();
                                 i.file = plan.file_label.clone();
                                 i.ctx = ctx;
+                                i.started_ms = super::state::now_ms();
+                                i.library_id = Some(format!("{}/imported/{}", plan.repo, plan.file_label));
                             });
                             // The monitor and the speed test read `EngineHost::running`, which a registry start does
                             // not set; publish the same description so an adopted instance is testable like any other.
@@ -1298,6 +1300,8 @@ pub(crate) async fn start_adopted(
             i.name = alias.to_string();
             i.file = file_label.to_string();
             i.ctx = ctx;
+            i.started_ms = super::state::now_ms();
+            i.library_id = Some(format!("{repo}/imported/{file_label}"));
         });
         if let Ok(def) = layer.store.get(alias) {
             let lib = plinth_engines::library::Library::new(&root);

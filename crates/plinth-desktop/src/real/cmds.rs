@@ -45,6 +45,26 @@ async fn publish_instance(app: &Arc<App>, handle: &AppHandle, layer: &instances:
             native_messages: false,
             engine: Some(def.engine.id),
         }));
+        // The chat page and the capability probe read `app.instance`; a start through the instances screen must put
+        // the same description there, including this start's own timestamp, or they keep the previous start's answers.
+        let repo = def.model.library_id.rsplit_once("/imported/").map(|(r, _)| r.to_string()).unwrap_or_default();
+        let name = alias.to_string();
+        let file = def.model.name.clone();
+        let engine = def.engine.id.to_string();
+        let ctx = def.launch.context.unwrap_or(0);
+        let library_id = def.model.library_id.clone();
+        engine::set_instance(app, handle, move |i| {
+            i.state = "running";
+            i.port = port;
+            i.alias = name.clone();
+            i.repo = repo;
+            i.name = name;
+            i.file = file;
+            i.engine = engine;
+            i.ctx = ctx;
+            i.started_ms = super::state::now_ms();
+            i.library_id = Some(library_id);
+        });
     }
 }
 
