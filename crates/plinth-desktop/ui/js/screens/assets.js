@@ -474,7 +474,7 @@ export async function useFile(l, w, switching) {
     && (previous.library_id ? previous.library_id === entry.id : revision || l.id === l.repo + '@main');
   if (!sameFile && /\.gguf$/i.test(w.name)) {
     const id = entry.id || library_id || idOf(l.repo, w.name, revision);
-    sel.engine = await paramsEngineFor(l, entry, revision, id);
+    if (id) sel.engine = await paramsEngineFor(l, entry, revision, id);
     if (ticket !== filePickTicket || S.current !== previous || instanceBusy() || runActive(S.run)) return;
   }
   const saved = await setCurrent(sel, { loadCard: false });
