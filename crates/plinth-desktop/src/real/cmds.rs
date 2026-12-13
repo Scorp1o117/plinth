@@ -24,6 +24,30 @@ pub async fn hardware_profile(app: A<'_>) -> R<Value> {
     Ok(hw::profile_json(&p))
 }
 
+
+/// Publishes an instance this screen just started as the unified port's backend and as the run the monitor and
+/// the speed test read. The registry starts engines itself, so nothing else would tell `EngineHost` about them.
+async fn publish_instance(app: &Arc<App>, handle: &AppHandle, layer: &instances::Instances, alias: &str, port: Option<u64>) {
+    let port = match port {
+        Some(p) if p != 0 => p as u16,
+        _ => return,
+    };
+    let root = app.library_root().await;
+    let Ok(host) = engine::ensure_host(app, handle, &root).await else { return };
+    if let Ok(def) = layer.store.get(alias) {
+        let lib = plinth_engines::library::Library::new(&root);
+        if let Ok(info) = plinth_engines::manage::run_info_for_instance(&lib, &def, port) {
+            host.adopt_run(info);
+        }
+        host.gateway.set_backend(Some(plinth_engines::gateway::ActiveBackend {
+            port,
+            alias: alias.to_string(),
+            native_messages: false,
+            engine: Some(def.engine.id),
+        }));
+    }
+}
+
 #[derive(Deserialize)]
 pub struct SearchReq {
     #[serde(default)]
@@ -577,6 +601,7 @@ pub async fn instances_start(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<
     let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
     let out = instances::start(&layer, &req.alias).await.map_err(|u| u.plain())?;
     app.log(&handle, "info", "instances", format!("Instance {} is {}", req.alias, out["state"].as_str().unwrap_or("?")));
+    publish_instance(&app, &handle, &layer, &req.alias, out["port"].as_u64()).await;
     Ok(out)
 }
 
@@ -587,6 +612,14 @@ pub async fn instances_stop(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<V
     let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
     let out = instances::stop(&layer, &req.alias).await.map_err(|u| u.plain())?;
     app.log(&handle, "info", "instances", format!("Instance {} is {}", req.alias, out["state"].as_str().unwrap_or("?")));
+    // A stop through this screen must also clear what the unified port, the monitor and the speed test report,
+    // otherwise `/v1/models` keeps naming a model whose process just ended.
+    if let Ok(host) = engine::ensure_host(&app, &handle, &app.library_root().await).await {
+        if host.running().map(|r| r.instance == req.alias).unwrap_or(false) {
+            host.clear_run();
+            host.gateway.set_backend(None);
+        }
+    }
     Ok(out)
 }
 
