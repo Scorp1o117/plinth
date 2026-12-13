@@ -785,14 +785,13 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                                 }));
                             }
                             let ctx = row["definition"]["launch"]["context"].as_u64().unwrap_or(0) as u32;
-                            let name = plan.repo.rsplit('/').next().unwrap_or("").to_string();
                             super::engine::set_instance(&app, &h, |i| {
                                 i.state = "running";
                                 i.port = port;
                                 i.alias = alias.clone();
                                 i.engine = plan.engine.clone();
                                 i.repo = plan.repo.clone();
-                                i.name = name;
+                                i.name = alias.clone();
                                 i.file = plan.file_label.clone();
                                 i.ctx = ctx;
                             });
@@ -1290,14 +1289,13 @@ pub(crate) async fn start_adopted(
             }));
         }
         let ctx = row["definition"]["launch"]["context"].as_u64().unwrap_or(0) as u32;
-        let name = repo.rsplit('/').next().unwrap_or("").to_string();
         super::engine::set_instance(app, h, |i| {
             i.state = "running";
             i.port = port;
             i.alias = alias.to_string();
             i.engine = engine.to_string();
             i.repo = repo.to_string();
-            i.name = name;
+            i.name = alias.to_string();
             i.file = file_label.to_string();
             i.ctx = ctx;
         });
