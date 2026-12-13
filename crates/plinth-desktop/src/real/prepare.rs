@@ -678,7 +678,8 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                         let port = row["port"].as_u64().unwrap_or(0) as u16;
                         if port != 0 {
                             let root = app.library_root().await;
-                            if let Ok(host) = super::engine::ensure_host(&app, &h, &root).await {
+                            let host = super::engine::ensure_host(&app, &h, &root).await.ok();
+                            if let Some(host) = host.as_ref() {
                                 host.gateway.set_backend(Some(plinth_engines::gateway::ActiveBackend {
                                     port,
                                     alias: alias.clone(),
@@ -698,6 +699,16 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                                 i.file = plan.file_label.clone();
                                 i.ctx = ctx;
                             });
+                            // The monitor and the speed test read `EngineHost::running`, which a registry start does
+                            // not set; publish the same description so an adopted instance is testable like any other.
+                            if let Ok(def) = layer.store.get(&alias) {
+                                let lib = plinth_engines::library::Library::new(&root);
+                                if let Ok(info) = plinth_engines::manage::run_info_for_instance(&lib, &def, port) {
+                                    if let Some(host) = host.as_ref() {
+                                        host.adopt_run(info);
+                                    }
+                                }
+                            }
                         }
                         ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true }))
                     }

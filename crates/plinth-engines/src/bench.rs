@@ -230,6 +230,9 @@ async fn run_all(me: &Arc<Inner>, host: &Arc<EngineHost>, run: &RunInfo, id: u64
     };
     let port = run.port;
     let n_ctx = context_of(&client, port).await;
+    // Engines may publish the loaded model under a name of their own (NInfer uses the file stem,
+    // not the instance alias); resolve it so the warm-up never asks for a name the engine lacks.
+    let model_id = resolve_model_id(&client, port, &run.alias).await;
 
     // warm-up: loads caches, and tells how many tokens a word is worth (two sizes, so the fixed instruction in front
     // of the words does not skew it)
@@ -237,7 +240,7 @@ async fn run_all(me: &Arc<Inner>, host: &Arc<EngineHost>, run: &RunInfo, id: u64
     let (small, large) = (32u32, 96u32);
     let mut counted = Vec::new();
     for words in [small, large] {
-        match one_request(&client, port, run.engine, &run.alias, &prompt_words(words), 8, &mut cancel).await {
+        match one_request(&client, port, run.engine, &model_id, &prompt_words(words), 8, &mut cancel).await {
             Ok(r) => counted.push(r.prompt_tokens),
             Err(Stop::Cancelled) => return finish(res, "cancelled", None),
             Err(Stop::Failed(e)) => return finish(res, "failed", Some(format!("The warm-up request failed: {e}"))),
@@ -261,7 +264,7 @@ async fn run_all(me: &Arc<Inner>, host: &Arc<EngineHost>, run: &RunInfo, id: u64
             }
         }
         let words = (((f64::from(*target) - fixed_tokens) / tokens_per_word).round() as u32).max(8);
-        match one_request(&client, port, run.engine, &run.alias, &prompt_words(words), GEN_TOKENS, &mut cancel).await {
+        match one_request(&client, port, run.engine, &model_id, &prompt_words(words), GEN_TOKENS, &mut cancel).await {
             Ok(r) => res.cases.push(r.into_case(*target)),
             Err(Stop::Cancelled) => {
                 res.summary = summarize(&res.cases);
@@ -378,7 +381,7 @@ pub(crate) enum BenchKind {
 }
 
 pub(crate) fn bench_kind(engine: EngineId) -> BenchKind {
-    if matches!(engine, EngineId::Polystrata | EngineId::Strata) { BenchKind::Chat } else { BenchKind::Completions }
+    if matches!(engine, EngineId::Polystrata | EngineId::Strata | EngineId::Ninfer) { BenchKind::Chat } else { BenchKind::Completions }
 }
 
 /// The body of one bench request for `kind`: streamed completions as before, or one non-streamed
@@ -450,6 +453,27 @@ fn chat_reply_text(v: &Value) -> ReplyText {
 /// completions (time to first token from the stream), non-streamed for chat (the whole reply is
 /// the measurement, so prefill is worked out from the total time and decode from the engine's
 /// `timings` when it sends them).
+/// The id the running engine answers to: the configured alias when the engine lists it, else the
+/// first id it reports, else the alias unchanged (a benchmark then fails with the engine's own words).
+async fn resolve_model_id(c: &reqwest::Client, port: u16, alias: &str) -> String {
+    if let Ok(resp) = c.get(api_url(port, "/v1/models")).timeout(Duration::from_secs(3)).send().await {
+        if let Ok(v) = resp.json::<serde_json::Value>().await {
+            let ids: Vec<String> = v
+                .get("data")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| a.iter().filter_map(|m| m.get("id").and_then(serde_json::Value::as_str).map(str::to_string)).collect())
+                .unwrap_or_default();
+            if ids.iter().any(|i| i == alias) {
+                return alias.to_string();
+            }
+            if let Some(first) = ids.first() {
+                return first.clone();
+            }
+        }
+    }
+    alias.to_string()
+}
+
 async fn one_request(c: &reqwest::Client, port: u16, engine: EngineId, alias: &str, prompt: &str, max_tokens: u32, cancel: &mut watch::Receiver<bool>) -> Result<Measured, Stop> {
     let kind = bench_kind(engine);
     let (path, body) = match kind {

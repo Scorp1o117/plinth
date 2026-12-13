@@ -407,6 +407,12 @@ impl EngineHost {
         self.running.lock().unwrap().clone()
     }
 
+    /// Publishes a model that the desktop's instance registry started, so the monitor, the speed test
+    /// and `/v1` see exactly what a start made through this host publishes.
+    pub fn adopt_run(&self, info: RunInfo) {
+        self.publish_running(info);
+    }
+
     /// Receives [`Published`] when the host publishes a model, and when the model of a generation ends — with the reason
     /// and the generation it belongs to, in the value that clears it and in the later values (`last_end`). The metrics
     /// service can report `Ready` before the publish (the native-API probe comes first), so a caller that follows the

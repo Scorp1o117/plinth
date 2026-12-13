@@ -809,6 +809,43 @@ fn instance_options(def: &crate::instances::Instance) -> Result<LaunchOptions, M
     Ok(o)
 }
 
+/// The monitor, `/v1` and the speed test read the loaded model through `EngineHost::running`; an instance
+/// the desktop started lives in the registry instead, so describe it in the same shape.
+pub fn run_info_for_instance(
+    library: &crate::library::Library,
+    def: &crate::instances::Instance,
+    port: u16,
+) -> Result<crate::host::RunInfo, ManageError> {
+    let options = instance_options(def)?;
+    let path = if def.engine.id == crate::types::EngineId::Ninfer {
+        crate::manage::resolve_model(library, &def.model.library_id)?
+    } else {
+        crate::instances::model::resolve(library, &def.model, &NoProgress)?.path
+    };
+    let invalid = |what: &str| ManageError::new(400, Code::InstanceInvalid, format!("instance {:?} {what}", def.alias)).with("alias", def.alias.clone());
+    let version = def.engine.version.clone().ok_or_else(|| invalid("names no build version"))?;
+    let backend = match def.engine.backend {
+        Some(b) => b,
+        None => crate::types::Backend::Cuda13,
+    };
+    Ok(crate::host::RunInfo {
+        engine: def.engine.id,
+        build: crate::types::BuildRef { engine: def.engine.id, version, backend },
+        commit: None,
+        model_name: def.alias.clone(),
+        model_path: path,
+        options,
+        preset: def.launch.preset,
+        hardware: crate::hardware::HardwareFacts::probe_basic(),
+        origin: crate::host::LoadOrigin::Manual,
+        port,
+        alias: def.alias.clone(),
+        instance: def.alias.clone(),
+        ready_ms: crate::metrics::now_ms(),
+        generation: 0,
+    })
+}
+
 impl Management for HostManager {
     fn list_models(&self) -> BoxFut<'_, Result<Vec<LibraryModel>, ManageError>> {
         Box::pin(async move {
