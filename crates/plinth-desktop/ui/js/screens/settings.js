@@ -1,5 +1,5 @@
 // Settings: updates, start-up behaviour, network, disk and cache cleanup, diagnostics, chat-app snippets, experiments.
-import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter } from '../util.js';
+import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter, gatewayBase } from '../util.js';
 import { S, refresh, notify, refreshRemote } from '../store.js';
 import { api, listen } from '../api.js';
 import { H, loadAuto, setAuto, AUTO_NOTE } from '../hub.js';
@@ -14,7 +14,7 @@ import { NET, diagnose, sourcesHtml, summaryLines, suggestionHtml, nextHtml, lin
 import { projectInfo } from './feedback.js';
 
 const el = () => $('[data-view=settings]');
-const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customAccess: false, customShow: false, customDraft: '', notesOpen: false };
+const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false };
 // Settings → Storage (issue #125): the two choices for a new root, the plan of a move, and the move running now.
 const MOVE = { target: null, plan: null, busy: false, err: null, errCode: null, run: null, adding: false };
 
@@ -236,6 +236,8 @@ function networkCard() {
       <div class="field"><span class="lbl">${t('settings.download_source_order')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.download_source_order')}">${[['huggingface_only', t('settings.source_hf_only')], ['huggingface_first', t('settings.source_hf_first')], ['modelscope_first', t('settings.source_ms_first')], ['modelscope_only', t('settings.source_ms_only')]].map(([k, l]) => `<label><input type="radio" name="source_order" value="${k}" ${order === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div><span class="hint">${t('settings.source_order_hint')}</span></div>
       <p class="t-meta">${th('settings.current_source_order_line', { source: raw(esc(firstLabel)), endpoint: raw(esc(plan[0]?.endpoint || '')) })}</p>
       ${sourceLine()}
+      <label class="switch"><input type="checkbox" id="s-smart-source" data-s="smart_source" ${s.smart_source ? 'checked' : ''} aria-describedby="smart-source-hint"><span class="track"></span><span>${t('smart_source.enable')}</span></label>
+      <p class="t-meta" id="smart-source-hint">${t('smart_source.hint')}</p>
       <div class="field"><label for="s-ep">${t('settings.download_sources_tried_in_order')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-ep" rows="2" data-s="endpoints" spellcheck="false">${esc((s.endpoints || []).join('\n'))}</textarea><span class="hint">${t('settings.one_per_line_if_the')}</span></div>
       <div class="field"><label for="s-msep">${t('settings.modelscope_sources')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-msep" rows="1" data-s="modelscope_endpoints" spellcheck="false" placeholder="https://modelscope.cn">${esc((s.modelscope_endpoints || []).join('\n'))}</textarea><span class="hint">${t('settings.modelscope_sources_hint')}</span></div>
       <div class="field"><label for="s-mirrors">${t('settings.github_mirrors')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-mirrors" rows="2" data-s="github_mirrors" spellcheck="false" placeholder="https://gh-proxy.com">${esc((s.github_mirrors || []).join('\n'))}</textarea><span class="hint">${t('settings.github_mirrors_hint')}</span></div>
@@ -317,19 +319,21 @@ function keyRow(which, label, term, custom = false) {
       <button class="btn btn-pebble sm" data-action="rk-copy" data-k="${which}" ${k ? '' : 'aria-disabled="true"'}>${ico('copy', true)}<span>${t('common.copy')}</span></button>
       <button class="btn btn-outline sm" data-action="rk-regen" data-k="${which}" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('settings.regenerate')}</button>
     </div>
-    ${custom ? `<div class="chips"><button class="btn btn-outline sm" data-action="rk-custom" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('key', true)}${t('settings.use_your_own_key')}</button><span class="hint">${t('settings.the_old_key_stops_at_once')}</span></div>` : ''}</div>`;
+    ${custom ? `<div class="chips"><button class="btn btn-outline sm" data-action="rk-custom" data-k="${which}" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('key', true)}${t('settings.use_your_own_key')}</button><span class="hint">${t('settings.the_old_key_stops_at_once')}</span></div>` : ''}</div>`;
 }
 
-/** Entering a LAN access key of the person's own (0.1.9). Masked while typing, reveal without re-rendering, and the
- *  typed value is never kept in state or shown again once saved. "Regenerate" above stays the quick way to a random one. */
+const customInputId = () => `s-${T.customRole}-custom`;
+const customLabel = () => t(T.customRole === 'management' ? 'settings.your_own_management_key' : 'settings.your_own_access_key');
 function customKeyEditor() {
-  return `<div class="field key-field" id="f-access-custom">
-    <label for="s-access-custom">${t('settings.your_own_access_key')} <span class="hint">${t('settings.access_key_rule')}</span></label>
-    <div class="input-row"><input class="input mono" id="s-access-custom" type="${T.customShow ? 'text' : 'password'}" value="${esc(T.customDraft)}" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="${esc(t('settings.access_key_rule'))}">
-      <button class="icon-btn" data-action="rk-custom-toggle" aria-pressed="${T.customShow}" aria-label="${T.customShow ? t('settings.hide') : t('settings.show')}${t('settings.your_own_access_key')}">${ico(T.customShow ? 'eye-off' : 'eye')}</button></div>
-    <div class="chips"><button class="btn btn-primary sm" data-action="rk-custom-save" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('save', true)}${t('settings.save_access_key')}</button>
+  const admin = T.customRole === 'management';
+  const rule = t(admin ? 'settings.management_key_rule' : 'settings.access_key_rule');
+  return `<div class="field key-field" id="f-${T.customRole}-custom">
+    <label for="${customInputId()}">${customLabel()} <span class="hint">${rule}</span></label>
+    <div class="input-row"><input class="input mono" id="${customInputId()}" type="${T.customShow ? 'text' : 'password'}" autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="${esc(rule)}">
+      <button class="icon-btn" data-action="rk-custom-toggle" aria-pressed="${T.customShow}" aria-label="${T.customShow ? t('settings.hide') : t('settings.show')}${customLabel()}">${ico(T.customShow ? 'eye-off' : 'eye')}</button></div>
+    <div class="chips"><button class="btn btn-primary sm" data-action="rk-custom-save" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('save', true)}${t(admin ? 'settings.save_management_key' : 'settings.save_access_key')}</button>
       <button class="btn btn-ghost sm" data-action="rk-custom-cancel">${t('settings.cancel')}</button></div>
-    <span class="hint">${t('settings.the_old_key_stops_at_once')}</span></div>`;
+    </div>`;
 }
 
 const SAFETY = () => `<p class="t-meta remote-safety">${ico('lock', true)}<span>${t('settings.this_switch_is_only_for')}</span></p>`;
@@ -359,13 +363,21 @@ function remoteBlock() {
   const addrs = r.addresses || [], rec = addrs.filter((a) => a.recommended), other = addrs.filter((a) => !a.recommended);
   const urlOf = (a, i) => (a.recommended ? r.urls?.[i] : null) || `http://${a.ip}:${r.port}/v1`;
   const li = (a, u) => `<li>${ico('link', true)}<span class="grow"><span class="t-meta">${esc(a.adapter || t('settings.network_adapter'))}${a.default_route ? t('settings.default_route') : ''}${a.virtual ? t('settings.virtual_adapter') : ''}</span><code class="mono">${esc(u)}</code></span><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(u)}">${ico('copy', true)}<span>${t('common.copy')}</span></button></li>`;
-  const urls = rec.length
-    ? `<ul class="items remote-urls" aria-label="${ta('settings.local_network_address')}">${rec.map((a, i) => li(a, urlOf(a, i))).join('')}</ul>`
-    : `<div class="empty"><p class="t-item">${t('settings.no_local_network_address_found')}</p><p class="t-meta">${t('settings.this_pc_doesnt_seem_to')}</p></div>`;
-  const more = other.length ? `<details class="remote-more"><summary class="t-meta">${t('settings.addresses_on_other_adapters_usually', { other: other.length })}</summary><ul class="items">${other.map((a) => li(a, `http://${a.ip}:${r.port}/v1`)).join('')}</ul></details>` : '';
+  // A closed gateway has no reachable address: the settings port may belong to another program, so no LAN URL, chat
+  // URL or admin URL may be drawn or copied as if this app served it.
+  const offlineRow = `<li><span class="grow"><span class="t-meta">${t('app.service_not_connected')}</span></span></li>`;
+  const urls = shut ? `<p class="t-meta">${t('app.service_not_connected')}</p>`
+    : rec.length
+      ? `<ul class="items remote-urls" aria-label="${ta('settings.local_network_address')}">${rec.map((a, i) => li(a, urlOf(a, i))).join('')}</ul>`
+      : `<div class="empty"><p class="t-item">${t('settings.no_local_network_address_found')}</p><p class="t-meta">${t('settings.this_pc_doesnt_seem_to')}</p></div>`;
+  const more = shut || !other.length ? '' : `<details class="remote-more"><summary class="t-meta">${t('settings.addresses_on_other_adapters_usually', { other: other.length })}</summary><ul class="items">${other.map((a) => li(a, `http://${a.ip}:${r.port}/v1`)).join('')}</ul></details>`;
   // 0.1.7: the gateway's own page, reachable from the same addresses (no key needed in no-key mode).
-  const adminUrl = r.admin_url || r.admin_urls?.[0] || `http://127.0.0.1:${r.port}/admin`;
-  const adminRow = `<li>${ico('api', true)}<span class="grow"><span class="t-meta">${t('settings.admin_page')} ${hint('lan', '?')}</span><code class="mono">${esc(adminUrl)}</code></span><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(adminUrl)}">${ico('copy', true)}<span>${t('common.copy')}</span></button></li>`;
+  const adminUrl = shut ? '' : (r.admin_url || r.admin_urls?.[0] || `http://127.0.0.1:${r.port}/admin`);
+  const chatRows = shut || r.live_remote === false ? '' : (r.urls || []).map(url =>
+    li({ adapter: t('settings.chat_address') }, url.replace(/\/v1\/?$/, '/chat'))).join('');
+  const adminRow = adminUrl
+    ? `<li>${ico('api', true)}<span class="grow"><span class="t-meta">${t('settings.admin_page')} ${hint('lan', '?')}</span><code class="mono">${esc(adminUrl)}</code></span><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(adminUrl)}">${ico('copy', true)}<span>${t('common.copy')}</span></button></li>`
+    : offlineRow;
   const clients = Array.isArray(r.clients) ? r.clients : [];
   const clientList = clients.length
     ? `<ul class="items remote-urls" aria-label="${ta('settings.connected_devices')}">${clients.slice(0, 12).map((c) => `<li>${ico('monitor', true)}<span class="grow"><code class="mono">${esc(c.ip)}</code><span class="t-meta">${esc(th('settings.device_row', { ip: c.ip, n: c.requests, when: agoText(c.last_seen_secs) }))}${c.last_path ? ` · <span class="mono">${esc(c.last_path)}</span>` : ''}</span></span></li>`).join('')}</ul>`
@@ -379,7 +391,7 @@ function remoteBlock() {
     ? `<div class="rule"><h3 class="t-section" id="h-mgmt">${t('settings.remote_management')}</h3>${mg ? rpill('rose', t('settings.other_devices_can_control_the'), 'warning') : rpill('mist', t('common.close'), 'lock')}</div>
     <label class="switch"><input type="checkbox" data-r="management" ${mg ? 'checked' : ''} ${busy ? 'disabled' : ''}><span class="track"></span><span>${t('settings.allow_other_devices_to_load')}</span></label>
     <p class="t-meta">${t('settings.off_by_default_when_on')}</p>
-    ${mg ? `<div class="notice caution" id="mgmt-warn">${ico('warning')}<div class="grow"><p class="t-item">${t('settings.the_admin_key_is_like')}</p><p class="t-meta">${t('settings.whoever_has_it_can_take')}</p></div></div>${keyRow('management', t('settings.admin_key'), 'accesskey')}<p class="t-meta">${t('settings.the_admin_key_is_not_a_chat_key')}</p>` : ''}`
+    ${mg ? `<div class="notice caution" id="mgmt-warn">${ico('warning')}<div class="grow"><p class="t-item">${t('settings.the_admin_key_is_like')}</p><p class="t-meta">${t('settings.whoever_has_it_can_take')}</p></div></div>${keyRow('management', t('settings.admin_key'), 'accesskey', true) + (T.customRole === 'management' ? customKeyEditor() : '')}<p class="t-meta">${t('settings.the_admin_key_is_not_a_chat_key')}</p>` : ''}`
     : `<div class="rule"><h3 class="t-section" id="h-mgmt">${t('settings.remote_management')}</h3>${rpill('rose', t('settings.other_devices_can_control_the'), 'warning')}</div>
     <p class="t-meta">${t('settings.lan_no_key_warning_body')}</p>`;
   return `<div class="remote stack-sm" id="remote">${head}${sw1}
@@ -388,9 +400,10 @@ function remoteBlock() {
     ${busy === 'remote' ? `<p class="t-meta loading-row">${ico('loader').replace('class="icon', 'class="icon spin')}${t('settings.reopening_the_unified_api')}</p>` : ''}
     ${keySwitch}
     <div class="field"><span class="lbl">${t('settings.address_for_other_devices')} ${hint('lan', '?')}<button class="btn btn-ghost sm" data-action="remote-refresh">${ico('refresh', true)}${t('common.refresh')}</button></span>${urls}${more}
+      <ul class="items remote-urls" aria-label="${ta('settings.chat_address')}">${chatRows}</ul>
       <ul class="items remote-urls" aria-label="${ta('settings.admin_page')}">${adminRow}</ul>
-      <span class="hint">${r.bound ? `${t('settings.plinth_is_listening_on')} <span class="mono">${esc(r.bound)}</span>${t('common.text')}` : ''}${keyOn ? `${t('settings.if_you_use_it_on')} <span class="mono">${esc(r.loopback_url)}</span>${t('settings.and_include_the_key_too')}` : t('settings.admin_page_hint')}</span></div>
-    ${keyOn ? keyRow('access', t('settings.access_key'), 'accesskey', true) + (T.customAccess ? customKeyEditor() : '') : ''}
+      <span class="hint">${!shut && r.bound ? `${t('settings.plinth_is_listening_on')} <span class="mono">${esc(r.bound)}</span>${t('common.text')}` : ''}${!shut && keyOn ? `${t('settings.if_you_use_it_on')} <span class="mono">${esc(r.loopback_url)}</span>${t('settings.and_include_the_key_too')}` : shut ? '' : t('settings.admin_page_hint')}</span></div>
+    ${keyOn ? keyRow('access', t('settings.access_key'), 'accesskey', true) + (T.customRole === 'access' ? customKeyEditor() : '') : ''}
     <div class="field fw" id="rk-fw">${fwHtml()}</div>
     ${mgmtBlock}
     <h3 class="t-section">${t('settings.connected_devices')}</h3>
@@ -583,8 +596,16 @@ function diagCard() {
 }
 
 function snippetCard() {
-  const [, steps, snip] = GUIDES[T.guide];
   const url = URL_(), rem = remoteGuide();
+  if (!url) {
+    // Not listening yet or failed (a busy port is the common failure): say so, in words, and offer nothing to copy.
+    const why = S.gateway?.error ? msgText(S.gateway.error) : '';
+    return `<section class="card" id="sec-snippets" aria-labelledby="h-snip">
+      <header><h2 class="t-card" id="h-snip">${t('settings.chat_app_settings')}</h2></header>
+      <div class="notice" id="snip-offline">${ico('warning')}<div class="grow"><p class="t-item">${t('app.service_not_connected')}</p>${why ? `<p class="t-meta">${esc(why)}</p>` : ''}</div></div>
+    </section>`;
+  }
+  const [, steps, snip] = GUIDES[T.guide];
   maskKeys(remoteGuide() && !T.show.access);
   const shownSteps = steps(), shownCode = snip ? snip() : '';
   maskKeys(false);
@@ -723,6 +744,9 @@ export function render() {
       <summary><span><strong class="t-card">${t('settings.group_' + id)}</strong><span class="t-meta">${t('settings.note_' + id)}</span></span>${ico('chevron-down', true)}</summary>
       ${body()}</details>`).join('')}</div>
   </div>`;
+  const draft = document.getElementById(customInputId());
+  if (draft) draft.value = T.customDraft;
+  else { T.customRole = null; T.customShow = false; T.customDraft = ''; }
   if (existing) $('#project-body').replaceWith(existing);
   for (const d of el().querySelectorAll('details[id]:not(.preferences-group)')) if (open.has(d.id)) d.open = open.get(d.id);
   const project = $('#settings-project');
@@ -752,7 +776,7 @@ export function update(what) {
     const bar = document.getElementById('lin-dl-bar');
     if (bar && patchBar(bar, S.linux.pct)) return;
   }
-  if (what === 'remote' || ['update', 'linux', 'refresh', 'legacy', 'import', 'hub', 'move'].includes(what)) {
+  if (what === 'remote' || what === 'gateway' || ['update', 'linux', 'refresh', 'legacy', 'import', 'hub', 'move'].includes(what)) {
     // Do not rebuild the page under a field the user is typing in.
     const a = document.activeElement;
     if (a && el().contains(a) && /^(INPUT|TEXTAREA)$/.test(a.tagName) && a.type !== 'checkbox' && a.type !== 'radio') return;
@@ -901,31 +925,42 @@ export const actions = {
     copyButton(b, key, t('common.copied'));
   },
   'rk-custom'(b) {
-    T.customAccess = true; T.customShow = false; T.customDraft = ''; render();
-    document.getElementById('s-access-custom')?.focus();
+    T.customRole = b.dataset.k; T.customShow = false; T.customDraft = ''; render();
+    document.getElementById(customInputId())?.focus();
   },
   'rk-custom-toggle'(b) {
     T.customShow = !T.customShow;
-    const inp = document.getElementById('s-access-custom');
+    const inp = document.getElementById(customInputId());
     if (inp) inp.type = T.customShow ? 'text' : 'password';
     b.setAttribute('aria-pressed', String(T.customShow));
-    b.setAttribute('aria-label', `${T.customShow ? t('settings.hide') : t('settings.show')}${t('settings.your_own_access_key')}`);
+    b.setAttribute('aria-label', `${T.customShow ? t('settings.hide') : t('settings.show')}${customLabel()}`);
     b.innerHTML = ico(T.customShow ? 'eye-off' : 'eye');
   },
-  'rk-custom-cancel'() { T.customAccess = false; T.customShow = false; T.customDraft = ''; render(); },
+  'rk-custom-cancel'() { T.customRole = null; T.customShow = false; T.customDraft = ''; render(); },
   async 'rk-custom-save'(b) {
-    const v = (document.getElementById('s-access-custom')?.value || '').trim();
-    // the same rule the backend and the admin page use: 16 to 128 printable ASCII characters, no spaces
-    if (v.length < 16 || v.length > 128 || !/^[\x21-\x7e]+$/u.test(v)) return bad(b, t('settings.an_access_key_needs'));
-    if (!(await confirmDialog({ title: t('settings.replace_access_key_title'), body: `<p>${t('settings.replace_access_key_body')}</p>`, ok: t('settings.replace_access_key'), cancel: t('settings.keep_the_old_one'), danger: true }))) return;
-    T.busy = 'access'; render();
+    const v = (document.getElementById(customInputId())?.value || '').trim();
+    const role = T.customRole;
+    if (!role || T.busy) return;
+    const admin = role === 'management';
+    if (v.length < (admin ? 20 : 16) || v.length > 128 || !/^[\x21-\x7e]+$/u.test(v)) {
+      return bad(b, t(admin ? 'settings.management_key_rule' : 'settings.an_access_key_needs'));
+    }
+    if (admin && (v === S.remoteKeys?.access_key || v === S.remoteKeys?.management_key)) return bad(b, t('settings.management_key_distinct'));
+    const title = t(admin ? 'settings.replace_management_key_title' : 'settings.replace_access_key_title');
+    const body = t(admin ? 'settings.replace_management_key_body' : 'settings.replace_access_key_body');
+    const ok = t(admin ? 'settings.save_management_key' : 'settings.replace_access_key');
+    if (!(await confirmDialog({ title, body: `<p>${body}</p>`, ok, cancel: t('settings.keep_the_old_one'), danger: true }))) return;
+    T.busy = role; T.customDraft = ''; T.customShow = false; T.show[role] = false; render();
     try {
-      T.customDraft = '';
-      await api.remoteSetAccessKey(v, true);
-      T.customAccess = false; T.customShow = false;
+      if (admin) await api.remoteSetManagementKey(v, true);
+      else await api.remoteSetAccessKey(v, true);
+      T.customRole = null;
       await refreshRemote();
-      toast(t('settings.access_key_replaced'), 'success');
-    } catch (e) { T.customDraft = v; bad(document.getElementById('s-access-custom'), e.message || String(e)); }
+      toast(t(admin ? 'settings.management_key_replaced' : 'settings.access_key_replaced'), 'success');
+    } catch (e) {
+      await refreshRemote().catch(() => {});
+      toast(admin ? t('settings.management_key_failed') : e.message || String(e), 'error');
+    }
     T.busy = null; T.fw = undefined; render();
   },
   async 'rk-regen'(b) {
@@ -1033,8 +1068,8 @@ export const actions = {
   async 'legacy-dismiss'() { await api.legacyDismiss(); S.legacy = { show: false }; notify('legacy'); },
 };
 
-export function onInput(e) { if (e.target?.id === 's-hf-token') T.tokDraft = e.target.value; if (e.target?.id === 's-ms-token') T.msTokDraft = e.target.value; if (e.target?.id === 's-access-custom') T.customDraft = e.target.value; }
-export function onKey(e) { if (e.key === 'Enter' && e.target?.id === 's-hf-token') { e.preventDefault(); actions['tok-save'](document.querySelector('[data-action="tok-save"]')); } if (e.key === 'Enter' && e.target?.id === 's-ms-token') { e.preventDefault(); actions['mstok-save'](document.querySelector('[data-action="mstok-save"]')); } if (e.key === 'Enter' && e.target?.id === 's-access-custom') { e.preventDefault(); actions['rk-custom-save'](document.querySelector('[data-action="rk-custom-save"]')); } }
+export function onInput(e) { if (e.target?.id === 's-hf-token') T.tokDraft = e.target.value; if (e.target?.id === 's-ms-token') T.msTokDraft = e.target.value; if (e.target?.id === customInputId()) T.customDraft = e.target.value; }
+export function onKey(e) { if (e.key === 'Enter' && e.target?.id === 's-hf-token') { e.preventDefault(); actions['tok-save'](document.querySelector('[data-action="tok-save"]')); } if (e.key === 'Enter' && e.target?.id === 's-ms-token') { e.preventDefault(); actions['mstok-save'](document.querySelector('[data-action="mstok-save"]')); } if (e.key === 'Enter' && e.target?.id === customInputId()) { e.preventDefault(); actions['rk-custom-save'](document.querySelector('[data-action="rk-custom-save"]')); } }
 export async function onChange(e) {
   const box = e.target;
   if (!el().contains(box) && !box.closest?.('[data-view=workspace]')) return;
@@ -1070,13 +1105,15 @@ export async function onChange(e) {
     if ((k === 'feedback_repo' || k === 'hf_discussion_repo') && v && !/^[\w.-]+\/[\w.-]+$/.test(v)) return bad(box, t('settings.the_repository_name_must_look'));
     return patch({ [k]: v });
   }
-  if (box.name === 'theme') { const m = await import('../main.js'); m.setTheme(box.value, false); }
+  if (box.name === 'theme') { const m = await import('../main.js'); await m.setTheme(box.value, false); }
   if (box.name === 'ui_language') { const m = await import('../main.js'); try { await m.changeLanguage(box.value); toast(t('settings.language_changed', { lang: t(`lang.${getLang()}`) })); } catch (e) { toast(e.message, 'error'); } }
 }
 
-// With remote access on, the guides show the LAN address and the access key (the app on this PC needs the key too).
-const remoteOn = () => !!(S.remote?.enabled && S.remote.urls?.length && S.remoteKeys?.access_key);
-const URL_ = () => (remoteOn() ? S.remote.urls[0] : S.gateway?.base_url || 'http://127.0.0.1:17870/v1');
+// With remote access on and the gateway really accepting, the guides show the LAN address and the access key (the
+// app on this PC needs the key too). A closed gateway has no address to copy: its old port may belong to another
+// program, and neither a LAN URL nor a made-up loopback one may stand in for it.
+const remoteOn = () => !!(S.remote?.enabled && S.remote?.listening !== false && S.remote.urls?.length && S.remoteKeys?.access_key);
+const URL_ = () => (remoteOn() ? S.remote.urls[0] : gatewayBase(S.gateway));
 let maskKey = false;
 /** The settings page shows the guides with the key hidden until the key row is revealed; copy buttons still carry the real one. */
 const maskKeys = (on) => { maskKey = on; };

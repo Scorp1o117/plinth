@@ -284,7 +284,15 @@ Rules:
   `host.rs:620-650`).
 * **`extra_args`** is `Accepted` or `Refused { why }`; the person's own arguments go last and win
   (owner principle 4). The existing validator (`types.rs:1114-1230`) refuses an argument that would
-  take over a Plinth-owned flag such as `--port`.
+  take over a Plinth boundary such as `--port`, `--model`, the alias, the engine UI, `/slots` or
+  `/metrics`, auth/TLS/CORS, a model source or the multi-model router. An **inference** value the person
+  names (context, batch, threads, Flash Attention, cache type, GPU layers, experts in RAM, draft layers,
+  speculative types, devices, projector placement) is the one that runs: the adapter removes Plinth's
+  own copy of the same canonical option (all b12971 spellings and both sides of a boolean pair are one
+  group, `LLAMA_OVERRIDE_GROUPS`) and appends the person's list, so the command, the plan and the
+  estimate agree. A cache word the estimator cannot size is still passed, and the estimate is `Unknown`
+  rather than a guessed figure. This is precedence and canonicalization, not a denylist expanded until a
+  test stops failing.
 * **Formats are tri-state too.** `model_formats` is `FormatSupport::Known { formats }` or
   `FormatSupport::Unknown { why }`; `reads(format)` answers `Support::Yes`, `Support::No { reason }`
   or `Support::Unknown { why }`. Only a proven `No` is `BlockCode::IncompatibleFormat`; `Unknown`

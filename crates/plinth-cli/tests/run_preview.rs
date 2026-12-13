@@ -42,6 +42,11 @@ fn root(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("run-preview-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    // The settings profile lock (issue #276) is a sidecar a read opens by design. Create it before the
+    // snapshot so the preview is still compared for every real write, not for the lock itself.
+    let profile = dir.join("no-app-data");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("settings.json.lock"), b"").unwrap();
     dir
 }
 
@@ -316,4 +321,57 @@ fn a_saved_profile_keeps_its_engine_over_the_recommended_one() {
     if order.len() > 1 {
         assert_ne!(order[0]["engine"].as_str(), Some("llama_cpp"), "llama.cpp is not the first entry on a PC with an NVIDIA card: {v}");
     }
+}
+
+/// `--engine` on `models fit` answers for that engine and nothing else (issue #288, item 4): no profile is written and the
+/// saved default is untouched. `models profile save` takes the conversation cache and reads it back.
+#[test]
+fn fit_answers_for_the_engine_asked_for_and_a_profile_saves_the_conversation_cache() {
+    let r = root("fit-engine");
+    let lib = r.join("lib");
+    let dir = lib.join("models").join("o").join("m").join("main");
+    std::fs::create_dir_all(&dir).unwrap();
+    gguf_with_ple(&dir.join("m.gguf"));
+    let id = "o/m/main/m.gguf";
+    assert_eq!(cli(&["models", "profile", "save", id, "mine", "--engine", "llama_cpp", "--default"], &lib, &r).code, 0);
+    let before = cli(&["models", "profile", "list", id], &lib, &r).json();
+
+    // the question is answered for the engine asked for
+    let fit = cli(&["models", "fit", id, "--engine", "polystrata"], &lib, &r);
+    assert!(fit.code == 0 || fit.code == 2, "{}", fit.stderr);
+    let v = fit.json();
+    assert_eq!(v["engine"].as_str(), Some("polystrata"), "{v}");
+    assert_eq!(v["engine_asked"].as_str(), Some("polystrata"), "{v}");
+    // and asking changed nothing
+    let after = cli(&["models", "profile", "list", id], &lib, &r).json();
+    assert_eq!(before, after, "asking about another engine saved nothing: {before} / {after}");
+    // an unknown word is a usage error
+    assert_eq!(cli(&["models", "fit", id, "--engine", "not-an-engine"], &lib, &r).code, 64);
+
+    // the conversation cache is a profile field like the others, in the engine's own words
+    let saved = cli(&["models", "profile", "save", id, "cache", "--engine", "polystrata", "--conversation-cache-mib", "auto"], &lib, &r);
+    assert_eq!(saved.code, 0, "{}", saved.stderr);
+    assert_eq!(saved.json()["profile"]["tuning"]["conversation_cache_mib"], serde_json::json!("auto"));
+    let listed = cli(&["models", "profile", "list", id], &lib, &r).json();
+    let p = listed["profiles"].as_array().expect("the profiles are listed").iter().find(|p| p["name"] == "cache").expect("the new profile is listed");
+    assert_eq!(p["tuning"]["conversation_cache_mib"], serde_json::json!("auto"), "{listed}");
+    let zero = cli(&["models", "profile", "save", id, "off", "--engine", "polystrata", "--conversation-cache-mib", "0"], &lib, &r);
+    assert_eq!(zero.code, 0, "{}", zero.stderr);
+    assert_eq!(zero.json()["profile"]["tuning"]["conversation_cache_mib"], serde_json::json!(0));
+    assert_eq!(cli(&["models", "profile", "save", id, "bad", "--engine", "polystrata", "--conversation-cache-mib", "12x"], &lib, &r).code, 64);
+    // a profile that says nothing writes no field at all, so the engine keeps its own default
+    let plain = cli(&["models", "profile", "save", id, "plain", "--engine", "polystrata"], &lib, &r);
+    assert_eq!(plain.code, 0, "{}", plain.stderr);
+    assert!(plain.json()["profile"]["tuning"].get("conversation_cache_mib").is_none(), "{}", plain.stdout);
+}
+
+/// `plinth run` takes the conversation cache like its other tuning (issue #288, item 4): the flag is on the command line, and
+/// leaving it out says nothing, so the engine keeps its own default.
+#[test]
+fn run_takes_the_conversation_cache_on_the_command_line() {
+    let r = root("run-help");
+    let out = cli(&["run", "--help"], &r.join("lib"), &r);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("--conversation-cache-mib"), "{}", out.stdout);
+    assert!(out.stdout.contains("auto|0|MiB"), "the three shapes the engine takes are named: {}", out.stdout);
 }

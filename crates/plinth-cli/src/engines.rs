@@ -15,6 +15,7 @@ use plinth_engines::gateway::{self, ActiveBackend, Gateway, GatewayConfig, Messa
 use plinth_engines::host::EngineHost;
 use plinth_engines::basalt::{native_pack, BasaltAdapter};
 use plinth_engines::llama_cpp::LlamaCppAdapter;
+use plinth_engines::modelmeta;
 use plinth_engines::polystrata::PolyStrataAdapter;
 use plinth_engines::strata::StrataAdapter;
 use plinth_engines::supervisor::StartOptions;
@@ -190,6 +191,23 @@ pub enum EngineCommand {
         engine: String,
         /// Import only the build in this folder (llama_cpp only; the others are found with --scan).
         dir: Option<PathBuf>,
+        /// Basalt only: check this folder against the official package of a release before importing it. No engine
+        /// package is downloaded until `--yes` is given; without it the command prints the release, where its checksum
+        /// comes from and what fetching the package would transfer, and stops. The release and its checksum may be
+        /// looked up online for that answer.
+        #[arg(long)]
+        verify_official: Option<PathBuf>,
+        /// The release to check the folder against (`v0.7.3`). Default: the latest release.
+        #[arg(long)]
+        release: Option<String>,
+        /// An official package already on disk to check the folder against. It is used only when its bytes are the ones
+        /// the checksum Plinth trusts names; it is never overwritten and never thrown away.
+        #[arg(long)]
+        package: Option<PathBuf>,
+        /// Fetch the official package (only with --verify-official, and only when no package on disk is already the
+        /// official one).
+        #[arg(long)]
+        yes: bool,
     },
     /// Bring files an earlier build derived (Strata trunk, PolyStrata tokenizer, Basalt pack) into the
     /// library by hardlink and stamp them with the identity of their inputs. Nothing is rebuilt;
@@ -324,7 +342,8 @@ pub struct RunArgs {
     #[arg(long, default_value_t = 1800)]
     ready_timeout: u64,
     /// Conversation-memory type: f16, q8_0, q4_0, or nvfp4 (PolyStrata only: its `--kv nvfp4`, Qwen4 on an NVIDIA CUDA SM80+ GPU,
-    /// which the engine checks itself). llama.cpp takes it as --cache-type-k/-v, the Strata engines as --kv. Omitted is Plinth's own
+    /// which the engine checks itself). llama.cpp b12971 also takes f32, bf16, f8_e4m3, q4_1, iq4_nl, q5_0 and q5_1.
+    /// llama.cpp takes it as --cache-type-k/-v, the Strata engines as --kv. Omitted is Plinth's own
     /// choice for the engine.
     #[arg(long, value_name = "TYPE")]
     cache_type: Option<String>,
@@ -355,6 +374,12 @@ pub struct RunArgs {
     /// off is the only choice that passes `--no-draft` (issue #135).
     #[arg(long, value_name = "off|auto|mtp")]
     drafting: Option<String>,
+    /// Conversation cache of the Strata engines (`--conversation-cache-mib`): a number of MiB, `0` to keep it off, or `auto` for
+    /// the engine to size it from the RAM free once the model is loaded. Omitted writes no flag, so the engine keeps its own
+    /// default — the cache off on the PolyStrata builds checked so far (issue #288). An `--conversation-cache-mib` in
+    /// `--extra-arg` is the one that runs, and then this writes nothing.
+    #[arg(long, value_name = "auto|0|MiB")]
+    conversation_cache_mib: Option<String>,
     /// Strata only: the PLE table file to pass as `--ple-gguf` when no shard of the model holds
     /// `per_layer_token_embd.weight` (issue #62). The file must really contain that tensor, or the
     /// start is refused. Usually the last shard of a multi-shard model, kept in another folder.
@@ -566,10 +591,14 @@ fn scan_list(mut lib: LibraryArgs) -> Res<u8> {
     lib.scan.extend(saved);
     let library = lib.library().ok();
     let mut builds = Vec::new();
+    let mut rejected = Vec::new();
     let engines: &[EngineId] = if library.is_some() { &[EngineId::LlamaCpp, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt] } else { &[] };
     for &id in engines {
         let a = lib.adapter_for(id)?;
-        for f in a.dynamic().discover_existing_readonly() {
+        // one read-only pass: the builds, and the folders that hold something engine-shaped but are not (yet) usable,
+        // each with the reason (issue #124). Nothing in a rejected folder is started, downloaded or imported.
+        let (found, not_usable) = a.dynamic().discover_with_rejected();
+        for f in found {
             // the library's own builds are listed as installed, not as found
             if library.as_ref().is_some_and(|l| f.root.starts_with(l.root())) {
                 continue;
@@ -578,14 +607,24 @@ fn scan_list(mut lib: LibraryArgs) -> Res<u8> {
                 "engine": f.engine.as_str(), "name": f.engine.label(), "version": f.version,
                 "backend": f.backend.label(), "root": f.root.display().to_string(),
                 "exe": f.server_exe.display().to_string(), "origin": f.origin, "size_bytes": f.size_bytes,
-                "commit": f.commit, "recognition": f.recognition, "missing": f.missing,
+                "commit": f.commit, "recognition": f.recognition, "missing": f.missing, "usable": true,
+            }));
+        }
+        for r in not_usable {
+            if library.as_ref().is_some_and(|l| r.root.starts_with(l.root())) {
+                continue;
+            }
+            rejected.push(json!({
+                "engine": r.engine.as_str(), "name": r.engine.label(), "version": "", "backend": "",
+                "root": r.root.display().to_string(), "exe": r.exe.as_ref().map(|p| p.display().to_string()),
+                "origin": r.origin, "reason": r.reason, "usable": false,
             }));
         }
     }
     if out::json() {
         out::print_json(json!({
             "folders": folders.iter().map(|(p, source)| json!({ "path": p.display().to_string(), "source": source })).collect::<Vec<_>>(),
-            "builds": builds, "count": builds.len(),
+            "builds": builds, "count": builds.len(), "rejected": rejected,
         }))?;
         return Ok(exit::OK);
     }
@@ -619,6 +658,88 @@ fn scan_list(mut lib: LibraryArgs) -> Res<u8> {
             }
         }
     }
+    if !rejected.is_empty() {
+        println!("found, not yet usable (nothing in them was started, downloaded or imported):");
+        for r in &rejected {
+            println!("  {:<10} {}", r["name"].as_str().unwrap_or(""), r["root"].as_str().unwrap_or(""));
+            if let Some(why) = r["reason"].as_str() {
+                println!("    {why}");
+            }
+        }
+    }
+    Ok(exit::OK)
+}
+
+/// `plinth engine import --verify-official <folder>`: the explicit way to bring in an official Basalt release folder Plinth
+/// has never installed on this machine.
+///
+/// It shows the release, where the checksum of its package comes from and what fetching that package would transfer, and
+/// downloads **no engine package** until `--yes` is given (the release and its checksum may be looked up online for that
+/// answer). A package already on disk that is the official one is used as it is, and then no package is downloaded at
+/// all; one that is not is refused and left alone.
+fn import_official(lib: &LibraryArgs, engine: &str, folder: &Path, release: Option<&str>, package: Option<&Path>, yes: bool) -> Res<u8> {
+    let id: EngineId = parse_word(engine)?;
+    if id != EngineId::Basalt {
+        return Err(out::usage("only basalt has official release packages to check a folder against"));
+    }
+    let library = lib.library()?;
+    let adapter = BasaltAdapter::new(library.clone());
+    let updater = crate::engine_update::updater(lib, &None)?;
+    let offer = adapter.official_offer(&updater, folder, release, package)?;
+    let source = plinth_engines::basalt::official::source_words(offer.trust());
+    if out::json() {
+        out::print_json(json!({
+            "offer": offer,
+            "sentence": offer.coded().english(),
+            "release": offer.release(),
+            "source": source,
+            "package": offer.package_name(),
+            "package_size": offer.package_size(),
+            "package_sha256": offer.package_sha256(),
+            "download_bytes": offer.download_bytes(),
+            "package_ready": offer.package_ready(),
+            "confirmed": yes,
+        }))?;
+    } else {
+        println!("{}", offer.coded().english());
+        println!("  release:   {}", offer.release());
+        println!("  checksum:  {source} (SHA-256 {})", offer.package_sha256());
+        println!("  package:   {} ({})", offer.package_name(), gb(offer.package_size()));
+        println!("  answered:  {}", offer.metadata_via());
+        println!(
+            "  transfer:  {}{}",
+            gb(offer.download_bytes()),
+            if offer.package_ready() { " (the package on disk is already the official one)" } else { "" }
+        );
+    }
+    if offer.download_bytes() > 0 && !yes {
+        if !out::json() {
+            println!("No engine package was downloaded and nothing was imported. Run the same command with --yes to fetch the official package.");
+        }
+        return Ok(exit::CHECK_FAILED);
+    }
+    let verified = adapter.verify_official_folder(&updater, &offer, &progress())?;
+    let r = adapter.import_official_folder(&verified, &progress())?;
+    plinth_engines::caps::record_build(&library, &r.build);
+    if out::json() {
+        out::print_json(json!({
+            "verified": verified.coded().english(),
+            "imported": { "engine": id.as_str(), "version": r.build.build.version, "backend": r.build.build.backend, "root": r.build.root, "mode": r.build.mode, "components": r.build.components },
+            "files": r.files, "missing": r.missing, "notes": r.notes,
+        }))?;
+    } else {
+        println!("{}", verified.coded().english());
+        println!("imported {} {} -> {} ({:?})", id.as_str(), r.build.build.version, r.build.root.display(), r.build.mode);
+        for (k, v) in &r.build.components {
+            println!("    {k}: {}", v.display());
+        }
+        for m in &r.missing {
+            println!("    not yet usable: {m}");
+        }
+        for n in &r.notes {
+            println!("    note: {n}");
+        }
+    }
     Ok(exit::OK)
 }
 
@@ -627,7 +748,10 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
         EngineCommand::List { lib } => list(lib),
         EngineCommand::Scan { command } => engine_scan(command),
         EngineCommand::Caps(args) => crate::engine_caps::run(args),
-        EngineCommand::Import { lib, engine, dir } => {
+        EngineCommand::Import { lib, engine, dir, verify_official, release, package, yes } => {
+            if let Some(folder) = verify_official {
+                return import_official(&lib, &engine, &folder, release.as_deref(), package.as_deref(), yes);
+            }
             let id: EngineId = parse_word(&engine)?;
             let ad = lib.adapter_for(id)?;
             let a = ad.dynamic();
@@ -1517,6 +1641,15 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         },
     };
     let ad = args.lib.adapter_for(engine)?;
+    // The model's own vision setting (a projector chosen by hand, or images turned off) is part of what `plinth run`
+    // starts. It is read here, before the one resolved input set is made, so the preview and the start use the same
+    // projector the model list shows; `None` stays automatic (a projector beside the model, else the revision's shared one).
+    let lib = ad.library();
+    let model_id = library_model_id(&lib, &args.gguf);
+    let saved_mmproj = match &model_id {
+        Some(id) => Some(modelmeta::vision_choice(&lib, id).map_err(|e| Box::new(out::CliError::new(e.coded(), format!("{} ({})", e.message, e.code))) as Box<dyn std::error::Error>)?),
+        None => None,
+    };
     // The extra arguments are split and checked for the chosen engine now, before any build is imported or plan made:
     // a preview (`--dry-run`) and a real start refuse the same list in the same words, and neither silently drops one.
     let mut extra_args: Vec<String> = Vec::new();
@@ -1620,6 +1753,7 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         batch: args.batch_size,
         threads: args.threads,
         drafting: args.drafting.as_deref().map(parse_word).transpose()?,
+        conversation_cache_mib: args.conversation_cache_mib.as_deref().map(parse_word).transpose()?,
         // `--devices auto` is the default, so it is written as no choice at all (the same field a saved profile keeps empty)
         devices: args.devices.as_deref().map(str::parse).transpose().map_err(|e: String| out::usage(format!("--devices: {e}")))?,
         ..Default::default()
@@ -1634,6 +1768,8 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         extra_args,
         // a preview of an engine that is not installed names the build a start would import; nothing is imported, so no build is named
         build: if would_import.is_some() { None } else { named_build(&adapter.installed(), engine, args.build.as_deref())? },
+        // the model's saved choice; `Some(None)` is automatic, exactly as the list resolved it
+        mmproj: saved_mmproj.unwrap_or(None),
         ..Default::default()
     };
     // One resolved set for the estimate, the plan and the launch: the Host locks these files and checks their identities, and the plan
@@ -1707,6 +1843,7 @@ pub fn run_model(args: RunArgs) -> Res<u8> {
     }
     let listen = crate::defaults::listen(args.listen);
     let security = crate::remote::resolve(&args.remote, listen)?;
+    crate::remote::print_exemption_warning(security.remote, security.lan_require_key, security.loopback_exempt);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(run_async(args, p, security))
 }
@@ -2150,6 +2287,7 @@ fn extract_text(body: &str, path: &str, stream: bool) -> (String, usize) {
 pub fn run_gateway(args: GatewayArgs) -> Res<u8> {
     let listen = crate::defaults::listen(args.listen);
     let security = crate::remote::resolve(&args.remote, listen)?;
+    crate::remote::print_exemption_warning(security.remote, security.lan_require_key, security.loopback_exempt);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
         let cfg = GatewayConfig {
@@ -2306,6 +2444,7 @@ mod tests {
             extra_arg: Vec::new(),
             build: None,
             drafting: None,
+            conversation_cache_mib: None,
             ple_gguf: None,
             print_only: true,
             smoke: false,

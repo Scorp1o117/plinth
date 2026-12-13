@@ -1,0 +1,214 @@
+warning: field `final_url` is never read
+   --> crates\plinth-hub\src\client.rs:154:9
+    |
+148 | pub(crate) struct Resp {
+    |                   ---- field in this struct
+...
+154 |     pub final_url: String,
+    |         ^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `plinth-hub` (lib) generated 1 warning
+warning: unused import: `resolve_parts`
+  --> crates\plinth-engines\src\fit.rs:46:24
+   |
+46 | use crate::llama_cpp::{resolve_parts, CpuMoe, Offload as LlamaOffload};
+   |                        ^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `AutoLoad`
+  --> crates\plinth-engines\src\instances\migrate.rs:76:5
+   |
+76 |     AutoLoad, EngineRef, Instance, InstanceStore, LaunchParams, ModelRef, QueueParams, RestartMode,
+   |     ^^^^^^^^
+
+warning: unused import: `Instant`
+  --> crates\plinth-engines\src\instances\registry.rs:53:27
+   |
+53 | use std::time::{Duration, Instant, SystemTime};
+   |                           ^^^^^^^
+
+warning: unused import: `HostPlatform`
+  --> crates\plinth-engines\src\llama_cpp\builds.rs:17:29
+   |
+17 | use crate::platform::{self, HostPlatform};
+   |                             ^^^^^^^^^^^^
+
+warning: unused import: `std::os::windows::process::CommandExt`
+   --> crates\plinth-engines\src\supervisor.rs:320:21
+    |
+320 |                 use std::os::windows::process::CommandExt;
+    |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::os::windows::process::CommandExt`
+    --> crates\plinth-engines\src\runner.rs:1793:21
+     |
+1793 |                 use std::os::windows::process::CommandExt;
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::os::windows::process::CommandExt`
+    --> crates\plinth-engines\src\runner.rs:1415:17
+     |
+1415 |             use std::os::windows::process::CommandExt;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: variable does not need to be mutable
+  --> crates\plinth-engines\src\extract.rs:66:9
+   |
+66 |     let mut push = |p: &Path, depth: &mut usize| -> bool {
+   |         ----^^^^
+   |         |
+   |         help: remove this `mut`
+   |
+   = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `rel`
+   --> crates\plinth-engines\src\extract.rs:265:22
+    |
+265 |             let Some(rel) = map(&path) else { continue };
+    |                      ^^^ help: if this is intentional, prefix it with an underscore: `_rel`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `platform`
+   --> crates\plinth-engines\src\install.rs:293:63
+    |
+293 | fn plan_install_for_platform(lib: &Library, engine: EngineId, platform: HostPlatform) -> Result<InstallPlan> {
+    |                                                               ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_platform`
+
+warning: variable does not need to be mutable
+    --> crates\plinth-engines\src\gateway\mod.rs:1265:87
+     |
+1265 | fn stream_response(status: StatusCode, content_type: HeaderValue, stream: ByteStream, mut g: LogGuard) -> Response {
+     |                                                                                       ----^
+     |                                                                                       |
+     |                                                                                       help: remove this `mut`
+
+warning: type `ReleaseFolder` is more private than the item `BasaltAdapter::import_recognised`
+    --> crates\plinth-engines\src\basalt\mod.rs:1683:5
+     |
+1683 |     pub(crate) fn import_recognised(&self, found: &FoundBuild, is_pinned: bool, release: Option<ReleaseFolder>, pins: &[(&str, u64, &str)], sink: &dyn Progress) -> Result<InstalledBuild> {
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ method `BasaltAdapter::import_recognised` is reachable at visibility `pub(crate)`
+     |
+note: but type `ReleaseFolder` is only usable at visibility `pub(self)`
+    --> crates\plinth-engines\src\basalt\mod.rs:585:1
+     |
+ 585 | struct ReleaseFolder {
+     | ^^^^^^^^^^^^^^^^^^^^
+     = note: `#[warn(private_interfaces)]` on by default
+
+warning: type `ReleaseFolder` is more private than the item `BasaltAdapter::scan_release_with`
+    --> crates\plinth-engines\src\basalt\mod.rs:2363:5
+     |
+2363 |     pub(crate) fn scan_release_with(&self, root: &Path, exe: &Path, run_version: bool, recognise: &dyn Fn(&Path, &Path) -> Option<ReleaseFolder>) -> Option<Scanned> {
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ method `BasaltAdapter::scan_release_with` is reachable at visibility `pub(crate)`
+     |
+note: but type `ReleaseFolder` is only usable at visibility `pub(self)`
+    --> crates\plinth-engines\src\basalt\mod.rs:585:1
+     |
+ 585 | struct ReleaseFolder {
+     | ^^^^^^^^^^^^^^^^^^^^
+
+warning: type `Scanned` is more private than the item `BasaltAdapter::scan_release_with`
+    --> crates\plinth-engines\src\basalt\mod.rs:2363:5
+     |
+2363 |     pub(crate) fn scan_release_with(&self, root: &Path, exe: &Path, run_version: bool, recognise: &dyn Fn(&Path, &Path) -> Option<ReleaseFolder>) -> Option<Scanned> {
+     |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ method `BasaltAdapter::scan_release_with` is reachable at visibility `pub(crate)`
+     |
+note: but type `Scanned` is only usable at visibility `pub(self)`
+    --> crates\plinth-engines\src\basalt\mod.rs:1655:1
+     |
+1655 | struct Scanned {
+     | ^^^^^^^^^^^^^^
+
+warning: function `config_json_for` is never used
+    --> crates\plinth-engines\src\basalt\mod.rs:1480:15
+     |
+1480 | pub(crate) fn config_json_for(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: Option<f64>, with_parallel: bool, vision:...
+     |               ^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `symlink_stays_inside` is never used
+  --> crates\plinth-engines\src\extract.rs:61:15
+   |
+61 | pub(crate) fn symlink_stays_inside(dest: &Path, entry: &Path, target: &Path) -> bool {
+   |               ^^^^^^^^^^^^^^^^^^^^
+
+warning: function `resolve` is never used
+   --> crates\plinth-engines\src\llama_cpp\mod.rs:787:15
+    |
+787 | pub(crate) fn resolve(p: &Prepared, preset: PresetId, hw: &HardwareFacts) -> Resolved {
+    |               ^^^^^^^
+
+warning: function `resolve_parts` is never used
+   --> crates\plinth-engines\src\llama_cpp\mod.rs:808:15
+    |
+808 | pub(crate) fn resolve_parts(model: &ModelFiles, o: &LaunchOptions, backend: Backend, preset: PresetId, hw: &HardwareFacts) -> Resol...
+    |               ^^^^^^^^^^^^^
+
+warning: function `build_args` is never used
+   --> crates\plinth-engines\src\llama_cpp\mod.rs:950:4
+    |
+950 | fn build_args(p: &Prepared, preset: PresetId, hw: &HardwareFacts) -> Vec<String> {
+    |    ^^^^^^^^^^
+
+warning: function `take_reservation` is never used
+    --> crates\plinth-engines\src\runner.rs:2665:4
+     |
+2665 | fn take_reservation(handle: &RunnerHandle, generation: u64) -> Option<Reservation> {
+     |    ^^^^^^^^^^^^^^^^
+
+warning: function `split_name` is never used
+   --> crates\plinth-engines\src\types.rs:441:4
+    |
+441 | fn split_name(file: &str) -> Option<(String, u32, u32)> {
+    |    ^^^^^^^^^^
+
+warning: function `pick_assets` is never used
+    --> crates\plinth-engines\src\update\mod.rs:1009:4
+     |
+1009 | fn pick_assets(rel: &github::GhRelease, tag: &str, backend: Backend, web: &str, official: bool) -> Result<Vec<TargetAsset>> {
+     |    ^^^^^^^^^^^
+
+warning: `plinth-engines` (lib) generated 22 warnings (run `cargo fix --lib -p plinth-engines` to apply 8 suggestions)
+   Compiling plinth-desktop v0.1.9 (<work>\combo-motion-289-345\crates\plinth-desktop)
+warning: unused import: `super::*`
+   --> crates\plinth-desktop\src\real\chat.rs:512:9
+    |
+512 |     use super::*;
+    |         ^^^^^^^^
+    |
+    = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `plinth-desktop` (lib test) generated 1 warning (run `cargo fix --lib -p plinth-desktop --tests` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 20.61s
+     Running unittests src\lib.rs (target\debug\build\plinth-desktop/7e737808d3c5aee8\out\plinth_desktop_lib-7e737808d3c5aee8.exe)
+
+running 22 tests
+test real::hw::tests::a_folder_that_cannot_be_measured_keeps_the_windows_profile_answer ... ok
+test real::hw::tests::a_folder_that_is_not_made_yet_is_measured_at_its_parent_and_a_file_is_unknown ... ok
+test real::hw::tests::a_proposed_library_that_cannot_be_measured_is_unknown_on_unix_and_keeps_the_windows_answer ... ok
+test real::hw::tests::the_proposed_library_carries_its_own_free_space_and_the_volume_keeps_the_disk_figure ... ok
+test real::prepare::space::tests::existing_cas_is_shared_by_read_only_snapshots_and_same_size_alone_is_not_a_hit ... ok
+test real::prepare::space::tests::missing_indexed_blob_is_a_warned_miss ... ok
+test real::prepare::space::tests::one_allocation_per_shard_and_one_reserve_on_the_boundary ... ok
+test real::prepare::space::tests::probe_failure_is_unknown_and_does_not_invent_three_drives ... ok
+test real::prepare::space::tests::resume_requires_matching_pinned_state_and_uses_physical_allocation ... ok
+test real::prepare::space::tests::simultaneous_aliases_have_a_temporary_peak_but_one_required_blob ... ok
+test real::prepare::space::tests::split_cas_staging_and_cached_pack_download_stage_are_visible ... ok
+test real::prepare::space::tests::the_location_list_and_the_plan_are_one_reading_of_the_proposed_folder ... ok
+test real::prepare::space::tests::the_plans_volume_figure_and_the_location_lists_folder_figure_agree ... ok
+test real::prepare::space::tests::three_volumes_charge_temp_once_cache_once_and_each_output_copy ... ok
+test real::prepare::space::tests::totals_saturate_instead_of_wrapping ... ok
+test real::prepare::space::tests::unknowns_and_estimates_are_advisory ... ok
+test real::prepare::tests::a_download_event_maps_to_the_phase_the_runtime_reports ... ok
+test real::prepare::tests::a_plan_read_of_a_multi_part_model_says_which_file_and_part_it_is_on ... ok
+test real::prepare::tests::a_start_refuses_only_a_folder_that_is_gone_and_a_new_location_recovers ... ok
+test real::prepare::tests::each_shard_keeps_its_latest_source_through_verification ... ok
+test real::prepare::tests::smart_source_requires_an_unchanged_unlocked_public_plan ... ok
+test real::prepare::tests::the_plan_carries_a_fetchable_projector_for_a_vision_model_and_none_for_a_native_pack ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 286 filtered out; finished in 0.16s

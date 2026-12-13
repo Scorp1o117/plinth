@@ -165,9 +165,19 @@ pub fn kind_of(name: &str, mime: &str) -> Option<Kind> {
 /// Whether a chat message on this model may carry pictures: it understands images and the launch really gives the
 /// engine something to see them with. The same rule the library card's "text + images" label reads — a text-only
 /// model, a model whose projector is missing and a model the user turned vision off for all refuse, and a native
-/// pack (whose engine reads pictures itself) accepts.
+/// pack whose own files hold the tower accepts.
+///
+/// This is the *request* only. What the engine that is running right now says it can read is a second fact
+/// ([`crate::modality::RunVision`]); [`accepts_images_for_run`] puts the two together.
 pub fn accepts_images(state: &MultimodalState) -> bool {
     state.understands_images && !state.turned_off && !state.projector_missing()
+}
+
+/// Whether a message on **this run** may carry pictures: what the launch asked for ([`accepts_images`]) and what the
+/// running engine itself says it can read. An engine that answers `text` only refuses pictures even when Plinth asked
+/// for them (issue #282); an engine that says nothing is not a refusal, and is never a proof either.
+pub fn accepts_images_for_run(state: &MultimodalState, run: &crate::modality::RunVision) -> bool {
+    accepts_images(state) && run.accepts_images()
 }
 
 /// The trivia a model sees around a text file: its name, its size, and — when the file is longer than the part that
@@ -330,8 +340,15 @@ pub fn request_messages(messages: &[Value], images: bool, model: &str) -> Result
 /// Where the model's pictures come from, as the page's notice words it (`text`, `native_pack`, ...): the label the
 /// library card and the prepare plan use, so the composer and the card cannot disagree about what a model sees.
 pub fn vision_label(state: &MultimodalState) -> &'static str {
-    if state.kind == VisionKind::NativePack && state.understands_images {
-        return "native_pack";
+    if state.kind == VisionKind::NativePack {
+        // a pack whose own files hold the tower: the engine reads pictures itself
+        if state.understands_images {
+            return "native_pack";
+        }
+        // a pack nobody could read is not a text-only pack: it is nothing known
+        if state.pack_vision == Some(crate::vision::PackVision::Unknown) {
+            return "native_pack_unknown";
+        }
     }
     state.label()
 }
@@ -342,7 +359,12 @@ mod tests {
     use crate::vision::{MultimodalState, VisionKind};
 
     fn state(understands: bool, present: bool, kind: VisionKind) -> MultimodalState {
-        MultimodalState { understands_images: understands, turned_off: false, projector_present: present, projector_fetchable: false, kind, projector: None }
+        MultimodalState { understands_images: understands, turned_off: false, projector_present: present, projector_fetchable: false, kind, projector: None, pack_vision: None }
+    }
+
+    /// A native pack state with the given facts of its own files.
+    fn pack(understands: bool, tower: crate::vision::PackVision) -> MultimodalState {
+        MultimodalState { understands_images: understands, turned_off: false, projector_present: false, projector_fetchable: false, kind: VisionKind::NativePack, projector: None, pack_vision: Some(tower) }
     }
 
     fn text_file(name: &str, body: &str, size: u64) -> Value {
@@ -359,15 +381,38 @@ mod tests {
         assert!(accepts_images(&state(true, true, VisionKind::Projector)));
         // the same model without the projector: the library card's warning case, and the chat refuses
         assert!(!accepts_images(&state(true, false, VisionKind::Projector)));
-        // a native pack reads pictures through the engine, so no projector file is needed
-        assert!(accepts_images(&state(true, false, VisionKind::NativePack)));
+        // a native pack whose own files hold the tower reads pictures through the engine, so no projector file is needed
+        assert!(accepts_images(&pack(true, crate::vision::PackVision::Tower)));
+        // a pack that states no tower, and one nobody could read, are not vision packs (issue #282)
+        assert!(!accepts_images(&pack(false, crate::vision::PackVision::NoTower)));
+        assert!(!accepts_images(&pack(false, crate::vision::PackVision::Unknown)));
         // a text model
         assert!(!accepts_images(&state(false, false, VisionKind::Projector)));
         // the user turned vision off: a choice, not a missing file, and still text-only for the chat
         let off = MultimodalState { turned_off: true, ..state(true, true, VisionKind::Projector) };
         assert!(!accepts_images(&off));
-        assert_eq!(vision_label(&state(true, false, VisionKind::NativePack)), "native_pack");
+        assert_eq!(vision_label(&pack(true, crate::vision::PackVision::Tower)), "native_pack");
+        assert_eq!(vision_label(&pack(false, crate::vision::PackVision::NoTower)), "text");
+        assert_eq!(vision_label(&pack(false, crate::vision::PackVision::Unknown)), "native_pack_unknown");
         assert_eq!(vision_label(&state(false, false, VisionKind::Projector)), "text");
+    }
+
+    /// The request and the running engine's own answer are two facts (issue #282): an engine that says `text` only
+    /// refuses pictures even when the launch asked for them, and an engine that says nothing is neither a refusal nor
+    /// a proof.
+    #[test]
+    fn the_running_engines_own_answer_is_read_before_a_picture_is_sent() {
+        use crate::modality::{InputModalities, RunVision};
+        let asked = pack(true, crate::vision::PackVision::Tower);
+        assert!(accepts_images_for_run(&asked, &RunVision { requested: true, engine: InputModalities::TextAndImages }));
+        assert!(!accepts_images_for_run(&asked, &RunVision { requested: true, engine: InputModalities::Text }));
+        // an engine that states no modalities is not a refusal ...
+        assert!(accepts_images_for_run(&asked, &RunVision { requested: true, engine: InputModalities::Unknown }));
+        // ... and a pack nobody asked pictures of is refused whatever the engine says
+        let not_asked = pack(false, crate::vision::PackVision::NoTower);
+        for engine in [InputModalities::Text, InputModalities::TextAndImages, InputModalities::Unknown] {
+            assert!(!accepts_images_for_run(&not_asked, &RunVision { requested: false, engine }), "{engine:?}");
+        }
     }
 
     #[test]

@@ -493,8 +493,20 @@ every request that changes something.
   ...) stay open on loopback and do not show the token, a key or a path beyond what they showed before.
 - **Remote mode keeps its own rules for other devices.** The access key and the management key work as before for other devices
   (and for a script on this PC that sends one). From this PC a request with a valid proof needs no key, also with remote access,
-  remote management and no loopback exemption: `status`, `stop`, `bench run` and the app send the proof and no key. A state-changing
-  call from this PC still needs the proof, a key does not replace it. Other devices never need or can use the proof.
+  remote management and no loopback exemption: `status`, `stop`, `bench run` and the app send the proof and no key. A
+  state-changing call from this PC still needs the proof, a key does not replace it (the loopback exemption below is the one
+  exception). Other devices never need or can use the proof.
+- **The loopback exemption is an explicit exception.** `--loopback-exempt` on `run`, `serve` and `gateway` (and a
+  `remote.loopback_exempt` already in the settings file, which the desktop app has no switch for) is read only when remote
+  mode is on and keys are required; with remote mode off, or in the no-key LAN mode, it changes nothing. In key mode it lets
+  this PC skip the access key, and the gateway's local-proof gate admits a same-origin management request from this PC as the
+  `/admin` page's own request (`Auth::Exempt`) without the local management token. A program on this PC that can send what the
+  local admin page can send may therefore start, switch or stop the running model, or change settings, with no key and no `/admin`
+  sign-in; the exemption does not add a way to edit model files. This is the switch's pre-existing behaviour, kept deliberately. It is not the no-key LAN mode (private LAN clients
+  admitted without a key are a different switch), no other device gets it, and the unsigned admin page still disables every
+  write control. Keep it on only when you trust every other user and program on this PC. Default: off, and the flag applies to
+  that run only. `GET /plinth/v1/status` reports it in `remote.loopback_exempt`, and `plinth status` prints a warning when it
+  is in effect.
 - **Browsers.** A web page may call the management API only when its origin is the app's own (`http://tauri.localhost`,
   `https://tauri.localhost`, `tauri://localhost`). A page on another localhost port (`http://localhost:5173`, a dev server, a
   chat web UI) gets `403 origin_not_allowed` on every management route, token or not. The inference routes (`/v1/...`) keep

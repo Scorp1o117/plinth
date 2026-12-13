@@ -346,10 +346,17 @@ pub(crate) fn engine_args(shard1: &Path, ctx: u32, device_args: &[String], t: &c
     // the graphics cards, only when this build's own help documents the flag (see `crate::multigpu`): an engine without it picks
     // the cards itself, and Plinth does not name a card a build might refuse
     a.extend(device_args.iter().cloned());
-    a.extend(["--threads", &t.threads.to_string(), "--vram-reserve-mib", &t.vram_reserve_mib.to_string()].map(String::from));
+    // The person's own `--threads` or `--vram-reserve-mib` in the extra arguments is on the command line last and is the one
+    // the engine reads: Plinth writes no second copy, and the context/estimate use that value (see `EngineTuning`).
+    if control::extra_flag_word(extra, "--threads").is_none() {
+        a.extend(["--threads".to_string(), t.threads.to_string()]);
+    }
+    if !t.vram_reserve_from_extra && control::extra_flag_word(extra, "--vram-reserve-mib").is_none() {
+        a.extend(["--vram-reserve-mib".to_string(), t.vram_reserve_mib.unwrap_or(control::DEFAULT_VRAM_RESERVE_MIB).to_string()]);
+    }
     // `--kv` and `--conversation-cache-mib` only when Plinth's value is the one that runs: a person's own copy in their extra
-    // arguments is passed once, theirs, and Plinth writes none (the conversation cache is otherwise left to the engine, which
-    // sizes it from the free RAM itself)
+    // arguments is passed once, theirs, and Plinth writes none (the conversation cache is otherwise left to the engine's own
+    // default, which is the cache off on the builds read for issue #288)
     if let Some(kv) = t.kv {
         a.extend(["--kv".to_string(), kv.to_string()]);
     }
@@ -376,11 +383,11 @@ pub(crate) fn engine_args(shard1: &Path, ctx: u32, device_args: &[String], t: &c
 ///   total. A real `auto` launch split layers 0–21 / 22–39 over the two cards; naming the same two cards used to get **no**
 ///   `--layer-split` at all and a 1536-token context while `auto` got 297984 — a request that covers every suitable card must get the
 ///   same launch;
-/// * a strict subset (two of three cards) is bound with `CUDA_VISIBLE_DEVICES`, in the probe's order: the engine sees only the chosen
+/// * a strict subset (two of three cards) is bound with `CUDA_VISIBLE_DEVICES` (or `HIP_VISIBLE_DEVICES` on a HIP build), in the probe's order: the engine sees only the chosen
 ///   cards, so its own `--layer-split auto` spreads over exactly them, and its figures are theirs — never one card while two are
 ///   estimated, and never a spread over the card that was left out;
 /// * one chosen card, a build whose help documents no split, or one that could not be asked: the engine's own default is the first
-///   CUDA device it sees, so Plinth binds that single card with `CUDA_VISIBLE_DEVICES` and the launch really uses the card whose free
+///   device it sees, so Plinth binds that single card with the platform's visibility variable and the launch really uses the card whose free
 ///   video memory was read, with a note that says which;
 /// * a person's own extra arguments that name the spread: theirs win, and Plinth's `--layer-split auto` steps back.
 ///
@@ -416,24 +423,34 @@ fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFac
     let visibility = |set: &GpuSet| {
         if set.is_empty() {
             Vec::new()
+        } else if build.build.backend.is_hip() {
+            // AMD: the HIP runtime reads HIP_VISIBLE_DEVICES, and the control server chooses its reader and GPU
+            // telemetry from the same word. CUDA_VISIBLE_DEVICES would not bind a HIP engine.
+            vec![("HIP_VISIBLE_DEVICES".to_string(), hw.vendor_indices(set).iter().map(usize::to_string).collect::<Vec<_>>().join(","))]
         } else {
             GpuPlan::cuda_visibility(&hw.vendor_indices(set))
         }
     };
     let spread = |enable: &[&str]| enable.iter().map(|s| (*s).to_string()).collect::<Vec<String>>();
+    // A HIP start must name its cards even when that set is every suitable card: the control server's `hip_auto_devices`
+    // otherwise asks the engine's own `strata-device` probe and may narrow the launch to one card, while Plinth's plan says it
+    // spreads over all of them. CUDA has no such auto narrowing, so a CUDA all-card start stays argument-only.
+    let all_env = |set: &GpuSet| if build.build.backend.is_hip() { visibility(set) } else { Vec::new() };
+    let visible_name = if build.build.backend.is_hip() { "HIP_VISIBLE_DEVICES" } else { "CUDA_VISIBLE_DEVICES" };
     let mut plan = match &policy {
         // every suitable card, asked for as `auto` or named exactly: the engine's own documented spread over them all
         Policy::SpreadsAll { enable } if cards.is_multi() && every => GpuPlan::cards(requested.clone(), supported.clone(), cards.clone(), spread(enable))
+            .with_env(all_env(&cards))
             .with_note(if asked_every {
                 format!(
-                    "The model is spread over {} cards ({}), because this build's `--help` documents `{}` and that spreads across every CUDA device it sees.",
+                    "The model is spread over {} cards ({}), because this build's `--help` documents `{}` and that spreads across every device it sees.",
                     cards.len(),
                     cards.names(hw).join(" + "),
                     enable.join(" ")
                 )
             } else {
                 format!(
-                    "You chose every card that suits this build ({}), so this is the same launch as `auto`: this build's `--help` documents `{}`, which spreads the model across every CUDA device it sees, and all of them are here.",
+                    "You chose every card that suits this build ({}), so this is the same launch as `auto`: this build's `--help` documents `{}`, which spreads the model across every device it sees, and all of them are here.",
                     cards.names(hw).join(" + "),
                     enable.join(" ")
                 )
@@ -442,17 +459,19 @@ fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFac
         Policy::SpreadsAll { enable } if cards.is_multi() => GpuPlan::cards(requested.clone(), supported.clone(), cards.clone(), spread(enable))
             .with_env(visibility(&cards))
             .with_note(format!(
-                "PolyStrata takes no device list: its `--layer-split auto` spreads across every CUDA device the process sees. You chose {} of the {} cards that suit this build ({}), so Plinth passes `{}` and sets CUDA_VISIBLE_DEVICES to those cards in that order: the engine sees only them and spreads the model over them, and every other card stays invisible to it. Nothing is refused.",
+                "PolyStrata takes no device list: its `--layer-split auto` spreads across every device the process sees. You chose {} of the {} cards that suit this build ({}), so Plinth passes `{}` and sets {} to those cards in that order: the engine sees only them and spreads the model over them, and every other card stays invisible to it. Nothing is refused.",
                 cards.len(),
                 suitable.len(),
                 cards.names(hw).join(" + "),
-                enable.join(" ")
+                enable.join(" "),
+                visible_name
             )),
         // one chosen card on a build that spreads blindly: bind it, so the card whose figures were read is the card that runs
         Policy::SpreadsAll { .. } if !asked_every => GpuPlan::one_of(requested.clone(), supported.clone(), best.unwrap_or(0), vec![])
             .with_env(visibility(&one))
             .with_note(format!(
-                "PolyStrata takes no device list, and with one card chosen there is nothing to spread: Plinth sets CUDA_VISIBLE_DEVICES to {} so the engine runs on that card (its own default is the first device it sees), and the context and estimate are that card's. Nothing is refused.",
+                "PolyStrata takes no device list, and with one card chosen there is nothing to spread: Plinth sets {} to {} so the engine runs on that card (its own default is the first device it sees), and the context and estimate are that card's. Nothing is refused.",
+                visible_name,
                 one.names(hw).join(" + ")
             )),
         // `auto` (or a CPU choice) on a PC with one suitable card: one card is the whole set
@@ -497,13 +516,14 @@ fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFac
         Policy::ChoosesItself => GpuPlan::one_of(requested.clone(), supported.clone(), best.unwrap_or(0), vec![])
             .with_env(visibility(&one))
             .with_note(format!(
-                "PolyStrata documents no device flag that names the cards, so it would run on the first CUDA device it sees; Plinth sets CUDA_VISIBLE_DEVICES to {} so the card it read is the card that runs, and the context and estimate are that card's. Nothing is refused. Add `--layer-split auto` to the extra arguments to spread over more than one card.",
+                "PolyStrata documents no device flag that names the cards, so it would run on the first device it sees; Plinth sets {} to {} so the card it read is the card that runs, and the context and estimate are that card's. Nothing is refused. Add `--layer-split auto` to the extra arguments to spread over more than one card.",
+                visible_name,
                 one.names(hw).join(" + ")
             )),
         Policy::Unknown if ask => GpuPlan::one_of(requested.clone(), supported.clone(), best.unwrap_or(0), vec![])
             .with_env(visibility(&one))
             .with_note(format!(
-                "Plinth could not ask this build for its `--help`, so it adds no split flag: the launch runs on one card ({}) and CUDA_VISIBLE_DEVICES makes sure that is the card whose figures were read, while the others stay idle. Nothing is refused; add `--layer-split auto` to the extra arguments if this build takes it.",
+                "Plinth could not ask this build for its `--help`, so it adds no split flag: the launch runs on one card ({}) and the visibility binding makes sure that is the card whose figures were read, while the others stay idle. Nothing is refused; add `--layer-split auto` to the extra arguments if this build takes it.",
                 one.names(hw).join(" + ")
             )),
         Policy::Unknown => GpuPlan::one_of(requested.clone(), supported.clone(), best.unwrap_or(0), vec![])
@@ -702,6 +722,11 @@ impl EngineAdapter for PolyStrataAdapter {
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
         // extra arguments are one argv list after Plinth's own; what this engine does not take stops the plan here
         check_extra_args_for(EngineId::Polystrata, false, &opts.extra_args).map_err(Error::Unsupported)?;
+        // The seven new words are llama.cpp b12971's. A saved profile that asks for one here is refused with a sentence,
+        // not written as a word this engine never listed.
+        if let Some(c) = opts.tuning.cache_type {
+            c.check_for(EngineId::Polystrata).map_err(Error::Unsupported)?;
+        }
         qwen4::require_gguf("PolyStrata", model).map_err(|why| Error::Unsupported(why))?;
         let build = self.pick_build(opts)?;
         let env = PyEnv::from_build(&build)?;
@@ -843,6 +868,18 @@ impl EngineAdapter for PolyStrataAdapter {
         let mut notes = Vec::new();
         // no program is run here: a note is written on a preview too, so it uses what a start already read from the build's `--help`
         notes.extend(device_plan(&prepared.build, &prepared.options, hw, false).notes.iter().cloned());
+        // The engine keeps a floor: 0.1.66 raises a smaller `--vram-reserve-mib` to 256 MiB (`engine/src/poly/engine.cpp`).
+        // The launch still writes the number the person set, and the context above is sized with the floor, so the note says
+        // what the engine really keeps instead of letting the estimate and the engine disagree by the difference.
+        let t = control::EngineTuning::for_engine(EngineId::Polystrata, &prepared.options, hw);
+        if t.vram_reserve_mib.is_some_and(|mib| mib < control::POLY_MIN_VRAM_RESERVE_MIB) {
+            notes.push(format!(
+                "The engine keeps {} MiB of video memory free whatever the launch asks: 0.1.66 raises a smaller `--vram-reserve-mib` ({}) to that. Plinth still passes the number you set, and this plan's context length is made with the {} MiB the engine really keeps.",
+                control::POLY_MIN_VRAM_RESERVE_MIB,
+                t.vram_reserve_mib.unwrap_or(0),
+                control::POLY_MIN_VRAM_RESERVE_MIB
+            ));
+        }
         notes.extend(self.drafting_notes(prepared));
         notes
     }
@@ -870,6 +907,7 @@ impl PolyStrataAdapter {
         // own for this engine, so the section is the whole of it
         let section = control::VisionSection::of_prepared(prepared, prepared.model.first().to_path_buf());
         let cfg = ControlConfig {
+            backend: control::control_backend(prepared.build.build.backend),
             exe: prepared.build.server_exe.clone(),
             args: engine_args(prepared.model.first(), ctx, &device.args, &t, draft_vocab.as_deref(), &prepared.options.extra_args),
             tokenizer: prepared.artifacts["tokenizer"].clone(),
@@ -889,7 +927,7 @@ impl PolyStrataAdapter {
             thinking_off: control::thinking_off_by_default(),
         };
         let mut spec = control::control_spec(EngineId::Polystrata, &env, &cfg, prepared.port, alias);
-        // the cards the plan bound (`CUDA_VISIBLE_DEVICES`, `CUDA_DEVICE_ORDER`): the engine is inherited from this process, so the set
+        // the cards the plan bound (`CUDA_VISIBLE_DEVICES`/`HIP_VISIBLE_DEVICES`, and `CUDA_DEVICE_ORDER`): the engine is inherited from this process, so the set
         // the plan sized its context from is exactly the set the engine sees
         spec.env.extend(device.env.iter().cloned());
         spec
@@ -931,10 +969,14 @@ mod tests {
     use super::*;
 
     fn sample_build(dir: &Path) -> InstalledBuild {
+        sample_build_with(dir, Backend::Cuda13)
+    }
+
+    fn sample_build_with(dir: &Path, backend: Backend) -> InstalledBuild {
         let exe = dir.join("strata-poly.exe");
         std::fs::write(&exe, b"poly").unwrap();
         InstalledBuild {
-            build: BuildRef { engine: EngineId::Polystrata, version: "0.1.66".into(), backend: Backend::Cuda13 },
+            build: BuildRef { engine: EngineId::Polystrata, version: "0.1.66".into(), backend },
             root: dir.to_path_buf(),
             bin_dir: dir.to_path_buf(),
             server_exe: exe,
@@ -942,6 +984,12 @@ mod tests {
             commit: None,
             components: Default::default(),
         }
+    }
+
+    fn poly_amd_pc() -> HardwareFacts {
+        use crate::hardware::{GpuFacts, GpuVendor};
+        let card = |name: &str, mib: u64, free: u64, cc| GpuFacts { name: name.into(), vendor: GpuVendor::Amd, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some(cc), driver_version: None };
+        HardwareFacts { gpus: vec![card("RX 7900 XT", 20480, 19000, (11, 0)), card("RX 9070", 16303, 15000, (12, 0))], ram_total_bytes: 64 << 30, ram_free_bytes: Some(48 << 30) }
     }
 
     fn poly_pc() -> HardwareFacts {
@@ -1031,10 +1079,49 @@ mod tests {
     }
 
     #[test]
+    fn a_hip_build_binds_hip_visible_devices_and_a_cuda_build_binds_cuda_visible_devices() {
+        // The pinned HIP packages are AMD builds: `strata-poly.exe` reads HIP_VISIBLE_DEVICES, not the CUDA variable. The
+        // same one-card choice must bind through the AMD runtime, and the run config must say "hip" (tested in control).
+        let t = tempfile::tempdir().unwrap();
+        let b = sample_build_with(t.path(), Backend::HipRdna3);
+        let hw = poly_amd_pc();
+        crate::multigpu::remember_help(
+            &b.server_exe,
+            crate::multigpu::parse_help("  --layer-split S        the model's layers across the CUDA devices this process sees, in their
+                         order: S is auto (by each card's free VRAM) or the first layer of each
+                         later card, as 20 or 20,30 (default: the first card alone)
+"),
+        );
+        // every suitable card: no binding, the engine spreads over the cards it sees
+        let all = device_plan(&b, &LaunchOptions::default(), &hw, false);
+        assert_eq!(all.args, ["--layer-split", "auto"], "{all:?}");
+        assert_eq!(all.env, [("HIP_VISIBLE_DEVICES".to_string(), "0,1".to_string())], "an all-card HIP start names its cards so the control's auto probe cannot narrow it: {all:?}");
+        assert_eq!(all.effective.indices, [0, 1]);
+        // one chosen card: HIP's own visibility variable, and no CUDA variable at all
+        let one = LaunchOptions { tuning: Tuning { devices: Some(crate::hardware::Devices::Cards(vec![0])), ..Default::default() }, ..Default::default() };
+        let plan = device_plan(&b, &one, &hw, false);
+        assert_eq!(plan.effective.indices, [0], "{plan:?}");
+        assert_eq!(plan.env, [("HIP_VISIBLE_DEVICES".to_string(), "0".to_string())], "{plan:?}");
+        assert!(!plan.env.iter().any(|(k, _)| k == "CUDA_VISIBLE_DEVICES"), "{plan:?}");
+        // a CUDA build keeps the CUDA variable
+        let t2 = tempfile::tempdir().unwrap();
+        let c = sample_build_with(t2.path(), Backend::Cuda13);
+        crate::multigpu::remember_help(
+            &c.server_exe,
+            crate::multigpu::parse_help("  --layer-split S        the model's layers across the CUDA devices this process sees, in their
+                         order: S is auto (by each card's free VRAM) or the first layer of each
+                         later card, as 20 or 20,30 (default: the first card alone)
+"),
+        );
+        let plan = device_plan(&c, &one, &poly_pc(), false);
+        assert_eq!(plan.env, [("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()), ("CUDA_VISIBLE_DEVICES".to_string(), "0".to_string())], "{plan:?}");
+    }
+
+    #[test]
     fn engine_arguments_are_the_verified_ones_when_nothing_is_tuned() {
-        // no `--conversation-cache-mib` when the person set nothing: the flag is absent, so the engine sizes the conversation cache
-        // from the free RAM itself (the fix for a start that had it turned off)
-        let t = control::EngineTuning { kv: Some("fp16"), kv_bytes: 2.0, threads: 8, vram_reserve_mib: 1536, conversation_cache: None, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
+        // no `--conversation-cache-mib` when the person set nothing: the flag is absent, so the engine keeps its own default (the
+        // cache off on the builds read for issue #288)
+        let t = control::EngineTuning { kv: Some("fp16"), kv_bytes: 2.0, threads: 8, vram_reserve_mib: Some(1536), vram_reserve_from_extra: false, reserve_floor_mib: control::POLY_MIN_VRAM_RESERVE_MIB, conversation_cache: None, ram_keep_gib: Some(8), pool_workers: 0, prefill: Some(256), mmap_experts: true, vision_gpu: false, vision_max_tokens: 300 };
         let j = engine_args(Path::new("s1.gguf"), 1536, &[], &t, None, &[]).join(" ");
         assert_eq!(j, "--model s1.gguf --max-context 1536 --threads 8 --vram-reserve-mib 1536 --kv fp16");
         // a value the person set is passed, and `auto` is passed as the engine's own word
@@ -1042,6 +1129,91 @@ mod tests {
         assert!(engine_args(Path::new("s1.gguf"), 1536, &[], &set, None, &[]).join(" ").ends_with("--kv fp16 --conversation-cache-mib 4096"));
         let auto = control::EngineTuning { conversation_cache: Some(ConversationCache::Auto), ..t };
         assert!(engine_args(Path::new("s1.gguf"), 1536, &[], &auto, None, &[]).join(" ").ends_with("--conversation-cache-mib auto"));
+    }
+
+    #[test]
+    fn q8_0_is_polystratas_own_word_and_not_gemma_4s_int8() {
+        // The pinned engine 0.1.66 (v0.2.20-poly.12) keeps `q8_0` (the ggml Q8_0 blocks) apart from `int8`/`int8k`,
+        // which are Gemma 4's, and refuses `--kv int8` for a Qwen4 model at load (`engine/src/poly/engine.cpp`). A q8_0
+        // request must therefore be written as `q8_0` on the engine command line, while Strata keeps its own `int8`.
+        let hw = HardwareFacts { ram_total_bytes: 32 << 30, ram_free_bytes: Some(14 << 30), ..Default::default() };
+        let o = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q8_0), ..Default::default() }, ..Default::default() };
+        let t = control::EngineTuning::for_engine(EngineId::Polystrata, &o, &hw);
+        assert_eq!(t.kv, Some("q8_0"), "the request is in the engine's own spelling");
+        let args = engine_args(Path::new("s1.gguf"), 1536, &[], &t, None, &[]);
+        assert!(args.windows(2).any(|w| w == ["--kv", "q8_0"]), "{args:?}");
+        assert!(!args.iter().any(|a| a == "int8"), "int8 is Gemma 4's and would be refused for Qwen4: {args:?}");
+        // the context and fit arithmetic use the same word and the same size (1.0625 bytes per element)
+        assert_eq!(control::effective_kv_word(EngineId::Polystrata, &o), "q8_0");
+        assert_eq!(t.kv_bytes, CacheType::Q8_0.bytes_per_element());
+        // Strata's engine takes `int8` for the same choice; the shared tuning still writes its word there
+        let s = control::EngineTuning::for_engine(EngineId::Strata, &o, &hw);
+        assert_eq!(s.kv, Some("int8"));
+    }
+
+    #[test]
+    fn a_persons_own_threads_and_vram_reserve_are_the_ones_the_estimate_and_the_engine_use() {
+        // `--threads` and `--vram-reserve-mib` are not Plinth-owned for PolyStrata (a person may tune either in their
+        // extra arguments). Their value is what the engine reads, so the context and the fit estimate are made with it
+        // too, and Plinth writes no second copy beside it. Both the separate and the `--flag=value` spellings are read
+        // (the control server splits a joined element into the flag and its value).
+        let hw = HardwareFacts { ram_total_bytes: 64 << 30, ram_free_bytes: Some(48 << 30), ..Default::default() };
+        for extra in [&["--threads", "6", "--vram-reserve-mib", "2048"][..], &["--threads=6", "--vram-reserve-mib=2048"][..]] {
+            let o = LaunchOptions { extra_args: extra.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+            let t = control::EngineTuning::for_engine(EngineId::Polystrata, &o, &hw);
+            assert_eq!((t.threads, t.vram_reserve_mib, t.vram_reserve_from_extra), (6, Some(2048), true), "{extra:?}");
+            let args = engine_args(Path::new("s1.gguf"), 1536, &[], &t, None, &o.extra_args);
+            assert_eq!(args.iter().filter(|a| a.starts_with("--threads")).count(), 1, "one flag, theirs: {args:?}");
+            assert_eq!(args.iter().filter(|a| a.starts_with("--vram-reserve-mib")).count(), 1, "one flag, theirs: {args:?}");
+            if extra[0] == "--threads" {
+                assert!(args.windows(2).any(|w| w == ["--threads", "6"]), "{args:?}");
+                assert!(args.windows(2).any(|w| w == ["--vram-reserve-mib", "2048"]), "{args:?}");
+            }
+        }
+        // a value nobody set keeps Plinth's own flag and default
+        let t = control::EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &hw);
+        assert_eq!((t.threads, t.vram_reserve_mib, t.vram_reserve_from_extra), (crate::hardware::physical_cores(), Some(512), false));
+        let args = engine_args(Path::new("s1.gguf"), 1536, &[], &t, None, &[]);
+        assert!(args.windows(2).any(|w| w == ["--vram-reserve-mib", "512"]), "{args:?}");
+    }
+
+    #[test]
+    fn a_zero_vram_reserve_is_written_as_zero_and_the_estimate_uses_the_256_the_engine_keeps() {
+        // `--vram-reserve-mib 0` is the person's number and stays on the command line, but 0.1.66 raises it to 256 MiB in its
+        // loader (`std::max(opt_.vram_reserve_mib, 256)`), so a plan sized with 0 would promise a context the engine cannot
+        // hold. The estimate uses the floor and the plan says so; the engine still gets 0.
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let build = crate::qwen4_tests::poly_build(&lib, t.path());
+        let a = PolyStrataAdapter::new(lib);
+        let hw = HardwareFacts { ram_total_bytes: 64 << 30, ram_free_bytes: Some(48 << 30), ..Default::default() };
+        let model = ModelFiles {
+            name: "m".into(),
+            shards: vec![],
+            total_bytes: 700 << 20,
+            facts: crate::gguf::GgufFacts { architecture: Some("qwen4exp".into()), block_count: Some(40), context_length: Some(262_144), head_count: Some(16), head_count_kv: Some(2), key_length: Some(256), ..Default::default() },
+            companions: vec![],
+        };
+        let prepared = |tuning: Tuning| Prepared {
+            engine: EngineId::Polystrata,
+            model: model.clone(),
+            options: LaunchOptions { tuning, ..Default::default() },
+            build: build.clone(),
+            port: 4242,
+            fingerprint: "f".into(),
+            artifacts: BTreeMap::new(),
+        };
+        let zero = prepared(Tuning { vram_reserve_mib: Some(0), ..Default::default() });
+        let tuning = control::EngineTuning::for_engine(EngineId::Polystrata, &zero.options, &hw);
+        assert_eq!((tuning.vram_reserve_mib, tuning.reserve_floor_mib), (Some(0), control::POLY_MIN_VRAM_RESERVE_MIB), "the value is kept, the floor is the engine's own");
+        let args = engine_args(Path::new("s1.gguf"), 1536, &[], &tuning, None, &[]);
+        assert!(args.windows(2).any(|w| w == ["--vram-reserve-mib", "0"]), "the person's own number is what is written: {args:?}");
+        let notes = a.launch_notes(&zero, &hw).join("\n");
+        assert!(notes.contains("keeps 256 MiB of video memory free") && notes.contains("smaller `--vram-reserve-mib` (0)"), "the plan says what the engine keeps beside the value it was given: {notes}");
+        // Plinth's own 512 is above the floor: no note and no change
+        let plain = prepared(Tuning::default());
+        assert_eq!(control::EngineTuning::for_engine(EngineId::Polystrata, &plain.options, &hw).reserve_floor_mib, control::POLY_MIN_VRAM_RESERVE_MIB);
+        assert!(!a.launch_notes(&plain, &hw).iter().any(|n| n.contains("keeps 256 MiB")), "only a value the engine would raise is worth a note");
     }
 
     #[test]
@@ -1071,14 +1243,14 @@ mod tests {
 
     #[test]
     fn extra_arguments_are_appended_after_plinths_own() {
-        let t = control::EngineTuning { kv: Some("fp16"), kv_bytes: 2.0, threads: 8, vram_reserve_mib: 1536, conversation_cache: None, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
+        let t = control::EngineTuning { kv: Some("fp16"), kv_bytes: 2.0, threads: 8, vram_reserve_mib: Some(1536), vram_reserve_from_extra: false, reserve_floor_mib: control::POLY_MIN_VRAM_RESERVE_MIB, conversation_cache: None, ram_keep_gib: Some(8), pool_workers: 0, prefill: Some(256), mmap_experts: true, vision_gpu: false, vision_max_tokens: 300 };
         let j = engine_args(Path::new("s1.gguf"), 1536, &[], &t, None, &["--seed".into(), "7".into()]).join(" ");
         assert!(j.ends_with("--kv fp16 --seed 7"), "{j}");
     }
 
     #[test]
     fn an_mtp_start_adds_the_draft_vocabulary_and_the_q4_head_before_the_persons_arguments() {
-        let t = control::EngineTuning { kv: Some("fp16"), kv_bytes: 2.0, threads: 8, vram_reserve_mib: 512, conversation_cache: None, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
+        let t = control::EngineTuning { kv: Some("fp16"), kv_bytes: 2.0, threads: 8, vram_reserve_mib: Some(512), vram_reserve_from_extra: false, reserve_floor_mib: control::POLY_MIN_VRAM_RESERVE_MIB, conversation_cache: None, ram_keep_gib: Some(8), pool_workers: 0, prefill: Some(256), mmap_experts: true, vision_gpu: false, vision_max_tokens: 300 };
         let vocab = Path::new(r"D:\ctl\data\draft_vocab.bin");
         let j = engine_args(Path::new("s1.gguf"), 1536, &[], &t, Some(vocab), &["--seed".into(), "7".into()]).join(" ");
         assert!(j.contains(r"--draft-vocab-file D:\ctl\data\draft_vocab.bin --draft-head-q4"), "{j}");
@@ -1135,15 +1307,15 @@ mod tests {
         let t = control::EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &hw);
         assert_eq!(t.threads, crate::hardware::physical_cores(), "all physical cores unless set");
         assert!(t.threads >= 2);
-        assert_eq!((t.vram_reserve_mib, t.conversation_cache, t.kv, t.kv_bytes), (512, None, Some("fp16"), 2.0));
-        assert_eq!(t.ram_keep_gib, 9);
+        assert_eq!((t.vram_reserve_mib, t.conversation_cache, t.kv, t.kv_bytes), (Some(512), None, Some("fp16"), 2.0));
+        assert_eq!(t.ram_keep_gib, Some(9));
         // a PC that will not say how much RAM is free keeps the value the verified run used
         let blind = HardwareFacts { ram_total_bytes: 32 << 30, ..Default::default() };
-        assert_eq!(control::EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &blind).ram_keep_gib, 8);
+        assert_eq!(control::EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &blind).ram_keep_gib, Some(8));
         // every value a person set wins, and the cache type is the engine's own word for it
         let o = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q8_0), threads: Some(6), vram_reserve_mib: Some(1024), conversation_cache_mib: Some(ConversationCache::Mib(4096)), ram_keep_gib: Some(3), ..Default::default() }, ..Default::default() };
         let t = control::EngineTuning::for_engine(EngineId::Polystrata, &o, &hw);
-        assert_eq!((t.kv, t.threads, t.vram_reserve_mib, t.conversation_cache, t.ram_keep_gib), (Some("int8"), 6, 1024, Some(ConversationCache::Mib(4096)), 3));
+        assert_eq!((t.kv, t.threads, t.vram_reserve_mib, t.conversation_cache, t.ram_keep_gib), (Some("q8_0"), 6, Some(1024), Some(ConversationCache::Mib(4096)), Some(3)));
         assert_eq!(t.kv_bytes, CacheType::Q8_0.bytes_per_element());
     }
 
@@ -1304,12 +1476,12 @@ mod tests {
             assert_eq!(shown, start, "the preview shows the launch's own arguments");
             start
         };
-        // nvfp4 with nothing set for the conversation cache: one `--kv nvfp4`, and no `--conversation-cache-mib` at all (the engine
-        // sizes the cache itself)
+        // nvfp4 with nothing set for the conversation cache: one `--kv nvfp4`, and no `--conversation-cache-mib` at all (the
+        // engine keeps its own default)
         let args = run(LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Nvfp4), ..Default::default() }, ..Default::default() });
         assert_eq!(args.iter().filter(|a| *a == "--kv").count(), 1, "{args:?}");
         assert!(args.windows(2).any(|w| w == ["--kv", "nvfp4"]), "{args:?}");
-        assert!(!args.iter().any(|a| a == "--conversation-cache-mib"), "the engine sizes it: {args:?}");
+        assert!(!args.iter().any(|a| a == "--conversation-cache-mib"), "the engine keeps its own default: {args:?}");
         // their own `--kv` and cache figure: each exactly once, theirs, and last
         let extra = LaunchOptions { extra_args: ["--kv", "q4_0", "--conversation-cache-mib", "2048"].map(String::from).to_vec(), ..Default::default() };
         let args = run(extra);

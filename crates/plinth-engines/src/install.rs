@@ -61,7 +61,7 @@ impl Component {
         match self {
             Component::StrataControl => "strata-control-0.1.77",
             Component::StrataControlLinux => "strata-control-0.1.77-linux",
-            Component::PolyControl => "polystrata-control-df2c3ff3",
+            Component::PolyControl => "polystrata-control-461eeedf",
             Component::PolyCuda => "cuda-13.0.96-cublas-13.1.0.3",
             Component::PolyCudaLinux => "cuda-13-linux",
             Component::BasaltSource => "basalt-source-5772b8e8",
@@ -170,8 +170,41 @@ pub fn component_dir(lib: &Library, c: Component) -> PathBuf {
     components_dir(lib).join(c.id())
 }
 
+/// The folder names an older Plinth used for a part whose pinned source has not changed since. Plinth 0.1.0 to 0.1.9
+/// wrote the PolyStrata control source into `polystrata-control-df2c3ff3`, a name left over from the source revision before
+/// `461eeedf`, while 0.1.9's own pin was already `461eeedf`. Such a folder is never identified by its name: it is used only
+/// when its own receipt records the pinned assets (see [`installed_component`]).
+fn legacy_ids(c: Component) -> &'static [&'static str] {
+    match c {
+        Component::PolyControl => &["polystrata-control-df2c3ff3"],
+        _ => &[],
+    }
+}
+
+/// Whether the receipt in `dir` records exactly the pinned assets of `c` (name, size and SHA-256 of every one). A receipt
+/// the installer did not write (unreadable, another shape, another source) does not prove anything and is not used.
+pub(crate) fn receipt_proves(dir: &Path, c: Component) -> bool {
+    let Ok(bytes) = std::fs::read(dir.join(RECEIPT)) else { return false };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
+    let want: Vec<serde_json::Value> = c.assets().iter().map(|a| serde_json::json!({ "name": a.name, "size": a.size, "sha256": a.sha256 })).collect();
+    v.get("assets") == Some(&serde_json::Value::Array(want))
+}
+
+/// Where a shared part is installed: its own folder, or a folder an older Plinth wrote the very same pinned assets into.
+///
+/// The legacy folder is read as it is — never renamed, moved or removed — so an install that already holds the pinned source
+/// keeps working offline, and its engine records the folder it really has. The name alone is never the identity: a legacy
+/// folder whose receipt names another source (the real `df2c3ff3` archive of 0.1.8 and older) is not this component.
+pub fn installed_component(lib: &Library, c: Component) -> Option<PathBuf> {
+    let own = component_dir(lib, c);
+    if own.join(RECEIPT).is_file() {
+        return Some(own);
+    }
+    legacy_ids(c).iter().map(|id| components_dir(lib).join(id)).find(|d| d.join(RECEIPT).is_file() && receipt_proves(d, c))
+}
+
 pub fn component_ready(lib: &Library, c: Component) -> bool {
-    component_dir(lib, c).join(RECEIPT).is_file()
+    installed_component(lib, c).is_some()
 }
 
 /// The pieces of the Strata control component, if it is installed.
@@ -189,13 +222,17 @@ pub fn strata_control(lib: &Library) -> Option<StrataControlPaths> {
     })
 }
 
-/// `<component>/<archive root>/terminal` of the PolyStrata control source.
+/// `<component>/<archive root>/terminal` of the PolyStrata control source, from its own folder or from the legacy folder a
+/// 0.1.9 library already holds (see [`installed_component`]).
 pub fn poly_control_dir(lib: &Library) -> Option<PathBuf> {
-    if !component_ready(lib, Component::PolyControl) {
-        return None;
-    }
-    let root = component_dir(lib, Component::PolyControl);
-    std::fs::read_dir(&root).ok()?.flatten().map(|e| e.path().join("terminal")).find(|p| crate::polystrata::is_poly_control(p))
+    poly_control_terminal(&installed_component(lib, Component::PolyControl)?)
+}
+
+/// The `terminal` tree inside a PolyStrata control component folder: the tree a start reads `serve/server.py` and
+/// `tools/strata_tokenizer.py` from. The component folder beside it is not a control folder, so a record made from one
+/// would name a folder a build cannot use.
+pub fn poly_control_terminal(component: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(component).ok()?.flatten().map(|e| e.path().join("terminal")).find(|p| crate::polystrata::is_poly_control(p))
 }
 
 /// Basalt's flat converter folder and the Basalt serve tree, if the source component is installed.
@@ -480,8 +517,10 @@ fn fresh_dir(p: &Path) -> Result<()> {
 /// error (including cancel) the partial folder is removed.
 fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<()>) -> Result<PathBuf> {
     let dest = component_dir(ctx.lib, c);
-    if component_ready(ctx.lib, c) {
-        return Ok(dest);
+    if let Some(done) = installed_component(ctx.lib, c) {
+        // the folder that holds the pinned assets, even when an older Plinth named it differently: nothing is fetched and
+        // nothing is moved
+        return Ok(done);
     }
     if let Some(b) = &ctx.budget {
         // the downloads and what they unpack to (about twice as much again; the unpacking asks again, exactly)
@@ -1029,6 +1068,167 @@ mod tests {
         assert!(strata_control(&lib).is_none());
         std::fs::write(component_dir(&lib, Component::StrataControl).join(RECEIPT), b"{}").unwrap();
         assert!(component_ready(&lib, Component::StrataControl));
+    }
+
+    /// The component folder is the identity of the source it holds, and `build_component` skips a folder whose receipt
+    /// exists. The old id (`df2c3ff3`) would keep an earlier control server after the pinned source moved to
+    /// `461eeedf` (v0.2.20-poly.12): the engine would then pair with a control that does not know its flags.
+    #[test]
+    fn the_polystrata_control_component_is_named_for_the_pinned_source() {
+        assert_eq!(Component::PolyControl.id(), "polystrata-control-461eeedf");
+        assert!(assets::POLY_CONTROL.name.contains(assets::POLY_CONTROL_COMMIT), "the asset names the same commit: {}", assets::POLY_CONTROL.name);
+        assert!(assets::POLY_CONTROL_COMMIT.starts_with("461eeedf"));
+    }
+
+    // ---- a 0.1.9 library's PolyStrata control folder --------------------------------------------------------------------
+    //
+    // 0.1.0 to 0.1.9 named the folder `polystrata-control-df2c3ff3` (the source revision before 0.1.9's pin). 0.1.9's
+    // POLY_CONTROL was already the pinned `461eeedf` archive, so such a folder holds the pinned source; older libraries
+    // hold the real `df2c3ff3` archive under the same name. The folder name alone cannot tell them apart: its receipt can.
+
+    /// The archive root the pinned control ZIP unpacks to: `PolyStrata-<commit>/terminal`.
+    fn poly_control_root(dir: &Path) -> PathBuf {
+        dir.join(format!("PolyStrata-{}", &assets::POLY_CONTROL_COMMIT[..8])).join("terminal")
+    }
+
+    /// A folder shaped like an extracted PolyStrata control source (nothing runs it).
+    fn a_poly_control_folder(dir: &Path) -> PathBuf {
+        let terminal = poly_control_root(dir);
+        std::fs::create_dir_all(terminal.join("tools")).unwrap();
+        std::fs::write(terminal.join("tools").join("strata_tokenizer.py"), b"# tokenizer\n").unwrap();
+        std::fs::create_dir_all(terminal.join("serve")).unwrap();
+        std::fs::write(terminal.join("serve").join("server.py"), b"# serves strata-poly\n").unwrap();
+        terminal
+    }
+
+    /// The receipt `build_component` writes for a component.
+    fn component_receipt(dir: &Path, component: &str, assets: &[Asset]) {
+        let receipt = serde_json::json!({
+            "component": component,
+            "assets": assets.iter().map(|a| serde_json::json!({"name": a.name, "size": a.size, "sha256": a.sha256})).collect::<Vec<_>>(),
+            "installed_at": "2026-01-01T00:00:00Z",
+        });
+        std::fs::write(dir.join(RECEIPT), serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+    }
+
+    /// The archive 0.1.8 and older really pinned for the same folder name: another source, another size and hash.
+    fn the_old_poly_control_archive() -> Asset {
+        Asset {
+            name: "polystrata-control-df2c3ff3002cd8af4c914c7fe4ee21379a5210d3.zip",
+            url: "https://codeload.github.com/simplexai-labs/PolyStrata/zip/df2c3ff3002cd8af4c914c7fe4ee21379a5210d3",
+            size: 56_898_792,
+            sha256: "7fb0e6456423e7871c3d1b37f581f9f66f1d7898579db35cc043151408ebf750",
+        }
+    }
+
+    /// A 0.1.9 library already holds the pinned control source, under the old folder name. The install plan must not
+    /// offer its 58.8 MB again, and the folder must stay where it is and stay the one a start records.
+    #[test]
+    fn a_v0_1_9_polystrata_control_folder_is_the_pinned_source_and_is_not_moved() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let legacy = components_dir(&lib).join("polystrata-control-df2c3ff3");
+        let terminal = a_poly_control_folder(&legacy);
+        component_receipt(&legacy, "polystrata-control-df2c3ff3", &[assets::POLY_CONTROL]);
+
+        let empty = Library::new(t.path().join("empty"));
+        let before = plan_install(&empty, EngineId::Polystrata).unwrap().download_bytes();
+        let plan = plan_install(&lib, EngineId::Polystrata).unwrap();
+        let item = plan.items.iter().find(|i| i.name == "polystrata-control").expect("the control part is listed");
+        assert!(item.present, "the pinned source is already installed, under the folder 0.1.9 used");
+        assert_eq!(plan.download_bytes(), before - assets::POLY_CONTROL.size, "nothing of the control is offered again");
+        assert!(component_ready(&lib, Component::PolyControl));
+        assert_eq!(poly_control_dir(&lib), Some(terminal), "a start records the folder that is really there");
+        assert!(legacy.join(RECEIPT).is_file(), "the old folder is read, never renamed, moved or removed");
+        assert!(!component_dir(&lib, Component::PolyControl).exists(), "nothing is copied into the new name");
+    }
+
+    /// A library from 0.1.8 and older holds the real `df2c3ff3` source under that name. It is not the pinned component,
+    /// and Plinth does not delete it or pass it off as one.
+    #[test]
+    fn a_legacy_polystrata_control_folder_with_another_source_is_not_the_pinned_component_and_is_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let legacy = components_dir(&lib).join("polystrata-control-df2c3ff3");
+        a_poly_control_folder(&legacy);
+        component_receipt(&legacy, "polystrata-control-df2c3ff3", &[the_old_poly_control_archive()]);
+
+        assert!(!component_ready(&lib, Component::PolyControl), "another source under the old name is not the pinned one");
+        assert_eq!(poly_control_dir(&lib), None);
+        let plan = plan_install(&lib, EngineId::Polystrata).unwrap();
+        assert!(!plan.items.iter().find(|i| i.name == "polystrata-control").unwrap().present, "the pinned control has to be installed");
+        assert!(legacy.join(RECEIPT).is_file(), "the folder is left exactly as it was");
+    }
+
+    /// A name, no receipt or an unreadable receipt is an interrupted or foreign folder, never proof of the pinned source.
+    #[test]
+    fn a_legacy_folder_proves_nothing_without_a_receipt_that_records_the_pinned_assets() {
+        let t = tempfile::tempdir().unwrap();
+        for (why, receipt) in [
+            ("no receipt", None),
+            ("a broken receipt", Some(&b"{not json"[..])),
+            ("a receipt of other assets", Some(&b"{\"assets\":[]}"[..])),
+        ] {
+            let lib = Library::new(t.path().join(why.replace(' ', "-")));
+            let legacy = components_dir(&lib).join("polystrata-control-df2c3ff3");
+            a_poly_control_folder(&legacy);
+            if let Some(bytes) = receipt {
+                std::fs::write(legacy.join(RECEIPT), bytes).unwrap();
+            }
+            assert!(!component_ready(&lib, Component::PolyControl), "{why} is not the pinned component");
+            assert_eq!(poly_control_dir(&lib), None, "{why}");
+        }
+    }
+
+    /// A folder the downloader writes for the tests, charged nowhere and never fetched from a network.
+    struct AFile(&'static [u8]);
+    impl Downloader for AFile {
+        fn download(&self, req: &DownloadRequest, _: &dyn Progress) -> Result<()> {
+            std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+            std::fs::write(&req.dest, self.0).unwrap();
+            Ok(())
+        }
+    }
+
+    /// The pinned control ZIP, small enough to build here: `PolyStrata-<commit>/terminal/{serve/server.py,tools/strata_tokenizer.py}`.
+    fn a_poly_control_zip() -> Vec<u8> {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let root = format!("PolyStrata-{}/terminal", &assets::POLY_CONTROL_COMMIT[..8]);
+        for (name, body) in [("serve/server.py", &b"# serves strata-poly\n"[..]), ("tools/strata_tokenizer.py", &b"# tokenizer\n"[..])] {
+            w.start_file(format!("{root}/{name}"), zip::write::SimpleFileOptions::default()).unwrap();
+            w.write_all(body).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    /// A fresh install writes the pinned folder and leaves a 0.1.9 folder (and the old source in one) untouched: no
+    /// migration, nothing removed. A failed unpack leaves no half-written component, and the next attempt succeeds.
+    #[test]
+    fn a_fresh_install_writes_the_pinned_folder_and_a_failed_one_leaves_nothing_to_retry() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let legacy = components_dir(&lib).join("polystrata-control-df2c3ff3");
+        a_poly_control_folder(&legacy);
+        let old = the_old_poly_control_archive();
+        component_receipt(&legacy, "polystrata-control-df2c3ff3", std::slice::from_ref(&old));
+        let before = std::fs::read(legacy.join(RECEIPT)).unwrap();
+
+        // the first attempt gets an archive that is not one: the component is not written and nothing is left behind
+        let bad: std::sync::Arc<dyn Downloader> = std::sync::Arc::new(AFile(b"not a zip"));
+        let e = with_ctx(&lib, &Some(bad), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap_err();
+        assert!(matches!(e, Error::Archive { .. } | Error::Io { .. }), "{e}");
+        let partial = PathBuf::from(format!("{}.partial", component_dir(&lib, Component::PolyControl).display()));
+        assert!(!partial.exists(), "an interrupted install leaves no folder that looks like a component");
+        assert!(!component_dir(&lib, Component::PolyControl).exists());
+
+        // the retry has the pinned archive: the component is written under the pinned name, and the old folder stays as it is
+        let good: std::sync::Arc<dyn Downloader> = std::sync::Arc::new(AFile(Box::leak(a_poly_control_zip().into_boxed_slice())));
+        let dir = with_ctx(&lib, &Some(good), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap();
+        assert_eq!(dir, component_dir(&lib, Component::PolyControl));
+        assert!(receipt_proves(&dir, Component::PolyControl), "its receipt records the pinned assets");
+        assert_eq!(poly_control_dir(&lib), Some(poly_control_root(&dir)));
+        assert_eq!(std::fs::read(legacy.join(RECEIPT)).unwrap(), before, "the old folder is byte-for-byte as it was");
     }
 
     #[test]

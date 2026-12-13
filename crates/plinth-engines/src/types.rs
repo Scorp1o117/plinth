@@ -452,6 +452,9 @@ pub struct LaunchOptions {
     pub gpu_layers: Option<u32>,
     /// Keep the experts of the first N layers on the CPU (mixture-of-experts models).
     pub n_cpu_moe: Option<u32>,
+    /// Reproduce llama.cpp's --cpu-moe for a one-shot desktop restore.
+    #[serde(skip)]
+    pub cpu_moe_all: bool,
     /// Serve embeddings instead of chat.
     pub embedding: bool,
     /// Pin a specific installed build. Default: the best installed one.
@@ -489,7 +492,8 @@ pub struct LaunchOptions {
 }
 
 /// The precision of the conversation memory (the KV cache). llama.cpp takes it as `--cache-type-k/v`, the Strata engines as
-/// `--kv` (`f16` is `fp16`, `q8_0` is `int8`).
+/// `--kv` (`f16` is `fp16`; Strata writes `q8_0` as its `int8`, while PolyStrata 0.1.66 has both words and keeps them apart:
+/// its `int8`/`int8k` are Gemma 4's, and a Qwen4 model is refused with them).
 ///
 /// `nvfp4` is PolyStrata's own format (`--kv nvfp4`, also spelled `fp4`): the unrotated NVFP4-G16 cache of Qwen4, E2M1 nibbles
 /// with one UE4M3 scale per 16 values, which the engine keeps natively. The engine accepts it only for a Qwen4 model on an NVIDIA
@@ -504,6 +508,23 @@ pub enum CacheType {
     Q4_0,
     #[serde(rename = "nvfp4")]
     Nvfp4,
+    // The other seven words llama.cpp b12971's `-ctk/-ctv/--cache-type-k/-v` accepts (common/arg.cpp:281-292). They are
+    // llama.cpp's own values: no other engine is offered them, and `check_for` refuses them there. The names are the
+    // engine's own `ggml_type_name` words, so the same value reaches the launch line, the preview and the estimate.
+    #[serde(rename = "f32")]
+    F32,
+    #[serde(rename = "bf16")]
+    BF16,
+    #[serde(rename = "f8_e4m3")]
+    F8E4M3,
+    #[serde(rename = "q4_1")]
+    Q4_1,
+    #[serde(rename = "iq4_nl")]
+    Iq4Nl,
+    #[serde(rename = "q5_0")]
+    Q5_0,
+    #[serde(rename = "q5_1")]
+    Q5_1,
 }
 
 impl CacheType {
@@ -513,7 +534,21 @@ impl CacheType {
             CacheType::Q8_0 => "q8_0",
             CacheType::Q4_0 => "q4_0",
             CacheType::Nvfp4 => "nvfp4",
+            CacheType::F32 => "f32",
+            CacheType::BF16 => "bf16",
+            CacheType::F8E4M3 => "f8_e4m3",
+            CacheType::Q4_1 => "q4_1",
+            CacheType::Iq4Nl => "iq4_nl",
+            CacheType::Q5_0 => "q5_0",
+            CacheType::Q5_1 => "q5_1",
         }
+    }
+
+    /// Whether llama.cpp b12971's `ggml_is_quantized` is true for this cache type: the types whose V cache requires Flash
+    /// Attention (`src/llama-context.cpp`, "quantized V cache requires flash_attn to be enabled"). `f32`, `f16`, `bf16` and
+    /// `f8_e4m3` are floats there, not quantized formats; `nvfp4` is PolyStrata's own and never reaches llama.cpp.
+    pub fn is_quantized(self) -> bool {
+        matches!(self, CacheType::Q8_0 | CacheType::Q4_0 | CacheType::Q4_1 | CacheType::Iq4Nl | CacheType::Q5_0 | CacheType::Q5_1)
     }
 
     /// Bytes per cached element (the same figures the hub estimator uses). `nvfp4` is 0.5625: half a byte per element for the
@@ -525,29 +560,72 @@ impl CacheType {
             CacheType::Q8_0 => 34.0 / 32.0,
             CacheType::Q4_0 => 18.0 / 32.0,
             CacheType::Nvfp4 => 9.0 / 16.0,
+            // b12971's own block sizes (`ggml/src/ggml-common.h`; `ggml_type_size` is `sizeof(block)` per
+            // `ggml_blck_size`): q4_1 2+2+16=20/32, iq4_nl 2+16=18/32, q5_0 2+4+16=22/32, q5_1 2+2+4+16=24/32.
+            // The audit's matrix said q5_0=20/32; the pinned source says 22/32, and the source wins.
+            CacheType::F32 => 4.0,
+            CacheType::BF16 => 2.0,
+            CacheType::F8E4M3 => 1.0,
+            CacheType::Q4_1 => 20.0 / 32.0,
+            CacheType::Iq4Nl => 18.0 / 32.0,
+            CacheType::Q5_0 => 22.0 / 32.0,
+            CacheType::Q5_1 => 24.0 / 32.0,
         }
     }
 
-    /// The word the Strata engines' `--kv` takes for it.
+    /// The word the Strata engine's `--kv` takes for it (`q8_0` is the Strata family's `int8`).
     pub fn strata_word(self) -> &'static str {
         match self {
             CacheType::F16 => "fp16",
             CacheType::Q8_0 => "int8",
             CacheType::Q4_0 => "q4_0",
             CacheType::Nvfp4 => "nvfp4",
+            // The other words are llama.cpp's and are refused for the Strata family before this is read; this is here so a
+            // stored value always has a word, never a panic. Nothing writes it to a Strata launch line.
+            CacheType::F32 | CacheType::BF16 | CacheType::F8E4M3 | CacheType::Q4_1 | CacheType::Iq4Nl | CacheType::Q5_0 | CacheType::Q5_1 => self.as_str(),
         }
+    }
+
+    /// The word `strata-poly.exe` takes for it. Its engine keeps `q8_0` (the ggml Q8_0 blocks) apart from `int8`/`int8k`,
+    /// which are Gemma 4's: it refuses `--kv int8` for a Qwen4 model (`engine/src/poly/engine.cpp`, the load check
+    /// "`--kv int8 and --kv int8k are Gemma 4's`"). So a `q8_0` request is written as `q8_0`, never as Strata's word.
+    pub fn poly_word(self) -> &'static str {
+        match self {
+            CacheType::Q8_0 => "q8_0",
+            other => other.strata_word(),
+        }
+    }
+
+    /// The engine's own word for this precision: PolyStrata has its own spelling, every other engine takes
+    /// [`Self::strata_word`].
+    pub fn engine_word(self, engine: EngineId) -> &'static str {
+        if engine == EngineId::Polystrata { self.poly_word() } else { self.strata_word() }
     }
 
     /// Whether this engine has this format at all. `nvfp4` is PolyStrata's: its engine decides for itself whether the model and
     /// the card can take it (Qwen4 on an NVIDIA CUDA SM80+ GPU) and says so clearly at load. The other engines' argument lines
     /// have no such format, so a saved profile that asks for it is refused in the plan, with a sentence that names the format
     /// rather than a launch that fails later.
+    ///
+    /// Basalt is **not** decided here: its config's `models[0].kv` takes the engine's own words, and what a launch may
+    /// write is judged from the actual build, the actual pack and the actual launch by [`crate::kvsupport`], which never
+    /// refuses a precision for lack of evidence. `nvfp4` is offered for Basalt (issue #279).
     pub fn check_for(self, engine: EngineId) -> std::result::Result<(), String> {
         match (self, engine) {
-            (CacheType::Nvfp4, EngineId::Polystrata) => Ok(()),
+            (CacheType::Nvfp4, EngineId::Polystrata) | (CacheType::Nvfp4, EngineId::Basalt) => Ok(()),
             (CacheType::Nvfp4, _) => Err(format!(
                 "{} has no nvfp4 conversation memory: `nvfp4` is PolyStrata's own cache format (its `--kv nvfp4`, Qwen4 on an NVIDIA CUDA SM80+ GPU, which the engine checks itself). Choose f16, q8_0 or q4_0 for {}.",
                 engine.label(),
+                engine.label()
+            )),
+            // The seven words b12971's llama.cpp accepts beside f16/q8_0/q4_0 belong to llama.cpp. A stored value is
+            // refused for every other engine here, before anything writes a second engine's word, and the message names
+            // the values that engine really has instead of inventing one.
+            (CacheType::F32 | CacheType::BF16 | CacheType::F8E4M3 | CacheType::Q4_1 | CacheType::Iq4Nl | CacheType::Q5_0 | CacheType::Q5_1, EngineId::LlamaCpp) => Ok(()),
+            (CacheType::F32 | CacheType::BF16 | CacheType::F8E4M3 | CacheType::Q4_1 | CacheType::Iq4Nl | CacheType::Q5_0 | CacheType::Q5_1, _) => Err(format!(
+                "{} has no {} conversation memory: this word is one llama.cpp b12971 takes for `--cache-type-k/-v`. Choose f16, q8_0 or q4_0 for {} (PolyStrata also takes nvfp4; Basalt takes its own config word).",
+                engine.label(),
+                self.as_str(),
                 engine.label()
             )),
             _ => Ok(()),
@@ -563,17 +641,26 @@ impl FromStr for CacheType {
             "q8_0" | "int8" => Ok(CacheType::Q8_0),
             "q4_0" => Ok(CacheType::Q4_0),
             "nvfp4" | "fp4" => Ok(CacheType::Nvfp4),
-            other => Err(format!("unknown cache type {other:?}; use f16, q8_0, q4_0 or nvfp4 (PolyStrata only)")),
+            // b12971's other seven words (`common/arg.cpp:281-292`), spelled exactly as the engine prints them.
+            "f32" => Ok(CacheType::F32),
+            "bf16" => Ok(CacheType::BF16),
+            "f8_e4m3" => Ok(CacheType::F8E4M3),
+            "q4_1" => Ok(CacheType::Q4_1),
+            "iq4_nl" => Ok(CacheType::Iq4Nl),
+            "q5_0" => Ok(CacheType::Q5_0),
+            "q5_1" => Ok(CacheType::Q5_1),
+            other => Err(format!("unknown cache type {other:?}; use f16, q8_0, q4_0 or nvfp4 (PolyStrata/Basalt only), or a llama.cpp b12971 type f32, bf16, f8_e4m3, q4_1, iq4_nl, q5_0, q5_1")),
         }
     }
 }
 
 /// The conversation cache (`--conversation-cache-mib` of the Strata engines): a number of MiB, or the engine's own `auto`.
 ///
-/// PolyStrata sizes the cache itself when the flag is absent: 40 % of the RAM that is still free once the model is loaded, above
-/// `--conversation-cache-min-free-mib`, at most 8192 MiB in steps of 256, and off when less than 1024 MiB would be left. `auto`
-/// asks for exactly that explicitly. `0` turns the cache off; a saved `0` (the Strata default, as the verified run passed it) still
-/// does.
+/// A launch that sets none writes no flag, and the engine then keeps **its own default**. On the PolyStrata builds whose source was
+/// read for issue #288 (0.1.66-cuda13, and the `v0.2.20-poly.10/.11/.12` tags) that default is the cache **off**: the engine sizes
+/// it only when the flag says `auto`. `auto` asks for exactly that sizing explicitly: 40 % of the RAM that is still free once the
+/// model is loaded, above `--conversation-cache-min-free-mib`, at most 8192 MiB in steps of 256, and off when less than 1024 MiB
+/// would be left. `0` turns the cache off; a saved `0` (the Strata default, as the verified run passed it) still does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConversationCache {
     /// The engine sizes it (`--conversation-cache-mib auto`).
@@ -715,8 +802,9 @@ impl FromStr for Drafting {
 /// Which fields an engine takes is [`Tuning::supported`]; a field the engine has no option for is ignored with a plan warning.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tuning {
-    /// Precision of the conversation memory (llama.cpp `--cache-type-k/v`, Strata and PolyStrata `--kv`). PolyStrata's own `nvfp4`
-    /// is offered for PolyStrata only: [`CacheType::check_for`] refuses it for the other engines in the plan.
+    /// Precision of the conversation memory (llama.cpp `--cache-type-k/v`, Strata, PolyStrata and Basalt `--kv`).
+    /// PolyStrata's own `nvfp4` is offered for PolyStrata; Basalt offers `nvfp4` too (issue #279), judged by
+    /// [`crate::kvsupport`] from the build, the pack and the launch rather than from a version or a model name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_type: Option<CacheType>,
     /// Flash Attention on or off (llama.cpp `-fa`). Unset leaves it to llama.cpp (auto).
@@ -744,16 +832,38 @@ pub struct Tuning {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill: Option<u32>,
     /// MiB of RAM for the conversation cache (`--conversation-cache-mib`, Strata GGUF route and PolyStrata): a number, or `auto`
-    /// for the engine to size it from the free RAM itself. Unset leaves the flag out for PolyStrata, which then sizes the cache
-    /// itself (its own default); Strata keeps the verified `0` instead (its control server has no `auto` proven for it).
+    /// for the engine to size it from the free RAM itself. Unset leaves the flag out for PolyStrata, which then keeps the engine's
+    /// own default — the cache off on the builds read for issue #288, so a start that wants it sized says `auto`; Strata keeps the
+    /// verified `0` instead (its control server has no `auto` proven for it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_cache_mib: Option<ConversationCache>,
+    /// Keep the Strata GGUF route's expert weights in the model files (`--mmap-experts`) instead of loading them into RAM: the
+    /// engine reads them through the OS file cache as its expert cache and its requests need them. Unset is Plinth's default,
+    /// the switch every earlier start passed (mapped); an explicit `false` leaves the flag out, and the engine then loads every
+    /// expert into RAM, which takes much more memory (Strata's own control describes both cases in
+    /// `serve/server_parts/engines.py::experts_loading_words`). The native pack route and the other engines have no such flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmap_experts: Option<bool>,
     /// Keep the vision projector in system memory (llama.cpp `--no-mmproj-offload`), on its own: the model's own layers may still
     /// go to the card (`-ngl`), so this is a different choice from [`LaunchOptions::force_cpu`]. Unset leaves it to Plinth's own
     /// rule: a launch that has to stay on the processor keeps the projector there too, and every other launch lets the projector
     /// go to the card with the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projector_on_cpu: Option<bool>,
+    /// The Strata GGUF route's external picture reader (`strata-vision.exe`) on the card: the run config's `"vision".gpu`, which the
+    /// control server turns into the reader's own `--gpu` (`serve/server.py::Vision.reader_args`). Unset is Plinth's default, the
+    /// CPU reader every earlier start wrote (no video memory; the reader's own RAM is the projector's file). `false` says the same
+    /// on purpose; no card number is written, because the section has none (a GPU reader that cannot start falls back to the CPU by
+    /// itself). The native pack route reads pictures inside the engine and has no reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_gpu: Option<bool>,
+    /// The most image tokens one picture may become for that reader (the run config's `"vision".max_tokens`; the reader's own
+    /// `--max-tokens`). This is per picture: it is not the conversation's context and Plinth never turns it into a video memory figure.
+    /// Unset is Plinth's 300, the value every earlier start wrote; `0` is the engine's own "no limit", passed as itself. Empty and a
+    /// number are both Plinth's, and nothing above it is invented here (a larger limit needs more of the reader's own memory per
+    /// picture).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_max_tokens: Option<u32>,
     /// Speculative decoding (PolyStrata's `"drafting"`, issue #135; llama.cpp's own MTP draft layer, issue #163). Unset is
     /// Plinth's default, [`Drafting::Auto`]: PolyStrata keeps its own behaviour (the model's own MTP layer where the file has
     /// one), and llama.cpp pairs the MTP draft file beside the model when the family carries one. Only an explicit
@@ -767,6 +877,13 @@ pub struct Tuning {
     /// the plan rather than being ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub devices: Option<crate::hardware::Devices>,
+    /// An explicit, on-demand extension of the context with YaRN (issue #279): the length the person asked for. Unset is the
+    /// model's own context, with no scaling of any kind — Plinth never adds one on its own. A value is written as llama.cpp's
+    /// `--rope-scaling yarn`, `--yarn-orig-ctx <the length the model states>` and `--rope-freq-scale <stated / target>`, and
+    /// the launch runs at that length. It is never stacked on a file that already scales positions, and a model that states no
+    /// length of its own is not given a guessed factor: pass the flags yourself in the extra arguments then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yarn_target: Option<u32>,
 }
 
 impl Tuning {
@@ -793,8 +910,12 @@ impl Tuning {
         keep(&mut self.pool_workers, other.pool_workers);
         keep(&mut self.prefill, other.prefill);
         keep(&mut self.conversation_cache_mib, other.conversation_cache_mib);
+        keep(&mut self.mmap_experts, other.mmap_experts);
         keep(&mut self.projector_on_cpu, other.projector_on_cpu);
+        keep(&mut self.vision_gpu, other.vision_gpu);
+        keep(&mut self.vision_max_tokens, other.vision_max_tokens);
         keep(&mut self.drafting, other.drafting);
+        keep(&mut self.yarn_target, other.yarn_target);
         if other.devices.is_some() {
             self.devices = other.devices.clone();
         }
@@ -833,8 +954,17 @@ impl Tuning {
         if self.conversation_cache_mib.is_some() {
             v.push("conversation_cache_mib");
         }
+        if self.mmap_experts.is_some() {
+            v.push("mmap_experts");
+        }
         if self.projector_on_cpu.is_some() {
             v.push("projector_on_cpu");
+        }
+        if self.vision_gpu.is_some() {
+            v.push("vision_gpu");
+        }
+        if self.vision_max_tokens.is_some() {
+            v.push("vision_max_tokens");
         }
         if self.drafting.is_some() {
             v.push("drafting");
@@ -842,20 +972,28 @@ impl Tuning {
         if self.devices.is_some() {
             v.push("devices");
         }
+        if self.yarn_target.is_some() {
+            v.push("yarn_target");
+        }
         v
     }
 
     /// The fields an engine has an option for. `strata_native` is the Strata route of a `.strata` pack, whose engine program
     /// (`strata-q4-lite`) takes `--kv` and `--vram-reserve` and ignores the rest of what the GGUF route takes: its own serve
     /// path lists `--threads`, `--conversation-cache-mib` and `--ple-io` as ignored (`strata_control/qwen4_family.py`). Basalt
-    /// picks all of these itself; only the graphics cards are a choice there (its config's one card key).
+    /// picks all of these itself; the graphics cards and the conversation cache precision (the `kv` key of the config Plinth
+    /// generates, issue #279) are choices there.
     pub fn supported(engine: EngineId, strata_native: bool) -> &'static [&'static str] {
         match (engine, strata_native) {
-            (EngineId::LlamaCpp, _) => &["cache_type", "flash_attn", "batch", "threads", "parallel", "projector_on_cpu", "drafting", "devices"],
+            (EngineId::LlamaCpp, _) => &["cache_type", "flash_attn", "batch", "threads", "parallel", "projector_on_cpu", "drafting", "devices", "yarn_target"],
             (EngineId::Strata, true) => &["cache_type", "vram_reserve_mib", "devices"],
-            (EngineId::Strata, false) => &["cache_type", "vram_reserve_mib", "ram_keep_gib", "pool_workers", "prefill", "conversation_cache_mib", "devices"],
+            (EngineId::Strata, false) => &["cache_type", "vram_reserve_mib", "ram_keep_gib", "pool_workers", "prefill", "conversation_cache_mib", "devices", "mmap_experts", "vision_gpu", "vision_max_tokens"],
             (EngineId::Polystrata, _) => &["cache_type", "threads", "vram_reserve_mib", "conversation_cache_mib", "drafting", "devices"],
-            (EngineId::Basalt, _) => &["devices"],
+            // Basalt's generated config has a `kv` key of its own, so the precision is a choice there too (issue #279);
+            // what it may write is judged by `crate::kvsupport` from the build, the pack and the launch. The request-slot
+            // count (`max-running`, `parallel` on v0.6.2) is the one instance's concurrency, so it is the same control the
+            // other engines take; Plinth writes it only when the person set it.
+            (EngineId::Basalt, _) => &["cache_type", "devices", "parallel"],
         }
     }
 
@@ -873,7 +1011,7 @@ impl Tuning {
 
     /// The rules a saved profile's tuning must meet; the message names the field.
     pub fn validate(&self) -> std::result::Result<(), String> {
-        let ranges: [(&str, Option<u32>, u32, u32); 7] = [
+        let ranges: [(&str, Option<u32>, u32, u32); 8] = [
             ("batch", self.batch, 1, 65_536),
             ("threads", self.threads, 1, 1024),
             ("parallel", self.parallel, 1, 64),
@@ -881,6 +1019,8 @@ impl Tuning {
             ("vram_reserve_mib", self.vram_reserve_mib, 0, 1_048_576),
             ("pool_workers", self.pool_workers, 0, 1024),
             ("prefill", self.prefill, 1, 1_048_576),
+            // the launch file's own rule for a context (launchfile.rs), so an extension is bounded by the same numbers
+            ("yarn_target", self.yarn_target, 256, 4_194_304),
         ];
         for (name, value, lo, hi) in ranges {
             if let Some(n) = value {
@@ -1306,13 +1446,63 @@ pub mod extra_args {
         Ok(())
     }
 
-    /// The flags Plinth itself passes for llama.cpp (the generated line in `llama_cpp::build_args` and the launch spec):
-    /// an extra argument may not re-decide any of them. Short and long spellings of the same switch are both listed.
+    /// The llama.cpp options whose *decision* is a boundary of Plinth's and not an inference preference: the model file
+    /// (path, source and identity), the loopback address, the alias clients see, the embedding mode, the PLE tensor override
+    /// Plinth itself uses, the projector and draft-model files (paths), the engine's own chat UI, its `/slots` and `/metrics`
+    /// endpoints, auth/TLS/CORS/path, the multi-model router, media/slot files, and the agent/tool/tunnel surfaces. Every
+    /// spelling and both sides of a boolean pair are here, so a second spelling is the same answer, not a loophole. The inference and
+    /// performance flags (`-c`, `-np`, `-b/-ub`, `-t`, `-fa`, `-ctk/-ctv`, `-ngl`, `-cmoe/-ncmoe`, `-ngld`, `--spec-type`,
+    /// `-dev`, `--mmproj-offload`) are deliberately **not** here: their own explicit value wins, and Plinth writes no second
+    /// copy (see `LLAMA_OVERRIDE_GROUPS` and `llama_cpp::extra`). This list is a boundary, not a denylist expanded until a
+    /// test stops failing.
     const LLAMA_OWNED: &[&str] = &[
-        "-m", "--model", "-c", "--ctx-size", "--host", "--port", "--alias", "-np", "--parallel", "-b", "--batch-size", "-ub",
-        "--ubatch-size", "-fa", "--flash-attn", "--cache-type-k", "--cache-type-v", "-ngl", "--n-gpu-layers", "--cpu-moe",
-        "--n-cpu-moe", "-ot", "--override-tensor", "--embedding", "-embd", "--mmproj", "--no-mmproj-offload", "-md",
-        "--model-draft", "-ngld", "--n-gpu-layers-draft", "--spec-type", "--no-webui", "--device",
+        "-m", "--model",
+        "--host", "--port",
+        "-a", "--alias",
+        "--embedding", "--embeddings",
+        "-ot", "--override-tensor",
+        "-mm", "--mmproj", "--mmproj-auto", "--no-mmproj", "--no-mmproj-auto",
+        "-md", "--model-draft", "--spec-draft-model",
+        "--webui", "--ui", "--no-webui", "--no-ui",
+        // The engine's own HTTP/observability surface: `/slots` carries prompts and `/metrics` is the engine's own endpoint.
+        // Plinth does not open either, and an extra argument may not open one behind the gateway's back.
+        "--slots", "--no-slots", "--metrics", "--props", "--slot-save-path",
+        // Auth, TLS, CORS, the server path/prefix and the port-reuse switch: the gateway owns these boundaries.
+        "--api-key", "--api-key-file", "--ssl-key-file", "--ssl-cert-file",
+        "--cors-origins", "--cors-methods", "--cors-headers", "--cors-credentials",
+        "--path", "--api-prefix", "--reuse-port",
+        // Model source and credentials: Plinth resolves, downloads and vouches for the file itself; a token never enters argv.
+        "-mu", "--model-url", "-hf", "-hfr", "--hf-repo", "-hff", "--hf-file", "-hft", "--hf-token",
+        // The engine's multi-model router and its media/slot files: Plinth is one model per instance and owns the prompt files.
+        "--models-dir", "--models-preset", "--models-max", "--models-memory-margin", "--models-autoload",
+        "--media-path", "--media-allow-private-urls",
+        // Agent/tool/tunnel surfaces: these make the engine port executable or reachable beyond the loopback gateway.
+        "-ag", "--agent", "--tools", "--tools-runtime", "--allow-unauthenticated-tools",
+        "--ui-mcp-proxy", "--webui-mcp-proxy", "--ui-mcp-proxy-allow-private-urls", "--connect", "--connect-code",
+        // Model metadata identity: changing it would change what the file says it is.
+        "--override-kv",
+    ];
+
+    /// The llama.cpp flags Plinth writes that are the person's to override: an explicit extra argument is the value that
+    /// runs, and `llama_cpp::extra` drops Plinth's own copy of the same canonical option (aliases and both sides of a
+    /// boolean pair are one group) before it appends the person's list. This is the opposite of a denylist: the groups
+    /// name the aliases once, so no spelling can silently re-decide an inference setting behind the preview or the estimate.
+    pub const LLAMA_OVERRIDE_GROUPS: &[(&str, &[&str])] = &[
+        ("context", &["-c", "--ctx-size"]),
+        ("parallel", &["-np", "--parallel"]),
+        ("batch", &["-b", "--batch-size"]),
+        ("ubatch", &["-ub", "--ubatch-size"]),
+        ("threads", &["-t", "--threads"]),
+        ("flash", &["-fa", "--flash-attn"]),
+        ("cache_k", &["-ctk", "--cache-type-k"]),
+        ("cache_v", &["-ctv", "--cache-type-v"]),
+        ("gpu_layers", &["-ngl", "--gpu-layers", "--n-gpu-layers"]),
+        ("cpu_moe", &["-cmoe", "--cpu-moe"]),
+        ("n_cpu_moe", &["-ncmoe", "--n-cpu-moe"]),
+        ("draft_ngl", &["--spec-draft-ngl", "-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft"]),
+        ("spec_type", &["--spec-type"]),
+        ("device", &["-dev", "--device"]),
+        ("mmproj_offload", &["--mmproj-offload", "--no-mmproj-offload"]),
     ];
     /// The flags the Strata engine program itself takes (its native and GGUF routes in `strata::native_args`/`gguf_args`):
     /// the model/pack paths, the context, the device, `--kv` and the reserves Plinth sizes and passes. `--vision` is
@@ -1444,24 +1634,76 @@ mod tests {
     }
 
     #[test]
-    fn extra_arguments_cannot_redecide_what_plinth_already_passes() {
+    fn extra_arguments_keep_the_boundaries_and_let_inference_values_through() {
+        // Path, identity, network, mode, PLE and the engine UI are Plinth's: every spelling is the same answer, and both sides
+        // of the webui/UI pair are refused together.
         let bad: &[&[&str]] = &[
-            &["-m", "other.gguf"], &["--model=other.gguf"], &["-c", "8192"], &["--port", "9999"], &["--host", "0.0.0.0"],
-            &["--alias=x"], &["--cache-type-k", "q8_0"], &["-ngl", "0"], &["--mmproj", "x.gguf"],
+            &["-m", "other.gguf"], &["--model=other.gguf"], &["--port", "9999"], &["--host", "0.0.0.0"],
+            &["--alias=x"], &["-a", "other"], &["--mmproj", "x.gguf"], &["-mm", "x.gguf"], &["--no-mmproj"],
+            &["--webui"], &["--ui"], &["--no-webui"], &["--no-ui"], &["-md", "d.gguf"], &["--spec-draft-model=d.gguf"],
+            &["-ot", "per_layer_token_embd=CPU"], &["--embedding"], &["--embeddings"],
+            &["--slots"], &["--metrics"], &["--slot-save-path", "x"], &["--api-key", "secret"], &["--hf-token", "x"],
+            &["--override-kv", "general.architecture=str:x"], &["--agent"], &["--tools", "x"], &["--connect"],
+            &["--models-dir", "x"], &["--media-path", "x"], &["--model-url", "http://x"], &["-hf", "o/r"],
         ];
         for b in bad {
             let args: Vec<String> = b.iter().map(|s| s.to_string()).collect();
             assert!(check_extra_args_for(EngineId::LlamaCpp, false, &args).is_err(), "{b:?} must be refused for llama.cpp");
         }
-        // an engine flag Plinth does not pass is accepted as it is
-        assert!(check_extra_args_for(EngineId::LlamaCpp, false, &["--temp".into(), "0.7".into(), "-n".into(), "512".into()]).is_ok());
-        // the longest Plinth-owned spellings are covered too, in `--flag=value` form
-        assert!(check_extra_args_for(EngineId::LlamaCpp, false, &["--ctx-size=8192".into()]).is_err());
+        // Inference and performance values are the person's: they are passed and `llama_cpp::extra` replaces Plinth's copy.
+        for ok in [
+            &["-c", "8192"][..], &["--ctx-size=8192"][..], &["-ctk", "q8_0"][..], &["--cache-type-k", "q8_0"][..],
+            &["-ngl", "0"][..], &["-np", "2"][..], &["-fa", "off"][..], &["-dev", "CUDA1"][..],
+            &["--mmproj-offload"][..], &["--no-mmproj-offload"][..], &["-t", "8"][..], &["--spec-type", "draft-simple"][..],
+            &["--temp", "0.7", "-n", "512"][..],
+        ] {
+            let args: Vec<String> = ok.iter().map(|s| s.to_string()).collect();
+            assert!(check_extra_args_for(EngineId::LlamaCpp, false, &args).is_ok(), "{ok:?} must be accepted for llama.cpp");
+        }
+        // A neighbouring option is not the owned option: `owns` matches a complete spelling (or `=value`), never a prefix.
+        for ok in [
+            &["-ctkd", "q8_0"][..], &["-ctvd", "q8_0"][..], &["-cmoed"][..], &["-devd", "CUDA1"][..], &["-mmu", "url"][..],
+            &["-ctxcp", "2"][..], &["--ui-config", "{}"][..], &["--ui-agent"][..], &["--spec-draft-p-min", "0.1"][..],
+            &["--embd-normalize", "2"][..], &["--modelx"][..],
+        ] {
+            let args: Vec<String> = ok.iter().map(|s| s.to_string()).collect();
+            assert!(check_extra_args_for(EngineId::LlamaCpp, false, &args).is_ok(), "{ok:?} is not the owned option");
+        }
+        // other engines keep their own boundaries
         assert!(check_extra_args_for(EngineId::Strata, false, &["--max-context".into(), "8192".into()]).is_err());
         assert!(check_extra_args_for(EngineId::Strata, true, &["--vision".into(), "p.strata".into()]).is_err());
         assert!(check_extra_args_for(EngineId::Polystrata, false, &["--model".into(), "x.gguf".into()]).is_err());
         // a flag of another engine's is not this engine's business
         assert!(check_extra_args_for(EngineId::LlamaCpp, false, &["--max-context".into(), "8192".into()]).is_ok());
+    }
+
+    #[test]
+    fn llama_kv_types_are_the_ten_b12971_lists_and_no_other_engine_is_given_them() {
+        let words = ["f32", "f16", "bf16", "f8_e4m3", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"];
+        for word in words {
+            let c: CacheType = word.parse().unwrap();
+            assert_eq!(c.as_str(), word);
+            assert!(c.check_for(EngineId::LlamaCpp).is_ok(), "{word}");
+        }
+        // the seven new words are llama.cpp's only; the four older words stay the common ones
+        for word in ["f32", "bf16", "f8_e4m3", "q4_1", "iq4_nl", "q5_0", "q5_1"] {
+            let c: CacheType = word.parse().unwrap();
+            for e in [EngineId::Strata, EngineId::Polystrata, EngineId::Basalt] {
+                assert!(c.check_for(e).is_err(), "{word} must be refused for {e:?}");
+            }
+        }
+        assert!(CacheType::Nvfp4.check_for(EngineId::LlamaCpp).is_err());
+        assert!(CacheType::Nvfp4.check_for(EngineId::Polystrata).is_ok());
+        // b12971's block sizes (the audit's q5_0 figure was 20/32; the pinned source says 22/32)
+        let bytes = |w: &str| w.parse::<CacheType>().unwrap().bytes_per_element();
+        assert_eq!(bytes("f32"), 4.0);
+        assert_eq!(bytes("bf16"), 2.0);
+        assert_eq!(bytes("f8_e4m3"), 1.0);
+        assert_eq!(bytes("q4_1"), 20.0 / 32.0);
+        assert_eq!(bytes("iq4_nl"), 18.0 / 32.0);
+        assert_eq!(bytes("q5_0"), 22.0 / 32.0);
+        assert_eq!(bytes("q5_1"), 24.0 / 32.0);
+        assert!(CacheType::Q5_0.is_quantized() && !CacheType::F8E4M3.is_quantized() && !CacheType::BF16.is_quantized());
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Prepare = check, download or reuse, convert, launch. The plan comes from a live probe (exact file names, sizes and
 //! SHA-256), the download from plinth-runtime, the engine from plinth-engines. Progress goes out as `task://progress`.
 
+mod space;
+
 use super::{
     engine,
     errors::{self, err, m, mp, UiErr, OPEN_LOGS},
@@ -79,6 +81,7 @@ pub struct PlanReq {
     pub engine: Option<String>,
     pub library_root: Option<String>,
     pub revision: Option<String>,
+    pub smart_source_commit: Option<String>,
     /// `huggingface` / `modelscope` from the screen, when the chosen card names its registry. A
     /// `modelscope:` or `modelrepo:` address in `repo` does the same without this field.
     pub source: Option<String>,
@@ -91,6 +94,7 @@ struct PlanSources {
     explicit: bool,
     /// The plan may not fall back to the other registry (an address or a ModelScope card named one).
     locked: bool,
+    automatic_commit: Option<String>,
     origins: HashMap<String, hubplan::FileOrigin>,
     notes: Vec<Value>,
 }
@@ -117,11 +121,14 @@ async fn plan_sources(app: &Arc<App>, rep: &plinth_hub::ProbeReport, explicit: O
     if !order.iter().any(|(k, _)| *k == authority) {
         order.insert(0, (authority, rep.endpoint.clone()));
     }
+    // A smart plan checks the peer only after local reuse, under the same deadline as its samples.
+    // The authority's commit does not name a revision on the other registry.
+    let defer_peer = settings.smart_source && settings.source_order.kinds().len() == 2;
     let mut listings: Vec<hubplan::SourceListing> = Vec::new();
     let mut unavailable: Vec<(RepoSource, String)> = Vec::new();
     let mut seen: Vec<RepoSource> = vec![authority];
     for (kind, _base) in order.clone() {
-        if seen.contains(&kind) {
+        if defer_peer || address_named || seen.contains(&kind) {
             continue;
         }
         seen.push(kind);
@@ -174,7 +181,10 @@ async fn plan_sources(app: &Arc<App>, rep: &plinth_hub::ProbeReport, explicit: O
         authority,
         endpoint: rep.endpoint.clone(),
         explicit: explicit == Some(authority),
-        locked: address_named || explicit == Some(RepoSource::ModelScope),
+        locked: address_named || explicit == Some(RepoSource::ModelScope) || (settings.smart_source && explicit.is_some()),
+        automatic_commit: (settings.smart_source && explicit.is_none() && !address_named && rep.info.gated.is_none()
+            && rep.info.private != Some(true) && plinth_hub::probe::is_commit(&rep.revision))
+            .then(|| rep.revision.clone()),
         origins: chosen.into_iter().map(|o| (o.path.clone(), o)).collect(),
         notes: notes.into_values().map(|(_, v)| v).collect(),
     }
@@ -234,17 +244,35 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         // and is not held up by full header reads of every shard (issue #76). A pinned selection keeps
         // the full read, whose requested variant is judged exactly.
         let explicit_source = req.source.as_deref().and_then(RepoSource::parse);
-        let (rep, _) = if req.revision.is_some() {
+        let (rep, _) = if let Some(pin) = &req.smart_source_commit {
+            if !plinth_hub::probe::is_commit(pin) || req.revision.is_some() || explicit_source == Some(RepoSource::ModelScope) {
+                return Err(err(Code::PlanNoComplete, &[]));
+            }
+            let result = hubmap::probe_cached_source(app, &req.repo, pin, Some(RepoSource::HuggingFace)).await?;
+            if result.0.revision != *pin || result.0.source != RepoSource::HuggingFace {
+                return Err(err(Code::PlanNoComplete, &[]));
+            }
+            result
+        } else if req.revision.is_some() {
             hubmap::probe_cached_source(app, &req.repo, req.revision.as_deref().unwrap_or("main"), explicit_source).await?
         } else {
             hubmap::probe_quick_source(app, &req.repo, "main", explicit_source).await?
         };
+        let requested_revision = req.revision.is_some();
         // A ModelScope report names the commit it listed; pinning to it is what keeps the plan and
         // the download on the same revision even if the branch moves meanwhile.
         if rep.source == RepoSource::ModelScope && req.revision.is_none() {
             req.revision = Some(rep.revision.clone());
         }
-        let source_info = plan_sources(app, &rep, explicit_source, address_named).await;
+        let mut source_info = plan_sources(app, &rep, explicit_source, address_named || requested_revision).await;
+        if let Some(pin) = &req.smart_source_commit {
+            source_info.automatic_commit = Some(pin.clone());
+        }
+        let network = app.settings();
+        if network.smart_source && network.source_order.kinds().len() == 2 &&
+            (source_info.automatic_commit.is_none() || network.hf_token.is_some() || network.modelscope_token.is_some()) {
+            source_info.locked = true;
+        }
         let card = hubmap::card_from_probe(app, &root, &rep, &super::hw::hub_hardware(&hw), &facts)?;
         let file = req.file.as_deref().filter(|f| !f.is_empty()).unwrap_or_else(|| card["files"][card["recommended"].as_u64().unwrap_or(0) as usize]["name"].as_str().unwrap_or(""));
         if let Some(id) = native_hub::engine(file) {
@@ -254,6 +282,8 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             native_hub::support(app, &root, &facts, file, id).map_err(|c| errors::coded_string(&c))?;
             return plan_native_hub(app, &root, &hw, &facts, &rep, file, pack).await;
         }
+        // Preserve the ordinary library key for automatic HF selections. Pin the
+        // network reads separately so a moving branch cannot change a shard mid-run.
         let pinned = req.revision.is_some();
         let (v, revision) = if rep.source == RepoSource::ModelScope {
             if plinth_hub::probe::is_commit(&rep.revision) {
@@ -270,8 +300,12 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         let verdict = card["files"].as_array().and_then(|a| a.iter().find(|f| f["variant_id"] == v.id.as_str())).map(|f| f["verdict"].clone()).unwrap_or(Value::Null);
         let files = v.files.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect::<Vec<_>>();
         // Keep local reuse for ordinary selections. A pinned download uses the content store instead.
-        if let Some(local) = (!pinned).then(|| super::library::matching_import(&root, &files)).flatten() {
-            let mut j = Box::pin(plan(app, h, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone(), revision: None, source: None })).await?;
+        let imported = if pinned || req.smart_source_commit.is_some() { None } else {
+            let (root, files) = (root.clone(), files.clone());
+            tokio::task::spawn_blocking(move || super::library::matching_import(&root, &files)).await.map_err(|e| e.to_string())?
+        };
+        if let Some(local) = imported {
+            let mut j = Box::pin(plan(app, h, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone(), revision: None, smart_source_commit: None, source: None })).await?;
             j["preferred_local"] = json!(local);
             j["hub_repo"] = json!(req.repo);
             return Ok(j);
@@ -307,26 +341,11 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         let (a, r, f) = (app.clone(), root.clone(), facts.clone());
         tokio::task::spawn_blocking(move || engine::build_info(&a, &r, &f)).await.map_err(|e| e.to_string())?
     };
-    let (owner, rname) = req.repo.split_once('/').unwrap_or(("_", &req.repo));
-    let model_dir = root.join("models").join(owner).join(rname).join(&revision);
-    // Reuse: the file is already linked in place, or the store already holds the same content.
-    let cas = if root.join("store").is_dir() { Library::open(&root).ok().and_then(|l| l.open_cas().ok()) } else { None };
+    let engine_dl = if bi.installed || bi.found_existing.is_some() { 0 } else { bi.size_mb.saturating_mul(1_000_000) };
+    let space = space::plan(&root, &req.repo, &revision, &files, None, engine_dl);
+    let (dl_bytes, reuse_bytes) = (space.fetch, space.reuse);
     let mut downloads = vec![];
-    let (mut dl_bytes, mut reuse_bytes) = (0u64, 0u64);
-    for (path, size, sha) in &files {
-        let local_file = model_dir.join(path);
-        let here = if req.revision.is_some() {
-            sha.as_deref().is_some_and(|s| plinth_runtime::digests::recorded(&root, &local_file).as_deref() == Some(s))
-        } else {
-            std::fs::metadata(local_file).is_ok_and(|m| m.len() == *size)
-        };
-        let stored = sha.as_deref().map(|h| cas.as_ref().map(|c| c.has_blob(h, *size)).unwrap_or(false)).unwrap_or(false);
-        let reuse = req.repo.starts_with("local/") || here || stored;
-        if reuse {
-            reuse_bytes += size;
-        } else {
-            dl_bytes += size;
-        }
+    for ((path, size, _), reuse) in files.iter().zip(&space.hits) {
         let origin = source_info.as_ref().and_then(|s| s.origins.get(path));
         let fallback = origin.and_then(|o| o.fallbacks.first()).map(|f| json!({
             "from": f.from.as_str(), "to": f.to.as_str(), "reason": f.reason
@@ -339,16 +358,9 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             "fallback": fallback,
         }));
     }
-    let engine_dl: u64 = if bi.installed || bi.found_existing.is_some() { 0 } else { bi.size_mb * 1_000_000 };
-    let needed = dl_bytes + engine_dl;
-    let free = free_bytes_for(&hw, &root);
-    let mut problems = vec![];
-    if let Some(free) = free {
-        if free < needed + (1 << 30) {
-            problems.push(Coded::new(Code::PlanDiskLow).with("drive", root.to_string_lossy().chars().next().unwrap_or('D').to_ascii_uppercase().to_string()).with("free", free).with("needed", needed));
-        }
-    }
-    let big = Big { download_bytes: dl_bytes + engine_dl, write_bytes: 0, target: root.clone(), ledger_root: root.clone(), free_bytes: free };
+    let free = space.volumes[0].free;
+    let mut problems: Vec<_> = space.problem().into_iter().collect();
+    let big = Big { download_bytes: dl_bytes.saturating_add(engine_dl), write_bytes: 0, target: root.clone(), ledger_root: root.clone(), free_bytes: free };
     if let Some(r) = big.refused() {
         problems.push(r);
     }
@@ -371,14 +383,20 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         // An explicit address is honoured exactly: the download may not wander to the other
         // registry, whichever one the person named.
         "source_locked": source_info.as_ref().is_some_and(|s| s.locked),
+        "smart_source_commit": source_info.as_ref().and_then(|s| s.automatic_commit.as_deref()),
         "source_notes": source_info.as_ref().map(|s| s.notes.clone()).unwrap_or_default(),
         "library_root": root.to_string_lossy(), "downloads": downloads, "download_gb": gb(dl_bytes), "reuse_gb": gb(reuse_bytes),
-        "disk_needed_gb": gb(needed), "free_gb": free.map(gb).unwrap_or(0.0), "ok": problems.is_empty(), "problems": problems,
+        // #268's per-volume space block, and #289's null: `free_gb` is null when the folder cannot be read,
+        // the UI says "unknown", not zero.
+        "space": space, "disk_needed_gb": gb(space.volumes[0].peak), "free_gb": free.map(gb), "ok": problems.is_empty(), "problems": problems,
         "needs_convert": false, "verdict": verdict, "confirm": big.json(),
         // The multimodal state (issue #73): whether the model understands images and whether its local files
         // hold the projector. A projector this repository ships but the plan does not reuse becomes a fetch
         // offer on the prepare page; a native pack never warns about one.
         "multimodal": multimodal_state_for_plan(&card, &downloads),
+        // What the engine of this run says it can read (issue #282). A plan describes a start that has not happened
+        // yet, so there is no run to ask: the answer is unknown, and unknown is never shown as "on" or as "text only".
+        "run_vision": plan_run_vision(&multimodal_state_for_plan(&card, &downloads)),
         "engine_install": { "needed": !bi.installed, "label": bi.label, "size_mb": bi.size_mb },
         "engine_order": card["engine_order"].clone(), "engine_default": card["engine_default"].clone(),
         "steps": [
@@ -390,6 +408,26 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     });
     app.plans.lock().unwrap().insert(id.clone(), PlanRec { id, repo: req.repo, revision, file_label: first, engine: "llama_cpp".into(), library_root: root, files, json: pj.clone() });
     Ok(pj)
+}
+
+/// The multimodal state an engine plan shows for the model this PC already holds (issue #282): what the model's own
+/// files say — a native pack from its own section table or picture companion, never from its extension — and what a
+/// launch would pair for GGUF weights.
+fn plan_multimodal(root: &Path, repo: &str, file: &str) -> Value {
+    match find_model_path(root, repo, file) {
+        Some(path) => serde_json::to_value(plinth_engines::vision::multimodal_state(&path, None)).unwrap_or(Value::Null),
+        None => Value::Null,
+    }
+}
+
+/// The two facts a plan keeps apart (issue #282): what the launch would ask the engine for, and what the engine of
+/// this run says it can read. A plan is made before any run exists, so the second answer is unknown — never "on",
+/// and never "text only".
+fn plan_run_vision(state: &Value) -> Value {
+    let requested = serde_json::from_value::<plinth_engines::vision::MultimodalState>(state.clone())
+        .ok()
+        .is_some_and(|s| plinth_engines::attachments::accepts_images(&s));
+    serde_json::to_value(plinth_engines::modality::RunVision { requested, engine: plinth_engines::modality::InputModalities::Unknown }).unwrap_or(Value::Null)
 }
 
 /// The download sources this plan will be fetched from (issue #80): the settings' source order and
@@ -412,8 +450,7 @@ fn source_fields(app: &Arc<App>, native: bool) -> Value {
 /// found on disk: a projector the repository ships that the plan would download (not reuse) is fetchable
 /// and not present yet; one already reused is present. A native pack's state comes from its card and never
 /// warns. The fetch itself goes through the existing download path (the plan's `downloads` list).
-fn multimodal_state_for_plan(card: &Value, downloads: &[Value]) -> Value {
-    let mut state = card["multimodal"].clone();
+fn multimodal_state_for_plan(card: &Value, downloads: &[Value]) -> Value {    let mut state = card["multimodal"].clone();
     if state.is_null() {
         return state;
     }
@@ -477,24 +514,18 @@ async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::Hardw
     let (a, r, f) = (app.clone(), root.to_path_buf(), facts.clone());
     let install = tokio::task::spawn_blocking(move || qeng::install_plan_blocking(&a, &r, id, &f, free)).await.map_err(|e| e.to_string())?.map_err(|e| e.plain())?;
     let engine_bytes = install["download_bytes"].as_u64().unwrap_or(0);
-    let cas = if root.join("store").is_dir() { Library::open(root).ok().and_then(|lib| lib.open_cas().ok()) } else { None };
-    let (mut fetch, mut reuse) = (0u64, 0u64);
-    let downloads: Vec<Value> = pack.files.iter().map(|f| {
-        let here = f.sha256.as_deref().is_some_and(|s| cas.as_ref().is_some_and(|c| c.has_blob(s, f.size)));
-        if here { reuse += f.size } else { fetch += f.size }
-        json!({ "name": f.path, "size_gb": gb(f.size), "reuse": here })
+    let files: Vec<_> = pack.files.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect();
+    let space = space::plan(root, &rep.repo, &rep.revision, &files, Some(file), 0);
+    let (fetch, reuse, free) = (space.fetch, space.reuse, space.volumes[0].free);
+    let downloads: Vec<Value> = files.iter().zip(&space.hits).map(|((name, size, _), hit)| {
+        json!({ "name": name, "size_gb": gb(*size), "reuse": hit })
     }).collect();
     let write = if id == plinth_engines::EngineId::Strata {
-        plinth_engines::write_estimate::native_tokenizer_upper_bound(pack.files.iter().skip(2).map(|f| f.size).sum())
+        plinth_engines::write_estimate::native_tokenizer_upper_bound(pack.files.iter().skip(2).map(|f| f.size).fold(0, u64::saturating_add))
     } else { 0 };
     let big = Big { download_bytes: fetch, write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
-    let start_big = Big { download_bytes: fetch + engine_bytes, write_bytes: write, ..big.clone() };
-    let problems = |b: &Big| {
-        let need = b.download_bytes + b.write_bytes;
-        b.refused().into_iter().chain(free.filter(|f| *f < need + (1 << 30)).map(|f| {
-            Coded::new(Code::PlanDiskLow).with("drive", root.display().to_string()).with("free", f).with("needed", need)
-        })).map(|c| c.to_json()).collect::<Vec<_>>()
-    };
+    let start_big = Big { download_bytes: fetch.saturating_add(engine_bytes), write_bytes: write, ..big.clone() };
+    let problems = |b: &Big| b.refused().into_iter().chain(space.problem()).map(|c| c.to_json()).collect::<Vec<_>>();
     let start_problems = problems(&start_big);
     let problems = problems(&big);
     let key = app.next_id("plan");
@@ -505,7 +536,7 @@ async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::Hardw
         "source_order": "huggingface_only", "source_plan": [],
         "source_authority": "huggingface", "source_authority_endpoint": rep.endpoint.clone(), "source_explicit": false, "source_locked": false, "source_notes": [],
         "library_root": root.to_string_lossy(), "downloads": downloads, "download_gb": gb(fetch), "reuse_gb": gb(reuse),
-        "disk_needed_gb": gb(fetch + engine_bytes + write), "free_gb": free.map(gb).unwrap_or(0.0),
+        "space": space, "disk_needed_gb": gb(space.volumes[0].peak), "free_gb": free.map(gb),
         "native_download": { "engine_bytes": engine_bytes, "start_confirm": start_big.json(), "start_problems": start_problems },
         "ok": problems.is_empty(), "problems": problems, "confirm": big.json(), "engine_install": {
             "needed": install["installed"] == false, "label": id.label(), "size_mb": engine_bytes / 1_000_000
@@ -517,9 +548,20 @@ async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::Hardw
             { "key": "launch", "label_key": "prepare.step.launch", "detail": m(Code::PlanStepLaunch) },
         ]
     });
-    let files = pack.files.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect();
     app.plans.lock().unwrap().insert(key.clone(), PlanRec { id: key, repo: rep.repo.clone(), revision: rep.revision.clone(), file_label: file.into(), engine: id.as_str().into(), library_root: root.to_path_buf(), files, json: pj.clone() });
     Ok(pj)
+}
+
+/// The one question a start asks about the plan's folder: is it still a folder? A plan keeps the folder it was made for,
+/// and between the plan and the start a disk can be unplugged or the folder removed; a run into it would fail halfway. Free
+/// space is not asked here: an unknown figure was let through at the plan (`Space::problem` refuses only a figure it
+/// measured), and the run's own check re-reads what it can. The answer is the start's refusal, `plan_root_gone`, naming the
+/// folder. `spawn_run` calls this before registering a task, so a refused plan never leaves a busy task behind.
+fn check_plan_root(root: &Path) -> Result<(), String> {
+    if root.is_dir() {
+        return Ok(());
+    }
+    Err(err(Code::PlanRootGone, &[("path", json!(root.display().to_string()))]))
 }
 
 pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, confirmed: bool) -> Result<String, String> {
@@ -530,7 +572,7 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, c
         plan.json["problems"] = plan.json["native_download"]["start_problems"].clone();
         plan.json["ok"] = json!(plan.json["problems"].as_array().is_some_and(Vec::is_empty));
     }
-    if native_download {
+    if native_download || !plan.json["space"].is_null() {
         if let Some(problem) = plan.json["problems"].as_array().and_then(|p| p.first()).and_then(|p| serde_json::from_value::<Coded>(p.clone()).ok()) {
             return Err(errors::coded_string(&problem));
         }
@@ -550,15 +592,19 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, c
         let stem = std::path::Path::new(&plan.file_label).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         qeng::check_approvable(&plan.json, &stem).map_err(|u| u.plain())?;
     }
-    if !plan.library_root.is_dir() {
-        return Err(err(Code::PlanRootGone, &[("path", json!(plan.library_root.display().to_string()))]));
-    }
+    check_plan_root(&plan.library_root)?;
     // Registered through the move gate: a library move that is running refuses this task instead of writing into the
     // folder whose files are moving (issue #125).
     let (task, ctl) = app.register_task("task")?;
     // The run the page can find again after a reload (issue #130): the plan it started from, the files it downloads and
     // the latest progress of each step. Nothing about how the run works changes here.
-    app.track_run(super::state::RunRec {
+    if !plan.files.is_empty() && !plan.repo.starts_with("local/") {
+        plan.json["manifest"] = json!(super::download_history::manifest(&plan));
+        if plan.json["download_id"].is_null() {
+            plan.json["download_id"] = json!(format!("{}-{task}", now_ms()));
+        }
+    }
+    match app.track_run(super::state::RunRec {
         task_id: task.clone(),
         mode: mode.to_string(),
         plan: plan.json.clone(),
@@ -570,7 +616,17 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, c
         started_ms: now_ms(),
         steps: Mutex::new(HashMap::new()),
         ctl: ctl.clone(),
-    });
+    }) {
+        Ok(None) => {}
+        Ok(Some(existing)) => {
+            ctl.done.store(true, Ordering::SeqCst);
+            return Ok(existing);
+        }
+        Err(error) => {
+            ctl.done.store(true, Ordering::SeqCst);
+            return Err(error);
+        }
+    }
     let (app2, t, mode) = (app.clone(), task.clone(), mode.to_string());
     tauri::async_runtime::spawn(async move {
         // `done` is set however the future ends (return, early error, panic), so the task never stays "busy".
@@ -592,7 +648,48 @@ impl Drop for DoneOnDrop {
     }
 }
 
+/// Only the server-side plan and this download's immutable settings snapshot may authorize a race.
+fn model_download_config(
+    settings: &plinth_runtime::Settings, plan: &Value, files: &[(String, u64, Option<String>)], native: bool,
+) -> DownloaderConfig {
+    let mut cfg = DownloaderConfig::from_settings(settings);
+    let Some(pin) = plan["smart_source_commit"].as_str().filter(|s| plinth_hub::probe::is_commit(s)) else { return cfg };
+    let endpoints = cfg.source_plan();
+    let snapshot = endpoints.iter().map(|ep| json!({"kind": ep.kind.as_str(), "endpoint": ep.endpoint})).collect::<Vec<_>>();
+    if native || !settings.smart_source || settings.hf_token.is_some() || settings.modelscope_token.is_some()
+        || plan["source_locked"] != false || plan["source_explicit"] != false || plan["source_plan"] != json!(snapshot) {
+        return cfg;
+    }
+    let Some(authority) = endpoints.into_iter().find(|ep| plan["source_authority"] == ep.kind.as_str()
+        && plan["source_authority_endpoint"] == ep.endpoint) else { return cfg };
+    cfg.smart_authority = Some((authority, pin.to_owned()));
+    cfg.smart_source_files = files.iter().filter(|(path, size, sha)| {
+        path.to_ascii_lowercase().ends_with(".gguf") && *size >= DownloaderConfig::SMART_SOURCE_MIN_BYTES
+            && sha.is_some() && plan["downloads"].as_array().is_some_and(|rows| {
+                rows.iter().find(|row| row["name"] == path.as_str()).is_some_and(|row| row["reuse"] == false)
+            })
+    }).map(|(path, _, _)| path.clone()).collect();
+    cfg
+}
+
+#[derive(Default)]
+struct FileRoute {
+    first: Option<String>,
+    latest: Option<String>,
+}
+
+impl FileRoute {
+    fn observe(&mut self, ep: Option<&str>) -> (Option<String>, bool) {
+        if let Some(ep) = ep {
+            self.first.get_or_insert_with(|| ep.to_owned());
+            self.latest = Some(ep.to_owned());
+        }
+        (self.latest.clone(), self.first != self.latest)
+    }
+}
+
 struct Agg {
+    routes: HashMap<String, FileRoute>,
     per: HashMap<String, TaskProgress>,
 }
 
@@ -631,16 +728,14 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
     // 1. check: space again (it changes), and remember the library choice.
     ev(&h, &task, "check", "running", json!({ "message": m(Code::PrepChecking) }));
     let hw = app.refresh_hardware().await;
-    let need: u64 = if native_download { plan.json["confirm"]["new_bytes"].as_u64().unwrap_or(0) } else {
-        plan.files.iter().zip(plan.json["downloads"].as_array().cloned().unwrap_or_default()).filter(|(_, d)| d["reuse"] != json!(true)).map(|(f, _)| f.1).sum()
-    };
-    if let Some(free) = free_bytes_for(&hw, &plan.library_root) {
-        if free < need + (1 << 30) {
-            let u = errors::from_runtime(&plinth_runtime::Error::InsufficientSpace { dir: plan.library_root.clone(), needed: need, available: free });
-            app.log(&h, "error", "prepare", format!("The check failed: {}", u.english()));
-            ev_err(&h, &task, "check", &u);
-            return;
-        }
+    // Refresh the download plan after confirmation. Whole-file estimates
+    // would refuse already allocated parts and fully cached downloads.
+    let space = space::plan(&plan.library_root, &plan.repo, &plan.revision, &plan.files, native_download.then_some(plan.file_label.as_str()), 0);
+    if let Some(problem) = space.problem() {
+        let u = UiErr::of(problem);
+        app.log(&h, "error", "prepare", format!("The check failed: {}", u.english()));
+        ev_err(&h, &task, "check", &u);
+        return;
     }
     {
         if app.settings().active_library.as_deref() != Some(plan.library_root.as_path()) {
@@ -686,8 +781,8 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         .enumerate()
         .filter(|(i, _)| plan.json["downloads"][*i]["reuse"] != json!(true) || !local)
         .collect();
-    let total: u64 = plan.files.iter().enumerate().filter(|(i, _)| plan.json["downloads"][*i]["reuse"] != json!(true)).map(|(_, f)| f.1).sum();
-    let counted: std::collections::HashSet<String> = plan.files.iter().enumerate().filter(|(i, _)| plan.json["downloads"][*i]["reuse"] != json!(true)).map(|(_, f)| format!("download:{}", key_of(&plan, &f.0))).collect();
+    let total: u64 = plan.files.iter().enumerate().filter(|(i, _)| !space.hits[*i]).map(|(_, f)| f.1).fold(0, u64::saturating_add);
+    let counted: std::collections::HashSet<String> = plan.files.iter().enumerate().filter(|(i, _)| !space.hits[*i]).map(|(_, f)| format!("download:{}", key_of(&plan, &f.0))).collect();
     let mut model_path: Option<PathBuf> = None;
     let stage = if native_download {
         match lib.download_stage() {
@@ -713,12 +808,12 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                 settings.source_order = plinth_runtime::download::SourceOrder::HuggingFaceOnly;
             }
         }
-        let agg = Arc::new(Mutex::new(Agg { per: HashMap::new() }));
-        let first_endpoint = Arc::new(Mutex::new(None::<String>));
+        let agg = Arc::new(Mutex::new(Agg { per: HashMap::new(), routes: HashMap::new() }));
+
         let sink = {
             // Cloned for the sink: it names the source behind each endpoint (issue #80) while the
             // downloader below is built from the same settings.
-            let (agg, h2, t2, fe, counted, src_settings) = (agg.clone(), h.clone(), task.clone(), first_endpoint.clone(), counted.clone(), settings.clone());
+            let (agg, h2, t2, counted, src_settings) = (agg.clone(), h.clone(), task.clone(), counted.clone(), settings.clone());
             FnSink(move |p: &TaskProgress| {
                 if !counted.contains(&p.task_id) && !matches!(p.state, TaskState::Failed) {
                     return;
@@ -726,13 +821,8 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                 let mut g = agg.lock().unwrap();
                 g.per.insert(p.task_id.clone(), p.clone());
                 let (done, rate): (u64, u64) = g.per.values().fold((0, 0), |a, x| (a.0 + x.bytes_done.min(x.bytes_total.max(x.bytes_done)), a.1 + x.rate_bps));
-                if let Some(ep) = &p.endpoint {
-                    fe.lock().unwrap().get_or_insert_with(|| ep.clone());
-                }
-                let switched = match (&p.endpoint, &*fe.lock().unwrap()) {
-                    (Some(a), Some(b)) => a != b,
-                    _ => false,
-                };
+                // Later phases may omit the endpoint. Never borrow another shard's route.
+                let (cur_ep, switched) = g.routes.entry(p.task_id.clone()).or_default().observe(p.endpoint.as_deref());
                 let pct = if total > 0 { (done as f64 / total as f64).min(1.0) } else { 1.0 };
                 let state = match p.state {
                     TaskState::Paused => "paused",
@@ -742,6 +832,9 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                 // The phase the page words (issue #228), from the downloader's own state; the retry note names the endpoint
                 // that failed, the reason and where the bytes resume from — all of it the runtime's words, not a guess here.
                 let (phase, retry) = download_phase(p);
+                let smart_source = p.message.as_ref().filter(|m| matches!(m.code,
+                    Code::SmartSourceFaster | Code::SmartSourceOrder | Code::SmartSourceFallback |
+                    Code::SmartSourceCached | Code::SmartSourceSlow));
                 let eta = if rate > 0 { total.saturating_sub(done) as f64 / rate as f64 } else { 0.0 };
                 let msg = match p.state {
                     TaskState::Verifying => mp(Code::PrepVerifyingFile, &[("file", json!(p.label))]),
@@ -753,12 +846,23 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                 // The registry behind the endpoint doing the downloading (issue #80): matched against
                 // the settings' source plan, so the prepare page can name ModelScope when ModelScope
                 // served the bytes. `None` (an asset URL, a bare mirror) reads as Hugging Face.
-                let cur_ep = p.endpoint.clone().or_else(|| fe.lock().unwrap().clone());
                 let cur_source = cur_ep.as_deref().and_then(|ep| src_settings.source_plan().iter().find(|s| s.endpoint == ep).map(|s| s.kind.as_str().to_string()));
-                ev(&h2, &t2, "download", state, json!({ "phase": phase, "retry": retry, "bytes_done": done, "bytes_total": total, "pct": pct, "rate_bps": rate, "eta_s": eta, "endpoint": cur_ep, "source": cur_source, "switched": switched, "file": p.label, "message": msg }));
+                ev(&h2, &t2, "download", state, json!({ "phase": phase, "retry": retry, "smart_source": smart_source, "smart_cross": smart_source.is_some() && src_settings.source_order.kinds().len() == 2, "bytes_done": done, "bytes_total": total, "pct": pct, "rate_bps": rate, "eta_s": eta, "endpoint": cur_ep, "source": cur_source, "switched": switched, "file": p.label, "message": msg }));
             })
         };
-        let dl = match Downloader::new(lib.clone(), DownloaderConfig::from_settings(&settings), Arc::new(sink)) {
+        let mut cfg = model_download_config(&settings, &plan.json, &plan.files, native_download);
+        // Losing permission to compare sources must never lose the network pin.
+        if cfg.smart_authority.is_none() && plan.json["source_authority"] == "huggingface" {
+            if let Some(pin) = plan.json["smart_source_commit"].as_str() {
+                let Some(hf) = cfg.source_plan().into_iter().find(|s| s.kind.as_str() == "huggingface") else {
+                    ev_err(&h, &task, "download", &errors::ui(Code::PlanNoComplete, &[], &[]));
+                    return;
+                };
+                cfg.smart_authority = Some((hf, pin.to_owned()));
+            }
+        }
+        let automatic = cfg.smart_authority.is_some();
+        let dl = match Downloader::new(lib.clone(), cfg, Arc::new(sink)) {
             Ok(d) => d,
             Err(e) => {
                 ev_err(&h, &task, "download", &errors::from_runtime(&e));
@@ -768,6 +872,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         let mut handles: Vec<(String, DownloadHandle)> = vec![];
         for (idx, (path, size, sha)) in &to_fetch {
             let preferred = match plan.json["downloads"][*idx]["source"].as_str() {
+                _ if automatic => None,
                 Some("modelscope") => Some(plinth_runtime::download::DownloadSourceKind::ModelScope),
                 Some("huggingface") => Some(plinth_runtime::download::DownloadSourceKind::HuggingFace),
                 _ => None,
@@ -778,7 +883,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                 Ok(hd) => handles.push((path.clone(), hd)),
                 Err(e) => {
                     for (_, hd) in &handles {
-                        hd.cancel();
+                        hd.cancel_keep_partial();
                     }
                     for (_, hd) in handles { let _ = hd.wait().await; }
                     ev_err(&h, &task, "download", &errors::from_runtime(&e));
@@ -796,7 +901,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
             let (p, c) = (ctl.paused.load(Ordering::SeqCst), ctl.cancelled.load(Ordering::SeqCst));
             if c && !cancelled {
                 cancelled = true;
-                handles.iter().for_each(|(_, hd)| hd.cancel());
+                handles.iter().for_each(|(_, hd)| hd.cancel_keep_partial());
             } else if p != was_paused && !c {
                 was_paused = p;
                 handles.iter().for_each(|(_, hd)| if p { hd.pause() } else { hd.resume() });
@@ -837,7 +942,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         }
         if cancelled || ctl.cancelled.load(Ordering::SeqCst) {
             app.log(&h, "warn", "prepare", "The download was cancelled");
-            ev(&h, &task, "download", "cancelled", json!({ "message": m(Code::PrepCancelledCleaned) }));
+            ev(&h, &task, "download", "cancelled", json!({ "message": m(Code::PrepCancelled) }));
             return;
         }
         if let Some(e) = first_err {
@@ -859,7 +964,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         }).await;
         let identity = match prepared {
             Ok(Ok(identity)) => identity,
-            Ok(Err(u)) if u.coded.code == Code::DownloadCancelled => { ev(&h, &task, "download", "cancelled", json!({ "message": m(Code::PrepCancelledCleaned) })); return; }
+            Ok(Err(u)) if u.coded.code == Code::DownloadCancelled => { ev(&h, &task, "download", "cancelled", json!({ "message": m(Code::PrepCancelled) })); return; }
             Ok(Err(u)) => { ev_err(&h, &task, "download", &u); return; }
             Err(e) => { ev_err(&h, &task, "download", &UiErr::of(Coded::new(Code::InternalError).with("detail", e.to_string()))); return; }
         };
@@ -893,7 +998,12 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
             Some(_) => plan.file_label.clone(),
             None => model_path.as_deref().and_then(|p| path_rel(&lib, p, &plan)).unwrap_or_else(|| plan.file_label.clone()),
         };
-        match engine::start_instance_approved(&app, &h, &plan.repo, &file, "llama_cpp", Value::Null, None, None, revision).await {
+        let preset = super::settings::saved_preset(&app, &plan.repo, &file);
+        // The row this run just wrote, when the plan's revision is not a commit: a branch or a ModelScope folder is not
+        // a remote revision, and the old unpinned lookup would answer `main` (or whichever folder happens to be first)
+        // instead of the folder this plan downloaded. The listing's own file id is the local identity the start takes.
+        let library_id = revision.is_none().then(|| model_path.as_deref().and_then(|p| row_id_of(&lib, p))).flatten();
+        match engine::start_instance_approved(&app, &h, &plan.repo, &file, "llama_cpp", preset, None, None, revision, library_id.as_deref()).await {
             Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
             Err(u) => ev_err(&h, &task, "launch", &u),
         }
@@ -915,6 +1025,14 @@ pub(super) fn download_request(
 
 fn key_of(plan: &PlanRec, file: &str) -> String {
     plinth_runtime::download::state::key(&plan.repo, &plan.revision, file)
+}
+
+/// The library file id of a file a prepare run wrote (`owner/repo/<folder>/<file>`), from its real path: the listing's
+/// own id when the bytes are in the library, or the id an import sidecar names. `None` when this file is not one the
+/// listing names; the caller then keeps the old revision/file lookup, never another file picked by this helper.
+fn row_id_of(lib: &Library, path: &Path) -> Option<String> {
+    super::hub::split_model_path(lib.root(), path).map(|(_, _, id)| id)
+        .or_else(|| plinth_engines::manage::model_id_of_file(&plinth_engines::Library::new(lib.root()), path))
 }
 
 fn path_rel(_lib: &Library, p: &Path, plan: &PlanRec) -> Option<String> {
@@ -1084,9 +1202,13 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
         // A Q4 plan's model files are already local (download or import); its engine install stays
         // on its own path. No model download source is offered here (issue #80).
         "source_order": "huggingface_only", "source_plan": [],
-        "download_gb": gb(install_bytes), "reuse_gb": model_gb, "disk_needed_gb": gb(install_bytes + write_bytes), "free_gb": free.map(gb).unwrap_or(0.0),
+        "download_gb": gb(install_bytes), "reuse_gb": model_gb, "disk_needed_gb": gb(install_bytes + write_bytes), "free_gb": free.map(gb),
         "ok": problems.is_empty(), "problems": problems, "needs_convert": qp.needs_prepare, "convert_ready": derived_ready, "verdict": verdict,
         "engine_install": q["engine_install"], "confirm": big_json, "q4": q,
+        // What this PC's own copy of the model says about pictures, and what a run of it would say (issue #282): the
+        // request is the model's own files with the saved choice, the run's answer is unknown until something runs.
+        "multimodal": plan_multimodal(root, &req.repo, &file_name),
+        "run_vision": plan_run_vision(&plan_multimodal(root, &req.repo, &file_name)),
         "steps": [
             { "key": "check", "label_key": "prepare.step.check", "detail": m(Code::PlanStepCheckQ4) },
             { "key": "download", "label_key": "prepare.step.install", "detail": if install_bytes == 0 { m(Code::PlanStepEngineReady) } else { mp(Code::PlanStepEngineDownload, &[("size", json!(install_bytes))]) } },
@@ -1104,6 +1226,46 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_shard_keeps_its_latest_source_through_verification() {
+        let mut a = FileRoute::default();
+        let mut b = FileRoute::default();
+        assert_eq!(a.observe(Some("hf")), (Some("hf".into()), false));
+        assert_eq!(b.observe(None), (None, false));
+        assert_eq!(b.observe(Some("ms")), (Some("ms".into()), false));
+        a.observe(Some("mirror"));
+        assert_eq!(a.observe(None), (Some("mirror".into()), true));
+        assert_eq!(b.observe(None), (Some("ms".into()), false));
+    }
+
+    #[test]
+    fn smart_source_requires_an_unchanged_unlocked_public_plan() {
+        let mut settings = plinth_runtime::Settings::default();
+        settings.smart_source = true;
+        settings.source_order = plinth_runtime::download::SourceOrder::HuggingFaceFirst;
+        let endpoints = settings.source_plan();
+        let p = json!({
+            "smart_source_commit": "a".repeat(40), "source_explicit": false, "source_locked": false,
+            "source_authority": "huggingface", "source_authority_endpoint": endpoints[0].endpoint,
+            "source_plan": endpoints.iter().map(|ep| json!({"kind":ep.kind.as_str(),"endpoint":ep.endpoint})).collect::<Vec<_>>(),
+            "downloads": [{"name":"stored.gguf","reuse":true},{"name":"small.gguf","reuse":false},{"name":"model.gguf","reuse":false}]
+        });
+        let files = vec![("model.gguf".into(), 64 << 20, Some("a".repeat(64))),
+            ("stored.gguf".into(), 64 << 20, Some("b".repeat(64))), ("small.gguf".into(), 1024, Some("c".repeat(64)))];
+        // Cached and eligible rows can be interleaved differently from the transfer list.
+        let cfg = model_download_config(&settings,&p,&files,false);
+        assert!(cfg.smart_authority.is_some());
+        assert_eq!(cfg.smart_source_files, ["model.gguf"]);
+        for key in ["source_locked", "source_explicit", "smart_source_commit", "source_plan", "source_authority_endpoint"] {
+            let mut denied = p.clone();
+            denied[key] = json!(true);
+            let cfg = model_download_config(&settings,&denied,&files,false);
+            assert!(cfg.smart_authority.is_none() && cfg.smart_source_files.is_empty());
+        }
+        settings.endpoints.reverse();
+        assert!(model_download_config(&settings,&p,&files,false).smart_source_files.is_empty());
+    }
     use plinth_engines::adapter::ProgressEvent;
 
     /// Issue #228: the phase the page shows is the downloader's own state, and a switching event carries the whole note
@@ -1208,5 +1370,77 @@ mod tests {
             "projector_file": "mmproj-x.gguf", "projector_bytes": 1,
         });
         assert_eq!(projector_for_plan(&text_card, &weights), None);
+    }
+
+    /// #289's next question, on the real start: `plan_root_gone` is exactly "the plan's folder is not a folder when the
+    /// run starts". Choosing a folder the disk cannot hold is refused at the choice itself; choosing a normal new nested
+    /// subfolder makes it; an unknown free figure is never a reason to refuse; and a folder that disappears between the
+    /// plan and the start is refused, with a new location recovering. Everything runs on temporary folders and a drive
+    /// letter this machine does not have: no real library, setting, credential or user folder is read or written.
+    #[tokio::test]
+    async fn a_start_refuses_only_a_folder_that_is_gone_and_a_new_location_recovers() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        // 1. A folder on a disk that is not there is refused at the choice, and the library in use does not change.
+        #[cfg(windows)]
+        {
+            let Some(letter) = ('C'..='Z').find(|c| !Path::new(&format!("{c}:\\")).exists()) else { return };
+            let missing = PathBuf::from(format!("{letter}:\\Plinth"));
+            assert_eq!(app.settings().active_library, None, "the test begins with no location");
+            let refused = crate::real::settings::set(&app, json!({ "library_root": missing })).await;
+            assert!(refused.is_err(), "a folder on a disk that is not there is refused when it is chosen: {refused:?}");
+            assert_eq!(app.settings().active_library, None, "and nothing was made the library");
+            let gone: Value = serde_json::from_str(&check_plan_root(&missing).expect_err("a start into that folder is refused too")).unwrap();
+            assert_eq!(gone["code"], "plan_root_gone");
+            assert_eq!(gone["params"]["path"], json!(missing.display().to_string()), "the refusal names the folder: {gone}");
+        }
+        // 2. Choosing a new, nested folder makes it (the normal path), and its start passes with no space measured.
+        let first = d.path().join("first").join("Plinth");
+        let saved = crate::real::settings::set(&app, json!({ "library_root": first })).await.expect("a new subfolder is a location");
+        assert!(first.is_dir(), "the choice made the folder layout: {}", first.display());
+        assert_eq!(PathBuf::from(saved["library_root"].as_str().unwrap()), plinth_runtime::library::resolved_display(&first));
+        let plan = PlanRec {
+            id: "plan-1".into(), repo: "local/proof".into(), revision: "imported".into(), file_label: "x.gguf".into(),
+            engine: "llama_cpp".into(), library_root: first.clone(), files: vec![],
+            json: json!({ "free_gb": null, "confirm": {} }),
+        };
+        check_plan_root(&plan.library_root).expect("an existing folder starts, whatever the space reading");
+        // 3. The disk goes away between the plan and the start (here the folder is removed): the start is refused, before
+        // any task exists.
+        std::fs::remove_dir_all(&first).unwrap();
+        let refused: Value = serde_json::from_str(&check_plan_root(&plan.library_root).expect_err("the folder is gone: the start is refused")).unwrap();
+        assert_eq!(refused["code"], "plan_root_gone");
+        assert_eq!(refused["params"]["path"], json!(first.display().to_string()));
+        assert!(app.tasks.lock().unwrap().is_empty(), "a refused plan registered no task");
+        // 4. Recovery: another location is chosen and made, and its start passes.
+        let second = d.path().join("second").join("Plinth");
+        crate::real::settings::set(&app, json!({ "library_root": second })).await.expect("another location is chosen");
+        let recovered = PlanRec { library_root: second, ..plan };
+        check_plan_root(&recovered.library_root).expect("the new location's start passes");
+    }
+
+    /// A prepare start must read the row the run just wrote, even when the plan's revision is a folder name and not a
+    /// commit: the old unpinned lookup answers `main` first, so both start call sites now carry the listing's file id.
+    #[test]
+    fn the_prepare_pages_start_keeps_the_row_it_just_wrote() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+        for (folder, byte) in [("main", 1u8), ("v2", 2u8)] {
+            let dir = root.join("models/acme/versions").join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("model-Q8_0.gguf"), [byte; 4096]).unwrap();
+        }
+        let v2 = root.join("models/acme/versions/v2/model-Q8_0.gguf");
+        let lib = plinth_runtime::Library::open(root.clone()).unwrap();
+        let id = row_id_of(&lib, &v2).expect("the file this run wrote is a listed file");
+        assert_eq!(id, "acme/versions/v2/model-Q8_0.gguf");
+        // Red for the old call: no identity means main, which is not the row this run wrote.
+        let old = crate::real::library::resolve_choice(&root, "acme/versions", None, "model-Q8_0.gguf", None).1.unwrap();
+        assert_eq!(old, root.join("models/acme/versions/main/model-Q8_0.gguf"));
+        // Green: the id the start now carries answers the v2 file and nothing else.
+        assert_eq!(crate::real::library::resolve_choice(&root, "acme/versions", None, "model-Q8_0.gguf", Some(&id)).1.unwrap(), v2);
+        // The native/other-engine path looks the plan's folder up by its own identity too.
+        assert_eq!(crate::real::library::find_model_path_at(&root, "acme/versions", Some("v2"), "model-Q8_0.gguf").unwrap(), v2);
     }
 }

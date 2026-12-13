@@ -7,6 +7,7 @@
 pub mod bridge;
 pub mod builds;
 pub mod catalog;
+pub(crate) mod extra;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -100,22 +101,31 @@ impl LlamaCppAdapter {
         if r.ple_to_cpu {
             v.push("A very large embedding table in this model is kept in RAM instead of video memory.".into());
         }
-        let t = &prepared.options.tuning;
-        if let Some(c) = t.cache_type {
-            v.push(format!("The conversation memory is kept as {} (--cache-type-k and --cache-type-v).", c.as_str()));
+        if let Some(k) = &r.cache_k {
+            let value = r.cache_v.as_deref().unwrap_or(k);
+            push_cache_line(&mut v, k, value);
         }
-        if let Some(fa) = t.flash_attn {
+        if let Some(fa) = r.flash_attn {
             v.push(format!("Flash Attention is {}.", if fa { "on" } else { "off" }));
         }
         v.push(format!("Tokens are processed {} at a time (batch {}, micro-batch {}).", r.batch, r.batch, r.ubatch));
-        if let Some(n) = t.threads {
+        if let Some(n) = r.threads {
             v.push(format!("The processor part uses {n} threads."));
         }
-        if let Some(n) = t.parallel.filter(|n| *n > 1) {
-            v.push(format!("{n} requests are served at once; they share the {} tokens of context.", r.context));
+        if r.parallel > 1 {
+            v.push(format!("{} requests are served at once; they share the {} tokens of context.", r.parallel, r.context));
         }
         v.extend(r.notes);
         v
+    }
+}
+
+/// The cache sentence the explanation uses, for K and V possibly different (`-ctk` alone is allowed outside MLA models).
+fn push_cache_line(v: &mut Vec<String>, k: &str, val: &str) {
+    if k == val {
+        v.push(format!("The conversation memory is kept as {k} (--cache-type-k and --cache-type-v)."));
+    } else {
+        v.push(format!("The conversation memory is kept as {k} for K and {val} for V (--cache-type-k/--cache-type-v)."));
     }
 }
 
@@ -214,6 +224,39 @@ impl EngineAdapter for LlamaCppAdapter {
         if model.facts.architecture.is_none() {
             warnings.push("The model file does not say what kind of model it is; llama.cpp may refuse to load it.".into());
         }
+        // An explicit, on-demand YaRN extension (issue #279): never on its own, never stacked, never a guessed factor.
+        if let Some(target) = opts.tuning.yarn_target {
+            if names_rope_flags(&opts.extra_args) {
+                warnings.push(format!(
+                    "The extra arguments already decide the rope scaling, so they are used as they are and Plinth writes no scaling of its own; the context is still {target} tokens as asked."
+                ));
+            } else {
+                let (declared, rope) = context_of(model);
+                if let Some(why) = yarn_refusal(declared, &rope, target) {
+                    return Err(Error::Unsupported(why));
+                }
+                // The build's own help is the evidence that it takes these flags. A help that was read and does not
+                // document them is a refusal; a help that could not be read is a warning, and llama.cpp decides.
+                match crate::multigpu::known_help_in(&build.root, &build.server_exe) {
+                    Some(h) if !(h.rope_scaling && h.yarn_orig_ctx && h.rope_freq_scale) => {
+                        return Err(Error::Unsupported(format!(
+                            "llama.cpp {} does not document the rope flags this extension needs (--rope-scaling, --yarn-orig-ctx, --rope-freq-scale), so Plinth does not pass them. Choose another build, or remove the extension",
+                            build.build.version
+                        )));
+                    }
+                    Some(_) => {}
+                    None => warnings.push(
+                        "This build's own help could not be read, so Plinth cannot confirm that it takes the rope flags; it passes them as written and llama.cpp decides.".to_string(),
+                    ),
+                }
+                if let Some(train) = context_of(model).0 {
+                    warnings.push(format!(
+                        "The context is extended from the {train} tokens this model states to {target} with YaRN (factor {:.2}). Every position's rotation changes, short prompts included, and the memory grows with the longer context; remove the extension to go back to the model's own length.",
+                        f64::from(target) / f64::from(train)
+                    ));
+                }
+            }
+        }
         let vision = vision::resolve(model.first(), opts.mmproj.as_ref());
         match (&vision.file, vision.source) {
             (Some(f), VisionSource::Override) => steps.push(format!("Use the vision projector {} (your choice), so the model can read images.", f.display())),
@@ -222,24 +265,61 @@ impl EngineAdapter for LlamaCppAdapter {
             _ => {}
         }
         warnings.extend(vision.warnings);
-        if opts.tuning.cache_type.is_some_and(|c| c != CacheType::F16) && opts.tuning.flash_attn == Some(false) {
-            warnings.push("A quantized conversation memory (cache type q8_0 or q4_0) needs Flash Attention; with it off llama.cpp refuses to start.".into());
+        // The V cache is the side the engine checks (`ggml_is_quantized(type_v)` in `src/llama-context.cpp`). The person's own
+        // `-ctv`/`-fa` are the effective values too, so the warning is not blind to an override.
+        let user = extra::parse(&opts.extra_args);
+        let effective_flash = match user.flash {
+            Some(v) => v,
+            None => opts.tuning.flash_attn,
+        };
+        let v_type = match &user.cache_v {
+            Some(extra::KvWord::Known(c)) => Some(*c),
+            Some(extra::KvWord::Unknown(_)) => None,
+            None => opts.tuning.cache_type,
+        };
+        if let Some(c) = v_type.filter(|c| c.is_quantized()) {
+            if effective_flash == Some(false) {
+                warnings.push(format!(
+                    "A quantized V cache (cache type {}) needs Flash Attention; with it off llama.cpp refuses to start. Turn Flash Attention on, or choose a float cache type.",
+                    c.as_str()
+                ));
+            }
+        }
+        // H7: a saved PLE table is not a llama.cpp input. It is a Strata/Qwen4 side file; saying nothing left a profile that
+        // named one looking as if it were used. The plan says so, and the launch writes no flag for it.
+        if let Some(ple) = &opts.ple_gguf {
+            warnings.push(format!(
+                "llama.cpp does not read a PLE table, so {} is not used by this launch. Remove it from the profile, or start the Strata engine that reads it.",
+                ple.display()
+            ));
         }
         // a tuning field llama.cpp has no option for (the Strata reserves, for example) is said, never silently dropped
         if let Some(w) = opts.tuning.ignored_warning(EngineId::LlamaCpp, false) {
             warnings.push(w);
         }
-        if let Some(d) = &opts.draft_model {
-            if !d.is_file() {
-                return Err(Error::Unsupported(format!("the draft model {} does not exist", d.display())));
-            }
-            steps.push(format!("Use {} as the draft model for speculative decoding.", d.display()));
+        // The person's own `--spec-type` is the list that runs (`extra::filter` drops Plinth's copy). The plan must not
+        // claim Plinth's MTP/draft types in that case; it says whose list is used instead.
+        let user = extra::parse(&opts.extra_args);
+        let spec_named = user.names("spec_type");
+        if spec_named {
+            steps.push("Use the speculative-decoding types in your extra arguments (--spec-type); Plinth writes none of its own.".into());
         }
-        if opts.mtp {
-            steps.push("Use the model's own multi-token-prediction blocks for speculative decoding.".into());
+        // `Drafting::Off` is the one choice that tells llama.cpp to draft nothing (`crate::types::Drafting`): no draft
+        // layer is opened and no MTP blocks are read, so a saved draft model is not validated or stepped either.
+        if opts.tuning.drafting != Some(crate::types::Drafting::Off) {
+            if let Some(d) = &opts.draft_model {
+                if !d.is_file() {
+                    return Err(Error::Unsupported(format!("the draft model {} does not exist", d.display())));
+                }
+                steps.push(format!("Use {} as the draft model for speculative decoding.", d.display()));
+            }
+            // A saved `mtp: true` beside the explicit off is not read either, and a person's own list replaces it.
+            if opts.mtp && !spec_named {
+                steps.push("Use the model's own multi-token-prediction blocks for speculative decoding.".into());
+            }
         }
         // Auto (unset) drafting: the MTP draft layer next to the model is used when there is one (issue #163)
-        if opts.tuning.drafting != Some(crate::types::Drafting::Off) {
+        if opts.tuning.drafting != Some(crate::types::Drafting::Off) && !spec_named {
             if let Some(d) = &opts.draft_model {
                 if crate::draft::is_mtp_file(&d.to_string_lossy()) && !steps.iter().any(|s| s.contains("multi-token-prediction")) {
                     steps.push(format!("Use {} as the MTP draft layer for speculative decoding.", d.display()));
@@ -573,11 +653,21 @@ pub(crate) struct Resolved {
     pub context: u32,
     pub batch: u32,
     pub ubatch: u32,
+    /// The requests served at once (`-np`), the person's own value when their extra arguments name one.
+    pub parallel: u32,
+    /// The processor threads (`-t`), when the launch writes one.
+    pub threads: Option<u32>,
     /// The Flash Attention setting the launch passes on (`-fa on/off`), when the user chose one. The same value feeds the
     /// memory estimate, so it cannot estimate an FA-on launch for a start that turns FA off.
     pub flash_attn: Option<bool>,
     pub offload: Offload,
     pub ple_to_cpu: bool,
+    /// The K and V cache words this launch runs with, when it writes one. They can differ when the person names only one
+    /// (`-ctk`), which the engine allows outside MLA models.
+    pub cache_k: Option<String>,
+    pub cache_v: Option<String>,
+    /// A word in the person's own arguments that Plinth cannot size: the launch is kept, and the memory estimate says so.
+    pub kv_unknown: bool,
     pub notes: Vec<String>,
 }
 
@@ -601,13 +691,23 @@ fn kv_estimate_mib(f: &GgufFacts, ctx: u32, bytes_per_element: f64) -> u64 {
 
 /// The conversation memory one token costs, in bytes: keys and values of every layer (see [`kv_estimate_mib`]).
 pub(crate) fn kv_bytes_per_token(f: &GgufFacts, bytes_per_element: f64) -> f64 {
+    kv_bytes_per_token_split(f, bytes_per_element, bytes_per_element)
+}
+
+/// [`kv_bytes_per_token`] with different K and V words, as `-ctk`/`-ctv` allow outside MLA models.
+pub(crate) fn kv_bytes_per_token_split(f: &GgufFacts, k_bytes: f64, v_bytes: f64) -> f64 {
     let layers = f.block_count.unwrap_or(32);
     let kv_heads = f.head_count_kv.or(f.head_count).unwrap_or(8);
     let head_dim = f
         .key_length
         .or_else(|| Some(f.embedding_length? / f.head_count?))
         .unwrap_or(128);
-    2.0 * layers as f64 * kv_heads as f64 * head_dim as f64 * bytes_per_element
+    (k_bytes + v_bytes) * layers as f64 * kv_heads as f64 * head_dim as f64
+}
+
+/// [`kv_estimate_mib`] with different K and V words.
+fn kv_estimate_mib_split(f: &GgufFacts, ctx: u32, k_bytes: f64, v_bytes: f64) -> u64 {
+    (kv_bytes_per_token_split(f, k_bytes, v_bytes) * f64::from(ctx) / MIB as f64) as u64
 }
 
 /// Whether a launch at some context fits the memory that is free.
@@ -636,12 +736,20 @@ struct Basis<'a> {
     cpu_only: bool,
     margin_mib: u64,
     vram_cap_mib: Option<u64>,
-    kv_bytes: f64,
+    kv_k_bytes: f64,
+    kv_v_bytes: f64,
+    /// A person's own `-ngl auto/all` or `--cpu-moe` is an explicit placement Plinth cannot size, even when it names no number.
+    force_explicit: bool,
+    /// The conversation memory to size the placement with, when it is not llama.cpp's own bound (see [`Placement`]).
+    kv_mib: Option<&'a dyn Fn(u32) -> u64>,
 }
 
 impl Basis<'_> {
     fn kv_mib(&self, ctx: u32) -> u64 {
-        kv_estimate_mib(&self.model.facts, ctx, self.kv_bytes)
+        match self.kv_mib {
+            Some(f) => f(ctx),
+            None => kv_estimate_mib_split(&self.model.facts, ctx, self.kv_k_bytes, self.kv_v_bytes),
+        }
     }
 
     /// The offload for `context`: what the user asked for, else what the free video memory allows after the reserve.
@@ -650,8 +758,11 @@ impl Basis<'_> {
         if self.cpu_only {
             return Placement { offload: Offload::CpuOnly, fit: Fit::Yes, notes: vec![] };
         }
-        if o.gpu_layers.is_some() || o.n_cpu_moe.is_some() {
-            let offload = Offload::Explicit { gpu_layers: Some(o.gpu_layers.unwrap_or(99)), cpu_moe: o.n_cpu_moe.map_or(CpuMoe::None, CpuMoe::FirstLayers) };
+        if self.force_explicit || o.gpu_layers.is_some() || o.n_cpu_moe.is_some() || o.cpu_moe_all {
+            // Plinth's own expert choice has always come with `-ngl 99` when it names no layer count; a person's own
+            // `-ngl` is in their extra arguments and replaces this copy before the line is built.
+            let gpu_layers = o.gpu_layers.or_else(|| (o.n_cpu_moe.is_some() || o.cpu_moe_all).then_some(99));
+            let offload = Offload::Explicit { gpu_layers, cpu_moe: if o.cpu_moe_all { CpuMoe::All } else { o.n_cpu_moe.map_or(CpuMoe::None, CpuMoe::FirstLayers) } };
             return Placement { offload, fit: Fit::Unknown, notes: vec![] };
         }
         let Some(free) = self.free_mib else {
@@ -766,14 +877,109 @@ pub(crate) fn resolve_on(p: &Prepared, preset: PresetId, hw: &HardwareFacts, pla
 /// the launch uses, by the KV estimate) fits the free video memory beside them, and it takes a quarter of the free RAM at most.
 /// Without a training length in the file, with the offload chosen by the user or by llama.cpp, or without a reading of the free
 /// video memory, it stays at the floor. The other presets keep their own number (Long context 32768, Low video memory 2048), and
-/// a context the user gave always wins (capped at the training length).
+/// a context the user gave always wins as it is: an explicit number is never rewritten to the model's stated length (the stated
+/// length is said in the notes, no scaling is added). A preset nobody chose is capped there instead.
 pub(crate) fn resolve_parts(model: &ModelFiles, o: &LaunchOptions, backend: Backend, preset: PresetId, hw: &HardwareFacts) -> Resolved {
     resolve_parts_on(model, o, backend, preset, hw, None)
 }
 
 /// [`resolve_parts`] for a launch whose cards are already decided (see [`resolve_on`]).
 pub(crate) fn resolve_parts_on(model: &ModelFiles, o: &LaunchOptions, backend: Backend, preset: PresetId, hw: &HardwareFacts, plan: Option<&crate::gpuplan::GpuPlan>) -> Resolved {
+    resolve_parts_with(model, o, backend, preset, hw, plan, PlacementRule::llama_cpp())
+}
+
+/// How a placement decision is made, when it is not llama.cpp's own (issue #288, item 3).
+#[derive(Clone, Copy)]
+pub(crate) struct PlacementRule<'a> {
+    /// Print the notes of llama.cpp's own placement. They describe a `-ngl` / `--cpu-moe` choice, and the "usable" figure
+    /// that goes with them is made with llama.cpp's own conversation-memory bound — so they are not printed for an engine
+    /// that places its own weights and whose estimate is made another way.
+    pub notes: bool,
+    /// Parse the person's own llama.cpp flags (`-c`, `-ctk`, `-ngl`, ...). Only the llama.cpp adapter does: another engine's
+    /// extra arguments are its own language, and reading them as llama.cpp's would change a launch nobody asked to change.
+    pub llama_args: bool,
+    /// The conversation memory to size the placement with, in MiB at a context. `None` is llama.cpp's own bound: every
+    /// layer, the tuning's cache type, f16 when nothing is set. An engine that decides its own placement passes the figure
+    /// its estimate itself counts (the person's own `--kv` word, only the layers that keep a cache), so the placement the
+    /// estimate is sized with and the figures beside it are one set of numbers.
+    pub kv_mib: Option<&'a dyn Fn(u32) -> u64>,
+}
+
+impl<'a> PlacementRule<'a> {
+    /// llama.cpp's own placement, with its own notes and its own conversation-memory bound.
+    pub(crate) fn llama_cpp() -> PlacementRule<'a> {
+        PlacementRule { notes: true, llama_args: true, kv_mib: None }
+    }
+
+    /// A placement for an engine that decides its own, sized with the conversation memory the estimate counts.
+    pub(crate) fn estimated(kv_mib: &'a dyn Fn(u32) -> u64) -> PlacementRule<'a> {
+        PlacementRule { notes: false, llama_args: false, kv_mib: Some(kv_mib) }
+    }
+}
+
+/// [`resolve_parts_on`] for an engine that places its own weights (PolyStrata): the context is decided exactly as before,
+/// and the placement is sized with [`PlacementRule::estimated`] — the offload is still returned (the estimator needs a
+/// placement to size, and it is read as a stand-in), but nothing here claims it is that engine's own choice.
+pub(crate) fn resolve_parts_on_for(
+    model: &ModelFiles,
+    o: &LaunchOptions,
+    backend: Backend,
+    preset: PresetId,
+    hw: &HardwareFacts,
+    plan: Option<&crate::gpuplan::GpuPlan>,
+    placement: PlacementRule<'_>,
+) -> Resolved {
+    resolve_parts_with(model, o, backend, preset, hw, plan, placement)
+}
+
+fn resolve_parts_with(
+    model: &ModelFiles,
+    o: &LaunchOptions,
+    backend: Backend,
+    preset: PresetId,
+    hw: &HardwareFacts,
+    plan: Option<&crate::gpuplan::GpuPlan>,
+    placement: PlacementRule<'_>,
+) -> Resolved {
     let f = &model.facts;
+    let user = if placement.llama_args { extra::parse(&o.extra_args) } else { extra::UserArgs::default() };
+    // The person's own inference flags are the launch's values. The copy Plinth would write is removed from the line before
+    // their arguments are appended (`extra::filter`), so the plan, the estimate and the argv say the same thing.
+    let mut effective = o.clone();
+    if user.batch.is_some() {
+        effective.tuning.batch = user.batch;
+    }
+    if let Some(flash) = user.flash {
+        effective.tuning.flash_attn = flash;
+    }
+    if user.threads.is_some() {
+        effective.tuning.threads = user.threads;
+    }
+    if user.parallel.is_some() {
+        effective.tuning.parallel = user.parallel;
+    }
+    let mut force_explicit = false;
+    if let Some(layers) = user.gpu_layers {
+        effective.gpu_layers = match layers {
+            extra::Layers::N(n) => Some(n),
+            extra::Layers::Auto | extra::Layers::All => None,
+        };
+        // `auto`/`all` name no number Plinth can size; the engine decides the placement.
+        force_explicit = matches!(layers, extra::Layers::Auto | extra::Layers::All);
+    }
+    if let Some(moe) = user.cpu_moe {
+        match moe {
+            extra::CpuMoeChoice::All => {
+                effective.cpu_moe_all = true;
+                effective.n_cpu_moe = None;
+            }
+            extra::CpuMoeChoice::First(n) => {
+                effective.cpu_moe_all = false;
+                effective.n_cpu_moe = Some(n);
+            }
+        }
+    }
+    let o = &effective;
     let (base_ctx, batch, ubatch, margin_mib, vram_cap_mib) = match preset {
         PresetId::Balanced => (CONTEXT_FLOOR, 512u32, 256u32, 512u64, None),
         PresetId::LongContext => (32768, 512, 256, 768, None),
@@ -781,7 +987,10 @@ pub(crate) fn resolve_parts_on(model: &ModelFiles, o: &LaunchOptions, backend: B
     };
     // a batch the user chose: `-b` is it, `-ub` stays at the preset's value unless that is more than the batch
     let batch = o.tuning.batch.filter(|b| *b > 0).unwrap_or(batch);
-    let ubatch = ubatch.min(batch);
+    let mut ubatch = ubatch.min(batch);
+    if let Some(ub) = user.ubatch.filter(|n| *n > 0) {
+        ubatch = ub;
+    }
     // the cards that will really run; without a plan (the no-adapter path) the requested set stands in, as it always did
     let cards = plan.map_or_else(|| launch_cards(backend, hw, o), |p| p.estimate_set(hw));
     let free_mib = match plan.map(|p| p.memory(hw)) {
@@ -790,7 +999,24 @@ pub(crate) fn resolve_parts_on(model: &ModelFiles, o: &LaunchOptions, backend: B
         None => cards.free_mib(hw),
     };
     let cpu_only = cards.is_empty() || backend == Backend::Cpu || o.force_cpu;
-    let basis = Basis { model, o, free_mib, cpu_only, margin_mib, vram_cap_mib, kv_bytes: o.tuning.cache_type.unwrap_or(CacheType::F16).bytes_per_element() };
+    let default_k_bytes = o.tuning.cache_type.map_or(CacheType::F16.bytes_per_element(), |c| c.bytes_per_element());
+    let k_bytes = user.cache_k.as_ref().map_or(Some(default_k_bytes), extra::KvWord::bytes);
+    let v_bytes = user.cache_v.as_ref().map_or(Some(default_k_bytes), extra::KvWord::bytes);
+    let kv_unknown = k_bytes.is_none() || v_bytes.is_none();
+    let cache_k = user.cache_k.as_ref().map(|w| w.word().to_string()).filter(|w| !w.is_empty()).or_else(|| o.tuning.cache_type.map(|c| c.as_str().to_string()));
+    let cache_v = user.cache_v.as_ref().map(|w| w.word().to_string()).filter(|w| !w.is_empty()).or_else(|| o.tuning.cache_type.map(|c| c.as_str().to_string()));
+    let basis = Basis {
+        model,
+        o,
+        free_mib,
+        cpu_only,
+        margin_mib,
+        vram_cap_mib,
+        kv_k_bytes: k_bytes.unwrap_or(CacheType::F16.bytes_per_element()),
+        kv_v_bytes: v_bytes.unwrap_or(CacheType::F16.bytes_per_element()),
+        force_explicit,
+        kv_mib: placement.kv_mib,
+    };
     let train = f.context_length.and_then(|c| u32::try_from(c).ok());
     let mut notes = Vec::new();
     let mut context = match o.context {
@@ -808,14 +1034,51 @@ pub(crate) fn resolve_parts_on(model: &ModelFiles, o: &LaunchOptions, backend: B
         None => base_ctx,
     };
     if let Some(train) = train {
-        if context > train {
-            context = train;
-            notes.push(format!("The model was trained for at most {train} tokens, so the context is capped there."));
+        if context > train && o.tuning.yarn_target.is_none() {
+            if o.context.is_some() {
+                // A context the person gave (their launch file, profile or the parameters tab) is used as it is: the stated
+                // length is a fact to say, never a reason to rewrite the number behind their back. No scaling is added on
+                // its own; the engine decides whether it runs at that length.
+                notes.push(format!("The context is {context} tokens, past the {train} this model states, as it was set; Plinth adds no rope scaling, so llama.cpp decides whether it runs at that length."));
+            } else {
+                context = train;
+                notes.push(format!("The model was trained for at most {train} tokens, so the context is capped there."));
+            }
+        }
+    }
+    // An explicit extension (issue #279) is the length this launch runs at: the person's own target, not the model's
+    // stated length and not a preset. The plan has already refused a target it cannot honour.
+    if let Some(target) = o.tuning.yarn_target {
+        context = target;
+        notes.push(format!(
+            "The context is {target} tokens: the length this launch extends to with YaRN (the model states {}).",
+            train.map_or_else(|| "no length of its own".to_string(), |t| format!("{t} tokens"))
+        ));
+    }
+    // The person's own `-c/--ctx-size` is the context this launch runs at, written as they wrote it. Plinth's training-length
+    // cap is a fact about the model, not a second decision: it is said, and the engine decides.
+    if let Some(c) = user.context {
+        context = if c == 0 { train.unwrap_or(base_ctx) } else { c };
+        notes.push(if c == 0 {
+            format!("The context is {context} tokens: your `-c 0` asks llama.cpp to load the model's own length.")
+        } else {
+            format!("The context is {c} tokens: the value your extra arguments name (`-c/--ctx-size`), used as written.")
+        });
+        if let Some(train) = train.filter(|t| c > *t) {
+            notes.push(format!("Your context is longer than the {train} tokens this model states; the engine decides how it runs."));
         }
     }
     let ple_to_cpu = f.has_per_layer_token_embd;
     let placed = basis.place(context);
-    notes.extend(placed.notes);
+    if placement.notes {
+        notes.extend(placed.notes);
+        if let Some(s) = user.sentence() {
+            notes.push(s);
+        }
+        if let Some(s) = user.unknown_estimate() {
+            notes.push(s);
+        }
+    }
     if cards.is_multi() && free_mib.is_some() {
         notes.push(format!(
             "The launch may use {} graphics cards ({}), so its context and offload are sized from their total free video memory, {} MiB.",
@@ -824,7 +1087,20 @@ pub(crate) fn resolve_parts_on(model: &ModelFiles, o: &LaunchOptions, backend: B
             free_mib.unwrap_or(0)
         ));
     }
-    Resolved { context, batch, ubatch, flash_attn: o.tuning.flash_attn, offload: placed.offload, ple_to_cpu, notes }
+    Resolved {
+        context,
+        batch,
+        ubatch,
+        parallel: o.tuning.parallel.filter(|n| *n > 0).unwrap_or(1),
+        threads: o.tuning.threads.filter(|n| *n > 0),
+        flash_attn: o.tuning.flash_attn,
+        offload: placed.offload,
+        ple_to_cpu,
+        cache_k,
+        cache_v,
+        kv_unknown,
+        notes,
+    }
 }
 
 /// Whether the vision projector of this launch stays in system memory (llama.cpp `--no-mmproj-offload`). The person's own
@@ -848,13 +1124,13 @@ fn build_args_on(p: &Prepared, preset: PresetId, hw: &HardwareFacts, plan: Optio
         "-c".into(),
         r.context.to_string(),
         "-np".into(),
-        t.parallel.filter(|n| *n > 0).unwrap_or(1).to_string(),
+        r.parallel.to_string(),
         "-b".into(),
         r.batch.to_string(),
         "-ub".into(),
         r.ubatch.to_string(),
     ];
-    if let Some(n) = t.threads.filter(|n| *n > 0) {
+    if let Some(n) = r.threads {
         a.extend(["-t".into(), n.to_string()]);
     }
     if let Some(fa) = r.flash_attn {
@@ -892,28 +1168,115 @@ fn build_args_on(p: &Prepared, preset: PresetId, hw: &HardwareFacts, plan: Optio
         }
     }
     let mut spec: Vec<&str> = Vec::new();
-    if let Some(d) = p.artifacts.get("draft") {
-        a.extend(["-md".into(), d.to_string_lossy().into_owned()]);
-        if r.offload != Offload::CpuOnly {
-            a.extend(["-ngld".into(), "99".into()]);
-        } else if forced_cpu {
-            a.extend(["-ngld".into(), "0".into()]);
+    // `Drafting::Off` also keeps the saved draft model off the line: the person turned drafting off, and `-md` would open a
+    // second model anyway (with `--spec-type draft-simple`, and with the MTP blocks of an MTP file).
+    if t.drafting != Some(crate::types::Drafting::Off) {
+        if let Some(d) = p.artifacts.get("draft") {
+            a.extend(["-md".into(), d.to_string_lossy().into_owned()]);
+            if r.offload != Offload::CpuOnly {
+                a.extend(["-ngld".into(), "99".into()]);
+            } else if forced_cpu {
+                a.extend(["-ngld".into(), "0".into()]);
+            }
+            // The MTP draft layer of a model family is read with its own speculative type (issue #163); any other
+            // draft model keeps llama.cpp's plain draft path.
+            let name = d.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            spec.push(if crate::draft::is_mtp_file(name) { "draft-mtp" } else { "draft-simple" });
         }
-        // The MTP draft layer of a model family is read with its own speculative type (issue #163); any other
-        // draft model keeps llama.cpp's plain draft path.
-        let name = d.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        spec.push(if crate::draft::is_mtp_file(name) { "draft-mtp" } else { "draft-simple" });
     }
-    if p.options.mtp && !spec.contains(&"draft-mtp") {
+    // `Drafting::Off` wins over a saved `mtp: true`: the same rule as in `plan`, so the preview and the start agree.
+    if p.options.mtp && t.drafting != Some(crate::types::Drafting::Off) && !spec.contains(&"draft-mtp") {
         spec.push("draft-mtp");
     }
     if !spec.is_empty() {
         a.extend(["--spec-type".into(), spec.join(",")]);
     }
     a.push("--no-webui".into());
-    // the person's own extra arguments, last and verbatim (validated in the plan; one argv element each, no shell)
+    // An explicit YaRN extension (issue #279), unless the person's own arguments already decide the rope scaling.
+    if let (Some(target), false) = (t.yarn_target, names_rope_flags(&p.options.extra_args)) {
+        if let Some(train) = context_of(&p.model).0 {
+            a.extend(rope_args(train, target));
+        }
+    }
+    // the person's own extra arguments, last and verbatim (validated in the plan; one argv element each, no shell). Their
+    // explicit value for an inference option replaces Plinth's copy instead of being appended beside it; aliases and both
+    // sides of a boolean pair are one option (`extra::parse`/`extra::filter`).
+    let user = extra::parse(&p.options.extra_args);
+    extra::filter(&mut a, &user);
     a.extend(p.options.extra_args.iter().cloned());
     a
+}
+
+/// What the model states about its context and about positions: the GGUF header's own keys (`gguf_meta`), or a native
+/// pack's own header (`basalt::pack_meta`). Metadata only — nothing here decides a byte of any pack (issue #279).
+fn context_of(model: &ModelFiles) -> (Option<u32>, crate::context::RopeScaling) {
+    let first = model.first();
+    let meta = if crate::basalt::native_pack::is_basalt_pack(model) {
+        crate::basalt::pack_meta::facts(first).map(|f| crate::gguf_meta::GgufMeta {
+            architecture: f.architecture,
+            context_length: f.context_length,
+            rope_scaling_type: f.rope_scaling_type,
+            rope_scaling_factor: f.rope_scaling_factor,
+            rope_scaling_original_context: f.rope_scaling_original_context,
+            rope_freq_base: f.rope_freq_base,
+        })
+    } else {
+        crate::gguf_meta::read_meta(first)
+    };
+    match meta {
+        Some(m) => (
+            m.context_length.and_then(|c| u32::try_from(c).ok()).filter(|n| *n > 0),
+            crate::context::RopeScaling { kind: m.rope_scaling_type, factor: m.rope_scaling_factor, original_context: m.rope_scaling_original_context },
+        ),
+        None => (None, crate::context::RopeScaling::default()),
+    }
+}
+
+/// The flags an extension from `train` to `target` passes: `--rope-scaling yarn`, `--yarn-orig-ctx <the stated length>`
+/// and `--rope-freq-scale <stated / target>` (the raw ggml knob, 1 / factor).
+fn rope_args(train: u32, target: u32) -> Vec<String> {
+    vec![
+        "--rope-scaling".into(),
+        "yarn".into(),
+        "--yarn-orig-ctx".into(),
+        train.to_string(),
+        "--rope-freq-scale".into(),
+        rope_freq_scale(train, target),
+    ]
+}
+
+/// The rope flags llama.cpp takes for an extension; the person's own extra arguments naming any of them decide the
+/// scaling, and Plinth then writes none of its own (issue #279).
+fn names_rope_flags(args: &[String]) -> bool {
+    const ROPE: [&str; 6] = ["--rope-scaling", "--rope-scale", "--rope-freq-scale", "--yarn-orig-ctx", "--yarn-ext-factor", "--yarn-attn-factor"];
+    args.iter().any(|a| ROPE.iter().any(|f| a == f || a.strip_prefix(f).is_some_and(|rest| rest.starts_with('='))))
+}
+
+/// `--rope-freq-scale` for an extension from `train` to `target`: the raw ggml knob, 1 / factor.
+fn rope_freq_scale(train: u32, target: u32) -> String {
+    let v = f64::from(train) / f64::from(target);
+    let s = format!("{v:.6}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Why an explicit extension to `target` cannot be written, in one sentence; `None` when it can. `declared` is the
+/// length the model states and `rope` the scaling its own metadata already applies.
+fn yarn_refusal(declared: Option<u32>, rope: &crate::context::RopeScaling, target: u32) -> Option<String> {
+    if rope.is_active() {
+        return Some(format!(
+            "This model already scales positions in its own metadata ({}), and Plinth does not stack a second scaling on top of it. Remove the extension, or use a model file without one",
+            rope.kind.clone().unwrap_or_else(|| format!("factor {}", rope.factor.unwrap_or(1.0)))
+        ));
+    }
+    match declared {
+        None => Some(
+            "This model states no context length, so Plinth cannot work out the factor an extension needs and does not guess one. Pass --rope-scaling yarn, --yarn-orig-ctx <the length it was trained for> and --rope-freq-scale <that length / your target> yourself in the extra arguments, or remove the extension".to_string(),
+        ),
+        Some(train) if target <= train => Some(format!(
+            "The extension asks for {target} tokens, which is not longer than the {train} tokens this model states; an extension has to extend. Choose a longer target, or remove the extension"
+        )),
+        Some(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -1068,6 +1431,16 @@ mod tests {
     }
 
     #[test]
+    fn restored_cpu_experts_keep_the_exact_llama_flags() {
+        for (all, n, expected) in [(true, None, "--cpu-moe"), (false, Some(7), "--n-cpu-moe 7")] {
+            let options = LaunchOptions { gpu_layers: Some(99), cpu_moe_all: all, n_cpu_moe: n, ..Default::default() };
+            let p = prepared(moe_facts(), 36_000 * MIB, Backend::Cuda12, options);
+            let args = build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ");
+            assert!(args.contains("-ngl 99") && args.contains(expected), "{args}");
+        }
+    }
+
+    #[test]
     fn low_vram_moves_more_experts_to_cpu_than_balanced() {
         let p = prepared(moe_facts(), 36_000 * MIB, Backend::Cuda12, LaunchOptions::default());
         let n = |preset| match resolve(&p, preset, &hw(13_700)).offload {
@@ -1141,14 +1514,67 @@ mod tests {
         // not enough video memory beside the weights: the rungs stop where the card is full
         let mid = resolve(&p, PresetId::Balanced, &hw_ram(2_300, 20)).context;
         assert!((4096..40_960).contains(&mid), "{mid}");
-        // a context the user chose wins, and is capped at the training length
+        // a context the user chose wins as it is (the stated length is said, not enforced)
         let own = prepared(small_dense_facts(), 700 * MIB, Backend::Cuda12, LaunchOptions { context: Some(100_000), ..Default::default() });
-        assert_eq!(resolve(&own, PresetId::Balanced, &hw_ram(13_700, 20)).context, 40_960);
+        let r = resolve(&own, PresetId::Balanced, &hw_ram(13_700, 20));
+        assert_eq!(r.context, 100_000);
+        assert!(r.notes.iter().any(|n| n.contains("100000") && n.contains("40960")), "{:?}", r.notes);
         let own = prepared(small_dense_facts(), 700 * MIB, Backend::Cuda12, LaunchOptions { context: Some(6_000), ..Default::default() });
         assert_eq!(resolve(&own, PresetId::Balanced, &hw_ram(13_700, 20)).context, 6_000);
         // the opt-in presets keep their own numbers
         assert_eq!(resolve(&p, PresetId::LongContext, &hw_ram(13_700, 20)).context, 32_768);
         assert_eq!(resolve(&p, PresetId::LowVram, &hw_ram(13_700, 20)).context, 2_048);
+    }
+
+    #[test]
+    fn an_explicit_context_is_not_silently_cut_to_the_stated_length() {
+        // Issue #279 review: a number the person (or another tool's launch file) set is the launch's number. The stated
+        // length is a fact about the file, not a licence to rewrite the request; no scaling is added either.
+        let t = tempfile::tempdir().unwrap();
+        let m32 = t.path().join("m32.gguf");
+        write_meta_gguf(&m32, "llama", Some(32_768), None);
+        let facts32 = GgufFacts { architecture: Some("llama".into()), block_count: Some(32), context_length: Some(32_768), ..Default::default() };
+        let mut p = prepared(facts32, 4_000 * MIB, Backend::Cuda12, LaunchOptions { context: Some(65_536), ..Default::default() });
+        p.model.shards = vec![m32.clone()];
+        let r = resolve(&p, PresetId::Balanced, &hw(13_700));
+        assert_eq!(r.context, 65_536, "an explicit context is not reduced: {:?}", r.notes);
+        let s = build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ");
+        assert!(s.contains("-c 65536"), "{s}");
+        assert!(!s.contains("--rope-scaling"), "no extension is added on its own: {s}");
+        assert!(r.notes.iter().any(|n| n.contains("65536") && n.contains("32768") && n.contains("no rope scaling")), "the stated length is said, not silently crossed: {:?}", r.notes);
+        // A preset nobody chose keeps being capped at the stated length (a 2048-token file cannot hold Long context's 32768).
+        let mut q = prepared(GgufFacts { architecture: Some("llama".into()), block_count: Some(32), context_length: Some(2_048), ..Default::default() }, 4_000 * MIB, Backend::Cuda12, LaunchOptions::default());
+        q.model.shards = vec![m32];
+        assert_eq!(resolve(&q, PresetId::LongContext, &hw(13_700)).context, 2_048);
+        // The matrix the review asked for: a 1048576-token header runs 256K/512K/1M exactly and writes no scaling; an
+        // explicit YaRN target past it is written once, from that same stated length.
+        let m1m = t.path().join("m1m.gguf");
+        write_meta_gguf(&m1m, "llama", Some(1_048_576), None);
+        let facts1m = GgufFacts { architecture: Some("llama".into()), block_count: Some(32), context_length: Some(1_048_576), ..Default::default() };
+        for ctx in [262_144u32, 524_288, 1_048_576] {
+            let mut p = prepared(facts1m.clone(), 4_000 * MIB, Backend::Cuda12, LaunchOptions { context: Some(ctx), ..Default::default() });
+            p.model.shards = vec![m1m.clone()];
+            let r = resolve(&p, PresetId::Balanced, &hw(13_700));
+            assert_eq!(r.context, ctx, "{ctx}");
+            let s = build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ");
+            assert!(s.contains(&format!("-c {ctx}")) && !s.contains("--rope-scaling") && !s.contains("--yarn-orig-ctx"), "within the stated length nothing is scaled: {s}");
+        }
+        let mut p = prepared(facts1m, 4_000 * MIB, Backend::Cuda12, LaunchOptions { tuning: crate::types::Tuning { yarn_target: Some(2_097_152), ..Default::default() }, ..Default::default() });
+        p.model.shards = vec![m1m];
+        let s = build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ");
+        assert!(s.contains("-c 2097152"), "{s}");
+        assert_eq!(s.matches("--rope-scaling").count(), 1, "one scaling, not two: {s}");
+        assert!(s.contains("--yarn-orig-ctx 1048576") && s.contains("--rope-freq-scale 0.5"), "{s}");
+        // A file that states no length is not given one as a ceiling either.
+        let mut u = prepared(GgufFacts { architecture: Some("llama".into()), block_count: Some(32), ..Default::default() }, 4_000 * MIB, Backend::Cuda12, LaunchOptions { context: Some(1_048_576), ..Default::default() });
+        u.model.shards = vec![m32_unknown(t.path())];
+        assert_eq!(resolve(&u, PresetId::Balanced, &hw(13_700)).context, 1_048_576);
+    }
+
+    fn m32_unknown(dir: &std::path::Path) -> std::path::PathBuf {
+        let p = dir.join("unknown.gguf");
+        write_meta_gguf(&p, "llama", None, None);
+        p
     }
 
     #[test]
@@ -1273,6 +1699,16 @@ mod tests {
         assert_eq!(preview.spec.args, launch.args, "the preview shows the launch's arguments");
         assert_eq!(preview.spec.env, launch.env, "the preview shows the launch's environment");
         assert!(preview.probes.is_empty(), "both answers are written down, so nothing is left to probe: {:?}", preview.probes);
+
+        // A person's own `--device` is explicit: Plinth writes no second device and the plan marks the set and the figures
+        // unknown, never the request's sum. The raw flag is the one on the line.
+        let mut q = p.clone();
+        q.options.extra_args = vec!["-dev".into(), "CUDA1".into()];
+        let preview = a.launch_spec_preview(&q, &preset, &hw);
+        assert!(preview.plan.unknown.is_some(), "the engine reads the person's cards: {:?}", preview.plan);
+        assert!(preview.plan.effective.indices.is_empty(), "{:?}", preview.plan);
+        assert!(!preview.spec.args.windows(2).any(|w| w == ["--device", "CUDA0,CUDA1"]), "no second device: {:?}", preview.spec.args);
+        assert!(preview.spec.args.windows(2).any(|w| w == ["-dev", "CUDA1"]), "{:?}", preview.spec.args);
     }
 
     #[test]
@@ -1287,6 +1723,62 @@ mod tests {
         assert!(a.plan(&model, &bad).unwrap().warnings.iter().any(|w| w.contains("needs Flash Attention")));
         let ok = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q4_0), flash_attn: Some(true), ..Default::default() }, ..Default::default() };
         assert!(!a.plan(&model, &ok).unwrap().warnings.iter().any(|w| w.contains("needs Flash Attention")));
+        // the person's own words are the effective ones: `-fa off` with a quantized `-ctv` is the same refusal at the engine
+        let extra = LaunchOptions { extra_args: ["-fa", "off", "-ctv", "q4_0"].map(String::from).to_vec(), ..Default::default() };
+        assert!(a.plan(&model, &extra).unwrap().warnings.iter().any(|w| w.contains("needs Flash Attention") && w.contains("q4_0")), "the override is seen");
+    }
+
+    #[test]
+    fn a_saved_ple_table_is_said_not_used_and_no_flag_is_written() {
+        let t = tempfile::tempdir().unwrap();
+        let a = adapter_with_fake_build(t.path());
+        let dir = t.path().join("models/o/m/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_gguf(&dir.join("m-Q4_K_M.gguf"), "llama");
+        let model = ModelFiles::from_gguf(&dir.join("m-Q4_K_M.gguf")).unwrap();
+        let ple = dir.join("ple.gguf");
+        std::fs::write(&ple, b"x").unwrap();
+        let opts = LaunchOptions { ple_gguf: Some(ple.clone()), ..Default::default() };
+        let plan = a.plan(&model, &opts).unwrap();
+        assert!(plan.warnings.iter().any(|w| w.contains("does not read a PLE table") && w.contains("ple.gguf")), "{:?}", plan.warnings);
+        let p = prepared(model.facts.clone(), 700 * MIB, Backend::Cuda12, opts);
+        assert!(!build_args(&p, PresetId::Balanced, &hw(13_700)).iter().any(|a| a == "--ple" || a == "-ot"), "no PLE flag is written");
+    }
+
+    #[test]
+    fn ot_stays_refused_for_a_model_without_ple_too() {
+        // H5: the audit proposed releasing `-ot` when the model has no per-layer embedding tensor. That would make an
+        // option's ownership depend on a model fact read later; the boundary is checked before the facts, and the answer is
+        // the same for every model. This pins the refusal on the model the proposal would have released it for.
+        let t = tempfile::tempdir().unwrap();
+        let a = adapter_with_fake_build(t.path());
+        let dir = t.path().join("models/o/m/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_gguf(&dir.join("m-Q4_K_M.gguf"), "llama");
+        let model = ModelFiles::from_gguf(&dir.join("m-Q4_K_M.gguf")).unwrap();
+        assert!(!model.facts.has_per_layer_token_embd, "the fixture is the model the proposal would release");
+        let opts = LaunchOptions { extra_args: vec!["-ot".into(), "some_tensor=CPU".into()], ..Default::default() };
+        let err = a.plan(&model, &opts).unwrap_err().to_string();
+        assert!(err.contains("-ot") && err.contains("refused"), "{err}");
+    }
+
+    #[test]
+    fn a_person_spec_type_replaces_plinths_mtp_step_and_argument() {
+        let t = tempfile::tempdir().unwrap();
+        let a = adapter_with_fake_build(t.path());
+        let dir = t.path().join("models/o/m/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_gguf(&dir.join("m-Q4_K_M.gguf"), "llama");
+        let model = ModelFiles::from_gguf(&dir.join("m-Q4_K_M.gguf")).unwrap();
+        let opts = LaunchOptions { mtp: true, extra_args: vec!["--spec-type".into(), "draft-simple".into()], ..Default::default() };
+        let plan = a.plan(&model, &opts).unwrap();
+        assert!(!plan.steps.iter().any(|s| s.contains("multi-token-prediction")), "{:?}", plan.steps);
+        assert!(plan.steps.iter().any(|s| s.contains("speculative-decoding types in your extra arguments")), "{:?}", plan.steps);
+        let p = prepared(model.facts.clone(), 700 * MIB, Backend::Cuda12, opts);
+        let line = build_args(&p, PresetId::Balanced, &hw(13_700));
+        assert_eq!(line.iter().filter(|a| a.as_str() == "--spec-type").count(), 1, "{line:?}");
+        assert!(line.windows(2).any(|w| w == ["--spec-type", "draft-simple"]), "{line:?}");
+        assert!(!line.iter().any(|a| a == "draft-mtp"), "{line:?}");
     }
 
     /// An adapter over a temp library that holds one (fake) CPU build, and a model folder inside it.
@@ -1380,6 +1872,230 @@ mod tests {
         assert!(s.contains(r"-md D:\m\mtp-Qwen3-8B-Q8_0.gguf") && s.contains("--spec-type draft-mtp") && !s.contains("draft-simple"), "{s}");
         // Auto drafting is a real tuning field for llama.cpp, and Off is the only choice that stops it
         assert!(crate::types::Tuning { drafting: Some(crate::types::Drafting::Off), ..Default::default() }.ignored_warning(EngineId::LlamaCpp, false).is_none());
+    }
+
+    /// `Drafting::Off` is documented as the one choice that tells llama.cpp to draft nothing: no draft layer and no MTP
+    /// blocks (`crate::types::Drafting`). A saved `mtp: true` beside it must not put the blocks back on the command line
+    /// — the person turned the engines' drafting off, and a model without MTP blocks would not even start with it.
+    #[test]
+    fn an_explicit_drafting_off_keeps_the_mtp_blocks_off_the_command_line_and_out_of_the_plan() {
+        let f = GgufFacts { architecture: Some("llama".into()), block_count: Some(32), ..Default::default() };
+        let off = crate::types::Tuning { drafting: Some(crate::types::Drafting::Off), ..Default::default() };
+        let mut p = prepared(f.clone(), 4_000 * MIB, Backend::Cuda12, LaunchOptions { mtp: true, tuning: off.clone(), ..Default::default() });
+        // a saved draft model is not opened either; `-md` and `-ngld` are what would open it
+        p.artifacts.insert("draft".into(), PathBuf::from(r"D:\m\draft.gguf"));
+        let s = build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ");
+        assert!(!s.contains("--spec-type"), "drafting off, so no speculative type at all: {s}");
+        assert!(!s.contains("draft-mtp"), "{s}");
+        assert!(!s.contains("-md") && !s.contains("-ngld"), "no draft layer is opened: {s}");
+        // without the explicit off, `mtp` still asks for the model's own blocks (unchanged)
+        p.options.tuning = crate::types::Tuning::default();
+        p.artifacts.clear();
+        assert!(build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ").contains("--spec-type draft-mtp"));
+        // and the plan says it drafts only when it really does
+        let t = tempfile::tempdir().unwrap();
+        let a = adapter_with_fake_build(t.path());
+        let dir = t.path().join("models/o/m/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_gguf(&dir.join("m-Q4_K_M.gguf"), "llama");
+        let model = ModelFiles::from_gguf(&dir.join("m-Q4_K_M.gguf")).unwrap();
+        let plan_off = a.plan(&model, &LaunchOptions { mtp: true, tuning: off, ..Default::default() }).unwrap();
+        assert!(!plan_off.steps.iter().any(|s| s.contains("multi-token-prediction")), "{:?}", plan_off.steps);
+        let plan_on = a.plan(&model, &LaunchOptions { mtp: true, ..Default::default() }).unwrap();
+        assert!(plan_on.steps.iter().any(|s| s.contains("multi-token-prediction")), "{:?}", plan_on.steps);
+    }
+
+    /// A GGUF header with `general.architecture` and the context/rope keys given, and no tensors.
+    fn write_meta_gguf(path: &std::path::Path, arch: &str, ctx: Option<u32>, rope: Option<(&str, u32)>) {
+        fn kv_str(out: &mut Vec<u8>, k: &str, v: &str) {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&8u32.to_le_bytes());
+            out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            out.extend_from_slice(v.as_bytes());
+        }
+        fn kv_u32(out: &mut Vec<u8>, k: &str, v: u32) {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut kvs: Vec<Vec<u8>> = Vec::new();
+        let mut a = Vec::new();
+        kv_str(&mut a, "general.architecture", arch);
+        kvs.push(a);
+        if let Some(c) = ctx {
+            let mut b = Vec::new();
+            kv_u32(&mut b, &format!("{arch}.context_length"), c);
+            kvs.push(b);
+        }
+        if let Some((kind, orig)) = rope {
+            let mut c = Vec::new();
+            kv_str(&mut c, &format!("{arch}.rope.scaling.type"), kind);
+            kvs.push(c);
+            let mut d = Vec::new();
+            kv_u32(&mut d, &format!("{arch}.rope.scaling.original_context_length"), orig);
+            kvs.push(d);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        for k in &kvs {
+            out.extend_from_slice(k);
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn an_explicit_extension_writes_the_rope_flags_and_runs_at_the_target() {
+        // Issue #279: an extension is written only when the person asks for one, and then exactly as asked.
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("m.gguf");
+        write_meta_gguf(&file, "llama", Some(262_144), None);
+        let f = GgufFacts { architecture: Some("llama".into()), block_count: Some(32), context_length: Some(262_144), ..Default::default() };
+        let opts = LaunchOptions { context: Some(8192), tuning: crate::types::Tuning { yarn_target: Some(524_288), ..Default::default() }, ..Default::default() };
+        let mut p = prepared(f, 36_000 * MIB, Backend::Cuda12, opts);
+        p.model.shards = vec![file.clone()];
+        let s = build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ");
+        assert!(s.contains("--rope-scaling yarn"), "{s}");
+        assert!(s.contains("--yarn-orig-ctx 262144"), "{s}");
+        assert!(s.contains("--rope-freq-scale 0.5"), "{s}");
+        assert!(s.contains("-c 524288"), "the launch runs at the target, not at the stated length: {s}");
+        // the preview and the real start write the same extension (they differ only in the device probe)
+        let dl: Arc<dyn Downloader> = Arc::new(crate::download::RuntimeDownloader::new(std::env::temp_dir().join("plinth-test-lib")).unwrap());
+        let a = LlamaCppAdapter::new(Library::new(r"D:\lib"), dl);
+        let preset = a.presets().remove(0);
+        for spec in [a.launch_spec(&p, &preset, &hw(13_700)), a.launch_spec_preview(&p, &preset, &hw(13_700)).spec] {
+            let line = spec.args.join(" ");
+            assert!(line.contains("--rope-scaling yarn --yarn-orig-ctx 262144 --rope-freq-scale 0.5"), "{line}");
+        }
+        // without one there is no rope flag at all, and the model's own length stands
+        let mut plain = prepared(GgufFacts { architecture: Some("llama".into()), block_count: Some(32), context_length: Some(262_144), ..Default::default() }, 36_000 * MIB, Backend::Cuda12, LaunchOptions { context: Some(262_144), ..Default::default() });
+        plain.model.shards = vec![file];
+        let s = build_args(&plain, PresetId::Balanced, &hw(13_700)).join(" ");
+        assert!(!s.contains("--rope-scaling") && !s.contains("--yarn-orig-ctx") && !s.contains("--rope-freq-scale"), "{s}");
+        assert!(s.contains("-c 262144"), "{s}");
+        // a file whose header states a scaling of its own is never given a second one
+        let scaled = t.path().join("scaled.gguf");
+        write_meta_gguf(&scaled, "llama", Some(262_144), Some(("yarn", 65_536)));
+        let mut q = prepared(GgufFacts { architecture: Some("llama".into()), block_count: Some(32), ..Default::default() }, 36_000 * MIB, Backend::Cuda12, LaunchOptions { tuning: crate::types::Tuning { yarn_target: Some(524_288), ..Default::default() }, ..Default::default() });
+        q.model.shards = vec![scaled];
+        let (declared, rope) = context_of(&q.model);
+        assert_eq!(declared, Some(262_144));
+        assert!(rope.is_active());
+        assert!(yarn_refusal(declared, &rope, 524_288).is_some());
+        // and the plan refuses it before anything starts
+        let dl: Arc<dyn Downloader> = Arc::new(crate::download::RuntimeDownloader::new(std::env::temp_dir().join("plinth-test-lib")).unwrap());
+        let a = LlamaCppAdapter::new(Library::new(r"D:\lib"), dl);
+        assert!(a.plan(&q.model, &q.options).is_err());
+    }
+
+    #[test]
+    fn an_extension_is_never_stacked_guessed_or_shorter_and_raw_arguments_win() {
+        let none = crate::context::RopeScaling::default();
+        let yarn = crate::context::RopeScaling { kind: Some("yarn".into()), factor: Some(4.0), original_context: Some(65_536) };
+        let off = crate::context::RopeScaling { kind: Some("none".into()), factor: None, original_context: None };
+        // a file that already scales positions: a second scaling is never stacked on it
+        assert!(yarn_refusal(Some(262_144), &yarn, 524_288).is_some());
+        // a file that says `none` does not scale, so an extension is allowed
+        assert!(yarn_refusal(Some(262_144), &off, 524_288).is_none());
+        // a model that states no length: no factor is guessed
+        assert!(yarn_refusal(None, &none, 524_288).is_some());
+        // a target that is not longer than the stated length is not an extension
+        assert!(yarn_refusal(Some(262_144), &none, 262_144).is_some());
+        assert!(yarn_refusal(Some(262_144), &none, 131_072).is_some());
+        assert!(yarn_refusal(Some(262_144), &none, 524_288).is_none());
+        // the person's own rope arguments decide the scaling; Plinth writes none of its own
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("m.gguf");
+        write_meta_gguf(&file, "llama", Some(262_144), None);
+        let f = GgufFacts { architecture: Some("llama".into()), block_count: Some(32), context_length: Some(262_144), ..Default::default() };
+        let opts = LaunchOptions {
+            tuning: crate::types::Tuning { yarn_target: Some(524_288), ..Default::default() },
+            extra_args: vec!["--rope-scaling".into(), "linear".into()],
+            ..Default::default()
+        };
+        let mut p = prepared(f, 36_000 * MIB, Backend::Cuda12, opts);
+        p.model.shards = vec![file];
+        let s = build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ");
+        assert!(!s.contains("--yarn-orig-ctx"), "their flags are the ones that run: {s}");
+        assert!(s.ends_with("--rope-scaling linear"), "{s}");
+        // the knob is 1 / factor, written without trailing zeros
+        assert_eq!(rope_freq_scale(262_144, 524_288), "0.5");
+        assert_eq!(rope_freq_scale(262_144, 1_048_576), "0.25");
+        assert_eq!(rope_freq_scale(65_536, 262_144), "0.25");
+        assert_eq!(rope_args(262_144, 524_288).join(" "), "--rope-scaling yarn --yarn-orig-ctx 262144 --rope-freq-scale 0.5");
+        // the field's own bounds are the launch file's rule for a context
+        assert!(crate::types::Tuning { yarn_target: Some(255), ..Default::default() }.validate().is_err());
+        assert!(crate::types::Tuning { yarn_target: Some(4_194_305), ..Default::default() }.validate().is_err());
+        assert!(crate::types::Tuning { yarn_target: Some(524_288), ..Default::default() }.validate().is_ok());
+        // an engine that has no option for it says so instead of writing a flag
+        assert!(crate::types::Tuning { yarn_target: Some(524_288), ..Default::default() }.ignored_warning(EngineId::Basalt, false).is_some());
+    }
+
+    #[test]
+    fn the_persons_own_inference_flags_replace_plinths_copy_and_the_plan_follows() {
+        let opts = LaunchOptions {
+            context: Some(8192),
+            gpu_layers: Some(99),
+            tuning: Tuning {
+                batch: Some(1024),
+                flash_attn: Some(true),
+                cache_type: Some(CacheType::Q8_0),
+                threads: Some(6),
+                parallel: Some(2),
+                projector_on_cpu: Some(true),
+                ..Default::default()
+            },
+            extra_args: vec![
+                "-c", "16384", "-ctk", "f8_e4m3", "-ctv", "bf16", "-fa", "off", "-np", "3", "-b", "2048", "--gpu-layers", "20", "--spec-type", "draft-simple", "--threads", "4", "--mmproj-offload",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            ..Default::default()
+        };
+        let mut p = prepared(small_dense_facts(), 700 * MIB, Backend::Cuda12, opts);
+        p.artifacts.insert("mmproj".into(), PathBuf::from(r"D:\m\mmproj.gguf"));
+        let r = resolve(&p, PresetId::Balanced, &hw(13_700));
+        assert_eq!((r.context, r.batch, r.ubatch, r.parallel, r.threads), (16_384, 2_048, 256, 3, Some(4)));
+        assert_eq!(r.flash_attn, Some(false));
+        assert_eq!((r.cache_k.as_deref(), r.cache_v.as_deref()), (Some("f8_e4m3"), Some("bf16")));
+        assert!(!r.kv_unknown);
+        assert_eq!(r.offload, Offload::Explicit { gpu_layers: Some(20), cpu_moe: CpuMoe::None });
+        assert!(r.notes.iter().any(|n| n.contains("Your own extra arguments decide")), "{:?}", r.notes);
+
+        let line = build_args(&p, PresetId::Balanced, &hw(13_700));
+        let count = |flag: &str| line.iter().filter(|a| a.as_str() == flag || a.starts_with(&format!("{flag}="))).count();
+        for (flag, n) in [("-c", 1), ("-np", 1), ("-b", 1), ("-ub", 1), ("--threads", 1), ("-fa", 1), ("-ctk", 1), ("-ctv", 1), ("--gpu-layers", 1), ("--spec-type", 1), ("--mmproj-offload", 1), ("--no-mmproj-offload", 0), ("-t", 0), ("-ngl", 0), ("--cache-type-k", 0), ("--cache-type-v", 0)] {
+            assert_eq!(count(flag), n, "{flag} in {line:?}");
+        }
+        for pair in [["-c", "16384"], ["-np", "3"], ["-b", "2048"], ["-ub", "256"], ["--threads", "4"], ["-fa", "off"], ["-ctk", "f8_e4m3"], ["-ctv", "bf16"], ["--gpu-layers", "20"], ["--spec-type", "draft-simple"]] {
+            assert!(line.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1]), "{pair:?} in {line:?}");
+        }
+        assert!(line.iter().any(|a| a == "--mmproj-offload"), "{line:?}");
+        assert!(!line.iter().any(|a| a == "8192" || a == "1024" || a == "q8_0" || a == "draft-mtp"), "Plinth's copy is gone: {line:?}");
+    }
+
+    #[test]
+    fn a_cache_word_plinth_cannot_size_is_kept_and_the_estimate_is_marked_unknown() {
+        let opts = LaunchOptions {
+            context: Some(4096),
+            tuning: Tuning { cache_type: Some(CacheType::Q8_0), ..Default::default() },
+            extra_args: vec!["--cache-type-k".into(), "q3_k".into()],
+            ..Default::default()
+        };
+        let p = prepared(small_dense_facts(), 700 * MIB, Backend::Cuda12, opts);
+        let r = resolve(&p, PresetId::Balanced, &hw(13_700));
+        assert!(r.kv_unknown);
+        assert_eq!((r.cache_k.as_deref(), r.cache_v.as_deref()), (Some("q3_k"), Some("q8_0")));
+        assert!(r.notes.iter().any(|n| n.contains("cannot size") && n.contains("q3_k")), "{:?}", r.notes);
+        let line = build_args(&p, PresetId::Balanced, &hw(13_700));
+        assert_eq!(line.iter().filter(|a| a.as_str() == "--cache-type-k").count(), 1, "{line:?}");
+        assert!(line.windows(2).any(|w| w == ["--cache-type-k", "q3_k"]), "{line:?}");
+        assert!(line.windows(2).any(|w| w == ["--cache-type-v", "q8_0"]), "the V side stays Plinth's: {line:?}");
     }
 
     #[test]

@@ -463,4 +463,202 @@ mod tests {
         assert!(!r["nested"]["proxy"].as_str().unwrap().contains("u:p"));
         assert_eq!(r["endpoints"][0], "https://hf-mirror.com");
     }
+
+    /// A configured management key is marked where it is set in the bundle's settings, and a plaintext key an older
+    /// settings.json may still carry is blanked by key name too. `redact_json`'s `management_key` branch is exercised
+    /// directly, and a control marker shows that the rest of the document is still there.
+    #[test]
+    fn a_configured_management_key_is_marked_in_the_bundle_settings_and_redact_json() {
+        const KEY: &str = "SYNTH-BUNDLE-MGMT-276-4c8d2b1a6e9f";
+        const ACCESS: &str = "SYNTH-BUNDLE-ACCESS-276-8e7d6c5b4a3f";
+        const CONTROL: &str = "SYNTH-CONTROL-BUNDLE-276-1a2b3c4d5e6f";
+
+        let mut s = plinth_runtime::Settings::default();
+        s.remote.management_key = Some(KEY.into());
+        s.remote.access_key = Some(ACCESS.into());
+        // The file has no `remote` object: the marker creates it. Other settings must survive, which the control proves.
+        let v = settings_for_bundle(json!({ "language": CONTROL }), &s);
+        assert_eq!(v["language"], CONTROL, "a non-secret setting is still there: {v}");
+        assert_eq!(v["remote"]["management_key"], "<redacted>", "the configured key is marked: {v}");
+        assert_eq!(v["remote"]["access_key"], "<redacted>", "{v}");
+        let text = v.to_string();
+        assert!(!text.contains(KEY) && !text.contains(ACCESS), "{text}");
+
+        // An older settings.json may still carry a plaintext key; the key-name rule blanks it even when this run has no
+        // key of its own.
+        let old = settings_for_bundle(json!({ "remote": { "enabled": true, "management_key": KEY }, "language": CONTROL }), &plinth_runtime::Settings::default());
+        assert_eq!(old["remote"]["enabled"], true, "a boolean is not a secret: {old}");
+        assert_eq!(old["remote"]["management_key"], "<redacted>", "a plaintext key in the file is blanked: {old}");
+        assert!(!old.to_string().contains(KEY), "{old}");
+
+        // `redact_json` itself: top-level, nested and in a list; `management_key_set` is a flag, not a secret.
+        let j = json!({
+            "management_key": KEY,
+            "management_key_set": true,
+            "nested": { "management_key": KEY },
+            "list": [ { "management_key": KEY } ],
+            "language": CONTROL,
+        });
+        let r = redact_json(&j);
+        assert_eq!(r["management_key"], "<redacted>", "{r}");
+        assert_eq!(r["management_key_set"], true, "{r}");
+        assert_eq!(r["nested"]["management_key"], "<redacted>", "{r}");
+        assert_eq!(r["list"][0]["management_key"], "<redacted>", "{r}");
+        assert_eq!(r["language"], CONTROL, "the rest of the document is still there: {r}");
+        assert!(!r.to_string().contains(KEY), "{r}");
+    }
+
+    /// A hardware profile with fixed values, so the export never probes this machine.
+    fn synthetic_hardware() -> plinth_runtime::hardware::HardwareProfile {
+        use plinth_runtime::hardware::{CpuInfo, HardwareProfile, HardwareSummary, MemoryInfo};
+        HardwareProfile {
+            cpu: Some(CpuInfo { name: "Synthetic CPU".into(), physical_cores: Some(4), logical_cores: 8, max_mhz: None }),
+            memory: Some(MemoryInfo { total_bytes: 8 << 30, free_bytes: 4 << 30 }),
+            gpus: Vec::new(),
+            cuda_driver_version: None,
+            volumes: Vec::new(),
+            os: None,
+            summary: HardwareSummary::default(),
+            notes: Vec::new(),
+            probe_ms: 0,
+        }
+    }
+
+    /// Runs the real `export`, opens the zip again and checks every entry: the desktop log queue really reaches
+    /// `app.log`, the settings show the management key as `<redacted>`, and the engine and access logs are cleaned.
+    /// Each "must not be there" is paired with a synthetic control marker that must be there, so an empty file cannot
+    /// pass. Everything is a temp folder and synthetic credentials; no real log, settings or credential store is read
+    /// (the GitHub sign-in target is pointed at a throw-away name).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_diagnostics_zip_keeps_the_bundle_files_redacted_end_to_end() {
+        use std::io::Read as _;
+        const KEY: &str = "SYNTH-ZIP-MGMT-276-9d8c7b6a5f4e";
+        const ACCESS: &str = "SYNTH-ZIP-ACCESS-276-3c2b1a0f9e8d";
+        const LOG_CONTROL: &str = "SYNTH-CONTROL-APP-LOG-276-7a6b5c4d3e2f";
+        const UI_CONTROL: &str = "SYNTH-CONTROL-UI-276-5e4d3c2b1a0f";
+        const LAUNCH_CONTROL: &str = "SYNTH-CONTROL-LAUNCH-276-2f1e0d9c8b7a";
+        const ACCESS_CONTROL: &str = "SYNTH-CONTROL-ACCESS-276-6b5a4f3e2d1c";
+        const ENGINE_CONTROL: &str = "SYNTH-CONTROL-ENGINE-276-0c1d2e3f4a5b";
+        const SETTINGS_CONTROL: &str = "SYNTH-CONTROL-SETTINGS-276-8a7b6c5d4e3f";
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(dir.path()));
+        {
+            let mut s = app.settings.lock().unwrap();
+            s.remote.management_key = Some(KEY.into());
+            s.remote.access_key = Some(ACCESS.into());
+        }
+        track_secrets(&app.settings());
+        *app.hw.lock().unwrap() = Some(Arc::new(synthetic_hardware()));
+        // These are the lines `App::log` puts on the same queue (it also emits them to the page).
+        app.logs.lock().unwrap().push_back(super::super::state::LogLine { ts_ms: 1, level: "info", source: "gateway", text: format!("the synthetic control line {LOG_CONTROL}") });
+        app.logs.lock().unwrap().push_back(super::super::state::LogLine { ts_ms: 2, level: "error", source: "remote", text: format!("saving the management key {KEY} failed; the access key {ACCESS} is unchanged") });
+        *app.ui.lock().unwrap() = json!({ "theme": UI_CONTROL, "management_key": KEY });
+        *app.launch_spec.lock().unwrap() = Some(format!("--tag {LAUNCH_CONTROL} --management-key {KEY}"));
+        let run = dir.path().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("stderr.log"), format!("control {ENGINE_CONTROL}\nthe management key is {KEY}\n")).unwrap();
+        let access_line = json!({
+            "ts": "2026-01-01T00:00:00Z", "id": "synthetic-request", "method": "GET",
+            "path": format!("/v1/models?tag={ACCESS_CONTROL}"), "status": 200, "ms": 3, "stream": false,
+            "model": "synthetic-model", "bytes_out": 7, "client_aborted": false, "client": "synthetic-client",
+        });
+        std::fs::write(run.join("access.jsonl"), format!("{access_line}\n")).unwrap();
+        *app.run_dir.lock().unwrap() = Some(run);
+        // The file as it is on disk; a non-secret setting in it must reach the bundle.
+        std::fs::write(app.store.path(), serde_json::to_string(&json!({ "language": SETTINGS_CONTROL, "remote": { "enabled": true } })).unwrap()).unwrap();
+
+        // The GitHub sign-in token is the one secret `export` reads from the credential store; a throw-away target
+        // makes that read find nothing of the user's. Restored afterwards.
+        struct CredEnv(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for CredEnv {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("PLINTH_CRED_TARGET", v),
+                    None => std::env::remove_var("PLINTH_CRED_TARGET"),
+                }
+                match self.1.take() {
+                    Some(v) => std::env::set_var("PLINTH_DATA_DIR", v),
+                    None => std::env::remove_var("PLINTH_DATA_DIR"),
+                }
+            }
+        }
+        let _cred = CredEnv(std::env::var_os("PLINTH_CRED_TARGET"), std::env::var_os("PLINTH_DATA_DIR"));
+        std::env::set_var("PLINTH_CRED_TARGET", "Plinth-fixture/SYNTH-276-DIAG");
+        std::env::set_var("PLINTH_DATA_DIR", dir.path().join("cred-profile"));
+
+        let out = export(&app, true).await.expect("the diagnostics zip is written");
+        let path = PathBuf::from(out["path"].as_str().unwrap());
+        assert!(path.is_file(), "{}", out);
+        assert!(out["bytes"].as_u64().unwrap() > 0, "the zip is not empty: {out}");
+        assert_eq!(PathBuf::from(out["dir"].as_str().unwrap()), dir.path().join("diagnostics"));
+        assert_eq!(out["engine_log"], json!(true));
+
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(&path).unwrap())).unwrap();
+        let named: Vec<String> = out["files"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        let mut names = Vec::new();
+        let mut contents = std::collections::BTreeMap::new();
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let mut text = String::new();
+            entry.read_to_string(&mut text).unwrap();
+            assert!(contents.insert(name.clone(), text).is_none(), "duplicate entry {name}");
+            names.push(name);
+        }
+        assert_eq!(names, named, "the result names every archive entry");
+
+        // The README is built from the same list as the zip, so it names every file that is really there.
+        let readme = &contents["README.txt"];
+        for name in &named {
+            if name != "README.txt" {
+                assert!(readme.contains(name.as_str()), "the README names {name}: {readme}");
+            }
+        }
+
+        // The real log queue reached app.log, with the control line, and the key was removed by value.
+        let app_log = &contents["app.log"];
+        assert!(app_log.contains(LOG_CONTROL), "the log line is in app.log: {app_log}");
+        for leak in [KEY, ACCESS] {
+            assert!(!app_log.contains(leak), "{leak} leaked into app.log: {app_log}");
+        }
+
+        // settings_for_bundle's management_key branch: the configured key is marked, the file's own setting survives,
+        // and a key that an old file might still carry never leaves.
+        let settings: Value = serde_json::from_str(&contents["settings.json"]).unwrap();
+        assert_eq!(settings["language"], SETTINGS_CONTROL, "the file's non-secret setting is there: {settings}");
+        assert_eq!(settings["remote"]["enabled"], true, "a boolean is not a secret: {settings}");
+        assert_eq!(settings["remote"]["management_key"], "<redacted>", "a configured management key is marked: {settings}");
+        assert_eq!(settings["remote"]["access_key"], "<redacted>", "{settings}");
+        for leak in [KEY, ACCESS] {
+            assert!(!contents["settings.json"].contains(leak), "{} leaked into settings.json: {}", leak, contents["settings.json"]);
+        }
+
+        let ui: Value = serde_json::from_str(&contents["desktop-ui.json"]).unwrap();
+        assert_eq!(ui["theme"], UI_CONTROL, "the interface file is in the bundle: {ui}");
+        assert_eq!(ui["management_key"], "<redacted>", "{ui}");
+        assert!(!contents["desktop-ui.json"].contains(KEY));
+
+        let engine = &contents["engine-stderr.log"];
+        assert!(engine.contains(ENGINE_CONTROL), "the engine log is in the bundle: {engine}");
+        assert!(!engine.contains(KEY), "the key leaked into the engine log: {engine}");
+
+        let access = &contents["gateway-access.jsonl"];
+        assert!(access.contains(ACCESS_CONTROL), "the access line is in the bundle: {access}");
+        assert!(!access.contains("synthetic-client") && !access.contains("synthetic-model"), "the access log is reduced: {access}");
+        let first: Value = serde_json::from_str(access.lines().next().unwrap()).unwrap();
+        for field in ACCESS_FIELDS {
+            assert!(first.get(field).is_some(), "the field {field} is kept: {first}");
+        }
+
+        let launch = &contents["launch.txt"];
+        assert!(launch.contains(LAUNCH_CONTROL), "the launch line is in the bundle: {launch}");
+        assert!(!launch.contains(KEY), "the key leaked into launch.txt: {launch}");
+
+        let summary = &contents["summary.txt"];
+        assert!(summary.contains("Plinth ") && summary.contains("Instance state: "), "the summary is in the bundle: {summary}");
+        let hw: Value = serde_json::from_str(&contents["hardware.json"]).unwrap();
+        assert_eq!(hw["source"], "real", "{hw}");
+        assert_eq!(hw["cpu"]["name"], "Synthetic CPU", "the hardware file is in the bundle: {hw}");
+    }
 }

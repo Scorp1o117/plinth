@@ -55,15 +55,29 @@ pub fn profile_json(p: &HardwareProfile) -> Value {
             // absent for a virtual display adapter, which no engine can run on
             "engine_index": facts.iter().position(|f| std::ptr::eq(*f, g)),
         })).collect::<Vec<_>>(),
-        "volumes": p.volumes.iter().filter(|v| v.fixed).map(|v| json!({
-            "mount": v.mount,
-            "label": match &v.label { Some(l) if !l.is_empty() => json!(format!("{l} ({})", v.mount.trim_end_matches('\\'))), _ => Value::Null },
-            "drive": v.mount.trim_end_matches('\\'),
-            "total_gb": v.total_bytes as f64 / 1e9,
-            "free_gb": v.free_bytes as f64 / 1e9,
-            "media": match v.media_type { plinth_runtime::hardware::MediaType::Nvme => "nvme", plinth_runtime::hardware::MediaType::Ssd => "ssd", plinth_runtime::hardware::MediaType::Hdd => "hdd", _ => "unknown" },
-            "system": v.mount.to_ascii_uppercase().starts_with(&std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_uppercase()),
-        })).collect::<Vec<_>>(),
+        "volumes": p.volumes.iter().filter(|v| v.fixed).map(|v| {
+            // The folder Plinth proposes on this disk: `D:\Plinth` on Windows, `~/Plinth` under the
+            // filesystem root on Unix, where `/Plinth` belongs to root (#289). The prepare page's location
+            // list reads this instead of gluing the name onto the mount itself.
+            let library = plinth_runtime::Library::library_dir_on(&v.mount);
+            // The free space the location list shows beside that folder is the folder's own, read where
+            // the folder actually is — the volume's figure is the answer for the disk, and for a home
+            // folder on another volume it was the root disk's number while the plan for the same folder
+            // used the folder's own (#289). `null` is unknown, never another volume's number. On Windows
+            // `free_bytes_for` keeps the cached drive figure as the fallback.
+            let library_free = library.as_deref().and_then(|l| free_bytes_for(p, l));
+            json!({
+                "mount": v.mount,
+                "label": match &v.label { Some(l) if !l.is_empty() => json!(format!("{l} ({})", v.mount.trim_end_matches('\\'))), _ => Value::Null },
+                "drive": v.mount.trim_end_matches('\\'),
+                "library": library.map(|p| p.to_string_lossy().into_owned()),
+                "library_free_gb": library_free.map(|b| b as f64 / 1e9),
+                "total_gb": v.total_bytes as f64 / 1e9,
+                "free_gb": v.free_bytes as f64 / 1e9,
+                "media": match v.media_type { plinth_runtime::hardware::MediaType::Nvme => "nvme", plinth_runtime::hardware::MediaType::Ssd => "ssd", plinth_runtime::hardware::MediaType::Hdd => "hdd", _ => "unknown" },
+                "system": v.mount.to_ascii_uppercase().starts_with(&std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_uppercase()),
+            })
+        }).collect::<Vec<_>>(),
         "os": p.os.as_ref().map(|o| format!("{}{}", o.name, o.version.as_ref().map(|v| format!(" {v}")).unwrap_or_default())).unwrap_or_default(),
         "summary": p.summary,
         "notes": p.notes,
@@ -109,8 +123,142 @@ pub fn engine_facts(p: &HardwareProfile) -> HardwareFacts {
     }
 }
 
-/// Free space in bytes of the volume that holds `path`, from the cached profile.
+/// Free space in bytes where the library folder actually is: the folder itself, or the nearest
+/// parent that exists when it has not been made yet (the rule #268 reads a planned path with).
+/// The cached profile is only the Windows fallback, so a folder that cannot be read keeps the
+/// answer it had there; on Unix every absolute path starts with `/`, and answering it with the
+/// root volume's free space was wrong for `/dev/shm`, a home on another mount, or a folder that
+/// cannot be read (#289). `None` is "unknown": no number is made up from `/` or a zero.
 pub fn free_bytes_for(p: &HardwareProfile, path: &std::path::Path) -> Option<u64> {
-    let letter = path.to_string_lossy().chars().next()?.to_ascii_uppercase();
-    p.volumes.iter().find(|v| v.mount.chars().next().map(|c| c.to_ascii_uppercase()) == Some(letter)).map(|v| v.free_bytes)
+    let measured = plinth_runtime::library::free_bytes_at(path);
+    #[cfg(windows)]
+    {
+        measured.or_else(|| {
+            let letter = path.to_string_lossy().chars().next()?.to_ascii_uppercase();
+            p.volumes.iter().find(|v| v.mount.chars().next().map(|c| c.to_ascii_uppercase()) == Some(letter)).map(|v| v.free_bytes)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = p;
+        measured
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plinth_runtime::hardware::{HardwareSummary, MediaType, VolumeInfo};
+
+    fn profile_with(mount: &str, free: u64) -> HardwareProfile {
+        HardwareProfile {
+            cpu: None,
+            memory: None,
+            gpus: vec![],
+            cuda_driver_version: None,
+            volumes: vec![VolumeInfo {
+                mount: mount.into(),
+                label: None,
+                filesystem: None,
+                total_bytes: 1 << 40,
+                free_bytes: free,
+                media_type: MediaType::Unknown,
+                disk_model: None,
+                fixed: true,
+            }],
+            os: None,
+            summary: HardwareSummary::default(),
+            notes: vec![],
+            probe_ms: 0,
+        }
+    }
+
+    fn profile_with_root(free: u64) -> HardwareProfile {
+        profile_with("/", free)
+    }
+
+    /// Issue #289: on Unix the profile lists the root volume as `/`, and the old lookup answered
+    /// every absolute path with it. `/dev/shm` is a volume of its own: its folder must not report
+    /// the number cached for `/`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_on_dev_shm_does_not_report_the_root_volume_cached_free_space() {
+        let shm = std::path::Path::new("/dev/shm");
+        if !shm.is_dir() || fs4::available_space(shm).is_err() {
+            return; // no separate tmpfs volume here: the nearest-parent test below still pins the rule
+        }
+        let p = profile_with_root(12_345);
+        let got = free_bytes_for(&p, &shm.join("a-library-not-made-yet"));
+        assert!(got.is_some(), "a real folder is measured, not left unknown");
+        assert_ne!(got, Some(12_345), "the cached root number is not the answer for another volume");
+    }
+
+    /// Issue #289: a library folder that is not made yet is measured at the nearest folder that is
+    /// (a path with spaces included), and a path that cannot hold a folder is unknown — never the
+    /// root volume's number and never a made-up zero.
+    #[test]
+    fn a_folder_that_is_not_made_yet_is_measured_at_its_parent_and_a_file_is_unknown() {
+        let d = tempfile::tempdir().unwrap();
+        let spaced = d.path().join("a folder with spaces");
+        std::fs::create_dir_all(&spaced).unwrap();
+        let nested = spaced.join("Plinth").join("store");
+        let p = profile_with_root(67_890);
+        let got = free_bytes_for(&p, &nested);
+        assert!(got.is_some(), "the nearest existing parent answers");
+        assert_ne!(got, Some(67_890), "not the profile's cached number");
+        let file = d.path().join("not a folder");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(free_bytes_for(&p, &file.join("Plinth")), None, "a file cannot hold the library: unknown");
+    }
+
+    /// Windows keeps the answer it had when a folder cannot be measured: the cached drive figure is
+    /// the fallback there, so this change never turns a usable number into unknown (#289).
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_cannot_be_measured_keeps_the_windows_profile_answer() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("a file");
+        std::fs::write(&file, b"").unwrap();
+        let letter = d.path().to_string_lossy().chars().next().unwrap();
+        let mount = format!("{}:{}", letter, std::path::MAIN_SEPARATOR);
+        let p = profile_with(&mount, 24_680);
+        assert_eq!(free_bytes_for(&p, &file.join("Plinth")), Some(24_680), "the drive's answer is not degraded");
+    }
+
+    /// Issue #289: the free space the prepare page's location list shows beside the folder Plinth
+    /// proposes is read at that folder (`library_free_gb`), not at the volume it happens to sit on.
+    /// With the person's home on another volume, the volume's cached figure was the root disk's free
+    /// space while the plan for the same folder used the folder's own. The volume's figure stays as
+    /// it was, for the storage cards that describe the disk itself.
+    #[test]
+    fn the_proposed_library_carries_its_own_free_space_and_the_volume_keeps_the_disk_figure() {
+        let d = tempfile::tempdir().unwrap();
+        let mount = d.path().to_string_lossy().into_owned();
+        let p = profile_with(&mount, 12_345);
+        let pj = profile_json(&p);
+        let v = &pj["volumes"][0];
+        assert_eq!(v["library"].as_str(), Some(d.path().join("Plinth").to_string_lossy().as_ref()), "the proposal is the folder on this disk");
+        let free = v["library_free_gb"].as_f64().expect("the folder's parent is readable: the list has a figure");
+        assert!(free > 0.0, "measured, not a made-up zero: {free}");
+        let cached = v["free_gb"].as_f64().unwrap();
+        assert!((cached - 12_345.0 / 1e9).abs() < 1e-9, "the storage cards keep the volume's own figure: {cached}");
+    }
+
+    /// Issue #289: a proposed folder that cannot be read is unknown on Unix (the list says so, it does
+    /// not borrow another volume's number); Windows keeps the cached drive figure it always used.
+    #[test]
+    fn a_proposed_library_that_cannot_be_measured_is_unknown_on_unix_and_keeps_the_windows_answer() {
+        let d = tempfile::tempdir().unwrap();
+        let mount = d.path().to_string_lossy().into_owned();
+        // A file where the library would go: the path cannot hold a folder, so the folder's volume is
+        // not the answer.
+        std::fs::write(d.path().join("Plinth"), b"a file, not a library").unwrap();
+        let p = profile_with(&mount, 24_680);
+        let pj = profile_json(&p);
+        let got = pj["volumes"][0]["library_free_gb"].as_f64();
+        #[cfg(unix)]
+        assert_eq!(got, None, "unknown, never another volume's number or a zero");
+        #[cfg(windows)]
+        assert!((got.expect("the cached drive figure stays") - 24_680.0 / 1e9).abs() < 1e-9, "the Windows answer is not degraded");
+    }
 }

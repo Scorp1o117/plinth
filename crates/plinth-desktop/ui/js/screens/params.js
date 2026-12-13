@@ -3,10 +3,14 @@
 // /params/catalog); the file says what this model starts with (GET/POST /models/params); the command preview is
 // built from the same values, so what is shown is what the start uses.
 import { $, esc, ico, toast, bad, go, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
-import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
+import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxExact, ctxCommitExact, ctxFacts } from '../ctxlen.js';
+import { yarnPreview } from '../yarn.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
+import { isTypedNumber, parseDraft, sameValue, markDraft, isDraft, clearDraft, hasDraft, watchPointer, watchFocusOut, afterPress } from '../numinput.js';
+import { imeKeystroke } from '../compose.js';
 import { S, cardOf, card, loadLibrary } from '../store.js';
 import { H, ask, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, settingsOf, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
+import { kvOptions as kvOptionsOf, basaltPreview, engineKvWord, notesHtml, kvAccepted, kvAcceptedOptions } from '../kv.js';
 import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
 
@@ -17,7 +21,7 @@ const ID_RE = /^#\/models\/params\/(.+)$/;
 // field out, so a file that sets nothing starts exactly what Plinth would choose for this PC and engine.
 const T = {
   id: '', repo: '', file: '', entry: null, engine: 'llama_cpp', preset: 'balanced', alias: '', embedding: false,
-  vals: null, saved: '', probe: null, catalog: [], loadedFor: '', file_: null, fingerprint: null, conflict: null,
+  vals: null, saved: '', probe: null, catalog: [], loadedFor: '', file_: null, fingerprint: null, conflict: null, revision: null,
   keep: {}, touched: new Set(), busy: false, err: '', q: '', path: '', fileOpen: false,
 };
 
@@ -26,19 +30,24 @@ const T = {
 const nativeStrata = () => T.engine === 'strata' && /\.strata$/i.test(T.file || '');
 const tuningSupport = () => TUNING_OF[!nativeStrata() || T.engine !== 'strata' ? T.engine : 'strata_native'] || {};
 
-const NUM_DEFAULTS = { ctx: null, ngl: 99, cpu_moe: false, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', projector_on_cpu: '', drafting: '', devices: '', alias: '', embedding: false, extra_args: [] };
+const NUM_DEFAULTS = { ctx: null, ngl: 99, cpu_moe: false, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', mmap_experts: '', vision_gpu: '', vision_max_tokens: '', projector_on_cpu: '', drafting: '', devices: '', alias: '', embedding: false, yarn: '', extra_args: [] };
 
 // Which engines the catalog was made for, when the endpoint is not there (a management API of another build): the
 // adapter list of 0.1.9, so a screen never offers a control the engine does not have.
 const TUNING_OF = {
-  llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true, projector_on_cpu: true, drafting: true, devices: true },
-  strata: { kv: true, vram_reserve_mib: true, ram_keep_gib: true, pool_workers: true, prefill: true, conversation_cache_mib: true, devices: true },
+  llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true, projector_on_cpu: true, drafting: true, devices: true, yarn: true },
+  strata: { kv: true, vram_reserve_mib: true, ram_keep_gib: true, pool_workers: true, prefill: true, conversation_cache_mib: true, devices: true, mmap_experts: true, vision_gpu: true, vision_max_tokens: true },
   polystrata: { kv: true, threads: true, vram_reserve_mib: true, conversation_cache_mib: true, drafting: true, devices: true },
-  basalt: { devices: true },
+  // Basalt reads the conversation cache precision from the model entry's `kv` key of the config Plinth generates (issue #279),
+  // and its request-slot count from `max-running` in the same config (the `parallel` key on v0.6.2): one instance's
+  // concurrency, so the same control the other engines take; Plinth writes it only when the person set it.
+  basalt: { kv: true, devices: true, parallel: true },
 };
 
-const KV_OPTIONS = { polystrata: ['f16', 'q8_0', 'q4_0', 'nvfp4'] };
-const kvOptions = (engine) => KV_OPTIONS[engine] || ['f16', 'q8_0', 'q4_0'];
+// The choices of the conversation cache precision come from the catalog (`GET /params/catalog`, the one judge the plans
+// and the launch use as well) through the mapping both screens share (js/kv.js); `kvOptionsOf` falls back to the adapter
+// list of 0.1.9 when an older management API answers no catalog.
+const kvOptions = (engine) => kvOptionsOf(T.catalog, engine);
 const cardsOf = () => (S.hw?.gpus || []).map((g, i) => ({ ...g, n: Number.isInteger(g.engine_index) ? g.engine_index : i })).filter((g) => Number.isInteger(g.engine_index)).sort((a, b) => a.n - b.n);
 const chosenOf = (v) => (Array.isArray(v) ? v : []);
 const deviceMode = (v) => (Array.isArray(v) ? 'chosen' : v === 'cpu' ? 'cpu' : '');
@@ -46,12 +55,23 @@ const deviceMode = (v) => (Array.isArray(v) ? 'chosen' : v === 'cpu' ? 'cpu' : '
 // The preset is a launch choice of its own (it is in the file), so a page is unsaved when either the preset or a value
 // changed: comparing only `T.vals` left a new preset with no Save to press (it was never written).
 const snapshot = () => JSON.stringify([T.preset, T.vals]);
-const dirty = () => snapshot() !== T.saved;
+// A number being typed is a draft (js/numinput.js), and an uncommitted draft is an unsaved change too.
+const dirty = () => snapshot() !== T.saved || hasDraft(el());
+/** The model a draft belongs to: a draft of one model is never committed into another's file. */
+const modelToken = () => T.id;
+watchPointer();
+// A box that is left commits, whatever the browser's `change` says: text typed back to what it was fires no `change`,
+// and the draft would then stay and keep the page from redrawing.
+watchFocusOut((box) => { if (el()?.contains(box) && commitNumbers().changed) refresh(); });
 // The model the engine is holding right now (running, starting or stopping), or null. `liveState` is the guard that
 // keeps the bar and the start action from offering a second start for a model that already has one.
 function instOf() {
   const i = S.instance;
   if (!i || i.repo !== T.repo || i.file !== T.file) return null;
+  // The instance names the exact library row it loaded. Two folders of one repository can hold a file with the same
+  // name, so the row's own id is the only identity that says "this page is the running model"; a row that is gone is not
+  // inferred from repo/file (and never from a revision the instance does not have).
+  if (i.library_id) return i.library_id === T.id ? i : null;
   // A pinned filename can occur at more than one commit. A legacy instance may lack a revision.
   const row = rowFor(T.id);
   if (!row) return null;
@@ -85,10 +105,23 @@ function rowFor(id) {
 export function currentId() {
   const cur = S.current;
   if (!cur?.repo || !cur.file) return '';
+  // The selection's own file id names its row exactly. It is kept as the page's id even if the row has gone since it was
+  // saved: the page then fails to read that row instead of opening another folder under the same name. An id that does
+  // not describe this selection is not used, and no other row is invented for it.
+  if (cur.library_id) {
+    const parts = String(cur.library_id).split('/');
+    const repo = parts.slice(0, 2).join('/');
+    const file = parts.slice(3).join('/');
+    return repo.toLowerCase() === cur.repo.toLowerCase() && file.toLowerCase() === cur.file.toLowerCase() ? cur.library_id : '';
+  }
   const rows = (S.library || []).filter((x) => x.repo === cur.repo);
   // A row with a revision that is *known and different* is another revision of this model: never that one. A row with
-  // no revision at all is a folder name (`main`, an import), so the file name is still the whole identity there.
-  for (const r of rows.filter((r) => cur.revision && r.revision === cur.revision).concat(rows.filter((r) => !r.revision))) {
+  // no revision at all is a folder name (`main`, an import), so the file name is still the whole identity there. Among
+  // those, the backend reads `main` first when several folders hold the same file (find_model_path_at, issue #378): the
+  // page must name the row a start will really read, not merely the newest row in the listing.
+  const unpinned = rows.filter((r) => !r.revision);
+  const main = unpinned.find((r) => r.id === `${cur.repo}@main`);
+  for (const r of rows.filter((r) => cur.revision && r.revision === cur.revision).concat(main ? [main, ...unpinned.filter((r) => r !== main)] : unpinned)) {
     const f = (r.files || []).find((y) => y.name === cur.file);
     if (f) return f.id;
   }
@@ -133,17 +166,22 @@ function fromFile(file) {
   T.touched = new Set();
   // The file's own split (layers on the GPU, experts in RAM) is remembered raw: the layer slider cannot show a value
   // above the model's layer count, so a file saying 100 is written back as 100 unless the person moved the control.
-  if (file) { T.keep.gpu_layers = file.gpu_layers ?? null; T.keep.n_cpu_moe = file.n_cpu_moe ?? null; }
+  // The context is kept the same way: the slider's steps cannot show a length another tool wrote (100000), so the
+  // file's own number is written back unless the person moved the control (issue #279 review).
+  if (file) { T.keep.gpu_layers = file.gpu_layers ?? null; T.keep.n_cpu_moe = file.n_cpu_moe ?? null; T.keep.ctx = file.context ?? null; }
   if (!file) {
     const legacy = S.settings?.presets?.[T.repo]?.[T.file] || {};
     Object.assign(v, legacy);
+    // A length the older settings stated is the person's value and is written back by a save; only a page with none
+    // opens on Plinth's own default, which a save leaves unset (see `toFile`).
+    if (v.ctx != null) T.keep.ctx = v.ctx;
     v.ctx = v.ctx ?? defaultsCtx();
     v.ngl = v.ngl ?? 99;
     v.extra_args = [...(v.extra_args || [])];
     return v;
   }
   const tu = file.tuning || {};
-  v.ctx = file.context ?? defaultsCtx();
+  v.ctx = file.context ?? defaultsCtx(file.preset);
   v.ngl = file.gpu_layers ?? 99;
   v.cpu_moe = file.n_cpu_moe != null;
   v.kv = tu.cache_type || '';
@@ -156,21 +194,48 @@ function fromFile(file) {
   v.pool_workers = tu.pool_workers ?? '';
   v.prefill = tu.prefill ?? '';
   v.conversation_cache_mib = tu.conversation_cache_mib ?? '';
+  // the Strata GGUF route's two reader choices: an empty control is Plinth's default (the mapped experts, the CPU reader with
+  // its 300 image tokens), so only a real choice is drawn as itself
+  v.mmap_experts = tu.mmap_experts === true ? 'on' : tu.mmap_experts === false ? 'off' : '';
+  v.vision_gpu = tu.vision_gpu === true ? 'gpu' : tu.vision_gpu === false ? 'cpu' : '';
+  v.vision_max_tokens = tu.vision_max_tokens ?? '';
   v.projector_on_cpu = tu.projector_on_cpu === true ? 'on' : tu.projector_on_cpu === false ? 'off' : '';
   v.drafting = tu.drafting || '';
+  v.yarn = tu.yarn_target ?? '';
   v.devices = Array.isArray(tu.devices) ? [...tu.devices] : tu.devices === 'cpu' ? 'cpu' : '';
   v.alias = file.alias || '';
   v.embedding = !!file.embedding;
   v.extra_args = [...(file.extra_args || [])];
   // fields this editor does not draw are carried through a save untouched, never silently dropped
   Object.assign(T.keep, { draft_model: file.draft_model, ple_gguf: file.ple_gguf, mtp: file.mtp });
+  // the file's own tuning, for the fields this engine's catalog does not offer: they are written back exactly as they were
+  T.keep.tuning = { ...tu };
   T.preset = file.preset || 'balanced';
   return v;
 }
 
-function defaultsCtx() {
+function defaultsCtx(preset = T.preset) {
+  // Basalt's generated config always carries `engine.max-context`, and its own default is 2048 on the balanced preset
+  // and 1024 on Low video memory (`control::context_for`). The card's `verdict.ctx` (4096 for a local/native pack card,
+  // 8192 otherwise) is a *recommendation*, not the number a start writes: showing it as the value made the page and the
+  // first start disagree, and a save turned the suggestion into a setting nobody made.
+  if (T.engine === 'basalt') return preset === 'low_vram' ? 1024 : 2048;
+  return recommendedCtx();
+}
+
+/** The model card's recommendation for this PC (`verdict.ctx`), for the engines whose own default is not a fixed number. */
+function recommendedCtx() {
   const c = cardOf(T.repo), f = T.entry;
   const v = c && f ? f.verdict : null;
+  return v?.ctx || 8192;
+}
+
+/** The card's own recommendation for this selection, used only by Basalt's note: a `library_list` row has no verdict,
+ *  so the number is read from the card's own file for this selection (`S.cards`), never invented from the row. */
+function cardRecommendationCtx() {
+  const c = cardOf(T.repo);
+  const cardFile = c?.files?.find((f) => f.name === T.file) || c?.files?.[c?.recommended ?? 0] || null;
+  const v = T.entry?.verdict || cardFile?.verdict;
   return v?.ctx || 8192;
 }
 
@@ -182,7 +247,11 @@ function toFile() {
     model: T.id,
     engine: T.engine,
     preset: T.preset || 'balanced',
-    context: Number(v.ctx) || null,
+    // The context the person moved is the one written; a length the file already stated is written back as it was, so
+    // saving something else (an alias, a tuning field) never turns an explicit value into a slider step. A page that shows
+    // Plinth's own default (nothing was touched and the file states none) writes no context at all: the start uses the
+    // adapter's default for the preset, which is what the page and the preview show, and no recommendation becomes a setting.
+    context: T.touched.has('ctx') ? (Number(v.ctx) || null) : (T.keep.ctx != null ? Number(T.keep.ctx) : (T.engine === 'basalt' ? null : (Number(v.ctx) || null))),
     alias: String(v.alias || '').trim() || null,
     embedding: !!v.embedding,
     extra_args: [...(v.extra_args || [])],
@@ -211,10 +280,10 @@ function toFile() {
 
 function tuningOf(v) {
   const sup = tuningSupport(), tu = {};
-  if (sup.kv && v.kv) tu.cache_type = v.kv;
+  if ((sup.kv || catOk('tuning.cache_type')) && v.kv) tu.cache_type = v.kv;
   if (sup.fa && v.fa) tu.flash_attn = v.fa === 'on';
   if (sup.projector_on_cpu && v.projector_on_cpu) tu.projector_on_cpu = v.projector_on_cpu === 'on';
-  const nums = { batch: 'batch', threads: 'threads', parallel: 'parallel', vram_reserve_mib: 'vram_reserve_mib', ram_keep_gib: 'ram_keep_gib', pool_workers: 'pool_workers', prefill: 'prefill', conversation_cache_mib: 'conversation_cache_mib' };
+  const nums = { batch: 'batch', threads: 'threads', parallel: 'parallel', vram_reserve_mib: 'vram_reserve_mib', ram_keep_gib: 'ram_keep_gib', pool_workers: 'pool_workers', prefill: 'prefill', conversation_cache_mib: 'conversation_cache_mib', vision_max_tokens: 'vision_max_tokens' };
   for (const [k, field] of Object.entries(nums)) {
     if (!sup[k] || v[k] === '' || v[k] == null) continue;
     const text = String(v[k]).trim();
@@ -224,9 +293,27 @@ function tuningOf(v) {
     } else if (/^\d+$/.test(text)) tu[field] = Number(text);
   }
   if (sup.drafting && v.drafting) tu.drafting = v.drafting;
+  // the experts mapped from the model files: on, off, or nothing (Plinth's default, which is on). Off leaves `--mmap-experts`
+  // out of the launch, and the engine then loads every expert into RAM.
+  if (sup.mmap_experts && v.mmap_experts) tu.mmap_experts = v.mmap_experts === 'on';
+  // the external picture reader: the card is `gpu: true`, the CPU (the default) is `gpu: false`; the image limit is a number per
+  // picture (0 is the engine's own no-limit word, and an empty box is Plinth's 300)
+  if (sup.vision_gpu && v.vision_gpu) tu.vision_gpu = v.vision_gpu === 'gpu';
+  if (sup.yarn && v.yarn !== '' && v.yarn != null && Number(v.yarn) > 0) tu.yarn_target = Number(v.yarn);
   if (sup.devices) {
     if (Array.isArray(v.devices) && v.devices.length) tu.devices = [...v.devices];
     else if (v.devices === 'cpu') tu.devices = 'cpu';
+  }
+  // A tuning field this engine's catalog does not offer (or an older API's catalog does not name) is written back exactly
+  // as the file had it: a save never drops a value the person cannot see. A control the person moved is theirs: an empty
+  // choice on it is the default they asked for, never the old value coming back.
+  for (const [k, val] of Object.entries(T.keep.tuning || {})) {
+    if (k in tu) continue;
+    const p = specOf(`tuning.${k}`);
+    if (p && p.supported) continue;
+    const ui = UI_KEY[`tuning.${k}`];
+    if (ui && T.touched.has(ui)) continue;
+    tu[k] = val;
   }
   return tu;
 }
@@ -242,16 +329,20 @@ async function load() {
   T.err = '';
   T.conflict = null;
   const row = rowFor(T.id);
-  if (row) { T.repo = row.repo; T.file = row.entry.name; T.entry = row.entry; }
+  // A library file's id is `owner/repo/<revision>/<file>`: the revision folder is part of the identity of what is being
+  // edited, and every ask below (the probe, the preview, the save, the restart) is about that revision. A pinned commit
+  // that is not here is never answered from another revision (issue #279).
+  const idParts = String(T.id).split('/');
+  if (row) { T.repo = row.repo; T.file = row.entry.name; T.entry = row.entry; T.revision = row.revision || (idParts.length >= 3 ? idParts[2] : null); }
   else {
     // Not in the library listing (still indexing, or the row is gone): what the id says, exactly, and nothing else. The
     // file of *another* selection is never substituted for this model's own.
-    const parts = String(T.id).split('/');
-    T.repo = parts.length >= 2 ? `${parts[0]}/${parts[1]}` : '';
-    T.file = parts[parts.length - 1] || '';
+    T.repo = idParts.length >= 2 ? `${idParts[0]}/${idParts[1]}` : '';
+    T.file = idParts[idParts.length - 1] || '';
+    T.revision = idParts.length >= 3 ? idParts[2] : null;
     T.entry = null;
   }
-  const probe = T.repo ? await api.probe(T.repo).catch(() => null) : null;
+  const probe = T.repo ? await api.probe(T.repo, T.revision, null, T.file || null, T.id).catch(() => null) : null;
   if (request !== T.reading) return;
   T.probe = probe;
   let r = null;
@@ -281,7 +372,7 @@ async function loadCatalog() {
   T.owned = [];
   const model = T.id;
   try {
-    const r = await ask('GET', '/params/catalog', null, `engine=${encodeURIComponent(T.engine)}&native=${nativeStrata() ? 'true' : 'false'}`);
+    const r = await ask('GET', '/params/catalog', null, `engine=${encodeURIComponent(T.engine)}&native=${nativeStrata() ? 'true' : 'false'}&model=${encodeURIComponent(T.id)}`);
     if (model !== T.id) return;
     T.owned = r?.owned_flags || [];
     T.catalog = r?.params || [];
@@ -318,7 +409,10 @@ function fileProblem(e) {
 async function recover(replace, button) {
   const problem = T.problem, model = T.id;
   if (T.busy || T.reading || !problem?.recoverable || !problem.fingerprint) return;
-  if (replace && (!(dirty() || T.file_) || !extraOk(button) || rawConflicts().length)) return;
+  commitNumbers(); stopRefresh();
+  if (replace && !(dirty() || T.file_)) return;
+  if (replace && !extraOk(button)) return;
+  if (replace && rawBlocking().length) return refuse(button);
   const file = replace ? toFile() : null;
   const title = replace ? t('params.backup_replace') : t('params.backup_reset');
   const ok = await confirmDialog({ title, ok: title, danger: true,
@@ -366,35 +460,55 @@ async function save(expected = T.fingerprint) {
 
 /* ---------- extra arguments vs the controls (issue #74, issue #219) ---------- */
 // One flag pair naming the same option as a control is a conflict with no automatic winner: the person removes the
-// raw flag, or chooses the raw one and the control is cleared. Nothing is saved while one is open.
+// raw flag, or chooses the raw one and the control is cleared. Nothing is saved while one is open. The rope flags are
+// not here: an explicit extension and the person's own rope arguments have a stated order (theirs decide the scaling
+// and Plinth writes none of its own, issue #279), so the two are never a conflict to resolve.
 const RAW_FLAGS = {
-  ctx: ['--max-context', '--max-ctx', '-c', '--ctx-size', '--context-length'],
-  ngl: ['-ngl', '--n-gpu-layers', '--ngl'],
-  kv: ['--cache-type-k', '--cache-type-v', '--kv'],
+  ctx: ['-c', '--ctx-size', '--max-context', '--max-ctx', '--context-length'],
+  ngl: ['-ngl', '--gpu-layers', '--n-gpu-layers'],
+  cpu_moe: ['-cmoe', '--cpu-moe', '-ncmoe', '--n-cpu-moe'],
+  kv: ['-ctk', '-ctv', '--cache-type-k', '--cache-type-v', '--kv'],
   fa: ['-fa', '--flash-attn'],
   batch: ['-b', '--batch-size'],
   threads: ['-t', '--threads'],
   parallel: ['-np', '--parallel'],
-  devices: ['--device', '--devices'],
-  drafting: ['--no-draft'],
-  projector_on_cpu: ['--no-mmproj-offload'],
-  alias: ['--alias'],
+  // The union of both lines: the llama.cpp preview's spellings (`-dev`, `-a`, `--spec-type`, `--mmproj-offload`) and the
+  // Strata/PolyStrata line's own words (`--devices`, `--mmap-experts`) stay detectable, so neither engine's raw flag is
+  // written twice and issue #377's switch keeps its stated precedence.
+  devices: ['-dev', '--device', '--devices'],
+  drafting: ['--no-draft', '--spec-type'],
+  projector_on_cpu: ['--mmproj-offload', '--no-mmproj-offload'],
+  mmap_experts: ['--mmap-experts'],
+  alias: ['-a', '--alias'],
 };
+// Issue #377: the Strata GGUF route's expert mapping is the one control whose raw flag is not a duplicate to settle. The
+// launch writes Plinth's switch only while the person wants it and named none of their own (strata::gguf_args::own_switch),
+// so their copy is the one that runs and the start's command line carries exactly one switch either way. The two saved
+// values are kept as they are — the switch keeps its on/off and the extra arguments keep their flag — the page states which
+// one runs and the two ways to turn the mapping off, and removing their flag is what restores the switch. The control is
+// never cleared behind their back, so no `params-raw-use` is offered for it.
+const RAW_PRECEDENCE = new Set(['mmap_experts']);
 const rawConflicts = () => {
   const args = T.vals?.extra_args || [], out = [];
   for (const [k, flags] of Object.entries(RAW_FLAGS)) {
     const hit = args.findIndex((a) => flags.some((f) => a === f || String(a).startsWith(`${f}=`)));
     const owned = args.some((a) => flags.includes(String(a).split('=')[0]) && T.owned.includes(String(a).split('=')[0]));
-    if (hit >= 0 && (owned || !isDefault(k))) out.push({ k, owned, flag: String(args[hit]).split('=')[0] });
+    if (hit >= 0 && (owned || !isDefault(k))) {
+      // a reserved flag the engine owns is always a duplicate to remove; a valid flag of the person's own that has a
+      // stated precedence over the control is said, never refused
+      out.push({ k, owned, flag: String(args[hit]).split('=')[0], precedence: RAW_PRECEDENCE.has(k) && !owned });
+    }
   }
   return out;
 };
+// Only these stop a save: a precedence entry is answered by the launch itself and never blocks the file.
+const rawBlocking = () => rawConflicts().filter((r) => !r.precedence);
 const isDefault = (k) => k === 'ctx' ? !T.vals.ctx : k === 'ngl' ? Number(T.vals.ngl) >= 99 && !T.vals.cpu_moe : T.vals[k] === '' || T.vals[k] == null || T.vals[k] === false;
 function dropRaw(k) {
   const args = [...T.vals.extra_args];
   for (let i = args.length - 1; i >= 0; i--) {
     if (RAW_FLAGS[k].some((f) => args[i] === f || String(args[i]).startsWith(`${f}=`))) {
-      const takesValue = !args[i].includes('=') && !['--no-draft', '--no-mmproj-offload'].includes(args[i]);
+      const takesValue = !args[i].includes('=') && !['--no-draft', '--mmproj-offload', '--no-mmproj-offload', '--mmap-experts', '-cmoe', '--cpu-moe'].includes(args[i]);
       if (takesValue && args[i + 1] != null && !String(args[i + 1]).startsWith('-')) args.splice(i, 2);
       else args.splice(i, 1);
     }
@@ -402,9 +516,13 @@ function dropRaw(k) {
   T.vals.extra_args = args;
 }
 function useRaw(k) {
-  if (k === 'ctx' || k === 'ngl' || k === 'alias') T.vals[k] = k === 'ngl' ? 99 : '';
+  // The file's own value is a fallback in `toFile`, so choosing the raw flag must clear that too (otherwise the control
+  // reappears on the next save and the raw argument is appended beside it).
+  if (k === 'ctx') { T.vals.ctx = ''; T.keep.ctx = null; T.touched.add('ctx'); }
+  else if (k === 'ngl') { T.vals.ngl = 99; T.keep.gpu_layers = null; T.touched.add('ngl'); }
+  else if (k === 'cpu_moe') { T.vals.cpu_moe = false; T.keep.n_cpu_moe = null; T.touched.add('cpu_moe'); }
+  else if (k === 'alias') T.vals.alias = '';
   else if (k === 'devices') T.vals.devices = '';
-  else if (k === 'cpu_moe') T.vals.cpu_moe = false;
   else T.vals[k] = '';
 }
 
@@ -417,7 +535,10 @@ function param(key, label, why, control, term, forId, extra = '') {
   // exist is noise on a first screen full of real ones.
   const whyText = unsupported ? catWhy(key) : why || specWhy(key, '');
   const unit = unitOf(key);
-  return `<div class="param" data-pkey="${esc(key)}" ${extra}><div class="lbl"><label for="${forId || `p-${key}`}">${label}${unit ? ` <span class="t-meta">${esc(unit)}</span>` : ''}</label>${term ? hint(term, t('common.what_is_this')) : ''}</div>${control}<p class="why"${unsupported ? ` id="why-${esc(key)}" role="note"` : ''}>${esc(whyText)}</p></div>`;
+  // What the backend has to say beside this control (the conversation cache precision has it): each reason as an i18n key,
+  // so both interface languages say the same thing, with the backend's own English sentence as the fallback.
+  const notes = notesHtml(p, t, esc);
+  return `<div class="param" data-pkey="${esc(key)}" ${extra}><div class="lbl"><label for="${forId || `p-${key}`}">${label}${unit ? ` <span class="t-meta">${esc(unit)}</span>` : ''}</label>${term ? hint(term, t('common.what_is_this')) : ''}</div>${control}<p class="why"${unsupported ? ` id="why-${esc(key)}" role="note"` : ''}>${esc(whyText)}</p>${notes}</div>`;
 }
 function disabledFor(key, d) {
   return catOk(key) ? d : `${d} disabled`;
@@ -430,7 +551,16 @@ function boolControl(key, val, d, onLabel, offLabel) {
 }
 
 function ctxControl(v, maxCtx, d) {
-  return `<div class="ctx-set"><div class="input-row"><input class="input ctx-num" id="ctx-num" type="number" inputmode="numeric" min="${CTX_MIN}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" ${d}><span class="ctx-unit t-meta">${t('params.unit.tokens')}</span></div><input id="p-ctx" type="range" min="${CTX_MIN}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" aria-label="${ta('params.context')}" ${d}></div>`;
+  // Where the ceiling comes from (issue #279): the length this model states, or nothing at all. An unknown length is
+  // said to be unknown; it is never shown as a number that looks like the model's own.
+  const f = ctxFacts(T.probe);
+  const note = f.known ? t('params.ctx_declared', { tokens: f.declared, source: t(`params.ctx_source.${f.source}`) }) : t('params.ctx_unknown');
+  // Two numbers, said apart for Basalt: the one a start writes (its own default for the preset, or the person's) and the
+  // card's recommendation. The recommendation is never written by a save that did not set it.
+  const rec = T.engine === 'basalt' ? cardRecommendationCtx() : recommendedCtx();
+  const own = defaultsCtx();
+  const basaltNote = T.engine === 'basalt' && rec !== own && Number(v.ctx) === own ? t('params.ctx_basalt_default', { tokens: own, recommended: rec }) : '';
+  return `<div class="ctx-set"><div class="input-row"><input class="input ctx-num" id="ctx-num" type="number" inputmode="numeric" min="${ctxFloor()}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" ${d}><span class="ctx-unit t-meta">${t('params.unit.tokens')}</span></div><input id="p-ctx" type="range" min="${ctxFloor()}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" aria-label="${ta('params.context')}" ${d}><p class="why" id="ctx-note">${esc(note)}</p>${basaltNote ? `<p class="why" id="ctx-default">${esc(basaltNote)}</p>` : ''}</div>`;
 }
 function setCtx(n) {
   const field = $('#ctx-num'), range = $('#p-ctx');
@@ -471,7 +601,24 @@ function controlFor(p, v, c, d) {
   }
   if (key === 'alias') return param(key, label, why, `<input class="input" id="p-alias" value="${esc(v.alias || '')}" maxlength="128" placeholder="${ta('params.alias_placeholder')}" data-p="alias" autocomplete="off" ${dis}>`);
   if (key === 'embedding') return param(key, label, why, `<select class="input" id="p-embedding" data-p="embedding" ${dis}><option value=""${!v.embedding ? ' selected' : ''}>${t('tuning.off')}</option><option value="on"${v.embedding ? ' selected' : ''}>${t('tuning.on')}</option></select>`);
-  if (key === 'tuning.cache_type') return param(key, label, why, `<select class="input" id="p-kv" data-p="kv" ${dis}><option value=""${v.kv === '' ? ' selected' : ''}>${t('params.default')}</option>${kvOptions(T.engine).map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, 'kv');
+  // The conversation cache precision: the catalog's choices, and the value the file already holds when that is not one of
+  // them. A select whose options do not hold the current value would show Plinth's default while the launch kept the old
+  // word, so the file's own value is drawn as its own choice: the screen says what the start uses, and the person can
+  // switch back to the default in one move.
+  if (key === 'tuning.cache_type') {
+    const offered = kvOptions(T.engine);
+    const own = v.kv && !offered.includes(v.kv)
+      ? `<option value="${esc(v.kv)}" selected>${esc(v.kv)} (${esc(t('params.file_own_value'))})</option>`
+      : '';
+    // A word this engine does not take is kept as the file's own value (never replaced) and said beside the control:
+    // which word, which engine, what that engine takes, and that a start refuses it with the same reason. Drawn as its
+    // own paragraph under the select, the way the other reasons beside a control are (a word in the div's attributes
+    // would land on the wrong element).
+    const foreign = v.kv && !kvAccepted(T.engine, v.kv)
+      ? `<p class="why" id="p-kv-not-for-engine" role="status">${th('tuning.kv_not_for_engine', { word: v.kv, engine: ENGINE_NAME[T.engine] || T.engine, options: kvAcceptedOptions(T.engine).join(', ') })}</p>`
+      : '';
+    return param(key, label, why, `<select class="input" id="p-kv" data-p="kv" ${dis}><option value=""${v.kv === '' ? ' selected' : ''}>${t('params.default')}</option>${own}${offered.map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>${foreign}`, 'kv');
+  }
   if (key === 'tuning.flash_attn') return param(key, label, why, boolControl('fa', v.fa, dis, t('tuning.on'), t('tuning.off')));
   if (key === 'tuning.batch') return param(key, label, why, `<select class="input" id="p-batch" data-p="batch" ${dis}><option value=""${v.batch === '' ? ' selected' : ''}>${t('params.default')}</option>${['128', '256', '512', '1024', '2048'].map((n) => `<option value="${n}"${String(v.batch) === n ? ' selected' : ''}>${n}</option>`).join('')}</select>`);
   if (key === 'tuning.threads') return param(key, label, why, `<input class="input" id="p-threads" type="number" min="0" max="64" value="${esc(v.threads)}" placeholder="${ta('params.all_cores')}" data-p="threads" ${dis}>`);
@@ -481,8 +628,32 @@ function controlFor(p, v, c, d) {
     return param(key, label, why, `<select class="input" id="p-drafting" data-p="drafting" ${dis}><option value=""${v.drafting === '' ? ' selected' : ''}>${t('params.drafting_auto')}</option>${llama ? '' : `<option value="mtp"${v.drafting === 'mtp' ? ' selected' : ''}>${t('tuning.drafting_mtp')}</option>`}<option value="off"${v.drafting === 'off' ? ' selected' : ''}>${t('tuning.drafting_off')}</option></select>`);
   }
   if (key === 'tuning.projector_on_cpu') return param(key, label, why, boolControl('projector_on_cpu', v.projector_on_cpu, dis, t('tuning.on'), t('tuning.off')));
+  // Issue #377: `--mmap-experts` has always been passed, so its empty choice is "Plinth's default (on)"; off leaves the flag out
+  // and the engine loads every expert into RAM instead.
+  if (key === 'tuning.mmap_experts') {
+    return param(key, label, why, `<select class="input" id="p-mmap_experts" data-p="mmap_experts" ${dis}><option value=""${v.mmap_experts === '' ? ' selected' : ''}>${t('params.default_on')}</option><option value="on"${v.mmap_experts === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${v.mmap_experts === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`, 'mmap_experts');
+  }
+  // The external picture reader's device: the CPU is Plinth's default and the start every earlier launch made; the card is the reader's
+  // own `--gpu`. An explicit CPU is a saved choice, not the default.
+  if (key === 'tuning.vision_gpu') {
+    return param(key, label, why, `<select class="input" id="p-vision_gpu" data-p="vision_gpu" ${dis}><option value=""${v.vision_gpu === '' ? ' selected' : ''}>${t('params.vision_device_default')}</option><option value="cpu"${v.vision_gpu === 'cpu' ? ' selected' : ''}>${t('params.vision_device_cpu')}</option><option value="gpu"${v.vision_gpu === 'gpu' ? ' selected' : ''}>${t('params.vision_device_gpu')}</option></select>`, 'vram');
+  }
+  // The most image tokens one picture may become: per picture, not the conversation length and not a video memory figure. An empty
+  // box is Plinth's 300; 0 is the engine's own no-limit word, passed as itself.
+  if (key === 'tuning.vision_max_tokens') {
+    return param(key, label, why, `<input class="input" id="p-vision_max_tokens" type="number" min="0" step="1" value="${esc(String(v.vision_max_tokens ?? ''))}" placeholder="${ta('params.default')}" data-p="vision_max_tokens" ${dis}>`, 'toks');
+  }
   if (key === 'tuning.devices') return param(key, label, why, devicesControl(v, dis), 'devices', 'p-devices-mode');
   if (key === 'tuning.conversation_cache_mib') return param(key, label, why, `<input class="input" id="p-conversation_cache_mib" type="text" inputmode="numeric" value="${esc(v.conversation_cache_mib)}" placeholder="${ta('params.auto_or_mib')}" data-p="conversation_cache_mib" ${dis}>`);
+  if (key === 'tuning.yarn_target') {
+    // An explicit, on-demand extension (issue #279): the person's own target, with what it would be said beside it.
+    const p = yarnPreview(T.probe, v.yarn, v.extra_args);
+    const note = p.state === 'ok' ? t('params.yarn_preview', { from: p.declared, target: p.target, factor: p.factor.toFixed(2) })
+      : p.state === 'raw' ? t('params.yarn_raw')
+      : p.state === 'refused' ? t(`params.yarn_refused.${p.reason}`)
+      : t('params.yarn_off');
+    return param(key, label, why, `<input class="input" id="p-yarn" type="number" min="256" max="4194304" step="1024" value="${esc(String(v.yarn ?? ''))}" placeholder="${ta('params.yarn_placeholder')}" data-p="yarn" ${dis}><p class="why" id="yarn-note">${esc(note)}</p>`);
+  }
   if (key === 'tuning.vram_reserve_mib' || key === 'tuning.ram_keep_gib' || key === 'tuning.pool_workers' || key === 'tuning.prefill') {
     const ui = key.replace('tuning.', '');
     return param(key, label, why, `<input class="input" id="p-${ui}" type="number" min="0" step="1" value="${esc(String(v[ui] ?? ''))}" placeholder="${ta('params.default')}" data-p="${ui}" ${dis}>`);
@@ -498,40 +669,153 @@ const UI_KEY = {
   'tuning.cache_type': 'kv', 'tuning.flash_attn': 'fa', 'tuning.batch': 'batch', 'tuning.threads': 'threads',
   'tuning.parallel': 'parallel', 'tuning.vram_reserve_mib': 'vram_reserve_mib', 'tuning.ram_keep_gib': 'ram_keep_gib',
   'tuning.pool_workers': 'pool_workers', 'tuning.prefill': 'prefill', 'tuning.conversation_cache_mib': 'conversation_cache_mib',
-  'tuning.projector_on_cpu': 'projector_on_cpu', 'tuning.drafting': 'drafting', 'tuning.devices': 'devices',
+  'tuning.projector_on_cpu': 'projector_on_cpu', 'tuning.drafting': 'drafting', 'tuning.devices': 'devices', 'tuning.yarn_target': 'yarn',
+  'tuning.mmap_experts': 'mmap_experts', 'tuning.vision_gpu': 'vision_gpu', 'tuning.vision_max_tokens': 'vision_max_tokens',
   extra_args: 'extra_args',
 };
 
 const GROUP_KEY = { basics: 'params.group_basics', memory: 'params.group_memory', speed: 'params.group_speed', advanced: 'params.group_advanced' };
 const ctxCeiling = () => ctxMax(T.probe, T.vals?.ctx);
+/** The lowest length the two controls can hold: Plinth's own 2,048, or Basalt's 1,024, the value its Low-vram preset writes. */
+const ctxFloor = () => (T.engine === 'basalt' ? 1024 : CTX_MIN);
+/** `--rope-freq-scale` for an extension from `stated` to `target`: the raw ggml knob, 1 / factor (`llama_cpp::rope_freq_scale`). */
+const ropeFreqScale = (stated, target) => (stated / target).toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
 
 /* ---------- the command preview ---------- */
-// The exact argv shape a start builds from these values, for the engine being configured. Only set values add a flag
-// (an empty value is Plinth's default), the person's extra arguments come last and verbatim, and a raw `--kv` is shown
-// as theirs instead of a second copy of Plinth's (the backend writes no second copy either).
+// The argv shape a start builds from these values, for the engine being configured. Only set values add a flag (an
+// empty value is Plinth's default), a raw option shows the person's own value instead of a second copy of Plinth's
+// (the backend drops its copy for every option in `extra::parse`), and the person's extra arguments come last and
+// verbatim. The start still probes the build for its device numbers, so the preview shows the host, port and alias it
+// knows and the card set the plan can prove; `-ot` for a model's own PLE tensor and an auto-sized context are facts of
+// the model, not of this file, and are reported as remaining preview limits (see the evidence report).
 export function argv() {
   const v = T.vals, llama = T.engine === 'llama_cpp', f = T.entry;
   const name = f?.name || T.file || T.id.split('/').pop() || '';
-  const a = llama ? ['llama-server.exe', '-m', `"${name}"`, '-c', v.ctx] : [`${T.engine}.exe`, '--model', `"${name}"`, '--max-context', v.ctx];
-  if (llama) {
-    if (v.devices === 'cpu') a.push('-ngl', '0');
-    else if (cardOf(T.repo)?.moe && v.cpu_moe) a.push('--cpu-moe');
-    else a.push('-ngl', v.ngl);
+  const extra = v.extra_args || [];
+  const extraHas = (flags) => extra.some((x) => flags.some((f) => x === f || String(x).startsWith(`${f}=`)));
+  // The last value of an option the person wrote, for the two numbers the preview's `-ub` depends on. The backend parses
+  // the same words; an unreadable value is left to the plan's unknown estimate.
+  const extraValue = (flags) => {
+    let value = null;
+    for (let i = 0; i < extra.length; i++) {
+      const x = String(extra[i]);
+      const f = flags.find((f) => x === f || x.startsWith(`${f}=`));
+      if (!f) continue;
+      value = x === f ? extra[i + 1] : x.slice(f.length + 1);
+      if (value != null && String(value).startsWith('-')) value = null;
+    }
+    return value;
+  };
+  const quote = (x) => (/^[^\s"]+$/.test(String(x)) ? String(x) : `"${String(x).replace(/"/g, '\\"')}"`);
+  const stem = (n) => String(n).replace(/\.gguf$/i, '').replace(/-\d{5}-of-\d{5}$/i, '');
+  // An explicit extension (issue #279) is the length this start runs at, and the rope flags are the ones the engine
+  // writes for it (`llama_cpp::build_args`): `--rope-scaling yarn --yarn-orig-ctx <stated> --rope-freq-scale <stated /
+  // target>`. The person's own rope arguments decide the scaling instead and Plinth writes none of its own, so the
+  // preview shows theirs (they are in the extra arguments below) and no second copy. A target that cannot be written
+  // is refused by the plan, so no extension is shown for it. No other engine takes these flags.
+  const y = llama ? yarnPreview(T.probe, v.yarn, v.extra_args) : { state: 'off' };
+  // Basalt is started with a generated config file, not an argument line (`serve --config`), so the preview shows the
+  // model entry Plinth writes — the word of the conversation cache precision in the engine's own spelling — and says that
+  // it is the requested value. Basalt takes no rope flags, so the YaRN extension above is not part of it.
+  if (T.engine === 'basalt') return basaltPreview(v.kv, catOk('tuning.cache_type'), v.ctx, v.parallel);
+  const ctx = y.state === 'ok' || y.state === 'raw' ? y.target : v.ctx;
+  if (!llama) {
+    const a = [`${T.engine}.exe`, '--model', `"${name}"`, '--max-context', ctx];
+    // PolyStrata has no `--device` argument: a start binds the chosen cards through CUDA_VISIBLE_DEVICES or
+    // HIP_VISIBLE_DEVICES and lets the engine spread the model over what it sees (polystrata::device_plan). The note under
+    // the preview says so; the line itself shows no flag this engine does not take.
+    if (Array.isArray(v.devices) && v.devices.length && T.engine !== 'polystrata') a.push('--device', v.devices.join(','));
+    const ownKv = extraHas(['--kv', '--cache-type-k']);
+    // the engine's own word: PolyStrata writes `q8_0` where Strata writes `int8` (see js/kv.js)
+    if (catOk('tuning.cache_type') && v.kv && !ownKv) a.push('--kv', engineKvWord(T.engine, v.kv));
+    // the Strata GGUF route's switch Plinth has always passed: an empty control is Plinth's default (mapped), and off leaves the flag
+    // out so the engine loads every expert into RAM (issue #377). A person's own copy in the extra arguments comes last and is the one
+    // that runs, so the preview writes no second copy of it either. The `.strata` native route has no such flag.
+    const ownMmap = extraHas(['--mmap-experts']);
+    if (T.engine === 'strata' && !nativeStrata() && catOk('tuning.mmap_experts') && v.mmap_experts !== 'off' && !ownMmap) a.push('--mmap-experts');
+    if (catOk('tuning.threads') && v.threads) a.push('--threads', v.threads);
+    // the two values only a specialist start writes, in the numbers the person set (an empty value is Plinth's default)
+    if (T.engine === 'polystrata') {
+      if (v.vram_reserve_mib !== '' && v.vram_reserve_mib != null) a.push('--vram-reserve-mib', v.vram_reserve_mib);
+      if (v.conversation_cache_mib !== '' && v.conversation_cache_mib != null) a.push('--conversation-cache-mib', v.conversation_cache_mib);
+    }
+    a.push('--host', '127.0.0.1', '--port', 18082);
+    if (y.state === 'ok') a.push('--rope-scaling', 'yarn', '--yarn-orig-ctx', String(y.declared), '--rope-freq-scale', ropeFreqScale(y.declared, y.target));
+    if (T.engine === 'polystrata' && v.drafting === 'off') a.push('--no-draft');
+    for (const x of extra) a.push(quote(x));
+    return a.join(' ');
   }
-  if (Array.isArray(v.devices) && v.devices.length) a.push('--device', v.devices.join(','));
-  const ownKv = (v.extra_args || []).some((x) => x === '--kv' || String(x).startsWith('--kv=') || x === '--cache-type-k' || String(x).startsWith('--cache-type-k='));
-  if (catOk('tuning.cache_type') && v.kv && !ownKv) a.push(...(llama ? ['--cache-type-k', v.kv, '--cache-type-v', v.kv] : ['--kv', v.kv]));
-  if (llama && catOk('tuning.flash_attn') && v.fa) a.push('-fa', v.fa);
-  if (llama && catOk('tuning.batch') && v.batch) a.push('-b', v.batch, '-ub', Math.min(256, Number(v.batch)));
-  if (llama && catOk('tuning.projector_on_cpu') && v.projector_on_cpu === 'on') a.push('--no-mmproj-offload');
-  if (catOk('tuning.threads') && v.threads) a.push(llama ? '-t' : '--threads', v.threads);
-  a.push('--host', '127.0.0.1', '--port', llama ? 18081 : 18082);
-  if (T.engine === 'polystrata' && v.drafting === 'off') a.push('--no-draft');
-  for (const x of v.extra_args || []) a.push(/^[^\s"]+$/.test(String(x)) ? String(x) : `"${String(x).replace(/"/g, '\\"')}"`);
+  // The order is `launch_spec_bound` + `build_args`: the identity and loopback first, then the launch settings, then
+  // the card arguments and the person's own list.
+  const alias = v.alias || stem(name);
+  const a = ['llama-server.exe', '-m', `"${name}"`, '--host', '127.0.0.1', '--port', 18081, '--alias', quote(alias)];
+  // The context is the last option in `extra::parse` that the preview did not drop with the others: `-c/--ctx-size` is
+  // the person's when they name it, and `llama_cpp::extra::filter` removes Plinth's copy. Without this guard the command
+  // carried `-c` with an empty value and then the person's `-c 4096`, which no start builds.
+  if (!extraHas(['-c', '--ctx-size'])) a.push('-c', ctx);
+  if (!extraHas(['-np', '--parallel'])) a.push('-np', String(v.parallel || 1));
+  const presetBatch = T.preset === 'low_vram' ? 256 : 512;
+  const presetUb = T.preset === 'low_vram' ? 128 : 256;
+  const userBatch = Number(extraValue(['-b', '--batch-size']));
+  const userUb = Number(extraValue(['-ub', '--ubatch-size']));
+  const batch = String(v.batch || (userBatch > 0 ? userBatch : presetBatch));
+  const ub = String(userUb > 0 ? userUb : Math.min(presetUb, Number(batch)));
+  if (!extraHas(['-b', '--batch-size'])) a.push('-b', batch);
+  if (!extraHas(['-ub', '--ubatch-size'])) a.push('-ub', ub);
+  if (v.threads && !extraHas(['-t', '--threads'])) a.push('-t', v.threads);
+  if (v.fa && !extraHas(['-fa', '--flash-attn'])) a.push('-fa', v.fa);
+  if (catOk('tuning.cache_type') && v.kv) {
+    if (!extraHas(['-ctk', '--cache-type-k'])) a.push('--cache-type-k', v.kv);
+    if (!extraHas(['-ctv', '--cache-type-v'])) a.push('--cache-type-v', v.kv);
+  }
+  const userGpu = extraHas(['-ngl', '--gpu-layers', '--n-gpu-layers']);
+  const userMoe = extraHas(['-cmoe', '--cpu-moe', '-ncmoe', '--n-cpu-moe']);
+  if (v.devices === 'cpu') {
+    if (!userGpu) a.push('-ngl', '0');
+  } else {
+    if (!userGpu) a.push('-ngl', cardOf(T.repo)?.moe && v.cpu_moe ? '99' : v.ngl);
+    if (!userMoe && cardOf(T.repo)?.moe && v.cpu_moe) a.push('--cpu-moe');
+  }
+  if (v.embedding) a.push('--embedding');
+  if (catOk('tuning.projector_on_cpu') && v.projector_on_cpu === 'on' && !extraHas(['--mmproj-offload', '--no-mmproj-offload'])) a.push('--no-mmproj-offload');
+  // A saved draft model and the MTP blocks are the same decision as `build_args`: `Drafting::Off` writes neither. The
+  // library row names the draft file; a saved draft id that is not in the row keeps its file name as the row does.
+  if (v.drafting !== 'off') {
+    const row = (S.library || []).find((l) => l.repo === T.repo && (l.files || []).some((x) => x.name === T.file));
+    const wanted = T.keep?.draft_model;
+    const draft = wanted
+      ? ((S.library || []).flatMap((l) => l.files || []).find((x) => x.id === wanted) || { name: String(wanted).split('/').pop() })
+      : row?.files?.find((x) => x.kind === 'draft' && /\.gguf$/i.test(x.name));
+    const spec = [];
+    if (draft) {
+      a.push('-md', quote(draft.name));
+      if (!extraHas(['-ngld', '--n-gpu-layers-draft', '--spec-draft-ngl', '--gpu-layers-draft'])) a.push('-ngld', v.devices === 'cpu' ? '0' : '99');
+      spec.push(/mtp/i.test(draft.name) ? 'draft-mtp' : 'draft-simple');
+    }
+    if (T.keep?.mtp && !spec.includes('draft-mtp')) spec.push('draft-mtp');
+    if (spec.length && !extraHas(['--spec-type'])) a.push('--spec-type', spec.join(','));
+  }
+  a.push('--no-webui');
+  if (y.state === 'ok') a.push('--rope-scaling', 'yarn', '--yarn-orig-ctx', String(y.declared), '--rope-freq-scale', ropeFreqScale(y.declared, y.target));
+  if (Array.isArray(v.devices) && v.devices.length && !extraHas(['-dev', '--device'])) a.push('--device', v.devices.join(','));
+  for (const x of extra) a.push(quote(x));
   return a.join(' ');
 }
 
 /* ---------- rendering ---------- */
+
+/**
+ * The Strata GGUF route's run config "vision" section, as these values would write it (issue #377): the reader's device and the
+ * most image tokens one picture may become, both the engine's own keys (`gpu`, `max_tokens`; the thread count stays Plinth's own
+ * and is not a control). Nothing here turns pictures on: the section is written only when the model has its projector and the engine
+ * folder its reader, and a missing file never starts one. An empty budget is Plinth's 300; 0 is the engine's no-limit word.
+ */
+function visionConfig() {
+  if (T.engine !== 'strata' || nativeStrata()) return '';
+  const gpu = T.vals?.vision_gpu === 'gpu' ? 'true' : 'false';
+  const tokens = T.vals?.vision_max_tokens === '' || T.vals?.vision_max_tokens == null ? '300' : String(T.vals.vision_max_tokens);
+  return `<p class="t-meta" id="params-vision-config">${esc(t('params.vision_config'))} <span class="mono">gpu ${gpu}, max_tokens ${tokens}</span></p><p class="t-meta">${esc(t('params.vision_config_why'))}</p>`;
+}
 
 function recoveryHtml() {
   const p = T.problem;
@@ -544,7 +828,7 @@ function recoveryHtml() {
       ${p.path ? `<button class="btn btn-outline sm" data-action="params-reveal">${t('params.show_in_folder')}</button>` : ''}
       <button class="btn btn-outline sm" data-action="params-reload">${t('params.reload')}</button>
       ${p.recoverable ? `<button class="btn btn-outline sm" data-action="params-backup-reset">${t('params.backup_reset')}</button>
-        ${(dirty() || T.file_) && !rawConflicts().length ? `<button class="btn btn-outline sm" data-action="params-backup-replace">${t('params.backup_replace')}</button>` : ''}` : ''}
+        ${(dirty() || T.file_) && !rawBlocking().length ? `<button class="btn btn-outline sm" data-action="params-backup-replace">${t('params.backup_replace')}</button>` : ''}` : ''}
     </div></div></div>`;
 }
 
@@ -562,12 +846,24 @@ function conflictHtml() {
 }
 
 function rawConflictHtml() {
-  const list = rawConflicts();
+  const list = rawBlocking();
   if (!list.length) return '';
   return `<div class="notice caution" id="params-raw-conflict" role="alert" tabindex="-1">${ico('warning')}<div class="grow">
     <p class="t-item">${t('params.raw_conflict_title')}</p>
     <p class="t-meta">${t('params.raw_conflict_body')}</p>
     <ul class="items">${list.map((r) => `<li><span class="grow"><span class="t-item mono">${esc(r.flag)}</span><span class="t-meta">${esc(t(`params.field.${r.k}`))}</span></span><span class="chips"><button class="btn btn-ghost sm" data-action="params-raw-drop" data-k="${r.k}">${t('params.remove_raw')}</button>${r.owned ? '' : `<button class="btn btn-ghost sm" data-action="params-raw-use" data-k="${r.k}">${t('params.use_raw')}</button>`}</span></li>`).join('')}</ul>
+  </div></div>`;
+}
+
+function rawPrecedenceHtml() {
+  const list = rawConflicts().filter((r) => r.precedence);
+  if (!list.length) return '';
+  // A statement, not a question: their own flag is what the extra arguments' position makes effective, and the two
+  // saved values stay what the file holds. Removing the flag is the one way back to the switch (no control is cleared).
+  return `<div class="notice" id="params-raw-precedence" role="status" tabindex="-1">${ico('info')}<div class="grow">
+    <p class="t-item">${t('params.raw_precedence_title')}</p>
+    <ul class="items">${list.map((r) => `<li><span class="grow"><span class="t-item mono">${esc(r.flag)}</span><span class="t-meta">${esc(t(`params.field.${r.k}`))}</span></span><span class="chips"><button class="btn btn-ghost sm" data-action="params-raw-drop" data-k="${r.k}">${t('params.remove_raw')}</button></span></li>`).join('')}</ul>
+    <p class="t-meta">${t('params.raw_precedence_body')}</p>
   </div></div>`;
 }
 
@@ -591,6 +887,7 @@ function controlsHtml() {
 let libAsked = 0;
 
 export async function render() {
+  stopRefresh();
   ensureModels();
   if (!libAsked && !(S.library || []).length && !S.libraryIndexing) { libAsked = 1; loadLibrary().catch(() => { /* the page words the failure */ }); }
   const link = deepId();
@@ -606,19 +903,28 @@ export async function render() {
     return;
   }
   if (T.id !== id || T.loadedFor !== id) { T.id = id; await load(); }
+  // The page follows the engine picked on Prepare while this model has no launch file of its own. A launch file's
+  // engine is the file's (a start refuses a mismatch with its own sentence), but with no file the selection's engine
+  // is what a start uses; without this the page kept the engine it first loaded with and saved that engine's options
+  // and cache word under the new choice without saying so.
+  if (!T.file_ && S.current?.repo === T.repo && S.current?.engine && S.current.engine !== T.engine) {
+    T.id = id;
+    await load();
+  }
   if (T.reading || T.id !== id) return;
   const c = cardOf(T.repo), v = T.vals;
-  const maxCtx = ctxCeiling(), ctx = ctxClamp(v.ctx, maxCtx);
-  if (ctx != null) v.ctx = ctx;
+  // The context the file stated is drawn as it is: the slider cannot show a length that is not one of its steps, and
+  // snapping it here would rewrite a number nobody touched on the next save (issue #279 review).
+  const maxCtx = ctxCeiling();
   const inst = instOf();
   const live = !!inst && ['running', 'starting', 'stopping'].includes(inst.state);
   const running = !!inst && inst.state === 'running';
   const busy = otherLive();
   const port = Number(inst?.port) || 0;
   const busyPort = Number(busy?.port) || 0;
-  const rep = fitNow(T.id, { engine: T.engine, context: v.ctx, tuning: tuningOf(v) });
+  const rep = fitNow(T.id, { engine: T.engine, context: v.ctx, tuning: tuningOf(v), extra_args: [...(v.extra_args || [])] });
   const fv = fitText(rep), exr = extraRows(rep);
-  const rc = rawConflicts(), conflicted = !!(T.problem || T.conflict), blocked = conflicted || rc.length > 0;
+  const rc = rawBlocking(), conflicted = !!(T.problem || T.conflict), blocked = conflicted || rc.length > 0;
   const exists = !!T.file_ && !T.problem;
   // The library has no row for this id: the page says so rather than showing another model's details as this model's.
   const noMeta = !T.entry;
@@ -654,7 +960,7 @@ export async function render() {
   // No start on this page while the engine holds a model at all: this one's own start would be a second start, another
   // model's would stop it first. `Save and start` is only for an engine that is not holding anything.
   const startBtn = live || busy ? '' : `<button class="btn btn-primary" id="params-save-start" data-action="params-save-start" ${blocked || T.busy ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('params.save_and_start')}</button>`;
-  const instBtn = live || busy ? `<button class="btn btn-ghost" data-action="goto" data-to="instances">${ico('terminal', true)}${t('params.restart_on_instances')}</button>` : '';
+  const instBtn = live || busy ? `<button class="btn btn-ghost" data-action="goto" data-to="workspace">${ico('terminal', true)}${t('params.go_to_studio')}</button>` : '';
   el().innerHTML = `
   <div class="page-head">
     <div><p class="t-eyebrow">${esc(elName())} · ${esc(T.entry?.quant || '')} · ${esc(ENGINE_NAME[T.engine] || T.engine)}</p>
@@ -667,6 +973,7 @@ export async function render() {
   ${recoveryHtml()}
   ${conflictHtml()}
   ${rawConflictHtml()}
+  ${rawPrecedenceHtml()}
   ${noMeta ? `<div class="notice" id="params-nometa">${ico('info')}<div class="grow">
     <p class="t-item">${t('params.metadata_missing')}</p>
     <p class="t-meta mono">${esc(T.id)}</p>
@@ -714,6 +1021,8 @@ export async function render() {
         <header><h2 class="t-card" id="h-cmd">${t('tuning.launch_command')}</h2><button class="btn btn-pebble sm" data-action="params-copy">${ico('copy', true)}<span>${t('common.copy')}</span></button></header>
         <pre class="code" tabindex="0" aria-label="${ta('tuning.launch_command')}">${esc(argv())}</pre>
         <p class="t-meta pin-end">${t('params.command_note')}</p>
+        ${T.engine === 'polystrata' ? `<p class="t-meta" id="params-cards-note">${t('params.polystrata_cards_note')}</p>` : ''}
+        ${visionConfig()}
         ${fv ? `<p class="t-meta" id="est-engine">${ico(fv.fits ? 'success' : 'warning', true)}${th('tuning.engines_own_verdict', { text: fv.text })}${fv.estimated ? t('common.estimate') : ''}</p>${rawDetails('est-raw', fv.raw)}` : ''}
         ${exr.length ? `<ul class="legend">${exr.map((r) => `<li><i class="c4"></i>${esc(r[1])}<b>${gb(Number(r[2]), 2)} GB</b></li>`).join('')}</ul>` : ''}
       </section>
@@ -727,8 +1036,10 @@ export async function render() {
 
 /* ---------- partial refresh ---------- */
 function refresh() {
-  clearTimeout(refresh.t);
-  refresh.t = setTimeout(() => {
+  stopRefresh();
+  refresh.t = afterPress(120, () => {
+    // a draft is never replaced: the box that holds it redraws the page when it commits
+    if (hasDraft(el())) return;
     const y = $('#main').scrollTop, id = document.activeElement?.id;
     const q = $('#params-q')?.value ?? T.q;
     T.q = q;
@@ -738,7 +1049,45 @@ function refresh() {
       $('#main').scrollTop = y;
       if (id && id !== 'params-q') $('#' + id)?.focus();
     });
-  }, 120);
+  });
+}
+/** A redraw that is still waiting has nothing left to do once another one starts. */
+function stopRefresh() { refresh.t?.cancel(); refresh.t = null; }
+
+/** The unsaved-changes badge and the Save button follow a draft, without redrawing the page under the box. */
+function syncPending() {
+  const root = el();
+  if (!root || T.problem || T.conflict) return;
+  const d = dirty(), raw = rawBlocking().length > 0, save = root.querySelector('#params-save'), badge = root.querySelector('#params-dirty');
+  if (badge) {
+    badge.className = `badge ${raw ? 'sand' : d ? 'sand' : 'sage'}`;
+    badge.textContent = raw ? t('params.badge_raw_conflict') : d ? t('tuning.unsaved_changes') : t('common.saved');
+  }
+  if (save) { if (!raw && d && !T.busy) save.removeAttribute('aria-disabled'); else save.setAttribute('aria-disabled', 'true'); }
+}
+
+/**
+ * Every number box commits, once: the text is judged by the rule the save itself uses, the last legal value is what
+ * the file will hold and the box shows, and text that is not a legal value is not committed at all. A draft of another
+ * model is dropped, never carried over. Returns what changed, so the caller redraws once.
+ */
+function commitNumbers() {
+  const root = el(), token = modelToken();
+  let changed = false, dropped = false;
+  for (const box of root?.querySelectorAll('input[data-draft]') || []) {
+    const k = box.dataset.p;
+    if (!isDraft(box, token)) { clearDraft(box); dropped = true; continue; }
+    const r = parseDraft(box.value, k);
+    clearDraft(box);
+    if (!r.ok) { box.value = String(T.vals[k] ?? ''); continue; }
+    // a value that did not change is not written again, and does not count as a control the person moved
+    const before = T.vals[k];
+    if (!sameValue(before, r.value)) { T.vals[k] = r.value; if (k) T.touched.add(k); changed = true; }
+    const shown = String(T.vals[k] ?? '');
+    if (box.value !== shown) box.value = shown;
+  }
+  syncPending();
+  return { changed, dropped };
 }
 
 function applyFilter() {
@@ -776,6 +1125,20 @@ function onExtra(box, commit = false) {
   if (commit) box.value = box.value.trim() ? box.value : formatExtraArgs(r.args);
   refresh();
 }
+/**
+ * A save, a start or a profile that finds an open conflict stops and says so on the page: the conflict's own controls
+ * are drawn, what the person typed stays in the boxes, and nothing is written or started until it is resolved.
+ */
+async function refuse(b) {
+  const typed = el()?.querySelector('#p-extra_args')?.value ?? null;
+  await render();
+  const box = el()?.querySelector('#p-extra_args');
+  if (box && typed != null && !parseExtraArgs(typed).error) box.value = typed;
+  const n = el()?.querySelector('#params-raw-conflict') || el()?.querySelector('#params-problem') || el()?.querySelector('#params-conflict');
+  if (n) { n.scrollIntoView?.({ block: 'center' }); n.focus?.(); }
+  if (b) bad(b);
+}
+
 function extraOk(btn) {
   const box = $('#p-extra_args');
   if (!box) return true;
@@ -791,22 +1154,28 @@ function extraOk(btn) {
 /* ---------- actions ---------- */
 export const actions = {
   async 'params-save'(b) {
-    if (!extraOk(b) || rawConflicts().length || T.conflict || T.problem) return;
+    commitNumbers(); stopRefresh();
+    if (!extraOk(b)) return;
+    if (rawBlocking().length || T.conflict || T.problem) return refuse(b);
     const ok = await save();
     if (ok) { T.err = ''; render(); } else if (T.conflict) render(); else { bad(b); render(); }
   },
   async 'params-save-start'(b) {
-    if (!extraOk(b) || rawConflicts().length || T.conflict || T.problem) return;
+    commitNumbers(); stopRefresh();
+    if (!extraOk(b)) return;
+    // an open conflict is never a silent stop: the page shows its own controls and nothing is started
+    if (rawBlocking().length || T.conflict || T.problem) return refuse(b);
     // Never a start while the engine holds a model: this one's own would be a second start, another model's would stop
     // it first (there is no silent switch from a parameter page).
     if (liveState()) { const i = instOf(); T.err = t('params.start_over_running', { port: Number(i?.port) || 0 }); bad(b); return render(); }
     const busy = otherLive();
     if (busy) { T.err = t('params.start_over_other', { model: otherName(busy), port: Number(busy.port) || 0 }); bad(b); return render(); }
     if (!(await save())) { bad(b); return render(); }
-    try { await api.start(T.repo, T.file, T.engine, null, null, rowFor(T.id)?.revision); go('workspace'); } catch (e) { T.err = e.message; bad(b, e.message); render(); }
+    try { await api.start(T.repo, T.file, T.engine, null, null, rowFor(T.id)?.revision, T.id); go('workspace'); } catch (e) { T.err = e.message; bad(b, e.message); render(); }
   },
   async 'params-save-profile'(b) {
-    if (rawConflicts().length || T.conflict || T.problem) return;
+    commitNumbers(); stopRefresh();
+    if (rawBlocking().length || T.conflict || T.problem) return refuse(b);
     const name = ($('#params-prof-name')?.value || '').trim();
     // The name is checked against the profiles the model has *on disk*, read fresh: a cached (or never read) list let a
     // new profile take an existing one's name and overwrite it. A list that cannot be read is not an empty list — then
@@ -833,6 +1202,7 @@ export const actions = {
   async 'params-revert'() {
     const ok = await confirmDialog({ title: t('params.revert_title'), body: `<p>${t('params.revert_body')}</p>`, ok: t('params.revert') });
     if (!ok) return;
+    for (const box of el()?.querySelectorAll('input[data-draft]') || []) clearDraft(box);
     T.vals = fromFile(T.file_);
     T.preset = T.file_?.preset || 'balanced';
     T.vals.alias = T.file_?.alias || '';
@@ -876,7 +1246,9 @@ export const actions = {
     toast(t('params.disk_version'), 'reset');
   },
   async 'params-force-save'(b) {
-    if (!extraOk(b) || rawConflicts().length) return;
+    commitNumbers(); stopRefresh();
+    if (!extraOk(b)) return;
+    if (rawBlocking().length) return refuse(b);
     if (!T.conflict) return;
     const expected = T.conflict.disk?.fingerprint || null;
     T.conflict = null;
@@ -903,9 +1275,9 @@ export const actions = {
     n.scrollIntoView({ block: 'center' });
     if (typeof n.focus === 'function') n.focus();
   },
-  'params-raw-drop'(b) { dropRaw(b.dataset.k); T.err = ''; render(); },
-  'params-raw-use'(b) { useRaw(b.dataset.k); T.err = ''; render(); },
-  'params-copy'(b) { copyButton(b, argv()); },
+  'params-raw-drop'(b) { commitNumbers(); stopRefresh(); dropRaw(b.dataset.k); T.err = ''; render(); },
+  'params-raw-use'(b) { commitNumbers(); stopRefresh(); useRaw(b.dataset.k); T.err = ''; render(); },
+  'params-copy'(b) { if (commitNumbers().changed) refresh(); copyButton(b, argv()); },
 };
 
 /* ---------- input and change ---------- */
@@ -913,8 +1285,15 @@ export function onInput(e) {
   const box = e.target;
   if (box.id === 'params-q') { T.q = box.value; applyFilter(); return; }
   if (!T.vals || !el().contains(box)) return;
-  if (box.dataset?.p) T.touched.add(box.dataset.p);
-  if (box.id === 'p-preset') { T.preset = box.value; return render(); }
+  // a typed number is marked as moved when it commits (js/numinput.js), not while it is still a draft
+  if (box.dataset?.p && !isTypedNumber(box)) T.touched.add(box.dataset.p);
+  if (box.id === 'p-preset') {
+    T.preset = box.value;
+    // With no length of its own, a Basalt page shows (and its config would use) the default of the preset it just picked:
+    // its own default follows the preset, so the field follows it here; a length the person set stays theirs.
+    if (T.engine === 'basalt' && !T.touched.has('ctx') && T.keep.ctx == null) T.vals.ctx = defaultsCtx();
+    return render();
+  }
   if (box.id === 'p-devices-mode') {
     const all = cardsOf();
     T.vals.devices = box.value === 'cpu' ? 'cpu' : box.value === 'chosen' ? (chosenOf(T.vals.devices).length ? chosenOf(T.vals.devices) : all.slice(0, 1).map((g) => g.n)) : '';
@@ -929,15 +1308,21 @@ export function onInput(e) {
   }
   const k = box.dataset?.p;
   if (!k) return;
+  // A number being typed is a draft (js/numinput.js): the box keeps its text, the unsaved marks follow it, and
+  // nothing is redrawn, re-estimated or asked of the engine until the box is left.
+  if (isTypedNumber(box)) { markDraft(box, modelToken()); syncPending(); return; }
   if (box.id === 'p-extra_args') { onExtra(box); return; }
   if (box.id === 'ctx-num') {
-    const n = ctxClamp(box.value, ctxCeiling());
+    // The field takes the exact number that is typed; the slider's steps are the slider's own. While the number is
+    // being typed, only a value the field can hold as it stands is applied (a rebuild would clamp "2" on the way to
+    // "262144"), and the commit on change settles the rest.
+    const n = ctxExact(box.value, ctxCeiling(), ctxFloor());
     if (n == null || String(n) !== box.value.trim()) return;
     T.vals.ctx = n; setCtx(n);
     return;
   }
   if (k === 'ctx') {
-    const n = ctxClamp(box.value, ctxCeiling());
+    const n = ctxClamp(box.value, ctxCeiling(), ctxFloor());
     if (n == null) return;
     T.vals.ctx = n; setCtx(n);
   } else if (k === 'cpu_moe' || k === 'embedding') T.vals[k] = box.type === 'checkbox' ? box.checked : box.value === 'on';
@@ -952,14 +1337,29 @@ export function onChange(e) {
   const box = e.target;
   if (!box || !T.vals || !el().contains(box)) return;
   if (box.id === 'p-extra_args') { onExtra(box, true); return; }
-  if (box.id !== 'ctx-num') return;
-  const next = ctxCommit(box.value, ctxCeiling(), T.vals.ctx);
+  if (box.id !== 'ctx-num') {
+    if (isTypedNumber(box) && commitNumbers().changed) refresh();
+    return;
+  }
+  const next = ctxCommitExact(box.value, ctxCeiling(), T.vals.ctx, ctxFloor());
   T.vals.ctx = next;
   setCtx(next);
   refresh();
 }
 
+/** Enter commits the box it is in (a browser fires `change` on Enter only inside a form). */
+export function onKey(e) {
+  const box = e.target;
+  if (e.key !== 'Enter' || !isTypedNumber(box) || !el().contains(box)) return;
+  // Enter that picks an input method's candidate is not a commit (js/compose.js)
+  if (imeKeystroke(e)) return;
+  if (commitNumbers().changed) refresh();
+}
+
 export function update(what) {
+  // A box someone is typing in is never replaced: the draft would be lost, and so would the click under the pointer.
+  // The redraw the draft's own commit asks for brings everything up to date.
+  if (hasDraft(el())) return;
   if (what === 'hub') {
     const a = document.activeElement;
     if (a && /^p-|^ctx-num$|^params-/.test(a.id) && el().contains(a)) return;

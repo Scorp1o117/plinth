@@ -28,63 +28,72 @@ function derivedLine(d, extra = {}) {
   const text = t(`engupd.derived.${d.status}`, { size: size(d.conversion_bytes), minutes: d.conversion_minutes || '', ...extra });
   return `<span class="t-meta" data-derived="${esc(d.status)}" data-derived-what="${esc(d.what)}">${esc(text)}</span>`;
 }
-function row(e) {
-  const upd = e.update_available && !e.problem;
+function row(e, prefix) {
+  const upd = !!e.can_update;
+  const blocked = e.blocked;
+  const partial = e.id === 'llama_cpp' && e.upstream_version?.startsWith('b') && e.verified_version && e.verified_version !== e.upstream_version;
   const badge = busy() && e.id === busyEngine() ? ['sand', t('engupd.badge.updating')]
+    : blocked ? ['mist', t('engupd.badge.' + (['offline', 'ahead'].includes(blocked) ? blocked : 'blocked'))]
     : e.problem ? ['mist', t('engupd.badge.unknown')]
     : upd ? ['sand', t('engupd.badge.available')]
+    : partial && e.installed ? ['mist', t('engupd.badge.compatible')]
     : e.installed ? ['sage', t('engupd.badge.latest')] : ['mist', t('engupd.not_installed')];
   const name = ENGINE_NAME[e.id] || e.label;
   const inst = e.installed ? th('engupd.installed_version', { version: raw(ver(e.installed_version, e.installed_backend)) }) : t('engupd.not_installed');
-  const latest = e.latest_version ? ` · ${th('engupd.latest_version', { version: raw(esc(e.latest_version)) })}` : '';
-  const trust = e.trust && e.latest_version ? `<span class="t-meta" data-trust="${esc(e.trust)}">${esc(t(`engupd.trust.${e.trust}`))}</span>` : '';
-  const note = e.problem ? th('engupd.problem', { detail: e.problem })
-    : e.blocked ? esc(t(`engupd.blocked.${e.blocked}`)) : '';
+  const upstream = e.upstream_version || e.latest_release || e.latest_version;
+  const candidate = e.verified_version || (e.can_update ? e.latest_version : null);
+  const latest = [[blocked === 'offline' ? 'cached' : 'upstream', blocked === 'manifest_only' ? null : upstream], ['verified', candidate]]
+    .filter(([, v]) => v).map(([k, version]) => ' · ' + th('engupd.' + k, { version })).join('');
+  const trust = e.trust && blocked !== 'conflict' && (candidate || e.update_available) ? `<span class="t-meta" data-trust="${esc(e.trust)}">${esc(t(`engupd.trust.${e.trust}`))}</span>` : '';
+  const note = blocked ? esc(t(`engupd.blocked.${blocked}`)) : e.problem ? esc(t('engupd.retry_hint')) : partial ? esc(t('engupd.incomplete')) : '';
   const noteHtml = note ? `<span class="t-meta" data-why="${esc(e.blocked || 'problem')}">${note}</span>` : '';
   const derived = upd ? derivedLine(e.derived) : '';
   const gpus = e.other_gpus && e.latest_version ? `<span class="t-meta" data-gpus="${esc(e.id)}">${esc(t(`engupd.gpus.${e.id}`))}</span>` : '';
   const btns = buttons(e);
   return `<li data-engine="${esc(e.id)}" data-update-available="${upd}" data-can-update="${!!e.can_update}">
     <span class="thumb th-${ENGINE_BADGE[e.id] || 'mist'}">${ico(ENGINE_ICON[e.id] || 'cpu')}</span>
-    <span class="grow"><span class="t-item">${esc(name)}</span><span class="t-meta">${inst}${latest}</span>${trust}${derived}${gpus}${noteHtml}${btns}</span>
+    <span class="grow"><span class="t-item">${esc(name)}</span><span class="t-meta">${inst}${latest}</span>${trust}${derived}${gpus}${noteHtml}${btns}${busyEngine() === e.id ? progress(prefix) : ''}</span>
     <span class="badge ${badge[0]}">${esc(badge[1])}</span></li>`;
 }
 
 function buttons(e) {
-  const dis = busy() ? ' aria-disabled="true"' : '';
+  const dis = busy() || L.checking ? ' aria-disabled="true"' : '';
   const out = [];
   if (e.can_update) {
     const label = e.download_bytes ? t('engupd.action.update', { version: e.latest_version, size: size(e.download_bytes) }) : t('engupd.action.update_nosize', { version: e.latest_version });
     out.push(`<button class="btn btn-primary sm" data-action="engupd-update" data-engine="${esc(e.id)}"${dis}>${ico('download', true)}${esc(label)}</button>`);
   }
-  if (e.update_available && e.notes_url) out.push(`<button class="btn btn-ghost sm" data-action="engupd-notes" data-url="${esc(e.notes_url)}">${ico('external', true)}${t('engupd.action.notes')}</button>`);
+  if (e.can_update && e.id === 'llama_cpp') out.push(`<button class="btn btn-outline sm" data-action="engupd-update" data-pick="true" data-engine="llama_cpp"${dis}>${t('engupd.pick_update')}</button>`);
+  if (e.problem || e.blocked || (S.engUpdRun?.last?.state === 'failed' && S.engUpdRun.last.engine === e.id)) out.push(`<button class="btn btn-outline sm" data-action="engupd-check" ${L.checking || busy() ? 'aria-disabled="true"' : ''}>${t('engupd.retry')}</button>`);
+  if ((e.update_available || e.blocked) && e.notes_url) out.push(`<button class="btn btn-ghost sm" data-action="engupd-notes" data-url="${esc(e.notes_url)}">${ico('external', true)}${t('engupd.action.notes')}</button>`);
   const prev = e.previous?.version || null;
   if (prev) out.push(`<button class="btn btn-outline sm" data-action="engupd-back" data-engine="${esc(e.id)}"${dis}>${ico('restart', true)}${esc(t('engupd.action.back', { version: prev }))}</button>`);
   return out.length ? `<span class="chips">${out.join('')}</span>` : '';
 }
 
-function progress() {
+function progress(prefix) {
   const p = S.engUpdRun?.progress;
   if (!busy()) return '';
   const stage = p?.stage ? t(`engupd.stage.${p.stage}`) : t('engupd.stage.lookup');
   const pct = p?.stage === 'download' && p.pct != null ? Math.min(1, p.pct) : 0;
-  return `<div class="notice" id="engupd-progress" data-engine="${esc(busyEngine() || '')}" data-stage="${esc(p?.stage || '')}">${ico('loader').replace('class="icon', 'class="icon spin')}<div class="grow"><p class="t-item">${esc(t('engupd.running', { engine: engName(busyEngine()), stage }))}</p>
-    ${p?.stage === 'download' ? `<div class="bar" id="engupd-bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('engupd.stage.download')}"><i></i></div>` : ''}</div>
+  return `<div class="notice" id="${prefix}engupd-progress" data-engine="${esc(busyEngine() || '')}" data-stage="${esc(p?.stage || '')}">${ico('loader').replace('class="icon', 'class="icon spin')}<div class="grow"><p class="t-item">${esc(t('engupd.running', { engine: engName(busyEngine()), stage }))}</p>
+    ${p?.stage === 'download' ? `<div class="bar" id="${prefix}engupd-bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('engupd.stage.download')}"><i></i></div>` : ''}</div>
     <button class="btn btn-ghost sm" data-action="engupd-cancel">${t('engupd.action.cancel')}</button></div>`;
 }
 
 /** The start-up test, line by line (the engine update card and a found build's result share it). */
-export function smokeHtml(s) {
+export function smokeHtml(s, prefix = '') {
   if (!s) return '';
   const steps = (s.steps || []).map((x) => `<span class="badge ${x.ok ? 'sage' : 'rose'} plain" data-step="${esc(x.name)}" data-ok="${x.ok}">${ico(x.ok ? 'check' : 'close', true)}${esc(t(`engupd.smoke.step.${x.name}`))}</span>`).join('');
+  const sampleFailed = !s.passed && s.kind === 'model' && s.steps?.some((x) => !x.ok && ['ready', 'chat'].includes(x.name));
   const kind = s.kind === 'model' ? th('engupd.smoke.kind.model', { model: s.model || '' }) : t('engupd.smoke.kind.version_and_health');
-  return `<div id="engupd-smoke" data-passed="${!!s.passed}" data-kind="${esc(s.kind)}"><p class="t-item">${t('engupd.smoke.title')}: ${s.passed ? t('engupd.smoke.passed') : t('engupd.smoke.failed')}</p>
+  return `<div id="${prefix}engupd-smoke" data-passed="${!!s.passed}" data-kind="${esc(s.kind)}"><p class="t-item">${t('engupd.smoke.title')}: ${s.passed ? t('engupd.smoke.passed') : t('engupd.smoke.failed')}</p>
     <p class="t-meta">${kind}${s.version_line ? ` · <span class="mono">${esc(s.version_line)}</span>` : ''}</p>
-    <div class="chips">${steps}</div>${s.failure ? `<p class="t-meta">${esc(msgText(s.failure))}</p>` : ''}</div>`;
+    <div class="chips">${steps}</div>${sampleFailed ? `<p class="t-meta">${t('engupd.sample_failed')}</p>` : ''}${s.failure ? `<p class="t-meta">${esc(msgText(s.failure))}</p>` : ''}</div>`;
 }
 
 /** What became of the user's model when the update stopped it. */
-function modelHtml(m, outcome) {
+function modelHtml(m, outcome, prefix) {
   if (!m) return '';
   const lines = [];
   if (m.rolled_back) {
@@ -93,10 +102,10 @@ function modelHtml(m, outcome) {
   } else if (m.rollback_failed) { lines.push(t('engupd.model.restart_failed')); lines.push(t('engupd.model.rollback_failed')); }
   else if (m.restart_error || !m.restarted) lines.push(t('engupd.model.restart_failed'));
   else lines.push(['updated', 'switched'].includes(outcome) ? t('engupd.model.restarted') : t('engupd.model.restarted_same'));
-  return `<ul class="plain-list" id="engupd-model" data-restarted="${!!m.restarted}" data-rolled-back="${!!m.rolled_back}" data-old-build-restarted="${!!m.old_build_restarted}" data-rollback-failed="${!!m.rollback_failed}">${lines.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>`;
+  return `<ul class="plain-list" id="${prefix}engupd-model" data-restarted="${!!m.restarted}" data-rolled-back="${!!m.rolled_back}" data-old-build-restarted="${!!m.old_build_restarted}" data-rollback-failed="${!!m.rollback_failed}">${lines.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>`;
 }
 
-function resultHtml() {
+function resultHtml(prefix) {
   const last = S.engUpdRun?.last;
   if (!last || busy()) return '';
   const r = last.result || {};
@@ -111,55 +120,51 @@ function resultHtml() {
   else if (r.outcome === 'already_latest') head = t('engupd.result.already_latest', { engine: name, to: r.to || r.active_version || '' });
   else if (r.outcome === 'failed') { head = t('engupd.result.failed', { engine: name, from: r.active_version || r.from || '' }); ok = false; }
   else { head = t('engupd.result.error'); ok = false; }
-  const detail = r.result && !(ok && last.kind !== 'rollback') ? `<p class="t-meta" id="engupd-detail">${esc(msgText(r.result))}</p>` : '';
+  const detail = r.result && !(ok && last.kind !== 'rollback') ? `<p class="t-meta" id="${prefix}engupd-detail">${esc(msgText(r.result))}</p>` : '';
   const facts = r.downloaded_bytes > 0 ? `<p class="t-meta">${esc(t('engupd.facts', { size: size(r.downloaded_bytes), secs: Math.max(1, Math.round((r.elapsed_ms || 0) / 1000)) }))}</p>` : '';
   // the prepared files against the new build; with a conversion needed, the model keeps the old build until the person converts
-  const derived = r.derived && !last.kind.startsWith('rollback') && ['updated', 'switched'].includes(r.outcome) ? `<p class="t-meta" id="engupd-derived" data-derived="${esc(r.derived.status)}">${esc(t(`engupd.derived.${r.derived.status}`, { size: size(r.derived.conversion_bytes), minutes: r.derived.conversion_minutes || '' }))}${['needs_conversion', 'needs_conversion_requant'].includes(r.derived.status) ? ' ' + esc(t('engupd.derived.kept_old', { version: r.from || '' })) : ''}</p>` : '';
+  const derived = r.derived && !last.kind.startsWith('rollback') && ['updated', 'switched'].includes(r.outcome) ? `<p class="t-meta" id="${prefix}engupd-derived" data-derived="${esc(r.derived.status)}">${esc(t(`engupd.derived.${r.derived.status}`, { size: size(r.derived.conversion_bytes), minutes: r.derived.conversion_minutes || '' }))}${['needs_conversion', 'needs_conversion_requant'].includes(r.derived.status) ? ' ' + esc(t('engupd.derived.kept_old', { version: r.from || '' })) : ''}</p>` : '';
   const stopped = last.kind === 'rollback' && r.model_stopped ? `<p class="t-meta">${t('engupd.model.stopped')}</p>` : '';
-  return `<div class="notice ${ok ? 'ok-note' : 'caution'}" id="engupd-result" data-ts="${esc(String(last.ts_ms || ''))}" data-kind="${esc(last.kind || '')}" data-state="${esc(last.state || '')}" data-outcome="${esc(r.outcome || '')}" role="status">${ico(ok ? 'success' : 'warning')}
-    <div class="grow"><p class="t-item">${esc(head)}</p>${detail}${smokeHtml(r.smoke)}${derived}${modelHtml(r.model, r.outcome)}${stopped}${facts}</div></div>`;
+  return `<div class="notice ${ok ? 'ok-note' : 'caution'}" id="${prefix}engupd-result" data-ts="${esc(String(last.ts_ms || ''))}" data-kind="${esc(last.kind || '')}" data-state="${esc(last.state || '')}" data-outcome="${esc(r.outcome || '')}" role="status">${ico(ok ? 'success' : 'warning')}
+    <div class="grow"><p class="t-item">${esc(head)}</p>${detail}${smokeHtml(r.smoke, prefix)}${derived}${modelHtml(r.model, r.outcome, prefix)}${stopped}${facts}</div></div>`;
 }
 
-export function engUpdCard() {
+export function engUpdCard(surface = 'settings') {
+  const prefix = surface === 'engines' ? 'engines-' : '';
   const c = S.engUpd;
   const list = c ? ORDER.map((id) => c.engines.find((e) => e.id === id)).filter(Boolean) : [];
   const checked = c ? `<span class="badge mist">${esc(t('engupd.checked_at', { time: fmtDateTime(c.checked_ms) }))}</span>` : '';
-  return `<section class="card span-all" id="sec-engupd" aria-labelledby="h-engupd">
-    <header><h2 class="t-card" id="h-engupd">${t('engupd.title')}</h2>${checked}</header>
+  return `<section class="card span-all" id="${prefix}sec-engupd" data-update-card="${surface}" aria-labelledby="${prefix}h-engupd">
+    <header><h2 class="t-card" id="${prefix}h-engupd">${t('engupd.title')}</h2>${checked}</header>
     <p class="t-meta">${t('engupd.intro')}</p>
-    ${L.error ? `<div class="notice caution" id="engupd-error" role="alert">${ico('warning')}<p class="t-meta">${esc(L.error)}</p></div>` : ''}
-    ${c ? `<ul class="items" id="engupd-list">${list.map(row).join('')}</ul>` : `<p class="t-meta" id="engupd-none">${t('engupd.not_checked')}</p>`}
-    ${progress()}${resultHtml()}
+    ${L.error ? `<div class="notice caution" id="${prefix}engupd-error" role="alert">${ico('warning')}<p class="t-meta">${esc(L.error)}</p></div>` : ''}
+    ${c ? `<ul class="items" id="${prefix}engupd-list">${list.map((e) => row(e, prefix)).join('')}</ul>` : `<p class="t-meta" id="${prefix}engupd-none">${t('engupd.not_checked')}</p>`}
+    ${list.some((e) => e.id === busyEngine()) ? '' : progress(prefix)}${resultHtml(prefix)}
     <div class="chips"><button class="btn btn-outline sm" data-action="engupd-check" ${L.checking || busy() ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${L.checking ? t('engupd.checking') : c ? t('engupd.recheck') : t('engupd.check')}</button></div>
   </section>`;
-}
-
-/** A line under the engine list in the workspace when a newer llama.cpp build can be installed. */
-export function engUpdNote() {
-  const e = llamaUpdate();
-  if (!e) return '';
-  return `<p class="t-meta" id="ws-engupd-note">${ico('download', true)}${esc(t('engupd.ws.note', { version: e.latest_version }))} <button class="btn btn-ghost sm" data-action="engupd-go-settings">${t('engupd.ws.go')}</button></p>`;
 }
 
 /** Repaint just this card (progress arrives many times a second). A progress tick that only moves the bar (issue #70)
  *  patches it in place; anything else (stage, result, error) repaints the card once. */
 export function paintEngUpd() {
-  const s = document.getElementById('sec-engupd');
+  const s = document.querySelector('[data-view]:not([hidden]) [data-update-card]');
   if (!s) return false;
   const p = S.engUpdRun?.progress;
   if (busy() && p?.stage === 'download' && p.pct != null) {
-    const bar = document.getElementById('engupd-bar');
+    const bar = s.querySelector('[role="progressbar"]');
     if (bar && patchBar(bar, p.pct)) return true;
   }
   const top = document.getElementById('main')?.scrollTop;
-  s.outerHTML = engUpdCard();
-  document.querySelectorAll('#sec-engupd [data-p]').forEach((b) => b.style.setProperty('--p', b.dataset.p));
+  const parent = s.parentElement;
+  s.outerHTML = engUpdCard(s.dataset.updateCard);
+  parent.querySelectorAll('[data-update-card] [data-p]').forEach((b) => b.style.setProperty('--p', b.dataset.p));
   if (top != null) document.getElementById('main').scrollTop = top;
   return true;
 }
 
 export const engUpdActions = {
   async 'engupd-check'() {
+    if (L.checking || busy()) return;
     L.checking = true; L.error = null; paintEngUpd();
     try { S.engUpd = await api.engineUpdatesCheck(true); } catch (e) { L.error = e.message || String(e); }
     L.checking = false; paintEngUpd();
@@ -167,7 +172,7 @@ export const engUpdActions = {
   async 'engupd-update'(b) {
     const id = b.dataset.engine || 'llama_cpp';
     const e = eng(id);
-    if (!e?.can_update || busy()) return;
+    if (!e?.can_update || busy() || L.checking) return;
     // The model that is named in the dialog is read from the backend when the dialog opens, and its generation goes back with the
     // confirmation: the consent belongs to that instance. If another one runs by the time the request is checked, the backend
     // answers `engine_update_needs_stop` and the dialog is shown again for the one that runs now.
@@ -180,7 +185,11 @@ export const engUpdActions = {
       L.error = null;
       S.engUpdRun = { busy: true, engine: id, progress: { stage: 'lookup', engine: id }, last: null };
       paintEngUpd();
-      try { await api.engineUpdateRun(id, model !== null ? live.generation : null); return; }
+      try {
+        const task = await api.engineUpdateRun(id, model !== null ? live.generation : null, b.dataset.pick === 'true');
+        if (task === '') { S.engUpdRun = { busy: false, progress: null, last: null }; paintEngUpd(); }
+        return;
+      }
       catch (err) {
         S.engUpdRun = { busy: false, progress: null, last: null };
         if (err.code === 'engine_update_needs_stop' && round < 2) {

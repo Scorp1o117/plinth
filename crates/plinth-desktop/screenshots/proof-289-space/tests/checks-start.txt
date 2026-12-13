@@ -1,0 +1,78 @@
+Commands and results of this pass, in the order they were run. Serial; every Rust run under throw-away
+PLINTH_DATA_DIR / PLINTH_LOCK_DIR; no engine, no package, no GPU, no network service, no user setting, no real
+library, no credential, no mount change. Windows 11, worktree `combo-motion-289-345`, branch
+`local/proof-289-space`, starting HEAD `45e994c` (clean, no build or app process of this worktree was running),
+Node 24.16.0, cargo 1.100.1. Linux half in WSL `Plinth-Linux` (Ubuntu 24.04), CARGO_TARGET_DIR
+`/root/proof289-target` (outside every repository).
+
+The runtime 71/75 of the previous record, answered first
+  the previous record's own two runs (tests/checks.txt of the previous pass):
+    Windows: cargo test -p plinth-runtime --lib -- library:: --test-threads=1     71 passed, 0 failed (146 s)
+    WSL    : the same filter                                                       75 passed, 0 failed (102 s)
+  both said `0 failed`: 71 and 75 are two platforms' counts, not passes and failures.
+  rerun now:
+    cargo test --locked -p plinth-runtime --lib -- library:: --test-threads=1   71 passed, 0 failed, 162 filtered
+                                                                                 (125.24 s)  [start-runtime-windows.txt]
+    WSL, the same command                                                        75 passed, 0 failed, 159 filtered
+                                                                                 (91.33 s)  [start-runtime-linux.txt]
+  the four Windows-absent tests are the platform-only ones:
+    - the_unix_default_library_is_the_persons_own_folder_not_the_filesystem_root   #[cfg(unix)]
+    - the_default_library_folder_is_writable                                      #[cfg(unix)]
+    - a_read_only_source_folder_imports_without_being_written_to                  #[cfg(unix)]
+    - a_second_real_volume_is_not_answered_with_the_root_volume                   #[cfg(target_os = "linux")]
+  71 + 4 = 75. Nothing failed on either platform.
+
+The real start's plan_root_gone: exact condition, verified on temporary data
+  code: real/prepare.rs `spawn_run` -> `check_plan_root(&plan.library_root)` before `register_task` and before any
+  write. The condition is exactly `!plan.library_root.is_dir()`: a folder that is not a directory when the run
+  starts. Free space is not consulted (the plan's own check refuses only a figure it measured; an unknown free
+  figure adds no problem). No real library/settings/credential was read; only temporary folders and a drive letter
+  this machine does not have were asked about.
+  cargo test --locked -p plinth-desktop --lib -- real::hw::tests real::prepare::space::tests
+      real::prepare::tests --test-threads=1
+    22 passed, 0 failed, 286 filtered (0.16 s)                                   [start-desktop-real-windows.txt]
+    the new test: real::prepare::tests::a_start_refuses_only_a_folder_that_is_gone_and_a_new_location_recovers
+      H:\ (a letter this machine lacks) as the chosen location -> settings::set is Err, active library unchanged
+        (the choice itself refuses a disk that cannot hold the folder);
+      a new nested folder `first\Plinth` -> settings::set Ok, the folder is made by the choice, and the start
+        check passes with the plan's free figure `null` (unknown capacity is still a plan to start);
+      the folder removed between plan and start -> plan_root_gone with the folder's path, app.tasks empty;
+      a second location chosen and made -> the start check passes (recovery).
+    WSL, the same filter: 22 passed, 0 failed, 287 filtered (0.12 s)            [start-desktop-real-linux.txt]
+  boundary: `spawn_run` itself is not driven: it takes a Wry `tauri::AppHandle`, and past this check it registers
+  a task and starts the run (engine build/download, i.e. network and an engine). The refusal is the same
+  `check_plan_root` function; the window + real-backend path was not exercised, and nothing was started.
+
+Demo start: the false success reproduced, then fixed
+  red build SHA-256 b787f048e03e08193f9beb7965d38fd6fa257104384caa83263f147c0acf1893
+    (the previous pass's final exe, kept outside the tree while this pass ran: <work>/tmp/plinth-desktop-red-289-run.exe)
+    node tools/proof-289-space.mjs with the extended A case, three throw-away profiles
+    17 passed, 1 failed:
+      H:\Plinth plan (free_gb null, ok, no problems); the Download only button started task-3; task_active held
+      it with library_root H:\Plinth; the run ended finished:true — the false success
+      FAIL ...and the start is refused, not walked to "done" on a disk that is not there
+  green build SHA-256 1abc036ffc675601ac052f3056537e6f8110e4a31a302fde62645555cc4d390e
+    (cargo build --locked -p plinth-desktop --features "custom-protocol mock-backend" -j 8, 23.53 s)
+    the same proof:
+    20 passed, 0 failed:
+      the button's command refuses with {"code":"plan_root_gone","params":{"path":"H:\\Plinth"}}, task_active
+      empty, the page's toast names the folder, and the temporary-folder run still starts (task-3, its root)
+      [red-start/proof-289-space.txt, final-start/proof-289-space.txt, red-start/A-missing-disk-run-started.png,
+       final-start/A-missing-disk-refused.png]
+
+Rust and node after the fix
+  cargo test --locked -p plinth-desktop --lib --features mock-backend -- mock::tests cmds::tests --test-threads=1
+    6 passed, 0 failed, 28 filtered (0.03 s)                                    [start-desktop-mock-windows.txt]
+    (includes mock::tests::a_demo_start_refuses_a_folder_whose_disk_is_not_there_and_keeps_the_usable_paths:
+     H:\Plinth is not usable; an existing folder and a not-yet-made folder on a disk that is there are; the demo's
+     own proposals are; plan_free_gb for the not-yet-made folder is Some, not a refusal; the "space" fixture still
+     answers 2.0 GB next to it)
+  WSL, the same command: 6 passed, 0 failed, 33 filtered (0.02 s)              [start-desktop-mock-linux.txt]
+  node --test tools/test-library-location.mjs                                  10 passed, 0 failed  [start-node-location.txt]
+  node --test --test-concurrency=1 tools/test-*.mjs                            502 passed, 0 failed, 6 suites
+                                                                                [start-node-full.txt]
+
+Nothing else was run: no guide/onboarding flow, no engine, no engine install, no download, no hub/ModelScope
+request, no GPU work, no release build, no second machine, no mount change, no other worktree's process. The
+real backend's policy is unchanged: the code moved the existing `is_dir` refusal into `check_plan_root` and
+`spawn_run` calls it exactly as before.

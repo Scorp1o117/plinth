@@ -132,6 +132,10 @@ mod tests {
                 if url.is_empty() || url.starts_with('#') || url.starts_with("#") {
                     continue;
                 }
+                // The icon is embedded (see its own test below); it is not a file this module serves.
+                if url.starts_with("data:image/") {
+                    continue;
+                }
                 named += 1;
                 assert!(url.starts_with("/admin/"), "{url} must be absolute below /admin, or it 404s at /admin");
                 assert!(asset(url).is_some(), "{url} is not a file this module serves");
@@ -141,5 +145,17 @@ mod tests {
         // The module imports the state module from the same folder; both are served here.
         assert!(include_str!("../../web/admin/app.js").contains("from './state.mjs'"));
         assert!(asset("/admin/state.mjs").is_some());
+    }
+
+    /// The icon travels inside the page, and the page's own CSP allows a data image: the browser must not ask for
+    /// `/favicon.ico` (on a gateway in key mode that request carries no key and is counted as a wrong one).
+    #[test]
+    fn the_icon_is_embedded_and_the_pages_csp_allows_it() {
+        let html = index_html();
+        assert!(html.contains("<link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,"), "an inline SVG icon");
+        assert!(!html.contains("href=\"/favicon.ico\""), "the page never refers to the root icon it would otherwise be asked for");
+        let page = serve("/admin");
+        let csp = page.headers().get(header::CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(csp.contains("img-src 'self' data:"), "the icon's data: URL must be allowed by the page's CSP: {csp}");
     }
 }

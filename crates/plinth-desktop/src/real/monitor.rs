@@ -117,6 +117,7 @@ enum CommitFor {
     /// An external stop of a UI-started model: the Idle event must name the displayed engine, and that engine must
     /// no longer be published. The watch alone handles the end of a monitor-owned model.
     UiStopped { instance: String },
+    Context { instance: String, limit: u32 },
     /// A transition the metrics events alone decide: the page must still be the instance it was decided from, and the
     /// event must name that instance (I2).
     From { state: &'static str, origin: &'static str, instance: String },
@@ -128,6 +129,14 @@ fn commit_if(page: &std::sync::Mutex<Instance>, published: &tokio::sync::watch::
     let mut g = page.lock().unwrap();
     let now = published.borrow();
     let ok = match &for_ {
+        CommitFor::Context { instance, limit } => {
+            if g.state != "running" || g.instance_id != *instance || instance.is_empty()
+                || now.run.as_ref().is_none_or(|r| r.instance != *instance) {
+                return false;
+            }
+            g.ctx = *limit;
+            return true;
+        }
         CommitFor::Takeover { generation, instance } => now.run.as_ref().is_some_and(|r| r.generation == *generation && r.instance == *instance && may_take_over(&g, r)),
         CommitFor::End { generation } => {
             g.state == "running" && matches!(g.owner, Owner::Monitor { generation: g_gen } if g_gen == *generation) && now.run.as_ref().is_none_or(|r| r.generation != *generation)
@@ -324,6 +333,11 @@ async fn instance_sync(w: &impl PublishedWorld, st: &metrics::ModelStatus) {
                 w.emit();
             }
         }
+        (ModelState::Ready | ModelState::Generating, "running", _) if id == page.instance_id && st.ctx_max.is_some_and(|n| n > 0 && n != page.ctx) => {
+            if w.commit(CommitFor::Context { instance: id, limit: st.ctx_max.unwrap() }, page) {
+                w.emit();
+            }
+        }
         (ModelState::Ready | ModelState::Generating, _, _) => {
             if let Some(run) = p.run {
                 take_over(w, &run, st).await;
@@ -343,9 +357,13 @@ async fn instance_from_host(app: &Arc<App>, info: &RunInfo, st: &metrics::ModelS
     let ram_mb = tokio::task::spawn_blocking(move || super::engine::proc_mem_mb(pid)).await.unwrap_or(0);
     let port = app.settings.lock().unwrap().gateway_port;
     let mut i = instance_from_parts(info, repo, file, name, port, pid, st.ctx_max, ram_mb);
+    // The exact row the engine's file belongs to, so the page can name the folder too (two folders of one repository can
+    // hold a file with the same name). Read from the path the engine was really given, never from the UI selection.
+    i.revision = super::library::loaded_revision(&root, &info.model_path);
+    i.library_id = super::hub::split_model_path(&root, &info.model_path).map(|(_, _, id)| id)
+        .or_else(|| plinth_engines::manage::model_id_of_file(&plinth_engines::Library::new(&root), &info.model_path));
     // This instance is the monitor's, for the generation and the engine it was published for: the Host's publish going
     // away (or a newer publish) ends it, and a metrics event of an older engine cannot act on it.
-    i.revision = super::library::loaded_revision(&root, &info.model_path);
     i.owner = Owner::Monitor { generation: info.generation };
     i.instance_id = info.instance.clone();
     i
@@ -365,11 +383,13 @@ fn instance_from_parts(info: &RunInfo, repo: String, file: String, name: String,
         port,
         pid,
         ram_mb,
-        ctx: info.options.context.or(ctx_max).unwrap_or(0),
+        ctx: ctx_max.or(info.options.context).unwrap_or(0),
         started_ms: now_ms(),
         alias: info.alias.clone(),
         origin: if auto { "auto" } else { "manual" },
         message: Some(Coded::new(if auto { Code::InstAutoRunning } else { Code::InstRemoteRunning })),
+        // what this start was given, so the chat reads this run's own choice and never the saved setting (issue #282)
+        mmproj: info.options.mmproj.clone(),
         ..Instance::stopped()
     }
 }
@@ -797,7 +817,7 @@ mod tests {
         assert_eq!(i.state, "running");
         assert_eq!(i.origin, "auto");
         assert_eq!(i.message.as_ref().map(|m| m.code), Some(Code::InstAutoRunning));
-        assert_eq!(i.ctx, 4096);
+        assert_eq!(i.ctx, 8192);
     }
 
     #[test]

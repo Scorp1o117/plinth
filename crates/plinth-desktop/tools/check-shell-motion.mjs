@@ -49,14 +49,18 @@ try {
   await cdp.send('Animation.setPlaybackRate', { playbackRate: 0.12 });
 
   await go('#/workspace');
+  // At 0.12x even the initial tab move outlasts go(). Check direction from rest.
+  await page.waitForFunction(() => !document.querySelector('[data-view=workspace]').getAnimations().length);
   await installAnimRecorder();
   await go('#/settings');
   const forward = (await anims()).find((a) => a.cls === 'view');
-  check('forward rail travel enters the next view from the right', !!forward && /translate3d\(14px, 0, 0\)/.test(forward.keyframes?.[0]?.transform || ''), JSON.stringify(forward));
+  check('forward rail travel enters the next view from the right', !!forward && /translate3d\(14px, 0(?:px)?, 0\)/.test(forward.keyframes?.[0]?.transform || ''), JSON.stringify(forward));
+  // Measure direction from rest. A reversal during the slowed first slide inherits its current offset.
+  await page.waitForFunction(() => !document.querySelector('[data-view=settings]').getAnimations().length);
   await installAnimRecorder();
   await go('#/workspace');
   const backward = (await anims()).find((a) => a.cls === 'view');
-  check('backward rail travel enters the next view from the left', !!backward && /translate3d\(-14px, 0, 0\)/.test(backward.keyframes?.[0]?.transform || ''), JSON.stringify(backward));
+  check('backward rail travel enters the next view from the left', !!backward && /translate3d\(-14px, 0(?:px)?, 0\)/.test(backward.keyframes?.[0]?.transform || ''), JSON.stringify(backward));
 
   const beforeRail = await railY();
   await page.evaluate(() => { location.hash = '#/settings'; });

@@ -25,6 +25,7 @@ use serde::Serialize;
 use crate::devices::GpuBinding;
 use crate::hardware::{Devices, GpuSet, GpuVendor, HardwareFacts};
 use crate::multigpu::{self, Policy, ValueForm};
+use crate::types::Backend;
 
 /// What the engine build allows, in the words the plan and the API use.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +216,26 @@ impl GpuPlan {
             ("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()),
             ("CUDA_VISIBLE_DEVICES".to_string(), indices.iter().map(usize::to_string).collect::<Vec<_>>().join(",")),
         ]
+    }
+
+    /// The visibility binding for the runtime of a build's own backend, from the **vendor ordinals** of the chosen cards
+    /// (`HardwareFacts::vendor_indices`): CUDA reads `CUDA_VISIBLE_DEVICES`, the HIP runtime reads `HIP_VISIBLE_DEVICES`, and
+    /// Level Zero/SYCL reads `ZE_AFFINITY_MASK` (with `ONEAPI_DEVICE_SELECTOR` kept at the level-zero GPU selector unless the
+    /// person already set it). A binding on a CUDA build must never be used for a HIP or SYCL one: the variable would name a
+    /// runtime the engine does not load, and the card the plan sized from would not be the card that runs. Empty means no
+    /// binding (one card named by the engine's own flag, or no card).
+    pub fn visibility(backend: Backend, indices: &[usize]) -> Vec<(String, String)> {
+        if indices.is_empty() {
+            return Vec::new();
+        }
+        let words = indices.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+        if backend.is_hip() {
+            vec![("HIP_VISIBLE_DEVICES".to_string(), words)]
+        } else if backend == Backend::Sycl {
+            vec![("ZE_AFFINITY_MASK".to_string(), words), ("ONEAPI_DEVICE_SELECTOR".to_string(), "level_zero:gpu".to_string())]
+        } else {
+            Self::cuda_visibility(indices)
+        }
     }
 
     /// The sentence a one-card route needs when more than one card was asked for: which card runs, and which stay idle. Nothing is
@@ -445,6 +466,26 @@ mod tests {
             ram_total_bytes: 32 << 30,
             ram_free_bytes: Some(20 << 30),
         }
+    }
+
+    #[test]
+    fn the_visibility_binding_follows_the_build_s_own_runtime() {
+        // The same chosen card numbers bind through different variables: a CUDA build reads CUDA_VISIBLE_DEVICES, a HIP
+        // build HIP_VISIBLE_DEVICES, a SYCL build ZE_AFFINITY_MASK (+ the level-zero selector). A CUDA binding on a HIP
+        // build would name a runtime the engine does not load.
+        assert_eq!(
+            GpuPlan::visibility(Backend::Cuda13, &[0, 2]),
+            [("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()), ("CUDA_VISIBLE_DEVICES".to_string(), "0,2".to_string())]
+        );
+        for hip in [Backend::HipRdna1, Backend::HipRdna2, Backend::HipRdna3, Backend::HipRdna4, Backend::HipIgpu] {
+            assert_eq!(GpuPlan::visibility(hip, &[0, 2]), [("HIP_VISIBLE_DEVICES".to_string(), "0,2".to_string())], "{hip:?}");
+            assert!(!GpuPlan::visibility(hip, &[0, 2]).iter().any(|(k, _)| k == "CUDA_VISIBLE_DEVICES"), "{hip:?}");
+        }
+        assert_eq!(
+            GpuPlan::visibility(Backend::Sycl, &[1]),
+            [("ZE_AFFINITY_MASK".to_string(), "1".to_string()), ("ONEAPI_DEVICE_SELECTOR".to_string(), "level_zero:gpu".to_string())]
+        );
+        assert!(GpuPlan::visibility(Backend::Cuda13, &[]).is_empty(), "no card, no binding");
     }
 
     #[test]

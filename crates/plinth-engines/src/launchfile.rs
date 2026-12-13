@@ -510,6 +510,64 @@ mod tests {
     }
 
     #[test]
+    fn the_reader_options_round_trip_and_an_older_file_keeps_the_defaults() {
+        let d = dir();
+        let s = LaunchFiles::new(d.path());
+        // A file written before the reader options (its tuning names only the cache precision) is still a valid file: the
+        // missing keys mean Plinth's defaults (mapped experts; the CPU reader with 300 image tokens), never an invented value.
+        let p = s.path_for(ID).unwrap();
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, br#"{"schemaVersion": 1, "model": "Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf", "engine": "strata", "tuning": {"cache_type": "q8_0"}}"#).unwrap();
+        let back = s.read(ID).unwrap().unwrap().file;
+        let old = s.read(ID).unwrap().unwrap().fingerprint;
+        assert_eq!(back.engine, EngineId::Strata);
+        assert_eq!(back.tuning.cache_type, Some(CacheType::Q8_0), "the field the old file had is kept");
+        assert_eq!((back.tuning.mmap_experts, back.tuning.vision_gpu, back.tuning.vision_max_tokens), (None, None, None), "the reader options are unset, which is Plinth's default");
+
+        // The same model's file with the person's choices: every value is written and read back as itself, and a launch file
+        // of another model never gains them.
+        let mut f = LaunchFile::new(ID, EngineId::Strata);
+        f.tuning = Tuning { cache_type: Some(CacheType::Q8_0), mmap_experts: Some(false), vision_gpu: Some(true), vision_max_tokens: Some(512), ..Tuning::default() };
+        s.write(ID, &f, Some(&old), false).unwrap();
+        assert_eq!(s.read(ID).unwrap().unwrap().file, f);
+        let other = "SC117/Qwen4-35B-A3B-GGUF/main/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
+        let other_file = LaunchFile::new(other, EngineId::Strata);
+        s.write(other, &other_file, None, false).unwrap();
+        let read_other = s.read(other).unwrap().unwrap().file;
+        assert_eq!(read_other.tuning, Tuning::default(), "another model's file has no reader choice of this one");
+    }
+
+    #[test]
+    fn two_revisions_of_one_repository_keep_their_own_files() {
+        // Issue #279: a library file's id is `owner/repo/<revision>/<file>`, so the same repository and file name on
+        // `main` and on a pinned commit are two models with two launch files. Saving one (an alias, say) leaves the
+        // other's own values exactly as they were.
+        let d = dir();
+        let s = LaunchFiles::new(d.path());
+        let main_id = "SC117/repo/main/Qwen4-35B-A3B-abliterated-NVFP4.basalt";
+        let pinned_id = "SC117/repo/0123456789abcdef0123456789abcdef01234567/Qwen4-35B-A3B-abliterated-NVFP4.basalt";
+        assert_ne!(s.path_for(main_id).unwrap(), s.path_for(pinned_id).unwrap());
+        let mut on_main = LaunchFile::new(main_id, EngineId::Basalt);
+        on_main.context = Some(262_144);
+        s.write(main_id, &on_main, None, false).unwrap();
+        let mut pinned = LaunchFile::new(pinned_id, EngineId::Basalt);
+        pinned.context = Some(1_048_576);
+        let written = s.write(pinned_id, &pinned, None, false).unwrap();
+        // only the alias of the pinned one changes, saved over the file as it was read
+        let mut edited = pinned.clone();
+        edited.alias = Some("long".into());
+        s.write(pinned_id, &edited, Some(&written.fingerprint), false).unwrap();
+        let back_main = s.read(main_id).unwrap().unwrap().file;
+        let back_pinned = s.read(pinned_id).unwrap().unwrap().file;
+        assert_eq!(back_main.context, Some(262_144), "the other revision's length is untouched");
+        assert_eq!(back_main.alias, None);
+        assert_eq!(back_pinned.context, Some(1_048_576), "the edited revision keeps the length the person set");
+        assert_eq!(back_pinned.alias.as_deref(), Some("long"));
+        // a file written for one revision is never read as another's
+        assert!(s.read("SC117/repo/deadbeef/Qwen4-35B-A3B-abliterated-NVFP4.basalt").unwrap().is_none());
+    }
+
+    #[test]
     fn a_file_round_trips_and_keeps_the_fields_a_profile_holds() {
         let d = dir();
         let s = LaunchFiles::new(d.path());
@@ -700,7 +758,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&f).unwrap()).unwrap();
         let valid = s.read(ID).unwrap().unwrap();
         assert!(s.change(ID, None, Some(&valid.fingerprint), true).is_err());
-        f.extra_args = vec!["-c".into(), "512".into()];
+        f.extra_args = vec!["--host".into(), "0.0.0.0".into()];
         assert!(s.write(ID, &f, Some(&valid.fingerprint), true).is_err());
         assert_eq!(s.read(ID).unwrap().unwrap(), valid);
         std::fs::remove_file(&path).unwrap();

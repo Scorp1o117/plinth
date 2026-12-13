@@ -1,10 +1,14 @@
 // Prepare: check, download or reuse, convert, launch. Also exports the run view the tutorial reuses.
 import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, copyText, ENGINE_NAME, quantLabel, mediaLabel, driveLetter, appControlNotice } from '../util.js';
+import { spacePanel, spaceRows } from '../prepare-space.js';
 import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
 import { downloadLinks, huggingFaceLinks, linksText, planFileSource, planFirstSource, planSource } from '../links.js';
 import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify, isRunningSelection } from '../store.js';
+import { liveDownloads } from '../store.js';
 import { duplicateOf } from '../downloadreg.js';
+import { launchNotice } from '../launchcheck.js';
 import { idOf } from '../hub.js';
+import { visionState } from '../visionstate.js';
 import { api } from '../api.js';
 import { libraryIdentity } from '../modelidentity.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
@@ -15,7 +19,7 @@ const el = () => $('[data-view=prepare]');
 // with its plan in hand, never before the request returns (issue #76).
 // The buttons a coded failure of this page can offer (see `errors::default_next` and `plan_q4`): the next step for a
 // native package whose companions are missing is opening the model folder (issues #75 and #94).
-export const PLAN_ERROR_ACTIONS = { retry: 'prep-retry', retry_launch: 'prep-retry', open_settings: 'open-settings', open_logs: 'open-logs', choose_location: 'prep-focus-loc', choose_file: 'choose-file', choose_ple: 'prep-choose-ple', open_model_folder: 'prep-open-folder' };
+export const PLAN_ERROR_ACTIONS = { open_params: 'open-params', retry: 'prep-retry', retry_launch: 'prep-retry', open_settings: 'open-settings', open_logs: 'open-logs', choose_location: 'prep-focus-loc', choose_file: 'choose-file', choose_ple: 'prep-choose-ple', open_model_folder: 'prep-open-folder' };
 const P = { plan: null, key: '', flight: null, token: 0, loading: false, err: null, errObj: null, errKey: '', root: null, visionFetch: null };
 const paramsOf = (...errs) => errs.find((e) => e?.params)?.params || {};
 /** The folder the prepare page's "open the model folder" action opens (issues #75 and #94): the plan's native package
@@ -92,7 +96,8 @@ function dlLine(dl, now = Date.now()) {
  *  not known), the amounts and the retry note. */
 export function downloadBlock(run, dl = run?.steps?.download) {
   if (!dl || !dl.state || dl.state === 'todo') return '';
-  const phase = phaseOf(run);
+  // The run failed later. The transfer itself already finished or reused the local file.
+  const phase = run.error?.step === 'launch' && ['done', 'skipped'].includes(dl.state) ? 'done' : phaseOf(run);
   const v = transferView(dl);
   const src = sourceOf(run, dl);
   const bar = v.pct != null
@@ -104,11 +109,12 @@ export function downloadBlock(run, dl = run?.steps?.download) {
   const retryLine = retry
     ? `<p class="t-meta" id="prep-dl-retry">${ico('warning', true)}${th('prepare.retry_line', { from: raw(esc(retry.from || '')), to: raw(esc(retry.to || '')), reason: raw(esc(retry.reason || '')) })}</p>`
     : '';
-  const source = `${t('common.source')} ${src.endpoint ? esc(src.endpoint) : esc(src.name)}${dl.source === 'modelscope' && src.endpoint ? ` (${esc(t('prepare.source_modelscope'))})` : ''}${dl.switched && phase !== 'retrying' ? t('prepare.switched_to_the_official_source') : ''} ${hint('mirror', '?')}`;
+  const source = `${t('common.source')} ${src.endpoint ? esc(src.endpoint) : esc(src.name)}${dl.source === 'modelscope' && src.endpoint ? ` (${esc(t('prepare.source_modelscope'))})` : ''}${dl.switched && !dl.smart_source && phase !== 'retrying' ? t('prepare.switched_to_the_official_source') : ''} ${hint('mirror', '?')}`;
   return `<div class="dl-block">
     <div class="split"><span class="badge mist plain" id="prep-dl-phase" data-phase="${esc(phase)}">${phaseLabel(run, dl, phase)}</span><span class="t-meta mono">${esc(dl.file || '')}</span></div>
     ${bar}
-    <div class="split t-meta"><span id="prep-dl-text">${esc(dlLine(dl))}</span><span>${source}</span></div>
+    <div class="split t-meta"><span id="prep-dl-text">${esc(dlLine(dl))}</span><span id="prep-source" data-endpoint="${esc(dl.endpoint || '')}">${source}</span></div>
+    ${dl.smart_source ? `<p class="t-meta" id="prep-smart-source" data-code="${esc(dl.smart_source.code)}">${dl.smart_cross ? `${t('smart_source.cross')} · ` : ''}${esc(msgText(dl.smart_source))}</p>` : ''}
     ${retryLine}
   </div>`;
 }
@@ -121,7 +127,7 @@ export function runBlock(run, ctl = true) {
   const dl = run.steps.download;
   let html = '';
   if (run.error) {
-    html += errorBlock(run.error, PLAN_ERROR_ACTIONS);
+    html += run.error.step === 'launch' ? launchNotice(run.error, { downloaded: true }) : errorBlock(run.error, PLAN_ERROR_ACTIONS);
   } else if (run.cancelled) {
     html += `<div class="notice">${ico('info')}<span>${t('prepare.cancelled_what_was_already_downloaded')}</span></div>`;
   } else if (run.finished) {
@@ -147,7 +153,7 @@ export function runBlock(run, ctl = true) {
  * behind them any more. Read-only on purpose: the downloader resumes from such a file when the same file is downloaded
  * again, so the page says that instead of offering a resume the backend cannot do.
  */
-function partialsBlock() {
+export function partialsBlock() {
   const list = S.partials || [];
   if (!list.length) return '';
   return `<div class="notice">${ico('info')}<div class="grow"><p class="t-item">${t('prepare.leftover_downloads')}</p><p class="t-meta">${t('prepare.leftover_downloads_hint')}</p>
@@ -169,14 +175,32 @@ function planReadBlock(r) {
   <div class="split t-meta"><span id="prep-read-text">${t('prepare.reading_bytes', { done: fmtGb((r.bytes_done || 0) / 1e9), total: fmtGb((r.bytes_total || 0) / 1e9) })}</span><span>${esc(r.file || '')}</span></div>`;
 }
 
+/** What the engine of this run says it can read, as the plan carries it (issue #282): a plan is made before anything
+ *  runs, so the answer is unknown — and unknown is never worded as "on" or as "text only". */
+export function runVisionText(run) {
+  switch (run?.engine) {
+    case 'text_and_images': return t('prepare.run_vision_images');
+    case 'text': return t('prepare.run_vision_text');
+    default: return t('prepare.run_vision_unknown');
+  }
+}
+
 /** The multimodal state of the plan (issue #73): 图文 when the model understands images, 仅文本 otherwise,
  *  and the missing-projector warning for a vision model whose files hold no mmproj. A native pack never
- *  warns about a projector — the engine reads its pictures itself. */
+ *  warns about a projector — and it is never called a vision pack because of its extension either (issue #282):
+ *  a pack with no tower, one nobody could read and one the user turned off are three different sentences.
+ *  The request and what the engine of a run says are two facts, so both lines are drawn. */
 export function multimodalHtml(plan, withOffer = false) {
   const s = plan?.multimodal || {};
+  const st = visionState(s);
   const missing = Boolean(s.understands_images && !s.turned_off && !s.projector_present && s.kind !== 'native_pack');
-  const label = missing ? t('task.vision_without_projector') : s.understands_images ? t('task.text_vision') : t('task.text_only');
-  let html = `<div class="notice">${ico(s.understands_images ? 'eye' : 'eye-off')}<div class="grow"><p class="t-item">${esc(label)}</p></div></div>`;
+  const key = st === 'native_pack_no_tower' ? 'task.native_pack_no_tower'
+    : st === 'native_pack_unknown' ? 'task.native_pack_unknown'
+      : st === 'native_pack_off' ? 'task.native_pack_off'
+        : missing ? 'task.vision_without_projector'
+          : s.understands_images ? 'task.text_vision' : 'task.text_only';
+  const label = t(key);
+  let html = `<div class="notice">${ico(s.understands_images ? 'eye' : 'eye-off')}<div class="grow"><p class="t-item">${esc(label)}</p>${plan?.run_vision ? `<p class="t-meta">${esc(runVisionText(plan.run_vision))}</p>` : ''}</div></div>`;
   if (missing && withOffer) {
     const fetchable = Boolean(s.projector_fetchable);
     const busy = P.visionFetch === 'busy', done = P.visionFetch === 'done', failed = P.visionFetch === 'error';
@@ -265,20 +289,24 @@ export function planHtml(plan) {
   const src = planFirstSource(plan);
   const srcName = src?.kind === 'modelscope' ? t('prepare.source_modelscope') : t('prepare.source_huggingface');
   const msChosen = planSource(plan) === 'modelscope';
-  const hfLinks = msChosen ? huggingFaceLinks(plan) : [];
+  const hfLinks = msChosen && !plan.source_locked && !plan.smart_source_commit ? huggingFaceLinks(plan) : [];
   const fbName = hfLinks.length ? t('prepare.source_huggingface') : '';
   return `<dl class="stat-grid">
+    ${plan.space ? `<div class="stat"><span class="t-meta">${t('prepare_space.remaining')}</span><b>${plan.space.unknown_size ? t('common.unknown') : fmtBytes(plan.space.remaining)}</b></div>
+    <div class="stat"><span class="t-meta">${t('prepare_space.resumed')}</span><b>${fmtBytes(plan.space.resumed)}</b></div>` : `
     <div class="stat"><span class="t-meta">${t('common.to_download')}</span><b>${fmtGb(plan.download_gb)}</b></div>
-    <div class="stat"><span class="t-meta">${t('prepare.reuse_as_is')}</span><b>${fmtGb(plan.reuse_gb)}</b></div>
+    <div class="stat"><span class="t-meta">${t('prepare.reuse_as_is')}</span><b>${fmtGb(plan.reuse_gb)}</b></div>`}
     ${plan.q4 ? `<div class="stat"><span class="t-meta">${t('common.to_write_converted_files')}</span><b>${fmtGb((plan.confirm?.write_bytes || 0) / 1e9)}${plan.q4.write_exact ? '' : t('prepare.approx')}</b></div>` : ''}
     ${plan.q4?.ram ? `<div class="stat"><span class="t-meta">${t('prepare.free_memory_needed')}</span><b>${th('prepare.about_gb_now', { need_gb: raw(plan.q4.ram.need_gb.toFixed(0)), GB: raw(plan.q4.ram.free_gb == null ? t('common.unknown') : `${plan.q4.ram.free_gb.toFixed(1)} GB`) })}</div>` : ''}
+    ${plan.space ? '' : `
     <div class="stat"><span class="t-meta">${t('prepare.space_needed_approx')}</span><b>${fmtGb(plan.disk_needed_gb)}</b></div>
-    <div class="stat"><span class="t-meta">${th('prepare.free_on', { slice: driveLetter(plan.library_root) })}</span><b>${fmtGb(plan.free_gb)}</b></div>
+    <div class="stat"><span class="t-meta">${th('prepare.free_on', { slice: driveLetter(plan.library_root) })}</span><b>${plan.free_gb == null ? t('common.unknown') : fmtGb(plan.free_gb)}</b></div>`}
   </dl>
+  ${plan.space?.resumed ? `<p class="t-meta">${t('prepare_space.upper')}</p>` : ''}
   <ul class="items">${plan.downloads.map((d) => `<li>${ico(d.reuse ? 'link' : 'download', true)}<span class="grow"><span class="t-item mono">${esc(d.name)}</span><span class="t-meta">${d.reuse ? t('prepare.already_here_fingerprint_matches_reused') : t('prepare.needs_download')}${fileSourceLine(plan, d) ? ` · ${esc(fileSourceLine(plan, d))}` : ''}</span></span><span class="badge ${d.reuse ? 'sage' : 'mist'}">${d.reuse ? t('common.reuse') : t('prepare.download')} · ${fmtGb(d.size_gb)}</span></li>`).join('')}
   ${plan.engine_install.needed ? `<li>${ico('engine-llama', true)}<span class="grow"><span class="t-item">${esc(plan.engine_install.label)}</span><span class="t-meta">${t('prepare.the_engine_that_runs_this')}${hint('engine', t('prepare.what_is_an_engine'))}</span></span><span class="badge mist">${t('prepare.download_mb', { size_mb: plan.engine_install.size_mb })}</span></li>` : ''}</ul>
   ${links.length ? `<div class="chips"><button class="btn btn-outline sm" data-action="prep-copy-links">${ico('copy', true)}${t('prepare.copy_download_links')}</button>${hfLinks.length ? `<button class="btn btn-ghost sm" data-action="prep-copy-hf-links">${ico('copy', true)}${t('prepare.copy_huggingface_links')}</button>` : ''}</div>
-  <p class="t-meta">${th('prepare.current_source_line', { source: raw(esc(srcName)), endpoint: raw(esc(src?.endpoint || '')) })}${msChosen ? ` ${t('prepare.modelscope_new_fallback')}` : ''}${hfLinks.length ? ` ${th('prepare.fallback_line', { source: raw(esc(fbName)) })}` : ''}</p>
+  <p class="t-meta">${th('prepare.current_source_line', { source: raw(esc(srcName)), endpoint: raw(esc(src?.endpoint || '')) })}${hfLinks.length ? ` ${t('prepare.modelscope_new_fallback')}` : ''}${hfLinks.length ? ` ${th('prepare.fallback_line', { source: raw(esc(fbName)) })}` : ''}</p>
   ${Array.isArray(plan.source_notes) && plan.source_notes.length ? `<p class="t-meta">${plan.source_notes.map((n) => esc(th('prepare.source_note_line', { from: sourceName(n.from), to: sourceName(n.to), reason: fallbackText(n.reason) }))).join(' · ')}</p>` : ''}` : ''}
   ${plan.q4?.steps_detail?.length ? `<ul class="items">${plan.q4.steps_detail.map((s) => `<li>${ico('info', true)}<span class="t-meta">${esc(s)}</span></li>`).join('')}</ul>` : ''}
   ${multimodalHtml(plan)}
@@ -290,12 +318,24 @@ export function planHtml(plan) {
 
 export function volumeOptions(sel) {
   const vols = S.hw?.volumes || [];
-  // A library chosen earlier (or set in settings) may not be one of the "<drive>:\Plinth" defaults; keep it selectable.
-  const own = sel && !vols.some((v) => `${v.mount}Plinth` === sel) ? `<option value="${esc(sel)}" selected>${th('prepare.current_location', { sel })}</option>` : '';
-  return own + vols.map((v) => `<option value="${esc(v.mount)}Plinth"${sel === `${v.mount}Plinth` ? ' selected' : ''}>${th('prepare.plinth_free', { mount: v.mount, free_gb: raw(fmtGb(v.free_gb)), media: mediaLabel(v.media) })}</option>`).join('');
+  // The folder Plinth proposes on each disk, computed by the backend: `D:\Plinth` on Windows and the
+  // person's `~/Plinth` on Unix, where the root volume is `/` and gluing the name onto it made `/Plinth`
+  // (a folder only root can write, issue #289). A library chosen earlier stays selectable.
+  const proposed = vols.map((v) => v.library).filter(Boolean);
+  const own = sel && !proposed.includes(sel) ? `<option value="${esc(sel)}" selected>${th('prepare.current_location', { sel })}</option>` : '';
+  return own + vols.filter((v) => v.library).map((v) => {
+    // The free space beside the folder Plinth proposes is the folder's own, read by the backend where the
+    // folder actually is (`library_free_gb`): the volume's cached figure is the disk's answer, and for the
+    // person's home on another volume it was the root disk's number while the plan below used this folder's
+    // own (#289). Unknown stays unknown - never another volume's figure.
+    const label = v.library_free_gb == null
+      ? th('prepare.library_free_unknown', { path: v.library, media: mediaLabel(v.media) })
+      : th('prepare.library_free', { path: v.library, free_gb: raw(fmtGb(v.library_free_gb)), media: mediaLabel(v.media) });
+    return `<option value="${esc(v.library)}"${sel === v.library ? ' selected' : ''}>${label}</option>`;
+  }).join('');
 }
 
-export const planKeyOf = (cur, root = P.root || S.settings?.library_root) => (cur ? `${cur.repo}|${cur.file}|${cur.revision}|${cur.engine}|${cur.source || ''}|${root}|${S.settings?.mock_fail}|${S.library.length}` : '');
+export const planKeyOf = (cur, root = P.root || S.settings?.library_root) => (cur ? `${cur.repo}|${cur.file}|${cur.revision}|${cur.engine}|${cur.source || ''}|${cur.smart_source_commit || ''}|${root}|${S.settings?.mock_fail}|${S.library.length}` : '');
 
 /** The loading note of the plan preview: no plan yet (or a different engine's), while the request runs. */
 function planLoadingBlock() {
@@ -323,7 +363,7 @@ export async function ensurePlan(force = false) {
   P.loading = true; P.err = null; P.errObj = null; P.errKey = '';
   const promise = (async () => {
     let plan, error;
-    try { plan = await api.plan(cur.repo, cur.file, cur.engine, root, cur.revision, cur.source); } catch (e) { error = e; }
+    try { plan = await api.plan(cur.repo, cur.file, cur.engine, root, cur.revision, cur.source, cur.smart_source_commit); } catch (e) { error = e; }
     // A newer request (another engine, another location) has taken over: its answer is the page's, ours is dropped.
     if (token !== P.token) {
       if (planKeyOf(S.current) === key) return P.plan;
@@ -344,9 +384,11 @@ export async function ensurePlan(force = false) {
     // The files are already here as an imported folder: use that, never download the same model again.
     const pl = plan?.preferred_local;
     if (pl && cur.repo !== pl) {
-      toast(t('prepare.youve_already_imported_this_exact'), 'link');
       P.loading = false;
-      await setCurrent({ repo: pl, file: plan.file, engine: cur.engine });
+      const saved = await setCurrent({ repo: pl, file: plan.file, engine: cur.engine });
+      // A refused save keeps the page on the selection it has; the plan that is already here stays the page's plan.
+      if (!saved.ok) return P.plan;
+      toast(t('prepare.youve_already_imported_this_exact'), 'link');
       P.key = '';
       return ensurePlan(true);
     }
@@ -359,7 +401,9 @@ export async function ensurePlan(force = false) {
 export const currentPlan = () => P.plan;
 
 export async function start(mode = 'prepare_and_start') {
+  const requested = planKeyOf(S.current);
   const plan = await ensurePlan(true);
+  if (plan?.space && requested !== planKeyOf(S.current)) throw new Error(t('prepare.no_preparation_plan_available_yet'));
   if (!plan) throw new Error(P.err || t('prepare.no_preparation_plan_available_yet'));
   if (!plan.ok) { const e = new Error(msgText(plan.problems[0])); e.plan = plan; throw e; }
   const nativeStart = mode === 'prepare_and_start' && plan.native_download;
@@ -367,7 +411,7 @@ export async function start(mode = 'prepare_and_start') {
   const confirm = nativeStart?.start_confirm || plan.confirm;
   // The same model file is already downloading. A second task would download the same bytes twice and leave two rows
   // that disagree (#235): the downloads page is shown at the row that is already going, and nothing new is started.
-  const dup = duplicateOf([S.run], plan.repo, plan.file);
+  const dup = duplicateOf(liveDownloads(), plan.repo, plan.file, plan);
   if (dup) {
     const downloads = await import('./downloads.js');
     downloads.jumpToDuplicate(dup);
@@ -375,8 +419,9 @@ export async function start(mode = 'prepare_and_start') {
   }
   let confirmed = false;
   if (confirm?.required) {
-    const yes = await confirmBig(confirm, { title: mode === 'download_only' ? t('prepare.there_is_a_lot_to') : t('prepare.this_preparation_is_large'), intro: confirm.reasons?.map(msgText).join(t('prepare.text_2')), ok: t('common.confirm_and_start') });
+    const yes = await confirmBig(confirm, { diskRows: plan.space && spaceRows(plan.space), title: mode === 'download_only' ? t('prepare.there_is_a_lot_to') : t('prepare.this_preparation_is_large'), intro: confirm.reasons?.map(msgText).join(t('prepare.text_2')), ok: t('common.confirm_and_start') });
     if (!yes) throw new Error(t('prepare.not_started_you_cancelled_the'));
+    if (plan.space && (plan !== P.plan || P.key !== planKeyOf(S.current))) throw new Error(t('prepare.no_preparation_plan_available_yet'));
     confirmed = true;
   }
   // An instance can finish starting while the plan or confirmation is open.
@@ -399,6 +444,11 @@ const runCard = (p) => ({
 export async function render() {
   const run = S.run;
   const busy = run && !run.finished && !run.error && !run.cancelled;
+  if (!run && S.ambiguousTasks.filter(id => S.downloads.has(id)).length > 1) {
+    el().innerHTML = `<section class="card"><p role="alert">${t('prepare.multiple_tasks')}</p>
+      <button class="btn btn-primary" data-action="goto" data-to="downloads">${t('studio.view_downloads')}</button></section>`;
+    return;
+  }
   let cur = S.current;
   // A model in the library that has no Hub card (the native Basalt pack is one) is still a model to prepare: build the little the
   // page needs from the library row, so choosing it there starts it like any other.
@@ -406,7 +456,7 @@ export async function render() {
   let c = selectedCard(cur) || (libRow ? { name: libRow.name, repo: libRow.repo, engines: ['basalt'], files: libRow.files } : null);
   // A run the backend still has is this page's subject, whatever else the saved selection says: after a reload or a
   // page switch, the top-bar entry's one click lands on the running task and its phase, not on "no model chosen".
-  if (busy && run?.plan?.repo && !c) {
+  if ((busy || run?.error?.step === 'launch') && run?.plan?.repo && !c) {
     cur = { repo: run.plan.repo, file: run.plan.file, engine: run.plan.engine };
     c = runCard(run.plan);
   }
@@ -459,6 +509,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       ${appControlNotice(S.settings)}
       ${multimodalHtml(plan, true)}
       <div class="field"><label for="loc">${t('common.location')} <span class="hint">${t('prepare.models_and_temporary_download_files')}</span></label><select class="input" id="loc" ${busy ? 'disabled' : ''}>${volumeOptions(root)}</select></div>
+      ${busy ? '' : spacePanel(plan)}
       <div class="chips">
         ${ready ? `<button class="btn btn-primary" id="btn-run" data-action="goto" data-to="chat">${ico('chat', true)}${t('studio.chat_now')}</button>`
           : `<button class="btn btn-primary" id="btn-run" data-action="prep-run" data-mode="prepare_and_start" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''} ${P.loading && !plan ? 'disabled' : ''}>${ico('start', true)}${t('common.prepare_and_start')}</button>`}
@@ -469,7 +520,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       ${P.err ? errorBlock(P.errObj || { what: t('prepare.cant_build_a_plan_yet'), why: P.err, next: [{ label: t('common.choose_a_model'), action: 'choose-file' }] }, PLAN_ERROR_ACTIONS) : ''}
     </section>
     <section class="card" aria-labelledby="h-prev">
-      <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan ? `<span class="badge ${plan.ok ? 'sage' : 'sand'}">${plan.ok ? t(ready ? 'downloads.server_running' : 'prepare.ready_to_start') : t('prepare.not_enough_space')}</span>` : ''}</header>
+      <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan && !(plan.ok && run?.error?.step === 'launch') ? `<span class="badge ${plan.ok ? 'sage' : 'sand'}">${plan.ok ? t(ready ? 'downloads.server_running' : 'prepare.ready_to_start') : t('prepare.not_enough_space')}</span>` : ''}</header>
       ${run ? `<div class="run-block">${runBlock(run)}</div>` : ''}
       ${partialsBlock()}
       ${nativePackBlock(plan)}
@@ -503,6 +554,8 @@ export function patchRun(root, run, planRead) {
     const phaseEl = r.querySelector('#prep-dl-phase');
     const v = transferView(dl);
     if (!phaseEl || phaseEl.dataset.phase !== phase) ok = false;
+    if ((r.querySelector('#prep-source')?.dataset.endpoint || '') !== (dl.endpoint || '')) ok = false;
+    if (r.querySelector('#prep-smart-source')?.dataset.code !== dl.smart_source?.code) ok = false;
     if (!!r.querySelector('#prep-dl-retry') !== (phase === 'retrying' && !!dl.retry)) ok = false;
     if (v.pct != null) { if (!patchBar(bar, v.pct)) ok = false; }
     else if (bar) ok = false;
@@ -570,7 +623,7 @@ export const actions = {
     P.visionFetch = 'busy';
     render();
     try {
-      const r = await api.downloadStart(cur.repo, cur.file, cur.engine, P.plan?.library_root || S.settings?.library_root, false, cur.source);
+      const r = await api.downloadStart(cur.repo, cur.file, cur.engine, P.plan?.library_root || S.settings?.library_root, false, cur.source, cur.revision, cur.revision ? undefined : P.plan?.smart_source_commit || cur.smart_source_commit);
       newRun(r.task_id, r.plan, 'download_only');
       P.visionFetch = 'done';
     } catch (e) {
@@ -580,6 +633,11 @@ export const actions = {
     render();
   },
   'prep-vision-later'() { P.visionFetch = 'later'; render(); },
+  async 'prep-space-recheck'() {
+    invalidatePlan();
+    await render();
+    $('[data-action="prep-space-recheck"]')?.focus?.();
+  },
   'prep-focus-loc'() { $('#loc')?.focus(); },
   async 'prep-copy-links'() {
     // The addresses of the plan's files on the chosen source, one per line, model file first (issue #80):
@@ -615,7 +673,7 @@ export const actions = {
     if (!picked) return;
     const root = S.settings?.library_root || '';
     const rel = picked.startsWith(root) ? picked.slice(root.length).replace(/^[\\/]+/, '').replace(/\\/g, '/') : picked;
-    const id = idOf(cur.repo, cur.file, cur.revision) || rel;
+    const id = cur.library_id || idOf(cur.repo, cur.file, cur.revision) || rel;
     try {
       await api.setModelSettings(id, { ple_gguf: rel });
     } catch (e) { toast(e.message, 'error'); return; }
@@ -625,8 +683,8 @@ export const actions = {
   async 'prep-use-native'() {
     const np = P.plan?.q4?.native_pack;
     if (!np?.model_repo || !np?.model_file) return;
-    await setCurrent({ repo: np.model_repo, file: np.model_file, engine: 'basalt' });
-    go('prepare');
+    const saved = await setCurrent({ repo: np.model_repo, file: np.model_file, engine: 'basalt' });
+    if (saved.ok) go('prepare');
   },
   async 'prep-get-pack'() {
     const plan = P.plan;
@@ -648,6 +706,14 @@ export const actions = {
 export async function onChange(e) {
   // setCurrent notifies 'current', which redraws this page and starts the one plan for the new choice
   // (joined in flight by ensurePlan); the handler itself starts nothing more (issue #76).
-  if (e.target.id === 'loc') { P.root = e.target.value; await api.setSettings({ library_root: P.root }); render(); }
+  if (e.target.id === 'loc') {
+    // The saved answer is the page's copy of the settings again, as every other settings handler takes it
+    // (`S.settings = await api.setSettings(...)`): without it the storage card (Models > Downloaded) and the
+    // cross-library checks kept the folder the page had before the save while the backend, the list, the plan and the
+    // run request all named the chosen one (#289's observation). `P.root` is what the list and the next plan read.
+    P.root = e.target.value;
+    S.settings = await api.setSettings({ library_root: P.root });
+    render();
+  }
   if (e.target.id === 'eng') { await setCurrent({ ...S.current, engine: e.target.value }); }
 }

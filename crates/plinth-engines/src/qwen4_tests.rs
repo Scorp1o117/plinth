@@ -517,9 +517,15 @@ pub(crate) fn stamp_strata_gguf(lib: &Library, scratch: &Path, m: &ModelFiles) {
 
 /// The same, with the prepared result as well (a test that looks at the launch again after changing a file needs it).
 pub(crate) fn plan_prepare_and_launch_with(lib: &Library, scratch: &Path, m: &ModelFiles) -> crate::Result<(PrepPlan, Prepared, LaunchSpec)> {
+    plan_prepare_and_launch_with_opts(lib, scratch, m, &LaunchOptions::default())
+}
+
+/// The same with the person's own launch options: the plan, the prepare and the launch all read them, so a test of a
+/// tuning choice sees what a start would really do with it (no engine runs).
+pub(crate) fn plan_prepare_and_launch_with_opts(lib: &Library, scratch: &Path, m: &ModelFiles, opts: &LaunchOptions) -> crate::Result<(PrepPlan, Prepared, LaunchSpec)> {
     let strata = StrataAdapter::new(lib.clone());
     stamp_strata_gguf(lib, scratch, m);
-    let plan = strata.resolve_inputs(strata.plan(m, &LaunchOptions::default())?, &NoProgress)?;
+    let plan = strata.resolve_inputs(strata.plan(m, opts)?, &NoProgress)?;
     assert!(plan.derived.is_none(), "the stamped folder is used, nothing is converted");
     assert!(plan.steps.iter().any(|s| s.contains("--ple-gguf")), "{:?}", plan.steps);
     let prepared = strata.prepare(&plan, &NoProgress)?;

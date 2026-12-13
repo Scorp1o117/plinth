@@ -1,0 +1,11 @@
+     Running unittests src\lib.rs (target\debug\build\plinth-desktop/7ccea1200f76effd\out\plinth_desktop_lib-7ccea1200f76effd.exe)
+
+running 6 tests
+test cmds::tests::a_saved_settings_answer_carries_what_a_read_answers_and_names_the_saved_root_active ... ok
+test mock::tests::a_demo_start_refuses_a_folder_whose_disk_is_not_there_and_keeps_the_usable_paths ... ok
+test mock::tests::a_folder_on_a_disk_that_is_not_there_is_unknown_never_a_hundred_gb ... ok
+test mock::tests::every_demo_volume_names_the_folder_it_proposes_with_that_folders_own_free_space ... ok
+test mock::tests::the_demos_space_failure_fixture_keeps_its_two_gb ... ok
+test mock::tests::the_free_space_a_plan_reports_is_the_folders_own_reading ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 28 filtered out; finished in 0.03s

@@ -44,6 +44,7 @@ pub struct State {
     pub auth_log: Mutex<Vec<(String, Option<String>)>>,
     /// Requests for these paths are answered with a 302 to the given absolute URL.
     pub redirects: Mutex<HashMap<String, String>>,
+    pub metadata: Mutex<HashMap<String, serde_json::Value>>,
     pub served_bytes: AtomicUsize,
     active_conns: AtomicUsize,
     pub max_conns: AtomicUsize,
@@ -230,6 +231,11 @@ async fn handle(mut sock: TcpStream, st: Arc<State>) {
     let redirect = st.redirects.lock().unwrap().get(&path).cloned();
     if let Some(to) = redirect {
         return respond(&mut sock, 302, &[("Location", to)], b"").await;
+    }
+
+    let metadata = st.metadata.lock().unwrap().get(&path).cloned();
+    if let Some(value) = metadata {
+        return respond(&mut sock, 200, &[], &serde_json::to_vec(&value).unwrap()).await;
     }
 
     // ModelScope listing: GET /api/v1/models/{repo}/repo/files?Revision={rev}&Recursive=true

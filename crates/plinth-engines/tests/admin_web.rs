@@ -8,13 +8,16 @@
 //! * settings are validated here before the program sees them, and a secret is masked on the way out whatever the
 //!   program returned;
 //! * loading, switching and stopping a model work through the session, and the audit log records who did what from where;
-//! * the Bearer management key still works for scripts, with no CSRF token (they are not a browser).
+//! * the Bearer management key still works for scripts, with no CSRF token (they are not a browser);
+//! * a signed-in page sends no key: its session is the credential on the management routes, so the dashboard's own
+//!   polling is never counted as a wrong key (ten a minute used to answer 429 from the eleventh read on), and the
+//!   session neither uses up nor starts over that count, nor does it open the chat or the inference routes.
 //!
 //! The gateway's own `Host`/`Origin`/LAN rules are in `tests/lan_admin.rs` and the unit tests of `gateway::security`.
 
 mod common;
 
-use plinth_engines::gateway::{security::SecurityConfig, AdminActions, AdminFut, Gateway, GatewayConfig};
+use plinth_engines::gateway::{security::SecurityConfig, session, AdminActions, AdminFut, Gateway, GatewayConfig};
 use plinth_engines::manage::{LibraryModel, LoadOutcome, LoadRequest, ManageError, Management};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::{json, Value};
@@ -38,6 +41,7 @@ fn keyed() -> SecurityConfig {
 struct Program {
     /// Every patch the gateway accepted and passed on, in order.
     patches: Mutex<Vec<Value>>,
+    fail_save: std::sync::atomic::AtomicBool,
     /// Every engine action, as `(id, action, confirm)`.
     engine_actions: Mutex<Vec<(String, String, bool)>>,
     lan: Mutex<Option<(bool, bool)>>,
@@ -79,6 +83,9 @@ impl AdminActions for Program {
     }
 
     fn set_settings<'a>(&'a self, patch: Value) -> AdminFut<'a, std::result::Result<Value, String>> {
+        if self.fail_save.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(async { Err("fixture save failed".into()) });
+        }
         self.patches.lock().unwrap().push(patch);
         let out = self.settings_json();
         Box::pin(async move { Ok(out) })
@@ -224,6 +231,7 @@ async fn the_management_key_becomes_a_session_cookie_and_the_page_needs_the_csrf
     assert_eq!(s["authenticated"], false);
     assert_eq!(s["login_available"], true);
     assert_eq!(s["key_required"], true);
+    assert_eq!(s["read_without_session"], false, "this PC still needs a session for a management read here");
     assert!(s.get("csrf_token").is_some_and(Value::is_null));
     let text = s.to_string();
     for secret in [KEY, MKEY] {
@@ -438,6 +446,134 @@ async fn settings_are_validated_here_and_secrets_never_come_back() {
     gw.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_management_invalid_values_never_reach_the_program() {
+    let (gw, program, _l, base) = open().await;
+    let c = client();
+    let (sid, csrf) = sign_in(&c, &base, MKEY).await;
+    let url = format!("{base}/plinth/v1/admin/settings");
+    for bad in ["", " ", "short", "management key with spaces", "management-key-你好123456", &"x".repeat(129)] {
+        let r = c.post(&url).headers(browser(&base, Some(&sid), Some(&csrf)))
+            .json(&json!({"secrets":{"management_key":bad}})).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert!(bad.trim().is_empty() || !r.text().await.unwrap().contains(bad));
+    }
+    for patch in [
+        json!({"secrets":{"management_key":KEY}}),
+        json!({"secrets":{"management_key":"sample-management-key-012345","access_key":"sample-management-key-012345"}}),
+        json!({"secrets":{"management_key":"sample-management-key-012345"},"lan":{"port":17871}}),
+    ] {
+        let r = c.post(&url).headers(browser(&base, Some(&sid), Some(&csrf))).json(&patch).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        let text = r.text().await.unwrap();
+        assert!(!text.contains(KEY) && !text.contains("sample-management-key"));
+    }
+    assert!(program.patches.lock().unwrap().is_empty());
+    gw.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unchanged_or_failed_management_key_keeps_the_session() {
+    let (gw, program, _l, base) = open().await;
+    let c = client();
+    let (sid, csrf) = sign_in(&c, &base, MKEY).await;
+    let url = format!("{base}/plinth/v1/admin/settings");
+    for key in [MKEY, &format!(" {MKEY} ")] {
+        let r = c.post(&url).headers(browser(&base, Some(&sid), Some(&csrf)))
+            .json(&json!({"secrets":{"management_key":key}})).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        let body = r.text().await.unwrap();
+        assert!(body.contains("choose a different management key") && !body.contains(MKEY));
+    }
+    assert!(program.patches.lock().unwrap().is_empty());
+    program.fail_save.store(true, std::sync::atomic::Ordering::SeqCst);
+    let candidate = "fixture-management-key-123456789";
+    let response = c.post(&url).headers(browser(&base, Some(&sid), Some(&csrf)))
+        .json(&json!({"secrets":{"management_key":candidate}})).send().await.unwrap();
+    assert_eq!(response.status(), 400);
+    assert!(!response.text().await.unwrap().contains(candidate));
+    assert_eq!(c.get(&url).headers(browser(&base, Some(&sid), None)).send().await.unwrap().status(), 200);
+    gw.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_management_rotation_revokes_sessions_and_keeps_inference_separate() {
+    let (gw, _program, _l, base) = open().await;
+    let c = client();
+    let (sid, _) = sign_in(&c, &base, MKEY).await;
+    let (other, _) = sign_in(&c, &base, MKEY).await;
+    let url = format!("{base}/plinth/v1/admin/settings");
+    let new = "replacement-management-01234567";
+    let mut live = keyed();
+    live.management_key = Some(new.into());
+    gw.set_security(live).unwrap();
+    for session in [sid, other] {
+        assert_eq!(c.get(&url).headers(browser(&base, Some(&session), None)).send().await.unwrap().status(), 401);
+    }
+    for key in [MKEY, KEY] {
+        assert_eq!(c.get(&url).bearer_auth(key).send().await.unwrap().status(), 401);
+    }
+    assert_eq!(c.get(&url).bearer_auth(new).send().await.unwrap().status(), 200);
+    assert_eq!(c.get(format!("{base}/health")).bearer_auth(new).send().await.unwrap().status(), 401);
+    assert_eq!(c.get(format!("{base}/health")).bearer_auth(KEY).send().await.unwrap().status(), 200);
+    sign_in(&c, &base, new).await;
+    gw.shutdown().await;
+}
+
+/// A custom management key is saved through the page's settings form and the audit records the action, never the key
+/// (0.1.9). The same holds when the save fails: the refused value is not repeated in the answer and not written to the
+/// audit, while the audit still has the refusal line to show the attempt happened. Synthetic keys only; no real key.
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_management_key_saves_are_audited_without_the_key_on_success_and_failure() {
+    const NEW_KEY: &str = "SYNTH-AUDIT-MGMT-276-4c8d2b1a6e9f";
+    const FAILED_KEY: &str = "SYNTH-AUDIT-FAIL-276-9f8e7d6c5b4a";
+    let (gw, program, _l, base) = open().await;
+    let c = client();
+    let (sid, csrf) = sign_in(&c, &base, MKEY).await;
+    let url = format!("{base}/plinth/v1/admin/settings");
+    let audit_url = format!("{base}/plinth/v1/admin/audit");
+
+    // The normal path: the page saves a custom management key, the program gets it, and the answer never echoes it.
+    let r = c.post(&url).headers(browser(&base, Some(&sid), Some(&csrf)))
+        .json(&json!({ "secrets": { "management_key": NEW_KEY } })).send().await.unwrap();
+    assert_eq!(r.status(), 200, "a valid custom management key is accepted");
+    let body = r.text().await.unwrap();
+    assert!(!body.contains(NEW_KEY), "the answer never echoes the new key: {body}");
+    assert_eq!(program.patches.lock().unwrap()[0]["secrets"]["management_key"], json!(NEW_KEY), "the program got the key it was given");
+
+    // The rotation ended the old session; the new key signs in, and the audit has the save, without the key.
+    let mut live = keyed();
+    live.management_key = Some(NEW_KEY.into());
+    gw.set_security(live).unwrap();
+    let (sid2, csrf2) = sign_in(&c, &base, NEW_KEY).await;
+    let audit: Value = c.get(&audit_url).headers(browser(&base, Some(&sid2), None)).send().await.unwrap().json().await.unwrap();
+    let entries = audit["entries"].as_array().unwrap();
+    assert!(!entries.is_empty(), "the audit has entries: {audit}");
+    assert!(entries.iter().any(|e| e["action"] == "settings" && e["ok"] == true), "the save is audited: {audit}");
+    let text = audit.to_string();
+    for leak in [NEW_KEY, MKEY, KEY] {
+        assert!(!text.contains(leak), "the audit carries no key: {leak} in {text}");
+    }
+
+    // The failure path: another distinct synthetic key, a program that cannot save it; the refusal is audited, the
+    // candidate is in neither the answer nor the audit, and the session stays because the key did not change.
+    program.fail_save.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = c.post(&url).headers(browser(&base, Some(&sid2), Some(&csrf2)))
+        .json(&json!({ "secrets": { "management_key": FAILED_KEY } })).send().await.unwrap();
+    assert_eq!(r.status(), 400, "a failed save is refused");
+    let body = r.text().await.unwrap();
+    assert!(!body.contains(FAILED_KEY), "the refused key is not echoed: {body}");
+    assert_eq!(c.get(&url).headers(browser(&base, Some(&sid2), None)).send().await.unwrap().status(), 200, "the failed save keeps the session");
+    let audit: Value = c.get(&audit_url).headers(browser(&base, Some(&sid2), None)).send().await.unwrap().json().await.unwrap();
+    let entries = audit["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["action"] == "settings" && e["ok"] == false), "the refusal is audited: {audit}");
+    let text = audit.to_string();
+    for leak in [FAILED_KEY, NEW_KEY, MKEY, KEY] {
+        assert!(!text.contains(leak), "the audit carries no key: {leak} in {text}");
+    }
+    gw.shutdown().await;
+}
+
 /// 0.1.9: a custom LAN access key can be set from the managed `/admin` settings, and it takes effect at once. The test
 /// program applies the key to the gateway the way the desktop app does, so the old bearer key becomes a 401 and the new
 /// one works; every live `/admin` session ends too, because each proved a key that no longer exists.
@@ -571,11 +707,50 @@ async fn no_key_lan_mode_keeps_working_without_a_sign_in() {
     let c = client();
     let s: Value = c.get(format!("{base}/plinth/v1/admin/session")).send().await.unwrap().json().await.unwrap();
     assert_eq!(s["no_key_lan"], true);
+    assert_eq!(s["read_without_session"], true, "the reads are free here, so the page may load its panel");
     assert_eq!(s["login_available"], false, "there is no key to sign in with in this mode");
     assert_eq!(c.get(format!("{base}/plinth/v1/status")).send().await.unwrap().status(), 200);
     let r = c.post(format!("{base}/plinth/v1/models/load")).headers(browser(&base, None, None)).json(&json!({ "model": "org/a/main/a-Q4_K_M.gguf" })).send().await.unwrap();
     assert_eq!(r.status(), 202);
     assert_eq!(library.loads.lock().unwrap().len(), 1);
+    gw.shutdown().await;
+}
+
+/// Key mode with the loopback exemption on: this PC's page may read the dashboard before a sign-in, and none of those
+/// reads is counted as a wrong key (the exemption is decided before the key rules). The page used to withhold them, so
+/// the local read-only panel never appeared; the answer now says only whether this request may read, without naming the
+/// switch or the keys. The write controls stay closed until a sign-in: the page's rule, not the gateway's.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_loopback_exemption_leaves_the_local_read_only_panel_open_before_a_sign_in() {
+    let (gw, _p, _l, base) = gateway_with(GatewayConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        security: SecurityConfig { loopback_exempt: true, ..keyed() },
+        ..Default::default()
+    })
+    .await;
+    let c = client();
+    let s: Value = c.get(format!("{base}/plinth/v1/admin/session")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(s["authenticated"], false);
+    assert_eq!(s["login_available"], true);
+    assert_eq!(s["key_required"], true, "the key mode switch is still on; this is a different question");
+    assert_eq!(s["read_without_session"], true, "this request needs neither the key nor a session to read");
+    assert_eq!(s["management_from_here"], true);
+    // One Boolean, from the access rule: the answer names no switch and carries no key.
+    let text = s.to_string();
+    assert!(!text.contains("loopback_exempt") && !text.contains(KEY) && !text.contains(MKEY), "{text}");
+    // The reads the unsigned page makes in this mode are admitted, for status and net alike: the failure limit (ten a
+    // minute) would have made the eleventh one a 429 if these reads were being counted as wrong keys.
+    for i in 0..12 {
+        assert_eq!(c.get(format!("{base}/plinth/v1/status")).send().await.unwrap().status(), 200, "status read {i}");
+        assert_eq!(c.get(format!("{base}/plinth/v1/net")).send().await.unwrap().status(), 200, "net read {i}");
+    }
+    // And none of them used up the wrong-key budget: with the exemption switched off (the app does that when the
+    // setting changes), ten wrong keys are still 401 and the eleventh request is the one that is limited.
+    gw.set_security(keyed()).unwrap();
+    for i in 0..10 {
+        assert_eq!(c.get(format!("{base}/plinth/v1/status")).bearer_auth(format!("wrong-key-number-{i:08}")).send().await.unwrap().status(), 401, "wrong key {i}");
+    }
+    assert_eq!(c.get(format!("{base}/plinth/v1/status")).bearer_auth("wrong-key-number-final").send().await.unwrap().status(), 429);
     gw.shutdown().await;
 }
 
@@ -593,5 +768,227 @@ async fn the_page_itself_is_served_without_a_key_and_the_login_route_never_carri
     let (sid, _csrf) = sign_in(&c, &base, MKEY).await;
     let s = c.get(format!("{base}/plinth/v1/admin/session")).headers(browser(&base, Some(&sid), None)).send().await.unwrap().text().await.unwrap();
     assert!(!s.contains(MKEY) && !s.contains(KEY), "{s}");
+    gw.shutdown().await;
+}
+
+/* ---------- the failure limit and a live session ---------- */
+
+/// One management read with the session cookie and nothing else, the way the page sends it (`credentials:
+/// 'same-origin'`; the page keeps no key). The status is the answer.
+async fn page_read(c: &reqwest::Client, base: &str, sid: &str, path: &str) -> u16 {
+    c.get(format!("{base}{path}")).headers(browser(base, Some(sid), None)).send().await.unwrap().status().as_u16()
+}
+
+/// The management reads the dashboard's timers make while it is open for a minute (`app.js`: status every four
+/// seconds, models every eight, the network view and the audit every fifteen): thirty requests, here without the waiting.
+async fn a_minute_of_the_dashboard(c: &reqwest::Client, base: &str, sid: &str) -> Vec<u16> {
+    let mut out = Vec::new();
+    for second in 1..=60u32 {
+        if second % 4 == 0 {
+            out.push(page_read(c, base, sid, "/plinth/v1/status").await);
+        }
+        if second % 8 == 0 {
+            out.push(page_read(c, base, sid, "/plinth/v1/models").await);
+        }
+        if second % 15 == 0 {
+            out.push(page_read(c, base, sid, "/plinth/v1/net").await);
+            out.push(page_read(c, base, sid, "/plinth/v1/admin/audit?limit=50").await);
+        }
+    }
+    out
+}
+
+/// A signed-in page sends no key: its session is the credential on the management routes. The dashboard reads thirty
+/// times a minute, three times the failure limit of ten, so those reads must not be counted as wrong keys: the eleventh
+/// was a 429, and the save and the rotation made after it failed with the same answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_in_page_polls_past_the_failure_limit_and_still_saves_and_rotates_the_key() {
+    let (gw, program, _l, base) = open().await;
+    let c = client();
+    let (sid, csrf) = sign_in(&c, &base, MKEY).await;
+    let settings = format!("{base}/plinth/v1/admin/settings");
+    let statuses = a_minute_of_the_dashboard(&c, &base, &sid).await;
+    // the save the person then makes
+    let save = c.post(&settings).headers(browser(&base, Some(&sid), Some(&csrf))).json(&json!({ "updates": { "mode": "remind" } })).send().await.unwrap().status().as_u16();
+    // and the rotation after that
+    const NEW: &str = "rotated-management-key-0123456789";
+    let r = c.post(&settings).headers(browser(&base, Some(&sid), Some(&csrf))).json(&json!({ "secrets": { "management_key": NEW } })).send().await.unwrap();
+    let rotate = r.status().as_u16();
+    let rotated = r.text().await.unwrap();
+    assert_eq!(statuses.len(), 30);
+    assert!(
+        statuses.iter().all(|s| *s == 200) && (save, rotate) == (200, 200),
+        "a minute of the signed-in page's reads, then its save and its rotation: reads {statuses:?}, save {save}, rotation {rotate}"
+    );
+    assert_eq!(program.patches.lock().unwrap().len(), 2, "both reached the program");
+    assert_eq!(program.patches.lock().unwrap()[0]["updates"]["mode"], "remind");
+    assert_eq!(program.patches.lock().unwrap()[1]["secrets"]["management_key"], NEW);
+    assert!(!rotated.contains(NEW), "the answer never carries the new key: {rotated}");
+    // the program makes the new key live (as the desktop does): the old key and the session that proved it are gone,
+    // and the new key signs in
+    let mut live = keyed();
+    live.management_key = Some(NEW.into());
+    gw.set_security(live).unwrap();
+    assert_eq!(page_read(&c, &base, &sid, "/plinth/v1/admin/settings").await, 401, "the session that proved the old key");
+    assert_eq!(c.get(&settings).bearer_auth(MKEY).send().await.unwrap().status(), 401, "the old key");
+    let (sid2, _csrf2) = sign_in(&c, &base, NEW).await;
+    assert_eq!(page_read(&c, &base, &sid2, "/plinth/v1/admin/settings").await, 200);
+    gw.shutdown().await;
+}
+
+/// The session is not a wrong key, and it is not a correct one either: a signed-in page's reads neither use up the
+/// failure count nor start it over, and an address that is already limited stays limited for its session too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sessions_reads_neither_use_up_nor_clear_the_wrong_key_count() {
+    let (gw, _p, _l, base) = open().await;
+    let c = client();
+    let status = format!("{base}/plinth/v1/status");
+    let wrong = |i: u32| format!("wrong-key-number-{i:08}");
+    // four wrong keys are counted
+    for i in 0..4 {
+        assert_eq!(c.get(&status).bearer_auth(wrong(i)).send().await.unwrap().status(), 401);
+    }
+    let (sid, _csrf) = sign_in(&c, &base, MKEY).await;
+    // the page reads on: nothing of it is refused
+    let statuses = a_minute_of_the_dashboard(&c, &base, &sid).await;
+    assert!(statuses.iter().all(|s| *s == 200), "a read of the signed-in page was refused: {statuses:?}");
+    // six more wrong keys make ten with the four above: the reads neither used up the count nor started it over
+    for i in 4..10 {
+        assert_eq!(c.get(&status).bearer_auth(wrong(i)).send().await.unwrap().status(), 401, "wrong key {i}");
+    }
+    let r = c.get(&status).bearer_auth(wrong(99)).send().await.unwrap();
+    assert_eq!(r.status(), 429, "ten wrong keys in the minute limit the address, with the session's reads in between or without");
+    assert!(r.headers().contains_key("retry-after"));
+    // and that limit is not lifted by a session: a limited address stays limited for the window, whatever it sends
+    assert_eq!(page_read(&c, &base, &sid, "/plinth/v1/status").await, 429);
+    gw.shutdown().await;
+}
+
+/// The limits on wrong credentials are what they were, next to a live session or without one: a wrong key presented
+/// beside the session cookie is counted like any other, ten wrong keys a minute give a 429, five wrong management keys
+/// at the login lock the address for five minutes, and so do five wrong access keys at the chat session.
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_credentials_keep_their_limits_next_to_a_live_session() {
+    let (gw, _p, _l, base) = open().await;
+    let c = client();
+    let (sid, _csrf) = sign_in(&c, &base, MKEY).await;
+    let status = format!("{base}/plinth/v1/status");
+    let limit = keyed().auth_failures_per_minute;
+    assert_eq!(limit, 10, "the default this file is written against");
+    // a session does not make a wrong key right: the read is admitted by the session, and the wrong key beside it is counted
+    for i in 0..limit {
+        let r = c.get(&status).headers(browser(&base, Some(&sid), None)).bearer_auth(format!("wrong-key-number-{i:08}")).send().await.unwrap();
+        assert_eq!(r.status(), 200, "wrong key {i} beside the session");
+    }
+    let r = c.get(&status).headers(browser(&base, Some(&sid), None)).bearer_auth("wrong-key-number-final").send().await.unwrap();
+    assert_eq!(r.status(), 429, "ten wrong keys in the minute limit the address");
+    // the login has its own count: five wrong management keys lock the address, even for the right key then
+    let logins = session::MAX_FAILURES;
+    for _ in 0..logins {
+        let r = c.post(format!("{base}/plinth/v1/admin/login")).headers(browser(&base, None, None)).json(&json!({ "key": "not-the-key" })).send().await.unwrap();
+        assert_eq!(r.status(), 401);
+    }
+    let r = c.post(format!("{base}/plinth/v1/admin/login")).headers(browser(&base, None, None)).json(&json!({ "key": MKEY })).send().await.unwrap();
+    assert_eq!(r.status(), 429, "the login is locked for the lockout");
+    let wait: u64 = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).expect("Retry-After");
+    assert!((1..=session::LOCKOUT.as_secs()).contains(&wait), "{wait}");
+    // and the chat session has its own: five wrong access keys lock the chat login too
+    for i in 0..session::MAX_FAILURES {
+        let r = c.post(format!("{base}/chat/session")).headers(browser(&base, None, None)).header("x-plinth-chat", "-").json(&json!({ "key": format!("wrong-chat-key-{i}") })).send().await.unwrap();
+        assert_eq!(r.status(), 401, "wrong chat key {i}");
+    }
+    let r = c.post(format!("{base}/chat/session")).headers(browser(&base, None, None)).header("x-plinth-chat", "-").json(&json!({ "key": KEY })).send().await.unwrap();
+    assert_eq!(r.status(), 429, "the chat login is locked for the lockout");
+    gw.shutdown().await;
+}
+
+/// An `/admin` session and a chat session are two different things, each good for its own routes only.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_session_and_a_chat_session_open_only_their_own_routes() {
+    let (gw, _p, _l, base) = open().await;
+    let c = client();
+    let (sid, _csrf) = sign_in(&c, &base, MKEY).await;
+    let chat: Value = c.post(format!("{base}/chat/session")).headers(browser(&base, None, None)).json(&json!({ "key": KEY })).send().await.unwrap().json().await.unwrap();
+    let chat_id = chat["session"].as_str().expect("a chat session").to_string();
+    assert_ne!(chat_id, sid);
+    let settings = format!("{base}/plinth/v1/admin/settings");
+    // The admin cookie is not an access key: the inference routes stay closed to it ...
+    assert_eq!(c.get(format!("{base}/health")).headers(browser(&base, Some(&sid), None)).send().await.unwrap().status(), 401);
+    // ... and it is not a chat session: the chat session route is asked for the access key and gets none
+    assert_eq!(c.post(format!("{base}/chat/session")).headers(browser(&base, Some(&sid), None)).json(&json!({})).send().await.unwrap().status(), 401);
+    // A chat session is not an admin session: in the cookie it opens no management route ...
+    assert_eq!(c.get(&settings).headers(browser(&base, Some(&chat_id), None)).send().await.unwrap().status(), 401);
+    // ... and in its own header the request goes to the chat handler, which answers 403 for any other route
+    assert_eq!(c.get(&settings).header("x-plinth-chat", &chat_id).send().await.unwrap().status(), 403);
+    // and the admin session's id is no chat session either
+    let r = c.post(format!("{base}/v1/chat/completions")).headers(browser(&base, None, None)).header("x-plinth-chat", &sid).json(&json!({ "model": "none", "generation": "none", "messages": [] })).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    // each one still opens its own routes
+    assert_eq!(c.get(&settings).headers(browser(&base, Some(&sid), None)).send().await.unwrap().status(), 200);
+    assert_eq!(c.post(format!("{base}/chat/session")).headers(browser(&base, None, None)).header("x-plinth-chat", &chat_id).json(&json!({})).send().await.unwrap().status(), 200);
+    gw.shutdown().await;
+}
+
+/// A real gateway with the page's program behind it, for the optional browser proof (`proof-admin-session.py` in
+/// `crates/plinth-desktop/tools`). Only the address is printed: the fixture's keys are the synthetic constants of this
+/// file. A management key the page saves is made live the way the desktop makes one live.
+#[tokio::test]
+#[ignore]
+async fn browser_fixture() {
+    let (gw, program, _l, base) = open().await;
+    println!("ADMIN_FIXTURE={base}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    let mut applied = 0;
+    while std::time::Instant::now() < deadline {
+        let patches = program.patches.lock().unwrap().clone();
+        for patch in &patches[applied..] {
+            if let Some(k) = patch.pointer("/secrets/management_key").and_then(Value::as_str) {
+                let mut live = keyed();
+                live.management_key = Some(k.to_string());
+                gw.set_security(live).unwrap();
+            }
+        }
+        applied = patches.len();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    gw.shutdown().await;
+}
+
+/// A real gateway for the read-panel proof (`proof-admin-read-345.py`). `PLINTH_ADMIN_FIXTURE_MODE` picks the mode
+/// (`key`, `exempt`, `local`, `no_key`), and `PLINTH_ADMIN_FIXTURE_KEY` replaces the synthetic management key with one
+/// the script generated (it is never printed). Only the address and the mode are printed.
+#[tokio::test]
+#[ignore]
+async fn browser_fixture_read() {
+    let mode = std::env::var("PLINTH_ADMIN_FIXTURE_MODE").unwrap_or_else(|_| "exempt".into());
+    let generated = std::env::var("PLINTH_ADMIN_FIXTURE_KEY").ok().filter(|k| !k.is_empty());
+    let mut sec = match mode.as_str() {
+        "key" => keyed(),
+        "no_key" => SecurityConfig { remote: true, lan_require_key: false, access_key: None, management_key: None, ..Default::default() },
+        "local" => SecurityConfig::default(),
+        _ => SecurityConfig { loopback_exempt: true, ..keyed() },
+    };
+    if matches!(mode.as_str(), "key" | "exempt") {
+        if let Some(k) = generated {
+            sec.management_key = Some(k);
+        }
+    }
+    let (gw, program, _l, base) = gateway_with(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), security: sec.clone(), ..Default::default() }).await;
+    println!("ADMIN_FIXTURE={base}");
+    println!("ADMIN_FIXTURE_MODE={mode}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    let mut applied = 0;
+    while std::time::Instant::now() < deadline {
+        let patches = program.patches.lock().unwrap().clone();
+        for patch in &patches[applied..] {
+            if let Some(k) = patch.pointer("/secrets/management_key").and_then(Value::as_str) {
+                let mut live = sec.clone();
+                live.management_key = Some(k.to_string());
+                gw.set_security(live).unwrap();
+            }
+        }
+        applied = patches.len();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     gw.shutdown().await;
 }

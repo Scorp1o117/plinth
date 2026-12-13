@@ -19,6 +19,7 @@ export function replied(chat, previous) {
 }
 
 export function transferStep(run) {
+  if (run?.error?.step === 'launch') return 'recovery';
   const result = outcomeOf(run);
   if (run?.error || run?.cancelled || ['failed', 'cancelled', 'startup_failed'].includes(result)) return 'failed';
   if (!run?.task_id || run.finished) return null;
@@ -52,7 +53,7 @@ export function topicStep(topic, s) {
     case 'chat': return next;
     case 'params': return s.library.length ? 'paramPick' : next === 'chat' ? 'find' : next;
     case 'connect': return 'connect';
-    case 'troubleshoot': return next === 'failed' ? next : next === 'chat' ? 'stopLocal' : 'instances';
+    case 'troubleshoot': return ['failed', 'recovery'].includes(next) ? next : next === 'chat' ? 'stopLocal' : 'instances';
     default: return next;
   }
 }
@@ -64,6 +65,7 @@ export const steps = {
   library: ['models/downloaded', '[data-lib-id] [data-action="asset-use"], [data-lib-id] [data-action="goto"][data-to="chat"]'],
   prepare: ['prepare', '#btn-run'],
   progress: ['downloads', '#h-download-active'],
+  recovery: ['prepare', '.run-block .launch-check button'],
   failed: ['downloads', '[data-action="dl-details"]'],
   chat: ['chat', '#chat-in'],
   studio: ['workspace', '#slab-main'],
@@ -97,7 +99,7 @@ export function pageStep({ panel, tab }, s) {
   switch (panel) {
     case 'assets': return ['progress', 'failed'].includes(next) ? next : s.library.length ? 'library' : 'import';
     case 'models': return 'find';
-    case 'prepare': return ['failed', 'progress'].includes(next) ? next : s.current?.file ? 'prepare' : next;
+    case 'prepare': return ['failed', 'progress', 'recovery'].includes(next) ? next : s.current?.file ? 'prepare' : next;
     case 'downloads': return transferStep(s.run) || 'downloads';
     case 'params': return 'preset';
     case 'monitor': return tab === 'live' ? 'overview' : tab;

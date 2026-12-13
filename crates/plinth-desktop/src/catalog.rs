@@ -69,7 +69,7 @@ fn bits(q: &str) -> f64 {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Verdict {
     pub level: &'static str, // smooth | slow | insufficient | unsupported
     #[serde(skip_serializing_if = "Option::is_none")]

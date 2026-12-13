@@ -81,6 +81,7 @@ pub fn serve(args: ServeArgs) -> Res<u8> {
     let lib = args.lib.library()?;
     let listen = crate::defaults::listen(args.listen);
     let security = crate::remote::resolve(&args.remote, listen)?;
+    crate::remote::print_exemption_warning(security.remote, security.lan_require_key, security.loopback_exempt);
     let remote = security.remote;
     let as_json = out::json();
     let rt = runtime()?;
@@ -270,6 +271,10 @@ pub enum ModelsCommand {
         profile: Option<String>,
         #[arg(long)]
         context: Option<u32>,
+        /// Ask about another engine: llama_cpp, strata, polystrata or basalt. This question only — nothing is saved, no
+        /// profile is changed and no start is planned. Without it the answer is for the engine a request would start.
+        #[arg(long)]
+        engine: Option<String>,
     },
     /// Is this GGUF shard 1 the old MTP shard, and does a small patch upgrade it? Read-only.
     #[command(after_long_help = "Example:\n  plinth models mtp-check --library .\n  plinth models mtp-check Qwen4-35B-A3B-UD-Q4_K_XL/main/model-00001-of-00005.gguf --hash --json")]
@@ -335,7 +340,8 @@ pub enum ProfileCommand {
         /// Use the model's own MTP head for speculative decoding.
         #[arg(long)]
         mtp: bool,
-        /// Conversation-memory type: f16, q8_0, q4_0, or nvfp4 (PolyStrata only: its `--kv nvfp4`). Omitted is Plinth's own
+        /// Conversation-memory type: f16, q8_0, q4_0, or nvfp4 (PolyStrata only: its `--kv nvfp4`); llama.cpp b12971 also takes f32,
+        /// bf16, f8_e4m3, q4_1, iq4_nl, q5_0 and q5_1. Omitted is Plinth's own
         /// choice for the engine.
         #[arg(long, value_name = "TYPE")]
         cache_type: Option<String>,
@@ -354,6 +360,11 @@ pub enum ProfileCommand {
         /// off is the only choice that passes `--no-draft`.
         #[arg(long, value_name = "off|auto|mtp")]
         drafting: Option<String>,
+        /// Conversation cache of the Strata engines (`--conversation-cache-mib`): a number of MiB, `0` to keep it off, or `auto`
+        /// for the engine to size it from the RAM free once the model is loaded. Omitted writes no flag, so the engine keeps its
+        /// own default — the cache off on the PolyStrata builds checked so far (issue #288).
+        #[arg(long, value_name = "auto|0|MiB")]
+        conversation_cache_mib: Option<String>,
         /// Make this the default profile of the model.
         #[arg(long)]
         default: bool,
@@ -452,7 +463,7 @@ pub fn models(cmd: ModelsCommand) -> Res<u8> {
             Ok(exit::OK)
         }
         ModelsCommand::Profile { command } => profile(command),
-        ModelsCommand::Fit { lib, model, profile, context } => fit_cmd(lib, &model, profile.as_deref(), context),
+        ModelsCommand::Fit { lib, model, profile, context, engine } => fit_cmd(lib, &model, profile.as_deref(), context, engine.as_deref()),
         ModelsCommand::MtpCheck { lib, model, hash } => mtp_check(lib, model.as_deref(), hash),
         ModelsCommand::MtpUpgrade { lib, model, in_place, yes } => mtp_upgrade(lib, &model, in_place, yes),
     }
@@ -611,6 +622,7 @@ fn profile(cmd: ProfileCommand) -> Res<u8> {
             batch_size,
             threads,
             drafting,
+            conversation_cache_mib,
             default,
         } => {
             let lib = lib.library()?;
@@ -635,6 +647,7 @@ fn profile(cmd: ProfileCommand) -> Res<u8> {
                 batch: batch_size,
                 threads,
                 drafting: drafting.as_deref().map(parse_word).transpose()?,
+                conversation_cache_mib: conversation_cache_mib.as_deref().map(parse_word).transpose()?,
                 ..Default::default()
             };
             let store = ModelStore::new(&lib);
@@ -671,22 +684,24 @@ fn profile(cmd: ProfileCommand) -> Res<u8> {
     }
 }
 
-fn fit_cmd(lib_args: LibraryArgs, model: &str, profile: Option<&str>, context: Option<u32>) -> Res<u8> {
+fn fit_cmd(lib_args: LibraryArgs, model: &str, profile: Option<&str>, context: Option<u32>, engine: Option<&str>) -> Res<u8> {
     let lib = lib_args.library()?;
     let mut launch = modelmeta::resolve_launch(&lib, model, profile, false).map_err(err)?;
     if context.is_some() {
         launch.options.context = context;
     }
+    // `--engine` is this question only: the answer is made for that engine, and nothing is saved or changed.
+    let asked = engine.map(parse_word::<EngineId>).transpose()?;
     let hw = HardwareFacts::probe_basic();
     // A saved profile (an engine the person chose) wins. Without one this is the question auto-load asks, so the engine is the order's
     // first entry that can start right now: a request never starts a conversion. The whole order is in the output, with the entries that
     // would have to convert first marked, so the recommendation is visible even when it cannot be used yet.
     let mut order: Vec<EngineChoice> = Vec::new();
     let mut needs: Vec<EngineId> = Vec::new();
-    let mut chosen = launch.engine;
+    let mut chosen = asked.unwrap_or(launch.engine);
     if let Ok(m) = ModelFiles::from_gguf(&launch.model_path) {
         let (o, ready) = order_for(&lib_args, &m, &hw, &launch.options);
-        if launch.profile.is_none() {
+        if asked.is_none() && launch.profile.is_none() {
             chosen = recommend::first_ready(&o, |id| ready.contains(&id)).map(|c| c.engine).unwrap_or(EngineId::LlamaCpp);
         }
         needs = o.iter().map(|c| c.engine).filter(|id| !ready.contains(id)).collect();
@@ -715,11 +730,24 @@ fn fit_cmd(lib_args: LibraryArgs, model: &str, profile: Option<&str>, context: O
     if out::json() {
         out::print_json(json!({
             "report": report, "profile": launch.profile, "fits": report.fits,
-            "engine": launch.engine.as_str(), "engine_order": order_json(&order, if order.is_empty() { None } else { Some(&needs_fn) }),
+            "engine": launch.engine.as_str(), "engine_asked": asked.map(|e| e.as_str()),
+            "engine_order": order_json(&order, if order.is_empty() { None } else { Some(&needs_fn) }),
         }))?;
     } else {
         if !order.is_empty() {
-            println!("Engine {} ({}{}; {})", launch.engine.label(), order.iter().find(|c| c.engine == launch.engine).map(crate::engines::reason_inline).unwrap_or_default(), if needs_fn(launch.engine) { "needs preparation first" } else { "ready now" }, if launch.profile.is_some() { "the saved profile's engine" } else { "the engine a request would use" });
+            println!(
+                "Engine {} ({}{}; {})",
+                launch.engine.label(),
+                order.iter().find(|c| c.engine == launch.engine).map(crate::engines::reason_inline).unwrap_or_default(),
+                if needs_fn(launch.engine) { "needs preparation first" } else { "ready now" },
+                if asked.is_some() {
+                    "asked for this question only; nothing was saved"
+                } else if launch.profile.is_some() {
+                    "the saved profile's engine"
+                } else {
+                    "the engine a request would use"
+                }
+            );
             println!("  order: {}", order_line(&order, Some(&needs_fn)));
         }
         println!("{}", report.message);

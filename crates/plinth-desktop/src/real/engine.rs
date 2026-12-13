@@ -4,7 +4,6 @@
 use super::{
     errors::{self, ui, UiErr, GO_PARAMS, GO_PREPARE, GO_WORKSPACE, OPEN_SETTINGS},
     hw::engine_facts,
-    library::find_model_path,
     qeng,
     state::{now_ms, App, FallbackOffer, Instance, Owner, Slot},
 };
@@ -25,6 +24,8 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Emitter};
+
+pub(super) mod last_good;
 
 /// Folders where an existing llama.cpp build may already live (read-only scan; a build found there is hardlinked, never moved).
 pub fn scan_dirs(app: &App, include_saved: bool) -> Vec<PathBuf> {
@@ -111,6 +112,10 @@ fn internal_plain(detail: String) -> UiErr {
 
 /// Make sure a llama.cpp build is in the library: already there, hardlinked from an existing one, or downloaded (pinned, hash-checked).
 pub async fn ensure_build(app: &Arc<App>, handle: &AppHandle, root: &Path, on_progress: impl Fn(ProgressEvent) + Send + Sync + 'static) -> Result<InstalledBuild, UiErr> {
+    acquire_build(app, handle, root, true, on_progress).await
+}
+
+async fn acquire_build(app: &Arc<App>, handle: &AppHandle, root: &Path, allow_download: bool, on_progress: impl Fn(ProgressEvent) + Send + Sync + 'static) -> Result<InstalledBuild, UiErr> {
     let facts = engine_facts(&*app.hardware().await);
     let (app2, h2) = (app.clone(), handle.clone());
     let root2 = root.to_path_buf();
@@ -129,6 +134,10 @@ pub async fn ensure_build(app: &Arc<App>, handle: &AppHandle, root: &Path, on_pr
             app2.log(&h2, "info", "engines", format!("Found llama.cpp {} on this computer ({}). Hard-linking it instead of downloading", f.version, f.root.display()));
             return a.import(&f, &sink).map(|b| (b, "linked"));
         }
+        // Decide here, after the last scan. A previously discovered folder may have disappeared.
+        if !allow_download {
+            return Err(plinth_engines::Error::NoBuild { engine: "llama.cpp".into() });
+        }
         let want: BuildRef = want.ok_or_else(|| plinth_engines::Error::Unsupported("no llama.cpp build is available for this computer".into()))?;
         app2.log(&h2, "info", "engines", format!("Downloading llama.cpp {} ({}) to {}", want.version, want.backend.label(), root2.display()));
         a.install(&want, &sink).map(|b| (b, "downloaded"))
@@ -140,6 +149,7 @@ pub async fn ensure_build(app: &Arc<App>, handle: &AppHandle, root: &Path, on_pr
             app.log(handle, "info", "engines", format!("Engine ready ({how}): llama.cpp {} · {} · {}", b.build.version, b.build.backend.label(), b.server_exe.display()));
             Ok(b)
         }
+        Err(plinth_engines::Error::NoBuild { engine }) if !allow_download => Err(ui(Code::QengNotInstalled, &[("engine", json!(engine))], &[GO_PREPARE])),
         Err(e) => {
             let u = errors::from_engines(&e);
             app.log(handle, "error", "engines", format!("The engine could not be prepared: {e}"));
@@ -341,6 +351,20 @@ fn tuning_from(preset: &Value) -> Tuning {
         Some(Value::String(s)) if s == "off" => t.projector_on_cpu = Some(false),
         _ => {}
     }
+    // the Strata GGUF route's two reader choices (issue #377), saved by the same screen when it wrote the older settings presets:
+    // mapped experts on/off, and the picture reader on the CPU (empty or "cpu") or the card ("gpu")
+    match preset.get("mmap_experts") {
+        Some(Value::Bool(b)) => t.mmap_experts = Some(*b),
+        Some(Value::String(s)) if s == "on" => t.mmap_experts = Some(true),
+        Some(Value::String(s)) if s == "off" => t.mmap_experts = Some(false),
+        _ => {}
+    }
+    match preset.get("vision_gpu") {
+        Some(Value::Bool(b)) => t.vision_gpu = Some(*b),
+        Some(Value::String(s)) if s == "gpu" || s == "on" => t.vision_gpu = Some(true),
+        Some(Value::String(s)) if s == "cpu" || s == "off" => t.vision_gpu = Some(false),
+        _ => {}
+    }
     let n = |k: &str| preset.get(k).and_then(|v| v.as_u64()).and_then(|x| u32::try_from(x).ok()).filter(|x| *x > 0);
     t.batch = n("batch");
     t.threads = n("threads");
@@ -352,6 +376,8 @@ fn tuning_from(preset: &Value) -> Tuning {
     let zero = |k: &str| preset.get(k).and_then(|v| v.as_u64()).and_then(|x| u32::try_from(x).ok());
     t.vram_reserve_mib = zero("vram_reserve_mib");
     t.pool_workers = zero("pool_workers");
+    // the reader's per-picture image limit: 0 is the engine's own no-limit word there too, so only an absent box is Plinth's default
+    t.vision_max_tokens = zero("vision_max_tokens");
     // the conversation cache: a number of MiB (0 is off), or `auto` for the engine to size it from the free RAM itself. The field
     // is a text box so `auto` can be shown as itself; a box holding a number still means that number. Empty is Plinth's default.
     t.conversation_cache_mib = match preset.get("conversation_cache_mib") {
@@ -413,7 +439,7 @@ fn ple_choice(lib: &EngLibrary, id: &str, profile_ple: Option<&str>, side: plint
 
 /// Is there a per-model launch file for this model (issue #219)? A file that exists but cannot be parsed still counts,
 /// so the start refuses with its sentence instead of falling back to other options. `resolve_launch` reads and validates it.
-fn launch_file_of(lib: &EngLibrary, id: &str) -> Result<bool, UiErr> {
+fn launch_file_of(id: &str) -> Result<bool, UiErr> {
     let files = plinth_engines::launchfile::LaunchFiles::default_root()
         .map_err(|e| ui(Code::ParamsFileUnwritable, &[("detail", json!(e))], &[GO_PARAMS]))?;
     match files.read(id) {
@@ -434,10 +460,20 @@ fn arg_after(args: &[String], flag: &str) -> Option<String> {
 /// Start a model without any new download or conversion that needs confirmation. The optional
 /// approval holds the start to the content recorded by a specialist engine's prepare plan.
 #[allow(clippy::too_many_arguments)]
-pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>) -> Result<(), UiErr> {
+pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, library_id: Option<&str>) -> Result<(), UiErr> {
+    start_resolved(app, handle, repo, file, engine, preset, profile, approved, revision, library_id, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, library_id: Option<&str>, switching: bool) -> Result<(), UiErr> {
     let fail_with = |u: UiErr, offer: Option<FallbackOffer>| -> UiErr {
+        let u = super::launch_check::redacted(u);
         app.log(handle, "error", "engines", format!("Start failed: {}", u.english()));
         super::notify::send_coded(app, handle, "error", "model_failed", &u.coded);
+        // During switch validation the old resident still owns the status and port.
+        if switching && app.instance.lock().unwrap().state == "running" {
+            return u;
+        }
         let c = u.coded.clone();
         set_instance(app, handle, |i| {
             i.state = "error";
@@ -459,30 +495,44 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     // Nothing here refuses a start on a RAM figure: PolyStrata's 11.5 GB table is mapped and pageable, and the engine
     // decides whether it runs (audit row 22). The plan and the engine list show the figure as a label.
     let root = app.library_root().await;
-    // Files the user imported are used before anything else; a Hub repository name resolves to them when the file is there.
-    let (repo, path) = if let Some(revision) = revision {
-        (repo.to_string(), super::library::find_pinned_model_path(&root, repo, revision, file))
-    } else { match find_model_path(&root, repo, file) {
-        Some(p) => (repo.to_string(), Some(p)),
-        None => match super::library::import_with_file(&root, file) {
-            Some(local) => {
-                let p = find_model_path(&root, &local, file);
-                (local, p)
-            }
-            None => (repo.to_string(), None),
-        },
-    } };
+    // The exact row the selection names, when it carries one: a row that is gone refuses the start, and no other folder is
+    // substituted for it (no `main`, no first folder, no download).
+    let (repo, path) = super::library::resolve_choice(&root, repo, revision, file, library_id);
     let repo = repo.as_str();
     let name = repo.rsplit('/').next().unwrap_or(repo).trim_end_matches("-GGUF").to_string();
     let Some(path) = path else {
         return Err(fail(ui(Code::ModelFilesMissing, &[("path", json!(root.display().to_string())), ("repo", json!(repo))], &[GO_PREPARE])));
     };
+    let lib = EngLibrary::new(&root);
+    // A referenced import stays on its source volume. Its library id comes from the import sidecar. The instance carries
+    // the exact row it loaded, so the page never has to guess it from repo/file/revision (two folders can hold both).
+    let model_id = super::hub::split_model_path(&root, &path).map(|t| t.2)
+        .or_else(|| plinth_engines::manage::model_id_of_file(&lib, &path));
     let eng_label = q4.map(qeng::label).unwrap_or("llama.cpp");
     let eng_id = q4.map(|i| i.as_str()).unwrap_or("llama_cpp");
-    set_instance(app, handle, |i| {
-        *i = Instance { state: "starting", repo: repo.into(), revision: super::library::loaded_revision(&root, &path), name: name.clone(), file: file.into(), engine: eng_id.into(), message: Some(Coded::new(Code::InstPreparing)), ..Instance::stopped() };
+    let show_starting = || set_instance(app, handle, |i| {
+        *i = Instance { state: "starting", repo: repo.into(), revision: super::library::loaded_revision(&root, &path), library_id: model_id.clone(), name: name.clone(), file: file.into(), engine: eng_id.into(), message: Some(Coded::new(Code::InstPreparing)), ..Instance::stopped() };
     });
-    let host = ensure_host(app, handle, &root).await.map_err(fail)?;
+    if !switching { show_starting(); }
+    // A download can change the selected library while the old host still serves requests.
+    // Check its listener in place. Rebind only after validating the new model and options.
+    let cross_library = switching && matches!(&*app.slot.lock().await, Slot::Host(h) if h.library.root() != root);
+    let host = if cross_library {
+        if super::instances::busy(app).await {
+            return Err(fail(UiErr::new(Coded::new(Code::LibMoveBlockedRunning), &[GO_WORKSPACE])));
+        }
+        if let Slot::Host(h) = &*app.slot.lock().await {
+            super::launch_check::listener(&h.gateway).map_err(fail)?;
+            if Arc::strong_count(h) != 1 {
+                return Err(fail(UiErr::new(Coded::new(Code::LibMoveBlockedBusy), &[])));
+            }
+        }
+        None
+    } else {
+        let host = ensure_host(app, handle, &root).await.map_err(fail)?;
+        super::launch_check::listener(&host.gateway).map_err(fail)?;
+        Some(host)
+    };
     let adapter_dyn: Arc<dyn EngineAdapter> = if let Some(id) = q4 {
         let (a2, r2, p2) = (app.clone(), root.clone(), path.clone());
         let facts = engine_facts(&*app.hardware().await);
@@ -496,14 +546,8 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
         }
         pre.1
     } else {
-        // llama.cpp: an engine build over 1 GB would need a confirmation, so it is never fetched from here.
-        let facts = engine_facts(&*app.hardware().await);
-        let (a2, r2) = (app.clone(), root.clone());
-        let bi = tokio::task::spawn_blocking(move || build_info(&a2, &r2, &facts)).await.map_err(|e| internal_plain(e.to_string())).map_err(fail)?;
-        if !bi.installed && bi.found_existing.is_none() && bi.size_mb * 1_000_000 > super::guard::CONFIRM_DOWNLOAD_BYTES {
-            return Err(fail(ui(Code::EngineDownloadNeeded, &[("size", json!(bi.size_mb * 1_000_000))], &[GO_PREPARE])));
-        }
-        ensure_build(app, handle, &root, |_| {}).await.map_err(fail)?;
+        // Direct starts only reuse local builds. Prepare owns downloads and their confirmations.
+        acquire_build(app, handle, &root, false, |_| {}).await.map_err(fail)?;
         let (a2, r2) = (app.clone(), root.clone());
         let ad = tokio::task::spawn_blocking(move || adapter(&a2, &r2)).await.map_err(|e| internal_plain(e.to_string())).map_err(fail)?;
         Arc::new(ad)
@@ -525,10 +569,14 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
             .map_err(fail)?;
     }
     let lib = EngLibrary::new(&root);
-    // A referenced import stays on its source volume. Its library id comes from the import sidecar.
-    let model_id = super::hub::split_model_path(&root, &path).map(|t| t.2)
-        .or_else(|| plinth_engines::manage::model_id_of_file(&lib, &path));
     let wanted = profile.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    // Match last_good::preview even for callers that did not supply the UI default.
+    let implicit = if let (Some(id), None) = (model_id.as_deref(), wanted) {
+        let has_file = launch_file_of(id).map_err(fail)?;
+        let l = resolve_launch(&lib, id, None, false)
+            .map_err(|e| fail(ui(Code::ParamsFileInvalid, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
+        (has_file || (l.profile.is_some() && l.engine.as_str() == eng_id)).then_some(l)
+    } else { None };
     let (preset_id, mut opts, profile_used) = match (model_id.as_deref(), wanted) {
         // A saved launch profile (the model's own folder keeps it): engine, preset and options come from it.
         (Some(id), Some(name)) => {
@@ -553,8 +601,8 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
         (None, Some(name)) => return Err(fail(ui(Code::ProfileNotInLibrary, &[("profile", json!(name))], &[]))),
         // The model's own launch file (issue #219) drives a start with no profile chosen. It is read as it is on disk,
         // and a file that cannot be used refuses the start instead of starting with different options.
-        (Some(id), None) if launch_file_of(&lib, id)? => {
-            let l = resolve_launch(&lib, id, None, false).map_err(|e| fail(ui(Code::ParamsFileInvalid, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
+        (Some(id), None) if implicit.is_some() => {
+            let l = implicit.unwrap();
             if l.engine.as_str() != eng_id {
                 let detail = format!("this model's launch file starts {}; this start uses {eng_label}. Change the engine in Prepare or edit the file.", l.engine.label());
                 return Err(fail(ui(Code::ParamsFileInvalid, &[("detail", json!(detail))], &[GO_PARAMS])));
@@ -587,6 +635,19 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     if opts.tuning.drafting == Some(plinth_engines::Drafting::Off) {
         opts.mtp = false;
     }
+    if let Some(id) = model_id.as_deref() {
+        last_good::apply_once(app, &lib, id, adapter_dyn.id(), preset_id, profile_used.as_deref(), &mut opts).map_err(fail)?;
+    }
+    // A stale restore must fail before stopping the running model. Validate the
+    // actual resolved options once, then use that same set for the new start.
+    if switching {
+        stop_instance(app, handle).await;
+        show_starting();
+    }
+    let host = match host {
+        Some(h) => h,
+        None => ensure_host(app, handle, &root).await.map_err(fail)?,
+    };
     let facts = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.unwrap_or_default();
     // A **measurement**, not an estimate: the free video memory of the whole PC before the start and after it, so the difference is
     // what this start (on any number of cards) took. Which cards it will use, and every figure the plan shows, comes from the
@@ -613,6 +674,9 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
         .await
         .map_err(|e| errors::from_engines(&e))
         .map_err(|u| fail_with(u, offer.clone()))?;
+    if let Some(id) = model_id.as_deref() {
+        last_good::record(app, &lib, id, &rep, &opts);
+    }
     let cmd = rep.spec.command_line();
     app.log(handle, "info", "engines", format!("Command line: {cmd}"));
     for s in &rep.explanation_steps {
@@ -758,6 +822,7 @@ pub async fn switch_instance(
     preset: Value,
     profile: Option<String>,
     revision: Option<&str>,
+    library_id: Option<&str>,
 ) -> Result<(), UiErr> {
     let busy = |name: &str| UiErr::of(errors::coded(Code::AlreadyLoading, &[("model", json!(name))]));
     let _gate = match app.switch_gate.try_lock() {
@@ -774,12 +839,12 @@ pub async fn switch_instance(
     match switch_action(state) {
         Err(_) => return Err(busy(&name)),
         Ok(SwitchAction::StopThenStart) => {
-            app.log(handle, "info", "engines", format!("Switching models: stopping {name}, then loading {repo} ({file})"));
-            stop_instance(app, handle).await;
+            app.log(handle, "info", "engines", format!("Checking {repo} ({file}) before switching from {name}"));
+            return start_resolved(app, handle, repo, file, engine, preset, profile, None, revision, library_id, true).await;
         }
         Ok(SwitchAction::Start) => {}
     }
-    start_instance_approved(app, handle, repo, file, engine, preset, profile, None, revision).await
+    start_instance_approved(app, handle, repo, file, engine, preset, profile, None, revision, library_id).await
 }
 
 /// Quit: stop the engine and close the gateway before the process goes.
@@ -972,10 +1037,17 @@ fn switch_after_smoke(lib: &EngLibrary, id: EngineId, build: InstalledBuild, smo
     }
 }
 
+pub(super) fn pick_sample(handle: &AppHandle) -> Option<PathBuf> {
+    use tauri_plugin_dialog::DialogExt;
+    handle.dialog().file().set_title(crate::i18n::tr("dialog.pick_smoke_model", &[]))
+        .add_filter(crate::i18n::tr("dialog.gguf_filter", &[]), &["gguf"])
+        .blocking_pick_file()?.into_path().ok()
+}
+
 /// "Use this build": bring a build found in one of the engine folders into the library (a hard link, or an in-place
 /// reference when it is on another disk), run the same start-up test an update runs, and make it the active build only
 /// when the test passed. The folder the build came from is never moved or changed.
-pub async fn use_found(app: &Arc<App>, handle: AppHandle, engine: String, root: String) -> Result<Value, String> {
+pub async fn use_found(app: &Arc<App>, handle: AppHandle, engine: String, root: String, sample: Option<PathBuf>, health_only: bool) -> Result<Value, String> {
     let id: EngineId = engine.parse().map_err(|_| errors::err(Code::InvalidRequest, &[("detail", json!(format!("unknown engine {engine:?}")))]) )?;
     {
         let inst = app.instance.lock().unwrap();
@@ -985,13 +1057,13 @@ pub async fn use_found(app: &Arc<App>, handle: AppHandle, engine: String, root: 
     }
     let library = app.library_root().await;
     let app2 = app.clone();
-    tokio::task::spawn_blocking(move || use_found_blocking(&app2, &handle, id, &library, &root))
+    tokio::task::spawn_blocking(move || use_found_blocking(&app2, &handle, id, &library, &root, sample, health_only))
         .await
         .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
         .map_err(|e| e.plain())
 }
 
-fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library: &Path, root: &str) -> Result<Value, UiErr> {
+fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library: &Path, root: &str, sample: Option<PathBuf>, health_only: bool) -> Result<Value, UiErr> {
     let lib = EngLibrary::new(library);
     let a: Arc<dyn EngineAdapter> = match id {
         EngineId::LlamaCpp => Arc::new(scan_adapter(app, library, true)),
@@ -1037,7 +1109,7 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
     tell("test", None);
     let log_dir = library.join("logs").join("found").join(plinth_engines::active::dir_name(&build));
     let smoke = if id == EngineId::LlamaCpp {
-        let model = plinth_engines::update::smoke::find_tiny_model(&lib, 1_500_000_000);
+        let model = if health_only { None } else { sample.or_else(|| plinth_engines::update::smoke::find_tiny_model(&lib, 1_500_000_000)) };
         let on_step = |s: &SmokeStep| tell("test", Some(s));
         plinth_engines::update::smoke::run(&plinth_engines::update::smoke::SmokeOptions {
             exe: &build.server_exe,
@@ -1052,6 +1124,9 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
         let on_step = |s: &SmokeStep| tell("test", Some(s));
         plinth_engines::update::other::start_up_test_with(&build, &log_dir, &on_step)
     };
+    if smoke.passed {
+        let _ = plinth_engines::caps::record_build(&lib, &build);
+    }
     let out = switch_after_smoke(&lib, id, build, &smoke, previous, staging.is_some());
     app.log(
         handle,
@@ -1096,6 +1171,14 @@ mod tests {
         assert_eq!(o.tuning.projector_on_cpu, Some(true));
         let (_, o) = preset_from(&json!({"projector_on_cpu": "off"}));
         assert_eq!(o.tuning.projector_on_cpu, Some(false));
+        // the Strata GGUF route's reader options: mapped experts on/off, the reader's CPU/GPU word, and the per-picture image limit
+        // (0 is the engine's own no-limit word, so it is kept; an empty box is Plinth's default, never a zero)
+        let (_, o) = preset_from(&json!({"mmap_experts": "off", "vision_gpu": "gpu", "vision_max_tokens": 0}));
+        assert_eq!((o.tuning.mmap_experts, o.tuning.vision_gpu, o.tuning.vision_max_tokens), (Some(false), Some(true), Some(0)));
+        assert_eq!(preset_from(&json!({"mmap_experts": "on"})).1.tuning.mmap_experts, Some(true));
+        assert_eq!(preset_from(&json!({"vision_gpu": "cpu"})).1.tuning.vision_gpu, Some(false));
+        let (_, o) = preset_from(&json!({"mmap_experts": "", "vision_gpu": "", "vision_max_tokens": ""}));
+        assert_eq!((o.tuning.mmap_experts, o.tuning.vision_gpu, o.tuning.vision_max_tokens), (None, None, None));
         // empty or null is no setting, never a zero
         let (_, o) = preset_from(&json!({"threads": "", "batch": null, "kv": "", "fa": "", "projector_on_cpu": ""}));
         assert_eq!(o.tuning, Tuning::default());
@@ -1125,6 +1208,19 @@ mod tests {
         assert_eq!(switch_action("error"), Ok(SwitchAction::Start), "a failed start holds no process");
         assert_eq!(switch_action("starting"), Err("starting"), "a load in flight is busy");
         assert_eq!(switch_action("stopping"), Err("stopping"), "a stop in flight is busy");
+    }
+
+    /// Issue #378: the context saved on the tuning screen before a model was downloaded used to reach only the
+    /// Studio's Start. The Prepare page's own start passed no set at all, so its engine (the first one a person sees)
+    /// ran with Plinth's own length while the same save changed every later start. Both starts now read the same map
+    /// through this mapping, and a set saved for another selection is never borrowed.
+    #[test]
+    fn the_prepare_pages_start_reads_the_same_saved_parameter_set_as_the_studio() {
+        let ui = json!({"presets": {"acme/twin": {"model-Q4_K_M.gguf": {"ctx": 6144, "ngl": 99}}}});
+        let saved = crate::real::settings::preset_for(&ui, "acme/twin", "model-Q4_K_M.gguf");
+        assert_eq!(preset_from(&saved).1.context, Some(6144), "the Prepare page's start now carries the saved set");
+        assert_eq!(preset_from(&Value::Null).1.context, None, "the old argument: Plinth's own context, not the saved one");
+        assert_eq!(preset_from(&crate::real::settings::preset_for(&ui, "acme/other", "model-Q4_K_M.gguf")).1.context, None);
     }
 
     #[test]

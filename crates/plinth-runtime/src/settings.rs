@@ -250,7 +250,8 @@ fn listen_of(v: Option<&serde_json::Value>) -> std::net::SocketAddr {
 }
 
 /// The library folder the desktop app uses for new files: `active_library` in the shared `settings.json`. `None` when the app
-/// has not picked one (it then proposes the disk with the most free space, which the command line never creates by itself).
+/// has not picked one (it then proposes the fixed disk with the most free space on Windows, and the person's own `~/Plinth`
+/// on Unix, which the command line never creates by itself).
 pub fn configured_library() -> Option<PathBuf> {
     let v = saved_json(&data_dir().ok()?.join("settings.json"))?;
     library_of(&v)
@@ -303,6 +304,8 @@ pub struct Settings {
     /// every download on Hugging Face exactly as before; `ModelScopeFirst`/`ModelScopeOnly` are the
     /// person's explicit choice, shown in the UI as the order they will be tried.
     pub source_order: SourceOrder,
+    /// Explicit consent to compare public model mirrors within the preferred registry.
+    pub smart_source: bool,
     /// Where the source order and the lists around it came from (0.1.8 network check): the build's defaults, a
     /// suggestion the person applied, or a hand edit. Only recorded — a later suggestion never re-applies
     /// itself over either the person's own edit or a previous suggestion.
@@ -358,6 +361,7 @@ impl Default for Settings {
             hf_token: None,
             modelscope_endpoints: vec![],
             source_order: SourceOrder::default(),
+            smart_source: false,
             network_source: crate::netdiag::NetworkSource::Default,
             modelscope_token: None,
             gateway_port: DEFAULT_GATEWAY_PORT,
@@ -857,6 +861,16 @@ impl RemoteSettings {
         Ok(())
     }
 
+    /// A management key must never grant control to a holder of the chat key.
+    pub fn set_management_key(&mut self, typed: &str) -> Result<()> {
+        let key = custom_management_key(typed)?;
+        if self.access_key.as_deref() == Some(key.as_str()) {
+            return Err(Error::Settings("remote.management_key must differ from remote.access_key".into()));
+        }
+        self.management_key = Some(key);
+        Ok(())
+    }
+
     /// Replaces the management key with a new one and returns it.
     pub fn rotate_management_key(&mut self) -> Result<String> {
         let k = generate_access_key()?;
@@ -924,6 +938,15 @@ pub fn custom_access_key(typed: &str) -> Result<String> {
     Ok(key.to_string())
 }
 
+/// Keep the admin page's stronger minimum and the access key's HTTP header restrictions.
+pub fn custom_management_key(typed: &str) -> Result<String> {
+    let key = typed.trim();
+    if !(20..=128).contains(&key.len()) || !key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(Error::Settings("remote.management_key must be 20 to 128 printable ASCII characters without spaces".into()));
+    }
+    Ok(key.to_owned())
+}
+
 /// 32 random bytes from the operating system, base64url without padding (43 characters).
 pub fn generate_access_key() -> Result<String> {
     let mut b = [0u8; 32];
@@ -964,6 +987,8 @@ pub struct SettingsStore {
     secrets: Option<Arc<dyn SecretStore>>,
     /// Startup can fall back to defaults. Those defaults must never replace a profile we failed to load.
     load_failed: Arc<AtomicBool>,
+    // All clones belong to one editor. A stale editor must reopen before writing again.
+    baseline: Arc<std::sync::Mutex<Option<[u8; 32]>>>,
     /// Set when a secret could not be read: a save then leaves the stored entries alone instead of deleting what it never saw.
     unreadable: Arc<AtomicBool>,
 }
@@ -985,6 +1010,7 @@ impl SettingsStore {
             path: path.into(),
             secrets: None,
             load_failed: Arc::new(AtomicBool::new(false)),
+            baseline: Default::default(),
             unreadable: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -1109,7 +1135,24 @@ impl SettingsStore {
     /// written to the store, read back, and only then removed from the file (a value that could not be moved stays where it was,
     /// nothing is lost); the other secrets are read from the store.
     pub fn load_report(&self) -> Result<(Settings, SecretsReport)> {
-        self.read_settings().inspect_err(|_| self.load_failed.store(true, Ordering::SeqCst))
+        self.profile_lock().and_then(|_lock| self.read_settings()).inspect_err(|_| self.load_failed.store(true, Ordering::SeqCst))
+    }
+
+    // Never remove this sidecar: renaming settings.json must not change the lock identity.
+    // Readers also migrate credentials and must not observe a partially applied save.
+    fn profile_lock(&self) -> Result<std::fs::File> {
+        let path = self.path.with_extension("json.lock");
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).at(dir)?;
+        }
+        let file = std::fs::File::options().read(true).write(true).create(true).truncate(false).open(&path).at(&path)?;
+        fs4::FileExt::lock(&file).at(&path)?;
+        Ok(file)
+    }
+
+    fn fingerprint(bytes: &[u8]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes).into()
     }
 
     fn read_settings(&self) -> Result<(Settings, SecretsReport)> {
@@ -1123,6 +1166,7 @@ impl SettingsStore {
             Some(b) => serde_json::from_slice(b).map_err(|source| Error::Json { path: self.path.clone(), source })?,
             None => Settings::default(),
         };
+        self.baseline.lock().unwrap().get_or_insert_with(|| Self::fingerprint(bytes.as_deref().unwrap_or_default()));
         let Some(store) = &self.secrets else {
             s.validate()?;
             return Ok((s, report));
@@ -1172,6 +1216,19 @@ impl SettingsStore {
     pub fn save(&self, settings: &Settings) -> Result<()> {
         let mut s = settings.clone();
         s.validate()?;
+        let _lock = self.profile_lock()?;
+        // Check before withdrawing confirmation or touching credentials. This covers a CLI
+        // generator racing a desktop save, and a later compensating save after gateway failure.
+        if let Some(expected) = *self.baseline.lock().unwrap() {
+            let bytes = match std::fs::read(&self.path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(Error::io(&self.path, e)),
+            };
+            if Self::fingerprint(&bytes) != expected {
+                return Err(Error::Settings("Settings changed in another process. Reopen the profile before saving.".into()));
+            }
+        }
         // The confirmation of "remote access is on" is withdrawn first, whatever this save says about it, and given back
         // only after the file is written (and only when the settings say on). If anything between fails or the process dies,
         // the next start finds no confirmation and starts with remote access closed. When the withdrawal cannot be written
@@ -1186,22 +1243,43 @@ impl SettingsStore {
             )));
         }
         if let Some(store) = &self.secrets {
-            for (name, field) in secret_fields(&mut s) {
-                match field.as_deref() {
-                    Some(v) => {
-                        if !matches!(store.get(name), Ok(Some(cur)) if cur == v) {
-                            store.set(name, v)?;
-                        }
+            // A file write can still fail after the credential store accepted a rotation.
+            // Restore all changed credentials in reverse order while still holding the profile lock.
+            let mut undo = Vec::new();
+            let write = (|| {
+                for (name, field) in secret_fields(&mut s) {
+                    let previous = store.get(name);
+                    if matches!(&previous, Ok(old) if old == field) {
+                        continue;
                     }
-                    None => {
-                        if !self.unreadable.load(Ordering::SeqCst) {
-                            store.delete(name)?;
-                        }
+                    if field.is_none() && self.unreadable.load(Ordering::SeqCst) {
+                        continue;
                     }
+                    let old = previous?;
+                    match field.as_deref() {
+                        Some(v) => store.set(name, v)?,
+                        None => store.delete(name)?,
+                    }
+                    undo.push((name, old));
                 }
+                self.write_file(&s, &[])
+            })();
+            if let Err(error) = write {
+                let mut restored = true;
+                for (name, old) in undo.into_iter().rev() {
+                    restored &= match old {
+                        Some(v) => store.set(name, &v),
+                        None => store.delete(name),
+                    }.is_ok();
+                }
+                if !restored {
+                    return Err(Error::Settings("Could not restore saved credentials. Check credentials before enabling remote access.".into()));
+                }
+                return Err(error);
             }
+        } else {
+            self.write_file(&s, &[])?;
         }
-        self.write_file(&s, &[])?;
         if settings.remote.enabled {
             // A failure here leaves the settings saved and unconfirmed: this run keeps what the user switched on, the next
             // start does not (see `remote_confirmed`, which callers show as "survives a restart").
@@ -1223,9 +1301,20 @@ impl SettingsStore {
         let dir = self.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir).at(dir)?;
         let tmp = self.path.with_extension("json.tmp");
-        let data = serde_json::to_vec_pretty(&out).map_err(|source| Error::Json { path: self.path.clone(), source })?;
-        std::fs::write(&tmp, data).at(&tmp)?;
-        std::fs::rename(&tmp, &self.path).at(&self.path)
+        let json_error = |source| Error::Json { path: self.path.clone(), source };
+        let mut value = serde_json::to_value(&out).map_err(json_error)?;
+        if self.secrets.is_some() {
+            // A key-only rotation otherwise writes identical JSON. Use a fresh opaque
+            // revision, never a hash of the credentials, in the public file.
+            let mut revision = [0; 16];
+            getrandom::fill(&mut revision).map_err(|e| Error::Internal(format!("could not generate settings revision: {e}")))?;
+            value["_revision"] = hex::encode(revision).into();
+        }
+        let data = serde_json::to_vec_pretty(&value).map_err(json_error)?;
+        std::fs::write(&tmp, &data).at(&tmp)?;
+        std::fs::rename(&tmp, &self.path).at(&self.path)?;
+        *self.baseline.lock().unwrap() = Some(Self::fingerprint(&data));
+        Ok(())
     }
 }
 
@@ -1459,6 +1548,9 @@ mod tests {
         assert_eq!(listen_of(None).to_string(), "127.0.0.1:17870");
         assert_eq!(library_of(&serde_json::json!({})), None);
         assert_eq!(library_of(&serde_json::json!({ "active_library": "  " })), None);
+        // A folder the person already chose is kept exactly as saved, including one an older Linux build
+        // proposed (`/Plinth`): #289 changes where a new install points, never what anyone already set.
+        assert_eq!(library_of(&serde_json::json!({ "active_library": "/Plinth" })), Some(PathBuf::from("/Plinth")));
         // a LAN bind saved for remote access is not taken over; a loopback one is
         let lan = serde_json::json!({ "gateway_port": 18000, "remote": { "enabled": true, "listen": "0.0.0.0" } });
         assert_eq!(listen_of(Some(&lan)).to_string(), "127.0.0.1:18000");
@@ -1575,6 +1667,40 @@ mod tests {
         assert_eq!(std::fs::read(a.join("model.bin")).unwrap(), b"bytes", "switching the path moved nothing");
         assert_eq!(std::fs::read_dir(&b).unwrap().count(), 0, "and wrote nothing into the new root");
         assert_eq!(back.known_library_root(&a.join(".")), Some(&a), "the old root is found however it is spelled");
+    }
+
+    /// Issue #289: a saved root that cannot be opened is kept exactly as it is. Opening it fails and
+    /// the screen names the folder; nothing is migrated, cleared or moved. The person chooses a
+    /// writable folder instead, and the old one stays in the known roots (so its files stay findable).
+    #[test]
+    fn a_library_that_cannot_be_opened_is_kept_until_the_person_activates_another() {
+        let dir = tempfile::tempdir().unwrap();
+        // A root no account can open: it sits under a regular file. The report's `/Plinth` is the
+        // Unix instance of the same state (a normal user cannot write the filesystem root).
+        let blocker = dir.path().join("a file");
+        std::fs::write(&blocker, b"not a folder").unwrap();
+        let old = blocker.join("Plinth");
+        assert!(crate::Library::open(&old).is_err(), "opening the saved root is refused");
+        let f = dir.path().join("settings.json");
+        let store = SettingsStore::at(f.clone());
+        let mut s = Settings::default();
+        s.active_library = Some(old.clone());
+        s.add_library_root(&old);
+        store.save(&s).unwrap();
+        let saved = std::fs::read(&f).unwrap();
+        let mut s = store.load().unwrap();
+        assert_eq!(s.active_library, Some(old.clone()), "the saved value is not migrated or cleared");
+        assert_eq!(s.library_roots, vec![old.clone()], "the refused root is still known");
+        // Choosing a writable folder is a settings change: it takes effect now, and the old root is
+        // kept in the list rather than deleted or overwritten.
+        let new = dir.path().join("new library");
+        crate::Library::open(&new).unwrap();
+        assert_eq!(s.activate_library(&new), Some(old.clone()), "the refused root is the previous one");
+        store.save(&s).unwrap();
+        let after = store.load().unwrap();
+        assert_eq!(after.active_library, Some(new.clone()));
+        assert_eq!(after.library_roots, vec![old.clone(), new], "the old root stays listed");
+        assert_ne!(std::fs::read(&f).unwrap(), saved, "the new choice is written to the file");
     }
 
     /// A library moved to another root (issue #125) still lists the old root, and the settings file keeps both: the move
@@ -1749,6 +1875,36 @@ mod tests {
         assert_eq!(mem.get(REMOTE_ACCESS_KEY).unwrap().as_deref(), Some("custom-lan-key-0123456789"));
         let after_migration = store.load().unwrap();
         assert_eq!(after_migration.remote.access_key.as_deref(), Some("custom-lan-key-0123456789"));
+    }
+
+    #[test]
+    fn custom_management_key_is_distinct_redacted_and_restored_after_failed_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, mem, path) = with_memory_store(&dir);
+        let mut s = Settings::default();
+        let access = s.remote.rotate_access_key().unwrap();
+        let old = s.remote.rotate_management_key().unwrap();
+        store.save(&s).unwrap();
+        for bad in ["", " ", "short", &"a".repeat(19), &"b".repeat(129), "1234567890 1234567890", "1234567890中1234567890", "1234567890\n1234567890", &access] {
+            let e = s.remote.set_management_key(bad).unwrap_err();
+            assert!(bad.trim().is_empty() || !e.to_string().contains(bad));
+            assert!(s.remote.management_key.as_ref() == Some(&old));
+        }
+        let new = "test-new-admin-12345";
+        s.remote.set_management_key(&format!("  {new}  ")).unwrap();
+        assert!(!format!("{:?}", s.remote).contains(new));
+        assert!(s.remote.set_access_key(new).is_err());
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(store.save(&s).is_err());
+        assert!(mem.get(REMOTE_MANAGEMENT_KEY).unwrap() == Some(old));
+        std::fs::remove_dir(tmp).unwrap();
+        store.save(&s).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(new));
+        let restarted = SettingsStore::at(path).with_secrets(mem).load().unwrap();
+        assert!(restarted.remote.management_key.as_deref() == Some(new));
+        assert!(restarted.remote.access_key == Some(access));
+        assert!(custom_management_key(&"x".repeat(128)).is_ok());
     }
 
     #[test]
@@ -2081,3 +2237,6 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+mod concurrent_save;

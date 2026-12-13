@@ -24,6 +24,11 @@
 //! * **`basalt_down_experts`** (`as_is`, `q5_1` or `q8_0`): how Basalt's requantize step treats this file's Q5_K down experts when it
 //!   converts it for Basalt. `as_is` leaves them as they are (the engine's device-planned MoE tail stays off for those layers); the
 //!   other two switch it on and add error. Absent: [`crate::basalt::requant::DEFAULT_DOWN_CHOICE`], which the evidence measured.
+//! * **`basalt_mtp`** (`auto`, `off` or `on`): what the Basalt conversion does about the MTP drafter when the GGUF carries a next-token
+//!   layer. `auto` (absent) is Plinth's choice: the drafter on the build the step was proven for, and a clear note (with the way to
+//!   ask) on the builds that share its converter interface but were not measured here. `off` never makes one; `on` asks for it on those
+//!   builds too (with a note saying which build was measured), and a build Plinth has not checked is refused rather than converted
+//!   without the drafter that was asked for.
 //!
 //! The file is checked whenever it is read and before it is written: a newer `schema` than this version knows,
 //! bad profile names, out-of-range numbers and ids that leave the library are refused with a plain message. An
@@ -163,6 +168,11 @@ pub struct ModelMeta {
     /// is the default choice; it decides how good and how big the pack is, never whether the model runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basalt_down_experts: Option<crate::basalt::requant::DownChoice>,
+    /// What the Basalt conversion does about the MTP drafter (`auto`, `off`, `on`). `None` is Plinth's `auto`: the drafter on the build
+    /// the step was proven for, none on the others unless the person asks (with the note saying so). It decides only whether a pack
+    /// made from a GGUF gets a drafter, never whether the model runs; a native `.basalt` pack is run as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basalt_mtp: Option<crate::basalt::MtpChoice>,
 }
 
 fn has_control(s: &str) -> bool {
@@ -443,6 +453,23 @@ pub fn resolve_model_file(lib: &Library, id: &str) -> Result<PathBuf, String> {
     resolve_model(lib, id).map_err(|e| e.message)
 }
 
+/// The vision choice a model's own settings save, as the launch options carry it (`None` = automatic). The
+/// file a saved choice names is resolved like [`resolve_model_file`]; a file that is gone is still passed on
+/// as the choice it was, so the plan warns and the model runs text-only instead of silently switching files.
+/// This is the one translation every launch path reads: the CLI's `run`, the app's start and an instance start.
+pub fn vision_choice(lib: &Library, id: &str) -> Result<Option<MmprojChoice>, ManageError> {
+    Ok(vision_choice_from(lib, &ModelStore::new(lib).get(id)?.mmproj))
+}
+
+/// [`vision_choice`] for settings already read.
+fn vision_choice_from(lib: &Library, setting: &MmprojSetting) -> Option<MmprojChoice> {
+    match setting {
+        MmprojSetting::Auto => None,
+        MmprojSetting::Off => Some(MmprojChoice::Off),
+        MmprojSetting::File { file } => Some(MmprojChoice::File(resolve_model_file(lib, file).unwrap_or_else(|_| lib.root().join("models").join(file)))),
+    }
+}
+
 /// What a load will run: engine, preset and options, from a profile or the defaults.
 #[derive(Debug, Clone)]
 pub struct ResolvedLaunch {
@@ -527,12 +554,8 @@ pub fn resolve_launch_with_params(lib: &Library, id: &str, profile: Option<&str>
     if embedding {
         o.embedding = true;
     }
-    o.mmproj = match &meta.mmproj {
-        MmprojSetting::Auto => None,
-        MmprojSetting::Off => Some(MmprojChoice::Off),
-        // a file that is gone is passed on as it is: the plan then warns and the model runs without vision
-        MmprojSetting::File { file } => Some(MmprojChoice::File(resolve_model_file(lib, file).unwrap_or_else(|_| lib.root().join("models").join(file)))),
-    };
+    // the model's vision choice, resolved exactly as the CLI's `run` and an instance start resolve it
+    o.mmproj = vision_choice_from(lib, &meta.mmproj);
     // The profile a launch used, for the screens: the saved profile's name, or the per-model file's own marker,
     // so a launch from the file is never shown as "no profile" and never has its engine re-chosen.
     let used = if used_file { Some(PARAMS_FILE_PROFILE.to_string()) } else { chosen.as_ref().map(|p| p.name.clone()) };
@@ -927,6 +950,28 @@ mod tests {
         // and the default file (no entry) has no choice, so the step's default is used
         std::fs::write(&file, br#"{"schema":1,"models":{}}"#).unwrap();
         assert_eq!(s.get(M).unwrap().basalt_down_experts, None);
+    }
+
+    #[test]
+    fn the_basalt_mtp_choice_is_read_and_kept_when_another_setting_is_saved() {
+        let (d, lib) = lib_with(&[M]);
+        let s = ModelStore::new(&lib);
+        let file = d.path().join("models/o/r/main").join(FILE_NAME);
+        let name = M.rsplit('/').next().unwrap();
+        std::fs::write(&file, format!(r#"{{"schema":1,"models":{{"{name}":{{"basalt_mtp":"on"}}}}}}"#)).unwrap();
+        assert_eq!(s.get(M).unwrap().basalt_mtp, Some(crate::basalt::MtpChoice::On));
+        // a known field: saving another setting rewrites the entry and keeps this one
+        s.set_auto_load(M, AutoLoadPolicy::Allow).unwrap();
+        let raw: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw["models"][name]["basalt_mtp"], "on");
+        // `off` is a choice too, and a file that says nothing keeps Plinth's `auto`
+        std::fs::write(&file, format!(r#"{{"schema":1,"models":{{"{name}":{{"basalt_mtp":"off"}}}}}}"#)).unwrap();
+        assert_eq!(s.get(M).unwrap().basalt_mtp, Some(crate::basalt::MtpChoice::Off));
+        std::fs::write(&file, br#"{"schema":1,"models":{}}"#).unwrap();
+        assert_eq!(s.get(M).unwrap().basalt_mtp, None);
+        // a word nobody defined is refused with the entry's own error, never read as `auto`
+        std::fs::write(&file, format!(r#"{{"schema":1,"models":{{"{name}":{{"basalt_mtp":"maybe"}}}}}}"#)).unwrap();
+        assert!(s.get(M).is_err());
     }
 
     #[test]

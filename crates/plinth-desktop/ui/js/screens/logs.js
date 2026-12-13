@@ -26,7 +26,7 @@ export function logsPanelHtml() {
     </section>
     <section class="card" aria-labelledby="h-gw">
       <header><h2 class="t-card" id="h-gw">${t('logs.unified_api')}</h2><span class="badge ${g?.listening ? 'sage' : 'mist'}">${g?.listening ? t('logs.on') : t('logs.off')}</span></header>
-      <dl class="kv"><dt>${t('logs.address')}</dt><dd class="mono">${esc(g?.base_url || '')}</dd><dt>${t('common.requests_handled')}</dt><dd>${g?.requests ?? 0}</dd><dt>${t('logs.current_model')}</dt><dd>${esc(g?.active_model || t('common.none'))}</dd></dl>
+      <dl class="kv"><dt>${t('logs.address')}</dt><dd class="mono">${esc(g?.base_url || t('app.service_not_connected'))}</dd><dt>${t('common.requests_handled')}</dt><dd>${g?.requests ?? 0}</dd><dt>${t('logs.current_model')}</dt><dd>${esc(g?.active_model || t('common.none'))}</dd></dl>
       ${g?.error ? `<div class="notice">${ico('warning')}<span>${gatewayErrorHtml(g.error)}</span></div>` : ''}
     </section>
   </div>

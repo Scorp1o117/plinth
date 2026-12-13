@@ -129,6 +129,11 @@ impl Library {
     /// Open (and create the directory skeleton of) a library root.
     pub fn open(root: impl Into<PathBuf>) -> Result<Library> {
         let root = root.into();
+        // An unset folder is not "here": an empty path once meant the current working directory, so the
+        // store landed in whatever folder Plinth was started from. Nothing is made for it (#289).
+        if root.as_os_str().is_empty() {
+            return Err(Error::Settings("the model library folder is not set; choose one in Settings > Storage".into()));
+        }
         fs::create_dir_all(&root).at(&root)?;
         let lib = Library { activity: activity_for(&root), root };
         // Creates store/sha256 and store/tmp.
@@ -231,12 +236,75 @@ impl Library {
         Ok(self.models_dir().join(owner).join(repo).join(revision))
     }
 
-    /// The fixed disk with the most free space gets `X:\Plinth` (onboarding default).
+    /// The folder new files go to when the person has not chosen one (the onboarding default).
+    ///
+    /// Windows: the fixed disk with the most free space, named the way that system names it
+    /// (`D:\Plinth`). Unix: the person's own `~/Plinth`. The volume list is still read there for free
+    /// space, but the root volume is mounted at `/`, and the old rule glued `Plinth` onto every mount:
+    /// `"/" + "Plinth"` was `/Plinth`, the filesystem root, which belongs to root and not to the
+    /// person. Every import into that default failed with "no permission" (#289).
     pub fn default_root(profile: &HardwareProfile) -> Option<PathBuf> {
-        let best = profile.volumes.iter().filter(|v| v.fixed).max_by_key(|v| v.free_bytes)?;
-        Some(PathBuf::from(format!("{}Plinth", best.mount)))
+        #[cfg(windows)]
+        {
+            // A probe that listed no disk at all keeps the letter the old builds named.
+            let mount = profile
+                .volumes
+                .iter()
+                .filter(|v| v.fixed)
+                .max_by_key(|v| v.free_bytes)
+                .map(|v| v.mount.clone())
+                .unwrap_or_else(|| "D:\\".into());
+            Self::library_dir_on(&mount)
+        }
+        #[cfg(unix)]
+        {
+            // Only the root volume is listed on Unix so far (`hardware::native_volumes`), and a
+            // future external mount may be read-only: the folder Plinth can write is the person's
+            // own, and Settings > Storage is where another folder is chosen.
+            let _ = profile;
+            Self::library_dir_on("/")
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = profile;
+            None
+        }
     }
 
+    /// The library folder a mount point proposes: the person's `~/Plinth` under the filesystem root
+    /// (which has no folder of its own to write), and `Plinth` joined to any real mount point. Joining,
+    /// not gluing strings: `D:\` and `/media/someone/NTFS` both end in one folder, with or without a
+    /// trailing separator (#289).
+    pub fn library_dir_on(mount: &str) -> Option<PathBuf> {
+        library_dir_on_with(mount, home_dir())
+    }
+}
+
+/// The person's own folder: `HOME`, else the XDG data folder (the next folder the environment
+/// names as the person's, and only when it is an absolute path). `None` when neither is named:
+/// there is then no folder to propose, and Settings > Storage asks for one instead of Plinth
+/// inventing one (#289).
+fn home_dir() -> Option<PathBuf> {
+    home_from(std::env::var_os("HOME"), std::env::var_os("XDG_DATA_HOME"))
+}
+
+fn home_from(home: Option<std::ffi::OsString>, xdg_data: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    home.filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| xdg_data.filter(|d| !d.is_empty()).map(PathBuf::from).filter(|d| d.is_absolute()))
+}
+
+fn library_dir_on_with(mount: &str, home: Option<PathBuf>) -> Option<PathBuf> {
+    let mount = Path::new(mount);
+    if mount.as_os_str().is_empty() {
+        return None;
+    }
+    if mount == Path::new("/") || mount == Path::new("\\") {
+        // The root of a filesystem belongs to root. The person's own folder is the one Plinth
+        // can write; `None` when the environment names no home folder, so nothing is invented.
+        return home.map(|h| h.join("Plinth"));
+    }
+    Some(mount.join("Plinth"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,6 +531,29 @@ pub fn resolved_display(p: &Path) -> PathBuf {
     strip_verbatim(fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
 }
 
+/// The free space of the volume a folder is on, read where the folder actually is: the folder
+/// itself, or the nearest parent that exists (a library folder is made when it is first written, so
+/// it may not be there yet). Nothing is created and no mount table is walked; a link is followed to
+/// the folder it names. `None` when the answer cannot be read: the caller shows "unknown" instead
+/// of the free space of another disk or a zero (the rule #268 reads a planned path with).
+pub fn free_bytes_at(path: &Path) -> Option<u64> {
+    let mut probe = path.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&probe) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => probe = probe.parent()?.to_path_buf(),
+            // A folder that cannot be read is not evidence that its parent volume owns the path.
+            Err(_) => return None,
+        }
+    }
+    let real = fs::canonicalize(&probe).ok()?;
+    if !real.is_dir() {
+        // A file cannot hold a library: the path is not a folder and its volume is not the answer.
+        return None;
+    }
+    fs4::available_space(real).ok()
+}
+
 /// `canonicalize` returns `\\?\D:\...` on Windows; drop the prefix for display and for stored paths.
 fn strip_verbatim(p: PathBuf) -> PathBuf {
     let s = p.to_string_lossy();
@@ -521,7 +612,7 @@ fn is_quant_token(u: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use plinth_core::manifest::Variant;
-    use plinth_core::msg::Code;
+    use plinth_core::msg::{Code, HasCode};
     use crate::progress::TaskState;
     use super::*;
     use crate::progress::CollectSink;
@@ -788,4 +879,180 @@ mod tests {
         assert!(caps.is_empty(), "a model folder is not cut: {caps:?}");
         assert_eq!(files.len(), 14, "{files:?}");
     }
+
+    /// Issue #289 pins the rule with both platforms' spellings, so this test runs on Windows too (the
+    /// Ubuntu run is the integration test further down). A mount point is a folder, and the library name
+    /// is joined to it; the filesystem root is the one mount that cannot hold a library of its own.
+    #[test]
+    fn a_mount_point_proposes_a_library_folder_and_the_root_proposes_the_persons_home() {
+        let home = Some(PathBuf::from("/home/someone"));
+        let root = library_dir_on_with("/", home.clone()).expect("a home folder is named");
+        assert_eq!(root, PathBuf::from("/home/someone").join("Plinth"));
+        assert_eq!(library_dir_on_with("/", None), None, "no home folder: nothing is invented");
+        let nested = library_dir_on_with("/media/someone/NTFS/", home.clone()).expect("a mount point");
+        assert_eq!(nested.file_name(), Some(std::ffi::OsStr::new("Plinth")), "the name is one folder, not a glued string");
+        assert_eq!(nested.parent(), Some(Path::new("/media/someone/NTFS")));
+        assert_eq!(library_dir_on_with("", home), None, "an empty mount is not the current folder");
+        #[cfg(windows)]
+        {
+            // The same rule for the spelling a Windows probe reports; the home folder does not take part.
+            assert_eq!(library_dir_on_with("D:\\", None), Some(PathBuf::from(r"D:\Plinth")));
+            assert_eq!(library_dir_on_with("D:\\", Some(PathBuf::from("/home/someone"))), Some(PathBuf::from(r"D:\Plinth")));
+        }
+    }
+
+    #[test]
+    fn the_persons_folder_is_home_first_and_the_xdg_data_folder_second() {
+        use std::ffi::OsString;
+        #[cfg(unix)]
+        let (home, data) = ("/home/someone", "/data");
+        #[cfg(windows)]
+        let (home, data) = (r"C:\home\someone", r"C:\data");
+        assert_eq!(home_from(Some(OsString::from(home)), Some(OsString::from(data))), Some(PathBuf::from(home)));
+        assert_eq!(home_from(Some(OsString::from("")), Some(OsString::from(data))), Some(PathBuf::from(data)));
+        assert_eq!(home_from(None, Some(OsString::from("relative/data"))), None, "the XDG spec names an absolute folder");
+        assert_eq!(home_from(None, Some(OsString::from(""))), None);
+        assert_eq!(home_from(None, None), None);
+    }
+
+    /// Issue #289: an unset folder is not "here". An empty path used to mean the current working
+    /// directory, so the store could land in whatever folder Plinth was started from.
+    #[test]
+    fn an_unset_library_folder_is_refused_and_not_created_here() {
+        let e = Library::open("").unwrap_err();
+        let c = e.coded();
+        assert_eq!(c.to_json()["code"], "settings_invalid");
+        assert!(!e.to_string().is_empty());
+    }
+
+    /// Issue #289: the only volume Unix reports is mounted at `/`, and the old rule glued `Plinth` onto
+    /// it: `/Plinth`, the filesystem root, which a person cannot write. Every import there failed with
+    /// "no permission" and the person was told to pick a folder of their own. The default is that folder.
+    #[cfg(unix)]
+    #[test]
+    fn the_unix_default_library_is_the_persons_own_folder_not_the_filesystem_root() {
+        use crate::hardware::{HardwareSummary, MediaType, VolumeInfo};
+        let home = std::env::var_os("HOME").map(PathBuf::from).expect("HOME names the person's folder");
+        let profile = HardwareProfile {
+            cpu: None,
+            memory: None,
+            gpus: vec![],
+            cuda_driver_version: None,
+            volumes: vec![VolumeInfo {
+                mount: "/".into(),
+                label: None,
+                filesystem: None,
+                total_bytes: 1 << 40,
+                free_bytes: 1 << 39,
+                media_type: MediaType::Unknown,
+                disk_model: None,
+                fixed: true,
+            }],
+            os: None,
+            summary: HardwareSummary::default(),
+            notes: vec![],
+            probe_ms: 0,
+        };
+        let root = Library::default_root(&profile).expect("a person with a home has a default");
+        assert_eq!(root, home.join("Plinth"), "the default is under the person's home");
+        assert_ne!(root, PathBuf::from("/Plinth"), "never the filesystem root (#289)");
+    }
+
+    /// Issue #289: the folder the default names is one Plinth can write, not a folder named only on
+    /// paper. The home folder is a temporary one here, so no real home is created.
+    #[cfg(unix)]
+    #[test]
+    fn the_default_library_folder_is_writable() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let root = library_dir_on_with("/", Some(home.clone())).expect("a home folder");
+        assert_eq!(root, home.join("Plinth"));
+        let lib = Library::open(&root).unwrap();
+        let probe = lib.store_dir().join(".write-test");
+        fs::write(&probe, b"").unwrap();
+        assert!(probe.exists(), "the repaired default takes a file");
+        fs::remove_file(&probe).unwrap();
+    }
+
+    /// Issue #289 reports model files on an NTFS disk. A source folder Plinth cannot write (a read-only
+    /// mount, or read-only files) must still import: Plinth only reads it, and never rewrites it.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_source_folder_imports_without_being_written_to() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("models").join("Model-Q4_K_M");
+        let f = src.join("model-Q4_K_M.gguf");
+        write(&f, &vec![3u8; 64 * 1024]);
+        let before = fs::metadata(&f).unwrap().modified().unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o555)).unwrap();
+        let lib = Library::open(d.path().join("lib")).unwrap();
+        let rep = lib.import_folder(&src, &CollectSink::default()).unwrap();
+        assert_eq!(rep.files.len(), 1, "the read-only folder was scanned: {rep:?}");
+        assert_eq!(fs::read(&f).unwrap(), vec![3u8; 64 * 1024], "the source still reads the same");
+        assert_eq!(fs::metadata(&f).unwrap().modified().unwrap(), before, "the source kept its timestamp");
+        assert!(rep.files[0].materialized.as_ref().is_some_and(|p| p.exists()), "the model is in the library: {rep:?}");
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    /// Issue #289: the free space is read where the folder is, not from the first character of the
+    /// path. A folder that is not made yet is measured at the nearest parent that is; a path under a
+    /// file, or an empty path, is unknown - never another volume and never a made-up zero.
+    #[test]
+    fn the_free_space_of_a_folder_is_read_where_the_folder_is() {
+        /// The parent's own reading, checked on both sides of the measurement: no exact number is
+        /// written into the test (free space moves while other work runs).
+        fn measured_at(folder: &Path, path: &Path) -> u64 {
+            let before = fs4::available_space(folder).expect("the test folder is on a readable volume");
+            let got = free_bytes_at(path).expect("the nearest existing parent answers");
+            let after = fs4::available_space(folder).expect("the test folder is still readable");
+            assert!(
+                got >= before.min(after) && got <= before.max(after),
+                "the parent volume is measured: got {got}, parent {before}..{after}"
+            );
+            got
+        }
+        let d = tempfile::tempdir().unwrap();
+        let spaced = d.path().join("a folder with spaces");
+        fs::create_dir_all(&spaced).unwrap();
+        let nested = spaced.join("Plinth").join("store");
+        measured_at(&spaced, &nested);
+        let file = d.path().join("a file");
+        fs::write(&file, b"").unwrap();
+        assert_eq!(free_bytes_at(&file.join("Plinth")), None, "a file cannot hold a library: unknown");
+        assert_eq!(free_bytes_at(Path::new("")), None, "an empty path is not the current folder");
+        // A link is followed to the folder it names, whatever spelling the person kept in settings.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&spaced, d.path().join("a link")).unwrap();
+            measured_at(&spaced, &d.path().join("a link").join("Plinth"));
+        }
+    }
+
+    /// Issue #289: two real volumes answer with their own free space. Before the fix every absolute
+    /// path was answered with the root volume (`/`), which on Linux is not the volume of `/dev/shm`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_real_volume_is_not_answered_with_the_root_volume() {
+        let shm = Path::new("/dev/shm");
+        if !shm.is_dir() || fs4::available_space(shm).is_err() {
+            return; // no separate tmpfs here: the nearest-parent test above still pins the rule
+        }
+        let shm_free = free_bytes_at(&shm.join("a-library-not-made-yet")).expect("/dev/shm is readable");
+        let root_free = free_bytes_at(Path::new("/")).expect("/ is readable");
+        assert_ne!(shm_free, root_free, "the root volume free space is not the answer for /dev/shm");
+        // A link across the two volumes follows to the volume it names, not to the link's folder.
+        if let Ok(target) = tempfile::tempdir_in(shm) {
+            let d = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(target.path(), d.path().join("a link to shm")).unwrap();
+            let link_folder = free_bytes_at(d.path()).expect("the link's folder is readable");
+            let linked = free_bytes_at(&d.path().join("a link to shm").join("Plinth")).expect("followed");
+            assert_ne!(linked, link_folder, "the link is followed to /dev/shm, not measured at its own folder");
+            assert_ne!(linked, root_free, "the link is followed to /dev/shm");
+        }
+    }
+
 }

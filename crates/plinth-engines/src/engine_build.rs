@@ -124,6 +124,167 @@ pub fn install_record(dir: &Path) -> Option<InstallRecord> {
     Some(InstallRecord { created_at: j.created_at, manifest: j.manifest })
 }
 
+/// The folder an installed build was imported from, when its record says it was imported from one. A build Plinth
+/// downloaded has none (`mode: downloaded`), and a record that cannot be read answers nothing.
+pub fn imported_from(dir: &Path) -> Option<PathBuf> {
+    let j: EngineJson = serde_json::from_slice(&std::fs::read(dir.join(ENGINE_JSON)).ok()?).ok()?;
+    if j.mode == InstallMode::Downloaded {
+        return None;
+    }
+    j.imported_from
+}
+
+/// The identity of the directory `path` names (volume and file number), read from the directory itself. `None` when it
+/// cannot be opened, cannot be read, or is not a directory: then nothing is claimed about it.
+fn dir_identity(path: &Path) -> Option<plinth_runtime::filelock::FileIdentity> {
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(windows)]
+    {
+        // a directory can only be opened with this flag; without it the open fails and the answer is "not known"
+        use std::os::windows::fs::OpenOptionsExt;
+        open.custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
+    }
+    let file = open.open(path).ok()?;
+    if !file.metadata().ok()?.is_dir() {
+        return None;
+    }
+    plinth_runtime::filelock::file_identity(&file)
+}
+
+/// Whether two paths name one directory on disk: the same volume and file number, read from the directories
+/// themselves. A spelling that differs (a `..` step, a short 8.3 path, a junction and its target, another case where
+/// the file system does not tell cases apart) is the same directory; two directories that differ only in case on a file
+/// system that does tell cases apart are two directories. When either identity cannot be read, nothing is claimed.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (dir_identity(a), dir_identity(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Whether two paths are the same file on disk (volume and file number), not two files of the same name and content.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (plinth_runtime::filelock::identity_of(a), plinth_runtime::filelock::identity_of(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Whether this entry is a link of any kind (a symbolic link, or a Windows reparse point such as a junction): the walk
+/// does not follow one, and a folder that holds one is not evidence.
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true; // FILE_ATTRIBUTE_REPARSE_POINT
+        }
+    }
+    false
+}
+
+/// The regular files below `dir`, by their path relative to it (`/`). `None` when anything is in the way of a complete
+/// list: a folder that cannot be read, an entry whose kind cannot be read, an entry that is neither a file nor a
+/// folder, or a link of any kind below the folder (following one could walk out of the folder or never end). Without a
+/// complete list nothing is compared. The folder itself may be reached through a link - its identity is what says which
+/// folder this is.
+fn files_below(dir: &Path, skip: &dyn Fn(&str) -> bool) -> Option<BTreeMap<String, PathBuf>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        // a folder that cannot be listed is not an empty folder
+        for e in std::fs::read_dir(&d).ok()? {
+            let e = e.ok()?;
+            let p = e.path();
+            // the entry's own kind, never the kind of what a link points at
+            let meta = std::fs::symlink_metadata(&p).ok()?;
+            if is_link(&meta) {
+                return None;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if !meta.is_file() {
+                return None;
+            }
+            let rel = p.strip_prefix(dir).ok()?.to_string_lossy().replace('\\', "/");
+            if skip(&rel) {
+                continue;
+            }
+            out.insert(rel, p);
+        }
+    }
+    Some(out)
+}
+
+/// Whether the build folder and the folder it was imported from still hold the same files: the same relative paths,
+/// each the same file on disk. A file added, removed or replaced in either folder ends this.
+fn files_are_the_same(build_root: &Path, source: &Path) -> bool {
+    let library_file = |rel: &str| {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        is_import_metadata_file(name) || crate::caps::record::is_record_name(rel) || rel == crate::build_manifest::MANIFEST_FILE
+    };
+    let (Some(built), Some(from)) = (files_below(build_root, &library_file), files_below(source, &|_| false)) else {
+        return false;
+    };
+    built.len() == from.len() && built.iter().all(|(rel, p)| from.get(rel).is_some_and(|q| same_file(p, q)))
+}
+
+/// Whether the capabilities record of a build was written by the import itself: at the latest a few minutes after the
+/// build's install record. A record written later belongs to a build that was started again and probed anew; it says
+/// what the build is now, not what was imported.
+fn written_by_the_import(created_at: &str, written_at: &str) -> bool {
+    match (crate::build_manifest::parse_rfc3339_utc(created_at), crate::build_manifest::parse_rfc3339_utc(written_at)) {
+        // the record is written right after the install record (a second apart at most); five minutes is the window
+        (Some(created), Some(written)) => written + 5 >= created && written <= created + 300,
+        _ => false,
+    }
+}
+
+/// Whether `source` still is the folder `build` was imported from, and still is what the build was made from.
+///
+/// The evidence is the build's own record and the files themselves, and all of it has to be there:
+///
+/// * `engine.json` says the build was imported (never downloaded) from a folder that is `source` - a folder of the same
+///   name or version elsewhere is not that folder;
+/// * the build is a hardlinked copy, so every file of the build is a file of `source` and the other way round: the same
+///   relative path and the same file on disk, which a file added, removed or replaced in either folder ends;
+/// * the executable is still the bytes the library recorded for the build when it was imported
+///   (`plinth-caps.json`, written by that import), which an edit in place ends.
+///
+/// Anything that cannot be read, and any evidence that is missing (no record of a source folder, a build used where it
+/// stands, no capabilities record, one written long after the import), answers `false`: without evidence nothing is
+/// claimed about the folder.
+pub fn source_still_is(build: &InstalledBuild, source: &Path, source_exe: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(build.root.join(ENGINE_JSON)) else { return false };
+    let Ok(j) = serde_json::from_slice::<EngineJson>(&bytes) else { return false };
+    if j.mode != InstallMode::Hardlinked {
+        return false;
+    }
+    if !j.imported_from.as_deref().is_some_and(|from| same_dir(from, source)) {
+        return false;
+    }
+    if !same_file(&build.server_exe, source_exe) {
+        return false;
+    }
+    let mut notes = Vec::new();
+    let Some(now) = crate::caps::record::Now::of(build, &mut notes) else { return false };
+    let Some(rec) = crate::caps::record::read_valid(build, &now, &mut notes) else { return false };
+    let Ok(digest) = crate::download::sha256_file(source_exe) else { return false };
+    if rec.key.exe_sha256 != digest {
+        return false;
+    }
+    if !written_by_the_import(&j.created_at, &rec.written_at) {
+        return false;
+    }
+    files_are_the_same(&build.root, source)
+}
+
 /// Builds of `engine` in the library: the active one first (`active.json`, written by an update or a rollback), then
 /// the others, newest first. Without a pointer the newest build is first.
 ///
@@ -516,6 +677,262 @@ mod tests {
         // and it reads back from disk with the same absolute paths
         let again = installed_from(&dest).unwrap();
         assert_eq!((again.mode, again.server_exe), (InstallMode::Referenced, b.server_exe));
+    }
+
+    // ---- the evidence that a folder still is the source of an installed build ----
+
+    /// A library holding one hardlinked build, and the folder it was imported from.
+    struct Imported {
+        _t: tempfile::TempDir,
+        #[allow(dead_code)]
+        lib: Library,
+        build: InstalledBuild,
+        source: PathBuf,
+        exe: PathBuf,
+    }
+
+    fn source_files() -> Vec<(&'static str, &'static [u8])> {
+        vec![("bin/basalt.exe", b"the executable of the folder"), ("serve/__init__.py", b"serve tree"), ("LICENSE", b"licence")]
+    }
+
+    /// The build as the import writes it: every file of the folder hardlinked into the build folder, the install record
+    /// naming the folder, and the capabilities record the import writes right after it.
+    fn imported(mode: InstallMode, imported_from: Option<PathBuf>, written_at: Option<String>) -> Imported {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let source = t.path().join("scan").join("basalt-v0.7.4-windows-x64");
+        for (rel, bytes) in source_files() {
+            let p = source.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+        }
+        let dest = lib.build_dir(EngineId::Basalt, "v0.7.4-cuda13");
+        let mut items = Vec::new();
+        for (rel, _) in source_files() {
+            items.push(LinkItem { from: source.join(rel), to: PathBuf::from(rel) });
+        }
+        let meta = BuildMeta {
+            build: BuildRef { engine: EngineId::Basalt, version: "v0.7.4".into(), backend: Backend::Cuda13 },
+            commit: None,
+            server_exe_rel: PathBuf::from("bin/basalt.exe"),
+            linked_components: vec![],
+            external_components: vec![],
+            library_components: vec![],
+            imported_from: imported_from.unwrap_or_else(|| source.clone()),
+        };
+        let build = match mode {
+            InstallMode::Referenced => write_referenced(&dest, &meta, &items).unwrap(),
+            _ => {
+                std::fs::create_dir_all(&dest).unwrap();
+                for it in &items {
+                    let target = dest.join(&it.to);
+                    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                    std::fs::hard_link(&it.from, &target).unwrap();
+                }
+                write_engine_json(&dest, &meta, mode, false).unwrap();
+                installed_from(&dest).unwrap()
+            }
+        };
+        // the capabilities record the import writes: the exe's digest, size and modification time as they are now
+        let mut notes = Vec::new();
+        let now = crate::caps::record::Now::of(&build, &mut notes).expect("the build's executable can be read");
+        let key = crate::caps::record::Key {
+            exe_sha256: crate::download::sha256_file(&build.server_exe).unwrap(),
+            exe_size: now.exe_size,
+            exe_mtime_ns: now.exe_mtime_ns,
+            control_digest: None,
+        };
+        let mut rec = crate::caps::record::Record::new(
+            key,
+            crate::caps::record::ControlRecord { state: "not_available".into(), python: None, error: None, files: vec![] },
+        );
+        if let Some(at) = written_at {
+            rec.written_at = at;
+        }
+        crate::caps::record::write(&dest, &rec).unwrap();
+        let exe = source.join("bin/basalt.exe");
+        Imported { _t: t, lib, build, source, exe }
+    }
+
+    fn ordinary() -> Imported {
+        imported(InstallMode::Hardlinked, None, None)
+    }
+
+    #[test]
+    fn a_hardlinked_build_still_is_the_folder_it_was_imported_from() {
+        let i = ordinary();
+        assert_eq!(imported_from(&i.build.root).as_deref(), Some(i.source.as_path()), "the record names the folder it came from");
+        assert!(source_still_is(&i.build, &i.source, &i.exe), "the folder is still what the build was made from");
+    }
+
+    #[test]
+    fn the_same_folder_spelled_differently_is_still_the_source() {
+        let i = ordinary();
+        // another spelling of the same directory: through a `..` step
+        let name = i.source.file_name().unwrap().to_string_lossy().to_string();
+        let other = i.source.join("..").join(&name);
+        assert!(source_still_is(&i.build, &other, &other.join("bin/basalt.exe")));
+        // and, where the file system does not tell cases apart, in another case (a junction or a short 8.3 path is the
+        // same folder for the same reason)
+        if cfg!(windows) {
+            let upper = i.source.parent().unwrap().join(name.to_uppercase());
+            assert!(source_still_is(&i.build, &upper, &upper.join("bin/basalt.exe")), "another case is the same folder on Windows");
+        }
+        // on a file system that does tell cases apart, another case is another folder
+        if cfg!(unix) {
+            let upper = i.source.parent().unwrap().join(name.to_uppercase());
+            assert!(!source_still_is(&i.build, &upper, &upper.join("bin/basalt.exe")), "on a case-sensitive file system another case is another folder");
+        }
+    }
+
+    #[test]
+    fn another_copy_of_the_same_release_is_not_the_source() {
+        let i = ordinary();
+        // a second folder with the same name, the same version and the same bytes: not the folder the build came from
+        let copy = i.source.parent().unwrap().join("another-copy").join(i.source.file_name().unwrap());
+        for (rel, bytes) in source_files() {
+            let p = copy.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+        }
+        assert!(!source_still_is(&i.build, &copy, &copy.join("bin/basalt.exe")), "a copy is not the source, however alike it is");
+        assert!(!source_still_is(&i.build, &copy, &i.exe), "nor is a folder whose executable is the build's own");
+    }
+
+    #[test]
+    fn a_file_added_removed_or_replaced_in_the_folder_ends_the_evidence() {
+        // added
+        let i = ordinary();
+        std::fs::create_dir_all(i.source.join("tools")).unwrap();
+        std::fs::write(i.source.join("tools/model_file.py"), b"a file the person added").unwrap();
+        assert!(!source_still_is(&i.build, &i.source, &i.exe), "a file the folder did not have when it was imported");
+        // removed
+        let i = ordinary();
+        std::fs::remove_file(i.source.join("LICENSE")).unwrap();
+        assert!(!source_still_is(&i.build, &i.source, &i.exe), "a file that is gone from the folder");
+        // replaced by another file of the same name and bytes (a new file on disk, not the one the build links)
+        let i = ordinary();
+        let p = i.source.join("LICENSE");
+        let bytes = std::fs::read(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        std::fs::write(&p, bytes).unwrap();
+        assert!(!source_still_is(&i.build, &i.source, &i.exe), "a file replaced in the folder is not the file the build was made from");
+    }
+
+    #[test]
+    fn an_executable_edited_in_place_ends_the_evidence() {
+        let i = ordinary();
+        std::fs::write(&i.exe, b"an executable that is no longer the one that was imported").unwrap();
+        assert!(!source_still_is(&i.build, &i.source, &i.exe), "the library's record of the executable no longer holds for it");
+    }
+
+    #[test]
+    fn a_build_downloaded_or_used_where_it_stands_is_not_evidence() {
+        let downloaded = imported(InstallMode::Downloaded, None, None);
+        assert_eq!(imported_from(&downloaded.build.root), None, "a downloaded build names no folder");
+        assert!(!source_still_is(&downloaded.build, &downloaded.source, &downloaded.exe));
+        let referenced = imported(InstallMode::Referenced, None, None);
+        assert!(!source_still_is(&referenced.build, &referenced.source, &referenced.exe), "a build used where it stands keeps no copy to compare with");
+    }
+
+    #[test]
+    fn a_record_written_long_after_the_import_is_not_evidence() {
+        let i = ordinary();
+        let created = install_record(&i.build.root).unwrap().created_at;
+        // the same record, written a day after the import: it belongs to a build that was started again
+        let later = crate::library::utc_iso(std::time::SystemTime::now() + std::time::Duration::from_secs(86_400));
+        assert!(!written_by_the_import(&created, &later));
+        let i2 = imported(InstallMode::Hardlinked, None, Some(later));
+        assert!(!source_still_is(&i2.build, &i2.source, &i2.exe));
+        // and a record that is not a time at all proves nothing
+        assert!(!written_by_the_import(&created, "yesterday"));
+    }
+
+    #[test]
+    fn nothing_is_claimed_when_the_evidence_cannot_be_read() {
+        let i = ordinary();
+        std::fs::remove_file(i.build.root.join(crate::caps::record::RECORD_FILE)).unwrap();
+        assert!(!source_still_is(&i.build, &i.source, &i.exe), "no capabilities record, no claim");
+        let i = ordinary();
+        assert!(!source_still_is(&i.build, &i.source, &i.source.join("bin/nothing.exe")), "an executable that is not there");
+        let i = ordinary();
+        std::fs::remove_file(i.build.root.join(ENGINE_JSON)).unwrap();
+        assert_eq!(imported_from(&i.build.root), None);
+    }
+
+    /// Two real directories whose names differ only in case, holding the very same files (hardlinked from the build's
+    /// source): the same file identities, another directory. A comparison of the spellings would call them one folder.
+    #[cfg(unix)]
+    #[test]
+    fn two_directories_that_differ_only_in_case_are_not_one_folder() {
+        let i = ordinary();
+        let name = i.source.file_name().unwrap().to_string_lossy().to_string();
+        let other = i.source.parent().unwrap().join(name.to_uppercase());
+        for (rel, _) in source_files() {
+            let p = other.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::hard_link(i.source.join(rel), &p).unwrap();
+        }
+        assert!(other.is_dir() && other != i.source, "two directories exist on this file system");
+        assert!(!same_dir(&i.source, &other), "their identities differ, whatever their names have in common");
+        assert!(
+            !source_still_is(&i.build, &other, &other.join("bin/basalt.exe")),
+            "a second directory that holds the build's own files is not the folder the build was imported from"
+        );
+        // and the folder it was imported from is still the source
+        assert!(source_still_is(&i.build, &i.source, &i.exe));
+    }
+
+    /// A link below the folder is not followed: the walk must not leave the folder and must not go round for ever, and a
+    /// folder that holds one is not evidence.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_holds_a_link_is_not_evidence() {
+        let i = ordinary();
+        // a link that points back at the folder itself: a walk that followed it would never end
+        std::os::unix::fs::symlink(&i.source, i.source.join("serve").join("loop")).unwrap();
+        assert!(files_below(&i.source, &|_| false).is_none(), "a folder with a link in it has no complete list of files");
+        assert!(!source_still_is(&i.build, &i.source, &i.exe), "so it is not evidence that the folder is unchanged");
+
+        // and a link to a file outside the folder: it must not be read as a file of the folder
+        let i = ordinary();
+        let outside = i.source.parent().unwrap().join("a-file-outside.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        std::fs::remove_file(i.source.join("LICENSE")).unwrap();
+        std::os::unix::fs::symlink(&outside, i.source.join("LICENSE")).unwrap();
+        assert!(files_below(&i.source, &|_| false).is_none());
+        assert!(!source_still_is(&i.build, &i.source, &i.exe));
+    }
+
+    /// The folder itself may be reached through a link: its identity is what says which folder it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_reached_through_a_link_is_still_that_folder() {
+        let i = ordinary();
+        let alias = i.source.parent().unwrap().join("an-alias-of-the-folder");
+        std::os::unix::fs::symlink(&i.source, &alias).unwrap();
+        assert!(same_dir(&i.source, &alias), "a link to a folder is that folder");
+        assert!(source_still_is(&i.build, &alias, &alias.join("bin/basalt.exe")), "the source may be named through a link");
+    }
+
+    /// The ordinary case, once more: the folder the build was imported from, unchanged, is the source.
+    #[test]
+    fn the_folder_the_build_was_imported_from_is_the_source() {
+        let i = ordinary();
+        assert!(same_dir(&i.source, &i.source));
+        assert!(same_file(&i.build.server_exe, &i.exe));
+        assert!(files_are_the_same(&i.build.root, &i.source));
+        assert!(source_still_is(&i.build, &i.source, &i.exe));
+    }
+
+    /// A folder that cannot be opened, or is not a directory, is not the source.
+    #[test]
+    fn a_folder_that_cannot_be_read_is_not_the_source() {
+        let i = ordinary();
+        assert!(!same_dir(&i.source, &i.source.join("bin/basalt.exe")), "a file is not a directory");
+        assert!(!same_dir(&i.source, &i.source.join("nothing-here")), "a folder that is not there has no identity");
+        let gone = i.source.parent().unwrap().join("gone");
+        assert!(!source_still_is(&i.build, &gone, &gone.join("bin/basalt.exe")), "a folder that is not there is not the source");
     }
 
 }

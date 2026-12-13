@@ -106,6 +106,21 @@ codes! {
     BasaltNativePackSoon = "basalt_native_pack_soon" [] Text;
     BasaltNativePackLink = "basalt_native_pack_link" ["repo", "file", "size", "sha256"] Text;
     BasaltPackUnverified = "basalt_pack_unverified" ["file", "size", "sha256"] Text;
+    // An official Basalt release folder Plinth has never installed on this machine, checked against the official package
+    // through the update chain's own sources and checksums (no engine package is downloaded and nothing is imported
+    // before the person confirms it; the release and its checksum may be looked up online for the offer). `source` is
+    // where the checksum came from, `size` the traffic the operation would cause, `files` how many files of the folder were
+    // compared with the package.
+    BasaltOfficialOffer = "basalt_official_offer" ["release", "source", "size"] Text;
+    BasaltOfficialNoSource = "basalt_official_no_source" ["release", "sources"] WhatWhy;
+    BasaltOfficialPackageMismatch = "basalt_official_package_mismatch" ["name", "expected", "actual"] WhatWhy;
+    BasaltOfficialFolderDiffers = "basalt_official_folder_differs" ["path", "detail"] WhatWhy;
+    BasaltOfficialVerified = "basalt_official_verified" ["release", "folder", "files"] Text;
+    // The explicit check was started with a confirmation that does not belong to what it would do now (or with none at
+    // all): the folder, the release, the package, its checksum or the traffic changed since the window showed them, so
+    // no engine package was downloaded and nothing was imported and the check has to be confirmed again. `detail` says
+    // what changed.
+    BasaltOfficialConfirmChanged = "basalt_official_confirm_changed" ["detail"] WhatWhy;
     StrataNoPleSource = "strata_no_ple_source" ["model", "tensor", "file", "renamed"] WhatWhy;
     // A native Strata package whose companions are not where Plinth looked (issues #75 and #94): the file that is
     // missing, every place it was looked for, and the fix. `pack_dir` is the folder the files belong in, so the error
@@ -148,6 +163,9 @@ codes! {
     UpdateSwitched = "update_switched" ["engine", "to", "from", "removed", "reclaimed"] Text;
     UpdateAlreadyLatest = "update_already_latest" ["engine", "from", "tag"] Text;
     UpdateNewerThanRelease = "update_newer_than_release" ["engine", "from", "tag", "build"] Text;
+    // The installed version and the newest build cannot be compared at all (an `unknown` build, a version of another
+    // kind): the update is neither an update nor a downgrade, so nothing is downloaded and nothing is switched.
+    UpdateVersionUncomparable = "update_version_uncomparable" ["engine", "from", "build"] Text;
     UpdateLookupFailed = "update_lookup_failed" ["detail"] Text;
     UpdateLibraryUnusable = "update_library_unusable" ["detail"] Text;
     UpdateNoSpace = "update_no_space" ["needed", "free"] Text;
@@ -286,6 +304,11 @@ codes! {
     BudgetExceeded = "budget_exceeded" ["what", "needed", "used", "limit", "remaining", "ledger"] WhatWhy;
     BudgetOverrun = "budget_overrun" ["what", "used", "limit", "ledger"] WhatWhy;
     BudgetLedger = "budget_ledger" ["path", "reason"] WhatWhy;
+    SmartSourceFaster = "smart_source_faster" [] Text;
+    SmartSourceOrder = "smart_source_order" [] Text;
+    SmartSourceFallback = "smart_source_fallback" [] Text;
+    SmartSourceCached = "smart_source_cached" [] Text;
+    SmartSourceSlow = "smart_source_slow" [] Text;
     ProgressResumed = "progress_resumed" ["bytes"] Text;
     ProgressPaused = "progress_paused" [] Text;
     ProgressSwitching = "progress_switching" ["from", "reason", "to"] Text;
@@ -376,6 +399,7 @@ codes! {
     PlanNoComplete = "plan_no_complete" [] Text;
     PlanUnsupported = "plan_unsupported" [] Text;
     PlanExpired = "plan_expired" [] Text;
+    DownloadTargetBusy = "download_target_busy" [] Text;
     PlanEngineChanged = "plan_engine_changed" ["engine"] Text;
     PlanRootGone = "plan_root_gone" ["path"] Text;
     PlanNeedsFiles = "plan_needs_files" ["engine"] Text;

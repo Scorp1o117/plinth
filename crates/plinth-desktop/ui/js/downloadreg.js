@@ -1,17 +1,7 @@
-// Recent download records (0.1.9, issue #235 v1). The backend keeps only the tasks that are still going (`task_active`);
-// once a task ends, the page is the only thing that still knows the run happened. This module turns an ended `S.run`
-// into one small record, keeps the newest few, and stores them in the local storage of the app window, so a reload or a
-// restart still shows what finished, failed or was cancelled. It never invents a task: a record is a memory of an event
-// the backend reported, and the downloads page words it as one. Nothing here resumes a download by itself — a retry
-// goes back through the prepare page, which reuses the partial file the downloader left behind.
-//
-// A proper registry belongs to the backend (the unified task centre the breakdown of #235 leaves for a later version),
-// with `recoverable` on every entry; until then this is the minimal persistence the page needs, and no DOM lives here so
-// tools/test-downloads.mjs can pin it without a webview.
-
+// Compatibility reader and fallback for backends without per-library history.
 const KEY = 'plinth.downloads.recent';
 /** How many ended records are kept: the page's recent list, newest first. */
-export const RECENT_MAX = 40;
+export const RECENT_MAX = 200;
 
 const noStore = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 
@@ -48,7 +38,7 @@ export function outcomeOf(run) {
     const starting = run.mode === 'prepare_and_start' || run.mode === 'pack_only';
     return started && starting ? 'startup_failed' : 'failed';
   }
-  if (run.finished || dl.state === 'done' || dl.state === 'skipped') return 'done';
+  if (run.finished || (run.mode !== 'prepare_and_start' && ['done', 'skipped'].includes(dl.state))) return 'done';
   return null;
 }
 
@@ -72,6 +62,10 @@ export function recordOf(run, now = Date.now()) {
     id: String(run.task_id),
     repo,
     file: plan.file || dl.file || '',
+    ...(!plan.revision && plan.smart_source_commit ? { smart_source_commit: plan.smart_source_commit } : {}),
+    ...(plan.revision ? { revision: plan.revision } : {}),
+    ...((plan.source_locked || plan.source_explicit || plan.revision) && plan.source_authority
+      ? { authority: plan.source_authority } : {}),
     engine: plan.engine || run.engine || '',
     name: plan.name || (repo ? repo.split('/').pop() : '') || plan.file || dl.file || '',
     mode: run.mode || 'download_only',
@@ -83,7 +77,7 @@ export function recordOf(run, now = Date.now()) {
     pct: total > 0 ? Math.min(1, done / total) : dl.pct == null ? null : Math.max(0, Math.min(1, Number(dl.pct) || 0)),
     phase: dl.phase || '',
     endpoint: dl.endpoint || '',
-    source: dl.source || '',
+    source: dl.source || plan.source_authority || '',
     error: run.error ? { code: run.error.code || '', params: run.error.params || {}, step: run.error.step || '' } : null,
   };
 }
@@ -107,8 +101,29 @@ export function loadRecords(storage = storageOf()) {
   }
 }
 
+/**
+ * Stamps the records of a build that had no per-library history with the library the backend vouches for: a record
+ * whose task id is in the history `task_active` answered for the library on screen is that library's row, and it is
+ * written back so the row no longer depends on that history being readable. Nothing is dropped and nothing is guessed:
+ * a record nothing vouches for stays exactly as it is, so it keeps being shown with the reason it cannot be opened.
+ */
+export function upgradeRecords(list, { history = null, root = null, error = false } = {}) {
+  const rows = Array.isArray(list) ? list : [];
+  if (error || !root || !Array.isArray(history)) return { list: rows, changed: false };
+  const vouched = new Set(history.map((r) => r?.id).filter(Boolean));
+  let changed = false;
+  const out = rows.map((r) => {
+    if (!r || typeof r !== 'object' || r.library_root_resolved || !vouched.has(r.id)) return r;
+    changed = true;
+    return { ...r, library_root: root, library_root_resolved: root };
+  });
+  return { list: out, changed };
+}
+
 export function saveRecords(list, storage = storageOf()) {
-  try { storage.setItem(KEY, JSON.stringify((list || []).slice(0, RECENT_MAX))); } catch { /* a full profile still shows the active run */ }
+  try { storage.setItem(KEY, JSON.stringify((list || []).slice(0, RECENT_MAX).map(r => ({
+    ...r, endpoint: '', error: r.error ? {code:r.error.code, step:r.error.step, params:{}} : null,
+  })))); } catch { /* a full profile still shows the active run */ }
   return list || [];
 }
 
@@ -126,17 +141,20 @@ export function recordRun(run, { storage = storageOf(), now = Date.now() } = {})
   return saveRecords(foldRecords(loadRecords(storage), rec), storage);
 }
 
-/**
- * The active task that is already downloading this exact model file (the duplicate rule of #235): pressing download
- * again must not create a second task. `repo` + `file` is the identity the backend's plan uses; an empty file is no
- * match, because it identifies nothing.
- */
-export function duplicateOf(runs, repo, file) {
+// Explicit revisions own separate local paths. Automatic HF plans share
+// main, but their network commit still identifies the requested bytes.
+export function sameVersion(a, b) {
+  return (a.revision || '') === (b.revision || '') &&
+    (!!a.revision || (a.smart_source_commit || '') === (b.smart_source_commit || ''));
+}
+
+export function duplicateOf(runs, repo, file, plan) {
   if (!repo || !file) return null;
   for (const r of Array.isArray(runs) ? runs : [runs]) {
     if (!r?.task_id || ended(r)) continue;
     const p = r.plan || {};
-    if (p.repo === repo && p.file === file) return r;
+    if (p.repo === repo && p.file === file && (!plan ||
+      (sameVersion(p, plan) && (p.library_root || r.library_root || '') === (plan.library_root || '')))) return r;
   }
   return null;
 }

@@ -1,0 +1,28 @@
+     the folder: H:\Plinth; the demo lists C:\ <D>\ E:\ F:\ G:\ I:\
+ok   the demo backend is the one running, and the plan is made for the folder chosen earlier
+ok   that folder is the selected "current location" row above the proposals, and every proposal is still offered
+     the plan: free_gb 100; the page's own stat "H 盘剩余 100 GB"; disk_needed 0.5600390625 GB; ok true; problems 0
+FAIL the plan for a folder on a disk that is not there reports the free space as unknown, never a made-up 100.0 GB  -- {"free_gb":100,"stat":{"label":"H 盘剩余","value":"100 GB"}}
+ok   ...and unknown does not refuse the plan: nothing was measured, so nothing is claimed about space
+ok   no page error in the missing-disk proof
+     the folder: <work>\tmp\lib-289-space; the plan: <work>\tmp\lib-289-space, free 71.93032704 GB; the backend's active entry {"path":"<work>\\tmp\\lib-289-space","free_bytes":71930327040}
+ok   the plan is made for the temporary folder and the plan's figure is the backend's own reading of it (1% or 64 MB)
+ok   the page shows that figure beside the folder's drive letter
+     the run: page {"task_id":"task-3","plan_root":"<work>\\tmp\\lib-289-space"}; backend [{"task_id":"task-3","library_root":"<work>\\tmp\\lib-289-space","plan_root":"<work>\\tmp\\lib-289-space"}]
+ok   the run request carries the folder the plan was made for, in the page and in the backend
+     the storage card after leaving the page: marked on ["F:"]; its line "模型库位置：<work>\tmp\lib-289-space。可以在“准备”页换位置，也可以在“设置”的“存储”里换"
+ok   after leaving the page for Models and the storage card, the page copy still names the temporary folder and its disk
+     back on Prepare: list <work>\tmp\lib-289-space, plan <work>\tmp\lib-289-space, settings <work>\tmp\lib-289-space, backend <work>\tmp\lib-289-space
+ok   back on the prepare page, the list and the plan still name the temporary folder, and so does the backend
+ok   no page error in the temporary-folder proof
+     from I:\Plinth to E:\Plinth (the disk with the least free space among the proposals)
+     backend E:\Plinth; list E:\Plinth; plan E:\Plinth (free 2.121351168 GB); page copy S.settings.library_root I:\Plinth
+ok   the saved location, the list, the plan and the backend name the same folder
+ok   ...and the plan's figure is that folder's own reading, the same one the list shows for it
+FAIL the page's own copy of the settings names the folder the backend saved, not the one it had before  -- {"pageCopy":"I:\\Plinth","backend":"E:\\Plinth","before":"I:\\Plinth"}
+FAIL ...and the page copy still carries the storage-card roots, with the saved folder the active one  -- {"roots":[],"other":"E:\\Plinth","before":"I:\\Plinth"}
+     the storage card: the library is marked on ["I:"]; its line "模型库位置：I:\Plinth。可以在“准备”页换位置，也可以在“设置”的“存储”里换"
+FAIL the storage card marks the disk the backend holds and names that folder, not the one the page copy kept  -- {"card":{"here":"模型仓库在这里","hereOn":["I:"],"location":"模型库位置：I:\\Plinth。可以在“准备”页换位置，也可以在“设置”的“存储”里换","root":"I:\\Plinth"},"other":"E:\\Plinth"}
+ok   no page error in the saved-location proof
+
+4 check(s) failed — 13 passed — screenshots in <work>/combo-motion-289-345/target/test-tmp/proof289-space/shots/red

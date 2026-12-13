@@ -106,7 +106,7 @@ jobs:
       # per-instance queue over HTTP (a fifth waiter, a cancelled stream, a stopping instance)
       # and the access log's alias/route. Two fake engines, no GPU, no model.
       - name: Multi-backend gateway integration test (fake engines, no GPU or model)
-        run: cargo test -p plinth-engines --test gateway_instances
+        run: cargo test -p plinth-engines --test gateway_instances --test lan_chat
 
       # One gateway per library (0.1.9 slice 7, docs/instances-v1.md section 8): the library-level
       # `.gateway.lock` on its own — a second gateway on another port refused with `gateway_locked`,
