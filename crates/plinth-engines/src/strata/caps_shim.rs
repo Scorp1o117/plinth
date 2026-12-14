@@ -52,19 +52,28 @@ pub fn native_pack(lib: &Library, build: &InstalledBuild, pack: &std::path::Path
 
 /// Must the **GGUF route** tell the control server the family build name (`model_name`) for it to keep a bare `--vision`?
 ///
-/// Yes for every engine Plinth pins. `serve/qwen4_kind.py:224-227` drops the flag when
-/// `(not vision_ready(build_of_model_name(model_name), backend) and not block) or (info is not None and info.get("images") != "1")`
-/// - the name decides when there is no usable `"vision"` section, and the engine's own `--info --kv` line must say `images=1` as
-/// well. 0.1.74.1 knew only the name (`strata_control/qwen4_family.build_of_model_name`); the name is still what
-/// `build_of_model_name` reads, so Plinth writes it and its own alias in `aliases` for both. (0.1.75 and newer also accept a
-/// usable section in place of the name, which Plinth writes anyway - both are written, so this stays true.)
+/// The build's own answer ([`Cap::GgufVisionNeedsFamilyName`]): `serve/qwen4_kind.py` drops the flag when
+/// `(not vision_ready(build_of_model_name(model_name), backend) and not block) or (info is not None and info.get("images") != "1")`.
+/// 0.1.74.1 knew only the name, so it keeps `--vision` for the family key and drops it for an alias (Yes: the name is needed).
+/// 0.1.75.2 and 0.1.77 keep it for the alias too, and for a usable `"vision"` section, which Plinth writes on every start that
+/// has pictures (No: a file whose name names no known build can still read them). The self-test asks exactly that, with a vision
+/// section in the arguments ([`caps::probe::CONTROL_SELFTEST_PY`]).
 ///
-/// Why this is `true` and not asked: it is Plinth's own policy, safe for every control the self-test has seen. Writing the family name
-/// (with an alias beside it) is harmless where the alias would also keep `--vision`. The control self-test
-/// ([`Cap::GgufVisionNeedsFamilyName`], run on the real controls) found: control 0.1.74.1 keeps `--vision` for the family name only
-/// (Yes); controls 0.1.75.2 and 0.1.77 keep it for the alias as well (No). Writing both covers both answers.
-pub fn gguf_vision_needs_family_name(_build: &BuildRef) -> bool {
-    true
+/// Why the answer matters and a constant was wrong: the name is Plinth's to write only when it knows the build. For a file outside
+/// the three names it knows ([`crate::qwen4::gguf_family_model_name`]), a constant Yes turned pictures off even on a control whose own
+/// code keeps them from the section (the model-name gate issue #383). A control that was not read, said nothing, or says the name
+/// decides keeps the name requirement: Plinth does not claim pictures a control may drop.
+///
+/// Read in [`Mode::Preview`]: a plan writes nothing (see [`crate::caps::fact_of`]).
+pub fn gguf_vision_needs_family_name(lib: &Library, build: &InstalledBuild) -> bool {
+    needs_family_name_of(&caps::fact_of(lib, build, Cap::GgufVisionNeedsFamilyName, Mode::Preview))
+}
+
+/// [`gguf_vision_needs_family_name`] for a fact already read: only a control that answered **no** keeps `--vision` without the
+/// family name (it keeps it for the alias, and for the usable `"vision"` section Plinth writes). Not known and yes keep the name
+/// requirement, which is the stricter answer and the one a named model gets anyway.
+pub fn needs_family_name_of(fact: &Fact) -> bool {
+    fact.state != caps::Tri::No
 }
 
 /// Is `--vision` a **bare switch that must stay the last argument** on the `strata` program (the GGUF route and the Mac tier)?
@@ -112,9 +121,30 @@ mod tests {
     #[test]
     fn the_python_side_facts_hold_for_every_build_plinth_pins() {
         for version in ["0.1.74", "0.1.74.1", "0.1.75.1", "0.1.76", "0.1.77"] {
-            assert!(gguf_vision_needs_family_name(&build(version)), "{version}");
             assert!(bare_vision_last(&build(version)), "{version}");
             assert!(vision_section_fatal(&build(version)), "{version}");
         }
+    }
+
+    #[test]
+    fn the_family_name_is_required_only_where_the_control_was_read_and_said_so() {
+        let at = "2026-01-01T00:00:00.000Z";
+        let said = |state| Fact {
+            state,
+            evidence: caps::Evidence::ControlSaid { function: "serve.qwen4_kind.extra_args".into(), input: "a vision section".into(), output: String::new() },
+            at: Some(at.to_string()),
+            declared: Vec::new(),
+        };
+        // a control that keeps --vision for an alias and for the section: a file whose name names no build can still read pictures
+        assert!(!needs_family_name_of(&said(caps::Tri::No)));
+        // the older control that keeps it for the family key only, and a control nobody read: the name is written, or pictures stay off
+        assert!(needs_family_name_of(&said(caps::Tri::Yes)));
+        assert!(needs_family_name_of(&said(caps::Tri::Unknown)));
+
+        // and the shim reads the build's own record, never a version: a build nobody asked is not claimed to keep pictures
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let build = crate::qwen4_tests::strata_build(&lib, t.path());
+        assert!(gguf_vision_needs_family_name(&lib, &build), "no record and no control to ask: the name stays required");
     }
 }

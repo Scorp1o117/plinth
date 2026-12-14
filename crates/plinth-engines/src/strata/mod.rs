@@ -639,9 +639,9 @@ pub(crate) fn native_pairing(choice: Option<&MmprojChoice>) -> crate::vision::Vi
 
 /// What this start does with the model's pictures, from the one pairing Plinth made ([`crate::vision::resolve`]). The GGUF route
 /// hands the projector to `strata-vision.exe` through the run config's `"vision"` section, and the control server keeps the bare
-/// `--vision` only for a build it can place (the family name Plinth writes) or a usable section, and only while the engine says it
-/// reads pictures ([`caps_shim::gguf_vision_needs_family_name`]). The native route is [`native_vision_decision`]'s: its engine
-/// opens the pack's picture file itself.
+/// `--vision` for a build it can place (the family name Plinth writes) or a usable section, and only while the engine says it
+/// reads pictures ([`caps_shim::gguf_vision_needs_family_name`], which is the build's own control answering). The native route is
+/// [`native_vision_decision`]'s: its engine opens the pack's picture file itself.
 pub(crate) fn vision_decision(lib: &Library, build: &InstalledBuild, model: &ModelFiles, pairing: &crate::vision::Vision) -> crate::vision::VisionDecision {
     if qwen4::is_strata_native(model.first()) {
         // The person's own "off" is a choice about this start, and it reaches the execution layer here: a native pack
@@ -652,12 +652,14 @@ pub(crate) fn vision_decision(lib: &Library, build: &InstalledBuild, model: &Mod
         }
         return native_vision_decision(lib, build, model);
     }
-    crate::vision::reader_decision(
-        pairing,
-        crate::vision::reader_exe(&build.bin_dir),
-        qwen4::gguf_family_model_name(model),
-        caps_shim::gguf_vision_needs_family_name(&build.build),
-    )
+    let key = qwen4::gguf_family_model_name(model);
+    let reader = crate::vision::reader_exe(&build.bin_dir);
+    // The control is asked only where its answer can change this start: a file whose name Plinth knows keeps its pictures
+    // either way (the name is written with them), and a start with no projector or no reader is decided by those files alone.
+    // A file outside the three names Plinth knows is not turned text-only on the name alone: the build's own control says whether
+    // a usable "vision" section is enough (0.1.75 and newer) or whether only the family name keeps `--vision` (0.1.74.1).
+    let needs_name = key.is_none() && pairing.file.is_some() && reader.is_some() && caps_shim::gguf_vision_needs_family_name(lib, build);
+    crate::vision::reader_decision(pairing, reader, key, needs_name)
 }
 
 /// What this start does with the model's pictures on the **native pack route**. The engine reads the pack's own picture file
@@ -1299,11 +1301,14 @@ impl EngineAdapter for StrataAdapter {
         let vision = vision_decision(&self.library, &build, model, &pairing);
         steps.push(vision.sentence_with(opts.tuning.vision_gpu.unwrap_or(false)));
         // the plan's projector becomes an explicit choice: the prepare and the launch use the very file this plan showed, and a
-        // file that disappeared in between is a refusal, not a silent start without pictures
+        // file that disappeared in between is a refusal, not a silent start without pictures. What the decision turned down (the
+        // person's own off, or a control that will not keep the pictures for this file) is pinned as "no pictures": the plan's
+        // sentence said text only, so the prepare must not refuse the start it described, and a run config that names no file has
+        // nothing for the control server to fail on.
         let mut plan_options = opts.clone();
         if route == Route::Gguf {
-            plan_options.mmproj = Some(match pairing.file.clone() {
-                Some(file) => MmprojChoice::File(file),
+            plan_options.mmproj = Some(match vision.projector() {
+                Some(file) => MmprojChoice::File(file.to_path_buf()),
                 None => MmprojChoice::Off,
             });
         }
@@ -3069,6 +3074,30 @@ mod tests {
         build
     }
 
+    /// A valid caps record for this build whose control self-test answered one fact, as a real start's record holds it. The key
+    /// comes from the build as it is now (`record::read_valid` requires exactly that), so the answer is read, not asked again.
+    fn record_control_fact(build: &InstalledBuild, state: crate::caps::Tri) {
+        use crate::caps::record;
+        let mut notes = Vec::new();
+        let now = record::Now::of(build, &mut notes).expect("the fake build's exe is readable");
+        let sha = now.sha256(build, &mut notes);
+        let mut rec = record::Record::new(
+            record::Key { exe_sha256: sha, exe_size: now.exe_size, exe_mtime_ns: now.exe_mtime_ns, control_digest: None },
+            record::ControlRecord { state: "ran".into(), python: None, error: None, files: Vec::new() },
+        );
+        rec.observations.push(record::Observation {
+            cap: crate::caps::Cap::GgufVisionNeedsFamilyName,
+            state,
+            evidence: crate::caps::Evidence::ControlSaid {
+                function: "serve.qwen4_kind.extra_args".into(),
+                input: "base args with a vision section; model_name = the family key vs an alias".into(),
+                output: "--vision kept for the family key: true; kept for the alias: true".into(),
+            },
+            at: "2026-01-01T00:00:00.000Z".into(),
+        });
+        record::write(&build.root, &rec).expect("the record is written beside engine.json");
+    }
+
     fn run_config(spec: &LaunchSpec) -> serde_json::Value {
         let f = spec.files.iter().find(|f| f.name == "strata-run.json").expect("the run config is in the launch");
         serde_json::from_str(&f.contents).unwrap()
@@ -3319,7 +3348,8 @@ mod tests {
         let off_plan = a.plan(&m, &LaunchOptions { mmproj: Some(MmprojChoice::Off), ..Default::default() }).unwrap();
         assert!(off_plan.steps.iter().any(|s| s.contains("Images are off: you turned images off")), "{:?}", off_plan.steps);
 
-        // a projector whose file name does not say which build this is: the control server would strip the flag, so no pictures
+        // a projector whose file name does not say which build this is: this control was never read here, so Plinth does not claim
+        // pictures a control may strip (the recorded answer is what decides, see the test below)
         let unknown = qwen4_set(&t.path().join("unknown"), "abliterated");
         projector_next_to(unknown.first().parent().unwrap());
         let plan = a.plan(&unknown, &LaunchOptions::default()).unwrap();
@@ -3334,6 +3364,62 @@ mod tests {
         std::fs::remove_file(engine_with_reader(&lib, t.path()).bin_dir.join(crate::vision::READER_EXE)).unwrap();
         let plan = a.plan(&m, &LaunchOptions::default()).unwrap();
         assert!(plan.steps.iter().any(|s| s.contains("no strata-vision.exe")), "{:?}", plan.steps);
+    }
+
+    /// A file whose name names none of the three builds the control knows is not turned text-only on the name alone: the
+    /// build's own control says whether a usable `"vision"` section keeps `--vision` (0.1.75 and newer) or whether only the
+    /// family name does (0.1.74.1). Issue #383: the constant "yes" turned pictures off on a control whose own code keeps them
+    /// from the section Plinth writes, for every file outside those three names.
+    #[test]
+    fn an_unnamed_gguf_file_reads_pictures_when_its_builds_control_keeps_them_from_the_section() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let a = StrataAdapter::new(lib.clone());
+        let dir = t.path().join("model");
+        // the name of no build the control places: no family name can be written for it
+        let m = qwen4_set(&dir, "abliterated-Q4_K_M");
+        assert_eq!(qwen4::gguf_family_model_name(&m), None);
+        let projector = projector_next_to(&dir);
+        // the build and its converted folder first: `stamp_strata_gguf` writes the build's exe again, and a caps record made before
+        // that would be stale (its key holds the exe's time), which would answer "not known" for a control this test says was read
+        let build = engine_with_reader(&lib, t.path());
+        crate::qwen4_tests::stamp_strata_gguf(&lib, t.path(), &m);
+
+        // the control was read and keeps --vision for an alias and a usable section: pictures are on, and the plan pins the file
+        record_control_fact(&build, crate::caps::Tri::No);
+        let plan = a.plan(&m, &LaunchOptions::default()).unwrap();
+        let on = plan.steps.iter().find(|s| s.starts_with("Images are on:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        assert!(on.contains("CPU") && on.contains("mmproj-F16.gguf"), "{on}");
+        assert_eq!(plan.options.mmproj, Some(MmprojChoice::File(projector.clone())));
+        assert!(!caps_shim::gguf_vision_needs_family_name(&lib, &build), "the recorded answer is read, not asked again");
+        // the launch writes the section, and no family name (there is none to write)
+        let plan = a.resolve_inputs(plan, &crate::adapter::NoProgress).unwrap();
+        let prepared = a.prepare(&plan, &crate::adapter::NoProgress).unwrap();
+        let spec = a.launch_spec(&prepared, &a.presets().remove(0), &HardwareFacts::default());
+        let cfg = run_config(&spec);
+        assert!(cfg["vision"]["mmproj"].as_str().is_some_and(|p| PathBuf::from(p) == projector), "{cfg}");
+        assert_eq!(cfg["model_name"], m.name, "no family name is invented for a file outside the three the control knows");
+        assert_eq!(args_of(&cfg).last().map(String::as_str), Some("--vision"), "the bare flag is still last");
+        assert!(a.launch_notes(&prepared, &HardwareFacts::default()).iter().any(|n| n.contains("Images are on")), "the launch notes say so");
+
+        // the older control that keeps it for the family key only, and one nobody read: off, with the name as the reason, and the
+        // start goes on text only instead of being refused for a projector the plan itself turned down
+        for state in [crate::caps::Tri::Yes, crate::caps::Tri::Unknown] {
+            record_control_fact(&build, state);
+            let plan = a.plan(&m, &LaunchOptions::default()).unwrap();
+            assert!(
+                plan.steps.iter().any(|s| s.starts_with("Images are off:") && s.contains("does not say which build")),
+                "{state:?}: {:?}",
+                plan.steps
+            );
+            assert_eq!(plan.options.mmproj, Some(MmprojChoice::Off), "{state:?}: the plan pins the text-only start it described");
+            let plan = a.resolve_inputs(plan, &crate::adapter::NoProgress).unwrap();
+            let prepared = a.prepare(&plan, &crate::adapter::NoProgress).expect("a text-only start is not refused");
+            let spec = a.launch_spec(&prepared, &a.presets().remove(0), &HardwareFacts::default());
+            let cfg = run_config(&spec);
+            assert!(cfg.get("vision").is_none(), "{state:?}: {cfg}");
+            assert!(!args_of(&cfg).iter().any(|a| a == "--vision"), "{state:?}");
+        }
     }
 
     #[test]
