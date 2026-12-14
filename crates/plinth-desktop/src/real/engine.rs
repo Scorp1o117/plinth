@@ -505,7 +505,17 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
     let lib = EngLibrary::new(&root);
     // A referenced import stays on its source volume. Its library id comes from the import sidecar. The instance carries
     // the exact row it loaded, so the page never has to guess it from repo/file/revision (two folders can hold both).
-    let model_id = super::hub::split_model_path(&root, &path).map(|t| t.2)
+    // resolve_choice has already validated the supplied id. A co-located first shard can be
+    // opened through a hardlink outside the row; keep the row's id instead of guessing from that alias.
+    // Do not retain a companion id when the resolver redirected it to a different file.
+    let split_id = library_id.map(str::trim).filter(|id| {
+        revision.is_none() && id.rsplit('/').next().is_some_and(|name| {
+            path.file_name().and_then(|n| n.to_str()) == Some(name)
+                && plinth_core::shard::parse_shard_name(name).is_some_and(|s| s.index == 1 && s.total > 1)
+        })
+    });
+    let model_id = split_id.map(str::to_owned)
+        .or_else(|| super::hub::split_model_path(&root, &path).map(|t| t.2))
         .or_else(|| plinth_engines::manage::model_id_of_file(&lib, &path));
     let eng_label = q4.map(qeng::label).unwrap_or("llama.cpp");
     let eng_id = q4.map(|i| i.as_str()).unwrap_or("llama_cpp");

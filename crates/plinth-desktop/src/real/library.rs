@@ -468,7 +468,43 @@ pub fn listed_model_path(root: &Path, repo: &str, revision: Option<&str>, file: 
             return None;
         }
     }
-    prepared_file(absolute, &have)
+    let resolved = coherent_mixed_split(listed, &have)?;
+    prepared_file(resolved, &have)
+}
+
+/// Resolve a split inside the selected row, never another revision. Physical aliases count only
+/// if they name the same file as that row's entry, not merely something of the same size.
+fn coherent_mixed_split(first: &FolderFile, files: &[FolderFile]) -> Option<PathBuf> {
+    use std::collections::BTreeMap;
+    use plinth_core::shard::parse_shard_name;
+    use plinth_runtime::filelock::identity_of;
+    let shard = match parse_shard_name(&first.path) {
+        Some(shard) if shard.index == 1 && shard.total > 1 && !shard.renamed => shard,
+        _ => return Some(first.absolute.clone()),
+    };
+    let mut parts = BTreeMap::new();
+    for f in files {
+        let Some(other) = parse_shard_name(&f.path) else { continue };
+        if other.base != shard.base || other.total != shard.total || other.renamed { continue; }
+        if parts.insert(other.index, f).is_some() { return None; }
+    }
+    let first_dir = first.absolute.parent()?;
+    // Keep existing error/reporting behavior for ordinary co-located or incomplete local sets.
+    let mixed = parts.values().any(|f| f.absolute.parent() != Some(first_dir));
+    if !mixed { return Some(first.absolute.clone()); }
+    if parts.len() != shard.total as usize { return None; }
+    let coherent = |dir: &Path| {
+        parts.values().all(|p| {
+            let Some(name) = Path::new(&p.path).file_name() else { return false };
+            let candidate = dir.join(name);
+            candidate.is_file() && (candidate == p.absolute
+                || identity_of(&candidate).ok().zip(identity_of(&p.absolute).ok())
+                    .is_some_and(|(a, b)| a == b))
+        })
+    };
+    std::iter::once(first_dir).chain(parts.values().filter_map(|p| p.absolute.parent()))
+        .find(|dir| coherent(dir))
+        .map(|dir| dir.join(Path::new(&first.path).file_name().expect("parsed shard has a basename")))
 }
 
 /// One folder name of the library layout (`models/<owner>/<repo>/<revision>/`): a plain component and nothing else, so a
@@ -1220,6 +1256,14 @@ mod tests {
         let path = find_model_path(&root, &rep.manifest_id, FIRST).unwrap();
         assert_eq!(std::fs::canonicalize(&path).unwrap(), std::fs::canonicalize(src.join(FIRST)).unwrap());
         assert_eq!(std::fs::read(path.with_file_name(LAST)).unwrap(), b"last");
+        let id = format!("{}/imported/{FIRST}", rep.manifest_id);
+        assert_eq!(resolve_choice(&root, &rep.manifest_id, None, FIRST, Some(&id)).1, Some(path.clone()));
+        // A different file of the same length at the original source is not the selected first shard.
+        std::fs::remove_file(src.join(FIRST)).unwrap();
+        write(&src.join(FIRST), b"other");
+        assert!(resolve_choice(&root, &rep.manifest_id, None, FIRST, Some(&id)).1.is_none());
+        std::fs::remove_file(src.join(FIRST)).unwrap();
+        std::fs::hard_link(rep.model_dir.join(FIRST), src.join(FIRST)).unwrap();
         lib.import_folder(&src, &sink).unwrap();
         assert_eq!(find_model_path(&root, &rep.manifest_id, FIRST).unwrap(), rep.model_dir.join(FIRST));
     }
