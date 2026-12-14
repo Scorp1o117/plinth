@@ -300,15 +300,17 @@ What each engine can honour:
 
 - **llama.cpp** — yes, per request: the gateway writes `"chat_template_kwargs": {"enable_thinking": false}` (merged with
   any the client sent), which llama.cpp hands to the model's Jinja chat template; the same field Plinth's own chat sends.
-  A template without such a switch ignores the key, so the answer simply still has reasoning.
+  A template without such a switch ignores the key, so the answer simply still has reasoning. llama.cpp's server also
+  reads `reasoning_effort` (`none`/`off` disables reasoning after the template switch), so the gateway removes a
+  disabling word (`none`/`off`/`disabled`/`false`) beside an explicit ask for thinking. It never rewrites any other
+  `reasoning_effort` value the client gave — a level, a word the gateway does not recognize, or a client's own level
+  beside a more specific off field — so an explicit effort is never silently replaced by a default.
 - **Strata, PolyStrata** — yes, per request: their control server reads `chat_template_kwargs.enable_thinking` and
   `reasoning_effort` itself, and the gateway writes both, saying the same thing (an engine's own reading of `none` beside the
   template switch); a request that asks for thinking gets `enable_thinking: true`, and a loose `reasoning_effort` the server
   maps to "off" is removed rather than left contradicting it. The level in the start's run config (`reasoning_effort: "none"`,
   below) only applies to a request that names neither field.
-- **Basalt** — at start, not per request: the gateway writes nothing into a Basalt body. What a request that names no level gets
-  is the model entry's `reasoning-effort` in the config `plinth run` writes for the start (`none` while the switch below is on,
-  absent while it is off, so the pack's own template decides); a request that names its own effort or thinking switch keeps it.
+- **Basalt** — the start sets the level for a request that names none: the model entry's `reasoning-effort` in the config `plinth run` writes is `none` while the switch below is on and absent while it is off, so the pack's own template decides. A request that names its own `reasoning_effort` or `chat_template_kwargs.enable_thinking` keeps it (the gateway passes those fields through untouched); an ask spelled another way the gateway recognizes (`thinking` object, top-level `enable_thinking`, or an Anthropic `/v1/messages` request whose `thinking` object the translation drops) is carried in `chat_template_kwargs.enable_thinking`, which Basalt reads per request, so an explicit ask for thinking is not lost to the launch level. The gateway never rewrites a client-written `reasoning_effort` or `chat_template_kwargs`: conflicts among the client's own fields stay Basalt's own precedence (`chat_inputs` lets any off field win over an on field).
 
 `GET /health` says what the gateway in front of the running engine does: `{"thinking": {"per_request": true|false,
 "off_by_default": true|false}}`.

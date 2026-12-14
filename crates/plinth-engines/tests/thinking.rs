@@ -72,6 +72,29 @@ fn user() -> Value {
 }
 
 #[tokio::test]
+async fn the_api_thinking_default_turns_off_and_on_again_on_a_live_gateway() {
+    let (base, seen, gw) = setup(Some(EngineId::LlamaCpp), true, true).await;
+    for off in [true, false, true, false] {
+        gw.set_api_thinking_off(off);
+        let h: Value = client().get(format!("{base}/health")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(h["thinking"], json!({"per_request": true, "off_by_default": off}), "the live gateway reports the switch: {h}");
+        // an unasked request follows the switch both ways, and the gateway keeps answering (API availability)
+        let r = client().post(format!("{base}/v1/chat/completions")).json(&chat_body(user(), json!({}))).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200, "off={off}");
+        let sent = seen.lock().unwrap().last().cloned().unwrap();
+        if off {
+            assert_eq!(sent["chat_template_kwargs"], json!({"enable_thinking": false}), "off={off}: {sent}");
+        } else {
+            assert!(sent.get("chat_template_kwargs").is_none(), "off={off}: nothing asked, nothing written: {sent}");
+        }
+        // an explicit ask for thinking still wins in either position of the switch
+        client().post(format!("{base}/v1/chat/completions")).json(&chat_body(user(), json!({"reasoning_effort": "high"}))).send().await.unwrap();
+        let sent = seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(sent["chat_template_kwargs"], json!({"enable_thinking": true}), "off={off}: {sent}");
+    }
+}
+
+#[tokio::test]
 async fn an_openai_request_that_asks_for_no_thinking_reaches_the_engine_in_its_own_field() {
     let (base, seen, _gw) = setup(Some(EngineId::LlamaCpp), true, false).await;
     let r = client()
@@ -91,7 +114,7 @@ async fn a_request_that_says_nothing_is_forwarded_untouched_unless_the_person_tu
     let r = client().post(format!("{base}/v1/chat/completions")).json(&chat_body(user(), json!({}))).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200);
     let sent = seen.lock().unwrap().last().cloned().unwrap();
-    assert!(sent.get("chat_template_kwargs").is_none(), "nothing asked, nothing written: {sent}");
+    assert_eq!(sent, chat_body(user(), json!({})), "nothing asked, nothing written, and the rest is the client's own body: {sent}");
 
     // the Settings switch: every unasked request now asks the engine for no thinking, and a running gateway reads it at once
     let (base, seen, gw) = setup(Some(EngineId::LlamaCpp), true, false).await;
@@ -169,6 +192,161 @@ async fn the_strata_family_is_told_per_request_and_health_says_so() {
         let health: Value = client().get(format!("{base}/health")).send().await.unwrap().json().await.unwrap();
         assert_eq!(health["thinking"], json!({"per_request": true, "off_by_default": false}), "{engine:?}: {health}");
     }
+}
+
+#[tokio::test]
+async fn a_loose_off_effort_does_not_override_an_explicit_ask_for_thinking_on_llama_cpp() {
+    for default_off in [false, true] {
+        let (base, seen, _gw) = setup(Some(EngineId::LlamaCpp), true, default_off).await;
+        for loose in ["none", "off"] {
+            for extra in [
+                json!({"chat_template_kwargs": {"enable_thinking": true}, "reasoning_effort": loose}),
+                json!({"thinking": {"type": "enabled"}, "reasoning_effort": loose}),
+            ] {
+                let r = client().post(format!("{base}/v1/chat/completions")).json(&chat_body(user(), extra.clone())).send().await.unwrap();
+                assert_eq!(r.status().as_u16(), 200);
+                let sent = seen.lock().unwrap().last().cloned().unwrap();
+                assert_eq!(sent["chat_template_kwargs"], json!({"enable_thinking": true}), "default_off={default_off} extra={extra}: {sent}");
+                assert!(sent.get("reasoning_effort").is_none(), "llama.cpp would disable reasoning on reasoning_effort {loose}: {sent}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_gateway_default_never_rewrites_an_explicit_reasoning_effort() {
+    // With the default on, an unasked word the gateway does not recognize still leaves the client's effort word in place:
+    // the default adds the template switch, not a replacement effort. Explicit levels keep their word and ask for thinking.
+    let (base, seen, _gw) = setup(Some(EngineId::LlamaCpp), true, true).await;
+    for word in ["auto", "mediumish"] {
+        let r = client().post(format!("{base}/v1/chat/completions")).json(&chat_body(user(), json!({"reasoning_effort": word}))).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let sent = seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(sent["chat_template_kwargs"], json!({"enable_thinking": false}), "{word}: {sent}");
+        assert_eq!(sent["reasoning_effort"], json!(word), "the client's own effort word must not be overwritten: {sent}");
+    }
+    for level in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+        let r = client().post(format!("{base}/v1/chat/completions")).json(&chat_body(user(), json!({"reasoning_effort": level}))).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let sent = seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(sent["chat_template_kwargs"], json!({"enable_thinking": true}), "{level}: {sent}");
+        assert_eq!(sent["reasoning_effort"], json!(level), "the explicit level keeps its word: {sent}");
+    }
+    // a client's own conflicting fields are not rewritten either: the specific off field is written, the level stays
+    let r = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&chat_body(user(), json!({"chat_template_kwargs": {"enable_thinking": false}, "reasoning_effort": "high", "temperature": 0.3})))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let sent = seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(sent["chat_template_kwargs"], json!({"enable_thinking": false}), "{sent}");
+    assert_eq!(sent["reasoning_effort"], json!("high"), "the client's explicit level is left untouched: {sent}");
+    assert_eq!(sent["temperature"], json!(0.3), "the other client fields stay: {sent}");
+    // with the default off an unknown effort word is the client's own body, untouched
+    let (base, seen, _gw) = setup(Some(EngineId::LlamaCpp), true, false).await;
+    let original = chat_body(user(), json!({"reasoning_effort": "auto"}));
+    client().post(format!("{base}/v1/chat/completions")).json(&original).send().await.unwrap();
+    let sent = seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(sent, original, "nothing asked by the gateway and nothing added: {sent}");
+}
+
+#[tokio::test]
+async fn streaming_and_passthrough_paths_keep_their_bodies_and_follow_the_same_rules() {
+    // A streamed request goes through the same rewrite: the unasked default, an explicit level and an unknown effort word
+    for (default_off, extra, want) in [
+        (true, json!({}), Some(false)),
+        (true, json!({"reasoning_effort": "high"}), Some(true)),
+        (true, json!({"reasoning_effort": "auto"}), Some(false)),
+        (false, json!({}), None),
+        (false, json!({"reasoning_effort": "high"}), Some(true)),
+        (false, json!({"reasoning_effort": "auto"}), None),
+    ] {
+        let (base, seen, _gw) = setup(Some(EngineId::LlamaCpp), true, default_off).await;
+        let mut body = chat_body(user(), extra.clone());
+        body["stream"] = json!(true);
+        let r = client().post(format!("{base}/v1/chat/completions")).json(&body).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200, "default_off={default_off} extra={extra}");
+        let sent = seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(sent["stream"], json!(true), "{sent}");
+        match want {
+            Some(v) => assert_eq!(sent["chat_template_kwargs"], json!({"enable_thinking": v}), "default_off={default_off} extra={extra}: {sent}"),
+            None => assert!(sent.get("chat_template_kwargs").is_none(), "default_off={default_off} extra={extra}: {sent}"),
+        }
+        if let Some(effort) = extra.get("reasoning_effort") {
+            assert_eq!(sent["reasoning_effort"], *effort, "the client's effort stays: {sent}");
+        }
+    }
+    // Paths that are not chat/messages are never rewritten, even with the default on and conflicting fields
+    let (base, seen, _gw) = setup(Some(EngineId::LlamaCpp), true, true).await;
+    let original = json!({"model": "m", "prompt": "hi", "stream": true, "reasoning_effort": "none",
+        "thinking": {"type": "enabled"}, "chat_template_kwargs": {"enable_thinking": true}, "custom": {"x": 1}});
+    let r = client().post(format!("{base}/v1/completions")).json(&original).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let sent = seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(sent, original, "a passthrough path keeps the client's body: {sent}");
+    // An unasked streaming body with the default off stays the client's own (extra fields included)
+    let (base, seen, _gw) = setup(Some(EngineId::LlamaCpp), true, false).await;
+    let original = json!({"model": "m", "messages": user(), "stream": true, "temperature": 0.4, "custom": {"x": 1}});
+    client().post(format!("{base}/v1/chat/completions")).json(&original).send().await.unwrap();
+    let sent = seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(sent, original, "the client's unasked body stays: {sent}");
+}
+
+#[tokio::test]
+async fn basalt_explicit_fields_are_not_rewritten_when_the_gateway_carries_an_ask() {
+    let (base, seen, _gw) = setup(Some(EngineId::Basalt), true, true).await;
+    // A thinking object is carried into the template switch Basalt reads, and the client's own reasoning_effort stays
+    let r = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&chat_body(user(), json!({"thinking": {"type": "enabled"}, "reasoning_effort": "none"})))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let sent = seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(sent["chat_template_kwargs"], json!({"enable_thinking": true}), "{sent}");
+    assert_eq!(sent["reasoning_effort"], json!("none"), "the client's explicit effort is not replaced: {sent}");
+    // Fields Basalt reads itself pass through byte for byte (same JSON), even a client's own conflict
+    for extra in [
+        json!({"reasoning_effort": "high"}),
+        json!({"chat_template_kwargs": {"enable_thinking": true}, "reasoning_effort": "none"}),
+        json!({"chat_template_kwargs": {"enable_thinking": false}, "reasoning_effort": "high"}),
+    ] {
+        let original = chat_body(user(), extra);
+        client().post(format!("{base}/v1/chat/completions")).json(&original).send().await.unwrap();
+        let sent = seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(sent, original, "the client's fields are not rewritten: {sent}");
+    }
+    // An unasked body stays untouched with the default on as well
+    let original = chat_body(user(), json!({"temperature": 0.2}));
+    client().post(format!("{base}/v1/chat/completions")).json(&original).send().await.unwrap();
+    let sent = seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(sent, original, "{sent}");
+}
+
+#[tokio::test]
+async fn an_anthropic_request_that_asks_for_thinking_reaches_basalt_in_the_field_it_reads() {
+    let (base, seen, _gw) = setup(Some(EngineId::Basalt), false, true).await;
+    let body = json!({"model": "m", "max_tokens": 16, "thinking": {"type": "enabled"},
+        "messages": [{"role": "user", "content": "hello"}]});
+    let r = client().post(format!("{base}/v1/messages")).json(&body).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let sent = seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(sent["chat_template_kwargs"], json!({"enable_thinking": true}), "the translated body must carry the ask Basalt reads per request: {sent}");
+    assert!(sent.get("thinking").is_none(), "{sent}");
+    // disabled still says no thinking
+    let off = json!({"model": "m", "max_tokens": 16, "thinking": {"type": "disabled"},
+        "messages": [{"role": "user", "content": "hello"}]});
+    client().post(format!("{base}/v1/messages")).json(&off).send().await.unwrap();
+    let sent = seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(sent["chat_template_kwargs"], json!({"enable_thinking": false}), "{sent}");
+    // a request that says nothing keeps the launch level: no field is invented
+    let plain = json!({"model": "m", "max_tokens": 16, "messages": [{"role": "user", "content": "hello"}]});
+    client().post(format!("{base}/v1/messages")).json(&plain).send().await.unwrap();
+    let sent = seen.lock().unwrap().last().cloned().unwrap();
+    assert!(sent.get("chat_template_kwargs").is_none(), "an unasked translated request stays launch-only: {sent}");
 }
 
 #[tokio::test]
