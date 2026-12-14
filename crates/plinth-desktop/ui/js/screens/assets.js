@@ -87,18 +87,24 @@ function selectedRow() {
   return row;
 }
 
+/** The card and its Launch Parameters action must agree even if saving the picker preference failed. */
+function rowSelection(l, entries = mainEntries(l)) {
+  if (entries.length < 2) return preferredFile(l);
+  const cur = S.current;
+  const selected = cur?.repo === l.repo && entries.find(({ file }) => file.name === cur.file &&
+    (cur.library_id ? cur.library_id === file.id : cur.revision ? cur.revision === l.revision : l.id === l.repo + '@main'));
+  const saved = entries.find(({ file }) => file.name === S.settings?.library_files?.[l.id]);
+  return (selected || saved || entries[0]).file;
+}
+
 /** For a multi-model folder the subtitle and family mark describe the running file, then the exact selection,
  *  then a remembered picker entry. The row name, disk total, file order and actual launch selection stay untouched. */
 function rowPresentation(l) {
   const id = libraryIdentity(l, S.cards.get(l.repo)?.name || '');
   const entries = mainEntries(l);
   if (entries.length < 2) return { id, icon: libraryFamilyIcon(l) };
-  const cur = S.current;
-  const selected = cur?.repo === l.repo && entries.find(({ file }) => file.name === cur.file &&
-    (cur.library_id ? cur.library_id === file.id : cur.revision ? cur.revision === l.revision : l.id === l.repo + '@main'));
   const live = runningRow(l) && entries.find(({ file }) => file.name === S.instance.file);
-  const saved = entries.find(({ file }) => file.name === S.settings?.library_files?.[l.id]);
-  const { file } = live || selected || saved || entries[0];
+  const file = live?.file || rowSelection(l, entries);
   return { id: { ...id, secondary: file.name }, icon: libraryFamilyIcon({ ...l, files: [file] }) };
 }
 
@@ -551,7 +557,7 @@ async function paramsEngineFor(l, f, revision, id) {
  *  that surface draws the model that is selected. Changing it while a download is still going cancels that task
  *  (store.js `abandonRun`), so that case asks — never silently. */
 async function openParamsFor(l) {
-  const f = runningRow(l) ? l.files.find(x => x.name === S.instance.file) : preferredFile(l);
+  const f = runningRow(l) ? l.files.find(x => x.name === S.instance.file) : rowSelection(l);
   const revision = l.revision || null;
   // The clicked row's own file id is the identity this page writes under: `v2` and `main` can hold the same file name,
   // and only the id says which folder the page, the save and the start mean. Without one the operation is stopped and
