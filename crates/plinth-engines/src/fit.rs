@@ -1034,17 +1034,6 @@ mod tests {
         p
     }
 
-    /// The same header with `len` bytes of weight data behind it, written sparsely: the estimate reads the header and the
-    /// length only, so a model of a real size costs nothing on disk.
-    fn write_sparse(dir: &Path, name: &str, b: &GgufBuilder, len: u64) -> PathBuf {
-        use std::io::Write;
-        let p = dir.join(name);
-        let mut f = std::fs::File::create(&p).unwrap();
-        f.write_all(&b.build(1024)).unwrap();
-        f.set_len(len).unwrap();
-        p
-    }
-
     /// A Qwen4-shaped header whose tensors are a real size (about 11.7 GiB), so the estimator's weights are the model's own
     /// and not a guess from the file's length.
     fn qwen4_heavy(interval: Option<u32>) -> GgufBuilder {
@@ -1952,7 +1941,11 @@ mod tests {
     #[test]
     fn polystrata_dynamic_residency_does_not_get_a_static_vram_refusal() {
         let dir = tempfile::tempdir().unwrap();
-        let m = qwen4_model(&write_sparse(dir.path(), "q.gguf", &qwen4_heavy(Some(4)), 13 << 30), Some(4));
+        // The file stays small; `total_bytes` carries the synthetic model size without allocating a 13 GiB file.
+        let path = write(dir.path(), "q.gguf", &qwen4_heavy(Some(4)));
+        assert!(std::fs::metadata(&path).unwrap().len() < 1 << 20, "the synthetic fixture stays small on disk");
+        let mut m = qwen4_model(&path, Some(4));
+        m.total_bytes = 13 << 30;
         for context in [16_384, 131_072, 196_608, 262_144] {
             let o = LaunchOptions { context: Some(context), extra_args: ["--kv", "nvfp4"].map(String::from).to_vec(), ..Default::default() };
             for free in [100, 15_266] {
@@ -2040,9 +2033,12 @@ mod tests {
     #[test]
     fn llama_cpp_keeps_its_own_placement_note_and_polystrata_does_not_borrow_it() {
         let dir = tempfile::tempdir().unwrap();
-        // A sparse 10 GiB file: the corrected hybrid KV estimate leaves about 9.5 GiB for weights here, so the file is bigger
-        // than that and llama.cpp's own placement still moves layers off the card.
-        let m = qwen4_model(&write_sparse(dir.path(), "q.gguf", &qwen4(Some(4)), 10 << 30), Some(4));
+        // The header file stays small; `total_bytes` is the synthetic 10 GiB model size, so no giant file is allocated and
+        // the corrected hybrid KV estimate still leaves less room than these weights need.
+        let path = write(dir.path(), "q.gguf", &qwen4(Some(4)));
+        assert!(std::fs::metadata(&path).unwrap().len() < 1 << 20, "the synthetic fixture stays small on disk");
+        let mut m = qwen4_model(&path, Some(4));
+        m.total_bytes = 10 << 30;
         let h = hw(Some(14_367), Some(20 << 30));
         let o = LaunchOptions { context: Some(196_608), extra_args: ["--kv", "nvfp4"].map(String::from).to_vec(), ..Default::default() };
         let llama = run(&m, &o, &h, Backend::Cuda13, EngineId::LlamaCpp);

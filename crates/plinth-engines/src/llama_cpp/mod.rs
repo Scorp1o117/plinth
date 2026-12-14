@@ -1587,6 +1587,100 @@ mod tests {
         assert_eq!(kv_bytes_per_token(&read, 2.0), 32.0 * 1024.0);
     }
 
+    fn hybrid_header(arch: &str, block: u32, interval: Option<u32>, nextn: Option<u32>, kv_heads: u32, key_len: u32, head_count: u32, embedding: u32) -> Vec<u8> {
+        let mut b = plinth_hub::gguf::builder::GgufBuilder::new()
+            .kv("general.architecture", plinth_hub::gguf::builder::V::Str(arch.into()))
+            .kv(&format!("{arch}.block_count"), plinth_hub::gguf::builder::V::U32(block))
+            .kv(&format!("{arch}.embedding_length"), plinth_hub::gguf::builder::V::U32(embedding))
+            .kv(&format!("{arch}.attention.head_count"), plinth_hub::gguf::builder::V::U32(head_count))
+            .kv(&format!("{arch}.attention.head_count_kv"), plinth_hub::gguf::builder::V::U32(kv_heads))
+            .kv(&format!("{arch}.attention.key_length"), plinth_hub::gguf::builder::V::U32(key_len))
+            .kv(&format!("{arch}.context_length"), plinth_hub::gguf::builder::V::U32(262_144));
+        if let Some(iv) = interval {
+            b = b.kv(&format!("{arch}.full_attention_interval"), plinth_hub::gguf::builder::V::U32(iv));
+        }
+        if let Some(n) = nextn {
+            b = b.kv(&format!("{arch}.nextn_predict_layers"), plinth_hub::gguf::builder::V::U32(n));
+        }
+        b.build(64)
+    }
+
+    fn facts_of_header(bytes: &[u8], name: &str) -> GgufFacts {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        crate::gguf::read_facts(&path).unwrap()
+    }
+
+    fn hub_kv_bytes_per_token(bytes: &[u8], arch: &str) -> f64 {
+        let plinth_hub::gguf::ParseOutcome::Done(header) = plinth_hub::gguf::parse_header(bytes, Some(bytes.len() as u64)).unwrap() else {
+            panic!("synthetic header should parse whole");
+        };
+        let traits = plinth_hub::compat::LlamaCppBuild::pinned().traits(arch);
+        let shape = plinth_hub::estimate::ModelShape::from_gguf(&header, &traits).unwrap();
+        shape.kv.iter().map(|l| l.elems).sum::<u64>() as f64 * 2.0
+    }
+
+    #[test]
+    fn the_placement_estimate_matches_the_hub_shape_for_dense_and_hybrid_headers() {
+        // Real architecture metadata shapes: a dense model keeps every layer; Qwen3.5/Qwen4 hybrids keep full attention every
+        // 4th layer, and Qwen4's next-token block is not a run layer.
+        let cases: [(&str, u32, Option<u32>, Option<u32>, u32, u32, u32, u32, f64); 5] = [
+            ("qwen35", 32, Some(4), Some(0), 4, 256, 16, 4096, 32_768.0),
+            ("qwen35moe", 40, Some(4), Some(0), 2, 256, 16, 2048, 20_480.0),
+            ("qwen4exp", 41, Some(4), Some(1), 2, 256, 16, 2048, 20_480.0),
+            ("qwen3next", 8, Some(4), None, 2, 256, 16, 2048, 4_096.0),
+            ("llama", 28, None, None, 8, 128, 16, 4096, 114_688.0),
+        ];
+        for (arch, block, interval, nextn, kv_heads, key_len, head_count, embedding, want) in cases {
+            let bytes = hybrid_header(arch, block, interval, nextn, kv_heads, key_len, head_count, embedding);
+            let facts = facts_of_header(&bytes, &format!("{arch}.gguf"));
+            assert_eq!(facts.full_attention_interval, interval.map(u64::from), "{arch}");
+            assert_eq!(facts.nextn_predict_layers, nextn.map(u64::from), "{arch}");
+            assert_eq!(kv_bytes_per_token(&facts, 2.0), want, "{arch} placement estimate");
+            assert_eq!(kv_bytes_per_token(&facts, 2.0), hub_kv_bytes_per_token(&bytes, arch), "{arch} differs from ModelShape");
+        }
+    }
+
+    #[test]
+    fn kv_layer_counting_handles_missing_or_odd_hybrid_metadata_without_refusing() {
+        let facts = |block: u64, interval: Option<u64>, nextn: Option<u64>| GgufFacts {
+            architecture: Some("qwen35".into()),
+            block_count: Some(block),
+            full_attention_interval: interval,
+            nextn_predict_layers: nextn,
+            embedding_length: Some(4096),
+            head_count: Some(16),
+            head_count_kv: Some(4),
+            key_length: Some(256),
+            context_length: Some(262_144),
+            ..Default::default()
+        };
+        let per_full = 4.0 * 4.0 * 256.0; // (f16 K + f16 V) x 4 KV heads x 256
+        // missing / zero / one interval: every layer counted, the same safe upper bound as a dense model
+        for interval in [None, Some(0), Some(1)] {
+            assert_eq!(kv_bytes_per_token(&facts(32, interval, Some(0)), 2.0), 32.0 * per_full, "{interval:?}");
+        }
+        // non-divisible layer counts and nextn boundaries use floor(run_layers / interval), like ModelShape::from_gguf
+        assert_eq!(kv_bytes_per_token(&facts(31, Some(4), Some(0)), 2.0), 7.0 * per_full);
+        assert_eq!(kv_bytes_per_token(&facts(33, Some(4), Some(1)), 2.0), 8.0 * per_full);
+        assert_eq!(kv_bytes_per_token(&facts(33, Some(4), Some(2)), 2.0), 7.0 * per_full);
+        assert_eq!(kv_bytes_per_token(&facts(32, Some(4), Some(32)), 2.0), 0.0);
+        assert_eq!(kv_bytes_per_token(&facts(32, Some(4), Some(40)), 2.0), 0.0);
+        assert_eq!(kv_bytes_per_token(&facts(32, Some(1000), Some(0)), 2.0), 0.0);
+        // odd metadata is never turned into a refusal or a forced CPU launch: a launch still has an argument line, and where
+        // the estimate is tight llama.cpp decides the placement (no -ngl 0).
+        for (interval, nextn) in [(None, Some(0)), (Some(0), Some(0)), (Some(1), Some(0)), (Some(1000), Some(0)), (Some(4), Some(40))] {
+            let args = build_args(
+                &prepared(facts(32, interval, nextn), 5_680_522_464, Backend::Cuda12, LaunchOptions { context: Some(65_536), ..Default::default() }),
+                PresetId::Balanced,
+                &hw_8_gib(),
+            );
+            assert!(args.windows(2).any(|w| w == ["-c", "65536"]), "{interval:?} {nextn:?}: {args:?}");
+            assert!(!args.windows(2).any(|w| w == ["-ngl", "0"]), "{interval:?} {nextn:?} became CPU: {args:?}");
+        }
+    }
+
     #[test]
     fn qwen35_on_an_8_gib_card_stays_on_the_gpu_and_explicit_choices_win() {
         // f16 at 16K and 32K: all layers fit once the 24 linear layers do not add a KV cache
@@ -1621,6 +1715,64 @@ mod tests {
         let c_only = qwen35_args(LaunchOptions { extra_args: vec!["-c".into(), "65536".into()], ..Default::default() });
         assert_eq!(c_only.windows(2).filter(|w| w[0] == "-c").count(), 1, "{c_only:?}");
         assert_eq!(ngl_of(&c_only).as_deref(), Some("27"), "{c_only:?}");
+    }
+
+    #[test]
+    fn qwen35_launch_and_preview_argv_match_the_placement_and_keep_personal_flags_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("lib"));
+        let build = builds::test_build(&lib, "b12971", Backend::Cuda12, &[]);
+        let help = crate::multigpu::parse_help("-dev,  --device <dev1,dev2,..>  comma-separated list of devices\n");
+        assert_eq!(help.device, Some(crate::multigpu::ValueForm::Comma));
+        crate::multigpu::remember_help(&build.server_exe, help);
+        crate::devices::remember_devices(&build.server_exe, vec![crate::devices::BackendDevice { id: "CUDA0".into(), name: "8 GB card".into() }]);
+        let dl: Arc<dyn Downloader> = Arc::new(crate::download::RuntimeDownloader::new(lib.root()).unwrap());
+        let adapter = LlamaCppAdapter::new(lib, dl);
+        let preset = adapter.presets().into_iter().find(|p| p.id == PresetId::Balanced).unwrap();
+        let path = dir.path().join("Qwen3.5-9B-Q4_K_M.gguf");
+        std::fs::write(&path, b"GGUF-synthetic").unwrap();
+        let model = ModelFiles { name: "Qwen3.5-9B".into(), shards: vec![path], total_bytes: 5_680_522_464, facts: qwen35_facts(), companions: vec![] };
+        let hw = hw_8_gib();
+        let launch = |opts: LaunchOptions| {
+            let plan = adapter.plan(&model, &opts).unwrap();
+            let prepared = adapter.prepare(&plan, &crate::adapter::NoProgress).unwrap();
+            let preview = adapter.launch_spec_preview(&prepared, &preset, &hw);
+            let real = adapter.launch_spec(&prepared, &preset, &hw);
+            assert_eq!(preview.spec.args, real.args, "preview and launch argv differ");
+            assert_eq!(preview.spec.env, real.env, "preview and launch env differ");
+            assert!(preview.probes.is_empty(), "cached help/devices need no probe: {:?}", preview.probes);
+            (real, preview)
+        };
+        let known_plan = |preview: &LaunchPreview| {
+            assert_eq!(preview.plan.effective, crate::hardware::GpuSet { indices: vec![0] }, "plan: {:?}", preview.plan);
+            assert_eq!(preview.plan.memory(&hw), crate::gpuplan::GpuMemory::Known { total_mib: 8192, free_mib: Some(7500) });
+        };
+        let pairs = |args: &[String], flag: &str, want: &str| args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].as_str()).collect::<Vec<_>>() == [want];
+        // 32K f16: the full hybrid placement reaches the real argv with the bound device.
+        let (real, preview) = launch(LaunchOptions { context: Some(32_768), ..Default::default() });
+        known_plan(&preview);
+        assert!(pairs(&real.args, "-c", "32768"), "{:?}", real.args);
+        assert!(pairs(&real.args, "-ngl", "99"), "{:?}", real.args);
+        assert!(pairs(&real.args, "--device", "CUDA0"), "{:?}", real.args);
+        assert_eq!(real.env.get("CUDA_DEVICE_ORDER").map(String::as_str), Some("PCI_BUS_ID"));
+        // 64K q8_0: one value per flag, and the user's own -c/-ngl/-ctk/-ctv passed last and never duplicated.
+        let (real, preview) = launch(LaunchOptions { context: Some(65_536), tuning: Tuning { cache_type: Some(CacheType::Q8_0), ..Default::default() }, ..Default::default() });
+        known_plan(&preview);
+        assert!(pairs(&real.args, "-c", "65536") && pairs(&real.args, "-ngl", "32"), "{:?}", real.args);
+        assert!(pairs(&real.args, "--cache-type-k", "q8_0") && pairs(&real.args, "--cache-type-v", "q8_0"), "{:?}", real.args);
+        let (real, preview) = launch(LaunchOptions { extra_args: ["-c", "65536", "-ngl", "99", "-ctk", "q8_0", "-ctv", "q8_0"].into_iter().map(String::from).collect(), ..Default::default() });
+        known_plan(&preview);
+        for (flag, want) in [("-c", "65536"), ("-ngl", "99"), ("-ctk", "q8_0"), ("-ctv", "q8_0")] {
+            assert!(pairs(&real.args, flag, want), "{flag}: {:?}", real.args);
+            assert_eq!(real.args.iter().filter(|a| a.as_str() == flag).count(), 1, "{flag} duplicated: {:?}", real.args);
+        }
+        // A device named in the person's own extra arguments: Plinth leaves that flag and placement to the engine, and
+        // the Effective GPU figure becomes unknown instead of a sum of requested cards.
+        let (real, preview) = launch(LaunchOptions { extra_args: vec!["-dev".into(), "CUDA0".into()], ..Default::default() });
+        assert!(!real.args.windows(2).any(|w| w[0] == "--device"), "{:?}", real.args);
+        assert!(pairs(&real.args, "-dev", "CUDA0") && !real.args.iter().any(|a| a == "-ngl"), "{:?}", real.args);
+        assert!(pairs(&real.args, "-c", "4096"), "{:?}", real.args);
+        assert!(preview.plan.unknown.is_some() && !preview.plan.memory(&hw).known(), "{:?}", preview.plan);
     }
 
     #[test]
