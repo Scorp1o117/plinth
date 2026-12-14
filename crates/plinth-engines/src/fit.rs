@@ -275,7 +275,12 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
     notes.extend(resolved.notes.iter().cloned());
     // A cache word the plan could not read is kept for the engine, but no figure is presented as if it had been sized: the
     // report is `estimated: false` and says why. This is the "unknown estimate is marked unknown" rule, not a refusal.
-    if engine == EngineId::LlamaCpp && resolved.kv_unknown {
+    let unknown_kv = match engine {
+        EngineId::LlamaCpp => resolved.kv_unknown,
+        EngineId::Strata | EngineId::Polystrata => crate::control::known_kv_bytes(crate::control::effective_kv_word(engine, opts)).is_none(),
+        _ => false,
+    };
+    if unknown_kv {
         notes.push("The conversation-memory type in your extra arguments is not one Plinth can size, so no memory estimate is made; the engine decides at start.".into());
         let mut r = unestimated(engine, hw, &cards, &resolved.context, notes, mode.auto);
         let needs_gpu = launch_uses_gpu(engine, backend, opts, false);
@@ -696,12 +701,7 @@ fn kv_type(engine: EngineId, opts: &LaunchOptions) -> KvType {
     // `--kv` is the Strata engines' flag; llama.cpp has no such option, so its own list is not read for one
     if matches!(engine, EngineId::Strata | EngineId::Polystrata) {
         if let Some(word) = crate::control::extra_flag_word(&opts.extra_args, "--kv") {
-            return match word {
-                "q8_0" | "int8" => KvType::Q8_0,
-                "q4_0" => KvType::Q4_0,
-                "nvfp4" | "fp4" => KvType::Nvfp4,
-                _ => KvType::F16,
-            };
+            return KvType::of_bytes(crate::control::kv_word_bytes(word)).unwrap_or(KvType::F16);
         }
         return control;
     }
@@ -1913,6 +1913,18 @@ mod tests {
         assert!(nv.need_vram_bytes < f16.need_vram_bytes, "{nv:?} / {f16:?}");
         assert_ne!(nv.offload.as_deref(), Some("CPU only"), "a 16 GB card with this file is a GPU plan: {nv:?}");
         assert!(nv.fits && nv.code.is_none(), "{nv:?}");
+    }
+
+    #[test]
+    fn unlisted_strata_kv_is_passed_without_claiming_an_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let opts = LaunchOptions { extra_args: vec!["--kv=future".into(), "--max-context=262144".into()], ..Default::default() };
+        for e in [EngineId::Strata, EngineId::Polystrata] {
+            let r = run(&model, &opts, &hw(Some(10_000), Some(20 << 30)), Backend::Cuda13, e);
+            assert!(r.fits && !r.estimated && r.code.is_none(), "{r:?}");
+            assert_eq!(r.context, Some(262144));
+        }
     }
 
     #[test]

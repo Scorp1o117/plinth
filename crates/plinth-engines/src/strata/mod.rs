@@ -501,12 +501,15 @@ impl StrataAdapter {
 /// Plinth's default. `vision` is the pack's own picture file, passed as `--vision <absolute path>`; the engine reads it itself, and
 /// never a bare `--vision` (on `strata-q4-lite` a flag with no file only prints "note: --vision (no file) is accepted and ignored").
 pub(crate) fn native_args(pack: &Path, ple: &Path, ctx: u32, device_args: &[String], t: &control::EngineTuning, vision: Option<&Path>, extra: &[String]) -> Vec<String> {
-    let mut a: Vec<String> = ["--model".to_string(), pack.to_string_lossy().into_owned(), "--ple-gguf".into(), ple.to_string_lossy().into_owned(), "--max-ctx".into(), ctx.to_string()].into();
+    let mut a: Vec<String> = ["--model".to_string(), pack.to_string_lossy().into_owned(), "--ple-gguf".into(), ple.to_string_lossy().into_owned()].into();
+    if control::extra_context(extra).is_none() {
+        a.extend(["--max-ctx".into(), ctx.to_string()]);
+    }
     a.extend(device_args.iter().cloned());
     if let Some(kv) = t.kv {
         a.extend(["--kv".to_string(), kv.to_string()]);
     }
-    if let Some(reserve) = t.vram_reserve_mib {
+    if let Some(reserve) = t.vram_reserve_mib.filter(|_| !t.vram_reserve_from_extra) {
         a.extend(["--vram-reserve", &reserve.to_string()].map(String::from));
     }
     if let Some(file) = vision {
@@ -565,14 +568,16 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: Option<&Path>, profi
     if !own("--spec") {
         a.extend(["--spec".into(), "2".into()]);
     }
-    a.extend(["--max-context".into(), ctx.to_string()]);
+    if control::extra_context(extra).is_none() {
+        a.extend(["--max-context".into(), ctx.to_string()]);
+    }
     a.extend(device_args.iter().cloned());
     // `--kv` and `--conversation-cache-mib` only when Plinth's value is the one that runs: a person's own copy in their extra
     // arguments is passed once, theirs, and Plinth writes none
     if let Some(kv) = t.kv {
         a.extend(["--kv".to_string(), kv.to_string()]);
     }
-    if let Some(reserve) = t.vram_reserve_mib {
+    if let Some(reserve) = t.vram_reserve_mib.filter(|_| !t.vram_reserve_from_extra) {
         a.extend(["--vram-reserve-mib".into(), reserve.to_string()]);
     }
     if !own("--pool-workers") {
@@ -2477,11 +2482,7 @@ mod tests {
     }
 
     #[test]
-    fn native_parallel_and_mtp_are_reachable_through_the_validated_layer_and_fp8_k8v4_are_refused() {
-        // Native `--parallel`/`--mtp` are engine features with no Plinth control: the plan's own extra-argument layer accepts
-        // them and the builder appends them last, verbatim. `--kv` is different: `STRATA_OWNED` refuses it in extra
-        // arguments, and Plinth's `CacheType` has no `fp8`/`k8v4`, so those two words are NOT reachable for Strata today.
-        // That is an evidence gap, not a hidden feature: the refusal is explicit and no start is silently changed.
+    fn explicit_inference_arguments_reach_both_strata_routes_once() {
         let hw = HardwareFacts::default();
         for extra in [
             vec!["--parallel".to_string(), "4".to_string()],
@@ -2492,18 +2493,22 @@ mod tests {
             assert_eq!(&a[a.len() - extra.len()..], extra.as_slice(), "the person's arguments are last: {a:?}");
         }
         for (native, word) in [(true, "fp8"), (true, "k8v4"), (false, "fp8"), (false, "k8v4")] {
-            let extra = vec!["--kv".to_string(), word.to_string()];
-            let e = check_extra_args_for(EngineId::Strata, native, &extra).expect_err("--kv is owned for Strata, so an extra word is refused");
-            assert!(e.contains("--kv"), "the refusal names the flag: {e}");
-            let _ = word;
+            let (ctx, reserve) = if native { ("--max-ctx", "--vram-reserve") } else { ("--max-context", "--vram-reserve-mib") };
+            let extra = ["--kv", word, ctx, "262144", reserve, "1024"].map(String::from).to_vec();
+            check_extra_args_for(EngineId::Strata, native, &extra).unwrap();
+            let opts = LaunchOptions { extra_args: extra.clone(), ..Default::default() };
+            let t = control::EngineTuning::for_engine(EngineId::Strata, &opts, &hw);
+            assert_eq!(t.vram_reserve_mib, Some(1024));
+            let args = if native {
+                native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(0), &t, None, &extra)
+            } else {
+                gguf_args(Path::new("pk"), Path::new("t.gguf"), None, Path::new("prof.bin"), 1024, &gpu(0), &t, false, &extra)
+            };
+            assert!(args.ends_with(&extra));
+            for flag in ["--kv", ctx, reserve] {
+                assert_eq!(args.iter().filter(|a| *a == flag).count(), 1, "{args:?}");
+            }
         }
-        // Plinth has no cache type or control for these words/features; parallel is not a Tuning field either
-        assert!("fp8".parse::<CacheType>().is_err());
-        assert!("k8v4".parse::<CacheType>().is_err());
-        assert!(!Tuning::supported(EngineId::Strata, true).contains(&"parallel"));
-        // owned reserves cannot be re-decided in the extra arguments; the conversation cache can, and then Plinth writes none
-        assert!(check_extra_args_for(EngineId::Strata, true, &["--vram-reserve".into(), "1024".into()]).is_err());
-        assert!(check_extra_args_for(EngineId::Strata, false, &["--vram-reserve-mib".into(), "1024".into()]).is_err());
         let own = vec!["--conversation-cache-mib".to_string(), "2048".to_string()];
         assert!(check_extra_args_for(EngineId::Strata, false, &own).is_ok());
         let t = control::EngineTuning::for_engine(EngineId::Strata, &LaunchOptions { extra_args: own.clone(), ..Default::default() }, &hw);

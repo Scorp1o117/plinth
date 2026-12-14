@@ -553,17 +553,14 @@ impl EngineTuning {
         // auto; prefill: auto; VRAM reserve: 640 MiB / the control's WDDM value; RAM kept: the control's Windows rule) is the
         // safer authority, and Plinth does not raise a budget or lower a margin from a document. PolyStrata keeps its own
         // older defaults here: its audit line owns those values, and this branch does not change that engine.
-        // PolyStrata is the one engine whose person may name the threads/reserve in their extra arguments
-        // (`POLYSTRATA_OWNED` leaves them out): the arguments are the effective ones, so the estimate and context are made
-        // with the same values, and `engine_args` writes no second copy. Strata refuses them as owned, so its behaviour is
-        // unchanged.
+        // One source for both the launch and its memory estimate.
         let own_threads = (engine == EngineId::Polystrata).then(|| extra_flag_word(&opts.extra_args, "--threads")).flatten().and_then(|w| w.trim().parse::<u32>().ok());
-        let own_reserve = (engine == EngineId::Polystrata).then(|| extra_flag_word(&opts.extra_args, "--vram-reserve-mib")).flatten();
+        let own_reserve = last_option(&opts.extra_args, &["--vram-reserve-mib", "--vram-reserve"]);
         let vram_reserve_from_extra = own_reserve.is_some();
         let vram_reserve_mib = if engine == EngineId::Polystrata {
             Some(own_reserve.and_then(|w| w.trim().parse::<u32>().ok()).unwrap_or_else(|| t.vram_reserve_mib.unwrap_or(DEFAULT_VRAM_RESERVE_MIB)))
         } else {
-            t.vram_reserve_mib
+            own_reserve.and_then(|w| w.trim().parse().ok()).or(t.vram_reserve_mib)
         };
         let ram_keep_gib = if engine == EngineId::Polystrata { Some(t.ram_keep_gib.map_or_else(|| ram_keep_gib(hw), |n| n)) } else { t.ram_keep_gib };
         let prefill = if engine == EngineId::Polystrata { Some(t.prefill.unwrap_or(256)) } else { t.prefill };
@@ -623,13 +620,21 @@ pub fn effective_kv_word<'a>(engine: EngineId, opts: &'a LaunchOptions) -> &'a s
 /// `--flag=value`, with the last one given being the one that counts. `None` when their list does not name it (or names it with no
 /// value at all, which the engine would refuse by itself).
 pub fn extra_flag_word<'a>(extra: &'a [String], flag: &str) -> Option<&'a str> {
+    last_option(extra, &[flag])
+}
+
+pub(crate) fn extra_context(extra: &[String]) -> Option<&str> {
+    last_option(extra, &["--max-context", "--max-ctx"])
+}
+
+fn last_option<'a>(extra: &'a [String], flags: &[&str]) -> Option<&'a str> {
     let mut out = None;
     let mut i = 0;
     while i < extra.len() {
         let arg = extra[i].as_str();
         match arg.split_once('=') {
-            Some((name, value)) if name == flag => out = Some(value),
-            _ if arg == flag => {
+            Some((name, value)) if flags.contains(&name) => out = Some(value),
+            _ if flags.contains(&arg) => {
                 if let Some(value) = extra.get(i + 1) {
                     out = Some(value.as_str());
                     i += 1;
@@ -658,7 +663,11 @@ pub fn ram_keep_gib(hw: &HardwareFacts) -> u32 {
 /// Bytes per cached element for a `--kv` word (the KV estimate's input). The words whose size is known are listed; any other word
 /// keeps the f16 figure, which never makes a start look smaller than it is.
 pub fn kv_word_bytes(word: &str) -> f64 {
-    match word {
+    known_kv_bytes(word).unwrap_or_else(|| CacheType::F16.bytes_per_element())
+}
+
+pub(crate) fn known_kv_bytes(word: &str) -> Option<f64> {
+    Some(match word {
         "fp16" => CacheType::F16.bytes_per_element(),
         "int8" | "q8_0" => CacheType::Q8_0.bytes_per_element(),
         "q4_0" => CacheType::Q4_0.bytes_per_element(),
@@ -673,8 +682,8 @@ pub fn kv_word_bytes(word: &str) -> f64 {
         "iq4_nl" => CacheType::Iq4Nl.bytes_per_element(),
         "q5_0" => CacheType::Q5_0.bytes_per_element(),
         "q5_1" => CacheType::Q5_1.bytes_per_element(),
-        _ => CacheType::F16.bytes_per_element(),
-    }
+        _ => return None,
+    })
 }
 
 /// The context of a Strata or PolyStrata start. The user's choice wins; the Low video memory preset keeps its 1024. A Balanced
@@ -695,7 +704,7 @@ pub fn engine_context(preset: PresetId, opts: &LaunchOptions, model: &ModelFiles
 /// **effective** set's figure (see [`crate::gpuplan`]), and `None` when the engine picks its own cards — the verified floor then
 /// stays instead of a sum being spent as if that card held it. `vendor` is only read when no plan is given.
 pub fn engine_context_on(preset: PresetId, opts: &LaunchOptions, model: &ModelFiles, hw: &HardwareFacts, tuning: &EngineTuning, vendor: Option<GpuVendor>, plan: Option<&crate::gpuplan::GpuPlan>) -> u32 {
-    if let Some(c) = opts.context {
+    if let Some(c) = extra_context(&opts.extra_args).and_then(|v| v.parse::<u32>().ok()).or(opts.context) {
         return c;
     }
     if preset == PresetId::LowVram {
@@ -1118,6 +1127,15 @@ mod tests {
 
     /// The context is `--max-ctx` for the whole engine, so it is sized from the video memory the launch will really have: one card
     /// of a two-card request is that card's, and an engine that picks its own cards has no figure (the verified floor stays).
+    #[test]
+    fn extra_context_beats_the_form_and_the_preset_for_both_spellings() {
+        for args in [vec!["--max-ctx=262144".into()], vec!["--max-context".into(), "262144".into()]] {
+            let opts = LaunchOptions { context: Some(8192), extra_args: args, ..Default::default() };
+            let ctx = engine_context(PresetId::LowVram, &opts, &small_model(Some(4096)), &card(Some(100), 1), &tuning(), Some(GpuVendor::Nvidia));
+            assert_eq!(ctx, 262144);
+        }
+    }
+
     #[test]
     fn the_engine_context_is_sized_from_the_effective_cards_never_from_the_request() {
         use crate::gpuplan::{GpuPlan, GpuMemory, Supported};
