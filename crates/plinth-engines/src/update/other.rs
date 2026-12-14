@@ -46,13 +46,22 @@ const BASALT_REQUANT_BYTES: u64 = 47_300_000_000;
 const REQUANT_CONVERSION_MINUTES: u32 = 10;
 const TOKENIZER_BYTES: u64 = 14_000_000;
 
+fn strata_stable_tag(tag: &str) -> bool {
+    tag.strip_prefix('v').is_some_and(|version| {
+        let mut count = 0;
+        let valid = version.split('.').all(|part| {
+            count += 1;
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<u32>().is_ok()
+        });
+        valid && count == 3
+    })
+}
+
 /// The upstream feed may refer to a fixed older official GitHub asset, not a new download host.
 fn strata_producer_tag<'a>(url: &'a str, expected_name: &str) -> Option<&'a str> {
     let path = url.strip_prefix("https://github.com/Niko1221/Strata/releases/download/")?;
     let (tag, file) = path.split_once('/')?;
-    let nums: Vec<_> = tag.strip_prefix('v')?.split('.').collect();
-    let dotted = nums.len() == 3 && nums.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<u32>().is_ok());
-    (dotted && file == expected_name && file.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+    (strata_stable_tag(tag) && file == expected_name && file.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
         .then_some(tag)
 }
 
@@ -315,7 +324,7 @@ impl Updater {
     }
 
     /// Verify a reused archive using the official metadata for the release that actually published it.
-    /// Only a feed authenticated with the official API can choose the previous release.
+    /// Historical archives and mirrored feeds are checked against official release metadata.
     fn strata_previous_release(&self, tag: &str) -> Option<github::GhRelease> {
         let response = self.gh.official_get(&format!("/repos/{STRATA_REPO}/releases/tags/{tag}"))?;
         github::parse_release(&response, "Strata engine release").ok()
@@ -362,11 +371,26 @@ impl Updater {
                     files.push(TargetFile { name, url: pin.url.into(), size, sha256: Some(sha), trust: ChecksumTrust::Pinned });
                     continue;
                 }
-                if official && is_engine {
+                if is_engine {
                     let url = s(pkg, "url");
                     if let Some(tag) = strata_producer_tag(&url, &name).filter(|tag| {
                         issues::compare_versions(tag, &rel.tag_name) == Some(Ordering::Less)
                     }) {
+                        if !official {
+                            // A mirror may supply the bytes, but only GitHub's own release digest
+                            // can establish that this exact feed selected the older archive.
+                            if !strata_stable_tag(&rel.tag_name) {
+                                return Err(Error::Unsupported("The Strata feed does not name a stable release.".into()));
+                            }
+                            let current = previous(&rel.tag_name).ok_or_else(|| Error::Unsupported(
+                                "GitHub could not verify the mirrored Strata feed for this release.".into()
+                            ))?;
+                            let feed_url = format!("https://github.com/{STRATA_REPO}/releases/download/{}/strata-feed.json", rel.tag_name);
+                            verify_strata_producer(
+                                &current, &rel.tag_name, "strata-feed.json", &feed_url,
+                                feed_text.len() as u64, &sha256_hex(feed_text.as_bytes()),
+                            )?;
+                        }
                         let release = previous(tag).ok_or_else(|| Error::Unsupported(format!(
                             "GitHub could not verify the reused Strata engine archive {name} from {tag}."
                         )))?;
@@ -2075,7 +2099,32 @@ mod tests {
         assert!(wrong.to_string().contains("disagree"), "{wrong}");
         assert!(u.strata_from_with(&app, &official, &feed, Backend::Cuda13, |_| None).is_err());
         let mirror = fetched("https://mirror.example/https://api.github.com");
-        assert!(u.strata_from_with(&app, &mirror, &feed, Backend::Cuda13, |_| panic!("mirrored feed must not select a producer release")).is_err());
+        let feed_asset = github::GhAsset {
+            name: "strata-feed.json".into(),
+            size: feed.len() as u64,
+            digest: Some(format!("sha256:{}", sha256_hex(feed.as_bytes()))),
+            browser_download_url: format!("https://github.com/{STRATA_REPO}/releases/download/v0.2.31/strata-feed.json"),
+        };
+        let mut corroborated = app.clone();
+        corroborated.assets.push(feed_asset);
+        let matched = u.strata_from_with(&app, &mirror, &feed, Backend::Cuda13, |tag| match tag {
+            "v0.2.31" => Some(corroborated.clone()),
+            "v0.2.30" => Some(previous.clone()),
+            _ => panic!("unexpected release lookup"),
+        }).unwrap();
+        assert_eq!(matched.files[0].trust, ChecksumTrust::GithubOfficial);
+        assert_eq!(matched.files[1].trust, ChecksumTrust::MirrorOnly);
+
+        for answer in [None, Some(app.clone())] {
+            assert!(u.strata_from_with(&app, &mirror, &feed, Backend::Cuda13, |tag| {
+                assert_eq!(tag, "v0.2.31", "a feed without official corroboration cannot select a producer");
+                answer.clone()
+            }).is_err());
+        }
+        assert!(u.strata_from_with(&app, &mirror, &format!("{feed} "), Backend::Cuda13, |tag| {
+            assert_eq!(tag, "v0.2.31", "a different feed cannot select a producer");
+            Some(corroborated.clone())
+        }).is_err());
     }
 
     fn fetched(via: &str) -> github::Fetched {
