@@ -84,21 +84,59 @@ pub async fn search_gguf(client: &HfClient, query: &str, limit: usize) -> Result
     list(client, &format!("filter=gguf&search={}&sort=downloads&limit={limit}", pct_encode(query, false))).await
 }
 
-/// The next slice of search hits worth probing, as a range into the hit list.
+/// Probe search hits until `target` of them succeed, the hits run out, or `deadline` passes.
 ///
 /// A search page shows `target` cards, but a hit can fail to probe (no runnable
 /// files, an unsupported architecture, a registry error). Probing only the first
 /// `target` hits and dropping the failures can leave a single card on screen
-/// even when the registries returned plenty of matches (issue #294), so the
-/// caller probes in batches and asks again until the page is full or the hits
-/// run out. Each batch probes at most the number of cards still missing, so a
-/// page that fills on the first batch costs no extra probes.
-pub fn next_probe_batch(attempted: usize, total: usize, collected: usize, target: usize) -> Option<std::ops::Range<usize>> {
-    if collected >= target || attempted >= total {
-        return None;
+/// even when the registries returned plenty of matches (issue #294). Slots are
+/// refilled as probes finish rather than in batches: whenever a probe fails,
+/// the next untried hit starts at once, so one slow hit cannot hold up the
+/// backfill until the deadline while fast later hits sit untried. Successful
+/// plus in-flight probes never exceed `target`, so a page that fills on the
+/// first wave costs no extra probes, and one shared deadline bounds the whole
+/// search however many hits it takes. Results come back in hit order, with the
+/// last probe error alongside for the caller to report when nothing succeeded.
+pub async fn probe_until_full<T, E, F, Fut>(total: usize, target: usize, deadline: tokio::time::Instant, mut probe: F) -> (Vec<(usize, T)>, Option<E>)
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<T, E>> + Send + 'static,
+{
+    let mut got: Vec<(usize, T)> = vec![];
+    let mut last_err: Option<E> = None;
+    let mut next = 0;
+    let mut set = tokio::task::JoinSet::new();
+    loop {
+        while got.len() + set.len() < target && next < total {
+            let i = next;
+            next += 1;
+            let fut = probe(i);
+            set.spawn(async move { (i, fut.await) });
+        }
+        if set.is_empty() {
+            break;
+        }
+        match tokio::time::timeout_at(deadline, set.join_next()).await {
+            Ok(Some(Ok((i, Ok(v))))) => {
+                got.push((i, v));
+                if got.len() >= target {
+                    set.abort_all();
+                    break;
+                }
+            }
+            Ok(Some(Ok((_, Err(e))))) => last_err = Some(e),
+            Ok(Some(Err(_))) => {}
+            Ok(None) => break,
+            Err(_) => {
+                set.abort_all();
+                break;
+            }
+        }
     }
-    let end = (attempted + (target - collected)).min(total);
-    Some(attempted..end)
+    got.sort_by_key(|g| g.0);
+    (got, last_err)
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -184,18 +222,59 @@ mod tests {
         assert_eq!(g["q/a"][0].id, "b/a-GGUF");
         assert!(g.contains_key("z/z"));
     }
-    #[test]
-    fn probe_batches_backfill_past_failed_hits() {
-        // First batch: probe as many hits as the page wants.
-        assert_eq!(next_probe_batch(0, 20, 0, 6), Some(0..6));
-        // Five of the first six failed to probe: ask for five more instead of
-        // showing the one card that survived.
-        assert_eq!(next_probe_batch(6, 20, 1, 6), Some(6..11));
-        // The last batch is clipped to the hits there are.
-        assert_eq!(next_probe_batch(18, 20, 1, 6), Some(18..20));
-        // A full page, or no hits left, stops probing.
-        assert_eq!(next_probe_batch(6, 20, 6, 6), None);
-        assert_eq!(next_probe_batch(20, 20, 1, 6), None);
-        assert_eq!(next_probe_batch(0, 0, 0, 6), None);
+    #[tokio::test(start_paused = true)]
+    async fn probe_refills_slots_as_failures_finish() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        // Hit 0 hangs past the deadline, hits 1..6 fail at once, and the later
+        // hits succeed at once. Batch probing would wait on hit 0 and show
+        // nothing; refilling each failed slot returns hits 6..11 as cards at
+        // the deadline (hit 0 keeps the sixth slot until then), in hit order.
+        let started = Arc::new(Mutex::new(vec![]));
+        let probe = {
+            let started = started.clone();
+            move |i: usize| {
+                started.lock().unwrap().push(i);
+                async move {
+                    match i {
+                        0 => {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            Ok(i)
+                        }
+                        1..=5 => Err("no runnable files"),
+                        _ => Ok(i),
+                    }
+                }
+            }
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        let (got, last_err) = probe_until_full(20, 6, deadline, probe).await;
+        let ids: Vec<usize> = got.into_iter().map(|g| g.1).collect();
+        assert_eq!(ids, vec![6, 7, 8, 9, 10]);
+        assert_eq!(last_err, Some("no runnable files"));
+        // No hit past the ones needed was probed.
+        assert_eq!(*started.lock().unwrap(), (0..=10).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_stops_at_deadline_and_when_hits_run_out() {
+        use std::time::Duration;
+        // Every probe hangs: the shared deadline ends the search with nothing.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        let (got, last_err) = probe_until_full(20, 6, deadline, |i: usize| async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok::<usize, &str>(i)
+        })
+        .await;
+        assert!(got.is_empty());
+        assert_eq!(last_err, None);
+        // Fewer hits than the page wants: keep what succeeded, report the error.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        let (got, last_err) = probe_until_full(3, 6, deadline, |i: usize| async move {
+            if i == 1 { Err("registry error") } else { Ok(i) }
+        })
+        .await;
+        assert_eq!(got, vec![(0, 0), (2, 2)]);
+        assert_eq!(last_err, Some("registry error"));
     }
 }

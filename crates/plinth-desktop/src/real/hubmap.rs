@@ -630,41 +630,22 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
         }
         return Err(errors::from_hub(&HubError::NotFound { what: q.into() }));
     }
-    // Probe in batches until the page is full or the hits run out: a hit that fails to probe
-    // must not shrink the page when later matches were never tried (#294). One deadline bounds
-    // the whole search, however many batches it takes.
-    let mut got: Vec<(usize, Value)> = vec![];
-    let mut last_err = String::new();
-    let mut attempted = 0;
+    // Probe until the page is full or the hits run out, refilling each slot as
+    // its probe fails: a hit that fails to probe must not shrink the page when
+    // later matches were never tried (#294), and one slow hit must not hold
+    // the backfill up until the deadline. One deadline bounds the whole search.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
-    while let Some(batch) = discovery::next_probe_batch(attempted, listed.len(), got.len(), SEARCH_CARDS) {
-        attempted = batch.end;
-        let mut set = tokio::task::JoinSet::new();
-        for i in batch {
-            let (h, kind) = &listed[i];
-            let (app, repo, kind) = (app.clone(), h.id.clone(), *kind);
-            set.spawn(async move { (i, probe_cached_source(&app, &repo, "main", Some(kind)).await) });
+    let (got, probe_err) = discovery::probe_until_full(listed.len(), SEARCH_CARDS, deadline, |i| {
+        let (h, kind) = &listed[i];
+        let (app, repo, kind) = (app.clone(), h.id.clone(), *kind);
+        let (root, hw, facts) = (root.clone(), hw.clone(), facts.clone());
+        async move {
+            let (rep, _) = probe_cached_source(&app, &repo, "main", Some(kind)).await?;
+            card_from_probe(&app, &root, &rep, &hw, &facts)
         }
-        loop {
-            match tokio::time::timeout_at(deadline, set.join_next()).await {
-                Ok(Some(Ok((i, Ok((rep, _)))))) => match card_from_probe(app, &root, &rep, &hw, &facts) {
-                    Ok(c) => got.push((i, c)),
-                    Err(e) => last_err = e,
-                },
-                Ok(Some(Ok((_, Err(e))))) => last_err = e,
-                Ok(Some(Err(_))) => {}
-                Ok(None) => break,
-                Err(_) => {
-                    set.abort_all();
-                    break;
-                }
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-    }
-    got.sort_by_key(|g| g.0);
+    })
+    .await;
+    let last_err = probe_err.unwrap_or_default();
     if got.is_empty() {
         return Err(if last_err.is_empty() { errors::from_hub(&HubError::NotFound { what: q.into() }) } else { last_err });
     }
