@@ -392,7 +392,7 @@ pub async fn engine_install_plan(app: A<'_>, req: EngineReq) -> R<Value> {
     tokio::task::spawn_blocking(move || super::qeng::install_plan_blocking(&a, &root, id, &facts, free))
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|u| u.plain())
+        .map_err(|u| u.json().to_string())
 }
 
 #[tauri::command]
@@ -410,7 +410,7 @@ pub async fn engine_install(handle: AppHandle, app: A<'_>, req: EngineReq) -> R<
         let plan = tokio::task::spawn_blocking(move || super::qeng::install_plan_blocking(&a, &r2, id, &planning_facts, free))
             .await
             .map_err(|e| e.to_string())?
-            .map_err(|u| u.plain())?;
+            .map_err(|u| u.json().to_string())?;
         super::guard::check_run(&plan, req.confirm).map_err(|u| u.plain())?;
         let approved_bytes = plan["download_bytes"].as_u64().unwrap_or(0);
         let (task, ctl) = app.register_task("engine")?;

@@ -797,12 +797,24 @@ fn end_cancelled(app: &Arc<App>, h: &AppHandle, root: &Path, task: &str, step: &
 
 /// The plan for installing only the engine (the "install engine" button). Blocking.
 pub fn install_plan_blocking(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>) -> Result<Value, UiErr> {
+    engine_plan(app, root, id, facts, free, true)
+}
+
+/// Downloading a native pack without starting it must not require an installable engine.
+pub(super) fn native_install_estimate_blocking(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>) -> Result<Value, UiErr> {
+    engine_plan(app, root, id, facts, free, false)
+}
+
+fn engine_plan(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>, standalone: bool) -> Result<Value, UiErr> {
     let a = make(app, root, id)?;
-    let lib = EngLibrary::new(root);
-    let ip = install::plan_install_for(&lib, id, facts).map_err(|e| errors::from_engines(&e))?;
     let installed = installed_for(a.as_ref(), facts);
     let found = if installed.is_empty() { existing_builds(a.as_ref(), root, facts) } else { vec![] };
-    let dl = if installed.is_empty() && found.is_empty() { ip.download_bytes() } else { 0 };
+    let needs_download = installed.is_empty() && found.is_empty();
+    if standalone && needs_download {
+        install::download_build(a.as_ref(), facts).map_err(|e| errors::from_engines(&e))?;
+    }
+    let ip = install::plan_install_for(&EngLibrary::new(root), id, facts).map_err(|e| errors::from_engines(&e))?;
+    let dl = if needs_download { ip.download_bytes() } else { 0 };
     let big = Big { download_bytes: dl, write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
     Ok(json!({
         "engine": id.as_str(), "engine_name": label(id), "installed": !installed.is_empty(),
@@ -963,6 +975,9 @@ mod tests {
         let row = info(&app, d.path(), &hw, id);
         assert_eq!(row["install_parts"], json!([]), "the control bundle alone isn't an engine");
         let refusal = errors::from_engines(&install::download_build(a.as_ref(), &hw).unwrap_err());
+        let preflight = install_plan_blocking(&app, d.path(), id, &hw, Some(0)).unwrap_err();
+        assert_eq!(preflight.json(), refusal.json(), "even before disk checks, never offer only the control bundle");
+        assert!(native_install_estimate_blocking(&app, d.path(), id, &hw, None).is_ok(), "download-only native packs don't require an engine");
         assert_eq!(refusal.coded.params["engine"], "Strata");
         assert!(!refusal.english().contains("Qwen4"));
         assert_eq!(refusal.next, [errors::OPEN_LOGS]);
@@ -979,9 +994,22 @@ mod tests {
         hw.gpus[0].compute_capability = Some((8, 9));
         hw.gpus[0].driver_version = Some("550.00".into());
         let old = errors::from_engines(&install::download_build(a.as_ref(), &hw).unwrap_err());
+        assert_eq!(install_plan_blocking(&app, d.path(), id, &hw, None).unwrap_err().json(), old.json());
         assert_eq!(old.coded.code, Code::EnginePackageUnavailable);
         assert!(old.english().contains("550.00") && !old.english().contains("Qwen4"));
         assert_eq!(errors::default_next(Code::Unsupported), [errors::CHOOSE_OTHER_MODEL]);
+    }
+
+    #[test]
+    fn an_installed_build_needs_no_downloadable_package_307() {
+        let s = source();
+        let app = App::for_test(&s.app_dir);
+        let hw = HardwareFacts::default();
+        let id = EngineId::Basalt;
+        assert!(make(&app, &s.lib, id).unwrap().recommend_build(&hw).is_none());
+        let plan = install_plan_blocking(&app, &s.lib, id, &hw, None).unwrap();
+        assert_eq!(plan["installed"], true);
+        assert_eq!(plan["download_bytes"], 0);
     }
 
     // ---- a folder that is the source of an installed build is not offered for a second check ----

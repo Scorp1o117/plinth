@@ -239,7 +239,7 @@ test('Install asks only for an engine; an unidentified Radeon never suggests swi
   const bridge = globalThis.__TAURI__;
   const { invoke } = bridge.core, { listen } = bridge.event;
   const calls = [];
-  let progress;
+  let progress, failureAt;
   const params = { engine: 'Strata', gpu: 'AMD Radeon(TM) Graphics' };
   const error = { code: 'engine_package_unknown_radeon', params, next: [{ key: 'act.open_logs', action: 'open_logs' }] };
   S.engines = [{ ...STRATA, installed: false, support: { level: 'limited', reasons: [] } }];
@@ -248,15 +248,22 @@ test('Install asks only for an engine; an unidentified Radeon never suggests swi
     bridge.core.invoke = async (cmd, args) => {
       if (cmd === 'engine_list') return S.engines;
       calls.push([cmd, args.req]);
+      if (cmd === failureAt) throw JSON.stringify(error);
       return cmd === 'engine_install_plan' ? { confirm: { required: false } } : 'install-307';
     };
     await store.wire();
-    for (const current of [null, { repo: REPO, file: 'Qwen4-35B-A3B-Ultra.strata', engine: 'strata' }]) {
+    const ultra = { repo: REPO, file: 'Qwen4-35B-A3B-Ultra.strata', engine: 'strata' };
+    for (const [current, stage] of [[null, 'engine_install_plan'], [ultra, 'engine_install_plan'], [ultra, 'engine_install'], [ultra, 'progress']]) {
       S.current = current;
+      S.engineTask = null;
+      failureAt = stage;
       calls.length = 0;
       await engines.actions['eng-install']({ ...fakeEl(), dataset: { eng: 'strata' } });
-      assert.deepEqual(calls, [['engine_install_plan', { engine: 'strata' }], ['engine_install', { engine: 'strata', confirm: false }]]);
-      progress({ payload: { kind: 'engine', task_id: 'install-307', state: 'error', error } });
+      const expected = [['engine_install_plan', { engine: 'strata' }]];
+      if (stage !== 'engine_install_plan') expected.push(['engine_install', { engine: 'strata', confirm: false }]);
+      assert.deepEqual(calls, expected);
+      if (stage === 'progress') progress({ payload: { kind: 'engine', task_id: 'install-307', state: 'error', error } });
+      assert.equal(S.engineTask?.state, 'error');
       for (const language of ['zh-CN', 'en']) {
         i18n.setLanguage(language);
         engines.render();

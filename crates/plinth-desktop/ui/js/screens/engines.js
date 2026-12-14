@@ -275,7 +275,17 @@ export const actions = {
       S.engineTask = { engine: id, state: 'running', pct: 0, message: t('studio.starting_the_install') };
       notify('engine');
       await api.engineInstall(id, confirm);
-    } catch (err) { S.engineTask = null; notify('engine'); bad(b, err.message); }
+    } catch (err) {
+      // A package can be refused before the task starts. Keep its explanation and actions on the card.
+      if (err.code === 'engine_package_unknown_radeon' || err.code === 'engine_package_unavailable') {
+        S.engineTask = { engine: id, state: 'error', error: err.coded };
+        notify('engine');
+        return;
+      }
+      S.engineTask = null;
+      notify('engine');
+      bad(b, err.message);
+    }
   },
   async 'eng-cancel'() { if (S.engineTask?.task_id) await api.downloadCancel(S.engineTask.task_id).catch(() => {}); },
   async 'scan-add'(b) {

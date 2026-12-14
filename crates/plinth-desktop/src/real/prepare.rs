@@ -512,7 +512,7 @@ async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::Hardw
     }
     let free = free_bytes_for(hw, root);
     let (a, r, f) = (app.clone(), root.to_path_buf(), facts.clone());
-    let install = tokio::task::spawn_blocking(move || qeng::install_plan_blocking(&a, &r, id, &f, free)).await.map_err(|e| e.to_string())?.map_err(|e| e.plain())?;
+    let install = tokio::task::spawn_blocking(move || qeng::native_install_estimate_blocking(&a, &r, id, &f, free)).await.map_err(|e| e.to_string())?.map_err(|e| e.plain())?;
     let engine_bytes = install["download_bytes"].as_u64().unwrap_or(0);
     let files: Vec<_> = pack.files.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect();
     let space = space::plan(root, &rep.repo, &rep.revision, &files, Some(file), 0);
