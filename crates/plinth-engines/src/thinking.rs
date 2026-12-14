@@ -45,17 +45,29 @@
 //!   without a gateway; with the switch off the key is not written and the engine's own default stands. It used to be a
 //!   hard-coded `"off"` no switch could change, dead on the PolyStrata control, which reads only `reasoning_effort`
 //!   ([`crate::control::run_config_json`]).
-//! * **Basalt**: this engine's server reads the same API fields per request as the Strata family, but Plinth's gateway
-//!   leaves an unasked Basalt body untouched ([`ThinkingRoute::LaunchOnly`]): what a request that names no level gets is the
-//!   start's model entry `reasoning-effort` (`serve/config.py`, `serve/service.py`; [`crate::basalt`]), written while the
-//!   Settings switch is on. So the switch works for Basalt without a field any pack's dialect might read differently, and a
-//!   request that names its own effort or thinking switch still wins (`Service.thinking_kwargs` applies the entry's level
-//!   only when the request named none). An ask spelled in a field Basalt's serve does not read (`thinking` object, top-level
-//!   `enable_thinking`) or an Anthropic request whose translation drops `thinking` is carried into
-//!   `chat_template_kwargs.enable_thinking`, the field it does read per request, so an explicit ask for thinking is never
-//!   lost to the launch level. The gateway does not rewrite a `reasoning_effort` or `chat_template_kwargs` the client
-//!   wrote: Basalt's own `chat_inputs` gives an off field precedence over any on field (`serve/frontend.py`), and that
-//!   conflict among the client's own fields stays the engine's call rather than a silent override by the gateway.
+//! * **Basalt** (the pinned v0.7.1 release; `serve/frontend.py::openai_to_messages` and
+//!   `serve/service.py::Service.thinking_kwargs`, [`crate::basalt`]): the start's model entry `reasoning-effort`
+//!   (`none` while the Settings switch is on, absent while it is off) is what a request gets when it names neither an
+//!   effort nor a thinking switch. The engine's frontend reads an explicit `reasoning_effort` (or
+//!   `chat_template_kwargs.reasoning_effort`) and passes it to `thinking_kwargs` ahead of the launch level, so a client
+//!   that names its own effort wins and its word is never rewritten by the gateway. The frontend reads
+//!   `chat_template_kwargs.enable_thinking` only as an off switch: `false` disables reasoning
+//!   (`chat_template_kwargs.thinking: false` is the same off switch), while `enable_thinking: true` is not carried
+//!   into template kwargs and does not override the launch level. Basalt v0.7.1 has no neutral per-request
+//!   "think on" switch: the only request fields that enable reasoning there are an explicit effort level or a
+//!   reasoning budget. The gateway therefore carries an explicit **off**
+//!   ask spelled outside that field (`thinking: {"type": "disabled"}`, top-level `enable_thinking: false`, or an
+//!   Anthropic request translated into chat completions) into `chat_template_kwargs.enable_thinking: false`, which the
+//!   engine reads; it leaves an ask for thinking in such a spelling untouched ([`Applied::LaunchOnly`]) rather than
+//!   inventing an effort level or writing an `enable_thinking: true` the engine ignores. So on Basalt v0.7.1 a request
+//!   that asks for thinking without naming an effort (for example `thinking: {"type": "enabled"}` with no
+//!   `reasoning_effort`) still gets the launch level when the Settings switch is on; naming an effort level is the
+//!   engine's own way to ask for reasoning. On its native `/v1/messages` route Basalt's own Anthropic parser reads the
+//!   `thinking` object (`disabled`, or `budget_tokens` for a level); the translated route drops that object, so only
+//!   the off ask can be carried there. The gateway never rewrites a client-written `reasoning_effort` or
+//!   `chat_template_kwargs`; conflicts among the client's own fields stay the engine's call (`openai_to_messages` lets
+//!   an off field win over an on field, and `Service.thinking_kwargs` applies the launch level only when neither
+//!   `reasoning_effort` nor `enable_thinking` is in the request kwargs).
 
 use serde_json::{Map, Value};
 
@@ -76,11 +88,13 @@ pub enum ThinkingRoute {
     /// The server reads the switch per request: it hands `chat_template_kwargs` to the model's own chat template
     /// (llama.cpp) or maps it itself (the Strata family's control server).
     ChatTemplate,
-    /// The engine's server has no per-request switch Plinth's gateway writes to for an unasked request: the launch decides. Basalt
-    /// reads the API fields per request, but Plinth sets the level a request that names none gets at launch (the model entry's
-    /// `reasoning-effort`, from the same Settings switch, issue #194), and leaves an unasked body untouched. An explicit ask
-    /// spelled in a field Basalt's serve does not read is still carried into `chat_template_kwargs.enable_thinking` without
-    /// touching the client's own fields.
+    /// The engine decides reasoning at launch unless the request names a field its server reads: Basalt v0.7.1
+    /// reads a client `reasoning_effort` and an off `chat_template_kwargs.enable_thinking` per request, while Plinth
+    /// sets the level a request that names none gets at launch (the model entry's `reasoning-effort`, from the same
+    /// Settings switch, issue #194). The gateway leaves an unasked body untouched and carries only an explicit off ask
+    /// from a spelling Basalt does not read into `chat_template_kwargs.enable_thinking: false`. An ask for thinking
+    /// with no effort level stays as the client wrote it: v0.7.1 has no neutral per-request on switch, so the launch
+    /// level stands rather than the gateway inventing a strength.
     LaunchOnly,
 }
 
@@ -89,9 +103,10 @@ pub enum ThinkingRoute {
 pub enum Applied {
     /// `chat_template_kwargs.enable_thinking` was written (`false` for no reasoning).
     ChatTemplate { enable_thinking: bool },
-    /// The engine decides reasoning at launch and the body was sent as the client wrote it: either an unasked request while
-    /// the person's default is on, or an explicit ask already in a field the engine reads (`reasoning_effort` or
-    /// `chat_template_kwargs` on Basalt).
+    /// The engine decides reasoning at launch and the body was sent as the client wrote it: an unasked request (while
+    /// the person's default is on or off, as the launch level decides), an explicit ask already in a field the engine
+    /// reads (`reasoning_effort` or `chat_template_kwargs` on Basalt), or an ask for thinking Basalt v0.7.1 cannot
+    /// express without an effort level.
     LaunchOnly,
 }
 
@@ -121,8 +136,9 @@ pub fn route_of(engine: Option<EngineId>) -> ThinkingRoute {
         // The Strata family's control server reads `chat_template_kwargs`/`reasoning_effort` per request, and applies
         // its run config's level only when the request names neither (serve/server.py: `with_shared`).
         Some(EngineId::Strata) | Some(EngineId::Polystrata) => ThinkingRoute::ChatTemplate,
-        // Basalt sets the level for a request that names none at launch; an explicit ask is still honoured per request
-        // (`apply` carries the spellings its serve does not read into `chat_template_kwargs.enable_thinking`).
+        // Basalt sets the level for a request that names none at launch; a client's own reasoning_effort wins per
+        // request, and only an explicit off ask spelled somewhere else is carried into the template switch Basalt
+        // reads (v0.7.1 ignores `enable_thinking: true`, so think-on asks are left untouched).
         Some(EngineId::Basalt) => ThinkingRoute::LaunchOnly,
     }
 }
@@ -177,8 +193,8 @@ fn disables_reasoning(word: &str) -> bool {
 /// it after the template switch and `none`/`off` disables thinking outright. Every other `reasoning_effort` value is
 /// left exactly as the client wrote it: a level, a conflicting off field beside a client's own template switch, or a
 /// word the gateway does not know (`"auto"`), so a default the gateway applies never rewrites a person's explicit
-/// value. Basalt reads the request fields itself, so nothing here touches its `reasoning_effort` at all. Returns
-/// `enable_thinking`.
+/// value. Basalt reads the request fields itself, so nothing here touches its `reasoning_effort` at all; its caller
+/// only writes the template switch for an explicit off ask. Returns `enable_thinking`.
 fn write_ask(obj: &mut Map<String, Value>, ask: ThinkingAsk, engine: Option<EngineId>) -> bool {
     let enable_thinking = ask == ThinkingAsk::On;
     {
@@ -191,8 +207,8 @@ fn write_ask(obj: &mut Map<String, Value>, ask: ThinkingAsk, engine: Option<Engi
         }
     }
     match engine {
-        // Basalt reads chat_template_kwargs.enable_thinking and reasoning_effort per request itself; only the
-        // template switch is written (when an ask arrived in a spelling Basalt's serve does not read).
+        // Basalt's serve reads chat_template_kwargs.enable_thinking only as an off switch (v0.7.1
+        // serve/frontend.py::openai_to_messages); `apply` reaches this arm for an explicit off ask only.
         Some(EngineId::Basalt) => {}
         Some(EngineId::Strata | EngineId::Polystrata) => {
             // These control servers read `reasoning_effort` too; write "none" beside `enable_thinking: false`, and
@@ -239,15 +255,19 @@ pub fn apply(body: &mut Value, engine: Option<EngineId>, default_off: bool) -> O
     match (ask_with_field(body), launch_only) {
         (Some((ask, field)), true) => match field {
             // Basalt's serve reads reasoning_effort and chat_template_kwargs.enable_thinking per request itself; a
-            // field the client wrote is sent byte for byte (Basalt's own `chat_inputs` lets an off field win).
+            // field the client wrote is sent byte for byte (its frontend lets an off field win).
             AskField::Effort | AskField::Template => Some(Applied::LaunchOnly),
-            // These spellings are not fields Basalt's serve reads: carry the ask in the template switch it reads per
-            // request, without touching anything the client wrote itself.
-            AskField::Thinking | AskField::TopLevel => {
+            // These off spellings are not fields Basalt's serve reads: carry the off ask in the template switch it
+            // reads per request, without touching anything the client wrote itself.
+            AskField::Thinking | AskField::TopLevel if ask == ThinkingAsk::Off => {
                 let obj = body.as_object_mut()?;
                 let enable_thinking = write_ask(obj, ask, engine);
                 Some(Applied::ChatTemplate { enable_thinking })
             }
+            // Basalt v0.7.1 ignores chat_template_kwargs.enable_thinking: true and has no neutral on switch; only
+            // an explicit effort level (or a reasoning budget) enables reasoning per request there. Leave the body as
+            // written instead of inventing a strength the client never asked for.
+            AskField::Thinking | AskField::TopLevel => Some(Applied::LaunchOnly),
         },
         (Some((ask, _)), false) => {
             let obj = body.as_object_mut()?;
@@ -267,11 +287,14 @@ pub fn apply(body: &mut Value, engine: Option<EngineId>, default_off: bool) -> O
 /// The same for a translated Anthropic request: the ask is read from `request` (the Anthropic body, whose `thinking`
 /// object the translation drops) and written into `chat`, the chat-completions body the gateway builds for the engine.
 /// The translation drops the other spellings of the ask too (top-level `enable_thinking`, `chat_template_kwargs`,
-/// `reasoning_effort`), so an explicit ask is always written into the chat body — for Basalt as well, whose serve reads
-/// `chat_template_kwargs.enable_thinking` per request. No client-written field exists in the translated body yet, so no
-/// client value is rewritten.
+/// `reasoning_effort`), so an explicit ask is written into the chat body. For Basalt v0.7.1 only an explicit off ask
+/// can be carried (`chat_template_kwargs.enable_thinking: false`); an ask for thinking is left unmatched rather than
+/// given an invented effort level, because its serve ignores `enable_thinking: true` and uses the launch level when
+/// the request names no effort. No client-written field exists in the translated body yet, so no client value is
+/// rewritten.
 pub fn apply_translated(request: &Value, chat: &mut Value, engine: Option<EngineId>, default_off: bool) -> Option<Applied> {
     match ask_with_field(request) {
+        Some((ThinkingAsk::On, _)) if route_of(engine) == ThinkingRoute::LaunchOnly => Some(Applied::LaunchOnly),
         Some((ask, _)) => {
             let obj = chat.as_object_mut()?;
             let enable_thinking = write_ask(obj, ask, engine);
@@ -460,31 +483,35 @@ mod tests {
     }
 
     #[test]
-    fn basalt_carries_an_ask_the_client_spelled_in_another_field() {
-        // Basalt's serve reads chat_template_kwargs.enable_thinking and reasoning_effort per request, but the gateway
-        // leaves unasked bodies (and an explicit reasoning_effort) alone because the start sets the default. An ask in
-        // one of the other spellings — or an Anthropic request whose translation drops `thinking` — must still reach it,
-        // or a request that explicitly asks for thinking is silently overruled by the launch level.
-        for (extra, want) in [
-            (json!({"thinking": {"type": "enabled"}}), true),
-            (json!({"thinking": {"type": "disabled"}}), false),
-            (json!({"enable_thinking": true}), true),
-            (json!({"enable_thinking": false}), false),
-        ] {
+    fn basalt_only_carries_the_off_ask_the_client_spelled_in_another_field() {
+        // Basalt v0.7.1 reads chat_template_kwargs.enable_thinking only as an off switch (false); it ignores true.
+        // It has no neutral per-request on switch, so an on-ask written in a spelling its frontend does not parse
+        // stays untouched instead of the gateway inventing a reasoning strength.
+        for extra in [json!({"thinking": {"type": "disabled"}}), json!({"enable_thinking": false})] {
             let mut body = chat(extra.clone());
-            assert_eq!(apply(&mut body, Some(EngineId::Basalt), true), Some(Applied::ChatTemplate { enable_thinking: want }), "{extra}");
-            assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(want), "{extra} -> {body}");
+            assert_eq!(apply(&mut body, Some(EngineId::Basalt), true), Some(Applied::ChatTemplate { enable_thinking: false }), "{extra}");
+            assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": false}), "{extra} -> {body}");
             for key in extra.as_object().unwrap().keys() {
                 assert_eq!(body[key], extra[key], "the client's own field stays as written: {key} in {body}");
             }
         }
-        // Conflicts among fields the client wrote are Basalt's own call: its `chat_inputs` (`serve/frontend.py`)
-        // gives any off field precedence over any on field. The gateway carries only the ask and never rewrites a
-        // client's reasoning_effort, so no explicit preference is silently replaced.
-        let mut body = chat(json!({"thinking": {"type": "enabled"}, "reasoning_effort": "none"}));
-        apply(&mut body, Some(EngineId::Basalt), true);
-        assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": true}), "{body}");
-        assert_eq!(body["reasoning_effort"], json!("none"), "the client's explicit effort stays: {body}");
+        for extra in [
+            json!({"thinking": {"type": "enabled"}}),
+            json!({"thinking": {"type": "adaptive"}}),
+            json!({"enable_thinking": true}),
+        ] {
+            let initial = chat(extra.clone());
+            let mut body = initial.clone();
+            assert_eq!(apply(&mut body, Some(EngineId::Basalt), true), Some(Applied::LaunchOnly), "{extra}");
+            assert_eq!(body, initial, "no ineffective template switch and no invented effort level: {extra} -> {body}");
+        }
+        // Conflicts among fields the client wrote are Basalt's own call; the gateway never rewrites a client's effort
+        // and never adds an effort of its own. An on-ask beside effort none is left exactly as written.
+        let initial = chat(json!({"thinking": {"type": "enabled"}, "reasoning_effort": "none"}));
+        let mut body = initial.clone();
+        assert_eq!(apply(&mut body, Some(EngineId::Basalt), true), Some(Applied::LaunchOnly));
+        assert_eq!(body, initial, "the client's explicit effort stays and no enable_thinking true is added: {body}");
+        // An off-ask beside an explicit level writes only the off template switch, keeping the client's level.
         let mut body = chat(json!({"thinking": {"type": "disabled"}, "reasoning_effort": "high"}));
         apply(&mut body, Some(EngineId::Basalt), true);
         assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": false}), "{body}");
@@ -504,20 +531,50 @@ mod tests {
         let mut body = initial.clone();
         assert_eq!(apply(&mut body, Some(EngineId::Basalt), false), None);
         assert_eq!(body, initial);
-        // a translated Anthropic request: the `thinking` object is dropped by the translation, so the ask is carried here
-        for (kind, want) in [("enabled", true), ("disabled", false)] {
-            let request = json!({"model": "m", "max_tokens": 16, "thinking": {"type": kind},
-                "messages": [{"role": "user", "content": "hi"}]});
-            let mut translated = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16});
-            assert_eq!(apply_translated(&request, &mut translated, Some(EngineId::Basalt), true), Some(Applied::ChatTemplate { enable_thinking: want }), "{kind}");
-            assert_eq!(translated["chat_template_kwargs"], json!({"enable_thinking": want}), "{kind}: {translated}");
-            assert!(translated.get("thinking").is_none(), "{kind}: {translated}");
-        }
+        // a translated Anthropic request: the `thinking` object is dropped by the translation, so an off ask is carried here
+        let off = json!({"model": "m", "max_tokens": 16, "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": "hi"}]});
+        let mut translated = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16});
+        assert_eq!(apply_translated(&off, &mut translated, Some(EngineId::Basalt), true), Some(Applied::ChatTemplate { enable_thinking: false }));
+        assert_eq!(translated["chat_template_kwargs"], json!({"enable_thinking": false}), "{translated}");
+        assert!(translated.get("thinking").is_none(), "{translated}");
+        // an on ask is left unmatched: no template switch Basalt ignores and no strength the client never named
+        let on = json!({"model": "m", "max_tokens": 16, "thinking": {"type": "enabled"},
+            "messages": [{"role": "user", "content": "hi"}]});
+        let initial = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16});
+        let mut translated = initial.clone();
+        assert_eq!(apply_translated(&on, &mut translated, Some(EngineId::Basalt), true), Some(Applied::LaunchOnly));
+        assert_eq!(translated, initial, "no template true and no strength invented: {translated}");
         // an unasked translated request with the default on still leaves the launch level alone
         let plain = json!({"model": "m", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]});
         let mut translated = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16});
         assert_eq!(apply_translated(&plain, &mut translated, Some(EngineId::Basalt), true), Some(Applied::LaunchOnly));
         assert!(translated.get("chat_template_kwargs").is_none(), "{translated}");
+    }
+
+    #[test]
+    fn an_unknown_openai_compatible_backend_uses_the_template_switch_like_llama_cpp() {
+        assert_eq!(route_of(None), ThinkingRoute::ChatTemplate);
+        let untouched = chat(json!({}));
+        let mut body = untouched.clone();
+        assert_eq!(apply(&mut body, None, false), None);
+        assert_eq!(body, untouched);
+        let mut body = chat(json!({}));
+        assert_eq!(apply(&mut body, None, true), Some(Applied::ChatTemplate { enable_thinking: false }));
+        assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": false}));
+        // an explicit ask for thinking wins over the default, and a disabling effort word beside it is removed as for llama.cpp
+        let mut body = chat(json!({"thinking": {"type": "enabled"}, "reasoning_effort": "none", "temperature": 0.3}));
+        assert_eq!(apply(&mut body, None, true), Some(Applied::ChatTemplate { enable_thinking: true }));
+        assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": true}));
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["temperature"], json!(0.3));
+        // an explicit level is kept as written and asks for thinking; an explicit off ask writes only the switch
+        let mut body = chat(json!({"reasoning_effort": "high"}));
+        assert_eq!(apply(&mut body, None, true), Some(Applied::ChatTemplate { enable_thinking: true }));
+        assert_eq!(body["reasoning_effort"], json!("high"));
+        let mut body = chat(json!({"reasoning_effort": "none"}));
+        assert_eq!(apply(&mut body, None, true), Some(Applied::ChatTemplate { enable_thinking: false }));
+        assert_eq!(body["reasoning_effort"], json!("none"));
     }
 
     #[test]
