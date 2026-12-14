@@ -475,6 +475,34 @@ async fn safetensors_header_is_read_in_one_or_two_ranges() {
 }
 
 #[tokio::test]
+async fn a_generic_adapter_does_not_hide_missing_model_shards() {
+    let data = GgufBuilder::new()
+        .kv("general.architecture", V::Str("llama".into()))
+        .kv("general.type", V::Str("adapter".into()))
+        .tensor("blk.0.attn_q.weight.lora_a", &[256, 8], 0)
+        .build(1 << 20);
+    let fake = Fake::start(move |r| {
+        if r.path.starts_with("/api/models/test/tiny/tree/") {
+            Response::json(serde_json::json!([
+                tree_entry("generic.gguf", data.len()),
+                tree_entry("m-Q8_0-00001-of-00002.gguf", 1 << 20),
+            ]))
+        } else if r.path.starts_with("/test/tiny/resolve/main/generic.gguf") {
+            serve_file(&data, r, true)
+        } else {
+            Response::status(404)
+        }
+    }).await;
+    let client = HfClient::new(config(vec![fake.url.clone()])).unwrap();
+    let rep = plinth_hub::probe(&client, "test/tiny", "main", &ProbeOptions::new(hw())).await.unwrap();
+    assert!(rep.recommended_variant.is_none());
+    assert_eq!(rep.variants.len(), 1);
+    assert!(!rep.variants[0].complete);
+    assert_eq!(rep.variants[0].shards, 2);
+    assert!(rep.notes.iter().any(|n| n.contains("LoRA adapter")));
+}
+
+#[tokio::test]
 async fn probe_runs_end_to_end_against_the_fake_hub() {
     let data = llama_gguf(40_000);
     let size = data.len();

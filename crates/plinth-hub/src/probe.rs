@@ -690,20 +690,19 @@ async fn probe_gguf(
     });
 
     let has_layers = if h.partial { h.arch_u64("block_count").unwrap_or(0) > 0 } else { gr.tensors.iter().any(|t| t.name.starts_with("blk.")) };
-    if is_adapter(h) {
-        report.notes.push(format!("{} is a LoRA adapter. It needs a base model and cannot run alone.", rep.id));
-        return Ok(());
-    }
-    if !has_layers {
-        report.notes.push(format!(
-            "{} has no transformer layers: it is a companion table (for example per-layer embeddings), not a model that runs alone.",
-            rep.id
-        ));
+    let adapter = is_adapter(h);
+    if adapter || !has_layers {
+        let reason = if adapter {
+            format!("{} is a LoRA adapter. It needs a base model and cannot run alone.", rep.id)
+        } else {
+            format!("{} has no transformer layers: it is a companion file of another model.", rep.id)
+        };
+        report.notes.push(reason.clone());
         let sha = rep.first().sha256.as_deref();
         let incomplete: Vec<&GgufGroup> = all_models.iter().copied().filter(|g| !g.complete).collect();
         // An architecture llama.cpp cannot run (audio, VAD, encoders) is reported as that, not as a companion table.
         let by_arch = compat::judge_llama_cpp(&arch, None, sha);
-        let verdict = if !arch.is_empty() && matches!(by_arch.verdict, Verdict::Unsupported { .. }) {
+        let verdict = if !adapter && !arch.is_empty() && matches!(by_arch.verdict, Verdict::Unsupported { .. }) {
             by_arch
         } else if !incomplete.is_empty() {
             for g in &incomplete {
@@ -725,7 +724,7 @@ async fn probe_gguf(
                 engine: EngineId::LlamaCpp,
                 verdict: Verdict::Unsupported {
                     cause: compat::Cause::Files,
-                    reason: format!("Every model variant in this repository is an incomplete split ({} variants miss a shard); the only complete GGUF is a companion table.", incomplete.len()),
+                    reason: format!("{} model variant(s) are missing shards. {reason}", incomplete.len()),
                 },
                 verified: false,
                 experimental: false,
@@ -735,7 +734,7 @@ async fn probe_gguf(
         } else {
             EngineCompat {
                 engine: EngineId::LlamaCpp,
-                verdict: Verdict::Unsupported { cause: compat::Cause::Files, reason: "This GGUF has no transformer layers; it is a companion file of another model.".into() },
+                verdict: Verdict::Unsupported { cause: compat::Cause::Files, reason },
                 verified: false,
                 experimental: false,
                 reasons: vec![],
