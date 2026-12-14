@@ -729,6 +729,10 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
         Some(revision) => super::library::find_pinned_model_path(&root, &plan.repo, revision, &plan.file_label),
         // A non-commit revision is the row's own folder (`main`, a ModelScope ref, an import's `imported`): look it up by
         // that identity, not by the old main-first default. The pinned contract above is untouched.
+        None if plan.json["source_exact_row"].as_bool() == Some(true) => {
+            super::library::resolve_model_file(&root, &plan.repo, Some(&plan.revision), &plan.file_label, true)
+                .map(|choice| choice.path)
+        }
         None => super::library::find_model_path_at(&root, &plan.repo, Some(&plan.revision), &plan.file_label),
     };
     let model_path = match path {

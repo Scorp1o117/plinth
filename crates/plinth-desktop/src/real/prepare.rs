@@ -1117,13 +1117,18 @@ pub fn plan_read_event(e: &plinth_engines::adapter::ProgressEvent, shards: &[Pat
 /// the conversion reads them in place and writes only into `derived/` of the library.
 async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engines::EngineId, hw: &Arc<plinth_runtime::HardwareProfile>, root: &Path, name: String, quant: String, verdict: Value) -> Result<Value, String> {
     let file = req.file.clone().unwrap_or_default();
+    let selection = req.revision.is_none()
+        .then(|| super::library::resolve_model_file(root, &req.repo, None, &file, false)).flatten();
     let model_path = match req.revision.as_deref() {
         Some(revision) => super::library::find_pinned_model_path(root, &req.repo, revision, &file),
-        _ => find_model_path(root, &req.repo, &file),
+        None => selection.as_ref().map(|choice| choice.path.clone()),
     };
     let Some(model_path) = model_path else {
         return Err(err(Code::PlanNeedsFiles, &[("engine", json!(qeng::label(id)))]));
     };
+    // The identity mismatch affects unpinned GGUF. Leave the existing native-package and pinned routes alone.
+    let selection = selection.filter(|choice| !plinth_hub::probe::is_commit(&choice.revision)
+        && choice.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")));
     let facts = engine_facts(hw);
     let free = free_bytes_for(hw, root);
     let (a, r, mpath, f, h2) = (app.clone(), root.to_path_buf(), model_path.clone(), facts, h.clone());
@@ -1175,7 +1180,12 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
         problems.push(Coded::new(Code::PlanInputsUnresolved).with("model", name.clone()).to_json());
     }
     let model_gb = pj["model_gb"].as_f64().unwrap_or(0.0);
-    let file_name = if req.revision.is_some() || native_hub::engine(&file).is_some() { file } else { model_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() };
+    let file_name = selection.as_ref().map(|choice| choice.file.clone()).unwrap_or_else(|| {
+        if req.revision.is_some() || native_hub::engine(&file).is_some() { file }
+        else { model_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
+    });
+    let local_revision = selection.as_ref().map(|choice| choice.revision.clone())
+        .or_else(|| req.revision.clone()).unwrap_or_else(|| "imported".into());
     let install_bytes = qp.big.download_bytes;
     let write_bytes = qp.big.write_bytes;
     // The state and the steps left decide whether the convert step does anything; the bytes are only the cap and the text. An older-rule
@@ -1222,7 +1232,7 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
     }
     pj = json!({
         "id": id_s, "repo": req.repo, "name": name, "file": file_name, "quant": quant, "engine": id.as_str(), "engine_name": qeng::label(id),
-        "library_root": root.to_string_lossy(), "downloads": [{ "name": file_name, "size_gb": model_gb, "reuse": true }],
+        "library_root": root.to_string_lossy(), "source_exact_row": selection.is_some(), "downloads": [{ "name": file_name, "size_gb": model_gb, "reuse": true }],
         // A Q4 plan's model files are already local (download or import); its engine install stays
         // on its own path. No model download source is offered here (issue #80).
         "source_order": "huggingface_only", "source_plan": [],
@@ -1242,7 +1252,7 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
     });
     app.plans.lock().unwrap().insert(
         id_s.clone(),
-        PlanRec { id: id_s, repo: req.repo.clone(), revision: req.revision.clone().unwrap_or_else(|| "imported".into()), file_label: file_name, engine: id.as_str().into(), library_root: root.to_path_buf(), files: vec![], json: pj.clone() },
+        PlanRec { id: id_s, repo: req.repo.clone(), revision: local_revision, file_label: file_name, engine: id.as_str().into(), library_root: root.to_path_buf(), files: vec![], json: pj.clone() },
     );
     Ok(pj)
 }

@@ -555,17 +555,28 @@ fn native_hub_weights(dir: &Path) -> Option<String> {
 /// version still on disk) and never silently `main` (issue #279). A repo, revision or file that is not one name inside
 /// this library is refused before anything is read.
 pub fn find_model_path_at(root: &Path, repo: &str, revision: Option<&str>, file: &str) -> Option<PathBuf> {
+    resolve_model_file(root, repo, revision, file, false).map(|choice| choice.path)
+}
+
+pub(super) struct ResolvedModelFile {
+    pub(super) path: PathBuf,
+    pub(super) revision: String,
+    pub(super) file: String,
+}
+
+/// Preserve the selected logical folder and relative file name even when the physical bytes are referenced in place.
+pub(super) fn resolve_model_file(root: &Path, repo: &str, revision: Option<&str>, file: &str, exact_file: bool) -> Option<ResolvedModelFile> {
     let (owner, name) = repo.split_once('/')?;
     if !one_folder(owner) || !one_folder(name) {
         return None;
     }
     let dir = root.join("models").join(owner).join(name);
-    let mut best: Option<PathBuf> = None;
+    let mut best: Option<ResolvedModelFile> = None;
     // The revision the caller named, if any. It is matched again against each folder's own identity below, so the
     // option alone never decides that a commit-tagged folder may answer: an empty or escaped name is refused here
     // and a folder that does not answer for it is not allowed to hand out a file.
     let asked = revision.filter(|want| one_folder(want));
-    if revision.is_some() && asked.is_none() {
+    if (revision.is_some() || exact_file) && asked.is_none() {
         return None;
     }
     let mut revisions: Vec<_> = std::fs::read_dir(&dir).ok()?.flatten().filter(|e| e.path().is_dir()).collect();
@@ -594,14 +605,17 @@ pub fn find_model_path_at(root: &Path, repo: &str, revision: Option<&str>, file:
     }
     for rev in revisions {
         let rev_dir = rev.path();
+        if exact_file && rev_dir.file_name().and_then(|name| name.to_str()) != asked {
+            continue;
+        }
         if let Some(commit) = native_hub_commit(&rev_dir) {
             // A native pack answers only through the canonical path its own manifest names: `ready_path` rebuilds the
             // folder from (commit, file) and takes the file from that manifest, so a pack of another commit or another
             // file can never answer for this ask. With no file named, the row's own weights file is the answer.
             if !file.is_empty() {
-                if let Some(p) = super::native_hub::ready_path(root, repo, commit, file) { return Some(p); }
+                if let Some(p) = super::native_hub::ready_path(root, repo, commit, file) { return Some(ResolvedModelFile { path: p, revision: commit.into(), file: file.into() }); }
             } else if let Some(weights) = native_hub_weights(&rev_dir) {
-                return Some(rev_dir.join(weights));
+                return Some(ResolvedModelFile { path: rev_dir.join(&weights), revision: commit.into(), file: weights });
             }
             continue;
         }
@@ -635,6 +649,15 @@ pub fn find_model_path_at(root: &Path, repo: &str, revision: Option<&str>, file:
         // refused, not turned into the quantisation that happens to be beside it. An empty name is the models page's
         // ask (the file is omitted), and that keeps the ordinary fuzzy pick below.
         let exact_ask = !file.is_empty();
+        let Some(identity) = revision_of(&rev_dir) else { continue };
+        let selected = |f: &FolderFile| -> Option<ResolvedModelFile> {
+            let path = prepared_file(f.absolute.clone(), &files)?;
+            Some(ResolvedModelFile { path, revision: identity.clone(), file: f.path.clone() })
+        };
+        if exact_file {
+            if let Some(f) = candidates.iter().find(|f| f.path == file) { return selected(f); }
+            continue;
+        }
         let pick = candidates
             .iter()
             // an exact selection may name a companion (an old saved `MTP/...strata`): `prepared_file` hands the main file
@@ -661,13 +684,39 @@ pub fn find_model_path_at(root: &Path, repo: &str, revision: Option<&str>, file:
             })
             .or_else(|| if fl.is_empty() || exact_pack { None } else { candidates.iter().find(|f| pack_engine(&f.path).is_none() && f.path.to_ascii_lowercase().contains(&fl) && !plinth_runtime::gguf_peek::is_companion(&f.absolute)) });
         if let Some(p) = pick {
-            return prepared_file(p.absolute.clone(), &files);
+            return selected(p);
         }
         if best.is_none() && !exact_pack && !exact_ask {
-            best = candidates.iter().find(|f| (fl.is_empty() || pack_engine(&f.path).is_none()) && !plinth_runtime::gguf_peek::is_companion(&f.absolute) && (f.path.contains("00001-of-") || !f.path.contains("-of-"))).and_then(|f| prepared_file(f.absolute.clone(), &files));
+            best = candidates.iter().find(|f| (fl.is_empty() || pack_engine(&f.path).is_none()) && !plinth_runtime::gguf_peek::is_companion(&f.absolute) && (f.path.contains("00001-of-") || !f.path.contains("-of-"))).and_then(|f| selected(f));
         }
     }
     best
+}
+
+#[cfg(test)]
+#[test]
+fn preparation_reopens_only_the_approved_unpinned_gguf_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = "sc117/demo";
+    let rows = root.join("models").join(repo);
+    let relative = "a/demo.gguf";
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    for (folder, file) in [("main", relative), ("main", "b/demo.gguf"), ("other", relative), ("imported", "flat.gguf"), (commit, relative)] {
+        let path = rows.join(folder).join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"ordinary fixture").unwrap();
+    }
+    let chosen = resolve_model_file(root, repo, None, relative, false).unwrap();
+    assert_eq!((&*chosen.revision, &*chosen.file), ("main", relative));
+    assert_eq!(chosen.path, rows.join("main").join(relative));
+    assert!(find_model_path_at(root, repo, Some("imported"), "demo.gguf").is_none());
+    let reopen = || resolve_model_file(root, repo, Some(&chosen.revision), &chosen.file, true).map(|choice| choice.path);
+    assert_eq!(reopen(), Some(chosen.path.clone()));
+    assert_eq!(find_model_path_at(root, repo, Some(commit), relative), Some(rows.join(commit).join(relative)));
+    assert_eq!(resolve_model_file(root, repo, None, "flat.gguf", false).unwrap().revision, "imported");
+    std::fs::remove_file(chosen.path.clone()).unwrap();
+    assert!(reopen().is_none());
 }
 
 /// Use the same commit identity as the library listing, including native pack directories.
