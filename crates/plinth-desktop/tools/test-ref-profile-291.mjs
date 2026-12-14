@@ -115,8 +115,9 @@ const PACK_DRAFT = {
   name: 'MTP/Qwen4-35B-A3B-MTP-ptq-Q4_K_M.strata', size_gb: 0.4, kind: 'draft',
   id: `${PACK_REPO}/imported/MTP/Qwen4-35B-A3B-MTP-ptq-Q4_K_M.strata`,
 };
+const PACK_BASALT = { name: 'Zz-Other.basalt', size_gb: 30, kind: 'model', id: `${PACK_REPO}/imported/Zz-Other.basalt` };
 const PACK_ROW = {
-  id: `${PACK_REPO}@imported`, repo: PACK_REPO, source: 'import', path: 'X:\\lib\\models\\local\\Pack\\imported', files: [PACK, PACK_DRAFT],
+  id: `${PACK_REPO}@imported`, repo: PACK_REPO, source: 'import', path: 'X:\\lib\\models\\local\\Pack\\imported', files: [PACK_BASALT, PACK, PACK_DRAFT],
 };
 
 const VERSIONS_REPO = 'acme/versions';
@@ -180,7 +181,7 @@ test('a saved companion selection reads and writes the main model identity, neve
   const packCompanion = { repo: PACK_REPO, file: PACK_DRAFT.name, engine: 'strata', library_id: PACK_DRAFT.id };
   setup(packCompanion);
   assert.equal(params.currentId(), PACK.id);
-  assert.equal(await hub.defaultProfileFor(packCompanion.repo, packCompanion.file, packCompanion.engine, null, packCompanion.library_id), 'pack-64k');
+  assert.equal(await hub.defaultProfileFor(packCompanion.repo, packCompanion.file, packCompanion.engine, null, packCompanion.library_id), 'pack-64k', 'the Strata draft stays on the Strata main, not the larger Basalt file');
   // A companion in one variant folder belongs to that variant's main file, never to the first variant of the row.
   settingsByModel.set(VQ4.id, profile('q4-default', 4096));
   settingsByModel.set(VQ8.id, profile('q8-default', 8192));

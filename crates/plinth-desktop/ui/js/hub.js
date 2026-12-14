@@ -84,8 +84,8 @@ function preparedEntry(row, hit) {
   };
   const main = files.filter((x) => (x.kind || 'model') === 'model');
   const sizeOf = (x) => Number(x.size_bytes ?? (Number(x.size_gb) * 1024 ** 3)) || 0;
-  const packIn = (dir) => {
-    const packs = main.filter((x) => dirOf(x.name) === dir && isPack(x.name));
+  const packIn = (dir, want) => {
+    const packs = main.filter((x) => dirOf(x.name) === dir && isPack(x.name) && (!want || String(x.name).toLowerCase().endsWith(want)));
     return packs.find((x) => String(x.name).split('/').pop() === 'Qwen4-35B-A3B-Compact-abliterated.strata')
       || packs.reduce((best, x) => (best && sizeOf(best) >= sizeOf(x) ? best : x), null);
   };
@@ -95,14 +95,15 @@ function preparedEntry(row, hit) {
   };
   const chain = dirs(dirOf(hit.name));
   if (isPack(hit.name)) {
-    for (const dir of chain) { const pack = packIn(dir); if (pack) return pack; }
+    const want = /\.basalt$/i.test(String(hit.name)) ? '.basalt' : '.strata';
+    for (const dir of chain) { const pack = packIn(dir, want); if (pack) return pack; }
     return hit;
   }
   if (hit.kind === 'ple') {
-    for (const dir of chain) { const pack = packIn(dir); if (pack) return pack; const gguf = ggufIn(dir); if (gguf) return gguf; }
+    for (const dir of chain) { const pack = packIn(dir, '.strata'); if (pack) return pack; const gguf = ggufIn(dir); if (gguf) return gguf; }
     return hit;
   }
-  for (const dir of chain) { const gguf = ggufIn(dir); if (gguf) return gguf; const pack = packIn(dir); if (pack) return pack; }
+  for (const dir of chain) { const gguf = ggufIn(dir); if (gguf) return gguf; const pack = packIn(dir, null); if (pack) return pack; }
   return hit;
 }
 

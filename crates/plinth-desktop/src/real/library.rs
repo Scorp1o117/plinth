@@ -236,22 +236,24 @@ fn prepared_file(path: PathBuf, files: &[FolderFile]) -> PathBuf {
     let dir = files.iter().find(|f| f.absolute == path).map_or("", |f| rel_dir(&f.path));
     let dirs = dir_and_ancestors(dir);
     if plinth_core::native::is_pack(&path.to_string_lossy()) {
-        // A native pack's companion (a draft layer, a picture file) belongs to the nearest main pack of its own package
-        // in the listing. When the listing holds only companions, the selection stays what it is: no file in a source
-        // folder is borrowed, and a sibling variant folder is not guessed.
+        // A native pack's companion (a draft layer, a picture file) belongs to the nearest main pack of its own format
+        // and package in the listing. When the listing holds only companions (or only another format), the selection
+        // stays what it is: no file in a source folder is borrowed, and a sibling variant folder is not guessed.
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        let want = if lower.ends_with(".basalt") { ".basalt" } else { ".strata" };
         for d in &dirs {
-            if let Some(pack) = main_pack_in(d, files) {
+            if let Some(pack) = main_pack_in(d, files, Some(want)) {
                 return pack;
             }
         }
         return path;
     }
-    // A PLE table belongs to a native package, so a main pack wins for it; every other GGUF companion is paired with
-    // the GGUF model (shard 1 of a split).
+    // A PLE table belongs to a Strata native package, so a main Strata pack wins for it; every other GGUF companion is
+    // paired with the GGUF model (shard 1 of a split), then a main pack.
     let ple = role == PackRole::Ple;
     for d in &dirs {
         if ple {
-            if let Some(pack) = main_pack_in(d, files) {
+            if let Some(pack) = main_pack_in(d, files, Some(".strata")) {
                 return pack;
             }
             if let Some(main) = main_gguf_in(d, files) {
@@ -261,7 +263,7 @@ fn prepared_file(path: PathBuf, files: &[FolderFile]) -> PathBuf {
             if let Some(main) = main_gguf_in(d, files) {
                 return main;
             }
-            if let Some(pack) = main_pack_in(d, files) {
+            if let Some(pack) = main_pack_in(d, files, None) {
                 return pack;
             }
         }
@@ -289,12 +291,17 @@ fn dir_and_ancestors(dir: &str) -> Vec<&str> {
 }
 
 /// The main pack of one listing folder, with the preference `native_package` uses among registered files: the verified
-/// package name, then the largest main pack.
-fn main_pack_in(dir: &str, files: &[FolderFile]) -> Option<PathBuf> {
+/// package name, then the largest main pack. `want` keeps the companion's own format (`.strata` or `.basalt`).
+fn main_pack_in(dir: &str, files: &[FolderFile], want: Option<&str>) -> Option<PathBuf> {
     use plinth_core::native::{file_role, is_pack, PackRole, PACK};
     let mut packs: Vec<&FolderFile> = files
         .iter()
-        .filter(|f| rel_dir(&f.path) == dir && is_pack(&f.path) && file_role(&f.path) == PackRole::Main)
+        .filter(|f| {
+            rel_dir(&f.path) == dir
+                && is_pack(&f.path)
+                && file_role(&f.path) == PackRole::Main
+                && want.is_none_or(|ext| f.path.to_ascii_lowercase().ends_with(ext))
+        })
         .collect();
     packs.sort_by(|a, b| a.path.cmp(&b.path));
     packs
@@ -2368,5 +2375,25 @@ mod tests {
         let pack = resolve_choice(&library, "local/Variants", None, "Q8/MTP/Model-MTP.strata", None).1.unwrap_or_else(|| panic!("the Q8 pack draft resolves"));
         assert_eq!(pack, rev.join("Q8").join("Model.strata"), "the Q8 pack draft pairs with the Q8 pack, not its Q4 sibling");
         assert_eq!(model_id_of(&library, &pack).as_deref(), Some("local/Variants/imported/Q8/Model.strata"));
+    }
+
+    /// Issue #291 / review: a native pack companion only pairs with a main pack of its own format, never with the
+    /// other native format in the same folder (which would hand a Basalt file to the Strata route or the reverse).
+    #[test]
+    fn a_native_companion_never_pairs_with_the_other_native_format() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("Mixed").join("imported");
+        write(&rev.join("Main.strata"), &[1u8; 1024]);
+        write(&rev.join("Other.basalt"), &[2u8; 8192]);
+        write(&rev.join("Draft-MTP.strata"), &[3u8; 64]);
+        write(&rev.join("Draft-MTP.basalt"), &[4u8; 64]);
+
+        let strata = resolve_choice(&library, "local/Mixed", None, "Draft-MTP.strata", None).1.unwrap_or_else(|| panic!("the strata draft resolves"));
+        assert_eq!(strata, rev.join("Main.strata"), "the Strata draft pairs with the listed Strata main, not the larger Basalt file");
+        assert_eq!(model_id_of(&library, &strata).as_deref(), Some("local/Mixed/imported/Main.strata"));
+        let basalt = resolve_choice(&library, "local/Mixed", None, "Draft-MTP.basalt", None).1.unwrap_or_else(|| panic!("the basalt draft resolves"));
+        assert_eq!(basalt, rev.join("Other.basalt"), "the Basalt draft pairs with the Basalt main");
+        assert_eq!(model_id_of(&library, &basalt).as_deref(), Some("local/Mixed/imported/Other.basalt"));
     }
 }
