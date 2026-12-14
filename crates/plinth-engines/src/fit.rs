@@ -1070,14 +1070,6 @@ mod tests {
         b
     }
 
-    /// The same header with `pad` bytes of weight data behind it, so the weights are a real size: llama.cpp's placement only
-    /// moves weights off the card when they are bigger than what is left beside the conversation memory.
-    fn write_padded(dir: &Path, name: &str, b: &GgufBuilder, pad: usize) -> PathBuf {
-        let p = dir.join(name);
-        std::fs::write(&p, b.build(pad)).unwrap();
-        p
-    }
-
     fn model(path: &Path) -> ModelFiles {
         let size = std::fs::metadata(path).unwrap().len();
         ModelFiles {
@@ -2048,7 +2040,9 @@ mod tests {
     #[test]
     fn llama_cpp_keeps_its_own_placement_note_and_polystrata_does_not_borrow_it() {
         let dir = tempfile::tempdir().unwrap();
-        let m = qwen4_model(&write_padded(dir.path(), "q.gguf", &qwen4(Some(4)), 4 << 20), Some(4));
+        // A sparse 10 GiB file: the corrected hybrid KV estimate leaves about 9.5 GiB for weights here, so the file is bigger
+        // than that and llama.cpp's own placement still moves layers off the card.
+        let m = qwen4_model(&write_sparse(dir.path(), "q.gguf", &qwen4(Some(4)), 10 << 30), Some(4));
         let h = hw(Some(14_367), Some(20 << 30));
         let o = LaunchOptions { context: Some(196_608), extra_args: ["--kv", "nvfp4"].map(String::from).to_vec(), ..Default::default() };
         let llama = run(&m, &o, &h, Backend::Cuda13, EngineId::LlamaCpp);

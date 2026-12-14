@@ -681,25 +681,36 @@ pub const CONTEXT_FLOOR: u32 = 4096;
 const CONTEXT_STEPS: [u32; 8] = [8192, 16384, 32768, 65536, 131_072, 262_144, 524_288, 1_048_576];
 
 /// Rough KV-cache size for `ctx` tokens at `bytes_per_element` (2.0 for f16), used to leave room for it on the GPU and to
-/// choose the context. An upper bound for hybrid models; falls back to a typical 8 KV heads x 128 when the header does not say.
+/// choose the context. A model whose header says `full_attention_interval` keeps a KV cache only in those attention layers
+/// (the same rule `plinth_hub::estimate::ModelShape::from_gguf` uses for the memory estimate); without that key it is an
+/// upper bound counting every layer, falling back to a typical 8 KV heads x 128 when the header does not say.
 fn kv_estimate_mib(f: &GgufFacts, ctx: u32, bytes_per_element: f64) -> u64 {
     (kv_bytes_per_token(f, bytes_per_element) * f64::from(ctx) / MIB as f64) as u64
 }
 
-/// The conversation memory one token costs, in bytes: keys and values of every layer (see [`kv_estimate_mib`]).
+/// The conversation memory one token costs, in bytes: keys and values of every layer that keeps a KV cache (see
+/// [`kv_estimate_mib`]).
 pub(crate) fn kv_bytes_per_token(f: &GgufFacts, bytes_per_element: f64) -> f64 {
     kv_bytes_per_token_split(f, bytes_per_element, bytes_per_element)
 }
 
 /// [`kv_bytes_per_token`] with different K and V words, as `-ctk`/`-ctv` allow outside MLA models.
 pub(crate) fn kv_bytes_per_token_split(f: &GgufFacts, k_bytes: f64, v_bytes: f64) -> f64 {
-    let layers = f.block_count.unwrap_or(32);
+    let block_layers = f.block_count.unwrap_or(32);
+    // Next-token (MTP) blocks sit at the end of `block_count` and are not run layers, exactly as `ModelShape` counts them.
+    let layers = block_layers.saturating_sub(f.nextn_predict_layers.unwrap_or(0)).max(1);
+    // Hybrid models (Qwen3.5, Qwen4): every `full_attention_interval`-th layer is full attention and the others are linear
+    // attention with a small fixed state, so only those layers carry a KV cache. A header without the key keeps every layer.
+    let cached_layers = match f.full_attention_interval.filter(|interval| *interval > 1) {
+        Some(interval) => layers / interval,
+        None => layers,
+    };
     let kv_heads = f.head_count_kv.or(f.head_count).unwrap_or(8);
     let head_dim = f
         .key_length
         .or_else(|| Some(f.embedding_length? / f.head_count?))
         .unwrap_or(128);
-    (k_bytes + v_bytes) * layers as f64 * kv_heads as f64 * head_dim as f64
+    (k_bytes + v_bytes) * cached_layers as f64 * kv_heads as f64 * head_dim as f64
 }
 
 /// [`kv_estimate_mib`] with different K and V words.
@@ -1495,6 +1506,121 @@ mod tests {
 
     fn hw_ram(vram_free: u64, ram_free_gib: u64) -> HardwareFacts {
         HardwareFacts { ram_free_bytes: Some(ram_free_gib << 30), ..hw(vram_free) }
+    }
+
+    /// Qwen3.5-9B Q4_K_M as the catalog snapshot records it: 32 blocks, full attention every 4 (8 of 32 layers keep
+    /// a KV cache; the others are linear attention with a fixed state), 4 KV heads of 256, 5680522464 bytes.
+    fn qwen35_facts() -> GgufFacts {
+        GgufFacts {
+            architecture: Some("qwen35".into()),
+            block_count: Some(32),
+            full_attention_interval: Some(4),
+            nextn_predict_layers: Some(0),
+            context_length: Some(262_144),
+            embedding_length: Some(4096),
+            head_count: Some(16),
+            head_count_kv: Some(4),
+            key_length: Some(256),
+            ..Default::default()
+        }
+    }
+
+    fn hw_8_gib() -> HardwareFacts {
+        HardwareFacts {
+            gpus: vec![GpuFacts {
+                name: "8 GB card".into(),
+                vendor: GpuVendor::Nvidia,
+                vram_total_mib: 8192,
+                vram_free_mib: Some(7500),
+                compute_capability: Some((8, 6)),
+                driver_version: Some("580.0".into()),
+            }],
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: Some(20 << 30),
+        }
+    }
+
+    fn qwen35_args(opts: LaunchOptions) -> Vec<String> {
+        build_args(&prepared(qwen35_facts(), 5_680_522_464, Backend::Cuda12, opts), PresetId::Balanced, &hw_8_gib())
+    }
+
+    fn ngl_of(args: &[String]) -> Option<String> {
+        args.windows(2).find(|w| w[0] == "-ngl").map(|w| w[1].clone())
+    }
+
+    #[test]
+    fn a_hybrid_model_counts_only_its_full_attention_layers_in_the_kv_estimate() {
+        let f = qwen35_facts();
+        // 8 full-attention layers x 4 KV heads x (256 K + 256 V) x 2 bytes = 32 KiB per token
+        assert_eq!(kv_bytes_per_token(&f, 2.0), 32.0 * 1024.0);
+        // an MTP block at the end is not a run layer; 30 run layers still hold 7 full-attention layers (positions 3..27)
+        let mut mtp = qwen35_facts();
+        mtp.block_count = Some(32);
+        mtp.nextn_predict_layers = Some(2);
+        assert_eq!(kv_bytes_per_token(&mtp, 2.0), 7.0 * 4.0 * 512.0 * 2.0);
+        // the Qwen4 shape: 41 blocks with one next-token block and full attention every 4 -> 10 cached layers
+        let mut q4 = qwen35_facts();
+        q4.block_count = Some(41);
+        q4.nextn_predict_layers = Some(1);
+        q4.head_count_kv = Some(2);
+        assert_eq!(kv_bytes_per_token(&q4, 2.0), 10.0 * 2.0 * 512.0 * 2.0);
+        // a dense model has no interval and keeps every layer
+        assert_eq!(kv_bytes_per_token(&small_dense_facts(), 2.0), 28.0 * 8.0 * 128.0 * 4.0);
+        // the local header reader passes the hybrid keys through to the same answer
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q35.gguf");
+        let bytes = crate::gguf::testutil::Builder::new()
+            .str("general.architecture", "qwen35")
+            .u32("qwen35.block_count", 32)
+            .u32("qwen35.full_attention_interval", 4)
+            .u32("qwen35.nextn_predict_layers", 0)
+            .u32("qwen35.context_length", 262_144)
+            .u32("qwen35.embedding_length", 4096)
+            .u32("qwen35.attention.head_count", 16)
+            .u32("qwen35.attention.head_count_kv", 4)
+            .u32("qwen35.attention.key_length", 256)
+            .tensor("blk.0.attn_q.weight")
+            .build();
+        std::fs::write(&path, bytes).unwrap();
+        let read = crate::gguf::read_facts(&path).unwrap();
+        assert_eq!((read.block_count, read.full_attention_interval, read.nextn_predict_layers, read.head_count_kv), (Some(32), Some(4), Some(0), Some(4)));
+        assert_eq!(kv_bytes_per_token(&read, 2.0), 32.0 * 1024.0);
+    }
+
+    #[test]
+    fn qwen35_on_an_8_gib_card_stays_on_the_gpu_and_explicit_choices_win() {
+        // f16 at 16K and 32K: all layers fit once the 24 linear layers do not add a KV cache
+        for ctx in [16_384u32, 32_768] {
+            let a = qwen35_args(LaunchOptions { context: Some(ctx), ..Default::default() });
+            assert_eq!(ngl_of(&a).as_deref(), Some("99"), "{ctx} tokens: {a:?}");
+        }
+        // f16 at 64K: still on the card (27 of 32 layers), not a silent fall back to the engine's placement
+        let a = qwen35_args(LaunchOptions { context: Some(65_536), ..Default::default() });
+        assert_eq!(ngl_of(&a).as_deref(), Some("27"), "{a:?}");
+        // the smaller caches at 64K fit more; q4_0 fits the whole model
+        let q8 = qwen35_args(LaunchOptions { context: Some(65_536), tuning: Tuning { cache_type: Some(CacheType::Q8_0), ..Default::default() }, ..Default::default() });
+        assert_eq!(ngl_of(&q8).as_deref(), Some("32"), "{q8:?}");
+        let q4 = qwen35_args(LaunchOptions { context: Some(65_536), tuning: Tuning { cache_type: Some(CacheType::Q4_0), ..Default::default() }, ..Default::default() });
+        assert_eq!(ngl_of(&q4).as_deref(), Some("99"), "{q4:?}");
+        // Balanced with no context chosen now reaches 32K on the card (it stopped at 8K on the inflated estimate)
+        let auto = qwen35_args(LaunchOptions::default());
+        assert!(auto.windows(2).any(|w| w == ["-c", "32768"]), "{auto:?}");
+        assert_eq!(ngl_of(&auto).as_deref(), Some("99"), "{auto:?}");
+        // an explicit layer count is used as written at 64K
+        let explicit = qwen35_args(LaunchOptions { context: Some(65_536), gpu_layers: Some(20), ..Default::default() });
+        assert_eq!(ngl_of(&explicit).as_deref(), Some("20"), "{explicit:?}");
+        // extra arguments win: one answer per option, the person's values on the line, and the context they name is sized
+        let extra = qwen35_args(LaunchOptions {
+            extra_args: ["-c", "65536", "-ngl", "99", "-ctk", "q8_0", "-ctv", "q8_0"].into_iter().map(String::from).collect(),
+            ..Default::default()
+        });
+        for (flag, want) in [("-c", "65536"), ("-ngl", "99"), ("-ctk", "q8_0"), ("-ctv", "q8_0")] {
+            assert_eq!(extra.windows(2).filter(|w| w[0] == flag).map(|w| w[1].as_str()).collect::<Vec<_>>(), [want], "{flag}: {extra:?}");
+        }
+        // -c alone in the extra arguments is used for the placement too (f16 64K -> 27 layers, not 64 as if empty)
+        let c_only = qwen35_args(LaunchOptions { extra_args: vec!["-c".into(), "65536".into()], ..Default::default() });
+        assert_eq!(c_only.windows(2).filter(|w| w[0] == "-c").count(), 1, "{c_only:?}");
+        assert_eq!(ngl_of(&c_only).as_deref(), Some("27"), "{c_only:?}");
     }
 
     #[test]
