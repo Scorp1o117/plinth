@@ -54,7 +54,16 @@ impl InstanceLaunch {
     /// Starts this launch through `registry` (its runner, the publish gate, the port registry) —
     /// the one path an instance start takes, whether it came from a route or from a test.
     /// Consumed: the locks belong to the launch.
-    pub async fn start(mut self, registry: &InstanceRegistry, alias: &str) -> Result<RunnerOutcome, ManageError> {
+    pub async fn start(self, registry: &InstanceRegistry, alias: &str) -> Result<RunnerOutcome, ManageError> {
+        self.start_checked(registry, alias, None).await
+    }
+
+    /// Reject a launch prepared for a definition that changed while the host was preparing it.
+    pub async fn start_for(self, registry: &InstanceRegistry, definition: &Instance) -> Result<RunnerOutcome, ManageError> {
+        self.start_checked(registry, &definition.alias, Some(definition)).await
+    }
+
+    async fn start_checked(mut self, registry: &InstanceRegistry, alias: &str, expected: Option<&Instance>) -> Result<RunnerOutcome, ManageError> {
         let args = InstanceStart {
             engine: self.engine.clone(),
             prepared: &self.prepared,
@@ -64,7 +73,7 @@ impl InstanceLaunch {
             ready_timeout: self.ready_timeout,
             poll_interval: self.poll_interval,
         };
-        registry.start(alias, args).await
+        registry.start_checked(alias, args, expected).await
     }
 }
 

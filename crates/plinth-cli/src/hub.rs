@@ -550,6 +550,24 @@ struct RunWrap {
 }
 
 // A recommendation is optional. The cap applies only to defaults, including a missing plan.
+fn quickstart_variant<'a>(variants: &'a [probe::Variant], recommended: Option<&str>, want: Option<&str>) -> Option<&'a probe::Variant> {
+    variants.iter()
+        .filter(|v| v.complete && !v.files.is_empty())
+        .filter(|v| want.is_none_or(|w| probe::matches_variant(&v.id, v.quant.as_deref(), &v.files, w)))
+        .min_by_key(|v| (Some(v.id.as_str()) != recommended, v.total_bytes))
+}
+
+#[test]
+fn a_complete_file_needs_no_estimate_or_recommendation_for_quickstart() {
+    let variants = [probe::Variant {
+        id: "m".into(), quant: None, files: vec![plinth_hub::repo::RepoFile { path: "m.gguf".into(), size: 100, sha256: None }],
+        total_bytes: 100, shards: 1, complete: true, bits_per_weight: None,
+        plan: None, llama_cpp: None, verified_engines: vec![], header_read: true,
+    }];
+    assert!(quickstart_variant(&variants, None, Some("m.gguf")).is_some());
+    assert!(quickstart_variant(&variants, Some("m"), Some("missing.gguf")).is_none());
+}
+
 fn quickstart_context(plan: Option<&probe::PlanSummary>, requested: Option<u32>, cap: u32) -> u32 {
     requested.unwrap_or_else(|| plan.map_or(cap, |p| p.context.min(u64::from(cap)) as u32))
 }
@@ -605,16 +623,11 @@ pub fn quickstart(a: QuickstartArgs) -> Result<u8, Box<dyn std::error::Error>> {
     if !out::json() {
         eprint!("{}", probe::human_summary(&report));
     }
-    let id = report.recommended_variant.clone().ok_or_else(|| out::check_failed("the repository has no complete standalone GGUF variant"))?;
-    let v = report.variants.iter().find(|v| v.id == id).ok_or("recommended variant missing from the report")?;
-    if !v.complete || v.files.is_empty() {
-        return Err(out::check_failed("the selected GGUF is incomplete"));
-    }
-    if let Some(want) = &a.variant {
-        if !id.to_lowercase().contains(&want.to_lowercase()) && !v.quant.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(want)) {
-            return Err(out::check_failed(format!("No complete variant matches {want:?}. Nothing was downloaded.")));
-        }
-    }
+    let v = quickstart_variant(&report.variants, report.recommended_variant.as_deref(), a.variant.as_deref())
+        .ok_or_else(|| out::check_failed(match &a.variant {
+            Some(want) => format!("No complete variant matches {want:?}. Nothing was downloaded."),
+            None => "the repository has no complete standalone GGUF variant".to_string(),
+        }))?;
     let plan = v.plan.as_ref();
     let gb = v.total_bytes as f64 / 1e9;
     if stream {

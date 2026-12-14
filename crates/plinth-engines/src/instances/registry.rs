@@ -1140,6 +1140,15 @@ impl InstanceRegistry {
         alias: &str,
         args: InstanceStart<'_>,
     ) -> Result<RunnerOutcome, ManageError> {
+        self.start_checked(alias, args, None).await
+    }
+
+    pub(super) async fn start_checked(
+        &self,
+        alias: &str,
+        args: InstanceStart<'_>,
+        expected: Option<&Instance>,
+    ) -> Result<RunnerOutcome, ManageError> {
         let Some(entry) = self.entry(alias).await else {
             return Err(mem_err(
                 404,
@@ -1165,6 +1174,13 @@ impl InstanceRegistry {
             .with("alias", alias.to_string()));
         }
         let mut definition = entry.definition();
+        // Preparation happens outside the lifecycle lock. Never launch stale prepared
+        // arguments after another request has edited the definition in the meantime.
+        if expected.is_some_and(|snapshot| snapshot != &definition) {
+            return Err(mem_err(409, Code::InstanceInvalid,
+                format!("instance {alias:?} changed during preparation; retry the start"))
+                .with("alias", alias.to_string()));
+        }
         // Section 1.3 before anything else: which file may this instance run, and is its content
         // the recorded hash? A mismatch is answered here, with both digests, and nothing starts.
         let identity = self.model_identity(&definition).await?;

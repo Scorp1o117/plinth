@@ -3253,7 +3253,7 @@ async fn start_instance(st: &Arc<GwState>, registry: &InstanceRegistry, alias: &
         ).with("what", "starting an instance"));
     };
     let launch = launcher.prepare(&inst.definition).await?;
-    let outcome = launch.start(registry, &inst.definition.alias).await?;
+    let outcome = launch.start_for(registry, &inst.definition).await?;
     if !outcome.published {
         let detail = outcome.error.as_ref().map(|f| f.detail().to_string()).unwrap_or_default();
         return Err(ManageError::new(503, Code::InstanceFailed, format!("instance {:?} did not publish; nothing is listening for it", inst.definition.alias)).with("alias", inst.definition.alias).with("detail", detail));

@@ -373,7 +373,7 @@ pub async fn start(inst: &Instances, alias: &str) -> Result<Value, UiErr> {
         return Ok(row(&definition, live.as_ref()));
     }
     let launch = inst.launcher.prepare(&definition).await.map_err(managed)?;
-    let outcome = launch.start(&inst.registry, &definition.alias).await.map_err(managed)?;
+    let outcome = launch.start_for(&inst.registry, &definition).await.map_err(managed)?;
     if !outcome.published {
         // A start that ended without publishing: its own state, and the engine's own words when it left any.
         let detail = outcome.error.as_ref().map(|f| f.detail().to_string()).unwrap_or_default();

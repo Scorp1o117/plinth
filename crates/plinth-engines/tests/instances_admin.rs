@@ -177,6 +177,19 @@ fn content(v: &Value) -> &str {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_build_edit_invalidates_an_already_prepared_launch() {
+    let rig = rig(&[definition("coder", None)]).await;
+    let before = rig.reg.get("coder").await.unwrap().definition;
+    let launcher = FakeLauncher { dir: rig._dir.path().to_path_buf() };
+    let launch = launcher.prepare(&before).await.unwrap();
+    rig.reg.set_engine("coder", EngineRef::follow_active(EngineId::LlamaCpp)).await.unwrap();
+    let err = launch.start_for(&rig.reg, &before).await.err().expect("stale launch");
+    assert_eq!(err.status, 409);
+    assert!(err.message.contains("changed during preparation"));
+    assert!(!rig.reg.get("coder").await.unwrap().view.is_published());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn create_start_route_and_stop_one_instance_through_the_routes() {
     let rig = rig(&[]).await;
     let c = client();

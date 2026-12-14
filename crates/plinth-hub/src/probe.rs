@@ -306,14 +306,24 @@ fn lc(s: &str) -> String {
 }
 
 /// The group whose header is read: the requested one, else a typical 4-bit quantisation, else the smallest.
+/// GGUF ids omit the extension and split suffix. Match actual files as well.
+pub fn matches_variant(id: &str, quant: Option<&str>, files: &[RepoFile], want: &str) -> bool {
+    let w = lc(want);
+    !w.is_empty() && (lc(id).contains(&w) || quant.is_some_and(|q| lc(q) == w)
+        || files.iter().any(|f| lc(&f.path) == w || lc(f.name()) == w))
+}
+
 fn pick_representative<'a>(groups: &[&'a GgufGroup], want: Option<&str>) -> Option<&'a GgufGroup> {
     let usable: Vec<&GgufGroup> = groups.iter().copied().filter(|g| g.complete).collect();
     if let Some(w) = want {
         let w = lc(w);
+        if let Some(g) = usable.iter().find(|g| g.files.iter().any(|f| lc(&f.path) == w)) {
+            return Some(g);
+        }
         if let Some(g) = usable.iter().find(|g| lc(&g.id) == w || g.quant.as_deref().map(lc).as_deref() == Some(w.as_str())) {
             return Some(g);
         }
-        if let Some(g) = usable.iter().find(|g| lc(&g.id).contains(&w)) {
+        if let Some(g) = usable.iter().find(|g| matches_variant(&g.id, g.quant.as_deref(), &g.files, &w)) {
             return Some(g);
         }
     }
@@ -641,7 +651,7 @@ async fn probe_gguf(
         &kept
     };
     if let Some(w) = &opts.variant {
-        if !(lc(&rep.id).contains(&lc(w)) || rep.quant.as_deref().map(lc).as_deref() == Some(&lc(w))) {
+        if !matches_variant(&rep.id, rep.quant.as_deref(), &rep.files, w) {
             report.notes.push(format!("No variant matches {w:?}; used {} instead.", rep.id));
         }
     }
@@ -1094,6 +1104,23 @@ pub fn human_summary(r: &ProbeReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_shard_selects_its_group_before_the_default_quant() {
+        let group = |id: &str, file: &str| GgufGroup {
+            id: id.into(), kind: GgufKind::Model, quant: Some("Q4_K_M".into()),
+            files: vec![RepoFile { path: file.into(), size: 100, sha256: None }],
+            total_bytes: 100, shards_expected: 1, complete: true,
+        };
+        let a = group("a", "a.gguf");
+        let b = group("dir/b", "dir/b-00001-of-00001.gguf");
+        for w in ["dir/b-00001-of-00001.gguf", "b-00001-of-00001.gguf"] {
+            let g = pick_representative(&[&a, &b], Some(w)).unwrap();
+            assert_eq!(g.id, b.id);
+            assert!(matches_variant(&g.id, None, &g.files, w));
+            assert!(!matches_variant(&a.id, None, &a.files, w));
+        }
+    }
 
     fn plan(offload: Offload, context: u64) -> Plan {
         Plan {
