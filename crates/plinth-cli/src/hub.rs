@@ -642,6 +642,13 @@ pub fn quickstart(a: QuickstartArgs) -> Result<u8, Box<dyn std::error::Error>> {
             Some(want) => format!("No complete variant matches {want:?}. Nothing was downloaded."),
             None => "the repository has no complete standalone GGUF variant".to_string(),
         }))?;
+    // A named file may be incomplete or a companion. A fallback chosen for the
+    // repository report must never replace that exact path for a download.
+    if let Some(want) = &a.variant {
+        if report.repo_files.iter().any(|f| f.path == *want) && !v.files.iter().any(|f| f.path == *want) {
+            return Err(out::check_failed(format!("No complete standalone model matches {want:?}. Nothing was downloaded.")));
+        }
+    }
     let plan = v.plan.as_ref();
     let gb = v.total_bytes as f64 / 1e9;
     if stream {

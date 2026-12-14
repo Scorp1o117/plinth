@@ -317,8 +317,8 @@ fn pick_representative<'a>(groups: &[&'a GgufGroup], want: Option<&str>) -> Opti
     let usable: Vec<&GgufGroup> = groups.iter().copied().filter(|g| g.complete).collect();
     if let Some(w) = want {
         // Repositories are case-sensitive. A literal path wins over folded matches.
-        if let Some(g) = groups.iter().find(|g| g.files.iter().any(|f| f.path == w)) {
-            return g.complete.then_some(*g);
+        if let Some(g) = usable.iter().find(|g| g.files.iter().any(|f| f.path == w)) {
+            return Some(g);
         }
         if let Some(g) = usable.iter().find(|g| g.files.iter().any(|f| f.name() == w)) {
             return Some(g);
@@ -627,7 +627,12 @@ async fn probe_gguf(
     // A quick read also compares the file size with the parameter count the shape implies: a speculative-decoding head
     // declares a block count too, but its file is far too small for it (below 0.75 bits per weight; the smallest real
     // quantisations are above 1.5).
+    // LoRA tensors can have blk.* names too. Their declared file type takes precedence.
+    let is_adapter = |h: &GgufHeader| h.get_str("general.type").is_some_and(|t| t.eq_ignore_ascii_case("adapter"));
     let not_a_model = |gr: &GroupRead, file_bytes: u64| {
+        if is_adapter(&gr.header) {
+            return true;
+        }
         let layers = if gr.header.partial { gr.header.arch_u64("block_count").unwrap_or(0) > 0 } else { gr.tensors.iter().any(|t| t.name.starts_with("blk.")) };
         let arch = gr.header.architecture().unwrap_or("");
         let too_small = gr.header.partial
@@ -685,6 +690,10 @@ async fn probe_gguf(
     });
 
     let has_layers = if h.partial { h.arch_u64("block_count").unwrap_or(0) > 0 } else { gr.tensors.iter().any(|t| t.name.starts_with("blk.")) };
+    if is_adapter(h) {
+        report.notes.push(format!("{} is a LoRA adapter. It needs a base model and cannot run alone.", rep.id));
+        return Ok(());
+    }
     if !has_layers {
         report.notes.push(format!(
             "{} has no transformer layers: it is a companion table (for example per-layer embeddings), not a model that runs alone.",
@@ -1136,6 +1145,10 @@ mod tests {
         };
         let a = group("a", "a.gguf");
         let b = group("dir/b", "dir/b-00001-of-00001.gguf");
+        let mut incomplete = group("q8", "q8-00001-of-00002.gguf");
+        incomplete.complete = false;
+        incomplete.shards_expected = 2;
+        assert_eq!(pick_representative(&[&incomplete, &a], Some(&incomplete.first().path)).unwrap().id, a.id);
         let upper = group("dir/B", "dir/B-00001-of-00001.gguf");
         assert_eq!(pick_representative(&[&upper, &b], Some(&b.first().path)).unwrap().id, b.id);
         for w in ["dir/b-00001-of-00001.gguf", "b-00001-of-00001.gguf"] {
