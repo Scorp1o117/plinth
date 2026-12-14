@@ -99,3 +99,63 @@ test('optional read errors do not reject startup, while gateway errors still do'
     console.warn = warn;
   }
 });
+
+test('discovery adds the pack action to an open model detail after its probe, without replacing the dialog', async () => {
+  window.matchMedia = () => ({ matches: true });
+  globalThis.location = { hash: '#/models/find' };
+  const stub = { style: { setProperty() {} }, classList: { add() {}, remove() {} },
+    querySelectorAll: () => [], getAnimations: () => [], matches: () => false };
+  let packSlot;
+  let html = '', paints = 0;
+  const dlg = { ...stub, open: false, showModal() { this.open = true; },
+    get textContent() { return this.innerHTML.replace(/<[^>]*>/g, ''); },
+    get innerHTML() { return html; },
+    set innerHTML(value) {
+      html = value;
+      paints++;
+      packSlot = value.includes('data-detail-pack') ? { hidden: value.includes('data-detail-pack hidden'), innerHTML: '' } : null;
+    },
+    querySelector: (sel) => sel === '[data-detail-pack]' ? packSlot : null };
+  const view = { ...stub, innerHTML: '' };
+  Object.assign(document, {
+    documentElement: { lang: 'en', style: { setProperty() {} } },
+    querySelector: (sel) => sel === '#dlg-model' ? dlg : sel.startsWith('[data-view=') ? view : null,
+    querySelectorAll: () => [],
+  });
+  const models = await import('../ui/js/screens/models.js');
+  const repo = 'SC117/Qwen4-35B-A3B-abliterated';
+  const file = 'Qwen4-35B-A3B-abliterated-Q4_K_M.gguf';
+  S.cards.set(repo, { repo, name: 'Qwen4-35B-A3B-abliterated', recommended: 0, engines: ['basalt'],
+    files: [{ name: file, size_gb: 21, quant: 'Q4_K_M', verdict: { level: 'smooth', engine: 'basalt', ctx: 8192, vram_gb: 16, ram_gb: 32 } }] });
+  S.library = [{ repo, files: [{ name: file, size_gb: 21 }] }];
+  S.engines = [];
+  pending.set('hub_probe', Promise.resolve({ header_bytes_read: 100, weights_downloaded_bytes: 0 }));
+  const engineAnswer = [{ id: 'basalt', native_pack: { known: true, size_bytes: 34000000000,
+    file: 'Qwen4-35B-A3B-abliterated-NVFP4.basalt', repo: 'SC117/Qwen4-35B-A3B-abliterated-Basalt' } }];
+  let release;
+  pending.set('engine_list', new Promise((resolve) => { release = resolve; }));
+  pending.set('logs_tail', Promise.resolve([]));
+  pending.set('engine_scan_list', Promise.resolve({ folders: [], env: [] }));
+  const off = subscribe((event) => {
+    if (event === 'refresh' || event === 'engine-discovery') models.update(event);
+  });
+  try {
+    await init();
+    S.library = [{ repo, files: [{ name: file, size_gb: 21 }] }];
+    models.actions['model-detail']({ dataset: { repo } });
+    await tick();
+    assert.equal(dlg.open, true);
+    assert.doesNotMatch(dlg.innerHTML, /data-action="pack-see"/);
+    const before = paints;
+    release(engineAnswer);
+    await tick();
+    assert.match(packSlot?.innerHTML ?? '', /data-action="pack-see"/);
+    assert.equal(packSlot.hidden, false);
+    assert.equal(paints, before, 'does not replace the dialog or its selection');
+  } finally {
+    release(engineAnswer);
+    await tick();
+    pending.clear();
+    off();
+  }
+});

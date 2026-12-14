@@ -516,7 +516,9 @@ export async function init() {
   // connect the shell. Publish updates separately so one slow request cannot
   // hold back the other. Start after wiring so live log lines are not lost.
   for (const part of ['engines', 'engine_scan']) {
-    refresh([part]).catch((e) => console.warn('startup:', part, e?.message || e));
+    refresh([part]).then(() => {
+      if (part === 'engines') notify('engine-discovery');
+    }).catch((e) => console.warn('startup:', part, e?.message || e));
   }
   readLogHistory().then((changed) => { if (changed) notify('log-history'); })
     .catch((e) => console.warn('startup:', 'logs', e?.message || e));

@@ -290,6 +290,18 @@ export function searchFromLibrary(query) {
 
 export function render() { started = true; wireMtp(); ensureModels(); if (!M.list.length && !M.loading) load(); else draw(); }
 export function update(what) {
+  if (what === 'engine-discovery') {
+    // Only this action depends on the late engine list. Leave focus, scroll and
+    // the expanded explanation in the already open dialog alone.
+    const dlg = $('#dlg-model'), slot = dlg?.open && dlg.querySelector('[data-detail-pack]');
+    if (!slot) return;
+    const card = S.cards.get(M.detail);
+    const rec = card?.files?.[card.recommended] || card?.files?.[0];
+    const html = rec && M.sel === rec.name ? packHtml(card) : '';
+    if (html || !slot.hidden) slot.innerHTML = html;
+    slot.hidden = !html;
+    return;
+  }
   // The library is read in the background (issue #137): when it lands, the pack line, the vision state and the per-file
   // settings of the cards drawn before it are correct, so redraw the list and the open dialog.
   if (what === 'hub' || what === 'library') {
@@ -326,6 +338,7 @@ function detailHtml() {
   if (!rec) return detailMissingHtml('files');
   const f = files.find((x) => x.name === M.sel) || rec, v = f.verdict || {}, p = M.probe;
   const unsupported = v.level === 'unsupported';
+  const nativePack = M.sel === rec.name ? packHtml(c) : '';
   return `<div class="in">
     <header class="dm-head"><span class="fam-card">${cardFamilyIcon(c, false)}</span><div class="grow"><p class="t-eyebrow">${esc(c.repo)}</p><h2 class="t-section" id="dm-t">${esc(c.name)}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-model" aria-label="${ta('common.close')}">${ico('close')}</button></header>
     <div class="verdict-box" data-level="${v.level}">${verdictBadge(v)}<p class="t-item">${esc(msgText(v.reason))}</p></div>
@@ -333,7 +346,7 @@ function detailHtml() {
     <div class="file-list" role="radiogroup" aria-label="${ta('models.file_version')}">${c.files.map((x) => `<button class="row${x.name === f.name ? ' sel' : ''}" role="radio" aria-checked="${x.name === f.name}" data-action="model-file" data-file="${esc(x.name)}">
       <span class="grow"><span class="t-item">${esc(quantLabel(x.quant))}${x.recommended ? t('models.recommended') : ''}</span><span class="t-meta mono">${esc(x.name)}${x.split > 1 ? t('models.other_2', { split: x.split }) : ''}</span></span>
       <span class="tail"><span class="t-item">${fmtGb(x.size_gb)}</span>${mtpChip(c, x)}${verdictBadge(x.verdict)}</span></button>`).join('')}</div>
-    ${M.sel === rec.name ? packHtml(c) : ''}
+    <div data-detail-pack${nativePack ? '' : ' hidden'}>${nativePack}</div>
     ${projectorLine(c)}
     ${mtpHtml(c, f)}
     <dl class="stat-grid">
