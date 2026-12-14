@@ -406,6 +406,16 @@ fn id_parts(id: &str) -> Option<(&str, &str, &str, &str)> {
 /// its own folder name, and a pinned commit is never unlocked by naming its folder without the commit. A file that is
 /// gone, a row that is gone and a path that does not stay in its folder (or in the sidecar) are `None`.
 pub fn listed_model_path(root: &Path, repo: &str, revision: Option<&str>, file: &str, library_id: &str) -> Option<PathBuf> {
+    listed_model_path_for(root, repo, revision, file, library_id, LibraryPathUse::Launch)
+}
+
+#[derive(Clone, Copy)]
+enum LibraryPathUse {
+    Launch,
+    Probe,
+}
+
+fn listed_model_path_for(root: &Path, repo: &str, revision: Option<&str>, file: &str, library_id: &str, purpose: LibraryPathUse) -> Option<PathBuf> {
     let (owner, name, folder, rel) = id_parts(library_id)?;
     let asked_repo = repo.trim().trim_end_matches('/');
     if !format!("{owner}/{name}").eq_ignore_ascii_case(asked_repo) {
@@ -468,7 +478,12 @@ pub fn listed_model_path(root: &Path, repo: &str, revision: Option<&str>, file: 
             return None;
         }
     }
-    let resolved = coherent_mixed_split(listed, &have)?;
+    let resolved = match purpose {
+        LibraryPathUse::Launch => coherent_mixed_split(listed, &have)?,
+        // The selected first shard contains the header even when the complete
+        // split cannot be handed to an engine as an adjacent set.
+        LibraryPathUse::Probe => absolute,
+    };
     prepared_file(resolved, &have)
 }
 
@@ -1065,13 +1080,13 @@ pub async fn library_probe(app: &Arc<App>, repo: &str, revision: Option<&str>, f
 /// page names the row the person opened, so its probe must read that row too (issues #279/#291/#378 rules).
 pub async fn listed_probe(app: &Arc<App>, repo: &str, revision: Option<&str>, file: Option<&str>, library_id: &str) -> Result<Value, String> {
     let root = app.library_root().await;
-    let path = listed_model_path(&root, repo, revision, file.unwrap_or(""), library_id)
+    let path = listed_model_path_for(&root, repo, revision, file.unwrap_or(""), library_id, LibraryPathUse::Probe)
         .ok_or_else(|| errors::err(Code::LibNotInLibrary, &[("repo", json!(repo))]))?;
     probe_file(repo, path).await
 }
 
-/// What one model file states about itself: the file's own header, read from the file the start will really open. Every
-/// caller that resolved a path through this library passes it here, so the same bytes always give the same facts.
+/// What the selected model file states about itself. A split's own header can
+/// be shown independently of whether all its shards are ready to launch.
 async fn probe_file(repo: &str, path: PathBuf) -> Result<Value, String> {
     let p2 = path.clone();
     // A native pack has no GGUF header: its facts come from `ModelFiles::open`, and what it states about the context
@@ -1266,6 +1281,35 @@ mod tests {
         std::fs::hard_link(rep.model_dir.join(FIRST), src.join(FIRST)).unwrap();
         lib.import_folder(&src, &sink).unwrap();
         assert_eq!(find_model_path(&root, &rep.manifest_id, FIRST).unwrap(), rep.model_dir.join(FIRST));
+    }
+
+    #[test]
+    fn listed_mixed_split_can_probe_without_an_adjacent_launch_set() {
+        const FIRST: &str = "m-00001-of-00002.gguf";
+        const LAST: &str = "m-00002-of-00002.gguf";
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Split");
+        let header = gguf_bytes(8192);
+        write(&src.join(FIRST), &header);
+        write(&src.join(LAST), b"last");
+        let root = d.path().join("lib");
+        let lib = Library::open(&root).unwrap();
+        let sink = plinth_runtime::progress::NullSink;
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let original = lib.import_folder_with(cas, &src, &sink).unwrap();
+        // A separate physical copy of the exact first shard is enough for
+        // header facts but is not an alias to the source directory.
+        std::fs::copy(src.join(FIRST), original.model_dir.join(FIRST)).unwrap();
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let mixed = lib.import_folder_with(cas, &src, &sink).unwrap();
+        assert_eq!(mixed.bytes_referenced, 4);
+        let id = format!("{}/imported/{FIRST}", mixed.manifest_id);
+        let path = listed_model_path_for(&root, &mixed.manifest_id, None, FIRST, &id, LibraryPathUse::Probe).unwrap();
+        assert_eq!(path, mixed.model_dir.join(FIRST));
+        assert_eq!(plinth_engines::gguf_meta::read_meta(&path).unwrap().context_length, Some(8192));
+        assert_eq!(std::fs::read(path).unwrap(), header);
+        assert!(listed_model_path(&root, &mixed.manifest_id, None, FIRST, &id).is_none());
+        assert!(listed_model_path_for(&root, &mixed.manifest_id, Some("main"), FIRST, &id, LibraryPathUse::Probe).is_none());
     }
 
     /// The smallest GGUF header Plinth reads: the signature, version 3, no tensors, and the architecture it is of.
