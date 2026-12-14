@@ -997,6 +997,9 @@ mod tests {
         assert_eq!(install_plan_blocking(&app, d.path(), id, &hw, None).unwrap_err().json(), old.json());
         assert_eq!(old.coded.code, Code::EnginePackageUnavailable);
         assert!(old.english().contains("550.00") && !old.english().contains("Qwen4"));
+        assert!(old.english().contains("576.02") && !old.english().contains("580.00"));
+        hw.gpus[0].driver_version = Some("576.02".into());
+        assert_eq!(install::download_build(a.as_ref(), &hw).unwrap().backend, plinth_engines::Backend::Cuda12);
         assert_eq!(errors::default_next(Code::Unsupported), [errors::CHOOSE_OTHER_MODEL]);
     }
 
