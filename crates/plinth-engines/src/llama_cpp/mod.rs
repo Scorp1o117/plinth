@@ -670,9 +670,11 @@ pub(crate) struct Resolved {
 
 const MIB: u64 = 1 << 20;
 
-/// Video memory kept free beside the weights and the conversation memory: the CUDA context (230 MiB measured) and the compute
-/// buffer of `-ub 256`. The per-preset margin comes on top. This was a flat 1024 MiB, about twice what was measured, on top of
-/// the same margin.
+/// Floor for the video memory kept free beside the weights and the conversation memory: the CUDA context (230 MiB measured)
+/// and the compute buffer of `-ub 256`. The per-preset margin comes on top. A launch whose own micro-batch, context or
+/// effective Flash Attention setting needs more uses that computed figure instead (see [`Basis::compute_reserve_mib`]); the
+/// measured floor stays for the dense, Flash-Attention-on case it was calibrated for. This was a flat 1024 MiB, about twice
+/// what was measured, on top of the same margin.
 const COMPUTE_RESERVE_MIB: u64 = 512;
 
 /// The context a Balanced start begins from and never goes below (capped at the model's training length).
@@ -746,6 +748,10 @@ struct Basis<'a> {
     vram_cap_mib: Option<u64>,
     kv_k_bytes: f64,
     kv_v_bytes: f64,
+    /// The micro-batch the launch passes (`-ub`), for the compute-buffer reserve the estimate sizes.
+    ubatch: u32,
+    /// Whether the launch runs with Flash Attention on: the person's choice, else what the effective card supports.
+    flash_attention: bool,
     /// A person's own `-ngl auto/all` or `--cpu-moe` is an explicit placement Plinth cannot size, even when it names no number.
     force_explicit: bool,
 }
@@ -753,6 +759,26 @@ struct Basis<'a> {
 impl Basis<'_> {
     fn kv_mib(&self, ctx: u32) -> u64 {
         kv_estimate_mib_split(&self.model.facts, ctx, self.kv_k_bytes, self.kv_v_bytes)
+    }
+
+    /// Video memory needed beside the weights and the conversation memory at `context`: the CUDA context plus the compute
+    /// buffer the hub estimator computes for this launch's micro-batch and effective Flash Attention setting (the context
+    /// mask and, with Flash Attention off, the score matrices grow with the context). Never below the measured floor.
+    fn compute_reserve_mib(&self, context: u32) -> u64 {
+        let overhead = plinth_hub::estimate::overhead_for("llama_cpp");
+        let f = &self.model.facts;
+        let compute = plinth_hub::estimate::compute_buffer_bytes(
+            f.architecture.as_deref().unwrap_or(""),
+            f.embedding_length.unwrap_or(0),
+            f.head_count.unwrap_or(0),
+            0,
+            None,
+            overhead,
+            self.flash_attention,
+            u64::from(self.ubatch),
+            u64::from(context),
+        );
+        COMPUTE_RESERVE_MIB.max((overhead.gpu_context_bytes + compute).div_ceil(MIB))
     }
 
     /// The offload for `context`: what the user asked for, else what the free video memory allows after the reserve.
@@ -775,7 +801,7 @@ impl Basis<'_> {
         };
         let budget = self.vram_cap_mib.map_or(free, |c| c.min(free));
         let kv = self.kv_mib(context);
-        let reserve = COMPUTE_RESERVE_MIB + kv + self.margin_mib;
+        let reserve = self.compute_reserve_mib(context) + kv + self.margin_mib;
         let usable = budget.saturating_sub(reserve);
         let on_gpu_mib = (model.total_bytes.saturating_sub(f.ple_bytes)) / MIB;
         let layers = f.block_count;
@@ -989,6 +1015,15 @@ fn resolve_parts_with(
         None => cards.free_mib(hw),
     };
     let cpu_only = cards.is_empty() || backend == Backend::Cpu || o.force_cpu;
+    // The effective Flash Attention setting the estimate uses too: the person's own choice (`-fa`), else whether the first
+    // effective card supports it (an unread capability keeps the estimator's supported default).
+    let flash_supported = cards
+        .indices
+        .first()
+        .and_then(|i| hw.gpus.get(*i))
+        .and_then(|g| g.compute_capability)
+        .map_or(true, |(major, _)| major >= 7);
+    let flash_attention = o.tuning.flash_attn.unwrap_or(flash_supported);
     let default_k_bytes = o.tuning.cache_type.map_or(CacheType::F16.bytes_per_element(), |c| c.bytes_per_element());
     let k_bytes = user.cache_k.as_ref().map_or(Some(default_k_bytes), extra::KvWord::bytes);
     let v_bytes = user.cache_v.as_ref().map_or(Some(default_k_bytes), extra::KvWord::bytes);
@@ -1004,6 +1039,8 @@ fn resolve_parts_with(
         vram_cap_mib,
         kv_k_bytes: k_bytes.unwrap_or(CacheType::F16.bytes_per_element()),
         kv_v_bytes: v_bytes.unwrap_or(CacheType::F16.bytes_per_element()),
+        ubatch,
+        flash_attention,
         force_explicit,
     };
     let train = f.context_length.and_then(|c| u32::try_from(c).ok());
@@ -1773,6 +1810,126 @@ mod tests {
         assert!(pairs(&real.args, "-dev", "CUDA0") && !real.args.iter().any(|a| a == "-ngl"), "{:?}", real.args);
         assert!(pairs(&real.args, "-c", "4096"), "{:?}", real.args);
         assert!(preview.plan.unknown.is_some() && !preview.plan.memory(&hw).known(), "{:?}", preview.plan);
+    }
+
+    fn hybrid_launch(fa: Option<bool>, context: Option<u32>) -> LaunchOptions {
+        LaunchOptions { context, tuning: Tuning { flash_attn: fa, ..Default::default() }, ..Default::default() }
+    }
+
+    fn qwen35_9b_file(path: &std::path::Path) -> ModelFiles {
+        let mut b = plinth_hub::gguf::builder::GgufBuilder::new()
+            .kv("general.architecture", plinth_hub::gguf::builder::V::Str("qwen35".into()))
+            .kv("qwen35.block_count", plinth_hub::gguf::builder::V::U32(32))
+            .kv("qwen35.full_attention_interval", plinth_hub::gguf::builder::V::U32(4))
+            .kv("qwen35.nextn_predict_layers", plinth_hub::gguf::builder::V::U32(0))
+            .kv("qwen35.embedding_length", plinth_hub::gguf::builder::V::U32(4096))
+            .kv("qwen35.attention.head_count", plinth_hub::gguf::builder::V::U32(16))
+            .kv("qwen35.attention.head_count_kv", plinth_hub::gguf::builder::V::U32(4))
+            .kv("qwen35.attention.key_length", plinth_hub::gguf::builder::V::U32(256))
+            .kv("qwen35.feed_forward_length", plinth_hub::gguf::builder::V::U32(12288))
+            .kv("qwen35.context_length", plinth_hub::gguf::builder::V::U32(262_144))
+            .tensor("token_embd.weight", &[4096, 32000], 1);
+        for i in 0..32 {
+            b = b.tensor(&format!("blk.{i}.attn_q.weight"), &[4096, 20680], 1);
+        }
+        std::fs::write(path, b.build(1024)).unwrap();
+        let mut m = ModelFiles::from_gguf(path).unwrap();
+        m.total_bytes = 5_683_281_920;
+        m
+    }
+
+    /// Devin's finding on PR #320, end to end on the real preview/launch arguments and the fit report: with Flash Attention
+    /// off, the auto context is the shorter 16K that fits with full GPU placement, the preview's argv is the one an explicit
+    /// 16K launch writes under the same card reading, KV, ubatch and preset, and the fit accepts it. FA on/unset keep 32K.
+    #[test]
+    fn qwen35_preview_argv_and_fit_agree_with_flash_attention_off_on_and_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("lib"));
+        let build = builds::test_build(&lib, "b12971", Backend::Cuda12, &[]);
+        let help = crate::multigpu::parse_help("-dev,  --device <dev1,dev2,..>  comma-separated list of devices\n");
+        assert_eq!(help.device, Some(crate::multigpu::ValueForm::Comma));
+        crate::multigpu::remember_help(&build.server_exe, help);
+        crate::devices::remember_devices(&build.server_exe, vec![crate::devices::BackendDevice { id: "CUDA0".into(), name: "8 GB card".into() }]);
+        let dl: Arc<dyn Downloader> = Arc::new(crate::download::RuntimeDownloader::new(lib.root()).unwrap());
+        let adapter = LlamaCppAdapter::new(lib, dl);
+        let preset = adapter.presets().into_iter().find(|p| p.id == PresetId::Balanced).unwrap();
+        let model = qwen35_9b_file(&dir.path().join("Qwen3.5-9B-Q4_K_M.gguf"));
+        let hw = hw_8_gib();
+        let launch = |opts: LaunchOptions| {
+            let plan = adapter.plan(&model, &opts).unwrap();
+            let prepared = adapter.prepare(&plan, &crate::adapter::NoProgress).unwrap();
+            let preview = adapter.launch_spec_preview(&prepared, &preset, &hw);
+            let real = adapter.launch_spec(&prepared, &preset, &hw);
+            assert_eq!(preview.spec.args, real.args, "preview and launch argv differ");
+            assert_eq!(preview.spec.env, real.env, "preview and launch env differ");
+            assert!(preview.probes.is_empty(), "cached help/devices need no probe: {:?}", preview.probes);
+            real
+        };
+        let pairs = |args: &[String], flag: &str, want: &str| args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].as_str()).collect::<Vec<_>>() == [want];
+        let fit = |opts: &LaunchOptions| crate::fit::estimate(EngineId::LlamaCpp, &model, opts, PresetId::Balanced, Backend::Cuda12, &hw);
+        for fa in [Some(false), Some(true), None] {
+            let auto_opts = LaunchOptions { tuning: Tuning { flash_attn: fa, ..Default::default() }, ..Default::default() };
+            let fit_auto = fit(&auto_opts);
+            assert!(fit_auto.fits && fit_auto.code.is_none(), "{fa:?}: {fit_auto:?}");
+            let auto_ctx = fit_auto.context.unwrap();
+            let auto_spec = launch(auto_opts);
+            assert!(pairs(&auto_spec.args, "-c", &auto_ctx.to_string()), "{fa:?}: {:?}", auto_spec.args);
+            assert!(pairs(&auto_spec.args, "-ub", "256"), "{fa:?}: the comparison holds the same micro-batch: {:?}", auto_spec.args);
+            // Same available VRAM, placement, KV, ubatch, effective FA and preset as the explicit context at the recommended size.
+            let explicit_opts = hybrid_launch(fa, Some(auto_ctx));
+            let explicit_spec = launch(explicit_opts.clone());
+            let without_port = |args: &[String]| {
+                let mut out = Vec::new();
+                let mut i = 0;
+                while i < args.len() {
+                    if args[i] == "--port" {
+                        i += 2;
+                        continue;
+                    }
+                    out.push(args[i].clone());
+                    i += 1;
+                }
+                out
+            };
+            assert_eq!(without_port(&auto_spec.args), without_port(&explicit_spec.args), "{fa:?}: auto {auto_ctx} vs explicit");
+            assert_eq!(auto_spec.env, explicit_spec.env);
+            let fit_explicit = fit(&explicit_opts);
+            assert_eq!(fit_explicit.need_vram_bytes, fit_auto.need_vram_bytes, "{fa:?}");
+            // An explicit 32K stays 32K in the argv; the fit report accepts the placement that argv writes.
+            let long_opts = hybrid_launch(fa, Some(32_768));
+            let long_spec = launch(long_opts.clone());
+            assert!(pairs(&long_spec.args, "-c", "32768"), "{fa:?}: {:?}", long_spec.args);
+            let fit_long = fit(&long_opts);
+            assert_eq!(fit_long.context, Some(32_768));
+            assert!(fit_long.fits && fit_long.code.is_none(), "{fa:?}: {fit_long:?}");
+            if fa == Some(false) {
+                assert_eq!(auto_ctx, 16_384, "FA off must not recommend the 32K the fit rejects");
+                assert!(pairs(&auto_spec.args, "-ngl", "99") && pairs(&auto_spec.args, "-fa", "off"), "{:?}", auto_spec.args);
+                assert!(pairs(&long_spec.args, "-ngl", "31"), "{:?}", long_spec.args);
+                assert_eq!(fit_long.offload.as_deref(), Some("31/32 layers on the GPU"), "{fit_long:?}");
+                // Manual layers and extra arguments still win with FA off, and are written once.
+                let manual = LaunchOptions { context: Some(32_768), gpu_layers: Some(20), tuning: Tuning { flash_attn: Some(false), ..Default::default() }, ..Default::default() };
+                let manual_spec = launch(manual.clone());
+                assert!(pairs(&manual_spec.args, "-c", "32768") && pairs(&manual_spec.args, "-ngl", "20"), "{:?}", manual_spec.args);
+                assert_eq!(fit(&manual).offload.as_deref(), Some("20/32 layers on the GPU"));
+                let extra = LaunchOptions { extra_args: ["-fa", "off", "-c", "65536", "-ngl", "20", "-ctk", "q8_0", "-ctv", "q8_0"].map(String::from).to_vec(), ..Default::default() };
+                let extra_spec = launch(extra.clone());
+                assert!(pairs(&extra_spec.args, "-c", "65536") && pairs(&extra_spec.args, "-ngl", "20") && pairs(&extra_spec.args, "-fa", "off"), "{:?}", extra_spec.args);
+                for flag in ["-c", "-ngl", "-fa", "-ctk", "-ctv"] {
+                    assert_eq!(extra_spec.args.iter().filter(|a| a.as_str() == flag).count(), 1, "{flag} duplicated: {:?}", extra_spec.args);
+                }
+                assert_eq!(fit(&extra).context, Some(65_536));
+            } else {
+                assert_eq!(auto_ctx, 32_768, "{fa:?}");
+                assert!(pairs(&auto_spec.args, "-ngl", "99"), "{:?}", auto_spec.args);
+                assert!(pairs(&long_spec.args, "-ngl", "99"), "{:?}", long_spec.args);
+                if fa == Some(true) {
+                    assert!(pairs(&auto_spec.args, "-fa", "on"), "{:?}", auto_spec.args);
+                } else {
+                    assert!(!auto_spec.args.iter().any(|a| a == "-fa"), "{:?}", auto_spec.args);
+                }
+            }
+        }
     }
 
     #[test]

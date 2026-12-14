@@ -2063,4 +2063,154 @@ mod tests {
         assert!(!r.notes.iter().any(|n| n.contains("is left for the weights after")), "{:?}", r.notes);
         assert!(!r.notes.iter().any(|n| n.contains("usable after leaving room for the conversation memory")), "{:?}", r.notes);
     }
+
+    /// A Qwen3.5-9B-shaped header whose tensors add up to the Q4_K_M file (about 5.4 GiB on the card: 32 layers of 4096 wide,
+    /// 16 attention heads with 4 KV heads of 256, full attention every 4th layer). The file stays a small header on disk.
+    fn qwen35_9b() -> GgufBuilder {
+        let mut b = GgufBuilder::new()
+            .kv("general.architecture", V::Str("qwen35".into()))
+            .kv("qwen35.block_count", V::U32(32))
+            .kv("qwen35.full_attention_interval", V::U32(4))
+            .kv("qwen35.nextn_predict_layers", V::U32(0))
+            .kv("qwen35.embedding_length", V::U32(4096))
+            .kv("qwen35.attention.head_count", V::U32(16))
+            .kv("qwen35.attention.head_count_kv", V::U32(4))
+            .kv("qwen35.attention.key_length", V::U32(256))
+            .kv("qwen35.feed_forward_length", V::U32(12288))
+            .kv("qwen35.context_length", V::U32(262_144))
+            .tensor("token_embd.weight", &[4096, 32000], 1);
+        for i in 0..32 {
+            b = b.tensor(&format!("blk.{i}.attn_q.weight"), &[4096, 20680], 1);
+        }
+        b
+    }
+
+    fn qwen35_model(path: &Path) -> ModelFiles {
+        let mut m = ModelFiles::from_gguf(path).unwrap();
+        // The header file stays tiny; the sum of its tensor sizes is the model size the placement and estimator size.
+        m.total_bytes = 5_683_281_920;
+        assert_eq!((m.facts.block_count, m.facts.full_attention_interval, m.facts.head_count_kv), (Some(32), Some(4), Some(4)));
+        m
+    }
+
+    fn card_hw(total_mib: u64, free_mib: u64, cap: Option<(u32, u32)>, ram_free_gib: u64) -> HardwareFacts {
+        HardwareFacts {
+            gpus: vec![GpuFacts { name: "Test card".into(), vendor: GpuVendor::Nvidia, vram_total_mib: total_mib, vram_free_mib: Some(free_mib), compute_capability: cap, driver_version: None }],
+            ram_total_bytes: 64 << 30,
+            ram_free_bytes: Some(ram_free_gib << 30),
+        }
+    }
+
+    fn hybrid_launch(fa: Option<bool>, context: Option<u32>) -> LaunchOptions {
+        LaunchOptions { context, tuning: Tuning { flash_attn: fa, ..Default::default() }, ..Default::default() }
+    }
+
+    /// Devin's finding on PR #320: with Flash Attention off the llama.cpp auto context spent the hybrid KV savings without
+    /// budgeting for the score matrices the context grows, so the fit check rejected the selected 32K even though 16K fit with
+    /// full GPU placement. Auto must recommend a context its own fit accepts, with the reserve computed for this launch's
+    /// effective Flash Attention, micro-batch and context, not from a fixed example.
+    #[test]
+    fn hybrid_auto_context_budgets_flash_attention_off_and_agrees_with_its_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "qwen35.gguf", &qwen35_9b());
+        assert!(std::fs::metadata(&path).unwrap().len() < 1 << 20, "the fixture stays small on disk");
+        let m = qwen35_model(&path);
+        let h = card_hw(8192, 7500, Some((8, 6)), 20);
+        let fit = |o: LaunchOptions| estimate(EngineId::LlamaCpp, &m, &o, PresetId::Balanced, Backend::Cuda12, &h);
+
+        let auto = fit(hybrid_launch(Some(false), None));
+        let sixteen = fit(hybrid_launch(Some(false), Some(16_384)));
+        assert_eq!(sixteen.context, Some(16_384));
+        assert!(sixteen.fits && sixteen.code.is_none(), "{sixteen:?}");
+        assert_eq!(auto.context, sixteen.context, "the auto context is not the one the fit accepts: {auto:?}");
+        assert!(auto.fits && auto.code.is_none(), "fit rejected the auto context: {auto:?}");
+        assert_eq!(auto.offload, sixteen.offload, "same GPU placement as the explicit shorter context: {auto:?}");
+        assert_eq!(auto.need_vram_bytes, sixteen.need_vram_bytes, "same KV, ubatch, placement and FA off as the explicit context");
+        assert!(auto.need_vram_bytes + VRAM_HEADROOM_BYTES <= auto.free_vram_bytes.unwrap(), "{auto:?}");
+
+        // An explicit 32K is kept as written; with FA off the reserve places 31 of 32 layers on the card, and that plan fits.
+        let thirty = fit(hybrid_launch(Some(false), Some(32_768)));
+        assert_eq!(thirty.context, Some(32_768));
+        assert!(thirty.fits && thirty.code.is_none(), "{thirty:?}");
+        assert_eq!(thirty.offload.as_deref(), Some("31/32 layers on the GPU"), "{thirty:?}");
+        assert!(thirty.need_vram_bytes + VRAM_HEADROOM_BYTES <= thirty.free_vram_bytes.unwrap(), "{thirty:?}");
+
+        // Flash Attention on and unset (what the card supports) keep the 32K full-GPU recommendation and fit it.
+        for fa in [Some(true), None] {
+            let r = fit(hybrid_launch(fa, None));
+            assert_eq!(r.context, Some(32_768), "{fa:?}");
+            assert!(r.fits && r.code.is_none(), "{fa:?}: {r:?}");
+            assert_eq!(r.offload.as_deref(), Some("fully on the GPU"), "{fa:?}: {r:?}");
+        }
+        // An unread capability takes the estimator's supported default (Flash Attention on).
+        let unknown_hw = card_hw(8192, 7500, None, 20);
+        let r = estimate(EngineId::LlamaCpp, &m, &hybrid_launch(None, None), PresetId::Balanced, Backend::Cuda12, &unknown_hw);
+        assert_eq!(r.context, Some(32_768));
+        assert!(r.fits && r.code.is_none(), "{r:?}");
+        // A card without Flash Attention gets the same shorter context as an explicit `-fa off`, fully on the card.
+        let old_hw = card_hw(8192, 7500, Some((6, 1)), 20);
+        let r = estimate(EngineId::LlamaCpp, &m, &hybrid_launch(None, None), PresetId::Balanced, Backend::Cuda12, &old_hw);
+        assert_eq!(r.context, Some(16_384));
+        assert!(r.fits && r.code.is_none(), "{r:?}");
+        assert_eq!(r.offload.as_deref(), Some("fully on the GPU"), "{r:?}");
+
+        // The person's own `-fa off` and `-ub 512` are the effective values for both recommendation and fit.
+        let extra = LaunchOptions { extra_args: ["-fa", "off"].map(String::from).to_vec(), ..Default::default() };
+        let r = estimate(EngineId::LlamaCpp, &m, &extra, PresetId::Balanced, Backend::Cuda12, &h);
+        assert_eq!(r.context, Some(16_384));
+        assert!(r.fits && r.code.is_none(), "{r:?}");
+        let wide = LaunchOptions { extra_args: ["-fa", "off", "-ub", "512"].map(String::from).to_vec(), ..Default::default() };
+        let r = estimate(EngineId::LlamaCpp, &m, &wide, PresetId::Balanced, Backend::Cuda12, &h);
+        assert_eq!(r.context, Some(16_384), "the larger micro-batch is in the reserve: {r:?}");
+        assert!(r.fits && r.code.is_none(), "{r:?}");
+    }
+
+    #[test]
+    fn flash_attention_off_auto_context_keeps_ample_vram_dense_manual_64k_and_strata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "qwen35.gguf", &qwen35_9b());
+        let m = qwen35_model(&path);
+        // A roomy 24 GiB card: FA off still grows with the free memory and RAM, and the recommendation fits.
+        let roomy = card_hw(24576, 22000, Some((8, 6)), 20);
+        let r = estimate(EngineId::LlamaCpp, &m, &hybrid_launch(Some(false), None), PresetId::Balanced, Backend::Cuda12, &roomy);
+        assert_eq!(r.context, Some(131_072), "{r:?}");
+        assert!(r.fits && r.code.is_none(), "{r:?}");
+        assert_eq!(r.offload.as_deref(), Some("fully on the GPU"), "{r:?}");
+        let more_ram = card_hw(24576, 22000, Some((8, 6)), 64);
+        let r = estimate(EngineId::LlamaCpp, &m, &hybrid_launch(Some(false), None), PresetId::Balanced, Backend::Cuda12, &more_ram);
+        assert_eq!(r.context, Some(262_144), "{r:?}");
+        assert!(r.fits && r.code.is_none(), "{r:?}");
+
+        // A manual 64K is kept as written, stays on the card (not forced to the CPU) and its fit accepts it.
+        let tight = card_hw(8192, 7500, Some((8, 6)), 20);
+        let r = estimate(EngineId::LlamaCpp, &m, &hybrid_launch(Some(false), Some(65_536)), PresetId::Balanced, Backend::Cuda12, &tight);
+        assert_eq!(r.context, Some(65_536), "{r:?}");
+        assert!(r.fits && r.code.is_none(), "{r:?}");
+        assert!(r.offload.as_deref().is_some_and(|s| s.ends_with("layers on the GPU") && !s.starts_with("0/")), "{r:?}");
+
+        // Dense models: the same recommendation and fit agreement with FA off on a tight card.
+        let dense_path = write(dir.path(), "dense.gguf", &llama(8));
+        let mut dense = ModelFiles::from_gguf(&dense_path).unwrap();
+        dense.total_bytes = 21_995_520;
+        let dense_hw = card_hw(8192, 2000, Some((8, 6)), 20);
+        let on = estimate(EngineId::LlamaCpp, &dense, &hybrid_launch(Some(true), None), PresetId::Balanced, Backend::Cuda12, &dense_hw);
+        let off = estimate(EngineId::LlamaCpp, &dense, &hybrid_launch(Some(false), None), PresetId::Balanced, Backend::Cuda12, &dense_hw);
+        assert_eq!(off.context, Some(8_192), "{off:?}");
+        assert_eq!(off.context, on.context, "{on:?} / {off:?}");
+        assert!(off.fits && off.code.is_none(), "{off:?}");
+        assert!(on.fits && on.code.is_none(), "{on:?}");
+
+        // Strata/PolyStrata: their own context sizing and fit do not follow llama.cpp's Flash Attention setting.
+        let q4 = qwen4_model(&write(dir.path(), "q4.gguf", &qwen4(Some(4))), Some(4));
+        let hq = hw(Some(14_367), Some(20 << 30));
+        let o = LaunchOptions { context: Some(131_072), extra_args: ["--kv", "nvfp4"].map(String::from).to_vec(), ..Default::default() };
+        let base = run(&q4, &o, &hq, Backend::Cuda13, EngineId::Polystrata);
+        let mut with_fa = o.clone();
+        with_fa.tuning.flash_attn = Some(false);
+        let after = run(&q4, &with_fa, &hq, Backend::Cuda13, EngineId::Polystrata);
+        assert_eq!((after.context, after.fits, after.need_vram_bytes), (base.context, base.fits, base.need_vram_bytes), "{base:?} / {after:?}");
+        let strata = run(&q4, &o, &hq, Backend::Cuda13, EngineId::Strata);
+        let strata_fa = run(&q4, &with_fa, &hq, Backend::Cuda13, EngineId::Strata);
+        assert_eq!((strata_fa.context, strata_fa.fits, strata_fa.need_vram_bytes), (strata.context, strata.fits, strata.need_vram_bytes), "{strata:?} / {strata_fa:?}");
+    }
 }

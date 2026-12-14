@@ -406,23 +406,31 @@ impl ModelShape {
     }
 }
 
-/// The compute buffer of one micro-batch for a model of this shape (see [`Overhead`]).
-fn compute_for(s: &ModelShape, o: &Overhead, flash_attention: bool, ubatch: u64, ctx: u64) -> u64 {
+/// The compute buffer of one micro-batch for a model described by its raw shape values (see [`Overhead`]).
+///
+/// This is the one formula behind both the memory estimate ([`Estimator`]) and the llama.cpp placement reserve, so the two
+/// cannot drift on the context mask or the score matrices Flash Attention off materialises. An unknown feed-forward width
+/// (`0`) is taken as the common 3x, matching [`ModelShape::from_gguf`] when the header has no `feed_forward_length`.
+pub fn compute_buffer_bytes(arch: &str, n_embd: u64, n_head: u64, n_ff: u64, n_vocab: Option<u64>, o: &Overhead, flash_attention: bool, ubatch: u64, ctx: u64) -> u64 {
     let ub = ubatch.max(1);
-    let n_embd = s.n_embd.max(256);
-    // an unknown feed-forward width is taken as the common 3x
-    let n_ff = if s.n_ff > 0 { s.n_ff } else { 3 * n_embd };
+    let n_embd = n_embd.max(256);
+    let n_ff = if n_ff > 0 { n_ff } else { 3 * n_embd };
     let mut b = ub * (o.gpu_compute_per_embd * n_embd + o.gpu_compute_per_ff * n_ff);
-    if LOGITS_IN_COMPUTE.contains(&s.arch.as_str()) {
-        b += ub * s.n_vocab.unwrap_or(150_000) * 4;
+    if LOGITS_IN_COMPUTE.contains(&arch) {
+        b += ub * n_vocab.unwrap_or(150_000) * 4;
     }
     // attention mask (f16, ubatch x ctx)
     b += ub * ctx * 2;
     if !flash_attention {
         // without flash attention the score matrices are materialised: heads x ctx x ubatch floats
-        b += s.n_head.max(8) * ctx * ub * 4;
+        b += n_head.max(8) * ctx * ub * 4;
     }
     b
+}
+
+/// The compute buffer of one micro-batch for a model of this shape (see [`Overhead`]).
+fn compute_for(s: &ModelShape, o: &Overhead, flash_attention: bool, ubatch: u64, ctx: u64) -> u64 {
+    compute_buffer_bytes(&s.arch, s.n_embd, s.n_head, s.n_ff, s.n_vocab, o, flash_attention, ubatch, ctx)
 }
 
 fn layer_kv_bytes(l: &KvLayer, ctx: u64, kv: KvType, ubatch: u64) -> u64 {
