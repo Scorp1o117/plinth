@@ -64,6 +64,43 @@ export function idOf(repo, file, revision) {
 }
 export const rowOf = (id) => (id ? H.models.get(id) : null);
 
+/** The library id a start of this selection really reads, or null.
+ *
+ * A selection that carries a library id is answered by that row only, and only when the id names this repository and
+ * this file; without one the row a start reads decides — `main` first, then the others, the order `find_model_path_at`
+ * uses — and inside that row the very file the start picks (its own name, or a file inside a subfolder when the
+ * selection names none). Another file of the same repository is never this model (issue #291), so another file's saved
+ * profile is neither passed to a start nor offered for editing. */
+export function exactIdOf(sel) {
+  const repo = sel?.repo, file = sel?.file, revision = sel?.revision || null, library_id = sel?.library_id || null;
+  if (!repo || !file) return null;
+  if (library_id) {
+    const parts = String(library_id).split('/');
+    const idRepo = parts.slice(0, 2).join('/');
+    const idFile = parts.slice(3).join('/');
+    const idBase = idFile.split('/').pop();
+    const f = String(file).toLowerCase();
+    const namesFile = idFile.toLowerCase() === f || (!f.includes('/') && idBase.toLowerCase() === f);
+    return idRepo.toLowerCase() === String(repo).toLowerCase() && namesFile ? library_id : null;
+  }
+  const rows = (S.library || []).filter((x) => x.repo === repo);
+  const unpinned = rows.filter((r) => !r.revision);
+  const main = unpinned.find((r) => r.id === `${repo}@main`);
+  const f = String(file).toLowerCase();
+  // The file the start picks in a folder: its own name first, then a file inside a subfolder of that folder when the
+  // selection names none (`MTP/Qwen4-….strata` picked as `Qwen4-….strata`) — the rule `find_model_path_at` applies.
+  const picked = (row) => {
+    const files = row.files || [];
+    return files.find((x) => String(x.name).toLowerCase() === f)
+      || (f.includes('/') ? null : files.find((x) => String(x.name).split('/').pop().toLowerCase() === f));
+  };
+  for (const r of rows.filter((r) => revision && r.revision === revision).concat(main ? [main, ...unpinned.filter((r) => r !== main)] : unpinned)) {
+    const hit = picked(r);
+    if (hit) return hit.id || null;
+  }
+  return null;
+}
+
 /* ---------- reading ---------- */
 export async function loadModels() {
   if (H.loading) return;
@@ -104,8 +141,9 @@ function keep(id, r) {
 /** The model's default launch profile, when it exists and was saved for the engine that is about to start; else null (start with the plain options). */
 export async function defaultProfileFor(repo, file, engine, revision, library_id = null) {
   // The exact row the selection keeps, when it has one: a profile lives in the model's own folder, so `v2` must read
-  // the profile of `v2`, not of `main` just because both hold a file with this name.
-  const id = library_id || idOf(repo, file, revision);
+  // the profile of `v2`, not of `main` just because both hold a file with this name. A selection no row answers for
+  // passes no profile: a default saved for another file is never applied to this one.
+  const id = exactIdOf({ repo, file, revision, library_id });
   if (!id) return null;
   try {
     const set = H.meta.get(id) || await settingsOf(id);

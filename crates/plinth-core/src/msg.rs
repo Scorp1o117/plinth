@@ -544,7 +544,7 @@ codes! {
     EngineDownloadNeeded = "engine_download_needed" ["size"] WhatWhy;
     ProfileUnusable = "profile_unusable" ["detail"] WhatWhy;
     ProfileEngineMismatch = "profile_engine_mismatch" ["profile", "profile_engine", "current_engine"] WhatWhy;
-    ProfileNotInLibrary = "profile_not_in_library" ["profile"] WhatWhy;
+    ProfileNotInLibrary = "profile_not_in_library" ["profile", "file"] WhatWhy;
     EngineCrashed = "engine_crashed" ["exit_code", "engine_error", "run_dir"] WhatWhy;
     InstPreparing = "inst_preparing" [] Text;
     InstLoading = "inst_loading" [] Text;

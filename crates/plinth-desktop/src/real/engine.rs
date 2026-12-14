@@ -2,7 +2,7 @@
 //! instance, and the watcher that tells the UI when it died.
 
 use super::{
-    errors::{self, ui, UiErr, GO_PARAMS, GO_PREPARE, GO_WORKSPACE, OPEN_SETTINGS},
+    errors::{self, ui, UiErr, GO_MODELS, GO_PARAMS, GO_PREPARE, GO_WORKSPACE, OPEN_SETTINGS},
     hw::engine_facts,
     qeng,
     state::{now_ms, App, FallbackOffer, Instance, Owner, Slot},
@@ -452,6 +452,14 @@ fn launch_file_of(id: &str) -> Result<bool, UiErr> {
     }
 }
 
+/// The refusal a start gives when a saved launch profile was named but the model library does not list the file the
+/// start resolved (a source an import in place no longer holds, or a file beside it). The saved profile is kept where it
+/// is and one model's launch options are never applied to another file; the sentence names the profile and the file and
+/// offers the models page, so the file is imported into the library or the model is started from its row.
+fn profile_not_in_library(name: &str, file: &Path) -> UiErr {
+    ui(Code::ProfileNotInLibrary, &[("profile", json!(name)), ("file", json!(file.display().to_string()))], &[GO_MODELS])
+}
+
 fn arg_after(args: &[String], flag: &str) -> Option<String> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
 }
@@ -598,7 +606,7 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
                 .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e))], &[GO_PARAMS])))?;
             (l.preset, o, l.profile)
         }
-        (None, Some(name)) => return Err(fail(ui(Code::ProfileNotInLibrary, &[("profile", json!(name))], &[]))),
+        (None, Some(name)) => return Err(fail(profile_not_in_library(name, &path))),
         // The model's own launch file (issue #219) drives a start with no profile chosen. It is read as it is on disk,
         // and a file that cannot be used refuses the start instead of starting with different options.
         (Some(id), None) if implicit.is_some() => {
@@ -1311,4 +1319,48 @@ mod tests {
         }
     }
 
+    /// Issue #291 (the report's extra pitfall): a launch profile is stored in the model's own folder inside the model
+    /// library, so a start that resolved a file the library does not list has no model to read the profile from. The
+    /// refusal names the profile and the file and keeps the profile on disk: another file is never given this model's
+    /// options, and a model imported into the library finds its profile again.
+    #[test]
+    fn a_named_profile_for_a_file_the_library_does_not_list_names_both_and_keeps_the_profile() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("Remote").join("imported");
+        let source = d.path().join("elsewhere");
+        let kept = source.join("Remote-Q8_0.gguf");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(&kept, [9u8; 4096]).unwrap();
+        std::fs::create_dir_all(&rev).unwrap();
+        let sidecar = json!({
+            "schema": 1, "source_folder": source, "imported_unix": 0,
+            "referenced": [{ "path": "Remote-Q8_0.gguf", "absolute": kept, "size": 4096, "sha256": "" }],
+        });
+        std::fs::write(rev.join(plinth_runtime::library::IMPORT_SIDECAR), serde_json::to_vec(&sidecar).unwrap()).unwrap();
+        let lib = EngLibrary::new(&library);
+        let id = "local/Remote/imported/Remote-Q8_0.gguf";
+        ModelStore::new(&lib)
+            .update(id, |m| {
+                m.profiles = vec![serde_json::from_value(json!({ "name": "128k-q8", "context": 65536 })).unwrap()];
+                m.default_profile = Some("128k-q8".into());
+                Ok(())
+            })
+            .unwrap();
+
+        // The file the model folder lists keeps the model's identity, so its default profile is the launch's.
+        assert_eq!(plinth_engines::manage::model_id_of_file(&lib, &kept).as_deref(), Some(id), "an import in place answers for its own file");
+        assert_eq!(resolve_launch(&lib, id, None, false).unwrap().options.context, Some(65536), "the default profile applies");
+        // A file beside the source that the import did not reference is not this model: no id, so no profile.
+        let beside = source.join("Remote-MTP-Q8_0.gguf");
+        std::fs::write(&beside, [8u8; 512]).unwrap();
+        assert_eq!(plinth_engines::manage::model_id_of_file(&lib, &beside), None, "a file the library does not list has no library id");
+        let u = profile_not_in_library("128k-q8", &beside);
+        assert_eq!(u.coded.code, Code::ProfileNotInLibrary);
+        assert_eq!(u.coded.params["profile"], json!("128k-q8"));
+        assert_eq!(u.coded.params["file"], json!(beside.display().to_string()), "the sentence names the file the start resolved");
+        assert!(u.next.iter().any(|n| n.1 == "choose_file"), "the sentence offers the models page: {:?}", u.next);
+        // and the saved profile is still there, exactly as saved: nothing was deleted
+        assert_eq!(ModelStore::new(&lib).get(id).unwrap().default_profile.as_deref(), Some("128k-q8"));
+    }
 }

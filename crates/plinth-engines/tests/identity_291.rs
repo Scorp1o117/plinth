@@ -124,3 +124,52 @@ fn another_library_answers_for_its_own_files_only() {
     assert_eq!(resolve_launch_with_params(&lib_b, &q4, None, false, None).unwrap().options.context, None);
     assert!(path_a.is_file() && path_b.is_file());
 }
+
+/// Issue #291 (the report's extra pitfall): the bytes of an import in place stay outside the library, and the model's
+/// launch identity is still the file its library folder lists — so a launch profile saved for it (the report's
+/// `128k-q8`, set as the default) is read by a launch of that file. A file beside the source that the import did not
+/// reference is not this model and gets no identity, so another file is never given this model's options.
+#[test]
+fn an_import_in_place_keeps_the_launch_identity_and_the_default_profile_of_its_own_file() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let source = root.join("elsewhere").join("Remote");
+    let rev = root.join("models").join("local").join("Remote").join("imported");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&rev).unwrap();
+    let listed = source.join("Remote-Q8_0.gguf");
+    std::fs::write(&listed, b"GGUF").unwrap();
+    let sidecar = plinth_runtime::library::ImportSidecar {
+        schema: 1,
+        source_folder: source.clone(),
+        imported_unix: 0,
+        referenced: vec![plinth_runtime::library::ReferencedFile {
+            path: "Remote-Q8_0.gguf".into(),
+            absolute: listed.clone(),
+            size: 4,
+            sha256: "0".repeat(64),
+        }],
+    };
+    std::fs::write(rev.join(plinth_runtime::library::IMPORT_SIDECAR), serde_json::to_vec(&sidecar).unwrap()).unwrap();
+    let lib = Library::new(root);
+
+    let id = plinth_engines::manage::model_id_of_file(&lib, &listed).unwrap_or_else(|| panic!("the listed file has the model's id"));
+    assert_eq!(id, "local/Remote/imported/Remote-Q8_0.gguf");
+    let store = ModelStore::new(&lib);
+    store
+        .update(&id, |m| {
+            m.profiles = vec![serde_json::from_value(json!({ "name": "128k-q8", "context": 131072 })).unwrap()];
+            m.default_profile = Some("128k-q8".into());
+            Ok(())
+        })
+        .unwrap();
+
+    // the saved default profile drives a launch of that file (the profile lives in the model's folder, in the library)
+    let l = resolve_launch_with_params(&lib, &id, None, false, Some(&root.join("params"))).unwrap();
+    assert_eq!((l.options.context, l.profile.as_deref()), (Some(131072), Some("128k-q8")));
+    // and one beside the source that the import does not list is not this model: no id, so no profile of its own
+    let beside = source.join("Remote-MTP-Q8_0.gguf");
+    std::fs::write(&beside, b"GGUF").unwrap();
+    assert_eq!(plinth_engines::manage::model_id_of_file(&lib, &beside), None);
+    assert_eq!(store.get(&id).unwrap().default_profile.as_deref(), Some("128k-q8"), "the profile is kept");
+}

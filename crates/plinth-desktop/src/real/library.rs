@@ -218,10 +218,15 @@ pub fn import_with_file(root: &Path, repo: &str, revision: Option<&str>, file: &
 }
 
 /// The file Plinth prepares for a library selection: a model family's companion (the `MTP/` draft layer of issue #75,
-/// a `Vision.strata` picture file, a GGUF `*-MTP.gguf` draft of issue #163) is replaced by the main file beside it, so
-/// the engine is never handed a 0.38 GB draft layer. A selection that already names the model, or any other file, is
+/// a `Vision.strata` picture file, a GGUF `*-MTP.gguf` draft of issue #163) is replaced by the main file of the model,
+/// so the engine is never handed a 0.38 GB draft layer. A selection that already names the model, or any other file, is
 /// returned as it is.
-fn prepared_file(path: PathBuf) -> PathBuf {
+///
+/// The main file comes from `files`, the listing of the model folder the selection belongs to — never from the folder
+/// the picked file happens to sit in. For an import in place those two differ (the bytes stay on another volume), and
+/// reading the source folder paired the companion with a file this library does not list: a start of that file had no
+/// model id, so the model's own launch profile could not be read for it (issue #291).
+fn prepared_file(path: PathBuf, files: &[FolderFile]) -> PathBuf {
     use plinth_core::native::{file_role, PackRole};
     if file_role(&path.to_string_lossy()) == PackRole::Main {
         return path;
@@ -229,26 +234,29 @@ fn prepared_file(path: PathBuf) -> PathBuf {
     if plinth_core::native::is_pack(&path.to_string_lossy()) {
         return plinth_engines::qwen4::native_package(&path).map(|p| p.pack).unwrap_or(path);
     }
-    // a GGUF companion: the first main file beside it (shard 1 of a split). A PLE table belongs to a native package,
-    // so a main pack wins for it; every other GGUF companion is paired with the GGUF model.
-    let Some(dir) = path.parent() else { return path };
+    // a GGUF companion: the main file of the same model folder (shard 1 of a split). A PLE table belongs to a native
+    // package, so a main pack wins for it; every other GGUF companion is paired with the GGUF model.
     let ple = file_role(&path.to_string_lossy()) == PackRole::Ple;
-    let entries: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-    let main_pack = {
-        let mut packs: Vec<PathBuf> = entries.iter().filter(|p| plinth_core::native::is_pack(&p.to_string_lossy()) && file_role(&p.to_string_lossy()) == PackRole::Main).cloned().collect();
-        packs.sort();
-        packs.into_iter().next()
-    };
+    let mut main_pack: Vec<&FolderFile> = files
+        .iter()
+        .filter(|f| plinth_core::native::is_pack(&f.path) && file_role(&f.path) == PackRole::Main)
+        .collect();
+    main_pack.sort_by(|a, b| a.path.cmp(&b.path));
+    let main_pack = main_pack.first().map(|f| f.absolute.clone());
     if ple {
         if let Some(pack) = main_pack.clone() {
             return pack;
         }
     }
-    let mut main: Vec<PathBuf> = entries.into_iter()
-        .filter(|p| file_role(&p.to_string_lossy()) == PackRole::Main && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")))
+    let mut main: Vec<&FolderFile> = files
+        .iter()
+        .filter(|f| file_role(&f.path) == PackRole::Main && f.path.to_ascii_lowercase().ends_with(".gguf"))
         .collect();
-    main.sort();
-    let picked = main.into_iter().find(|p| p.to_string_lossy().contains("00001-of-") || !p.to_string_lossy().contains("-of-"));
+    main.sort_by(|a, b| a.path.cmp(&b.path));
+    let picked = main
+        .into_iter()
+        .find(|f| f.path.contains("00001-of-") || !f.path.contains("-of-"))
+        .map(|f| f.absolute.clone());
     picked.or(main_pack).unwrap_or(path)
 }
 
@@ -387,7 +395,7 @@ pub fn listed_model_path(root: &Path, repo: &str, revision: Option<&str>, file: 
             return None;
         }
     }
-    Some(prepared_file(absolute))
+    Some(prepared_file(absolute, &have))
 }
 
 /// One folder name of the library layout (`models/<owner>/<repo>/<revision>/`): a plain component and nothing else, so a
@@ -518,10 +526,10 @@ pub fn find_model_path_at(root: &Path, repo: &str, revision: Option<&str>, file:
             })
             .or_else(|| if fl.is_empty() || exact_pack { None } else { candidates.iter().find(|f| pack_engine(&f.path).is_none() && f.path.to_ascii_lowercase().contains(&fl) && !plinth_core::native::is_companion(&f.path)) });
         if let Some(p) = pick {
-            return Some(prepared_file(p.absolute.clone()));
+            return Some(prepared_file(p.absolute.clone(), &files));
         }
         if best.is_none() && !exact_pack && !exact_ask {
-            best = candidates.iter().find(|f| (fl.is_empty() || pack_engine(&f.path).is_none()) && !plinth_core::native::is_companion(&f.path) && (f.path.contains("00001-of-") || !f.path.contains("-of-"))).map(|f| prepared_file(f.absolute.clone()));
+            best = candidates.iter().find(|f| (fl.is_empty() || pack_engine(&f.path).is_none()) && !plinth_core::native::is_companion(&f.path) && (f.path.contains("00001-of-") || !f.path.contains("-of-"))).map(|f| prepared_file(f.absolute.clone(), &files));
         }
     }
     best
@@ -2197,5 +2205,42 @@ mod tests {
         assert_eq!(library_probe(&app, "acme/versions", None, Some("model-Q8_0.gguf")).await.unwrap()["ctx_train"], 6144, "the identityless probe is unchanged (main)");
         std::fs::remove_file(v2.join("model-Q8_0.gguf")).unwrap();
         assert!(listed_probe(&app, "acme/versions", Some("v2"), Some("model-Q8_0.gguf"), v2_id).await.is_err(), "a vanished row is not answered by main");
+    }
+
+    /// Issue #291 (the report's extra pitfall): a launch of a model whose bytes stay outside the library (an import in
+    /// place) has an identity only for the files the model folder lists. A picked family companion used to be paired with
+    /// the first main file of the **source** folder — a file this library never listed — so the start had no id at all and
+    /// a saved launch profile was refused as "this model is not in the library". The pairing now comes from the library's
+    /// own listing, so the start reads the model the row lists and its profile applies.
+    #[test]
+    fn a_companion_of_an_import_in_place_is_paired_with_the_file_the_library_lists() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let source = d.path().join("elsewhere").join("Remote");
+        let rev = library.join("models").join("local").join("Remote").join("imported");
+        // the source folder holds another model that sorts first: it was never imported, so it is not this model
+        write(&source.join("A-Other-Q4_K_M.gguf"), &[1u8; 64]);
+        write(&source.join("Remote-Q8_0.gguf"), &[9u8; 4096]);
+        write(&source.join("Remote-MTP-Q8_0.gguf"), &[8u8; 512]);
+        write(
+            &rev.join(plinth_runtime::library::IMPORT_SIDECAR),
+            serde_json::to_vec(&json!({
+                "schema": 1, "source_folder": source, "imported_unix": 0,
+                "referenced": [
+                    { "path": "Remote-Q8_0.gguf", "absolute": source.join("Remote-Q8_0.gguf"), "size": 4096, "sha256": "" },
+                    { "path": "Remote-MTP-Q8_0.gguf", "absolute": source.join("Remote-MTP-Q8_0.gguf"), "size": 512, "sha256": "" },
+                ],
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+
+        // the draft layer a person may pick from the row is prepared as the main file of the same row
+        let picked = resolve_choice(&library, "local/Remote", None, "Remote-MTP-Q8_0.gguf", None).1.unwrap_or_else(|| panic!("the companion resolves"));
+        assert_eq!(picked, source.join("Remote-Q8_0.gguf"), "the library's own main, not the first file of the source folder");
+        assert_eq!(model_id_of(&library, &picked).as_deref(), Some("local/Remote/imported/Remote-Q8_0.gguf"), "the start keeps the model's identity");
+        // and a file the library does not list is still refused, never answered with a file beside it
+        write(&source.join("Remote-NotImported-Q8_0.gguf"), &[7u8; 32]);
+        assert_eq!(resolve_choice(&library, "local/Remote", None, "Remote-NotImported-Q8_0.gguf", None).1, None);
     }
 }
