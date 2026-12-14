@@ -537,6 +537,10 @@ pub fn resolved_display(p: &Path) -> PathBuf {
 /// the folder it names. `None` when the answer cannot be read: the caller shows "unknown" instead
 /// of the free space of another disk or a zero (the rule #268 reads a planned path with).
 pub fn free_bytes_at(path: &Path) -> Option<u64> {
+    free_bytes_at_with(path, |real| fs4::available_space(real).ok())
+}
+
+fn free_bytes_at_with(path: &Path, measure: impl FnOnce(&Path) -> Option<u64>) -> Option<u64> {
     let mut probe = path.to_path_buf();
     loop {
         match fs::symlink_metadata(&probe) {
@@ -551,7 +555,7 @@ pub fn free_bytes_at(path: &Path) -> Option<u64> {
         // A file cannot hold a library: the path is not a folder and its volume is not the answer.
         return None;
     }
-    fs4::available_space(real).ok()
+    measure(&real)
 }
 
 /// `canonicalize` returns `\\?\D:\...` on Windows; drop the prefix for display and for stored paths.
@@ -1003,17 +1007,14 @@ mod tests {
     /// file, or an empty path, is unknown - never another volume and never a made-up zero.
     #[test]
     fn the_free_space_of_a_folder_is_read_where_the_folder_is() {
-        /// The parent's own reading, checked on both sides of the measurement: no exact number is
-        /// written into the test (free space moves while other work runs).
-        fn measured_at(folder: &Path, path: &Path) -> u64 {
-            let before = fs4::available_space(folder).expect("the test folder is on a readable volume");
-            let got = free_bytes_at(path).expect("the nearest existing parent answers");
-            let after = fs4::available_space(folder).expect("the test folder is still readable");
-            assert!(
-                got >= before.min(after) && got <= before.max(after),
-                "the parent volume is measured: got {got}, parent {before}..{after}"
-            );
-            got
+        // Assert the exact destination of the space query, not its live byte count. Other
+        // tests and runner processes can both allocate and free space between observations.
+        fn measured_at(folder: &Path, path: &Path) {
+            let expected = fs::canonicalize(folder).unwrap();
+            assert_eq!(free_bytes_at_with(path, |resolved| {
+                assert_eq!(resolved, expected.as_path());
+                Some(128)
+            }), Some(128));
         }
         let d = tempfile::tempdir().unwrap();
         let spaced = d.path().join("a folder with spaces");
@@ -1033,25 +1034,32 @@ mod tests {
     }
 
     /// Issue #289: two real volumes answer with their own free space. Before the fix every absolute
-    /// path was answered with the root volume (`/`), which on Linux is not the volume of `/dev/shm`.
+    /// path was answered with the root volume (`/`), which is often separate from `/dev/shm`.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_second_real_volume_is_not_answered_with_the_root_volume() {
+        use std::os::unix::fs::MetadataExt;
+
         let shm = Path::new("/dev/shm");
-        if !shm.is_dir() || fs4::available_space(shm).is_err() {
-            return; // no separate tmpfs here: the nearest-parent test above still pins the rule
+        let root = Path::new("/");
+        let (Ok(shm_meta), Ok(root_meta)) = (fs::metadata(shm), fs::metadata(root)) else {
+            return;
+        };
+        if !shm_meta.is_dir() || shm_meta.dev() == root_meta.dev() {
+            return; // some sandbox runners expose /dev/shm on the root filesystem
         }
-        let shm_free = free_bytes_at(&shm.join("a-library-not-made-yet")).expect("/dev/shm is readable");
-        let root_free = free_bytes_at(Path::new("/")).expect("/ is readable");
-        assert_ne!(shm_free, root_free, "the root volume free space is not the answer for /dev/shm");
-        // A link across the two volumes follows to the volume it names, not to the link's folder.
-        if let Ok(target) = tempfile::tempdir_in(shm) {
-            let d = tempfile::tempdir().unwrap();
-            std::os::unix::fs::symlink(target.path(), d.path().join("a link to shm")).unwrap();
-            let link_folder = free_bytes_at(d.path()).expect("the link's folder is readable");
-            let linked = free_bytes_at(&d.path().join("a link to shm").join("Plinth")).expect("followed");
-            assert_ne!(linked, link_folder, "the link is followed to /dev/shm, not measured at its own folder");
-            assert_ne!(linked, root_free, "the link is followed to /dev/shm");
+        let target = tempfile::tempdir_in(shm).unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let link = d.path().join("a link to shm");
+        std::os::unix::fs::symlink(target.path(), &link).unwrap();
+        let expect = fs::canonicalize(target.path()).unwrap();
+        for route in [target.path().join("Plinth"), link.join("Plinth")] {
+            let result = free_bytes_at_with(&route, |resolved| {
+                assert_eq!(resolved, expect.as_path());
+                assert_eq!(fs::metadata(resolved).unwrap().dev(), shm_meta.dev());
+                fs4::available_space(resolved).ok()
+            });
+            assert!(result.is_some(), "the second volume is readable");
         }
     }
 
