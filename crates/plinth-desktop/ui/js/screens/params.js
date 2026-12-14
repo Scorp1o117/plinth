@@ -1023,7 +1023,7 @@ export async function render() {
         <p class="t-meta pin-end">${t('params.command_note')}</p>
         ${T.engine === 'polystrata' ? `<p class="t-meta" id="params-cards-note">${t('params.polystrata_cards_note')}</p>` : ''}
         ${visionConfig()}
-        ${fv ? `<p class="t-meta" id="est-engine">${ico(fv.fits ? 'success' : 'warning', true)}${th('tuning.engines_own_verdict', { text: fv.text })}${fv.estimated ? t('common.estimate') : ''}</p>${rawDetails('est-raw', fv.raw)}` : ''}
+        ${fv ? `<p class="t-meta" id="est-engine">${ico(fv.confirmed ? 'success' : 'warning', true)}${th('tuning.engines_own_verdict', { text: fv.text })}${fv.estimated ? t('common.estimate') : ''}</p>${rawDetails('est-raw', fv.raw)}` : ''}
         ${exr.length ? `<ul class="legend">${exr.map((r) => `<li><i class="c4"></i>${esc(r[1])}<b>${gb(Number(r[2]), 2)} GB</b></li>`).join('')}</ul>` : ''}
       </section>
     </div>

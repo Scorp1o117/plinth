@@ -1,19 +1,37 @@
 // Studio previews the last engine list and gateway status. Neither a cached observation nor
-// a memory estimate can disable Start. Only the actual launch can refuse the selected files.
+// a memory estimate can disable Start, and a support list or an estimate is a caution beside Start, never a refusal:
+// only a fact that makes a start impossible before it is asked for (no engine build, its runtime files missing, a port
+// that is not ours) stops one. Everything else is the engine's own answer to the start it is given.
 import { escHtml as esc, hasKey, msgText, t } from './i18n.js';
+/** A finding that makes the start impossible before it is asked for. */
+const block = (e) => ({ ...e, severity: 'block' });
+/** A finding the person may still start past: a caution beside Start, with the next step that helps. */
+const warn = (e) => ({ ...e, severity: 'warn' });
 
 export function beforeLaunch(gateway, engine, verdict) {
-  if (gateway?.listening === false && gateway.error?.code) return gateway.error;
-  if (engine?.installed === false && !engine.linked) return { code: 'qeng_not_installed', params: { engine: engine.name } };
-  if (engine?.launch_missing_runtime?.length) return { code: 'launch_runtime', params: { detail: engine.launch_missing_runtime.join(', ') } };
+  if (gateway?.listening === false && gateway.error?.code) return block(gateway.error);
+  if (engine?.installed === false && !engine.linked) return block({ code: 'qeng_not_installed', params: { engine: engine.name } });
+  if (engine?.launch_missing_runtime?.length) return block({ code: 'launch_runtime', params: { detail: engine.launch_missing_runtime.join(', ') } });
+  // A support list and a memory estimate are labels, never a start gate: the person may try, and the engine decides.
   if (engine?.support?.level === 'unsupported' || verdict?.level === 'unsupported') {
-    return { code: 'launch_support', params: { detail: engine?.support?.level === 'unsupported'
-      ? engine.support.reasons?.join('\n') : msgText(verdict.reason) } };
+    return warn({ code: 'launch_support', params: { detail: engine?.support?.level === 'unsupported'
+      ? engine.support.reasons?.join('\n') : msgText(verdict.reason) } });
   }
   if (engine?.ram_note || verdict?.level === 'insufficient') {
-    return { code: 'launch_memory', params: { detail: msgText(engine?.ram_note || verdict.reason) } };
+    return warn({ code: 'launch_memory', params: { detail: msgText(engine?.ram_note || verdict.reason) } });
   }
   return null;
+}
+
+/** The caution beside Start for an advisory finding: the same reason and next step a failure would show, drawn as
+ *  advice. Nothing is disabled, nothing is retried and the start is still the person's own click. */
+export function launchAdvice(error) {
+  const issue = launchIssue(error);
+  return `<div class="notice caution launch-advice" role="status">
+    <div class="grow"><p class="t-item">${esc(t('launchCheck.before'))}</p><p class="t-meta">${esc(issue.reason)}</p></div>
+    <button class="btn btn-ghost sm" data-action="${issue.action}">${esc(issue.label)}</button>
+    <details><summary>${esc(t('launchCheck.details'))}</summary><pre dir="auto">${esc(issue.raw)}</pre></details>
+  </div>`;
 }
 
 // Old history rows and engine crashes can predate server-side redaction. Never dump the

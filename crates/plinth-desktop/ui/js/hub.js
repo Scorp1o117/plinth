@@ -264,12 +264,19 @@ function offloadText(o) {
   if (m) return t('hub.expert_weights_of_of_layers', { m: m[2], m2: m[1] });
   return '';
 }
-/** The engine's verdict on a launch, worded from its fields (the engine's English `message` stays behind a Details toggle). Returns { fits, text, raw }. */
+/** The engine's verdict on a launch, worded from its fields (the engine's English `message` stays behind a Details toggle). Returns { fits, confirmed, text, raw, estimated, unconfirmed }.
+ *  `unconfirmed` is what Plinth could not establish (a card its free memory was unreadable on, a device set it cannot map,
+ *  an engine that picks its own cards, such as PolyStrata's dynamic residency). The engine's own `fits` is kept as it is -
+ *  unconfirmed never turns into a refusal - but the sentence no longer calls it a fit, and every line stays in Details. */
 export function fitText(r) {
   if (!r) return null;
   const num = (v) => (v != null ? `${gbOf(v)} GB` : '—');
+  const unconfirmed = (Array.isArray(r.unconfirmed) ? r.unconfirmed : []).filter(Boolean);
   let text;
-  if (r.fits && r.estimated === false) {
+  if (r.fits && unconfirmed.length) {
+    // The figures may hold, but Plinth could not confirm them: a warning that says why, not a promise and not a refusal.
+    text = `${t('hub.fits_unconfirmed', { why: unconfirmed[0] })}${offloadText(r.offload) ? t('hub.text', { offload: offloadText(r.offload) }) : ''}`;
+  } else if (r.fits && r.estimated === false) {
     // No figure was made (a cache word Plinth cannot size, a launch it cannot estimate): say unknown, never
     // "Fits: needs about 0.00 GB". The engine's own limits were checked and a start is not stopped.
     text = t('hub.no_estimate_unknown');
@@ -280,8 +287,9 @@ export function fitText(r) {
     const have = [r.free_vram_bytes != null ? t('hub.of_vram_free', { free_vram_bytes: num(r.free_vram_bytes) }) : '', r.free_ram_bytes != null ? t('hub.of_memory_free', { free_ram_bytes: num(r.free_ram_bytes) }) : ''].filter(Boolean).join(t('common.text'));
     text = `${t('hub.doesnt_fit', { why })}${r.need_vram_bytes ? th('hub.needs_about_of_vram_and', { need_vram_bytes: raw(num(r.need_vram_bytes)), need_ram_bytes: raw(num(r.need_ram_bytes)), have: raw(have ? t('hub.currently', { have }) : '') }) : ''}`;
   }
-  const detail = [r.message, ...(r.notes || [])].filter(Boolean).join('\n');
-  return { fits: !!r.fits, text, raw: detail, estimated: r.estimated !== false };
+  // The engine's own English lines, the unconfirmed ones and its notes: one line each, in the order it named them.
+  const detail = [...new Set([r.message, ...unconfirmed, ...(r.notes || [])].filter(Boolean))].join('\n');
+  return { fits: !!r.fits, confirmed: !!r.fits && !unconfirmed.length && r.estimated !== false, text, raw: detail, estimated: r.estimated !== false, unconfirmed };
 }
 /** A Details toggle with the engine's own English text; stays open across redraws. */
 export const rawDetails = (key, raw) => (raw ? `<details class="est-raw" data-keep="${esc(key)}"${H.open.has(`keep:${key}`) ? ' open' : ''}><summary class="t-meta">${t('hub.details')}</summary><p class="t-meta mono">${esc(raw).replace(/\n/g, '<br>')}</p></details>` : '');

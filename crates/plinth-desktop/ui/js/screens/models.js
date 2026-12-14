@@ -105,7 +105,7 @@ function cardHtml(c) {
     <div class="chips">
       ${eng ? `<span class="badge ${ENGINE_KIND[eng] || 'mist'}">${esc(ENGINE_NAME[eng] || eng)}</span>` : ''}
       <span class="chip line">${c.verified ? `${ico('verify', true)}${t('common.verified')}` : `${ico('flask', true)}${t('common.not_verified')}`}</span>
-      ${v.level !== 'unsupported' ? `${f.native_engine ? '' : `<span class="chip">${ico('gpu', true)}${t('models.vram_gb', { vram_gb: gb(v.vram_gb) })}${v.estimate ? t('common.estimate') : ''}</span>`}<span class="chip">${ico('disk', true)}${t('models.disk', { size_gb: fmtGb(f.size_gb) })}</span>` : ''}
+      ${f.native_engine ? '' : `${v.vram_gb > 0 ? `<span class="chip">${ico('gpu', true)}${t('models.vram_gb', { vram_gb: gb(v.vram_gb) })}${v.estimate ? t('common.estimate') : ''}</span>` : ''}<span class="chip">${ico('disk', true)}${t('models.disk', { size_gb: fmtGb(f.size_gb) })}</span>`}
       <span class="chip">${ico('download', true)}${fmtNum(c.downloads)}</span>
       ${c.source === 'modelscope' ? `<span class="chip">${esc(t('prepare.source_modelscope'))}</span>` : ''}
       ${ownVision(c)}
@@ -114,7 +114,7 @@ function cardHtml(c) {
     <div class="acts-row">
       <span class="t-meta">${c.selected_file ? esc(f.name) : th('models.recommended_file', { quant: quantLabel(f.quant) })}${c.files.length > 1 ? t('models.other', { files: c.files.length }) : ''}</span>
       <span class="chips"><button class="btn btn-outline sm" data-action="model-detail" data-repo="${esc(c.repo)}">${ico('info', true)}${t('models.details_and_files')}</button>
-      <button class="btn btn-primary sm" data-action="model-use" data-repo="${esc(c.repo)}" ${v.level === 'unsupported' ? 'aria-disabled="true"' : ''}>${ico(cur ? 'check' : 'start', true)}${cur ? t('models.selected') : t('models.use_this')}</button></span>
+      <button class="btn btn-primary sm" data-action="model-use" data-repo="${esc(c.repo)}">${ico(cur ? 'check' : 'start', true)}${cur ? t('models.selected') : t('models.use_this')}</button></span>
     </div>
   </article>`;
 }
@@ -339,7 +339,6 @@ function detailHtml() {
   const rec = files[c.recommended] || files[0];
   if (!rec) return detailMissingHtml('files');
   const f = files.find((x) => x.name === M.sel) || rec, v = f.verdict || {}, p = M.probe;
-  const unsupported = v.level === 'unsupported';
   const nativePack = M.sel === rec.name ? packHtml(c) : '';
   return `<div class="in">
     <header class="dm-head"><span class="fam-card">${cardFamilyIcon(c, false)}</span><div class="grow"><p class="t-eyebrow">${esc(c.repo)}</p><h2 class="t-section" id="dm-t">${esc(c.name)}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-model" aria-label="${ta('common.close')}">${ico('close')}</button></header>
@@ -352,7 +351,7 @@ function detailHtml() {
     ${projectorLine(c)}
     ${mtpHtml(c, f)}
     <dl class="stat-grid">
-      ${f.native_engine ? '' : `<div class="stat"><span class="t-meta">${t('models.estimated_vram')}${v.estimate ? t('common.estimate') : ''}</span><b>${gb(v.vram_gb)} GB</b></div>
+      ${f.native_engine || !(v.vram_gb > 0) ? '' : `<div class="stat"><span class="t-meta">${t('models.estimated_vram')}${v.estimate ? t('common.estimate') : ''}</span><b>${gb(v.vram_gb)} GB</b></div>
       <div class="stat"><span class="t-meta">${t('models.estimated_memory')}</span><b>${gb(v.ram_gb)} GB</b></div>`}
       <div class="stat"><span class="t-meta">${t('models.disk_usage')}</span><b>${fmtGb(f.size_gb)}</b></div>
       <div class="stat"><span class="t-meta">${f.native_engine ? t('common.engine') : `${t('models.engine_context')} ${hint('context', '?')}`}</span><b>${esc(ENGINE_NAME[v.engine] || t('common.none'))}${f.native_engine ? '' : ` · ${v.ctx}`}</b></div>
@@ -360,7 +359,7 @@ function detailHtml() {
     ${v.engine_note ? `<p class="t-meta">${v.verified ? ico('verify', true) : ico('flask', true)} ${esc(msgText(v.engine_note))} · ${v.verified ? t('common.verified') : t('models.not_verified_estimated_from_the')}</p>` : ''}
     ${ownSettings(c.repo, f.name, f.revision)}
     <details class="how"><summary class="t-meta">${t('models.how_was_this_decided')}</summary>${p ? `<ul class="items"><li>${ico('globe', true)}<span class="grow">${th('models.source_took_ms', { endpoint: p.endpoint === 'local' ? t('lib.local_endpoint') : p.endpoint, took_ms: raw(p.took_ms) })}</span></li><li>${ico('verify', true)}<span class="grow">${th('models.read_mb_of_file_header', { header_bytes_read: raw((p.header_bytes_read / 1048576).toFixed(0)), weights_downloaded_bytes: raw(p.weights_downloaded_bytes) })}</span></li><li>${ico('cpu', true)}<span class="grow">${th('models.architecture_layers_kv_heads_trained', { arch: p.arch, layers: raw(p.layers), kv_heads: raw(p.kv_heads), ctx_train: raw(p.ctx_train) })}${p.experts ? t('models.of_experts', { experts: p.experts[0], experts2: p.experts[1] }) : ''}</span></li><li>${ico('info', true)}<span class="grow">${th('models.engine_support_list', { support_source: p.support_source })}${p.supported ? '' : t('models.without_this_structure')}</span></li></ul>` : t('models.reading_file_header')}</details>
-    <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-model">${t('models.not_now')}</button><button class="btn btn-primary" data-action="model-pick" ${unsupported ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('models.choose_this_and_prepare')}</button></div>
+    <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-model">${t('models.not_now')}</button><button class="btn btn-primary" data-action="model-pick">${ico('start', true)}${t('models.choose_this_and_prepare')}</button></div>
   </div>`;
 }
 function drawDetail() {
@@ -397,7 +396,6 @@ async function useModel(repo, file, then = 'prepare', engine = null) {
     verdict: { level: 'slow', level_label: 'unverified', engine: row.engine || base.verdict?.engine || 'llama_cpp' },
   } : null) || (file ? null : (files[c.recommended] || files[0] || null));
   if (!f) return false;
-  if (exact && f.verdict?.level === 'unsupported') return false;
   // An engine already chosen for this exact file is remembered and wins; otherwise the card's recommended default (the shared order:
   // the card class and the model family decide, e.g. PolyStrata for a plain GGUF on an RTX 50 and Basalt for its native pack; llama.cpp
   // is last). `verdict.engine` only names the engine the numbers came from. `engine` is what a caller that starts a named path asks
@@ -407,14 +405,20 @@ async function useModel(repo, file, then = 'prepare', engine = null) {
   // are already real; a catalog card's id gains its `.gguf` and its first-shard suffix here.
   const fileName = realFileName(c, f);
   const remembered = S.current?.repo === repo && (S.current.file === fileName || S.current.file === f.name) && S.current.revision === revision ? S.current.engine : null;
-  // The specialist prepare routes require local GGUF files before conversion.
+  // A file that is not in the library yet is fetched through llama.cpp's plan: a specialist engine's plan answers
+  // `plan_needs_files` until the GGUF is here, because those engines read the model files from the library. So the
+  // download is planned by llama.cpp, and the engine the card recommends (or the choice remembered for this file) is
+  // offered again on Prepare once the files have arrived. When that is not what was saved, the page says so: a choice is
+  // never replaced without a word.
   const firstDownload = revision && !f.native_engine && !librarySelection({ repo, file: fileName, revision });
-  const selectedEngine = f.native_engine || engine || (firstDownload ? 'llama_cpp' : remembered || c.engine_default || f.verdict.engine || c.engines[0]) || 'llama_cpp';
+  const recommended = f.native_engine || remembered || c.engine_default || f.verdict.engine || c.engines[0];
+  const selectedEngine = f.native_engine || engine || (firstDownload ? 'llama_cpp' : recommended) || 'llama_cpp';
   const saved = await setCurrent({ repo, file: fileName, engine: selectedEngine, ...(revision ? { revision } : {}), ...(c.source && !(S.settings?.smart_source && c.source_explicit === false && !revision) ? { source: c.source } : {}) });
   // A refused save is already worded by setCurrent; the page stays where it was, so `null` says "reported" and
   // the callers must not add their own "this model cannot be used" note (false is only a real refusal of the card).
   if (!saved.ok) return null;
   toast(t('models.selected_2', { name: c.name, quant: quantLabel(f.quant || quantOf(f.name)) }), 'success');
+  if (firstDownload && !engine && recommended && recommended !== selectedEngine) toast(t('models.download_engine_note', { engine: ENGINE_NAME[recommended] || recommended }), 'info');
   if (then) go(then);
   return true;
 }

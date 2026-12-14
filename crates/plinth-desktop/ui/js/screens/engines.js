@@ -100,7 +100,7 @@ function engineRows() {
       </button>
       <span class="eng-act">
         <span class="eng-badges">
-          ${id === recommended && compatible && e.support?.level !== 'unsupported' ? `<span class="badge sand">${t('studio.engine_recommended')}</span>` : ''}
+          ${id === recommended && compatible ? `<span class="badge sand">${t('studio.engine_recommended')}</span>` : ''}
           ${o?.fallback ? `<span class="badge mist">${t('studio.engine_fallback')}</span>` : ''}
           ${!compatible ? `<span class="badge mist">${t('engines.not_for_this_model_short')}</span>` : ''}
           <span class="badge ${e.support?.level === 'unsupported' ? 'rose' : e.installed ? 'sage' : 'mist'}">${ico(e.support?.level === 'unsupported' ? 'warning' : e.installed ? 'check' : 'download', true)}${e.support?.level === 'unsupported' ? t('engines.unverified') : e.installed ? t('studio.installed') : t('studio.not_installed')}</span>

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { setCatalogs, setLanguage } from '../ui/js/i18n.js';
-import { beforeLaunch, launchIssue, launchNotice } from '../ui/js/launchcheck.js';
+import { beforeLaunch, launchAdvice, launchIssue, launchNotice } from '../ui/js/launchcheck.js';
 
 for (const lang of ['zh-CN', 'en']) {
   setCatalogs({ [lang]: JSON.parse(readFileSync(new URL('../ui/i18n/' + lang + '.json', import.meta.url))) });
@@ -17,19 +17,29 @@ test('the bound gateway is our own, a stale error cannot override it, and unknow
   assert.equal(beforeLaunch(null, undefined, {}), null);
   assert.equal(beforeLaunch(ready, { installed: false, linked: true }), null);
   assert.equal(beforeLaunch(ready, { ...installed, support: { level: 'limited' } }), null);
-  assert.equal(beforeLaunch({ listening: false, error: conflict }, installed), conflict);
+  assert.equal(beforeLaunch({ listening: false, error: conflict }, installed).severity, 'block');
   assert.equal(beforeLaunch(ready, { installed: false }).code, 'qeng_not_installed');
 });
 
 test('build folder, support and memory evidence are advisory, and are specific to the selected engine', () => {
   const runtime = beforeLaunch(ready, { ...installed, launch_missing_runtime: ['nvblas64_13.dll'] });
+  assert.equal(runtime.severity, 'block');
   assert.match(launchNotice(runtime, { preview: true }), /nvblas64_13.dll/);
   assert.equal(launchIssue(runtime).action, 'choose-engine');
-  assert.equal(beforeLaunch(ready, { ...installed, support: { level: 'unsupported' } }).code, 'launch_support');
+  // A support list and an estimate are labels beside Start: the person may still try and the engine decides.
+  const support = beforeLaunch(ready, { ...installed, support: { level: 'unsupported' } });
+  assert.equal(support.code, 'launch_support');
+  assert.equal(support.severity, 'warn');
   const estimate = beforeLaunch(ready, installed, { level: 'insufficient' });
   assert.equal(estimate.code, 'launch_memory');
+  assert.equal(estimate.severity, 'warn');
   assert.notEqual(launchIssue(estimate).reason, launchIssue({ code: 'start_out_of_memory' }).reason);
   assert.equal(beforeLaunch(ready, installed, { level: 'smooth' }), null);
+  // The advice is drawn as a caution with the same next step: no disabled control and no automatic retry.
+  const html = launchAdvice(estimate);
+  assert.match(html, /class="notice caution/);
+  assert.match(html, /data-action="open-params"/);
+  assert.doesNotMatch(html, /aria-disabled|prep-retry/);
 });
 
 test('typed failures lead to one relevant navigation action, with no automatic retry or download', () => {

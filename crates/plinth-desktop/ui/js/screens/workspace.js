@@ -1,11 +1,11 @@
 // Studio: the current model and engine, start/stop, API address, memory, savings, things that need attention.
-import { $, esc, ico, toast, bad, go, fmtGb, gb, redrawKeepFocus, hint, ENGINE_NAME, errorBlock, applyVars, fmtTps, setVar } from '../util.js';
+import { $, esc, ico, toast, bad, go, fmtGb, gb, redrawKeepFocus, hint, isPlainSlow, ENGINE_NAME, errorBlock, applyVars, fmtTps, setVar } from '../util.js';
 import { S, selectedCard, librarySelection, fileOf, setCurrent, notify, currentSavePending, currentSavingMessage, sameSelection } from '../store.js';
 import { legacyBanner } from './settings.js';
 import { api } from '../api.js';
 import { H, ensureModels, ensureRunning, ensureBench, rowOf, idOf, visionBadge, autoBadge, benchPanel, patchBench, loadInfo, liveTps, isLiveTps, defaultProfileFor, optionsText, engineName, buildText } from '../hub.js';
 import { studioMotion, tweenText } from '../motion.js';
-import { beforeLaunch, launchIssue, launchNotice } from '../launchcheck.js';
+import { beforeLaunch, launchAdvice, launchIssue, launchNotice } from '../launchcheck.js';
 import { t, th, ta, raw, msgText } from '../i18n.js';
 
 import { runActive } from '../downloadbadge.js';
@@ -193,19 +193,27 @@ export function render() {
   const local = haveFiles(cur);
   const check = h.err ? i.message || { code: 'start_failed' } : h.state === 'stopped' && local
     ? beforeLaunch(S.gateway, S.engines.find((e) => e.id === cur.engine), verdict) : null;
-  if (check) {
+  // A finding with `severity: 'warn'` (a support list, an estimate, a free-RAM note) is advice beside Start: it never
+  // paints the slab as failed and never stands in the attention list as something that stops the person. Only a real
+  // block (or the start's own error) does that.
+  const blocking = check?.severity === 'warn' ? null : check;
+  const advice = check?.severity === 'warn' ? check : null;
+  if (blocking) {
     if (!h.err) {
       h.eyebrow = ENGINE_NAME[cur.engine] || cur.engine;
       h.title = t('launchCheck.before');
     }
-    const { reason, label, action } = launchIssue(check);
+    const { reason, label, action } = launchIssue(blocking);
     attention.push({ what: t(h.err ? 'studio.the_engine_didnt_start' : 'launchCheck.before'), why: reason, next: [{ label, action }] });
   }
   // A failed start offers the next engine of the order ([`plinth_engines::recommend`], one button, never automatic): the Studio shows
   // it before the logs line, so the way forward is the first thing seen.
   if (h.err && i.fallback && i.engine === cur?.engine) attention.push({ what: th('studio.try_engine_offer', { engine: i.fallback.name }), why: msgText(i.fallback.reason), next: [{ label: t('studio.try_engine', { engine: i.fallback.name }), action: 'start-fallback' }] });
-  if (S.gateway?.listening === false && h.state !== 'empty' && (!check || check.code !== S.gateway.error?.code)) attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-settings' }] });
-  if (verdict?.level === 'slow' && cur && h.state === 'stopped') attention.push({ what: t('studio.this_combination_will_be_slower'), why: msgText(verdict.reason), next: [{ label: t('studio.see_smaller_versions'), action: 'choose-file' }] });
+  if (S.gateway?.listening === false && h.state !== 'empty' && (!blocking || blocking.code !== S.gateway.error?.code)) attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-settings' }] });
+  // Only a plain "slower" verdict is worth a line here. A backend that labels a slow one (`level_label`: unverified,
+  // e.g. the architecture list does not name it, there is no estimate, or it is an embedding model) has already said
+  // what it means: repeating it as "this combination will be slower" would be a second, wrong sentence.
+  if (isPlainSlow(verdict) && cur && h.state === 'stopped') attention.push({ what: t('studio.this_combination_will_be_slower'), why: msgText(verdict.reason), next: [{ label: t('studio.see_smaller_versions'), action: 'choose-file' }] });
   const expanded = el().querySelector('.studio-more')?.open;
   const paint = () => {
   el().innerHTML = `
@@ -226,7 +234,8 @@ export function render() {
       ${transfer || !cur && !on ? '' : `<div class="meta">${meta(h)}</div>${slabTags()}`}
       ${on ? stripHtml() : ''}
       ${slabLoad()}
-      ${check ? launchNotice(check, { preview: !h.err }) : ''}
+      ${blocking ? launchNotice(blocking, { preview: !h.err }) : ''}
+      ${advice ? launchAdvice(advice) : ''}
       <div class="acts">
         <button class="btn btn-slab" id="slab-main" data-action="ws-main" ${h.busy && !h.to ? 'aria-disabled="true"' : ''}>${ico(h.main[0], true)}<span>${esc(h.main[1])}</span></button>
         ${h.state === 'empty' ? `<button id="ws-import" class="btn btn-slab-ghost" data-action="import-open">${ico('folder', true)}${t('studio.import_local')}</button>` : ''}

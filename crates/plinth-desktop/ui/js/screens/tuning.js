@@ -346,7 +346,10 @@ function devicesControl(v, c, d) {
   const boxes = all.length
     ? `<div class="param-grid" id="p-devices-list">${all.map((g) => `<label class="switch"><input type="checkbox" data-p="devices" value="${g.n}" ${picked.includes(g.n) ? 'checked' : ''} ${mode === 'chosen' && !d ? '' : 'disabled'}><span class="track"></span><span>${label(g)}</span></label>`).join('')}</div>`
     : `<p class="t-meta">${t('tuning.no_graphics_card_found')}</p>`;
-  const control = `<select class="input" id="p-devices-mode" ${d}${all.length ? '' : ' disabled'}>
+  // A card the scan did not find is not a reason to take the choice away: `auto` and `cpu` still mean something on a PC
+  // whose card Plinth could not read, and the engine is the one that answers a start (rule 1: an unknown is warned about,
+  // never used to disable a choice).
+  const control = `<select class="input" id="p-devices-mode" ${d}>
     <option value=""${mode === '' ? ' selected' : ''}>${t('tuning.device_auto')}</option>
     ${llama ? `<option value="cpu"${mode === 'cpu' ? ' selected' : ''}>${t('tuning.device_cpu')}</option>` : ''}
     <option value="chosen"${mode === 'chosen' ? ' selected' : ''}>${t('tuning.device_chosen')}</option>
@@ -479,7 +482,7 @@ export async function render() {
         ${e.unknown ? `<p class="t-meta" id="est-unknown">${t('tuning.estimate_unknown_note')}</p>` : `<div class="meter" role="img" aria-label="${ta('tuning.vram_estimate')}">${[['c1', e.w], ['c2', e.kv], ['c3', e.other], ...exr.map((r) => ['c4', Number(r[2])])].map(([k, x]) => `<i class="${k}" data-w="${x}"></i>`).join('')}<i class="c0" data-w="${Math.max(0, (e.total ?? e.used) - e.used)}"></i></div>
         <ul class="legend">${[['c1', t('common.model_weights'), e.w], ['c2', t('common.chat_cache'), e.kv], ['c3', t('tuning.other'), e.other], ...exr.map((r) => ['c4', r[1], Number(r[2])])].map(([k, l, x]) => `<li><i class="${k}"></i>${esc(l)}<b>${gb(x, 2)} GB</b></li>`).join('')}</ul>
         <p class="t-meta">${e.total == null ? t('tuning.estimate_without_a_video_memory_figure', { used: gb(e.used, 2) }) : t('tuning.about_gb_in_total_estimate', { used: gb(e.used, 2), total: e.total })}${over ? t('tuning.the_part_that_doesnt_fit') : ''}</p>`}
-        ${fv ? `<p class="t-meta" id="est-engine">${ico(fv.fits ? 'success' : 'warning', true)}${th('tuning.engines_own_verdict', { text: fv.text })}${fv.estimated ? t('common.estimate') : ''}</p>${rawDetails('est-raw', fv.raw)}` : ''}
+        ${fv ? `<p class="t-meta" id="est-engine">${ico(fv.confirmed ? 'success' : 'warning', true)}${th('tuning.engines_own_verdict', { text: fv.text })}${fv.estimated ? t('common.estimate') : ''}</p>${rawDetails('est-raw', fv.raw)}` : ''}
       </section>
       <section class="card" aria-labelledby="h-cmd">
         <header><h2 class="t-card" id="h-cmd">${t('tuning.launch_command')}</h2><button class="btn btn-pebble sm" data-action="tune-copy">${ico('copy', true)}<span>${t('common.copy')}</span></button></header>
