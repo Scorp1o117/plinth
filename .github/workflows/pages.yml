@@ -54,27 +54,10 @@ jobs:
           mkdir -p _release _pages/updates
           gh api "repos/$GITHUB_REPOSITORY/releases/latest" > _release/release.json
           tag=$(jq -er '.tag_name | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))' _release/release.json)
-          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern latest.json --dir _release
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern latest.json --pattern latest.json.minisig --dir _release
           node --test scripts/render-release-site.test.mjs
           node scripts/render-release-site.mjs _release/release.json _release/latest.json _pages
           node --check _pages/app.js
-          cp _release/latest.json _pages/updates/latest.json
-
-      - name: Sign the update manifest
-        env:
-          PLINTH_UPDATE_SIGN_KEY: ${{ secrets.PLINTH_UPDATE_SIGN_KEY }}
-          PLINTH_UPDATE_KEY_ID: ${{ secrets.PLINTH_UPDATE_KEY_ID }}
-        run: |
-          set -euo pipefail
-          if [ -z "${PLINTH_UPDATE_SIGN_KEY:-}" ]; then
-            echo "::error::PLINTH_UPDATE_SIGN_KEY is not set; refusing to deploy without /updates/"
-            exit 1
-          fi
-          node crates/plinth-desktop/tools/sign-latest-json.mjs _pages/updates/latest.json \
-            --key-env PLINTH_UPDATE_SIGN_KEY \
-            --pub-out _pages/updates/latest.json.pub
-          # The public key is published beside the signature so a person can check one by hand; the app embeds its own copy.
-          ls -l _pages/updates
 
       - name: Upload site artifact
         uses: actions/upload-pages-artifact@v5

@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { render } from './render-release-site.mjs';
+import { render, verifyManifest } from './render-release-site.mjs';
 
-function fixture() {
+function fixture(algorithm = 'ED', fileName = 'latest.json', namedVersion = '1.20.345') {
   const version = '1.20.345';
   const tag = 'v' + version;
   const assets = [];
@@ -25,14 +25,31 @@ function fixture() {
     'windows-x86_64': { url: windows.url, signature: 'fixture' }, 'linux-x86_64': linux
   }}));
   file('latest.json', bytes.length, createHash('sha256').update(bytes).digest('hex'));
-  return { release: { tag_name: tag, draft: false, prerelease: false, assets }, bytes };
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const id = Buffer.from('testonly');
+  const raw = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
+  const keys = Buffer.concat([Buffer.from('Ed'), id, raw]).toString('base64');
+  const payload = algorithm === 'ED' ? createHash('blake2b512').update(bytes).digest() : bytes;
+  const sig = sign(null, payload, privateKey);
+  const comment = 'timestamp:1\tfile:' + fileName + '\tversion:' + namedVersion;
+  const signature = Buffer.from([
+    'untrusted comment: fixture',
+    Buffer.concat([Buffer.from(algorithm), id, sig]).toString('base64'),
+    'trusted comment: ' + comment,
+    sign(null, Buffer.concat([sig, Buffer.from(comment)]), privateKey).toString('base64'), ''
+  ].join('\n'));
+  file('latest.json.minisig', signature.length, createHash('sha256').update(signature).digest('hex'));
+  return { keys, signature, release: { tag_name: tag, draft: false, prerelease: false, assets }, bytes };
 }
 
 test('one release drives both languages, fallback HTML, copied commands and README downloads', t => {
   const out = mkdtempSync(join(tmpdir(), 'plinth-site-'));
   t.after(() => rmSync(out, { recursive: true }));
-  const { release, bytes } = fixture();
-  render(release, bytes, out);
+  const { release, bytes, signature, keys } = fixture();
+  render(release, bytes, out, signature, keys);
+  assert.deepEqual(readFileSync(join(out, 'updates/latest.json')), bytes);
+  assert.deepEqual(readFileSync(join(out, 'updates/latest.json.minisig')), signature);
+  assert(readFileSync(join(out, 'updates/latest.json.pub'), 'utf8').includes(keys));
   const read = file => readFileSync(join(out, file), 'utf8');
   for (const file of ['index.html', 'app.js']) {
     const text = read(file);
@@ -60,10 +77,32 @@ test('refuse drafts, previews, unrelated releases, missing packages and inconsis
     r => r.tag_name = 'v1.20.346', r => r.assets.splice(2, 1),
     r => r.assets[0].browser_download_url = 'https://example.org/',
     r => r.assets[2].size++, r => r.assets[3].digest = 'sha256:' + 'b'.repeat(64),
-    r => r.assets.at(-1).digest = 'sha256:' + 'c'.repeat(64)
+    r => r.assets.at(-2).digest = 'sha256:' + 'c'.repeat(64)
   ]) {
-    const { release, bytes } = fixture();
+    const { release, bytes, signature, keys } = fixture();
     change(release);
-    assert.throws(() => render(release, bytes, out), assert.AssertionError);
+    assert.throws(() => render(release, bytes, out, signature, keys), assert.AssertionError);
+  }
+});
+
+test('accept both minisign formats during key rotation and verify both signatures', () => {
+  const wrong = fixture().keys;
+  for (const algo of ['ED', 'Ed']) {
+    const { bytes, signature, keys } = fixture(algo);
+    const check = (body, sig, trust) => verifyManifest(body, sig, trust, '1.20.345');
+    assert(check(bytes, signature, wrong + ', ' + keys).includes(keys));
+    assert.throws(() => check(bytes, signature, wrong));
+    assert.throws(() => check(bytes, Buffer.alloc(0), keys));
+    assert.throws(() => check(Buffer.concat([bytes, Buffer.from(' ')]), signature, keys));
+    assert.throws(() => check(bytes, Buffer.from(signature.toString().replace('timestamp:1', 'timestamp:2')), keys));
+  }
+});
+
+test('reject valid signatures naming another file or version before staging files', t => {
+  const out = mkdtempSync(join(tmpdir(), 'plinth-site-'));
+  t.after(() => rmSync(out, { recursive: true }));
+  for (const f of [fixture('ED', 'other.json'), fixture('ED', 'latest.json', '1.20.344')]) {
+    assert.throws(() => render(f.release, f.bytes, out, f.signature, f.keys));
+    assert.throws(() => readFileSync(join(out, 'index.html')), { code: 'ENOENT' });
   }
 });
