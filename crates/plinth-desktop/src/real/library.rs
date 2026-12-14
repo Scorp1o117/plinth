@@ -228,21 +228,31 @@ pub fn import_with_file(root: &Path, repo: &str, revision: Option<&str>, file: &
 /// model id, so the model's own launch profile could not be read for it (issue #291).
 fn prepared_file(path: PathBuf, files: &[FolderFile]) -> PathBuf {
     use plinth_core::native::{file_role, PackRole};
-    if file_role(&path.to_string_lossy()) == PackRole::Main {
+    let role = file_role(&path.to_string_lossy());
+    if role == PackRole::Main {
         return path;
     }
-    if plinth_core::native::is_pack(&path.to_string_lossy()) {
-        return plinth_engines::qwen4::native_package(&path).map(|p| p.pack).unwrap_or(path);
-    }
-    // a GGUF companion: the main file of the same model folder (shard 1 of a split). A PLE table belongs to a native
-    // package, so a main pack wins for it; every other GGUF companion is paired with the GGUF model.
-    let ple = file_role(&path.to_string_lossy()) == PackRole::Ple;
-    let mut main_pack: Vec<&FolderFile> = files
+    // The main pack of the listing, with the same preference native_package uses among registered files: the verified
+    // package name, then the largest main pack. Looking only at `files` never follows a referenced source folder.
+    let mut packs: Vec<&FolderFile> = files
         .iter()
         .filter(|f| plinth_core::native::is_pack(&f.path) && file_role(&f.path) == PackRole::Main)
         .collect();
-    main_pack.sort_by(|a, b| a.path.cmp(&b.path));
-    let main_pack = main_pack.first().map(|f| f.absolute.clone());
+    packs.sort_by(|a, b| a.path.cmp(&b.path));
+    let main_pack = packs
+        .iter()
+        .find(|f| f.path.rsplit('/').next().is_some_and(|n| n == plinth_core::native::PACK))
+        .copied()
+        .or_else(|| packs.iter().copied().max_by_key(|f| f.size))
+        .map(|f| f.absolute.clone());
+    if plinth_core::native::is_pack(&path.to_string_lossy()) {
+        // A native pack's companion (a draft layer, a picture file) belongs to the main pack the library lists. When
+        // the listing holds only companions, the selection stays what it is: no file in a source folder is borrowed.
+        return main_pack.unwrap_or(path);
+    }
+    // a GGUF companion: the main file of the same model folder (shard 1 of a split). A PLE table belongs to a native
+    // package, so a main pack wins for it; every other GGUF companion is paired with the GGUF model.
+    let ple = role == PackRole::Ple;
     if ple {
         if let Some(pack) = main_pack.clone() {
             return pack;
@@ -2242,5 +2252,48 @@ mod tests {
         // and a file the library does not list is still refused, never answered with a file beside it
         write(&source.join("Remote-NotImported-Q8_0.gguf"), &[7u8; 32]);
         assert_eq!(resolve_choice(&library, "local/Remote", None, "Remote-NotImported-Q8_0.gguf", None).1, None);
+    }
+
+    /// Issue #291, the native pack companion: an import in place of a `.strata` package keeps its bytes in the source
+    /// folder, and a picked MTP draft layer still belongs to the main pack the library folder lists. Pairing it through
+    /// `native_package` read the source folder and could prepare an unlisted, larger main pack there — no library id,
+    /// so the saved launch profile was refused. The listing alone decides, and nothing in the source folder changes.
+    #[test]
+    fn a_strata_companion_of_an_import_in_place_is_paired_with_the_listed_main_pack() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let source = d.path().join("elsewhere").join("Pack");
+        let rev = library.join("models").join("local").join("Pack").join("imported");
+        let listed_main = source.join("Remote-Main.strata");
+        let unlisted_bigger = source.join("Zz-Unlisted-Main.strata");
+        let companion_rel = "MTP/Qwen4-35B-A3B-MTP-ptq-Q4_K_M.strata";
+        let companion = source.join(companion_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        write(&listed_main, &[1u8; 1024]);
+        write(&unlisted_bigger, &[2u8; 8192]);
+        write(&companion, &[3u8; 64]);
+        let untouched = || (std::fs::read(&listed_main).unwrap(), std::fs::read(&unlisted_bigger).unwrap(), std::fs::read(&companion).unwrap());
+        let before = untouched();
+        write(
+            &rev.join(plinth_runtime::library::IMPORT_SIDECAR),
+            serde_json::to_vec(&json!({
+                "schema": 1, "source_folder": source, "imported_unix": 0,
+                "referenced": [
+                    { "path": "Remote-Main.strata", "absolute": listed_main.clone(), "size": 1024, "sha256": "" },
+                    { "path": companion_rel, "absolute": companion.clone(), "size": 64, "sha256": "" },
+                ],
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+
+        let picked = resolve_choice(&library, "local/Pack", None, companion_rel, None).1.unwrap_or_else(|| panic!("the companion resolves"));
+        assert_eq!(picked, listed_main, "the listed main, not the larger main file of the source folder");
+        assert_eq!(model_id_of(&library, &picked).as_deref(), Some("local/Pack/imported/Remote-Main.strata"));
+        // The same when the row's exact companion id is sent along, as a saved selection does.
+        let companion_id = format!("local/Pack/imported/{companion_rel}");
+        let picked_by_id = resolve_choice(&library, "local/Pack", None, companion_rel, Some(&companion_id)).1.unwrap_or_else(|| panic!("the exact companion id resolves"));
+        assert_eq!(picked_by_id, listed_main);
+        assert_eq!(model_id_of(&library, &picked_by_id).as_deref(), Some("local/Pack/imported/Remote-Main.strata"));
+        assert_eq!(untouched(), before, "no source file was moved, rewritten or removed");
     }
 }

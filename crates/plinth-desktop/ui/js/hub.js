@@ -64,13 +64,35 @@ export function idOf(repo, file, revision) {
 }
 export const rowOf = (id) => (id ? H.models.get(id) : null);
 
+/** The file of a library row a start really reads for the picked entry, and so the id its saved profiles belong to.
+ *  A model file is itself. A family companion (the draft layer, projector or PLE table a start prepares beside the
+ *  model) is paired with the row's main file exactly as library.rs `prepared_file` pairs it: a PLE table and a native
+ *  `.strata`/`.basalt` companion with a main pack, every other GGUF companion with the main GGUF (the first shard of a
+ *  split), then a main pack. The source folder an import in place kept beside the listing is never consulted. */
+function preparedEntry(row, hit) {
+  const files = row?.files || [];
+  if ((hit?.kind || 'model') === 'model') return hit;
+  const isPack = (n) => /\.(strata|basalt)$/i.test(String(n || ''));
+  const main = files.filter((x) => (x.kind || 'model') === 'model');
+  const packs = main.filter((x) => isPack(x.name));
+  const sizeOf = (x) => Number(x.size_bytes ?? (Number(x.size_gb) * 1024 ** 3)) || 0;
+  // The verified package name then the largest main pack, the order plinth_core::native::PACK / native_package uses.
+  const pack = packs.find((x) => String(x.name).split('/').pop() === 'Qwen4-35B-A3B-Compact-abliterated.strata')
+    || packs.reduce((best, x) => (best && sizeOf(best) >= sizeOf(x) ? best : x), null);
+  const ggufs = main.filter((x) => /\.gguf$/i.test(String(x.name || '')));
+  const firstShard = ggufs.find((x) => String(x.name).includes('00001-of-') || !String(x.name).includes('-of-')) || ggufs[0];
+  if (hit.kind === 'ple' || isPack(hit.name)) return pack || (hit.kind === 'ple' ? firstShard : null) || hit;
+  return firstShard || pack || hit;
+}
+
 /** The library id a start of this selection really reads, or null.
  *
  * A selection that carries a library id is answered by that row only, and only when the id names this repository and
  * this file; without one the row a start reads decides — `main` first, then the others, the order `find_model_path_at`
  * uses — and inside that row the very file the start picks (its own name, or a file inside a subfolder when the
- * selection names none). Another file of the same repository is never this model (issue #291), so another file's saved
- * profile is neither passed to a start nor offered for editing. */
+ * selection names none). The identity of a companion is its model's main file, because that is the file the start
+ * prepares and reads the profile for. Another file of the same repository is never this model (issue #291), so another
+ * file's saved profile is neither passed to a start nor offered for editing. */
 export function exactIdOf(sel) {
   const repo = sel?.repo, file = sel?.file, revision = sel?.revision || null, library_id = sel?.library_id || null;
   if (!repo || !file) return null;
@@ -81,7 +103,12 @@ export function exactIdOf(sel) {
     const idBase = idFile.split('/').pop();
     const f = String(file).toLowerCase();
     const namesFile = idFile.toLowerCase() === f || (!f.includes('/') && idBase.toLowerCase() === f);
-    return idRepo.toLowerCase() === String(repo).toLowerCase() && namesFile ? library_id : null;
+    if (idRepo.toLowerCase() !== String(repo).toLowerCase() || !namesFile) return null;
+    // A selection whose row is gone keeps its own id (the page then fails to read that row, never another folder).
+    const row = (S.library || []).find((r) => (r.files || []).some((x) => x.id === library_id));
+    if (!row) return library_id;
+    const hit = row.files.find((x) => x.id === library_id);
+    return preparedEntry(row, hit).id || null;
   }
   const rows = (S.library || []).filter((x) => x.repo === repo);
   const unpinned = rows.filter((r) => !r.revision);
@@ -96,7 +123,7 @@ export function exactIdOf(sel) {
   };
   for (const r of rows.filter((r) => revision && r.revision === revision).concat(main ? [main, ...unpinned.filter((r) => r !== main)] : unpinned)) {
     const hit = picked(r);
-    if (hit) return hit.id || null;
+    if (hit) return preparedEntry(r, hit).id || null;
   }
   return null;
 }

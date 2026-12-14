@@ -1355,12 +1355,16 @@ mod tests {
         let beside = source.join("Remote-MTP-Q8_0.gguf");
         std::fs::write(&beside, [8u8; 512]).unwrap();
         assert_eq!(plinth_engines::manage::model_id_of_file(&lib, &beside), None, "a file the library does not list has no library id");
+        let saved_file = rev.join(plinth_engines::modelmeta::FILE_NAME);
+        let saved_before = std::fs::read(&saved_file).unwrap();
         let u = profile_not_in_library("128k-q8", &beside);
         assert_eq!(u.coded.code, Code::ProfileNotInLibrary);
         assert_eq!(u.coded.params["profile"], json!("128k-q8"));
         assert_eq!(u.coded.params["file"], json!(beside.display().to_string()), "the sentence names the file the start resolved");
         assert!(u.next.iter().any(|n| n.1 == "choose_file"), "the sentence offers the models page: {:?}", u.next);
-        // and the saved profile is still there, exactly as saved: nothing was deleted
+        // and the saved profile is still there, exactly as saved: nothing was deleted or rewritten
         assert_eq!(ModelStore::new(&lib).get(id).unwrap().default_profile.as_deref(), Some("128k-q8"));
+        assert_eq!(std::fs::read(&saved_file).unwrap(), saved_before, "the saved settings file is byte-for-byte unchanged");
+        assert_eq!(std::fs::read(&beside).unwrap(), [8u8; 512], "the unlisted source file is unchanged too");
     }
 }
