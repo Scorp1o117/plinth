@@ -549,23 +549,25 @@ struct RunWrap {
     run: crate::engines::RunArgs,
 }
 
-// A recommendation is optional. The cap applies only to defaults, including a missing plan.
+// Do not substitute an uninspected (possibly companion-only) group.
 fn quickstart_variant<'a>(variants: &'a [probe::Variant], recommended: Option<&str>, want: Option<&str>) -> Option<&'a probe::Variant> {
     variants.iter()
-        .filter(|v| v.complete && !v.files.is_empty())
+        .filter(|v| v.header_read && v.complete && !v.files.is_empty())
         .filter(|v| want.is_none_or(|w| probe::matches_variant(&v.id, v.quant.as_deref(), &v.files, w)))
         .min_by_key(|v| (Some(v.id.as_str()) != recommended, v.total_bytes))
 }
 
 #[test]
 fn a_complete_file_needs_no_estimate_or_recommendation_for_quickstart() {
-    let variants = [probe::Variant {
+    let mut variants = [probe::Variant {
         id: "m".into(), quant: None, files: vec![plinth_hub::repo::RepoFile { path: "m.gguf".into(), size: 100, sha256: None }],
         total_bytes: 100, shards: 1, complete: true, bits_per_weight: None,
         plan: None, llama_cpp: None, verified_engines: vec![], header_read: true,
     }];
     assert!(quickstart_variant(&variants, None, Some("m.gguf")).is_some());
     assert!(quickstart_variant(&variants, Some("m"), Some("missing.gguf")).is_none());
+    variants[0].header_read = false;
+    assert!(quickstart_variant(&variants, Some("m"), Some("m.gguf")).is_none());
 }
 
 fn quickstart_context(plan: Option<&probe::PlanSummary>, requested: Option<u32>, cap: u32) -> u32 {
@@ -619,7 +621,19 @@ pub fn quickstart(a: QuickstartArgs) -> Result<u8, Box<dyn std::error::Error>> {
     opts.ple_files = plinth_engines::qwen4::native_ple_files();
     opts.variant = a.variant.clone();
     opts.depth = ReadDepth::Quick;
-    let report = rt.block_on(probe::probe(&client, &repo, &rev, &opts))?;
+    let mut report = rt.block_on(probe::probe(&client, &repo, &rev, &opts))?;
+    // The default recommendation may have been estimated from a different file.
+    // Inspect its own header before downloading. Missing shape keys require a tensor table.
+    let unchecked = report.variants.iter()
+        .find(|v| Some(&v.id) == report.recommended_variant.as_ref() && !v.header_read)
+        .and_then(|v| v.files.first()).map(|f| f.path.clone());
+    if unchecked.is_some() || (report.header.is_some() && !report.variants.iter().any(|v| v.complete)) {
+        if let Some(path) = unchecked {
+            opts.variant = Some(path);
+        }
+        opts.depth = ReadDepth::Full;
+        report = rt.block_on(probe::probe(&client, &repo, &rev, &opts))?;
+    }
     if !out::json() {
         eprint!("{}", probe::human_summary(&report));
     }

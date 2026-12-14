@@ -316,6 +316,13 @@ pub fn matches_variant(id: &str, quant: Option<&str>, files: &[RepoFile], want: 
 fn pick_representative<'a>(groups: &[&'a GgufGroup], want: Option<&str>) -> Option<&'a GgufGroup> {
     let usable: Vec<&GgufGroup> = groups.iter().copied().filter(|g| g.complete).collect();
     if let Some(w) = want {
+        // Repositories are case-sensitive. A literal path wins over folded matches.
+        if let Some(g) = groups.iter().find(|g| g.files.iter().any(|f| f.path == w)) {
+            return g.complete.then_some(*g);
+        }
+        if let Some(g) = usable.iter().find(|g| g.files.iter().any(|f| f.name() == w)) {
+            return Some(g);
+        }
         let w = lc(w);
         if let Some(g) = usable.iter().find(|g| g.files.iter().any(|f| lc(&f.path) == w)) {
             return Some(g);
@@ -729,6 +736,21 @@ async fn probe_gguf(
         report.compat = vec![verdict];
         return Ok(());
     }
+    // A full tensor table can prove this is a model even without standard shape keys.
+    // Only offer the inspected group in this case: no extrapolation to other files.
+    if !h.partial && (h.architecture().is_none() || h.arch_u64("block_count").is_none()) {
+        let compat = compat::judge_llama_cpp(&arch, None, rep.first().sha256.as_deref());
+        report.notes.push("Transformer layers found, but the header lacks standard shape keys. Memory use is unknown.".into());
+        report.variants.push(Variant {
+            id: rep.id.clone(), quant: rep.quant.clone(), files: rep.files.clone(),
+            total_bytes: rep.total_bytes, shards: rep.shards_expected, complete: rep.complete,
+            bits_per_weight: None, plan: None, llama_cpp: Some(compat.verdict.clone()),
+            verified_engines: Vec::new(), header_read: true,
+        });
+        report.compat = vec![compat];
+        report.recommended_variant = Some(rep.id.clone());
+        return Ok(());
+    }
     let shape = ModelShape::from_gguf(h, &traits)?;
     // parameters: exact when every shard table was read, otherwise scaled by bytes; from the shape in a quick read
     let split = h.partial.then(|| ParamSplit::from_header(h, &shape));
@@ -1114,6 +1136,8 @@ mod tests {
         };
         let a = group("a", "a.gguf");
         let b = group("dir/b", "dir/b-00001-of-00001.gguf");
+        let upper = group("dir/B", "dir/B-00001-of-00001.gguf");
+        assert_eq!(pick_representative(&[&upper, &b], Some(&b.first().path)).unwrap().id, b.id);
         for w in ["dir/b-00001-of-00001.gguf", "b-00001-of-00001.gguf"] {
             let g = pick_representative(&[&a, &b], Some(w)).unwrap();
             assert_eq!(g.id, b.id);
