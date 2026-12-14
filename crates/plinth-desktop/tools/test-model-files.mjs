@@ -321,3 +321,75 @@ test('a different running process invalidates an open switch confirmation', asyn
   await assets.actions['fp-go']();
   assert.ok(!calls.some(([c]) => c === 'instance_switch'));
 });
+
+// #307: the folder is the library object. Only its subtitle tracks the chosen file, not the aggregate size or the file list.
+const modelSubtitles = () => {
+  assets.render();
+  return [
+    viewEl.innerHTML.match(/class="library-row[^>]*>[\s\S]*?class="t-meta mono model-sub"[^>]*>([^<]+)</)?.[1],
+    viewEl.innerHTML.match(/id="model-detail"[\s\S]*?class="detail-head"[\s\S]*?<\/h2><p class="t-meta">([^<]+)</)?.[1],
+  ];
+};
+
+test('a mixed imported folder shows the confirmed file on the row and in Details, matching Studio Start (#307)', async () => {
+  setup();
+  const repo = 'local/Models', id = repo + '@imported';
+  const files = ['Hy-MT3-1.8B-Q8_0.gguf', 'Qwen4-35B-Q4_K_M.gguf', 'Gemma-Q6_K.gguf', 'Llama-Q5_K_M.gguf'].map((name) => ({
+    name, id: repo + '/imported/' + name, kind: 'model', size_gb: 4, hash_state: 'ok',
+  }));
+  const order = files.map((f) => f.name);
+  S.library = [{ ...ROW, id, repo, revision: null, name: 'Models', path: 'X:\\models\\local\\Models\\imported', files, size_gb: 16 }];
+  S.cards.set(repo, { ...S.cards.get(REPO), repo, name: 'Models', local: true, files: [files[0]] });
+  const chosen = files[1];
+  await assets.actions['asset-use'](button({ id }));
+  assets.actions['fp-file'](button({ file: chosen.name }));
+  await assets.actions['fp-go']();
+  assert.equal(S.current.library_id, chosen.id);
+  assert.equal(S.settings.library_files[id], chosen.name);
+  const studio = await import(file(path.join('screens', 'workspace.js')));
+  await studio.actions['ws-main'](button({}));
+  const launch = calls.find(([cmd]) => cmd === 'instance_start')?.[1];
+  assert.equal(launch?.file, chosen.name);
+  assert.equal(launch?.library_id, chosen.id);
+  assert.deepEqual(modelSubtitles(), [chosen.name, chosen.name]);
+  assert.equal((viewEl.innerHTML.match(/>16\.0 GB<\/span><span [^>]*>4 files<\/span>/g) || []).length, 2);
+  assert.deepEqual(S.library[0].files.map((f) => f.name), order);
+  await assets.actions['asset-use'](button({ id }));
+  assets.actions['fp-file'](button({ file: files[2].name }));
+  assets.actions['fp-close']();
+  assert.deepEqual(modelSubtitles(), [chosen.name, chosen.name], 'a cancelled pick is not committed');
+  await assets.actions['asset-use'](button({ id }));
+  assets.actions['fp-file'](button({ file: files[2].name }));
+  await assets.actions['fp-go']();
+  assert.deepEqual(modelSubtitles(), [files[2].name, files[2].name], 'reselecting changes both subtitles');
+  assert.equal((viewEl.innerHTML.match(/#fam-gemma/g) || []).length, 2);
+  assert.equal(calls.filter(([cmd]) => cmd === 'instance_start').length, 1, 'redraws and picks never start a model');
+});
+
+test('the running file wins over another selection, and a remembered pick must still be runnable (#307)', () => {
+  const [first, second, draft] = ROW.files;
+  setup({ state: 'running', repo: REPO, revision: ROW.revision, file: second.name, engine: 'llama_cpp' });
+  S.current = { repo: REPO, revision: ROW.revision, file: first.name };
+  S.settings.library_files[ROW.id] = first.name;
+  assert.deepEqual(modelSubtitles(), [second.name, second.name]);
+  S.instance = { state: 'stopped' };
+  S.settings.library_files[ROW.id] = second.name;
+  assert.deepEqual(modelSubtitles(), [first.name, first.name], 'a confirmed selection beats a stale picker preference');
+  S.current = null;
+  assert.deepEqual(modelSubtitles(), [second.name, second.name]);
+  for (const stale of [draft.name, 'removed.gguf']) {
+    S.settings.library_files[ROW.id] = stale;
+    assert.deepEqual(modelSubtitles(), [first.name, first.name]);
+  }
+});
+
+test('another folder or revision cannot supply the subtitle just because a file shares a name (#307)', () => {
+  setup();
+  const [first, second] = ROW.files;
+  S.current = { repo: REPO, revision: 'v2', file: second.name };
+  assert.deepEqual(modelSubtitles(), [first.name, first.name]);
+  S.current = { repo: REPO, library_id: REPO + '/v2/' + second.name, file: second.name };
+  assert.deepEqual(modelSubtitles(), [first.name, first.name]);
+  S.current.library_id = second.id;
+  assert.deepEqual(modelSubtitles(), [second.name, second.name]);
+});

@@ -87,6 +87,21 @@ function selectedRow() {
   return row;
 }
 
+/** For a multi-model folder the subtitle and family mark describe the running file, then the exact selection,
+ *  then a remembered picker entry. The row name, disk total, file order and actual launch selection stay untouched. */
+function rowPresentation(l) {
+  const id = libraryIdentity(l, S.cards.get(l.repo)?.name || '');
+  const entries = mainEntries(l);
+  if (entries.length < 2) return { id, icon: libraryFamilyIcon(l) };
+  const cur = S.current;
+  const selected = cur?.repo === l.repo && entries.find(({ file }) => file.name === cur.file &&
+    (cur.library_id ? cur.library_id === file.id : cur.revision ? cur.revision === l.revision : l.id === l.repo + '@main'));
+  const live = runningRow(l) && entries.find(({ file }) => file.name === S.instance.file);
+  const saved = entries.find(({ file }) => file.name === S.settings?.library_files?.[l.id]);
+  const { file } = live || selected || saved || entries[0];
+  return { id: { ...id, secondary: file.name }, icon: libraryFamilyIcon({ ...l, files: [file] }) };
+}
+
 /** One library row: the model's own name first, the file or folder it is stored under second, and the quantization as a
  *  tag (issue #84). A folder named only after its quantization is not a model name. The row selects the object on the
  *  left and carries the one primary action at its end; the right-hand panel holds the full context. */
@@ -106,13 +121,13 @@ function useButton(l, primary = false) {
 }
 
 function libraryRow(l, selected) {
-  const id = libraryIdentity(l, S.cards.get(l.repo)?.name || '');
+  const { id, icon } = rowPresentation(l);
   const quant = mainEntries(l).length === 1 && id.quant ? `<span class="badge mist plain" title="${ta('glossary.quant.name')}">${esc(id.quant)}</span>` : '';
   const here = runningRow(l);
   const roles = l.files.map((f) => `<span class="badge mist plain">${esc(roleLabel(f))}</span>`).join('');
   return `<li class="library-row${selected ? ' is-selected' : ''}" data-lib-id="${esc(l.id)}">
     <button class="object-select" type="button" data-action="asset-select" data-id="${esc(l.id)}" aria-pressed="${selected}">
-      <span class="thumb th-sand fam-thumb">${libraryFamilyIcon(l)}${selected ? `<span class="selection-mark" aria-hidden="true">${ico('check', true)}</span>` : ''}</span>
+      <span class="thumb th-sand fam-thumb">${icon}${selected ? `<span class="selection-mark" aria-hidden="true">${ico('check', true)}</span>` : ''}</span>
       <span class="object-copy"><strong class="model-name" title="${esc(id.name)}">${esc(id.name)}</strong><span class="t-meta mono model-sub" title="${esc(l.path)}">${esc(id.secondary)}</span></span>
       <span class="row-badges">${here ? `<span class="badge ink">${t('assets.running_this')}</span>` : ''}<span class="badge mist plain">${fmtGb(id.sizeGb || l.size_gb)}</span>${quant}${mainEntries(l).length > 1 ? `<span class="badge mist plain">${th('assets.file_count', { n: raw(mainEntries(l).length) })}</span>` : ''}</span>
     </button>
@@ -178,7 +193,7 @@ function detailHtml(l) {
       <div class="detail-actions"><button class="btn btn-primary" data-action="goto" data-to="models/find">${ico('discover', true)}${t('common.choose_a_model')}</button><button class="btn btn-outline" data-action="import-open">${ico('folder', true)}${t('common.i_already_have_model_files')}</button></div>
     </aside>`;
   }
-  const id = libraryIdentity(l, S.cards.get(l.repo)?.name || '');
+  const { id, icon } = rowPresentation(l);
   const i = S.instance;
   const here = runningRow(l);
   const server = here && l.id === (serverLibraryRow()?.id || '');
@@ -195,7 +210,7 @@ function detailHtml(l) {
   if (here) rows.push(['assets.detail_file', i.file || '']);
   return `<aside class="model-detail" id="model-detail" aria-live="polite" aria-label="${ta('assets.selected_model')}">
     <div class="detail-head">
-      <span class="thumb th-sand fam-thumb">${libraryFamilyIcon(l)}</span>
+      <span class="thumb th-sand fam-thumb">${icon}</span>
       <div class="grow"><p class="t-eyebrow">${server ? t('assets.selected_server') : t('assets.selected_model')}</p><h2 class="t-section model-name" title="${esc(id.name)}">${esc(id.name)}</h2><p class="t-meta">${esc(id.secondary)}</p></div>
       ${here ? `<span class="badge ink">${t('assets.running_this')}</span>` : ''}
     </div>
