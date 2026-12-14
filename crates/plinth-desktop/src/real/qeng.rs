@@ -725,14 +725,15 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     let write_cap = approved_write_cap(&plan.json);
     let _watch = spawn_watchdog(root.clone(), ctl.clone()).await;
     let revision = plinth_hub::probe::is_commit(&plan.revision).then_some(plan.revision.as_str());
+    // Retain both the exact source selection and its redirected launch identity.
+    let exact_row = revision.is_none() && plan.json["source_exact_row"].as_bool() == Some(true);
+    let resolved_row = exact_row.then(|| {
+        super::library::resolve_model_file(&root, &plan.repo, Some(&plan.revision), &plan.file_label, true)
+    }).flatten();
     let path = match revision {
         Some(revision) => super::library::find_pinned_model_path(&root, &plan.repo, revision, &plan.file_label),
-        // A non-commit revision is the row's own folder (`main`, a ModelScope ref, an import's `imported`): look it up by
-        // that identity, not by the old main-first default. The pinned contract above is untouched.
-        None if plan.json["source_exact_row"].as_bool() == Some(true) => {
-            super::library::resolve_model_file(&root, &plan.repo, Some(&plan.revision), &plan.file_label, true)
-                .map(|choice| choice.path)
-        }
+        None if exact_row => resolved_row.as_ref().map(|choice| choice.path.clone()),
+        // Existing plans keep their non-commit folder lookup; a different revision is never substituted.
         None => super::library::find_model_path_at(&root, &plan.repo, Some(&plan.revision), &plan.file_label),
     };
     let model_path = match path {
@@ -744,7 +745,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     };
     // The listing's exact file id for the row this plan names, when it is not a commit row: the start reads that row
     // and never another folder of the repository (the same identity the row click carries).
-    let library_id = revision.is_none().then(|| {
+    let legacy_library_id = (revision.is_none() && !exact_row).then(|| {
         super::hub::split_model_path(&root, &model_path).map(|(_, _, id)| id)
             .or_else(|| plinth_engines::manage::model_id_of_file(&EngLibrary::new(&root), &model_path))
     }).flatten();
@@ -887,8 +888,17 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
         // the start is held to the approved files too: it looks the model up again by name, and a file put there since is refused
         // the parameter set the tuning screen saved for this file, exactly as the Studio's Start passes it: a set
         // saved before the download is the one this first start uses, and a launch file or profile still wins
-        let preset = super::settings::saved_preset(&app, &plan.repo, &plan.file_label);
-        match super::engine::start_instance_approved(&app, &h, &plan.repo, &plan.file_label, id.as_str(), preset, None, Some(approved.clone()), revision, library_id.as_deref()).await {
+        let launch_target = resolved_row.as_ref().and_then(|choice| choice.launch_target(&plan.repo));
+        let (file, library_id) = match launch_target.as_ref() {
+            Some((file, id)) => (*file, Some(id.as_str())),
+            None if exact_row => {
+                ev_err(&h, &task, "launch", &ui(Code::QengModelMissing, &[], &[errors::GO_MODELS]));
+                return;
+            }
+            None => (plan.file_label.as_str(), legacy_library_id.as_deref()),
+        };
+        let preset = super::settings::saved_preset(&app, &plan.repo, file);
+        match super::engine::start_instance_approved(&app, &h, &plan.repo, file, id.as_str(), preset, None, Some(approved.clone()), revision, library_id).await {
             Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
             Err(u) => ev_err(&h, &task, "launch", &u),
         }

@@ -562,6 +562,15 @@ pub(super) struct ResolvedModelFile {
     pub(super) path: PathBuf,
     pub(super) revision: String,
     pub(super) file: String,
+    launch_file: Option<String>,
+}
+
+impl ResolvedModelFile {
+    /// Keep the actual model and its library id together. Never infer a different row from a referenced path.
+    pub(super) fn launch_target(&self, repo: &str) -> Option<(&str, String)> {
+        let file = self.launch_file.as_deref()?;
+        Some((file, format!("{repo}/{}/{file}", self.revision)))
+    }
 }
 
 /// Preserve the selected logical folder and relative file name even when the physical bytes are referenced in place.
@@ -613,9 +622,9 @@ pub(super) fn resolve_model_file(root: &Path, repo: &str, revision: Option<&str>
             // folder from (commit, file) and takes the file from that manifest, so a pack of another commit or another
             // file can never answer for this ask. With no file named, the row's own weights file is the answer.
             if !file.is_empty() {
-                if let Some(p) = super::native_hub::ready_path(root, repo, commit, file) { return Some(ResolvedModelFile { path: p, revision: commit.into(), file: file.into() }); }
+                if let Some(p) = super::native_hub::ready_path(root, repo, commit, file) { return Some(ResolvedModelFile { path: p, revision: commit.into(), file: file.into(), launch_file: None }); }
             } else if let Some(weights) = native_hub_weights(&rev_dir) {
-                return Some(ResolvedModelFile { path: rev_dir.join(&weights), revision: commit.into(), file: weights });
+                return Some(ResolvedModelFile { path: rev_dir.join(&weights), revision: commit.into(), file: weights, launch_file: None });
             }
             continue;
         }
@@ -652,7 +661,16 @@ pub(super) fn resolve_model_file(root: &Path, repo: &str, revision: Option<&str>
         let Some(identity) = revision_of(&rev_dir) else { continue };
         let selected = |f: &FolderFile| -> Option<ResolvedModelFile> {
             let path = prepared_file(f.absolute.clone(), &files)?;
-            Some(ResolvedModelFile { path, revision: identity.clone(), file: f.path.clone() })
+            let launch_file = if path == f.absolute {
+                Some(f.path.clone())
+            } else {
+                // Match the redirected main weights in this exact folder, including imported references.
+                let mut matching = candidates.iter().filter(|entry| entry.absolute == path);
+                let selected = matching.next();
+                selected.filter(|_| matching.next().is_none()).map(|entry| entry.path.clone())
+            };
+            Some(ResolvedModelFile { path, revision: identity.clone(), file: f.path.clone(), launch_file })
+        };
         };
         if exact_file {
             if let Some(f) = candidates.iter().find(|f| f.path == file) { return selected(f); }
@@ -717,6 +735,34 @@ fn preparation_reopens_only_the_approved_unpinned_gguf_row() {
     assert_eq!(resolve_model_file(root, repo, None, "flat.gguf", false).unwrap().revision, "imported");
     std::fs::remove_file(chosen.path.clone()).unwrap();
     assert!(reopen().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn preparation_launch_uses_the_redirected_main_gguf_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = "local/demo";
+    let relative = "nested/demo-Q4.gguf";
+    let companion = "nested/mmproj-F16.gguf";
+    let model = root.join("models").join(repo).join("imported");
+    std::fs::create_dir_all(model.join("nested")).unwrap();
+    std::fs::write(model.join(relative), b"ordinary main fixture").unwrap();
+    std::fs::write(model.join(companion), b"ordinary vision companion fixture").unwrap();
+
+    let selection = resolve_model_file(root, repo, None, companion, false).unwrap();
+    assert_eq!(selection.file, companion);
+    let confirmed = resolve_model_file(root, repo, Some(&selection.revision), &selection.file, true).unwrap();
+    assert_eq!(confirmed.path, model.join(relative));
+    let (file, id) = confirmed.launch_target(repo).unwrap();
+    assert_eq!(file, relative);
+    assert_eq!(id, format!("{repo}/imported/{relative}"));
+    assert_eq!(resolve_choice(root, repo, None, companion, Some(&id)).1, None);
+    assert_eq!(resolve_choice(root, repo, None, file, Some(&id)).1, Some(confirmed.path.clone()));
+    let ui = serde_json::json!({"presets": {(repo): {(file): {"ctx": 8192}, (companion): {"ctx": 2048}}}});
+    assert_eq!(super::settings::preset_for(&ui, repo, file)["ctx"], 8192);
+    std::fs::remove_file(confirmed.path).unwrap();
+    assert_eq!(resolve_choice(root, repo, None, file, Some(&id)).1, None);
 }
 
 /// Use the same commit identity as the library listing, including native pack directories.
