@@ -1,7 +1,7 @@
 // Monitor: live resource and model numbers (15 minutes of samples), and the request history with filters, charts and CSV export.
 // Charts are drawn in SVG by js/charts.js. The page only updates when a sample arrives (once per second at most), and not at
 // all while the window is hidden: Rust sends no samples then, and `visibilitychange` in store.js asks for a fresh snapshot on return.
-import { $, esc, ico, toast, bad, go, tabBar, tabOf, hint, later, fmtMs, fmtTps, fmtNum, setVar, applyVars } from '../util.js';
+import { $, esc, ico, toast, bad, go, tabBar, tabOf, hint, later, fmtMs, fmtTps, fmtNum, setVar, applyVars, gatewayBase } from '../util.js';
 import { fadeIn, swapIn, tweenText } from '../motion.js';
 import { S, syncMonitor } from '../store.js';
 import { api } from '../api.js';
@@ -72,7 +72,8 @@ export function update(what) {
   } else if (what === 'refresh' && M.tab === 'live') paint();
   else if (what === 'instance' && M.tab === 'live') paint();
   else if (what === 'instance' && M.tab === 'bench') { paintBenchRun(); paintBenchList(); }
-  else if (['refresh', 'remote', 'instance'].includes(what) && M.tab === 'api') buildApi();
+  else if (['refresh', 'remote', 'instance', 'gateway'].includes(what) && M.tab === 'api') buildApi();
+  else if (what === 'gateway' && M.tab === 'logs') buildLogs();
   else if (what === 'bench') {
     // A running benchmark's tick moves only the visible tab's bar (issue #70). The compact overview copy and
     // the benchmark tab copy have different id prefixes because both panels exist in the monitor's DOM.
@@ -93,28 +94,34 @@ function buildApi() {
   if (!root) return;
   const g = S.gateway, r = S.remote;
   const port = S.settings?.gateway_port || r?.port || 17870;
-  const base = g?.base_url || `http://127.0.0.1:${port}/v1`;
-  const adminUrl = r?.admin_url || r?.admin_urls?.[0] || `http://127.0.0.1:${port}/admin`;
+  // A listening gateway's own address, never one built from a settings port: while the API is closed that port can
+  // belong to another program, and the card must not offer or copy that program's address as Plinth's.
+  const base = gatewayBase(g);
+  // The admin page is reachable on the loopback address while remote access is off (or not actually live); only a
+  // gateway open to the network has a LAN admin address worth copying.
+  const adminUrl = g?.listening
+    ? (r?.live_remote ? (r?.admin_url || r?.admin_urls?.[0] || `http://127.0.0.1:${port}/admin`) : `http://127.0.0.1:${port}/admin`)
+    : '';
   const keyOn = !!(r?.lan ? r.lan.require_key : r?.require_key);
   root.innerHTML = `<div class="grid g-7-5">
     <section class="card" aria-labelledby="h-api-gw">
       <header><h2 class="t-card" id="h-api-gw">${t('logs.unified_api')}</h2><span class="badge ${g?.listening ? 'sage' : 'mist'}">${g?.listening ? t('logs.on') : t('logs.off')}</span></header>
-      <dl class="kv"><dt>${t('logs.address')}</dt><dd class="mono">${esc(base)}</dd><dt>${t('common.requests_handled')}</dt><dd>${g?.requests ?? 0}</dd><dt>${t('logs.current_model')}</dt><dd>${esc(g?.active_model || t('common.none'))}</dd></dl>
+      <dl class="kv"><dt>${t('logs.address')}</dt><dd class="mono">${esc(base || t('app.service_not_connected'))}</dd><dt>${t('common.requests_handled')}</dt><dd>${g?.requests ?? 0}</dd><dt>${t('logs.current_model')}</dt><dd>${esc(g?.active_model || t('common.none'))}</dd></dl>
       ${g?.error ? `<div class="notice">${ico('warning')}<span>${gatewayErrorHtml(g.error)}</span></div>` : ''}
-      <div class="chips pin-end"><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(base)}">${ico('copy', true)}<span>${t('common.copy_address')}</span></button></div>
+      ${base ? `<div class="chips pin-end"><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(base)}">${ico('copy', true)}<span>${t('common.copy_address')}</span></button></div>` : ''}
     </section>
     <section class="card" aria-labelledby="h-api-use">
       <header><h2 class="t-card" id="h-api-use">${t('monitor.client_access')}</h2><span class="badge mist">/v1</span></header>
       <p class="t-meta">${t('monitor.api_intro')}</p>
       <ul class="items">
-        <li>${ico('api', true)}<span class="grow"><span class="t-item">${t('logs.address')}</span><span class="t-meta mono">${esc(base)}</span></span><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(base)}">${ico('copy', true)}<span>${t('common.copy')}</span></button></li>
+        <li>${ico('api', true)}<span class="grow"><span class="t-item">${t('logs.address')}</span><span class="t-meta mono">${esc(base || t('app.service_not_connected'))}</span></span>${base ? `<button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(base)}">${ico('copy', true)}<span>${t('common.copy')}</span></button>` : ''}</li>
         <li>${ico('key', true)}<span class="grow"><span class="t-item">${t('monitor.keys_and_lan')}</span><span class="t-meta">${keyOn ? t('monitor.key_required_note') : t('monitor.key_settings_note')}</span></span><button class="btn btn-outline sm" data-action="goto" data-to="settings">${t('common.settings')}</button></li>
       </ul>
     </section>
     <section class="card span-all" aria-labelledby="h-api-admin">
       <header><h2 class="t-card" id="h-api-admin">${t('settings.admin_page')}</h2><span class="badge ${r?.enabled ? 'sage' : 'mist'}">${r?.enabled ? t('logs.on') : t('logs.off')}</span></header>
       <p class="t-meta">${t('monitor.web_admin_note')}</p>
-      <div class="hl-row"><code class="mono grow">${esc(adminUrl)}</code><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(adminUrl)}">${ico('copy', true)}<span>${t('common.copy')}</span></button><button class="btn btn-ghost sm" data-action="goto" data-to="settings">${t('monitor.manage_remote_access')}</button></div>
+      ${adminUrl ? `<div class="hl-row"><code class="mono grow">${esc(adminUrl)}</code><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(adminUrl)}">${ico('copy', true)}<span>${t('common.copy')}</span></button><button class="btn btn-ghost sm" data-action="goto" data-to="settings">${t('monitor.manage_remote_access')}</button></div>` : `<p class="t-meta">${t('app.service_not_connected')}</p>`}
     </section>
   </div>`;
   applyVars(root);
@@ -167,6 +174,7 @@ function buildLive() {
     <header><h2 class="t-card" id="mh-${k}">${title}</h2><span class="chip">${ico(icon, true)}<span id="mc-${k}-chip"></span></span></header>
     <p class="t-num mon-num tabular" id="mv-${k}">—</p>
     <p class="t-meta" id="mn-${k}"></p>
+    ${k === 'vram' ? '<div id="m-other-gpus" class="t-meta"></div>' : ''}
     <div class="pin-end">${sparkHtml(t('monitor.last_15_minutes', { title })).replace('class="spark"', `class="spark" id="sp-${k}"`)}
     <div class="xl"><span>${t('monitor.15_min_ago')}</span><span>${t('monitor.now')}</span></div></div>
     ${term ? `<p class="t-meta mon-slot">${hint(term)}</p>` : '<p class="t-meta mon-slot" aria-hidden="true"></p>'}
@@ -180,10 +188,8 @@ function buildLive() {
         <strong class="t-num tabular" id="ms-${id}">—</strong><p class="t-meta" id="ms-${id}-a"></p><div id="trend-${id}"></div>
       </section>`).join('')}
       <section class="card"><h2 class="t-item" id="mh-ctx">${t('monitor.context_used')} ${hint('ctxuse', '?')}</h2>
-        <strong class="t-num tabular" id="mx-v">—</strong><p class="t-meta" id="mx-n"></p><div id="trend-ctx"></div>
+        <strong class="t-num tabular" id="mx-v">—</strong><p class="t-meta" id="mx-n"></p><div class="bar" id="mx-fill" aria-hidden="true" hidden><i></i></div>
       </section>
-      <section class="card"><h2 class="t-item">${t('monitor.vram_used')}</h2><strong class="t-num tabular" id="vram-now">—</strong>
-        ${sparkHtml(t('monitor.vram_used')).replace('class="spark"', 'class="spark" id="trend-vram"')}</section>
     </div>
     <div class="monitor-main">
     <section class="card" aria-labelledby="mh-speed">
@@ -208,7 +214,7 @@ function buildLive() {
       </dl>
     </section>
     </div>
-    <section class="card mini-chart"><h2 class="t-item">${t('monitor.context_used')}</h2><p class="t-meta" id="mx-cap"></p><div id="mx-chart"></div></section>
+    <section class="card mini-chart" id="mx-history" hidden><h2 class="t-item">${t('monitor.context_per_request')}</h2><p class="t-meta" id="mx-cap"></p><div id="mx-chart"></div></section>
   </div>
   <div class="grid g-3" id="m-cards">${CARDS.map((c) => spark(...c)).join('')}
     <section class="card mon-card" aria-labelledby="mh-eng">
@@ -240,7 +246,8 @@ function paint() {
   // model
   const st = m?.state || 'idle';
   if (st !== lastModelState) { setHtml('m-pill', statePill(st)); swapIn($('#m-pill')?.firstElementChild); lastModelState = st; }
-  set('m-name', m?.alias || t('monitor.no_model_loaded'));
+  set('m-name', m?.alias || '');
+  $('#m-top .mon-speed').hidden = st === 'idle';
   const eng = { llama_cpp: 'llama.cpp', strata: 'Strata', polystrata: 'PolyStrata', basalt: t('common.basalt_engine') }[m?.engine] || '';
   const sub = st === 'idle' ? t('monitor.start_a_model_and_its')
     : st === 'loading' ? t('monitor.is_loading_the_model_onto', { eng, state_since_ms: since(m.state_since_ms) })
@@ -271,7 +278,7 @@ function paint() {
   // how it was loaded and what it can do
   const tags = [];
   if (up && inst?.origin === 'auto') tags.push(autoBadge());
-  if (up) { const vr = rowOf(idOf(inst?.repo, inst?.file)); if (vr?.vision) tags.push(visionBadge(vr)); }
+  if (up) { const vr = rowOf(inst?.library_id || idOf(inst?.repo, inst?.file)); if (vr?.vision) tags.push(visionBadge(vr)); }
   setHtml('m-tags', tags.join(''));
   $('#m-tags').hidden = !tags.length;
   setHtml('m-bench', benchPanel('mon-bench', true)); applyVars($('#m-bench'));
@@ -292,34 +299,37 @@ function paint() {
   set('ms-note', live ? t('monitor.for_an_answer_being_generated') : cur.decode_tps == null && !lastR ? '' : th('monitor.current_is_the_speed_the', { engine_speed: raw(m?.engine_speed ? t('monitor.reported_by_the_engine') : t('monitor.from_the_latest_answer')) }));
 
   // context
-  if (m?.ctx_used != null && m?.ctx_max) {
+  const fillBar = $('#mx-fill');
+  fillBar.hidden = m?.ctx_used == null || !m.ctx_max;
+  if (!fillBar.hidden) {
     const p = Math.min(1, m.ctx_used / m.ctx_max);
+    setVar(fillBar, '--p', p);
     set('mx-v', `${fmtNum(m.ctx_used)} / ${fmtNum(m.ctx_max)}`);
-    set('mx-n', `${th('monitor.used', { p: raw((p * 100).toFixed(p < 0.1 ? 1 : 0)) })}${m.ctx_source === 'slots' ? t('monitor.from_the_engines_current_chat') : t('monitor.from_the_latest_request')}`);
+    set('mx-n', `${th('monitor.used', { p: raw((p * 100).toFixed(p < 0.1 ? 1 : 0)) })} ${m.ctx_source === 'slots' ? t('monitor.from_the_engines_current_chat') : t('monitor.from_the_latest_request')}`);
   } else {
     set('mx-v', '—');
-    set('mx-n', st === 'idle' || st === 'loading' ? t('monitor.shown_once_the_model_is') : t('monitor.the_engine_hasnt_reported_yet'));
+    set('mx-n', st === 'idle' ? '' : st === 'loading' ? t('monitor.shown_once_the_model_is') : t('monitor.the_engine_hasnt_reported_yet'));
   }
 
   // Request charts use recorded counts only.
   const nth = (i, n) => (i === n - 1 ? t('common.latest') : th('monitor.ago_2', { i: raw(n - 1 - i) }));
-  const noReq = (line) => `<p class="t-item">${t('monitor.no_requests_recorded_yet')}</p><p class="t-meta">${line}</p>`;
+  const noReq = `<p class="t-item">${t('monitor.no_requests_recorded_yet')}</p><p class="t-meta">${t('monitor.ask_it_something_and_the')}</p>`;
   const withSpeed = recent.filter((r) => r.decode_tps != null);
   setHtml('ms-cap', withSpeed.length ? t('monitor.generation_speed_of_the_last', { withSpeed: withSpeed.length }) : '');
   setChart('ms-chart', withSpeed.length
     ? lineHtml(withSpeed.map((r, i) => ({ v: r.decode_tps, label: nth(i, withSpeed.length), tip: `${r.decode_tps.toFixed(1)} tok/s` })), { label: t('monitor.generation_speed_of_the_last_2', { withSpeed: withSpeed.length }), xLabels: [th('monitor.ago_3', { withSpeed: raw(withSpeed.length - 1) }), t('common.latest')] })
-    : noReq(t('monitor.ask_it_something_and_the')));
+    : recent.length ? t('monitor.speed_unavailable') : noReq);
   const used = recent.filter(r => Number.isFinite(r.prompt_tokens) && Number.isFinite(r.completion_tokens));
+  $('#mx-history').hidden = !used.length;
   setHtml('mx-cap', used.length ? t('monitor.context_used_by_the_last', { used: used.length }) : '');
   setChart('mx-chart', used.length
     ? lineHtml(used.map((r, i) => { const n = (r.prompt_tokens || 0) + (r.completion_tokens || 0); return { label: nth(i, used.length), v: n, tip: t('monitor.tokens_input_output', { n: fmtNum(n), prompt_tokens: fmtNum(r.prompt_tokens || 0), completion_tokens: fmtNum(r.completion_tokens || 0) }) }; }), { label: t('monitor.context_used_by_the_last_2', { used: used.length }), xLabels: [th('monitor.ago_4', { used: raw(used.length - 1) }), t('common.latest')] })
-    : noReq(t('monitor.ask_it_something_and_the_2')));
+    : '');
 
   // Request samples are evenly spaced by turn. Hardware observations use the sampling clock.
   for (const [key, values, label] of [
     ['dc', recent.map(r => r.decode_tps), t('monitor.generation')],
     ['tt', recent.map(r => r.ttft_ms), t('monitor.time_to_first_token')],
-    ['ctx', recent.map(r => r.prompt_tokens == null || r.completion_tokens == null ? null : r.prompt_tokens + r.completion_tokens), t('monitor.context_used')],
   ]) {
     const host = $('#trend-' + key);
     const populated = values.filter(Number.isFinite).length > 1;
@@ -327,8 +337,6 @@ function paint() {
     if (!host.firstElementChild) host.innerHTML = sparkHtml(label);
     sparkUpdate(host.firstElementChild, values.map((_, n) => n + 1), values, { windowMs: values.length - 1 });
   }
-  set('vram-now', g?.vram_used_mib != null ? `${gib(g.vram_used_mib)} GB` : '—');
-  sparkUpdate($('#trend-vram'), series.ts, series.vram, { max: g?.vram_total_mib || null });
 
   // resources
   const ts = series.ts;
@@ -338,7 +346,13 @@ function paint() {
     const sp = document.getElementById(`sp-${k}`);
     if (sp) sparkUpdate(sp, ts, vs, opt);
   };
-  fill('vram', g?.vram_used_mib != null ? `${gib(g.vram_used_mib)} GB` : t('monitor.not_available'), vt ? t('monitor.gb_total_gb_free', { vt: gib(vt), vram_used_mib: gib(vt - g.vram_used_mib) }) : '', vt ? `${gib(vt)} GB` : 'GPU', series.vram, { min: 0, max: vt || null });
+  fill('vram', g?.vram_used_mib != null ? `${gib(g.vram_used_mib)} GB` : t('monitor.not_available'), vt && g.vram_used_mib != null ? t('monitor.gb_total_gb_free', { vt: gib(vt), vram_used_mib: gib(vt - g.vram_used_mib) }) : '', s?.gpus?.length > 1 ? `GPU ${g.index ?? 0}` : vt ? `${gib(vt)} GB` : 'GPU', series.vram, { min: 0, max: vt || null });
+  // The sampled series belongs to the first GPU. Additional devices have snapshots only.
+  setHtml('m-other-gpus', (s?.gpus || []).slice(1).map((gpu, i) => {
+    const used = gpu.vram_used_mib == null ? t('monitor.not_available') : `${gib(gpu.vram_used_mib)} GB`;
+    const total = gpu.vram_total_mib ? ` / ${gib(gpu.vram_total_mib)} GB` : '';
+    return `<p>GPU ${esc(gpu.index ?? i + 1)} · ${esc(gpu.name)} · ${used}${total}</p>`;
+  }).join(''));
   const rt = s?.ram ? s.ram.total_bytes / 1048576 : null;
   fill('ram', s?.ram ? `${gib(s.ram.used_bytes / 1048576)} GB` : t('monitor.not_available'), rt ? t('monitor.gb_total_gb_free_2', { rt: gib(rt), used_bytes: gib(rt - s.ram.used_bytes / 1048576) }) : '', rt ? `${gib(rt)} GB` : 'RAM', series.ram, { min: 0, max: rt || null });
   fill('util', g?.gpu_util_percent != null ? `${Math.round(g.gpu_util_percent)}%` : t('monitor.not_available'), g?.mem_util_percent != null ? t('monitor.vram_bandwidth', { mem_util_percent: Math.round(g.mem_util_percent) }) : '', '0–100%', series.util, { min: 0, max: 100 });

@@ -44,7 +44,8 @@ plinth-desktop, plinth-cli
 ## Data root
 
 Settings live in `%APPDATA%\Plinth\settings.json`. Everything large lives under a **library root**
-the user picks in onboarding (default: the fixed disk with the most free space, `X:\Plinth`). A
+the user picks in onboarding (default: the fixed disk with the most free space, `X:\Plinth`, on
+Windows; the person's own `~/Plinth` on Unix, where the root volume's `/Plinth` belongs to root). A
 second library root on another volume gets its own store (hardlinks do not cross volumes).
 
 ```

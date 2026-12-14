@@ -178,6 +178,11 @@ async fn a_foreign_host_on_loopback_is_refused_beside_the_admin_page() {
     let net: Value = c.get(format!("http://127.0.0.1:{port}/plinth/v1/net")).send().await.unwrap().json().await.unwrap();
     assert_eq!(net["lan"]["enabled"], false);
     assert_eq!(net["can_switch"], false, "a program is attached, but this caller may not switch: {net}");
+    // The session answer says this PC may read without a sign-in even though there is no key to sign in with: the
+    // local-only gateway is the read-only panel (the loopback exemption is a key-mode switch and not involved here).
+    let s: Value = c.get(format!("http://127.0.0.1:{port}/plinth/v1/admin/session")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(s["read_without_session"], true, "{s}");
+    assert_eq!(s["key_required"], false);
     // and the switch itself is refused with the local-proof message, not silently ignored
     let r = c.post(format!("http://127.0.0.1:{port}/plinth/v1/net")).headers(with_host(&format!("127.0.0.1:{port}"), Some(&format!("http://127.0.0.1:{port}")))).json(&serde_json::json!({"enabled": true})).send().await.unwrap();
     // 503: this gateway has no local management token at all, so the proof can never be given here (in the app it is 401

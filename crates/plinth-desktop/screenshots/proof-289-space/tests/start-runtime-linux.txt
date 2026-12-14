@@ -1,0 +1,5 @@
+test library::tests::the_persons_folder_is_home_first_and_the_xdg_data_folder_second ... ok
+test library::tests::the_unix_default_library_is_the_persons_own_folder_not_the_filesystem_root ... ok
+test library::tests::verbatim_prefix_is_removed_only_for_drive_paths ... ok
+
+test result: ok. 75 passed; 0 failed; 0 ignored; 0 measured; 159 filtered out; finished in 91.33s

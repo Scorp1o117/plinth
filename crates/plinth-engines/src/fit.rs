@@ -8,6 +8,12 @@
 //! Nothing here starts a process, changes a file or unloads a model. The answer is a [`FitReport`];
 //! when `fits` is false, `code` is a stable machine name and `message` says it in words.
 //!
+//! **The answer is a diagnostic, never a gate** (owner's rule, 2026-12-12): `fits: false` says what the estimate thinks, and
+//! no start is refused for it. `plinth models fit` prints it and exits 2, `POST /plinth/v1/models/fit` returns it, the app
+//! shows it — and a start goes on to the engine, whose own answer is what a person gets. What still refuses is structural and
+//! is not an estimate: `needs_preparation`, `engine_unavailable` and `vram_unreadable` (the auto-load path names them in
+//! `structural_refusal`).
+//!
 //! Error codes: `not_enough_vram`, `not_enough_ram`, `needs_preparation` (the engine would have to convert files
 //! first), `estimate_unavailable` (the model file cannot be read), `engine_unavailable` (the adapter cannot plan the
 //! launch, for example no build is installed).
@@ -15,9 +21,9 @@
 //! What the numbers are: free video memory (NVML) and free RAM (the OS) now, against the estimate with
 //! headroom ([`VRAM_HEADROOM_BYTES`], [`RAM_HEADROOM_BYTES`]). The file-backed weights of a mapped model are not counted as
 //! memory that must be free: what has to fit is the conversation memory, the compute buffers and the process itself, so a model
-//! the engine can page in runs (audit row 25). PolyStrata's 11.5 GB table is a note, never a refusal (row 22), and a start a
-//! person asked for is warned rather than refused when the estimate says tight; only a start nobody watches is refused, and
-//! only when the private memory does not fit. Free RAM that cannot be read passes with a note. The estimate for plain llama.cpp
+//! the engine can page in runs (audit row 25). PolyStrata's 11.5 GB table is a note, never a refusal (row 22). A start a
+//! person asked for is worded as a warning when the estimate says tight, and a start nobody watches gets the code instead —
+//! the difference is only in how the report says it, since neither stops a start. Free RAM that cannot be read passes with a note. The estimate for plain llama.cpp
 //! models is calibrated; the figures for the projector, draft and MTP blocks and for the Strata family are not measured, and the
 //! notes say so.
 
@@ -28,7 +34,7 @@ use std::path::Path;
 use plinth_core::msg::Code;
 use plinth_hub::compat::LlamaCppBuild;
 use plinth_hub::estimate::{
-    overhead_for, Estimator, ExtraCost, ExtraModel, Hardware, KvType, ModelShape, Offload, Overhead, WeightProfile,
+    overhead_for, Estimator, ExtraCost, ExtraModel, Hardware, KvType, ModelShape, Offload, Overhead, Plan, WeightProfile,
 };
 use plinth_hub::gguf::{parse_header, GgufHeader, ParseOutcome};
 use plinth_hub::probe::offload_label;
@@ -267,16 +273,38 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         effective.context = Some(crate::control::engine_context_on(preset, opts, model, hw, &t, backend.gpu_vendor(), mode.gpus.as_ref()));
     }
     // llama.cpp's context and offload, from the effective cards (its `Basis` reads the plan's free figure, and ``None`` when the
-    // engine picks its own cards)
-    let resolved = crate::llama_cpp::resolve_parts_on(model, &effective, backend, preset, hw, mode.gpus.as_ref());
+    // engine picks its own cards). An engine that places its own weights gets the same context rules, but not llama.cpp's
+    // placement notes: the "usable" figure in them is made with llama.cpp's own conversation-memory bound (every layer, the
+    // tuning's cache type, never the person's own `--kv`), so next to an estimate made the other way it read as a second,
+    // contradictory fact (issue #288, item 3). Its placement is re-decided below with the memory the estimate counts.
+    let mut resolved = if engine == EngineId::Polystrata {
+        crate::llama_cpp::resolve_parts_on_for(model, &effective, backend, preset, hw, mode.gpus.as_ref(), crate::llama_cpp::PlacementRule { notes: false, llama_args: false, kv_mib: None })
+    } else {
+        crate::llama_cpp::resolve_parts_on(model, &effective, backend, preset, hw, mode.gpus.as_ref())
+    };
     notes.extend(resolved.notes.iter().cloned());
+    // A cache word the plan could not read is kept for the engine, but no figure is presented as if it had been sized: the
+    // report is `estimated: false` and says why. This is the "unknown estimate is marked unknown" rule, not a refusal.
+    if engine == EngineId::LlamaCpp && resolved.kv_unknown {
+        notes.push("The conversation-memory type in your extra arguments is not one Plinth can size, so no memory estimate is made; the engine decides at start.".into());
+        let mut r = unestimated(engine, hw, &cards, &resolved.context, notes, mode.auto);
+        let needs_gpu = launch_uses_gpu(engine, backend, opts, false);
+        r.gpus = mode.gpus.as_ref().map(|p| p.summary(hw));
+        r.free_vram_bytes = if backend == Backend::Cpu { None } else { memory.free_bytes() };
+        apply_gpu_blocks(&mut r, gpu_blocks(hw, backend, needs_gpu, mode.gpus.as_ref(), &requested_cards));
+        judge(&mut r, engine, needs_gpu, mode.auto);
+        if r.fits {
+            r.message = "No estimate: the conversation-memory type cannot be sized. Only the engine's own limits were checked.".into();
+        }
+        return r;
+    }
 
     // The native Basalt pack is not a GGUF and has no tensor table to size: it runs as it is (Basalt owns its memory planning), and it
     // is never sent through the GGUF reader for an estimate. Its own engine's limits and the card check still apply.
     if is_basalt_pack(model) {
         notes.push("The native Basalt pack is run as it is; its memory is not estimated from a GGUF header.".into());
         let mut r = unestimated(engine, hw, &cards, &resolved.context, notes, mode.auto);
-        let needs_gpu = launch_uses_gpu(engine, backend, opts, false);
+        let needs_gpu = launch_uses_gpu(engine, backend, &effective, false);
         r.gpus = mode.gpus.as_ref().map(|p| p.summary(hw));
         // the free video memory of the effective set, and nothing when the engine picks its own cards
         r.free_vram_bytes = if backend == Backend::Cpu { None } else { memory.free_bytes() };
@@ -298,7 +326,7 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
             // card is still needed to run them, so its free memory has to be readable.
             notes.push(format!("No memory estimate could be made ({why})."));
             let mut r = unestimated(engine, hw, &cards, &resolved.context, notes, mode.auto);
-            let needs_gpu = launch_uses_gpu(engine, backend, opts, false);
+            let needs_gpu = launch_uses_gpu(engine, backend, &effective, false);
             r.gpus = mode.gpus.as_ref().map(|p| p.summary(hw));
             r.free_vram_bytes = if backend == Backend::Cpu { None } else { memory.free_bytes() };
             apply_gpu_blocks(&mut r, gpu_blocks(hw, backend, needs_gpu, mode.gpus.as_ref(), &requested_cards));
@@ -336,6 +364,16 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         notes.push(format!("The memory figures for {} are not measured; they use the Strata defaults.", engine.as_str()));
     }
     est.kv = kv_type(engine, opts);
+    if engine == EngineId::Polystrata {
+        // The placement the estimate is sized with is decided with the same conversation memory the estimate counts (the
+        // person's own `--kv` word, only the layers that keep a cache, the effective cards), so the requirement, the label and
+        // the notes are one set of figures. Nothing else about the decision changes: it is still what the free video memory
+        // allows, and it is still a stand-in for an engine that places its own weights.
+        let kv_mib = |c: u32| shape.kv_bytes(u64::from(c), est.kv, ubatch) / MIB;
+        let again = crate::llama_cpp::resolve_parts_on_for(model, &effective, backend, preset, hw, mode.gpus.as_ref(), crate::llama_cpp::PlacementRule::estimated(&kv_mib));
+        resolved.offload = again.offload;
+        resolved.context = again.context;
+    }
     if !llama && crate::control::extra_flag_word(&opts.extra_args, "--kv").is_some() {
         // the person's own argument is the format that runs, so the estimate is made with it rather than with a default they replaced
         notes.push(format!(
@@ -401,13 +439,19 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         }
     }
     if !llama && vision::route_of(engine) == vision::VisionRoute::Reader {
-        // Strata's GGUF route and PolyStrata hand the projector to a separate program (`strata-vision.exe`) that runs on the CPU: it is
-        // not part of the model the card holds and never counts as engine video memory. Its own memory is ordinary RAM, and it is named
-        // here instead of being hidden (the model's own figures are unchanged by it).
+        // Strata's GGUF route and PolyStrata hand the projector to a separate program (`strata-vision.exe`): it is not part of the
+        // model the card holds and never counts as engine video memory. Its own memory is named here instead of being hidden (the
+        // model's own figures are unchanged by it). Strata's GGUF route can put the reader on the card (issue #377): then the
+        // reader's video memory is its own too, said as a hint and never counted (the estimate stays what the engine's model needs).
         let v = vision::resolve(model.first(), opts.mmproj.as_ref());
         notes.extend(v.warnings.iter().cloned());
         if let Some(file) = &v.file {
+            let on_card = engine == EngineId::Strata && opts.tuning.vision_gpu.unwrap_or(false);
             match std::fs::metadata(file) {
+                Ok(_) if on_card => notes.push(format!(
+                    "Images are on: the picture reader loads the vision projector {} on the card. It is not part of the model the card holds, so the model's figures above are unchanged, but the reader asks the card for its own video memory when it starts (not counted here; the control server falls back to the CPU reader if it cannot start).",
+                    label_of(file)
+                )),
                 Ok(m) => notes.push(format!(
                     "Images are on: the picture reader loads the vision projector {} on the CPU (about {} MiB of RAM, the file's own size) and takes no video memory, so the model's figures above are unchanged.",
                     label_of(file),
@@ -426,6 +470,10 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
     // have 90% of its total free, and an engine that picks its own cards leaves the figure unknown instead of summing a request
     // (see [`GpuMemory`]).
     let free_vram = if cpu_only { None } else { memory.free_bytes() };
+    if engine == EngineId::Polystrata {
+        // What a PolyStrata answer says beside its figures, made of the plan the figures come from (issue #288, item 3).
+        notes.extend(polystrata_notes(&plan, &shape, est.kv, crate::control::effective_kv_word(engine, opts), free_vram, cpu_only, &cards, hw));
+    }
     // A GPU build (or a GPU offload) needs the free video memory of the device it will use. Whether the launch
     // needs the card is decided from the arguments it will be given (`launch_uses_gpu`), not from the plan the
     // estimator picked: with no reading of the free memory, llama.cpp is left to decide how much goes on the card, and
@@ -433,7 +481,7 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
     // card, or the hardware data names no card at all although the build is a GPU build, or there are several cards and
     // nothing tells which one the engine takes, nothing can be compared: the start is refused instead of skipping the
     // comparison.
-    let mut needs_gpu = launch_uses_gpu(engine, backend, opts, mmproj_used);
+    let mut needs_gpu = launch_uses_gpu(engine, backend, &effective, mmproj_used);
     // The estimate settled on the processor plan, but this start does not force that. A person starting it from the
     // desktop keeps the free memory check. A start nobody watches is made to match the estimate instead: it runs with
     // no part on the card, so there is no card to read and nothing else to compare.
@@ -490,6 +538,10 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
 /// `-ngl 0` and nothing else that touches the card (no `--cpu-moe`/`--n-cpu-moe`, which presuppose offload, no draft
 /// model, which gets `-ngld 99`, and no vision projector, which the engine loads on the card). Every other launch
 /// either offloads or leaves the choice to the engine. Of the other engines every build but the CPU one runs on the card.
+///
+/// The callers pass the **effective** options (the launch the engine will really make): an engine that runs on a card only
+/// ignores a `Devices::Cpu` choice, so [`estimate_with`] has already replaced it with `Auto` there, and the card check still
+/// applies. llama.cpp honors the choice with `-ngl 0`, and only then is the launch a processor one.
 fn launch_uses_gpu(engine: EngineId, backend: Backend, opts: &LaunchOptions, mmproj_used: bool) -> bool {
     if backend == Backend::Cpu {
         return false;
@@ -658,6 +710,13 @@ fn launch_overhead(engine: EngineId, resolved: &crate::llama_cpp::Resolved, opts
 /// `fp16`) and so never makes a start look smaller than it is. Format words whose size the estimator does not know keep f16 for the
 /// same reason. `KvType::Nvfp4` is 0.5625 bytes per element, the engine's own `kv_nvfp4_bytes_per_head`.
 fn kv_type(engine: EngineId, opts: &LaunchOptions) -> KvType {
+    // The seven new words are llama.cpp's. A specialist with a stored one (it is refused at plan time) is not given a
+    // figure for a word its engine never listed; the conservative f16 stays.
+    let control = opts
+        .tuning
+        .cache_type
+        .map(|c| if engine == EngineId::LlamaCpp || matches!(c, CacheType::F16 | CacheType::Q8_0 | CacheType::Q4_0 | CacheType::Nvfp4) { kv_of(c) } else { KvType::F16 })
+        .unwrap_or(KvType::F16);
     // `--kv` is the Strata engines' flag; llama.cpp has no such option, so its own list is not read for one
     if matches!(engine, EngineId::Strata | EngineId::Polystrata) {
         if let Some(word) = crate::control::extra_flag_word(&opts.extra_args, "--kv") {
@@ -668,12 +727,43 @@ fn kv_type(engine: EngineId, opts: &LaunchOptions) -> KvType {
                 _ => KvType::F16,
             };
         }
+        return control;
     }
-    match opts.tuning.cache_type {
-        Some(CacheType::Q8_0) => KvType::Q8_0,
-        Some(CacheType::Q4_0) => KvType::Q4_0,
-        Some(CacheType::Nvfp4) => KvType::Nvfp4,
-        _ => KvType::F16,
+    if engine == EngineId::LlamaCpp {
+        // `-ctk`/`-ctv` are the person's own when their extra arguments name them. K and V can differ (outside MLA models);
+        // the estimator has one cache figure, so it uses the larger word, which never makes the launch look smaller than it
+        // is. A word Plinth cannot size keeps the control's figure and the plan says the estimate is unknown.
+        let user = crate::llama_cpp::extra::parse(&opts.extra_args);
+        let bytes = |w: &Option<crate::llama_cpp::extra::KvWord>, fallback: KvType| -> KvType {
+            match w {
+                Some(w) => match w.bytes() {
+                    Some(b) => KvType::of_bytes(b).unwrap_or(fallback),
+                    None => fallback,
+                },
+                None => fallback,
+            }
+        };
+        let k = bytes(&user.cache_k, control);
+        let v = bytes(&user.cache_v, control);
+        return if k.bytes_per_element() >= v.bytes_per_element() { k } else { v };
+    }
+    control
+}
+
+/// The estimator's word for a `CacheType`; the specialist engines only ever pass their own four.
+fn kv_of(c: CacheType) -> KvType {
+    match c {
+        CacheType::F16 => KvType::F16,
+        CacheType::Q8_0 => KvType::Q8_0,
+        CacheType::Q4_0 => KvType::Q4_0,
+        CacheType::Nvfp4 => KvType::Nvfp4,
+        CacheType::F32 => KvType::F32,
+        CacheType::BF16 => KvType::BF16,
+        CacheType::F8E4M3 => KvType::F8E4M3,
+        CacheType::Q4_1 => KvType::Q4_1,
+        CacheType::Iq4Nl => KvType::IQ4NL,
+        CacheType::Q5_0 => KvType::Q5_0,
+        CacheType::Q5_1 => KvType::Q5_1,
     }
 }
 
@@ -693,9 +783,10 @@ pub fn ram_floor(engine: EngineId) -> Option<u64> {
 
 /// Applies the free-memory comparison and the engine's own floor to a filled report.
 /// `needs_gpu`: the start uses the card, so the comparison with its free memory always runs. A report with no video memory
-/// need for such a start has no GPU estimate and is refused, not passed because zero is below any free memory.
-/// `auto`: a start nobody is watching. It is refused when even the private RAM does not fit; a start a person asked for is
-/// warned instead, because Plinth may advise and the engine decides (audit rows 22 and 25).
+/// need for such a start has no GPU estimate and says so, instead of passing because zero is below any free memory.
+/// `auto`: a start nobody is watching. A private-RAM shortfall is then a code in the report and a sentence for a person
+/// (audit rows 22 and 25) — the difference is only in the wording, because the report is a diagnostic and no start is
+/// refused for it (see the module doc).
 fn judge(r: &mut FitReport, engine: EngineId, needs_gpu: bool, auto: bool) {
     let gib = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
     if needs_gpu && r.free_vram_bytes.is_some() && r.need_vram_bytes == 0 {
@@ -861,6 +952,49 @@ fn mtp_extra(first: &GgufHeader, shape: &ModelShape, _weights: &WeightProfile, m
     ExtraModel::mtp_from_header(&merged, shape)
 }
 
+/// What a PolyStrata answer says beside its figures (issue #288, item 3).
+///
+/// Every number here is taken from the plan `need_vram_bytes` is made of — the same conversation-memory format (the person's
+/// own `--kv` included), the same layers that keep a cache, the same effective cards — so a note can never contradict the
+/// requirement the way a second, llama.cpp-shaped calculation did (128K to 192K: the requirement grew by the cache alone
+/// while the old note fell from 2978 MiB to 0).
+///
+/// Two things are kept apart on purpose:
+/// * the **base estimate**: what the placement the estimate is sized with puts on the card;
+/// * what PolyStrata decides while it runs: it keeps a changing set of hot experts in video memory and reads the rest
+///   from RAM, which no figure here measures. That is said, never guessed from a sample, and never a gate.
+fn polystrata_notes(plan: &Plan, shape: &ModelShape, kv: KvType, kv_word: &str, free_vram: Option<u64>, cpu_only: bool, cards: &crate::hardware::GpuSet, hw: &HardwareFacts) -> Vec<String> {
+    let mib = |b: u64| b / MIB;
+    let cached = shape.kv.iter().filter(|l| l.elems > 0).count();
+    let cache = format!("{} bytes per element at `--kv {kv_word}`, {cached} of {} layers keep a cache", kv.bytes_per_element(), shape.kv.len());
+    let mut out = Vec::new();
+    if !cpu_only {
+        match free_vram {
+            Some(free) => {
+                let reserved = plan.vram_parts.kv.saturating_add(plan.vram_parts.compute).saturating_add(plan.vram_parts.fixed);
+                out.push(format!(
+                    "Estimate: about {} MiB of the {} MiB of video memory free on {} is left for the weights after the conversation memory ({}), the compute buffers and the fixed reserve. It is the same plan the {} MiB of video memory this start needs is made of.",
+                    mib(free.saturating_sub(reserved)),
+                    mib(free),
+                    cards.names(hw).join(" + "),
+                    cache,
+                    mib(plan.vram_bytes)
+                ));
+            }
+            None => out.push(format!(
+                "Plinth could not read how much video memory is free on {}, so it cannot say how much is left for the weights; the conversation memory is estimated at {}.",
+                cards.names(hw).join(" + "),
+                cache
+            )),
+        }
+    }
+    out.push(format!(
+        "PolyStrata places its own weights while it runs: it keeps a changing set of hot experts in video memory and reads the rest from RAM, so a running start can hold more than this base estimate. The placement shown ({}) is the llama.cpp-style placement the estimate is sized with, not what the engine does; the engine's own log says what a start really keeps on the card.",
+        offload_label(&plan.offload)
+    ));
+    out
+}
+
 /// Maps what llama.cpp will do onto the estimator's offload modes.
 fn hub_offload(o: &LlamaOffload, shape: &ModelShape, est: &Estimator<'_>, ctx: u64, cpu_only: bool) -> Offload {
     let n = shape.n_layer;
@@ -918,6 +1052,62 @@ mod tests {
         let p = dir.join(name);
         // A real header, with zero bytes standing in for the tensor data.
         std::fs::write(&p, b.build(1024)).unwrap();
+        p
+    }
+
+    /// The same header with `len` bytes of weight data behind it, written sparsely: the estimate reads the header and the
+    /// length only, so a model of a real size costs nothing on disk.
+    fn write_sparse(dir: &Path, name: &str, b: &GgufBuilder, len: u64) -> PathBuf {
+        use std::io::Write;
+        let p = dir.join(name);
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(&b.build(1024)).unwrap();
+        f.set_len(len).unwrap();
+        p
+    }
+
+    /// A Qwen4-shaped header whose tensors are a real size (about 11.7 GiB), so the estimator's weights are the model's own
+    /// and not a guess from the file's length.
+    fn qwen4_heavy(interval: Option<u32>) -> GgufBuilder {
+        let mut b = GgufBuilder::new()
+            .kv("general.architecture", V::Str("qwen4exp".into()))
+            .kv("qwen4exp.block_count", V::U32(41))
+            .kv("qwen4exp.nextn_predict_layers", V::U32(1))
+            .kv("qwen4exp.embedding_length", V::U32(2048))
+            .kv("qwen4exp.attention.head_count", V::U32(16))
+            .kv("qwen4exp.attention.head_count_kv", V::U32(2))
+            .kv("qwen4exp.attention.key_length", V::U32(256))
+            .kv("qwen4exp.attention.value_length", V::U32(256))
+            .kv("qwen4exp.context_length", V::U32(262_144))
+            .tensor("token_embd.weight", &[2048, 32_000], 1)
+            .tensor("output_norm.weight", &[2048], 0);
+        if let Some(iv) = interval {
+            b = b.kv("qwen4exp.full_attention_interval", V::U32(iv));
+        }
+        for i in 0..40 {
+            b = b.tensor(&format!("blk.{i}.attn_q.weight"), &[2048, 2048], 1).tensor(&format!("blk.{i}.ffn_up.weight"), &[2048, 73_728], 1);
+        }
+        b
+    }
+
+    /// What the estimate asked for **before** the placement followed the launch's own conversation memory: llama.cpp's own
+    /// placement (every layer, the tuning's cache type, f16 when nothing is set), sized with the same estimator on the same card.
+    fn old_requirement(m: &ModelFiles, o: &LaunchOptions, h: &HardwareFacts, backend: Backend) -> u64 {
+        let parsed = read_model(m).expect("the fixture is readable");
+        let resolved = crate::llama_cpp::resolve_parts_on(m, o, backend, PresetId::Balanced, h, None);
+        let (table, ubatch) = launch_overhead(EngineId::Polystrata, &resolved, o);
+        let ehw = est_hardware(h);
+        let mut est = Estimator::for_engine(&parsed.shape, &parsed.weights, &ehw, table.engine, ubatch);
+        est.kv = kv_type(EngineId::Polystrata, o);
+        let ctx = u64::from(resolved.context);
+        est.plan_for(ctx, hub_offload(&resolved.offload, &parsed.shape, &est, ctx, false)).vram_bytes
+    }
+
+    /// The same header with `pad` bytes of weight data behind it, so the weights are a real size: llama.cpp's placement only
+    /// moves weights off the card when they are bigger than what is left beside the conversation memory.
+    fn write_padded(dir: &Path, name: &str, b: &GgufBuilder, pad: usize) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, b.build(pad)).unwrap();
         p
     }
 
@@ -1282,6 +1472,23 @@ mod tests {
     }
 
     #[test]
+    fn a_cpu_choice_on_an_engine_that_runs_on_a_card_only_still_checks_the_card() {
+        // PolyStrata runs on a graphics card only, so its CPU choice is not applied (the plan says so and uses every suitable
+        // card). The card check must not be skipped with it: an estimate that says "fits" on a PC with no card at all is wrong,
+        // and the same launch with a card is the one the engine really makes.
+        use crate::hardware::Devices;
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let cpu = LaunchOptions { tuning: Tuning { devices: Some(Devices::Cpu), ..Default::default() }, ..Default::default() };
+        let none = HardwareFacts { gpus: vec![], ram_total_bytes: 64 << 30, ram_free_bytes: Some(48 << 30) };
+        let r = run(&m, &cpu, &none, Backend::Cuda13, EngineId::Polystrata);
+        assert!(!r.fits, "the engine ignores the CPU choice, so there is no card to run on: {r:?}");
+        assert!(r.notes.iter().any(|n| n.contains("runs on a graphics card only")), "and the note still says the choice is not applied: {:?}", r.notes);
+        let with = hw(Some(12000), Some(20 << 30));
+        assert!(run(&m, &cpu, &with, Backend::Cuda13, EngineId::Polystrata).fits, "the same launch on a PC with a card fits");
+    }
+
+    #[test]
     fn little_free_ram_is_a_warning_for_a_person_and_a_refusal_only_for_a_start_nobody_watches() {
         let dir = tempfile::tempdir().unwrap();
         let m = model(&write(dir.path(), "m.gguf", &llama(8)));
@@ -1395,6 +1602,15 @@ mod tests {
         assert!(strata.notes.iter().any(|n| n.contains("mmproj-f16.gguf") && n.contains("MiB of RAM")), "the reader's RAM is named, not hidden: {:?}", strata.notes);
         let poly = run(&m, &LaunchOptions::default(), &h, Backend::Cuda12, EngineId::Polystrata);
         assert!(poly.notes.iter().any(|n| n.contains("Images are on")), "{:?}", poly.notes);
+        // The Strata GGUF route's own reader-device choice: the model's figures do not move (the reader's video memory is its own
+        // and is said as a hint, never counted), and the note says where it runs; PolyStrata keeps its CPU reader whatever a
+        // saved field says (its adapter never reads the choice, and the plan says so).
+        let gpu_reader = LaunchOptions { tuning: crate::types::Tuning { vision_gpu: Some(true), vision_max_tokens: Some(512), ..Default::default() }, ..Default::default() };
+        let strata_gpu = run(&m, &gpu_reader, &h, Backend::Cuda12, EngineId::Strata);
+        assert_eq!((strata_gpu.need_vram_bytes, strata_gpu.need_ram_bytes), (strata.need_vram_bytes, strata.need_ram_bytes), "the picture reader is no engine memory, on either device");
+        assert!(strata_gpu.notes.iter().any(|n| n.contains("Images are on") && n.contains("on the card") && !n.contains("no video memory")), "the GPU reader is said, with its own memory: {:?}", strata_gpu.notes);
+        let poly_gpu = run(&m, &gpu_reader, &h, Backend::Cuda12, EngineId::Polystrata);
+        assert!(poly_gpu.notes.iter().any(|n| n.contains("Images are on") && n.contains("CPU")), "PolyStrata's reader stays on the CPU: {:?}", poly_gpu.notes);
         // with no projector there is no reader note at all, and the numbers are the same as with one
         std::fs::remove_file(&proj).unwrap();
         let without = run(&m, &LaunchOptions::default(), &h, Backend::Cuda12, EngineId::Strata);
@@ -1614,6 +1830,35 @@ mod tests {
         assert_eq!(now.code.as_deref(), Some("not_enough_vram"), "{now:?}");
     }
 
+    #[test]
+    fn the_new_kv_words_are_sized_only_for_llama() {
+        let o = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q5_0), ..Default::default() }, ..Default::default() };
+        assert_eq!(kv_type(EngineId::LlamaCpp, &o), KvType::Q5_0);
+        for e in [EngineId::Strata, EngineId::Polystrata, EngineId::Basalt] {
+            assert_eq!(kv_type(e, &o), KvType::F16, "{e:?} keeps its conservative figure");
+        }
+        // their own four words are unchanged
+        let o = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q8_0), ..Default::default() }, ..Default::default() };
+        assert_eq!(kv_type(EngineId::Strata, &o), KvType::Q8_0);
+    }
+
+    #[test]
+    fn a_llama_cache_word_that_cannot_be_sized_marks_the_estimate_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let h = hw(Some(12000), Some(20 << 30));
+        let o = LaunchOptions { extra_args: vec!["--cache-type-k".into(), "q3_k".into()], ..Default::default() };
+        let r = run(&m, &o, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(!r.estimated, "an unread cache word is not presented as an estimate: {r:?}");
+        assert_eq!(r.need_vram_bytes, 0, "no figure is invented");
+        assert!(r.notes.iter().any(|n| n.contains("cannot size q3_k") && n.contains("engine decides")), "{:?}", r.notes);
+        // a word the pinned engine lists is sized and the estimate is real
+        let o = LaunchOptions { extra_args: vec!["--cache-type-k".into(), "q5_0".into()], ..Default::default() };
+        let r = run(&m, &o, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(r.estimated, "{r:?}");
+        assert!(r.need_vram_bytes > 0);
+    }
+
     /// llama.cpp keeps exactly the parameters it had: its measured table and the `-ub` `resolve_parts` writes for this launch.
     #[test]
     fn the_llama_cpp_estimate_keeps_its_own_table_and_micro_batch() {
@@ -1735,6 +1980,27 @@ mod tests {
         assert!(guess.need_vram_bytes > known.need_vram_bytes, "counting every layer is the overestimate the note names: {guess:?} / {known:?}");
     }
 
+    /// The regression the unified placement could have introduced, and the owner's rule that goes with it (issue #288): a
+    /// PolyStrata start that the old, llama.cpp-shaped estimate let through and the unified one says does not fit. The report
+    /// says exactly what it found — `fits: false`, never a faked verdict — and it is a diagnostic: nothing refuses for it.
+    #[test]
+    fn a_start_the_old_bound_let_through_and_the_unified_one_does_not_is_still_only_an_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = qwen4_model(&write_sparse(dir.path(), "q.gguf", &qwen4_heavy(Some(4)), 13 << 30), Some(4));
+        let h = hw(Some(6000), Some(20 << 30));
+        let o = LaunchOptions { context: Some(196_608), extra_args: ["--kv", "nvfp4"].map(String::from).to_vec(), ..Default::default() };
+        let r = run(&m, &o, &h, Backend::Cuda13, EngineId::Polystrata);
+        let old = old_requirement(&m, &o, &h, Backend::Cuda13);
+        // the old bound put every expert in RAM and fit; the unified placement puts weights on the card and does not
+        assert!(old + VRAM_HEADROOM_BYTES <= 6000 * MIB, "the old estimate let this start through: {old}");
+        assert!(r.need_vram_bytes > old, "the unified placement asks for more: {} vs {old}", r.need_vram_bytes);
+        // and the report says what it found, without pretending otherwise
+        assert!(!r.fits, "{r:?}");
+        assert_eq!(r.code.as_deref(), Some("not_enough_vram"), "{r:?}");
+        assert_eq!(r.params["needed"].as_u64(), Some(r.need_vram_bytes), "{r:?}");
+        assert_eq!(r.params["available"].as_u64(), Some(6000 * MIB), "{r:?}");
+    }
+
     #[test]
     fn a_basalt_pack_is_never_read_as_a_gguf_by_the_fit_question() {
         let dir = tempfile::tempdir().unwrap();
@@ -1765,5 +2031,71 @@ mod tests {
         assert_eq!(r.code.as_deref(), Some("engine_unavailable"), "{r:?}");
         assert!(r.message.contains("Basalt build"), "{}", r.message);
         assert!(!r.message.contains("not the published"), "{}", r.message);
+    }
+
+    /// Issue #288, item 3: PolyStrata at 128K and at 192K with the person's own `--kv nvfp4` on a card with 14,367 MiB free.
+    /// The requirement and the notes have to be one set of figures. Before this the note was made with llama.cpp's own
+    /// conversation-memory bound (every layer, the tuning's cache type, never the person's `--kv`), so it fell from a few
+    /// thousand MiB to 0 while the requirement grew by the cache alone — and nothing about the note was a gate.
+    #[test]
+    fn a_polystrata_answer_says_what_is_left_in_the_same_figures_as_its_requirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = qwen4_model(&write(dir.path(), "q.gguf", &qwen4(Some(4))), Some(4));
+        let h = hw(Some(14_367), Some(20 << 30));
+        let at = |ctx: u32| LaunchOptions { context: Some(ctx), extra_args: ["--kv", "nvfp4"].map(String::from).to_vec(), ..Default::default() };
+        let a = run(&m, &at(131_072), &h, Backend::Cuda13, EngineId::Polystrata);
+        let b = run(&m, &at(196_608), &h, Backend::Cuda13, EngineId::Polystrata);
+        assert!(a.estimated && b.estimated, "{a:?} / {b:?}");
+        // the requirement grows by the cache alone (ten attention layers at nvfp4, one and a half times the tokens) and by
+        // the attention mask of the micro-batch (512 tokens x context x 2 bytes), which is the same plan's other term
+        let per_layer = 2 * (256 + 256);
+        let more_tokens = 196_608u64 - 131_072;
+        assert_eq!(b.need_vram_bytes - a.need_vram_bytes, 10 * per_layer * more_tokens * 9 / 16 + 512 * more_tokens * 2, "{a:?} / {b:?}");
+        for r in [&a, &b] {
+            // llama.cpp's placement note is not this engine's fact, and is not printed for it
+            assert!(!r.notes.iter().any(|n| n.contains("usable after leaving room for the conversation memory")), "{:?}", r.notes);
+            // what is left for the weights is said from the plan the requirement is made of, with the same format word
+            let left = r.notes.iter().find(|n| n.contains("is left for the weights")).unwrap_or_else(|| panic!("no unified note: {:?}", r.notes));
+            assert!(left.contains("`--kv nvfp4`") && left.contains("0.5625"), "{left}");
+            assert!(left.contains("10 of 40 layers keep a cache"), "{left}");
+            assert!(!left.contains("about 0 MiB of the"), "the old note collapsed to zero while the requirement grew: {left}");
+            // the base estimate and what the engine decides at run time are told apart, without a number invented for it
+            assert!(r.notes.iter().any(|n| n.contains("hot experts") && n.contains("base estimate")), "{:?}", r.notes);
+            // nothing here is a gate: the verdict is still the comparison of the requirement with the free memory
+            assert!(r.fits && r.code.is_none(), "{r:?}");
+        }
+    }
+
+    /// The same file at 192K with real weight bytes behind the header, which is the case where llama.cpp's own placement
+    /// moves weights off the card: llama.cpp keeps exactly the note and the placement it had, and PolyStrata's placement
+    /// follows the conversation memory its own estimate counts instead of borrowing that bound.
+    #[test]
+    fn llama_cpp_keeps_its_own_placement_note_and_polystrata_does_not_borrow_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = qwen4_model(&write_padded(dir.path(), "q.gguf", &qwen4(Some(4)), 4 << 20), Some(4));
+        let h = hw(Some(14_367), Some(20 << 30));
+        let o = LaunchOptions { context: Some(196_608), extra_args: ["--kv", "nvfp4"].map(String::from).to_vec(), ..Default::default() };
+        let llama = run(&m, &o, &h, Backend::Cuda13, EngineId::LlamaCpp);
+        assert!(llama.notes.iter().any(|n| n.contains("usable after leaving room for the conversation memory")), "{:?}", llama.notes);
+        assert!(!llama.notes.iter().any(|n| n.contains("hot experts")), "{:?}", llama.notes);
+        let poly = run(&m, &o, &h, Backend::Cuda13, EngineId::Polystrata);
+        assert!(!poly.notes.iter().any(|n| n.contains("usable after leaving room for the conversation memory")), "{:?}", poly.notes);
+        assert!(poly.notes.iter().any(|n| n.contains("is left for the weights")), "{:?}", poly.notes);
+        // the placement each estimate is sized with follows its own conversation memory
+        assert_eq!(poly.offload.as_deref(), Some("fully on the GPU"), "{poly:?}");
+        assert_ne!(llama.offload, poly.offload, "{llama:?} / {poly:?}");
+    }
+
+    /// The same engine, with no reading of the free video memory: the answer says what it could not read instead of
+    /// borrowing a figure, and the placement note stays out of it.
+    #[test]
+    fn a_polystrata_answer_without_a_free_reading_says_so_and_never_borrows_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = qwen4_model(&write(dir.path(), "q.gguf", &qwen4(Some(4))), Some(4));
+        let o = LaunchOptions { context: Some(131_072), ..Default::default() };
+        let r = run(&m, &o, &hw(None, Some(20 << 30)), Backend::Cuda13, EngineId::Polystrata);
+        assert!(r.notes.iter().any(|n| n.contains("could not read how much video memory is free") && n.contains("left for the weights")), "{:?}", r.notes);
+        assert!(!r.notes.iter().any(|n| n.contains("is left for the weights after")), "{:?}", r.notes);
+        assert!(!r.notes.iter().any(|n| n.contains("usable after leaving room for the conversation memory")), "{:?}", r.notes);
     }
 }

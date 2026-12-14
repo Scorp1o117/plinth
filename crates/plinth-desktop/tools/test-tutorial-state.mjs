@@ -97,3 +97,11 @@ test('a paused import takes priority over existing files and a stale step number
   assert.equal(resumeStep(s, 3), 'import');
   assert.match(steps.library[1], /data-to="chat"/);
 });
+
+test('a failed launch keeps the tutorial on the actionable recovery notice', () => {
+  const s = { ...empty, run: { task_id: 'a', error: { step: 'launch' } }, instance: { state: 'error' } };
+  assert.equal(nextStep(s), 'recovery');
+  assert.equal(pageStep(parse('#/prepare'), s), 'recovery');
+  assert.deepEqual(steps.recovery, ['prepare', '.run-block .launch-check button']);
+  assert.equal(topicStep('troubleshoot', s), 'recovery');
+});

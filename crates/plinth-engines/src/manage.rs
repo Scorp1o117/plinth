@@ -307,7 +307,7 @@ fn enrich(lib: &Library, models: &mut [LibraryModel]) {
             MmprojSetting::Off => (None, VisionSource::Off),
             // the chosen file, or the fact that it is gone: the row still says which file was chosen
             MmprojSetting::File { .. } => (resolved.clone(), VisionSource::Override),
-            MmprojSetting::Auto => match vision::sibling_mmproj(&path) {
+            MmprojSetting::Auto => match vision::auto_mmproj(&path) {
                 Some(p) => (Some(p), VisionSource::Folder),
                 None => (None, VisionSource::None),
             },
@@ -327,9 +327,13 @@ fn enrich(lib: &Library, models: &mut [LibraryModel]) {
         // header only), with the saved choice applied exactly as the launch applies it (issue #73). A native
         // pack's state comes from its extension, and it never warns about a projector.
         let mut state = vision::multimodal_state(&path, choice.as_ref());
-        // A chosen projector that is not on this PC any more is not "the repository has none": the chosen file is
-        // a repository file, so the state offers to fetch it (issue #106's two answers, which the screens word apart).
-        if file.is_none() && chosen.as_deref().is_some_and(|id| plinth_core::projector::is_projector(id.rsplit('/').next().unwrap_or(id))) {
+        // A projector that is here came from the repository (the revision's shared file or one chosen by hand), so
+        // the repository ships one: the field says so instead of reporting false for a file the list just named.
+        // A chosen projector that is not on this PC any more is not "the repository has none" either: the state
+        // offers to fetch it (issue #106's two answers, which the screens word apart).
+        if file.is_some() {
+            state.projector_fetchable = true;
+        } else if chosen.as_deref().is_some_and(|id| plinth_core::projector::is_projector(id.rsplit('/').next().unwrap_or(id))) {
             state.projector_fetchable = true;
             state.understands_images = true;
         }
@@ -389,7 +393,7 @@ fn check_id(id: &str) -> Result<(), ManageError> {
 }
 
 fn is_model_name(path: &str) -> bool {
-    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("basalt"))
+    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("basalt") || e.eq_ignore_ascii_case("strata"))
 }
 
 /// The id a file has in the library: its path below `<library>/models` when it is there, else the id of the model
@@ -686,7 +690,11 @@ fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<cra
         return Err(ManageError::new(400, Code::InstanceInvalid, format!("instance {:?} names no installed {} build yet; select one before starting it", def.alias, engine_id.label())).with("alias", def.alias.clone()).with("engine", engine_id.as_str()));
     }
     let path = crate::instances::model::resolve(&inner.library, &def.model, &NoProgress)?.path;
-    let options = instance_options(def)?;
+    let mut options = instance_options(def)?;
+    // The model's own vision setting is a choice about this model, not about one launch: an instance of it uses the
+    // projector chosen by hand or images turned off, exactly as `plinth run` and the app do. Automatic stays automatic
+    // (a projector beside the model, else the revision's shared one).
+    options.mmproj = crate::modelmeta::vision_choice(&inner.library, &def.model.library_id)?;
     let adapter = (inner.factory)(engine_id).map_err(|e| ManageError::new(400, Code::EngineUnavailable, plain(&e)))?;
     let hw = match inner.hw_override.lock().unwrap_or_else(|p| p.into_inner()).clone() {
         Some(hw) => hw,
@@ -1058,6 +1066,38 @@ mod tests {
         assert_eq!(row.multimodal.as_ref().unwrap().label(), "text_vision");
     }
 
+    /// The projector a repository publishes once at its revision root belongs to the model in the quantisation
+    /// folder below it: `auto` names it, `plinth run` uses it, and the row is not "no projector" (issue #290).
+    #[test]
+    fn a_model_in_a_quantisation_folder_uses_the_revisions_shared_projector() {
+        let (d, lib) = lib_with(&[
+            ("o/vis/main/UD-Q4_K_XL/vis-00001-of-00002.gguf", 700),
+            ("o/vis/main/UD-Q4_K_XL/vis-00002-of-00002.gguf", 300),
+            ("o/vis/main/mmproj-BF16.gguf", 5),
+        ]);
+        let dir = d.path().join("models/o/vis/main");
+        std::fs::write(dir.join("UD-Q4_K_XL/vis-00001-of-00002.gguf"), header("qwen3vl")).unwrap();
+        std::fs::write(dir.join("UD-Q4_K_XL/vis-00002-of-00002.gguf"), header("qwen3vl")).unwrap();
+        std::fs::write(dir.join("mmproj-BF16.gguf"), header("clip")).unwrap();
+        let l = list_library_models(&lib);
+        assert_eq!(l.len(), 1);
+        let row = &l[0];
+        assert_eq!(row.mmproj.as_deref(), Some("o/vis/main/mmproj-BF16.gguf"), "the shared projector is named");
+        assert_eq!((row.vision, row.mmproj_source), (true, VisionSource::Folder));
+        let state = row.multimodal.as_ref().unwrap();
+        assert_eq!((state.projector_present, state.projector_fetchable, state.projector_missing()), (true, true, false), "{state:?}");
+        assert_eq!(state.label(), "text_vision");
+        // and a second revision's projector is not borrowed when this revision has none
+        let (d2, lib2) = lib_with(&[
+            ("o/vis/main/UD-Q4_K_XL/vis-00001-of-00002.gguf", 700),
+            ("o/vis/old/mmproj-F16.gguf", 5),
+        ]);
+        std::fs::write(d2.path().join("models/o/vis/main/UD-Q4_K_XL/vis-00001-of-00002.gguf"), header("qwen3vl")).unwrap();
+        let l = list_library_models(&lib2);
+        assert_eq!(l[0].mmproj, None, "the other revision's file is not this model's");
+        assert_eq!(l[0].mmproj_source, VisionSource::None);
+    }
+
     /// A chosen projector whose file is gone (removed after it was saved) is not `null` and not "the repository has none":
     /// the row keeps the id so the setting names the file, and the state asks to fetch it (issue #104 item 2).
     #[test]
@@ -1111,5 +1151,50 @@ mod tests {
         assert!(list_projectors(&lib).is_empty());
         assert_eq!(resolve_model(&lib, "local/gone/imported/gone.gguf").unwrap_err().status, 404);
         assert_eq!(resolve_model(&lib, "local/gone/imported/gone.gguf").unwrap_err().code, "model_not_found");
+    }
+
+    /// The tuning a record carries is the tuning the launch is planned with (issue #288, item 4): the fixed fields and the
+    /// verbatim `launch.tuning` object become one `LaunchOptions`, and what the record does not name stays Plinth's default.
+    #[test]
+    fn an_instance_record_becomes_the_launch_options_its_file_says() {
+        let def: crate::instances::Instance = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "alias": "coder",
+            "created_at": "2026-12-12T00:00:00Z",
+            "updated_at": "2026-12-12T00:00:00Z",
+            "engine": { "id": "polystrata", "version": "0.1.66", "backend": "cuda13", "build_dir": "engines/polystrata/0.1.66-cuda13" },
+            "model": { "library_id": "o/m/main/m.gguf", "name": "m", "size_bytes": 4, "shards": 1 },
+            "launch": {
+                "preset": "balanced",
+                "devices": "auto",
+                "threads": 8,
+                "cache_type": "nvfp4",
+                "extra_args": ["--seed", "7"],
+                "tuning": { "drafting": "mtp", "vram_reserve_mib": 512, "conversation_cache_mib": "auto" }
+            }
+        }))
+        .expect("a schema 1 record");
+        def.validate().expect("the record is valid");
+        let o = instance_options(&def).expect("the record becomes launch options");
+        assert_eq!(o.tuning.threads, Some(8));
+        assert_eq!(o.tuning.cache_type, Some(crate::types::CacheType::Nvfp4));
+        assert_eq!(o.tuning.drafting, Some(crate::types::Drafting::Mtp));
+        assert_eq!(o.tuning.vram_reserve_mib, Some(512));
+        assert_eq!(o.tuning.conversation_cache_mib, Some(crate::types::ConversationCache::Auto));
+        assert_eq!(o.extra_args, ["--seed".to_string(), "7".to_string()]);
+        // and a record that names none of them leaves every one of them to Plinth and to the engine
+        let plain: crate::instances::Instance = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "alias": "plain",
+            "created_at": "2026-12-12T00:00:00Z",
+            "updated_at": "2026-12-12T00:00:00Z",
+            "engine": { "id": "polystrata", "version": "0.1.66", "backend": "cuda13", "build_dir": "engines/polystrata/0.1.66-cuda13" },
+            "model": { "library_id": "o/m/main/m.gguf", "name": "m", "size_bytes": 4, "shards": 1 },
+            "launch": { "preset": "balanced", "devices": "auto" }
+        }))
+        .expect("a schema 1 record");
+        let o = instance_options(&plain).expect("the record becomes launch options");
+        assert_eq!((o.tuning.threads, o.tuning.cache_type, o.tuning.drafting), (None, None, None));
+        assert_eq!((o.tuning.vram_reserve_mib, o.tuning.conversation_cache_mib), (None, None));
     }
 }

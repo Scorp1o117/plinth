@@ -17,6 +17,7 @@ mod hfupd;
 mod hub;
 mod hubmap;
 mod instances;
+mod launch_check;
 mod native_hub;
 mod hw;
 mod migrate;
@@ -27,11 +28,13 @@ mod monitor;
 mod mtp;
 mod netdiag;
 mod notify;
+mod official;
 mod prepare;
 mod qeng;
 mod remote;
 mod settings;
 mod state;
+mod download_history;
 mod storage;
 mod updater;
 mod updchannel;
@@ -43,7 +46,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize}, Arc, Mutex},
 };
-use tauri::{Manager, RunEvent, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
 fn build_app() -> Arc<App> {
     // plinth-hub uses reqwest 0.13 with rustls; it needs a crypto provider chosen once per process.
@@ -88,10 +91,12 @@ fn build_app() -> Arc<App> {
         instance: Mutex::new(state::Instance::stopped()),
         switch_gate: tokio::sync::Mutex::new(()),
         launch_spec: Mutex::new(None),
+        pending_restore: Mutex::new(HashMap::new()),
         run_dir: Mutex::new(None),
         logs: Mutex::new(VecDeque::new()),
         plans: Mutex::new(HashMap::new()),
         tasks: Mutex::new(HashMap::new()),
+        history_errors: Mutex::default(),
         runs: Mutex::new(HashMap::new()),
         chat_cancel: Mutex::new(HashSet::new()),
         seq: AtomicU64::new(0),
@@ -199,6 +204,8 @@ pub fn run() {
             cmds::download_pause,
             cmds::download_cancel,
             cmds::task_active,
+            cmds::download_history_clear,
+            cmds::download_retry_plan,
             cmds::engine_list,
             cmds::engine_scan_list,
             cmds::engine_scan_add,
@@ -212,6 +219,13 @@ pub fn run() {
             engupd::engine_update_cancel,
             engupd::engine_rollback,
             engupd::engine_update_prepare,
+            // The explicit official-folder check of a Basalt release folder (issue #281 follow-up 2): what it would do
+            // (no engine package is downloaded, and nothing is imported), the confirmed run, its cancel, and the local
+            // package picker. The release and its checksum may be looked up online for the offer.
+            official::engine_official_offer,
+            official::engine_official_verify,
+            official::engine_official_cancel,
+            official::pick_official_package,
             cmds::prepare_plan,
             cmds::prepare_run,
             cmds::basalt_pack_run,
@@ -222,6 +236,7 @@ pub fn run() {
             mtp::mtp_cancel,
             mtp::mtp_not_now,
             cmds::instance_start,
+            engine::last_good::last_good_config,
             cmds::instance_switch,
             cmds::instance_stop,
             cmds::instance_status,
@@ -289,6 +304,7 @@ pub fn run() {
             remote::remote_management,
             remote::remote_lan_key,
             remote::remote_set_access_key,
+            remote::remote_set_management_key,
             remote::remote_regenerate,
             remote::firewall_check,
             remote::firewall_open,
@@ -348,6 +364,10 @@ pub fn run() {
                     _ => st.log(&h, "info", "gateway", format!("The unified API is open: http://{}/v1", st.gateway_addr.lock().unwrap())),
                 }
                 *st.slot.lock().await = slot;
+                // The page may have asked for the gateway status while the async start was still running (it then saw
+                // "not listening yet"). Publish the settled state — the real port or the coded failure — once, so no
+                // screen keeps a made-up address or an "online" pill from before the listener existed.
+                let _ = h.emit("gateway://state", st.gateway_status_json().await);
                 // With a library chosen, the engine host (and its metrics sampler) starts with the app, so the monitor has data
                 // before the first model is loaded.
                 if st.settings().active_library.is_some() {

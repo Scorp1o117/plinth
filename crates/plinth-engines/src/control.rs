@@ -139,6 +139,10 @@ pub fn tool_shas(control_dir: &Path, names: &[&str]) -> Result<Vec<(String, Stri
 /// Plinth refuses such a start itself whatever the control server would do
 /// ([`crate::strata::caps_shim::vision_section_fatal`] is the one place that answer lives), so it writes one only when both
 /// programs exist, at the plan, at the prepare and again at the launch.
+///
+/// `gpu` and `max_tokens` are the person's two choices from the Strata GGUF route's parameters page (issue #377), written as the
+/// control reads them: the reader's device and its per-picture image limit. Plinth's defaults are the ones it has always written
+/// ([`VisionSection::cpu`]): the CPU reader, [`DEFAULT_VISION_MAX_TOKENS`] image tokens per picture, every physical core as threads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisionSection {
     /// `strata-vision.exe`, beside the engine's own executable.
@@ -147,27 +151,48 @@ pub struct VisionSection {
     pub mmproj: PathBuf,
     /// The trunk the reader pairs the pictures with: the GGUF shard Strata's engine reads as its text model.
     pub model: PathBuf,
-    /// `false` is the CPU encoder (Strata's own default): no video memory, the reader's memory is ordinary RAM.
+    /// `false` is the CPU encoder (Plinth's default and Strata's own): no video memory, the reader's memory is ordinary RAM. `true`
+    /// is the reader's own `--gpu`: its weights and work buffers come from the card, which the model's figures do not count.
     pub gpu: bool,
-    /// The most image tokens one picture may become: 300 on the CPU, the default Strata's setup writes.
+    /// The most image tokens one picture may become (the reader's `--max-tokens`): per picture, not the conversation's context and
+    /// not a video memory figure. Plinth's default is [`DEFAULT_VISION_MAX_TOKENS`]; `0` is the engine's own "no limit".
     pub max_tokens: u32,
     /// The reader's threads (one per physical core unless set).
     pub threads: u32,
 }
 
+/// The image limit Plinth has always written into the GGUF route's `"vision"` section, and the CPU reader's own default
+/// (`serve/server.py::Vision.DEFAULT_MAX_TOKENS`). A person may set another number (or `0`, the engine's no-limit word); this is the
+/// default, not a ceiling.
+pub const DEFAULT_VISION_MAX_TOKENS: u32 = 300;
+
 impl VisionSection {
     /// The CPU reader Strata's setup writes for the GGUF route: `"gpu": false`, 300 image tokens per picture.
     pub fn cpu(exe: PathBuf, mmproj: PathBuf, model: PathBuf, threads: u32) -> Self {
-        Self { exe, mmproj, model, gpu: false, max_tokens: 300, threads }
+        Self { exe, mmproj, model, gpu: false, max_tokens: DEFAULT_VISION_MAX_TOKENS, threads }
     }
 
     /// The section for a prepared start, from the files the prepare kept: `None` when this start reads no images, or when either file
     /// is gone now (a file removed between the prepare and the launch is not written into a run config the server cannot open).
-    /// `model` is the trunk Strata's engine reads as its text model.
+    /// `model` is the trunk Strata's engine reads as its text model. With no device and limit it is [`VisionSection::cpu`], the
+    /// section every earlier Strata start wrote; PolyStrata is unchanged and keeps that one.
     pub fn of_prepared(prepared: &Prepared, model: PathBuf) -> Option<Self> {
+        Self::of_prepared_with(prepared, model, false, DEFAULT_VISION_MAX_TOKENS)
+    }
+
+    /// [`VisionSection::of_prepared`] with the Strata GGUF route's two choices (issue #377): the reader on the card, and the most
+    /// image tokens one picture may become. The files are the same requirement, and the thread count stays Plinth's own.
+    pub fn of_prepared_with(prepared: &Prepared, model: PathBuf, gpu: bool, max_tokens: u32) -> Option<Self> {
         let projector = prepared.artifacts.get(VISION_PROJECTOR)?.clone();
         let reader = prepared.artifacts.get(VISION_READER)?.clone();
-        (projector.is_file() && reader.is_file()).then(|| Self::cpu(reader, projector, model, crate::hardware::physical_cores()))
+        (projector.is_file() && reader.is_file()).then(|| Self {
+            exe: reader,
+            mmproj: projector,
+            model,
+            gpu,
+            max_tokens,
+            threads: crate::hardware::physical_cores(),
+        })
     }
 }
 
@@ -244,6 +269,10 @@ pub fn draft_vocab_file(control_dir: &Path) -> Option<PathBuf> {
 /// Everything that goes into `strata-run.json` besides host and port.
 pub struct ControlConfig {
     pub exe: PathBuf,
+    /// The control server's engine family word: `"cuda"` or `"hip"` (also `"sycl"` for a Strata Arc build). The control
+    /// uses it to choose the visibility variable (`CUDA_VISIBLE_DEVICES` or `HIP_VISIBLE_DEVICES`), the GPU reader and
+    /// the drafter's hardware; an AMD build must not be described as CUDA.
+    pub backend: &'static str,
     pub args: Vec<String>,
     pub tokenizer: PathBuf,
     /// The name clients see: Plinth's alias for this model.
@@ -310,7 +339,7 @@ pub fn run_config_json(c: &ControlConfig, port: u16) -> String {
         "tokenizer": p(&c.tokenizer),
         "model_name": c.model_name,
         "arch": c.arch,
-        "backend": "cuda",
+        "backend": c.backend,
         "host": "127.0.0.1",
         "port": port,
         "drafting": c.drafting.as_str(),
@@ -433,9 +462,17 @@ pub const VERIFIED_CONTEXT: u32 = 1536;
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
-/// Video memory the engines leave free by default. The verified runs passed 1536 MiB; llama.cpp gets by with 256 to 768 MiB of
-/// margin beside its own compute buffer, so a third of the old value is kept free here, and `vram_reserve_mib` changes it.
+/// Video memory the **context estimate** keeps aside when a person set no reserve. It is not passed to the engine: an unset
+/// `--vram-reserve`/`--vram-reserve-mib` leaves the engine's own policy (the native control's WDDM value, or the GGUF engine's
+/// Windows floor) in charge, so Plinth neither raises a budget nor lowers a margin from documentation. The value is kept for the
+/// arithmetic that sizes the context, never as a launch gate.
 pub const DEFAULT_VRAM_RESERVE_MIB: u32 = 512;
+
+/// The least free video memory `strata-poly` 0.1.66 keeps, whatever `--vram-reserve-mib` says: its loader raises a smaller
+/// value to this many MiB (`std::max(opt_.vram_reserve_mib, 256)` in `engine/src/poly/engine.cpp`). Plinth still passes the
+/// number the person set - `0` stays `0` on the command line and in the saved launch - and the context and the estimate are
+/// made with this floor, so they describe the reserve the engine really keeps.
+pub const POLY_MIN_VRAM_RESERVE_MIB: u32 = 256;
 
 /// How much of the model the Strata GGUF route keeps in RAM when nothing else says: what the verified run passed.
 pub const VERIFIED_RAM_KEEP_GIB: u32 = 8;
@@ -459,20 +496,41 @@ pub struct EngineTuning {
     /// Bytes per cached element of the **effective** format (the person's own `--kv` word included), the input of the context
     /// arithmetic and of the fit estimate.
     pub kv_bytes: f64,
-    /// `--threads` (PolyStrata): all physical cores unless set.
+    /// `--threads` (PolyStrata): all physical cores unless set, or the person's own extra argument when it names one.
     pub threads: u32,
-    /// `--vram-reserve` / `--vram-reserve-mib`.
-    pub vram_reserve_mib: u32,
-    /// `--conversation-cache-mib`: `None` writes no flag at all (PolyStrata's own default, which sizes the cache from the RAM
-    /// left once the model is loaded, or the person's own flag in their extra arguments, which is the one that runs). Strata
-    /// keeps the verified `Some(ConversationCache::Mib(0))`: neither omitting the flag nor `auto` is proven for its control
-    /// server, so Plinth keeps its conversation cache off exactly as before.
+    /// `--vram-reserve` / `--vram-reserve-mib`, **only when Plinth should write it**. `None` writes no flag, so the engine's own
+    /// policy stands: the native control adds its WDDM value on a Windows display card, and the GGUF engine's own Windows floor
+    /// decides. Plinth does not raise or lower that margin from documentation. The context arithmetic still uses
+    /// [`DEFAULT_VRAM_RESERVE_MIB`] for a missing value, so an estimate never becomes a launch gate.
+    pub vram_reserve_mib: Option<u32>,
+    /// True when the reserve above came from the person's own `--vram-reserve-mib` in their extra arguments: the engine line
+    /// then writes no second copy, and the context and fit arithmetic use the same value the engine will.
+    pub vram_reserve_from_extra: bool,
+    /// The least reserve the engine keeps even when the launch asks for less (PolyStrata 0.1.66 raises it to 256 MiB, see
+    /// [`POLY_MIN_VRAM_RESERVE_MIB`]). `vram_reserve_mib` stays what is written; the context arithmetic uses
+    /// `vram_reserve_mib.unwrap_or(DEFAULT_VRAM_RESERVE_MIB).max(reserve_floor_mib)`.
+    pub reserve_floor_mib: u32,
+    /// `--conversation-cache-mib`: `None` writes no flag at all, so the engine keeps its own default (sized from the free RAM, up
+    /// to 8192 MiB; the PolyStrata builds read for issue #288 size it only when the flag says `auto`), or the person's own flag in
+    /// their extra arguments, which is the one that runs. A saved number (including `0`) is kept and passed as it is.
     pub conversation_cache: Option<ConversationCache>,
-    /// `--ram-keep-gib` (Strata GGUF route): the loose share of the free RAM that still leaves the OS its room.
-    pub ram_keep_gib: u32,
-    /// `--pool-workers` and `--prefill` (Strata GGUF route), the verified values unless set.
+    /// `--ram-keep-gib` (Strata GGUF route), **only when a person set it**. `None` writes no flag, so the control server's
+    /// Windows rule (a fifth of the RAM, 5-8 GiB) or the engine's own default applies instead of a figure Plinth computed from
+    /// the free RAM.
+    pub ram_keep_gib: Option<u32>,
+    /// `--pool-workers` and `--prefill` (Strata GGUF route). `pool_workers` is Plinth's own verified value; `prefill` is
+    /// written only when a person set it, so an unset chunk is the engine's own `auto`.
     pub pool_workers: u32,
-    pub prefill: u32,
+    pub prefill: Option<u32>,
+    /// The Strata GGUF route's `--mmap-experts`: on unless the person turned it off. Off is the flag absent, and the engine then
+    /// loads every expert into RAM (Strata's `serve/server_parts/engines.py::experts_loading_words` says what each case does).
+    pub mmap_experts: bool,
+    /// The Strata GGUF route's picture reader on the card (the run config's `"vision".gpu`): `false` is the CPU reader Plinth has
+    /// always written. Never a card number: the section has none, and the reader falls back to the CPU by itself.
+    pub vision_gpu: bool,
+    /// The reader's image limit per picture (the run config's `"vision".max_tokens`): [`DEFAULT_VISION_MAX_TOKENS`] unless set; `0`
+    /// is the engine's own no-limit word, passed as itself.
+    pub vision_max_tokens: u32,
 }
 
 impl EngineTuning {
@@ -488,29 +546,43 @@ impl EngineTuning {
         let t = &opts.tuning;
         // The person's own arguments come last on the command line and are the effective ones: a `--kv` of theirs is not written a
         // second time, and its word is what the context arithmetic and the estimate are made with. The same goes for the
-        // conversation cache below. Nothing else is overridden this way.
-        let kv = if extra_flag_word(&opts.extra_args, "--kv").is_some() { None } else { Some(t.cache_type.map_or(fallback_kv, |c| c.strata_word())) };
-        let conversation_cache = if extra_flag_word(&opts.extra_args, "--conversation-cache-mib").is_some() {
-            None
+        // conversation cache below.
+        let kv = if extra_flag_word(&opts.extra_args, "--kv").is_some() { None } else { Some(t.cache_type.map_or(fallback_kv, |c| c.engine_word(engine))) };
+        let conversation_cache = if extra_flag_word(&opts.extra_args, "--conversation-cache-mib").is_some() { None } else { t.conversation_cache_mib };
+        // A value nobody set is left out of the engine line for both Strata routes: the engine's own policy (conversation cache:
+        // auto; prefill: auto; VRAM reserve: 640 MiB / the control's WDDM value; RAM kept: the control's Windows rule) is the
+        // safer authority, and Plinth does not raise a budget or lower a margin from a document. PolyStrata keeps its own
+        // older defaults here: its audit line owns those values, and this branch does not change that engine.
+        // PolyStrata is the one engine whose person may name the threads/reserve in their extra arguments
+        // (`POLYSTRATA_OWNED` leaves them out): the arguments are the effective ones, so the estimate and context are made
+        // with the same values, and `engine_args` writes no second copy. Strata refuses them as owned, so its behaviour is
+        // unchanged.
+        let own_threads = (engine == EngineId::Polystrata).then(|| extra_flag_word(&opts.extra_args, "--threads")).flatten().and_then(|w| w.trim().parse::<u32>().ok());
+        let own_reserve = (engine == EngineId::Polystrata).then(|| extra_flag_word(&opts.extra_args, "--vram-reserve-mib")).flatten();
+        let vram_reserve_from_extra = own_reserve.is_some();
+        let vram_reserve_mib = if engine == EngineId::Polystrata {
+            Some(own_reserve.and_then(|w| w.trim().parse::<u32>().ok()).unwrap_or_else(|| t.vram_reserve_mib.unwrap_or(DEFAULT_VRAM_RESERVE_MIB)))
         } else {
-            match engine {
-                // PolyStrata sizes the conversation cache itself when the flag is absent (that is its own default, and the fix for
-                // a start that had it turned off): only a value the person set is passed.
-                EngineId::Polystrata => t.conversation_cache_mib,
-                // Strata keeps the verified `0`: its control server has no `auto` proven for it, and nothing documents what an absent
-                // flag does there, so omission is not used in its place.
-                _ => Some(t.conversation_cache_mib.unwrap_or(ConversationCache::Mib(0))),
-            }
+            t.vram_reserve_mib
         };
+        let ram_keep_gib = if engine == EngineId::Polystrata { Some(t.ram_keep_gib.map_or_else(|| ram_keep_gib(hw), |n| n)) } else { t.ram_keep_gib };
+        let prefill = if engine == EngineId::Polystrata { Some(t.prefill.unwrap_or(256)) } else { t.prefill };
         EngineTuning {
             kv,
             kv_bytes: kv_word_bytes(effective_kv_word(engine, opts)),
-            threads: t.threads.filter(|n| *n > 0).unwrap_or_else(crate::hardware::physical_cores),
-            vram_reserve_mib: t.vram_reserve_mib.unwrap_or(DEFAULT_VRAM_RESERVE_MIB),
+            threads: own_threads.filter(|n| *n > 0).or_else(|| t.threads.filter(|n| *n > 0)).unwrap_or_else(crate::hardware::physical_cores),
+            vram_reserve_mib,
+            vram_reserve_from_extra,
+            reserve_floor_mib: if engine == EngineId::Polystrata { POLY_MIN_VRAM_RESERVE_MIB } else { 0 },
             conversation_cache,
-            ram_keep_gib: t.ram_keep_gib.map_or_else(|| ram_keep_gib(hw), |n| n),
+            ram_keep_gib,
             pool_workers: t.pool_workers.unwrap_or(0),
-            prefill: t.prefill.unwrap_or(256),
+            prefill,
+            // both are Plinth's defaults unless the person chose: the mapped experts and the CPU reader, as every start before
+            // these options existed had them. A `false` the person set and nothing set are the same start, on purpose.
+            mmap_experts: t.mmap_experts.unwrap_or(true),
+            vision_gpu: t.vision_gpu.unwrap_or(false),
+            vision_max_tokens: t.vision_max_tokens.unwrap_or(DEFAULT_VISION_MAX_TOKENS),
         }
     }
 
@@ -520,16 +592,31 @@ impl EngineTuning {
     }
 }
 
-/// The Strata or PolyStrata engine's own `--kv` word when nothing is set (Strata passes `int8`, PolyStrata `fp16`).
-fn default_kv(engine: EngineId) -> &'static str {
+/// The Strata or PolyStrata engine's own `--kv` word when nothing is set (Strata passes `int8`, PolyStrata `fp16`). The
+/// shared judge ([`crate::kvsupport`]) reads it for every engine that takes a `--kv`.
+pub(crate) fn default_kv(engine: EngineId) -> &'static str {
     if engine == EngineId::Polystrata { "fp16" } else { "int8" }
+}
+
+/// The control server's own word for a build's backend: it sets `CUDA_VISIBLE_DEVICES`/`HIP_VISIBLE_DEVICES`/`ZE_AFFINITY_MASK`
+/// and applies its backend-only rules from this key (`serve/server.py`, `qwen4_kind.py`). A CPU or Vulkan build is not offered
+/// for Strata or PolyStrata (their pins are CUDA/HIP/SYCL); the control's own CUDA default is kept for one so the word is never
+/// guessed from a card that is not there.
+pub fn control_backend(backend: Backend) -> &'static str {
+    if backend.is_hip() {
+        "hip"
+    } else if backend == Backend::Sycl {
+        "sycl"
+    } else {
+        "cuda"
+    }
 }
 
 /// The `--kv` word a Strata-family launch really uses: the person's own extra argument (last on the command line, so it is the one
 /// that runs), else the cache type, else the engine's own default. The context arithmetic is sized with it, and fit reads the same
 /// word so a `--kv nvfp4` in the person's arguments is not estimated as f16.
 pub fn effective_kv_word<'a>(engine: EngineId, opts: &'a LaunchOptions) -> &'a str {
-    extra_flag_word(&opts.extra_args, "--kv").unwrap_or_else(|| opts.tuning.cache_type.map_or(default_kv(engine), |c| c.strata_word()))
+    extra_flag_word(&opts.extra_args, "--kv").unwrap_or_else(|| opts.tuning.cache_type.map_or(default_kv(engine), |c| c.engine_word(engine)))
 }
 
 /// The value `flag` has in a person's own extra arguments, read the way the engine's own parser reads it: `--flag value`, or
@@ -577,6 +664,15 @@ pub fn kv_word_bytes(word: &str) -> f64 {
         "q4_0" => CacheType::Q4_0.bytes_per_element(),
         // `kv_nvfp4_bytes_per_head`: head_dim/2 E2M1 bytes plus head_dim/16 UE4M3 scales, 0.5625 bytes per element per plane
         "nvfp4" | "fp4" => CacheType::Nvfp4.bytes_per_element(),
+        // The other seven words llama.cpp b12971 takes. They reach this helper only through a person's own flag; a word the
+        // estimator does not know keeps the f16 figure, which never makes a start look smaller than it is.
+        "f32" => CacheType::F32.bytes_per_element(),
+        "bf16" => CacheType::BF16.bytes_per_element(),
+        "f8_e4m3" => CacheType::F8E4M3.bytes_per_element(),
+        "q4_1" => CacheType::Q4_1.bytes_per_element(),
+        "iq4_nl" => CacheType::Iq4Nl.bytes_per_element(),
+        "q5_0" => CacheType::Q5_0.bytes_per_element(),
+        "q5_1" => CacheType::Q5_1.bytes_per_element(),
         _ => CacheType::F16.bytes_per_element(),
     }
 }
@@ -619,7 +715,11 @@ pub fn engine_context_on(preset: PresetId, opts: &LaunchOptions, model: &ModelFi
     };
     let Some(free) = free else { return floor };
     let weights_mib = model.total_bytes.div_ceil(MIB);
-    let spare = free.saturating_sub(weights_mib).saturating_sub(u64::from(tuning.vram_reserve_mib));
+    // the reserve the engine really keeps: a smaller `--vram-reserve-mib` is raised by the engine itself (PolyStrata 0.1.66),
+    // so the context is not sized with a number the engine will not use (the launch still writes the person's own value); a
+    // reserve nobody set is the estimate's own default, never a flag
+    let reserve_mib = tuning.vram_reserve_mib.unwrap_or(DEFAULT_VRAM_RESERVE_MIB).max(tuning.reserve_floor_mib);
+    let spare = free.saturating_sub(weights_mib).saturating_sub(u64::from(reserve_mib));
     let mut ctx = (u64::from(floor) + (spare as f64 * MIB as f64 / per_token) as u64).min(u64::from(train));
     if let Some(free_ram) = hw.ram_free_bytes {
         // a quarter of the free RAM at most for the conversation memory: the weights are mapped and need not be free
@@ -674,6 +774,7 @@ mod tests {
             gpu: Vec::new(),
             layer_split: None,
             arch: "qwen4exp",
+            backend: "cuda",
             lib_dirs: vec![PathBuf::from(r"D:\e")],
             log_name: "strata-poly.log",
             mtp_flag: false,
@@ -801,6 +902,7 @@ mod tests {
             gpu: Vec::new(),
             layer_split: None,
             arch: "qwen4exp_q4_lite",
+            backend: "cuda",
             lib_dirs: vec![PathBuf::from(r"D:\e")],
             log_name: "strata.log",
             mtp_flag: true,
@@ -811,6 +913,7 @@ mod tests {
         assert_eq!(v["port"], 4242);
         assert_eq!(v["host"], "127.0.0.1");
         assert_eq!(v["arch"], "qwen4exp_q4_lite");
+        assert_eq!(v["backend"], "cuda", "the control server reads this word for its device binding");
         assert_eq!(v["drafting"], "off");
         assert_eq!(v["mtp"], false);
         assert_eq!(v["open_browser"], false);
@@ -833,6 +936,18 @@ mod tests {
     }
 
     #[test]
+    fn the_run_config_carries_the_backend_word_the_control_server_uses() {
+        // The control server chooses its device visibility variable and its backend-only rules from this word; a HIP or SYCL
+        // build must not be written as CUDA (the adapter passes the build's own backend).
+        let mut c = poly_config(Drafting::Off);
+        for word in ["cuda", "hip", "sycl"] {
+            c.backend = word;
+            let v: serde_json::Value = serde_json::from_str(&run_config_json(&c, 4242)).unwrap();
+            assert_eq!(v["backend"], word, "{v}");
+        }
+    }
+
+    #[test]
     fn a_multi_card_run_config_names_the_cards_and_the_split_the_owner_s_own_config_names() {
         // `G:\Strata\START-Strata-UD-Abliterated-IQ4_XS.bat` runs a run config with `"gpu": [0, 1]` and `"layer_split": "auto"` and no
         // `--gpu`/`--layer-split` in its `args`: the control server sets CUDA_DEVICE_ORDER/CUDA_VISIBLE_DEVICES from `gpu` and adds
@@ -848,6 +963,7 @@ mod tests {
             gpu: vec![0, 1],
             layer_split: Some("auto"),
             arch: "qwen4exp_q4_lite",
+            backend: "cuda",
             lib_dirs: vec![PathBuf::from(r"D:\e")],
             log_name: "strata.log",
             mtp_flag: true,
@@ -865,6 +981,22 @@ mod tests {
     }
 
     #[test]
+    fn a_hip_build_says_hip_in_the_run_config_so_the_control_reads_the_amd_runtime() {
+        // The control server chooses HIP_VISIBLE_DEVICES, the AMD GPU reader and the HIP picture reader from the run
+        // config's backend word. A HIP PolyStrata build written as "cuda" would be given the CUDA device variable and
+        // CUDA telemetry, so the word follows the build, never a fixed string.
+        use crate::types::Backend;
+        assert_eq!(control_backend(Backend::HipRdna2), "hip");
+        assert_eq!(control_backend(Backend::HipRdna4), "hip");
+        assert_eq!(control_backend(Backend::Cuda13), "cuda");
+        assert_eq!(control_backend(Backend::Cuda12), "cuda");
+        assert_eq!(control_backend(Backend::Sycl), "sycl");
+        let c = ControlConfig { backend: "hip", ..poly_config(Drafting::Off) };
+        let v: serde_json::Value = serde_json::from_str(&run_config_json(&c, 4242)).unwrap();
+        assert_eq!(v["backend"], "hip", "{v}");
+    }
+
+    #[test]
     fn a_vision_section_is_the_one_the_control_server_reads_and_the_family_name_carries_the_alias() {
         let c = ControlConfig {
             exe: PathBuf::from(r"D:\e\strata.exe"),
@@ -877,6 +1009,7 @@ mod tests {
             gpu: Vec::new(),
             layer_split: None,
             arch: "qwen4exp_q4_lite",
+            backend: "cuda",
             lib_dirs: vec![PathBuf::from(r"D:\e")],
             log_name: "strata.log",
             mtp_flag: true,
@@ -923,6 +1056,7 @@ mod tests {
             gpu: Vec::new(),
             layer_split: None,
             arch: "qwen4exp",
+            backend: "cuda",
             lib_dirs: vec![],
             log_name: "strata-poly.log",
             mtp_flag: false,
@@ -979,7 +1113,7 @@ mod tests {
     }
 
     fn tuning() -> EngineTuning {
-        EngineTuning { kv: Some("int8"), kv_bytes: kv_word_bytes("int8"), threads: 8, vram_reserve_mib: DEFAULT_VRAM_RESERVE_MIB, conversation_cache: Some(ConversationCache::Mib(0)), ram_keep_gib: 8, pool_workers: 0, prefill: 256 }
+        EngineTuning { kv: Some("int8"), kv_bytes: kv_word_bytes("int8"), threads: 8, vram_reserve_mib: Some(DEFAULT_VRAM_RESERVE_MIB), vram_reserve_from_extra: false, reserve_floor_mib: 0, conversation_cache: Some(ConversationCache::Mib(0)), ram_keep_gib: Some(8), pool_workers: 0, prefill: Some(256), mmap_experts: true, vision_gpu: false, vision_max_tokens: 300 }
     }
 
     /// The context is `--max-ctx` for the whole engine, so it is sized from the video memory the launch will really have: one card
@@ -1001,6 +1135,26 @@ mod tests {
         let unknown = GpuPlan::engine_chooses(crate::hardware::Devices::Auto, Supported::ChoosesItself, "no device flag", pair.select_gpus(&crate::hardware::Devices::Auto, Some(GpuVendor::Nvidia)), vec![]);
         assert_eq!(unknown.memory(&pair), GpuMemory::Unknown { why: "no device flag".into() });
         assert_eq!(engine_context_on(PresetId::Balanced, &o, &model, &pair, &tuning(), Some(GpuVendor::Nvidia), Some(&unknown)), VERIFIED_CONTEXT);
+    }
+
+    #[test]
+    fn a_reserve_below_the_floor_the_engine_keeps_is_not_spent_on_the_context() {
+        // 0.1.66 raises `--vram-reserve-mib 0` to 256 MiB in its loader, so the context is sized with 256: the same as when 256
+        // is asked for, and less than a size that would spend the 256 MiB the engine will not give. Strata has no such floor.
+        let o = LaunchOptions::default();
+        let model = small_model(Some(262_144));
+        let hw = card(Some(14_000), 200);
+        let mut zero = tuning();
+        zero.vram_reserve_mib = Some(0);
+        zero.reserve_floor_mib = POLY_MIN_VRAM_RESERVE_MIB;
+        let mut floor = zero.clone();
+        floor.vram_reserve_mib = Some(POLY_MIN_VRAM_RESERVE_MIB);
+        let mut no_floor = zero.clone();
+        no_floor.reserve_floor_mib = 0;
+        let at_zero = engine_context(PresetId::Balanced, &o, &model, &hw, &zero, Some(GpuVendor::Nvidia));
+        assert_eq!(at_zero, engine_context(PresetId::Balanced, &o, &model, &hw, &floor, Some(GpuVendor::Nvidia)), "the engine's 256 is what the context is sized with");
+        assert!(at_zero < engine_context(PresetId::Balanced, &o, &model, &hw, &no_floor, Some(GpuVendor::Nvidia)), "a reserve of 0 that the engine does not keep would spend 256 MiB it does not have");
+        assert_eq!(zero.vram_reserve_mib, Some(0), "the value itself is kept for the launch");
     }
 
     #[test]
@@ -1034,40 +1188,60 @@ mod tests {
 
     #[test]
     fn the_settings_names_and_defaults_are_the_ones_the_audit_names() {
-        // the reserve, the RAM kept and the threads a person can set; empty is Plinth's default
+        // The reserve, the RAM kept, the cache and the prefill are left to the engine when nobody set them: writing a fixed
+        // number would override the engine's own automatic policy (and lower the video-memory margin the engine keeps).
         let hw = card(Some(14_000), 14);
         let t = EngineTuning::for_engine(EngineId::Strata, &LaunchOptions::default(), &hw);
-        assert_eq!((t.vram_reserve_mib, t.conversation_cache, t.pool_workers, t.prefill), (512, Some(ConversationCache::Mib(0)), 0, 256));
+        assert_eq!((t.vram_reserve_mib, t.conversation_cache, t.pool_workers, t.prefill), (None, None, 0, None));
+        assert_eq!(t.ram_keep_gib, None);
         assert_eq!(t.threads, crate::hardware::physical_cores());
-        // 32 GB installed, 14 GB free: the OS keeps 4.8 GiB, so 9 GiB of the model may stay
-        assert_eq!(t.ram_keep_gib, 9);
         // the engine's own default cache type, and the person's wins
         assert_eq!(t.kv, Some("int8"));
+        // the Strata GGUF route's two reader options: mapped experts, and the CPU picture reader with the 300 image tokens every
+        // start has written, unless the person chose otherwise
+        assert!(t.mmap_experts);
+        assert_eq!((t.vision_gpu, t.vision_max_tokens), (false, 300));
         assert_eq!(EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &hw).kv, Some("fp16"));
-        // Strata keeps the verified `0`; PolyStrata writes no flag at all, so its engine sizes the cache itself
-        assert_eq!(EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &hw).conversation_cache, None);
+        // PolyStrata's own line keeps its older values: unset writes no conversation-cache flag, while its reserve/RAM/prefill
+        // remain the values its audit line owns. This Strata branch does not change that engine.
+        let poly = EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &hw);
+        assert_eq!((poly.vram_reserve_mib, poly.conversation_cache, poly.ram_keep_gib, poly.prefill), (Some(512), None, Some(9), Some(256)));
         let set = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q4_0), vram_reserve_mib: Some(0), conversation_cache_mib: Some(ConversationCache::Mib(2048)), ram_keep_gib: Some(2), pool_workers: Some(1), prefill: Some(512), threads: Some(4), ..Default::default() }, ..Default::default() };
         let t = EngineTuning::for_engine(EngineId::Strata, &set, &hw);
-        assert_eq!((t.kv, t.vram_reserve_mib, t.conversation_cache, t.ram_keep_gib, t.pool_workers, t.prefill, t.threads), (Some("q4_0"), 0, Some(ConversationCache::Mib(2048)), 2, 1, 512, 4));
+        assert_eq!(
+            (t.kv, t.vram_reserve_mib, t.conversation_cache, t.ram_keep_gib, t.pool_workers, t.prefill, t.threads),
+            (Some("q4_0"), Some(0), Some(ConversationCache::Mib(2048)), Some(2), 1, Some(512), 4)
+        );
+        // the reader options are the person's when they set them: off is off, the GPU is the GPU, and 0 is the engine's no-limit word
+        let reader = LaunchOptions { tuning: Tuning { mmap_experts: Some(false), vision_gpu: Some(true), vision_max_tokens: Some(0), ..Default::default() }, ..Default::default() };
+        let rt = EngineTuning::for_engine(EngineId::Strata, &reader, &hw);
+        assert_eq!((rt.mmap_experts, rt.vision_gpu, rt.vision_max_tokens), (false, true, 0));
         assert_eq!(t.kv_bytes, CacheType::Q4_0.bytes_per_element());
         // `auto` is a value of its own, passed on as the engine's own word (never written as 0)
         let auto = LaunchOptions { tuning: Tuning { conversation_cache_mib: Some(ConversationCache::Auto), ..Default::default() }, ..Default::default() };
         assert_eq!(EngineTuning::for_engine(EngineId::Polystrata, &auto, &hw).conversation_cache, Some(ConversationCache::Auto));
         assert_eq!(ConversationCache::Auto.word(), "auto");
         assert_eq!(EngineTuning::for_engine(EngineId::Strata, &auto, &hw).conversation_cache, Some(ConversationCache::Auto));
-        // the cache type words: llama.cpp's and the Strata engines' spelling of the same formats
+        // the cache type words: the Strata family's `int8`, and PolyStrata's own `q8_0` (its int8 is Gemma 4's)
         assert_eq!(("q8_0".parse::<CacheType>().unwrap().as_str(), "q8_0".parse::<CacheType>().unwrap().strata_word()), ("q8_0", "int8"));
+        assert_eq!(CacheType::Q8_0.poly_word(), "q8_0");
+        assert_eq!(CacheType::Q8_0.engine_word(EngineId::Polystrata), "q8_0");
+        assert_eq!(CacheType::Q8_0.engine_word(EngineId::Strata), "int8");
         assert_eq!(("fp16".parse::<CacheType>().unwrap().as_str(), "F16".parse::<CacheType>().unwrap().strata_word()), ("f16", "fp16"));
         assert_eq!("fp4".parse::<CacheType>().unwrap(), CacheType::Nvfp4);
         assert_eq!((CacheType::Nvfp4.as_str(), CacheType::Nvfp4.strata_word()), ("nvfp4", "nvfp4"));
         assert_eq!(CacheType::Nvfp4.bytes_per_element(), 0.5625);
         assert_eq!(kv_word_bytes("nvfp4"), 0.5625);
-        assert!("q5_1".parse::<CacheType>().is_err());
+        // b12971's other cache words are readable, and their real sizes are used when a launch names one
+        assert_eq!("q5_1".parse::<CacheType>().unwrap(), CacheType::Q5_1);
+        assert_eq!(kv_word_bytes("q5_1"), 24.0 / 32.0);
+        assert_eq!(kv_word_bytes("q5_0"), 22.0 / 32.0);
+        assert_eq!(kv_word_bytes("f8_e4m3"), 1.0);
         // and which fields an engine takes, so the screen can hide the rest with a reason
         assert!(Tuning::supported(EngineId::Polystrata, false).contains(&"threads"));
         assert!(!Tuning::supported(EngineId::Strata, false).contains(&"threads"));
-        // every engine can be told which cards to use; Basalt picks everything else itself
-        assert_eq!(Tuning::supported(EngineId::Basalt, false), &["devices"]);
+        // every engine can be told which cards to use; Basalt takes the conversation cache precision (issue #279), the request-slot count of its one instance (issue #362), and picks everything else itself
+        assert_eq!(Tuning::supported(EngineId::Basalt, false), &["cache_type", "devices", "parallel"]);
         assert!(Tuning::supported(EngineId::Strata, false).contains(&"devices"));
         let t = Tuning { batch: Some(128), ..Default::default() };
         assert!(t.ignored_warning(EngineId::Strata, false).unwrap().contains("batch"));
@@ -1117,5 +1291,34 @@ mod tests {
         // a `--kv` with no value at all is left to the engine to refuse
         let o = extra(&["--kv"]);
         assert_eq!(effective_kv_word(EngineId::Polystrata, &o), "fp16");
+    }
+
+    /// The conversation cache of a PolyStrata start, in the four shapes a person can ask for (issue #288, item 2). Nothing
+    /// here changed: an unset field writes no flag, so the engine keeps its own default — which is the cache **off** on the
+    /// builds whose source was read — and `auto`, `0` and a number are passed as the engine's own words.
+    #[test]
+    fn an_unset_conversation_cache_leaves_the_engine_default_and_every_word_is_passed_as_it_is() {
+        let hw = card(Some(14_000), 14);
+        let t = |cache: Option<ConversationCache>, extra: &[&str]| {
+            let o = LaunchOptions { tuning: Tuning { conversation_cache_mib: cache, ..Default::default() }, extra_args: extra.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+            EngineTuning::for_engine(EngineId::Polystrata, &o, &hw).conversation_cache
+        };
+        assert_eq!(t(None, &[]), None, "unset writes no flag: the engine's own default runs");
+        assert_eq!(t(Some(ConversationCache::Auto), &[]), Some(ConversationCache::Auto));
+        assert_eq!(t(Some(ConversationCache::Mib(0)), &[]), Some(ConversationCache::Mib(0)));
+        assert_eq!(t(Some(ConversationCache::Mib(4096)), &[]), Some(ConversationCache::Mib(4096)));
+        // their own flag is the one that runs, whatever the field says, and Plinth writes no second copy
+        for cache in [None, Some(ConversationCache::Auto), Some(ConversationCache::Mib(0)), Some(ConversationCache::Mib(4096))] {
+            assert_eq!(t(cache, &["--conversation-cache-mib", "2048"]), None);
+            assert_eq!(t(cache, &["--conversation-cache-mib=auto"]), None);
+        }
+        // and the words the engine gets are its own
+        assert_eq!(ConversationCache::Auto.word(), "auto");
+        assert_eq!(ConversationCache::Mib(0).word(), "0");
+        assert_eq!("auto".parse::<ConversationCache>(), Ok(ConversationCache::Auto));
+        assert_eq!("0".parse::<ConversationCache>(), Ok(ConversationCache::Mib(0)));
+        assert_eq!("4096".parse::<ConversationCache>(), Ok(ConversationCache::Mib(4096)));
+        assert!("".parse::<ConversationCache>().is_err(), "an empty word is not a value: the field stays unset");
+        assert!("12x".parse::<ConversationCache>().is_err());
     }
 }

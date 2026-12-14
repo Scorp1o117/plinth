@@ -174,6 +174,25 @@ pub struct CreateArgs {
     /// One extra engine argument (repeatable).
     #[arg(long = "extra-arg")]
     extra_arg: Vec<String>,
+    /// CPU threads (llama.cpp `-t`, PolyStrata `--threads`). Omitted is every physical core.
+    #[arg(long)]
+    threads: Option<u32>,
+    /// Conversation-memory type: f16, q8_0, q4_0, or nvfp4 (PolyStrata only: its `--kv nvfp4`); llama.cpp b12971 also takes f32,
+    /// bf16, f8_e4m3, q4_1, iq4_nl, q5_0 and q5_1. Omitted is Plinth's own
+    /// choice for the engine.
+    #[arg(long, value_name = "TYPE")]
+    cache_type: Option<String>,
+    /// Speculative decoding on PolyStrata: auto, mtp or off. Omitted is auto: the engine's own behaviour.
+    #[arg(long, value_name = "off|auto|mtp")]
+    drafting: Option<String>,
+    /// MiB of video memory Strata and PolyStrata leave free (`--vram-reserve-mib`). Omitted is Plinth's own default.
+    #[arg(long, value_name = "MiB")]
+    vram_reserve_mib: Option<u32>,
+    /// Conversation cache of the Strata engines (`--conversation-cache-mib`): a number of MiB, `0` to keep it off, or `auto`
+    /// for the engine to size it from the RAM free once the model is loaded. Omitted writes no flag, so the engine keeps its
+    /// own default — the cache off on the PolyStrata builds checked so far (issue #288).
+    #[arg(long, value_name = "auto|0|MiB")]
+    conversation_cache_mib: Option<String>,
     /// Whether a request that names this instance may start it: deny (default) or allow.
     #[arg(long)]
     autoload: Option<String>,
@@ -313,6 +332,14 @@ impl Found {
     }
 }
 
+/// What a gateway says about itself (see [`self_report`]).
+struct SelfReport {
+    /// The library its program settings name, when it has one.
+    library: Option<String>,
+    /// Whether it serves an instance registry (`/plinth/v1/instances`).
+    instances: bool,
+}
+
 /// Is a gateway running for *this library*? Section 8: the lock first, the port second, and the answer says
 /// which one told it. A lock held by a process whose port does not answer is a refusal, not an invitation to
 /// write behind its back; a port that answers while the lock is free belongs to a gateway that serves another
@@ -369,12 +396,51 @@ async fn gateway_of(c: &reqwest::Client, lib: &Library) -> Res<Found> {
             return Err(refusal(Coded::new(Code::GatewayUnreachable).with("detail", message.clone()), message, exit::ERROR));
         }
     } else if !matches!(answer, Answer::Nothing) {
-        out::note(format!(
-            "no process holds {}, so no gateway serves this library; the gateway that answers on {base} is not this library's own. The lock, not the port, decides (docs/instances-v1.md section 8).",
-            lock_path.display()
-        ));
+        // The port answers and this library's lock is free. Which sentence is true is decided by what that gateway says
+        // about **itself**, read from the same port and never guessed: one that names this very library and serves no
+        // instance registry is this library's own single-model gateway (the desktop's default, and `plinth serve` without
+        // `--instances`), which holds no lock by design. Anything else — another library, or an answer that could not be
+        // read — stays a stranger. Nothing about the rule changes: the lock, not the port, decides.
+        match self_report(c, &base).await {
+            Some(r) if !r.instances && r.library.as_deref().is_some_and(|l| same_library(l, lib)) => out::note(format!(
+                "no process holds {}, and the gateway that answers on {base} reports this very library in single-model mode: it serves no instance registry, so it holds no lock by design. `plinth instance start`, `stop`, `restart` and `logs` cannot drive it: use the desktop's Instances page, or run `plinth serve --instances` for the command line. Nothing about the rule changed: the lock, not the port, decides (docs/instances-v1.md section 8).",
+                lock_path.display()
+            )),
+            _ => out::note(format!(
+                "no process holds {}, so no gateway serves this library; the gateway that answers on {base} is not this library's own. The lock, not the port, decides (docs/instances-v1.md section 8).",
+                lock_path.display()
+            )),
+        }
     }
     Ok(Found { base, holder, told_by, answer })
+}
+
+/// What the gateway that answers on `base` says about itself, when it is Plinth and says anything: the library its program
+/// settings name, and whether it serves an instance registry. `None` when nothing could be read — a port is never claimed
+/// on a guess, and a program that does not prove it is Plinth is not listened to.
+async fn self_report(c: &reqwest::Client, base: &str) -> Option<SelfReport> {
+    let r = read(c, base, "/plinth/v1/status").await.ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let body: Value = r.json().await.ok()?;
+    // Plinth's own marker in its status answer; anything else is not a gateway this command line can describe
+    if body.get("gateway").and_then(Value::as_str) != Some("ok") {
+        return None;
+    }
+    Some(SelfReport {
+        library: body.pointer("/program/library").and_then(Value::as_str).map(str::to_string),
+        instances: body.get("instances").is_some_and(|v| !v.is_null()),
+    })
+}
+
+/// Whether a path a gateway reports is this library's root. Both sides are resolved to their real paths, and a path that
+/// cannot be resolved proves nothing.
+fn same_library(reported: &str, lib: &Library) -> bool {
+    match (Path::new(reported).canonicalize(), lib.root().canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn live_of<'a>(live: &'a Value, alias: &str) -> Option<&'a Value> {
@@ -715,6 +781,25 @@ fn definition_from_model(lib: &Library, a: &CreateArgs) -> Res<Instance> {
         launch.devices = d.trim().to_string();
     }
     launch.extra_args = a.extra_arg.clone();
+    // The tuning a script could only reach through `--extra-arg` until now. `threads` and the cache type are the record's own
+    // fixed fields; the rest goes into `launch.tuning`, written as the `Tuning` type itself serialises them, so the file
+    // round-trips through the same validation a hand-written record gets (`validate_launch`).
+    let mut tuning = plinth_engines::types::Tuning {
+        threads: a.threads,
+        drafting: a.drafting.as_deref().map(crate::engines::parse_word).transpose()?,
+        vram_reserve_mib: a.vram_reserve_mib,
+        conversation_cache_mib: a.conversation_cache_mib.as_deref().map(crate::engines::parse_word).transpose()?,
+        ..Default::default()
+    };
+    // the same ranges the record's own validation applies, said as a usage error before anything is written
+    tuning.validate().map_err(out::usage)?;
+    launch.threads = tuning.threads.take();
+    if let Some(c) = &a.cache_type {
+        launch.cache_type = Some(c.parse().map_err(out::usage)?);
+    }
+    if !tuning.is_empty() {
+        launch.tuning = Some(serde_json::to_value(&tuning).map_err(|e| out::usage(format!("the tuning of this instance cannot be written: {e}")))?);
+    }
     let model = ModelRef {
         // The digest record when it already knows the file; else none, and the first start hashes it
         // (section 1.3: `null` means "not hashed yet", never a guessed hash).

@@ -1,0 +1,11 @@
+running 4 tests
+test mock::tests::the_demos_space_failure_fixture_keeps_its_two_gb ... ok
+test mock::tests::every_demo_volume_names_the_folder_it_proposes_with_that_folders_own_free_space ... ok
+test mock::tests::the_free_space_a_plan_reports_is_the_folders_own_reading ... ok
+test mock::tests::a_folder_on_a_disk_that_is_not_there_is_unknown_never_a_hundred_gb ... FAILED
+failures:
+thread 'mock::tests::a_folder_on_a_disk_that_is_not_there_is_unknown_never_a_hundred_gb' (367920) panicked at crates\plinth-desktop\src\mock.rs:427:9:
+assertion `left == right` failed: a disk that is not there has no free space to report: H:\Plinth
+failures:
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 28 filtered out; finished in 0.02s
+error: test failed, to rerun pass `-p plinth-desktop --lib`

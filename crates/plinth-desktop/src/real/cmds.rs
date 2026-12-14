@@ -61,10 +61,29 @@ pub struct RepoReq {
     /// `huggingface` / `modelscope`, from the card the detail dialog opened.
     #[serde(default)]
     source: Option<String>,
+    /// The exact file the caller is asking about, when it knows one (the parameters editor). The library answer is then
+    /// about that file, never about another file of the same row (issue #279).
+    #[serde(default)]
+    file: Option<String>,
+    /// The exact library file id the page names (`owner/repo/<folder>/<file>`, as `library_list` writes it). When it is
+    /// given, the probe answers that row's own file and never another folder's file or a Hub lookup.
+    #[serde(default)]
+    library_id: Option<String>,
 }
 
 #[tauri::command]
 pub async fn hub_probe(app: A<'_>, req: RepoReq) -> R<Value> {
+    // A page that names one exact library row is answered by that row or not at all: a row that has gone since the page
+    // was drawn must not be probed as another folder, nor fetched from the Hub (it is a local row).
+    if let Some(id) = req.library_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+        return library::listed_probe(app.inner(), &req.repo, req.revision.as_deref(), req.file.as_deref(), id).await;
+    }
+    // What this PC holds comes first, whatever the row is called: an import, a Hub download and a file the Hub route
+    // reused by hash are the same bytes, and the file's own header is the only answer that is about those bytes
+    // (issue #279). A repo that is not in the library is asked on the Hub as before.
+    if let Ok(v) = library::library_probe(app.inner(), &req.repo, req.revision.as_deref(), req.file.as_deref()).await {
+        return Ok(v);
+    }
     if req.repo.starts_with("local/") {
         return local_probe(app.inner(), &req.repo).await;
     }
@@ -180,6 +199,7 @@ pub async fn pick_ple_file(handle: AppHandle) -> Option<String> {
 
 #[derive(Deserialize)]
 pub struct PlanArgs {
+    smart_source_commit: Option<String>,
     #[serde(default)]
     confirm: bool,
     repo: String,
@@ -194,7 +214,7 @@ pub struct PlanArgs {
 
 impl From<PlanArgs> for PlanReq {
     fn from(a: PlanArgs) -> PlanReq {
-        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root, revision: a.revision, source: a.source }
+        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root, revision: a.revision, smart_source_commit: a.smart_source_commit, source: a.source }
     }
 }
 
@@ -267,6 +287,40 @@ pub fn task_active(app: A<'_>) -> Value {
 }
 
 #[tauri::command]
+pub fn download_history_clear(app: A<'_>) -> R<()> {
+    if let Some(root) = app.settings().active_library {
+        super::download_history::recent(&app, &root, true).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn download_retry_plan(handle: AppHandle, app: A<'_>, req: TaskReq) -> R<Value> {
+    let expired = || super::errors::err(plinth_core::msg::Code::PlanExpired, &[]);
+    let root = app.settings().active_library.ok_or_else(expired)?;
+    let record = super::download_history::recent(&app, &root, false).map_err(|e| e.to_string())?
+        .into_iter().find(|r| r["id"] == req.task_id && matches!(r["outcome"].as_str(), Some("failed" | "cancelled" | "interrupted")))
+        .ok_or_else(expired)?;
+    let field = |key: &str| record[key].as_str().map(str::to_owned);
+    let input = PlanReq {
+        repo: field("repo").ok_or_else(expired)?, file: field("file"), engine: field("engine"),
+        library_root: Some(root.to_string_lossy().into_owned()), revision: field("revision"),
+        source: field("authority"),
+        // ModelScope already uses the pinned revision as its local key. The separate
+        // network pin is only needed for an automatic HF download stored under main.
+        smart_source_commit: if record["revision"].is_null() { field("smart_source_commit") } else { None },
+    };
+    let result = prepare::plan(app.inner(), &handle, input).await?;
+    let mut plans = app.plans.lock().unwrap();
+    let plan = plans.get_mut(result["id"].as_str().ok_or_else(expired)?).ok_or_else(expired)?;
+    if plan.library_root != root || record["manifest"] != super::download_history::manifest(plan) {
+        return Err(expired());
+    }
+    plan.json["download_id"] = record["id"].clone();
+    Ok(plan.json.clone())
+}
+
+#[tauri::command]
 pub async fn engine_list(app: A<'_>) -> R<Value> {
     let root = app.library_root().await;
     let facts = hw::engine_facts(&*app.hardware().await);
@@ -291,6 +345,10 @@ pub fn engine_scan_remove(app: A<'_>, req: PathReq) -> R<Value> {
 
 #[derive(Deserialize)]
 pub struct UseFoundReq {
+    #[serde(default)]
+    pick_sample: bool,
+    #[serde(default)]
+    health_only: bool,
     engine: String,
     root: String,
 }
@@ -298,7 +356,11 @@ pub struct UseFoundReq {
 /// Bring a build found in one of the engine folders into the library and use it, if its start-up test passes.
 #[tauri::command]
 pub async fn engine_use_found(app: A<'_>, handle: AppHandle, req: UseFoundReq) -> R<Value> {
-    engine::use_found(app.inner(), handle, req.engine, req.root).await
+    let sample = if req.pick_sample && req.engine == "llama_cpp" {
+        let Some(path) = engine::pick_sample(&handle) else { return Ok(serde_json::json!({"cancelled": true})); };
+        Some(path)
+    } else { None };
+    engine::use_found(app.inner(), handle, req.engine, req.root, sample, req.health_only).await
 }
 
 /// Marks a task finished when its future ends, whichever way it ends.
@@ -404,6 +466,10 @@ pub struct StartReq {
     #[serde(default)]
     profile: Option<String>,
     revision: Option<String>,
+    /// The exact library file id the person picked, when the selection has one (a folder written by the CLI, `v2`, is not
+    /// a revision and cannot be named as one). Empty or absent: the old `repo`/`file`/`revision` resolution, unchanged.
+    #[serde(default)]
+    library_id: Option<String>,
 }
 
 #[tauri::command]
@@ -414,7 +480,7 @@ pub fn instance_start(handle: AppHandle, app: A<'_>, req: StartReq) -> R<()> {
     let app = app.inner().clone();
     tauri::async_runtime::spawn(async move {
         // On failure `start_instance` has already put the instance into the error state and written the log.
-        let _ = engine::start_instance_approved(&app, &handle, &req.repo, &req.file, &req.engine, req.preset, req.profile, None, req.revision.as_deref()).await;
+        let _ = engine::start_instance_approved(&app, &handle, &req.repo, &req.file, &req.engine, req.preset, req.profile, None, req.revision.as_deref(), req.library_id.as_deref()).await;
     });
     Ok(())
 }
@@ -429,7 +495,7 @@ pub async fn instance_switch(handle: AppHandle, app: A<'_>, req: StartReq) -> R<
         return Err(super::errors::err(Code::NoModelChosen, &[]));
     }
     let app = app.inner().clone();
-    engine::switch_instance(&app, &handle, &req.repo, &req.file, &req.engine, req.preset, req.profile, req.revision.as_deref())
+    engine::switch_instance(&app, &handle, &req.repo, &req.file, &req.engine, req.preset, req.profile, req.revision.as_deref(), req.library_id.as_deref())
         .await
         .map_err(|u| u.json().to_string())
 }
@@ -551,8 +617,10 @@ pub async fn instance_logs(handle: AppHandle, app: A<'_>, req: InstanceLogsReq) 
 }
 
 #[tauri::command]
-pub fn gateway_status(app: A<'_>) -> Value {
-    app.gateway_status_json()
+pub async fn gateway_status(app: A<'_>) -> R<Value> {
+    // The status reads the gateway slot under an async lock, so the command owns its App for the await.
+    let app = app.inner().clone();
+    Ok(app.gateway_status_json().await)
 }
 
 #[tauri::command]
@@ -651,6 +719,7 @@ pub fn logs_tail(app: A<'_>, req: TailReq) -> Vec<LogLine> {
 #[derive(Deserialize)]
 pub struct ChatReq {
     messages: Vec<Value>,
+    summary_tokens: Option<u32>,
 }
 
 #[tauri::command]
@@ -661,25 +730,29 @@ pub fn chat_send(handle: AppHandle, app: A<'_>, req: ChatReq) -> String {
     // already finds the id in the set, so the stream is dropped at its first cancel check instead of running on.
     app.chat_cancel.lock().unwrap().remove(&id);
     let i = id.clone();
-    tauri::async_runtime::spawn(async move { chat::run_chat(app, handle, i, req.messages).await });
+    tauri::async_runtime::spawn(async move { chat::run_chat(app, handle, i, req.messages, req.summary_tokens).await });
     id
 }
 
-/// What the chat composer may attach (issue #239): whether the running model can see (the same facts the library
-/// card and the prepare plan show), so the page can refuse a picture before it is read and name the model in the
-/// sentence. A stopped app has nothing to see with, so the answer is a plain "text only".
+/// What the chat composer may attach (issue #239): whether the running model can see, so the page can refuse a picture
+/// before it is read and name the model in the sentence.
+///
+/// This is the **same** answer the turn itself uses ([`chat::run_facts`]), so the badge and the refusal cannot
+/// disagree (issue #282): what this instance's start asked for, and what the engine that is running right now says it
+/// can read. A stopped app has nothing to see with, so the answer is a plain "text only".
 #[tauri::command]
 pub async fn chat_capabilities(app: A<'_>) -> R<Value> {
     let app = app.inner().clone();
     let inst = app.instance.lock().unwrap().clone();
     if inst.state != "running" {
-        return Ok(json!({ "vision": false, "multimodal": Value::Null, "model": inst.name, "file": inst.file }));
+        return Ok(json!({ "vision": false, "multimodal": Value::Null, "run_vision": Value::Null, "model": inst.name, "file": inst.file }));
     }
-    let mm = chat::vision_state(app, &inst).await;
-    let vision = mm.as_ref().is_some_and(plinth_engines::attachments::accepts_images);
+    let facts = chat::run_facts(&app, &inst).await;
     Ok(json!({
-        "vision": vision,
-        "multimodal": mm.map(|s| serde_json::to_value(&s).unwrap_or(Value::Null)).unwrap_or(Value::Null),
+        "vision": facts.images,
+        "multimodal": facts.state.as_ref().map(|s| serde_json::to_value(s).unwrap_or(Value::Null)).unwrap_or(Value::Null),
+        // the engine's own answer for this run, beside the request: an engine that says nothing is "unknown" here
+        "run_vision": serde_json::to_value(facts.run).unwrap_or(Value::Null),
         "model": inst.name,
         "file": inst.file,
     }))

@@ -16,7 +16,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const ui = path.join(here, '..', 'ui');
 const load = async (rel) => import('data:text/javascript;base64,' + Buffer.from(readFileSync(path.join(ui, rel), 'utf8')).toString('base64'));
 
-const { visionState, visionTaskKey, visionBadgeHtml, projectorNote, projectorName } = await load('js/visionstate.js');
+const { visionState, visionTaskKey, visionBadgeHtml, projectorNote, projectorName, visionAutoKey, visionSummaryKey } = await load('js/visionstate.js');
 const I = await load('js/i18n.js');
 const zh = JSON.parse(readFileSync(path.join(ui, 'i18n/zh-CN.json'), 'utf8'));
 const en = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
@@ -125,4 +125,47 @@ test('a row that cannot name its projector never shows the word null', () => {
     assert.ok(cat['hub.chosen_projector_not_here']?.includes('{mmproj}'), 'the hint names the file');
     assert.doesNotMatch(cat['hub.chosen_projector_not_here'], /null/, 'no placeholder leaks the word null');
   }
+});
+
+test('a native pack never says its pictures come from the same folder, and no tower is not "off"', () => {
+  // A pack's tower is a section inside the .basalt file (issue #282's own fact), never an mmproj-*.gguf beside it,
+  // so the Automatic entry of the setting cannot borrow the GGUF row's "use the one in the same folder" sentence,
+  // and the settings summary cannot call a pack that was built without a tower "turned off".
+  const packTower = { understands_images: true, turned_off: false, projector_present: false, projector_fetchable: false, kind: 'native_pack', pack_vision: 'tower', projector: null };
+  const packNoTower = { ...packTower, understands_images: false, pack_vision: 'no_tower' };
+  const packOff = { ...packTower, understands_images: false, turned_off: true, pack_vision: 'tower' };
+  const packUnknown = { ...packTower, understands_images: false, pack_vision: 'unknown' };
+  const gguf = repoProjector();
+  assert.equal(typeof visionAutoKey, 'function', 'the Automatic entry needs one decision for both routes');
+  assert.equal(typeof visionSummaryKey, 'function', 'the summary needs one decision for no tower, unknown and off');
+  // the GGUF row keeps the sentence it had
+  assert.equal(visionAutoKey(gguf, 'model.gguf'), 'hub.automatic_use_the_one_in');
+  // a pack's own tower, no tower, an unread pack and the person's off are four answers
+  assert.equal(visionState(packTower), 'native_pack');
+  assert.equal(visionAutoKey(packTower, 'qwen4.basalt'), 'hub.automatic_use_the_pack_s_own_vision');
+  assert.equal(visionAutoKey(packNoTower, 'qwen4.basalt'), 'hub.automatic_use_the_pack_s_own_vision', 'no tower still reads the pack, not a folder');
+  assert.equal(visionAutoKey(packOff, 'qwen4.basalt'), 'hub.automatic_use_the_pack_s_own_vision', 'off does not change where the tower would be');
+  // a .strata pack reads a picture companion beside it; that row is #377's and keeps the word it had here
+  assert.equal(visionAutoKey({ ...packTower }, 'model.strata'), 'hub.automatic_use_the_one_in', 'a Strata pack is not renamed here');
+  for (const cat of [en, zh]) {
+    assert.ok(cat['hub.automatic_use_the_pack_s_own_vision'], 'the pack sentence exists in both catalogs');
+    assert.doesNotMatch(cat['hub.automatic_use_the_pack_s_own_vision'], /same folder|同一个文件夹/, 'a pack has no folder to share');
+    assert.match(cat['hub.automatic_use_the_pack_s_own_vision'], /pack|包/, 'the sentence names the pack');
+  }
+  assert.equal(visionSummaryKey(packTower, { name: 'qwen4.basalt' }), 'hub.vision_on');
+  assert.equal(visionSummaryKey(packNoTower, { name: 'qwen4.basalt' }), 'hub.vision_no_tower');
+  assert.equal(visionSummaryKey(packUnknown, { name: 'qwen4.basalt' }), 'hub.vision_unknown');
+  assert.equal(visionSummaryKey(packOff, { name: 'qwen4.basalt' }), 'hub.vision_off_2');
+  // the Strata no-tower/off rows keep the words they had (no overlap with #377)
+  assert.equal(visionSummaryKey(packNoTower, { name: 'model.strata' }), 'hub.vision_off_2');
+  assert.equal(visionSummaryKey(packOff, { name: 'model.strata' }), 'hub.vision_off_2');
+  for (const cat of [en, zh]) {
+    assert.ok(cat['hub.vision_no_tower'], 'the no-tower word exists in both catalogs');
+    assert.notEqual(cat['hub.vision_no_tower'], cat['hub.vision_off_2'], 'no tower is not the person turning pictures off');
+    assert.doesNotMatch(cat['hub.vision_no_tower'], /off|已关/, 'no tower is a fact about the pack, not a switch');
+  }
+  // the GGUF row keeps its own summary: a projector here is on, the person's off is off
+  assert.equal(visionSummaryKey(gguf, { name: 'model.gguf', vision: true, mmproj_source: 'folder' }), 'hub.vision_on');
+  assert.equal(visionSummaryKey(repoProjector({ turned_off: true, understands_images: true }), { vision: false, mmproj_source: 'off' }), 'hub.vision_off_2');
+  assert.equal(visionSummaryKey({ understands_images: false, kind: 'projector' }, { vision: false, mmproj_source: 'none' }), '');
 });

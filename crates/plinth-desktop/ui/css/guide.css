@@ -1,0 +1,65 @@
+/* Two stable lanes. The primary occupies the progress slot even during the hand-off. */
+#guide:not([hidden]) {
+  flex: none; align-self: center; display: grid; align-items: center;
+  width: min(760px, 100% - var(--space-34)); box-sizing: border-box;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: var(--space-8) var(--space-12); padding: var(--space-10);
+  margin-bottom: var(--space-8); border-radius: var(--radius-row);
+  border: 1px solid var(--color-hairline); background: var(--color-pebble);
+  max-height: 38vh; overflow: auto;
+}
+.guide-track {
+  grid-area: 1 / 1; display: grid; place-items: center;
+  min-height: var(--layout-control-h-sm); min-width: 172px;
+}
+.guide-track:empty { display: none; }
+.guide-track > * { grid-area: 1 / 1; }
+.guide-track .btn { width: 100%; transition: transform var(--t-release); }
+.guide-rail { display: flex; align-items: center; gap: var(--space-12); pointer-events: none; }
+.guide-dot, .guide-row-ico {
+  display: grid; place-items: center; flex: none;
+  width: var(--space-26); height: var(--space-26); border-radius: var(--radius-full);
+  color: var(--color-secondary); background: var(--color-chip);
+}
+.guide-dot { position: relative; }
+.guide-dot.is-done, .guide-row.is-current .guide-row-ico, .guide-ghost-row .guide-row-ico {
+  background: var(--color-ink); color: var(--color-on-action);
+}
+.guide-rail .guide-dot.is-done + .is-done::before {
+  content: ''; position: absolute; right: 100%; width: var(--space-12);
+  height: var(--space-2); background: var(--color-ink);
+}
+.guide-tasks { grid-area: 2 / 1 / auto / -1; min-width: 0; }
+#guide .guide-actions { grid-area: 1 / 3; position: relative; z-index: 1; gap: var(--space-4); }
+.guide-row, .guide-ghost-row {
+  display: flex; align-items: center; gap: var(--space-12); min-width: 0;
+  padding: var(--space-8) var(--space-14); border-radius: var(--radius-day-box);
+}
+.guide-row.is-current, .guide-ghost-ground { background: var(--color-chip); }
+.guide-row.is-next { grid-area: 1 / 2; padding: 0; gap: var(--space-4); color: var(--color-secondary); }
+.guide-row.is-next .guide-row-ico { background: transparent; width: var(--space-16); }
+.guide-row.is-next p { margin: 0; }
+.guide-row .guide-text, .guide-ghost-row .guide-text { flex: 1 1 auto; min-width: 0; }
+.guide-ghost { position: fixed; z-index: 60; pointer-events: none; }
+.guide-ghost * { pointer-events: none; }
+.guide-ghost-row { box-sizing: border-box; width: 100%; height: 100%; }
+.guide-ghost-ground { border-radius: var(--radius-day-box); transform-origin: 0 0; }
+.guide-capsule { background-color: transparent; }
+.guide-capsule-cap, .guide-capsule-mid {
+  position: absolute; background-color: var(--color-ink); transform-origin: 0 0;
+}
+.guide-capsule-cap { border-radius: var(--radius-full); }
+.guide-capsule-check { position: absolute; display: grid; place-items: center; color: var(--color-on-action); }
+
+
+@media (max-width: 920px) {
+  #guide:not([hidden]) { column-gap: var(--space-4); }
+  #guide .guide-actions .btn { padding-inline: var(--space-8); }
+  .guide-row.is-next { display: none; }
+}
+@media (max-width: 660px) {
+  #guide .guide-actions { grid-area: 3 / 1 / auto / -1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .guide-track .btn { transition: none; }
+}

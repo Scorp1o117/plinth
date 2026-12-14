@@ -84,7 +84,7 @@ test('backend error actions land in the object-first shell', () => {
   const errors = readFileSync(path.join(here, '..', 'src', 'real', 'errors.rs'), 'utf8');
   const util = readFileSync(path.join(js, 'util.js'), 'utf8');
   assert.match(errors, /GO_PARAMS: Next = \("act\.go_params", "open_params"\)/, 'the backend names the parameters action');
-  assert.match(main, /'open-params'\(\) \{ go\('prepare\/config'\); \}/, 'it opens Prepare custom configuration, not the removed Studio tab');
+  assert.match(main, /'open-params'.*params\.currentId.*models\/params\/.*encodeURIComponent.*prepare\/config/, 'open the selected model editor and fall back when there is no id');
   assert.match(main, /'choose-file'\(\) \{ go\(S\.library\.length \? 'models\/downloaded' : 'models\/find'\); \}/, 'choose-file picks the library when it has models and discovery when it is empty');
   assert.match(util, /replaceAll\('_', '-'\)/, 'snake_case backend actions resolve to the shell\'s kebab-case actions');
 });
@@ -113,7 +113,7 @@ test('the persistent downloads page is one view behind the top bar, and its old 
   const main = readFileSync(path.join(js, 'main.js'), 'utf8');
   assert.match(main, /import \* as downloads from '\.\/screens\/downloads\.js'/, 'main.js imports the panel');
   assert.match(main, /const SCREENS = \{ workspace, instances, models, engines, prepare, downloads, /, 'main.js registers it by name');
-  assert.match(main, /downloadEntryView\(\[S\.run\]\)/, 'the entry is drawn from the real run state');
+  assert.match(main, /downloadEntryView\(liveDownloads\(\)\)/, 'the entry is drawn from the real run state');
 });
 
 test('the rail and the old addresses are unchanged by the downloads entry, and the model page keeps its object tabs', () => {

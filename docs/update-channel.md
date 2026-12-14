@@ -89,7 +89,7 @@ PLINTH_UPDATE_MANIFEST_KEYS=<second line of update-manifest.key.pub>
 More than one key, separated by commas or whitespace, is the rotation window. `build.rs` fails the build if an entry is
 not a 42-byte Ed25519 minisign key, so a typo cannot ship as "updates are silently refused".
 
-The checked-in file leaves this **empty** until the owner generates the release key. Empty is the migration mode (§6).
+The checked-in file contains the trusted public keys. Empty is a legacy migration mode (§6).
 
 ## 3. Trust flow in the client
 
@@ -199,51 +199,73 @@ Old clients:
 
 The new client:
 
-* with **no** manifest key embedded (the checked-in default until the owner generates the key) accepts the old unsigned
+* with **no** manifest key embedded accepts the old unsigned
   manifest and says in the update card that it was not signed. It still refuses a package whose own signature or
   sha256/size fails. This is the migration window.
 * with a key embedded **requires** the detached signature. An unsigned manifest is skipped to the next source; if no
   source serves a signature, nothing is installed.
 
-Release sequence for the first signed channel:
-
-1. Generate the key pair (§2). Keep the secret out of git and out of logs; put it where the release build and the Pages
-   workflow can read it (`PLINTH_UPDATE_SIGN_KEY_FILE` locally, `PLINTH_UPDATE_SIGN_KEY` secret in CI).
-2. Build the release with `PLINTH_UPDATE_MANIFEST_KEYS=<public key>` so the 0.1.8 client requires signatures, and sign
-   `latest.json` with `tools/sign-latest-json.mjs`. Upload `latest.json` and `latest.json.minisig` as release assets.
-3. Publish the same two files on Pages (the `pages.yml` job does this on `release: published`).
-4. Keep publishing both files for every later release. A release that forgets the signature only affects clients that
-   already require it; they say so instead of installing anything unsigned.
-
 ### Key rotation
 
-1. Generate a second key pair.
-2. Build and release a version that embeds **both** public keys
-   (`PLINTH_UPDATE_MANIFEST_KEYS=<old>,<new>`). This release can still be verified by the old key.
-3. Start signing with the new key. Clients that have the two-key build accept either.
-4. After the migration build has replaced the supported clients, release a build that embeds only the new key.
+The metadata signing key is separate from the Windows installer key. Keep the private keys on the
+controlled release host, outside the repository and logs. Pages only needs the public keys. It
+verifies and copies the original Release manifest and signature without re-signing them.
 
-Never remove the old key from the build that still has to accept manifests signed with it. A client that embeds only the
-new key refuses manifests signed by the old one, by design.
+1. **Trust both keys on main first.** Generate the replacement pair on the release host. Merge
+   `PLINTH_UPDATE_MANIFEST_KEYS=<old>,<new>` in `crates/plinth-desktop/release-config.env` on
+   `main`. Confirm the merged file contains both intended public keys. A build-time override or a
+   change only on the release branch cannot update Pages. Run `pages.yml` on main against the
+   existing old-signed release and verify the live files still match GitHub.
+2. **Ship the bridge with the old signature.** Build the transition client with both keys. Check
+   the effective build configuration, including any environment override. Sign its manifest with
+   the old key so existing clients can install it. Verify the transition client accepts both keys
+   using isolated update fixtures before publishing. Give old-only clients time to upgrade.
+3. **Before switching signers**, run the preflight below from a clean checkout of the current
+   main commit. Use the current old-signed Release and the privately staged new-signed candidate.
+   Verify both with the transition client as well. An old-only client must reject the new signer.
+   Do not switch while supported clients still depend on the old key alone. Retain the bridge
+   installer and its verified download link for clients that missed the transition.
+4. **Switch and confirm.** Publish the candidate and its original signature together. Check the
+   [Pages deployment](release-site.md), the three stable download links, and byte equality of
+   both `latest.json` and `latest.json.minisig` on GitHub and Pages. If Pages rejects a release,
+   its previous site remains live. Correct the trust configuration or signed assets and redeploy
+   from main. Never disable verification to force a deployment.
+5. Remove the old public key from main and subsequent builds only after the new signer works
+   end to end and supported clients and rollback plans no longer need the old signer.
 
-## 7. What remains for the release-key setup
+## 7. Preflight for a signer change
 
-No release key was generated, configured or published by this change. The checked-in build leaves
-`PLINTH_UPDATE_MANIFEST_KEYS` empty (migration mode), and every test key is generated inside the test's temporary folder.
+Use two separate directories named `old` and `new`, each containing the original `latest.json` and
+`latest.json.minisig` pair. Supply the expected versions without the leading v. The following
+example uses a POSIX shell and the Pages verifier. It checks each pair against the intended key
+in the merged old-then-new list and against the full list. It requires no private key.
 
-Before the first signed release the owner must:
+```sh
+node --input-type=module - OLD_VERSION NEW_VERSION <<'JS'
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { verifyManifest } from './scripts/render-release-site.mjs';
 
-1. Generate the metadata key (`tools/make-update-key.mjs`) and store the secret in the release machine's secret folder
-   and in the repository's `PLINTH_UPDATE_SIGN_KEY` Actions secret (the base64 seed).
-2. Set `PLINTH_UPDATE_MANIFEST_KEYS` for the release build (or put the public key in `release-config.env`); decide whether
-   the first signed release also raises the migration mode to "required" for 0.1.8 clients.
-3. Confirm the Pages domain (`plinth.sc117.org`) is the Pages custom domain and that `/updates/` is served from the
-   deployed artifact.
-4. Run one real release end to end and check: both files on the release and on Pages, `minisign -Vm latest.json -p
-   latest.json.pub` true, a 0.1.7 client still updating from the same manifest, a 0.1.8 client refusing a deliberately
-   tampered mirror, and a mirror download whose SHA-256 matches the signed manifest.
+const config = readFileSync('crates/plinth-desktop/release-config.env', 'utf8');
+const keys = config.match(/^PLINTH_UPDATE_MANIFEST_KEYS=(.+)$/m)[1].trim().split(/[,\s]+/);
+assert.equal(keys.length, 2);
+assert.notEqual(keys[0], keys[1]);
+for (const [i, dir] of ['old', 'new'].entries()) {
+  const bytes = readFileSync(dir + '/latest.json');
+  const signature = readFileSync(dir + '/latest.json.minisig');
+  const version = process.argv[i + 2];
+  verifyManifest(bytes, signature, keys[i], version);
+  verifyManifest(bytes, signature, keys.join(','), version);
+  assert.throws(() => verifyManifest(bytes, signature, keys[1 - i], version));
+  assert.equal(JSON.parse(bytes).version, version);
+  console.log(dir, version, 'verified');
+}
+JS
+```
 
-Not done here: changing the release keys, publishing anything, or moving binaries to Pages.
+Stop before publication on any failure. The public key file served by Pages is for manual
+inspection only. Always take the trust list from the reviewed main commit.
+
 
 ## 8. Where the code and tests are
 

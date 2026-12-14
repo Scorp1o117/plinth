@@ -15,6 +15,40 @@ use plinth_runtime::{Settings, SettingsStore};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// The lines a person sees at `run`, `serve` or `gateway` when the loopback exemption is really in effect. They name what
+/// a local program may then do, what does not change (other devices, the unsigned page's management sign-in), and when to
+/// keep it on. The tests read this one copy, so the CLI, the status output and the documentation cannot drift apart silently.
+pub const EXEMPTION_WARNING: [&str; 4] = [
+    "Warning: the loopback exemption is on.",
+    "A local program may switch or stop the running model without a key or an /admin sign-in (it does not change model files).",
+    "Other devices still need the key; this is not the no-key LAN mode, and management actions on the /admin page still require a sign-in.",
+    "Enable it only when you trust the local users and programs on this PC.",
+];
+
+/// True only where `loopback_exempt` changes an admission: remote (LAN) mode is on, it requires keys, and the switch is
+/// set. With remote mode off the switch is not consulted (the gateway is loopback-only anyway); in the no-key LAN mode
+/// private clients are already admitted without a key, so the exemption adds nothing and a warning would be a false alarm.
+pub fn exemption_changes_admission(remote: bool, keys_required: bool, exempt: bool) -> bool {
+    remote && keys_required && exempt
+}
+
+/// A one-line reminder for `plinth status` when the exemption is in effect (see [`exemption_changes_admission`]).
+pub fn exemption_status_line(remote: bool, keys_required: bool, exempt: bool) -> Option<&'static str> {
+    exemption_changes_admission(remote, keys_required, exempt)
+        .then_some("the loopback exemption is ON: local programs may switch or stop the running model without a key or a sign-in (only on a PC whose users and programs you trust)")
+}
+
+/// Prints [`EXEMPTION_WARNING`] to stderr for a person. Text mode only: the `--json` result objects and their event
+/// stream stay exactly as they were. Does nothing when the switch is off or cannot change an admission.
+pub fn print_exemption_warning(remote: bool, keys_required: bool, exempt: bool) {
+    if crate::out::json() || !exemption_changes_admission(remote, keys_required, exempt) {
+        return;
+    }
+    for line in EXEMPTION_WARNING {
+        eprintln!("{line}");
+    }
+}
+
 #[derive(Args, Clone, Default)]
 pub struct RemoteArgs {
     /// Access key for the inference API (`Authorization: Bearer <key>` or `x-api-key`). Also read
@@ -35,7 +69,12 @@ pub struct RemoteArgs {
     /// Require the key even on a loopback listen address (remote mode without opening the network).
     #[arg(long)]
     pub require_key: bool,
-    /// Requests from this PC need no key even in remote mode.
+    /// Let this PC skip the key when remote access is on and requires one.
+    ///
+    /// In that key mode the local exemption also changes the management API: a local program may switch or stop the
+    /// running model without a key or an `/admin` sign-in (it does not change model files). Other devices still need the
+    /// key; this is not the no-key LAN mode, and management actions on the `/admin` page still require a sign-in. Only
+    /// pass this when you trust the local users and programs on this PC.
     #[arg(long)]
     pub loopback_exempt: bool,
     /// Let other devices use the management API (`/plinth/v1/...`: load, switch, stop models).
@@ -345,6 +384,117 @@ fn rule_names(rules: &[net::FirewallRule]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_exemption_warning_is_quiet_unless_the_switch_changes_an_admission() {
+        // not enabled, remote off, and no-key LAN: no warning of any kind
+        assert!(!exemption_changes_admission(false, true, true), "remote mode off: the exemption is not consulted");
+        assert!(!exemption_changes_admission(true, false, true), "no-key LAN: private clients already need no key");
+        assert!(!exemption_changes_admission(true, true, false), "the default: no exemption");
+        assert!(exemption_changes_admission(true, true, true), "key mode with the exemption: warning");
+        for (remote, keys, exempt) in [(false, true, true), (true, false, true), (true, true, false)] {
+            assert_eq!(exemption_status_line(remote, keys, exempt), None, "{remote} {keys} {exempt}");
+        }
+        let line = exemption_status_line(true, true, true).expect("the exemption is in effect");
+        assert!(
+            line.contains("local programs") && line.contains("switch or stop the running model") && line.contains("without a key or a sign-in"),
+            "{line}"
+        );
+    }
+
+    /// The person-visible hint itself, in its own process: the full copy on stderr only when the switch changes an admission, and
+    /// nothing at all under `--json` (the machine-readable event stream stays as it was).
+    #[test]
+    fn the_startup_hint_is_printed_only_when_the_exemption_changes_an_admission() {
+        const CHILD: &str = "PLINTH_TEST_CLI_WARNING_CHILD";
+        if let Some(case) = std::env::var_os(CHILD) {
+            let case = case.to_string_lossy().into_owned();
+            let (remote, keys, exempt) = match case.as_str() {
+                "exempt" | "exempt_json" => (true, true, true),
+                "key" => (true, true, false),
+                "no_key_lan" => (true, false, true),
+                "local" => (false, true, true),
+                other => panic!("unknown child case {other}"),
+            };
+            if case == "exempt_json" {
+                crate::out::set_json(true);
+            }
+            print_exemption_warning(remote, keys, exempt);
+            return;
+        }
+        for case in ["exempt", "key", "no_key_lan", "local", "exempt_json"] {
+            let o = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("remote::tests::the_startup_hint_is_printed_only_when_the_exemption_changes_an_admission")
+                .arg("--exact")
+                .arg("--test-threads=1")
+                // libtest captures a test's stderr unless this is given; the warning is the thing under test
+                .arg("--nocapture")
+                .env(CHILD, case)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{case}: {}", String::from_utf8_lossy(&o.stderr));
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            if case == "exempt" {
+                for line in EXEMPTION_WARNING {
+                    assert!(stderr.contains(line), "{case}: missing {line:?} in {stderr}");
+                }
+            } else {
+                assert!(!stderr.contains("Warning: the loopback exemption is on."), "{case} must not warn: {stderr}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_exemption_warning_names_what_local_programs_may_do_and_what_does_not_change() {
+        let text = EXEMPTION_WARNING.join(" ");
+        for needle in [
+            "loopback exemption",
+            "local program",
+            "switch or stop the running model",
+            "without a key",
+            "/admin sign-in",
+            "does not change model files",
+            "Other devices still need the key",
+            "not the no-key LAN mode",
+            "require a sign-in",
+            "trust the local users and programs",
+        ] {
+            assert!(text.contains(needle), "{needle:?} missing from: {text}");
+        }
+        assert!(!text.contains("all requests"), "the warning must not claim every request may write: {text}");
+        assert!(!text.contains("change models"), "the warning must not say \"change models\" (it reads as editing model files): {text}");
+    }
+
+    #[test]
+    fn generated_keys_survive_a_stale_desktop_save() {
+        const CHILD: &str = "PLINTH_TEST_CLI_GENERATE_CHILD";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let args = RemoteArgs {
+                settings: Some(path.into()),
+                generate_key: true,
+                management_remote: true,
+                ..Default::default()
+            };
+            let sec = resolve(&args, "127.0.0.1:0".parse().unwrap()).unwrap();
+            assert!(sec.access_key.is_some() && sec.management_key.is_some());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let desktop = SettingsStore::at(&path);
+        let mut stale = desktop.load().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("remote::tests::generated_keys_survive_a_stale_desktop_save").arg("--exact")
+            .env(CHILD, &path).status().unwrap();
+        assert!(status.success());
+        let saved = std::fs::read(&path).unwrap();
+        stale.language = "en".into();
+        assert!(desktop.save(&stale).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        let restarted = SettingsStore::at(&path).load().unwrap();
+        assert!(restarted.remote.access_key.is_some() && restarted.remote.management_key.is_some());
+    }
+
 
     fn rule_for(program: &Path, port: u16) -> net::FirewallRule {
         net::FirewallRule {

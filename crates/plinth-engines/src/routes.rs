@@ -15,7 +15,7 @@
 //! | `POST /models/params/profile` | `{model, name, file?}` | saves the file's options as a named profile |
 //! | `GET /params/catalog?engine=&native=` | | the parameter catalog, grouped and typed |
 //! | `GET /models/projectors` | | `{data: [id ...]}` all `mmproj*.gguf` files, for the override |
-//! | `POST /models/fit` | `{model, profile?, engine?, preset?, context?, tuning?, embedding?}` | a [`FitReport`](crate::fit::FitReport) |
+//! | `POST /models/fit` | `{model, profile?, engine?, preset?, context?, tuning?, extra_args?, embedding?}` | a [`FitReport`](crate::fit::FitReport) |
 //! | `GET /autoload`, `POST /autoload` | `{timeout_secs?, idle_unload_minutes?, allow_remote?, switch_on_request?}` | the settings |
 //! | `GET /running` | | what is loaded now (engine, build, model, options, who loaded it) or `null` |
 //! | `POST /bench`, `POST /bench/cancel` | | the speed test status |
@@ -105,6 +105,10 @@ pub(crate) async fn handle(me: &Arc<Inner>, method: &str, sub: &str, query: &str
         ("GET", "/params/catalog") => {
             let engine = query_value(query, "engine");
             let native = query_value(query, "native").is_some_and(|v| v == "true" || v == "1");
+            // `model=<library id>` adds what can be read about that model's launch (the build that would start it and the
+            // model's own metadata), so the conversation cache precision is described from the actual build and file. It
+            // runs no program of the engine and touches no card; a model that cannot be read gets the engine's own list.
+            let model = query_value(query, "model").map(String::from);
             Ok((200, match engine {
                 None => crate::params::catalog_all(),
                 Some(e) => {
@@ -112,7 +116,20 @@ pub(crate) async fn handle(me: &Arc<Inner>, method: &str, sub: &str, query: &str
                         Ok(id) => id,
                         Err(e) => return Some(Err(ManageError::new(400, Code::InvalidEngine, e))),
                     };
-                    json!({ "schemaVersion": crate::launchfile::SCHEMA_VERSION, "engine": id, "native": native, "owned_flags": crate::types::extra_args::owned_flags(id), "params": crate::params::catalog(id, native) })
+                    let lib = me.library.clone();
+                    let facts = tokio::task::spawn_blocking(move || match model {
+                        None => crate::kvsupport::Facts::default(),
+                        Some(m) => match crate::modelmeta::resolve_launch(&lib, &m, None, false) {
+                            Ok(launch) => match crate::types::ModelFiles::open(&launch.model_path) {
+                                Ok(files) => crate::params::facts_for(id, &lib, Some(&files)),
+                                Err(_) => crate::kvsupport::Facts::default(),
+                            },
+                            Err(_) => crate::kvsupport::Facts::default(),
+                        },
+                    })
+                    .await
+                    .unwrap_or_default();
+                    json!({ "schemaVersion": crate::launchfile::SCHEMA_VERSION, "engine": id, "native": native, "owned_flags": crate::types::extra_args::owned_flags(id), "params": crate::params::catalog_with(id, native, &facts) })
                 }
             }))
         }
@@ -350,6 +367,21 @@ async fn fit(me: &Arc<Inner>, body: Option<Value>) -> Result<(u16, Value), Manag
     if let Some(t) = b.get("tuning") {
         let asked: Tuning = serde_json::from_value(t.clone()).map_err(|e| ManageError::new(422, Code::InvalidModelSettings, format!("the tuning is not valid: {e}")))?;
         launch.options.tuning.merge_from(&asked);
+    }
+    // The person's own extra arguments the page is about to save: a hand-typed `-ctk q3_k` has to reach the estimate the
+    // same way it reaches the launch, or the card describes f16 KV at the control's context while the start runs the
+    // person's. The shape is checked here; the engine's own rules are checked by the plan (as a start does).
+    if let Some(a) = b.get("extra_args") {
+        let args: Vec<String> = match a {
+            Value::Null => Vec::new(),
+            Value::Array(list) => list
+                .iter()
+                .map(|v| v.as_str().map(String::from).ok_or_else(|| ManageError::new(422, Code::InvalidModelSettings, "the extra arguments must be a list of text (one element per argument)".to_string())))
+                .collect::<Result<_, _>>()?,
+            _ => return Err(ManageError::new(422, Code::InvalidModelSettings, "the extra arguments must be a list of text (one element per argument)".to_string())),
+        };
+        crate::types::validate_extra_args(&args).map_err(|e| ManageError::new(422, Code::InvalidModelSettings, e))?;
+        launch.options.extra_args = args;
     }
     // "Will it load if a request asks for it now?" with no saved profile and no engine asked for means the engine a request would use:
     // the recommendation order's first entry that can start right now (a request never converts), llama.cpp when nothing is ready.

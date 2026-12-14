@@ -8,7 +8,9 @@ import { packInLibrary, packLine, publishedPack } from '../nativepack.js';
 import { cardFamilyIcon } from '../modelfamily.js';
 import { currentPlan } from './prepare.js';
 import { api, listen } from '../api.js';
+import { importStorageHtml } from '../importstorage.js';
 import { imeKeystroke } from '../compose.js';
+import { quantOf } from '../modelidentity.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=models]');
@@ -205,7 +207,7 @@ function importHtml() {
         ${total > 1 ? `<button class="btn btn-ghost sm" data-action="imp-toggle" data-mode="${all ? 'none' : 'all'}">${ico(all ? 'check' : 'plus', true)}${all ? t('models.select_none') : t('models.select_all')}</button>` : ''}</div>
       <ul class="items imp-cands">${candidateRows(i.candidates, sel)}</ul>
       ${i.depth_limited ? `<p class="t-meta">${ico('info', true)} ${t('models.scan_depth_limited')}</p>` : ''}
-      <p class="t-meta">${esc(msgText(i.note))}</p>
+      ${importStorageHtml(i)}
       ${importBar(S.importing)}
       <div class="foot-row">${i.added ? `<span class="badge sage">${ico('success', true)}${i.refreshed ? t('models.already_in_library') : t('models.added_to_the_model_library')}</span><button class="btn btn-primary sm" data-action="imp-use">${ico('start', true)}${t('models.use_it_to_prepare')}</button>` : `<button class="btn btn-primary sm" data-action="imp-add" ${S.importing || !sel.length ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('models.add_to_library')}</button>`}</div></div>` : ''}
   </section>`;
@@ -357,13 +359,32 @@ function drawDetail() {
 const closeModelDlg = () => { const d = $('#dlg-model'); if (d.open) closeDlg(d); };
 
 async function useModel(repo, file, then = 'prepare', engine = null) {
-  const quant = file ? S.cards.get(repo)?.files.find((x) => x.name === file)?.quant : null;
   const c = await live(repo);
+  const files = Array.isArray(c.files) ? c.files : [];
   const chosen = file || c.selected_file;
-  const exact = c.files.find((x) => x.name === chosen);
-  if (!exact && /\.(basalt|strata)$/i.test(chosen || '')) return false;
-  const f = exact || (quant && c.files.find((x) => x.quant === quant)) || c.files[c.recommended];
-  if (f.verdict.level === 'unsupported') return false;
+  const exact = files.find((x) => x.name === chosen || x.variant_id === chosen || realFileName(c, x) === chosen);
+  // A file the person named is the selection: it is never answered by another quantisation or by the recommendation.
+  // A live card of a local model lists one file (the recommended one), while the library row lists every file of the
+  // model: the row that holds the named file supplies its identity, and a file neither the card nor a row holds is
+  // refused (issue #291). The recommendation remains the answer only when the person named no file (the models page ask).
+  const row = file ? S.library.find((l) => l.repo === repo && (l.files || []).some((x) => x.name === chosen)) : null;
+  const rowFile = row?.files.find((x) => x.name === chosen);
+  const pack = file && chosen?.match(/\.(strata|basalt)$/i)?.[1].toLowerCase();
+  const base = files[c.recommended] || files[0] || {};
+  const f = exact || (rowFile ? {
+    ...base,
+    name: chosen,
+    variant_id: chosen,
+    size_gb: rowFile.size_gb ?? base.size_gb,
+    split: 1,
+    native_engine: pack,
+    revision: row.revision,
+    // The card's numbers describe the file it listed, not necessarily this one: a start the row names is described
+    // by its own probe, so the selection carries no borrowed verdict.
+    verdict: { level: 'slow', level_label: 'unverified', engine: row.engine || base.verdict?.engine || 'llama_cpp' },
+  } : null) || (file ? null : (files[c.recommended] || files[0] || null));
+  if (!f) return false;
+  if (exact && f.verdict?.level === 'unsupported') return false;
   // An engine already chosen for this exact file is remembered and wins; otherwise the card's recommended default (the shared order:
   // the card class and the model family decide, e.g. PolyStrata for a plain GGUF on an RTX 50 and Basalt for its native pack; llama.cpp
   // is last). `verdict.engine` only names the engine the numbers came from. `engine` is what a caller that starts a named path asks
@@ -376,8 +397,11 @@ async function useModel(repo, file, then = 'prepare', engine = null) {
   // The specialist prepare routes require local GGUF files before conversion.
   const firstDownload = revision && !f.native_engine && !librarySelection({ repo, file: fileName, revision });
   const selectedEngine = f.native_engine || engine || (firstDownload ? 'llama_cpp' : remembered || c.engine_default || f.verdict.engine || c.engines[0]) || 'llama_cpp';
-  await setCurrent({ repo, file: fileName, engine: selectedEngine, ...(revision ? { revision } : {}), ...(c.source ? { source: c.source } : {}) });
-  toast(t('models.selected_2', { name: c.name, quant: quantLabel(f.quant) }), 'success');
+  const saved = await setCurrent({ repo, file: fileName, engine: selectedEngine, ...(revision ? { revision } : {}), ...(c.source && !(S.settings?.smart_source && c.source_explicit === false && !revision) ? { source: c.source } : {}) });
+  // A refused save is already worded by setCurrent; the page stays where it was, so `null` says "reported" and
+  // the callers must not add their own "this model cannot be used" note (false is only a real refusal of the card).
+  if (!saved.ok) return null;
+  toast(t('models.selected_2', { name: c.name, quant: quantLabel(f.quant || quantOf(f.name)) }), 'success');
   if (then) go(then);
   return true;
 }
@@ -408,17 +432,17 @@ export const actions = {
     const p = packInLibrary(S.library, publishedPack(S.engines));
     if (!p) { draw(); return; }          // the pack left the library since the card was drawn
     closeModelDlg();
-    await setCurrent({ repo: p.repo, file: p.file, engine: 'basalt' });
-    go('prepare');
+    const saved = await setCurrent({ repo: p.repo, file: p.file, engine: 'basalt' });
+    if (saved.ok) go('prepare');
   },
   async 'pack-see'(b) {
     const repo = b.dataset.repo, c = S.cards.get(repo), f = c?.files[c.recommended];
     closeModelDlg();
-    if (!(await useModel(repo, f?.name || null, 'prepare', 'basalt'))) bad(b, t('models.this_model_cant_be_used'));
+    if ((await useModel(repo, f?.name || null, 'prepare', 'basalt')) === false) bad(b, t('models.this_model_cant_be_used'));
   },
   'model-file'(b) { M.sel = b.dataset.file; const open = $('#dlg-model details')?.open; drawDetail(); if (open) $('#dlg-model details').open = true; $(`#dlg-model [data-file="${CSS.escape(M.sel)}"]`)?.focus(); },
-  async 'model-pick'(b) { if (!(await useModel(M.detail, M.sel))) return bad(b, t('models.this_model_cant_be_used')); closeDlg($('#dlg-model')); },
-  async 'model-use'(b) { if (!(await useModel(b.dataset.repo, null))) bad(b, t('models.this_model_cant_be_used')); },
+  async 'model-pick'(b) { const used = await useModel(M.detail, M.sel); if (used === false) return bad(b, t('models.this_model_cant_be_used')); if (used) closeDlg($('#dlg-model')); },
+  async 'model-use'(b) { if ((await useModel(b.dataset.repo, null)) === false) bad(b, t('models.this_model_cant_be_used')); },
   async 'imp-pick'() { const p = await api.pickFolder(); if (p) { $('#imp-path') && ($('#imp-path').value = p); M.imp = { path: p }; await scan(); } },
   async 'imp-scan'() { M.imp = { path: $('#imp-path').value.trim() }; await scan(); },
   // Select all / none: the boxes already on screen tick or untick in place (no redraw), so the check animates.
@@ -477,7 +501,7 @@ export const actions = {
   async 'imp-use'() {
     let c = null;
     for (const repo of [M.imp.repo, M.imp.local_repo, M.imp.guess_repo]) { if (repo && (c = await live(repo).catch(() => null))) break; }
-    if (c) { const f = c.files[c.recommended]; await setCurrent({ repo: c.repo, file: f.name, engine: c.engine_default || f.verdict.engine || 'llama_cpp', ...(c.source ? { source: c.source } : {}) }); go('prepare'); }
+    if (c) { const f = c.files[c.recommended]; const saved = await setCurrent({ repo: c.repo, file: f.name, engine: c.engine_default || f.verdict.engine || 'llama_cpp', ...(f.revision ? { revision: f.revision } : {}), ...(c.source && !(S.settings?.smart_source && c.source_explicit === false && !f.revision) ? { source: c.source } : {}) }); if (saved.ok) go('prepare'); }
     else { toast(t('models.this_model_wasnt_found_search'), 'info'); }
   },
 };

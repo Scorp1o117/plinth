@@ -66,6 +66,7 @@ function planFileBase(plan, name, kind) {
  * Hugging Face order yields Hugging Face links — the copy uses the chosen source, never a guess.
  */
 export function planSource(plan) {
+  if (plan?.source_locked && plan.source_authority) return plan.source_authority;
   const order = typeof plan?.source_order === 'string' ? plan.source_order.trim() : '';
   const first = Array.isArray(plan?.source_plan) ? plan.source_plan.find((s) => s && typeof s.endpoint === 'string' && s.endpoint.trim()) : null;
   const msFirst = first?.kind === 'modelscope' || order === 'modelscope_first' || order === 'modelscope_only';
@@ -77,6 +78,9 @@ export function planSource(plan) {
 
 /** The first source entry of a plan (for the "current source" line): `{kind, endpoint}` or null. */
 export function planFirstSource(plan) {
+  if (plan?.source_locked && plan.source_authority && plan.source_authority_endpoint) {
+    return { kind: plan.source_authority, endpoint: plan.source_authority_endpoint };
+  }
   const list = Array.isArray(plan?.source_plan) ? plan.source_plan : [];
   const first = list.find((s) => s && typeof s.endpoint === 'string' && s.endpoint.trim());
   return first ? { kind: first.kind === 'modelscope' ? 'modelscope' : 'huggingface', endpoint: first.endpoint.trim() } : null;
@@ -120,7 +124,8 @@ export function downloadLinks(plan) {
   const urls = planFiles(plan).map((f) => {
     const kind = planFileSource(plan, f);
     const base = planFileBase(plan, f, kind);
-    return kind === 'modelscope' ? modelscopeResolveUrl(plan?.repo, plan?.revision, f, base) : resolveUrl(plan?.repo, plan?.revision, f, base);
+    const revision = plan?.revision || (kind === plan?.source_authority ? plan?.smart_source_commit : null);
+    return kind === 'modelscope' ? modelscopeResolveUrl(plan?.repo, revision, f, base) : resolveUrl(plan?.repo, revision, f, base);
   }).filter(Boolean);
   return [...new Set(urls)];
 }

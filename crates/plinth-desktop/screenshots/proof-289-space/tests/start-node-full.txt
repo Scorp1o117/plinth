@@ -1,0 +1,10 @@
+✔ the person's own rope arguments decide the scaling (0.2151ms)
+✔ a target that is not longer than the stated length is not an extension (0.1332ms)
+ℹ tests 502
+ℹ suites 6
+ℹ pass 502
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 49447.6708

@@ -8,7 +8,10 @@ const lang = process.argv.includes('--lang') ? process.argv[process.argv.indexOf
 const L = lang === 'en'
   ? { rail: 'Studio,Instances,Models,Engines,Chat,Monitor,Settings,Help', studio: 'Studio', instances: 'Instances', models: 'Models', engines: 'Engines', monitor: 'Monitor', help: 'Help', runOptions: 'Run options', params: 'Launch parameters', prepare: 'Prepare', downloads: 'Downloads', servers: 'Running', library: 'Downloaded & imported', stale: ['“Parameters” page', '“Assets” page', '“Logs” page', '“Feedback” page', 'Assets page', 'Logs page', 'Feedback page'] }
   : { rail: '工作台,运行管理,模型,引擎,对话,监控,设置,帮助与反馈', studio: '工作台', instances: '运行管理', models: '模型', engines: '引擎', monitor: '监控', help: '帮助与反馈', runOptions: '运行选项', params: '启动参数', prepare: '准备', downloads: '下载', servers: '正在运行', library: '已下载和导入', stale: ['“参数”页', '参数页', '“资产”页', '资产页', '“日志”页', '日志页', '“反馈”页', '反馈页'] };
-const app = await launch({ port: 9295 });
+// PLINTH_MOCK_DATA: a throw-away profile whose settings.json names a free gateway_port, for a machine where the demo
+// backend's default port (17870) already belongs to a running Plinth. Unset, launch() makes its own fresh profile as
+// before. Only the launched profile changes here; every assertion below stays as it is.
+const app = await launch({ port: 9295, data: process.env.PLINTH_MOCK_DATA });
 const { page } = app;
 const results = [];
 const check = (name, ok, detail = '') => { results.push(ok); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  -- ' + detail : ''}`); };

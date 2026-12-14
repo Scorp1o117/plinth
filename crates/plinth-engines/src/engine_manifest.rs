@@ -489,10 +489,14 @@ pub fn load_with(urls: &[String], mut fetch: impl FnMut(&str) -> Result<String, 
     Err(Problem::Unreachable(notes))
 }
 
-/// [`load_with`] over the GitHub client: every engine mirror, then the official address, for the document and for its
-/// signature.
+/// Fetch a document and its signature from the same origin. A reachable stale mirror
+/// cannot mask the current list. Signature rejection still stops the walk.
 pub fn load(gh: &crate::update::GithubClient, trust: &mut Trust) -> Result<Verified, Problem> {
-    load_with(&urls(&gh.web), |url| gh.get_text(url).map_err(|e| e.to_string()), trust)
+    let mut sources = urls(&gh.web);
+    for url in urls(&gh.web) {
+        sources.extend(gh.download_urls(&url).into_iter().filter(|s| s != &url));
+    }
+    load_with(&sources, |url| gh.get_text_exact(url), trust)
 }
 
 /// The verified document of this process, loaded once and kept (an update asks about four engines in a row).

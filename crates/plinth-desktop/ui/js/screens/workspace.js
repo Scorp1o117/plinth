@@ -1,10 +1,11 @@
 // Studio: the current model and engine, start/stop, API address, memory, savings, things that need attention.
 import { $, esc, ico, toast, bad, go, fmtGb, gb, redrawKeepFocus, hint, ENGINE_NAME, errorBlock, applyVars, fmtTps, setVar } from '../util.js';
-import { S, selectedCard, librarySelection, fileOf, setCurrent, notify } from '../store.js';
+import { S, selectedCard, librarySelection, fileOf, setCurrent, notify, currentSavePending, currentSavingMessage, sameSelection } from '../store.js';
 import { legacyBanner } from './settings.js';
 import { api } from '../api.js';
 import { H, ensureModels, ensureRunning, ensureBench, rowOf, idOf, visionBadge, autoBadge, benchPanel, patchBench, loadInfo, liveTps, isLiveTps, defaultProfileFor, optionsText, engineName, buildText } from '../hub.js';
-import { tweenText } from '../motion.js';
+import { studioMotion, tweenText } from '../motion.js';
+import { beforeLaunch, launchIssue, launchNotice } from '../launchcheck.js';
 import { t, th, ta, raw, msgText } from '../i18n.js';
 
 import { runActive } from '../downloadbadge.js';
@@ -74,7 +75,7 @@ function slabTags() {
   const i = S.instance, cur = S.current, up = i.state !== 'stopped';
   const repo = up ? i.repo : cur?.repo, file = up ? i.file : cur?.file;
   if (!repo) return '';
-  const row = rowOf(idOf(repo, file)), tags = [];
+  const row = rowOf(up ? (i.library_id || idOf(repo, file)) : (cur?.library_id || idOf(repo, file))), tags = [];
   if (up && i.origin === 'auto') tags.push(autoBadge());
   if (row?.vision) tags.push(visionBadge(row));
   if (i.state === 'running' && i.profile) tags.push(`<span class="badge mist plain">${ico('save', true)}${th('studio.profile', { profile: i.profile })}</span>`);
@@ -90,6 +91,7 @@ function slabLoad() {
 function stripHtml() {
   const n = stripNumbers();
   return `<a class="slab-live" id="slab-live" href="#/monitor" data-g="${n.generating}" aria-label="${ta('studio.see_the_monitor_page_vram')}">
+    <span class="strip-plate" aria-hidden="true"></span>
     <span class="sl-dot" aria-hidden="true"></span>
     <span class="sl-k" id="sl-label">${n.label}</span>
     <span class="sl-i">${ico('gpu', true)}${th('studio.gpu_in_use', { vram: raw(n.vram) })}</span>
@@ -188,11 +190,21 @@ export function render() {
   const saved = S.savedGb || 0;
   ensureModels(); ensureRunning(); ensureBench();
   const attention = [];
-  if (h.err) attention.push({ what: t('studio.the_engine_didnt_start'), why: msgText(i.message), next: [{ label: t('studio.view_logs'), action: 'open-logs' }] });
+  const local = haveFiles(cur);
+  const check = h.err ? i.message || { code: 'start_failed' } : h.state === 'stopped' && local
+    ? beforeLaunch(S.gateway, S.engines.find((e) => e.id === cur.engine), verdict) : null;
+  if (check) {
+    if (!h.err) {
+      h.eyebrow = ENGINE_NAME[cur.engine] || cur.engine;
+      h.title = t('launchCheck.before');
+    }
+    const { reason, label, action } = launchIssue(check);
+    attention.push({ what: t(h.err ? 'studio.the_engine_didnt_start' : 'launchCheck.before'), why: reason, next: [{ label, action }] });
+  }
   // A failed start offers the next engine of the order ([`plinth_engines::recommend`], one button, never automatic): the Studio shows
   // it before the logs line, so the way forward is the first thing seen.
   if (h.err && i.fallback && i.engine === cur?.engine) attention.push({ what: th('studio.try_engine_offer', { engine: i.fallback.name }), why: msgText(i.fallback.reason), next: [{ label: t('studio.try_engine', { engine: i.fallback.name }), action: 'start-fallback' }] });
-  if (S.gateway?.listening === false && h.state !== 'empty') attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-settings' }] });
+  if (S.gateway?.listening === false && h.state !== 'empty' && (!check || check.code !== S.gateway.error?.code)) attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-settings' }] });
   if (verdict?.level === 'slow' && cur && h.state === 'stopped') attention.push({ what: t('studio.this_combination_will_be_slower'), why: msgText(verdict.reason), next: [{ label: t('studio.see_smaller_versions'), action: 'choose-file' }] });
   const expanded = el().querySelector('.studio-more')?.open;
   const paint = () => {
@@ -207,13 +219,14 @@ export function render() {
   <div class="studio-grid">
     <section class="slab" id="slab" data-state="${h.state}" aria-label="${ta('studio.current_model_and_engine')}">
       <svg class="emblem" viewBox="88 88 336 336" aria-hidden="true"><path class="e1" fill-rule="evenodd" d="M158 96H254A100 100 0 0 1 254 296H222V352H158Z M222 156H254A40 40 0 0 1 254 236H222Z"/><rect class="e2" x="112" y="360" width="288" height="56" rx="16"/></svg>
-      <p class="slab-model" role="status">${esc(h.eyebrow)}</p>
+      <p class="slab-model slab-status" role="status"><span class="pill-plate" aria-hidden="true"></span><span class="dot" aria-hidden="true" data-s="${h.state}"></span>${esc(h.eyebrow)}</p>
       <h2 id="slab-title">${h.to === 'chat' ? t('studio.chat_ready') : esc(h.title)}</h2>
       ${h.to === 'chat' ? `<strong class="studio-model-name">${esc(h.title)}</strong>` : ''}
       ${file ? `<p class="t-meta slab-model">${esc(file)}</p>` : ''}
       ${transfer || !cur && !on ? '' : `<div class="meta">${meta(h)}</div>${slabTags()}`}
       ${on ? stripHtml() : ''}
       ${slabLoad()}
+      ${check ? launchNotice(check, { preview: !h.err }) : ''}
       <div class="acts">
         <button class="btn btn-slab" id="slab-main" data-action="ws-main" ${h.busy && !h.to ? 'aria-disabled="true"' : ''}>${ico(h.main[0], true)}<span>${esc(h.main[1])}</span></button>
         ${h.state === 'empty' ? `<button id="ws-import" class="btn btn-slab-ghost" data-action="import-open">${ico('folder', true)}${t('studio.import_local')}</button>` : ''}
@@ -246,8 +259,10 @@ export function render() {
   ${hfNotices()}
   ${on ? `<details class="studio-more" ${expanded ? 'open' : ''}><summary>${t('common.benchmark')} · ${t('studio.current_run_profile')}</summary>${benchRow()}</details>` : ''}`;
   };
+  const settle = studioMotion(el());
   redrawKeepFocus(el(), paint);
   applyVars(el());
+  settle();
   if (lastHead !== h.title) { const box = $('#slab-title'); box.classList.add('swap'); lastHead = h.title; }
   if (lastState && lastState !== h.state) { const em = $('#slab .emblem'); em.classList.add('bump'); }
   lastState = h.state;
@@ -268,14 +283,32 @@ export const actions = {
     if (i.state === 'starting' || i.state === 'stopping') return;
     if (!cur) return go('models/find');
     if (!haveFiles(cur)) return go('prepare');
-    try { await api.start(cur.repo, cur.file, cur.engine, S.settings?.presets?.[cur.repo]?.[cur.file] ?? null, await defaultProfileFor(cur.repo, cur.file, cur.engine, cur.revision), cur.revision); } catch (e) { bad(btn, e.message); }
+    // A Start cannot name a selection whose save has not answered: the page paints it, the backend has not saved it,
+    // and a later refusal would leave the page and this request on different models. Starting the saved one instead
+    // would run a model the page does not show, so the click is refused and worded.
+    if (currentSavePending()) { toast(currentSavingMessage(), 'info'); return; }
+    try {
+      const preset = S.settings?.presets?.[cur.repo]?.[cur.file] ?? null;
+      const profile = await defaultProfileFor(cur.repo, cur.file, cur.engine, cur.revision, cur.library_id || null);
+      // The save can answer while the profile is read: a refusal restores the saved model, and this click must not
+      // start either model by itself (the restored page and its message already say what happened).
+      if (currentSavePending() || !sameSelection(S.current, cur)) return;
+      await api.start(cur.repo, cur.file, cur.engine, preset, profile, cur.revision, cur.library_id || null);
+    } catch (e) { bad(btn, e.message); }
   },
   async 'start-fallback'(btn) {
     const i = S.instance, cur = S.current, next = i.fallback?.engine;
     if (!cur || !next) return;
     // The person picked the offer, so it becomes their choice for this model (remembered like any other engine pick).
-    await setCurrent({ ...cur, engine: next });
-    try { await api.start(cur.repo, cur.file, next, S.settings?.presets?.[cur.repo]?.[cur.file] ?? null, await defaultProfileFor(cur.repo, cur.file, next, cur.revision), cur.revision); } catch (e) { bad(btn, e.message); }
+    // A selection still being saved is not one this click can build on: starting either model would be a guess.
+    if (currentSavePending()) { toast(currentSavingMessage(), 'info'); return; }
+    const saved = await setCurrent({ ...cur, engine: next });
+    // A save that failed leaves the previous model on the page: starting the offered engine now would run something
+    // the page does not show (and that a restart would not load). The refusal is already worded; nothing starts.
+    if (!saved.ok) return;
+    // A later click can replace this selection while its save is in flight; the offer must not start that other model.
+    if (currentSavePending() || !sameSelection(S.current, saved.selection)) return;
+    try { await api.start(cur.repo, cur.file, next, S.settings?.presets?.[cur.repo]?.[cur.file] ?? null, await defaultProfileFor(cur.repo, cur.file, next, cur.revision, cur.library_id || null), cur.revision, cur.library_id || null); } catch (e) { bad(btn, e.message); }
   },
 };
 

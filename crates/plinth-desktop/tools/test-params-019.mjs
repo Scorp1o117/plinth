@@ -126,7 +126,7 @@ globalThis.window.__TAURI__ = {
         case 'hub_call': {
           const { method, path: p } = req;
           if (p === '/models') return { status: 200, body: { data: [] } };
-          if (p === '/params/catalog') return { status: 200, body: { schemaVersion: 1, engine: 'llama_cpp', native: false, owned_flags: ['-c', '--ctx-size', '--alias'], params: CATALOG } };
+          if (p === '/params/catalog') return { status: 200, body: { schemaVersion: 1, engine: 'llama_cpp', native: false, owned_flags: ['-m', '--model', '--host', '--port', '-a', '--alias', '--embedding', '--embeddings', '-ot', '--override-tensor', '-mm', '--mmproj', '--mmproj-auto', '--no-mmproj', '--no-mmproj-auto', '-md', '--model-draft', '--spec-draft-model', '--webui', '--ui', '--no-webui', '--no-ui'], params: CATALOG } };
           if (p === '/models/fit') return { status: 200, body: { fits: true, estimated: true, need_vram_bytes: 8e9, need_ram_bytes: 2e9, offload: 'All on the GPU' } };
           if (p === '/models/settings' && method === 'GET') {
             if (profilesUnreadable) return { status: 500, body: { error: { code: 'internal', params: { detail: 'the store did not answer' }, message: 'the store did not answer' } } };
@@ -295,27 +295,27 @@ test('a file changed outside Plinth is a conflict: nothing is written, and the p
   has('value="4096"', 'the context on the page is the disk one');
 });
 
-test('a raw flag that duplicates a control blocks saving until one side is chosen', async () => {
+test('a raw inference flag and a control are one choice, and the raw value is the one kept', async () => {
   const f = FILES[3];
   await open(f, { disk: launchFile(ID(f), { context: 8192, extra_args: ['-c', '4096'] }) });
   has('id="params-raw-conflict"', 'the duplicate is reported, not silently kept');
   has('data-action="params-raw-drop" data-k="ctx"', 'the person can remove their raw flag');
-  lacks('data-action="params-raw-use" data-k="ctx"', 'the engine would refuse the reserved raw flag');
+  has('data-action="params-raw-use" data-k="ctx"', 'an inference flag is theirs to keep; the engine does not reserve it');
   assert.match(html(), /id="params-save"[\s\S]{0,150}?aria-disabled="true"/, 'saving is blocked while a raw flag and a control claim the same option');
-  // Remove the raw flag: the control keeps the option, and the file no longer carries a second copy.
-  params.actions['params-raw-drop']({ dataset: { k: 'ctx' }, classList: { add() {}, remove() {} } });
-  lacks('id="params-raw-conflict"', 'the conflict is gone after the raw flag is removed');
+  // Keep the raw flag: the control is cleared, and the file carries only the person's own value.
+  params.actions['params-raw-use']({ dataset: { k: 'ctx' }, classList: { add() {}, remove() {} } });
+  lacks('id="params-raw-conflict"', 'the conflict is gone after one side is chosen');
   await params.actions['params-save'](btn());
-  assert.deepEqual(saveCalls[0].file.extra_args, [], 'the raw flag and its value were removed together');
-  assert.equal(saveCalls[0].file.context, 8192, 'the control still sets the context');
+  assert.deepEqual(saveCalls[0].file.extra_args, ['-c', '4096'], 'the raw flag and its value are kept together');
+  assert.equal(saveCalls[0].file.context, null, 'the control no longer claims the option');
 });
 
 test('an owned flag is blocked even without a control and removing an inline value preserves its neighbour', async () => {
   const f = FILES[4];
-  await open(f, { disk: launchFile(ID(f), { extra_args: ['--ctx-size=4096', '--temp', '0.7'] }) });
+  await open(f, { disk: launchFile(ID(f), { extra_args: ['--alias=other', '--temp', '0.7'] }) });
   await params.actions['params-save'](btn());
   assert.equal(saveCalls.length, 0);
-  params.actions['params-raw-drop']({ dataset: { k: 'ctx' } });
+  params.actions['params-raw-drop']({ dataset: { k: 'alias' } });
   await params.actions['params-save'](btn());
   assert.deepEqual(saveCalls[0].file.extra_args, ['--temp', '0.7']);
 });
@@ -351,8 +351,10 @@ test('when the model is running the bar never offers a second start, and saving 
   has(EN_BAR('params.running_note_port', 18081), 'the note names the port the model serves on');
   has(EN_BAR('params.running_bar_clean', 18081), 'the bar says what state the running model is in');
   has('id="params-apply-note"', 'the "when changes apply" card has its own line');
-  has(EN_BAR('params.running_apply', 18081), 'and says a restart is what applies the change');
-  has('data-to="instances"', 'the restart is the person\'s own move on Instances, named there');
+  has(EN_BAR('params.running_apply', 18081), 'and says a stop and a start in the Studio is what applies the change');
+  has('data-to="workspace"', "the restart/move is the person's own stop and start in the Studio, named there");
+  has(EN['params.go_to_studio'], 'the link says where that is');
+  assert.ok(!html().includes('data-to="instances"'), 'no link sends a launch-file restart to Instances');
   assert.ok(hasAction('params-save'), 'the save is still there');
   has(EN['params.save_for_next_start'], 'and it is named for the next start, not for starting');
   assert.ok(!primary(), 'no black primary action while the model is running and clean');
@@ -438,6 +440,18 @@ test('a running model says the change takes effect after a restart, and claims n
   assert.ok(!/params-apply-now|apply now/.test(html()), 'no control offers to apply a change to the running engine');
 });
 
+test('the restart guidance names the Studio in both languages, never Instances', () => {
+  const pairs = [
+    [EN, 'Studio', 'Instances'], [ZH, '工作台', '运行管理'],
+  ];
+  for (const [catalog, studio, instances] of pairs) {
+    for (const key of ['params.running_apply', 'params.other_running_bar', 'params.start_over_other', 'params.start_over_running']) {
+      assert.ok(catalog[key].includes(studio), `${key} names ${studio}: ${catalog[key]}`);
+      assert.ok(!catalog[key].includes(instances), `${key} must not send a launch-file restart to ${instances}: ${catalog[key]}`);
+    }
+  }
+});
+
 test('the catalog decides which controls exist, and an option the engine lacks is disabled with its reason', async () => {
   const f = FILES[7];
   await open(f, { disk: launchFile(ID(f), { context: 8192 }) });
@@ -492,7 +506,9 @@ test('A: a page for another model never disturbs the running one, and offers no 
   assert.equal(barText(), EN['params.other_running_bar'].replace('{model}', 'Qwen3 8B').replace('{port}', '18081'), 'the bar says what saving does and where the start is');
   assert.ok(!html().includes('data-action="params-save-start"'), 'no Save and start while another model runs');
   assert.ok(!html().includes('class="btn btn-primary"'), 'and no black primary action at all');
-  has('data-to="instances"', 'the move on Instances is the person own');
+  has('data-to="workspace"', "the move is the person's own stop and start in the Studio");
+  has(EN['params.go_to_studio'], 'the link says where that is');
+  assert.ok(!html().includes('data-to="instances"'), 'Instances is not named as the way to apply a launch file');
   // Even reached directly, the start action refuses and asks for no engine command, naming the model in the way.
   await params.actions['params-save-start'](btn());
   assert.equal(cmds('instance_start'), 0, 'the start action asked for no start');

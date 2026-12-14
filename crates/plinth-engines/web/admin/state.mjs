@@ -32,6 +32,7 @@ const ZH = {
   login_unavailable: '这个网关还没有管理密钥，暂时没有可以登录的密钥。请在 Plinth 应用的设置里生成。',
   login_open: '这个网关现在不需要登录（局域网无密钥模式）。登录后改设置会用会话保护这个标签页。',
   login_hint_local: '在这台电脑上，Plinth 应用和命令行不需要这里的登录。',
+  login_hint_exempt: '已开启本机豁免。本机程序可能无需密钥、也无需本页登录，就能切换或停止正在运行的模型；这不是改模型文件。其他设备仍需密钥。本页管理操作需登录。仅在信任本机用户和程序时启用。',
   session_pill: '已登录',
   session_left: '{n} 后需要重新登录',
   logout: '退出登录',
@@ -152,7 +153,10 @@ const ZH = {
   invalid_url: '地址必须以 http:// 或 https:// 开头。',
   invalid_endpoint: '更新地址必须留空或是 https:// 地址。',
   invalid_path: '模型库必须是一个已存在的文件夹的完整路径。',
-  invalid_key: '管理密钥至少 20 个字符。',
+  invalid_key: '管理密钥需要 20 到 128 个可打印的 ASCII 字符，不能有空格。',
+  separate_management: '请将局域网设置和管理密钥分开保存。',
+  confirm_management: '替换管理密钥？旧密钥将立即失效，所有管理会话都会结束。',
+  management_changed: '管理密钥已替换，请用新密钥重新登录。',
   invalid_access_key: '访问密钥需要 16 到 128 个可打印字符，不能有空格。',
   invalid_order: '来源顺序不对。',
   error_generic: '保存没有成功：{message}',
@@ -201,6 +205,7 @@ const EN = {
   login_unavailable: 'This gateway has no management key yet, so there is nothing to sign in with. Generate one in the Plinth app settings.',
   login_open: 'This gateway needs no sign-in right now (no-key LAN mode). Signing in makes changes from this tab use a protected session.',
   login_hint_local: 'On this PC the Plinth app and the command line do not need this sign-in.',
+  login_hint_exempt: 'The loopback exemption is on. A local program may switch or stop the running model without a key or a sign-in here; it does not change model files. Other devices still need the key. Management actions on this page require a sign-in. Enable it only when you trust local users and programs on this PC.',
   session_pill: 'Signed in',
   session_left: 'sign-in ends in {n}',
   logout: 'Sign out',
@@ -321,7 +326,10 @@ const EN = {
   invalid_url: 'An address must start with http:// or https://.',
   invalid_endpoint: 'The update address must be empty or an https:// address.',
   invalid_path: 'The library must be the full path of an existing folder.',
-  invalid_key: 'The management key is at least 20 characters.',
+  invalid_key: 'Use 20 to 128 printable ASCII characters without spaces for the management key.',
+  separate_management: 'Save LAN changes separately from the management key.',
+  confirm_management: 'Replace the management key? The old key will stop working immediately and all admin sessions will end.',
+  management_changed: 'Management key replaced. Sign in again with the new key.',
   invalid_access_key: 'An access key needs 16 to 128 printable characters, without spaces.',
   invalid_order: 'That source order is not one of the three.',
   error_generic: 'The save did not work: {message}',
@@ -561,6 +569,9 @@ export function mapSession(raw, lang) {
     idleTimeout: Number(r.idle_timeout_secs) || 0,
     loginAvailable: !!r.login_available,
     keyRequired: !!r.key_required,
+    // Whether this very request may read the management routes (status, net, ...) with no key and no session. A gateway
+    // that does not say (an older build) leaves it null, and the page falls back to the mode words below.
+    readWithoutSession: typeof r.read_without_session === 'boolean' ? r.read_without_session : null,
     noKeyLan: !!r.no_key_lan,
     managementKeySet: !!r.management_key_set,
     managementFromHere: !!r.management_from_here,
@@ -579,6 +590,39 @@ export function needsLogin(session) {
 export function canChange(session) {
   if (!session) return false;
   return session.authenticated || session.noKeyLan;
+}
+
+/**
+ * Whether the page may read the gateway's status, models and network view. `key_required` is the gateway's LAN key
+ * mode (`remote && lan_require_key`), not "this one request needs a key": from this PC too, a management read is
+ * refused (and counted as a wrong key) until the page has a session, while a local-only gateway and the no-key LAN
+ * mode leave those reads open. So a page that is not signed in on a key gateway must send nothing there; the session
+ * answer is the only thing it may ask for (that route is how the browser signs in, and it is never counted).
+ *
+ * `read_without_session` is the gateway's own answer to that same question for this very request; it also covers the
+ * loopback exemption, which the mode words cannot tell apart from the key mode. It is trusted when present. When an
+ * older gateway does not send it, the mode words are the cautious fallback: a key gateway reads nothing before a
+ * sign-in, as before. A page whose session answer has not arrived (or failed) is `null` and reads nothing either.
+ */
+export function canRead(session) {
+  if (!session) return false;
+  if (session.authenticated) return true;
+  if (session.readWithoutSession === true) return true;
+  if (session.readWithoutSession === false) return false;
+  return session.noKeyLan || !session.keyRequired;
+}
+
+/**
+ * Which note the sign-in form carries. The loopback exemption is the one unsigned local key-mode page whose reads are
+ * open: `read_without_session` is true while `key_required` and `management_from_here` are true and the no-key LAN mode
+ * is off. The note names what that switch lets local programs do without ever turning this read-only panel into a write
+ * page; the mode words alone cannot tell the exemption apart from the key mode.
+ */
+export function loginNoteKey(session) {
+  if (!session || session.authenticated) return null;
+  if (session.noKeyLan) return 'login_open';
+  if (session.readWithoutSession === true && session.keyRequired && session.managementFromHere) return 'login_hint_exempt';
+  return session.managementFromHere ? 'login_hint_local' : null;
 }
 
 /**
@@ -744,7 +788,7 @@ export function validateSettings(form) {
   if (endpoint && !/^https:\/\/[^\s/]+/i.test(endpoint)) errors.endpoint = 'invalid_endpoint';
   if (form?.library !== undefined && !looksLikeFolderPath(form.library)) errors.library = 'invalid_path';
   const mk = String(form?.managementKey || '');
-  if (mk && mk.trim().length < 20) errors.managementKey = 'invalid_key';
+  if (mk && !/^[\x21-\x7e]{20,128}$/u.test(mk.trim())) errors.managementKey = 'invalid_key';
   const ak = String(form?.accessKey || '').trim();
   if (ak && (ak.length < 16 || ak.length > 128 || !/^[\x21-\x7e]+$/.test(ak))) errors.accessKey = 'invalid_access_key';
   return errors;

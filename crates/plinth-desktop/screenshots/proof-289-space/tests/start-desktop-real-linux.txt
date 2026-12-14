@@ -1,0 +1,11 @@
+test real::prepare::space::tests::three_volumes_charge_temp_once_cache_once_and_each_output_copy ... ok
+test real::prepare::space::tests::totals_saturate_instead_of_wrapping ... ok
+test real::prepare::space::tests::unknowns_and_estimates_are_advisory ... ok
+test real::prepare::tests::a_download_event_maps_to_the_phase_the_runtime_reports ... ok
+test real::prepare::tests::a_plan_read_of_a_multi_part_model_says_which_file_and_part_it_is_on ... ok
+test real::prepare::tests::a_start_refuses_only_a_folder_that_is_gone_and_a_new_location_recovers ... ok
+test real::prepare::tests::each_shard_keeps_its_latest_source_through_verification ... ok
+test real::prepare::tests::smart_source_requires_an_unchanged_unlocked_public_plan ... ok
+test real::prepare::tests::the_plan_carries_a_fetchable_projector_for_a_vision_model_and_none_for_a_native_pack ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 287 filtered out; finished in 0.12s

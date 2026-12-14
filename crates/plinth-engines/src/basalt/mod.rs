@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 use plinth_core::fingerprint::{Inputs, SourceInput, Status};
 use plinth_core::hash::sha256_file;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::adapter::{EngineAdapter, Progress};
@@ -34,6 +35,7 @@ use crate::engine_build::{self, BuildMeta, LinkItem};
 use crate::error::{Error, Result};
 use crate::hardware::HardwareFacts;
 use crate::hwclass::{HwClass, NvidiaGen};
+use crate::kvsupport;
 use crate::library::Library;
 use crate::model_digest;
 use crate::native_step;
@@ -42,6 +44,8 @@ use crate::qwen4::{self, Gate, GGUF_SHARDS};
 pub mod mtp;
 pub mod native_pack;
 pub mod notice;
+pub mod official;
+pub mod pack_meta;
 pub mod requant;
 use crate::supervisor::free_port;
 use crate::types::*;
@@ -169,6 +173,47 @@ fn vision_on(opts: &LaunchOptions) -> bool {
     matches!(opts.mmproj, Some(MmprojChoice::File(_)))
 }
 
+/// What a start of a **native** `.basalt` pack writes into the run config's `vision` key, and the sentence that says why.
+///
+/// A native pack is used as it is — Plinth does not convert it — so pictures come from the pack's own `vision/mmproj`
+/// section (`pack_meta::vision_tower`), never from the extension and never from a projector file beside it. The
+/// person's own choice is on top of that fact (issue #282):
+///
+/// * turned off — the key is left out whatever the pack holds;
+/// * a projector chosen by hand — a manual attempt: it asks the engine for pictures, and the engine decides;
+/// * otherwise the pack's own table decides, and a pack nobody could read asks for nothing rather than guessing.
+///
+/// `choice` is the person's setting (`None` = automatic).
+pub(crate) fn native_vision_written(pack: &Path, choice: Option<&MmprojChoice>) -> (bool, String) {
+    use pack_meta::{VisionTower, VISION_SECTION};
+    if matches!(choice, Some(MmprojChoice::Off)) {
+        return (false, "you turned pictures off for this model, so the run config says nothing about `vision` and Basalt's own default (off) applies: this pack runs text only.".to_string());
+    }
+    let asked = matches!(choice, Some(MmprojChoice::File(_)));
+    match pack_meta::vision_tower(pack) {
+        VisionTower::Tower { size } => (
+            true,
+            format!("the pack's own section table names a `{VISION_SECTION}` section of {size} bytes, so the run config sets \"vision\": \"dynamic\" and Basalt reads the tower from the pack itself (its own encoder, no separate program, and no video memory at rest)."),
+        ),
+        VisionTower::NoTower if asked => (
+            true,
+            format!("the pack's own section table has no `{VISION_SECTION}` section, but you asked for pictures yourself, so the run config sets \"vision\": \"dynamic\" and Basalt decides at load (this pack has no tower for it to read)."),
+        ),
+        VisionTower::NoTower => (
+            false,
+            format!("the pack's own section table has no `{VISION_SECTION}` section, so the run config says nothing about `vision` and Basalt's own default (off) applies: this pack runs text only."),
+        ),
+        VisionTower::Unknown if asked => (
+            true,
+            "Plinth could not read this pack's section table, so it cannot tell whether the pack holds the vision tower; you asked for pictures yourself, so the run config sets \"vision\": \"dynamic\" and Basalt decides at load.".to_string(),
+        ),
+        VisionTower::Unknown => (
+            false,
+            "Plinth could not read this pack's section table, so it cannot tell whether the pack holds the vision tower; the run config says nothing about `vision` and Basalt's own default (off) applies.".to_string(),
+        ),
+    }
+}
+
 /// The projector of a plan that is being carried out: the file the plan pinned, which has to be there still. A projector that was
 /// there when the plan was approved and is gone now would turn the same approval into a text-only pack, converted again for
 /// nobody, so it is a refusal.
@@ -256,18 +301,120 @@ pub fn trunk_layers(version: &str, facts: &crate::gguf::GgufFacts) -> Option<u64
     trunk_adapter_for(version, facts).then(|| facts.block_count?.checked_sub(facts.nextn_predict_layers?))?
 }
 
-/// The next-token layer of the model file that the drafter step ([`mtp`]) reads for Basalt `version`: the layer index, or none for a
-/// build without the step or a file without such a layer.
-pub fn mtp_layer_for(version: &str, facts: &crate::gguf::GgufFacts) -> Option<u64> {
-    if !mtp::for_build(version) || facts.architecture.as_deref() != Some("qwen4exp") {
-        return None;
-    }
-    mtp::layer_of(facts.block_count?, facts.nextn_predict_layers?)
+/// The Basalt builds whose converter interface for a drafter is the one this step was written against: v0.7.2 and v0.7.3
+/// add no option and remove or rename none (`tools/convert/convert.py` still takes `--mtp-source` and `--draft-vocab` and
+/// writes `mtp/dense`, `mtp/dense.index`, `mtp/experts`, `mtp/experts.layout`; `model_sections.py` still declares
+/// `MTP_H, MTP_FF, MTP_NE`; the state document still offers `--drafter mtp` for Qwen4). Listing a build here is not a claim
+/// that the step was run on it: that is [`mtp::for_build`], and [`MtpChoice::On`] is what asks for the step on the others.
+pub const MTP_DRAFTER_BUILDS: &[&str] = &["v0.7.1", "v0.7.2", "v0.7.3"];
+
+/// What the person's model setting (`basalt_mtp` in `plinth.model.json`) says about the drafter step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MtpChoice {
+    /// Plinth's own choice: the step on the build it was proven for, and a note that says why a build with the same
+    /// interface does not get it unless the person asks (with how to ask).
+    #[default]
+    Auto,
+    /// Never make a drafter: the pack is built without one, and the plan says the person asked for that.
+    Off,
+    /// Ask for the drafter explicitly: the step runs on every build of [`MTP_DRAFTER_BUILDS`], measured here or not, with the
+    /// plan saying which build it was measured on and that the engine's load is the engine's own answer. A build outside
+    /// that list is refused rather than converted without the drafter that was asked for.
+    On,
 }
 
-/// Whether the pinned files get the drafter step for Basalt `version`.
-pub fn mtp_for_pinned(version: &str) -> bool {
-    mtp_layer_for(version, &pinned_facts()).is_some()
+impl MtpChoice {
+    /// The word the model setting holds.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MtpChoice::Auto => "auto",
+            MtpChoice::Off => "off",
+            MtpChoice::On => "on",
+        }
+    }
+}
+/// Whether this build's converter interface can make a pack with a drafter at all (see [`MTP_DRAFTER_BUILDS`]).
+pub fn mtp_takes_drafter(version: &str) -> bool {
+    MTP_DRAFTER_BUILDS.contains(&version)
+}
+
+/// Why the converter in `conv` cannot write the drafter this step produces, or `Ok(())` when it can. The installed files
+/// are read, never the build's version: the step needs the converter's own `--mtp-source`/`--draft-vocab` options and the
+/// `mtp/dense` and `mtp/experts` sections it writes, and the trunk adapter needs the `model_sections.py` constants it sets
+/// to this model's widths. A converter that does not show them is refused before anything is converted.
+pub fn mtp_converter_can_draft(conv: &Path) -> Result<()> {
+    let read = |name: &str| -> Result<String> {
+        let path = conv.join(name);
+        std::fs::read_to_string(&path).map_err(|e| Error::Unsupported(format!("Basalt's MTP drafter step needs {name} in the converter folder {}, and it cannot be read: {e}. Nothing was converted.", conv.display())))
+    };
+    let convert = read("convert.py")?;
+    let sections = read("model_sections.py")?;
+    let mut missing: Vec<String> = Vec::new();
+    for flag in ["--mtp-source", "--draft-vocab"] {
+        if !convert.contains(flag) {
+            missing.push(format!("`{flag}` in convert.py"));
+        }
+    }
+    for section in ["mtp/dense", "mtp/experts"] {
+        if !convert.contains(section) {
+            missing.push(format!("the `{section}` section in convert.py"));
+        }
+    }
+    if !sections.contains("MTP_H") || !sections.contains("MTP_FF") || !sections.contains("MTP_NE") {
+        missing.push("the MTP_H, MTP_FF and MTP_NE widths in model_sections.py".into());
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Unsupported(format!(
+        "The Basalt converter in {} cannot write the MTP drafter this model asks for ({} is missing), so Plinth did not convert anything. Install the pinned converter (`plinth engine install --engine basalt --only basalt-converter-071`), or set `basalt_mtp` back to \"auto\" in the model's plinth.model.json to make the pack without one.",
+        conv.display(),
+        missing.join(", ")
+    )))
+}
+
+/// What the model's own settings say about the drafter step (`basalt_mtp` in `plinth.model.json`): `auto` (absent), `off`
+/// or `on`. A file whose settings cannot be read uses `auto`: the setting decides whether the pack gets a drafter, never
+/// whether the model can be converted.
+pub fn mtp_choice_of(model: &ModelFiles) -> MtpChoice {
+    let Some(first) = model.shards.first() else { return MtpChoice::Auto };
+    let (Some(dir), Some(file)) = (first.parent(), first.file_name().and_then(|n| n.to_str())) else { return MtpChoice::Auto };
+    crate::modelmeta::read_dir_entries(dir).get(file).and_then(|e| e.as_ref().ok()).and_then(|m| m.basalt_mtp).unwrap_or_default()
+}
+
+/// The next-token layer of the model file that the drafter step ([`mtp`]) reads for Basalt `version` and the person's
+/// [`MtpChoice`]: the layer index, or none.
+///
+/// * `Auto`: the step on the build it was proven for ([`mtp::for_build`]), none on the others (the plan says why, and how
+///   to ask);
+/// * `Off`: never;
+/// * `On`: on every build whose converter interface is checked ([`mtp_takes_drafter`]), measured or not — and an error for
+///   a build outside that list, instead of a pack that quietly lacks the drafter the person asked for.
+///
+/// None of these reads a model file; a file without the next-token layer has no layer whatever the choice, which the plan
+/// says in its own words.
+pub fn mtp_layer_for(version: &str, facts: &crate::gguf::GgufFacts, choice: MtpChoice) -> std::result::Result<Option<u64>, String> {
+    let layer = (facts.architecture.as_deref() == Some("qwen4exp"))
+        .then(|| facts.block_count.zip(facts.nextn_predict_layers))
+        .flatten()
+        .and_then(|(blocks, nextn)| mtp::layer_of(blocks, nextn));
+    match (choice, layer) {
+        (MtpChoice::Off, _) => Ok(None),
+        (MtpChoice::On, Some(layer)) if mtp_takes_drafter(version) => Ok(Some(layer)),
+        (MtpChoice::On, Some(_layer)) => Err(format!(
+            "You asked for the MTP drafter (`basalt_mtp: \"on\"`), but Basalt {version} is not a build whose drafter interface Plinth has checked ({}), so Plinth does not know that it would take a pack with one. Set `basalt_mtp` to \"auto\" to convert the pack without a drafter, or use one of those builds. Nothing was converted.",
+            MTP_DRAFTER_BUILDS.join(", ")
+        )),
+        (MtpChoice::On, None) => Ok(None),
+        (MtpChoice::Auto, Some(layer)) if mtp::for_build(version) => Ok(Some(layer)),
+        (MtpChoice::Auto, _) => Ok(None),
+    }
+}
+
+/// Whether the pinned files get the drafter step for Basalt `version` and the person's choice ([`mtp_layer_for`]).
+pub fn mtp_for_pinned(version: &str, choice: MtpChoice) -> Result<bool> {
+    mtp_layer_for(version, &pinned_facts(), choice).map(|l| l.is_some()).map_err(|why| Error::Unsupported(why))
 }
 
 /// The tensor directories of the model's shards, for the requantize plan.
@@ -301,25 +448,89 @@ pub fn requant_plan_lenient(version: &str, shards: &[PathBuf], trunk: Option<u64
 /// file is left out with a warning; only a file the converter cannot read at all is an error.
 fn pack_decisions(version: &str, model: &ModelFiles) -> Result<(bool, requant::Plan, Option<mtp::Plan>, Vec<String>)> {
     let mut warnings = qwen4::gguf_warnings("Basalt", model);
+    if !version_shape_known(version) {
+        warnings.push(format!(
+            "Plinth cannot tell which converter and config shape Basalt {version} takes (its version cannot be compared with v0.7.0), so it converts as it would for v0.7.0 and later: no `--no-draft` for the converter, and whole layer groups. If this build is older than v0.7.0 the engine says so in its own words; nothing is changed by Plinth."
+        ));
+    }
     if let Some(g) = layer_groups_problem(version, &model.facts) {
         warnings.push(format!("{} Plinth converts the file anyway and the engine decides at start.", layer_groups_sentence(version, g)));
     }
     let adapter = trunk_adapter_for(version, &model.facts);
     let (rq, rq_warning) = requant_plan_lenient(version, &model.shards, trunk_layers(version, &model.facts), down_choice_of(model));
     warnings.extend(rq_warning);
-    let mtp = match mtp_layer_for(version, &model.facts) {
-        Some(layer) if adapter => match mtp::plan(&shard_tables(&model.shards)?, layer) {
-            Ok(p) => Some(p),
+    let choice = mtp_choice_of(model);
+    // What the file's own header says about a next-token layer: the drafter step needs it, and a person who asked for one
+    // gets the reason in the plan when this file has none, instead of a pack that quietly lacks it.
+    let nextn_layer = (model.facts.architecture.as_deref() == Some("qwen4exp"))
+        .then(|| model.facts.block_count.zip(model.facts.nextn_predict_layers))
+        .flatten()
+        .and_then(|(blocks, nextn)| mtp::layer_of(blocks, nextn));
+    let mtp = match mtp_layer_for(version, &model.facts, choice) {
+        Ok(Some(layer)) if adapter => match mtp::plan(&shard_tables(&model.shards)?, layer) {
+            Ok(p) => {
+                if !mtp::for_build(version) {
+                    // An explicit request on a build with the same interface: made, and said plainly. The converter's own
+                    // options and sections are checked before the step runs (see `pack_job`), and the engine's load of the
+                    // pack is the engine's own answer; nothing here claims this build was measured.
+                    warnings.push(format!(
+                        "You asked for the MTP drafter (`basalt_mtp: \"on\"`), and Basalt {version} takes the converter's `--mtp-source`/`--draft-vocab` options and writes the same `mtp/*` sections as Basalt {} (Plinth's drafter step was run and its pack loaded on {} only). Plinth checks the installed converter for those options and sections before the step runs; whether this build loads the pack is the engine's own answer at start.",
+                        mtp::BUILD, mtp::BUILD
+                    ));
+                }
+                Some(p)
+            }
             Err(why) => {
                 warnings.push(format!("Plinth cannot make the MTP drafter from this file ({why}); the pack is made without one."));
                 None
             }
         },
-        Some(_) => {
+        Ok(Some(_)) => {
             warnings.push("This file needs no trunk adapter, so the MTP drafter is left out; the pack is made without one.".into());
             None
         }
-        None => None,
+        Ok(None) => {
+            match choice {
+                // the person's own refusal is written as theirs, not as a capability of the file
+                MtpChoice::Off => {
+                    if nextn_layer.is_some() {
+                        warnings.push(format!(
+                            "You turned the MTP drafter off for this model (`basalt_mtp: \"off\"`), so the pack is made without one. This model file has a next-token layer (blk.{}), and the pack stays the smaller one; set `basalt_mtp` to \"auto\" if the pack should have one.",
+                            nextn_layer.unwrap_or_default()
+                        ));
+                    }
+                }
+                // an explicit request that the file cannot satisfy is said, with the header fact that decides it
+                MtpChoice::On => {
+                    warnings.push(format!(
+                        "You asked for the MTP drafter (`basalt_mtp: \"on\"`), but this model file has no next-token layer to take it from (its header asks for {} next-token layer(s) after {} blocks), so the pack is made without one.",
+                        model.facts.nextn_predict_layers.unwrap_or(0),
+                        model.facts.block_count.unwrap_or(0)
+                    ));
+                }
+                // Plinth's own default: the step on the build it was proven for, and the reason a build with the same
+                // interface does not get it unless the person asks. A pack made without a drafter is never a silent loss.
+                MtpChoice::Auto => {
+                    if let Some(layer) = nextn_layer {
+                        if mtp_takes_drafter(version) {
+                            warnings.push(format!(
+                                "This model file has a next-token layer (blk.{layer}), but Plinth's MTP drafter step was run and its pack loaded on Basalt {} only, so this pack is made without a drafter. Basalt {version} has the same converter interface for one (no option removed or renamed, checked from the source), so an explicit `basalt_mtp: \"on\"` in this model's plinth.model.json asks for it; Plinth then reads the installed converter before the step runs. Plinth does not claim this build was measured.",
+                                mtp::BUILD
+                            ));
+                        } else {
+                            warnings.push(format!(
+                                "This model file has a next-token layer (blk.{layer}), but Plinth's MTP drafter step is proven for Basalt {} only and {version} is not a build whose drafter interface Plinth has checked, so the pack is made without a drafter. Plinth does not know whether {version} takes one.",
+                                mtp::BUILD
+                            ));
+                        }
+                    }
+                }
+            }
+            None
+        }
+        // An explicit request for a build that Plinth has not checked: refused, before anything is converted, rather
+        // than a pack that lacks the drafter the person asked for.
+        Err(why) => return Err(Error::Unsupported(why)),
     };
     Ok((adapter, rq, mtp, warnings))
 }
@@ -374,12 +585,16 @@ pub fn layer_groups_refusal(version: &str, g: LayerGroups) -> Error {
     Error::refused(plinth_core::msg::Code::BasaltLayersNotGroups, layer_groups_sentence(version, g), params)
 }
 
-/// The digest of the code in `text` (a source file of this module): the text up to its tests, with line endings made the same, so
-/// a checkout with CRLF or LF gives one answer. Part of the pack identity ([`requant::code_digest`], [`mtp::code_digest`]).
+/// The digest of the code in `text` (a source file of this module): the file's own bytes up to its tests. Part of the pack
+/// identity ([`requant::code_digest`], [`mtp::code_digest`], [`crate::gguf::code_digest`]).
+///
+/// The bytes are the bytes: a checkout whose files end in CRLF and one whose files end in LF give two digests of the same
+/// code. That is not normalised here, and must not be: a pack stamped by a released build carries the digest of the
+/// checkout that build was made from, and a rule that normalised line endings now would make every such pack stale
+/// without a line of conversion code having changed (issue #279 review). The `replace` that once stood here was a no-op
+/// (a newline replaced by the same newline); it is gone, and the digests it produced are the ones this still produces.
 pub(crate) fn source_digest(text: &str) -> String {
-    let text = text.replace("
-", "\n");
-    let code = text.split("\n#[cfg(test)]").next().unwrap_or(&text);
+    let code = text.split("\n#[cfg(test)]").next().unwrap_or(text);
     plinth_core::hash::sha256_bytes(code.as_bytes())
 }
 
@@ -495,6 +710,10 @@ fn serve_ok(root: &Path) -> bool {
 /// Plinth pins for the version it installs (v0.7.1) and from the v0.7.2 release asset digest. A folder build is
 /// recognised by this table alone (issue #61); a build Plinth downloads itself still goes through the pinned asset
 /// check in `install`, which is unchanged.
+///
+/// This table is not the only route any more: a release that has no row here is recognised through the install records
+/// of the library ([`BasaltAdapter::detect_release_by_record`]), which is what lets a later official release Plinth has
+/// itself installed from a checksum it trusts be recognised and imported without a new row being written by hand.
 pub(crate) const RELEASE_EXE_PINS: &[(&str, u64, &str)] = &[
     ("v0.7.1", 272_913_920, "225294f893ab8b0832cd577948dd83bdd53524c8cb2ddf338ae844a332cc6450"),
     ("v0.7.2", 202_115_072, "71fb1cacb1106b264a4e7ad4c278a5b95b65fc199853b71de4109a8769ec307a"),
@@ -513,6 +732,38 @@ struct ReleaseFolder {
     recognition: String,
 }
 
+/// The files an official release folder has beside its executable: the serve tree, the tool the converter imports and the Qwen4
+/// profile the release ships. Every recognition route requires exactly these.
+fn release_layout_ok(root: &Path) -> bool {
+    root.join("serve").join("__init__.py").is_file()
+        && root.join("tools").join("model_file.py").is_file()
+        && root.join("data").join("profiles").join("qwen4exp-40x256.prof").is_file()
+}
+
+/// `v0.7.2`: the shape `basalt --version` answers and the one every version comparison in this crate reads
+/// ([`crate::update::issues::compare_versions`], [`version_shape_known`]). A version that is not this shape is never the
+/// version of a recognised folder, whichever route recognised it.
+fn is_release_version(v: &str) -> bool {
+    v.starts_with('v') && v.len() >= 4 && v[1..].chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+/// The shape of a release tag the update chain itself accepts (`crate::update::converter::valid_tag`): `v` and three
+/// numbers. A version recorded by an install that is not this shape cannot have come from that chain, so it never
+/// becomes the version of a folder.
+fn is_release_tag(v: &str) -> bool {
+    v.strip_prefix('v').is_some_and(|rest| rest.split('.').count() == 3 && rest.split('.').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// Where the checksums of an installed build came from, in the words the recognition sentence uses.
+fn checksum_source_words(trust: crate::update::ChecksumTrust) -> &'static str {
+    match trust {
+        crate::update::ChecksumTrust::Pinned => "a checksum pinned in Plinth",
+        crate::update::ChecksumTrust::SignedManifest => "the signed engine list",
+        crate::update::ChecksumTrust::GithubOfficial => "the checksum api.github.com publishes",
+        _ => "a checksum Plinth does not trust",
+    }
+}
+
 /// Recognises an unpacked official Basalt release (issue #61): `<root>/bin/basalt.exe` whose size and SHA-256 are
 /// exactly a pinned release exe, beside the serve tree, `tools/model_file.py` and the Qwen4 profile the release
 /// ships. The version comes from the pin the exe matches, never from a folder name. The scan adds its second witness
@@ -528,7 +779,7 @@ fn detect_release_with(root: &Path, exe: &Path, pins: &[(&str, u64, &str)]) -> O
     if got != *sha {
         return None;
     }
-    if !root.join("serve").join("__init__.py").is_file() || !root.join("tools").join("model_file.py").is_file() || !root.join("data").join("profiles").join("qwen4exp-40x256.prof").is_file() {
+    if !release_layout_ok(root) {
         return None;
     }
     Some(ReleaseFolder {
@@ -565,8 +816,7 @@ fn basalt_version_of(exe: &Path) -> Option<String> {
     }
     let v = text.trim().lines().next()?.trim().to_string();
     // `v0.7.2` exactly: a banner with more words is not a version answer.
-    let ok = v.starts_with('v') && v.len() >= 4 && v[1..].chars().all(|c| c.is_ascii_digit() || c == '.');
-    ok.then_some(v)
+    is_release_version(&v).then_some(v)
 }
 
 fn converter_ok(dir: &Path) -> bool {
@@ -601,6 +851,11 @@ fn missing_serve_tree(root: &Path, exe_rel: &Path) -> Vec<String> {
     ["serve", "tools", "data"].into_iter().filter(|d| !root.join(serve.with_file_name(d)).is_dir()).map(str::to_string).collect()
 }
 
+/// Runtime files absent from this build's search folders. Windows can still find them elsewhere.
+pub fn missing_cuda_runtime(build: &InstalledBuild) -> Vec<String> {
+    engine_build::missing_runtime_dlls(build, &CUDA_DLLS)
+}
+
 /// What a Basalt build's folder does not have, as plan warnings and never as a refusal (issue #124). Python and the converter are
 /// inputs of a *conversion* only, and the CUDA libraries are only needed when the engine's loader does not find the DLLs
 /// elsewhere; an official release zip carries none of the three. The pinned parts install with one command, and a start that cannot
@@ -609,7 +864,7 @@ fn missing_part_warnings(build: &InstalledBuild) -> Vec<String> {
     let mut out = Vec::new();
     let has = |k: &str| build.components.contains_key(k);
     // computed from disk, by name: a build whose folder holds three of the four DLLs is told about the fourth, never about all four
-    let absent = engine_build::missing_runtime_dlls(build, &CUDA_DLLS);
+    let absent = missing_cuda_runtime(build);
     if !absent.is_empty() {
         out.push(format!(
             "Basalt {} does not have {} beside its executable ({}): Basalt loads its CUDA 13 libraries from that folder, so a start without them fails with a Windows error naming one. Put {} there (or install all four with `plinth engine install --engine basalt --only basalt-cuda`) and import the folder again.",
@@ -770,6 +1025,11 @@ impl BasaltAdapter {
         })?;
         let conv_s = conv.to_string_lossy().into_owned();
         let convert_py = conv.join("convert.py").to_string_lossy().into_owned();
+        // A pack with a drafter on a build the step was not run on goes only through a converter that shows the options and
+        // sections the step was written against: the installed files are read, never the version's word ([`mtp_converter_can_draft`]).
+        if mtp_on && !mtp::for_build(&build.build.version) {
+            mtp_converter_can_draft(conv)?;
+        }
         let shard1 = model.shards[0].to_string_lossy().into_owned();
         let pack = format!("{{work}}/{PACK_NAME}");
         let step = |name: &'static str, label: &str, args: Vec<String>, est: u64, outputs: Vec<&'static str>, accept: Accept, script: Option<(&'static str, &'static str)>, with_adapter: bool| Step {
@@ -1036,14 +1296,17 @@ impl BasaltAdapter {
         }
         // the steps this build's conversion applies to this file (the pinned file set: the verified ones; the
         // constants keep every stamp in an existing library valid and read no model header)
-        let pinned_steps = || (trunk_adapter_for(&build.build.version, &pinned_facts()), requant_for_pinned(&build.build.version), mtp_for_pinned(&build.build.version));
+        let choice = model.map(mtp_choice_of).unwrap_or_default();
+        let pinned_steps = || -> Result<(bool, bool, bool)> {
+            Ok((trunk_adapter_for(&build.build.version, &pinned_facts()), requant_for_pinned(&build.build.version), mtp_for_pinned(&build.build.version, choice)?))
+        };
         let (adapter, requant_on, mtp_on) = match model {
-            Some(m) if qwen4::set_state(&self.library, m) == qwen4::SetState::Verified => pinned_steps(),
+            Some(m) if qwen4::set_state(&self.library, m) == qwen4::SetState::Verified => pinned_steps()?,
             Some(m) => {
                 let (adapter, rq, mtp, _) = pack_decisions(&build.build.version, m)?;
                 (adapter, !rq.is_empty(), mtp.is_some())
             }
-            None => pinned_steps(),
+            None => pinned_steps()?,
         };
         // a build that needs the trunk adapter for this file makes its pack with it: the adapter is part of the converter
         if adapter {
@@ -1337,15 +1600,28 @@ pub fn has_parallel_key(version: &str) -> bool {
     crate::update::issues::compare_versions(version, "v0.7.0") == Some(std::cmp::Ordering::Less)
 }
 
+/// Whether Plinth can tell from `version` which converter and config shape the build takes: `v0.7.0` and later dropped
+/// the `parallel` key of the config and the converter's `--no-draft`, and refuse a layer count that is not whole groups.
+///
+/// `false` for a version string that cannot be compared with `v0.7.0` at all (an unknown build, a hand-written
+/// `engine.json`, another version format). Then nothing is known, and [`has_parallel_key`] answers for the newer shape
+/// without the caller knowing it was a guess: every place that acts on that guess says so ([`pack_decisions`] for the
+/// converter flags and the layer groups, `launch_notes` for the config key), because the engine refuses the other
+/// shape in its own words. The official release route cannot produce such a string (its version comes from
+/// [`RELEASE_EXE_PINS`] and is checked against `basalt --version`, which answers `v` + digits and dots).
+pub fn version_shape_known(version: &str) -> bool {
+    crate::update::issues::compare_versions(version, "v0.7.0").is_some()
+}
+
 #[cfg(test)]
 pub(crate) fn config_json(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: f64) -> String {
     config_json_for(pack, alias, ctx, port, Some(budget_gib), true, false, 0, false)
 }
 
-/// The run config. `vision` puts `"vision": "dynamic"` in the model entry: the pack holds the vision tower (it was converted
-/// with the projector) and the engine encodes pictures itself, inside the engine, on the main card, with no sidecar program.
-/// Without it the key is left out, and Basalt's own default (`off`) applies: a pack converted without the tower has no pictures
-/// to read, and the engine would refuse an image request anyway.
+/// The run config. `vision` puts `"vision": "dynamic"` in the model entry: the pack holds the vision tower (a pack
+/// converted with the projector, or a native pack whose own section table names `vision/mmproj`) and the engine encodes
+/// pictures itself, inside the engine, on the main card, with no sidecar program. Without it the key is left out, and
+/// Basalt's own default (`off`) applies: a pack with no tower has no pictures to read.
 /// `gpu` is the graphics card the engine is told to use, as the number it knows (`0`, `1`, ...): the card Plinth's plan names, not
 /// always the first one. Basalt's config has one card key, so a launch that may use several is started on the first of them and says
 /// so in its notes ([`BasaltAdapter::launch_notes`]); nothing is refused.
@@ -1355,9 +1631,27 @@ pub(crate) fn config_json(pack: &Path, alias: &str, ctx: u32, port: u16, budget_
 /// entry of Basalt's own config format from v0.4.1 on (`docs/changelog/0.4.1.md`), and every build Plinth accepts is newer
 /// (the pinned receipt v0.6.2, the releases v0.7.1/v0.7.2).
 pub(crate) fn config_json_for(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: Option<f64>, with_parallel: bool, vision: bool, gpu: usize, thinking_off: bool) -> String {
-    let mut model = json!({ "model": pack.to_string_lossy(), "alias": alias, "gpu": gpu.to_string(), "kv": "fp16" });
+    // Plinth's own default: the word every launch wrote before issue #279, byte for byte.
+    config_json_kv(pack, alias, ctx, port, budget_gib, with_parallel, vision, gpu, thinking_off, "fp16")
+}
+
+/// [`config_json_for`] with the model entry's `kv` word: the engine's own word for the conversation cache precision the
+/// launch asks for (`fp16`, `int8`, `q4_0`, `nvfp4`), decided by [`crate::kvsupport`] from the build, the pack and the
+/// launch. Nothing else about the entry changes: a launch that asks for nothing writes exactly what it always wrote.
+pub(crate) fn config_json_kv(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: Option<f64>, with_parallel: bool, vision: bool, gpu: usize, thinking_off: bool, kv: &str) -> String {
+    config_json_with(pack, alias, ctx, port, budget_gib, with_parallel, vision, gpu, thinking_off, kv, None)
+}
+
+/// [`config_json_kv`] with the request slots the person asked for (`max-running`, one instance's concurrency, 1..64).
+///
+/// `None` writes nothing: the engine's own default applies, and it differs by build (v0.7.1: the model's most, up to 64;
+/// v0.7.2 and later: 1). Plinth does not choose a number for the person and does not guess video memory from it. `Some(n)`
+/// writes the person's own value — `parallel` for a v0.6.2 build (the old name of the same count, kept at 1 when nothing is
+/// asked, as before) and `max-running` for v0.7.0 and later.
+pub(crate) fn config_json_with(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: Option<f64>, with_parallel: bool, vision: bool, gpu: usize, thinking_off: bool, kv: &str, max_running: Option<u32>) -> String {
+    let mut model = json!({ "model": pack.to_string_lossy(), "alias": alias, "gpu": gpu.to_string(), "kv": kv });
     if with_parallel {
-        model["parallel"] = json!(1);
+        model["parallel"] = json!(max_running.unwrap_or(1));
     }
     if vision {
         model["vision"] = json!("dynamic");
@@ -1374,6 +1668,13 @@ pub(crate) fn config_json_for(pack: &Path, alias: &str, ctx: u32, port: u16, bud
     if let Some(b) = budget_gib {
         engine["resident-budget-gib"] = json!(b);
     }
+    // v0.7.0 and later: the slot count of this one instance (vLLM's `max_num_seqs`), written only when the person set it.
+    // The older `parallel` key above is the same count under its old name and is not written twice.
+    if !with_parallel {
+        if let Some(n) = max_running {
+            engine["max-running"] = json!(n);
+        }
+    }
     serde_json::to_string_pretty(&json!({
         "version": 2,
         "models": [model],
@@ -1381,6 +1682,174 @@ pub(crate) fn config_json_for(pack: &Path, alias: &str, ctx: u32, port: u16, bud
         "server": { "host": "127.0.0.1", "port": port },
     }))
     .expect("json")
+}
+
+/// What the generated config says about one instance's request slots (`max-running`, 1..64), in the engine's own words for
+/// this build: the person's own number when they set one, or the fact that nothing is written and the engine's own default
+/// decides. `parallel` is the v0.6.2 name of the same count, not a second setting and never the number of model instances.
+fn max_running_sentence(version: &str, opts: &LaunchOptions) -> String {
+    let v = version.trim_start_matches('v');
+    let old_key = has_parallel_key(version);
+    let key = if old_key { "parallel" } else { "max-running" };
+    match (opts.tuning.parallel, old_key) {
+        (Some(n), _) => format!(
+            "The generated config asks Basalt {v} for {n} request slot(s) at once (`{key}: {n}`): the concurrent requests of the one instance Plinth starts, not {n} model instances."
+        ),
+        (None, true) => format!("The generated config keeps `parallel: 1` for Basalt {v} (the old name of this request-slot count): one request at a time, as before."),
+        (None, false) if version == "v0.7.1" => format!(
+            "The generated config does not set `max-running`, so Basalt {v}'s own default applies: the model's most, up to 64 request slots of the one instance Plinth starts (not more model instances). Basalt's start log says how many the card holds; Plinth writes a number only when you set Requests at once (1..64)."
+        ),
+        (None, false) if version == "v0.7.2" || version == "v0.7.3" => format!(
+            "The generated config does not set `max-running`, so Basalt {v}'s own default applies: 1 request slot at a time for the one instance Plinth starts. Set Requests at once (1..64) to write a value."
+        ),
+        (None, false) => format!("The generated config does not set `max-running`, so Basalt {v}'s own default applies to the one instance Plinth starts. Set Requests at once (1..64) to write a value."),
+    }
+}
+
+/// The plan sentence for the one build whose own default is more than the single request Plinth's measurements served:
+/// v0.7.1's `max-running` defaults to the model's most (up to 64). Nothing is written or guessed; saying it is the fix, so a
+/// start that runs more slots than the evidence covered is never a silent difference from the measured configuration.
+fn max_running_plan_warning(version: &str, opts: &LaunchOptions) -> Option<String> {
+    (opts.tuning.parallel.is_none() && version == "v0.7.1").then(|| {
+        "Basalt 0.7.1's own default for `max-running` is the model's most (up to 64), and the generated config does not set it. That is the concurrent request slots of the one instance Plinth starts, not more model instances; the engine's start log says how many its KV pool holds beside a whole `max-context` conversation. Plinth's measurements of this model passed `--max-running 1`. Set Requests at once (1..64) in Parameters to write a value yourself; Plinth does not write one on its own.".to_string()
+    })
+}
+
+/// What a plan says about the conversation cache precision this launch asks for: the engine's own word Plinth will write
+/// into the config's model entry, and every reason the judge has (issue #279). A plan reads the pack's own metadata but
+/// runs no program of the engine, so the build's flag list is unknown here; the start reads it and says so again.
+fn kv_plan_warnings(build: &InstalledBuild, model: &ModelFiles, opts: &LaunchOptions) -> Vec<String> {
+    let Some(requested) = opts.tuning.cache_type else { return Vec::new() };
+    let decision = kv_decision_for(build, model, opts, false);
+    let mut out = vec![match decision.word {
+        Some(word) if decision.applied == Some(requested) => format!("The conversation cache precision is {word}: Plinth writes `kv: \"{word}\"` in the model entry of the generated basalt_config.json (the requested value; a running Basalt does not report the precision it uses over HTTP)."),
+        Some(word) => format!("The conversation cache precision {} is not written: Plinth writes `kv: \"{word}\"` instead.", requested.as_str()),
+        None => return Vec::new(),
+    }];
+    out.extend(decision.sentences());
+    out
+}
+
+/// What the parameter catalog can say about the conversation cache precision of one Basalt model: the build that would
+/// start it and the pack's own metadata, read without running any program of the engine (a catalog request never starts
+/// one, so the build's own flag list stays unknown here and the start reads it).
+pub fn kv_facts_of(lib: &Library, model: &ModelFiles) -> kvsupport::Facts {
+    match BasaltAdapter::new(lib.clone()).installed().into_iter().next() {
+        Some(build) => kv_facts(&build, model, false),
+        None => kvsupport::Facts {
+            pack: native_pack::is_basalt_pack(model).then(|| pack_meta::read(model.first()).ok()).flatten(),
+            native_pack: native_pack::is_basalt_pack(model),
+            cards: kvsupport::Evidence::Known(1),
+            ..kvsupport::Facts::default()
+        },
+    }
+}
+
+/// The model entry's `kv` word of the config a launch writes, and every reason, from the one judge
+/// ([`crate::kvsupport`]). `probe` allows running the build's own `--list-flags` (which touches no GPU and is what the
+/// engine's own `serve` does); a preview passes `false` and gets `Unknown` instead, never a program.
+fn kv_decision(prepared: &Prepared, probe: bool) -> kvsupport::Decision {
+    kv_decision_for(&prepared.build, &prepared.model, &prepared.options, probe)
+}
+
+/// The decision of one launch, from the same writer the config comes from, so a plan, the launch notes and the config
+/// cannot disagree about what is written.
+fn kv_decision_for(build: &InstalledBuild, model: &ModelFiles, opts: &LaunchOptions, probe: bool) -> kvsupport::Decision {
+    // The `kv-resident` fact is read from the **keys** of a config this same writer builds for this launch — never from
+    // its text, so a model path or an alias that happens to hold the word decides nothing.
+    let written = config_json_kv(model.first(), "", 2048, 0, None, has_parallel_key(&build.build.version), vision_on(opts), 0, control::thinking_off_by_default(), "fp16");
+    let facts = kvsupport::Facts { kv_resident: config_kv_resident(&written), ..kv_facts(build, model, probe) };
+    kvsupport::decide(EngineId::Basalt, opts.tuning.cache_type, &facts)
+}
+
+/// Whether a Basalt config carries an **effective** `kv-resident` setting: a real key of the engine block or of a model
+/// entry, in the engine's own spelling (`kv-resident`, or `kv_resident` as a file may write it), whose value turns it on.
+/// `0`, `false`, `off` and an empty word are off, as the engine reads them (`docs/configuration/index.md`: cells, or 0).
+/// The text of a path, an alias or any other value is never looked at: only a key decides.
+pub(crate) fn config_kv_resident(config: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(config) else { return false };
+    let on = |entry: Option<&Value>| {
+        let Some(value) = entry.and_then(|e| e.get("kv-resident").or_else(|| e.get("kv_resident"))) else { return false };
+        match value {
+            Value::Number(n) => n.as_f64().is_some_and(|x| x > 0.0),
+            Value::Bool(b) => *b,
+            Value::String(s) => {
+                let s = s.trim();
+                !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("off") && !s.eq_ignore_ascii_case("false") && !s.eq_ignore_ascii_case("none")
+            }
+            // a list or an object of cells is not something this engine documents; say so by treating it as on
+            Value::Array(_) | Value::Object(_) => true,
+            Value::Null => false,
+        }
+    };
+    on(v.get("engine")) || v.get("models").and_then(Value::as_array).is_some_and(|models| models.iter().any(|m| on(Some(m))))
+}
+
+/// What the judge is given for one Basalt launch: the build's own version, backend and flag list, and the pack's own
+/// `meta` section. Basalt's config names exactly one card and Plinth writes no `kv-resident` key, so those two facts are
+/// what this launch writes (the guard in [`BasaltAdapter::spec_with_budget`] proves the second one on the config itself).
+fn kv_facts(build: &InstalledBuild, model: &ModelFiles, probe: bool) -> kvsupport::Facts {
+    kvsupport::Facts {
+        build_version: Some(build.build.version.clone()),
+        backend: Some(build.build.backend),
+        kv_flag: build_kv_flag(build, probe),
+        pack: native_pack::is_basalt_pack(model).then(|| pack_meta::read(model.first()).ok()).flatten(),
+        native_pack: native_pack::is_basalt_pack(model),
+        cards: kvsupport::Evidence::Known(1),
+        kv_resident: false,
+    }
+}
+
+/// The build's own `--list-flags` answer, read once per executable and remembered for this process: `true` when the
+/// build lists `--kv`. `probe = false` reads only what was already answered (a preview runs no program of the engine);
+/// nothing is ever guessed from the version.
+fn build_kv_flag(build: &InstalledBuild, probe: bool) -> kvsupport::Evidence<bool> {
+    static ASKED: std::sync::OnceLock<std::sync::Mutex<BTreeMap<PathBuf, bool>>> = std::sync::OnceLock::new();
+    let cache = ASKED.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Some(known) = cache.lock().ok().and_then(|m| m.get(&build.server_exe).copied()) {
+        return kvsupport::Evidence::Known(known);
+    }
+    if !probe {
+        return kvsupport::Evidence::Unknown;
+    }
+    match list_flags_of(&build.server_exe) {
+        Some(flags) => {
+            let has = flags.iter().any(|f| f == "--kv");
+            if let Ok(mut m) = cache.lock() {
+                m.insert(build.server_exe.clone(), has);
+            }
+            kvsupport::Evidence::Known(has)
+        }
+        // the build could not be asked: unknown, never a "no"
+        None => kvsupport::Evidence::Unknown,
+    }
+}
+
+/// `basalt --list-flags` (the engine's own flag check, `serve/config.py: engine_flags_of`): the long flags it prints
+/// before anything touches CUDA. `None` when the program cannot be run or answers nothing.
+fn list_flags_of(exe: &Path) -> Option<Vec<String>> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(exe).arg("--list-flags").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                break;
+            }
+            Ok(None) if start.elapsed() < std::time::Duration::from_secs(15) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    let flags: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().filter(|w| w.starts_with("--")).map(str::to_string).collect();
+    (!flags.is_empty()).then_some(flags)
 }
 
 /// One folder the scan found, fully resolved.
@@ -1401,12 +1870,21 @@ impl BasaltAdapter {
     /// else about the import decision differs, and a release build ships only the real pins.
     fn import_with_pins(&self, found: &FoundBuild, pins: &[(&str, u64, &str)], sink: &dyn Progress) -> Result<InstalledBuild> {
         // Which route recognised this folder? The pinned receipt route keeps its exact check and layout; an official
-        // release folder is recognised by its pinned exe hash (and, on the real scan, its `--version` answer).
+        // release folder is recognised by its pinned exe hash (and, on the real scan, its `--version` answer), then by the
+        // library's own install records.
         let is_pinned = detect_build(&found.root).is_some();
-        let release = if is_pinned { None } else { detect_release_with(&found.root, &found.server_exe, pins) };
+        let release = if is_pinned { None } else { detect_release_with(&found.root, &found.server_exe, pins).or_else(|| self.detect_release_by_record(&found.root, &found.server_exe)) };
+        self.import_recognised(found, is_pinned, release, pins, sink)
+    }
+
+    /// The import itself, once a route has recognised the folder: `is_pinned` for the pinned build (its receipt and
+    /// executable hash), or the `release` a release route established — the pinned table, the library's own install
+    /// records, or an explicit verification against the official package ([`official`]). Nothing else about the import
+    /// differs between the routes: the same links, the same record, the same refusals.
+    pub(crate) fn import_recognised(&self, found: &FoundBuild, is_pinned: bool, release: Option<ReleaseFolder>, pins: &[(&str, u64, &str)], sink: &dyn Progress) -> Result<InstalledBuild> {
         if !is_pinned && release.is_none() {
             return Err(Error::Unsupported(format!(
-                "{} is neither the pinned Basalt {VERSION} build (BUILD-RECEIPT.json / executable hash) nor an official Basalt release (bin/basalt.exe SHA-256). Recognised releases: {}.",
+                "{} is neither the pinned Basalt {VERSION} build (BUILD-RECEIPT.json / executable hash) nor an official Basalt release (bin/basalt.exe SHA-256). Recognised releases: {}. A later official release is recognised once Plinth has installed that release itself from a checksum it trusts (`plinth engine update`), which records its executable in this library. A folder of a release Plinth has never installed here can be checked against the official package with `plinth engine import --engine basalt --verify-official <folder> --release <tag>`, which shows the release, where its checksum comes from and what fetching the package would transfer, and downloads no engine package until you confirm (the release and its checksum may be looked up online).",
                 found.root.display(),
                 pins.iter().map(|(v, _, _)| *v).collect::<Vec<_>>().join(", ")
             )));
@@ -1588,6 +2066,19 @@ impl EngineAdapter for BasaltAdapter {
         self.discover_with(false)
     }
 
+    /// The folders that hold a `basalt.exe` no route recognises, each with the concrete reason (issue #124: a folder someone
+    /// pointed Plinth at is listed with what would make it usable, instead of being silently left out). Read-only: nothing
+    /// in such a folder is started, nothing is downloaded and nothing is imported.
+    fn discover_rejected(&self) -> Vec<RejectedBuild> {
+        self.scan_all(false).1
+    }
+
+    /// The builds and the folders that are not (yet) builds, in one pass: hashing an engine executable twice per refresh
+    /// would be paid by every refresh.
+    fn discover_with_rejected(&self) -> (Vec<FoundBuild>, Vec<RejectedBuild>) {
+        self.scan_all(false)
+    }
+
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
         GATE.package(hw).map(|backend| BuildRef { engine: EngineId::Basalt, version: crate::assets::BASALT_RELEASE_VERSION.into(), backend })
     }
@@ -1629,6 +2120,11 @@ impl EngineAdapter for BasaltAdapter {
         // Basalt is started with a generated config file, not an argument line, so it takes no extra arguments: refuse
         // them whole here, so a saved profile (or a CLI flag) says why instead of the arguments being dropped silently
         check_extra_args_for(EngineId::Basalt, false, &opts.extra_args).map_err(Error::Unsupported)?;
+        // The seven new words are llama.cpp b12971's. A saved profile that asks for one here is refused with a sentence,
+        // not written as a word this engine never listed.
+        if let Some(c) = opts.tuning.cache_type {
+            c.check_for(EngineId::Basalt).map_err(Error::Unsupported)?;
+        }
         // A `.basalt` pack is a model of its own and is planned as it is: the published pack (verified), or any
         // other pack the user already has (unverified — named by its file, size and digest, and Basalt decides at
         // load). A GGUF, whatever its name or architecture, is never replaced by it; it converts below.
@@ -1638,7 +2134,19 @@ impl EngineAdapter for BasaltAdapter {
             let verified = native_pack::is_verified(&self.library, model);
             let mut warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
             warnings.extend(missing_part_warnings(&build));
-            let steps = vec![
+            warnings.extend(kv_plan_warnings(&build, model, opts));
+            // `basalt_mtp` decides a conversion, not this pack: a native pack is run as it is and carries whatever drafter
+            // its publisher put in it. Said, never silently ignored.
+            if mtp_choice_of(model) != MtpChoice::Auto {
+                warnings.push(format!(
+                    "This is a native .basalt pack, used as it is: `basalt_mtp: \"{}\"` changes only how Plinth converts a GGUF, so it has no effect on this pack (the pack carries whatever drafter its publisher put in it, and Basalt's own default decides).",
+                    mtp_choice_of(model).as_str()
+                ));
+            }
+            if let Some(w) = max_running_plan_warning(&build.build.version, opts) {
+                warnings.push(w);
+            }
+            let mut steps = vec![
                 if verified {
                     format!("Run {} as it is (the published SHA-256 is checked; no conversion, and no GGUF file is read).", native_pack::MODEL_NAME)
                 } else {
@@ -1651,15 +2159,19 @@ impl EngineAdapter for BasaltAdapter {
                 let sha = model_digest::known(&self.library, &pack);
                 warnings.push(native_pack::unverified_sentence(&pack, size, sha.as_deref()));
             }
-            // A pack is used as it is: Plinth does not convert it, so it cannot put a tower in it, and Plinth says nothing
-            // about its `vision` key (the engine's own default, `off`, applies)
-            let mut plan_options = opts.clone();
-            if vision_on(opts) {
+            // A pack is used as it is: Plinth does not convert it, so it cannot put a tower in it, and a projector file
+            // beside it or chosen by hand is not what the engine reads. What the start writes into the run config's
+            // `vision` key is the pack's own fact (its section table) with the person's own choice on top — never the
+            // extension (issue #282).
+            let plan_options = opts.clone();
+            let (_, why) = native_vision_written(&pack, opts.mmproj.as_ref());
+            if let Some(MmprojChoice::File(p)) = &opts.mmproj {
                 warnings.push(format!(
-                    "This pack is used as it is: Plinth does not convert it, so the vision projector you chose is not used for it (the pack has whatever pictures its publisher converted in)."
+                    "This pack is used as it is: Plinth does not convert it, so the vision projector {} you chose is not put into it (the pack has whatever pictures its publisher converted in). {why}",
+                    p.display()
                 ));
             }
-            plan_options.mmproj = Some(MmprojChoice::Off);
+            steps.push(format!("Pictures: {why}"));
             return Ok(PrepPlan {
                 engine: EngineId::Basalt,
                 model: model.clone(),
@@ -1692,6 +2204,10 @@ impl EngineAdapter for BasaltAdapter {
         warnings.extend(missing_part_warnings(&build));
         warnings.extend(qwen4::content_warnings(&self.library, "Basalt", model));
         warnings.extend(other_build);
+        warnings.extend(kv_plan_warnings(&build, model, opts));
+        if let Some(w) = max_running_plan_warning(&build.build.version, opts) {
+            warnings.push(w);
+        }
         // pictures: the tower is a *converter* input (the pack's own `vision/mmproj` section), so the plan says what the pack becomes
         // and what it costs - after the steps that make it, the way the Strata plans end with their picture sentence.
         // `--no-vision` is what every pack made before this was converted with, and an existing pack stays the pack it is:
@@ -1741,6 +2257,14 @@ impl EngineAdapter for BasaltAdapter {
                     "Basalt {} has no way to read an MTP drafter from this kind of file, and the official one needs the 70 GB checkpoint. Plinth takes the drafter from the file's own next-token layer (blk.{layer}, 30 tensors, the same layer as the checkpoint's): it dequantizes the tensors as ggml does into a temporary folder of about 1.7 GB (BF16, deleted when the pack has passed its checks), and the converter builds the drafter sections from them with its own Q8_0 and 2-bit rounding, so the drafter is a little less exact than one made from the checkpoint. The pack gets about 0.3 GB bigger.",
                     build.build.version
                 ));
+                // An explicit request on a build the step was not run on is a step of this plan, said with the fact that
+                // decides it: the converter is checked first, and the engine's load is the engine's own answer.
+                if mtp_choice_of(model) == MtpChoice::On && !mtp::for_build(&build.build.version) {
+                    steps.push(format!(
+                        "Because you asked for the MTP drafter (`basalt_mtp: \"on\"`), the drafter is written for Basalt {} too. Plinth's step was run and its pack loaded on Basalt {} only; the installed converter is checked for the `--mtp-source`/`--draft-vocab` options and the `mtp/*` sections before this step runs, and Basalt {} is the one that says whether it loads the pack.",
+                        build.build.version, mtp::BUILD, build.build.version
+                    ));
+                }
             }
             if !rq.is_empty() {
                 let src_total: u64 = rq.tensors.iter().map(|t| t.src_bytes).sum();
@@ -1792,10 +2316,14 @@ impl EngineAdapter for BasaltAdapter {
     }
 
     fn resolve_inputs(&self, plan: PrepPlan, sink: &dyn Progress) -> Result<PrepPlan> {
-        // the projector is a converter input like the model files: its content is part of the pack's identity, so it is read once
-        // (900 MB at worst) before the plan is carried out. A plan made before that has a preview identity, which finds no pack.
-        if let Some(p) = checked_projector(&plan)? {
-            model_digest::ensure(&self.library, "the vision projector", &p, sink)?;
+        // A native pack is used as it is: the projector is not an input of this start (the engine reads the pack's own
+        // tower, or nothing), so no projector file is looked for or read for it.
+        if plan.native_pack.is_none() {
+            // the projector is a converter input like the model files: its content is part of the pack's identity, so it is read once
+            // (900 MB at worst) before the plan is carried out. A plan made before that has a preview identity, which finds no pack.
+            if let Some(p) = checked_projector(&plan)? {
+                model_digest::ensure(&self.library, "the vision projector", &p, sink)?;
+            }
         }
         qwen4::resolve_plan(&self.library, plan, |m, o| self.plan(m, o), sink)
     }
@@ -1881,7 +2409,30 @@ impl EngineAdapter for BasaltAdapter {
     fn launch_notes(&self, prepared: &Prepared, hw: &HardwareFacts) -> Vec<String> {
         // No guessed budget means no budget note: the engine sizes the resident set itself and
         // says what it kept in its own log (`the hottest N GiB are kept in RAM`).
-        basalt_plan(&prepared.build, &prepared.options, hw).notes
+        let mut notes = basalt_plan(&prepared.build, &prepared.options, hw).notes;
+        // What this launch writes into the model entry's `kv` key, and why. The build's own flag list is only read when a
+        // start already asked it (`launch_spec`); a note computed on its own says so instead of running a program.
+        notes.extend(kv_decision(prepared, false).sentences());
+        // The person's own request-slot count, when they set one: the config asks for it, and the note says what the count
+        // is (one instance's concurrent requests, never more instances). Nothing is said when they set none: the build's
+        // own default applies, and the plan already named it where it differs from the measured single request.
+        if prepared.options.tuning.parallel.is_some() {
+            notes.push(max_running_sentence(&prepared.build.build.version, &prepared.options));
+        }
+        // A native pack says in its own notes what the run config says about pictures, so the plan and the start
+        // cannot describe the same launch differently (issue #282).
+        if native_pack::is_basalt_pack(&prepared.model) {
+            if let Some(pack) = prepared.artifacts.get("pack") {
+                notes.push(format!("Pictures: {}", native_vision_written(pack, prepared.options.mmproj.as_ref()).1));
+            }
+        }
+        if !version_shape_known(&prepared.build.build.version) {
+            notes.push(format!(
+                "Plinth cannot tell whether Basalt {} still takes the `parallel` key in its config (its version cannot be compared with v0.7.0), so it writes the config of v0.7.0 and later, without the key. If the engine refuses the config, it says so in its own words.",
+                prepared.build.build.version
+            ));
+        }
+        notes
     }
 
     fn gpu_plan(&self, build: &InstalledBuild, _model: &ModelFiles, hw: &HardwareFacts, opts: &LaunchOptions) -> crate::gpuplan::GpuPlan {
@@ -1908,9 +2459,90 @@ impl EngineAdapter for BasaltAdapter {
     fn launch_spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchSpec {
         self.spec_with_budget(prepared, preset, hw, None)
     }
+
+    /// A preview runs no program of the engine, so it does not ask the build for its flag list: the word is the same, and
+    /// `probes` says what a real start would find out.
+    fn launch_spec_preview(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchPreview {
+        LaunchPreview {
+            spec: self.spec(prepared, preset, hw, None, false),
+            plan: basalt_plan(&prepared.build, &prepared.options, hw),
+            probes: vec!["a start runs `<basalt> --list-flags` (no GPU) to read the build's own flags, so it can say whether this build takes `--kv`; this preview ran no program".into()],
+        }
+    }
 }
 
 impl BasaltAdapter {
+    /// An official release folder no row of [`RELEASE_EXE_PINS`] names, recognised by the install records of this library.
+    ///
+    /// A build Plinth installs itself (a first install, or an update to a later release) comes from a checksum it trusts and
+    /// records what it unpacked: `plinth-build-manifest.json` lists every file of the folder with its size and SHA-256, the
+    /// release it was made from and the source of those checksums. A folder whose `bin/basalt.exe` is, byte for byte, the
+    /// executable such a record lists is that release — which is how a later official release becomes recognisable and
+    /// importable without a new row being written into the client by hand.
+    ///
+    /// What this route never does:
+    /// * **It never takes an archive's checksum for the executable's.** The download's digest is in `upstream.assets`; what is
+    ///   compared is the per-file SHA-256 the install recorded for the executable *inside* the archive it had verified.
+    /// * **It never starts anything it has not identified.** The executable is hashed and matched first; `basalt --version`
+    ///   (the scan's second witness, `scan_release`) is reached only for a folder that already matched, and the read-only scan
+    ///   runs nothing at all.
+    /// * **It never takes a folder's word for anything.** The record has to be one a trusted install wrote (`engine.json` says a
+    ///   manifest was written next to it, so a folder imported by hand is not a source), for Basalt's own repository, from a
+    ///   checksum source Plinth trusts, naming a release version, and the installed folder has to verify file by file.
+    /// * **It adds no trust source, no pin and no version table.** A release nobody has verified on this machine stays
+    ///   unrecognised, and the version is the record's, never a folder's name.
+    fn detect_release_by_record(&self, root: &Path, exe: &Path) -> Option<ReleaseFolder> {
+        // the shape both recognition routes assume and the import links: the engine's own executable sits in `bin/`
+        if !exe.parent()?.file_name()?.to_string_lossy().eq_ignore_ascii_case("bin") {
+            return None;
+        }
+        if !release_layout_ok(root) {
+            return None;
+        }
+        let rel = format!("bin/{}", exe.file_name()?.to_string_lossy());
+        let size = std::fs::metadata(exe).ok()?.len();
+        let (sha, _) = sha256_file(exe).ok()?;
+        for b in engine_build::installed_builds(&self.library, EngineId::Basalt) {
+            // a trusted install or an update writes the manifest next to the record; a folder imported by hand says `false`
+            // and a record from before the feature has no field — neither may vouch for a folder
+            if engine_build::install_record(&b.root).and_then(|r| r.manifest) != Some(true) {
+                continue;
+            }
+            let crate::build_manifest::ManifestState::Present(m) = crate::build_manifest::read(&b.root) else { continue };
+            if m.check_build(EngineId::Basalt, &b.build.version).is_err() || !is_release_tag(&m.version) {
+                continue;
+            }
+            if m.upstream.repo != crate::update::BASALT_REPO || !m.upstream.trust.is_trusted() {
+                continue;
+            }
+            // the folder's executable has to be where that build's own executable is recorded, so a file beside it (the probe
+            // helper a release also ships) can never stand in for the engine
+            let Some(recorded_rel) = b.server_exe.strip_prefix(&b.root).ok() else { continue };
+            if recorded_rel.to_string_lossy().replace('\\', "/") != rel {
+                continue;
+            }
+            let Some(f) = m.files.iter().find(|f| f.path == rel) else { continue };
+            if f.size != size || f.sha256 != sha {
+                continue;
+            }
+            // the decisive and the expensive check, the same one an update reuses an installed build with: the installed folder
+            // is still, file by file, what that trusted install wrote
+            if crate::build_manifest::verify(&b.root).is_err() {
+                continue;
+            }
+            return Some(ReleaseFolder {
+                version: m.version.clone(),
+                recognition: format!(
+                    "official Basalt {} release: basalt.exe SHA-256 matches the executable of the {} build Plinth installed from {} (that build's install record in this library, checked file by file)",
+                    m.version,
+                    m.version,
+                    checksum_source_words(m.upstream.trust)
+                ),
+            });
+        }
+        None
+    }
+
     fn scan_one(&self, root: &Path, exe: &Path, run_version: bool) -> Option<Scanned> {
         // Pinned prototype build: <build>/src/bin/basalt.exe with its receipt (unchanged route).
         if let Some(build_root) = exe.parent().and_then(Path::parent).and_then(Path::parent) {
@@ -1954,10 +2586,20 @@ impl BasaltAdapter {
     /// The official-release route of the scan (its own method so a test can give it a fixture pin, exactly as `import_with_pins`
     /// takes one): `<root>/bin/basalt.exe` whose size and SHA-256 are a pinned release exe, beside the serve tree and the profile.
     fn scan_release(&self, root: &Path, exe: &Path, run_version: bool, pins: &[(&str, u64, &str)]) -> Option<Scanned> {
+        let recognise = |rel_root: &Path, exe: &Path| detect_release_with(rel_root, exe, pins).or_else(|| self.detect_release_by_record(rel_root, exe));
+        self.scan_release_with(root, exe, run_version, &recognise)
+    }
+
+    /// [`scan_release`](Self::scan_release) with the route that establishes what the folder is handed in: the pinned table
+    /// and the library's install records here, the explicit verification against the official package in [`official`]. The
+    /// rest of the scan is the same for every route — the components it finds, the parts it names as missing, and, when
+    /// `run_version` is set, `basalt --version` as the second witness, which is reached only for a folder that already
+    /// matched.
+    pub(crate) fn scan_release_with(&self, root: &Path, exe: &Path, run_version: bool, recognise: &dyn Fn(&Path, &Path) -> Option<ReleaseFolder>) -> Option<Scanned> {
         let bin = exe.parent()?;
         if bin.file_name()?.to_string_lossy().eq_ignore_ascii_case("bin") {
             let rel_root = bin.parent()?.to_path_buf();
-            let found = detect_release_with(&rel_root, exe, pins)?;
+            let found = recognise(&rel_root, exe)?;
             let mut recognition = found.recognition;
             if run_version {
                 let said = basalt_version_of(exe)?;
@@ -2013,31 +2655,79 @@ impl BasaltAdapter {
     }
 
     fn discover_with(&self, run_version: bool) -> Vec<FoundBuild> {
-        let mut out: Vec<FoundBuild> = Vec::new();
-        for (root, origin) in &self.scan_dirs {
-            for exe in engine_build::find_files(root, "basalt.exe", 5) {
-                let Some(s) = self.scan_one(root, &exe, run_version) else { continue };
-                if out.iter().any(|f| f.root == s.root) {
-                    continue;
-                }
-                out.push(FoundBuild {
-                    engine: EngineId::Basalt,
-                    version: s.version,
-                    backend: Backend::Cuda13,
-                    root: s.root,
-                    server_exe: s.exe,
-                    commit: s.commit,
-                    origin: origin.clone(),
-                    size_bytes: s.size,
-                    components: s.components,
-                    recognition: Some(s.recognition),
-                    missing: s.missing,
-                });
-            }
-        }
-        out
+        self.scan_all(run_version).0
     }
 
+    /// One pass over the scanned folders: the builds, and the folders that hold a `basalt.exe` no route recognises, each with
+    /// the concrete reason (issue #124's "found, not yet usable"). `run_version` is the scan's second witness; the
+    /// read-only listing and the rejected list never start anything and never touch the network.
+    fn scan_all(&self, run_version: bool) -> (Vec<FoundBuild>, Vec<RejectedBuild>) {
+        let mut out: Vec<FoundBuild> = Vec::new();
+        let mut rejected: Vec<RejectedBuild> = Vec::new();
+        for (root, origin) in &self.scan_dirs {
+            for exe in engine_build::find_files(root, "basalt.exe", 5) {
+                match self.scan_one(root, &exe, run_version) {
+                    Some(s) => {
+                        if out.iter().any(|f| f.root == s.root) {
+                            continue;
+                        }
+                        out.push(FoundBuild {
+                            engine: EngineId::Basalt,
+                            version: s.version,
+                            backend: Backend::Cuda13,
+                            root: s.root,
+                            server_exe: s.exe,
+                            commit: s.commit,
+                            origin: origin.clone(),
+                            size_bytes: s.size,
+                            components: s.components,
+                            recognition: Some(s.recognition),
+                            missing: s.missing,
+                        });
+                    }
+                    None => {
+                        let dir = exe.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_else(|| root.clone());
+                        if rejected.iter().any(|r| r.root == dir) {
+                            continue;
+                        }
+                        rejected.push(RejectedBuild { engine: EngineId::Basalt, root: dir, exe: Some(exe.clone()), origin: origin.clone(), reason: Self::rejection_reason(&exe) });
+                    }
+                }
+            }
+        }
+        (out, rejected)
+    }
+
+    /// Why a folder that holds a `basalt.exe` is not a build Plinth can use, in one sentence a person can check. It reads
+    /// what is on disk only: no program is started, nothing is downloaded, and the folder is not imported.
+    fn rejection_reason(exe: &Path) -> String {
+        let bin = exe.parent().unwrap_or(exe);
+        let root = bin.parent().unwrap_or(bin);
+        let in_bin = bin.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("bin"));
+        if !in_bin {
+            return format!(
+                "{} is not in a bin folder, which is where an official Basalt release keeps its executable (bin/basalt.exe); Plinth does not guess a layout, so this folder is not a build.",
+                exe.display()
+            );
+        }
+        let absent: Vec<&str> = ["serve/__init__.py", "tools/model_file.py", "data/profiles/qwen4exp-40x256.prof"].into_iter().filter(|f| !root.join(f).is_file()).collect();
+        if !absent.is_empty() {
+            return format!(
+                "{} is not a whole official Basalt release: {} {} missing beside {}. Nothing in it was started and nothing was imported.",
+                root.display(),
+                absent.join(", "),
+                if absent.len() == 1 { "is" } else { "are" },
+                exe.display()
+            );
+        }
+        let size = std::fs::metadata(exe).map(|m| m.len()).unwrap_or(0);
+        format!(
+            "Plinth cannot tell which official Basalt release {} is: its executable ({} bytes) matches no release Plinth has pinned and no build this library's own install records vouch for, so it is listed and nothing more — nothing in it was started, nothing was downloaded and nothing was imported. To import it, check the folder against the official package first: `plinth engine import --engine basalt --verify-official {} --release <tag>` shows the release, where its checksum comes from and what fetching the package would transfer, and downloads no engine package until you confirm (the release and its checksum may be looked up online).",
+            root.display(),
+            size,
+            root.display()
+        )
+    }
 }
 
 /// The graphics cards of one Basalt launch, and the sentences a plan shows about them (see [`crate::gpuplan`]).
@@ -2078,7 +2768,11 @@ fn basalt_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFac
 
 impl BasaltAdapter {
     fn spec_with_budget(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, budget_gib: Option<f64>) -> LaunchSpec {
-        let ctx = control::context_for(preset.id, &prepared.options, 2048);
+        self.spec(prepared, preset, hw, budget_gib, true)
+    }
+
+    /// The launch spec; `probe` allows asking the build for its own flag list (a real start may, a preview may not).
+    fn spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, budget_gib: Option<f64>, probe: bool) -> LaunchSpec {        let ctx = control::context_for(preset.id, &prepared.options, 2048);
         let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
         // The folders the engine loads its own libraries from, in front of the loader's search variable — `PATH` on Windows
         // (where a program's own folder is the loader's first rule and `PATH` the last), `LD_LIBRARY_PATH` on Linux. These are
@@ -2101,6 +2795,46 @@ impl BasaltAdapter {
                 env.insert("PATH".into(), v.to_string_lossy().into_owned());
             }
         }
+        // What the config says about pictures. A converted pack: the projector the plan pinned. A native pack: the
+        // pack's own section table with the person's own choice on top ([`native_vision_written`]) — never the
+        // extension, and never "off" just because Plinth does not convert the pack (issue #282).
+        let vision = if native_pack::is_basalt_pack(&prepared.model) {
+            native_vision_written(&prepared.artifacts["pack"], prepared.options.mmproj.as_ref()).0
+        } else {
+            vision_on(&prepared.options)
+        };
+        // The model entry's `kv` word: the engine's own word for the precision this launch asks for (issue #279), or the
+        // default `fp16` when it asks for nothing. The guard after the config is written is the one rule that can change
+        // it: Basalt refuses `nvfp4` together with `kv-resident`, so a config carrying that key never gets `nvfp4`.
+        // The one config writer takes both facts: the `vision` key of #282 and the `kv` word of #279.
+        let mut decision = kv_decision(prepared, probe);
+        // The person's own `max-running` (one instance's request slots, 1..64), or none: the engine's default by build.
+        // Never a number Plinth guessed, and never a video-memory estimate made from the old default of 64.
+        let max_running = prepared.options.tuning.parallel;
+        let write = |word: &str| {
+            config_json_with(
+                &prepared.artifacts["pack"],
+                &alias,
+                ctx,
+                prepared.port,
+                budget_gib,
+                has_parallel_key(&prepared.build.build.version),
+                vision,
+                basalt_gpu_number(prepared, hw),
+                control::thinking_off_by_default(),
+                word,
+                max_running,
+            )
+        };
+        let mut contents = write(decision.word.unwrap_or("fp16"));
+        // The config this launch really writes is the authority on its own keys: if it carries an effective `kv-resident`
+        // and the word is `nvfp4`, the engine's own rule decides and the word is written again — never silently, because
+        // the decision's own note says what happened (and the plan read the same keys from the same writer).
+        if decision.word == Some("nvfp4") && config_kv_resident(&contents) {
+            let facts = kvsupport::Facts { kv_resident: true, ..kv_facts(&prepared.build, &prepared.model, false) };
+            decision = kvsupport::decide(EngineId::Basalt, prepared.options.tuning.cache_type, &facts);
+            contents = write(decision.word.unwrap_or("fp16"));
+        }
         LaunchSpec {
             engine: EngineId::Basalt,
             command: prepared.build.server_exe.clone(),
@@ -2108,7 +2842,7 @@ impl BasaltAdapter {
             env,
             cwd: PathBuf::from(RUN_DIR),
             endpoint: Endpoint { port: prepared.port, health_path: "/health".into(), alias: alias.clone() },
-            files: vec![SpecFile { name: "basalt_config.json".into(), contents: config_json_for(&prepared.artifacts["pack"], &alias, ctx, prepared.port, budget_gib, has_parallel_key(&prepared.build.build.version), vision_on(&prepared.options), basalt_gpu_number(prepared, hw), control::thinking_off_by_default()) }],
+            files: vec![SpecFile { name: "basalt_config.json".into(), contents }],
         }
     }
 }
@@ -2122,6 +2856,226 @@ fn basalt_gpu_number(prepared: &Prepared, hw: &HardwareFacts) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A build that never answers `--list-flags` (the fixture executable is not a program), a pack whose own `meta` says
+    /// what a Qwen4 pack says, and a launch that asks for a precision. Nothing here runs an engine, reads a model or
+    /// touches a card.
+    fn kv_fixture(dir: &Path, requested: Option<CacheType>) -> (BasaltAdapter, Prepared) {
+        let a = BasaltAdapter::new(Library::new(dir));
+        let exe = dir.join("basalt.exe");
+        std::fs::write(&exe, b"basalt").unwrap();
+        let build = InstalledBuild {
+            build: BuildRef { engine: EngineId::Basalt, version: "v0.7.1".into(), backend: Backend::Cuda13 },
+            root: dir.to_path_buf(),
+            bin_dir: dir.to_path_buf(),
+            server_exe: exe,
+            mode: InstallMode::Hardlinked,
+            commit: None,
+            components: Default::default(),
+        };
+        let pack = dir.join("m.basalt");
+        let meta = serde_json::json!({
+            "gguf_kv": { "general.architecture": "qwen4exp", "qwen4exp.attention.key_length": 256, "qwen4exp.attention.head_count_kv": 2, "qwen4exp.context_length": 1048576 },
+            "tensors": { "token_embd.weight": { "shape": [1, 2] } }
+        });
+        // a real container: the 64-byte header, the section table in the first 64 KiB, then the sections
+        {
+            use std::io::Write;
+            let body = serde_json::to_vec(&meta).unwrap();
+            let mut f = std::fs::File::create(&pack).unwrap();
+            f.write_all(&[0u8; 65_536]).unwrap();
+            let offset = f.stream_position().unwrap();
+            f.write_all(&body).unwrap();
+            let len = f.stream_position().unwrap();
+            let mut head = [0u8; 64];
+            head[..8].copy_from_slice(b"BASALTMF");
+            head[8..12].copy_from_slice(&2u32.to_le_bytes());
+            head[12..16].copy_from_slice(&1u32.to_le_bytes());
+            head[16..24].copy_from_slice(&len.to_le_bytes());
+            let mut entry = [0u8; 128];
+            entry[..4].copy_from_slice(b"meta");
+            entry[64..72].copy_from_slice(&offset.to_le_bytes());
+            entry[72..80].copy_from_slice(&(body.len() as u64).to_le_bytes());
+            use std::io::Seek;
+            f.seek(std::io::SeekFrom::Start(0)).unwrap();
+            f.write_all(&head).unwrap();
+            f.write_all(&entry).unwrap();
+        }
+        let model = ModelFiles { name: "m".into(), shards: vec![pack.clone()], total_bytes: 4, facts: Default::default(), companions: vec![] };
+        let prepared = Prepared {
+            engine: EngineId::Basalt,
+            model,
+            options: LaunchOptions { tuning: Tuning { cache_type: requested, ..Default::default() }, ..Default::default() },
+            build,
+            port: 4001,
+            fingerprint: "f".into(),
+            artifacts: BTreeMap::from([("pack".to_string(), pack)]),
+        };
+        (a, prepared)
+    }
+
+    #[test]
+    fn a_launch_that_asks_for_nothing_writes_exactly_what_it_always_wrote() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, prepared) = kv_fixture(t.path(), None);
+        let spec = a.launch_spec(&prepared, &a.presets()[0], &HardwareFacts::default());
+        let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+        assert_eq!(v["models"][0]["kv"], "fp16");
+        // byte for byte the config `config_json_for` writes
+        assert_eq!(spec.files[0].contents, config_json_for(&prepared.artifacts["pack"], "m", 2048, prepared.port, None, has_parallel_key("v0.7.1"), false, 0, control::thinking_off_by_default()));
+        assert!(a.launch_notes(&prepared, &HardwareFacts::default()).iter().all(|n| !n.contains("nvfp4")));
+    }
+
+    #[test]
+    fn nvfp4_reaches_the_model_entry_and_says_what_is_not_measured() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, prepared) = kv_fixture(t.path(), Some(CacheType::Nvfp4));
+        let spec = a.launch_spec(&prepared, &a.presets()[0], &HardwareFacts::default());
+        let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+        assert_eq!(v["models"][0]["kv"], "nvfp4");
+        // nothing else about the entry or the engine block changes
+        assert_eq!(v["models"][0]["gpu"], "0");
+        assert_eq!(v["engine"]["max-context"], 2048);
+        assert!(v["engine"].get("kv-resident").is_none());
+        let notes = a.launch_notes(&prepared, &HardwareFacts::default()).join("\n");
+        // the pack's own metadata is read (256-wide heads), and the build could not be asked, so that stays unknown
+        assert!(notes.contains("256 wide"), "{notes}");
+        assert!(notes.contains("did not read"), "{notes}");
+        assert!(notes.contains("not measured"), "{notes}");
+        assert!(notes.contains("take turns"), "{notes}");
+    }
+
+    #[test]
+    fn the_notes_say_the_value_is_the_requested_one_not_the_engines_report() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, prepared) = kv_fixture(t.path(), Some(CacheType::Nvfp4));
+        let notes = a.launch_notes(&prepared, &HardwareFacts::default()).join("\n");
+        assert!(notes.contains("requested value"), "{notes}");
+        // a plan reads the pack but runs no program, and says the same
+        let plan = kv_plan_warnings(&prepared.build, &prepared.model, &prepared.options).join("\n");
+        assert!(plan.contains("kv: \"nvfp4\"") && plan.contains("requested value"), "{plan}");
+        // and a plan of a launch that asks for nothing says nothing about the precision at all
+        let quiet = kv_plan_warnings(&prepared.build, &prepared.model, &LaunchOptions::default());
+        assert!(quiet.is_empty(), "{quiet:?}");
+    }
+
+    #[test]
+    fn a_word_the_screen_does_not_offer_is_still_written_as_the_engines_own() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, prepared) = kv_fixture(t.path(), Some(CacheType::Q8_0));
+        let spec = a.launch_spec(&prepared, &a.presets()[0], &HardwareFacts::default());
+        let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+        assert_eq!(v["models"][0]["kv"], "int8");
+        let notes = a.launch_notes(&prepared, &HardwareFacts::default()).join("\n");
+        assert!(notes.contains("Parameters screen offers nvfp4"), "{notes}");
+    }
+
+    /// Request slots are one instance's concurrency (`max-running`, `parallel` on v0.6.2), never the number of model
+    /// instances: the person's number is written when they set one, and nothing is written (the build's own default
+    /// applies) when they did not. No number is guessed from the old default of 64, and no video-memory claim is made.
+    #[test]
+    fn the_request_slot_count_is_the_persons_when_set_and_the_engines_own_default_otherwise() {
+        let cfg = |with_parallel: bool, n: Option<u32>| -> Value {
+            serde_json::from_str(&config_json_with(Path::new("m.basalt"), "m", 2048, 4000, None, with_parallel, false, 0, false, "fp16", n)).unwrap()
+        };
+        // v0.7.0 and later: `max-running` only when the person set a number
+        let none = cfg(false, None);
+        assert!(none["engine"].get("max-running").is_none(), "{none}");
+        assert!(none["models"][0].get("parallel").is_none(), "{none}");
+        let four = cfg(false, Some(4));
+        assert_eq!(four["engine"]["max-running"], 4, "{four}");
+        assert!(four["models"][0].get("parallel").is_none(), "one key, not two: {four}");
+        // v0.6.2: `parallel` is the old name of the same count and keeps 1 when nothing is asked (as before)
+        let old = cfg(true, None);
+        assert_eq!(old["models"][0]["parallel"], 1, "{old}");
+        assert!(old["engine"].get("max-running").is_none(), "{old}");
+        assert_eq!(cfg(true, Some(4))["models"][0]["parallel"], 4);
+        // one instance's slots, never a number of instances
+        assert!(four["engine"].get("instances").is_none() && four["server"].get("instances").is_none());
+
+        // the adapter writes the person's number for a real launch and the notes say what it counts
+        let t = tempfile::tempdir().unwrap();
+        let (a, mut prepared) = kv_fixture(t.path(), None);
+        prepared.options.tuning.parallel = Some(3);
+        let spec = a.launch_spec(&prepared, &a.presets()[0], &HardwareFacts::default());
+        let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+        assert_eq!(v["engine"]["max-running"], 3, "{v}");
+        let notes = a.launch_notes(&prepared, &HardwareFacts::default()).join("\n");
+        assert!(notes.contains("3 request slot(s) at once") && notes.contains("not 3 model instances"), "{notes}");
+        // the plan says v0.7.1's own default instead of writing a number for it; a build that defaults to 1 needs no warning
+        let w = max_running_plan_warning("v0.7.1", &LaunchOptions::default()).unwrap();
+        assert!(w.contains("up to 64") && w.contains("not more model instances") && w.contains("does not set it"), "{w}");
+        assert!(max_running_plan_warning("v0.7.2", &LaunchOptions::default()).is_none());
+        let set = LaunchOptions { tuning: Tuning { parallel: Some(2), ..Default::default() }, ..Default::default() };
+        assert!(max_running_plan_warning("v0.7.1", &set).is_none());
+    }
+
+    #[test]
+    fn only_a_real_kv_resident_key_decides_never_the_text_of_a_path_or_an_alias() {        // the word inside a model path, an alias or any other value is not a setting
+        assert!(!config_kv_resident(&config_json_kv(Path::new(r"D:\packs\kv-resident-demo\m.basalt"), "kv-resident", 2048, 4000, None, true, false, 0, false, "nvfp4")));
+        let v: Value = serde_json::from_str(&config_json_kv(Path::new(r"D:\packs\kv-resident\m.basalt"), "kv-resident", 2048, 4000, None, true, false, 0, false, "nvfp4")).unwrap();
+        assert_eq!(v["models"][0]["kv"], "nvfp4", "the word is still written");
+        // and a real key is read by its value, in the engine's own spellings
+        let with = |block: &str| format!("{{\"version\":2,\"models\":[{{\"model\":\"m.basalt\",\"kv\":\"nvfp4\"}}],\"engine\":{block}}}");
+        assert!(config_kv_resident(&with("{\"kv-resident\":20480}")));
+        assert!(config_kv_resident(&with("{\"kv_resident\":20480}")));
+        assert!(config_kv_resident(&with("{\"kv-resident\":true}")));
+        assert!(config_kv_resident(&with("{\"kv-resident\":\"20480\"}")));
+        // off, as the engine reads it: 0 cells, false, off, none, an empty word, or no key at all
+        assert!(!config_kv_resident(&with("{\"kv-resident\":0}")));
+        assert!(!config_kv_resident(&with("{\"kv-resident\":false}")));
+        assert!(!config_kv_resident(&with("{\"kv-resident\":\"0\"}")));
+        assert!(!config_kv_resident(&with("{\"kv-resident\":\"off\"}")));
+        assert!(!config_kv_resident(&with("{\"kv-resident\":null}")));
+        assert!(!config_kv_resident(&with("{\"max-context\":2048}")));
+        // a model entry's own key counts as well
+        assert!(config_kv_resident("{\"models\":[{\"kv\":\"nvfp4\",\"kv-resident\":20480}]}"));
+        assert!(!config_kv_resident("{\"models\":[{\"kv\":\"nvfp4\",\"kv-resident\":0}]}"));
+        // a file that is not JSON is not a setting either
+        assert!(!config_kv_resident("kv-resident"));
+    }
+
+    #[test]
+    fn a_path_or_an_alias_holding_the_word_never_falls_back_from_nvfp4() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, mut prepared) = kv_fixture(t.path(), Some(CacheType::Nvfp4));
+        // the pack's own path and the launch alias both hold the word: neither is a kv-resident setting
+        let pack = t.path().join("kv-resident-demo.basalt");
+        std::fs::copy(&prepared.artifacts["pack"], &pack).unwrap();
+        prepared.artifacts.insert("pack".to_string(), pack.clone());
+        prepared.model.shards = vec![pack];
+        prepared.options.alias = Some("kv-resident".into());
+        let spec = a.launch_spec(&prepared, &a.presets()[0], &HardwareFacts::default());
+        let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+        assert_eq!(v["models"][0]["kv"], "nvfp4", "an explicit choice is not replaced because of a word in a path or an alias");
+        assert_eq!(v["models"][0]["alias"], "kv-resident");
+        // and the plan says the same as the config
+        let plan = kv_plan_warnings(&prepared.build, &prepared.model, &prepared.options).join("\n");
+        assert!(plan.contains("kv: \"nvfp4\""), "{plan}");
+    }
+
+    #[test]
+    fn a_config_that_carries_kv_resident_never_gets_nvfp4() {
+        // the one hard rule: the engine refuses nvfp4 together with kv-resident, so the judge writes the default instead
+        let facts = kvsupport::Facts { kv_resident: true, ..kvsupport::Facts::default() };
+        let d = kvsupport::decide(EngineId::Basalt, Some(CacheType::Nvfp4), &facts);
+        assert_eq!((d.word, d.applied), (Some("fp16"), None));
+        // and the generated config of this adapter carries no such key, so the pair cannot be written by accident
+        let t = tempfile::tempdir().unwrap();
+        let (a, prepared) = kv_fixture(t.path(), Some(CacheType::Nvfp4));
+        let spec = a.launch_spec(&prepared, &a.presets()[0], &HardwareFacts::default());
+        assert!(!spec.files[0].contents.contains("kv-resident"));
+    }
+
+    #[test]
+    fn a_preview_runs_no_program_and_says_what_a_start_would_ask() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, prepared) = kv_fixture(t.path(), Some(CacheType::Nvfp4));
+        let p = a.launch_spec_preview(&prepared, &a.presets()[0], &HardwareFacts::default());
+        let v: Value = serde_json::from_str(&p.spec.files[0].contents).unwrap();
+        assert_eq!(v["models"][0]["kv"], "nvfp4", "the preview writes the same word");
+        assert!(p.probes.iter().any(|s| s.contains("--list-flags")), "{:?}", p.probes);
+    }
 
     /// A model that is exactly the verified file set: the sizes, and the published hashes on record for these versions of the files, as
     /// a download leaves them. The files hold nothing and no test reads them.
@@ -2251,6 +3205,191 @@ mod tests {
         // the converter of v0.7.0 has no --no-draft (a drafter needs --mtp-source), so asking for it would be refused
         assert_eq!(prep_flags_for("v0.7.0", false), ["--no-vision", "--compat-bf16"]);
         assert_eq!(prep_flags_for("v0.7.1", false), ["--no-vision", "--compat-bf16"]);
+    }
+
+    /// A version Plinth cannot compare with `v0.7.0` is not silently taken for a v0.7.0 or later build, and a next-token
+    /// layer is not dropped in silence for a build the drafter step was not proven for. Both are said; neither is
+    /// claimed as a capability of a build nothing was measured on.
+    #[test]
+    fn an_uncomparable_version_and_an_unproven_drafter_are_said_not_assumed() {
+        let t = tempfile::tempdir().unwrap();
+        // what the version string can and cannot tell
+        for v in ["v0.6.2", "v0.7.0", "v0.7.1", "v0.7.2", "v0.10.0"] {
+            assert!(version_shape_known(v), "{v}");
+        }
+        for v in ["unknown", "", "b12971"] {
+            assert!(!version_shape_known(v), "{v}");
+            // the guess itself is unchanged (v0.7.0 and later); what changed is that it is no longer silent
+            assert!(!has_parallel_key(v), "{v}");
+        }
+
+        // a file with the header of the next-token layer: v0.7.1 is the build the step was proven for, v0.7.2 is not
+        let m = fake_qwen4exp_gguf(t.path(), 41, Some(4), Some(1), "qwen4exp");
+        assert!(mtp_layer_for("v0.7.1", &m.facts, MtpChoice::Auto).unwrap().is_some());
+        assert!(mtp_layer_for("v0.7.2", &m.facts, MtpChoice::Auto).unwrap().is_none(), "auto does not take the step on a build it was not run on");
+        let w72 = pack_decisions("v0.7.2", &m).unwrap().3.join(" ");
+        assert!(w72.contains("next-token layer") && w72.contains("without a drafter") && w72.contains("v0.7.1"), "{w72}");
+        // the way to ask is named, and no measurement is claimed for this build
+        assert!(w72.contains("basalt_mtp") && w72.contains("does not claim this build was measured"), "{w72}");
+        // the proven build says nothing of the kind (its own warning, when the file cannot give a drafter, is another one)
+        let w71 = pack_decisions("v0.7.1", &m).unwrap().3.join(" ");
+        assert!(!w71.contains("is not that build") && !w71.contains("basalt_mtp"), "{w71}");
+        // a file without a next-token layer has no drafter to lose
+        let plain = fake_qwen4exp_gguf(t.path(), 40, Some(4), Some(0), "qwen4exp");
+        assert!(!pack_decisions("v0.7.2", &plain).unwrap().3.join(" ").contains("without a drafter"));
+
+        // and a version Plinth cannot compare is converted as v0.7.0 and later, and says that this was a guess
+        let w = pack_decisions("b12971", &m).unwrap().3.join(" ");
+        assert!(w.contains("cannot tell which converter and config shape"), "{w}");
+        // the pack's identity is not touched by a warning: it is still the pack of that build's flags and steps
+        assert!(pack_decisions("b12971", &m).unwrap().2.is_none(), "no drafter is planned for a build the step is not proven for");
+    }
+
+    /// The person's `basalt_mtp`: `auto` is Plinth's choice, `off` never makes one and `on` asks for it on the builds whose
+    /// converter interface was checked — not by deleting the version check, and not by taking same-named parameters on faith.
+    #[test]
+    fn the_model_setting_decides_the_drafter_and_only_a_checked_build_gets_an_explicit_one() {
+        let t = tempfile::tempdir().unwrap();
+        let m = fake_pinned_gguf_with(t.path(), true);
+        let name = m.shards[0].file_name().unwrap().to_str().unwrap().to_string();
+        let set = |word: &str| {
+            std::fs::write(
+                m.shards[0].parent().unwrap().join(crate::modelmeta::FILE_NAME),
+                format!("{{\"schema\":1,\"models\":{{\"{name}\":{{\"basalt_mtp\":\"{word}\"}}}}}}"),
+            )
+            .unwrap();
+            assert_eq!(mtp_choice_of(&m), if word == "on" { MtpChoice::On } else if word == "off" { MtpChoice::Off } else { MtpChoice::Auto });
+        };
+        // the shipped marker file: still auto, and the layer is planned on the build it was proven for
+        std::fs::write(m.shards[0].parent().unwrap().join(crate::modelmeta::FILE_NAME), format!("{{\"schema\":1,\"models\":{{\"{name}\":{{}}}}}}")).unwrap();
+        assert_eq!(mtp_choice_of(&m), MtpChoice::Auto);
+        assert_eq!(mtp_layer_for("v0.7.1", &m.facts, MtpChoice::Auto).unwrap(), Some(40));
+        assert_eq!(mtp_layer_for("v0.7.2", &m.facts, MtpChoice::Auto).unwrap(), None);
+
+        // `on`: the two later builds share the interface and are allowed, with the plan saying which one was measured;
+        // the step itself only runs when the installed converter shows its options and sections (pack_job)
+        set("on");
+        for v in ["v0.7.1", "v0.7.2", "v0.7.3"] {
+            assert_eq!(mtp_layer_for(v, &m.facts, MtpChoice::On).unwrap(), Some(40), "{v}");
+            assert!(pack_decisions(v, &m).unwrap().2.is_some(), "the drafter is planned for {v}");
+        }
+        let w = pack_decisions("v0.7.3", &m).unwrap().3.join(" ");
+        assert!(w.contains("basalt_mtp") && w.contains("v0.7.1") && w.contains("engine's own answer"), "{w}");
+        // a build outside the checked interface is refused, not converted without what was asked for
+        for v in ["v0.6.2", "v0.7.0", "v0.8.0", "b12971"] {
+            let e = mtp_layer_for(v, &m.facts, MtpChoice::On).unwrap_err();
+            assert!(e.contains("v0.7.1, v0.7.2, v0.7.3") && e.contains("Nothing was converted"), "{v}: {e}");
+            assert!(pack_decisions(v, &m).is_err(), "{v} is refused at plan time");
+        }
+
+        // `off`: the step is not planned on any build, and the plan says the person asked for that
+        set("off");
+        assert_eq!(mtp_layer_for("v0.7.1", &m.facts, MtpChoice::Off).unwrap(), None);
+        let (_, _, none, off_warnings) = pack_decisions("v0.7.1", &m).unwrap();
+        assert!(none.is_none());
+        let off_warnings = off_warnings.join(" ");
+        assert!(off_warnings.contains("turned the MTP drafter off") && off_warnings.contains("basalt_mtp"), "{off_warnings}");
+        // a file whose header names no next-token layer says that header fact, not that a drafter was lost
+        let none = fake_qwen4exp_gguf(t.path(), 40, Some(4), Some(0), "qwen4exp");
+        std::fs::write(none.shards[0].parent().unwrap().join(crate::modelmeta::FILE_NAME), format!("{{\"schema\":1,\"models\":{{\"{}\":{{\"basalt_mtp\":\"on\"}}}}}}", none.shards[0].file_name().unwrap().to_str().unwrap())).unwrap();
+        let (_, _, planned, warnings) = pack_decisions("v0.7.1", &none).unwrap();
+        assert!(planned.is_none());
+        let warnings = warnings.join(" ");
+        assert!(warnings.contains("no next-token layer") && warnings.contains("without one"), "{warnings}");
+        // a file whose header names the layer but does not hold its tensors (the "no weights" case) is reported, not
+        // converted into a pack that silently lacks the drafter the person asked for
+        let header_only = fake_pinned_gguf(t.path());
+        std::fs::write(header_only.shards[0].parent().unwrap().join(crate::modelmeta::FILE_NAME), format!("{{\"schema\":1,\"models\":{{\"{}\":{{\"basalt_mtp\":\"on\"}}}}}}", header_only.shards[0].file_name().unwrap().to_str().unwrap())).unwrap();
+        let (_, _, planned, warnings) = pack_decisions("v0.7.1", &header_only).unwrap();
+        assert!(planned.is_none());
+        let warnings = warnings.join(" ");
+        assert!(warnings.contains("cannot make the MTP drafter") && warnings.contains("blk.40") && warnings.contains("without one"), "{warnings}");
+    }
+
+    /// The explicit drafter on a build it was not run on goes through the installed converter's own options and sections:
+    /// a converter that does not show them stops the job before anything is converted, and one that does gets the step.
+    #[test]
+    fn an_explicit_drafter_on_a_later_build_reads_the_converter_before_it_converts() {
+        let t = tempfile::tempdir().unwrap();
+        let ad = BasaltAdapter::new(Library::new(t.path().join("lib")));
+        let m = fake_pinned_gguf_with(t.path(), true);
+        let name = m.shards[0].file_name().unwrap().to_str().unwrap().to_string();
+        std::fs::write(m.shards[0].parent().unwrap().join(crate::modelmeta::FILE_NAME), format!("{{\"schema\":1,\"models\":{{\"{name}\":{{\"basalt_mtp\":\"on\"}}}}}}")).unwrap();
+        let conv = t.path().join("converter");
+        std::fs::create_dir_all(&conv).unwrap();
+        // the converter folder of a real library: every file of the identity is there (its hash is part of the stamp)
+        for f in CONVERTER_FILES {
+            let p = conv.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, format!("# {f}")).unwrap();
+        }
+        let py = t.path().join("python.exe");
+        std::fs::write(&py, b"py").unwrap();
+        let exe = t.path().join("basalt.exe");
+        std::fs::write(&exe, b"basalt").unwrap();
+        let build = InstalledBuild {
+            build: BuildRef { engine: EngineId::Basalt, version: "v0.7.2".into(), backend: Backend::Cuda13 },
+            root: t.path().to_path_buf(),
+            bin_dir: t.path().to_path_buf(),
+            server_exe: exe,
+            mode: InstallMode::Hardlinked,
+            commit: None,
+            components: BTreeMap::from([("converter_dir".to_string(), conv.clone()), ("python".to_string(), py)]),
+        };
+        // a converter of the v0.6.2 shape (no drafter options): refused before any step is built
+        std::fs::write(conv.join("convert.py"), "ap.add_argument(\"--no-draft\")\n").unwrap();
+        std::fs::write(conv.join("model_sections.py"), "MTP_H, MTP_FF, MTP_NE = 2560, 640, 512\n").unwrap();
+        let e = ad.pack_job(&build, &m, None).unwrap_err().to_string();
+        assert!(e.contains("--mtp-source") && e.contains("mtp/dense") && e.contains("did not convert anything"), "{e}");
+        // the pinned converter's own declarations and sections: the job is offered, with the step and its inputs
+        std::fs::write(
+            conv.join("convert.py"),
+            "ap.add_argument(\"--mtp-source\", metavar=\"DIR\")\nap.add_argument(\"--draft-vocab\", metavar=\"FILE\")\njob.chunks(\"mtp/dense\", c)\njob.bytes(\"mtp/experts.layout\", x)\n",
+        )
+        .unwrap();
+        std::fs::write(conv.join("model_sections.py"), "MTP_H, MTP_FF, MTP_NE = 2560, 640, 512\n").unwrap();
+        let job = ad.pack_job(&build, &m, None).expect("the converter shows what the step needs");
+        let names: Vec<&str> = job.steps.iter().map(|s| s.name).collect();
+        assert!(names.contains(&"mtp"), "{names:?}");
+        let args = &job.steps.iter().find(|s| s.name == "convert").unwrap().args;
+        assert!(args.contains(&"--mtp-source".to_string()) && args.contains(&"--draft-vocab".to_string()), "{args:?}");
+        assert!(job.steps.iter().find(|s| s.name == "convert").unwrap().env.contains(&("PLINTH_MTP_SHAPE".to_string(), mtp::SHAPE_ENV.to_string())));
+        // and the step is part of this pack's identity
+        assert!(job.inputs.sources.iter().any(|s| s.role == "converter:plinth-mtp"));
+    }
+
+    /// The config of a build whose version cannot be compared is the v0.7.0 one, and the launch says it was a guess.
+    #[test]
+    fn a_launch_of_an_uncomparable_version_says_the_config_shape_was_a_guess() {
+        let t = tempfile::tempdir().unwrap();
+        let a = BasaltAdapter::new(Library::new(t.path()));
+        let prepared = |version: &str| Prepared {
+            engine: EngineId::Basalt,
+            model: ModelFiles { name: "m".into(), shards: vec![PathBuf::from("m.gguf")], total_bytes: 1, facts: Default::default(), companions: vec![] },
+            options: Default::default(),
+            build: InstalledBuild {
+                build: BuildRef { engine: EngineId::Basalt, version: version.into(), backend: Backend::Cuda13 },
+                root: t.path().into(),
+                bin_dir: t.path().into(),
+                server_exe: t.path().join("basalt.exe"),
+                mode: InstallMode::Hardlinked,
+                commit: None,
+                components: Default::default(),
+            },
+            port: 4001,
+            fingerprint: "f".into(),
+            artifacts: BTreeMap::from([("pack".to_string(), PathBuf::from(r"D:\p\m.basalt"))]),
+        };
+        let hw = HardwareFacts { ram_free_bytes: Some(11 * GIB), ..Default::default() };
+        // a build Plinth can place says nothing
+        assert!(a.launch_notes(&prepared("v0.7.1"), &hw).is_empty());
+        // one it cannot place says the config was written for v0.7.0 and later
+        let notes = a.launch_notes(&prepared("unknown"), &hw);
+        assert!(notes.iter().any(|n| n.contains("cannot tell whether") && n.contains("parallel")), "{notes:?}");
+        // and the config it writes is still the v0.7.0 one: no `parallel` key
+        let spec = a.launch_spec(&prepared("unknown"), &a.presets()[0], &hw);
+        let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+        assert!(v["models"][0].get("parallel").is_none(), "{}", spec.files[0].contents);
     }
 
     #[test]
@@ -2456,6 +3595,187 @@ Connection: close
         assert!(vision_on(&LaunchOptions { mmproj: Some(MmprojChoice::File(PathBuf::from(r"D:\p\mmproj-F16.gguf"))), ..LaunchOptions::default() }));
     }
 
+    /// A version 2 `BASALTMF` container with the sections given, the way `tools/model_file.py` lays one out.
+    fn write_v2_pack(path: &Path, sections: &[(&str, Vec<u8>)]) {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(&[0u8; 64 * 1024]).unwrap();
+        let mut entries = Vec::new();
+        for (name, data) in sections {
+            let off = f.stream_position().unwrap();
+            let aligned = off.div_ceil(2 << 20) * (2 << 20);
+            f.write_all(&vec![0u8; (aligned - off) as usize]).unwrap();
+            f.write_all(data).unwrap();
+            entries.push((name.to_string(), aligned, data.len() as u64));
+        }
+        let end = f.stream_position().unwrap();
+        let mut head = Vec::new();
+        head.extend_from_slice(b"BASALTMF");
+        head.extend_from_slice(&2u32.to_le_bytes());
+        head.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        head.extend_from_slice(&end.to_le_bytes());
+        head.extend_from_slice(&[0u8; 40]);
+        for (name, off, size) in &entries {
+            let mut n = [0u8; 64];
+            n[..name.len()].copy_from_slice(name.as_bytes());
+            head.extend_from_slice(&n);
+            head.extend_from_slice(&off.to_le_bytes());
+            head.extend_from_slice(&size.to_le_bytes());
+            head.extend_from_slice(&[0u8; 48]);
+        }
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&head).unwrap();
+    }
+
+    /// Issue #282: a native pack is configured from its own section table with the person's own choice on top. The
+    /// extension never decides, a pack nobody could read asks for nothing rather than guessing, an explicit "off"
+    /// wins over a tower that is there, and a projector chosen by hand stays a manual attempt.
+    #[test]
+    fn a_native_pack_is_configured_from_its_own_section_table_and_the_persons_choice() {
+        let d = tempfile::tempdir().unwrap();
+        let with = d.path().join("with-tower.basalt");
+        write_v2_pack(&with, &[("experts", vec![1u8; 8]), (pack_meta::VISION_SECTION, vec![2u8; 64])]);
+        let without = d.path().join("no-tower.basalt");
+        write_v2_pack(&without, &[("experts", vec![1u8; 8])]);
+        let junk = d.path().join("junk.basalt");
+        std::fs::write(&junk, b"not a pack at all").unwrap();
+        let chosen = MmprojChoice::File(d.path().join("mmproj-F16.gguf"));
+
+        // the default: what the pack's own table says
+        assert!(native_vision_written(&with, None).0, "a pack that names the tower asks for the engine's own encoder");
+        assert!(!native_vision_written(&without, None).0, "a pack with no tower section says nothing about pictures");
+        assert!(!native_vision_written(&junk, None).0, "a file that is not a readable pack is never assumed to see");
+        // the person turned pictures off: that wins over a tower that is there
+        assert!(!native_vision_written(&with, Some(&MmprojChoice::Off)).0);
+        // the person asked for pictures themselves: a manual attempt, whatever the pack says
+        assert!(native_vision_written(&without, Some(&chosen)).0);
+        assert!(native_vision_written(&junk, Some(&chosen)).0);
+
+        // the sentence says why, and a pack nobody could read is never described as text only
+        assert!(native_vision_written(&junk, None).1.contains("could not read"), "{}", native_vision_written(&junk, None).1);
+        assert!(native_vision_written(&with, None).1.contains(pack_meta::VISION_SECTION));
+        assert!(native_vision_written(&without, None).1.contains("no `vision/mmproj` section"));
+        assert!(native_vision_written(&with, Some(&MmprojChoice::Off)).1.contains("you turned pictures off"));
+
+        // and the config written from it is the engine's own contract: the key is there or it is not, and nothing
+        // else about the entry changes (the cache precision stays what it was)
+        let on: Value = serde_json::from_str(&config_json_for(&with, "m", 2048, 17870, Some(20.0), false, native_vision_written(&with, None).0, 0, false)).unwrap();
+        assert_eq!(on["models"][0]["vision"], "dynamic");
+        assert_eq!(on["models"][0]["kv"], "fp16", "the cache precision is not this change's business");
+        let off: Value = serde_json::from_str(&config_json_for(&without, "m", 2048, 17870, Some(20.0), false, native_vision_written(&without, None).0, 0, false)).unwrap();
+        assert!(off["models"][0].get("vision").is_none(), "{off}");
+        assert_eq!(off["models"][0]["kv"], "fp16");
+    }
+
+    /// The joint sample of the three branches: one native pack that states a 1,048,576-token context and 256-wide heads
+    /// and names the vision tower. The config a real start generates carries both facts (`kv` and `vision`) from the one
+    /// reader, a pack without the tower says nothing about pictures, and an explicit "off" wins over the tower that is
+    /// there. Nothing here runs an engine, reads a model or touches a card.
+    #[test]
+    fn a_joint_sample_writes_the_precision_and_the_tower_into_the_one_config() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, mut prepared) = kv_fixture(t.path(), Some(CacheType::Nvfp4));
+        let meta = serde_json::to_vec(&serde_json::json!({
+            "gguf_kv": { "general.architecture": "qwen4exp", "qwen4exp.attention.key_length": 256, "qwen4exp.attention.head_count_kv": 2, "qwen4exp.context_length": 1048576 },
+            "tensors": { "token_embd.weight": { "shape": [1, 2] } }
+        }))
+        .unwrap();
+        let with = t.path().join("joint.basalt");
+        write_v2_pack(&with, &[("meta", meta.clone()), (pack_meta::VISION_SECTION, vec![7u8; 64])]);
+        let without = t.path().join("plain.basalt");
+        write_v2_pack(&without, &[("meta", meta)]);
+
+        // one scan answers the three questions of the same file
+        let c = pack_meta::scan(&with).unwrap();
+        let m = c.meta.clone().expect("the `meta` section is JSON");
+        assert_eq!(pack_meta::facts_of(&m).unwrap().context_length, Some(1_048_576), "1M tokens, the pack's own");
+        assert_eq!(pack_meta::of(&m, c.header.version).head_dim, Some(256), "the width nvfp4 is judged against");
+        assert!(matches!(pack_meta::vision_tower_of(&c.header), pack_meta::VisionTower::Tower { .. }), "and the tower its table names");
+
+        // the config this start really writes carries both
+        prepared.artifacts.insert("pack".to_string(), with.clone());
+        prepared.model.shards = vec![with.clone()];
+        let spec = a.launch_spec(&prepared, &a.presets()[0], &HardwareFacts::default());
+        let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+        assert_eq!(v["models"][0]["kv"], "nvfp4", "the precision the launch asked for: {v}");
+        assert_eq!(v["models"][0]["vision"], "dynamic", "and the tower the pack's own table names: {v}");
+        let notes = a.launch_notes(&prepared, &HardwareFacts::default()).join("\n");
+        assert!(notes.contains("nvfp4") && notes.contains("Pictures:"), "the notes say both: {notes}");
+
+        // the same pack without the tower: the precision stays and nothing is said about pictures
+        prepared.artifacts.insert("pack".to_string(), without.clone());
+        prepared.model.shards = vec![without];
+        let spec = a.launch_spec(&prepared, &a.presets()[0], &HardwareFacts::default());
+        let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+        assert_eq!(v["models"][0]["kv"], "nvfp4");
+        assert!(v["models"][0].get("vision").is_none(), "no tower, no key: {v}");
+
+        // and the person turning pictures off wins over the tower that is there
+        prepared.artifacts.insert("pack".to_string(), with.clone());
+        prepared.model.shards = vec![with];
+        prepared.options.mmproj = Some(MmprojChoice::Off);
+        let spec = a.launch_spec(&prepared, &a.presets()[0], &HardwareFacts::default());
+        let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+        assert_eq!(v["models"][0]["kv"], "nvfp4");
+        assert!(v["models"][0].get("vision").is_none(), "an explicit off is never overridden by the pack: {v}");
+    }
+
+    /// Issue #282, re-verified for #362 item 4: the native pack's pictures and the launch's own context and precision
+    /// reach the one generated config over the whole matrix — Automatic and Off, a pack with a tower and one without,
+    /// with no projector anywhere beside the pack and with one that must never decide. The `.strata` words are #377's
+    /// subject and are not touched here (tools/test-vision-state.mjs checks the boundary).
+    #[test]
+    fn the_native_pack_vision_matrix_and_the_fixed_context_and_precision_reach_the_one_config() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, mut prepared) = kv_fixture(t.path(), Some(CacheType::Q8_0));
+        prepared.options.context = Some(8192);
+        let meta = serde_json::to_vec(&serde_json::json!({
+            "gguf_kv": { "general.architecture": "qwen4exp", "qwen4exp.attention.key_length": 256, "qwen4exp.attention.head_count_kv": 2, "qwen4exp.context_length": 1048576 },
+            "tensors": { "token_embd.weight": { "shape": [1, 2] } }
+        }))
+        .unwrap();
+        let with = t.path().join("matrix-with-tower.basalt");
+        write_v2_pack(&with, &[("meta", meta.clone()), (pack_meta::VISION_SECTION, vec![9u8; 64])]);
+        let without = t.path().join("matrix-no-tower.basalt");
+        write_v2_pack(&without, &[("meta", meta)]);
+        // nothing beside the packs names a projector
+        assert!(crate::vision::sibling_mmproj(&with).is_none() && crate::vision::sibling_mmproj(&without).is_none());
+        let mut config = |pack: &Path, choice: Option<MmprojChoice>| {
+            prepared.artifacts.insert("pack".to_string(), pack.to_path_buf());
+            prepared.model.shards = vec![pack.to_path_buf()];
+            prepared.options.mmproj = choice;
+            let spec = a.launch_spec(&prepared, &a.presets()[0], &HardwareFacts::default());
+            let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+            // the launch's own facts are the same in every case, whatever the pack says about pictures
+            assert_eq!(v["engine"]["max-context"], 8192, "{v}");
+            assert_eq!(v["models"][0]["kv"], "int8", "{v}");
+            assert_eq!(v["models"][0]["gpu"], "0", "{v}");
+            assert!(v["engine"].get("max-running").is_none(), "no request-slot key is written unless the person set one: {v}");
+            v
+        };
+        // Automatic: the pack's own table decides, never the extension and never a file beside it
+        assert_eq!(config(&with, None)["models"][0]["vision"], "dynamic");
+        assert!(config(&without, None)["models"][0].get("vision").is_none());
+        // Off: the person wins over a tower that is there
+        assert!(config(&with, Some(MmprojChoice::Off))["models"][0].get("vision").is_none());
+        assert!(config(&without, Some(MmprojChoice::Off))["models"][0].get("vision").is_none());
+        // a projector chosen by hand is a manual attempt, whatever the pack holds
+        let chosen = MmprojChoice::File(t.path().join("mmproj-F16.gguf"));
+        assert_eq!(config(&without, Some(chosen.clone()))["models"][0]["vision"], "dynamic");
+        // a projector beside the pack is still never what a native pack reads: the sibling exists, and the keys do not move
+        let sibling = t.path().join("mmproj-F16.gguf");
+        std::fs::write(&sibling, b"a projector beside the pack").unwrap();
+        assert_eq!(crate::vision::sibling_mmproj(&without).as_deref(), Some(sibling.as_path()), "the file is there");
+        assert!(config(&without, None)["models"][0].get("vision").is_none(), "a sibling projector never turns a native pack's pictures on");
+        assert_eq!(config(&with, None)["models"][0]["vision"], "dynamic", "the pack's own tower still decides");
+        // and the notes say the same thing the config says
+        prepared.artifacts.insert("pack".to_string(), without.clone());
+        prepared.model.shards = vec![without.clone()];
+        prepared.options.mmproj = None;
+        let notes = a.launch_notes(&prepared, &HardwareFacts::default()).join("\n");
+        assert!(notes.contains("Pictures:") && notes.contains("no `vision/mmproj` section"), "{notes}");
+    }
+
     /// A library with Basalt v0.6.2 and v0.7.0 (both write pack format 2) and a stamped pack made by v0.6.2, the shape of the real one.
     fn library_with_a_pack_made_by_v0_6_2(t: &Path) -> (Library, BasaltAdapter) {
         let lib = Library::new(t.join("lib"));
@@ -2569,6 +3889,12 @@ Connection: close
         };
         assert_eq!(source_of(&digests("A", "M", "G")), plinth_core::hash::sha256_bytes(crate::gguf::identity_text_with("G").as_bytes()));
         assert_ne!(source_of(&digests("A", "M", "G")), source_of(&digests("A", "M", "H")));
+        // Issue #279, the positive half: reading metadata beside the reader (the context and rope keys the screens show)
+        // is not a source of the identity, so a change there leaves a made pack usable instead of silently re-converting it.
+        let inputs = ad.pack_inputs_with(&b, &digests("A", "M", "G"), None, None).unwrap();
+        assert!(inputs.sources.iter().all(|s| !s.role.contains("meta") && !s.role.contains("facts")), "metadata reading is not a source: {:?}", inputs.sources);
+        // and the pack made with those digests is still the one the running code looks for
+        assert!(fresh(&digests("A", "M", "G")), "nothing that only reads metadata makes the pack stale");
         assert_eq!(ad.pack_inputs(&b).unwrap().fingerprint().unwrap(), ad.pack_inputs_with(&b, &CodeDigests::current(), None, None).unwrap().fingerprint().unwrap());
         // the digest of source text ignores line endings and the tests that follow the code
         assert_eq!(source_digest("a
@@ -3201,6 +4527,347 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         assert_eq!(std::fs::metadata(rel.join("bin/basalt.exe")).unwrap().len(), FIXTURE_PIN.1);
         assert!(detect_release_with(&rel, &rel.join("bin/basalt.exe"), &[FIXTURE_PIN]).is_none());
     }
+    /// The upstream a trusted install of `version` records: Basalt's own repository, the release zip with its size and SHA-256
+    /// (the *archive* digest, which is never the executable's), and where those checksums came from.
+    fn trusted_upstream(version: &str, trust: crate::update::ChecksumTrust) -> crate::build_manifest::Upstream {
+        crate::build_manifest::Upstream::new(
+            crate::update::BASALT_REPO,
+            version,
+            vec![crate::build_manifest::UpstreamAsset { name: format!("basalt-{version}-windows-x64.zip"), size: 80_145_993, sha256: "ab".repeat(32) }],
+            trust,
+        )
+    }
+
+    /// A library build Plinth itself installed from a checksum it trusts, exactly as `install_engine_files` and the updater leave
+    /// it: the release layout, the install record (`engine.json`, saying a manifest was written next to it) and the install
+    /// manifest that lists every file of the folder with its size and SHA-256.
+    fn trusted_install(lib: &Library, version: &str, exe_bytes: &[u8], upstream: crate::build_manifest::Upstream) -> PathBuf {
+        let dir = lib.build_dir(EngineId::Basalt, &BuildRef { engine: EngineId::Basalt, version: version.into(), backend: Backend::Cuda13 }.dir_name());
+        release_layout(&dir, exe_bytes);
+        let meta = BuildMeta {
+            build: BuildRef { engine: EngineId::Basalt, version: version.into(), backend: Backend::Cuda13 },
+            commit: None,
+            server_exe_rel: PathBuf::from("bin/basalt.exe"),
+            linked_components: vec![],
+            external_components: vec![],
+            library_components: vec![],
+            imported_from: PathBuf::new(),
+        };
+        engine_build::write_engine_json(&dir, &meta, InstallMode::Downloaded, true).unwrap();
+        crate::build_manifest::write(&dir, EngineId::Basalt, version, upstream).unwrap();
+        dir
+    }
+
+    fn sha_of(bytes: &[u8]) -> String {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("f");
+        std::fs::write(&p, bytes).unwrap();
+        sha256_file(&p).unwrap().0
+    }
+
+    /// The breakpoint of the version table: a later official release (here v0.7.3) that Plinth itself installed from a checksum it
+    /// trusts is not recognised in a folder, and cannot be imported, until a row is added to `RELEASE_EXE_PINS` by hand.
+    #[test]
+    fn a_later_release_plinth_installed_itself_is_recognised_without_a_pin_row() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let exe = b"the v0.7.3 executable".to_vec();
+        trusted_install(&lib, "v0.7.3", &exe, trusted_upstream("v0.7.3", crate::update::ChecksumTrust::SignedManifest));
+        // the same release unpacked somewhere else, the way a person keeps it
+        let rel = t.path().join("basalt-v0.7.3-windows-x64");
+        release_layout(&rel, &exe);
+        let ad = BasaltAdapter::new(lib.clone());
+        // no row of the table names this executable ...
+        assert!(RELEASE_EXE_PINS.iter().all(|(_, _, sha)| *sha != sha_of(&exe)));
+        // ... so the pinned route alone does not see it (this is the breakpoint: the table is the only route today)
+        assert!(detect_release_with(&rel, &rel.join("bin/basalt.exe"), RELEASE_EXE_PINS).is_none());
+        // the read-only scan lists it by what is on disk alone, and the version is the one the record names
+        let scanned = ad.scan_release(&rel, &rel.join("bin/basalt.exe"), false, RELEASE_EXE_PINS).expect("a release Plinth installed itself is recognised");
+        assert_eq!(scanned.version, "v0.7.3");
+        assert!(scanned.recognition.contains("v0.7.3") && scanned.recognition.contains("signed engine list"), "{}", scanned.recognition);
+        // ... and it imports, as the release it is
+        let found = FoundBuild {
+            engine: EngineId::Basalt,
+            version: scanned.version.clone(),
+            backend: Backend::Cuda13,
+            root: scanned.root.clone(),
+            server_exe: scanned.exe.clone(),
+            commit: None,
+            origin: "a folder you added".into(),
+            size_bytes: 0,
+            components: scanned.components.clone(),
+            recognition: Some(scanned.recognition.clone()),
+            missing: scanned.missing.clone(),
+        };
+        let b = ad.import_with_pins(&found, RELEASE_EXE_PINS, &crate::adapter::NoProgress).expect("the folder imports");
+        assert_eq!(b.build.version, "v0.7.3");
+        assert!(b.server_exe.ends_with("bin/basalt.exe") && b.server_exe.is_file());
+        // a version that comes from a record is a release version, so the shape questions have an answer and the one thing
+        // Plinth does not know (the drafter step of a build that is not `mtp::BUILD`) stays said, not assumed
+        assert!(version_shape_known(&b.build.version) && !has_parallel_key(&b.build.version));
+        assert!(!mtp::for_build(&b.build.version), "the drafter step is still proven for one build only; #281's warning covers this one");
+    }
+
+    /// The evidence is the executable's own digest inside a verified archive, never the archive's digest: a record whose release
+    /// asset carries the SHA-256 of the executable that is in the folder is still not a record of that executable.
+    #[test]
+    fn an_archive_digest_is_never_taken_for_the_executables() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let exe = b"the v0.7.3 executable".to_vec();
+        let other = b"another executable entirely".to_vec();
+        let dir = trusted_install(&lib, "v0.7.3", &exe, trusted_upstream("v0.7.3", crate::update::ChecksumTrust::SignedManifest));
+        let m = match crate::build_manifest::read(&dir) {
+            crate::build_manifest::ManifestState::Present(m) => m,
+            other_state => panic!("{other_state:?}"),
+        };
+        let exe_entry = m.files.iter().find(|f| f.path == "bin/basalt.exe").expect("the manifest lists the executable");
+        assert_eq!(exe_entry.sha256, sha_of(&exe), "what the install recorded is the executable's own digest");
+        // a record whose *release asset* digest is the digest of another executable: the archive's checksum says nothing about
+        // the executable inside it, so a folder holding that executable is not recognised by it
+        let mut forged = m.clone();
+        forged.upstream.assets[0].sha256 = sha_of(&other);
+        std::fs::write(dir.join(crate::build_manifest::MANIFEST_FILE), serde_json::to_vec(&forged).unwrap()).unwrap();
+        let ad = BasaltAdapter::new(lib);
+        let rel = t.path().join("basalt-v0.7.3-windows-x64");
+        release_layout(&rel, &other);
+        assert!(ad.detect_release_by_record(&rel, &rel.join("bin/basalt.exe")).is_none(), "an archive digest is not the executable's");
+        // ... and the folder that really holds the recorded executable is still recognised
+        release_layout(&rel, &exe);
+        assert!(ad.detect_release_by_record(&rel, &rel.join("bin/basalt.exe")).is_some());
+    }
+
+    /// Nothing that is not a trusted install of Basalt's own repository vouches for a folder: no manifest, a manifest written for
+    /// a folder imported by hand, a checksum a mirror alone gave, another repository, a record from before manifests existed, and
+    /// an installed build that no longer matches its own manifest.
+    #[test]
+    fn only_a_trusted_install_record_vouches_for_a_folder() {
+        let exe = b"the v0.7.3 executable".to_vec();
+        let other = b"another executable entirely".to_vec();
+        let case = |name: &str, prepare: &dyn Fn(&Library, &Path)| {
+            let t = tempfile::tempdir().unwrap();
+            let lib = Library::new(t.path().join("lib"));
+            let dir = trusted_install(&lib, "v0.7.3", &exe, trusted_upstream("v0.7.3", crate::update::ChecksumTrust::SignedManifest));
+            prepare(&lib, &dir);
+            let rel = t.path().join("basalt-v0.7.3-windows-x64");
+            release_layout(&rel, &exe);
+            let ad = BasaltAdapter::new(lib);
+            assert!(ad.detect_release_by_record(&rel, &rel.join("bin/basalt.exe")).is_none(), "{name}: recognised without the evidence");
+        };
+        case("no manifest at all", &|_, dir| {
+            std::fs::remove_file(dir.join(crate::build_manifest::MANIFEST_FILE)).unwrap();
+        });
+        case("a manifest that cannot be read", &|_, dir| {
+            std::fs::write(dir.join(crate::build_manifest::MANIFEST_FILE), b"not json").unwrap();
+        });
+        case("a record that says the folder was imported by hand", &|_, dir| {
+            let mut j: Value = serde_json::from_slice(&std::fs::read(dir.join("engine.json")).unwrap()).unwrap();
+            j["manifest"] = json!(false);
+            std::fs::write(dir.join("engine.json"), j.to_string()).unwrap();
+        });
+        case("a record from before manifests existed", &|_, dir| {
+            let mut j: Value = serde_json::from_slice(&std::fs::read(dir.join("engine.json")).unwrap()).unwrap();
+            j.as_object_mut().unwrap().remove("manifest");
+            std::fs::write(dir.join("engine.json"), j.to_string()).unwrap();
+        });
+        case("a checksum only a mirror gave", &|_, dir| {
+            let mut m = match crate::build_manifest::read(dir) {
+                crate::build_manifest::ManifestState::Present(m) => m,
+                other => panic!("{other:?}"),
+            };
+            m.upstream.trust = crate::update::ChecksumTrust::MirrorOnly;
+            std::fs::write(dir.join(crate::build_manifest::MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
+        });
+        case("another repository", &|_, dir| {
+            let mut m = match crate::build_manifest::read(dir) {
+                crate::build_manifest::ManifestState::Present(m) => m,
+                other => panic!("{other:?}"),
+            };
+            m.upstream.repo = "someone/else".into();
+            std::fs::write(dir.join(crate::build_manifest::MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
+        });
+        case("an installed build that no longer matches its manifest", &|_, dir| {
+            std::fs::write(dir.join("tools/model_file.py"), b"changed after the install").unwrap();
+        });
+        case("a version that is not a release version", &|_, dir| {
+            let mut m = match crate::build_manifest::read(dir) {
+                crate::build_manifest::ManifestState::Present(m) => m,
+                other => panic!("{other:?}"),
+            };
+            m.version = "b12971".into();
+            std::fs::write(dir.join(crate::build_manifest::MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
+        });
+        case("a version the update chain would not accept", &|_, dir| {
+            let mut m = match crate::build_manifest::read(dir) {
+                crate::build_manifest::ManifestState::Present(m) => m,
+                other => panic!("{other:?}"),
+            };
+            m.version = "v0.7".into();
+            std::fs::write(dir.join(crate::build_manifest::MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
+        });
+        // and a folder whose executable is not the recorded one (a tampered one of the same size included) is refused
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        trusted_install(&lib, "v0.7.3", &exe, trusted_upstream("v0.7.3", crate::update::ChecksumTrust::GithubOfficial));
+        let rel = t.path().join("basalt-v0.7.3-windows-x64");
+        release_layout(&rel, &other);
+        let ad = BasaltAdapter::new(lib);
+        assert!(ad.detect_release_by_record(&rel, &rel.join("bin/basalt.exe")).is_none(), "another executable");
+        std::fs::write(rel.join("bin/basalt.exe"), b"the v0.7.3 executablE").unwrap();
+        assert_eq!(std::fs::metadata(rel.join("bin/basalt.exe")).unwrap().len(), exe.len() as u64, "the same size");
+        assert!(ad.detect_release_by_record(&rel, &rel.join("bin/basalt.exe")).is_none(), "the same size, other bytes");
+        // a folder that lost the serve tree is not a build either
+        release_layout(&rel, &exe);
+        std::fs::remove_file(rel.join("data/profiles/qwen4exp-40x256.prof")).unwrap();
+        assert!(ad.detect_release_by_record(&rel, &rel.join("bin/basalt.exe")).is_none(), "no profile");
+        // an executable outside `bin/` is not the release layout the import links
+        release_layout(&rel, &exe);
+        std::fs::create_dir_all(rel.join("elsewhere")).unwrap();
+        std::fs::write(rel.join("elsewhere/basalt.exe"), &exe).unwrap();
+        assert!(ad.detect_release_by_record(&rel, &rel.join("elsewhere/basalt.exe")).is_none(), "not in bin/");
+        // and another file beside it, holding the recorded executable's bytes, is not the engine's executable
+        std::fs::write(rel.join("bin/basalt-probe.exe"), &exe).unwrap();
+        assert!(ad.detect_release_by_record(&rel, &rel.join("bin/basalt-probe.exe")).is_none(), "not the engine's own executable");
+        // ... while the folder's own executable is still recognised
+        assert!(ad.detect_release_by_record(&rel, &rel.join("bin/basalt.exe")).is_some(), "the executable itself");
+    }
+
+    /// The version is the record's, never the folder's name: an older release Plinth installed is recognised as that release
+    /// whatever the folder is called, and the table's own rows keep answering first.
+    #[test]
+    fn the_version_comes_from_the_record_and_the_pins_keep_answering_first() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old = b"the v0.7.0 executable".to_vec();
+        trusted_install(&lib, "v0.7.0", &old, trusted_upstream("v0.7.0", crate::update::ChecksumTrust::Pinned));
+        // a folder called v0.7.3 that holds the v0.7.0 executable
+        let rel = t.path().join("basalt-v0.7.3-windows-x64");
+        release_layout(&rel, &old);
+        let ad = BasaltAdapter::new(lib.clone());
+        let scanned = ad.scan_release(&rel, &rel.join("bin/basalt.exe"), false, RELEASE_EXE_PINS).unwrap();
+        assert_eq!(scanned.version, "v0.7.0");
+        // and the pinned route is unchanged where it has an answer: a fixture release whose exe is a pinned one
+        let pinned = t.path().join("basalt-v0.7.2-windows-x64");
+        release_layout(&pinned, FIXTURE_EXE);
+        let scanned = ad.scan_release(&pinned, &pinned.join("bin/basalt.exe"), false, &[FIXTURE_PIN]).unwrap();
+        assert_eq!(scanned.version, "v0.7.2");
+        assert!(scanned.recognition.contains("pinned release exe"), "{}", scanned.recognition);
+    }
+
+    /// The read-only scan runs nothing, and a folder Plinth cannot verify is refused by both scans. The version probe is the
+    /// last step of the scan, after the identity is established, so nothing of an unrecognised folder is ever started.
+    #[test]
+    fn a_folder_plinth_cannot_verify_is_listed_by_nothing_and_started_by_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let rel = t.path().join("basalt-v0.7.3-windows-x64");
+        release_layout(&rel, b"an executable nothing vouches for");
+        let ad = BasaltAdapter::new(lib).with_scan_dir(t.path(), "a folder you added");
+        assert!(ad.discover_existing_readonly().is_empty());
+        assert!(ad.discover_existing().is_empty(), "not recognised, so not started: the probe is reached only after the identity");
+        // ... and with the evidence in the library, the read-only scan lists it
+        let lib = Library::new(t.path().join("lib2"));
+        let exe = b"an executable nothing vouches for".to_vec();
+        trusted_install(&lib, "v0.7.3", &exe, trusted_upstream("v0.7.3", crate::update::ChecksumTrust::SignedManifest));
+        let ad = BasaltAdapter::new(lib).with_scan_dir(t.path(), "a folder you added");
+        let found = ad.discover_existing_readonly();
+        // the folder itself, and the library's own install of that release (which the scan reaches as well, and which the pinned
+        // route alone did not list either)
+        assert!(found.iter().any(|f| f.root == rel && f.version == "v0.7.3"), "{:?}", found);
+        assert_eq!(found.len(), 2, "{:?}", found);
+    }
+
+    /// A folder no route recognises is listed as "found, not yet usable" with the reason (issue #124), and the listing is
+    /// read-only: nothing in it is started, nothing is downloaded and nothing is imported. The sentence names the explicit
+    /// way to give the folder its evidence.
+    #[test]
+    fn a_folder_no_route_recognises_is_listed_with_its_reason_and_nothing_in_it_is_started() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let rel = t.path().join("basalt-v0.7.3-windows-x64");
+        release_layout(&rel, b"an executable nothing vouches for");
+        let ad = BasaltAdapter::new(lib).with_scan_dir(t.path(), "a folder you added");
+        assert!(ad.discover_existing_readonly().is_empty());
+        assert!(ad.discover_existing().is_empty());
+        let rejected = ad.discover_rejected();
+        assert_eq!(rejected.len(), 1, "{rejected:?}");
+        assert_eq!(rejected[0].root, rel);
+        assert_eq!(rejected[0].engine, EngineId::Basalt);
+        assert!(rejected[0].reason.contains("cannot tell which official Basalt release"), "{}", rejected[0].reason);
+        assert!(rejected[0].reason.contains("--verify-official"), "{}", rejected[0].reason);
+        // the one pass the engines page asks for is the same list, read-only
+        let (found, rej) = ad.discover_with_rejected();
+        assert!(found.is_empty());
+        assert_eq!(rej.len(), 1);
+        // a folder that is not a whole release says which part is missing, and one whose executable is not in bin/ says so
+        std::fs::remove_file(rel.join("data/profiles/qwen4exp-40x256.prof")).unwrap();
+        let why = ad.discover_rejected()[0].reason.clone();
+        assert!(why.contains("data/profiles/qwen4exp-40x256.prof") && why.contains("not a whole official Basalt release"), "{why}");
+        let elsewhere = t.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("basalt.exe"), b"an executable nothing vouches for").unwrap();
+        let why = ad.discover_rejected().into_iter().find(|r| r.root == elsewhere.parent().unwrap()).map(|r| r.reason).unwrap_or_default();
+        assert!(why.contains("not in a bin folder"), "{why}");
+        // a recognised folder is never in the rejected list
+        let lib = Library::new(t.path().join("lib2"));
+        let exe = b"the v0.7.3 executable".to_vec();
+        trusted_install(&lib, "v0.7.3", &exe, trusted_upstream("v0.7.3", crate::update::ChecksumTrust::SignedManifest));
+        let known = t.path().join("basalt-v0.7.3-windows-x64");
+        release_layout(&known, &exe);
+        let ad = BasaltAdapter::new(lib).with_scan_dir(t.path(), "a folder you added");
+        let (found, rej) = ad.discover_with_rejected();
+        assert!(found.iter().any(|f| f.root == known), "{found:?}");
+        assert!(rej.iter().all(|r| r.root != known), "{rej:?}");
+    }
+
+    /// Two versions in one library, an import and a rollback: the build recognised by a record is an ordinary build of the
+    /// library, the older install stays what it was, and the pointer can go back to it.
+    #[test]
+    fn a_record_recognised_import_sits_beside_the_older_build_and_can_be_rolled_back() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old_exe = b"the v0.7.1 executable".to_vec();
+        let old = trusted_install(&lib, "v0.7.1", &old_exe, trusted_upstream("v0.7.1", crate::update::ChecksumTrust::Pinned));
+        let new_exe = b"the v0.7.3 executable".to_vec();
+        let rel = t.path().join("basalt-v0.7.3-windows-x64");
+        release_layout(&rel, &new_exe);
+        let ad = BasaltAdapter::new(lib.clone());
+        // no record of v0.7.3 anywhere yet: the folder is not recognised and not imported
+        assert!(ad.scan_release(&rel, &rel.join("bin/basalt.exe"), false, RELEASE_EXE_PINS).is_none());
+        let found = FoundBuild {
+            engine: EngineId::Basalt,
+            version: "v0.7.3".into(),
+            backend: Backend::Cuda13,
+            root: rel.clone(),
+            server_exe: rel.join("bin/basalt.exe"),
+            commit: None,
+            origin: "a folder you added".into(),
+            size_bytes: 0,
+            components: BTreeMap::new(),
+            recognition: None,
+            missing: vec![],
+        };
+        let e = ad.import_with_pins(&found, RELEASE_EXE_PINS, &crate::adapter::NoProgress).unwrap_err().to_string();
+        assert!(e.contains("neither the pinned Basalt"), "{e}");
+        // the update installs v0.7.3 from a checksum it trusts, which is what makes the folder recognisable
+        let new = trusted_install(&lib, "v0.7.3", &new_exe, trusted_upstream("v0.7.3", crate::update::ChecksumTrust::GithubOfficial));
+        let scanned = ad.scan_release(&rel, &rel.join("bin/basalt.exe"), false, RELEASE_EXE_PINS).expect("recognised by the record of the install");
+        assert_eq!(scanned.version, "v0.7.3");
+        crate::active::write(&lib, EngineId::Basalt, &new.file_name().unwrap().to_string_lossy(), Some(&old.file_name().unwrap().to_string_lossy()), "test").unwrap();
+        let list = engine_build::installed_builds(&lib, EngineId::Basalt);
+        assert_eq!(list.iter().map(|b| b.build.version.as_str()).collect::<Vec<_>>(), ["v0.7.3", "v0.7.1"], "the active build first");
+        // the folder imports now, beside the two installs
+        let b = ad.import_with_pins(&found, RELEASE_EXE_PINS, &crate::adapter::NoProgress).expect("the folder imports once Plinth has a record of that release");
+        assert_eq!(b.build.version, "v0.7.3");
+        assert_eq!(engine_build::installed_builds(&lib, EngineId::Basalt).len(), 2, "an import of a release already in the library is the build that is there");
+        // ... and going back to the older one is the same pointer write it always was
+        crate::active::write(&lib, EngineId::Basalt, &old.file_name().unwrap().to_string_lossy(), Some(&new.file_name().unwrap().to_string_lossy()), "rollback").unwrap();
+        let list = engine_build::installed_builds(&lib, EngineId::Basalt);
+        assert_eq!(list[0].build.version, "v0.7.1");
+        // the older install is untouched by any of it
+        assert!(crate::build_manifest::verify(&old).is_ok());
+    }
+
     /// The `FoundBuild` a scan of a fixture release folder gives: the release route's identity, and the parts the fixture does
     /// not carry named as missing (which is exactly what the real scan of an extracted release zip reports).
     fn found_release(dir: &Path) -> FoundBuild {
@@ -3652,5 +5319,42 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         std::fs::remove_file(&proj).unwrap();
         let e = ad.prepare(&plan, &crate::adapter::NoProgress).unwrap_err().to_string();
         assert!(e.contains("mmproj-BF16.gguf") && e.contains("plan again") && e.contains("Nothing was converted"), "{e}");
+    }
+}
+
+/// Issue #279 review: a conversion step's digest is of its file's own bytes, so a checkout whose files end in CRLF and one
+/// whose files end in LF are two identities of the same code. That is deliberate and pinned here: a pack stamped by a
+/// released build carries the digest of the checkout that build was made from, and normalising line endings now would make
+/// every such pack stale without a line of conversion code having changed.
+#[cfg(test)]
+mod source_digest_is_of_the_real_bytes {
+    use super::source_digest;
+
+    #[test]
+    fn line_endings_are_part_of_the_digest() {
+        assert_ne!(source_digest("a\r\nb"), source_digest("a\nb"));
+        assert_eq!(source_digest("a\r\nb"), plinth_core::hash::sha256_bytes(b"a\r\nb"));
+        assert_eq!(source_digest("a\nb"), plinth_core::hash::sha256_bytes(b"a\nb"));
+    }
+
+    #[test]
+    fn the_tests_of_a_file_are_not_part_of_its_digest() {
+        let code = "fn main() {}\n";
+        let with_tests = format!("{code}\n#[cfg(test)]\nmod tests {{}}\n");
+        assert_eq!(source_digest(&with_tests), plinth_core::hash::sha256_bytes(code.as_bytes()));
+    }
+
+    /// The three files a pack's identity names, read from disk exactly as this build compiled them.
+    #[test]
+    fn the_reader_and_the_two_steps_are_digested_from_their_own_bytes() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        for (path, digest) in [
+            (format!("{dir}/gguf.rs"), crate::gguf::code_digest()),
+            (format!("{dir}/basalt/requant.rs"), super::requant::code_digest()),
+            (format!("{dir}/basalt/mtp.rs"), super::mtp::code_digest()),
+        ] {
+            let on_disk = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_eq!(digest, source_digest(&on_disk), "{path}");
+        }
     }
 }

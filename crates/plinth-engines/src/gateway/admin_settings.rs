@@ -43,8 +43,6 @@ const MAX_URL: usize = 200;
 const MAX_PATH: usize = 1024;
 const MAX_SECRET: usize = 300;
 const MAX_ENDPOINTS: usize = 8;
-/// A management key must be long enough to be one; the access key the app generates is 43 characters.
-const MIN_MANAGEMENT_KEY: usize = 20;
 /// The custom access key the settings page accepts (0.1.9): 16 to 128 printable ASCII characters without spaces, the
 /// same rule as `plinth_runtime::settings::custom_access_key`. The generated key (43 characters) always passes.
 const MIN_ACCESS_KEY: usize = 16;
@@ -125,12 +123,12 @@ fn check_bool(map: &Map<String, Value>, key: &str, field: &'static str, out: &mu
     Ok(())
 }
 
-fn check_secret(map: &Map<String, Value>, key: &str, field: &'static str, out: &mut Map<String, Value>, min: usize) -> Result<(), PatchError> {
+fn check_secret(map: &Map<String, Value>, key: &str, field: &'static str, out: &mut Map<String, Value>) -> Result<(), PatchError> {
     let Some(v) = map.get(key) else { return Ok(()) };
     let s = v.as_str().ok_or_else(|| bad(field, "must be a string"))?.trim().to_string();
-    if !s.is_empty() && (s.len() < min || s.len() > MAX_SECRET || s.chars().any(|c| c.is_control())) {
+    if !s.is_empty() && (s.len() > MAX_SECRET || s.chars().any(|c| c.is_control())) {
         // the sentence never repeats the value: it may be a secret somebody pasted by mistake
-        return Err(bad(field, if min > 1 { "must be 20 to 300 characters without control characters" } else { "must be at most 300 characters without control characters" }));
+        return Err(bad(field, "must be at most 300 characters without control characters"));
     }
     out.insert(key.into(), json!(s));
     Ok(())
@@ -255,9 +253,14 @@ pub fn validate_patch(body: &Value) -> Result<Value, PatchError> {
                 let m = v.as_object().ok_or_else(|| bad("secrets", "must be an object"))?;
                 let mut s = Map::new();
                 for (k, field) in [("hf_token", "secrets.hf_token"), ("modelscope_token", "secrets.modelscope_token")] {
-                    check_secret(m, k, field, &mut s, 1)?;
+                    check_secret(m, k, field, &mut s)?;
                 }
-                check_secret(m, "management_key", "secrets.management_key", &mut s, MIN_MANAGEMENT_KEY)?;
+                if let Some(v) = m.get("management_key") {
+                    let key = v.as_str().ok_or_else(|| bad("secrets.management_key", "must be a string"))?;
+                    let key = plinth_runtime::settings::custom_management_key(key)
+                        .map_err(|_| bad("secrets.management_key", "must be 20 to 128 printable ASCII characters without spaces"))?;
+                    s.insert("management_key".into(), json!(key));
+                }
                 check_access_key(m, "access_key", "secrets.access_key", &mut s)?;
                 if !s.is_empty() {
                     out.insert("secrets".into(), Value::Object(s));
@@ -272,6 +275,11 @@ pub fn validate_patch(body: &Value) -> Result<Value, PatchError> {
             }
             other => return Err(bad("unknown", if other.is_empty() { "is not a setting" } else { "is not a setting this gateway knows" })),
         }
+    }
+    // A listener rebind can fail after a key has already been committed.
+    // Keep rotation and network changes in separate requests.
+    if out.contains_key("lan") && out.get("secrets").is_some_and(|v| v.get("management_key").is_some()) {
+        return Err(bad("secrets.management_key", "save LAN changes separately from a management key"));
     }
     if out.is_empty() {
         return Err(bad("body", "names no setting"));

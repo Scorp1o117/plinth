@@ -27,6 +27,9 @@ pub enum Error {
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
+    #[error("the folder to import is inside the library itself: choose the original folder outside the library")]
+    ImportInsideLibrary,
+
     /// The folder to import holds more files than the scan looks at: it is not a model folder, and the person is told
     /// which folder it was instead of waiting for a walk that would never end.
     #[error("{path} holds more than {files} files: choose the folder of one model" )]
@@ -148,6 +151,7 @@ impl plinth_core::msg::HasCode for Error {
             Error::Core(c) => c.coded(),
             Error::Json { path, source } => Coded::new(C::JsonUnreadable).path("path", path).with("detail", source.to_string()),
             Error::InvalidRequest(m) => Coded::new(C::InvalidRequest).with("detail", m.clone()),
+            Error::ImportInsideLibrary => Coded::new(C::LibImportInside),
             Error::ImportTooBig { path, files } => Coded::new(C::ImportTooBig).path("path", path).with("files", *files),
             Error::Unsupported(m) => Coded::new(C::Unsupported).with("detail", m.clone()),
             Error::AdapterFile { path } => Coded::new(C::AdapterFile).path("path", path),
@@ -215,6 +219,7 @@ mod code_tests {
             (Error::Io { path: p.clone(), source: denied }, C::PermissionDenied),
             (Error::Json { path: p.clone(), source: serde_json::from_str::<u8>("x").unwrap_err() }, C::JsonUnreadable),
             (Error::InvalidRequest(s()), C::InvalidRequest),
+            (Error::ImportInsideLibrary, C::LibImportInside),
             (Error::AdapterFile { path: p.clone() }, C::AdapterFile),
             (Error::ImportConflict { id: s(), from: p.clone(), files: 2, picked: p.clone() }, C::ImportConflict),
             (Error::ImportConflictLegacy { id: s(), files: 2, picked: p.clone() }, C::ImportConflictLegacy),

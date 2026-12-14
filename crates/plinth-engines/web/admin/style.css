@@ -1,5 +1,8 @@
 /* Plinth /admin — Basalt Period tokens (design/tokens/tokens.css), no external font or image. */
 :root {
+  --motion-press: 90ms cubic-bezier(.2, 0, 0, 1);
+  --motion-hover: 160ms cubic-bezier(.2, 0, 0, 1);
+  --motion-release: 200ms cubic-bezier(.25, 1.15, .45, 1);
   color-scheme: light;
   --color-paper: #eeefef;
   --color-pebble: #ffffff;
@@ -160,11 +163,11 @@ main {
 .switch input { position: absolute; opacity: 0; width: 1px; height: 1px; }
 .switch .track {
   width: 38px; height: 22px; flex: none; border-radius: 999px; background: var(--color-chip);
-  border: 1px solid var(--color-outline); position: relative; transition: background 120ms ease;
+  border: 1px solid var(--color-outline); position: relative; transition: background-color var(--motion-hover);
 }
 .switch .track::after {
   content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%;
-  background: var(--color-pebble); border: 1px solid var(--color-outline); transition: transform 120ms ease;
+  background: var(--color-pebble); border: 1px solid var(--color-outline); transition: transform var(--motion-release);
 }
 .switch input:checked + .track { background: var(--color-action); border-color: var(--color-action); }
 .switch input:checked + .track::after { transform: translateX(16px); background: var(--color-on-action); border-color: var(--color-on-action); }
@@ -285,4 +288,11 @@ table.audit { display: block; overflow-x: auto; }
 }
 @media print {
   table.audit { display: table; }
+}
+
+.btn { transition: opacity var(--motion-hover), transform var(--motion-release); }
+.btn:active:not(:disabled) { transform: scale(.97); transition: transform var(--motion-press); }
+@media (prefers-reduced-motion: reduce) {
+  .btn, .switch .track, .switch .track::after { transition: none; }
+  .btn:active:not(:disabled) { transform: none; }
 }

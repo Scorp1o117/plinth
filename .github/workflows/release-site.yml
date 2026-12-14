@@ -1,0 +1,12 @@
+# A release runs on a tag. Pages only allows main, so signal it via workflow_run.
+name: Plinth stable release published
+on:
+  release:
+    types: [published]
+permissions: {}
+jobs:
+  signal:
+    if: startsWith(github.event.release.tag_name, 'v') && !github.event.release.prerelease && !github.event.release.draft
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Refresh the stable download links from the default branch."
