@@ -134,9 +134,10 @@ twice, whichever field it comes from, and both are routable and listed by `/v1/m
 | `model_alias` | string | What clients may put in `model` for this instance (today: `Endpoint.alias`, `types.rs:944-949`, defaulted from the model name or `--alias`, `llama_cpp/mod.rs:433`). Distinct from `alias` so that `plinth run --alias X` keeps meaning what it means today, and the **second ID** this instance contributes to the routing map (§4.1) — so it must not duplicate any other instance's `alias` or `model_alias`. |
 | `created_at`, `updated_at` | RFC 3339 UTC, ms | Same shape as `utc_iso` (`crates/plinth-engines/src/library.rs:109`). `updated_at` changes on every write. |
 | `engine.id` | `llama_cpp`\|`strata`\|`polystrata`\|`basalt` | `types::EngineId` (`types.rs:15`). |
-| `engine.version`, `engine.backend` | string\|null | `types::BuildRef` (`types.rs:246`): the folder name is `<version>-<backend>` (`BuildRef::dir_name`). `null` together with `engine.build_dir` (= no build selected yet; see the `engine.build_dir` row). |
+| `engine.version`, `engine.backend` | string\|null | `types::BuildRef` (`types.rs:246`): the folder name is `<version>-<backend>` (`BuildRef::dir_name`). `null` together with `engine.build_dir` (= no build selected yet, or `engine.follow_active`; see those rows). |
 | `engine.commit` | string\|null | Source commit when known (`InstalledBuild::commit`, `types.rs:271`). |
-| `engine.build_dir` | library-relative path\|null | `Library::engines_dir`/`build_dir` (`crates/plinth-engines/src/library.rs:24-33`). Library-relative so a moved library keeps working; an absolute path would not survive `plinth library move` (`plinth-runtime/src/library/migrate.rs`). `null` together with `engine.version` and `engine.backend` means **no build selected yet** (the recorded intent; §6.2 writes those nulls when no build is installed). |
+| `engine.build_dir` | library-relative path\|null | `Library::engines_dir`/`build_dir` (`crates/plinth-engines/src/library.rs:24-33`). Library-relative so a moved library keeps working; an absolute path would not survive `plinth library move` (`plinth-runtime/src/library/migrate.rs`). `null` together with `engine.version` and `engine.backend` means **no build selected yet** (the recorded intent; §6.2 writes those nulls when no build is installed), unless `engine.follow_active` is `true` (then it means “the active build”). |
+| `engine.follow_active` | bool, optional (default `false`) | Follow `<library>/engines/<engine>/active.json` at every start instead of pinning a build (issue #313). Written only with the all-null triple; a pinned record never carries it, so an engine update never changes what an existing instance runs. `plinth instance engine <alias> --follow-active` sets it and `--build <folder>` pins one again. The file is not rewritten when the active build moves. |
 | `model.sha256` | 64 hex \| null | **The model's identity.** Content hash, never a path (§1.3). `null` only for a definition written without hashing (`instance migrate --no-hash`): the first start hashes the file, writes the hash into the record and enforces it from then on. |
 | `model.library_id` | string | A `LibraryModel::id` (`crates/plinth-engines/src/manage.rs`, `owner/repo/rev/file.gguf`): the locator used to *find* a candidate and for people and logs. Never sent to a remote device with an absolute path. |
 | `model.name`, `size_bytes`, `shards` | string, u64, u32 | Display and a cheap pre-check before hashing; `ModelFiles` (`types.rs`, `shards[0]` is what the engine is given). |
@@ -682,6 +683,7 @@ The management status view (`status_view`, `gateway/mod.rs:1579`) keeps `"model"
 | `POST /plinth/v1/instances` | Create a definition: `201` with the created record, sent only after the routing map has been rebuilt (§4.1). `409 instance_alias_conflict`, `400 instance_invalid`. |
 | `DELETE /plinth/v1/instances/<alias>` | Remove a stopped definition: `200` `{"removed": true}`. `409 instance_running`, `404 instance_unknown`. |
 | `POST /plinth/v1/instances/migrate` | The manual form of the eager migration (§6.3, §7's `plinth instance migrate`): body `{"no_hash": bool}`, `200` with `{created, alias, backup_dir, notes, reason}` — `created` only when `default.json` was written, and only after the routing map has been rebuilt. |
+| `POST /plinth/v1/instances/<alias>/engine` | Choose the installed build a **stopped** instance runs (issue #313): body `{"build": "<folder or version>"}` / `{"build_dir": "engines/<engine>/<folder>"}` to pin, or `{"follow_active": true}` to follow the active build. `404 instance_unknown`, `400 instance_invalid` for a build that is not installed, `409 instance_running` while it runs. Nothing is installed or imported, and the answer carries the updated definition. |
 
 **Create and remove: two routes, one acknowledgement.** The single-writer rule of §4.1 makes the gateway the only
 writer while it runs, so the management API needs exactly these two definition routes, with these answers:
@@ -697,7 +699,9 @@ writer while it runs, so the management API needs exactly these two definition r
   `404 instance_unknown` when no record declares that alias.
 * **Editing an existing definition (`PUT`/`PATCH`) is out of scope for 0.1.9.** No route accepts a changed definition:
   a change is a `remove` followed by a `create`, and nobody should assume an edit path that would have to be
-  acknowledged against a live instance.
+  acknowledged against a live instance. The one exception is the build choice (`POST …/engine`, issue #313): it
+  changes only `engine.version`/`backend`/`commit`/`build_dir`/`follow_active`, refuses a running instance, and never
+  touches the model, the launch parameters or the IDs.
 * `plinth instance create|remove` uses **exactly** these two routes and waits for the same acknowledgement (§7). It
   never reports success at the moment the file was written.
 * `POST /plinth/v1/instances/migrate` is the same rule for §7's `plinth instance migrate`: while a gateway runs, the
@@ -914,8 +918,10 @@ New command group in the CLI crate, next to `models_cmds.rs` (`crates/plinth-cli
 ```
 plinth instance list   [--library <dir>]
 plinth instance show   <alias>
-plinth instance create <alias> --model <library-id> [--engine …] [--preset …] [--context N] [--devices auto|cpu|N[,N]]
+plinth instance create <alias> --model <library-id> [--engine …] [--build …] [--follow-active]
+                                [--preset …] [--context N] [--devices auto|cpu|N[,N]]
                                 [--extra-arg ARG]… [--autoload allow|deny] [--model-alias NAME] [--keep-warm]
+plinth instance engine <alias> [--build <folder|version> | --follow-active]
 plinth instance remove <alias> [--yes]
 plinth instance start  <alias> [--wait-secs N]
 plinth instance stop   <alias> [--wait-secs N]

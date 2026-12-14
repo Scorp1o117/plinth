@@ -686,11 +686,16 @@ impl crate::instances::InstanceLauncher for HostManager {
 /// `engine_unavailable` rather than started through a second, older path.
 fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<crate::instances::InstanceLaunch, ManageError> {
     let engine_id = def.engine.id;
-    if !def.engine.has_build_selected() {
-        return Err(ManageError::new(400, Code::InstanceInvalid, format!("instance {:?} names no installed {} build yet; select one before starting it", def.alias, engine_id.label())).with("alias", def.alias.clone()).with("engine", engine_id.as_str()));
-    }
+    // What the record selects, resolved against the builds installed now: a pinned build is used
+    // exactly, and a pinned build that is gone is refused here rather than replaced by the active
+    // one; a `follow_active` record takes the active build (first installed). The same resolution
+    // answers `instance show`/`instance list`, so what a person reads is what starts.
+    let selected_build = def.resolve_engine(&inner.library)?.build;
     let path = crate::instances::model::resolve(&inner.library, &def.model, &NoProgress)?.path;
     let mut options = instance_options(def)?;
+    // Pin the launch to the build the selection resolved: the adapter must not pick another one
+    // (its own order is active-first, which is not the same as an explicit pin that is old).
+    options.build = Some(selected_build);
     // The model's own vision setting is a choice about this model, not about one launch: an instance of it uses the
     // projector chosen by hand or images turned off, exactly as `plinth run` and the app do. Automatic stays automatic
     // (a projector beside the model, else the revision's shared one).

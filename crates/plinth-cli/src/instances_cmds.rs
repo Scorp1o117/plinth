@@ -34,7 +34,7 @@ use clap::{Args, Subcommand};
 use plinth_core::msg::{Code, Coded};
 use plinth_engines::instances::gateway_lock::{self, GatewayHolder, Probe};
 use plinth_engines::instances::{
-    migrate_default, validate_alias, AutoLoad, EngineRef, Instance, InstanceStore, KeepWarm, LaunchParams, ModelRef, MigrationOutcome,
+    choose_installed_build, migrate_default, validate_alias, AutoLoad, EngineRef, Instance, InstanceStore, KeepWarm, LaunchParams, ModelRef, MigrationOutcome,
 };
 use plinth_engines::library::Library;
 use plinth_engines::manage::{self, ManageError};
@@ -63,9 +63,28 @@ pub enum InstanceCommand {
         #[command(flatten)]
         lib: LibArgs,
     },
+    /// Show which installed build an instance runs, or choose another one (issue #313).
+    #[command(after_long_help = "Examples:\n  plinth instance engine default --json\n  plinth instance engine default --build b12971-cuda12 --json\n  plinth instance engine default --follow-active --json\n\
+Without --build or --follow-active this only reports: what the file pins, what a start would use now, what the engine's\n\
+active.json names, and which builds are installed. --build takes a build already in the library (its folder or version);\n\
+--follow-active makes future engine updates switch this instance too. A pinned build is never replaced silently: a start is\n\
+refused when the pinned build is gone. A running instance must be stopped first.")]
+    Engine {
+        /// The instance's alias.
+        alias: String,
+        /// An installed build to pin: its folder (`b12971-cuda12`), its version, or `engines/<engine>/<folder>`.
+        #[arg(long, conflicts_with = "follow_active")]
+        build: Option<String>,
+        /// Follow the engine's active build (`engines/<engine>/active.json`) instead of pinning one.
+        #[arg(long = "follow-active")]
+        follow_active: bool,
+        #[command(flatten)]
+        lib: LibArgs,
+    },
     /// Write a definition. Never starts anything; `plinth instance start <alias>` is the separate step.
     #[command(after_long_help = "Example:\n  plinth instance create coder --model Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf --library . --json\n\
-The engine build comes from --engine (default llama.cpp) and must be installed in the library, because a record that names no build could never start.\n\
+The engine build comes from --build, else the engine's active build (default llama.cpp), and must be installed in the library, because a record that names no build could never start.\n\
+--follow-active records that the instance follows active.json instead of pinning a build.
 With a gateway running the command is sent to it and returns once the routing map names the new alias; without one it writes\n\
 `<library>/instances/<alias>.json` and says that the next gateway start loads it.")]
     Create(CreateArgs),
@@ -162,6 +181,14 @@ pub struct CreateArgs {
     /// The engine to run it on: llama_cpp (default), strata, polystrata or basalt. A build of it must be installed in the library.
     #[arg(long)]
     engine: Option<String>,
+    /// Pin an installed build of the engine: its folder (`b12971-cuda12`, `0.1.66-cuda13`), its version, or
+    /// `engines/<engine>/<folder>`. Omitted: the active build is pinned (see `plinth engine list`). Nothing is installed here.
+    #[arg(long)]
+    build: Option<String>,
+    /// Follow the engine's active build (`engines/<engine>/active.json`) instead of pinning one: an engine update
+    /// then switches this instance too, without rewriting the file.
+    #[arg(long = "follow-active", conflicts_with = "build")]
+    follow_active: bool,
     /// balanced (default), long_context or low_vram.
     #[arg(long)]
     preset: Option<String>,
@@ -210,6 +237,7 @@ pub fn run(cmd: InstanceCommand) -> Res<u8> {
     match cmd {
         InstanceCommand::List { lib } => list(lib),
         InstanceCommand::Show { alias, lib } => show(&alias, lib),
+        InstanceCommand::Engine { alias, build, follow_active, lib } => engine(&alias, build, follow_active, lib),
         InstanceCommand::Create(a) => create(a),
         InstanceCommand::Remove { alias, yes: _yes, lib } => remove(&alias, lib),
         InstanceCommand::Start { alias, wait_secs, lib } => drive(Driven::Start, &alias, wait_secs, lib),
@@ -456,9 +484,22 @@ fn build_word(def: &Instance) -> Value {
     }
 }
 
+/// What the file configures and what a start resolves **now**, against the builds installed
+/// today: the answer `instance show`/`instance list` puts beside the row and `plinth instance
+/// engine` prints. A pinned build is never substituted; when it is gone, `actual` is `null` and
+/// `problem` says what to do.
+fn build_view(def: &Instance, lib: &Library) -> (Value, Value, Value, bool, Option<String>) {
+    let sel = def.engine_selection(lib);
+    let configured = sel.configured.as_ref().map(|b| json!(b.dir_name())).unwrap_or(Value::Null);
+    let actual = sel.installed.as_ref().map(|b| json!(b.build.dir_name())).unwrap_or(Value::Null);
+    let active = sel.active.map(Value::String).unwrap_or(Value::Null);
+    (configured, actual, active, sel.follow_active, sel.problem)
+}
+
 /// One row of `plinth instance list` (section 7's shape), from the record on disk and — when a
-/// gateway answers — the runner's live state.
-fn instance_row(def: &Instance, live: Option<&Value>) -> Value {
+/// gateway answers — the runner's live state. `build` is what the file configures; `build_actual`
+/// is the installed build a start would use now, and `build_active` the engine's active pointer.
+fn instance_row(def: &Instance, live: Option<&Value>, lib: &Library) -> Value {
     let queue = match live {
         Some(l) => json!({
             "in_flight": l["queue"]["in_flight"],
@@ -489,7 +530,14 @@ fn instance_row(def: &Instance, live: Option<&Value>) -> Value {
     let run_dir = live
         .and_then(|l| l["run_dir"].as_str().map(str::to_string))
         .or_else(|| def.last_run.as_ref().map(|r| r.run_dir.clone()));
-    let notes: Vec<&str> = def.engine.no_build_note().into_iter().collect();
+    let mut notes: Vec<String> = def.engine.no_build_note().map(str::to_string).into_iter().collect();
+    let (_, build_actual, build_active, follow_active, problem) = build_view(def, lib);
+    if let Some(p) = problem {
+        // The selection's own sentence is more specific than the store's generic no-build note;
+        // never show both for one cause.
+        notes.retain(|n| !n.contains("no build is installed"));
+        notes.push(p);
+    }
     json!({
         "alias": def.alias,
         "model_alias": def.model_alias,
@@ -498,6 +546,9 @@ fn instance_row(def: &Instance, live: Option<&Value>) -> Value {
         "pid": live.map(|l| l["pid"].clone()).unwrap_or(Value::Null),
         "engine": def.engine.id.as_str(),
         "build": build_word(def),
+        "build_actual": build_actual,
+        "build_active": build_active,
+        "follow_active": follow_active,
         "model": def.model.library_id,
         "model_sha256": def.model.sha256,
         "since": since,
@@ -520,6 +571,9 @@ fn unusable_row(alias: &str, detail: &str) -> Value {
         "pid": null,
         "engine": null,
         "build": null,
+        "build_actual": null,
+        "build_active": null,
+        "follow_active": null,
         "model": null,
         "model_sha256": null,
         "since": null,
@@ -539,9 +593,9 @@ fn with_timing(mut row: Value, ready_ms: Option<u64>) -> Value {
 
 /// A row of a lifecycle answer: the gateway sends the record under `definition`, and the same row
 /// shape as `list` is built from it.
-fn live_row(v: &Value) -> Value {
+fn live_row(v: &Value, lib: &Library) -> Value {
     match serde_json::from_value::<Instance>(v["definition"].clone()) {
-        Ok(def) => with_timing(instance_row(&def, Some(v)), None),
+        Ok(def) => with_timing(instance_row(&def, Some(v), lib), None),
         Err(_) => {
             let mut row = unusable_row(v["alias"].as_str().unwrap_or("?"), "");
             row["error"] = Value::Null;
@@ -570,7 +624,7 @@ fn list(args: LibArgs) -> Res<u8> {
         let listed = store.list();
         let mut rows: Vec<Value> = Vec::new();
         for def in &listed.instances {
-            rows.push(instance_row(def, live_of(&live, &def.alias)));
+            rows.push(instance_row(def, live_of(&live, &def.alias), &lib));
         }
         for u in &listed.unusable {
             rows.push(unusable_row(u.alias(), u.error().unwrap_or_default()));
@@ -611,7 +665,7 @@ fn show(alias: &str, args: LibArgs) -> Res<u8> {
         let c = client(Duration::from_secs(15))?;
         let found = gateway_of(&c, &lib).await?;
         let live = found.rows().and_then(|rows| live_of(rows, &def.alias).cloned());
-        let row = with_timing(instance_row(&def, live.as_ref()), None);
+        let row = with_timing(instance_row(&def, live.as_ref(), &lib), None);
         if out::json() {
             out::print_json(row)?;
             return Ok(exit::OK);
@@ -624,12 +678,29 @@ fn show(alias: &str, args: LibArgs) -> Res<u8> {
 
 fn print_instance(r: &Value) {
     let text = |k: &str| r[k].as_str().unwrap_or("-").to_string();
+    let follow = r["follow_active"].as_bool().unwrap_or(false);
+    let configured = r["build"].as_str();
+    let actual = r["build_actual"].as_str();
     println!("instance {}: {}", text("alias"), text("state"));
-    println!("    engine: {}", match (r["engine"].as_str(), r["build"].as_str()) {
+    println!("    engine: {}", match (r["engine"].as_str(), configured) {
+        (Some(e), _) if follow => format!("{e} (follows the active build)"),
         (Some(e), Some(b)) => format!("{e} {b}"),
         (Some(e), None) => format!("{e} (no build selected yet)"),
         _ => "-".into(),
     });
+    if follow || actual != configured {
+        match actual {
+            Some(a) => println!("    a start uses: {a}"),
+            None => println!("    a start uses: none"),
+        }
+    }
+    if !follow {
+        if let Some(a) = r["build_active"].as_str() {
+            if Some(a) != configured {
+                println!("    active build: {a}");
+            }
+        }
+    }
     println!("    model: {}", text("model"));
     if let Some(p) = r["port"].as_u64() {
         println!("    port: {p}{}", r["pid"].as_u64().map(|p| format!(", pid {p}")).unwrap_or_default());
@@ -651,6 +722,155 @@ fn print_instance(r: &Value) {
     }
 }
 
+// ------------------------------------------------------------------------------------------------ engine build choice
+
+/// `plinth instance engine` (issue #313): report the configured and actual build, or change the
+/// choice. The report is read-only; `--build` pins one installed build and `--follow-active` makes
+/// the record follow `engines/<engine>/active.json` from now on. While a gateway holds the library
+/// the change is sent to it (`POST /plinth/v1/instances/<alias>/engine`); with none, this process
+/// writes the file (section 8: one writer) and says the next gateway start loads it.
+fn engine(alias: &str, build: Option<String>, follow_active: bool, args: LibArgs) -> Res<u8> {
+    validate_alias(alias).map_err(|reason| out::usage(format!("the instance alias {reason}")))?;
+    let lib = args.open()?;
+    let store = InstanceStore::new(&lib);
+    let def = store.get(alias).map_err(manage_err)?;
+    let changing = build.is_some() || follow_active;
+    let wanted = if follow_active {
+        Some(EngineRef::follow_active(def.engine.id))
+    } else if let Some(word) = &build {
+        let chosen = choose_installed_build(&lib, def.engine.id, word).map_err(|detail| {
+            refusal(
+                Coded::new(Code::InstanceInvalid).with("detail", detail.clone()),
+                detail,
+                exit::CHECK_FAILED,
+            )
+        })?;
+        Some(EngineRef::from_build(&chosen, &lib))
+    } else {
+        None
+    };
+    let rt = runtime()?;
+    rt.block_on(async move {
+        let c = client(Duration::from_secs(60))?;
+        let found = gateway_of(&c, &lib).await?;
+        let base = found.base.clone();
+        let (updated, written_by) = match &wanted {
+            None => (def.clone(), "none"),
+            Some(wanted) => {
+                if found.rows().is_some() {
+                    let body = if wanted.follow_active {
+                        json!({ "follow_active": true })
+                    } else {
+                        json!({ "build_dir": wanted.build_dir.clone().unwrap_or_default() })
+                    };
+                    let r = match send_signed(&c, &base, reqwest::Method::POST, format!("/plinth/v1/instances/{alias}/engine"), Some(&body)).await {
+                        Ok(r) => r,
+                        Err(e) => return Err(peer_error(e)),
+                    };
+                    let code = r.status();
+                    let answer: Value = r.json().await.unwrap_or(Value::Null);
+                    if !code.is_success() {
+                        return Err(out::api_error(code.as_u16(), &answer, "the gateway refused the build choice"));
+                    }
+                    let updated = serde_json::from_value::<Instance>(answer["definition"].clone()).unwrap_or_else(|_| {
+                        let mut d = def.clone();
+                        d.engine = wanted.clone();
+                        d
+                    });
+                    (updated, "gateway")
+                } else if found.locked_without_registry() {
+                    return Err(no_registry(&base));
+                } else {
+                    let mut updated = store.get(alias).map_err(manage_err)?;
+                    updated.engine = wanted.clone();
+                    store.put(&updated).map_err(manage_err)?;
+                    out::note(format!(
+                        "no gateway holds {} (and nothing answers at {base}), so nothing routes yet: the next gateway start loads {}",
+                        gateway_lock::path(&lib).display(),
+                        store.path(alias).map(|p| p.display().to_string()).unwrap_or_else(|_| alias.to_string())
+                    ));
+                    (updated, "cli")
+                }
+            }
+        };
+        let report = engine_report(&lib, &updated, changing, written_by);
+        if out::json() {
+            out::print_json(report)?;
+            return Ok(exit::OK);
+        }
+        print_engine_report(&report);
+        Ok(exit::OK)
+    })
+}
+
+/// The report `instance engine` prints, from the record as the writer left it: the file's choice,
+/// the build a start resolves now, the engine's active pointer and every installed build.
+fn engine_report(lib: &Library, def: &Instance, changed: bool, written_by: &str) -> Value {
+    let sel = def.engine_selection(lib);
+    let installed: Vec<Value> = engine_build::installed_builds(lib, def.engine.id)
+        .into_iter()
+        .map(|b| {
+            let folder = b.build.dir_name();
+            let active = sel.active.as_deref() == Some(folder.as_str());
+            json!({
+                "build": folder,
+                "version": b.build.version,
+                "backend": b.build.backend.as_str(),
+                "commit": b.commit,
+                "active": active,
+            })
+        })
+        .collect();
+    json!({
+        "alias": def.alias,
+        "engine": def.engine.id.as_str(),
+        "configured": sel.configured.as_ref().map(|b| b.dir_name()),
+        "follow_active": sel.follow_active,
+        "build": build_word(def),
+        "build_actual": sel.installed.as_ref().map(|b| b.build.dir_name()),
+        "build_active": sel.active,
+        "installed": installed,
+        "problem": sel.problem,
+        "changed": changed,
+        "written_by": written_by,
+    })
+}
+
+fn print_engine_report(r: &Value) {
+    let text = |k: &str| r[k].as_str().unwrap_or("-").to_string();
+    println!("instance {}: {} build choice", text("alias"), text("engine"));
+    if r["follow_active"].as_bool().unwrap_or(false) {
+        println!("    configured: follows the active build");
+    } else if let Some(b) = r["configured"].as_str() {
+        println!("    configured: {b}");
+    } else {
+        println!("    configured: no build selected yet");
+    }
+    match r["build_actual"].as_str() {
+        Some(b) => println!("    a start uses: {b}"),
+        None => println!("    a start uses: none (not installed)"),
+    }
+    if let Some(a) = r["build_active"].as_str() {
+        println!("    active build: {a}");
+    }
+    let installed: Vec<String> = r["installed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b["build"].as_str().map(|w| if b["active"].as_bool().unwrap_or(false) { format!("{w} (active)") } else { w.to_string() }))
+        .collect();
+    println!("    installed: {}", if installed.is_empty() { "none".to_string() } else { installed.join(", ") });
+    if let Some(p) = r["problem"].as_str() {
+        println!("    ! {p}");
+    }
+    if r["changed"].as_bool().unwrap_or(false) {
+        match r["written_by"].as_str() {
+            Some("gateway") => println!("    the choice is written; a running instance keeps its build until restarted"),
+            _ => println!("    the choice is written to the instance file"),
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ create
 
 fn create(a: CreateArgs) -> Res<u8> {
@@ -659,6 +879,8 @@ fn create(a: CreateArgs) -> Res<u8> {
     }
     if a.definition.is_some() {
         let extra = a.engine.is_some()
+            || a.build.is_some()
+            || a.follow_active
             || a.preset.is_some()
             || a.context.is_some()
             || a.devices.is_some()
@@ -667,7 +889,7 @@ fn create(a: CreateArgs) -> Res<u8> {
             || a.model_alias.is_some()
             || a.keep_warm;
         if extra {
-            return Err(out::usage("--definition is a whole record: with it, no --engine/--preset/--context/--devices/--extra-arg/--autoload/--model-alias/--keep-warm is taken"));
+            return Err(out::usage("--definition is a whole record: with it, no --engine/--build/--follow-active/--preset/--context/--devices/--extra-arg/--autoload/--model-alias/--keep-warm is taken"));
         }
     }
     validate_alias(&a.alias).map_err(|reason| out::usage(format!("the instance alias {reason}")))?;
@@ -701,7 +923,7 @@ fn create(a: CreateArgs) -> Res<u8> {
                 return Err(out::api_error(code.as_u16(), &body, "the gateway refused the definition"));
             }
             let created: Instance = serde_json::from_value(body).unwrap_or_else(|_| def.clone());
-            (instance_row(&created, None), "gateway")
+            (instance_row(&created, None, &lib), "gateway")
         } else if found.locked_without_registry() {
             return Err(no_registry(&base));
         } else {
@@ -723,7 +945,7 @@ fn create(a: CreateArgs) -> Res<u8> {
                 gateway_lock::path(&lib).display(),
                 store.path(&def.alias).map(|p| p.display().to_string()).unwrap_or_else(|_| def.alias.clone())
             ));
-            (instance_row(&def, None), "cli")
+            (instance_row(&def, None, &lib), "cli")
         };
         if out::json() {
             let mut out_row = row;
@@ -764,13 +986,35 @@ fn definition_from_model(lib: &Library, a: &CreateArgs) -> Res<Instance> {
     };
     // Section 7: `create` validates that a build is present. A record that names no build could
     // never start (section 9), and section 1.2's all-null triple is what the *migration* writes when
-    // it finds none — not something a person asked for here.
-    let Some(build) = engine_build::installed_builds(lib, engine_id).into_iter().next() else {
+    // it finds none — not something a person asked for here. Without `--build` the **active** build
+    // is pinned (installed_builds puts it first): a new instance follows the person's current choice
+    // instead of the newest folder. With `--follow-active` the record keeps following it instead.
+    let installed = engine_build::installed_builds(lib, engine_id);
+    let Some(active_or_first) = installed.first().cloned() else {
         let message = format!(
             "this library has no {} build installed, so nothing could start the instance: install one with `plinth engine install` (or pass --engine with an engine that is installed)",
             engine_id.label()
         );
         return Err(refusal(Coded::new(Code::NoBuild).with("engine", engine_id.label()), message, exit::CHECK_FAILED));
+    };
+    let engine_ref = if a.follow_active {
+        EngineRef::follow_active(engine_id)
+    } else {
+        match &a.build {
+            Some(word) => {
+                let build = choose_installed_build(lib, engine_id, word).map_err(|detail| {
+                    refusal(
+                        Coded::new(Code::InstanceInvalid).with("detail", detail.clone()),
+                        detail,
+                        exit::CHECK_FAILED,
+                    )
+                })?;
+                EngineRef::from_build(&build, lib)
+            }
+            // `installed_builds` puts the active build first: an implicit choice is the person's
+            // current active build, not whichever folder is newest.
+            None => EngineRef::from_build(&active_or_first, lib),
+        }
     };
     let mut launch = LaunchParams::default();
     if let Some(p) = &a.preset {
@@ -809,7 +1053,7 @@ fn definition_from_model(lib: &Library, a: &CreateArgs) -> Res<Instance> {
         size_bytes: row.size_bytes,
         shards: row.shards,
     };
-    let mut def = Instance::new(a.alias.trim(), a.model_alias.clone(), EngineRef::from_build(&build, lib), model, launch);
+    let mut def = Instance::new(a.alias.trim(), a.model_alias.clone(), engine_ref, model, launch);
     def.auto_load = match a.autoload.as_deref() {
         None => AutoLoad::Deny,
         Some("allow") => AutoLoad::Allow,
@@ -973,15 +1217,15 @@ fn drive(what: Driven, alias: &str, wait_secs: u64, args: LibArgs) -> Res<u8> {
         let ready_ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut row = match what {
             Driven::Restart => {
-                let start = live_row(&body["start"]);
-                let stop = live_row(&body["stop"]);
+                let start = live_row(&body["start"], &lib);
+                let stop = live_row(&body["stop"], &lib);
                 let mut row = start.clone();
                 row["ready_ms"] = json!(ready_ms);
                 row["stop"] = stop;
                 row["start"] = start;
                 row
             }
-            _ => with_timing(live_row(&body), Some(ready_ms)),
+            _ => with_timing(live_row(&body, &lib), Some(ready_ms)),
         };
         row["operation"] = json!(what.word());
         if out::json() {
