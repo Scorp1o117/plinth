@@ -282,3 +282,49 @@ test('picking the already-running file does not query or restart the engine', as
   assert.deepEqual(switched(), []);
   assert.equal(calls.filter(([cmd, req]) => cmd === 'hub_call' && req?.path === '/models/params').length, 0);
 });
+
+for (const binding of ['llama_cpp', 'strata']) {
+  test(`selecting an already-running GGUF with a stale engine choice and ${binding} binding`, async () => {
+    const id = TWINS.files[0].id;
+    // The person last opened Parameters for the other GGUF in this repository.
+    setup({ current: { ...OLD, file: Q8, engine: 'strata', library_id: TWINS.files[1].id } });
+    S.instance = { ...OLD, state: 'running', pid: 42, port: 15342, library_id: id, path: TWINS.path };
+    resolveParams = async (query) => {
+      assert.equal(query, 'model=' + encodeURIComponent(id));
+      return { exists: true, file: { engine: binding } };
+    };
+    assets.chooseFiles(TWINS, true);
+    assets.actions['fp-file']({ dataset: { file: Q4 } });
+    await assets.actions['fp-go']();
+    assert.equal(calls.filter(([cmd, req]) => cmd === 'hub_call' && req?.path === '/models/params').length, 1);
+    if (binding === OLD.engine) {
+      assert.deepEqual(switched(), []);
+      assert.equal(writes('current_model').length, 0);
+      assert.equal(saved()?.file, Q8);
+    } else {
+      assert.equal(switched().length, 1);
+      assert.equal(switched()[0].engine, binding);
+      assert.equal(switched()[0].library_id, id);
+    }
+    assert.equal(location.hash, '#/workspace');
+  });
+}
+
+test('matching GGUF names and bindings still switch when the revisions differ', async () => {
+  const row = clone(TWINS);
+  row.revision = 'v2';
+  row.id = row.repo + '@v2';
+  for (const f of row.files) f.id = row.repo + '/v2/' + f.name;
+  setup({ library: [row], current: { ...OLD, file: Q8, engine: 'strata', revision: 'main' } });
+  S.instance = { ...OLD, state: 'running', pid: 42, port: 15342, revision: 'main' };
+  resolveParams = async (query) => {
+    assert.equal(query, 'model=' + encodeURIComponent(row.files[0].id));
+    return { exists: true, file: { engine: OLD.engine } };
+  };
+  assets.chooseFiles(row, true);
+  assets.actions['fp-file']({ dataset: { file: Q4 } });
+  await assets.actions['fp-go']();
+  assert.equal(switched().length, 1);
+  assert.equal(switched()[0].revision, 'v2');
+  assert.equal(switched()[0].engine, OLD.engine);
+});

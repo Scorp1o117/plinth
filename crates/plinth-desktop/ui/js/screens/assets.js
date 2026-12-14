@@ -454,6 +454,12 @@ export async function useFile(l, w, switching) {
       if (ticket !== filePickTicket) return;
       if (!stillRunning(target)) { closeFiles(); toast(t('assets.changed'), 'info'); return; }
       if (S.current !== previous) { FP.busy = false; drawFiles(); return; }
+      // A launch binding can turn the provisional engine choice into the exact running selection.
+      if (isRunningSelection(sel)) {
+        closeFiles();
+        go('workspace');
+        return;
+      }
       const preset = S.settings?.presets?.[l.repo]?.[w.name] ?? null;
       const profile = await defaultProfileFor(l.repo, w.name, engine, revision, library_id);
       if (ticket !== filePickTicket) return;
