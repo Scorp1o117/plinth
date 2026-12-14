@@ -222,52 +222,102 @@ pub fn import_with_file(root: &Path, repo: &str, revision: Option<&str>, file: &
 /// so the engine is never handed a 0.38 GB draft layer. A selection that already names the model, or any other file, is
 /// returned as it is.
 ///
-/// The main file comes from `files`, the listing of the model folder the selection belongs to — never from the folder
-/// the picked file happens to sit in. For an import in place those two differ (the bytes stay on another volume), and
-/// reading the source folder paired the companion with a file this library does not list: a start of that file had no
-/// model id, so the model's own launch profile could not be read for it (issue #291).
+/// The main file comes from `files`, the listing of the model folder the selection belongs to, in the companion's own
+/// variant/package folder (then its ancestors) — never from the folder beside a referenced source path, and never from
+/// a sibling variant. For an import in place the listing and the source folder differ (the bytes stay on another
+/// volume), and reading the source folder paired the companion with a file this library does not list: a start of that
+/// file had no model id, so the model's own launch profile could not be read for it (issue #291).
 fn prepared_file(path: PathBuf, files: &[FolderFile]) -> PathBuf {
     use plinth_core::native::{file_role, PackRole};
     let role = file_role(&path.to_string_lossy());
     if role == PackRole::Main {
         return path;
     }
-    // The main pack of the listing, with the same preference native_package uses among registered files: the verified
-    // package name, then the largest main pack. Looking only at `files` never follows a referenced source folder.
-    let mut packs: Vec<&FolderFile> = files
-        .iter()
-        .filter(|f| plinth_core::native::is_pack(&f.path) && file_role(&f.path) == PackRole::Main)
-        .collect();
-    packs.sort_by(|a, b| a.path.cmp(&b.path));
-    let main_pack = packs
-        .iter()
-        .find(|f| f.path.rsplit('/').next().is_some_and(|n| n == plinth_core::native::PACK))
-        .copied()
-        .or_else(|| packs.iter().copied().max_by_key(|f| f.size))
-        .map(|f| f.absolute.clone());
+    let dir = files.iter().find(|f| f.absolute == path).map_or("", |f| rel_dir(&f.path));
+    let dirs = dir_and_ancestors(dir);
     if plinth_core::native::is_pack(&path.to_string_lossy()) {
-        // A native pack's companion (a draft layer, a picture file) belongs to the main pack the library lists. When
-        // the listing holds only companions, the selection stays what it is: no file in a source folder is borrowed.
-        return main_pack.unwrap_or(path);
+        // A native pack's companion (a draft layer, a picture file) belongs to the nearest main pack of its own package
+        // in the listing. When the listing holds only companions, the selection stays what it is: no file in a source
+        // folder is borrowed, and a sibling variant folder is not guessed.
+        for d in &dirs {
+            if let Some(pack) = main_pack_in(d, files) {
+                return pack;
+            }
+        }
+        return path;
     }
-    // a GGUF companion: the main file of the same model folder (shard 1 of a split). A PLE table belongs to a native
-    // package, so a main pack wins for it; every other GGUF companion is paired with the GGUF model.
+    // A PLE table belongs to a native package, so a main pack wins for it; every other GGUF companion is paired with
+    // the GGUF model (shard 1 of a split).
     let ple = role == PackRole::Ple;
-    if ple {
-        if let Some(pack) = main_pack.clone() {
-            return pack;
+    for d in &dirs {
+        if ple {
+            if let Some(pack) = main_pack_in(d, files) {
+                return pack;
+            }
+            if let Some(main) = main_gguf_in(d, files) {
+                return main;
+            }
+        } else {
+            if let Some(main) = main_gguf_in(d, files) {
+                return main;
+            }
+            if let Some(pack) = main_pack_in(d, files) {
+                return pack;
+            }
         }
     }
+    path
+}
+
+/// The folder part of a listing path (`Q8/MTP/x` -> `Q8/MTP`, `Model.gguf` -> `""`).
+fn rel_dir(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// `dir` down to the model folder root, deepest first (`Q8/MTP` -> `Q8/MTP`, `Q8`, `""`).
+fn dir_and_ancestors(dir: &str) -> Vec<&str> {
+    let mut out = vec![dir];
+    let mut cur = dir;
+    while let Some((parent, _)) = cur.rsplit_once('/') {
+        out.push(parent);
+        cur = parent;
+    }
+    if !cur.is_empty() {
+        out.push("");
+    }
+    out
+}
+
+/// The main pack of one listing folder, with the preference `native_package` uses among registered files: the verified
+/// package name, then the largest main pack.
+fn main_pack_in(dir: &str, files: &[FolderFile]) -> Option<PathBuf> {
+    use plinth_core::native::{file_role, is_pack, PackRole, PACK};
+    let mut packs: Vec<&FolderFile> = files
+        .iter()
+        .filter(|f| rel_dir(&f.path) == dir && is_pack(&f.path) && file_role(&f.path) == PackRole::Main)
+        .collect();
+    packs.sort_by(|a, b| a.path.cmp(&b.path));
+    packs
+        .iter()
+        .find(|f| f.path.rsplit('/').next().is_some_and(|n| n == PACK))
+        .copied()
+        .or_else(|| packs.iter().copied().max_by_key(|f| f.size))
+        .map(|f| f.absolute.clone())
+}
+
+/// The main GGUF of one listing folder (shard 1 of a split).
+fn main_gguf_in(dir: &str, files: &[FolderFile]) -> Option<PathBuf> {
+    use plinth_core::native::{file_role, PackRole};
     let mut main: Vec<&FolderFile> = files
         .iter()
-        .filter(|f| file_role(&f.path) == PackRole::Main && f.path.to_ascii_lowercase().ends_with(".gguf"))
+        .filter(|f| rel_dir(&f.path) == dir && file_role(&f.path) == PackRole::Main && f.path.to_ascii_lowercase().ends_with(".gguf"))
         .collect();
     main.sort_by(|a, b| a.path.cmp(&b.path));
-    let picked = main
-        .into_iter()
+    main.iter()
         .find(|f| f.path.contains("00001-of-") || !f.path.contains("-of-"))
-        .map(|f| f.absolute.clone());
-    picked.or(main_pack).unwrap_or(path)
+        .copied()
+        .or_else(|| main.first().copied())
+        .map(|f| f.absolute.clone())
 }
 
 /// The first shard (or only file) of a model in the library: by file name, then by variant id or quantisation. A name
@@ -2295,5 +2345,28 @@ mod tests {
         assert_eq!(picked_by_id, listed_main);
         assert_eq!(model_id_of(&library, &picked_by_id).as_deref(), Some("local/Pack/imported/Remote-Main.strata"));
         assert_eq!(untouched(), before, "no source file was moved, rewritten or removed");
+    }
+
+    /// Issue #291 / review: a companion in one variant folder is paired with the main file of that variant, never with
+    /// the first main file of another variant in the same model folder (which would load another quantisation and read
+    /// its profile).
+    #[test]
+    fn a_companion_in_a_variant_folder_is_paired_with_its_own_variants_main() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("Variants").join("imported");
+        write(&rev.join("Q4").join("Model-Q4.gguf"), &[1u8; 1024]);
+        write(&rev.join("Q8").join("Model-Q8.gguf"), &[2u8; 2048]);
+        write(&rev.join("Q8").join("Model-MTP.gguf"), &[3u8; 64]);
+        write(&rev.join("Q4").join("Model.strata"), &[4u8; 1024]);
+        write(&rev.join("Q8").join("Model.strata"), &[5u8; 2048]);
+        write(&rev.join("Q8").join("MTP").join("Model-MTP.strata"), &[6u8; 64]);
+
+        let gguf = resolve_choice(&library, "local/Variants", None, "Q8/Model-MTP.gguf", None).1.unwrap_or_else(|| panic!("the Q8 draft resolves"));
+        assert_eq!(gguf, rev.join("Q8").join("Model-Q8.gguf"), "the Q8 draft pairs with the Q8 main, not Q4");
+        assert_eq!(model_id_of(&library, &gguf).as_deref(), Some("local/Variants/imported/Q8/Model-Q8.gguf"));
+        let pack = resolve_choice(&library, "local/Variants", None, "Q8/MTP/Model-MTP.strata", None).1.unwrap_or_else(|| panic!("the Q8 pack draft resolves"));
+        assert_eq!(pack, rev.join("Q8").join("Model.strata"), "the Q8 pack draft pairs with the Q8 pack, not its Q4 sibling");
+        assert_eq!(model_id_of(&library, &pack).as_deref(), Some("local/Variants/imported/Q8/Model.strata"));
     }
 }

@@ -125,13 +125,20 @@ const OTHER = { name: 'Other-Q8_0.gguf', size_gb: 4, kind: 'model', id: `${VERSI
 const VERSIONS_ROW = {
   id: `${VERSIONS_REPO}@main`, repo: VERSIONS_REPO, source: 'download', path: 'X:\\lib\\models\\acme\\versions\\main', files: [Q8, OTHER],
 };
+const VARIANTS_REPO = 'local/Variants';
+const VQ4 = { name: 'Q4/Model-Q4.gguf', size_gb: 4, kind: 'model', id: `${VARIANTS_REPO}/imported/Q4/Model-Q4.gguf` };
+const VQ8 = { name: 'Q8/Model-Q8.gguf', size_gb: 8, kind: 'model', id: `${VARIANTS_REPO}/imported/Q8/Model-Q8.gguf` };
+const VQ8_DRAFT = { name: 'Q8/Model-MTP.gguf', size_gb: 0.4, kind: 'draft', id: `${VARIANTS_REPO}/imported/Q8/Model-MTP.gguf` };
+const VARIANTS_ROW = {
+  id: `${VARIANTS_REPO}@imported`, repo: VARIANTS_REPO, source: 'import', path: 'X:\\lib\\models\\local\\Variants\\imported', files: [VQ4, VQ8, VQ8_DRAFT],
+};
 
 function profile(name, context = 4096, engine = 'llama_cpp') {
   return { profiles: [{ name, engine, context }], default_profile: name };
 }
 
 function setup(current = null) {
-  S.library = clone([REMOTE_ROW, PACK_ROW, VERSIONS_ROW]);
+  S.library = clone([REMOTE_ROW, PACK_ROW, VERSIONS_ROW, VARIANTS_ROW]);
   S.current = current ? clone(current) : null;
   S.settings = {};
   S.cards = new Map();
@@ -174,6 +181,14 @@ test('a saved companion selection reads and writes the main model identity, neve
   setup(packCompanion);
   assert.equal(params.currentId(), PACK.id);
   assert.equal(await hub.defaultProfileFor(packCompanion.repo, packCompanion.file, packCompanion.engine, null, packCompanion.library_id), 'pack-64k');
+  // A companion in one variant folder belongs to that variant's main file, never to the first variant of the row.
+  settingsByModel.set(VQ4.id, profile('q4-default', 4096));
+  settingsByModel.set(VQ8.id, profile('q8-default', 8192));
+  settingsByModel.set(VQ8_DRAFT.id, profile('q8-draft-entry', 2048));
+  const variantCompanion = { repo: VARIANTS_REPO, file: VQ8_DRAFT.name, engine: 'llama_cpp', library_id: VQ8_DRAFT.id };
+  setup(variantCompanion);
+  assert.equal(params.currentId(), VQ8.id);
+  assert.equal(await hub.defaultProfileFor(variantCompanion.repo, variantCompanion.file, variantCompanion.engine, null, variantCompanion.library_id), 'q8-default');
 });
 
 test('a selection no start can tie to a library file never borrows another file profile', async () => {

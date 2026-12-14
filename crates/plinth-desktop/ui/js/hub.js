@@ -66,23 +66,44 @@ export const rowOf = (id) => (id ? H.models.get(id) : null);
 
 /** The file of a library row a start really reads for the picked entry, and so the id its saved profiles belong to.
  *  A model file is itself. A family companion (the draft layer, projector or PLE table a start prepares beside the
- *  model) is paired with the row's main file exactly as library.rs `prepared_file` pairs it: a PLE table and a native
- *  `.strata`/`.basalt` companion with a main pack, every other GGUF companion with the main GGUF (the first shard of a
- *  split), then a main pack. The source folder an import in place kept beside the listing is never consulted. */
+ *  model) is paired with the row's main file exactly as library.rs `prepared_file` pairs it: in the companion's own
+ *  variant/package folder (then its ancestors), never in a sibling variant and never in the source folder an import in
+ *  place kept beside the listing. A PLE table and a native `.strata`/`.basalt` companion prefer a main pack; every
+ *  other GGUF companion prefers the main GGUF (the first shard of a split), then a main pack. */
 function preparedEntry(row, hit) {
   const files = row?.files || [];
   if ((hit?.kind || 'model') === 'model') return hit;
   const isPack = (n) => /\.(strata|basalt)$/i.test(String(n || ''));
+  const dirOf = (n) => { const s = String(n || ''); const at = s.lastIndexOf('/'); return at < 0 ? '' : s.slice(0, at); };
+  const dirs = (start) => {
+    const out = [start];
+    let cur = start;
+    while (cur.includes('/')) { cur = cur.slice(0, cur.lastIndexOf('/')); out.push(cur); }
+    if (cur !== '') out.push('');
+    return out;
+  };
   const main = files.filter((x) => (x.kind || 'model') === 'model');
-  const packs = main.filter((x) => isPack(x.name));
   const sizeOf = (x) => Number(x.size_bytes ?? (Number(x.size_gb) * 1024 ** 3)) || 0;
-  // The verified package name then the largest main pack, the order plinth_core::native::PACK / native_package uses.
-  const pack = packs.find((x) => String(x.name).split('/').pop() === 'Qwen4-35B-A3B-Compact-abliterated.strata')
-    || packs.reduce((best, x) => (best && sizeOf(best) >= sizeOf(x) ? best : x), null);
-  const ggufs = main.filter((x) => /\.gguf$/i.test(String(x.name || '')));
-  const firstShard = ggufs.find((x) => String(x.name).includes('00001-of-') || !String(x.name).includes('-of-')) || ggufs[0];
-  if (hit.kind === 'ple' || isPack(hit.name)) return pack || (hit.kind === 'ple' ? firstShard : null) || hit;
-  return firstShard || pack || hit;
+  const packIn = (dir) => {
+    const packs = main.filter((x) => dirOf(x.name) === dir && isPack(x.name));
+    return packs.find((x) => String(x.name).split('/').pop() === 'Qwen4-35B-A3B-Compact-abliterated.strata')
+      || packs.reduce((best, x) => (best && sizeOf(best) >= sizeOf(x) ? best : x), null);
+  };
+  const ggufIn = (dir) => {
+    const ggufs = main.filter((x) => dirOf(x.name) === dir && /\.gguf$/i.test(String(x.name || '')));
+    return ggufs.find((x) => String(x.name).includes('00001-of-') || !String(x.name).includes('-of-')) || ggufs[0] || null;
+  };
+  const chain = dirs(dirOf(hit.name));
+  if (isPack(hit.name)) {
+    for (const dir of chain) { const pack = packIn(dir); if (pack) return pack; }
+    return hit;
+  }
+  if (hit.kind === 'ple') {
+    for (const dir of chain) { const pack = packIn(dir); if (pack) return pack; const gguf = ggufIn(dir); if (gguf) return gguf; }
+    return hit;
+  }
+  for (const dir of chain) { const gguf = ggufIn(dir); if (gguf) return gguf; const pack = packIn(dir); if (pack) return pack; }
+  return hit;
 }
 
 /** The library id a start of this selection really reads, or null.
