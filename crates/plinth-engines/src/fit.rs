@@ -43,7 +43,7 @@ use serde::Serialize;
 use crate::adapter::EngineAdapter;
 use crate::gpuplan::{GpuMemory, GpuPlan, GpuSummary};
 use crate::hardware::{GpuSet, HardwareFacts};
-use crate::llama_cpp::{resolve_parts, CpuMoe, Offload as LlamaOffload};
+use crate::llama_cpp::{CpuMoe, Offload as LlamaOffload};
 use crate::types::{Backend, CacheType, EngineId, LaunchOptions, ModelFiles, PresetId, SupportLevel};
 use crate::vision;
 
@@ -88,9 +88,7 @@ pub struct FitReport {
     /// What the projector, draft model and MTP blocks add.
     pub extras: Vec<ExtraCost>,
     pub notes: Vec<String>,
-    /// Auto-load only: the estimate settled on the processor plan for a start that would otherwise use the card. The
-    /// launch must then keep everything off the card (`LaunchOptions::force_cpu`), so the plan that was approved is the
-    /// plan that runs.
+    /// Legacy wire field. The estimator never forces a CPU launch.
     pub cpu_fallback: bool,
     /// The three card sets and their figures (see [`crate::gpuplan`]): requested, supported and effective, and the video memory
     /// only when it is known. `None` when no adapter was asked (the [`estimate`] path).
@@ -141,11 +139,7 @@ pub fn check(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOptio
     check_mode(adapter, model, opts, preset, hw, false)
 }
 
-/// [`check`] for a start nobody is watching (auto-load): a GPU start must be tied to the card whose free memory was
-/// read ([`GpuBinding`]), and when the estimate settles on the processor plan the report says so (`cpu_fallback`) and
-/// the start has to run with no part on the card. `inputs` is the launch's resolved set (the projector and draft model the
-/// estimate must count, decided once, see [`crate::inputs::ResolvedInputs`]): the estimate uses its options, so it measures the
-/// files the Host will lock and the launch will read, not whatever a fresh pairing would find now.
+/// Auto-load checks the same inputs the host will lock, without changing launch options.
 pub fn check_auto(
     adapter: &dyn EngineAdapter,
     model: &ModelFiles,
@@ -272,13 +266,9 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         let t = crate::control::EngineTuning::for_engine(engine, opts, hw);
         effective.context = Some(crate::control::engine_context_on(preset, opts, model, hw, &t, backend.gpu_vendor(), mode.gpus.as_ref()));
     }
-    // llama.cpp's context and offload, from the effective cards (its `Basis` reads the plan's free figure, and ``None`` when the
-    // engine picks its own cards). An engine that places its own weights gets the same context rules, but not llama.cpp's
-    // placement notes: the "usable" figure in them is made with llama.cpp's own conversation-memory bound (every layer, the
-    // tuning's cache type, never the person's own `--kv`), so next to an estimate made the other way it read as a second,
-    // contradictory fact (issue #288, item 3). Its placement is re-decided below with the memory the estimate counts.
-    let mut resolved = if engine == EngineId::Polystrata {
-        crate::llama_cpp::resolve_parts_on_for(model, &effective, backend, preset, hw, mode.gpus.as_ref(), crate::llama_cpp::PlacementRule { notes: false, llama_args: false, kv_mib: None })
+    // Share context defaults, but never present llama.cpp placement as PolyStrata's decision.
+    let resolved = if engine == EngineId::Polystrata {
+        crate::llama_cpp::resolve_parts_on_for(model, &effective, backend, preset, hw, mode.gpus.as_ref(), crate::llama_cpp::PlacementRule { notes: false, llama_args: false })
     } else {
         crate::llama_cpp::resolve_parts_on(model, &effective, backend, preset, hw, mode.gpus.as_ref())
     };
@@ -364,16 +354,6 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         notes.push(format!("The memory figures for {} are not measured; they use the Strata defaults.", engine.as_str()));
     }
     est.kv = kv_type(engine, opts);
-    if engine == EngineId::Polystrata {
-        // The placement the estimate is sized with is decided with the same conversation memory the estimate counts (the
-        // person's own `--kv` word, only the layers that keep a cache, the effective cards), so the requirement, the label and
-        // the notes are one set of figures. Nothing else about the decision changes: it is still what the free video memory
-        // allows, and it is still a stand-in for an engine that places its own weights.
-        let kv_mib = |c: u32| shape.kv_bytes(u64::from(c), est.kv, ubatch) / MIB;
-        let again = crate::llama_cpp::resolve_parts_on_for(model, &effective, backend, preset, hw, mode.gpus.as_ref(), crate::llama_cpp::PlacementRule::estimated(&kv_mib));
-        resolved.offload = again.offload;
-        resolved.context = again.context;
-    }
     if !llama && crate::control::extra_flag_word(&opts.extra_args, "--kv").is_some() {
         // the person's own argument is the format that runs, so the estimate is made with it rather than with a default they replaced
         notes.push(format!(
@@ -463,7 +443,17 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
     }
 
     let ctx = u64::from(resolved.context);
-    let offload = hub_offload(&resolved.offload, &shape, &est, ctx, cpu_only);
+    // Estimate the base before PolyStrata fills its runtime expert cache. Mapped
+    // experts count toward RAM, not a fixed number of GPU-resident layers.
+    let offload = if engine == EngineId::Polystrata && !cpu_only {
+        if weights.expert_total() > 0 {
+            Offload::CpuMoe { cpu_moe_layers: shape.n_layer, total_layers: shape.n_layer }
+        } else {
+            Offload::FullGpu
+        }
+    } else {
+        hub_offload(&resolved.offload, &shape, &est, ctx, cpu_only)
+    };
     let plan = est.plan_for(ctx, offload);
 
     // Only a real reading of the **effective** set counts as free video memory. A card that does not report it is not assumed to
@@ -474,29 +464,10 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         // What a PolyStrata answer says beside its figures, made of the plan the figures come from (issue #288, item 3).
         notes.extend(polystrata_notes(&plan, &shape, est.kv, crate::control::effective_kv_word(engine, opts), free_vram, cpu_only, &cards, hw));
     }
-    // A GPU build (or a GPU offload) needs the free video memory of the device it will use. Whether the launch
-    // needs the card is decided from the arguments it will be given (`launch_uses_gpu`), not from the plan the
-    // estimator picked: with no reading of the free memory, llama.cpp is left to decide how much goes on the card, and
-    // the estimator's own best plan may then be a CPU one although the launch is not. When there is no reading for the
-    // card, or the hardware data names no card at all although the build is a GPU build, or there are several cards and
-    // nothing tells which one the engine takes, nothing can be compared: the start is refused instead of skipping the
-    // comparison.
-    let mut needs_gpu = launch_uses_gpu(engine, backend, &effective, mmproj_used);
-    // The estimate settled on the processor plan, but this start does not force that. A person starting it from the
-    // desktop keeps the free memory check. A start nobody watches is made to match the estimate instead: it runs with
-    // no part on the card, so there is no card to read and nothing else to compare.
-    let mut cpu_fallback = false;
-    if needs_gpu && matches!(offload, Offload::CpuOnly) {
-        // Only llama.cpp has a launch that can keep the whole model on the processor (-ngl 0); the specialist engines are GPU engines
-        // and do not honour force_cpu, so a CpuOnly estimate waives nothing for them. Their card requirement is checked as before,
-        // and a plan with no video memory for a card-using start is refused in judge.
-        if mode.auto && !cards.is_empty() && engine == EngineId::LlamaCpp {
-            cpu_fallback = true;
-            needs_gpu = false;
-            notes.push("The memory estimate settled on running on the processor, so this start runs with nothing on the graphics card.".into());
-        } else {
-            notes.push("The memory estimate settled on running on the processor, but this start does not force that, so the engine may still use the graphics card and its free memory is checked.".into());
-        }
+    let needs_gpu = launch_uses_gpu(engine, backend, &effective, mmproj_used);
+    let cpu_projection = needs_gpu && matches!(offload, Offload::CpuOnly);
+    if cpu_projection {
+        notes.push("The estimate assumes CPU placement. Your GPU settings are unchanged.".into());
     }
     let free_ram = hw.ram_free_bytes;
     let private_ram = plan.ram_parts.kv.saturating_add(plan.ram_parts.compute).saturating_add(plan.ram_parts.fixed);
@@ -508,7 +479,7 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         engine,
         estimated: true,
         context: Some(resolved.context),
-        offload: Some(offload_label(&plan.offload)),
+        offload: (!cpu_projection && engine != EngineId::Polystrata).then(|| offload_label(&plan.offload)),
         need_vram_bytes: plan.vram_bytes,
         need_ram_bytes: plan.ram_bytes,
         need_ram_private_bytes: private_ram.min(plan.ram_bytes),
@@ -516,7 +487,7 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         free_ram_bytes: free_ram,
         extras: plan.extras.clone(),
         notes,
-        cpu_fallback,
+        cpu_fallback: false,
         gpus: mode.gpus.as_ref().map(|p| p.summary(hw)),
         unconfirmed: Vec::new(),
     };
@@ -527,7 +498,12 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         }
     }
     if free_ram.is_none() {
-        report.notes.push("Free RAM could not be read, so RAM is not checked.".into());
+        let note = "Free RAM could not be read, so RAM is not checked.".to_string();
+        report.unconfirmed.push(note.clone());
+        report.notes.push(note);
+    }
+    if engine == EngineId::Polystrata && needs_gpu {
+        report.unconfirmed.push("PolyStrata manages GPU residency at runtime. Memory figures are estimates, not allocation requirements.".into());
     }
     judge(&mut report, engine, needs_gpu, mode.auto);
     report
@@ -551,7 +527,7 @@ fn launch_uses_gpu(engine: EngineId, backend: Backend, opts: &LaunchOptions, mmp
     if opts.tuning.devices.as_ref().is_some_and(|d| d.is_cpu()) {
         return false;
     }
-    // A launch Plinth itself settled on the processor (`LaunchOptions::force_cpu`, the auto-load fallback) touches no card either.
+    // An explicitly requested CPU launch touches no card.
     if opts.force_cpu {
         return false;
     }
@@ -681,7 +657,7 @@ fn refuse_vram_unreadable(r: &mut FitReport, message: String) {
 /// cache are sized for, and so what the estimate is accurate for. Every path comes through [`estimate_with`] (`/models/fit`,
 /// auto-load, the desktop), which makes this the one place that decides them.
 ///
-/// * llama.cpp: its measured table, and the `-ub` [`resolve_parts`] writes for this launch (256 when the build picked nothing).
+/// * llama.cpp: its measured table, and the `-ub` [`crate::llama_cpp::resolve_parts_on`] writes for this launch (256 when the build picked nothing).
 /// * The specialist engines: the Strata table and the micro-batch that table is the conservative value for (512). The Strata
 ///   GGUF launch passes `--prefill` as its chunk when a person set one, so the estimate follows it: a larger chunk needs a larger
 ///   compute buffer and a wider sliding window, and keeping 512 would under-estimate such a start. PolyStrata and Basalt pass no
@@ -788,6 +764,9 @@ pub fn ram_floor(engine: EngineId) -> Option<u64> {
 /// (audit rows 22 and 25) — the difference is only in the wording, because the report is a diagnostic and no start is
 /// refused for it (see the module doc).
 fn judge(r: &mut FitReport, engine: EngineId, needs_gpu: bool, auto: bool) {
+    if !r.fits {
+        return; // Keep a structural error even when the memory reading is incomplete.
+    }
     let gib = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
     if needs_gpu && r.free_vram_bytes.is_some() && r.need_vram_bytes == 0 {
         // Plinth has no estimate for what this start needs on the card: that is an unknown, not a confirmed no
@@ -801,15 +780,18 @@ fn judge(r: &mut FitReport, engine: EngineId, needs_gpu: bool, auto: bool) {
     }
     if let (Some(free), true) = (r.free_vram_bytes, r.need_vram_bytes > 0) {
         if r.need_vram_bytes + VRAM_HEADROOM_BYTES > free {
-            r.fits = false;
-            r.code = Some(Code::NotEnoughVram.as_str().into());
-            r.params = fit_params(r.need_vram_bytes, free);
-            r.message = format!(
-                "The model needs about {} of video memory and only {} is free.",
-                gib(r.need_vram_bytes),
-                gib(free)
-            );
-            return;
+            if engine == EngineId::Polystrata {
+                r.notes.push(format!(
+                    "The base projection ({}) plus headroom exceeds free video memory ({}). Loading may fail. PolyStrata decides placement.",
+                    gib(r.need_vram_bytes), gib(free)
+                ));
+            } else {
+                r.fits = false;
+                r.code = Some(Code::NotEnoughVram.as_str().into());
+                r.params = fit_params(r.need_vram_bytes, free);
+                r.message = format!("The model needs about {} of video memory and only {} is free.", gib(r.need_vram_bytes), gib(free));
+                return;
+            }
         }
     }
     if let Some(free) = r.free_ram_bytes {
@@ -973,7 +955,7 @@ fn polystrata_notes(plan: &Plan, shape: &ModelShape, kv: KvType, kv_word: &str, 
             Some(free) => {
                 let reserved = plan.vram_parts.kv.saturating_add(plan.vram_parts.compute).saturating_add(plan.vram_parts.fixed);
                 out.push(format!(
-                    "Estimate: about {} MiB of the {} MiB of video memory free on {} is left for the weights after the conversation memory ({}), the compute buffers and the fixed reserve. It is the same plan the {} MiB of video memory this start needs is made of.",
+                    "Estimate: about {} MiB of the {} MiB of video memory free on {} is left for the weights after the conversation memory ({}), the compute buffers and the fixed reserve. The base estimate is {} MiB before runtime cache adjustments.",
                     mib(free.saturating_sub(reserved)),
                     mib(free),
                     cards.names(hw).join(" + "),
@@ -988,10 +970,7 @@ fn polystrata_notes(plan: &Plan, shape: &ModelShape, kv: KvType, kv_word: &str, 
             )),
         }
     }
-    out.push(format!(
-        "PolyStrata places its own weights while it runs: it keeps a changing set of hot experts in video memory and reads the rest from RAM, so a running start can hold more than this base estimate. The placement shown ({}) is the llama.cpp-style placement the estimate is sized with, not what the engine does; the engine's own log says what a start really keeps on the card.",
-        offload_label(&plan.offload)
-    ));
+    out.push("PolyStrata manages hot experts at runtime. The base estimate cannot predict how many experts stay on the GPU. Check the engine log for actual placement.".into());
     out
 }
 
@@ -1079,28 +1058,16 @@ mod tests {
             .kv("qwen4exp.attention.key_length", V::U32(256))
             .kv("qwen4exp.attention.value_length", V::U32(256))
             .kv("qwen4exp.context_length", V::U32(262_144))
+            .kv("qwen4exp.expert_count", V::U32(128))
             .tensor("token_embd.weight", &[2048, 32_000], 1)
             .tensor("output_norm.weight", &[2048], 0);
         if let Some(iv) = interval {
             b = b.kv("qwen4exp.full_attention_interval", V::U32(iv));
         }
         for i in 0..40 {
-            b = b.tensor(&format!("blk.{i}.attn_q.weight"), &[2048, 2048], 1).tensor(&format!("blk.{i}.ffn_up.weight"), &[2048, 73_728], 1);
+            b = b.tensor(&format!("blk.{i}.attn_q.weight"), &[2048, 2048], 1).tensor(&format!("blk.{i}.ffn_up_exps.weight"), &[2048, 576, 128], 1);
         }
         b
-    }
-
-    /// What the estimate asked for **before** the placement followed the launch's own conversation memory: llama.cpp's own
-    /// placement (every layer, the tuning's cache type, f16 when nothing is set), sized with the same estimator on the same card.
-    fn old_requirement(m: &ModelFiles, o: &LaunchOptions, h: &HardwareFacts, backend: Backend) -> u64 {
-        let parsed = read_model(m).expect("the fixture is readable");
-        let resolved = crate::llama_cpp::resolve_parts_on(m, o, backend, PresetId::Balanced, h, None);
-        let (table, ubatch) = launch_overhead(EngineId::Polystrata, &resolved, o);
-        let ehw = est_hardware(h);
-        let mut est = Estimator::for_engine(&parsed.shape, &parsed.weights, &ehw, table.engine, ubatch);
-        est.kv = kv_type(EngineId::Polystrata, o);
-        let ctx = u64::from(resolved.context);
-        est.plan_for(ctx, hub_offload(&resolved.offload, &parsed.shape, &est, ctx, false)).vram_bytes
     }
 
     /// The same header with `pad` bytes of weight data behind it, so the weights are a real size: llama.cpp's placement only
@@ -1224,10 +1191,10 @@ mod tests {
         let mut small = hw(None, Some(20 << 30));
         small.gpus[0].vram_total_mib = 1;
         let r = run(&m, &LaunchOptions::default(), &small, Backend::Cuda12, EngineId::LlamaCpp);
-        assert_eq!(r.offload.as_deref(), Some("CPU only"), "the estimate did fall back: {r:?}");
+        assert!(r.offload.is_none() && !r.cpu_fallback, "{r:?}");
         // the plan fell back but the start may still use the card: its unread free memory is an unknown, said plainly
         assert!(r.fits && r.code.is_none(), "{r:?}");
-        assert!(r.notes.iter().any(|n| n.contains("does not force")), "{:?}", r.notes);
+        assert!(r.notes.iter().any(|n| n.contains("GPU settings are unchanged")), "{:?}", r.notes);
         assert!(r.unconfirmed.iter().any(|u| u.contains("could not read how much video memory")), "{:?}", r.unconfirmed);
         // with a real reading the comparison is made, and the plan that needs nothing from the card passes it
         let mut read = hw(Some(100), Some(20 << 30));
@@ -1255,17 +1222,15 @@ mod tests {
     }
 
     #[test]
-    fn auto_load_turns_a_processor_estimate_into_a_processor_launch_and_a_person_s_start_keeps_the_check() {
+    fn a_processor_projection_never_forces_auto_load_to_cpu() {
         let dir = tempfile::tempdir().unwrap();
         let m = model(&write(dir.path(), "m.gguf", &llama(8)));
         let mut small = hw(None, Some(20 << 30));
         small.gpus[0].vram_total_mib = 1;
         let o = LaunchOptions::default();
-        // nobody watching: the approved plan is the processor, the report says the launch has to keep off the card
         let r = run_auto(&m, &o, &small, Backend::Cuda12, None);
         assert!(r.fits, "{r:?}");
-        assert!(r.cpu_fallback);
-        assert_eq!(r.offload.as_deref(), Some("CPU only"));
+        assert!(!r.cpu_fallback && r.offload.is_none() && !r.unconfirmed.is_empty(), "{r:?}");
         // with a reading there is no fallback to speak of: the launch sizes its own offload from the reading and the
         // comparison with that reading is made
         let mut read = hw(Some(100), Some(20 << 30));
@@ -1740,16 +1705,15 @@ mod tests {
     }
 
     #[test]
-    fn only_llama_cpp_waives_the_card_for_a_processor_estimate() {
+    fn an_estimate_never_overrides_the_requested_device() {
         let dir = tempfile::tempdir().unwrap();
         let m = model(&write(dir.path(), "m.gguf", &llama(8)));
         let mode = Mode { auto: true, gpus: None };
         // a card too small for any plan: the estimator's best plan is the processor
         let mut tiny = hw(None, Some(20 << 30));
         tiny.gpus[0].vram_total_mib = 1;
-        // llama.cpp can run that plan (-ngl 0), so the auto-load may keep the whole model on the processor
         let llama = estimate_with(EngineId::LlamaCpp, &m, &LaunchOptions::default(), PresetId::Balanced, Backend::Cuda12, &tiny, &mode);
-        assert!(llama.fits && llama.cpu_fallback, "{llama:?}");
+        assert!(llama.fits && !llama.cpu_fallback, "{llama:?}");
         // PolyStrata is a card engine and does not honour it: the card stays, and an unread free figure is a warning (not a refusal,
         // and not a processor fallback)
         let poly = estimate_with(EngineId::Polystrata, &m, &LaunchOptions::default(), PresetId::Balanced, Backend::Cuda12, &tiny, &mode);
@@ -1759,7 +1723,7 @@ mod tests {
         let mut low = hw(Some(100), Some(20 << 30));
         low.gpus[0].vram_total_mib = 1;
         let poly = estimate_with(EngineId::Polystrata, &m, &LaunchOptions::default(), PresetId::Balanced, Backend::Cuda12, &low, &mode);
-        assert_eq!(poly.code.as_deref(), Some("not_enough_vram"), "{poly:?}");
+        assert!(poly.fits && poly.code.is_none() && !poly.unconfirmed.is_empty(), "{poly:?}");
     }
 
     /// The estimator's own hardware view, as [`estimate_with`] builds it for a card start: the card's total, not the free
@@ -1866,7 +1830,7 @@ mod tests {
         let m = model(&write(dir.path(), "m.gguf", &llama(8)));
         let h = hw(Some(12000), Some(20 << 30));
         let o = LaunchOptions::default();
-        let resolved = resolve_parts(&m, &o, Backend::Cuda12, PresetId::Balanced, &h);
+        let resolved = crate::llama_cpp::resolve_parts(&m, &o, Backend::Cuda12, PresetId::Balanced, &h);
         assert_eq!(resolved.ubatch, 256, "the default llama.cpp launch passes -ub 256");
         let (table, ubatch) = launch_overhead(EngineId::LlamaCpp, &resolved, &o);
         assert_eq!((table.engine, ubatch), ("llama_cpp", u64::from(resolved.ubatch)));
@@ -1980,25 +1944,25 @@ mod tests {
         assert!(guess.need_vram_bytes > known.need_vram_bytes, "counting every layer is the overestimate the note names: {guess:?} / {known:?}");
     }
 
-    /// The regression the unified placement could have introduced, and the owner's rule that goes with it (issue #288): a
-    /// PolyStrata start that the old, llama.cpp-shaped estimate let through and the unified one says does not fit. The report
-    /// says exactly what it found — `fits: false`, never a faked verdict — and it is a diagnostic: nothing refuses for it.
+    /// #313: a static projection cannot establish the peak allocation of a dynamic expert cache.
     #[test]
-    fn a_start_the_old_bound_let_through_and_the_unified_one_does_not_is_still_only_an_estimate() {
+    fn polystrata_dynamic_residency_does_not_get_a_static_vram_refusal() {
         let dir = tempfile::tempdir().unwrap();
         let m = qwen4_model(&write_sparse(dir.path(), "q.gguf", &qwen4_heavy(Some(4)), 13 << 30), Some(4));
-        let h = hw(Some(6000), Some(20 << 30));
-        let o = LaunchOptions { context: Some(196_608), extra_args: ["--kv", "nvfp4"].map(String::from).to_vec(), ..Default::default() };
-        let r = run(&m, &o, &h, Backend::Cuda13, EngineId::Polystrata);
-        let old = old_requirement(&m, &o, &h, Backend::Cuda13);
-        // the old bound put every expert in RAM and fit; the unified placement puts weights on the card and does not
-        assert!(old + VRAM_HEADROOM_BYTES <= 6000 * MIB, "the old estimate let this start through: {old}");
-        assert!(r.need_vram_bytes > old, "the unified placement asks for more: {} vs {old}", r.need_vram_bytes);
-        // and the report says what it found, without pretending otherwise
-        assert!(!r.fits, "{r:?}");
-        assert_eq!(r.code.as_deref(), Some("not_enough_vram"), "{r:?}");
-        assert_eq!(r.params["needed"].as_u64(), Some(r.need_vram_bytes), "{r:?}");
-        assert_eq!(r.params["available"].as_u64(), Some(6000 * MIB), "{r:?}");
+        for context in [16_384, 131_072, 196_608, 262_144] {
+            let o = LaunchOptions { context: Some(context), extra_args: ["--kv", "nvfp4"].map(String::from).to_vec(), ..Default::default() };
+            for free in [100, 15_266] {
+                let h = hw(Some(free), Some(20 << 30));
+                let r = run(&m, &o, &h, Backend::Cuda13, EngineId::Polystrata);
+                assert_eq!(r.context, Some(context));
+                assert!(r.need_ram_bytes > 10 << 30 && r.need_vram_bytes < 10 << 30, "{r:?}");
+                assert!(r.fits && r.code.is_none() && !r.unconfirmed.is_empty(), "{r:?}");
+                assert!(r.offload.is_none() && !r.cpu_fallback);
+                if free == 100 {
+                    assert!(r.notes.iter().any(|n| n.contains("Loading may fail")), "{r:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2081,8 +2045,7 @@ mod tests {
         let poly = run(&m, &o, &h, Backend::Cuda13, EngineId::Polystrata);
         assert!(!poly.notes.iter().any(|n| n.contains("usable after leaving room for the conversation memory")), "{:?}", poly.notes);
         assert!(poly.notes.iter().any(|n| n.contains("is left for the weights")), "{:?}", poly.notes);
-        // the placement each estimate is sized with follows its own conversation memory
-        assert_eq!(poly.offload.as_deref(), Some("fully on the GPU"), "{poly:?}");
+        assert!(poly.offload.is_none(), "{poly:?}");
         assert_ne!(llama.offload, poly.offload, "{llama:?} / {poly:?}");
     }
 

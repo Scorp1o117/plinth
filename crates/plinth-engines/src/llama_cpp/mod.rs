@@ -235,15 +235,12 @@ impl EngineAdapter for LlamaCppAdapter {
                 if let Some(why) = yarn_refusal(declared, &rope, target) {
                     return Err(Error::Unsupported(why));
                 }
-                // The build's own help is the evidence that it takes these flags. A help that was read and does not
-                // document them is a refusal; a help that could not be read is a warning, and llama.cpp decides.
+                // Help output can be incomplete. The user explicitly requested this extension.
                 match crate::multigpu::known_help_in(&build.root, &build.server_exe) {
-                    Some(h) if !(h.rope_scaling && h.yarn_orig_ctx && h.rope_freq_scale) => {
-                        return Err(Error::Unsupported(format!(
-                            "llama.cpp {} does not document the rope flags this extension needs (--rope-scaling, --yarn-orig-ctx, --rope-freq-scale), so Plinth does not pass them. Choose another build, or remove the extension",
-                            build.build.version
-                        )));
-                    }
+                    Some(h) if !(h.rope_scaling && h.yarn_orig_ctx && h.rope_freq_scale) => warnings.push(format!(
+                        "llama.cpp {} does not list all requested YaRN flags in its help. They will be passed as requested and the engine may reject them.",
+                        build.build.version
+                    )),
                     Some(_) => {}
                     None => warnings.push(
                         "This build's own help could not be read, so Plinth cannot confirm that it takes the rope flags; it passes them as written and llama.cpp decides.".to_string(),
@@ -740,16 +737,11 @@ struct Basis<'a> {
     kv_v_bytes: f64,
     /// A person's own `-ngl auto/all` or `--cpu-moe` is an explicit placement Plinth cannot size, even when it names no number.
     force_explicit: bool,
-    /// The conversation memory to size the placement with, when it is not llama.cpp's own bound (see [`Placement`]).
-    kv_mib: Option<&'a dyn Fn(u32) -> u64>,
 }
 
 impl Basis<'_> {
     fn kv_mib(&self, ctx: u32) -> u64 {
-        match self.kv_mib {
-            Some(f) => f(ctx),
-            None => kv_estimate_mib_split(&self.model.facts, ctx, self.kv_k_bytes, self.kv_v_bytes),
-        }
+        kv_estimate_mib_split(&self.model.facts, ctx, self.kv_k_bytes, self.kv_v_bytes)
     }
 
     /// The offload for `context`: what the user asked for, else what the free video memory allows after the reserve.
@@ -766,8 +758,7 @@ impl Basis<'_> {
             return Placement { offload, fit: Fit::Unknown, notes: vec![] };
         }
         let Some(free) = self.free_mib else {
-            // No reading of the free video memory: do not pretend that 90% of the total is free. The auto-load and the fit
-            // check refuse such a start; a start a person asked for lets llama.cpp work out how much fits.
+            // Without a reading, let llama.cpp decide placement for both manual and automatic launches.
             let notes = vec!["Plinth could not read how much video memory is free, so llama.cpp decides how much goes on the graphics card.".to_string()];
             return Placement { offload: Offload::Explicit { gpu_layers: None, cpu_moe: CpuMoe::None }, fit: Fit::Unknown, notes };
         };
@@ -890,7 +881,7 @@ pub(crate) fn resolve_parts_on(model: &ModelFiles, o: &LaunchOptions, backend: B
 
 /// How a placement decision is made, when it is not llama.cpp's own (issue #288, item 3).
 #[derive(Clone, Copy)]
-pub(crate) struct PlacementRule<'a> {
+pub(crate) struct PlacementRule {
     /// Print the notes of llama.cpp's own placement. They describe a `-ngl` / `--cpu-moe` choice, and the "usable" figure
     /// that goes with them is made with llama.cpp's own conversation-memory bound — so they are not printed for an engine
     /// that places its own weights and whose estimate is made another way.
@@ -898,28 +889,16 @@ pub(crate) struct PlacementRule<'a> {
     /// Parse the person's own llama.cpp flags (`-c`, `-ctk`, `-ngl`, ...). Only the llama.cpp adapter does: another engine's
     /// extra arguments are its own language, and reading them as llama.cpp's would change a launch nobody asked to change.
     pub llama_args: bool,
-    /// The conversation memory to size the placement with, in MiB at a context. `None` is llama.cpp's own bound: every
-    /// layer, the tuning's cache type, f16 when nothing is set. An engine that decides its own placement passes the figure
-    /// its estimate itself counts (the person's own `--kv` word, only the layers that keep a cache), so the placement the
-    /// estimate is sized with and the figures beside it are one set of numbers.
-    pub kv_mib: Option<&'a dyn Fn(u32) -> u64>,
 }
 
-impl<'a> PlacementRule<'a> {
+impl PlacementRule {
     /// llama.cpp's own placement, with its own notes and its own conversation-memory bound.
-    pub(crate) fn llama_cpp() -> PlacementRule<'a> {
-        PlacementRule { notes: true, llama_args: true, kv_mib: None }
-    }
-
-    /// A placement for an engine that decides its own, sized with the conversation memory the estimate counts.
-    pub(crate) fn estimated(kv_mib: &'a dyn Fn(u32) -> u64) -> PlacementRule<'a> {
-        PlacementRule { notes: false, llama_args: false, kv_mib: Some(kv_mib) }
+    pub(crate) fn llama_cpp() -> PlacementRule {
+        PlacementRule { notes: true, llama_args: true }
     }
 }
 
-/// [`resolve_parts_on`] for an engine that places its own weights (PolyStrata): the context is decided exactly as before,
-/// and the placement is sized with [`PlacementRule::estimated`] — the offload is still returned (the estimator needs a
-/// placement to size, and it is read as a stand-in), but nothing here claims it is that engine's own choice.
+/// Resolve shared defaults without interpreting other engines' arguments as llama.cpp flags.
 pub(crate) fn resolve_parts_on_for(
     model: &ModelFiles,
     o: &LaunchOptions,
@@ -927,7 +906,7 @@ pub(crate) fn resolve_parts_on_for(
     preset: PresetId,
     hw: &HardwareFacts,
     plan: Option<&crate::gpuplan::GpuPlan>,
-    placement: PlacementRule<'_>,
+    placement: PlacementRule,
 ) -> Resolved {
     resolve_parts_with(model, o, backend, preset, hw, plan, placement)
 }
@@ -939,7 +918,7 @@ fn resolve_parts_with(
     preset: PresetId,
     hw: &HardwareFacts,
     plan: Option<&crate::gpuplan::GpuPlan>,
-    placement: PlacementRule<'_>,
+    placement: PlacementRule,
 ) -> Resolved {
     let f = &model.facts;
     let user = if placement.llama_args { extra::parse(&o.extra_args) } else { extra::UserArgs::default() };
@@ -1015,7 +994,6 @@ fn resolve_parts_with(
         kv_k_bytes: k_bytes.unwrap_or(CacheType::F16.bytes_per_element()),
         kv_v_bytes: v_bytes.unwrap_or(CacheType::F16.bytes_per_element()),
         force_explicit,
-        kv_mib: placement.kv_mib,
     };
     let train = f.context_length.and_then(|c| u32::try_from(c).ok());
     let mut notes = Vec::new();
@@ -1069,7 +1047,16 @@ fn resolve_parts_with(
         }
     }
     let ple_to_cpu = f.has_per_layer_token_embd;
-    let placed = basis.place(context);
+    let mut placed = basis.place(context);
+    // An automatic projection of zero layers (or an impossible MoE split) must
+    // not turn into an explicit CPU request. Keep manual choices and LowVram.
+    if placement.llama_args && !cpu_only && vram_cap_mib.is_none()
+        && !force_explicit && o.gpu_layers.is_none() && o.n_cpu_moe.is_none() && !o.cpu_moe_all
+        && (placed.fit == Fit::No || matches!(placed.offload, Offload::Explicit { gpu_layers: Some(0), .. }))
+    {
+        placed.offload = Offload::Explicit { gpu_layers: None, cpu_moe: CpuMoe::None };
+        placed.notes.push("Estimated GPU space is tight. llama.cpp will choose layer placement at load time.".into());
+    }
     if placement.notes {
         notes.extend(placed.notes);
         if let Some(s) = user.sentence() {
@@ -1352,6 +1339,17 @@ mod tests {
         for none in [GpuBinding::Unneeded, GpuBinding::Unmappable("x".into())] {
             let (a, e) = device_args(&plan(none));
             assert!(a.is_empty() && e.is_empty(), "an unmapped build names no device: {a:?}");
+        }
+    }
+
+    #[test]
+    fn a_tight_estimate_cannot_write_a_cpu_override_but_explicit_layer_counts_survive() {
+        let mut p = prepared(small_dense_facts(), 4000 * MIB, Backend::Cuda12, LaunchOptions::default());
+        for layers in [None, Some(0), Some(32)] {
+            p.options.gpu_layers = layers;
+            let args = build_args(&p, PresetId::Balanced, &hw(100));
+            let actual = args.windows(2).find(|a| a[0] == "-ngl").map(|a| a[1].clone());
+            assert_eq!(actual, layers.map(|n| n.to_string()), "{args:?}");
         }
     }
 

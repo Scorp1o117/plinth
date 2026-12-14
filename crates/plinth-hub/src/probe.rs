@@ -677,7 +677,7 @@ async fn probe_gguf(
         let incomplete: Vec<&GgufGroup> = all_models.iter().copied().filter(|g| !g.complete).collect();
         // An architecture llama.cpp cannot run (audio, VAD, encoders) is reported as that, not as a companion table.
         let by_arch = compat::judge_llama_cpp(&arch, None, sha);
-        let verdict = if !arch.is_empty() && !matches!(by_arch.verdict, Verdict::Runnable) {
+        let verdict = if !arch.is_empty() && matches!(by_arch.verdict, Verdict::Unsupported { .. }) {
             by_arch
         } else if !incomplete.is_empty() {
             for g in &incomplete {
@@ -1051,7 +1051,7 @@ pub fn human_summary(r: &ProbeReport) -> String {
             human_bytes(p.disk_bytes)
         ));
         if !p.fits {
-            s.push_str("  It does NOT fit on this PC.\n");
+            s.push_str("  Estimated memory use exceeds this PC's budget. The engine may still load it.\n");
         }
     }
     if let Some(p) = &r.plan_at {
@@ -1070,7 +1070,7 @@ pub fn human_summary(r: &ProbeReport) -> String {
             m(p.ram_parts.kv),
             m(p.ram_parts.compute),
             m(p.ram_parts.fixed),
-            if p.fits { "" } else { "; does NOT fit" }
+            if p.fits { "" } else { "; estimated over budget" }
         ));
     }
     for c in &r.compat {
@@ -1078,6 +1078,7 @@ pub fn human_summary(r: &ProbeReport) -> String {
             Verdict::Runnable => "runnable".to_string(),
             Verdict::RunnableWithOffload { .. } => "runnable with offload".to_string(),
             Verdict::NeedsConversion { .. } => "needs conversion".to_string(),
+            Verdict::Unconfirmed { reason } => format!("unconfirmed: {reason}"),
             Verdict::Unsupported { reason, .. } => format!("unsupported: {reason}"),
         };
         s.push_str(&format!("  {}: {}{}{}\n", c.engine.label(), v, if c.verified { " [verified]" } else { "" }, if c.experimental { " [experimental]" } else { "" }));

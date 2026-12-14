@@ -470,8 +470,7 @@ pub struct LaunchOptions {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mtp: bool,
     /// Keep every part of this launch off the graphics card even on a GPU build: `-ngl 0`, the draft model with `-ngld 0`,
-    /// the vision projector with `--no-mmproj-offload`. Set by auto-load when the approved estimate is the processor plan,
-    /// so the plan that was approved is the plan that runs. Never saved with a model's launch.
+    /// the vision projector with `--no-mmproj-offload`. Explicit only, never inferred from a fit report.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_cpu: bool,
     /// The per-layer token table (PLE) Strata reads with `--ple-gguf`, when the person chose the file

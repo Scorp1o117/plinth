@@ -450,8 +450,7 @@ async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool, replace: bool) -> 
         tokio::task::spawn_blocking(move || crate::fit::check_auto(&*a, &m, &o, preset, &h, &i)).await.map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))?
     };
     // What still refuses is structural, and is not the estimate's opinion: a conversion that has to run first, a build that is
-    // not installed, a card this build cannot run on. Authorization, the model's locks, idle unload, the processor fallback
-    // below and the identity checks are untouched by this.
+    // not installed, a card this build cannot run on. Authorization, the model's locks, idle unload, and the identity checks are untouched by this.
     if !report.fits {
         if let Some(code) = report.code.as_deref().and_then(Code::parse).filter(|c| structural_refusal(*c)) {
             let status = if code == Code::NeedsPreparation { 409 } else { 503 };
@@ -460,11 +459,7 @@ async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool, replace: bool) -> 
             return Err(e);
         }
     }
-    // The approved plan is the plan that launches: an estimate that settled on the processor means a launch with
-    // nothing on the card (`-ngl 0`, no draft model or vision projector offloaded). That downgrade rule is unchanged.
-    if report.cpu_fallback {
-        launch.options.force_cpu = true;
-    }
+    // Never mutate user options to match an estimated placement.
 
     // The estimate is done; a download's same-name replace may happen from here on, and the Host must not start the new file on the
     // estimate of the old one (a test stops here to do exactly that).

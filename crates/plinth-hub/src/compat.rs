@@ -292,6 +292,7 @@ pub enum Cause {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Verdict {
+    Unconfirmed { reason: String },
     Runnable,
     RunnableWithOffload { offload: Offload },
     NeedsConversion { reason: String },
@@ -314,12 +315,7 @@ pub struct EngineCompat {
 
 fn verdict_from_plan(plan: &Plan) -> Verdict {
     if !plan.fits {
-        let reason = if plan.vram_bytes > 0 && matches!(plan.offload, Offload::CpuOnly) {
-            format!("It needs about {} of memory and this PC does not have it.", human_bytes(plan.ram_bytes))
-        } else {
-            "It does not fit in this PC's video memory and system RAM together.".to_string()
-        };
-        return Verdict::Unsupported { cause: Cause::Hardware, reason };
+        return Verdict::Unconfirmed { reason: "Estimated memory use exceeds the available budget. The engine can still try.".into() };
     }
     match plan.offload {
         Offload::FullGpu => Verdict::Runnable,
@@ -340,19 +336,9 @@ pub fn judge_llama_cpp(arch: &str, plan: Option<&Plan>, file_sha256: Option<&str
         reasons,
         engine_build: engine_build.clone(),
     };
-    if !b.supports(arch) {
-        return mk(
-            Verdict::Unsupported {
-                cause: Cause::Architecture,
-                reason: format!("llama.cpp {} does not know the architecture '{arch}'.", b.tag),
-            },
-            false,
-            vec![format!(
-                "The pinned llama.cpp build ({}) lists {} architectures and '{arch}' is not one of them. A newer llama.cpp may add it.",
-                b.tag,
-                b.architecture_count()
-            )],
-        );
+    if !b.supports(arch) && (arch == "(unknown)" || matches!(b.kind_of(arch), ModelKind::Chat | ModelKind::Embedding)) {
+        let reason = format!("The reference llama.cpp build ({}) does not list '{arch}'. The installed engine decides at load time.", b.tag);
+        return mk(Verdict::Unconfirmed { reason: reason.clone() }, false, vec![reason]);
     }
     reasons.push(format!("llama.cpp {} supports the '{arch}' architecture.", b.tag));
     match b.kind_of(arch) {
@@ -528,7 +514,7 @@ mod tests {
         let hw = Hardware::new(16.0, 32.0);
         let _ = hw;
         let r = judge_llama_cpp("totally-new-arch", None, None);
-        assert!(matches!(r.verdict, Verdict::Unsupported { cause: Cause::Architecture, .. }));
+        assert!(matches!(r.verdict, Verdict::Unconfirmed { .. }));
         let r = judge_llama_cpp("wavtokenizer-dec", None, None);
         assert!(matches!(r.verdict, Verdict::Unsupported { cause: Cause::ModelKind, .. }));
         let r = judge_llama_cpp("llama", None, None);

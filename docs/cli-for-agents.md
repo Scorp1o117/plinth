@@ -121,7 +121,7 @@ reads; `Failed` is 1 and carries the engine's text verbatim.
 | corrupt blob, hash/size mismatch, budget or disk guard refusing a write | 1 | 2 |
 | `metrics history` with no history yet, a file or folder that does not exist | 1 | 3 |
 
-Unchanged: `stamp check` 0 fresh / 2 stale / 3 missing, `models fit` 0 fits / 2 does not, `cas` problems, engine
+Unchanged: `stamp check` 0 fresh / 2 stale / 3 missing, `models fit` 0 positive or uncertain / 2 negative diagnostic, `cas` problems, engine
 update/rollback refused because something runs: 4.
 
 ## Breaking change in `--json` shapes
@@ -178,7 +178,7 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `models list` (before) | `{models:[...]}` | nothing | no | |
 | `models auto-load / vision / profile save,delete,default` | `{model,...}` | the model's settings file (KBs) | no | |
 | `models projectors`, `models profile list` | `{projectors:[...]}`, `{model,profiles,...}` | nothing | no | |
-| `models fit M` (before) | `{report,profile,fits,engine,engine_order}` | nothing | no | exit 0 fits, 2 does not |
+| `models fit M` (before) | `{report,profile,fits,engine,engine_order}` | nothing | no | exit 0 positive or uncertain, 2 negative diagnostic (check the code) |
 | `instance list` | `{instances:[{alias,model_alias,state,port,pid,engine,build,model,model_sha256,since,run_dir,queue,last_exit,error,notes}],gateway:{running,told_by,pid,port,url,port_answers}}` | nothing | no | the files under `<library>/instances` merged with what a gateway reports; without one every row is `state:"stopped"`, and a file that cannot be read is a row with `state:"unknown"` and `error`. `gateway.told_by` says which proof found the gateway: `lock` (the library's `.gateway.lock` is held, so this library has one, on whatever port it listens), `port` (only the configured port answered, for another library), `none` |
 | `instance show ALIAS` | one row of that shape, plus `ready_ms` | nothing | no | exit 3 when no record declares the alias |
 | `instance create ALIAS --model ID [--engine E] [--preset P] [--context N] [--devices D] [--extra-arg A]… [--autoload allow\|deny] [--model-alias NAME] [--keep-warm]`, or `--definition FILE` | the created row, plus `created`,`written_by` (`gateway`\|`cli`) | through a running gateway (it answers only after its routing map names the alias); with none, `<library>/instances/<alias>.json` | hashes nothing (a start fills the SHA-256 in) | never starts anything. Exit 2 for a taken alias or `model_alias` (`instance_alias_conflict`, the same words as the route), an invalid record, or an engine with no installed build; 3 for a model the library does not hold |
@@ -340,6 +340,12 @@ Without the flag none of it exists and `serve` is the flow above.
 `plinth quickstart REPO --json` does probe, download, run, one chat, stop in one go (`--dry-run` first).
 
 `plinth run` starts the model on the engine Plinth recommends for it on this PC when `--engine` is not given. The order is the card's (on an RTX 50, an NVIDIA card reporting compute capability 12.x: PolyStrata, Strata, Basalt, then llama.cpp; on any other NVIDIA card PolyStrata, Strata, then llama.cpp; a card no specialist package was built for keeps llama.cpp first and the rest after it), and for a GGUF of a family no specialist that reads GGUF in place documents, llama.cpp leads because it reads the file without converting it — the specialists stay listed (`engine_choice_unlisted`). A native `.strata` pack is offered to Strata only, and a `.basalt` pack to Basalt only (on an RTX 50): `plinth run x.basalt` picks Basalt, and `--engine llama_cpp` on it is a usage error instead of a GGUF parse. `--engine` always wins over the order, including for a model the engine's own documentation does not list. The `starting` line carries `engine_order` (one entry per engine that can run this model here, best first: `engine`, `name`, `tier` `rtx_50`/`nvidia`/`fallback`, `reason` as a message code, `fallback`, `recommended`), `engine_explicit` and `engine_default`; `--dry-run` has the same three fields and prints the order in text too. A start that fails before the model is ready adds a `start_failed` line naming `next` (the following engine of the order) and a `plinth run … --engine <next>` hint on stderr: it never switches engine by itself, and the desktop's Studio shows the same offer as one button. `plinth models fit` answers for the engine a request would use.
+
+**Memory estimates.** Read `report.unconfirmed` and `report.estimated` before interpreting `fits`.
+PolyStrata manages expert residency at runtime. Its estimate shows a reference with identified routed experts
+mapped to RAM. Actual GPU usage can be higher. A missing reading or uncertain placement is no guarantee of success.
+Use `models fit` for diagnostics. Do not chain it to launch with `&&` unless you want a negative result to stop your script.
+Quickstart warns when the estimate is missing or high. The download budget, complete file checks and disk guards still apply.
 
 **Several graphics cards: requested, supported, effective.** Three sets, and one source of truth. What was **requested** is
 `--devices` (`auto` by default: every card that suits the engine; `0`, `0,1`: those cards by the number the plan and the hardware

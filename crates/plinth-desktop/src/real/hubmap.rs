@@ -150,6 +150,9 @@ fn verdict(j: &Judge) -> Value {
             "verified": j.verified, "estimate": !j.verified,
             "gpu_layers": Value::Null, "total_layers": j.total_layers, "cpu_moe": false,
         });
+        if level == 1 && (p.is_none() || !build.supports(j.arch) || matches!(j.kind, ModelKind::Embedding)) {
+            v["level_label"] = json!("unverified");
+        }
         if let Some(p) = p {
             match p.offload {
                 Offload::GpuLayers { gpu_layers, total_layers } => {
@@ -165,18 +168,19 @@ fn verdict(j: &Judge) -> Value {
         }
         v
     };
-    if !build.supports(j.arch) {
-        return mk(3, Coded::new(Code::VerdictArchUnsupported).with("arch", j.arch).with("tag", build.tag.clone()));
-    }
     match j.kind {
         ModelKind::Chat => {}
-        ModelKind::Embedding => return mk(3, Coded::new(Code::VerdictEmbedding)),
+        ModelKind::Embedding => return mk(1, Coded::new(Code::VerdictEmbedding)),
         ModelKind::Audio => return mk(3, Coded::new(Code::VerdictAudio)),
         ModelKind::Diffusion => return mk(3, Coded::new(Code::VerdictDiffusion)),
         ModelKind::DraftHead => return mk(3, Coded::new(Code::VerdictDraftHead)),
+        ModelKind::Other if j.arch == "(unknown)" => {}
         ModelKind::Other => return mk(3, Coded::new(Code::VerdictOtherKind)),
     }
-    let Some(p) = j.plan.as_ref() else { return mk(3, Coded::new(Code::VerdictNoEstimate)) };
+    if !build.supports(j.arch) {
+        return mk(1, Coded::new(Code::VerdictArchUnsupported).with("arch", j.arch).with("tag", build.tag.clone()));
+    }
+    let Some(p) = j.plan.as_ref() else { return mk(1, Coded::new(Code::VerdictNoEstimate)) };
     if !p.fits {
         return mk(
             2,
@@ -771,6 +775,18 @@ pub async fn refresh_catalog(app: &Arc<App>) -> Result<(String, usize), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_catalog_data_does_not_block_selection() {
+        let hw = Hardware::new(16.0, 32.0);
+        let check = |arch: &str, kind| verdict(&Judge { arch, kind, plan: None, verified: false, total_layers: 0, hw: &hw, file_bytes: 1 });
+        for v in [check("future", ModelKind::Chat), check("llama", ModelKind::Chat), check("bert", ModelKind::Embedding)] {
+            assert_eq!(v["level"], "slow");
+            assert_eq!(v["level_label"], "unverified");
+            assert_eq!(v["engine"], "llama_cpp");
+        }
+        assert_eq!(check("future", ModelKind::DraftHead)["level"], "unsupported");
+    }
 
     #[test]
     fn repo_ids_and_links_are_recognised() {
