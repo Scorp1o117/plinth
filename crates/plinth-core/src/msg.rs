@@ -90,6 +90,8 @@ codes! {
     NoBuild = "no_build" ["engine"] WhatWhy;
     Unsupported = "unsupported" ["detail"] WhatWhy;
     EngineDownloadFailed = "engine_download_failed" ["url", "reason"] WhatWhy;
+    EnginePackageUnknownRadeon = "engine_package_unknown_radeon" ["engine", "gpu"] WhatWhy;
+    EnginePackageUnavailable = "engine_package_unavailable" ["engine", "reason"] WhatWhy;
     EngineHashMismatch = "engine_hash_mismatch" ["path", "expected", "actual"] WhatWhy;
     ArchiveUnreadable = "archive_unreadable" ["archive", "reason"] WhatWhy;
     AlreadyRunning = "already_running" ["id"] WhatWhy;

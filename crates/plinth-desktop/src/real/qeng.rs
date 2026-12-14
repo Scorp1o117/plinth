@@ -136,7 +136,8 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
     }).collect();
     found.extend(rejected.into_iter().filter(|r| !r.root.starts_with(root) && !already_imported_from(&installed, r)).map(|r| super::engine::rejected_json(&r)));
     let lib = EngLibrary::new(root);
-    let plan = install::plan_install_for(&lib, id, facts).ok();
+    // A shared control bundle alone is not a downloadable engine (#307).
+    let plan = a.recommend_build(facts).and_then(|_| install::plan_install_for(&lib, id, facts).ok());
     let missing: u64 = plan.as_ref().map(|p| p.download_bytes()).unwrap_or(0);
     // PolyStrata's MTP draft vocabulary is the one in its installed control folder (`terminal/data/draft_vocab.bin`); the
     // Parameters screen shows the exact flag the start will pass, and nothing when the file is not there (issue #135).
@@ -494,7 +495,7 @@ fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, fa
             }
         }
     }
-    let build = a.recommend_build(facts).ok_or_else(|| plinth_engines::Error::Unsupported(a.probe_support(facts).reasons.join(" ")))?;
+    let build = install::download_build(a.as_ref(), facts)?;
     let bytes = install::plan_install_for(&EngLibrary::new(root), id, facts)?.download_bytes();
     if bytes > approved_bytes.max(guard::CONFIRM_DOWNLOAD_BYTES) {
         return Err(plinth_engines::Error::Unsupported(format!("{} now needs a {} download ({bytes} bytes). Reopen the install plan and confirm the current package.", id.label(), build.backend.label())));
@@ -944,6 +945,44 @@ mod budget_env {
 mod tests {
     use super::budget_env::BudgetEnv;
     use super::*;
+
+    #[test]
+    fn package_selection_reports_hardware_without_a_model_307() {
+        use plinth_engines::{GpuFacts, GpuVendor};
+        let d = tempfile::tempdir().unwrap();
+        let app = App::for_test(d.path());
+        let mut hw = HardwareFacts {
+            gpus: vec![GpuFacts {
+                name: "AMD Radeon(TM) Graphics".into(), vendor: GpuVendor::Amd, vram_total_mib: 8192,
+                vram_free_mib: None, compute_capability: None, driver_version: None,
+            }],
+            ..Default::default()
+        };
+        let id = EngineId::Strata;
+        let a = make(&app, d.path(), id).unwrap();
+        let row = info(&app, d.path(), &hw, id);
+        assert_eq!(row["install_parts"], json!([]), "the control bundle alone isn't an engine");
+        let refusal = errors::from_engines(&install::download_build(a.as_ref(), &hw).unwrap_err());
+        assert_eq!(refusal.coded.params["engine"], "Strata");
+        assert!(!refusal.english().contains("Qwen4"));
+        assert_eq!(refusal.next, [errors::OPEN_LOGS]);
+        if cfg!(windows) {
+            assert_eq!(refusal.coded.code, Code::EnginePackageUnknownRadeon);
+            assert_eq!(refusal.coded.params["gpu"], hw.gpus[0].name);
+            hw.gpus[0].name = "AMD Radeon RX 7900 XTX".into();
+            assert_eq!(install::download_build(a.as_ref(), &hw).unwrap().backend, plinth_engines::Backend::HipRdna3);
+            let plan = install_plan_blocking(&app, d.path(), id, &hw, None).unwrap();
+            assert!(plan["parts"].as_array().unwrap().iter().any(|p| p["name"] == "engine"));
+        }
+        hw.gpus[0].vendor = GpuVendor::Nvidia;
+        hw.gpus[0].name = "NVIDIA RTX 4070".into();
+        hw.gpus[0].compute_capability = Some((8, 9));
+        hw.gpus[0].driver_version = Some("550.00".into());
+        let old = errors::from_engines(&install::download_build(a.as_ref(), &hw).unwrap_err());
+        assert_eq!(old.coded.code, Code::EnginePackageUnavailable);
+        assert!(old.english().contains("550.00") && !old.english().contains("Qwen4"));
+        assert_eq!(errors::default_next(Code::Unsupported), [errors::CHOOSE_OTHER_MODEL]);
+    }
 
     // ---- a folder that is the source of an installed build is not offered for a second check ----
 
