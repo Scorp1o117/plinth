@@ -133,13 +133,20 @@ const VQ8_DRAFT = { name: 'Q8/Model-MTP.gguf', size_gb: 0.4, kind: 'draft', id: 
 const VARIANTS_ROW = {
   id: `${VARIANTS_REPO}@imported`, repo: VARIANTS_REPO, source: 'import', path: 'X:\\lib\\models\\local\\Variants\\imported', files: [VQ4, VQ8, VQ8_DRAFT],
 };
+const TIE_REPO = 'local/Tie';
+const TIE_A = { name: 'A.strata', size_gb: 4, kind: 'model', id: `${TIE_REPO}/imported/A.strata` };
+const TIE_B = { name: 'B.strata', size_gb: 4, kind: 'model', id: `${TIE_REPO}/imported/B.strata` };
+const TIE_DRAFT = { name: 'Draft-MTP.strata', size_gb: 0.4, kind: 'draft', id: `${TIE_REPO}/imported/Draft-MTP.strata` };
+const TIE_ROW = {
+  id: `${TIE_REPO}@imported`, repo: TIE_REPO, source: 'import', path: 'X:\\lib\\models\\local\\Tie\\imported', files: [TIE_A, TIE_B, TIE_DRAFT],
+};
 
 function profile(name, context = 4096, engine = 'llama_cpp') {
   return { profiles: [{ name, engine, context }], default_profile: name };
 }
 
 function setup(current = null) {
-  S.library = clone([REMOTE_ROW, PACK_ROW, VERSIONS_ROW, VARIANTS_ROW]);
+  S.library = clone([REMOTE_ROW, PACK_ROW, VERSIONS_ROW, VARIANTS_ROW, TIE_ROW]);
   S.current = current ? clone(current) : null;
   S.settings = {};
   S.cards = new Map();
@@ -190,6 +197,13 @@ test('a saved companion selection reads and writes the main model identity, neve
   setup(variantCompanion);
   assert.equal(params.currentId(), VQ8.id);
   assert.equal(await hub.defaultProfileFor(variantCompanion.repo, variantCompanion.file, variantCompanion.engine, null, variantCompanion.library_id), 'q8-default');
+  // Equal-sized main packs keep the last path, the same tie-break Rust's max_by_key uses.
+  settingsByModel.set(TIE_A.id, profile('a-default', 4096, 'strata'));
+  settingsByModel.set(TIE_B.id, profile('b-default', 8192, 'strata'));
+  const tie = { repo: TIE_REPO, file: TIE_DRAFT.name, engine: 'strata', library_id: TIE_DRAFT.id };
+  setup(tie);
+  assert.equal(params.currentId(), TIE_B.id);
+  assert.equal(await hub.defaultProfileFor(tie.repo, tie.file, tie.engine, null, tie.library_id), 'b-default');
 });
 
 test('a selection no start can tie to a library file never borrows another file profile', async () => {

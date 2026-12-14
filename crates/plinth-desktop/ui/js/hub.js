@@ -86,8 +86,9 @@ function preparedEntry(row, hit) {
   const sizeOf = (x) => Number(x.size_bytes ?? (Number(x.size_gb) * 1024 ** 3)) || 0;
   const packIn = (dir, want) => {
     const packs = main.filter((x) => dirOf(x.name) === dir && isPack(x.name) && (!want || String(x.name).toLowerCase().endsWith(want)));
+    // Keep the last equal maximum, like Rust's max_by_key over the path-sorted main packs.
     return packs.find((x) => String(x.name).split('/').pop() === 'Qwen4-35B-A3B-Compact-abliterated.strata')
-      || packs.reduce((best, x) => (best && sizeOf(best) >= sizeOf(x) ? best : x), null);
+      || packs.reduce((best, x) => (best && sizeOf(best) > sizeOf(x) ? best : x), null);
   };
   const ggufIn = (dir) => {
     const ggufs = main.filter((x) => dirOf(x.name) === dir && /\.gguf$/i.test(String(x.name || '')));

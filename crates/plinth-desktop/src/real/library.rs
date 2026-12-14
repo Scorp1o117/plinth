@@ -2396,4 +2396,17 @@ mod tests {
         assert_eq!(basalt, rev.join("Other.basalt"), "the Basalt draft pairs with the Basalt main");
         assert_eq!(model_id_of(&library, &basalt).as_deref(), Some("local/Mixed/imported/Other.basalt"));
     }
+
+    /// Issue #291 / review: equal-sized main packs keep the last path, the tie-break the UI mirrors.
+    #[test]
+    fn equal_sized_native_mains_follow_the_path_order() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("Tie").join("imported");
+        write(&rev.join("A.strata"), &[1u8; 1024]);
+        write(&rev.join("B.strata"), &[2u8; 1024]);
+        write(&rev.join("Draft-MTP.strata"), &[3u8; 64]);
+        let picked = resolve_choice(&library, "local/Tie", None, "Draft-MTP.strata", None).1.unwrap_or_else(|| panic!("the draft resolves"));
+        assert_eq!(picked, rev.join("B.strata"), "the last equal maximum is chosen in both Rust and the UI");
+    }
 }
