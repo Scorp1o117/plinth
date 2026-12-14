@@ -1937,9 +1937,9 @@ mod tests {
         let f16 = run(&m, &LaunchOptions { context: Some(131_072), ..Default::default() }, &h, Backend::Cuda13, EngineId::Polystrata);
         assert!(nv.need_vram_bytes < f16.need_vram_bytes, "the person's `--kv nvfp4` was estimated as f16: {nv:?} / {f16:?}");
         assert!(nv.notes.iter().any(|n| n.contains("--kv nvfp4") && n.contains("0.5625")), "{:?}", nv.notes);
-        // a word nobody sized keeps f16, which never makes the start look smaller than it is
+        // An unknown format is passed through without fabricating an f16 estimate.
         let other = LaunchOptions { context: Some(131_072), extra_args: ["--kv", "some-new-word"].map(String::from).to_vec(), ..Default::default() };
-        assert_eq!(run(&m, &other, &h, Backend::Cuda13, EngineId::Polystrata).need_vram_bytes, f16.need_vram_bytes);
+        assert!(!run(&m, &other, &h, Backend::Cuda13, EngineId::Polystrata).estimated);
     }
 
     #[test]

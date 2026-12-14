@@ -999,7 +999,8 @@ impl Tuning {
     /// The fields that are set and that `engine` has no option for.
     pub fn ignored_by(&self, engine: EngineId, strata_native: bool) -> Vec<&'static str> {
         let ok = Self::supported(engine, strata_native);
-        self.set_fields().into_iter().filter(|f| !ok.contains(f)).collect()
+        let spec_off = engine == EngineId::Strata && !strata_native && self.drafting == Some(Drafting::Off);
+        self.set_fields().into_iter().filter(|f| !ok.contains(f) && !(spec_off && *f == "drafting")).collect()
     }
 
     /// A plan warning for the fields set that `engine` ignores, or `None`.

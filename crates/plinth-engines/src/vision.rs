@@ -477,7 +477,7 @@ impl VisionDecision {
                 projector.display()
             ),
             VisionDecision::InEngine { file, engine, evidence } => format!(
-                "Images are on: engine {engine} reads the pack's picture file {} itself (--vision <file>), so no separate reader program and no run config section take part. Why Plinth believes it: {evidence}.",
+                "Images requested: Plinth asks engine {engine} to read the pack's picture file {} directly (--vision <file>), with no separate reader program and no run config section. Capability evidence: {evidence}.",
                 file.display()
             ),
             VisionDecision::Off(why) => format!("Images are off: {why}."),
@@ -912,7 +912,7 @@ mod tests {
         assert_eq!(on.projector(), Some(file.as_path()), "the file is the picture input");
         assert_eq!(on.reader(), None, "there is no separate reader program");
         let s = on.sentence();
-        assert!(s.starts_with("Images are on:") && s.contains("0.1.77") && s.contains("Qwen4-35B-A3B-Vision.strata") && s.contains("--vision"), "{s}");
+        assert!(s.starts_with("Images requested:") && s.contains("0.1.77") && s.contains("Qwen4-35B-A3B-Vision.strata") && s.contains("--vision"), "{s}");
         assert!(s.contains("no separate reader program") && s.contains("no run config section"), "{s}");
     }
 

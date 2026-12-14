@@ -22,15 +22,11 @@ use crate::types::{BuildRef, InstalledBuild};
 ///   [`crate::strata::native_vision_decision`] still apply.
 /// * `No`: the engine said `vision=0`, or Plinth measured that exact exe (the pinned 0.1.74 `strata-q4-lite.exe` accepts `--vision`
 ///   and reads nothing: PR #12). Pictures are off.
-/// * `Unknown`: nobody knows (an engine that does not answer `--features` and is not in the table). Pictures are off, and the sentence
-///   says it is not known. Unknown never refuses a start.
+/// * Unknown capability is a warning. A present companion is still passed unless pictures are disabled.
 ///
 /// Read in [`Mode::Preview`]: a plan writes nothing. The record is written by a real start ([`caps::ensure_recorded`]). With no record
 /// only `--features` is asked, once per process and exe ([`caps::fact_of`]).
 ///
-/// The card is *not* part of this: the control server has no card rule for it, so an AMD build of 0.1.76 would read pictures if it were
-/// asked. Upstream keeps them off on AMD for a measured reason (see the plan's sentence in [`crate::strata::native_vision_decision`]);
-/// that is a card question, not an engine one.
 pub fn native_vision(lib: &Library, build: &InstalledBuild) -> Fact {
     caps::fact_of(lib, build, Cap::NativeVision, Mode::Preview)
 }
@@ -59,21 +55,15 @@ pub fn native_pack(lib: &Library, build: &InstalledBuild, pack: &std::path::Path
 /// has pictures (No: a file whose name names no known build can still read them). The self-test asks exactly that, with a vision
 /// section in the arguments ([`caps::probe::CONTROL_SELFTEST_PY`]).
 ///
-/// Why the answer matters and a constant was wrong: the name is Plinth's to write only when it knows the build. For a file outside
-/// the three names it knows ([`crate::qwen4::gguf_family_model_name`]), a constant Yes turned pictures off even on a control whose own
-/// code keeps them from the section (the model-name gate issue #383). A control that was not read, said nothing, or says the name
-/// decides keeps the name requirement: Plinth does not claim pictures a control may drop.
-///
+/// An unknown control may ignore the section. The name alone does not decide whether to send it.
 /// Read in [`Mode::Preview`]: a plan writes nothing (see [`crate::caps::fact_of`]).
 pub fn gguf_vision_needs_family_name(lib: &Library, build: &InstalledBuild) -> bool {
     needs_family_name_of(&caps::fact_of(lib, build, Cap::GgufVisionNeedsFamilyName, Mode::Preview))
 }
 
-/// [`gguf_vision_needs_family_name`] for a fact already read: only a control that answered **no** keeps `--vision` without the
-/// family name (it keeps it for the alias, and for the usable `"vision"` section Plinth writes). Not known and yes keep the name
-/// requirement, which is the stricter answer and the one a named model gets anyway.
+/// Only an affirmative answer establishes that this build requires the name.
 pub fn needs_family_name_of(fact: &Fact) -> bool {
-    fact.state != caps::Tri::No
+    fact.state == caps::Tri::Yes
 }
 
 /// Is `--vision` a **bare switch that must stay the last argument** on the `strata` program (the GGUF route and the Mac tier)?
@@ -137,14 +127,13 @@ mod tests {
         };
         // a control that keeps --vision for an alias and for the section: a file whose name names no build can still read pictures
         assert!(!needs_family_name_of(&said(caps::Tri::No)));
-        // the older control that keeps it for the family key only, and a control nobody read: the name is written, or pictures stay off
         assert!(needs_family_name_of(&said(caps::Tri::Yes)));
-        assert!(needs_family_name_of(&said(caps::Tri::Unknown)));
+        assert!(!needs_family_name_of(&said(caps::Tri::Unknown)));
 
         // and the shim reads the build's own record, never a version: a build nobody asked is not claimed to keep pictures
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let build = crate::qwen4_tests::strata_build(&lib, t.path());
-        assert!(gguf_vision_needs_family_name(&lib, &build), "no record and no control to ask: the name stays required");
+        assert!(!gguf_vision_needs_family_name(&lib, &build), "an unknown control does not require a recognized filename");
     }
 }

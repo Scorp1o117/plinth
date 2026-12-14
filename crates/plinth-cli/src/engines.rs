@@ -1507,19 +1507,24 @@ fn list(mut lib: LibraryArgs) -> Res<u8> {
         lib.scan.extend(plinth_runtime::settings::engine_scan_dirs(&data).unwrap_or_default());
     }
     let hw = HardwareFacts::probe_basic();
+    let library = lib.library()?;
     let mut engines = Vec::new();
     for id in EngineId::ALL {
         let ad = lib.adapter_for(id)?;
         let a = ad.dynamic();
         // A listing runs nothing: a build is shown by the path it is in and what the receipt or the folder name says about its version. Only a
         // real start or an import runs `llama-server.exe --version` (a build whose version is not on disk says "unknown" until then).
-        engines.push((id, a.probe_support(&hw), a.recommend_build(&hw), a.installed(), a.discover_existing_readonly(), a.presets(), derived_line(&ad)));
+        let installed = a.installed();
+        let active = plinth_engines::active::read(&library, id).and_then(|pointer| {
+            installed.iter().find(|b| plinth_engines::active::dir_name(b) == pointer.active).map(|b| b.build.clone())
+        });
+        engines.push((id, a.probe_support(&hw), a.recommend_build(&hw), installed, a.discover_existing_readonly(), a.presets(), derived_line(&ad), active));
     }
     if out::json() {
         let v = json!({
             "hardware": hw,
-            "engines": engines.iter().map(|(id, s, r, i, f, p, d)| json!({
-                "id": id, "support": s, "recommended_build": r, "installed": i, "found": f, "presets": p, "derived": d,
+            "engines": engines.iter().map(|(id, s, r, i, f, p, d, active)| json!({
+                "id": id, "support": s, "recommended_build": active.as_ref().or(r.as_ref()), "active_build": active, "install_candidate": r, "installed": i, "found": f, "presets": p, "derived": d,
             })).collect::<Vec<_>>(),
         });
         out::print_json(v)?;
@@ -1541,10 +1546,13 @@ fn list(mut lib: LibraryArgs) -> Res<u8> {
     }
     println!("  RAM  {} total, {} free\n", gb(hw.ram_total_bytes), hw.ram_free_bytes.map_or("?".into(), gb));
     println!("Engines");
-    for (id, support, rec, installed, found, presets, derived) in &engines {
+    for (id, support, rec, installed, found, presets, derived, active) in &engines {
         println!("  {}  {}", id.as_str(), level_word(support.level));
         for r in &support.reasons {
             println!("    - {r}");
+        }
+        if let Some(b) = active {
+            println!("    active: {}", b.dir_name());
         }
         if let Some(r) = rec {
             println!("    would install: {} {} ({})", id.label(), r.version, r.backend.label());
