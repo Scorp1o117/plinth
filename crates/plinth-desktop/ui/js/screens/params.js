@@ -521,7 +521,7 @@ function fileProblem(e) {
 
 async function recover(replace, button) {
   const problem = T.problem, model = T.id;
-  if (T.busy || T.reading || !problem?.recoverable || !problem.fingerprint) return;
+  if (T.busy || T.reading || engineConflict || engineSwitchPending || !problem?.recoverable || !problem.fingerprint) return;
   commitNumbers(); stopRefresh();
   if (replace && !(dirty() || T.file_)) return;
   if (replace && !extraOk(button)) return;
@@ -1077,7 +1077,7 @@ export async function render() {
   const busyPort = Number(busy?.port) || 0;
   const rep = fitNow(T.id, { engine: T.engine, context: v.ctx, tuning: tuningOf(v), extra_args: [...(v.extra_args || [])] });
   const fv = fitText(rep), exr = extraRows(rep);
-  const rc = rawBlocking(), conflicted = !!(T.problem || T.conflict), blocked = conflicted || rc.length > 0;
+  const rc = rawBlocking(), conflicted = !!(T.problem || T.conflict), blocked = conflicted || rc.length > 0 || !!engineSwitchPending;
   const exists = !!T.file_ && !T.problem;
   // The library has no row for this id: the page says so rather than showing another model's details as this model's.
   const noMeta = !T.entry;
@@ -1172,7 +1172,7 @@ export async function render() {
         <p class="t-meta mono" id="params-path">${esc(T.path || '')}</p>
         <div class="chips"><button class="btn btn-pebble sm" data-action="params-reveal">${ico('folder', true)}${t('params.show_in_folder')}</button>
         <button class="btn btn-outline sm" data-action="params-reload">${ico('refresh', true)}${t('params.reload')}</button>
-        <button class="btn btn-ghost sm" data-action="params-reset" ${exists ? '' : 'aria-disabled="true"'}>${ico('reset', true)}${t('params.reset')}</button></div>
+        <button class="btn btn-ghost sm" data-action="params-reset" ${exists && !blocked ? '' : 'aria-disabled="true"'}>${ico('reset', true)}${t('params.reset')}</button></div>
         <p class="t-meta">${t('params.file_note')}</p>
       </section>
       <section class="card" aria-labelledby="h-cmd">
@@ -1216,7 +1216,7 @@ function stopRefresh() { refresh.t?.cancel(); refresh.t = null; }
 /** The unsaved-changes badge and the Save/Revert buttons follow a draft, without redrawing the page under the box. */
 function syncPending() {
   const root = el();
-  if (!root || T.problem || T.conflict) return;
+  if (!root || T.problem || T.conflict || engineConflict || engineSwitchPending) return;
   const d = dirty(), raw = rawBlocking().length > 0, save = root.querySelector('#params-save'), badge = root.querySelector('#params-dirty');
   if (badge) {
     badge.className = `badge ${raw ? 'sand' : d ? 'sand' : 'sage'}`;
@@ -1326,9 +1326,10 @@ function extraOk(btn) {
 export const actions = {
   async 'params-engine-keep'() {
     const c = engineConflict;
-    if (!c || engineSwitchPending) return;
+    if (!c || T.reading || engineSwitchPending) return;
     commitNumbers(); stopRefresh();
     const model = T.id, oldFile = T.file_, generation = stateGeneration;
+    const pending = engineSwitchPending = { model, generation };
     T.engine = c.saved;
     engineConflict = null;
     engineSwitchNote = null;
@@ -1338,7 +1339,11 @@ export const actions = {
     T.vals.embedding = !!T.file_?.embedding;
     T.saved = snapshot();
     await loadCatalog();
-    if (T.id !== model || T.file_ !== oldFile || T.reading || stateGeneration !== generation) return;
+    if (T.id !== model || T.file_ !== oldFile || T.reading || stateGeneration !== generation) {
+      if (engineSwitchPending === pending) engineSwitchPending = null;
+      return;
+    }
+    engineSwitchPending = null;
     await render();
   },
   async 'params-engine-switch'() {
@@ -1360,7 +1365,7 @@ export const actions = {
   },
   async 'params-engine-back'() {
     const n = engineSwitchNote;
-    if (!n || engineSwitchPending) return;
+    if (!n || T.reading || engineSwitchPending) return;
     commitNumbers(); stopRefresh();
     const model = T.id, oldFile = T.file_, generation = stateGeneration;
     const pending = engineSwitchPending = { model, generation };
@@ -1429,13 +1434,20 @@ export const actions = {
     render();
   },
   async 'params-revert'() {
+    if (T.reading || T.busy || engineSwitchPending) return;
+    const model = T.id, oldFile = T.file_, beforeGeneration = stateGeneration;
     const ok = await confirmDialog({ title: t('params.revert_title'), body: `<p>${t('params.revert_body')}</p>`, ok: t('params.revert') });
-    if (!ok) return;
+    if (!ok || model !== T.id || T.file_ !== oldFile || T.reading || T.busy || engineSwitchPending || stateGeneration !== beforeGeneration) return;
     for (const box of el()?.querySelectorAll('input[data-draft]') || []) clearDraft(box);
     const oldEngine = T.engine;
     const fileEngine = T.file_?.engine || T.engine;
-    T.engine = fileEngine;
+    const generation = stateGeneration;
+    const pending = engineSwitchPending = { model, generation };
+    const selected = selectedEngineFor(T.id);
+    const nextConflict = T.file_?.engine && selected && T.file_.engine !== selected ? { saved: T.file_.engine, selected } : null;
+    engineConflict = nextConflict;
     engineSwitchNote = null;
+    T.engine = fileEngine;
     T.vals = fromFile(T.file_);
     T.preset = T.file_?.preset || 'balanced';
     T.vals.alias = T.file_?.alias || '';
@@ -1443,10 +1455,14 @@ export const actions = {
     T.err = ''; T.conflict = null; T.extraErr = '';
     T.saved = snapshot();
     if (oldEngine !== T.engine) await loadCatalog();
-    const selected = selectedEngineFor(T.id);
+    if (T.id !== model || T.file_ !== oldFile || T.reading || stateGeneration !== generation) {
+      if (engineSwitchPending === pending) engineSwitchPending = null;
+      return;
+    }
+    engineSwitchPending = null;
     loadedSelection = selected;
-    engineConflict = T.file_?.engine && selected && T.file_.engine !== selected ? { saved: T.file_.engine, selected } : null;
-    render();
+    engineConflict = nextConflict;
+    await render();
   },
   async 'params-reload'() {
     if (dirty() && !(await confirmDialog({ title: t('params.reload_title'), body: `<p>${t('params.reload_body')}</p>`, ok: t('params.reload') }))) return;
@@ -1460,10 +1476,10 @@ export const actions = {
   'params-backup-reset'(b) { return recover(false, b); },
   'params-backup-replace'(b) { return recover(true, b); },
   async 'params-reset'() {
-    if (T.problem || T.reading || T.busy) return;
+    if (T.problem || T.reading || T.busy || engineConflict || engineSwitchPending) return;
     const model = T.id, expected = T.fingerprint;
     const ok = await confirmDialog({ title: t('params.reset_title'), body: `<p>${t('params.reset_body')}</p>`, ok: t('params.reset'), danger: true });
-    if (!ok || model !== T.id || T.reading || T.busy) return;
+    if (!ok || model !== T.id || T.reading || T.busy || engineConflict || engineSwitchPending) return;
     try {
       await ask('POST', '/models/params/reset', { model, expected });
       if (model !== T.id) return;
@@ -1486,7 +1502,7 @@ export const actions = {
   async 'params-force-save'(b) {
     commitNumbers(); stopRefresh();
     if (!extraOk(b)) return;
-    if (rawBlocking().length) return refuse(b);
+    if (engineConflict || engineSwitchPending || rawBlocking().length) return refuse(b);
     if (!T.conflict) return;
     const expected = T.conflict.disk?.fingerprint || null;
     T.conflict = null;

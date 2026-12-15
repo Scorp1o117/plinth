@@ -56,10 +56,11 @@ const viewEl = fakeEl({ id: 'view', innerHTML: '' });
 const toasts = fakeEl({ id: 'toasts' });
 const profName = { value: '' };
 const dlgConfirm = fakeEl({ id: 'dlg-confirm', innerHTML: 'confirm dialog' });
+let confirmResult = 'ok';
 dlgConfirm.showModal = () => {
   dlgConfirm.open = true;
   Promise.resolve().then(() => {
-    dlgConfirm.returnValue = 'ok';
+    dlgConfirm.returnValue = confirmResult;
     dlgConfirm.open = false;
     dlgConfirm.dispatchEvent({ type: 'close' });
   });
@@ -224,6 +225,18 @@ const diskJson = (file) => JSON.stringify(file);
 const command = () => params.argv();
 const conflict = () => html().includes('id="params-engine-conflict"');
 const switchNote = () => html().includes('id="params-engine-switch-note"');
+const waitForCatalog = async (before, label) => {
+  for (let i = 0; i < 100 && hubCalls.filter((r) => r.path === '/params/catalog').length <= before; i++) await new Promise((r) => setImmediate(r));
+  assert.ok(hubCalls.filter((r) => r.path === '/params/catalog').length > before, label);
+};
+const typeContext = async (value) => {
+  const box = { id: 'ctx-num', dataset: { p: 'ctx' }, value: String(value) };
+  const originalContains = viewEl.contains;
+  viewEl.contains = (n) => n === box || originalContains.call(viewEl, n);
+  params.onInput({ target: box });
+  viewEl.contains = originalContains;
+  await params.render();
+};
 
 test('a saved PolyStrata file against a Strata selection shows a conflict prompt naming both engines and writes nothing', async () => {
   const { id, before } = await open({ diskExtra: {
@@ -782,4 +795,234 @@ test('Strata GGUF switch keeps drafting off and still drops values Strata does n
   assert.equal(saveCalls[0].file.tuning?.drafting, 'off', 'drafting off survives the switch');
   assert.ok(!('cache_type' in (saveCalls[0].file.tuning || {})));
   assert.ok(!('threads' in (saveCalls[0].file.tuning || {})));
+});
+
+test('Revert keeps every write entry non-writable while its catalog is pending and restores the conflict', async () => {
+  const { id, before } = await open({ diskExtra: {
+    context: 8192,
+    tuning: { cache_type: 'nvfp4', conversation_cache_mib: 'auto', vram_reserve_mib: 1024, threads: 8, drafting: 'off' },
+    extra_args: ['--temp', '0.7'],
+  }, engine: 'strata' });
+  assert.equal(conflict(), true);
+  await params.actions['params-engine-switch']();
+  assert.equal(switchNote(), true, 'switched Strata draft is ready');
+  assert.match(command(), /^strata\.exe /);
+  const catalogsBefore = hubCalls.filter((r) => r.path === '/params/catalog').length;
+  let release;
+  catalogGate = new Promise((resolve) => { release = resolve; });
+  const reverting = params.actions['params-revert']();
+  await waitForCatalog(catalogsBefore, 'Revert is waiting for the PolyStrata catalog');
+  assert.equal(html().includes('id="params-save"'), true, 'the old draft view still has its Save button before any re-render');
+  profName.value = 'revert-pending-profile';
+  await params.actions['params-save'](btn());
+  await params.actions['params-save-start'](btn());
+  await params.actions['params-save-profile'](btn());
+  await params.actions['params-reset']();
+  await params.actions['params-force-save'](btn());
+  await params.actions['params-engine-keep']();
+  await params.actions['params-engine-back']();
+  await params.actions['params-engine-switch']();
+  profName.value = '';
+  assert.equal(writes.length, 0, 'zero launch-file POSTs while Revert waits');
+  assert.equal(saveCalls.length, 0, 'no /models/params POST while Revert waits');
+  assert.equal(settingsWrites.length, 0, 'no profile/settings write while Revert waits');
+  assert.equal(resetCalls.length, 0, 'no reset POST while Revert waits');
+  assert.equal(calls.filter(([c]) => ['instance_start', 'instance_switch', 'instance_stop', 'prepare_run'].includes(c)).length, 0, 'no start/switch/stop/run while Revert waits');
+  assert.equal(diskJson(onDisk.get(id)), before, 'saved launch file is unchanged while Revert waits');
+  await params.render();
+  assert.equal(conflict(), true, 'the conflict prompt returns while Revert waits');
+  assert.ok(!html().includes('id="params-save"'), 'no Save control while Revert waits');
+  assert.match(html(), /data-action="params-engine-keep"[^>]*disabled/, 'Keep is disabled while Revert waits');
+  assert.match(html(), /data-action="params-engine-switch"[^>]*disabled/, 'Switch is disabled while Revert waits');
+  release();
+  await reverting;
+  assert.equal(conflict(), true, 'Revert completes to the original conflict prompt');
+  assert.equal(diskJson(onDisk.get(id)), before, 'the launch file is unchanged after Revert');
+  assert.equal(writes.length, 0, 'Revert itself wrote nothing');
+  await params.actions['params-save'](btn());
+  await params.actions['params-save-start'](btn());
+  await params.actions['params-save-profile'](btn());
+  assert.equal(writes.length, 0, 'the restored conflict still refuses every write');
+  assert.equal(resetCalls.length, 0, 'the restored conflict still refuses Reset');
+});
+
+test('Revert catalog failure stays non-writable and restores the conflict prompt without writes', async () => {
+  const { id, before } = await open({ diskExtra: {
+    context: 8192, tuning: { conversation_cache_mib: 'auto', threads: 8 }, extra_args: ['--temp', '0.7'],
+  }, engine: 'strata' });
+  await params.actions['params-engine-switch']();
+  const catalogsBefore = hubCalls.filter((r) => r.path === '/params/catalog').length;
+  let rejectGate;
+  catalogGate = new Promise((_, reject) => { rejectGate = reject; });
+  const reverting = params.actions['params-revert']();
+  await waitForCatalog(catalogsBefore, 'Revert is waiting for the PolyStrata catalog');
+  profName.value = 'revert-failure-profile';
+  await params.actions['params-save'](btn());
+  await params.actions['params-save-start'](btn());
+  await params.actions['params-save-profile'](btn());
+  profName.value = '';
+  assert.equal(writes.length, 0, 'zero launch-file POSTs before Revert catalog failure');
+  assert.equal(saveCalls.length, 0, 'no /models/params POST before Revert catalog failure');
+  assert.equal(settingsWrites.length, 0, 'no profile/settings write before Revert catalog failure');
+  assert.equal(calls.filter(([c]) => c === 'instance_start').length, 0, 'nothing started before Revert catalog failure');
+  rejectGate(new Error('catalog unavailable'));
+  await reverting;
+  assert.equal(conflict(), true, 'Revert catalog failure still returns to the conflict prompt');
+  assert.equal(diskJson(onDisk.get(id)), before, 'the launch file is unchanged after Revert catalog failure');
+  assert.equal(writes.length, 0, 'Revert catalog failure wrote nothing');
+  await params.actions['params-save'](btn());
+  await params.actions['params-save-start'](btn());
+  await params.actions['params-save-profile'](btn());
+  assert.equal(writes.length, 0, 'the restored conflict refuses every write after the catalog failure');
+});
+
+test('cancelling Revert leaves the switched draft, snapshot and file unchanged', async () => {
+  const { id, before } = await open({ diskExtra: { tuning: { conversation_cache_mib: 'auto', threads: 8 } }, engine: 'strata' });
+  await params.actions['params-engine-switch']();
+  await typeContext(2048);
+  const draftHtml = html();
+  const catalogsBefore = hubCalls.filter((r) => r.path === '/params/catalog').length;
+  confirmResult = 'cancel';
+  await params.actions['params-revert']();
+  confirmResult = 'ok';
+  assert.equal(html(), draftHtml, 'cancel leaves the switched draft page unchanged');
+  assert.equal(conflict(), false, 'cancel keeps the switched draft');
+  assert.equal(switchNote(), true, 'cancel keeps the switch notice');
+  assert.match(command(), /^strata\.exe /, 'cancel keeps the Strata draft');
+  assert.match(html(), /id="ctx-num"[^>]*value="2048"/, 'cancel keeps the unsaved edit');
+  has(EN['tuning.unsaved_changes'], 'the draft is still unsaved after cancel');
+  assert.equal(hubCalls.filter((r) => r.path === '/params/catalog').length, catalogsBefore, 'cancel does not request a catalog');
+  assert.equal(writes.length, 0, 'cancel writes nothing');
+  assert.equal(diskJson(onDisk.get(id)), before, 'cancel leaves the launch file unchanged');
+});
+
+test('a stale Revert response after the same model reloads leaves the newer pending switch untouched', async () => {
+  await open({ diskExtra: {
+    context: 8192, tuning: { conversation_cache_mib: 'auto', threads: 8 }, extra_args: ['--temp', '0.7'],
+  }, engine: 'strata' });
+  await params.actions['params-engine-switch']();
+  const catalogsBeforeRevert = hubCalls.filter((r) => r.path === '/params/catalog').length;
+  let releaseRevert;
+  catalogGate = new Promise((resolve) => { releaseRevert = resolve; });
+  const reverting = params.actions['params-revert']();
+  await waitForCatalog(catalogsBeforeRevert, 'Revert is waiting for the PolyStrata catalog');
+  await params.actions['params-reload']();
+  assert.equal(conflict(), true, 'same-model reload returns to the conflict prompt');
+  const catalogsBeforeSwitch = hubCalls.filter((r) => r.path === '/params/catalog').length;
+  let releaseSwitch;
+  catalogGate = new Promise((resolve) => { releaseSwitch = resolve; });
+  const switching = params.actions['params-engine-switch']();
+  await waitForCatalog(catalogsBeforeSwitch, 'the newer switch is waiting for its Strata catalog');
+  await params.render();
+  assert.match(html(), /data-action="params-engine-switch"[^>]*disabled/, 'the newer switch is pending');
+  const pendingHtml = html();
+  releaseRevert();
+  await reverting;
+  assert.equal(html(), pendingHtml, 'stale Revert did not change the newer pending view');
+  assert.equal(conflict(), true, 'the newer conflict prompt is still up');
+  assert.match(html(), /data-action="params-engine-switch"[^>]*disabled/, 'the newer switch is still pending');
+  const catalogsAfterRevert = hubCalls.filter((r) => r.path === '/params/catalog').length;
+  await params.actions['params-engine-switch']();
+  assert.equal(hubCalls.filter((r) => r.path === '/params/catalog').length, catalogsAfterRevert, 'a stale click cannot start a second switch while the newer one is pending');
+  profName.value = 'same-model-pending-profile';
+  await params.actions['params-save'](btn());
+  await params.actions['params-save-start'](btn());
+  await params.actions['params-save-profile'](btn());
+  profName.value = '';
+  assert.equal(writes.length, 0, 'zero writes while the newer switch is pending');
+  assert.equal(settingsWrites.length, 0, 'no settings write while the newer switch is pending');
+  assert.equal(calls.filter(([c]) => c === 'instance_start').length, 0, 'nothing started while the newer switch is pending');
+  releaseSwitch();
+  await switching;
+  assert.equal(conflict(), false, 'the newer switch completes after its own catalog');
+  assert.equal(switchNote(), true, 'the newer switch builds its draft');
+  assert.match(command(), /^strata\.exe /, 'the newer switch keeps the selected Strata engine');
+});
+
+test('a stale Revert response after another model opens and switches draft leaves the newer draft untouched', async () => {
+  await open({ diskExtra: {
+    context: 8192, tuning: { conversation_cache_mib: 'auto', threads: 8 }, extra_args: ['--temp', '0.7'],
+  }, engine: 'strata', name: 'revert-race-a.gguf' });
+  await params.actions['params-engine-switch']();
+  const catalogsBefore = hubCalls.filter((r) => r.path === '/params/catalog').length;
+  let releaseRevert;
+  catalogGate = new Promise((resolve) => { releaseRevert = resolve; });
+  const reverting = params.actions['params-revert']();
+  await waitForCatalog(catalogsBefore, 'model A Revert is waiting for its catalog');
+  const b = await open({
+    diskExtra: { context: 4096, tuning: { conversation_cache_mib: 'auto', threads: 4 }, extra_args: ['--temp', '0.3'] },
+    engine: 'strata', name: 'revert-race-b.gguf',
+  });
+  await params.actions['params-engine-switch']();
+  await typeContext(2048);
+  assert.equal(conflict(), false, 'model B shows its switched draft');
+  assert.equal(switchNote(), true, 'model B switch notice is drawn');
+  assert.match(command(), /^strata\.exe /, 'model B draft is Strata');
+  assert.match(html(), /id="ctx-num"[^>]*value="2048"/, 'model B keeps its unsaved context edit');
+  has(EN['tuning.unsaved_changes'], 'model B draft is unsaved');
+  const bHtml = html();
+  const bBefore = diskJson(onDisk.get(b.id));
+  releaseRevert();
+  await reverting;
+  assert.equal(html(), bHtml, 'stale model A Revert did not change model B rendered state');
+  assert.equal(conflict(), false, 'stale model A Revert did not bring a conflict to model B');
+  assert.equal(switchNote(), true, 'stale model A Revert did not clear model B switch notice');
+  assert.match(command(), /^strata\.exe /, 'stale model A Revert did not change model B engine');
+  assert.match(html(), /id="ctx-num"[^>]*value="2048"/, 'model B unsaved context edit stays');
+  has(EN['tuning.unsaved_changes'], 'model B draft stays unsaved');
+  assert.equal(diskJson(onDisk.get(b.id)), bBefore, 'model B launch file is unchanged');
+  assert.equal(writes.length, 0, 'stale model A Revert wrote nothing');
+  assert.equal(saveCalls.length, 0, 'stale model A Revert POSTed no params');
+  assert.equal(settingsWrites.length, 0, 'stale model A Revert wrote no settings');
+  assert.equal(calls.filter(([c]) => c === 'instance_start').length, 0, 'stale model A Revert started nothing');
+  await params.actions['params-save'](btn());
+  assert.equal(saveCalls.length, 1, 'model B explicit Save writes once');
+  assert.equal(saveCalls[0].file.model, b.id);
+  assert.equal(saveCalls[0].file.engine, 'strata');
+  assert.equal(saveCalls[0].file.context, 2048, 'model B saves its edited context');
+  assert.deepEqual(saveCalls[0].file.extra_args || [], [], 'model B draft still drops the old raw args');
+});
+
+test('a stale Revert response does not clear another model\'s pending engine switch', async () => {
+  await open({ diskExtra: {
+    context: 8192, tuning: { conversation_cache_mib: 'auto', threads: 8 },
+  }, engine: 'strata', name: 'revert-pending-a.gguf' });
+  await params.actions['params-engine-switch']();
+  const catalogsBefore = hubCalls.filter((r) => r.path === '/params/catalog').length;
+  let releaseRevert;
+  catalogGate = new Promise((resolve) => { releaseRevert = resolve; });
+  const reverting = params.actions['params-revert']();
+  await waitForCatalog(catalogsBefore, 'model A Revert is waiting');
+  await open({ diskExtra: {
+    context: 4096, tuning: { conversation_cache_mib: 'auto', threads: 4 },
+  }, engine: 'strata', name: 'revert-pending-b.gguf' });
+  const catalogsBeforeSwitch = hubCalls.filter((r) => r.path === '/params/catalog').length;
+  let releaseSwitch;
+  catalogGate = new Promise((resolve) => { releaseSwitch = resolve; });
+  const switching = params.actions['params-engine-switch']();
+  await waitForCatalog(catalogsBeforeSwitch, 'model B switch is waiting');
+  await params.render();
+  assert.match(html(), /data-action="params-engine-switch"[^>]*disabled/, 'model B switch is pending');
+  const pendingHtml = html();
+  releaseRevert();
+  await reverting;
+  assert.equal(html(), pendingHtml, 'stale model A Revert did not change model B pending view');
+  assert.equal(conflict(), true, 'model B conflict prompt is still up');
+  assert.match(html(), /data-action="params-engine-switch"[^>]*disabled/, 'model B switch is still pending');
+  const catalogCount = hubCalls.filter((r) => r.path === '/params/catalog').length;
+  await params.actions['params-engine-switch']();
+  assert.equal(hubCalls.filter((r) => r.path === '/params/catalog').length, catalogCount, 'a stale click cannot start another switch');
+  profName.value = 'pending-b-profile';
+  await params.actions['params-save'](btn());
+  await params.actions['params-save-start'](btn());
+  await params.actions['params-save-profile'](btn());
+  profName.value = '';
+  assert.equal(writes.length, 0, 'zero writes while model B switch pending');
+  assert.equal(settingsWrites.length, 0, 'no settings write while model B switch pending');
+  assert.equal(calls.filter(([c]) => c === 'instance_start').length, 0, 'nothing started while model B switch pending');
+  releaseSwitch();
+  await switching;
+  assert.equal(conflict(), false, 'model B switch finishes after its catalog');
+  assert.equal(switchNote(), true, 'model B switched draft is drawn');
+  assert.match(command(), /^strata\.exe /, 'model B draft is Strata');
 });
