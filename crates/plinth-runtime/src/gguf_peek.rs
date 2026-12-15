@@ -118,10 +118,22 @@ impl R {
     }
 }
 
-/// The `general.type` metadata of a GGUF file, when its header can be read: `Some("adapter")` for
-/// a LoRA adapter, `Some("model")` (or any other type) for a model, `None` when the file has no
-/// type or is not a readable GGUF. Reads only the header, never tensor data.
-pub fn general_type(path: &Path) -> Option<String> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ImportRole {
+    Adapter,
+    PrimaryModel,
+    Other,
+}
+
+struct ImportMetadata {
+    kind: Option<String>,
+    tensors: u64,
+    // None means absent; Some(None) means present but not an unambiguous unsigned value.
+    split_no: Option<Option<u64>>,
+    split_count: Option<Option<u64>>,
+}
+
+fn import_metadata(path: &Path) -> Option<ImportMetadata> {
     let f = File::open(path).ok()?;
     let mut r = R { inner: BufReader::with_capacity(1 << 16, f) };
     let mut magic = [0u8; 4];
@@ -133,22 +145,57 @@ pub fn general_type(path: &Path) -> Option<String> {
     if !(2..=3).contains(&version) {
         return None;
     }
-    let _tensors = r.u64()?;
+    let tensors = r.u64()?;
     let kv_count = r.u64()?;
     if kv_count > MAX_KV {
         return None;
     }
-    let mut found: Option<String> = None;
+    let mut metadata = ImportMetadata { kind: None, tensors, split_no: None, split_count: None };
     for _ in 0..kv_count {
         let key = r.string()?;
         let t = r.u32()?;
         if key == "general.type" && t == 8 {
-            found = Some(r.string()?);
+            metadata.kind = Some(r.string()?);
+        } else if key == "split.no" || key == "split.count" {
+            let slot = if key == "split.no" { &mut metadata.split_no } else { &mut metadata.split_count };
+            let value = match t {
+                2 => {
+                    let mut bytes = [0; 2];
+                    r.exact(&mut bytes)?;
+                    Some(u64::from(u16::from_le_bytes(bytes)))
+                }
+                4 => Some(u64::from(r.u32()?)),
+                _ => {
+                    r.skip_value(t)?;
+                    None
+                }
+            };
+            *slot = Some(if slot.is_none() { value } else { None });
         } else {
             r.skip_value(t)?;
         }
     }
-    found
+    Some(metadata)
+}
+
+/// Classify using the metadata's zero-based shard position, not the filename. A later shard,
+/// unreadable header or partial split metadata cannot establish that a base model is present.
+pub(crate) fn import_role(path: &Path) -> ImportRole {
+    use ImportRole::{Adapter, Other, PrimaryModel};
+    let Some(metadata) = import_metadata(path) else { return Other };
+    match metadata.kind.as_deref() {
+        Some(kind) if kind.eq_ignore_ascii_case("adapter") => Adapter,
+        Some(kind) if kind.eq_ignore_ascii_case("model") && metadata.tensors > 0 => match (metadata.split_no, metadata.split_count) {
+            (None, None) | (Some(Some(0)), Some(Some(1..))) => PrimaryModel,
+            _ => Other,
+        },
+        _ => Other,
+    }
+}
+
+/// The `general.type` metadata of a readable GGUF file.
+pub fn general_type(path: &Path) -> Option<String> {
+    import_metadata(path)?.kind
 }
 
 /// Whether `path` is a GGUF LoRA adapter (`general.type=adapter`).

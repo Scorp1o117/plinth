@@ -40,7 +40,7 @@ fn strip_downloader_suffixes(mut stem: &str) -> &str {
         if let Some(open) = s.rfind(['(', '[']) {
             let close = match s.rfind(')') {
                 Some(c) if c > open => Some(c),
-                _ => s.rfind(']'),
+                _ => s.rfind(']').filter(|&c| c > open),
             };
             if let Some(close) = close {
                 let inside = &s[open + 1..close];

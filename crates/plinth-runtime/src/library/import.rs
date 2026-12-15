@@ -943,11 +943,14 @@ fn gguf_adapters_beside_model<'a>(dir: &Path, files: &'a [String]) -> BTreeSet<&
     }
     let mut has_model = false;
     let mut adapters = BTreeSet::new();
+    use crate::gguf_peek::ImportRole;
     for name in weights() {
-        match crate::gguf_peek::general_type(&dir.join(name)).as_deref() {
-            Some(kind) if kind.eq_ignore_ascii_case("adapter") => { adapters.insert(name.as_str()); },
-            Some(kind) if kind.eq_ignore_ascii_case("model") && shard_of(name).is_none_or(|(part, _, _)| part == 1) => has_model = true,
-            _ => {}
+        match crate::gguf_peek::import_role(&dir.join(name)) {
+            ImportRole::Adapter => {
+                adapters.insert(name.as_str());
+            }
+            ImportRole::PrimaryModel => has_model = true,
+            ImportRole::Other => {}
         }
     }
     // Keep standalone or ambiguous folders on the existing AdapterFile validation path.
@@ -1425,6 +1428,10 @@ mod tests {
     }
 
     fn gguf(kv: &[(&str, &str)]) -> Vec<u8> {
+        gguf_with_split(kv, None, None)
+    }
+
+    fn gguf_with_split(kv: &[(&str, &str)], part: Option<u16>, count: Option<u16>) -> Vec<u8> {
         fn s(out: &mut Vec<u8>, v: &str) {
             out.extend((v.len() as u64).to_le_bytes());
             out.extend(v.as_bytes());
@@ -1432,11 +1439,18 @@ mod tests {
         let mut out = b"GGUF".to_vec();
         out.extend(3u32.to_le_bytes());
         out.extend(1u64.to_le_bytes());
-        out.extend((kv.len() as u64).to_le_bytes());
+        out.extend((kv.len() as u64 + u64::from(part.is_some()) + u64::from(count.is_some())).to_le_bytes());
         for (k, v) in kv {
             s(&mut out, k);
             out.extend(8u32.to_le_bytes());
             s(&mut out, v);
+        }
+        for (key, value) in [("split.no", part), ("split.count", count)] {
+            if let Some(value) = value {
+                s(&mut out, key);
+                out.extend(2u32.to_le_bytes()); // GGUF UINT16
+                out.extend(value.to_le_bytes());
+            }
         }
         s(&mut out, "blk.0.w");
         out.extend(2u32.to_le_bytes());
@@ -1475,11 +1489,12 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let src = d.path().join("Mixed");
         let lib = Library::open(d.path().join("library")).unwrap();
-        let model = gguf(&[("general.architecture", "qwen3"), ("general.type", "model")]);
+        let primary = gguf_with_split(&[("general.architecture", "qwen4exp"), ("general.type", "model")], Some(0), Some(2));
+        let later = gguf_with_split(&[], Some(1), Some(2));
         let adapter = gguf(&[("general.architecture", "qwen3"), ("general.type", "adapter")]);
         let files = ["Base-Q4_K_M-00001-of-00002.gguf", "Base-Q4_K_M-00002-of-00002.gguf", "mmproj-Base-F16.gguf"];
-        write(&src.join(files[0]), &model);
-        write(&src.join(files[1]), &model);
+        write(&src.join(files[0]), &primary);
+        write(&src.join(files[1]), &later);
         write(&src.join(files[2]), b"projector");
         // Use no name-based hint: the actual GGUF header must decide.
         write(&src.join("A-Repair.gguf"), &adapter);
@@ -1488,7 +1503,7 @@ mod tests {
         assert_eq!(imported.len(), 1);
         assert_eq!(scan.candidates[0].files, files);
         assert_eq!(scan.candidates[0].file_count, 3);
-        assert_eq!(scan.candidates[0].bytes, 2 * model.len() as u64 + 9);
+        assert_eq!(scan.candidates[0].bytes, (primary.len() + later.len()) as u64 + 9);
         for f in files {
             assert!(imported[0].model_dir.join(f).is_file());
         }
@@ -1501,6 +1516,17 @@ mod tests {
     }
 
     #[test]
+    fn standalone_gguf_with_a_display_suffix_can_still_import_beside_an_adapter() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Standalone");
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let base = "Base [Q4] (backup).gguf";
+        write(&src.join(base), &gguf(&[("general.type", "model")]));
+        write(&src.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        assert_eq!(lib.import_scan(&src).unwrap().candidates[0].files, [base]);
+    }
+
+    #[test]
     fn a_vision_file_or_unverified_neighbor_does_not_make_an_adapter_importable() {
         let d = tempfile::tempdir().unwrap();
         let src = d.path().join("NotABase");
@@ -1508,7 +1534,9 @@ mod tests {
         write(&src.join("weights.gguf"), &gguf(&[("general.type", "adapter")]));
         write(&src.join("mmproj-F16.gguf"), &gguf(&[("general.type", "model")]));
         write(&src.join("Unknown.gguf"), b"not a declared GGUF model");
-        write(&src.join("Split-00002-of-00002.gguf"), &gguf(&[("general.type", "model")]));
+        // The GGUF metadata remains authoritative even when a file was renamed.
+        write(&src.join("Renamed.gguf"), &gguf_with_split(&[("general.type", "model")], Some(1), Some(2)));
+        write(&src.join("MissingPosition.gguf"), &gguf_with_split(&[("general.type", "model")], None, Some(2)));
         let e = lib.import_folder(&src, &crate::progress::NullSink).unwrap_err();
         assert!(matches!(e, Error::AdapterFile { .. }), "{e:?}");
         assert!(!d.path().join("library/models/local/NotABase").exists());
