@@ -551,6 +551,7 @@ struct ProbedPage {
     next: usize,
     total: usize,
     last_err: Option<String>,
+    transient_err: Option<String>,
     retryable: bool,
 }
 
@@ -569,13 +570,13 @@ fn transient_probe_error(err: &str) -> bool {
 /// Probe one further page of `session`'s hits. The session lock is held across probing so two calls
 /// for the same cursor cannot deliver the same hit twice; a new query uses a new session and never
 /// waits on this one. One 40-second deadline bounds each page; failed probes are refilled from the
-/// following hits by `discovery::probe_page`, preserving hit order (#294).
+/// following hits by `discovery::probe_page_errors`, preserving hit order (#294).
 async fn probe_session_page(app: &Arc<App>, session: &Arc<SearchSession>, root: &std::path::Path, hw: &Hardware, facts: &HardwareFacts, target: usize) -> ProbedPage {
     let mut state = session.state.lock().await;
     let start = state.next;
     let total = state.hits.len();
     if start >= total || target == 0 {
-        return ProbedPage { cards: vec![], next: start.min(total), total, last_err: None, retryable: false };
+        return ProbedPage { cards: vec![], next: start.min(total), total, last_err: None, transient_err: None, retryable: false };
     }
     let remaining: Vec<(String, RepoSource)> = state.hits[start..].iter().map(|(h, source)| (h.id.clone(), *source)).collect();
     let remaining_len = remaining.len();
@@ -589,14 +590,17 @@ async fn probe_session_page(app: &Arc<App>, session: &Arc<SearchSession>, root: 
             card_from_probe(&app, &root, &rep, &hw, &facts)
         }
     };
-    let (got, next_rel, last_err) = discovery::probe_page(remaining_len, 0, target, deadline, probe).await;
-    // A page cut short by a network/registry outage is retryable, even when some probes answered
-    // before connectivity dropped: keep `next` at the page's start so the same cursor probes these
-    // hits again once the connection is back. Permanent candidate failures are still refilled and
+    let (got, next_rel, errors) = discovery::probe_page_errors(remaining_len, 0, target, deadline, probe).await;
+    // Record transient failures separately from the last error: a permanent failure finishing
+    // later must not hide an earlier outage. A short page with any transient failure is retryable,
+    // so keep `next` at the page's start and return that transient error; the same cursor probes
+    // these hits again once the connection is back. Permanent-only failures are refilled and
     // consumed as before (#294).
-    let retryable = got.len() < target && last_err.as_deref().is_some_and(transient_probe_error);
+    let last_err = errors.last().map(|(_, e)| e.clone());
+    let transient_err = errors.iter().find_map(|(_, e)| transient_probe_error(e).then(|| e.clone()));
+    let retryable = got.len() < target && transient_err.is_some();
     state.next = if retryable { start } else { start + next_rel };
-    ProbedPage { cards: got.into_iter().map(|(_, card)| card).collect(), next: state.next, total, last_err, retryable }
+    ProbedPage { cards: got.into_iter().map(|(_, card)| card).collect(), next: state.next, total, last_err, transient_err, retryable }
 }
 
 /// Continue a free-text search from an opaque cursor. An unknown or expired cursor ends quietly
@@ -612,7 +616,7 @@ async fn search_more(app: &Arc<App>, cursor: &str) -> Result<Value, String> {
     let root = app.library_root().await;
     let page = probe_session_page(app, &session, &root, &hw, &facts, SEARCH_CARDS).await;
     if page.retryable {
-        if let Some(err) = page.last_err.filter(|e| transient_probe_error(e)) {
+        if let Some(err) = page.transient_err {
             return Err(err);
         }
     }
@@ -751,7 +755,7 @@ pub async fn search_page(app: &Arc<App>, query: &str, sort: &str, cursor: Option
     }
     let page = probe_session_page(app, &session, &root, &hw, &facts, SEARCH_CARDS).await;
     if page.cards.is_empty() || page.retryable {
-        let last_err = page.last_err.unwrap_or_default();
+        let last_err = page.transient_err.or(page.last_err).unwrap_or_default();
         return Err(if last_err.is_empty() { errors::from_hub(&HubError::NotFound { what: q.into() }) } else { last_err });
     }
     let next = (page.next < page.total).then_some(cursor);
@@ -1211,6 +1215,229 @@ mod tests {
         unique.dedup();
         assert_eq!(unique.len(), all.len(), "no repeat: {all:?}");
         assert_eq!(all.len(), 18, "nothing lost after the outage: {all:?}");
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum ScriptedProbeOutcome {
+        Ok,
+        Outage503,
+        NoGguf,
+    }
+
+    type ScriptedProbes = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (ScriptedProbeOutcome, u64)>>>;
+
+    fn scripted_test_gguf() -> Vec<u8> {
+        use plinth_hub::gguf::builder::{GgufBuilder, V};
+        GgufBuilder::new()
+            .kv("general.architecture", V::Str("llama".into()))
+            .kv("llama.context_length", V::U32(4096))
+            .kv("llama.embedding_length", V::U32(256))
+            .kv("llama.block_count", V::U32(2))
+            .kv("llama.feed_forward_length", V::U32(512))
+            .kv("llama.attention.head_count", V::U32(8))
+            .kv("llama.attention.head_count_kv", V::U32(4))
+            .tensor("blk.0.attn_q.weight", &[256, 256], 2)
+            .build(4096)
+    }
+
+    /// Loopback Hub fixture with one scripted outcome per repository. A delayed failure lets a test
+    /// fix which error finishes last, so the old single `last_err` overwrite is deterministic.
+    async fn scripted_probe_server(gguf: Vec<u8>, repos: &[(&str, ScriptedProbeOutcome, u64)]) -> (String, ScriptedProbes) {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let sha = plinth_core::hash::sha256_bytes(&gguf);
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let gguf = Arc::new(gguf);
+        let state: ScriptedProbes = Arc::new(Mutex::new(repos.iter().map(|(repo, outcome, delay)| (repo.to_string(), (*outcome, *delay))).collect::<HashMap<_, _>>()));
+        let state_server = state.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let gguf = gguf.clone();
+                let sha = sha.clone();
+                let state = state_server.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let Ok(n) = socket.read(&mut chunk).await else { return };
+                        if n == 0 { return; }
+                        request.extend_from_slice(&chunk[..n]);
+                    }
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    let target = text.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                    let (path, _) = target.split_once('?').unwrap_or((target, ""));
+                    let repo = path
+                        .strip_prefix("/api/models/")
+                        .map(|rest| {
+                            let end = rest.find("/tree/").or_else(|| rest.find("/resolve/")).or_else(|| rest.find("/revision/")).unwrap_or(rest.len());
+                            &rest[..end]
+                        })
+                        .or_else(|| path.strip_prefix('/').and_then(|rest| rest.split("/resolve/").next()).filter(|_| path.contains("/resolve/")));
+                    let (outcome, delay) = repo.and_then(|r| state.lock().unwrap().get(r).cloned()).unwrap_or((ScriptedProbeOutcome::Ok, 0));
+                    if outcome == ScriptedProbeOutcome::Outage503 {
+                        if delay > 0 && path.contains("/tree/") {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        }
+                        let body = b"{\"error\":\"outage\"}";
+                        let header = format!("HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(body).await;
+                        return;
+                    }
+                    let range = text.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if !k.eq_ignore_ascii_case("range") { return None; }
+                        let spec = v.trim().strip_prefix("bytes=")?;
+                        let (a, b) = spec.split_once('-')?;
+                        Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+                    });
+                    let mut status = "200 OK";
+                    let mut extra_header = String::new();
+                    let body: Vec<u8> = if repo.is_some() {
+                        if path.contains("/tree/") {
+                            if outcome == ScriptedProbeOutcome::NoGguf && delay > 0 {
+                                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                            }
+                            let entries = if outcome == ScriptedProbeOutcome::NoGguf {
+                                vec![]
+                            } else {
+                                vec![json!({"type": "file", "path": "model-Q4_0.gguf", "size": gguf.len(), "lfs": {"oid": sha, "size": gguf.len()}})]
+                            };
+                            serde_json::to_vec(&entries).unwrap()
+                        } else if path.contains("/resolve/") && path.ends_with("model-Q4_0.gguf") {
+                            let bytes = &gguf[..];
+                            if let Some((a, b)) = range {
+                                let end = b.min(bytes.len().saturating_sub(1));
+                                status = "206 Partial Content";
+                                extra_header = format!("Content-Range: bytes {a}-{end}/{}\r\n", bytes.len());
+                                bytes[a.min(bytes.len())..=end.min(bytes.len().saturating_sub(1))].to_vec()
+                            } else {
+                                bytes.to_vec()
+                            }
+                        } else if !path.contains("/resolve/") {
+                            serde_json::to_vec(&json!({"sha": rev, "downloads": 1, "likes": 0, "tags": ["gguf"], "pipeline_tag": "text-generation"})).unwrap()
+                        } else {
+                            status = "404 Not Found";
+                            Vec::new()
+                        }
+                    } else {
+                        status = "404 Not Found";
+                        Vec::new()
+                    };
+                    let header = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n{extra_header}Connection: close\r\n\r\n", body.len());
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        (url, state)
+    }
+
+    fn seed_search_session(app: &Arc<App>, cursor: &str, repos: &[&str]) {
+        let hits = repos
+            .iter()
+            .map(|id| {
+                (
+                    discovery::ModelHit {
+                        id: (*id).to_string(),
+                        downloads: 0,
+                        likes: 0,
+                        trending_score: None,
+                        pipeline_tag: None,
+                        library_name: None,
+                        created_at: None,
+                        is_gguf: true,
+                        base_model: None,
+                        relation: None,
+                        quant_tags: vec![],
+                    },
+                    RepoSource::HuggingFace,
+                )
+            })
+            .collect();
+        app.searches.lock().unwrap().push_front(Arc::new(SearchSession {
+            cursor: cursor.to_string(),
+            state: tokio::sync::Mutex::new(SearchState { hits, next: 0 }),
+        }));
+    }
+
+    fn page_repos(page: &Value) -> Vec<String> {
+        page["cards"].as_array().unwrap().iter().map(|c| c["repo"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn error_code(err: &str) -> String {
+        serde_json::from_str::<Value>(err).ok().and_then(|v| v["code"].as_str().map(str::to_string)).unwrap_or_default()
+    }
+
+    async fn short_page_case(repos: &[(&str, ScriptedProbeOutcome, u64)], expected_after_recovery: &[&str]) {
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = search_fixture_app(dir.path(), &url);
+        // The probe fixture answers one attempt per request, so the scripted delay decides which
+        // failure finishes last instead of a 300 ms client retry backoff.
+        let cfg = plinth_hub::HubConfig {
+            endpoints: vec![url.clone()],
+            retries: 0,
+            retry_backoff: std::time::Duration::ZERO,
+            request_timeout: std::time::Duration::from_secs(25),
+            ..plinth_hub::HubConfig::default()
+        };
+        *app.hub.lock().unwrap() = Some(Arc::new(plinth_hub::HfClient::new(cfg).unwrap()));
+        let cursor = "search-short-page";
+        seed_search_session(&app, cursor, &repos.iter().map(|(repo, _, _)| *repo).collect::<Vec<_>>());
+        let failed = search_page(&app, "scripted", "trending", Some(cursor)).await;
+        let failure = failed.expect_err("a transient failure must not be hidden by a later permanent error");
+        assert!(transient_probe_error(&failure), "the transient error is preserved: {failure}");
+        assert_ne!(error_code(&failure), "card_no_gguf", "a permanent card error must not replace the transient one: {failure}");
+        state.lock().unwrap().insert(repos.iter().find(|(_, outcome, _)| *outcome == ScriptedProbeOutcome::Outage503).unwrap().0.to_string(), (ScriptedProbeOutcome::Ok, 0));
+        let recovered = search_page(&app, "scripted", "trending", Some(cursor)).await.unwrap();
+        assert_eq!(page_repos(&recovered), expected_after_recovery.iter().map(|r| r.to_string()).collect::<Vec<_>>());
+        assert_eq!(recovered["has_more"], json!(false));
+        assert_eq!(recovered["next"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_short_page_with_a_success_keeps_a_transient_failure_before_a_permanent_one() {
+        // The permanent failure finishes last on the old head and overwrote the 503 in `last_err`.
+        short_page_case(&[("hf/ok", ScriptedProbeOutcome::Ok, 0), ("hf/outage", ScriptedProbeOutcome::Outage503, 0), ("hf/bad", ScriptedProbeOutcome::NoGguf, 150)], &["hf/ok", "hf/outage"]).await;
+    }
+
+    #[tokio::test]
+    async fn a_short_page_with_a_success_keeps_a_transient_failure_after_a_permanent_one() {
+        short_page_case(&[("hf/ok", ScriptedProbeOutcome::Ok, 0), ("hf/bad", ScriptedProbeOutcome::NoGguf, 0), ("hf/outage", ScriptedProbeOutcome::Outage503, 150)], &["hf/ok", "hf/outage"]).await;
+    }
+
+    #[tokio::test]
+    async fn an_all_failure_short_page_keeps_a_transient_failure_before_a_permanent_one() {
+        short_page_case(&[("hf/outage", ScriptedProbeOutcome::Outage503, 0), ("hf/bad", ScriptedProbeOutcome::NoGguf, 150)], &["hf/outage"]).await;
+    }
+
+    #[tokio::test]
+    async fn an_all_failure_short_page_keeps_a_transient_failure_after_a_permanent_one() {
+        short_page_case(&[("hf/bad", ScriptedProbeOutcome::NoGguf, 0), ("hf/outage", ScriptedProbeOutcome::Outage503, 150)], &["hf/outage"]).await;
+    }
+
+    #[tokio::test]
+    async fn a_pure_permanent_short_page_still_ends_without_a_retry() {
+        let (url, _) = scripted_probe_server(scripted_test_gguf(), &[("hf/ok", ScriptedProbeOutcome::Ok, 0), ("hf/bad1", ScriptedProbeOutcome::NoGguf, 0), ("hf/bad2", ScriptedProbeOutcome::NoGguf, 0)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = search_fixture_app(dir.path(), &url);
+        let mixed = "search-permanent-mixed";
+        seed_search_session(&app, mixed, &["hf/ok", "hf/bad1", "hf/bad2"]);
+        let page = search_page(&app, "scripted", "trending", Some(mixed)).await.unwrap();
+        assert_eq!(page_repos(&page), vec!["hf/ok"]);
+        assert_eq!(page["has_more"], json!(false));
+        assert_eq!(page["next"], Value::Null);
+        let all_bad = "search-permanent-all-bad";
+        seed_search_session(&app, all_bad, &["hf/bad1", "hf/bad2"]);
+        let page = search_page(&app, "scripted", "trending", Some(all_bad)).await.unwrap();
+        assert!(page_repos(&page).is_empty());
+        assert_eq!(page["has_more"], json!(false));
+        assert_eq!(page["next"], Value::Null);
     }
 
 }
