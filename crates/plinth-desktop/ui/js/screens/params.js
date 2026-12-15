@@ -32,6 +32,14 @@ const T = {
 const nativeStrata = () => T.engine === 'strata' && /\.strata$/i.test(T.file || '');
 const tuningSupport = () => TUNING_OF[!nativeStrata() || T.engine !== 'strata' ? T.engine : 'strata_native'] || {};
 
+// The saved launch file and the engine chosen for this exact model row can disagree (the selection moved on while the
+// file stayed). The page asks which one the person wants instead of silently drawing the old engine's parameters.
+let engineConflict = null;
+// The selection identity this page last loaded from S.current (currentId's exact-row rule), so a changed selection reloads once.
+let loadedSelection = '';
+// Values deliberately not copied into a new engine's draft after the person chose to switch; shown, never dropped silently.
+let engineSwitchNote = null;
+
 const NUM_DEFAULTS = { ctx: null, ngl: 99, cpu_moe: false, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', mmap_experts: '', vision_gpu: '', vision_max_tokens: '', projector_on_cpu: '', drafting: '', devices: '', alias: '', embedding: false, yarn: '', extra_args: [] };
 
 // Which engines the catalog was made for, when the endpoint is not there (a management API of another build): the
@@ -56,7 +64,7 @@ const deviceMode = (v) => (Array.isArray(v) ? 'chosen' : v === 'cpu' ? 'cpu' : '
 
 // The preset is a launch choice of its own (it is in the file), so a page is unsaved when either the preset or a value
 // changed: comparing only `T.vals` left a new preset with no Save to press (it was never written).
-const snapshot = () => JSON.stringify([T.preset, T.vals]);
+const snapshot = () => JSON.stringify([T.engine, T.preset, T.vals]);
 // A number being typed is a draft (js/numinput.js), and an uncommitted draft is an unsaved change too.
 const dirty = () => snapshot() !== T.saved || hasDraft(el());
 /** The model a draft belongs to: a draft of one model is never committed into another's file. */
@@ -104,6 +112,15 @@ function rowFor(id) {
     for (const f of l.files || []) if (f.id === id) return { repo: l.repo, revision: l.revision, entry: f, lib: l };
   }
   return null;
+}
+
+/** The engine the app's selection names for this exact library row (the page's own currentId rule), or ''. Another
+ *  row of the same repository never supplies this page's engine; a missing or identityless selection leaves the
+ *  file/row to decide. */
+function selectedEngineFor(id) {
+  const cur = S.current;
+  if (!cur?.engine || !id) return '';
+  return currentId() === id ? cur.engine : '';
 }
 
 /** The library id of the model the app is looking at, for the `#/prepare/config` entry (no id in the address). Only a
@@ -326,6 +343,61 @@ function tuningOf(v) {
   return tu;
 }
 
+/** Whether the catalog (or the fallback adapter table) says this tuning field belongs to the engine being configured. */
+function engineSupportsTuning(field) {
+  const spec = specOf(`tuning.${field}`);
+  if (spec) return !!spec.supported;
+  return !!tuningSupport()[field];
+}
+
+function engineFieldLabel(field) {
+  const spec = specOf(`tuning.${field}`);
+  if (spec?.label) return t(spec.label);
+  const ui = UI_KEY[`tuning.${field}`] || field;
+  const key = `params.field.${ui}`;
+  const label = t(key);
+  return label === key ? field : label;
+}
+
+/** Build the new-engine draft from the old file without inheriting its structured 'auto' or raw extra args. Values
+ *  valid for the new engine (context, preset, numeric/shared tuning, cards) are kept; values that do not belong to it are
+ *  listed in engineSwitchNote instead of disappearing silently. Nothing is written to disk here. */
+function buildSwitchDraft(oldFile, oldEngine, newEngine) {
+  T.engine = newEngine;
+  T.vals = fromFile(oldFile);
+  T.preset = oldFile?.preset || 'balanced';
+  T.vals.alias = oldFile?.alias || '';
+  T.vals.embedding = !!oldFile?.embedding;
+  if (!T.keep.tuning) T.keep.tuning = {};
+  const dropped = [];
+  const oldArgs = [...(oldFile?.extra_args || [])];
+  if (oldArgs.length) {
+    dropped.push(t('params.engine_dropped_extra', { args: formatExtraArgs(oldArgs) }));
+    T.vals.extra_args = [];
+  }
+  const sawAuto = String(T.vals.conversation_cache_mib ?? '').trim().toLowerCase() === 'auto'
+    || String(T.keep.tuning?.conversation_cache_mib ?? '').trim().toLowerCase() === 'auto';
+  for (const [field, val] of Object.entries({ ...(T.keep.tuning || {}) })) {
+    if (field === 'conversation_cache_mib' && String(val ?? '').trim().toLowerCase() === 'auto') {
+      delete T.keep.tuning[field];
+      T.vals.conversation_cache_mib = '';
+      continue;
+    }
+    if (!engineSupportsTuning(field)) {
+      dropped.push(`${engineFieldLabel(field)} = ${typeof val === 'string' ? val : JSON.stringify(val)}`);
+      delete T.keep.tuning[field];
+      const ui = UI_KEY[`tuning.${field}`];
+      if (ui && ui in T.vals) T.vals[ui] = Array.isArray(NUM_DEFAULTS[ui]) ? [] : NUM_DEFAULTS[ui];
+    }
+  }
+  if (sawAuto) {
+    dropped.push(t('params.engine_dropped_auto'));
+    T.vals.conversation_cache_mib = '';
+    if (T.keep.tuning) delete T.keep.tuning.conversation_cache_mib;
+  }
+  engineSwitchNote = { from: oldEngine, to: newEngine, dropped };
+}
+
 /* ---------- reading and writing the file ---------- */
 
 async function load() {
@@ -373,6 +445,18 @@ async function load() {
   T.vals.embedding = !!T.file_?.embedding;
   T.saved = snapshot();
   await loadCatalog();
+  const savedEngine = T.file_?.engine || '';
+  const selectedEngine = selectedEngineFor(T.id);
+  loadedSelection = selectedEngine;
+  engineSwitchNote = null;
+  engineConflict = savedEngine && selectedEngine && savedEngine !== selectedEngine ? { saved: savedEngine, selected: selectedEngine } : null;
+  if (engineConflict) {
+    T.engine = savedEngine;
+  } else {
+    const chosen = savedEngine || selectedEngine;
+    if (chosen && chosen !== T.engine) { T.engine = chosen; await loadCatalog(); }
+  }
+  T.saved = snapshot();
   if (request === T.reading) T.reading = null;
 }
 
@@ -393,6 +477,9 @@ function applyLoaded(r) {
   T.fingerprint = r?.fingerprint || null;
   T.path = r?.path || T.path;
   T.conflict = null;
+  engineConflict = null;
+  engineSwitchNote = null;
+  loadedSelection = selectedEngineFor(T.id);
   if (r?.file) {
     T.preset = r.file.preset || T.preset;
     T.vals = fromFile(r.file);
@@ -446,7 +533,7 @@ async function recover(replace, button) {
 }
 
 async function save(expected = T.fingerprint) {
-  if (T.busy || T.reading || T.problem) return false;
+  if (T.busy || T.reading || T.problem || engineConflict) return false;
   const model = T.id;
   T.busy = true;
   T.err = '';
@@ -876,6 +963,36 @@ function rawPrecedenceHtml() {
   </div></div>`;
 }
 
+function engineConflictHtml() {
+  const k = engineConflict;
+  if (!k) return '';
+  const original = ENGINE_NAME[k.saved] || k.saved;
+  const selected = ENGINE_NAME[k.selected] || k.selected;
+  return `<div class="notice caution" id="params-engine-conflict" role="alert" tabindex="-1">${ico('warning')}<div class="grow">
+    <p class="t-item">${th('params.engine_conflict_title', { original, selected })}</p>
+    <p class="t-meta">${th('params.engine_conflict_body', { original, selected })}</p>
+    ${T.path ? `<p class="t-meta mono">${esc(T.path)}</p>` : ''}
+    <div class="chips">
+      <button class="btn btn-outline sm" data-action="params-engine-keep">${th('params.engine_conflict_keep', { original })}</button>
+      <button class="btn btn-primary sm" data-action="params-engine-switch">${th('params.engine_conflict_switch', { selected })}</button>
+    </div>
+  </div></div>`;
+}
+
+function engineSwitchHtml() {
+  const n = engineSwitchNote;
+  if (!n || !T.file_) return '';
+  const original = ENGINE_NAME[n.from] || n.from;
+  const selected = ENGINE_NAME[n.to] || n.to;
+  const dropped = n.dropped.join('; ');
+  return `<div class="notice" id="params-engine-switch-note" role="status" tabindex="-1">${ico('info')}<div class="grow">
+    <p class="t-item">${th('params.engine_switch_title', { selected })}</p>
+    <p class="t-meta">${th('params.engine_switch_body', { original, selected })}</p>
+    ${dropped ? `<p class="t-meta" id="params-engine-dropped">${th('params.engine_switch_dropped', { original, dropped })}</p>` : ''}
+    <div class="chips"><button class="btn btn-ghost sm" data-action="params-engine-back">${th('params.engine_switch_back', { original })}</button></div>
+  </div></div>`;
+}
+
 function controlsHtml() {
   const c = cardOf(T.repo), d = T.busy ? 'disabled' : '';
   const specs = T.catalog.filter((p) => UI_KEY[p.key]);
@@ -912,16 +1029,24 @@ export async function render() {
     el().innerHTML = `<div class="page-head"><div><p class="t-eyebrow">${t('params.eyebrow')}</p><h1 class="t-display" id="h-params" tabindex="-1">${t('params.title')}</h1></div><div class="chips">${link ? '' : `<button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button>`}</div></div><section class="card">${indexing ? `<div class="loading-row" role="status">${ico('loader').replace('class="icon', 'class="icon spin')}<span class="t-item">${t('assets.indexing_the_library')}</span></div>` : `<p class="t-item">${t('tuning.parameters_follow_the_model_pick')}</p>`}<div class="chips"><button class="btn btn-primary" data-action="goto" data-to="models/downloaded">${ico('discover', true)}${t('common.choose_a_model')}</button>${link ? `<button class="btn btn-ghost" data-action="goto" data-to="models/downloaded">${t('params.back_models')}</button>` : ''}</div></section>`;
     return;
   }
-  if (T.id !== id || T.loadedFor !== id) { T.id = id; await load(); }
-  // The page follows the engine picked on Prepare while this model has no launch file of its own. A launch file's
-  // engine is the file's (a start refuses a mismatch with its own sentence), but with no file the selection's engine
-  // is what a start uses; without this the page kept the engine it first loaded with and saved that engine's options
-  // and cache word under the new choice without saying so.
-  if (!T.file_ && S.current?.repo === T.repo && S.current?.engine && S.current.engine !== T.engine) {
-    T.id = id;
-    await load();
-  }
+  const selectedNow = selectedEngineFor(id);
+  if (T.id !== id || T.loadedFor !== id || loadedSelection !== selectedNow) { T.id = id; await load(); }
   if (T.reading || T.id !== id) return;
+  if (engineConflict) {
+    const k = engineConflict;
+    const original = ENGINE_NAME[k.saved] || k.saved;
+    const selected = ENGINE_NAME[k.selected] || k.selected;
+    el().innerHTML = `
+  <div class="page-head">
+    <div><p class="t-eyebrow">${esc(elName())} · ${esc(T.entry?.quant || '')} · ${esc(original)} → ${esc(selected)}</p>
+      <h1 class="t-display" id="h-params" tabindex="-1">${t('params.title')}</h1></div>
+    <div class="chips">${link ? `<button class="btn btn-ghost sm" data-action="goto" data-to="models/downloaded">${t('params.back_models')}</button>` : `<button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button>`}<span class="badge sand" id="params-dirty">${t('params.badge_conflict')}</span></div>
+  </div>
+  <p class="t-meta">${t('params.intro')}</p>
+  ${engineConflictHtml()}`;
+    applyVars(el());
+    return;
+  }
   const c = cardOf(T.repo), v = T.vals;
   // The context the file stated is drawn as it is: the slider cannot show a length that is not one of its steps, and
   // snapping it here would rewrite a number nobody touched on the next save (issue #279 review).
@@ -985,6 +1110,7 @@ export async function render() {
   ${running ? `<div class="notice" id="params-running">${ico('refresh')}<span class="grow">${port ? t('params.running_note_port', { port }) : t('params.running_note')}</span></div>` : ''}
   ${busy ? `<div class="notice" id="params-other-running">${ico('info')}<span class="grow">${t('params.other_running_note', { model: otherName(busy), port: busyPort })}</span></div>` : ''}
   ${recoveryHtml()}
+  ${engineSwitchHtml()}
   ${conflictHtml()}
   ${rawConflictHtml()}
   ${rawPrecedenceHtml()}
@@ -1161,7 +1287,7 @@ async function refuse(b) {
   await render();
   const box = el()?.querySelector('#p-extra_args');
   if (box && typed != null && !parseExtraArgs(typed).error) box.value = typed;
-  const n = el()?.querySelector('#params-raw-conflict') || el()?.querySelector('#params-problem') || el()?.querySelector('#params-conflict');
+  const n = el()?.querySelector('#params-engine-conflict') || el()?.querySelector('#params-raw-conflict') || el()?.querySelector('#params-problem') || el()?.querySelector('#params-conflict');
   if (n) { n.scrollIntoView?.({ block: 'center' }); n.focus?.(); }
   if (b) bad(b);
 }
@@ -1180,10 +1306,52 @@ function extraOk(btn) {
 
 /* ---------- actions ---------- */
 export const actions = {
+  async 'params-engine-keep'() {
+    const c = engineConflict;
+    if (!c) return;
+    commitNumbers(); stopRefresh();
+    T.engine = c.saved;
+    engineConflict = null;
+    engineSwitchNote = null;
+    T.vals = fromFile(T.file_);
+    T.preset = T.file_?.preset || 'balanced';
+    T.vals.alias = T.file_?.alias || '';
+    T.vals.embedding = !!T.file_?.embedding;
+    T.saved = snapshot();
+    await loadCatalog();
+    await render();
+  },
+  async 'params-engine-switch'() {
+    const c = engineConflict;
+    if (!c || T.reading) return;
+    commitNumbers(); stopRefresh();
+    const oldFile = T.file_;
+    T.engine = c.selected;
+    engineConflict = null;
+    await loadCatalog();
+    buildSwitchDraft(oldFile, c.saved, c.selected);
+    await render();
+  },
+  async 'params-engine-back'() {
+    const n = engineSwitchNote;
+    if (!n) return;
+    commitNumbers(); stopRefresh();
+    engineSwitchNote = null;
+    T.engine = n.from;
+    T.vals = fromFile(T.file_);
+    T.preset = T.file_?.preset || 'balanced';
+    T.vals.alias = T.file_?.alias || '';
+    T.vals.embedding = !!T.file_?.embedding;
+    T.saved = snapshot();
+    await loadCatalog();
+    const selected = loadedSelection;
+    engineConflict = selected && selected !== n.from ? { saved: n.from, selected } : null;
+    await render();
+  },
   async 'params-save'(b) {
     commitNumbers(); stopRefresh();
     if (!extraOk(b)) return;
-    if (rawBlocking().length || T.conflict || T.problem) return refuse(b);
+    if (engineConflict || rawBlocking().length || T.conflict || T.problem) return refuse(b);
     const ok = await save();
     if (ok) { T.err = ''; render(); } else if (T.conflict) render(); else { bad(b); render(); }
   },
@@ -1191,7 +1359,7 @@ export const actions = {
     commitNumbers(); stopRefresh();
     if (!extraOk(b)) return;
     // an open conflict is never a silent stop: the page shows its own controls and nothing is started
-    if (rawBlocking().length || T.conflict || T.problem) return refuse(b);
+    if (engineConflict || rawBlocking().length || T.conflict || T.problem) return refuse(b);
     // Never a start while the engine holds a model: this one's own would be a second start, another model's would stop
     // it first (there is no silent switch from a parameter page).
     if (liveState()) { const i = instOf(); T.err = t('params.start_over_running', { port: Number(i?.port) || 0 }); bad(b); return render(); }
@@ -1202,7 +1370,7 @@ export const actions = {
   },
   async 'params-save-profile'(b) {
     commitNumbers(); stopRefresh();
-    if (rawBlocking().length || T.conflict || T.problem) return refuse(b);
+    if (engineConflict || rawBlocking().length || T.conflict || T.problem) return refuse(b);
     const name = ($('#params-prof-name')?.value || '').trim();
     // The name is checked against the profiles the model has *on disk*, read fresh: a cached (or never read) list let a
     // new profile take an existing one's name and overwrite it. A list that cannot be read is not an empty list — then
@@ -1230,11 +1398,20 @@ export const actions = {
     const ok = await confirmDialog({ title: t('params.revert_title'), body: `<p>${t('params.revert_body')}</p>`, ok: t('params.revert') });
     if (!ok) return;
     for (const box of el()?.querySelectorAll('input[data-draft]') || []) clearDraft(box);
+    const oldEngine = T.engine;
+    const fileEngine = T.file_?.engine || T.engine;
+    T.engine = fileEngine;
+    engineSwitchNote = null;
     T.vals = fromFile(T.file_);
     T.preset = T.file_?.preset || 'balanced';
     T.vals.alias = T.file_?.alias || '';
     T.vals.embedding = !!T.file_?.embedding;
     T.err = ''; T.conflict = null; T.extraErr = '';
+    T.saved = snapshot();
+    if (oldEngine !== T.engine) await loadCatalog();
+    const selected = selectedEngineFor(T.id);
+    loadedSelection = selected;
+    engineConflict = T.file_?.engine && selected && T.file_.engine !== selected ? { saved: T.file_.engine, selected } : null;
     render();
   },
   async 'params-reload'() {
@@ -1297,7 +1474,7 @@ export const actions = {
   },
   // The way back to a blocked save, from wherever the page was left: the notice is focused as well as scrolled to.
   'params-jump-conflict'() {
-    const n = $('#params-problem') || $('#params-conflict') || $('#params-raw-conflict');
+    const n = $('#params-engine-conflict') || $('#params-problem') || $('#params-conflict') || $('#params-raw-conflict');
     if (!n) return;
     n.scrollIntoView({ block: 'center' });
     if (typeof n.focus === 'function') n.focus();
