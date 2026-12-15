@@ -345,6 +345,29 @@ async fn an_engine_that_decides_at_launch_gets_no_field_it_does_not_know() {
 }
 
 #[tokio::test]
+async fn an_attached_basalt_on_an_unknown_port_keeps_the_clients_off_switch() {
+    // `--backend-port` attaches with engine=None: the gateway does not know the server is Basalt, but it must not
+    // assume llama.cpp precedence and remove the client's own off field. Basalt's own frontend lets the off field win.
+    let request = chat_body(
+        user(),
+        json!({"chat_template_kwargs": {"enable_thinking": true}, "reasoning_effort": "none"}),
+    );
+    let (base, seen, _gw) = setup(None, true, false).await;
+    let sent = post_chat(&base, &seen, &request).await;
+    assert_eq!(sent["chat_template_kwargs"], json!({"enable_thinking": true}), "{sent}");
+    assert_eq!(sent["reasoning_effort"], json!("none"), "the client's off switch stays on an unknown attached backend: {sent}");
+    let final_kwargs = basalt_v071_final_thinking_kwargs(&sent, Some("high"));
+    assert_eq!(final_kwargs, json!({"enable_thinking": false}), "Basalt's own precedence turns thinking off: {final_kwargs}");
+
+    // Known Basalt attached with its engine id keeps the same request byte for byte (LaunchOnly).
+    let (base, seen, _gw) = setup(Some(EngineId::Basalt), true, false).await;
+    let sent = post_chat(&base, &seen, &request).await;
+    assert_eq!(sent, request, "known Basalt leaves the conflict to the engine: {sent}");
+    let final_kwargs = basalt_v071_final_thinking_kwargs(&sent, Some("high"));
+    assert_eq!(final_kwargs, json!({"enable_thinking": false}), "Basalt's own precedence turns thinking off: {final_kwargs}");
+}
+
+#[tokio::test]
 async fn the_strata_family_is_told_per_request_and_health_says_so() {
     // PolyStrata's and Strata's control servers read both fields per request (terminal/serve/frontend.py), so the
     // gateway writes them and /health reports a per-request switch, exactly as for llama.cpp.
@@ -594,7 +617,8 @@ async fn anthropic_translation_to_basalt_v071_only_carries_off_without_inventing
 
 #[tokio::test]
 async fn an_unknown_openai_compatible_backend_uses_the_template_switch() {
-    // No EngineId (`plinth gateway --backend-port`): the typed field is the common denominator, like llama.cpp.
+    // No EngineId (`plinth gateway --backend-port`): the typed field is the common denominator. The server may be
+    // Basalt, so the client's own reasoning_effort is kept rather than rewritten with llama.cpp's precedence.
     let (base, seen, _gw) = setup(None, true, true).await;
     let sent = post_chat(&base, &seen, &chat_body(user(), json!({}))).await;
     assert_eq!(sent["chat_template_kwargs"], json!({"enable_thinking": false}), "{sent}");
@@ -603,7 +627,7 @@ async fn an_unknown_openai_compatible_backend_uses_the_template_switch() {
     assert_eq!(sent["reasoning_effort"], json!("high"), "{sent}");
     let sent = post_chat(&base, &seen, &chat_body(user(), json!({"thinking": {"type": "enabled"}, "reasoning_effort": "none"}))).await;
     assert_eq!(sent["chat_template_kwargs"], json!({"enable_thinking": true}), "{sent}");
-    assert!(sent.get("reasoning_effort").is_none(), "the loose disabling word is removed as for llama.cpp: {sent}");
+    assert_eq!(sent["reasoning_effort"], json!("none"), "the client's own off word is kept for a server that may give it precedence: {sent}");
     // with the default off an unasked body stays the client's own
     let (base, seen, _gw) = setup(None, true, false).await;
     let original = chat_body(user(), json!({"temperature": 0.4}));

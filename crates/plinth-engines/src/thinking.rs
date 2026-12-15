@@ -131,7 +131,8 @@ pub fn route_of(engine: Option<EngineId>) -> ThinkingRoute {
     match engine {
         // A gateway attached to a port whose engine it does not know (`plinth gateway --backend-port`) is talking to an
         // OpenAI-compatible server: the template field is the common denominator, and a template that does not read it
-        // ignores it.
+        // ignores it. Its own precedence is unknown (it may be Basalt), so this path writes only that switch and never
+        // removes a client-written `reasoning_effort`: an off word there would be the client's off switch on Basalt.
         None | Some(EngineId::LlamaCpp) => ThinkingRoute::ChatTemplate,
         // The Strata family's control server reads `chat_template_kwargs`/`reasoning_effort` per request, and applies
         // its run config's level only when the request names neither (serve/server.py: `with_shared`).
@@ -188,13 +189,15 @@ fn disables_reasoning(word: &str) -> bool {
 }
 
 /// Writes the ask into `chat_template_kwargs.enable_thinking`, merging with other template kwargs the client wrote.
-/// For the Strata family the two fields it reads are kept in agreement; for llama.cpp (and an unknown OpenAI-compatible
-/// server) only a disabling `reasoning_effort` word beside an explicit ask for thinking is removed — the server applies
-/// it after the template switch and `none`/`off` disables thinking outright. Every other `reasoning_effort` value is
-/// left exactly as the client wrote it: a level, a conflicting off field beside a client's own template switch, or a
-/// word the gateway does not know (`"auto"`), so a default the gateway applies never rewrites a person's explicit
-/// value. Basalt reads the request fields itself, so nothing here touches its `reasoning_effort` at all; its caller
-/// only writes the template switch for an explicit off ask. Returns `enable_thinking`.
+/// For the Strata family the two fields it reads are kept in agreement; for a known llama.cpp only a disabling
+/// `reasoning_effort` word beside an explicit ask for thinking is removed — the server applies it after the template
+/// switch and `none`/`off` disables thinking outright. Every other `reasoning_effort` value is left exactly as the
+/// client wrote it: a level, a conflicting off field beside a client's own template switch, or a word the gateway does
+/// not know (`"auto"`), so a default the gateway applies never rewrites a person's explicit value. An unknown attached
+/// backend (`None`, `plinth gateway --backend-port`) also keeps its client-written `reasoning_effort`: its precedence
+/// is unknown and it may be Basalt, which lets an off field win over an on field. Basalt reads the request fields
+/// itself, so nothing here touches its `reasoning_effort` at all; its caller only writes the template switch for an
+/// explicit off ask. Returns `enable_thinking`.
 fn write_ask(obj: &mut Map<String, Value>, ask: ThinkingAsk, engine: Option<EngineId>) -> bool {
     let enable_thinking = ask == ThinkingAsk::On;
     {
@@ -207,6 +210,8 @@ fn write_ask(obj: &mut Map<String, Value>, ask: ThinkingAsk, engine: Option<Engi
         }
     }
     match engine {
+        // An unknown attached backend only gets the template switch above; never rewrite its client's fields.
+        None => {}
         // Basalt's serve reads chat_template_kwargs.enable_thinking only as an off switch (v0.7.1
         // serve/frontend.py::openai_to_messages); `apply` reaches this arm for an explicit off ask only.
         Some(EngineId::Basalt) => {}
@@ -224,7 +229,7 @@ fn write_ask(obj: &mut Map<String, Value>, ask: ThinkingAsk, engine: Option<Engi
                 }
             }
         }
-        None | Some(EngineId::LlamaCpp) => {
+        Some(EngineId::LlamaCpp) => {
             // llama.cpp's server reads reasoning_effort after chat_template_kwargs, and `none`/`off` there sets
             // thinking off whatever the template switch said. Remove only such a disabling word beside an explicit
             // ask for thinking; another level stays, and an ask for off never rewrites the client's effort word.
@@ -553,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_openai_compatible_backend_uses_the_template_switch_like_llama_cpp() {
+    fn an_unknown_openai_compatible_backend_uses_the_template_switch_and_keeps_client_fields() {
         assert_eq!(route_of(None), ThinkingRoute::ChatTemplate);
         let untouched = chat(json!({}));
         let mut body = untouched.clone();
@@ -562,11 +567,12 @@ mod tests {
         let mut body = chat(json!({}));
         assert_eq!(apply(&mut body, None, true), Some(Applied::ChatTemplate { enable_thinking: false }));
         assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": false}));
-        // an explicit ask for thinking wins over the default, and a disabling effort word beside it is removed as for llama.cpp
+        // an explicit ask for thinking wins over the default; the client's own off word is not removed because the
+        // unknown attached engine may be Basalt, whose off field has precedence over the template switch
         let mut body = chat(json!({"thinking": {"type": "enabled"}, "reasoning_effort": "none", "temperature": 0.3}));
         assert_eq!(apply(&mut body, None, true), Some(Applied::ChatTemplate { enable_thinking: true }));
         assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": true}));
-        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["reasoning_effort"], json!("none"), "the client's off switch stays: {body}");
         assert_eq!(body["temperature"], json!(0.3));
         // an explicit level is kept as written and asks for thinking; an explicit off ask writes only the switch
         let mut body = chat(json!({"reasoning_effort": "high"}));
@@ -575,6 +581,24 @@ mod tests {
         let mut body = chat(json!({"reasoning_effort": "none"}));
         assert_eq!(apply(&mut body, None, true), Some(Applied::ChatTemplate { enable_thinking: false }));
         assert_eq!(body["reasoning_effort"], json!("none"));
+    }
+
+    #[test]
+    fn an_unknown_attached_backend_keeps_the_clients_own_off_switch() {
+        // `plinth gateway --backend-port` attaches with `engine = None`: the server may be Basalt, whose frontend
+        // gives any off field precedence over an on field. Only a known llama.cpp reads reasoning_effort after the
+        // template switch, so an unknown attached backend must keep the client's own off word untouched.
+        for loose in ["none", "off", "disabled", "false"] {
+            let mut body = chat(json!({"thinking": {"type": "enabled"}, "reasoning_effort": loose}));
+            assert_eq!(apply(&mut body, None, true), Some(Applied::ChatTemplate { enable_thinking: true }));
+            assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": true}));
+            assert_eq!(body["reasoning_effort"], json!(loose), "the unknown attached engine keeps the client's off switch: {body}");
+        }
+        // A known Basalt attached with its engine id leaves the client's conflicting fields untouched.
+        let original = chat(json!({"thinking": {"type": "enabled"}, "reasoning_effort": "none"}));
+        let mut body = original.clone();
+        assert_eq!(apply(&mut body, Some(EngineId::Basalt), true), Some(Applied::LaunchOnly));
+        assert_eq!(body, original);
     }
 
     #[test]

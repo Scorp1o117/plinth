@@ -305,6 +305,10 @@ What each engine can honour:
   disabling word (`none`/`off`/`disabled`/`false`) beside an explicit ask for thinking. It never rewrites any other
   `reasoning_effort` value the client gave — a level, a word the gateway does not recognize, or a client's own level
   beside a more specific off field — so an explicit effort is never silently replaced by a default.
+- **An attached backend of unknown engine** (`plinth gateway --backend-port`, `engine = None`) — the gateway writes
+  the template switch above, because it is the common denominator, but it does not remove or rewrite a client's own
+  `reasoning_effort`: that server may be Basalt, whose frontend lets an off field win over an on field, so removing an
+  off word would lose the client's off switch. Conflicts among the client's own fields stay the server's own call.
 - **Strata, PolyStrata** — yes, per request: their control server reads `chat_template_kwargs.enable_thinking` and
   `reasoning_effort` itself, and the gateway writes both, saying the same thing (an engine's own reading of `none` beside the
   template switch); a request that asks for thinking gets `enable_thinking: true`, and a loose `reasoning_effort` the server
