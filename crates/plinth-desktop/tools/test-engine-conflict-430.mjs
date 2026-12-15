@@ -37,7 +37,11 @@ function fakeEl(extra = {}) {
     classList: { add() {}, remove() {}, contains: () => false, toggle() {} },
     style: { setProperty() {} }, dataset: {}, children: [], offsetWidth: 0, open: false,
     append() {}, remove() {}, animate: () => ({ finished: Promise.resolve(), cancel() {} }),
-    addEventListener() {}, setAttribute() {}, getAttribute: () => null, removeAttribute() {},
+    _listeners: {},
+    addEventListener(type, fn) { (node._listeners[type] ||= []).push(fn); },
+    removeEventListener(type, fn) { node._listeners[type] = (node._listeners[type] || []).filter((f) => f !== fn); },
+    dispatchEvent(ev) { for (const fn of [...(node._listeners[ev.type] || [])]) fn(ev); return true; },
+    setAttribute() {}, getAttribute: () => null, removeAttribute() {},
     querySelector: () => null, querySelectorAll: () => [], closest: () => null, contains: () => false,
     focus() {}, select() {}, matches: () => false, showPopover() {}, hidePopover() {},
     showModal() { node.open = true; }, close() { node.open = false; },
@@ -51,11 +55,23 @@ function fakeEl(extra = {}) {
 const viewEl = fakeEl({ id: 'view', innerHTML: '' });
 const toasts = fakeEl({ id: 'toasts' });
 const profName = { value: '' };
+const dlgConfirm = fakeEl({ id: 'dlg-confirm', innerHTML: 'confirm dialog' });
+dlgConfirm.showModal = () => {
+  dlgConfirm.open = true;
+  Promise.resolve().then(() => {
+    dlgConfirm.returnValue = 'ok';
+    dlgConfirm.open = false;
+    dlgConfirm.dispatchEvent({ type: 'close' });
+  });
+};
+const dlgEls = {
+  '#dlg-confirm': dlgConfirm, '#dc-t': fakeEl(), '#dc-body': fakeEl(), '#dc-ok': fakeEl(), '#dc-cancel': fakeEl(),
+};
 globalThis.document = {
   documentElement: { lang: 'en', style: { setProperty() {} } },
   hidden: false, activeElement: null,
   addEventListener() {},
-  querySelector: (s) => (s.startsWith('[data-view=') ? viewEl : s === '#toasts' ? toasts : s === '#params-prof-name' ? profName : null),
+  querySelector: (s) => (s.startsWith('[data-view=') ? viewEl : s === '#toasts' ? toasts : s === '#params-prof-name' ? profName : dlgEls[s] || null),
   querySelectorAll: () => [],
   createElement: () => fakeEl(),
   body: fakeEl(),
@@ -102,6 +118,7 @@ const saveCalls = [];
 const calls = [];
 const hubCalls = [];
 const settingsWrites = [];
+const resetCalls = [];
 let version = 0;
 const fingerprint = () => ({ identity: 'fixture', mtime_ms: 1000 + ++version, size: 100 + version, sha256: `sha-${version}` });
 let settings = { presets: {}, current_model: null };
@@ -144,6 +161,11 @@ globalThis.window.__TAURI__ = {
             writes.push(req.body);
             return { status: 200, body: { model: req.body.model, path: launchPath(req.body.model.split('/').pop(), req.body.model.split('/')[2]), exists: true, file: req.body.file, fingerprint: fingerprint() } };
           }
+          if (p === '/models/params/reset' && method === 'POST') {
+            resetCalls.push(req.body);
+            onDisk.delete(req.body.model);
+            return { status: 200, body: { model: req.body.model, path: launchPath(req.body.model.split('/').pop(), req.body.model.split('/')[2]), exists: false, file: null, fingerprint: null } };
+          }
           return { status: 200, body: {} };
         }
         default: return {};
@@ -184,7 +206,7 @@ async function open({
   const rows = rowsFor([fileName], { two });
   catalogDown = !catalog; catalogGate = null;
   if (gateCatalog) catalogGate = new Promise((resolve) => { catalogGateRelease = resolve; });
-  onDisk.clear(); writes.length = 0; saveCalls.length = 0; calls.length = 0; hubCalls.length = 0; settingsWrites.length = 0;
+  onDisk.clear(); writes.length = 0; saveCalls.length = 0; calls.length = 0; hubCalls.length = 0; settingsWrites.length = 0; resetCalls.length = 0;
   viewEl.innerHTML = '';
   const file = disk ? { ...disk, model: id } : (diskExtra ? launchFile(id, diskExtra) : null);
   if (file) onDisk.set(id, file);
@@ -273,13 +295,13 @@ test('configure for Strata creates a draft without auto/raw args, keeps numeric 
   assert.match(html(), /id="p-vram_reserve_mib"[^>]*value="1024"/, 'numeric shared tuning is kept');
   assert.match(html(), /id="p-conversation_cache_mib"[^>]*value=""/, 'structured auto is cleared');
   assert.match(html(), /id="p-threads"[^>]*value=""/, 'old engine-only threads are cleared');
-  assert.match(html(), /id="p-drafting"[\s\S]{0,120}?value="" selected/, 'old engine-only drafting is cleared');
+  assert.match(html(), /id="p-drafting"[\s\S]{0,400}?value="off" selected/, 'Strata GGUF keeps the drafting opt-out');
   has('id="params-engine-switch-note"', 'switch note');
   has('id="params-engine-dropped"', 'the values not copied are listed');
   has('--temp 0.7', 'the explicit raw arguments are named, not silently deleted');
   has('auto', 'the structured auto is named');
   has('CPU threads = 8', 'the old engine-only threads are named');
-  has('Speculative decoding = off', 'the old engine-only drafting is named');
+  lacks('Speculative decoding = off', 'the honored drafting opt-out is not reported as dropped');
   assert.equal(diskJson(onDisk.get(id)), before, 'file byte-for-byte unchanged before saving');
   assert.equal(writes.length, 0, 'switching itself does not save');
   assert.equal(settingsWrites.length, 0, 'switching itself does not rewrite selection');
@@ -335,7 +357,7 @@ test('explicit Save after switching writes only on Save: Strata, numeric values 
   assert.equal(saved.tuning?.vram_reserve_mib, 1024, 'numeric shared tuning preserved');
   assert.ok(!('conversation_cache_mib' in (saved.tuning || {})), 'structured auto not inherited');
   assert.ok(!('threads' in (saved.tuning || {})), 'old engine-only threads not inherited');
-  assert.ok(!('drafting' in (saved.tuning || {})), 'old engine-only drafting not inherited');
+  assert.equal(saved.tuning?.drafting, 'off', 'Strata GGUF keeps the drafting opt-out');
   assert.deepEqual(saved.extra_args || [], [], 'old raw args not inherited');
   assert.equal(calls.filter(([c]) => c === 'instance_start').length, 0, 'save does not start');
 });
@@ -449,7 +471,7 @@ test('a deferred same-row switch stays non-writable until the draft is built, th
   assert.equal(saved.context, 8192);
   assert.equal(saved.tuning?.vram_reserve_mib, 1024);
   assert.ok(!('threads' in (saved.tuning || {})), 'old threads are not written');
-  assert.ok(!('drafting' in (saved.tuning || {})), 'old drafting is not written');
+  assert.equal(saved.tuning?.drafting, 'off', 'Strata GGUF keeps the drafting opt-out after deferred switch');
   assert.ok(!('conversation_cache_mib' in (saved.tuning || {})), 'old auto is not written');
   assert.deepEqual(saved.extra_args || [], [], 'old raw arguments are not written');
   assert.equal(calls.filter(([c]) => ['instance_start', 'instance_switch', 'instance_stop', 'prepare_run'].includes(c)).length, 0, 'save did not start/convert');
@@ -711,4 +733,53 @@ test('a stale Back continuation after another model opens writes and changes not
   assert.equal(saveCalls[0].file.engine, 'llama_cpp');
   assert.equal(saveCalls[0].file.context, 2048);
   assert.equal(saveCalls[0].file.alias, 'third-model');
+});
+
+test('switching from PolyStrata with nvfp4 drops the cache precision Strata rejects', async () => {
+  const { id, before } = await open({ diskExtra: {
+    engine: 'polystrata', context: 8192, tuning: { cache_type: 'nvfp4', vram_reserve_mib: 1024 },
+  }, engine: 'strata' });
+  await params.actions['params-engine-switch']();
+  has('Conversation cache precision = nvfp4', 'the incompatible precision is listed as dropped');
+  assert.equal(diskJson(onDisk.get(id)), before, 'switching writes nothing');
+  await params.actions['params-save'](btn());
+  assert.equal(saveCalls.length, 1, 'one explicit Save');
+  const saved = saveCalls[0].file;
+  assert.equal(saved.engine, 'strata');
+  assert.ok(!('cache_type' in (saved.tuning || {})), 'nvfp4 is not saved for Strata');
+  assert.equal(saved.tuning?.vram_reserve_mib, 1024, 'compatible numeric tuning survives');
+});
+
+test('reset after keeping the original engine reloads the selected engine for save and start', async () => {
+  const { id } = await open({ diskExtra: {
+    engine: 'polystrata', context: 8192, tuning: { cache_type: 'nvfp4', drafting: 'off' },
+  }, engine: 'strata' });
+  await params.actions['params-engine-keep']();
+  assert.match(command(), /^polystrata\.exe /, 'keep shows the original engine');
+  await params.actions['params-reset']();
+  assert.equal(resetCalls.length, 1, 'reset POST sent');
+  assert.equal(onDisk.has(id), false, 'launch file reset');
+  assert.equal(conflict(), false, 'no conflict after reset');
+  assert.match(command(), /^strata\.exe /, 'reset reloads the selected Strata engine');
+  await params.actions['params-save-start'](btn());
+  assert.equal(saveCalls.length, 1, 'save and start saves once');
+  assert.equal(saveCalls[0].file.engine, 'strata', 'recreated file uses the selected engine');
+  const starts = calls.filter(([c]) => c === 'instance_start');
+  assert.equal(starts.length, 1, 'one start request');
+  assert.equal(starts[0][1]?.engine, 'strata', 'start uses the selected engine');
+});
+
+test('Strata GGUF switch keeps drafting off and still drops values Strata does not honor', async () => {
+  await open({ diskExtra: {
+    engine: 'polystrata', tuning: { drafting: 'off', threads: 8, cache_type: 'nvfp4' },
+  }, engine: 'strata' });
+  await params.actions['params-engine-switch']();
+  lacks('Speculative decoding = off', 'honored drafting opt-out is not listed as dropped');
+  has('Conversation cache precision = nvfp4', 'rejected cache precision is listed as dropped');
+  has('CPU threads = 8', 'unsupported threads are listed as dropped');
+  await params.actions['params-save'](btn());
+  assert.equal(saveCalls.length, 1);
+  assert.equal(saveCalls[0].file.tuning?.drafting, 'off', 'drafting off survives the switch');
+  assert.ok(!('cache_type' in (saveCalls[0].file.tuning || {})));
+  assert.ok(!('threads' in (saveCalls[0].file.tuning || {})));
 });

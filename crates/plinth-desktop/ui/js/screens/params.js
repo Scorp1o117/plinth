@@ -388,7 +388,9 @@ function buildSwitchDraft(oldFile, oldEngine, newEngine) {
       T.vals.conversation_cache_mib = '';
       continue;
     }
-    if (!engineSupportsTuning(field)) {
+    const keepDraftingOff = field === 'drafting' && val === 'off' && newEngine === 'strata' && !nativeStrata();
+    const cacheAccepted = field !== 'cache_type' || kvAccepted(newEngine, String(val ?? ''));
+    if (!keepDraftingOff && (!engineSupportsTuning(field) || !cacheAccepted)) {
       dropped.push(`${engineFieldLabel(field)} = ${typeof val === 'string' ? val : JSON.stringify(val)}`);
       delete T.keep.tuning[field];
       const ui = UI_KEY[`tuning.${field}`];
@@ -1465,9 +1467,9 @@ export const actions = {
     try {
       await ask('POST', '/models/params/reset', { model, expected });
       if (model !== T.id) return;
-      T.file_ = null; T.fingerprint = null; T.conflict = null; T.extraErr = '';
-      T.vals = fromFile(null); T.saved = snapshot();
       toast(t('params.reset_done'), 'reset');
+      await load();
+      if (model !== T.id) return;
     } catch (e) {
       if (model !== T.id) return;
       if (e.params?.fingerprint) fileProblem(e);
