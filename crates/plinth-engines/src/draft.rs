@@ -45,9 +45,11 @@ pub fn sibling(model_first: &Path) -> Option<PathBuf> {
     let dir = model_first.parent()?;
     let file_name = model_first.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     // a split model names its first part `...-00001-of-00002`: the family's name is the base
-    let model = plinth_core::shard::parse_shard_name(file_name)
-        .map(|s| s.base)
-        .unwrap_or_else(|| stem(file_name).to_string())
+    let parsed_model = plinth_core::shard::parse_shard_name(file_name);
+    let model = parsed_model
+        .as_ref()
+        .map(|s| s.base.as_str())
+        .unwrap_or_else(|| stem(file_name))
         .to_ascii_lowercase();
     // The model's own parts are never its draft (issue #163/#170): resolve the set exactly as the model loader does,
     // so a later shard with only nextn tensors and no model-wide layer counts is ruled out before candidates rank.
@@ -58,7 +60,9 @@ pub fn sibling(model_first: &Path) -> Option<PathBuf> {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())) {
             let name = e.file_name().to_string_lossy().into_owned();
-            if own.contains(&e.path()) || !is_draft_file_path(&e.path()) {
+            // Every candidate directory (`MTP/` and `mtp/` included) is filtered: a separate copy of an own shard in a
+            // draft subfolder has a different path and identity, but the parsed split family still says it is ours.
+            if own.contains(&e.path()) || same_split_family(&name, parsed_model.as_ref()) || !is_draft_file_path(&e.path()) {
                 continue;
             }
             let draft_stem = stem(&name.to_ascii_lowercase()).to_ascii_lowercase();
@@ -143,6 +147,13 @@ fn split_family_names(model_first: &Path) -> Vec<PathBuf> {
         }
     }
     paths
+}
+
+/// Whether a candidate file name parses as another part (or a renamed copy of a part) of the model's own split family.
+fn same_split_family(name: &str, model: Option<&plinth_core::shard::ShardName>) -> bool {
+    let Some(model) = model else { return false };
+    let Some(part) = plinth_core::shard::parse_shard_name(name) else { return false };
+    part.total == model.total && same_split_base(&part.base, &model.base)
 }
 
 fn same_split_base(a: &str, b: &str) -> bool {
@@ -346,6 +357,54 @@ mod tests {
         let draft = d.path().join(format!("{base}-draft.gguf"));
         std::fs::write(&draft, structured_gguf("qwen4exp-mtp", Some(1), None, None, &["mtp.fc_embedding.weight"])).unwrap();
         assert_eq!(sibling(&first), Some(draft), "a distinct draft companion is still paired");
+    }
+
+    /// A separate physical copy of an own nextn-only shard in `MTP/` or `mtp/` has neither the shard's path nor its
+    /// file identity, but its parsed split family still says it is the model's own part. Every candidate directory the
+    /// ranking reads is filtered before ranking, so the copy is never selected (nor allowed to outrank a real draft).
+    fn same_family_copy_in_draft_subfolder_is_not_a_draft(folder: &str) {
+        let d = tempfile::tempdir().unwrap();
+        let base = "Qwen3.8-27B-MTP-Q8_0";
+        let first = d.path().join(format!("{base}-00001-of-00002.gguf"));
+        let second = d.path().join(format!("{base}-00002-of-00002.gguf"));
+        let second_bytes = structured_gguf("qwen35", None, None, Some((1, 2)), &["blk.64.nextn.eh_proj.weight"]);
+        std::fs::write(
+            &first,
+            structured_gguf("qwen35", Some(65), Some(1), Some((0, 2)), &["token_embd.weight", "blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"]),
+        )
+        .unwrap();
+        std::fs::write(&second, &second_bytes).unwrap();
+        let sub = d.path().join(folder);
+        std::fs::create_dir_all(&sub).unwrap();
+        let copy = sub.join(format!("{base}-00002-of-00002-2.gguf"));
+        std::fs::write(&copy, &second_bytes).unwrap();
+        assert!(is_draft_file_path(&copy), "{folder}: the copy's header looks draft-only");
+        assert_eq!(sibling(&first), None, "{folder}: a same-family copy in a draft subfolder is not an independent draft");
+        assert_eq!(sibling(&second), None, "{folder}: opening by the later shard still excludes the family copy");
+
+        // A missing canonical part is not hidden: the copy stays excluded and the loader still reports the missing shard.
+        std::fs::remove_file(&second).unwrap();
+        assert_eq!(sibling(&first), None, "{folder}: the copy does not replace the missing part as a draft");
+        assert!(matches!(crate::types::ModelFiles::from_gguf(&first), Err(crate::Error::ShardMissing { .. })));
+
+        // A real independent draft beside the model is still paired, although the copy's name sorts before it.
+        let draft = d.path().join(format!("{base}-draft.gguf"));
+        std::fs::write(
+            &draft,
+            structured_gguf("qwen4exp-mtp", Some(1), None, None, &["mtp.fc_embedding.weight", "mtp.layers.0.self_attn.q_proj.weight"]),
+        )
+        .unwrap();
+        assert_eq!(sibling(&first), Some(draft), "{folder}: a distinct draft companion is still paired over the copy");
+    }
+
+    #[test]
+    fn same_family_shard_copies_in_uppercase_mtp_subfolder_are_not_paired_as_drafts() {
+        same_family_copy_in_draft_subfolder_is_not_a_draft(MTP_DIR);
+    }
+
+    #[test]
+    fn same_family_shard_copies_in_lowercase_mtp_subfolder_are_not_paired_as_drafts() {
+        same_family_copy_in_draft_subfolder_is_not_a_draft("mtp");
     }
 
     /// File identity, not only the path spelling, excludes a model shard (for example a second link to it).
