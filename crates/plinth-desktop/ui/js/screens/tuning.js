@@ -502,11 +502,14 @@ export function update(what) {
   // The redraw the draft's own commit asks for brings everything up to date.
   if (hasDraft(el())) return;
   if (what === 'hub') {
-    // do not rebuild the page under a name or a number being typed
+    // do not rebuild the page under a name, a number or the extra arguments being typed
     const a = document.activeElement;
-    if (a && (a.id === 'ctx-num' || /^prof-/.test(a.id)) && el().contains(a)) return;
+    if (a && (a.id === 'ctx-num' || a.id === 'p-extra_args' || /^prof-/.test(a.id)) && el().contains(a)) return;
     render();
-  } else if (what === 'instance' || what === 'current' || what === 'refresh') render();
+  } else if (what === 'instance' || what === 'current' || what === 'refresh') {
+    if (document.activeElement?.id === 'p-extra_args' && el().contains(document.activeElement)) return;
+    render();
+  }
 }
 
 async function save() {
@@ -663,9 +666,11 @@ export function onChange(e) {
 /** Enter commits the box it is in (a browser fires `change` on Enter only inside a form). */
 export function onKey(e) {
   const box = e.target;
-  if (e.key !== 'Enter' || !isTypedNumber(box) || !el().contains(box)) return;
+  if (e.key !== 'Enter' || !el().contains(box)) return;
   // Enter that picks an input method's candidate is not a commit (js/compose.js)
   if (imeKeystroke(e)) return;
+  if (box.id === 'p-extra_args') { onExtra(box, true); return; }
+  if (!isTypedNumber(box)) return;
   if (commitNumbers().changed) refresh();
 }
 
@@ -705,7 +710,11 @@ function onExtra(box, commit = false) {
   }
   showExtraErr('');
   T.vals.extra_args = r.args;
-  if (commit) box.value = box.value.trim() ? box.value : formatExtraArgs(r.args);
+  // Typing keeps the box: a full redraw replaces it, drops the caret/selection and can land inside an input method's
+  // composition. The values and the unsaved marks follow each valid edit; the redraw (preview, estimate, fit) waits
+  // for the box to be left or an explicit action.
+  if (!commit) { syncPending(); return; }
+  box.value = box.value.trim() ? box.value : formatExtraArgs(r.args);
   refresh();
 }
 /** True when the field's text parses; otherwise says why in the field and shakes the button. */

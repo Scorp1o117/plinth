@@ -1054,7 +1054,7 @@ function refresh() {
 /** A redraw that is still waiting has nothing left to do once another one starts. */
 function stopRefresh() { refresh.t?.cancel(); refresh.t = null; }
 
-/** The unsaved-changes badge and the Save button follow a draft, without redrawing the page under the box. */
+/** The unsaved-changes badge and the Save/Revert buttons follow a draft, without redrawing the page under the box. */
 function syncPending() {
   const root = el();
   if (!root || T.problem || T.conflict) return;
@@ -1064,6 +1064,8 @@ function syncPending() {
     badge.textContent = raw ? t('params.badge_raw_conflict') : d ? t('tuning.unsaved_changes') : t('common.saved');
   }
   if (save) { if (!raw && d && !T.busy) save.removeAttribute('aria-disabled'); else save.setAttribute('aria-disabled', 'true'); }
+  const revert = root.querySelector('[data-action="params-revert"]');
+  if (revert) { if (d && !T.busy) revert.removeAttribute('aria-disabled'); else revert.setAttribute('aria-disabled', 'true'); }
 }
 
 /**
@@ -1122,7 +1124,11 @@ function onExtra(box, commit = false) {
   }
   showExtraErr('');
   T.vals.extra_args = r.args;
-  if (commit) box.value = box.value.trim() ? box.value : formatExtraArgs(r.args);
+  // Typing keeps the box: a full redraw replaces it, closes the advanced fold, drops the caret/selection and can
+  // land inside an input method's composition. The values and the unsaved marks follow each valid edit; the redraw
+  // (command preview, fit, conflict notice) waits for the box to be left or an explicit action.
+  if (!commit) { syncPending(); return; }
+  box.value = box.value.trim() ? box.value : formatExtraArgs(r.args);
   refresh();
 }
 /**
@@ -1350,9 +1356,11 @@ export function onChange(e) {
 /** Enter commits the box it is in (a browser fires `change` on Enter only inside a form). */
 export function onKey(e) {
   const box = e.target;
-  if (e.key !== 'Enter' || !isTypedNumber(box) || !el().contains(box)) return;
+  if (e.key !== 'Enter' || !el().contains(box)) return;
   // Enter that picks an input method's candidate is not a commit (js/compose.js)
   if (imeKeystroke(e)) return;
+  if (box.id === 'p-extra_args') { onExtra(box, true); return; }
+  if (!isTypedNumber(box)) return;
   if (commitNumbers().changed) refresh();
 }
 
@@ -1360,6 +1368,7 @@ export function update(what) {
   // A box someone is typing in is never replaced: the draft would be lost, and so would the click under the pointer.
   // The redraw the draft's own commit asks for brings everything up to date.
   if (hasDraft(el())) return;
+  if (document.activeElement?.id === 'p-extra_args' && el().contains(document.activeElement)) return;
   if (what === 'hub') {
     const a = document.activeElement;
     if (a && /^p-|^ctx-num$|^params-/.test(a.id) && el().contains(a)) return;
