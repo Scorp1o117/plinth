@@ -899,6 +899,51 @@ pub fn library_root_add(m: M<'_>, req: LibPathReq) -> Value {
     settings_get(m)
 }
 
+/// Take a known folder out of the demo list (issue #292). The demo backend only edits the list: a folder picked by
+/// mistake goes out of it, and nothing on the disk is created, moved or removed. As in the real backend, the folder in
+/// use is refused with `lib_root_in_use`, so the UI walkthrough can exercise the refusal too.
+#[tauri::command]
+pub fn library_root_forget(m: M<'_>, req: LibPathReq) -> R<Value> {
+    let changed = {
+        let mut g = m.inner.lock().unwrap();
+        forget_mock_root(&mut g.settings, &req.path)?
+    };
+    if changed {
+        m.save_settings();
+    }
+    Ok(settings_get(m))
+}
+
+/// One folder however it is spelled for the demo settings (Windows case, `/` or a trailing separator). Empty names
+/// nothing and matches nothing.
+fn mock_root_key(p: &str) -> String {
+    p.trim().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn same_mock_root(a: &str, b: &str) -> bool {
+    let (a, b) = (mock_root_key(a), mock_root_key(b));
+    !a.is_empty() && a == b
+}
+
+/// Apply "remove from the list" to the demo settings value: refuse the folder in use, drop every spelling of any other
+/// named folder, and report whether the list changed. Nothing on disk is read or written here.
+fn forget_mock_root(settings: &mut Value, path: &str) -> R<bool> {
+    let p = path.trim();
+    if p.is_empty() {
+        return Ok(false);
+    }
+    if same_mock_root(settings["library_root"].as_str().unwrap_or(""), p) {
+        return Err(err(Code::LibRootInUse, &[]));
+    }
+    let mut changed = false;
+    if let Some(roots) = settings["library_roots"].as_array_mut() {
+        let before = roots.len();
+        roots.retain(|v| v.as_str().is_none_or(|r| !same_mock_root(r, p)));
+        changed = roots.len() != before;
+    }
+    Ok(changed)
+}
+
 /// What the demo backend would move: its own list of models, and the free space of the folder the person picked.
 #[tauri::command]
 pub fn library_root_plan(m: M<'_>, req: LibPathReq) -> Value {
@@ -1198,8 +1243,26 @@ pub fn mtp_not_now(_m: M<'_>, _req: Value) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{patched_settings, settings_view, SettingsReq};
+    use super::{forget_mock_root, patched_settings, settings_view, SettingsReq};
     use serde_json::json;
+
+    /// Issue #292, demo backend: removing a listed folder drops it from the list, and the folder in use is refused with
+    /// the same code the real backend sends; the active entry itself is never removed.
+    #[test]
+    fn forgetting_a_demo_root_keeps_the_folder_in_use_and_refuses_to_remove_it() {
+        let mut s = json!({
+            "library_root": r"C:\Plinth",
+            "library_roots": [r"C:\Plinth", r"E:\Models\Plinth"],
+        });
+        let refused = forget_mock_root(&mut s, r"c:/plinth/").expect_err("the folder in use cannot be removed");
+        assert!(refused.contains("lib_root_in_use"), "the refusal carries its own code: {refused}");
+        assert_eq!(s["library_roots"], json!([r"C:\Plinth", r"E:\Models\Plinth"]));
+        assert!(forget_mock_root(&mut s, r"E:\Models\Plinth").unwrap());
+        assert_eq!(s["library_roots"], json!([r"C:\Plinth"]), "the listed folder leaves and the one in use stays");
+        assert_eq!(s["library_root"], json!(r"C:\Plinth"));
+        assert!(!forget_mock_root(&mut s, r"E:\Models\Plinth").unwrap(), "already forgotten: nothing changes");
+        assert!(!forget_mock_root(&mut s, "   ").unwrap(), "an empty path names nothing");
+    }
 
     /// The page takes a saved settings answer as its own copy (`S.settings = await api.setSettings(...)` in every
     /// screen's handler), so the demo must answer a save with what it answers a read, as the real backend answers a

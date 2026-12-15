@@ -10,6 +10,9 @@
 //! * **Move the models** (`mode: "move"`) first copies or renames everything the library holds, checks it, and only then
 //!   makes the new folder active (`plinth_runtime::library::migrate`). The progress and the refusal both reach the screen
 //!   as events and codes, never as a sentence built here.
+//! * **Remove from the list** (`library_root_forget`, issue #292) takes a folder the person picked by mistake out of the
+//!   known roots. Nothing on the disk is created, moved or deleted, and the folder in use is refused: the person switches
+//!   first, so the library always has a folder it is at.
 //!
 //! `PLINTH_DATA_DIR` is a different thing and the card says so: it moves the settings folder (and with it every library
 //! root), while this page changes only where the models live.
@@ -214,6 +217,25 @@ pub async fn library_root_add(app: A<'_>, req: PathArg) -> R<Value> {
     })
     .await
     .map_err(|e| errors::from_runtime(&e).plain())?;
+    Ok(settings::get(app.inner()).await)
+}
+
+/// Take a known folder out of the list (issue #292). Nothing on disk is touched: the folder and every file in it stay
+/// exactly as they are, and only the folders Plinth offers here stop naming it. The folder in use is refused, so the
+/// library is never left without the folder it is at — the person switches first with "Use this folder".
+#[tauri::command]
+pub async fn library_root_forget(handle: AppHandle, app: A<'_>, req: PathArg) -> R<Value> {
+    let p = folder(&req.path)?;
+    if same_folder(&app.library_root().await, &p) {
+        return Err(err(Code::LibRootInUse, &[]));
+    }
+    let target = p.clone();
+    app.change_settings(move |s| {
+        s.forget_library_root(&target);
+    })
+    .await
+    .map_err(|e| errors::from_runtime(&e).plain())?;
+    app.log(&handle, "info", "library", format!("{} left the known folders (the folder and every file in it are untouched)", p.display()));
     Ok(settings::get(app.inner()).await)
 }
 

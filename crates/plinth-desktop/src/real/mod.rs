@@ -254,6 +254,7 @@ pub fn run() {
             cmds::settings_get,
             cmds::settings_set,
             storage::library_root_add,
+            storage::library_root_forget,
             storage::library_root_plan,
             storage::library_root_activate,
             storage::library_move_cancel,
