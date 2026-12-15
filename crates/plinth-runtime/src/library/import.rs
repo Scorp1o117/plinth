@@ -941,39 +941,50 @@ fn gguf_adapters_beside_model<'a>(dir: &Path, files: &'a [String]) -> BTreeSet<&
     if weights().take(2).count() < 2 {
         return BTreeSet::new();
     }
+    #[derive(Default)]
+    struct Copies {
+        canonical: Option<ImportRole>,
+        unique_rename: Option<ImportRole>,
+        rename_count: usize,
+    }
+
+    use crate::gguf_peek::ImportRole;
     let mut has_model = false;
     let mut adapters = BTreeSet::new();
-    let mut empty_first = Vec::new();
-    let mut weight_parts = BTreeMap::<(String, u64), BTreeSet<u64>>::new();
-    use crate::gguf_peek::ImportRole;
+    let mut split_groups = BTreeMap::<(String, u32), BTreeMap<u32, Copies>>::new();
     for name in weights() {
-        match crate::gguf_peek::import_role(&dir.join(name)) {
+        let role = crate::gguf_peek::import_role(&dir.join(name));
+        match role {
             ImportRole::Adapter => {
                 adapters.insert(name.as_str());
             }
             ImportRole::PrimaryModel => has_model = true,
-            ImportRole::MetadataOnlyFirst { count } => {
-                if let Some(part) = plinth_core::shard::parse_shard_name(name) {
-                    if !part.renamed && part.index == 1 && u64::from(part.total) == count {
-                        empty_first.push((part.base, count));
-                    }
-                }
+            _ => {}
+        }
+        if let Some(part) = plinth_core::shard::parse_shard_name(name) {
+            let copies = split_groups.entry((part.base, part.total)).or_default().entry(part.index).or_default();
+            if part.renamed {
+                copies.rename_count += 1;
+                copies.unique_rename = Some(role);
+            } else if name == &part.expected || (cfg!(windows) && name.eq_ignore_ascii_case(&part.expected)) {
+                copies.canonical = Some(role);
             }
-            ImportRole::WeightShard { index, count } => {
-                if let Some(part) = plinth_core::shard::parse_shard_name(name) {
-                    if !part.renamed && u64::from(part.index) == index + 1 && u64::from(part.total) == count {
-                        weight_parts.entry((part.base, count)).or_default().insert(index);
-                    }
-                }
-            }
-            ImportRole::Other => {}
         }
     }
-    // llama.cpp can emit a metadata-only first shard. Only count it as a confirmed base
-    // if every expected, normally named sibling has a matching position and declares weights.
-    // This is not a tensor-data integrity or engine readiness check.
-    let complete_metadata_first = empty_first.iter().any(|key| {
-        weight_parts.get(key).is_some_and(|indices| indices.len() as u64 == key.1 - 1)
+    // Like the engine's file resolver, prefer the canonical part and otherwise accept a single
+    // downloader rename. Select by name first, so a wrong canonical header cannot be masked by
+    // a valid renamed copy. Still require the selected headers to agree with every part number.
+    let complete_metadata_first = split_groups.iter().any(|((_, count), parts)| {
+        *count >= 2 && parts.len() == *count as usize && parts.iter().all(|(&part, copies)| {
+            let role = copies.canonical.or(copies.unique_rename.filter(|_| copies.rename_count == 1));
+            match (part, role) {
+                (1, Some(ImportRole::MetadataOnlyFirst { count: declared })) => declared == u64::from(*count),
+                (2.., Some(ImportRole::WeightShard { index, count: declared })) => {
+                    index + 1 == u64::from(part) && declared == u64::from(*count)
+                }
+                _ => false,
+            }
+        })
     });
     if has_model || complete_metadata_first { adapters } else { BTreeSet::new() }
 }
@@ -1599,6 +1610,34 @@ mod tests {
         rejected();
         write(&src.join(third), &gguf_with_split(&[], Some(2), Some(3)));
         assert_eq!(lib.import_scan(&src).unwrap().candidates[0].files, [first, second, third]);
+    }
+
+    #[test]
+    fn metadata_only_split_accepts_unique_renamed_parts_but_rejects_ambiguous_or_wrong_parts() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("RenamedSplit");
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let first = "Base-00001-of-00002 (1).gguf";
+        let second = "Base-00002-of-00002-2.gguf";
+        let duplicate = "Base-00002-of-00002 copy.gguf";
+        let canonical = "Base-00002-of-00002.gguf";
+        let weights = gguf_with_split(&[], Some(1), Some(2));
+        write(&src.join(first), &gguf_with_tensors(&[("general.type", "model")], Some(0), Some(2), false));
+        write(&src.join(second), &weights);
+        write(&src.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        let scan = lib.import_scan(&src).unwrap();
+        assert_eq!(scan.candidates[0].files, [first, second]);
+        assert!(lib.import_selected(&src, &scan.ids(), &crate::progress::NullSink).is_ok());
+        let direct = Library::open(d.path().join("direct")).unwrap();
+        assert!(direct.import_folder(&src, &crate::progress::NullSink).is_ok());
+
+        let adapter_retained = || lib.import_scan(&src).unwrap().candidates[0].files.iter().any(|f| f == "Addon.gguf");
+        write(&src.join(duplicate), &weights);
+        assert!(adapter_retained());
+        write(&src.join(canonical), &gguf_with_split(&[], Some(0), Some(2)));
+        assert!(adapter_retained());
+        write(&src.join(canonical), &weights);
+        assert!(!adapter_retained());
     }
 
     #[test]
