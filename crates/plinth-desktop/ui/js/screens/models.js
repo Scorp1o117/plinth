@@ -60,7 +60,8 @@ async function loadMore() {
     const page = await api.searchPage(query, !query && M.tab === 'dl' ? 'downloads' : 'trending', cursor);
     if (version !== searchVersion) return;
     const cards = Array.isArray(page) ? page : (page && Array.isArray(page.cards) ? page.cards : []);
-    const seen = new Set(M.list.map((c) => String(c.repo || '').toLowerCase()));
+    const replace = !Array.isArray(page) && page && page.replace === true;
+    const seen = new Set(replace ? [] : M.list.map((c) => String(c.repo || '').toLowerCase()));
     const fresh = [];
     for (const c of cards) {
       const key = String(c.repo || '').toLowerCase();
@@ -68,7 +69,9 @@ async function loadMore() {
       seen.add(key);
       fresh.push(c);
     }
-    M.list = M.list.concat(fresh);
+    // A completed retry of a partial first page replaces it, so recovered cards return to their
+    // ranked positions instead of being appended after lower-ranked cards. Normal pages append.
+    M.list = replace ? fresh : M.list.concat(fresh);
     fresh.forEach((c) => S.cards.set(c.repo, c));
     M.next = !Array.isArray(page) && page && page.next ? page.next : null;
   } catch (e) {

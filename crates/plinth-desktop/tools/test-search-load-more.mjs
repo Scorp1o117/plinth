@@ -237,6 +237,39 @@ test('a failed next page keeps the current cards and cursor, names the failure a
   assert.match(viewEl.innerHTML, /role="status">No more results/);
 });
 
+test('a partial first page keeps usable cards and retries into ordered complete results', async () => {
+  reset();
+  await search('partial', async () => ({ cards: cards(['p/a0', 'p/a2']), next: 'search-p1', has_more: true }));
+  assert.deepEqual(shown(), ['p/a0', 'p/a2'], 'usable cards are shown immediately');
+  assert.match(moreButtonHtml(), /data-action="models-more"/, 'the retry cursor keeps the button available');
+
+  // An explicit retry while the registry is still down keeps the cards and the same cursor.
+  searchHandler = async () => { throw JSON.stringify({ code: 'hub_http', params: {} }); };
+  models.actions['models-more']();
+  await until(() => !isLoading(), 'partial retry failure drawn');
+  assert.deepEqual(shown(), ['p/a0', 'p/a2']);
+  assert.match(viewEl.innerHTML, /class="t-meta load-more-error" role="alert"/);
+  assert.equal(searchCalls.at(-1).cursor, 'search-p1');
+  assert.match(moreButtonHtml(), /data-action="models-more"/);
+
+  // Recovery replaces the partial first page with the complete ranked page, not a duplicate append.
+  searchHandler = async () => ({ cards: cards(['p/a0', 'p/a1', 'p/a2', 'p/a3']), next: 'search-p2', has_more: true, replace: true });
+  models.actions['models-more']();
+  await until(() => !isLoading(), 'partial first page recovered');
+  assert.equal(searchCalls.at(-1).cursor, 'search-p1');
+  assert.deepEqual(shown(), ['p/a0', 'p/a1', 'p/a2', 'p/a3']);
+  assert.doesNotMatch(viewEl.innerHTML, /load-more-error/);
+  assert.match(moreButtonHtml(), /data-action="models-more"/);
+
+  // Further pages after the replacement append normally with cross-page dedupe.
+  searchHandler = async () => ({ cards: cards(['p/a3', 'p/a4']), next: null, has_more: false });
+  models.actions['models-more']();
+  await until(() => !isLoading(), 'next page after recovered first page');
+  assert.equal(searchCalls.at(-1).cursor, 'search-p2');
+  assert.deepEqual(shown(), ['p/a0', 'p/a1', 'p/a2', 'p/a3', 'p/a4']);
+  assert.equal(moreButtonHtml(), '');
+});
+
 test('the button is translated in Chinese, marked busy while loading, and keeps keyboard focus after the page lands', async () => {
   reset();
   I.setLanguage('zh-CN');
