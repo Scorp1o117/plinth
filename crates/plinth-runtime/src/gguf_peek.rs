@@ -122,6 +122,8 @@ impl R {
 pub(crate) enum ImportRole {
     Adapter,
     PrimaryModel,
+    MetadataOnlyFirst { count: u64 },
+    WeightShard { index: u64, count: u64 },
     Other,
 }
 
@@ -178,19 +180,21 @@ fn import_metadata(path: &Path) -> Option<ImportMetadata> {
     Some(metadata)
 }
 
-/// Classify using the metadata's zero-based shard position, not the filename. A later shard,
-/// unreadable header or partial split metadata cannot establish that a base model is present.
+/// Classify using the header's zero-based shard position. An empty first shard is only
+/// a candidate; its sibling set must be checked before it can establish a base model.
 pub(crate) fn import_role(path: &Path) -> ImportRole {
-    use ImportRole::{Adapter, Other, PrimaryModel};
+    use ImportRole::{Adapter, MetadataOnlyFirst, Other, PrimaryModel, WeightShard};
     let Some(metadata) = import_metadata(path) else { return Other };
-    match metadata.kind.as_deref() {
-        Some(kind) if kind.eq_ignore_ascii_case("adapter") => Adapter,
-        Some(kind) if kind.eq_ignore_ascii_case("model") => match (metadata.split_no, metadata.split_count) {
-            // llama.cpp can put metadata, but no tensors, in the first shard of a multi-file model.
-            (Some(Some(0)), Some(Some(2..))) => PrimaryModel,
-            (None, None) | (Some(Some(0)), Some(Some(1))) if metadata.tensors > 0 => PrimaryModel,
-            _ => Other,
-        },
+    let model = metadata.kind.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("model"));
+    if metadata.kind.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("adapter")) {
+        return Adapter;
+    }
+    match (metadata.split_no, metadata.split_count) {
+        (Some(Some(0)), Some(Some(count @ 2..))) if model && metadata.tensors == 0 => MetadataOnlyFirst { count },
+        (Some(Some(0)), Some(Some(2..))) | (None, None) | (Some(Some(0)), Some(Some(1)))
+            if model && metadata.tensors > 0 => PrimaryModel,
+        (Some(Some(index @ 1..)), Some(Some(count))) if index < count && metadata.tensors > 0
+            && (model || metadata.kind.is_none()) => WeightShard { index, count },
         _ => Other,
     }
 }

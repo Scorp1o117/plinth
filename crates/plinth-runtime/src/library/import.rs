@@ -943,6 +943,8 @@ fn gguf_adapters_beside_model<'a>(dir: &Path, files: &'a [String]) -> BTreeSet<&
     }
     let mut has_model = false;
     let mut adapters = BTreeSet::new();
+    let mut empty_first = Vec::new();
+    let mut weight_parts = BTreeMap::<(String, u64), BTreeSet<u64>>::new();
     use crate::gguf_peek::ImportRole;
     for name in weights() {
         match crate::gguf_peek::import_role(&dir.join(name)) {
@@ -950,11 +952,30 @@ fn gguf_adapters_beside_model<'a>(dir: &Path, files: &'a [String]) -> BTreeSet<&
                 adapters.insert(name.as_str());
             }
             ImportRole::PrimaryModel => has_model = true,
+            ImportRole::MetadataOnlyFirst { count } => {
+                if let Some(part) = plinth_core::shard::parse_shard_name(name) {
+                    if !part.renamed && part.index == 1 && u64::from(part.total) == count {
+                        empty_first.push((part.base, count));
+                    }
+                }
+            }
+            ImportRole::WeightShard { index, count } => {
+                if let Some(part) = plinth_core::shard::parse_shard_name(name) {
+                    if !part.renamed && u64::from(part.index) == index + 1 && u64::from(part.total) == count {
+                        weight_parts.entry((part.base, count)).or_default().insert(index);
+                    }
+                }
+            }
             ImportRole::Other => {}
         }
     }
-    // Keep standalone or ambiguous folders on the existing AdapterFile validation path.
-    if has_model { adapters } else { BTreeSet::new() }
+    // llama.cpp can emit a metadata-only first shard. Only count it as a confirmed base
+    // if every expected, normally named sibling has a matching position and declares weights.
+    // This is not a tensor-data integrity or engine readiness check.
+    let complete_metadata_first = empty_first.iter().any(|key| {
+        weight_parts.get(key).is_some_and(|indices| indices.len() as u64 == key.1 - 1)
+    });
+    if has_model || complete_metadata_first { adapters } else { BTreeSet::new() }
 }
 
 /// Whether the files directly in one folder make it a model: weights, or safetensors beside their config.
@@ -1554,6 +1575,30 @@ mod tests {
         write(&empty.join("Base.gguf"), &gguf_with_tensors(&[("general.type", "model")], None, None, false));
         write(&empty.join("Addon.gguf"), &adapter);
         assert!(matches!(lib.import_folder(&empty, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+    }
+
+    #[test]
+    fn metadata_only_first_shard_without_matching_weights_keeps_adapter_guard() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let src = d.path().join("Incomplete");
+        let first = "Base-00001-of-00003.gguf";
+        let second = "Base-00002-of-00003.gguf";
+        let third = "Base-00003-of-00003.gguf";
+        write(&src.join(first), &gguf_with_tensors(&[("general.type", "model")], Some(0), Some(3), false));
+        write(&src.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        let rejected = || {
+            let preview = lib.import_scan(&src).unwrap();
+            assert!(preview.candidates[0].files.iter().any(|file| file == "Addon.gguf"));
+            assert!(matches!(lib.import_selected(&src, &preview.ids(), &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+            assert!(matches!(lib.import_folder(&src, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+        };
+        rejected();
+        write(&src.join(second), &gguf_with_split(&[], Some(1), Some(3)));
+        write(&src.join(third), &gguf_with_split(&[], Some(1), Some(3))); // Wrong position.
+        rejected();
+        write(&src.join(third), &gguf_with_split(&[], Some(2), Some(3)));
+        assert_eq!(lib.import_scan(&src).unwrap().candidates[0].files, [first, second, third]);
     }
 
     #[test]
