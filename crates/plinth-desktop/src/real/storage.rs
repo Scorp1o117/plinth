@@ -114,13 +114,18 @@ fn prepare_folder(target: &Path, current: Option<&Path>) -> R<()> {
     if std::fs::canonicalize(target).is_err() {
         return Err(UiErr::of(Coded::new(Code::LibFolderUnusable).path("path", target)).plain());
     }
-    // Library::open makes the folders; writing a byte proves the folder takes files even when the system let the folders
-    // be made (a read-only parent with the folders already there, a quota, a locked volume).
-    let probe = target.join("store").join(".plinth-write-test");
-    if std::fs::write(&probe, b"").is_err() {
+    // Library::open makes the folders; writing a byte to a fresh, uniquely named temporary file proves the folder takes
+    // files even when the system let the folders be made (a read-only parent with the folders already there, a quota, a
+    // locked volume). Creating it with `create_new` never opens, truncates or deletes an existing user file, even one
+    // named like the old fixed `.plinth-write-test` probe; it is removed when `probe` drops.
+    let mut probe = match tempfile::Builder::new().prefix(".plinth-write-test-").tempfile_in(target.join("store")) {
+        Ok(f) => f,
+        Err(_) => return Err(UiErr::of(Coded::new(Code::PermissionDenied).path("path", target)).plain()),
+    };
+    if std::io::Write::write_all(probe.as_file_mut(), b"x").is_err() {
         return Err(UiErr::of(Coded::new(Code::PermissionDenied).path("path", target)).plain());
     }
-    let _ = std::fs::remove_file(&probe);
+    drop(probe);
     Ok(())
 }
 
@@ -620,7 +625,7 @@ mod tests {
         for sub in ["store", "models", "engines", "derived", "runs", "downloads"] {
             assert!(nested.join(sub).is_dir(), "{sub} was created");
         }
-        assert!(!nested.join("store/.plinth-write-test").exists(), "the probe was removed");
+        assert!(!std::fs::read_dir(nested.join("store")).unwrap().any(|e| e.ok().is_some_and(|e| e.file_name().to_string_lossy().starts_with(".plinth-write-test"))), "the probe was removed");
         assert!(same_folder(&nested, &nested.join(".")), "the folder resolves, so a link loop was not accepted");
         assert_eq!(shown(&nested.join(".")), shown(&nested), "the card shows one absolute path however it is spelled");
         assert!(Path::new(&shown(&nested)).is_absolute());
@@ -643,6 +648,21 @@ mod tests {
         assert_eq!(canonical_key(&nested), canonical_key(&nested.join(".")));
     }
 
+    /// Issue #292 review: the writability probe is a fresh unique file, so a person's existing file named like the old
+    /// fixed `.plinth-write-test` probe is never overwritten or deleted by a folder check.
+    #[test]
+    fn a_user_file_named_like_the_write_probe_is_never_overwritten_or_deleted() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("A");
+        let store = a.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join(".plinth-write-test"), b"precious user bytes").unwrap();
+        prepare_folder(&a, None).unwrap();
+        assert_eq!(std::fs::read(store.join(".plinth-write-test")).unwrap(), b"precious user bytes");
+        let leftovers: Vec<String> = std::fs::read_dir(&store).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".plinth-write-test-")).collect();
+        assert!(leftovers.is_empty(), "the temporary probe was removed: {leftovers:?}");
+    }
+
     /// Issue #292 review: "Keep this folder" checks the automatic folder is writable (refusing an unusable one instead
     /// of saving it) and pins it as the explicit choice; undo clears that choice while leaving the known list and files
     /// on disk untouched.
@@ -653,6 +673,8 @@ mod tests {
         let a = d.path().join("A");
         std::fs::create_dir_all(&a).unwrap();
         std::fs::write(a.join("model.bin"), b"bytes").unwrap();
+        std::fs::create_dir_all(a.join("store")).unwrap();
+        std::fs::write(a.join("store").join(".plinth-write-test"), b"user bytes").unwrap();
         let app = Arc::new(App::for_test(d.path()));
         app.settings.lock().unwrap().active_library = None;
         app.settings.lock().unwrap().library_roots.clear();
@@ -670,6 +692,7 @@ mod tests {
         assert_eq!(kept.library_roots, vec![a.clone()]);
         assert!(a.join("store").is_dir(), "the library layout is created by the same check as every switch");
         assert_eq!(std::fs::read(a.join("model.bin")).unwrap(), b"bytes");
+        assert_eq!(std::fs::read(a.join("store").join(".plinth-write-test")).unwrap(), b"user bytes", "keeping never overwrites or deletes the user's file named like the old probe");
 
         assert_eq!(clear_library_choice(&app).await.unwrap(), Some(a.clone()));
         let after = app.store.load().unwrap();
