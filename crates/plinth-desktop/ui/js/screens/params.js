@@ -22,7 +22,7 @@ const ID_RE = /^#\/models\/params\/(.+)$/;
 const T = {
   id: '', repo: '', file: '', entry: null, engine: 'llama_cpp', preset: 'balanced', alias: '', embedding: false,
   vals: null, saved: '', probe: null, catalog: [], loadedFor: '', file_: null, fingerprint: null, conflict: null, revision: null,
-  keep: {}, touched: new Set(), busy: false, err: '', q: '', path: '', fileOpen: false,
+  keep: {}, touched: new Set(), busy: false, err: '', extraErr: '', q: '', path: '', fileOpen: false,
 };
 
 // A `.strata` pack is the Strata *native* route, which reads fewer options than the GGUF route: its catalog and its
@@ -359,6 +359,7 @@ async function load() {
   T.engine = fileEngine || (S.current?.repo === T.repo ? S.current.engine : '') || inst || rowEngine;
   T.preset = T.file_?.preset || 'balanced';
   T.q = '';
+  T.extraErr = '';
   T.vals = fromFile(T.file_);
   T.vals.alias = T.file_?.alias || '';
   T.vals.embedding = !!T.file_?.embedding;
@@ -659,7 +660,7 @@ function controlFor(p, v, c, d) {
     return param(key, label, why, `<input class="input" id="p-${ui}" type="number" min="0" step="1" value="${esc(String(v[ui] ?? ''))}" placeholder="${ta('params.default')}" data-p="${ui}" ${dis}>`);
   }
   if (key === 'extra_args') {
-    return `<div class="param" data-pkey="extra_args"><div class="lbl"><label for="p-extra_args">${label}</label></div><input class="input" id="p-extra_args" data-p="extra_args" value="${esc(formatExtraArgs(v.extra_args))}" placeholder="${ta('tuning.extra_args_placeholder')}" autocomplete="off" spellcheck="false" ${d}><p class="why">${esc(why)}</p><p class="why" id="extra-err" role="alert" hidden></p></div>`;
+    return `<div class="param" data-pkey="extra_args"><div class="lbl"><label for="p-extra_args">${label}</label></div><input class="input" id="p-extra_args" data-p="extra_args" value="${esc(formatExtraArgs(v.extra_args))}" placeholder="${ta('tuning.extra_args_placeholder')}" autocomplete="off" spellcheck="false" ${d}><p class="why">${esc(why)}</p><p class="why" id="extra-err" role="alert"${T.extraErr ? '' : ' hidden'}>${esc(T.extraErr)}</p></div>`;
   }
   return '';
 }
@@ -1110,16 +1111,22 @@ function applyFilter() {
 /* ---------- extra args and numbers ---------- */
 function extraMsg(r) { return t(r.error, { n: r.n, arg: r.arg, ch: r.ch }); }
 function showExtraErr(msg) {
+  T.extraErr = msg || '';
   const e = $('#extra-err');
   if (!e) return;
   e.hidden = !msg;
-  if (msg) e.textContent = msg;
+  e.textContent = msg || '';
 }
 function onExtra(box, commit = false) {
   const r = parseExtraArgs(box.value);
   if (r.error) {
     showExtraErr(extraMsg(r));
-    if (commit) box.value = formatExtraArgs(T.vals.extra_args);
+    if (commit) {
+      box.value = formatExtraArgs(T.vals.extra_args);
+      // The restored last-good list may carry raw flags whose conflict notice was never drawn; refresh the preview/fit
+      // and keep the refusal sentence in T.extraErr so the redraw shows it beside the restored field.
+      refresh();
+    }
     return;
   }
   showExtraErr('');
@@ -1213,7 +1220,7 @@ export const actions = {
     T.preset = T.file_?.preset || 'balanced';
     T.vals.alias = T.file_?.alias || '';
     T.vals.embedding = !!T.file_?.embedding;
-    T.err = ''; T.conflict = null;
+    T.err = ''; T.conflict = null; T.extraErr = '';
     render();
   },
   async 'params-reload'() {
@@ -1235,7 +1242,7 @@ export const actions = {
     try {
       await ask('POST', '/models/params/reset', { model, expected });
       if (model !== T.id) return;
-      T.file_ = null; T.fingerprint = null; T.conflict = null;
+      T.file_ = null; T.fingerprint = null; T.conflict = null; T.extraErr = '';
       T.vals = fromFile(null); T.saved = snapshot();
       toast(t('params.reset_done'), 'reset');
     } catch (e) {
@@ -1281,8 +1288,8 @@ export const actions = {
     n.scrollIntoView({ block: 'center' });
     if (typeof n.focus === 'function') n.focus();
   },
-  'params-raw-drop'(b) { commitNumbers(); stopRefresh(); dropRaw(b.dataset.k); T.err = ''; render(); },
-  'params-raw-use'(b) { commitNumbers(); stopRefresh(); useRaw(b.dataset.k); T.err = ''; render(); },
+  'params-raw-drop'(b) { commitNumbers(); stopRefresh(); dropRaw(b.dataset.k); T.err = ''; showExtraErr(''); render(); },
+  'params-raw-use'(b) { commitNumbers(); stopRefresh(); useRaw(b.dataset.k); T.err = ''; showExtraErr(''); render(); },
   'params-copy'(b) { if (commitNumbers().changed) refresh(); copyButton(b, argv()); },
 };
 

@@ -11,7 +11,7 @@ import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
 
 const el = () => $('[data-view=tuning]');
-const T = { repo: '', vals: null, saved: '', probe: null, catalog: [], catFor: '' };
+const T = { repo: '', vals: null, saved: '', probe: null, catalog: [], catFor: '', extraErr: '' };
 // The conversation-memory formats this surface offers come from the catalog (`GET /params/catalog`, the one judge the
 // plans and the launch use) through the mapping it shares with the Parameters page (js/kv.js), so the two screens can
 // never offer a different precision. An older management API that answers no catalog gets the same adapter list of
@@ -88,6 +88,7 @@ async function ensure() {
     // it here would rewrite a number nobody touched (issue #279 review). A saved value above what this model states is
     // bounded by the control's own ceiling when the person moves it.
     T.saved = JSON.stringify(T.vals);
+    T.extraErr = '';
   }
   return true;
 }
@@ -473,7 +474,7 @@ export async function render() {
         ${param('threads', t('tuning.cpu_threads'), whyOr('threads', t('tuning.the_part_kept_in_memory')), `<input class="input" id="p-threads" type="number" min="0" max="64" value="${esc(v.threads)}" placeholder="${ta('tuning.all_physical_cores')}" data-p="threads" ${d}${off('threads')}>`)}
       </div>
       ${engineOpts.length ? `<details class="more" id="engine-opts"><summary class="t-meta">${t('tuning.engine_options')}</summary><p class="t-meta">${t('tuning.engine_options_hint')}</p><div class="param-grid">${engineOpts.join('')}</div></details>` : ''}
-      <div class="param" data-k="extra_args"><div class="lbl"><label for="p-extra_args">${t('tuning.extra_args')}</label></div><input class="input" id="p-extra_args" data-p="extra_args" value="${esc(formatExtraArgs(v.extra_args))}" placeholder="${ta('tuning.extra_args_placeholder')}" autocomplete="off" spellcheck="false" ${d}><p class="why">${t('tuning.extra_args_hint')}</p><p class="why" id="extra-err" role="alert" hidden></p></div>
+      <div class="param" data-k="extra_args"><div class="lbl"><label for="p-extra_args">${t('tuning.extra_args')}</label></div><input class="input" id="p-extra_args" data-p="extra_args" value="${esc(formatExtraArgs(v.extra_args))}" placeholder="${ta('tuning.extra_args_placeholder')}" autocomplete="off" spellcheck="false" ${d}><p class="why">${t('tuning.extra_args_hint')}</p><p class="why" id="extra-err" role="alert"${T.extraErr ? '' : ' hidden'}>${esc(T.extraErr)}</p></div>
     </section>
     <div class="stack">
       <section class="card" aria-labelledby="h-est">
@@ -573,7 +574,7 @@ export const actions = {
   async 'tune-reset'() {
     const c = cardOf(S.current.repo);
     for (const box of el()?.querySelectorAll('input[data-draft]') || []) clearDraft(box);
-    T.vals = defaults(c, fileOf(c, S.current.file)); render(); toast(t('tuning.restored_recommended_values'), 'reset');
+    T.vals = defaults(c, fileOf(c, S.current.file)); T.extraErr = ''; render(); toast(t('tuning.restored_recommended_values'), 'reset');
   },
   async 'tune-copy'(b) { if (commitNumbers().changed) refresh(); copyButton(b, argv()); },
   // The extra arguments are judged where they were typed (js/extraargs.js, the same rules the backend enforces at the
@@ -696,16 +697,21 @@ function extraMsg(r) {
   return t(r.error, p);
 }
 function showExtraErr(msg) {
+  T.extraErr = msg || '';
   const e = $('#extra-err');
   if (!e) return;
   e.hidden = !msg;
-  if (msg) e.textContent = msg;
+  e.textContent = msg || '';
 }
 function onExtra(box, commit = false) {
   const r = parseExtraArgs(box.value);
   if (r.error) {
     showExtraErr(extraMsg(r));
-    if (commit) box.value = formatExtraArgs(T.vals.extra_args);
+    if (commit) {
+      box.value = formatExtraArgs(T.vals.extra_args);
+      // refresh the command preview and estimate for the restored last-good list, keeping the refusal sentence for the redraw
+      refresh();
+    }
     return;
   }
   showExtraErr('');

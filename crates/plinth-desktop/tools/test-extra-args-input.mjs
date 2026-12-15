@@ -219,16 +219,30 @@ for (const which of ['params', 'tuning']) {
     }
   });
 
-  test(`${which}: an invalid commit refuses the whole text and keeps the last good list`, async () => {
+  test(`${which}: an invalid commit restores the last good list, refreshes derived controls and keeps the error`, async () => {
     await setup(which);
-    const b = extraBox('p-extra_args', '--temp 0.7');
+    const b = extraBox('p-extra_args', '');
     boxes.push(b);
-    screen.onInput({ target: b });
-    b.value = '--prompt "unterminated';
+    typeSlowly(b, '--ctx-size 4096', screen);
+    await flush();
+    assert.equal(timers.length, 0);
+    b.value += ' "';
     screen.onInput({ target: b });
     assert.equal(timers.length, 0, 'invalid text is not redrawn either');
     screen.onChange({ target: b });
-    assert.equal(b.value, '--temp 0.7', 'the box returns to the last legal arguments');
+    assert.equal(b.value, '--ctx-size 4096', 'the box returns to the last legal arguments');
+    assert.equal(timers.length, 1, 'the commit asks for one refresh of the derived controls');
+    await flush();
+    assert.ok(view.renders > 0, 'the command preview / estimate / conflict notice were redrawn');
+    assert.match(view._html, /id="extra-err" role="alert">/, 'the refusal sentence stays beside the restored field');
+    assert.match(view._html, /unterminated|extra\.unterminated_quote/, 'with the parser own refusal');
+    if (which === 'params') {
+      assert.ok(view._html.includes('id="params-raw-conflict"'), 'the raw flag conflict notice is shown');
+      assert.ok(view._html.includes('data-action="params-raw-drop" data-k="ctx"'), 'with its resolution control');
+      assert.ok(view._html.includes('data-action="params-raw-use" data-k="ctx"'), 'and the keep-raw control');
+    } else {
+      assert.match(view._html, /--ctx-size 4096/, 'the command preview uses the restored last-good arguments');
+    }
     assert.equal(writes.length, 0);
   });
 
