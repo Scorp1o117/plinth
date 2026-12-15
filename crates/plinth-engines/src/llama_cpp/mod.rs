@@ -1055,7 +1055,8 @@ fn resolve_parts_with(
     let default_k_bytes = o.tuning.cache_type.map_or(CacheType::F16.bytes_per_element(), |c| c.bytes_per_element());
     let k_bytes = user.cache_k.as_ref().map_or(Some(default_k_bytes), extra::KvWord::bytes);
     let v_bytes = user.cache_v.as_ref().map_or(Some(default_k_bytes), extra::KvWord::bytes);
-    let kv_unknown = k_bytes.is_none() || v_bytes.is_none();
+    let draft_kv_unknown = matches!(user.draft_cache_k, Some(extra::KvWord::Unknown(_))) || matches!(user.draft_cache_v, Some(extra::KvWord::Unknown(_)));
+    let kv_unknown = k_bytes.is_none() || v_bytes.is_none() || draft_kv_unknown;
     let cache_k = user.cache_k.as_ref().map(|w| w.word().to_string()).filter(|w| !w.is_empty()).or_else(|| o.tuning.cache_type.map(|c| c.as_str().to_string()));
     let cache_v = user.cache_v.as_ref().map(|w| w.word().to_string()).filter(|w| !w.is_empty()).or_else(|| o.tuning.cache_type.map(|c| c.as_str().to_string()));
     let basis = Basis {

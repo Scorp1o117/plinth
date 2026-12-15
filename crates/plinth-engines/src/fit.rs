@@ -363,6 +363,9 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
     let (kv_k, kv_v) = kv_types(engine, opts);
     est.kv = kv_k;
     est.kv_v = kv_v;
+    let (draft_k, draft_v) = draft_kv_types(engine, opts);
+    est.draft_kv = draft_k;
+    est.draft_kv_v = draft_v;
     if !llama && crate::control::extra_flag_word(&opts.extra_args, "--kv").is_some() {
         // the person's own argument is the format that runs, so the estimate is made with it rather than with a default they replaced
         notes.push(format!(
@@ -728,6 +731,23 @@ fn kv_types(engine: EngineId, opts: &LaunchOptions) -> (KvType, KvType) {
         return (bytes(&user.cache_k, control), bytes(&user.cache_v, control));
     }
     (control, control)
+}
+
+/// The cache formats of the draft model / MTP blocks: llama.cpp initialises the draft context's cache separately and
+/// defaults both planes to f16 (`common/arg.cpp` and `common_params_speculative_draft` in b12971). Only its draft-cache
+/// flags change them; the target model's `-ctk`/`-ctv` do not.
+fn draft_kv_types(engine: EngineId, opts: &LaunchOptions) -> (KvType, KvType) {
+    if engine != EngineId::LlamaCpp {
+        return (KvType::F16, KvType::F16);
+    }
+    let user = crate::llama_cpp::extra::parse(&opts.extra_args);
+    let bytes = |w: &Option<crate::llama_cpp::extra::KvWord>| -> KvType {
+        match w {
+            Some(w) => w.bytes().and_then(KvType::of_bytes).unwrap_or(KvType::F16),
+            None => KvType::F16,
+        }
+    };
+    (bytes(&user.draft_cache_k), bytes(&user.draft_cache_v))
 }
 
 /// The estimator's word for a `CacheType`; the specialist engines only ever pass their own four.
@@ -1789,6 +1809,13 @@ mod tests {
         // their own four words are unchanged
         let o = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q8_0), ..Default::default() }, ..Default::default() };
         assert_eq!(kv_types(EngineId::Strata, &o), (KvType::Q8_0, KvType::Q8_0));
+        // Draft/MTP caches default to f16 regardless of the target cache; only draft-cache flags change them.
+        let target_only = LaunchOptions { extra_args: ["-ctk", "q4_0"].map(String::from).to_vec(), tuning: Tuning { cache_type: Some(CacheType::Q4_0), ..Default::default() }, ..Default::default() };
+        assert_eq!(draft_kv_types(EngineId::LlamaCpp, &target_only), (KvType::F16, KvType::F16));
+        let draft_flags = LaunchOptions { extra_args: ["-ctkd", "q8_0", "--cache-type-v-draft", "q4_0"].map(String::from).to_vec(), ..Default::default() };
+        assert_eq!(draft_kv_types(EngineId::LlamaCpp, &draft_flags), (KvType::Q8_0, KvType::Q4_0));
+        let spec_aliases = LaunchOptions { extra_args: ["--spec-draft-type-k", "q5_1", "--spec-draft-type-v", "q4_1"].map(String::from).to_vec(), ..Default::default() };
+        assert_eq!(draft_kv_types(EngineId::LlamaCpp, &spec_aliases), (KvType::Q5_1, KvType::Q4_1));
         // llama.cpp's K and V are kept apart when the person sets one side only, or different words on each side.
         let k_only = LaunchOptions { extra_args: ["-ctk", "q4_0"].map(String::from).to_vec(), ..Default::default() };
         assert_eq!(kv_types(EngineId::LlamaCpp, &k_only), (KvType::Q4_0, KvType::F16));
@@ -2221,6 +2248,36 @@ mod tests {
         let strata = run(&q4, &o, &hq, Backend::Cuda13, EngineId::Strata);
         let strata_fa = run(&q4, &with_fa, &hq, Backend::Cuda13, EngineId::Strata);
         assert_eq!((strata_fa.context, strata_fa.fits, strata_fa.need_vram_bytes), (strata.context, strata.fits, strata.need_vram_bytes), "{strata:?} / {strata_fa:?}");
+    }
+
+    /// Devin's draft-cache finding on the split K/V estimate: a target-only cache override changes the target cache cost
+    /// but leaves the draft model's and the MTP blocks' caches at llama.cpp's f16 default; the draft-cache flags change
+    /// those caches on their own.
+    #[test]
+    fn target_cache_override_does_not_change_draft_or_mtp_cache_costs() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let draft = write(dir.path(), "draft.gguf", &llama(2));
+        let h = hw(Some(12_000), Some(20 << 30));
+        let draft_base = run(&m, &LaunchOptions { draft_model: Some(draft.clone()), ..Default::default() }, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        let target_only = LaunchOptions { draft_model: Some(draft.clone()), extra_args: ["-ctk", "q4_0"].map(String::from).to_vec(), ..Default::default() };
+        let draft_target = run(&m, &target_only, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert_eq!(draft_target.extras.len(), 1, "{draft_target:?}");
+        assert_eq!(draft_target.extras[0].kv_bytes, draft_base.extras[0].kv_bytes, "the target -ctk must not change the draft cache");
+        assert!(draft_target.need_vram_bytes < draft_base.need_vram_bytes, "the target cache itself is smaller");
+        let with_draft_flag = LaunchOptions { draft_model: Some(draft), extra_args: ["-ctk", "q4_0", "-ctvd", "q4_0"].map(String::from).to_vec(), ..Default::default() };
+        let draft_lowered = run(&m, &with_draft_flag, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(draft_lowered.extras[0].kv_bytes < draft_base.extras[0].kv_bytes, "-ctvd q4_0 lowers the draft V cache: {draft_base:?} / {draft_lowered:?}");
+
+        // MTP blocks are the other speculative cache: same rule.
+        let b = llama(9).kv("llama.nextn_predict_layers", V::U32(1)).kv("llama.block_count", V::U32(9));
+        let mtp_m = model(&write(dir.path(), "mtp.gguf", &b));
+        let mtp_base = run(&mtp_m, &LaunchOptions { mtp: true, ..Default::default() }, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        let mtp_target = run(&mtp_m, &LaunchOptions { mtp: true, extra_args: ["-ctk", "q4_0"].map(String::from).to_vec(), ..Default::default() }, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert_eq!(mtp_target.extras.len(), 1, "{mtp_target:?}");
+        assert_eq!(mtp_target.extras[0].kv_bytes, mtp_base.extras[0].kv_bytes, "the target -ctk must not change the MTP cache");
+        let mtp_with_flag = run(&mtp_m, &LaunchOptions { mtp: true, extra_args: ["-ctk", "q4_0", "-ctkd", "q4_0"].map(String::from).to_vec(), ..Default::default() }, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(mtp_with_flag.extras[0].kv_bytes < mtp_base.extras[0].kv_bytes, "-ctkd q4_0 lowers the MTP K cache: {mtp_base:?} / {mtp_with_flag:?}");
     }
 
     /// Devin's mixed-precision finding on PR #320: with `-ctk q4_0` and f16 values, placement budgets the hybrid KV cache

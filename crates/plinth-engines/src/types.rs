@@ -1496,6 +1496,8 @@ pub mod extra_args {
         ("flash", &["-fa", "--flash-attn"]),
         ("cache_k", &["-ctk", "--cache-type-k"]),
         ("cache_v", &["-ctv", "--cache-type-v"]),
+        ("draft_cache_k", &["--spec-draft-type-k", "-ctkd", "--cache-type-k-draft"]),
+        ("draft_cache_v", &["--spec-draft-type-v", "-ctvd", "--cache-type-v-draft"]),
         ("gpu_layers", &["-ngl", "--gpu-layers", "--n-gpu-layers"]),
         ("cpu_moe", &["-cmoe", "--cpu-moe"]),
         ("n_cpu_moe", &["-ncmoe", "--n-cpu-moe"]),

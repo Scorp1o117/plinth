@@ -961,6 +961,10 @@ pub struct Estimator<'a> {
     /// The V cache format when it differs from K (`-ctk`/`-ctv`); equal to `kv` unless a caller sets a mixed pair.
     /// Standard-attention layers charge K and V at their own formats; MLA/unified layers keep the wider format.
     pub kv_v: KvType,
+    /// The draft model / MTP blocks have their own cache formats: llama.cpp defaults both planes to f16 unless its
+    /// draft-cache flags (`-ctkd`/`-ctvd`, `--cache-type-{k,v}-draft`, `--spec-draft-type-{k,v}`) override them.
+    pub draft_kv: KvType,
+    pub draft_kv_v: KvType,
     /// Whether Flash Attention is on in the launch this estimate is for. It changes the compute buffer (off materialises the
     /// score matrices), so it must be the launch's own setting, not only what the card supports.
     pub flash_attention: bool,
@@ -982,7 +986,7 @@ impl<'a> Estimator<'a> {
     /// auto-load).
     pub fn for_engine(shape: &'a ModelShape, weights: &'a WeightProfile, hw: &'a Hardware, engine: &str, ubatch: u64) -> Self {
         let overhead = overhead_for(engine);
-        Estimator { shape, weights, hw, overhead, kv: KvType::F16, kv_v: KvType::F16, flash_attention: hw.flash_attention_supported(), ubatch: ubatch.max(1), extras: Vec::new() }
+        Estimator { shape, weights, hw, overhead, kv: KvType::F16, kv_v: KvType::F16, draft_kv: KvType::F16, draft_kv_v: KvType::F16, flash_attention: hw.flash_attention_supported(), ubatch: ubatch.max(1), extras: Vec::new() }
     }
 
     /// The overhead table with this estimate's micro-batch, for the costs that are sized by it.
@@ -1045,7 +1049,7 @@ impl<'a> Estimator<'a> {
         ram.fixed = self.overhead.host_fixed_bytes;
         let overhead = self.overhead();
         for x in &self.extras {
-            let c = x.cost(ctx, self.kv, self.kv_v, &overhead, self.flash_attention, any_gpu);
+            let c = x.cost(ctx, self.draft_kv, self.draft_kv_v, &overhead, self.flash_attention, any_gpu);
             let p = if any_gpu { &mut vram } else { &mut ram };
             p.weights += c.weights_bytes;
             p.kv += c.kv_bytes;
@@ -1079,7 +1083,7 @@ impl<'a> Estimator<'a> {
             tight,
             extras: {
                 let overhead = self.overhead();
-                self.extras.iter().map(|x| x.cost(ctx, self.kv, self.kv_v, &overhead, self.flash_attention, !matches!(offload, Offload::CpuOnly))).collect()
+                self.extras.iter().map(|x| x.cost(ctx, self.draft_kv, self.draft_kv_v, &overhead, self.flash_attention, !matches!(offload, Offload::CpuOnly))).collect()
             },
             reasons: vec![],
         };
