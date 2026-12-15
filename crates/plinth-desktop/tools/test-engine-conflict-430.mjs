@@ -105,6 +105,8 @@ const settingsWrites = [];
 let version = 0;
 const fingerprint = () => ({ identity: 'fixture', mtime_ms: 1000 + ++version, size: 100 + version, sha256: `sha-${version}` });
 let settings = { presets: {}, current_model: null };
+let catalogDown = false;
+let catalogGate = null;
 
 globalThis.window.__TAURI__ = {
   core: {
@@ -124,6 +126,8 @@ globalThis.window.__TAURI__ = {
           const { method, path: p } = req;
           if (p === '/models') return { status: 200, body: { data: [] } };
           if (p === '/params/catalog') {
+            if (catalogDown) throw new Error('catalog unavailable');
+            if (catalogGate) { const gate = catalogGate; catalogGate = null; await gate; }
             const engine = decodeURIComponent((req.query.match(/engine=([^&]+)/) || [])[1] || 'llama_cpp');
             return { status: 200, body: { schemaVersion: 1, engine, native: false, owned_flags: [], params: catalogFor(engine) } };
           }
@@ -172,11 +176,12 @@ const rowsFor = (names, { two = false } = {}) => {
 };
 let seq = 0;
 async function open({
-  disk = null, diskExtra = null, engine = 'strata', current = null, name = null, two = false, row = null, hash = null, repo = REPO,
+  disk = null, diskExtra = null, engine = 'strata', current = null, name = null, two = false, row = null, hash = null, repo = REPO, catalog = true,
 } = {}) {
   const fileName = name || `model-${++seq}.gguf`;
   const id = two ? `${repo}/${row || 'v2'}/${fileName}` : `${repo}/main/${fileName}`;
   const rows = rowsFor([fileName], { two });
+  catalogDown = !catalog; catalogGate = null;
   onDisk.clear(); writes.length = 0; saveCalls.length = 0; calls.length = 0; hubCalls.length = 0; settingsWrites.length = 0;
   viewEl.innerHTML = '';
   const file = disk ? { ...disk, model: id } : (diskExtra ? launchFile(id, diskExtra) : null);
@@ -340,6 +345,60 @@ test('numeric conversation cache survives switching to Strata', async () => {
   await params.actions['params-save'](btn());
   assert.equal(saveCalls[0].file.tuning.conversation_cache_mib, 4096, 'numeric cache kept as a number');
   assert.equal(saveCalls[0].file.tuning.vram_reserve_mib, 1024, 'shared numeric tuning kept');
+});
+
+test('a delayed catalog response from a switch cannot overwrite another model page', async () => {
+  const first = await open({ diskExtra: {
+    context: 8192,
+    tuning: { conversation_cache_mib: 'auto', vram_reserve_mib: 1024, threads: 8, drafting: 'off' },
+    extra_args: ['--temp', '0.7'],
+  }, engine: 'strata', name: 'model-a.gguf' });
+  let release;
+  catalogGate = new Promise((resolve) => { release = resolve; });
+  const switching = params.actions['params-engine-switch']();
+  for (let i = 0; i < 50 && !hubCalls.some((r) => r.path === '/params/catalog'); i++) await new Promise((r) => setImmediate(r));
+  assert.ok(hubCalls.some((r) => r.path === '/params/catalog'), 'the first switch is waiting for its catalog');
+  const second = await open({ name: 'model-b.gguf', engine: 'llama_cpp', diskExtra: { engine: 'llama_cpp', context: 4096, alias: 'second-model', tuning: { threads: 4 } } });
+  assert.match(command(), /^llama-server\.exe /);
+  assert.match(html(), /id="ctx-num"[^>]*value="4096"/, 'the second model context is drawn');
+  release();
+  await switching;
+  assert.match(command(), /^llama-server\.exe /, 'the stale switch did not draw the first model Strata draft');
+  assert.match(html(), /id="ctx-num"[^>]*value="4096"/, 'the second model context is still on the page');
+  assert.equal(switchNote(), false, 'no stale switch note');
+  assert.equal(writes.length, 0, 'the stale continuation wrote nothing');
+  await params.actions['params-save'](btn());
+  assert.equal(saveCalls.length, 1, 'explicit save on the second model');
+  const saved = saveCalls[0].file;
+  assert.equal(saved.model, second.id, 'saved for the second model');
+  assert.equal(saved.engine, 'llama_cpp', 'keeps the second engine');
+  assert.equal(saved.context, 4096, 'keeps the second context');
+  assert.equal(saved.alias, 'second-model', 'keeps the second alias');
+  assert.equal(saved.tuning?.threads, 4, 'keeps the second threads value');
+  assert.ok(!('conversation_cache_mib' in (saved.tuning || {})), 'no first-model auto leaked');
+  assert.ok(!('vram_reserve_mib' in (saved.tuning || {})), 'no first-model tuning leaked');
+  assert.ok(!('drafting' in (saved.tuning || {})), 'no first-model drafting leaked');
+  assert.ok(!writes.some((w) => w.model === first.id), 'nothing was written for the first model');
+});
+
+test('when the catalog is unavailable, compatible serialized tuning survives via the fallback table', async () => {
+  const { id, before } = await open({ diskExtra: {
+    context: 8192,
+    tuning: { cache_type: 'q8_0', conversation_cache_mib: 1024, threads: 8 },
+  }, engine: 'strata', catalog: false });
+  await params.actions['params-engine-switch']();
+  assert.equal(conflict(), false);
+  assert.equal(switchNote(), true);
+  has('id="params-engine-dropped"', 'dropped list is drawn');
+  has('CPU threads = 8', 'unsupported threads are listed');
+  lacks('cache precision =', 'compatible cache precision is not reported as dropped');
+  assert.equal(diskJson(onDisk.get(id)), before, 'the draft writes nothing');
+  await params.actions['params-save'](btn());
+  assert.equal(saveCalls.length, 1, 'one explicit save');
+  assert.equal(saveCalls[0].file.engine, 'strata');
+  assert.equal(saveCalls[0].file.tuning.cache_type, 'q8_0', 'cache precision survived the engine switch through the fallback table');
+  assert.equal(saveCalls[0].file.tuning.conversation_cache_mib, 1024, 'numeric cache survives');
+  assert.ok(!('threads' in (saveCalls[0].file.tuning || {})), 'unsupported threads not carried');
 });
 
 test('same-engine control: Strata file + Strata selection loads normally with numbers and raw args intact', async () => {

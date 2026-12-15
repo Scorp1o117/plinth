@@ -39,6 +39,8 @@ let engineConflict = null;
 let loadedSelection = '';
 // Values deliberately not copied into a new engine's draft after the person chose to switch; shown, never dropped silently.
 let engineSwitchNote = null;
+// Bumped when a model load or save applies a file, so an awaited engine-switch continuation can tell the page moved on.
+let stateGeneration = 0;
 
 const NUM_DEFAULTS = { ctx: null, ngl: 99, cpu_moe: false, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', mmap_experts: '', vision_gpu: '', vision_max_tokens: '', projector_on_cpu: '', drafting: '', devices: '', alias: '', embedding: false, yarn: '', extra_args: [] };
 
@@ -347,7 +349,8 @@ function tuningOf(v) {
 function engineSupportsTuning(field) {
   const spec = specOf(`tuning.${field}`);
   if (spec) return !!spec.supported;
-  return !!tuningSupport()[field];
+  const ui = UI_KEY[`tuning.${field}`] || field;
+  return !!tuningSupport()[ui];
 }
 
 function engineFieldLabel(field) {
@@ -402,6 +405,7 @@ function buildSwitchDraft(oldFile, oldEngine, newEngine) {
 
 async function load() {
   const model = T.id;
+  stateGeneration += 1;
   const request = T.reading = Symbol();
   T.loadedFor = model;
   T.problem = null;
@@ -473,6 +477,7 @@ async function loadCatalog() {
 }
 
 function applyLoaded(r) {
+  stateGeneration += 1;
   T.file_ = r?.file || null;
   T.fingerprint = r?.fingerprint || null;
   T.path = r?.path || T.path;
@@ -1310,6 +1315,7 @@ export const actions = {
     const c = engineConflict;
     if (!c) return;
     commitNumbers(); stopRefresh();
+    const model = T.id, oldFile = T.file_, generation = stateGeneration;
     T.engine = c.saved;
     engineConflict = null;
     engineSwitchNote = null;
@@ -1319,16 +1325,18 @@ export const actions = {
     T.vals.embedding = !!T.file_?.embedding;
     T.saved = snapshot();
     await loadCatalog();
+    if (T.id !== model || T.file_ !== oldFile || T.reading || stateGeneration !== generation) return;
     await render();
   },
   async 'params-engine-switch'() {
     const c = engineConflict;
     if (!c || T.reading) return;
     commitNumbers(); stopRefresh();
-    const oldFile = T.file_;
+    const model = T.id, oldFile = T.file_, generation = stateGeneration;
     T.engine = c.selected;
     engineConflict = null;
     await loadCatalog();
+    if (T.id !== model || T.file_ !== oldFile || T.reading || stateGeneration !== generation) return;
     buildSwitchDraft(oldFile, c.saved, c.selected);
     await render();
   },
@@ -1336,6 +1344,7 @@ export const actions = {
     const n = engineSwitchNote;
     if (!n) return;
     commitNumbers(); stopRefresh();
+    const model = T.id, oldFile = T.file_, generation = stateGeneration;
     engineSwitchNote = null;
     T.engine = n.from;
     T.vals = fromFile(T.file_);
@@ -1344,6 +1353,7 @@ export const actions = {
     T.vals.embedding = !!T.file_?.embedding;
     T.saved = snapshot();
     await loadCatalog();
+    if (T.id !== model || T.file_ !== oldFile || T.reading || stateGeneration !== generation) return;
     const selected = loadedSelection;
     engineConflict = selected && selected !== n.from ? { saved: n.from, selected } : null;
     await render();
