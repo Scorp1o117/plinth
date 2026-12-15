@@ -551,6 +551,7 @@ struct ProbedPage {
     next: usize,
     total: usize,
     last_err: Option<String>,
+    retryable: bool,
 }
 
 fn search_page_json(cards: Vec<Value>, next: Option<String>) -> Value {
@@ -574,7 +575,7 @@ async fn probe_session_page(app: &Arc<App>, session: &Arc<SearchSession>, root: 
     let start = state.next;
     let total = state.hits.len();
     if start >= total || target == 0 {
-        return ProbedPage { cards: vec![], next: start.min(total), total, last_err: None };
+        return ProbedPage { cards: vec![], next: start.min(total), total, last_err: None, retryable: false };
     }
     let remaining: Vec<(String, RepoSource)> = state.hits[start..].iter().map(|(h, source)| (h.id.clone(), *source)).collect();
     let remaining_len = remaining.len();
@@ -589,12 +590,13 @@ async fn probe_session_page(app: &Arc<App>, session: &Arc<SearchSession>, root: 
         }
     };
     let (got, next_rel, last_err) = discovery::probe_page(remaining_len, 0, target, deadline, probe).await;
-    // An empty page whose failure is a network/registry outage is retryable: keep `next` at the page's
-    // start so the same cursor probes these hits again once the connection is back. Permanently
-    // unusable candidates (no GGUF, incomplete files, bad headers) are consumed as before (#294).
-    let retryable = got.is_empty() && last_err.as_deref().is_some_and(transient_probe_error);
+    // A page cut short by a network/registry outage is retryable, even when some probes answered
+    // before connectivity dropped: keep `next` at the page's start so the same cursor probes these
+    // hits again once the connection is back. Permanent candidate failures are still refilled and
+    // consumed as before (#294).
+    let retryable = got.len() < target && last_err.as_deref().is_some_and(transient_probe_error);
     state.next = if retryable { start } else { start + next_rel };
-    ProbedPage { cards: got.into_iter().map(|(_, card)| card).collect(), next: state.next, total, last_err }
+    ProbedPage { cards: got.into_iter().map(|(_, card)| card).collect(), next: state.next, total, last_err, retryable }
 }
 
 /// Continue a free-text search from an opaque cursor. An unknown or expired cursor ends quietly
@@ -609,7 +611,7 @@ async fn search_more(app: &Arc<App>, cursor: &str) -> Result<Value, String> {
     let facts = engine_facts(&prof);
     let root = app.library_root().await;
     let page = probe_session_page(app, &session, &root, &hw, &facts, SEARCH_CARDS).await;
-    if page.cards.is_empty() {
+    if page.retryable {
         if let Some(err) = page.last_err.filter(|e| transient_probe_error(e)) {
             return Err(err);
         }
@@ -748,7 +750,7 @@ pub async fn search_page(app: &Arc<App>, query: &str, sort: &str, cursor: Option
         }
     }
     let page = probe_session_page(app, &session, &root, &hw, &facts, SEARCH_CARDS).await;
-    if page.cards.is_empty() {
+    if page.cards.is_empty() || page.retryable {
         let last_err = page.last_err.unwrap_or_default();
         return Err(if last_err.is_empty() { errors::from_hub(&HubError::NotFound { what: q.into() }) } else { last_err });
     }
@@ -983,8 +985,8 @@ mod tests {
     /// A tiny loopback registry that serves both a Hugging Face and a ModelScope search plus
     /// the metadata and the small GGUF header each probe reads. No weights are served and no
     /// model is downloaded.
-    async fn search_fixture_server(gguf: Vec<u8>, bad: &'static [&'static str]) -> (String, Arc<std::sync::atomic::AtomicBool>) {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    async fn search_fixture_server(gguf: Vec<u8>, bad: &'static [&'static str]) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
         let sha = plinth_core::hash::sha256_bytes(&gguf);
@@ -992,7 +994,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let gguf = Arc::new(gguf);
-        let outage = Arc::new(AtomicBool::new(false));
+        let outage = Arc::new(AtomicUsize::new(0));
         let outage_server = outage.clone();
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
@@ -1012,7 +1014,8 @@ mod tests {
                     let (path, query) = target.split_once('?').unwrap_or((target, ""));
                     let is_search = (path == "/api/models" && query.contains("filter=gguf"))
                         || (path == "/openapi/v1/models" && query.contains("filter.library=gguf"));
-                    if outage.load(Ordering::SeqCst) && !is_search {
+                    let outage_mode = outage.load(Ordering::SeqCst);
+                    if outage_mode != 0 && !is_search && !(outage_mode == 2 && path.contains("/hf/g8")) {
                         let body = b"{\"error\":\"outage\"}";
                         let header = format!("HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                         let _ = socket.write_all(header.as_bytes()).await;
@@ -1112,7 +1115,7 @@ mod tests {
 
         // A network outage while loading the next page is named as an error and leaves the cursor
         // retryable: once the registry answers again the same cursor returns that page, not an end.
-        outage.store(true, std::sync::atomic::Ordering::SeqCst);
+        outage.store(1, std::sync::atomic::Ordering::SeqCst);
         let failed = search_page(&app, "pagetest", "trending", Some(&cursor)).await;
         assert!(failed.is_err(), "a next page that could not reach the registry must not look empty: {failed:?}");
         let failure = failed.unwrap_err();
@@ -1120,7 +1123,7 @@ mod tests {
             failure.contains("hub_http") || failure.contains("hub_unreachable") || failure.contains("hub_bad_response"),
             "the transient failure keeps its code for the UI: {failure}"
         );
-        outage.store(false, std::sync::atomic::Ordering::SeqCst);
+        outage.store(0, std::sync::atomic::Ordering::SeqCst);
 
         // Page two continues after those hits: hf/g9 fails, hf/g10 fills its slot, order stays ranked.
         let p2 = search_page(&app, "pagetest", "trending", Some(&cursor)).await.unwrap();
@@ -1160,6 +1163,54 @@ mod tests {
         let end = search_page(&app, "pagetest", "trending", Some(&cursor)).await.unwrap();
         assert!(repos(&end).is_empty());
         assert_eq!(end["has_more"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn a_partial_next_page_outage_keeps_the_cursor_retryable() {
+        use plinth_hub::gguf::builder::{GgufBuilder, V};
+        let gguf = GgufBuilder::new()
+            .kv("general.architecture", V::Str("llama".into()))
+            .kv("llama.context_length", V::U32(4096))
+            .kv("llama.embedding_length", V::U32(256))
+            .kv("llama.block_count", V::U32(2))
+            .kv("llama.feed_forward_length", V::U32(512))
+            .kv("llama.attention.head_count", V::U32(8))
+            .kv("llama.attention.head_count_kv", V::U32(4))
+            .tensor("blk.0.attn_q.weight", &[256, 256], 2)
+            .build(4096);
+        let bad: &'static [&'static str] = &["hf/g1", "hf/g3", "hf/g9", "ms/m1"];
+        let (url, outage) = search_fixture_server(gguf, bad).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = search_fixture_app(dir.path(), &url);
+        let repos = |page: &Value| -> Vec<String> {
+            page["cards"].as_array().unwrap().iter().map(|c| c["repo"].as_str().unwrap().to_string()).collect()
+        };
+        let p1 = search_page(&app, "pagetest", "trending", None).await.unwrap();
+        assert_eq!(repos(&p1), vec!["hf/g0", "hf/g2", "hf/g4", "hf/g5", "hf/g6", "hf/g7"]);
+        let cursor = p1["next"].as_str().expect("a next cursor").to_string();
+        // Connectivity drops after the first probe of the next page has already answered: one card can
+        // be shown, the other probes and every refill fail with a transient 503.
+        outage.store(2, std::sync::atomic::Ordering::SeqCst);
+        let failed = search_page(&app, "pagetest", "trending", Some(&cursor)).await;
+        outage.store(0, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(page) = &failed {
+            panic!("partial outage returned a successful page: {page}");
+        }
+        let failure = failed.unwrap_err();
+        assert!(failure.contains("hub_http") || failure.contains("hub_unreachable") || failure.contains("hub_bad_response"), "{failure}");
+        // After reconnecting the same cursor still returns the complete second page and the tail.
+        let p2 = search_page(&app, "pagetest", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(repos(&p2), vec!["hf/g8", "hf/g10", "hf/g11", "hf/g12", "hf/g13", "hf/g14"]);
+        assert_eq!(p2["has_more"], json!(true));
+        let p3 = search_page(&app, "pagetest", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(repos(&p3), vec!["hf/g15", "shared/both", "ms/m0", "ms/m2", "ms/m3", "ms/m4"]);
+        assert_eq!(p3["has_more"], json!(false));
+        let all: Vec<String> = [&p1, &p2, &p3].iter().flat_map(|p| repos(p)).collect();
+        let mut unique = all.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), all.len(), "no repeat: {all:?}");
+        assert_eq!(all.len(), 18, "nothing lost after the outage: {all:?}");
     }
 
 }
