@@ -266,12 +266,14 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         let t = crate::control::EngineTuning::for_engine(engine, opts, hw);
         effective.context = Some(crate::control::engine_context_on(preset, opts, model, hw, &t, backend.gpu_vendor(), mode.gpus.as_ref()));
     }
-    // Share context defaults, but never present llama.cpp placement as PolyStrata's decision.
-    let resolved = if engine == EngineId::Polystrata {
-        crate::llama_cpp::resolve_parts_on_for(model, &effective, backend, preset, hw, mode.gpus.as_ref(), crate::llama_cpp::PlacementRule { notes: false, llama_args: false })
-    } else {
-        crate::llama_cpp::resolve_parts_on(model, &effective, backend, preset, hw, mode.gpus.as_ref())
+    // Share context defaults, but never present llama.cpp placement as PolyStrata's decision, and never lend llama.cpp's
+    // Flash Attention-aware compute reserve to an engine that does not apply that setting.
+    let placement = match engine {
+        EngineId::LlamaCpp => crate::llama_cpp::PlacementRule::llama_cpp(),
+        EngineId::Polystrata => crate::llama_cpp::PlacementRule::shared(false, false),
+        _ => crate::llama_cpp::PlacementRule::shared(true, true),
     };
+    let resolved = crate::llama_cpp::resolve_parts_on_for(model, &effective, backend, preset, hw, mode.gpus.as_ref(), placement);
     notes.extend(resolved.notes.iter().cloned());
     // A cache word the plan could not read is kept for the engine, but no figure is presented as if it had been sized: the
     // report is `estimated: false` and says why. This is the "unknown estimate is marked unknown" rule, not a refusal.
@@ -358,7 +360,9 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
     } else {
         notes.push(format!("The memory figures for {} are not measured; they use the Strata defaults.", engine.as_str()));
     }
-    est.kv = kv_type(engine, opts);
+    let (kv_k, kv_v) = kv_types(engine, opts);
+    est.kv = kv_k;
+    est.kv_v = kv_v;
     if !llama && crate::control::extra_flag_word(&opts.extra_args, "--kv").is_some() {
         // the person's own argument is the format that runs, so the estimate is made with it rather than with a default they replaced
         notes.push(format!(
@@ -670,7 +674,7 @@ fn refuse_vram_unreadable(r: &mut FitReport, message: String) {
 ///   context terms were declared for 512, and 256 under-estimates what these engines hold (`Estimator.ubatch` sizes both).
 ///
 /// The KV cache type is not decided here: it is the launch's own `cache_type`, or the person's own `--kv` in their extra arguments,
-/// with f16 when a person set neither (an upper bound for the specialist engines' own defaults), read by [`kv_type`]. What the shape
+/// with f16 when a person set neither (an upper bound for the specialist engines' own defaults), read by [`kv_types`]. What the shape
 /// reports for the layers is what is counted: a Qwen4-style model keeps a cache only in its attention layers (the header's
 /// `full_attention_interval`; its GDN layers keep a fixed state instead), and a header that does not say so is named in a note rather
 /// than guessed.
@@ -685,12 +689,15 @@ fn launch_overhead(engine: EngineId, resolved: &crate::llama_cpp::Resolved, opts
     (table, chunk.map_or(table.ubatch, u64::from))
 }
 
-/// The conversation-memory format the estimate is made with: the person's own `--kv` word when their extra arguments name one (a
+/// The conversation-memory formats the estimate is made with: the person's own `--kv` word when their extra arguments name one (a
 /// real argument of the Strata-family engines, and the format that runs), else their cache type, else f16. F16 stays the default when
 /// nothing was set, as it always was: it is an upper bound for the specialist engines' own defaults (Strata's `int8`, PolyStrata's
 /// `fp16`) and so never makes a start look smaller than it is. Format words whose size the estimator does not know keep f16 for the
 /// same reason. `KvType::Nvfp4` is 0.5625 bytes per element, the engine's own `kv_nvfp4_bytes_per_head`.
-fn kv_type(engine: EngineId, opts: &LaunchOptions) -> KvType {
+///
+/// llama.cpp's `-ctk` and `-ctv` can name different formats: return the K and V formats separately so the estimate charges each
+/// plane for its own elements (the same arithmetic the placement reserve uses), instead of pricing both at the larger word.
+fn kv_types(engine: EngineId, opts: &LaunchOptions) -> (KvType, KvType) {
     // The seven new words are llama.cpp's. A specialist with a stored one (it is refused at plan time) is not given a
     // figure for a word its engine never listed; the conservative f16 stays.
     let control = opts
@@ -701,14 +708,13 @@ fn kv_type(engine: EngineId, opts: &LaunchOptions) -> KvType {
     // `--kv` is the Strata engines' flag; llama.cpp has no such option, so its own list is not read for one
     if matches!(engine, EngineId::Strata | EngineId::Polystrata) {
         if let Some(word) = crate::control::extra_flag_word(&opts.extra_args, "--kv") {
-            return KvType::of_bytes(crate::control::kv_word_bytes(word)).unwrap_or(KvType::F16);
+            let t = KvType::of_bytes(crate::control::kv_word_bytes(word)).unwrap_or(KvType::F16);
+            return (t, t);
         }
-        return control;
+        return (control, control);
     }
     if engine == EngineId::LlamaCpp {
-        // `-ctk`/`-ctv` are the person's own when their extra arguments name them. K and V can differ (outside MLA models);
-        // the estimator has one cache figure, so it uses the larger word, which never makes the launch look smaller than it
-        // is. A word Plinth cannot size keeps the control's figure and the plan says the estimate is unknown.
+        // A word Plinth cannot size keeps the control's figure and the plan says the estimate is unknown.
         let user = crate::llama_cpp::extra::parse(&opts.extra_args);
         let bytes = |w: &Option<crate::llama_cpp::extra::KvWord>, fallback: KvType| -> KvType {
             match w {
@@ -719,11 +725,9 @@ fn kv_type(engine: EngineId, opts: &LaunchOptions) -> KvType {
                 None => fallback,
             }
         };
-        let k = bytes(&user.cache_k, control);
-        let v = bytes(&user.cache_v, control);
-        return if k.bytes_per_element() >= v.bytes_per_element() { k } else { v };
+        return (bytes(&user.cache_k, control), bytes(&user.cache_v, control));
     }
-    control
+    (control, control)
 }
 
 /// The estimator's word for a `CacheType`; the specialist engines only ever pass their own four.
@@ -1778,13 +1782,18 @@ mod tests {
     #[test]
     fn the_new_kv_words_are_sized_only_for_llama() {
         let o = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q5_0), ..Default::default() }, ..Default::default() };
-        assert_eq!(kv_type(EngineId::LlamaCpp, &o), KvType::Q5_0);
+        assert_eq!(kv_types(EngineId::LlamaCpp, &o), (KvType::Q5_0, KvType::Q5_0));
         for e in [EngineId::Strata, EngineId::Polystrata, EngineId::Basalt] {
-            assert_eq!(kv_type(e, &o), KvType::F16, "{e:?} keeps its conservative figure");
+            assert_eq!(kv_types(e, &o), (KvType::F16, KvType::F16), "{e:?} keeps its conservative figure");
         }
         // their own four words are unchanged
         let o = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q8_0), ..Default::default() }, ..Default::default() };
-        assert_eq!(kv_type(EngineId::Strata, &o), KvType::Q8_0);
+        assert_eq!(kv_types(EngineId::Strata, &o), (KvType::Q8_0, KvType::Q8_0));
+        // llama.cpp's K and V are kept apart when the person sets one side only, or different words on each side.
+        let k_only = LaunchOptions { extra_args: ["-ctk", "q4_0"].map(String::from).to_vec(), ..Default::default() };
+        assert_eq!(kv_types(EngineId::LlamaCpp, &k_only), (KvType::Q4_0, KvType::F16));
+        let both = LaunchOptions { extra_args: ["-ctk", "q8_0", "-ctv", "q5_1"].map(String::from).to_vec(), ..Default::default() };
+        assert_eq!(kv_types(EngineId::LlamaCpp, &both), (KvType::Q8_0, KvType::Q5_1));
     }
 
     #[test]
@@ -2212,5 +2221,85 @@ mod tests {
         let strata = run(&q4, &o, &hq, Backend::Cuda13, EngineId::Strata);
         let strata_fa = run(&q4, &with_fa, &hq, Backend::Cuda13, EngineId::Strata);
         assert_eq!((strata_fa.context, strata_fa.fits, strata_fa.need_vram_bytes), (strata.context, strata.fits, strata.need_vram_bytes), "{strata:?} / {strata_fa:?}");
+    }
+
+    /// Devin's mixed-precision finding on PR #320: with `-ctk q4_0` and f16 values, placement budgets the hybrid KV cache
+    /// at 2,624 MiB for 128K and keeps the whole model on the GPU, while the fit check used to price both planes at f16
+    /// (4,096 MiB) and reject the same recommendation. One split K/V calculation now sizes both the recommendation and
+    /// the fit report, so they agree; an explicit 64K also passes with the same cache settings.
+    #[test]
+    fn mixed_kv_formats_recommend_a_context_the_fit_accepts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "qwen35.gguf", &qwen35_9b());
+        let m = qwen35_model(&path);
+        let h = card_hw(16_384, 9_200, Some((8, 6)), 20);
+        let mixed = LaunchOptions { extra_args: ["-ctk", "q4_0"].map(String::from).to_vec(), tuning: Tuning { flash_attn: Some(true), ..Default::default() }, ..Default::default() };
+        let r = estimate(EngineId::LlamaCpp, &m, &mixed, PresetId::Balanced, Backend::Cuda12, &h);
+        assert_eq!(r.context, Some(131_072), "the split KV cache fits 128K: {r:?}");
+        assert!(r.fits && r.code.is_none(), "the recommendation has to pass its own fit check: {r:?}");
+        assert_eq!(r.offload.as_deref(), Some("fully on the GPU"), "{r:?}");
+        // The same figures with the cache formats swapped show the K and V planes are each charged at their own format.
+        let swapped = LaunchOptions { extra_args: ["-ctk", "f16", "-ctv", "q4_0"].map(String::from).to_vec(), tuning: Tuning { flash_attn: Some(true), ..Default::default() }, ..Default::default() };
+        let swapped = estimate(EngineId::LlamaCpp, &m, &swapped, PresetId::Balanced, Backend::Cuda12, &h);
+        assert_eq!(swapped.need_vram_bytes, r.need_vram_bytes, "standard attention has equal K and V element counts: {r:?} / {swapped:?}");
+        // At the same explicit 128K, pricing both planes at f16 needs more reserve and pushes layers off the card; the mixed
+        // launch keeps the whole model on the GPU and its fit accepts that placement.
+        let both_f16 = LaunchOptions { context: Some(131_072), tuning: Tuning { flash_attn: Some(true), ..Default::default() }, ..Default::default() };
+        let both_f16 = estimate(EngineId::LlamaCpp, &m, &both_f16, PresetId::Balanced, Backend::Cuda12, &h);
+        assert_eq!(both_f16.context, Some(131_072));
+        assert_ne!(both_f16.offload.as_deref(), Some("fully on the GPU"), "both-f16 needs a larger reserve at 128K: {both_f16:?}");
+        assert!(r.need_vram_bytes > 0 && r.fits, "{r:?}");
+        for ctx in [65_536u32, 131_072] {
+            let explicit = LaunchOptions { context: Some(ctx), extra_args: ["-ctk", "q4_0"].map(String::from).to_vec(), tuning: Tuning { flash_attn: Some(true), ..Default::default() }, ..Default::default() };
+            let r = estimate(EngineId::LlamaCpp, &m, &explicit, PresetId::Balanced, Backend::Cuda12, &h);
+            assert_eq!(r.context, Some(ctx));
+            assert!(r.fits && r.code.is_none(), "{ctx}: {r:?}");
+        }
+    }
+
+    /// Codex's finding on PR #320: the context-dependent placement reserve follows this launch's effective Flash
+    /// Attention, micro-batch and context, which are llama.cpp's own inputs. Near a placement threshold, toggling the
+    /// setting a Strata launch ignores used to change its offload and even turn its rejected fit into an accepted one.
+    /// Strata keeps one unchanged answer with or without the setting (in tuning or in extra arguments), and PolyStrata
+    /// keeps its own placement and explicit arguments.
+    #[test]
+    fn strata_and_polystrata_keep_their_offload_and_fit_when_the_llama_cpp_flash_attention_setting_toggles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "q4-heavy.gguf", &qwen4_heavy(Some(4)));
+        assert!(std::fs::metadata(&path).unwrap().len() < 1 << 20, "the synthetic fixture stays small on disk");
+        let mut m = qwen4_model(&path, Some(4));
+        m.total_bytes = 13 << 30;
+        let h = hw(Some(14_367), Some(20 << 30));
+        // 128K on a 14,367 MiB reading sits near the threshold where llama.cpp's FA-aware reserve moves the placement by
+        // several layers and would flip the fit check.
+        let base_opts = LaunchOptions { context: Some(131_072), ..Default::default() };
+        let mut toggled = base_opts.clone();
+        toggled.tuning.flash_attn = Some(false);
+        let mut extra_fa_off = base_opts.clone();
+        extra_fa_off.extra_args = ["-fa", "off"].map(String::from).to_vec();
+        let strata_base = run(&m, &base_opts, &h, Backend::Cuda13, EngineId::Strata);
+        assert!(
+            strata_base.offload.as_deref().is_some_and(|s| s.ends_with("layers on the GPU") && !s.starts_with("0/")),
+            "the fixture has to be a partial GPU placement near the threshold: {strata_base:?}"
+        );
+        assert!(!strata_base.fits, "the fixture has to be near enough to the threshold that the old reserve flipped the fit: {strata_base:?}");
+        for engine in [EngineId::Strata, EngineId::Polystrata] {
+            let base = if engine == EngineId::Strata { strata_base.clone() } else { run(&m, &base_opts, &h, Backend::Cuda13, engine) };
+            for (what, o) in [("tuning.flash_attn", &toggled), ("extra -fa off", &extra_fa_off)] {
+                let r = run(&m, o, &h, Backend::Cuda13, engine);
+                assert_eq!(
+                    (r.context, r.offload.clone(), r.fits, r.code.clone(), r.need_vram_bytes, r.need_ram_bytes),
+                    (base.context, base.offload.clone(), base.fits, base.code.clone(), base.need_vram_bytes, base.need_ram_bytes),
+                    "{engine:?}: the ignored llama.cpp {what} changed the estimate: {base:?} / {r:?}"
+                );
+            }
+        }
+        // PolyStrata's own explicit `--kv nvfp4` keeps its own figures too, with the setting on or off.
+        let mut poly = LaunchOptions { context: Some(131_072), extra_args: ["--kv", "nvfp4"].map(String::from).to_vec(), ..Default::default() };
+        let poly_base = run(&m, &poly, &h, Backend::Cuda13, EngineId::Polystrata);
+        poly.tuning.flash_attn = Some(false);
+        let poly_fa = run(&m, &poly, &h, Backend::Cuda13, EngineId::Polystrata);
+        assert_eq!((poly_fa.context, poly_fa.fits, poly_fa.need_vram_bytes), (poly_base.context, poly_base.fits, poly_base.need_vram_bytes), "{poly_base:?} / {poly_fa:?}");
+        assert!(poly_base.offload.is_none(), "PolyStrata never shows a llama.cpp layer split: {poly_base:?}");
     }
 }

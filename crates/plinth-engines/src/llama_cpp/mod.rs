@@ -750,8 +750,14 @@ struct Basis<'a> {
     kv_v_bytes: f64,
     /// The micro-batch the launch passes (`-ub`), for the compute-buffer reserve the estimate sizes.
     ubatch: u32,
-    /// Whether the launch runs with Flash Attention on: the person's choice, else what the effective card supports.
-    flash_attention: bool,
+    /// The effective Flash Attention setting when this is llama.cpp's own placement: its compute reserve follows the launch's
+    /// context, micro-batch and this setting. `None` for another engine's placement, which keeps the flat measured floor
+    /// because it does not apply llama.cpp's `tuning.flash_attn` or size its estimate with it.
+    flash_attention: Option<bool>,
+    /// The model's feed-forward activation width and vocabulary, as the hub estimator's `ModelShape::from_gguf` reads them.
+    /// They size the compute-buffer reserve (Qwen4's logits tensor and MoE expert width are not the 3x/150k fallbacks).
+    compute_n_ff: u64,
+    compute_n_vocab: Option<u64>,
     /// A person's own `-ngl auto/all` or `--cpu-moe` is an explicit placement Plinth cannot size, even when it names no number.
     force_explicit: bool,
 }
@@ -765,16 +771,19 @@ impl Basis<'_> {
     /// buffer the hub estimator computes for this launch's micro-batch and effective Flash Attention setting (the context
     /// mask and, with Flash Attention off, the score matrices grow with the context). Never below the measured floor.
     fn compute_reserve_mib(&self, context: u32) -> u64 {
+        let Some(flash_attention) = self.flash_attention else {
+            return COMPUTE_RESERVE_MIB;
+        };
         let overhead = plinth_hub::estimate::overhead_for("llama_cpp");
         let f = &self.model.facts;
         let compute = plinth_hub::estimate::compute_buffer_bytes(
             f.architecture.as_deref().unwrap_or(""),
             f.embedding_length.unwrap_or(0),
             f.head_count.unwrap_or(0),
-            0,
-            None,
+            self.compute_n_ff,
+            self.compute_n_vocab,
             overhead,
-            self.flash_attention,
+            flash_attention,
             u64::from(self.ubatch),
             u64::from(context),
         );
@@ -926,12 +935,22 @@ pub(crate) struct PlacementRule {
     /// Parse the person's own llama.cpp flags (`-c`, `-ctk`, `-ngl`, ...). Only the llama.cpp adapter does: another engine's
     /// extra arguments are its own language, and reading them as llama.cpp's would change a launch nobody asked to change.
     pub llama_args: bool,
+    /// Whether the placement reserve follows this launch's context, micro-batch and effective Flash Attention (the same
+    /// inputs the llama.cpp estimate uses). Only llama.cpp's own placement does: the Strata engines do not apply
+    /// `tuning.flash_attn` or size their estimate with it, so the flat measured floor stays for them.
+    pub llama_compute_reserve: bool,
 }
 
 impl PlacementRule {
     /// llama.cpp's own placement, with its own notes and its own conversation-memory bound.
     pub(crate) fn llama_cpp() -> PlacementRule {
-        PlacementRule { notes: true, llama_args: true }
+        PlacementRule { notes: true, llama_args: true, llama_compute_reserve: true }
+    }
+
+    /// The shared placement defaults another engine borrows from the estimate, without llama.cpp's Flash Attention-aware
+    /// compute reserve: that setting and the resulting layer placement are not its own.
+    pub(crate) fn shared(notes: bool, llama_args: bool) -> PlacementRule {
+        PlacementRule { notes, llama_args, llama_compute_reserve: false }
     }
 }
 
@@ -1016,14 +1035,23 @@ fn resolve_parts_with(
     };
     let cpu_only = cards.is_empty() || backend == Backend::Cpu || o.force_cpu;
     // The effective Flash Attention setting the estimate uses too: the person's own choice (`-fa`), else whether the first
-    // effective card supports it (an unread capability keeps the estimator's supported default).
-    let flash_supported = cards
-        .indices
-        .first()
-        .and_then(|i| hw.gpus.get(*i))
-        .and_then(|g| g.compute_capability)
-        .map_or(true, |(major, _)| major >= 7);
-    let flash_attention = o.tuning.flash_attn.unwrap_or(flash_supported);
+    // effective card supports it (an unread capability keeps the estimator's supported default). Only llama.cpp's own
+    // placement follows it; another engine keeps the flat measured floor (see `PlacementRule::llama_compute_reserve`).
+    let flash_attention = placement.llama_compute_reserve.then(|| {
+        let flash_supported = cards
+            .indices
+            .first()
+            .and_then(|i| hw.gpus.get(*i))
+            .and_then(|g| g.compute_capability)
+            .map_or(true, |(major, _)| major >= 7);
+        o.tuning.flash_attn.unwrap_or(flash_supported)
+    });
+    // The hub estimator sizes the compute buffer with the model's own feed-forward width and vocabulary. Read them from
+    // the header for llama.cpp's own placement reserve too (metadata only, `gguf_meta` is not part of a pack's identity);
+    // when the header cannot be read, the old fallback stays.
+    let compute_meta = placement.llama_compute_reserve.then(|| crate::gguf_meta::read_meta(model.first())).flatten();
+    let compute_n_ff = compute_meta.as_ref().map_or(0, |m| m.feed_forward_width(f.expert_count, f.expert_used_count));
+    let compute_n_vocab = compute_meta.as_ref().and_then(|m| m.vocab_size);
     let default_k_bytes = o.tuning.cache_type.map_or(CacheType::F16.bytes_per_element(), |c| c.bytes_per_element());
     let k_bytes = user.cache_k.as_ref().map_or(Some(default_k_bytes), extra::KvWord::bytes);
     let v_bytes = user.cache_v.as_ref().map_or(Some(default_k_bytes), extra::KvWord::bytes);
@@ -1041,6 +1069,8 @@ fn resolve_parts_with(
         kv_v_bytes: v_bytes.unwrap_or(CacheType::F16.bytes_per_element()),
         ubatch,
         flash_attention,
+        compute_n_ff,
+        compute_n_vocab,
         force_explicit,
     };
     let train = f.context_length.and_then(|c| u32::try_from(c).ok());
@@ -1254,6 +1284,7 @@ fn context_of(model: &ModelFiles) -> (Option<u32>, crate::context::RopeScaling) 
             rope_scaling_factor: f.rope_scaling_factor,
             rope_scaling_original_context: f.rope_scaling_original_context,
             rope_freq_base: f.rope_freq_base,
+            ..Default::default()
         })
     } else {
         crate::gguf_meta::read_meta(first)
@@ -2560,4 +2591,73 @@ mod tests {
         let bad = LaunchOptions { extra_args: vec!["--port".into(), "9999".into()], ..Default::default() };
         assert!(a.plan(&p.model, &bad).is_err());
     }
+
+    /// Devin's finding on PR #320: the compute-buffer reserve fed llama.cpp's estimator the 3x-width fallback and the
+    /// 150k-vocabulary fallback for every model. Qwen4's `qwen4exp` logits tensor uses the real vocabulary (248,320) and
+    /// its MoE activation uses `expert_feed_forward_length * expert_used_count`, so the reserve underbudgeted the card
+    /// and could place more layers on the GPU than the fit estimate accepts. The header values now drive it exactly like
+    /// the estimator's own `ModelShape`.
+    #[test]
+    fn qwen4_placement_reserve_uses_the_headers_feed_forward_width_and_vocab() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qwen4-35b-a3b.gguf");
+        let bytes = plinth_hub::gguf::builder::GgufBuilder::new()
+            .kv("general.architecture", plinth_hub::gguf::builder::V::Str("qwen4exp".into()))
+            .kv("qwen4exp.block_count", plinth_hub::gguf::builder::V::U32(41))
+            .kv("qwen4exp.nextn_predict_layers", plinth_hub::gguf::builder::V::U32(1))
+            .kv("qwen4exp.full_attention_interval", plinth_hub::gguf::builder::V::U32(4))
+            .kv("qwen4exp.embedding_length", plinth_hub::gguf::builder::V::U32(2048))
+            .kv("qwen4exp.attention.head_count", plinth_hub::gguf::builder::V::U32(16))
+            .kv("qwen4exp.attention.head_count_kv", plinth_hub::gguf::builder::V::U32(2))
+            .kv("qwen4exp.attention.key_length", plinth_hub::gguf::builder::V::U32(256))
+            .kv("qwen4exp.feed_forward_length", plinth_hub::gguf::builder::V::U32(2048))
+            .kv("qwen4exp.expert_count", plinth_hub::gguf::builder::V::U32(128))
+            .kv("qwen4exp.expert_used_count", plinth_hub::gguf::builder::V::U32(8))
+            .kv("qwen4exp.expert_feed_forward_length", plinth_hub::gguf::builder::V::U32(1024))
+            .kv("qwen4exp.context_length", plinth_hub::gguf::builder::V::U32(262_144))
+            .kv("tokenizer.ggml.tokens", plinth_hub::gguf::builder::V::ArrStr(vec!["t".into(); 248_320]))
+            .tensor("token_embd.weight", &[2048, 248_320], 1)
+            .build(1024);
+        std::fs::write(&path, &bytes).unwrap();
+        let mut m = ModelFiles::from_gguf(&path).unwrap();
+        m.total_bytes = 13 << 30;
+        let meta = crate::gguf_meta::read_meta(&path).expect("header metadata");
+        assert_eq!((meta.feed_forward_length, meta.expert_feed_forward_length, meta.vocab_size), (Some(2048), Some(1024), Some(248_320)));
+        assert_eq!(meta.feed_forward_width(m.facts.expert_count, m.facts.expert_used_count), 8192);
+        // The same shape the hub estimator reads from this header.
+        let plinth_hub::gguf::ParseOutcome::Done(header) = plinth_hub::gguf::parse_header(&bytes, Some(bytes.len() as u64)).unwrap() else {
+            panic!("the synthetic header should parse whole");
+        };
+        let traits = plinth_hub::compat::LlamaCppBuild::pinned().traits("qwen4exp");
+        let shape = plinth_hub::estimate::ModelShape::from_gguf(&header, &traits).unwrap();
+        assert_eq!((shape.n_ff, shape.n_vocab), (8192, Some(248_320)));
+
+        let opts = LaunchOptions { context: Some(131_072), tuning: Tuning { flash_attn: Some(true), ..Default::default() }, ..Default::default() };
+        let free_mib = 5000;
+        let hw = HardwareFacts {
+            gpus: vec![GpuFacts { name: "card".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 16384, vram_free_mib: Some(free_mib), compute_capability: Some((8, 6)), driver_version: None }],
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: Some(20 << 30),
+        };
+        let r = resolve_parts(&m, &opts, Backend::Cuda12, PresetId::Balanced, &hw);
+        let overhead = plinth_hub::estimate::overhead_for("llama_cpp");
+        let real_compute = plinth_hub::estimate::compute_buffer_bytes("qwen4exp", 2048, 16, shape.n_ff, shape.n_vocab, overhead, true, 256, 131_072);
+        let old_compute = plinth_hub::estimate::compute_buffer_bytes("qwen4exp", 2048, 16, 0, None, overhead, true, 256, 131_072);
+        let real_reserve = COMPUTE_RESERVE_MIB.max((overhead.gpu_context_bytes + real_compute).div_ceil(MIB));
+        let old_reserve = COMPUTE_RESERVE_MIB.max((overhead.gpu_context_bytes + old_compute).div_ceil(MIB));
+        assert!(real_reserve > old_reserve, "the real Qwen4 width/vocab must need a larger reserve: {real_reserve} vs {old_reserve}");
+        let kv = kv_estimate_mib(&m.facts, 131_072, 2.0);
+        let usable = free_mib - real_reserve - kv - 512;
+        assert!(
+            r.notes.iter().any(|n| n.contains(&format!("about {usable} MiB of video memory is usable"))),
+            "the reserve did not use the header's width/vocab: {:?}",
+            r.notes
+        );
+        assert!(
+            !r.notes.iter().any(|n| n.contains(&format!("about {} MiB of video memory is usable", free_mib - old_reserve - kv - 512))),
+            "the old fallback is still in use: {:?}",
+            r.notes
+        );
+    }
+
 }
