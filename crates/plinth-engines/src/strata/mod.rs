@@ -198,7 +198,21 @@ impl StrataAdapter {
             Some(m) => qwen4::conversion_sources(&self.library, m),
             None => qwen4::gguf_sources(),
         };
-        for (name, sha) in control::tool_shas(&env.control_dir, &GGUF_TOOLS)? {
+        let tools = control::tool_shas(&env.control_dir, &GGUF_TOOLS).map_err(|error| {
+            if let Error::Io { path, .. } = &error {
+                // The shared hash helper currently reports any read failure as NotFound. Confirm
+                // absence before suggesting installation; other I/O problems keep their old path.
+                if matches!(std::fs::metadata(path), Err(cause) if cause.kind() == std::io::ErrorKind::NotFound) {
+                    if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                        return Error::Unsupported(format!(
+                            "Strata GGUF preparation requires tools/{name}, which is missing from this Control folder. Use a managed Strata installation in Plinth, or select a complete Control folder. Plinth did not change the imported installation."
+                        ));
+                    }
+                }
+            }
+            error
+        })?;
+        for (name, sha) in tools {
             sources.push(SourceInput::new(format!("tool:{name}"), sha));
         }
         Ok(Inputs { engine_id: "strata".into(), engine_version: Self::control_version(build)?, format_version: 1, prep_flags: Self::gguf_flags(), sources })
