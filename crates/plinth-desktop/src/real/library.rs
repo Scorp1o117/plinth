@@ -220,33 +220,35 @@ pub fn import_with_file(root: &Path, repo: &str, revision: Option<&str>, file: &
 /// The file Plinth prepares for a library selection: a model family's companion (the `MTP/` draft layer of issue #75,
 /// a `Vision.strata` picture file, a GGUF `*-MTP.gguf` draft of issue #163) is replaced by the main file of the model,
 /// so the engine is never handed a 0.38 GB draft layer. A selection that already names the model, or any other file, is
-/// returned as it is.
+/// returned as it is. A native pack companion with no eligible main pack in the listing is refused (`None`): it stays
+/// visible in the library, but it is never a launch identity, because the native loader can search the source folder
+/// and load a replacement pack the library never listed.
 ///
 /// The main file comes from `files`, the listing of the model folder the selection belongs to, in the companion's own
 /// variant/package folder (then its ancestors) — never from the folder beside a referenced source path, and never from
 /// a sibling variant. For an import in place the listing and the source folder differ (the bytes stay on another
 /// volume), and reading the source folder paired the companion with a file this library does not list: a start of that
 /// file had no model id, so the model's own launch profile could not be read for it (issue #291).
-fn prepared_file(path: PathBuf, files: &[FolderFile]) -> PathBuf {
+fn prepared_file(path: PathBuf, files: &[FolderFile]) -> Option<PathBuf> {
     use plinth_core::native::{file_role, PackRole};
     let role = file_role(&path.to_string_lossy());
     if role == PackRole::Main {
-        return path;
+        return Some(path);
     }
     let dir = files.iter().find(|f| f.absolute == path).map_or("", |f| rel_dir(&f.path));
     let dirs = dir_and_ancestors(dir);
     if plinth_core::native::is_pack(&path.to_string_lossy()) {
         // A native pack's companion (a draft layer, a picture file) belongs to the nearest main pack of its own format
-        // and package in the listing. When the listing holds only companions (or only another format), the selection
-        // stays what it is: no file in a source folder is borrowed, and a sibling variant folder is not guessed.
+        // and package in the listing. When the listing holds only companions (or only another format), refuse the
+        // launch: no file in a source folder is borrowed, and a sibling variant folder is not guessed.
         let lower = path.to_string_lossy().to_ascii_lowercase();
         let want = if lower.ends_with(".basalt") { ".basalt" } else { ".strata" };
         for d in &dirs {
             if let Some(pack) = main_pack_in(d, files, Some(want)) {
-                return pack;
+                return Some(pack);
             }
         }
-        return path;
+        return None;
     }
     // A PLE table belongs to a Strata native package, so a main Strata pack wins for it; every other GGUF companion is
     // paired with the GGUF model (shard 1 of a split), then a main pack.
@@ -254,21 +256,21 @@ fn prepared_file(path: PathBuf, files: &[FolderFile]) -> PathBuf {
     for d in &dirs {
         if ple {
             if let Some(pack) = main_pack_in(d, files, Some(".strata")) {
-                return pack;
+                return Some(pack);
             }
             if let Some(main) = main_gguf_in(d, files) {
-                return main;
+                return Some(main);
             }
         } else {
             if let Some(main) = main_gguf_in(d, files) {
-                return main;
+                return Some(main);
             }
             if let Some(pack) = main_pack_in(d, files, None) {
-                return pack;
+                return Some(pack);
             }
         }
     }
-    path
+    Some(path)
 }
 
 /// The folder part of a listing path (`Q8/MTP/x` -> `Q8/MTP`, `Model.gguf` -> `""`).
@@ -462,7 +464,7 @@ pub fn listed_model_path(root: &Path, repo: &str, revision: Option<&str>, file: 
             return None;
         }
     }
-    Some(prepared_file(absolute, &have))
+    prepared_file(absolute, &have)
 }
 
 /// One folder name of the library layout (`models/<owner>/<repo>/<revision>/`): a plain component and nothing else, so a
@@ -522,8 +524,18 @@ pub fn find_model_path_at(root: &Path, repo: &str, revision: Option<&str>, file:
         }
         revisions.sort_by_key(|e| !e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(want)));
     } else {
-        // Keep ordinary Hub selections on main when several unpinned revisions have the same name.
-        revisions.sort_by_key(|rev| rev.file_name() != "main");
+        // Keep ordinary Hub selections on main when several unpinned revisions have the same name. Among the rest, use
+        // the same order as [`list`]: the most recently modified folder first (the listing sorts by `added_ms`, newest
+        // first), with the stable scan order for equal timestamps. The UI's identityless selection follows this too.
+        let added_ms = |path: &Path| {
+            std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        };
+        revisions.sort_by_key(|rev| (rev.file_name().to_str() != Some("main"), std::cmp::Reverse(added_ms(&rev.path()))));
     }
     for rev in revisions {
         let rev_dir = rev.path();
@@ -571,6 +583,7 @@ pub fn find_model_path_at(root: &Path, repo: &str, revision: Option<&str>, file:
         let pick = candidates
             .iter()
             // an exact selection may name a companion (an old saved `MTP/...strata`): `prepared_file` hands the main file
+            // (or refuses a native companion that has no eligible listed main)
             .find(|f| f.path.eq_ignore_ascii_case(file) || (!file.contains('/') && f.path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(file))))
             .or_else(|| {
                 // A saved variant id (`UD-Q4_K_XL/Qwen4-...-UD-Q4_K_XL`, from an offline catalog card
@@ -593,10 +606,10 @@ pub fn find_model_path_at(root: &Path, repo: &str, revision: Option<&str>, file:
             })
             .or_else(|| if fl.is_empty() || exact_pack { None } else { candidates.iter().find(|f| pack_engine(&f.path).is_none() && f.path.to_ascii_lowercase().contains(&fl) && !plinth_core::native::is_companion(&f.path)) });
         if let Some(p) = pick {
-            return Some(prepared_file(p.absolute.clone(), &files));
+            return prepared_file(p.absolute.clone(), &files);
         }
         if best.is_none() && !exact_pack && !exact_ask {
-            best = candidates.iter().find(|f| (fl.is_empty() || pack_engine(&f.path).is_none()) && !plinth_core::native::is_companion(&f.path) && (f.path.contains("00001-of-") || !f.path.contains("-of-"))).map(|f| prepared_file(f.absolute.clone(), &files));
+            best = candidates.iter().find(|f| (fl.is_empty() || pack_engine(&f.path).is_none()) && !plinth_core::native::is_companion(&f.path) && (f.path.contains("00001-of-") || !f.path.contains("-of-"))).and_then(|f| prepared_file(f.absolute.clone(), &files));
         }
     }
     best
@@ -2408,5 +2421,126 @@ mod tests {
         write(&rev.join("Draft-MTP.strata"), &[3u8; 64]);
         let picked = resolve_choice(&library, "local/Tie", None, "Draft-MTP.strata", None).1.unwrap_or_else(|| panic!("the draft resolves"));
         assert_eq!(picked, rev.join("B.strata"), "the last equal maximum is chosen in both Rust and the UI");
+    }
+
+    /// Review: a surviving native companion in an import in place is never a launch identity on its own. The library
+    /// keeps it listed, but a start must refuse it before the native loader walks the source folder and can pick an
+    /// unlisted replacement pack that was never imported (and whose bytes would run with the companion's profile).
+    #[test]
+    fn a_native_companion_without_a_listed_main_is_refused_before_the_native_loader_can_pick_an_unlisted_pack() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let source = d.path().join("elsewhere").join("Pack");
+        let rev = library.join("models").join("local").join("Pack").join("imported");
+        let companion_rel = "MTP/Draft-MTP.strata";
+        let companion = source.join(companion_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let replacement = source.join("Replacement.strata");
+        write(&companion, &[3u8; 64]);
+        write(&replacement, &[4u8; 8192]);
+        // The only listed file is the surviving companion: the main pack referenced earlier is gone from the source.
+        write(
+            &rev.join(plinth_runtime::library::IMPORT_SIDECAR),
+            serde_json::to_vec(&json!({
+                "schema": 1, "source_folder": source, "imported_unix": 0,
+                "referenced": [
+                    { "path": "Gone-Main.strata", "absolute": source.join("Gone-Main.strata"), "size": 1024, "sha256": "" },
+                    { "path": companion_rel, "absolute": companion.clone(), "size": 64, "sha256": "" },
+                ],
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        let rows = list(&library);
+        let listed: Vec<&str> = rows[0]["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+        assert_eq!(listed, vec![companion_rel], "the companion stays visible in the library");
+        // The fixture really is one the native loader redirects to the unlisted replacement when handed the companion.
+        let loaded = plinth_engines::ModelFiles::open(&companion).unwrap_or_else(|e| panic!("the replacement is a readable native model: {e}"));
+        assert_eq!(loaded.first(), replacement.as_path(), "the native loader would pick the unlisted replacement from the source folder");
+        let companion_id = format!("local/Pack/imported/{companion_rel}");
+        // Start resolution refuses the companion, by exact id and by legacy name, before the native loader is called.
+        assert_eq!(resolve_choice(&library, "local/Pack", None, companion_rel, None).1, None);
+        assert_eq!(resolve_choice(&library, "local/Pack", None, companion_rel, Some(&companion_id)).1, None);
+        // With a listed main of its own format beside it, the companion still resolves to that listed main, never the
+        // larger unlisted replacement in the source folder.
+        let listed_main_rel = "Remote-Main.strata";
+        let listed_main = source.join(listed_main_rel);
+        write(&listed_main, &[1u8; 1024]);
+        write(
+            &rev.join(plinth_runtime::library::IMPORT_SIDECAR),
+            serde_json::to_vec(&json!({
+                "schema": 1, "source_folder": source, "imported_unix": 0,
+                "referenced": [
+                    { "path": listed_main_rel, "absolute": listed_main.clone(), "size": 1024, "sha256": "" },
+                    { "path": companion_rel, "absolute": companion.clone(), "size": 64, "sha256": "" },
+                ],
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(resolve_choice(&library, "local/Pack", None, companion_rel, None).1, Some(listed_main.clone()));
+        assert_eq!(resolve_choice(&library, "local/Pack", None, companion_rel, Some(&companion_id)).1, Some(listed_main));
+    }
+
+    /// Review: an identityless selection (a saved legacy companion without a library id or revision) resolves the same
+    /// row the library list shows: `main` first, then the most recently modified folder. The UI and the start must not
+    /// pick different rows when two versions list a file with the same name and have different defaults.
+    #[test]
+    fn an_identityless_companion_follows_the_same_row_order_as_the_library_list() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let repo = "acme/versions";
+        let old = library.join("models").join("acme").join("versions").join("a-old");
+        let new = library.join("models").join("acme").join("versions").join("z-new");
+        write(&old.join("Model.gguf"), &[1u8; 1024]);
+        write(&old.join("Model-MTP.gguf"), &[2u8; 64]);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        write(&new.join("Model.gguf"), &[3u8; 1024]);
+        write(&new.join("Model-MTP.gguf"), &[4u8; 64]);
+        let rows = list(&library);
+        assert_eq!(rows[0]["id"], json!("acme/versions@z-new"), "the newest row is listed first: {rows:?}");
+        assert_eq!(rows[1]["id"], json!("acme/versions@a-old"));
+        let picked = resolve_choice(&library, repo, None, "Model-MTP.gguf", None).1.unwrap_or_else(|| panic!("the legacy companion resolves"));
+        assert_eq!(picked, new.join("Model.gguf"), "the legacy companion uses the same newest row the list shows");
+    }
+
+    /// Review: two variants with the same main basename in one referenced import are resolved through their own
+    /// companions to distinct main ids, and saving a profile through one companion (the main id the UI maps it to)
+    /// never changes the other variant's profiles.
+    #[test]
+    fn two_same_named_variant_mains_resolved_through_their_companions_keep_separate_profiles() {
+        use plinth_engines::modelmeta::{LaunchProfile, ModelStore, FILE_NAME};
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let source = d.path().join("elsewhere").join("Variants");
+        let rev = library.join("models").join("local").join("Variants").join("imported");
+        let mut referenced = Vec::new();
+        for rel in ["Q4/Model.strata", "Q4/MTP/Model-MTP.strata", "Q8/Model.strata", "Q8/MTP/Model-MTP.strata"] {
+            let absolute = source.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            write(&absolute, &[9u8; 64]);
+            referenced.push(json!({ "path": rel, "absolute": absolute, "size": 64, "sha256": "" }));
+        }
+        write(
+            &rev.join(plinth_runtime::library::IMPORT_SIDECAR),
+            serde_json::to_vec(&json!({ "schema": 1, "source_folder": source, "imported_unix": 0, "referenced": referenced })).unwrap().as_slice(),
+        );
+        let q4_companion = "Q4/MTP/Model-MTP.strata";
+        let q8_companion = "Q8/MTP/Model-MTP.strata";
+        let q4_main = resolve_choice(&library, "local/Variants", None, q4_companion, None).1.unwrap_or_else(|| panic!("the Q4 companion resolves"));
+        let q8_main = resolve_choice(&library, "local/Variants", None, q8_companion, Some(&format!("local/Variants/imported/{q8_companion}"))).1.unwrap_or_else(|| panic!("the Q8 companion resolves"));
+        assert_eq!(q4_main, source.join("Q4").join("Model.strata"));
+        assert_eq!(q8_main, source.join("Q8").join("Model.strata"));
+        let q4_id = model_id_of(&library, &q4_main).unwrap();
+        let q8_id = model_id_of(&library, &q8_main).unwrap();
+        assert_eq!((q4_id.as_str(), q8_id.as_str()), ("local/Variants/imported/Q4/Model.strata", "local/Variants/imported/Q8/Model.strata"));
+        let store = ModelStore::new(&plinth_engines::Library::new(&library));
+        store.save_profile(&q8_id, LaunchProfile::new("q8-default")).unwrap();
+        assert_eq!(store.get(&q8_id).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["q8-default"]);
+        assert!(store.get(&q4_id).unwrap().profiles.is_empty(), "Q4 must not inherit the profile saved through Q8's companion");
+        store.save_profile(&q4_id, LaunchProfile::new("q4-default")).unwrap();
+        assert_eq!(store.get(&q8_id).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["q8-default"]);
+        let raw: Value = serde_json::from_slice(&std::fs::read(rev.join(FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(raw["models"]["Q4/Model.strata"]["profiles"][0]["name"], "q4-default", "{raw}");
+        assert_eq!(raw["models"]["Q8/Model.strata"]["profiles"][0]["name"], "q8-default", "{raw}");
+        assert!(raw["models"].get("Model.strata").is_none(), "no shared basename entry: {raw}");
     }
 }

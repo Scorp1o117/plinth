@@ -140,13 +140,37 @@ const TIE_DRAFT = { name: 'Draft-MTP.strata', size_gb: 0.4, kind: 'draft', id: `
 const TIE_ROW = {
   id: `${TIE_REPO}@imported`, repo: TIE_REPO, source: 'import', path: 'X:\\lib\\models\\local\\Tie\\imported', files: [TIE_A, TIE_B, TIE_DRAFT],
 };
+const ORPHAN_REPO = 'local/OrphanPack';
+const ORPHAN_DRAFT = { name: 'Draft-MTP.strata', size_gb: 0.4, kind: 'draft', id: `${ORPHAN_REPO}/imported/Draft-MTP.strata` };
+const ORPHAN_ROW = {
+  id: `${ORPHAN_REPO}@imported`, repo: ORPHAN_REPO, source: 'import', path: 'X:\\lib\\models\\local\\OrphanPack\\imported', files: [ORPHAN_DRAFT],
+};
+const LEGACY_REPO = 'acme/legacy';
+const LEGACY_OLD_MAIN = { name: 'Model.strata', size_gb: 4, kind: 'model', id: `${LEGACY_REPO}/a-old/Model.strata` };
+const LEGACY_OLD_DRAFT = { name: 'Model-MTP.gguf', size_gb: 0.4, kind: 'draft', id: `${LEGACY_REPO}/a-old/Model-MTP.gguf` };
+const LEGACY_OLD_ROW = {
+  id: `${LEGACY_REPO}@a-old`, repo: LEGACY_REPO, source: 'download', path: 'X:\\lib\\models\\acme\\legacy\\a-old', files: [LEGACY_OLD_MAIN, LEGACY_OLD_DRAFT],
+};
+const LEGACY_NEW_MAIN = { name: 'Model.strata', size_gb: 4, kind: 'model', id: `${LEGACY_REPO}/z-new/Model.strata` };
+const LEGACY_NEW_DRAFT = { name: 'Model-MTP.gguf', size_gb: 0.4, kind: 'draft', id: `${LEGACY_REPO}/z-new/Model-MTP.gguf` };
+const LEGACY_NEW_ROW = {
+  id: `${LEGACY_REPO}@z-new`, repo: LEGACY_REPO, source: 'download', path: 'X:\\lib\\models\\acme\\legacy\\z-new', files: [LEGACY_NEW_MAIN, LEGACY_NEW_DRAFT],
+};
+const SAMENAME_REPO = 'local/SameName';
+const SN_Q4 = { name: 'Q4/Model.strata', size_gb: 4, kind: 'model', id: `${SAMENAME_REPO}/imported/Q4/Model.strata` };
+const SN_Q4_DRAFT = { name: 'Q4/MTP/Model-MTP.strata', size_gb: 0.4, kind: 'draft', id: `${SAMENAME_REPO}/imported/Q4/MTP/Model-MTP.strata` };
+const SN_Q8 = { name: 'Q8/Model.strata', size_gb: 8, kind: 'model', id: `${SAMENAME_REPO}/imported/Q8/Model.strata` };
+const SN_Q8_DRAFT = { name: 'Q8/MTP/Model-MTP.strata', size_gb: 0.4, kind: 'draft', id: `${SAMENAME_REPO}/imported/Q8/MTP/Model-MTP.strata` };
+const SAMENAME_ROW = {
+  id: `${SAMENAME_REPO}@imported`, repo: SAMENAME_REPO, source: 'import', path: 'X:\\lib\\models\\local\\SameName\\imported', files: [SN_Q4, SN_Q4_DRAFT, SN_Q8, SN_Q8_DRAFT],
+};
 
 function profile(name, context = 4096, engine = 'llama_cpp') {
   return { profiles: [{ name, engine, context }], default_profile: name };
 }
 
 function setup(current = null) {
-  S.library = clone([REMOTE_ROW, PACK_ROW, VERSIONS_ROW, VARIANTS_ROW, TIE_ROW]);
+  S.library = clone([REMOTE_ROW, PACK_ROW, VERSIONS_ROW, VARIANTS_ROW, TIE_ROW, ORPHAN_ROW, LEGACY_NEW_ROW, LEGACY_OLD_ROW, SAMENAME_ROW]);
   S.current = current ? clone(current) : null;
   S.settings = {};
   S.cards = new Map();
@@ -204,6 +228,47 @@ test('a saved companion selection reads and writes the main model identity, neve
   setup(tie);
   assert.equal(params.currentId(), TIE_B.id);
   assert.equal(await hub.defaultProfileFor(tie.repo, tie.file, tie.engine, null, tie.library_id), 'b-default');
+});
+
+test('a native companion with no listed main is not a launch identity and keeps no companion profile', async () => {
+  settingsByModel.clear();
+  settingsByModel.set(ORPHAN_DRAFT.id, profile('orphan-draft', 2048, 'strata'));
+  for (const sel of [
+    { repo: ORPHAN_REPO, file: ORPHAN_DRAFT.name, engine: 'strata', library_id: ORPHAN_DRAFT.id },
+    { repo: ORPHAN_REPO, file: ORPHAN_DRAFT.name, engine: 'strata' },
+  ]) {
+    setup(sel);
+    assert.equal(params.currentId(), '', `a native companion alone has no page identity: ${JSON.stringify(sel)}`);
+    assert.equal(await hub.defaultProfileFor(sel.repo, sel.file, sel.engine, null, sel.library_id || null), null);
+    assert.deepEqual(asked, [], 'the companion entry settings are never used as a model profile');
+  }
+});
+
+test('an identityless legacy companion follows the listed row order but sends no guessed default', async () => {
+  settingsByModel.clear();
+  settingsByModel.set(LEGACY_NEW_MAIN.id, profile('new-default', 8192, 'strata'));
+  settingsByModel.set(LEGACY_OLD_MAIN.id, profile('old-default', 4096, 'strata'));
+  const legacy = { repo: LEGACY_REPO, file: LEGACY_NEW_DRAFT.name, engine: 'strata' };
+  setup(legacy);
+  assert.equal(params.currentId(), LEGACY_NEW_MAIN.id, 'Parameters shows the newest listed row, the same row the start resolves');
+  assert.equal(await hub.defaultProfileFor(legacy.repo, legacy.file, legacy.engine), null, 'an ambiguous legacy selection leaves the default to the backend row it actually opens');
+  assert.deepEqual(asked, [], 'no guessed row settings are read');
+  // With only one matching row the legacy selection is unambiguous and its main default still applies.
+  setup(legacy);
+  S.library = clone([LEGACY_OLD_ROW]);
+  assert.equal(await hub.defaultProfileFor(legacy.repo, legacy.file, legacy.engine), 'old-default');
+});
+
+test('same-named variant companions resolve to their own main ids and profiles', async () => {
+  settingsByModel.clear();
+  settingsByModel.set(SN_Q4.id, profile('sn-q4', 4096, 'strata'));
+  settingsByModel.set(SN_Q8.id, profile('sn-q8', 8192, 'strata'));
+  for (const [draft, main, want] of [[SN_Q4_DRAFT, SN_Q4, 'sn-q4'], [SN_Q8_DRAFT, SN_Q8, 'sn-q8']]) {
+    const sel = { repo: SAMENAME_REPO, file: draft.name, engine: 'strata', library_id: draft.id };
+    setup(sel);
+    assert.equal(params.currentId(), main.id, `${draft.name} maps to its own ${main.name}`);
+    assert.equal(await hub.defaultProfileFor(sel.repo, sel.file, sel.engine, null, sel.library_id), want);
+  }
 });
 
 test('a selection no start can tie to a library file never borrows another file profile', async () => {

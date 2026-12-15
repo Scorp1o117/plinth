@@ -263,27 +263,25 @@ fn model_row(id: String, name: String, size_bytes: u64, shards: u32) -> LibraryM
 
 /// Fills the saved settings and the vision decision of every listed model.
 fn enrich(lib: &Library, models: &mut [LibraryModel]) {
-    use crate::modelmeta::{read_dir_entries, resolve_model_file, MmprojSetting, ModelMeta};
+    use crate::modelmeta::{entry_for_rel, read_folder_file, resolve_model_file, MmprojSetting, ModelMeta};
     use crate::types::MmprojChoice;
     use crate::vision::{self, VisionSource};
-    let mut folders: std::collections::HashMap<PathBuf, std::collections::BTreeMap<String, Result<ModelMeta, String>>> = Default::default();
+    let mut folders: std::collections::HashMap<PathBuf, Result<crate::modelmeta::FolderFile, String>> = Default::default();
     for m in models.iter_mut() {
         // The settings of a model are saved in its own folder, and the model's bytes are where the folder lists them: an
         // import from another volume leaves the weights where the user keeps them.
         let (dir, rel) = model_folder(lib, &m.id);
-        let file = rel.rsplit('/').next().unwrap_or(&rel).to_string();
         // the file where it is: one the library holds, or one the folder referenced on the other volume
         let listed = dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         let path = if listed.is_file() { listed } else { resolve_model(lib, &m.id).unwrap_or(listed) };
-        let entries = folders.entry(dir).or_insert_with_key(|dir| read_dir_entries(dir));
+        let entry = folders.entry(dir.clone()).or_insert_with_key(|dir| read_folder_file(dir));
         let mut meta = ModelMeta::default();
-        match entries.get(&file) {
-            Some(Ok(x)) => meta = x.clone(),
-            Some(Err(e)) => m.settings_error = Some(e.clone()),
-            None => {}
-        }
-        if let Some(Err(e)) = entries.get("*") {
-            m.settings_error = Some(e.clone());
+        match entry {
+            Ok(folder) => match entry_for_rel(folder, &dir, &rel) {
+                Ok(x) => meta = x,
+                Err(e) => m.settings_error = Some(e),
+            },
+            Err(e) => m.settings_error = Some(e.clone()),
         }
         m.auto_load = meta.auto_load;
         m.profiles = meta.profiles.iter().map(|p| p.name.clone()).collect();

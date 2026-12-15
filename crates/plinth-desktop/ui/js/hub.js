@@ -69,7 +69,8 @@ export const rowOf = (id) => (id ? H.models.get(id) : null);
  *  model) is paired with the row's main file exactly as library.rs `prepared_file` pairs it: in the companion's own
  *  variant/package folder (then its ancestors), never in a sibling variant and never in the source folder an import in
  *  place kept beside the listing. A PLE table and a native `.strata`/`.basalt` companion prefer a main pack; every
- *  other GGUF companion prefers the main GGUF (the first shard of a split), then a main pack. */
+ *  other GGUF companion prefers the main GGUF (the first shard of a split), then a main pack. A native companion with
+ *  no eligible listed main returns null: it stays visible in the library but is not a launch identity. */
 function preparedEntry(row, hit) {
   const files = row?.files || [];
   if ((hit?.kind || 'model') === 'model') return hit;
@@ -98,7 +99,7 @@ function preparedEntry(row, hit) {
   if (isPack(hit.name)) {
     const want = /\.basalt$/i.test(String(hit.name)) ? '.basalt' : '.strata';
     for (const dir of chain) { const pack = packIn(dir, want); if (pack) return pack; }
-    return hit;
+    return null;
   }
   if (hit.kind === 'ple') {
     for (const dir of chain) { const pack = packIn(dir, '.strata'); if (pack) return pack; const gguf = ggufIn(dir); if (gguf) return gguf; }
@@ -108,6 +109,14 @@ function preparedEntry(row, hit) {
   return hit;
 }
 
+// The file a row's folder picks for a name: its own name first, then a file inside a subfolder of that folder when the
+// selection names none (`MTP/Qwen4-….strata` picked as `Qwen4-….strata`) — the rule `find_model_path_at` applies.
+function pickedEntry(row, f) {
+  const files = row?.files || [];
+  return files.find((x) => String(x.name).toLowerCase() === f)
+    || (f.includes('/') ? null : files.find((x) => String(x.name).split('/').pop().toLowerCase() === f));
+}
+
 /** The library id a start of this selection really reads, or null.
  *
  * A selection that carries a library id is answered by that row only, and only when the id names this repository and
@@ -115,7 +124,8 @@ function preparedEntry(row, hit) {
  * uses — and inside that row the very file the start picks (its own name, or a file inside a subfolder when the
  * selection names none). The identity of a companion is its model's main file, because that is the file the start
  * prepares and reads the profile for. Another file of the same repository is never this model (issue #291), so another
- * file's saved profile is neither passed to a start nor offered for editing. */
+ * file's saved profile is neither passed to a start nor offered for editing. A native companion with no listed main is
+ * not a launch identity at all. */
 export function exactIdOf(sel) {
   const repo = sel?.repo, file = sel?.file, revision = sel?.revision || null, library_id = sel?.library_id || null;
   if (!repo || !file) return null;
@@ -131,24 +141,32 @@ export function exactIdOf(sel) {
     const row = (S.library || []).find((r) => (r.files || []).some((x) => x.id === library_id));
     if (!row) return library_id;
     const hit = row.files.find((x) => x.id === library_id);
-    return preparedEntry(row, hit).id || null;
+    const prepared = preparedEntry(row, hit);
+    return prepared ? prepared.id || null : null;
   }
   const rows = (S.library || []).filter((x) => x.repo === repo);
   const unpinned = rows.filter((r) => !r.revision);
   const main = unpinned.find((r) => r.id === `${repo}@main`);
   const f = String(file).toLowerCase();
-  // The file the start picks in a folder: its own name first, then a file inside a subfolder of that folder when the
-  // selection names none (`MTP/Qwen4-….strata` picked as `Qwen4-….strata`) — the rule `find_model_path_at` applies.
-  const picked = (row) => {
-    const files = row.files || [];
-    return files.find((x) => String(x.name).toLowerCase() === f)
-      || (f.includes('/') ? null : files.find((x) => String(x.name).split('/').pop().toLowerCase() === f));
-  };
   for (const r of rows.filter((r) => revision && r.revision === revision).concat(main ? [main, ...unpinned.filter((r) => r !== main)] : unpinned)) {
-    const hit = picked(r);
-    if (hit) return preparedEntry(r, hit).id || null;
+    const hit = pickedEntry(r, f);
+    if (hit) {
+      const prepared = preparedEntry(r, hit);
+      return prepared ? prepared.id || null : null;
+    }
   }
   return null;
+}
+
+/** Whether a selection without a library id or revision could name more than one unpinned row after the main-row
+ *  preference. The page may show the newest row (the order the backend resolves), but Studio must not send that
+ *  guessed row's default profile name explicitly: the backend applies the default of the file it actually opens. */
+function ambiguousLegacySelection(repo, file) {
+  const f = String(file).toLowerCase();
+  const rows = (S.library || []).filter((x) => x.repo === repo && !x.revision);
+  const hits = rows.filter((r) => pickedEntry(r, f));
+  if (hits.length <= 1) return false;
+  return !hits.some((r) => r.id === `${repo}@main`);
 }
 
 /* ---------- reading ---------- */
@@ -195,6 +213,7 @@ export async function defaultProfileFor(repo, file, engine, revision, library_id
   // passes no profile: a default saved for another file is never applied to this one.
   const id = exactIdOf({ repo, file, revision, library_id });
   if (!id) return null;
+  if (!library_id && !revision && ambiguousLegacySelection(repo, file)) return null;
   try {
     const set = H.meta.get(id) || await settingsOf(id);
     const p = set?.profiles?.find((x) => x.name === set.default_profile);

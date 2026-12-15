@@ -30,6 +30,11 @@
 //!   builds too (with a note saying which build was measured), and a build Plinth has not checked is refused rather than converted
 //!   without the drafter that was asked for.
 //!
+//! Entries are keyed by the file's path relative to the folder that holds this file (for example `Q4/Model.strata`),
+//! so files with the same basename in different variant subfolders keep separate settings. An old basename entry
+//! (`Model.strata`) still applies while only one listed model file has that basename; when several do, reading the
+//! entry is refused with a message naming the candidates instead of assigning it silently to one variant.
+//!
 //! The file is checked whenever it is read and before it is written: a newer `schema` than this version knows,
 //! bad profile names, out-of-range numbers and ids that leave the library are refused with a plain message. An
 //! entry that does not pass is reported for that model only (`settings_error`); the other models of the folder,
@@ -261,7 +266,7 @@ impl ModelMeta {
 /// The file as stored. Entries stay raw JSON so that one bad entry, or a field a newer version added, does not
 /// get lost when another entry is saved.
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct FolderFile {
+pub(crate) struct FolderFile {
     schema: u32,
     #[serde(default)]
     models: BTreeMap<String, Value>,
@@ -286,18 +291,76 @@ fn read_folder(dir: &Path) -> Result<FolderFile, String> {
     Ok(f)
 }
 
+fn meta_from_value(v: &Value, file: &str, dir: &Path) -> Result<ModelMeta, String> {
+    let m: ModelMeta = serde_json::from_value(v.clone()).map_err(|e| format!("the saved settings of {file} in {} are not valid: {e}", dir.join(FILE_NAME).display()))?;
+    m.validate().map_err(|e| format!("the saved settings of {file} are not valid: {e}"))?;
+    Ok(m)
+}
+
 fn entry_of(f: &FolderFile, file: &str, dir: &Path) -> Result<ModelMeta, String> {
     match f.models.get(file) {
         None => Ok(ModelMeta::default()),
-        Some(v) => {
-            let m: ModelMeta = serde_json::from_value(v.clone()).map_err(|e| format!("the saved settings of {file} in {} are not valid: {e}", dir.join(FILE_NAME).display()))?;
-            m.validate().map_err(|e| format!("the saved settings of {file} are not valid: {e}"))?;
-            Ok(m)
-        }
+        Some(v) => meta_from_value(v, file, dir),
     }
 }
 
-/// Settings of every model file in `dir`, read once. For the library listing.
+fn is_metadata_file(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("strata") || e.eq_ignore_ascii_case("basalt"))
+}
+
+/// Find the stored entry for `rel`, the file's path inside the settings folder. The canonical key is that full path.
+/// An old basename entry still applies when exactly one listed model file has that basename; a basename shared by
+/// several nested files is refused explicitly, naming the candidates, never assigned to one of them. A root-level
+/// file's canonical key equals its basename, so an exact root entry owns that key and a nested file never borrows it.
+fn lookup_entry(f: &FolderFile, dir: &Path, rel: &str) -> Result<Option<(String, Value)>, String> {
+    if let Some(v) = f.models.get(rel) {
+        return Ok(Some((rel.to_string(), v.clone())));
+    }
+    if !rel.contains('/') {
+        return Ok(None);
+    }
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    let Some(v) = f.models.get(base) else { return Ok(None) };
+    let mut owners: Vec<String> = plinth_runtime::library::folder_files(dir)
+        .into_iter()
+        .map(|f| f.path)
+        .filter(|p| p.rsplit('/').next() == Some(base) && is_metadata_file(p))
+        .collect();
+    owners.sort();
+    owners.dedup();
+    if owners.len() == 1 && owners[0] == rel {
+        return Ok(Some((base.to_string(), v.clone())));
+    }
+    if owners.iter().any(|p| !p.contains('/')) {
+        return Ok(None);
+    }
+    if !owners.iter().any(|p| p == rel) {
+        return Ok(None);
+    }
+    Err(format!(
+        "the saved settings entry {base:?} in {} is shared by {}; rename it to the full relative path inside the model folder (for example {rel:?}) so each variant keeps its own settings",
+        dir.join(FILE_NAME).display(),
+        owners.join(", ")
+    ))
+}
+
+/// Prepare an already-read folder file for another lookup in the same folder.
+pub(crate) fn read_folder_file(dir: &Path) -> Result<FolderFile, String> {
+    read_folder(dir)
+}
+
+/// Parse and validate the effective entry for `rel` inside `dir` (canonical path key, else an unambiguous legacy
+/// basename). An ambiguous legacy basename is an error, so the model uses defaults and reports it instead of silently
+/// borrowing another variant's profiles.
+pub(crate) fn entry_for_rel(folder: &FolderFile, dir: &Path, rel: &str) -> Result<ModelMeta, String> {
+    match lookup_entry(folder, dir, rel)? {
+        Some((key, v)) => meta_from_value(&v, &key, dir),
+        None => Ok(ModelMeta::default()),
+    }
+}
+
+/// Settings of every stored entry in `dir`, keyed exactly as stored. For callers that only have a raw entry name
+/// (Basalt conversion choices); model settings use [`entry_for_rel`].
 pub(crate) fn read_dir_entries(dir: &Path) -> BTreeMap<String, Result<ModelMeta, String>> {
     if !dir.join(FILE_NAME).is_file() {
         return BTreeMap::new();
@@ -341,30 +404,39 @@ impl ModelStore {
         // folder: a model imported from another volume keeps its bytes on that volume, not here.
         resolve_model(&self.lib, id)?;
         let (dir, rel) = crate::manage::model_folder(&self.lib, id);
-        let file = rel.rsplit('/').next().unwrap_or(&rel).to_string();
-        Ok((dir, file))
+        Ok((dir, rel))
     }
 
     /// The settings of a model; the defaults (`deny`, automatic projector, no profiles) when nothing was saved.
     pub fn get(&self, id: &str) -> Result<ModelMeta, ManageError> {
-        let (dir, file) = self.locate(id)?;
-        read_folder(&dir).and_then(|f| entry_of(&f, &file, &dir)).map_err(invalid)
+        let (dir, rel) = self.locate(id)?;
+        let folder = read_folder(&dir).map_err(invalid)?;
+        entry_for_rel(&folder, &dir, &rel).map_err(invalid)
     }
 
     /// Changes one model's settings: `f` edits a copy, the result is validated, then saved. Nothing is written
-    /// when `f` or the validation fails.
+    /// when `f` or the validation fails. The canonical key is the file's full path inside the settings folder; an
+    /// unambiguous old basename entry is moved to that key on the first save.
     pub fn update<R>(&self, id: &str, f: impl FnOnce(&mut ModelMeta) -> Result<R, ManageError>) -> Result<R, ManageError> {
-        let (dir, file) = self.locate(id)?;
+        let (dir, rel) = self.locate(id)?;
         let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut folder = read_folder(&dir).map_err(invalid)?;
-        let mut meta = entry_of(&folder, &file, &dir).map_err(invalid)?;
+        let loaded = lookup_entry(&folder, &dir, &rel).map_err(invalid)?;
+        let mut meta = match loaded.as_ref() {
+            Some((key, v)) => meta_from_value(v, key, &dir).map_err(invalid)?,
+            None => ModelMeta::default(),
+        };
         let out = f(&mut meta)?;
         meta.validate().map_err(invalid)?;
         let v = serde_json::to_value(&meta).map_err(|e| invalid(e.to_string()))?;
+        let old_key = loaded.map(|(key, _)| key);
+        if let Some(key) = old_key.as_deref().filter(|key| *key != rel) {
+            folder.models.remove(key);
+        }
         if meta == ModelMeta::default() {
-            folder.models.remove(&file);
+            folder.models.remove(&rel);
         } else {
-            folder.models.insert(file, v);
+            folder.models.insert(rel, v);
         }
         folder.schema = SCHEMA;
         if folder.models.is_empty() && !dir.join(FILE_NAME).is_file() {
@@ -1060,5 +1132,81 @@ mod tests {
         let (_d2, lib2) = lib_with(&[M]);
         let plain = lib2.root().join("models").join(M);
         assert_eq!(resolve_draft_with(&lib2, None, side, &plain, Some(Drafting::Auto)).unwrap(), None);
+    }
+
+    fn imported_variants(files: &[&str]) -> (tempfile::TempDir, Library, PathBuf, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let lib_root = d.path().join("lib");
+        let rev = lib_root.join("models").join("local").join("Variants").join("imported");
+        let src = d.path().join("elsewhere").join("Variants");
+        let mut referenced = Vec::new();
+        for rel in files {
+            let abs = src.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            std::fs::write(&abs, b"fixture").unwrap();
+            referenced.push(serde_json::json!({ "path": rel, "absolute": abs, "size": 7, "sha256": "" }));
+        }
+        std::fs::create_dir_all(&rev).unwrap();
+        std::fs::write(
+            rev.join(plinth_runtime::library::IMPORT_SIDECAR),
+            serde_json::to_vec(&serde_json::json!({ "schema": 1, "source_folder": src, "imported_unix": 0, "referenced": referenced })).unwrap(),
+        )
+        .unwrap();
+        (d, Library::new(&lib_root), rev, src)
+    }
+
+    /// Review: one referenced import holds Q4/Model.strata and Q8/Model.strata. They share the row's settings folder,
+    /// so dropping the variant folder from the entry key made a profile saved through the Q8 companion (or main) also
+    /// appear on Q4. The full path relative to the settings folder keeps the two files separate.
+    #[test]
+    fn same_named_variant_mains_in_one_import_keep_separate_profiles() {
+        let (_d, lib, rev, _src) = imported_variants(&["Q4/Model.strata", "Q4/MTP/Model-MTP.strata", "Q8/Model.strata", "Q8/MTP/Model-MTP.strata"]);
+        let q4 = "local/Variants/imported/Q4/Model.strata";
+        let q8 = "local/Variants/imported/Q8/Model.strata";
+        let s = ModelStore::new(&lib);
+        s.save_profile(q8, LaunchProfile::new("q8-only")).unwrap();
+        assert_eq!(s.get(q8).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["q8-only"]);
+        assert!(s.get(q4).unwrap().profiles.is_empty(), "the Q4 main must not inherit the Q8 profile");
+        let raw: Value = serde_json::from_slice(&std::fs::read(rev.join(FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(raw["models"]["Q8/Model.strata"]["profiles"][0]["name"], "q8-only", "{raw}");
+        assert!(raw["models"].get("Q4/Model.strata").is_none(), "{raw}");
+        assert!(raw["models"].get("Model.strata").is_none(), "no shared basename entry is written");
+        // Saving the Q4 profile leaves the Q8 entry exactly as it is.
+        s.save_profile(q4, LaunchProfile::new("q4-only")).unwrap();
+        assert_eq!(s.get(q8).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["q8-only"]);
+        assert_eq!(s.get(q4).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["q4-only"]);
+    }
+
+    /// Review: an old basename entry stays usable when it belongs to only one file (and moves to the full relative key
+    /// when that file is saved), while a basename shared by two variants is refused explicitly instead of being
+    /// silently assigned to one of them or overwritten.
+    #[test]
+    fn legacy_basename_entries_stay_for_one_file_and_ambiguous_ones_are_refused() {
+        let legacy = serde_json::json!({
+            "schema": 1,
+            "models": { "Model.strata": { "profiles": [{ "name": "legacy", "engine": "llama_cpp" }], "default_profile": "legacy" } }
+        });
+        let (_d, lib, rev, _src) = imported_variants(&["Q8/Model.strata"]);
+        let q8 = "local/Variants/imported/Q8/Model.strata";
+        std::fs::write(rev.join(FILE_NAME), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let s = ModelStore::new(&lib);
+        assert_eq!(s.get(q8).unwrap().default_profile.as_deref(), Some("legacy"), "the only matching file keeps its legacy basename entry");
+        s.save_profile(q8, LaunchProfile::new("new")).unwrap();
+        let raw: Value = serde_json::from_slice(&std::fs::read(rev.join(FILE_NAME)).unwrap()).unwrap();
+        assert!(raw["models"].get("Model.strata").is_none(), "the unambiguous legacy entry moves to the full relative key: {raw}");
+        assert_eq!(raw["models"]["Q8/Model.strata"]["profiles"][0]["name"], "legacy", "{raw}");
+        assert_eq!(raw["models"]["Q8/Model.strata"]["profiles"][1]["name"], "new", "{raw}");
+
+        let (_d2, lib2, rev2, _src2) = imported_variants(&["Q4/Model.strata", "Q8/Model.strata"]);
+        std::fs::write(rev2.join(FILE_NAME), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let before = std::fs::read(rev2.join(FILE_NAME)).unwrap();
+        let s2 = ModelStore::new(&lib2);
+        for id in ["local/Variants/imported/Q4/Model.strata", "local/Variants/imported/Q8/Model.strata"] {
+            let e = s2.get(id).unwrap_err();
+            assert_eq!(e.code, "invalid_model_settings", "{e:?}");
+            assert!(e.message.contains("shared") && e.message.contains("Q4/Model.strata") && e.message.contains("Q8/Model.strata"), "{}", e.message);
+            assert!(s2.save_profile(id, LaunchProfile::new("x")).is_err(), "an ambiguous legacy entry is never assigned to one variant or overwritten");
+        }
+        assert_eq!(std::fs::read(rev2.join(FILE_NAME)).unwrap(), before, "the ambiguous entry is left untouched");
     }
 }
