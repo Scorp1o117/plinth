@@ -99,6 +99,15 @@ test('the first-run folder step only changes the path, and its undo forgets with
   assert.match(onboarding, /folderState\(S\.settings, FOLDER\.origin, undo\)/, 'the words follow the folder the card opened with');
 });
 
+// Switching the folder can change which models and engines are on screen (and clear or raise a library error):
+// the welcome card reloads both after picking and after undoing, like Settings -> Storage's path-only switch.
+test('switching or undoing the folder reloads the library and engine state', () => {
+  const onboarding = read('onboarding.js');
+  assert.match(onboarding, /import \{ S, notify, refresh \} from '\.\/store\.js'/, 'refresh comes from the store');
+  assert.match(onboarding, /S\.settings = r\.settings;[\s\S]{0,400}?await refresh\(\['library', 'engines'\]\)\.catch\(\(\) => \{\}\);/, 'a pick reloads the library and engines for the new folder');
+  assert.equal((onboarding.match(/await refresh\(\['library', 'engines'\]\)\.catch/g) || []).length, 2, 'both pick and undo reload');
+});
+
 // A cancelled picker writes nothing, a failed switch keeps the previous folder and any earlier undo offer, and a pick of
 // the folder already in use is not recorded as a change. "Keep this folder" commits the card's folder and removes the
 // undo offer; all three decisions live in the action handlers and are held here against the source.
