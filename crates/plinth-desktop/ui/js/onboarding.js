@@ -8,7 +8,7 @@ import { autoOpen, nextStep, pageStep, replied, resumeStep, steps, topicStep, tr
 import { t } from './i18n.js';
 import { NET, diagnose, shortLine, suggestion, firstRunPending, remember, patchOf, markApplied } from './netdiag.js';
 import { advance, capture, interrupt, iconOf, nextTask, railHtml, reset } from './guidemotion.js';
-import { folderOf, folderState, undoOf } from './datadir.js';
+import { choseOwn, folderOf, folderState, undoOf } from './datadir.js';
 
 const dlg = () => $('#onb');
 const dock = () => $('#guide');
@@ -50,7 +50,7 @@ function migrationLine() {
    is moved, nothing is deleted, and the folder that was in use keeps every file it has. */
 function folderBlock() {
   const root = folderOf(S.settings);
-  const undo = FOLDER.kept ? { changed: false, canUndo: false, to: '', forget: '' } : undoOf(FOLDER.before, FOLDER.after);
+  const undo = FOLDER.kept ? { changed: false, canUndo: false, to: '', forget: '', automatic: false } : undoOf(FOLDER.before, FOLDER.after);
   const state = folderState(S.settings, FOLDER.origin, undo);
   const busy = FOLDER.busy ? 'aria-disabled="true"' : '';
   const line = root
@@ -62,7 +62,7 @@ function folderBlock() {
     <div class="chips">
       <button class="btn btn-outline sm" data-action="onb-folder-pick" ${busy}>${ico('folder', true)}${t('onb.folder_pick')}</button>
       ${undo.canUndo ? `<button class="btn btn-outline sm" data-action="onb-folder-undo" ${busy}>${t('onb.folder_undo')}</button>` : ''}
-      ${root && !FOLDER.kept ? `<button class="btn btn-ghost sm" data-action="onb-folder-keep">${t('onb.folder_keep')}</button>` : ''}
+      ${root && !FOLDER.kept ? `<button class="btn btn-ghost sm" data-action="onb-folder-keep" ${busy}>${t('onb.folder_keep')}</button>` : ''}
     </div>
     ${FOLDER.error ? `<p class="t-meta" role="alert" id="onb-folder-error">${ico('warning', true)}${esc(FOLDER.error)}</p>` : ''}
   </div></div>`;
@@ -129,12 +129,18 @@ export const actions = {
     FOLDER.busy = false; render();
   },
   async 'onb-folder-undo'() {
-    const undo = FOLDER.kept ? { changed: false, canUndo: false, to: '', forget: '' } : undoOf(FOLDER.before, FOLDER.after);
+    const undo = FOLDER.kept ? { changed: false, canUndo: false, to: '', forget: '', automatic: false } : undoOf(FOLDER.before, FOLDER.after);
     if (FOLDER.busy || !undo.canUndo) return;
     FOLDER.busy = true; FOLDER.error = null; render();
     try {
-      const r = await api.libraryRootActivate(undo.to, 'path');
-      S.settings = r.settings;
+      if (undo.automatic) {
+        // The folder was Plinth's automatic choice before the pick: clear the explicit choice again instead of pinning
+        // it, so a later start still follows this PC's default instead of freezing today's folder (issue #292 review).
+        S.settings = await api.libraryRootAutomatic();
+      } else {
+        const r = await api.libraryRootActivate(undo.to, 'path');
+        S.settings = r.settings;
+      }
       // The folder the pick added leaves the known list again; the folder itself is not touched (issue #292).
       if (undo.forget) S.settings = await api.libraryRootForget(undo.forget);
       FOLDER.before = null; FOLDER.after = null; FOLDER.kept = false;
@@ -145,8 +151,31 @@ export const actions = {
     FOLDER.busy = false; render();
   },
   // "Keep this folder" commits what the card shows: the undo offer of a pick just made goes away, and the folder is
-  // left exactly where it is (no move, no delete). Choosing another folder later starts a new pick.
-  'onb-folder-keep'() { FOLDER.kept = true; FOLDER.before = null; FOLDER.after = null; FOLDER.error = null; render(); },
+  // left exactly where it is (no move, no delete). A folder Plinth picked automatically is only in the settings as a
+  // live default, so keeping it records it as the person's explicit choice; otherwise another disk with more free
+  // space could become the default after a restart. Choosing another folder later starts a new pick.
+  async 'onb-folder-keep'() {
+    if (FOLDER.busy) return;
+    const root = folderOf(S.settings);
+    if (!root) return;
+    FOLDER.error = null;
+    if (!choseOwn(S.settings)) {
+      FOLDER.busy = true; render();
+      try {
+        const r = await api.libraryRootActivate(root, 'path');
+        S.settings = r.settings;
+        // The folder was confirmed as the person's own: the words now follow the confirmed choice.
+        FOLDER.origin = { ...r.settings };
+        notify('refresh');
+      } catch (e) {
+        FOLDER.error = e.message || String(e);
+        FOLDER.busy = false; render();
+        return;
+      }
+      FOLDER.busy = false;
+    }
+    FOLDER.kept = true; FOLDER.before = null; FOLDER.after = null; render();
+  },
   'onb-next'(button) { show(button.dataset.step); },
   'guide-topic'(button) { begin(true); show(topicStep(button.dataset.topic, S)); },
   'guide-page'() {

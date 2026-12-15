@@ -914,6 +914,28 @@ pub fn library_root_forget(m: M<'_>, req: LibPathReq) -> R<Value> {
     Ok(settings_get(m))
 }
 
+/// Return the demo settings to Plinth's automatic folder choice (issue #292 review): clear the explicit flag, leaving
+/// the folder and the known list alone. Returns whether anything changed.
+fn automatic_mock(settings: &mut Value) -> bool {
+    let was = settings["library_root_chosen"].as_bool().unwrap_or(false);
+    settings["library_root_chosen"] = json!(false);
+    was
+}
+
+/// Return to the automatic folder choice in the demo backend (issue #292 review). Like the real backend, only the
+/// choice flag changes: the folder and its files are never touched.
+#[tauri::command]
+pub fn library_root_automatic(m: M<'_>) -> Value {
+    let changed = {
+        let mut g = m.inner.lock().unwrap();
+        automatic_mock(&mut g.settings)
+    };
+    if changed {
+        m.save_settings();
+    }
+    settings_get(m)
+}
+
 /// One folder however it is spelled for the demo settings (Windows case, `/` or a trailing separator). Empty names
 /// nothing and matches nothing.
 fn mock_root_key(p: &str) -> String {
@@ -1243,11 +1265,27 @@ pub fn mtp_not_now(_m: M<'_>, _req: Value) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{forget_mock_root, patched_settings, settings_view, SettingsReq};
+    use super::{automatic_mock, forget_mock_root, patched_settings, settings_view, SettingsReq};
     use serde_json::json;
 
     /// Issue #292, demo backend: removing a listed folder drops it from the list, and the folder in use is refused with
     /// the same code the real backend sends; the active entry itself is never removed.
+    /// Issue #292 review, demo backend: returning to the automatic folder only clears the explicit flag; the folder,
+    /// the known list and its files stay as they are.
+    #[test]
+    fn returning_the_demo_folder_to_automatic_clears_the_choice_but_keeps_the_folder() {
+        let mut s = json!({
+            "library_root": r"C:\Plinth",
+            "library_roots": [r"C:\Plinth"],
+            "library_root_chosen": true,
+        });
+        assert!(automatic_mock(&mut s));
+        assert_eq!(s["library_root_chosen"], json!(false));
+        assert_eq!(s["library_root"], json!(r"C:\Plinth"));
+        assert_eq!(s["library_roots"], json!([r"C:\Plinth"]));
+        assert!(!automatic_mock(&mut s), "already automatic: nothing changes");
+    }
+
     #[test]
     fn forgetting_a_demo_root_keeps_the_folder_in_use_and_refuses_to_remove_it() {
         let mut s = json!({

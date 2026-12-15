@@ -239,6 +239,34 @@ pub async fn library_root_forget(handle: AppHandle, app: A<'_>, req: PathArg) ->
     Ok(settings::get(app.inner()).await)
 }
 
+/// Return to the automatic library folder (issue #292 review): undo of a first-run pick made from Plinth's own choice
+/// clears the explicit root so a later start follows this PC's default again. Nothing on disk is moved or deleted and the
+/// known roots stay as they are.
+#[tauri::command]
+pub async fn library_root_automatic(handle: AppHandle, app: A<'_>) -> R<Value> {
+    if app.instance.lock().unwrap().state != "stopped" {
+        return Err(blocked(Code::LibMoveBlockedRunning));
+    }
+    let previous = clear_library_choice(app.inner()).await?;
+    if previous.is_none() {
+        return Ok(settings::get(app.inner()).await);
+    }
+    let target = app.library_root().await;
+    if let Err(e) = engine::ensure_host(&app, &handle, &target).await {
+        let restore = previous.clone();
+        let _ = app.change_settings(move |s| {
+            s.active_library = restore;
+        })
+        .await;
+        if let Some(old) = previous {
+            let _ = engine::ensure_host(&app, &handle, &old).await;
+        }
+        return Err(e.plain());
+    }
+    app.log(&handle, "info", "library", format!("The model library is back to the folder Plinth picks for this computer: {} (nothing was moved or deleted)", target.display()));
+    Ok(settings::get(app.inner()).await)
+}
+
 /// What moving the library to this folder would take, before anything is written: the files, the bytes that must fit on
 /// the target and whether they do. One volume is a rename, which needs no space at all.
 #[tauri::command]
@@ -277,6 +305,38 @@ fn plan_json(p: &MovePlan) -> Value {
     })
 }
 
+/// Pin the effective folder as the person's explicit choice when it was only Plinth's automatic default (issue #292:
+/// "Keep this folder" on the first-run card sends the path-only activate for the same folder). Returns whether the stored
+/// choice changed. Nothing on disk is read, moved or deleted.
+async fn keep_current_folder(app: &Arc<App>, target: &Path, move_it: bool) -> R<bool> {
+    if move_it || app.settings().active_library.is_some() {
+        return Ok(false);
+    }
+    let pin = target.to_path_buf();
+    app.change_settings(move |s| {
+        s.activate_library(&pin);
+    })
+    .await
+    .map_err(|e| errors::from_runtime(&e).plain())?;
+    Ok(true)
+}
+
+/// Clear the explicit library choice so the folder Plinth picks for this PC is used again (issue #292: undo of a pick
+/// made from the automatic folder). Returns the folder that was explicitly active before, or None when already
+/// automatic. The known roots and every file on disk stay exactly as they are.
+async fn clear_library_choice(app: &Arc<App>) -> R<Option<PathBuf>> {
+    let previous = app.settings().active_library.clone();
+    if previous.is_none() {
+        return Ok(None);
+    }
+    app.change_settings(|s| {
+        s.use_automatic_library();
+    })
+    .await
+    .map_err(|e| errors::from_runtime(&e).plain())?;
+    Ok(previous)
+}
+
 /// Make a known root active. `path` leaves every file where it is; `move` first moves the library into it and only then
 /// makes it active. Both refuse while a model runs: the engine holds the old folder's files.
 #[tauri::command]
@@ -292,6 +352,11 @@ pub async fn library_root_activate(handle: AppHandle, app: A<'_>, req: ActivateA
     }
     let source = app.library_root().await;
     if same_folder(&source, &target) {
+        // The automatic default is not stored in `active_library` yet: keeping this same folder records it as the
+        // person's explicit choice so a later start does not move it to another disk that then has more free space.
+        if keep_current_folder(app.inner(), &target, move_it).await? {
+            app.log(&handle, "info", "library", format!("The model library folder {} was kept as this computer's chosen folder (nothing was moved or deleted)", target.display()));
+        }
         return Ok(json!({ "settings": settings::get(app.inner()).await, "move": Value::Null }));
     }
     if move_it {
@@ -561,5 +626,35 @@ mod tests {
         assert_eq!(canonical_key(&nested), canonical_key(&d.path().join("a").join(".").join("b")));
         std::fs::create_dir_all(&nested).unwrap();
         assert_eq!(canonical_key(&nested), canonical_key(&nested.join(".")));
+    }
+
+    /// Issue #292 review: running "Keep this folder" on Plinth's automatic folder pins it as the explicit choice, and an
+    /// undo clears that choice while leaving the known list and the files on disk untouched.
+    #[tokio::test]
+    async fn keeping_the_automatic_folder_pins_it_and_returning_to_automatic_unpins_it_without_touching_files() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("A");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(a.join("model.bin"), b"bytes").unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = None;
+        app.settings.lock().unwrap().library_roots.clear();
+
+        assert!(keep_current_folder(&app, &a, false).await.unwrap(), "the automatic folder is kept");
+        let kept = app.store.load().unwrap();
+        assert_eq!(kept.active_library, Some(a.clone()), "the kept folder is now the explicit choice");
+        assert_eq!(kept.library_roots, vec![a.clone()]);
+        assert_eq!(std::fs::read(a.join("model.bin")).unwrap(), b"bytes");
+        assert!(!keep_current_folder(&app, &a, false).await.unwrap(), "an explicit choice needs no second save");
+        assert!(!keep_current_folder(&app, &a, true).await.unwrap(), "a move never pins anything");
+
+        assert_eq!(clear_library_choice(&app).await.unwrap(), Some(a.clone()));
+        let after = app.store.load().unwrap();
+        assert_eq!(after.active_library, None, "undo returns to the automatic choice");
+        assert_eq!(after.library_roots, vec![a.clone()], "the known folder stays listed");
+        assert!(a.is_dir());
+        assert_eq!(std::fs::read(a.join("model.bin")).unwrap(), b"bytes");
+        assert_eq!(clear_library_choice(&app).await.unwrap(), None, "already automatic: nothing to clear");
     }
 }

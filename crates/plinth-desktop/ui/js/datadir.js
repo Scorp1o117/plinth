@@ -29,12 +29,14 @@ export const canForget = (row, root = '') => {
  * What undoing a folder the first-run card switched to takes: back to the folder that was in use before, and out of
  * the known list again when the switch had added it. `before` is the settings copy from before the choice, `after`
  * the one the backend returned. A pick that changed nothing (the same folder, or a cancelled picker) undoes nothing.
+ * `automatic` records that the folder before was Plinth's automatic choice (`library_root_chosen` false), so undo
+ * clears the explicit choice (`library_root_automatic`) instead of pinning that folder as the person's own.
  */
 export function undoOf(before, after) {
   const was = folderOf(before), now = folderOf(after);
-  if (!was || !now || sameLibrary(was, now)) return { changed: false, canUndo: false, to: '', forget: '' };
+  if (!was || !now || sameLibrary(was, now)) return { changed: false, canUndo: false, to: '', forget: '', automatic: false };
   const known = (before?.library_roots_info || []).some((r) => sameLibrary(r.path, now) || sameLibrary(r.resolved, now));
-  return { changed: true, canUndo: true, to: was, forget: known ? '' : now };
+  return { changed: true, canUndo: true, to: was, forget: known ? '' : now, automatic: !choseOwn(before) };
 }
 
 /**

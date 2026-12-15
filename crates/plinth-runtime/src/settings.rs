@@ -452,6 +452,13 @@ impl Settings {
         self.library_roots.len() != before
     }
 
+    /// Return to the automatic folder choice (issue #292): undo of a first-run pick made from Plinth's default clears the
+    /// explicit `active_library`, so a later start follows this PC's default again instead of pinning the old folder. The
+    /// known roots and every file on disk stay exactly as they are. Returns the folder that was explicitly active before.
+    pub fn use_automatic_library(&mut self) -> Option<PathBuf> {
+        self.active_library.take()
+    }
+
     /// Normalise and check. Called on load and before every save.
     pub fn validate(&mut self) -> Result<()> {
         if self.gateway_port == 0 {
@@ -1725,6 +1732,43 @@ mod tests {
         assert_eq!(back.library_roots, vec![b.clone()], "the forgotten folder does not come back on restart");
         assert_eq!(std::fs::read(a.join("model.bin")).unwrap(), b"bytes", "forgetting the old folder deleted nothing");
         assert!(a.is_dir());
+    }
+
+    /// Issue #292 review: keeping an automatic folder pins it as the person's explicit choice (so another disk with more
+    /// free space cannot move it on restart), and undoing that pick clears the explicit choice again without touching a
+    /// file or dropping the known roots.
+    #[test]
+    fn a_kept_folder_is_pinned_and_returning_to_automatic_clears_the_choice_without_touching_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("A");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(a.join("model.bin"), b"kept bytes").unwrap();
+        let f = dir.path().join("settings.json");
+        let store = SettingsStore::at(f);
+        let mut s = Settings::default();
+        assert!(s.active_library.is_none(), "a fresh profile starts on Plinth's automatic folder");
+
+        // "Keep this folder": the effective automatic folder becomes the stored explicit root.
+        s.activate_library(&a);
+        assert_eq!(s.active_library, Some(a.clone()));
+        assert_eq!(s.library_roots, vec![a.clone()]);
+        store.save(&s).unwrap();
+        let back = store.load().unwrap();
+        assert_eq!(back.active_library, Some(a.clone()), "the kept folder survives a restart");
+        assert_eq!(back.library_roots, vec![a.clone()]);
+        assert_eq!(std::fs::read(a.join("model.bin")).unwrap(), b"kept bytes");
+
+        // Undo back to Plinth's automatic choice: no explicit root, known list kept, files whole.
+        s.use_automatic_library();
+        assert_eq!(s.active_library, None);
+        assert_eq!(s.library_roots, vec![a.clone()], "returning to automatic does not drop the known folder");
+        store.save(&s).unwrap();
+        let back = store.load().unwrap();
+        assert_eq!(back.active_library, None, "restart follows the PC's automatic choice again");
+        assert_eq!(back.library_roots, vec![a.clone()]);
+        assert!(a.is_dir());
+        assert_eq!(std::fs::read(a.join("model.bin")).unwrap(), b"kept bytes");
+        assert!(s.use_automatic_library().is_none(), "already automatic: nothing changes");
     }
 
     /// Issue #289: a saved root that cannot be opened is kept exactly as it is. Opening it fails and

@@ -51,20 +51,26 @@ test('the folder in use is protected even when a row claims it is not active', (
 test('a pick that changed the folder is undone to the one from before, and the new folder leaves the list', () => {
   const before = settings(OLD, { roots: [{ path: OLD, active: true }] });
   const after = settings(NEW, { chosen: true, roots: [{ path: OLD, active: false }, { path: NEW, active: true }] });
-  assert.deepEqual(undoOf(before, after), { changed: true, canUndo: true, to: OLD, forget: NEW });
+  assert.deepEqual(undoOf(before, after), { changed: true, canUndo: true, to: OLD, forget: NEW, automatic: true });
 });
 
 test('a folder that was already known stays known when a pick is undone', () => {
   const before = settings(OLD, { roots: [{ path: OLD, active: true }, { path: NEW, active: false }] });
   const after = settings(NEW, { chosen: true, roots: [{ path: OLD, active: false }, { path: NEW, active: true }] });
-  assert.deepEqual(undoOf(before, after), { changed: true, canUndo: true, to: OLD, forget: '' });
+  assert.deepEqual(undoOf(before, after), { changed: true, canUndo: true, to: OLD, forget: '', automatic: true });
+});
+
+test('undo restores automatic selection only when the folder before the pick was Plinth\'s default', () => {
+  const after = settings(NEW, { chosen: true, roots: [{ path: OLD, active: false }, { path: NEW, active: true }] });
+  assert.equal(undoOf(settings(OLD, { roots: [{ path: OLD, active: true }] }), after).automatic, true, 'an automatic folder is restored as automatic');
+  assert.equal(undoOf(settings(OLD, { chosen: true, roots: [{ path: OLD, active: true }] }), after).automatic, false, 'the person\'s own folder stays explicit');
 });
 
 test('the same folder under another spelling, and a cancelled picker, are nothing to undo', () => {
   const one = settings(OLD, { roots: [{ path: OLD, active: true }] });
   const spelled = settings(OLD + BS, { roots: [{ path: OLD, active: true }] });
   assert.equal(undoOf(one, spelled).changed, false);
-  assert.deepEqual(undoOf(one, one), { changed: false, canUndo: false, to: '', forget: '' }, 'no pick, no undo');
+  assert.deepEqual(undoOf(one, one), { changed: false, canUndo: false, to: '', forget: '', automatic: false }, 'no pick, no undo');
   assert.equal(undoOf(null, spelled).canUndo, false, 'there is no folder from before to go back to');
   assert.equal(undoOf(one, null).canUndo, false);
 });
@@ -78,10 +84,10 @@ test('one folder however it is spelled: the known-row match does not depend on t
 // A switched path is recorded as the active library (the backend sets `active_library`), so the words under the folder
 // would otherwise call Plinth's own default "your folder" the moment a pick is undone.
 test('the words follow the folder the card opened with, not the switch that recorded it', () => {
-  const origin = settings(OLD), pick = { changed: false, canUndo: false, to: '', forget: '' };
+  const origin = settings(OLD), pick = { changed: false, canUndo: false, to: '', forget: '', automatic: false };
   assert.equal(folderState(origin, origin, pick), 'default', 'Plinth\'s own choice');
   assert.equal(folderState(settings(OLD, { chosen: true }), origin, pick), 'default', 'the same folder, now the active library');
-  assert.equal(folderState(settings(NEW, { chosen: true }), origin, { changed: true, canUndo: true, to: OLD, forget: NEW }), 'picked');
+  assert.equal(folderState(settings(NEW, { chosen: true }), origin, { changed: true, canUndo: true, to: OLD, forget: NEW, automatic: true }), 'picked');
   assert.equal(folderState(settings(OLD, { chosen: true }), settings(OLD, { chosen: true }), pick), 'own', 'a folder the person chose');
   assert.equal(folderState(settings(OLD), null, pick), 'default', 'no origin: the backend flag decides');
 });
@@ -116,9 +122,20 @@ test('a cancelled or failed pick leaves the folder alone, and a real pick keeps 
   assert.match(onboarding, /if \(dir\) \{[\s\S]{0,350}?const picked = undoOf\(before, r\.settings\);/, 'only a returned folder is switched, and through undoOf');
   assert.match(onboarding, /if \(picked\.changed\) \{[\s\S]{0,200}?FOLDER\.before = before; FOLDER\.after = r\.settings; FOLDER\.kept = false;/, 'only a real switch records the undo and clears keep');
   assert.match(onboarding, /catch \(e\) \{ FOLDER\.error = e\.message \|\| String\(e\); \}/, 'a refusal is shown on the card, not turned into a success');
-  assert.match(onboarding, /'onb-folder-keep'\(\) \{ FOLDER\.kept = true; FOLDER\.before = null; FOLDER\.after = null;/, 'Keep commits the pick and drops the undo offer');
-  assert.match(onboarding, /const undo = FOLDER\.kept \? \{ changed: false, canUndo: false, to: '', forget: '' \} : undoOf\(FOLDER\.before, FOLDER\.after\);/, 'a kept pick offers no undo');
+  assert.match(onboarding, /async 'onb-folder-keep'\(\) \{[\s\S]{0,900}?!choseOwn\(S\.settings\)[\s\S]{0,500}?api\.libraryRootActivate\(root, 'path'\)[\s\S]{0,500}?FOLDER\.kept = true; FOLDER\.before = null; FOLDER\.after = null;/, 'Keep commits the pick and pins an automatic folder');
+  assert.match(onboarding, /const undo = FOLDER\.kept \? \{ changed: false, canUndo: false, to: '', forget: '', automatic: false \} : undoOf\(FOLDER\.before, FOLDER\.after\);/, 'a kept pick offers no undo');
   assert.match(onboarding, /\$\{root && !FOLDER\.kept \? `<button[^`]*data-action="onb-folder-keep"/, 'Keep is offered only before it is clicked');
+});
+
+// Issue #292 review: a pick made from Plinth's automatic folder must be undone back to automatic selection (not pinned as
+// the person's own), and "Keep this folder" must save an automatic folder as the explicit choice so a later restart
+// with another disk having more free space keeps it.
+test('undo returns to automatic selection and Keep pins the automatic folder', () => {
+  const onboarding = read('onboarding.js');
+  assert.match(onboarding, /import \{ choseOwn, folderOf, folderState, undoOf \} from '\.\/datadir\.js'/, 'the card knows whether the folder was the person\'s');
+  assert.match(onboarding, /if \(undo\.automatic\) \{[\s\S]{0,350}?S\.settings = await api\.libraryRootAutomatic\(\);/, 'automatic folders are unpinned through the backend');
+  assert.match(onboarding, /if \(!choseOwn\(S\.settings\)\) \{[\s\S]{0,400}?await api\.libraryRootActivate\(root, 'path'\)/, 'Keep pins an automatic folder through the path-only switch');
+  assert.equal((onboarding.match(/api\.libraryRootAutomatic\(\)/g) || []).length, 1, 'automatic restore is only for undo');
 });
 
 test('Settings offers the removal on a listed folder only, through the one confirm dialog', () => {
