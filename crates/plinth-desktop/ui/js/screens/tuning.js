@@ -12,6 +12,8 @@ import { t, th, ta, raw } from '../i18n.js';
 
 const el = () => $('[data-view=tuning]');
 const T = { repo: '', vals: null, saved: '', probe: null, catalog: [], catFor: '', extraErr: '' };
+/** A store update that arrived while the extra-arguments box had focus; replayed when the box is left. */
+let pendingUpdate = false;
 // The conversation-memory formats this surface offers come from the catalog (`GET /params/catalog`, the one judge the
 // plans and the launch use) through the mapping it shares with the Parameters page (js/kv.js), so the two screens can
 // never offer a different precision. An older management API that answers no catalog gets the same adapter list of
@@ -202,6 +204,12 @@ watchPointer();
 // A box that is left commits, whatever the browser's `change` says: text typed back to what it was fires no `change`,
 // and the draft would then stay and keep the page from redrawing.
 watchFocusOut((box) => { if (el()?.contains(box) && commitNumbers().changed) refresh(); });
+// The extra-arguments box is not a number draft; if a store update was held while it had focus, replay it when the box is
+// left even if the text did not change (the browser then fires no change event).
+document.addEventListener('focusout', (e) => {
+  if (e.target?.id !== 'p-extra_args' || !el()?.contains(e.target)) return;
+  setTimeout(() => { if (pendingUpdate) refresh(); }, 0);
+});
 
 /* ---------- saved launch profiles ---------- */
 // A profile is a named set of launch options kept in the model's own folder (plinth.model.json): engine, preset, context
@@ -396,6 +404,7 @@ function commitNumbers() {
 }
 
 export async function render() {
+  pendingUpdate = false;
   stopRefresh();
   const ok = await ensure();
   if (!ok) {
@@ -502,15 +511,13 @@ export function update(what) {
   // A box someone is typing in is never replaced: the draft would be lost, and so would the click under the pointer.
   // The redraw the draft's own commit asks for brings everything up to date.
   if (hasDraft(el())) return;
+  if (document.activeElement?.id === 'p-extra_args' && el().contains(document.activeElement)) { pendingUpdate = true; return; }
   if (what === 'hub') {
-    // do not rebuild the page under a name, a number or the extra arguments being typed
+    // do not rebuild the page under a name or a number being typed
     const a = document.activeElement;
-    if (a && (a.id === 'ctx-num' || a.id === 'p-extra_args' || /^prof-/.test(a.id)) && el().contains(a)) return;
+    if (a && (a.id === 'ctx-num' || /^prof-/.test(a.id)) && el().contains(a)) return;
     render();
-  } else if (what === 'instance' || what === 'current' || what === 'refresh') {
-    if (document.activeElement?.id === 'p-extra_args' && el().contains(document.activeElement)) return;
-    render();
-  }
+  } else if (what === 'instance' || what === 'current' || what === 'refresh') render();
 }
 
 async function save() {
@@ -670,7 +677,19 @@ export function onKey(e) {
   if (e.key !== 'Enter' || !el().contains(box)) return;
   // Enter that picks an input method's candidate is not a commit (js/compose.js)
   if (imeKeystroke(e)) return;
-  if (box.id === 'p-extra_args') { onExtra(box, true); return; }
+  if (box.id === 'p-extra_args') {
+    e.preventDefault?.();
+    const r = parseExtraArgs(box.value);
+    if (r.error) {
+      // Keep the invalid text until the browser's own Enter change event (if any) or the redraw restores the last good
+      // list, so that change event cannot turn the restored text into a valid commit and clear the refusal sentence.
+      showExtraErr(extraMsg(r));
+      refresh();
+      return;
+    }
+    onExtra(box, true);
+    return;
+  }
   if (!isTypedNumber(box)) return;
   if (commitNumbers().changed) refresh();
 }
@@ -678,6 +697,7 @@ export function onKey(e) {
 // cheap partial refresh: estimate, command, dirty flag. The scroll position and the focused control are kept, so a number
 // can be dragged or typed past a redraw. 120 ms is the shortest pause that does not redraw between two keystrokes.
 function refresh() {
+  pendingUpdate = false;
   stopRefresh();
   refresh.t = afterPress(120, () => {
     // a draft is never replaced: the box that holds it redraws the page when it commits

@@ -16,13 +16,15 @@ import { t, th, ta, raw } from '../i18n.js';
 
 const el = () => $('[data-view=params]');
 const ID_RE = /^#\/models\/params\/(.+)$/;
+/** A store update that arrived while the extra-arguments box had focus; replayed when the box is left. */
+let pendingUpdate = false;
 
 // Every value the person did not choose is '' : an empty value is Plinth's default. The launch file leaves such a
 // field out, so a file that sets nothing starts exactly what Plinth would choose for this PC and engine.
 const T = {
   id: '', repo: '', file: '', entry: null, engine: 'llama_cpp', preset: 'balanced', alias: '', embedding: false,
   vals: null, saved: '', probe: null, catalog: [], loadedFor: '', file_: null, fingerprint: null, conflict: null, revision: null,
-  keep: {}, touched: new Set(), busy: false, err: '', extraErr: '', q: '', path: '', fileOpen: false,
+  keep: {}, touched: new Set(), busy: false, err: '', extraErr: '', q: '', path: '', fileOpen: false, advOpen: false,
 };
 
 // A `.strata` pack is the Strata *native* route, which reads fewer options than the GGUF route: its catalog and its
@@ -63,6 +65,12 @@ watchPointer();
 // A box that is left commits, whatever the browser's `change` says: text typed back to what it was fires no `change`,
 // and the draft would then stay and keep the page from redrawing.
 watchFocusOut((box) => { if (el()?.contains(box) && commitNumbers().changed) refresh(); });
+// The extra-arguments box is not a number draft; if a store update was held while it had focus, replay it when the box is
+// left even if the text did not change (the browser then fires no change event).
+document.addEventListener('focusout', (e) => {
+  if (e.target?.id !== 'p-extra_args' || !el()?.contains(e.target)) return;
+  setTimeout(() => { if (pendingUpdate) refresh(); }, 0);
+});
 // The model the engine is holding right now (running, starting or stopping), or null. `liveState` is the guard that
 // keeps the bar and the start action from offering a second start for a model that already has one.
 function instOf() {
@@ -880,7 +888,7 @@ function controlsHtml() {
   const extra = specs.some((p) => p.key === 'extra_args') ? '' : controlFor({ key: 'extra_args', label: 'tuning.extra_args', description: 'params.extra_args_why' }, T.vals, c, d);
   const maybe = (html, k) => (html ? `<section class="param-group" data-group="${k}"><h3 class="t-item">${t(GROUP_KEY[k])}</h3><div class="param-grid">${html}</div></section>` : '');
   return maybe(basic, 'basics') + maybe(memory, 'memory') + maybe(speed, 'speed')
-    + `<details class="more" id="params-advanced"><summary class="t-meta">${t('params.group_advanced')}</summary><div class="param-grid">${advanced}${extra}</div></details>`;
+    + `<details class="more" id="params-advanced"${T.advOpen ? ' open' : ''}><summary class="t-meta">${t('params.group_advanced')}</summary><div class="param-grid">${advanced}${extra}</div></details>`;
 }
 
 // The library is read once, in the background (issue #137): a read from inside `render` answers with a `refresh`
@@ -888,6 +896,7 @@ function controlsHtml() {
 let libAsked = 0;
 
 export async function render() {
+  pendingUpdate = false;
   stopRefresh();
   ensureModels();
   if (!libAsked && !(S.library || []).length && !S.libraryIndexing) { libAsked = 1; loadLibrary().catch(() => { /* the page words the failure */ }); }
@@ -943,6 +952,10 @@ export async function render() {
   const domFold = $('#params-file-fold');
   T.fileOpen = domFold ? !!domFold.open : !!T.fileOpen;
   const fileOpen = T.fileOpen;
+  // The advanced controls fold is independent of the launch-file fold: an invalid extra-args commit redraws the page
+  // with the restored list and its error, and closing the fold under it would hide both the sentence and the field.
+  const domAdv = $('#params-advanced');
+  T.advOpen = domAdv ? !!domAdv.open : !!T.advOpen;
   // The way out of a blocked save stays one click away at the top and in the bar, wherever the page was left.
   const resolveBtn = blocked ? `<button class="btn btn-outline sm" id="params-resolve" data-action="params-jump-conflict">${ico('warning', true)}${t('params.jump_to_conflict')}</button>` : '';
   const barText = T.problem ? t('params.unreadable') : conflicted
@@ -1037,6 +1050,7 @@ export async function render() {
 
 /* ---------- partial refresh ---------- */
 function refresh() {
+  pendingUpdate = false;
   stopRefresh();
   refresh.t = afterPress(120, () => {
     // a draft is never replaced: the box that holds it redraws the page when it commits
@@ -1366,7 +1380,19 @@ export function onKey(e) {
   if (e.key !== 'Enter' || !el().contains(box)) return;
   // Enter that picks an input method's candidate is not a commit (js/compose.js)
   if (imeKeystroke(e)) return;
-  if (box.id === 'p-extra_args') { onExtra(box, true); return; }
+  if (box.id === 'p-extra_args') {
+    e.preventDefault?.();
+    const r = parseExtraArgs(box.value);
+    if (r.error) {
+      // Keep the invalid text until the browser's own Enter change event (if any) or the redraw restores the last good
+      // list, so that change event cannot turn the restored text into a valid commit and clear the refusal sentence.
+      showExtraErr(extraMsg(r));
+      refresh();
+      return;
+    }
+    onExtra(box, true);
+    return;
+  }
   if (!isTypedNumber(box)) return;
   if (commitNumbers().changed) refresh();
 }
@@ -1375,7 +1401,7 @@ export function update(what) {
   // A box someone is typing in is never replaced: the draft would be lost, and so would the click under the pointer.
   // The redraw the draft's own commit asks for brings everything up to date.
   if (hasDraft(el())) return;
-  if (document.activeElement?.id === 'p-extra_args' && el().contains(document.activeElement)) return;
+  if (document.activeElement?.id === 'p-extra_args' && el().contains(document.activeElement)) { pendingUpdate = true; return; }
   if (what === 'hub') {
     const a = document.activeElement;
     if (a && /^p-|^ctx-num$|^params-/.test(a.id) && el().contains(a)) return;

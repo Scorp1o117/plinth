@@ -60,13 +60,14 @@ const paramsSave = attrNode(), paramsRevert = attrNode();
 const paramsBadge = { className: '', textContent: '' };
 paramsView.querySelector = (s) => (s === '#params-save' ? paramsSave : s === '[data-action="params-revert"]' ? paramsRevert : s === '#params-dirty' ? paramsBadge : null);
 const main = { scrollTop: 0 };
+const advNode = { open: false };
 const toasts = fakeEl();
 const fakeSettings = {};
 globalThis.document = {
   documentElement: { lang: 'en', style: { setProperty() {} } },
   hidden: false, activeElement: null,
   addEventListener: (type, fn) => { listeners.set(type, [...(listeners.get(type) || []), fn]); },
-  querySelector: (s) => (s === '[data-view=tuning]' ? tuneView : s === '[data-view=params]' ? paramsView : s === '#main' ? main : s === '#toasts' ? toasts : null),
+  querySelector: (s) => (s === '[data-view=tuning]' ? tuneView : s === '[data-view=params]' ? paramsView : s === '#main' ? main : s === '#toasts' ? toasts : s === '#params-advanced' ? advNode : null),
   querySelectorAll: () => [],
   createElement: () => fakeEl(),
   body: fakeEl(),
@@ -138,7 +139,7 @@ async function reset() {
   tuneBoxes.length = 0; paramsBoxes.length = 0;
   hubCalls.length = 0; calls.length = 0; writes.length = 0;
   tuneView.renders = 0; paramsView.renders = 0;
-  paramsSave.attrs = {}; paramsRevert.attrs = {}; paramsBadge.className = ''; paramsBadge.textContent = '';
+  paramsSave.attrs = {}; paramsRevert.attrs = {}; paramsBadge.className = ''; paramsBadge.textContent = ''; advNode.open = false;
   settings = { presets: {} };
   FILE = `m-${++seq}.gguf`; ID = `${REPO}/main/${FILE}`;
   launch = { ...launchFile, model: ID, extra_args: [] };
@@ -226,6 +227,7 @@ for (const which of ['params', 'tuning']) {
     typeSlowly(b, '--ctx-size 4096', screen);
     await flush();
     assert.equal(timers.length, 0);
+    if (which === 'params') advNode.open = true;
     b.value += ' "';
     screen.onInput({ target: b });
     assert.equal(timers.length, 0, 'invalid text is not redrawn either');
@@ -237,12 +239,32 @@ for (const which of ['params', 'tuning']) {
     assert.match(view._html, /id="extra-err" role="alert">/, 'the refusal sentence stays beside the restored field');
     assert.match(view._html, /unterminated|extra\.unterminated_quote/, 'with the parser own refusal');
     if (which === 'params') {
+      assert.ok(view._html.includes('id="params-advanced" open'), 'the advanced fold stays open with the error and field visible');
       assert.ok(view._html.includes('id="params-raw-conflict"'), 'the raw flag conflict notice is shown');
       assert.ok(view._html.includes('data-action="params-raw-drop" data-k="ctx"'), 'with its resolution control');
       assert.ok(view._html.includes('data-action="params-raw-use" data-k="ctx"'), 'and the keep-raw control');
     } else {
       assert.match(view._html, /--ctx-size 4096/, 'the command preview uses the restored last-good arguments');
     }
+    assert.equal(writes.length, 0);
+  });
+
+  test(`${which}: Enter on invalid extra arguments keeps the refusal and restores the field on redraw`, async () => {
+    await setup(which);
+    const b = extraBox('p-extra_args', '');
+    boxes.push(b);
+    typeSlowly(b, '--temp 0.7', screen);
+    await flush();
+    if (which === 'params') advNode.open = true;
+    b.value += ' "';
+    screen.onInput({ target: b });
+    screen.onKey({ key: 'Enter', target: b });
+    assert.equal(timers.length, 1, 'the rejected Enter asks for one refresh');
+    await flush();
+    assert.ok(view.renders > 0);
+    assert.match(view._html, /value="--temp 0\.7"/, 'the redrawn field shows the last good arguments');
+    assert.match(view._html, /id="extra-err" role="alert">/, 'the refusal sentence stays visible after the redraw');
+    if (which === 'params') assert.ok(view._html.includes('id="params-advanced" open'), 'the advanced fold stays open');
     assert.equal(writes.length, 0);
   });
 
@@ -320,5 +342,20 @@ for (const which of ['params', 'tuning']) {
     await flush();
     assert.equal(view.renders, 0, 'the focused field was not replaced by a background update');
     assert.equal(b.value, '--temp 0.7');
+  });
+
+  test(`${which}: a deferred store update replays when the focused extra arguments field is left unchanged`, async () => {
+    await setup(which);
+    const b = extraBox('p-extra_args', '--temp 0.7');
+    boxes.push(b);
+    document.activeElement = b;
+    screen.update('instance');
+    await flush();
+    assert.equal(view.renders, 0, 'the update waits while the box has focus');
+    // leaving an unchanged text box fires no change event; focusout alone must replay the deferred update
+    document.activeElement = null;
+    fire('focusout', { target: b });
+    await flush();
+    assert.ok(view.renders > 0, 'the deferred running/stopped state was drawn after focusout');
   });
 }
