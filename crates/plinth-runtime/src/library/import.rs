@@ -9,7 +9,7 @@
 //! A folder that holds weights directly is one model, exactly as it always was, and keeps its manifest id
 //! `local/<folder name>`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -134,9 +134,9 @@ impl Library {
         if target.files.iter().any(|p| p.eq_ignore_ascii_case(MANIFEST_FILE) || p.eq_ignore_ascii_case(IMPORT_SIDECAR)) {
             return Err(Error::InvalidRequest(format!("{} contains a file name reserved for Plinth's import records", target.dir.display())));
         }
-        // A LoRA adapter is not a model (issue #81): its header says `general.type=adapter` (the
-        // 66 MB P3-LoRA-r2-F16.gguf beside a model). Refuse it here, naming what it is, instead of
-        // importing it as a model that only fails later inside an engine.
+        // Standalone or ambiguous GGUF adapter imports are still refused (issue #81). The scanner
+        // omits only adapters beside a confirmed base model (issue #334). Keep this check before
+        // hashing or linking in case any selected file's contents changed after the scan.
         for rel in &target.files {
             if rel.to_ascii_lowercase().ends_with(".gguf") && !is_projector_file(rel) {
                 let abs = target.dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -935,6 +935,25 @@ fn list_dir(root: &Path, dir: &Path, st: &mut Scan) -> Result<(Vec<String>, Vec<
     Ok((files, dirs))
 }
 
+/// Return header-identified adapters to leave out of a folder that also holds a confirmed GGUF base.
+fn gguf_adapters_beside_model<'a>(dir: &Path, files: &'a [String]) -> BTreeSet<&'a str> {
+    let weights = || files.iter().filter(|f| ModelFormat::of(f) == Some(ModelFormat::Gguf) && is_weight_file(f));
+    if weights().take(2).count() < 2 {
+        return BTreeSet::new();
+    }
+    let mut has_model = false;
+    let mut adapters = BTreeSet::new();
+    for name in weights() {
+        match crate::gguf_peek::general_type(&dir.join(name)).as_deref() {
+            Some(kind) if kind.eq_ignore_ascii_case("adapter") => { adapters.insert(name.as_str()); },
+            Some(kind) if kind.eq_ignore_ascii_case("model") && shard_of(name).is_none_or(|(part, _, _)| part == 1) => has_model = true,
+            _ => {}
+        }
+    }
+    // Keep standalone or ambiguous folders on the existing AdapterFile validation path.
+    if has_model { adapters } else { BTreeSet::new() }
+}
+
 /// Whether the files directly in one folder make it a model: weights, or safetensors beside their config.
 fn holds_weights(files: &[String]) -> bool {
     let mut config = false;
@@ -977,7 +996,15 @@ fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, parent: Option<us
         // (issue #71), so they are not claimed here as well. Plain support folders below stay with this model.
         let candidate = &mut st.candidates[index];
         let base = root.join(&candidate.rel);
+        let adapters = if candidate.rel == rel && candidate.format == ModelFormat::Gguf {
+            gguf_adapters_beside_model(dir, &files)
+        } else {
+            BTreeSet::new()
+        };
         for f in &files {
+            if adapters.contains(&f.as_str()) {
+                continue;
+            }
             let path = dir.join(f);
             let relative = path.strip_prefix(&base).expect("a model owns files below its folder");
             candidate.files.push(rel_to_string(relative));
@@ -1397,32 +1424,33 @@ mod tests {
         assert_eq!(scan_import_limits(&src, 10).unwrap().files_scanned, 6);
     }
 
+    fn gguf(kv: &[(&str, &str)]) -> Vec<u8> {
+        fn s(out: &mut Vec<u8>, v: &str) {
+            out.extend((v.len() as u64).to_le_bytes());
+            out.extend(v.as_bytes());
+        }
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(1u64.to_le_bytes());
+        out.extend((kv.len() as u64).to_le_bytes());
+        for (k, v) in kv {
+            s(&mut out, k);
+            out.extend(8u32.to_le_bytes());
+            s(&mut out, v);
+        }
+        s(&mut out, "blk.0.w");
+        out.extend(2u32.to_le_bytes());
+        out.extend(4u64.to_le_bytes());
+        out.extend(4u64.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(0u64.to_le_bytes());
+        out
+    }
+
     /// A folder whose only weight file is a LoRA adapter is refused as an adapter, not imported as a
     /// model (issue #81): the header's `general.type=adapter` names it before anything is hashed.
     #[test]
     fn an_adapter_only_folder_is_refused_as_an_adapter() {
-        fn gguf(kv: &[(&str, &str)]) -> Vec<u8> {
-            fn s(out: &mut Vec<u8>, v: &str) {
-                out.extend((v.len() as u64).to_le_bytes());
-                out.extend(v.as_bytes());
-            }
-            let mut out = b"GGUF".to_vec();
-            out.extend(3u32.to_le_bytes());
-            out.extend(1u64.to_le_bytes());
-            out.extend((kv.len() as u64).to_le_bytes());
-            for (k, v) in kv {
-                s(&mut out, k);
-                out.extend(8u32.to_le_bytes());
-                s(&mut out, v);
-            }
-            s(&mut out, "blk.0.w");
-            out.extend(2u32.to_le_bytes());
-            out.extend(4u64.to_le_bytes());
-            out.extend(4u64.to_le_bytes());
-            out.extend(0u32.to_le_bytes());
-            out.extend(0u64.to_le_bytes());
-            out
-        }
         let d = tempfile::tempdir().unwrap();
         let lib = Library::open(d.path().join("library")).unwrap();
         let src = d.path().join("P3");
@@ -1440,6 +1468,50 @@ mod tests {
         let plain = d.path().join("Plain");
         write(&plain.join("plain.gguf"), &gguf(&[("general.architecture", "llama"), ("general.type", "model")]));
         assert!(lib.import_folder(&plain, &crate::progress::NullSink).is_ok());
+    }
+
+    #[test]
+    fn a_sidecar_adapter_does_not_block_a_split_model_import() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Mixed");
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let model = gguf(&[("general.architecture", "qwen3"), ("general.type", "model")]);
+        let adapter = gguf(&[("general.architecture", "qwen3"), ("general.type", "adapter")]);
+        let files = ["Base-Q4_K_M-00001-of-00002.gguf", "Base-Q4_K_M-00002-of-00002.gguf", "mmproj-Base-F16.gguf"];
+        write(&src.join(files[0]), &model);
+        write(&src.join(files[1]), &model);
+        write(&src.join(files[2]), b"projector");
+        // Use no name-based hint: the actual GGUF header must decide.
+        write(&src.join("A-Repair.gguf"), &adapter);
+        let scan = lib.import_scan(&src).unwrap();
+        let imported = lib.import_selected(&src, &scan.ids(), &crate::progress::NullSink).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(scan.candidates[0].files, files);
+        assert_eq!(scan.candidates[0].file_count, 3);
+        assert_eq!(scan.candidates[0].bytes, 2 * model.len() as u64 + 9);
+        for f in files {
+            assert!(imported[0].model_dir.join(f).is_file());
+        }
+        assert!(!imported[0].model_dir.join("A-Repair.gguf").exists());
+        assert_eq!(fs::read(src.join("A-Repair.gguf")).unwrap(), adapter);
+        let direct = Library::open(d.path().join("direct-library")).unwrap();
+        let second = direct.import_folder(&src, &crate::progress::NullSink).unwrap();
+        assert!(second.model_dir.join(files[0]).is_file());
+        assert!(!second.model_dir.join("A-Repair.gguf").exists());
+    }
+
+    #[test]
+    fn a_vision_file_or_unverified_neighbor_does_not_make_an_adapter_importable() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("NotABase");
+        let lib = Library::open(d.path().join("library")).unwrap();
+        write(&src.join("weights.gguf"), &gguf(&[("general.type", "adapter")]));
+        write(&src.join("mmproj-F16.gguf"), &gguf(&[("general.type", "model")]));
+        write(&src.join("Unknown.gguf"), b"not a declared GGUF model");
+        write(&src.join("Split-00002-of-00002.gguf"), &gguf(&[("general.type", "model")]));
+        let e = lib.import_folder(&src, &crate::progress::NullSink).unwrap_err();
+        assert!(matches!(e, Error::AdapterFile { .. }), "{e:?}");
+        assert!(!d.path().join("library/models/local/NotABase").exists());
     }
 
     /// A `.basalt` pack is a model of its own and is recognised as such.
