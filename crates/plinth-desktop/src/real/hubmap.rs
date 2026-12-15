@@ -524,12 +524,92 @@ pub fn offline_error(e: &str) -> bool {
 }
 
 /// Hits asked of each registry for one free-text search. More than the page shows, so a hit that
-/// fails to probe can be replaced by the next match instead of leaving the page short (#294).
-const SEARCH_HITS_PER_REGISTRY: usize = 20;
+/// fails to probe can be replaced by the next match instead of leaving the page short (#294), and
+/// "Load more" can continue through the ranked matches without asking the registry again. ModelScope
+/// caps one search page at 50; fifty per registry is the per-search ceiling.
+const SEARCH_HITS_PER_REGISTRY: usize = 50;
 /// Cards one search page shows.
 const SEARCH_CARDS: usize = 6;
+/// How many recent searches keep their hit list for "Load more". Older cursors simply end.
+const SEARCH_SESSIONS: usize = 8;
+
+struct SearchState {
+    hits: Vec<(discovery::ModelHit, RepoSource)>,
+    next: usize,
+}
+
+/// One free-text search's ordered, deduplicated hits. The cursor is opaque to the UI; each page
+/// starts where the previous page stopped, and the session is shared by its cursor until it falls
+/// out of the recent-search ring.
+pub struct SearchSession {
+    cursor: String,
+    state: tokio::sync::Mutex<SearchState>,
+}
+
+struct ProbedPage {
+    cards: Vec<Value>,
+    next: usize,
+    total: usize,
+    last_err: Option<String>,
+}
+
+fn search_page_json(cards: Vec<Value>, next: Option<String>) -> Value {
+    json!({ "cards": cards, "next": next, "has_more": next.is_some() })
+}
+
+/// Probe one further page of `session`'s hits. The session lock is held across probing so two calls
+/// for the same cursor cannot deliver the same hit twice; a new query uses a new session and never
+/// waits on this one. One 40-second deadline bounds each page; failed probes are refilled from the
+/// following hits by `discovery::probe_page`, preserving hit order (#294).
+async fn probe_session_page(app: &Arc<App>, session: &Arc<SearchSession>, root: &std::path::Path, hw: &Hardware, facts: &HardwareFacts, target: usize) -> ProbedPage {
+    let mut state = session.state.lock().await;
+    let start = state.next;
+    let total = state.hits.len();
+    if start >= total || target == 0 {
+        return ProbedPage { cards: vec![], next: start.min(total), total, last_err: None };
+    }
+    let remaining: Vec<(String, RepoSource)> = state.hits[start..].iter().map(|(h, source)| (h.id.clone(), *source)).collect();
+    let remaining_len = remaining.len();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    let (app, root, hw, facts) = (app.clone(), root.to_path_buf(), hw.clone(), facts.clone());
+    let probe = move |j: usize| {
+        let (app, repo, source) = (app.clone(), remaining[j].0.clone(), remaining[j].1);
+        let (root, hw, facts) = (root.clone(), hw.clone(), facts.clone());
+        async move {
+            let (rep, _) = probe_cached_source(&app, &repo, "main", Some(source)).await?;
+            card_from_probe(&app, &root, &rep, &hw, &facts)
+        }
+    };
+    let (got, next_rel, last_err) = discovery::probe_page(remaining_len, 0, target, deadline, probe).await;
+    state.next = start + next_rel;
+    ProbedPage { cards: got.into_iter().map(|(_, card)| card).collect(), next: state.next, total, last_err }
+}
+
+/// Continue a free-text search from an opaque cursor. An unknown or expired cursor ends quietly
+/// (no cards, no next), so a stale request can never show cards from another query.
+async fn search_more(app: &Arc<App>, cursor: &str) -> Result<Value, String> {
+    let session = app.searches.lock().unwrap().iter().find(|s| s.cursor == cursor).cloned();
+    let Some(session) = session else {
+        return Ok(search_page_json(vec![], None));
+    };
+    let prof = app.hardware().await;
+    let hw = hub_hardware(&prof);
+    let facts = engine_facts(&prof);
+    let root = app.library_root().await;
+    let page = probe_session_page(app, &session, &root, &hw, &facts, SEARCH_CARDS).await;
+    let next = (page.next < page.total).then(|| cursor.to_string());
+    Ok(search_page_json(page.cards, next))
+}
 
 pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value>, String> {
+    let page = search_page(app, query, sort, None).await?;
+    Ok(page["cards"].as_array().cloned().unwrap_or_default())
+}
+
+pub async fn search_page(app: &Arc<App>, query: &str, sort: &str, cursor: Option<&str>) -> Result<Value, String> {
+    if let Some(cursor) = cursor.map(str::trim).filter(|c| !c.is_empty()) {
+        return search_more(app, cursor).await;
+    }
     let prof = app.hardware().await;
     let hw = hub_hardware(&prof);
     let facts = engine_facts(&prof);
@@ -543,12 +623,12 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
             out = cat.entries.iter().map(|e| card_from_entry(app, &root, e, &hw, &facts, None)).collect();
         }
         out.truncate(24);
-        return Ok(out);
+        return Ok(search_page_json(out, None));
     }
     // A folder of this PC (`local/<folder>`, the id the import returns) is read from the library before anything is parsed as a Hub
     // id: the folder part is a real folder name, so it may hold a space ("Qwen3 8B"), which `parse_repo` refuses as a Hub id.
     if let Some(repo) = super::library::local_repo(q) {
-        return super::library::local_card(app, &repo).await.map(|c| vec![c]);
+        return Ok(search_page_json(vec![super::library::local_card(app, &repo).await?], None));
     }
     if let Some(link) = parse_link(q) {
         let (rep, _) = probe_cached_source(app, &link.repo, &link.revision, link.source).await?;
@@ -576,7 +656,7 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
                 file["revision"] = json!(rep.revision);
             }
         }
-        return Ok(vec![card]);
+        return Ok(search_page_json(vec![card], None));
     }
     // Free text: ask each registry the settings allow for GGUF repositories, in source order, then
     // probe the best few in parallel. The two searches return the same hit shape, so a repository
@@ -609,7 +689,9 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
         match hits {
             Ok(hs) => {
                 for h in hs {
-                    if seen.insert(h.id.clone()) {
+                    // Repository ids are case-insensitive on both registries; one card per repository
+                    // across both sources and across every page.
+                    if seen.insert(h.id.to_ascii_lowercase()) {
                         listed.push((h, kind));
                     }
                 }
@@ -627,33 +709,34 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
                 let low = q.to_lowercase();
                 let hits: Vec<Value> = cat.entries.iter().filter(|e| e.repo.to_lowercase().contains(&low)).map(|e| card_from_entry(app, &root, e, &hw, &facts, None)).collect();
                 if !hits.is_empty() {
-                    return Ok(hits);
+                    return Ok(search_page_json(hits, None));
                 }
             }
             return Err(msg);
         }
         return Err(errors::from_hub(&HubError::NotFound { what: q.into() }));
     }
-    // Probe until the page is full or the hits run out, refilling each slot as
-    // its probe fails: a hit that fails to probe must not shrink the page when
-    // later matches were never tried (#294), and one slow hit must not hold
-    // the backfill up until the deadline. One deadline bounds the whole search.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
-    let (got, probe_err) = discovery::probe_until_full(listed.len(), SEARCH_CARDS, deadline, |i| {
-        let (h, kind) = &listed[i];
-        let (app, repo, kind) = (app.clone(), h.id.clone(), *kind);
-        let (root, hw, facts) = (root.clone(), hw.clone(), facts.clone());
-        async move {
-            let (rep, _) = probe_cached_source(&app, &repo, "main", Some(kind)).await?;
-            card_from_probe(&app, &root, &rep, &hw, &facts)
+    // Probe the first page until it is full, refilling each failed slot from the next hit and keeping
+    // the rest of the ordered list for later pages (#294).
+    let cursor = format!("search-{}", app.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
+    let session = Arc::new(SearchSession {
+        cursor: cursor.clone(),
+        state: tokio::sync::Mutex::new(SearchState { hits: listed, next: 0 }),
+    });
+    {
+        let mut recent = app.searches.lock().unwrap();
+        recent.push_front(session.clone());
+        while recent.len() > SEARCH_SESSIONS {
+            recent.pop_back();
         }
-    })
-    .await;
-    let last_err = probe_err.unwrap_or_default();
-    if got.is_empty() {
+    }
+    let page = probe_session_page(app, &session, &root, &hw, &facts, SEARCH_CARDS).await;
+    if page.cards.is_empty() {
+        let last_err = page.last_err.unwrap_or_default();
         return Err(if last_err.is_empty() { errors::from_hub(&HubError::NotFound { what: q.into() }) } else { last_err });
     }
-    Ok(got.into_iter().map(|g| g.1).collect())
+    let next = (page.next < page.total).then_some(cursor);
+    Ok(search_page_json(page.cards, next))
 }
 
 pub async fn probe_json(app: &Arc<App>, repo: &str, revision: Option<&str>, source: Option<&str>) -> Result<Value, String> {
@@ -863,4 +946,178 @@ mod tests {
         assert_eq!(pack["pack_vision"], json!("unknown"), "{pack}");
         assert_eq!(pack["understands_images"], json!(false), "{pack}");
     }
+    fn search_fixture_app(dir: &std::path::Path, url: &str) -> Arc<App> {
+        let app = Arc::new(App::for_test(dir));
+        {
+            let mut settings = app.settings.lock().unwrap();
+            settings.endpoints = vec![url.into()];
+            settings.modelscope_endpoints = vec![url.into()];
+            settings.active_library = Some(dir.to_path_buf());
+        }
+        let profile: plinth_runtime::HardwareProfile = serde_json::from_value(json!({
+            "gpus": [{"name":"RTX 5070 Ti fixture","vendor":"nvidia","integrated":false,"vram_total_mib":16384,
+                "driver_version":"621.47","compute_capability":"12.0","source":"nvidia_smi"}],
+            "volumes":[], "notes":[], "probe_ms":0, "summary":{"gpu_class":"high_end","tips":[],"storage":[]}
+        })).unwrap();
+        *app.hw.lock().unwrap() = Some(Arc::new(profile));
+        app
+    }
+
+    /// A tiny loopback registry that serves both a Hugging Face and a ModelScope search plus
+    /// the metadata and the small GGUF header each probe reads. No weights are served and no
+    /// model is downloaded.
+    async fn search_fixture_server(gguf: Vec<u8>, bad: &'static [&'static str]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let sha = plinth_core::hash::sha256_bytes(&gguf);
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let gguf = Arc::new(gguf);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let gguf = gguf.clone();
+                let sha = sha.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let Ok(n) = socket.read(&mut chunk).await else { return };
+                        if n == 0 { return; }
+                        request.extend_from_slice(&chunk[..n]);
+                    }
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    let target = text.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                    let range = text.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if !k.eq_ignore_ascii_case("range") { return None; }
+                        let spec = v.trim().strip_prefix("bytes=")?;
+                        let (a, b) = spec.split_once('-')?;
+                        Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+                    });
+                    let hf_hits: Vec<serde_json::Value> = (0..16).map(|i| json!({"id": format!("hf/g{i}"), "downloads": 1000 - i, "tags": ["gguf"]})).chain(std::iter::once(json!({"id": "shared/both", "downloads": 5, "tags": ["gguf"]}))).collect();
+                    let ms_hits: Vec<serde_json::Value> = vec![
+                        json!({"id": "HF/G0", "downloads": 999, "likes": 1, "tags": ["library:gguf"]}),
+                        json!({"id": "shared/both", "downloads": 500, "likes": 1, "tags": ["library:gguf"]}),
+                        json!({"id": "ms/m0", "downloads": 400, "likes": 1, "tags": ["library:gguf"]}),
+                        json!({"id": "ms/m1", "downloads": 300, "likes": 1, "tags": ["library:gguf"]}),
+                        json!({"id": "ms/m2", "downloads": 200, "likes": 1, "tags": ["library:gguf"]}),
+                        json!({"id": "ms/m3", "downloads": 100, "likes": 1, "tags": ["library:gguf"]}),
+                        json!({"id": "ms/m4", "downloads": 50, "likes": 1, "tags": ["library:gguf"]}),
+                    ];
+                    let mut status = "200 OK";
+                    let mut extra_header = String::new();
+                    let valid = |repo: &str| !bad.iter().any(|b| b.eq_ignore_ascii_case(repo));
+                    let body: Vec<u8> = if path == "/api/models" && query.contains("filter=gguf") {
+                        serde_json::to_vec(&hf_hits).unwrap()
+                    } else if path == "/openapi/v1/models" && query.contains("filter.library=gguf") {
+                        serde_json::to_vec(&json!({"success": true, "data": {"models": ms_hits, "total_count": 7}})).unwrap()
+                    } else if let Some(repo) = path.strip_prefix("/api/models/").and_then(|r| r.split("/tree/").next()).filter(|_| path.contains("/tree/")) {
+                        let entries = if valid(repo) {
+                            vec![json!({"type": "file", "path": "model-Q4_0.gguf", "size": gguf.len(), "lfs": {"oid": sha, "size": gguf.len()}})]
+                        } else { vec![] };
+                        serde_json::to_vec(&entries).unwrap()
+                    } else if path.starts_with("/api/models/") && !path.contains("/resolve/") {
+                        serde_json::to_vec(&json!({"sha": rev, "downloads": 1, "likes": 0, "tags": ["gguf"], "pipeline_tag": "text-generation"})).unwrap()
+                    } else if let Some(repo) = path.strip_prefix("/api/v1/models/").and_then(|r| r.strip_suffix("/repo/files")) {
+                        let files: Vec<serde_json::Value> = if valid(repo) {
+                            vec![json!({"Path": "model-Q4_0.gguf", "Type": "blob", "Size": gguf.len(), "Sha256": sha})]
+                        } else { vec![] };
+                        serde_json::to_vec(&json!({"Code": 200, "Success": true, "Data": {"Files": files}})).unwrap()
+                    } else if let Some(repo) = path.strip_prefix("/openapi/v1/models/") {
+                        if path.ends_with("/revisions") {
+                            status = "404 Not Found";
+                            Vec::new()
+                        } else {
+                            serde_json::to_vec(&json!({"success": true, "data": {"id": repo, "tags": ["library:gguf"], "downloads": 1, "likes": 0, "tasks": ["text-generation"], "gated": false, "private": false}})).unwrap()
+                        }
+                    } else if path.contains("/resolve/") && path.ends_with("model-Q4_0.gguf") {
+                        let bytes = &gguf[..];
+                        if let Some((a, b)) = range {
+                            let end = b.min(bytes.len().saturating_sub(1));
+                            status = "206 Partial Content";
+                            extra_header = format!("Content-Range: bytes {a}-{end}/{}\r\n", bytes.len());
+                            bytes[a.min(bytes.len())..=end.min(bytes.len().saturating_sub(1))].to_vec()
+                        } else { bytes.to_vec() }
+                    } else {
+                        status = "404 Not Found";
+                        Vec::new()
+                    };
+                    let header = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n{extra_header}Connection: close\r\n\r\n", body.len());
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_search_loads_further_pages_on_demand_with_stable_order_backfill_dedupe_and_an_end() {
+        use plinth_hub::gguf::builder::{GgufBuilder, V};
+        let gguf = GgufBuilder::new()
+            .kv("general.architecture", V::Str("llama".into()))
+            .kv("llama.context_length", V::U32(4096))
+            .kv("llama.embedding_length", V::U32(256))
+            .kv("llama.block_count", V::U32(2))
+            .kv("llama.feed_forward_length", V::U32(512))
+            .kv("llama.attention.head_count", V::U32(8))
+            .kv("llama.attention.head_count_kv", V::U32(4))
+            .tensor("blk.0.attn_q.weight", &[256, 256], 2)
+            .build(4096);
+        let bad: &'static [&'static str] = &["hf/g1", "hf/g3", "hf/g9", "ms/m1"];
+        let url = search_fixture_server(gguf, bad).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = search_fixture_app(dir.path(), &url);
+        let repos = |page: &Value| -> Vec<String> {
+            page["cards"].as_array().unwrap().iter().map(|c| c["repo"].as_str().unwrap().to_string()).collect()
+        };
+
+        // Page one: hf/g1 and hf/g3 fail and are refilled by hf/g6 and hf/g7; the rest wait.
+        let p1 = search_page(&app, "pagetest", "trending", None).await.unwrap();
+        assert_eq!(repos(&p1), vec!["hf/g0", "hf/g2", "hf/g4", "hf/g5", "hf/g6", "hf/g7"]);
+        assert_eq!(p1["has_more"], json!(true));
+        let cursor = p1["next"].as_str().expect("a next cursor").to_string();
+
+        // Page two continues after those hits: hf/g9 fails, hf/g10 fills its slot, order stays ranked.
+        let p2 = search_page(&app, "pagetest", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(repos(&p2), vec!["hf/g8", "hf/g10", "hf/g11", "hf/g12", "hf/g13", "hf/g14"]);
+        assert_eq!(p2["has_more"], json!(true));
+
+        // Page three reaches the end of Hugging Face and ModelScope's unique matches; the duplicate HF/G0
+        // and shared/both rows from ModelScope are never listed a second time. ModelScope's bad ms/m1 is
+        // refilled by ms/m2..ms/m4, so the page still fills and the whole list ends here.
+        let p3 = search_page(&app, "pagetest", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(repos(&p3), vec!["hf/g15", "shared/both", "ms/m0", "ms/m2", "ms/m3", "ms/m4"]);
+        assert_eq!(p3["has_more"], json!(false), "the whole ranked list has been tried");
+        assert_eq!(p3["next"], Value::Null);
+
+        // The merged order across pages is HF's ranked order then ModelScope's, with no repeat.
+        let all: Vec<String> = [&p1, &p2, &p3].iter().flat_map(|p| repos(p)).collect();
+        let mut unique = all.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), all.len(), "no repository is shown on two pages: {all:?}");
+        assert_eq!(all.len(), 18, "16 HF hits plus 5 unique ModelScope hits minus 3 failed HF probes");
+        let shared = all.iter().filter(|r| r.eq_ignore_ascii_case("shared/both")).count();
+        assert_eq!(shared, 1, "a repository found in both registries is shown once");
+        let g0 = all.iter().filter(|r| r.eq_ignore_ascii_case("hf/g0")).count();
+        assert_eq!(g0, 1, "the ModelScope duplicate HF/G0 is not shown again");
+        let m0 = p3["cards"].as_array().unwrap().iter().find(|c| c["repo"] == "ms/m0").unwrap();
+        assert_eq!(m0["source"], json!("modelscope"));
+        // Source order is stable: HF cards on page 1, ModelScope cards after the HF tail.
+        let p3_sources: Vec<&str> = p3["cards"].as_array().unwrap().iter().map(|c| c["source"].as_str().unwrap()).collect();
+        assert_eq!(p3_sources, vec!["huggingface", "huggingface", "modelscope", "modelscope", "modelscope", "modelscope"]);
+
+        // An expired or unknown cursor ends quietly, never showing cards from another query.
+        let end = search_page(&app, "other", "trending", Some("search-does-not-exist")).await.unwrap();
+        assert!(repos(&end).is_empty());
+        assert_eq!(end["next"], Value::Null);
+        // Asking past the end of the list with the same cursor is also a quiet end.
+        let end = search_page(&app, "pagetest", "trending", Some(&cursor)).await.unwrap();
+        assert!(repos(&end).is_empty());
+        assert_eq!(end["has_more"], json!(false));
+    }
+
 }

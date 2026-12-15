@@ -55,6 +55,43 @@ pub async fn hub_search(app: A<'_>, req: SearchReq) -> R<Vec<Value>> {
 }
 
 #[derive(Deserialize)]
+pub struct SearchPageReq {
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    sort: String,
+    /// Opaque cursor from the previous page; absent for the first page.
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+/// One page of model search: the first six cards and, when more matches remain, a cursor
+/// for the next page (`hub_search` stays the first-page-only command older callers use).
+#[tauri::command]
+pub async fn hub_search_page(app: A<'_>, req: SearchPageReq) -> R<Value> {
+    let app = app.inner().clone();
+    let q = req.query.trim().to_string();
+    // `local/<folder>` is a folder of this PC, and its name may hold a space: it never goes to the Hub.
+    if let Some(repo) = library::local_repo(&q) {
+        return Ok(json!({ "cards": vec![local_card(&app, &repo).await?], "next": null, "has_more": false }));
+    }
+    match hubmap::search_page(&app, &q, &req.sort, req.cursor.as_deref()).await {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            // Offline or Hub down: a repo that is already in the library can still be shown from its files.
+            if req.cursor.is_none() {
+                if let Some(repo) = hubmap::local_fallback_repo(&q) {
+                    if let Ok(c) = local_card(&app, &repo).await {
+                        return Ok(json!({ "cards": vec![c], "next": null, "has_more": false }));
+                    }
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+#[derive(Deserialize)]
 pub struct RepoReq {
     repo: String,
     revision: Option<String>,

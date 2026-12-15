@@ -38,6 +38,8 @@ export const listen = (event, fn) => T.event.listen(event, (e) => fn(e.payload))
 export const api = {
   hardware: () => call('hardware_profile'),
   search: (query, sort = 'trending') => call('hub_search', { query, sort }),
+  // One search page: { cards, next, has_more }. `cursor` is the opaque `next` of the page before.
+  searchPage: (query, sort = 'trending', cursor = null) => call('hub_search_page', { query, sort, ...(cursor ? { cursor } : {}) }),
   probe: (repo, revision, source = null, file = null, library_id = null) => call('hub_probe', { repo, revision, source, file, ...(library_id ? { library_id } : {}) }),
   compat: (repo, file) => call('hub_compat', { repo, file }),
   starters: (vram_gb) => call('catalog_starters', { vram_gb: vram_gb ?? null }),

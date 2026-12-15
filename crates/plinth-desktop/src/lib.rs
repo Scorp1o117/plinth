@@ -111,6 +111,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             cmds::hardware_profile,
             cmds::hub_search,
+            cmds::hub_search_page,
             cmds::hub_probe,
             cmds::hub_compat,
             cmds::catalog_starters,

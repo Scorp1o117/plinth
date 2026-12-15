@@ -59,6 +59,40 @@ pub async fn hub_search(m: M<'_>, req: SearchReq) -> R<Vec<ModelCard>> {
 }
 
 #[derive(Deserialize)]
+pub struct SearchPageReq {
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    sort: String,
+    /// Numeric offset of the next page in the demo catalog (opaque to the UI).
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+/// One page of six demo cards, with a cursor for the rest so the load-more control can be
+/// driven against the mock backend without a network.
+#[tauri::command]
+pub async fn hub_search_page(m: M<'_>, req: SearchPageReq) -> R<Value> {
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let hw = m.hw();
+    if let Some(repo) = catalog::parse_repo(&req.query) {
+        return match catalog::card_for(&repo, hw) {
+            Some(c) => Ok(json!({ "cards": vec![c], "next": null, "has_more": false })),
+            None => Err(nf(&repo)),
+        };
+    }
+    let all = catalog::search(&req.query, &req.sort, hw);
+    let start: usize = req.cursor.as_deref().and_then(|c| c.strip_prefix("mock-")).and_then(|n| n.parse().ok()).unwrap_or(0);
+    if all.is_empty() && start == 0 {
+        return Err(nf(req.query.trim()));
+    }
+    let cards: Vec<ModelCard> = all.iter().skip(start).take(6).cloned().collect();
+    let next_index = start + cards.len();
+    let next = (next_index < all.len()).then(|| format!("mock-{next_index}"));
+    Ok(json!({ "cards": cards, "next": next, "has_more": next.is_some() }))
+}
+
+#[derive(Deserialize)]
 pub struct RepoReq {
     repo: String,
 }

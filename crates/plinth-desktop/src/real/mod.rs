@@ -101,6 +101,7 @@ fn build_app() -> Arc<App> {
         chat_cancel: Mutex::new(HashSet::new()),
         seq: AtomicU64::new(0),
         probes: Mutex::new(HashMap::new()),
+        searches: Mutex::new(VecDeque::new()),
         hub: Mutex::new(None),
         ms_hub: Mutex::new(None),
         catalog: Mutex::new(catalog),
@@ -190,6 +191,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             cmds::hardware_profile,
             cmds::hub_search,
+            cmds::hub_search_page,
             cmds::hub_probe,
             cmds::hub_compat,
             cmds::catalog_starters,

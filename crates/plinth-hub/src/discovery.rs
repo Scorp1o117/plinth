@@ -139,6 +139,42 @@ where
     (got, last_err)
 }
 
+/// Probe one further page of hits starting at `start`, using [`probe_until_full`] on the
+/// hits that have not been tried yet. Returns the cards in hit order, the index of the
+/// first hit the next page should start from (all started probes are consumed, including
+/// ones still running when `deadline` passes), and the last probe error.
+///
+/// The caller keeps the hit list between pages, so probing the next page never revisits
+/// hits a previous page already tried and results keep the order of the original search.
+pub async fn probe_page<T, E, F, Fut>(total: usize, start: usize, target: usize, deadline: tokio::time::Instant, mut probe: F) -> (Vec<(usize, T)>, usize, Option<E>)
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<T, E>> + Send + 'static,
+{
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let start = start.min(total);
+    if start >= total || target == 0 {
+        return (vec![], start, None);
+    }
+    let remaining = total - start;
+    let started = Arc::new(AtomicUsize::new(0));
+    let mark = started.clone();
+    let wrapped = move |j: usize| {
+        // probe_until_full asks for indexes in increasing order, so the furthest started index + 1 is the
+        // number of hits this page consumed. Any hit still in flight at the deadline is skipped, not retried.
+        mark.fetch_max(j + 1, Ordering::SeqCst);
+        probe(start + j)
+    };
+    let (got, last_err) = probe_until_full(remaining, target, deadline, wrapped).await;
+    let consumed = started.load(Ordering::SeqCst).min(remaining);
+    (got.into_iter().map(|(j, v)| (start + j, v)).collect(), start + consumed, last_err)
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct QuantizedVariants {
     /// GGUF repositories of the model (runnable by llama.cpp), most downloaded first.
@@ -275,6 +311,81 @@ mod tests {
         })
         .await;
         assert_eq!(got, vec![(0, 0), (2, 2)]);
+        assert_eq!(last_err, Some("registry error"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_page_continues_after_the_previous_page_and_ends_at_the_list_end() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        let all = || {
+            let started = Arc::new(Mutex::new(vec![]));
+            let probe = {
+                let started = started.clone();
+                move |i: usize| {
+                    started.lock().unwrap().push(i);
+                    async move { Ok::<usize, &str>(i) }
+                }
+            };
+            (started, probe)
+        };
+        // Page one probes 0..6 of 14 hits.
+        let (started1, probe1) = all();
+        let (got1, next1, err1) = probe_page(14, 0, 6, tokio::time::Instant::now() + Duration::from_secs(40), probe1).await;
+        assert_eq!(got1.iter().map(|g| g.1).collect::<Vec<_>>(), (0..6).collect::<Vec<_>>());
+        assert_eq!(next1, 6);
+        assert_eq!(err1, None);
+        assert_eq!(*started1.lock().unwrap(), (0..6).collect::<Vec<_>>());
+        // Page two starts at hit 6, not at zero again, and never repeats an earlier hit.
+        let (started2, probe2) = all();
+        let (got2, next2, _) = probe_page(14, next1, 6, tokio::time::Instant::now() + Duration::from_secs(40), probe2).await;
+        assert_eq!(got2.iter().map(|g| g.1).collect::<Vec<_>>(), (6..12).collect::<Vec<_>>());
+        assert_eq!(next2, 12);
+        assert_eq!(*started2.lock().unwrap(), (6..12).collect::<Vec<_>>());
+        // Last page has fewer hits than asked for and ends the list.
+        let (_, probe3) = all();
+        let (got3, next3, _) = probe_page(14, next2, 6, tokio::time::Instant::now() + Duration::from_secs(40), probe3).await;
+        assert_eq!(got3.iter().map(|g| g.1).collect::<Vec<_>>(), vec![12, 13]);
+        assert_eq!(next3, 14);
+        // Past the end nothing is probed and the next index stays there.
+        let (started4, probe4) = all();
+        let (got4, next4, _) = probe_page(14, next3, 6, tokio::time::Instant::now() + Duration::from_secs(40), probe4).await;
+        assert!(got4.is_empty());
+        assert_eq!(next4, 14);
+        assert!(started4.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_page_refills_failures_from_the_next_page_and_stops_when_exhausted() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        // Hits 0..6 were shown on page one. On page two hits 6 and 7 fail at once, so hits 8..13
+        // fill the page in their original order; the next cursor starts at 14.
+        let started = Arc::new(Mutex::new(vec![]));
+        let probe = {
+            let started = started.clone();
+            move |i: usize| {
+                started.lock().unwrap().push(i);
+                async move {
+                    if i == 6 || i == 7 {
+                        Err("no runnable files")
+                    } else {
+                        Ok(i)
+                    }
+                }
+            }
+        };
+        let (got, next, last_err) = probe_page(16, 6, 6, tokio::time::Instant::now() + Duration::from_secs(40), probe).await;
+        assert_eq!(got.iter().map(|g| g.1).collect::<Vec<_>>(), (8..14).collect::<Vec<_>>());
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), (8..14).collect::<Vec<_>>());
+        assert_eq!(next, 14);
+        assert_eq!(last_err, Some("no runnable files"));
+        assert_eq!(*started.lock().unwrap(), (6..14).collect::<Vec<_>>());
+        // All remaining hits fail: the page is empty and the list is finished, so the caller stops.
+        let probe = |_i: usize| async move { Err::<usize, &str>("registry error") };
+        let (got, next, last_err) = probe_page(16, next, 6, tokio::time::Instant::now() + Duration::from_secs(40), probe).await;
+        assert!(got.is_empty());
+        assert_eq!(next, 16);
         assert_eq!(last_err, Some("registry error"));
     }
 }
