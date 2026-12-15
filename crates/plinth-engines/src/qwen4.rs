@@ -1667,6 +1667,20 @@ mod tests {
     }
 
     #[test]
+    fn strata_windows_recognizes_radeon_8065s_as_halo() {
+        use crate::platform::HostPlatform;
+        let gate = &crate::strata::GATE;
+        for name in ["AMD Radeon 8065S Graphics", "AMD Radeon(TM) 8065s", "gfx1151"] {
+            let hw = amd(name);
+            assert_eq!(gate.package_for_platform(&hw, HostPlatform::Windows), Some(Backend::HipRdna3), "{name}");
+            assert_eq!(gate.package_for_platform(&hw, HostPlatform::Linux), None, "{name}");
+        }
+        for name in ["AMD Radeon(TM) Graphics", "AMD Radeon 890M", "gfx1150"] {
+            assert_eq!(gate.package_for_platform(&amd(name), HostPlatform::Windows), None, "{name}");
+        }
+    }
+
+    #[test]
     fn an_amd_card_gets_the_hip_package_of_its_family() {
         // The Windows catalog is pinned: on Linux no HIP package races at all.
         use crate::platform::HostPlatform;
