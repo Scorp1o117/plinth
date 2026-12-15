@@ -111,7 +111,7 @@ jobs:
           prefix-key: v1-ubuntu2404
 
       - name: Set up Node (only for the Tauri CLI, as on Windows)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
