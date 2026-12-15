@@ -87,8 +87,15 @@ impl OwnFiles {
     fn resolve(model_first: &Path) -> Self {
         let mut paths = match crate::types::ModelFiles::from_gguf(model_first) {
             Ok(model) => model.shards,
-            Err(_) => split_family_names(model_first),
+            Err(_) => Vec::new(),
         };
+        // Even when the loader resolved the family, a second downloader copy of an own part (or a renamed duplicate
+        // of a part that is also present under its canonical name) is still this family's file by base and total.
+        for p in split_family_names(model_first) {
+            if !paths.iter().any(|own| same_path(own, &p)) {
+                paths.push(p);
+            }
+        }
         if !paths.iter().any(|p| same_path(p, model_first)) {
             paths.push(model_first.to_path_buf());
         }
@@ -118,8 +125,9 @@ fn same_path(a: &Path, b: &Path) -> bool {
     false
 }
 
-/// When the model itself cannot be opened (a missing or unreadable shard) the split family's existing files still
-/// look like its own parts by name, including downloader-renamed copies, and are not candidates for a draft.
+/// The split family's existing files recognized by name, including downloader-renamed copies and duplicates of a
+/// part that is also present canonically. Used both when the model cannot be opened (a missing or unreadable shard)
+/// and beside the resolved shard set, so such a file is never ranked as a draft.
 fn split_family_names(model_first: &Path) -> Vec<PathBuf> {
     let mut paths = vec![model_first.to_path_buf()];
     let (Some(dir), Some(name)) = (model_first.parent(), model_first.file_name().and_then(|n| n.to_str())) else {
@@ -130,11 +138,22 @@ fn split_family_names(model_first: &Path) -> Vec<PathBuf> {
     for e in rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())) {
         let Some(name) = e.file_name().to_str().map(str::to_owned) else { continue };
         let Some(part) = plinth_core::shard::parse_shard_name(&name) else { continue };
-        if part.total == parsed.total && part.base.eq_ignore_ascii_case(&parsed.base) {
+        if part.total == parsed.total && same_split_base(&part.base, &parsed.base) {
             paths.push(e.path());
         }
     }
     paths
+}
+
+fn same_split_base(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
 }
 
 fn last(name: &str) -> &str {
@@ -303,6 +322,30 @@ mod tests {
         std::fs::write(&second, structured_gguf("qwen35", None, None, Some((1, 2)), &["blk.64.nextn.eh_proj.weight"])).unwrap();
         assert!(is_draft_file_path(&second));
         assert_eq!(sibling(&first), None);
+    }
+
+    /// A second downloader copy of an own shard next to the canonical part is not a draft either: the loader uses the
+    /// canonical part, while the extra copy shares the split family's base and total (and its misleading header).
+    #[test]
+    fn a_duplicate_downloader_copy_of_an_own_shard_is_not_paired_as_a_draft() {
+        let d = tempfile::tempdir().unwrap();
+        let base = "Qwen3.8-27B-MTP-Q8_0";
+        let first = d.path().join(format!("{base}-00001-of-00002.gguf"));
+        let second = d.path().join(format!("{base}-00002-of-00002.gguf"));
+        let copy = d.path().join(format!("{base}-00002-of-00002-2.gguf"));
+        let second_bytes = structured_gguf("qwen35", None, None, Some((1, 2)), &["blk.64.nextn.eh_proj.weight"]);
+        std::fs::write(
+            &first,
+            structured_gguf("qwen35", Some(65), Some(1), Some((0, 2)), &["token_embd.weight", "blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"]),
+        )
+        .unwrap();
+        std::fs::write(&second, &second_bytes).unwrap();
+        std::fs::write(&copy, &second_bytes).unwrap();
+        assert!(is_draft_file_path(&copy));
+        assert_eq!(sibling(&first), None, "the extra copy of an own part is not an independent draft");
+        let draft = d.path().join(format!("{base}-draft.gguf"));
+        std::fs::write(&draft, structured_gguf("qwen4exp-mtp", Some(1), None, None, &["mtp.fc_embedding.weight"])).unwrap();
+        assert_eq!(sibling(&first), Some(draft), "a distinct draft companion is still paired");
     }
 
     /// File identity, not only the path spelling, excludes a model shard (for example a second link to it).
