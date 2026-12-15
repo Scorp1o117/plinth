@@ -102,6 +102,7 @@ export const api = {
   // Settings → Storage (issue #125): the known library roots, what a move would take, and the move itself
   libraryRootAdd: (path) => call('library_root_add', { path }),
   libraryRootForget: (path) => call('library_root_forget', { path }),
+  libraryRootKeep: () => call('library_root_keep'),
   libraryRootAutomatic: () => call('library_root_automatic'),
   libraryRootPlan: (path) => call('library_root_plan', { path }),
   libraryRootActivate: (path, mode) => call('library_root_activate', { path, mode }),

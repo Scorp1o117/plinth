@@ -152,8 +152,9 @@ export const actions = {
   },
   // "Keep this folder" commits what the card shows: the undo offer of a pick just made goes away, and the folder is
   // left exactly where it is (no move, no delete). A folder Plinth picked automatically is only in the settings as a
-  // live default, so keeping it records it as the person's explicit choice; otherwise another disk with more free
-  // space could become the default after a restart. Choosing another folder later starts a new pick.
+  // live default; keeping it asks the backend to check it is writable and records it as the person's explicit choice,
+  // so another disk with more free space cannot become the default after a restart. Choosing another folder later
+  // starts a new pick.
   async 'onb-folder-keep'() {
     if (FOLDER.busy) return;
     const root = folderOf(S.settings);
@@ -162,10 +163,9 @@ export const actions = {
     if (!choseOwn(S.settings)) {
       FOLDER.busy = true; render();
       try {
-        const r = await api.libraryRootActivate(root, 'path');
-        S.settings = r.settings;
+        S.settings = await api.libraryRootKeep();
         // The folder was confirmed as the person's own: the words now follow the confirmed choice.
-        FOLDER.origin = { ...r.settings };
+        FOLDER.origin = { ...S.settings };
         notify('refresh');
       } catch (e) {
         FOLDER.error = e.message || String(e);

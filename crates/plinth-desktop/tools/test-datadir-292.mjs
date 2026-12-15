@@ -122,7 +122,7 @@ test('a cancelled or failed pick leaves the folder alone, and a real pick keeps 
   assert.match(onboarding, /if \(dir\) \{[\s\S]{0,350}?const picked = undoOf\(before, r\.settings\);/, 'only a returned folder is switched, and through undoOf');
   assert.match(onboarding, /if \(picked\.changed\) \{[\s\S]{0,200}?FOLDER\.before = before; FOLDER\.after = r\.settings; FOLDER\.kept = false;/, 'only a real switch records the undo and clears keep');
   assert.match(onboarding, /catch \(e\) \{ FOLDER\.error = e\.message \|\| String\(e\); \}/, 'a refusal is shown on the card, not turned into a success');
-  assert.match(onboarding, /async 'onb-folder-keep'\(\) \{[\s\S]{0,900}?!choseOwn\(S\.settings\)[\s\S]{0,500}?api\.libraryRootActivate\(root, 'path'\)[\s\S]{0,500}?FOLDER\.kept = true; FOLDER\.before = null; FOLDER\.after = null;/, 'Keep commits the pick and pins an automatic folder');
+  assert.match(onboarding, /async 'onb-folder-keep'\(\) \{[\s\S]{0,900}?!choseOwn\(S\.settings\)[\s\S]{0,500}?S\.settings = await api\.libraryRootKeep\(\)[\s\S]{0,500}?FOLDER\.kept = true; FOLDER\.before = null; FOLDER\.after = null;/, 'Keep commits the pick and pins an automatic folder');
   assert.match(onboarding, /const undo = FOLDER\.kept \? \{ changed: false, canUndo: false, to: '', forget: '', automatic: false \} : undoOf\(FOLDER\.before, FOLDER\.after\);/, 'a kept pick offers no undo');
   assert.match(onboarding, /\$\{root && !FOLDER\.kept \? `<button[^`]*data-action="onb-folder-keep"/, 'Keep is offered only before it is clicked');
 });
@@ -134,7 +134,8 @@ test('undo returns to automatic selection and Keep pins the automatic folder', (
   const onboarding = read('onboarding.js');
   assert.match(onboarding, /import \{ choseOwn, folderOf, folderState, undoOf \} from '\.\/datadir\.js'/, 'the card knows whether the folder was the person\'s');
   assert.match(onboarding, /if \(undo\.automatic\) \{[\s\S]{0,350}?S\.settings = await api\.libraryRootAutomatic\(\);/, 'automatic folders are unpinned through the backend');
-  assert.match(onboarding, /if \(!choseOwn\(S\.settings\)\) \{[\s\S]{0,400}?await api\.libraryRootActivate\(root, 'path'\)/, 'Keep pins an automatic folder through the path-only switch');
+  assert.match(onboarding, /if \(!choseOwn\(S\.settings\)\) \{[\s\S]{0,400}?S\.settings = await api\.libraryRootKeep\(\)/, 'Keep checks and pins an automatic folder through its own command');
+  assert.doesNotMatch(onboarding, /libraryRootActivate\(root/, 'Keep does not use a same-folder path switch that would pin a pick');
   assert.equal((onboarding.match(/api\.libraryRootAutomatic\(\)/g) || []).length, 1, 'automatic restore is only for undo');
 });
 

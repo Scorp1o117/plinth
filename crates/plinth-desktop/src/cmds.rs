@@ -983,23 +983,45 @@ pub fn library_root_plan(m: M<'_>, req: LibPathReq) -> Value {
 }
 
 /// Make a known root active, or (mode `move`) switch to it after a move the demo backend does not really do: it sends the
-/// same done event the real one sends, so the card's states can be walked.
+/// same done event the real one sends, so the card's states can be walked. Picking the folder already in use changes
+/// nothing (as in the real backend), so it cannot pin Plinth's automatic folder without "Keep this folder".
 #[tauri::command]
 pub fn library_root_activate(app: AppHandle, m: M<'_>, req: LibActivateReq) -> Value {
     let p = req.path.trim().to_string();
-    {
+    let same = {
+        let g = m.inner.lock().unwrap();
+        same_mock_root(g.settings["library_root"].as_str().unwrap_or(""), &p)
+    };
+    if !same {
         let _ = std::fs::create_dir_all(&p);
         add_root(&m, &p);
         let mut g = m.inner.lock().unwrap();
         g.settings["library_root"] = json!(p);
         g.settings["library_root_chosen"] = json!(true);
+        drop(g);
+        m.save_settings();
     }
-    m.save_settings();
     let moved = req.mode == "move";
     if moved {
         let _ = app.emit("library://move", json!({ "state": "done", "pct": 1.0, "files_done": 0, "files_total": 0, "bytes_done": 0, "bytes_total": 0, "label": "" }));
     }
     json!({ "settings": settings_get(m), "move": if moved { json!({ "state": "done", "pct": 1.0 }) } else { Value::Null } })
+}
+
+/// Keep the demo folder as the person's explicit choice (issue #292 review): the same-folder pick no longer pins it, so
+/// "Keep this folder" marks the current folder chosen without touching a file.
+#[tauri::command]
+pub fn library_root_keep(m: M<'_>) -> Value {
+    let p = {
+        let mut g = m.inner.lock().unwrap();
+        g.settings["library_root_chosen"] = json!(true);
+        g.settings["library_root"].as_str().unwrap_or("").to_string()
+    };
+    if !p.is_empty() {
+        let _ = std::fs::create_dir_all(&p);
+    }
+    m.save_settings();
+    settings_get(m)
 }
 
 fn add_root(m: &M<'_>, p: &str) {

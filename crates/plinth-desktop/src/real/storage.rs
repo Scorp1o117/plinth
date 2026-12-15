@@ -239,6 +239,24 @@ pub async fn library_root_forget(handle: AppHandle, app: A<'_>, req: PathArg) ->
     Ok(settings::get(app.inner()).await)
 }
 
+/// Pin the folder Plinth picked automatically for this PC as the person's explicit choice (issue #292: "Keep this
+/// folder" on the first-run card). The folder passes the same writability check as any other switch, so an unwritable
+/// suggested folder is refused instead of saved; nothing is moved or deleted, and an already explicit folder is left
+/// unchanged.
+#[tauri::command]
+pub async fn library_root_keep(handle: AppHandle, app: A<'_>) -> R<Value> {
+    if app.instance.lock().unwrap().state != "stopped" {
+        return Err(blocked(Code::LibMoveBlockedRunning));
+    }
+    let target = app.library_root().await;
+    if app.settings().active_library.as_deref().is_some_and(|a| same_folder(a, &target)) {
+        return Ok(settings::get(app.inner()).await);
+    }
+    keep_automatic_folder(app.inner(), &target).await?;
+    app.log(&handle, "info", "library", format!("The model library folder {} was kept as this computer's chosen folder (nothing was moved or deleted)", target.display()));
+    Ok(settings::get(app.inner()).await)
+}
+
 /// Return to the automatic library folder (issue #292 review): undo of a first-run pick made from Plinth's own choice
 /// clears the explicit root so a later start follows this PC's default again. Nothing on disk is moved or deleted and the
 /// known roots stay as they are.
@@ -305,20 +323,20 @@ fn plan_json(p: &MovePlan) -> Value {
     })
 }
 
-/// Pin the effective folder as the person's explicit choice when it was only Plinth's automatic default (issue #292:
-/// "Keep this folder" on the first-run card sends the path-only activate for the same folder). Returns whether the stored
-/// choice changed. Nothing on disk is read, moved or deleted.
-async fn keep_current_folder(app: &Arc<App>, target: &Path, move_it: bool) -> R<bool> {
-    if move_it || app.settings().active_library.is_some() {
-        return Ok(false);
-    }
+/// Check the automatic folder like any other library switch (absolute, writable, library layout created), then record
+/// its path as the person's explicit choice (issue #292: "Keep this folder"). Nothing on disk is moved or deleted.
+async fn keep_automatic_folder(app: &Arc<App>, target: &Path) -> R<()> {
+    let open = target.to_path_buf();
+    tokio::task::spawn_blocking(move || prepare_folder(&open, None))
+        .await
+        .map_err(|e| errors::err(Code::InternalError, &[("detail", json!(e.to_string()))]))??;
     let pin = target.to_path_buf();
     app.change_settings(move |s| {
         s.activate_library(&pin);
     })
     .await
     .map_err(|e| errors::from_runtime(&e).plain())?;
-    Ok(true)
+    Ok(())
 }
 
 /// Clear the explicit library choice so the folder Plinth picks for this PC is used again (issue #292: undo of a pick
@@ -352,11 +370,8 @@ pub async fn library_root_activate(handle: AppHandle, app: A<'_>, req: ActivateA
     }
     let source = app.library_root().await;
     if same_folder(&source, &target) {
-        // The automatic default is not stored in `active_library` yet: keeping this same folder records it as the
-        // person's explicit choice so a later start does not move it to another disk that then has more free space.
-        if keep_current_folder(app.inner(), &target, move_it).await? {
-            app.log(&handle, "info", "library", format!("The model library folder {} was kept as this computer's chosen folder (nothing was moved or deleted)", target.display()));
-        }
+        // Picking the folder already in use changes nothing: in particular a first-run pick of Plinth's automatic folder
+        // must not pin it without "Keep this folder", which records it explicitly through `library_root_keep`.
         return Ok(json!({ "settings": settings::get(app.inner()).await, "move": Value::Null }));
     }
     if move_it {
@@ -628,10 +643,11 @@ mod tests {
         assert_eq!(canonical_key(&nested), canonical_key(&nested.join(".")));
     }
 
-    /// Issue #292 review: running "Keep this folder" on Plinth's automatic folder pins it as the explicit choice, and an
-    /// undo clears that choice while leaving the known list and the files on disk untouched.
+    /// Issue #292 review: "Keep this folder" checks the automatic folder is writable (refusing an unusable one instead
+    /// of saving it) and pins it as the explicit choice; undo clears that choice while leaving the known list and files
+    /// on disk untouched.
     #[tokio::test]
-    async fn keeping_the_automatic_folder_pins_it_and_returning_to_automatic_unpins_it_without_touching_files() {
+    async fn keeping_the_automatic_folder_checks_writability_pins_it_and_returning_to_automatic_unpins_it() {
         plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
         let d = tempfile::tempdir().unwrap();
         let a = d.path().join("A");
@@ -641,13 +657,19 @@ mod tests {
         app.settings.lock().unwrap().active_library = None;
         app.settings.lock().unwrap().library_roots.clear();
 
-        assert!(keep_current_folder(&app, &a, false).await.unwrap(), "the automatic folder is kept");
+        // A folder that cannot hold the library is refused and never becomes the stored choice.
+        let blocker = d.path().join("blocker");
+        std::fs::write(&blocker, b"not a folder").unwrap();
+        assert!(keep_automatic_folder(&app, &blocker.join("Plinth")).await.is_err(), "an unwritable folder is refused");
+        assert_eq!(app.settings().active_library, None, "the refused folder was not pinned");
+        assert_eq!(app.store.load().unwrap().active_library, None);
+
+        keep_automatic_folder(&app, &a).await.unwrap();
         let kept = app.store.load().unwrap();
         assert_eq!(kept.active_library, Some(a.clone()), "the kept folder is now the explicit choice");
         assert_eq!(kept.library_roots, vec![a.clone()]);
+        assert!(a.join("store").is_dir(), "the library layout is created by the same check as every switch");
         assert_eq!(std::fs::read(a.join("model.bin")).unwrap(), b"bytes");
-        assert!(!keep_current_folder(&app, &a, false).await.unwrap(), "an explicit choice needs no second save");
-        assert!(!keep_current_folder(&app, &a, true).await.unwrap(), "a move never pins anything");
 
         assert_eq!(clear_library_choice(&app).await.unwrap(), Some(a.clone()));
         let after = app.store.load().unwrap();

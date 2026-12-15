@@ -145,6 +145,7 @@ pub fn run() {
             cmds::network_diagnose,
             cmds::library_root_add,
             cmds::library_root_forget,
+            cmds::library_root_keep,
             cmds::library_root_automatic,
             cmds::library_root_plan,
             cmds::library_root_activate,
