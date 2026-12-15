@@ -137,6 +137,11 @@ pub fn is_old_pack_refusal(text: &str) -> bool {
     text.to_lowercase().contains("layer count is not whole groups of 4")
 }
 
+// This Strata refusal is an error even though the engine does not print an `error:` marker.
+pub(crate) fn is_strata_serve_refusal(line: &str) -> bool {
+    line.trim().starts_with("strata serve: needs --spec T and --prefill CHUNK")
+}
+
 /// The last line an engine itself called an error (`error: ...`, `basalt: error: ...`, `[error] ...`), trimmed.
 /// A start failure that only carries the generic line (an HTTP status, `the engine did not become ready`, ...)
 /// hides the line the engine actually wrote before it exited; the owner of the 16 GB Basalt run
@@ -148,6 +153,9 @@ pub fn last_engine_error_line(log_tail: &str) -> Option<String> {
         let t = l.trim();
         if t.is_empty() || (t.starts_with('[') && t.ends_with(']')) {
             return None;
+        }
+        if is_strata_serve_refusal(t) {
+            return Some(t.to_owned());
         }
         let low = t.to_lowercase();
         // `error:` at the start, or after a `word:`/`word ` prefix the engine puts in front of it
