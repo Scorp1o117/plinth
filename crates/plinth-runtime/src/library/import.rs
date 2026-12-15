@@ -942,16 +942,15 @@ fn gguf_adapters_beside_model<'a>(dir: &Path, files: &'a [String]) -> BTreeSet<&
         return BTreeSet::new();
     }
     #[derive(Default)]
-    struct Copies {
-        canonical: Option<ImportRole>,
-        unique_rename: Option<ImportRole>,
-        rename_count: usize,
+    struct Copies<'a> {
+        canonical: Vec<(&'a str, ImportRole)>,
+        renamed: BTreeMap<String, Option<ImportRole>>,
     }
 
     use crate::gguf_peek::ImportRole;
     let mut has_model = false;
     let mut adapters = BTreeSet::new();
-    let mut split_groups = BTreeMap::<(String, u32), BTreeMap<u32, Copies>>::new();
+    let mut split_groups = BTreeMap::<(String, u32), BTreeMap<u32, Copies<'a>>>::new();
     for name in weights() {
         let role = crate::gguf_peek::import_role(&dir.join(name));
         match role {
@@ -962,28 +961,52 @@ fn gguf_adapters_beside_model<'a>(dir: &Path, files: &'a [String]) -> BTreeSet<&
             _ => {}
         }
         if let Some(part) = plinth_core::shard::parse_shard_name(name) {
-            let copies = split_groups.entry((part.base, part.total)).or_default().entry(part.index).or_default();
+            let key = if cfg!(windows) { part.base.to_ascii_lowercase() } else { part.base.clone() };
+            let copies = split_groups.entry((key, part.total)).or_default().entry(part.index).or_default();
             if part.renamed {
-                copies.rename_count += 1;
-                copies.unique_rename = Some(role);
+                copies.renamed.entry(part.base).and_modify(|slot| *slot = None).or_insert(Some(role));
             } else if name == &part.expected || (cfg!(windows) && name.eq_ignore_ascii_case(&part.expected)) {
-                copies.canonical = Some(role);
+                copies.canonical.push((name, role));
             }
         }
     }
-    // Like the engine's file resolver, prefer the canonical part and otherwise accept a single
-    // downloader rename. Select by name first, so a wrong canonical header cannot be masked by
-    // a valid renamed copy. Still require the selected headers to agree with every part number.
+
+    let regular_file = |name: &str| fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.file_type().is_file());
+    // Anchor the engine's expected names to the first part. Canonical Windows names may differ
+    // in case; require that the actual filesystem resolves them, since NTFS directories can be
+    // case-sensitive. Downloader renames still use the engine's exact-base matching.
     let complete_metadata_first = split_groups.iter().any(|((_, count), parts)| {
-        *count >= 2 && parts.len() == *count as usize && parts.iter().all(|(&part, copies)| {
-            let role = copies.canonical.or(copies.unique_rename.filter(|_| copies.rename_count == 1));
-            match (part, role) {
-                (1, Some(ImportRole::MetadataOnlyFirst { count: declared })) => declared == u64::from(*count),
-                (2.., Some(ImportRole::WeightShard { index, count: declared })) => {
-                    index + 1 == u64::from(part) && declared == u64::from(*count)
+        if *count < 2 || parts.len() != *count as usize {
+            return false;
+        }
+        let Some(first) = parts.get(&1) else { return false };
+        let (base, first_role) = match first.canonical.as_slice() {
+            [(name, role)] => {
+                let Some(parsed) = plinth_core::shard::parse_shard_name(name) else { return false };
+                if *name != parsed.expected && !regular_file(&parsed.expected) {
+                    return false;
                 }
-                _ => false,
+                (parsed.base, *role)
             }
+            [] if first.renamed.len() == 1 => {
+                let Some((base, Some(role))) = first.renamed.first_key_value() else { return false };
+                (base.clone(), *role)
+            }
+            _ => return false,
+        };
+        if !matches!(first_role, ImportRole::MetadataOnlyFirst { count: declared } if declared == u64::from(*count)) {
+            return false;
+        }
+
+        parts.range(2..).all(|(&part, copies)| {
+            let expected = format!("{base}-{part:05}-of-{count:05}.gguf");
+            let role = match copies.canonical.as_slice() {
+                [(name, role)] if *name == expected || regular_file(&expected) => Some(*role),
+                [_] | [] => copies.renamed.get(&base).copied().flatten(),
+                _ => None,
+            };
+            matches!(role, Some(ImportRole::WeightShard { index, count: declared })
+                if index + 1 == u64::from(part) && declared == u64::from(*count))
         })
     });
     if has_model || complete_metadata_first { adapters } else { BTreeSet::new() }
@@ -1638,6 +1661,27 @@ mod tests {
         assert!(adapter_retained());
         write(&src.join(canonical), &weights);
         assert!(!adapter_retained());
+    }
+
+    #[test]
+    fn mixed_case_canonical_shards_follow_filesystem_lookup() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("CaseSplit");
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let first = "Base-00001-of-00002.gguf";
+        let second = "base-00002-of-00002.GGUF";
+        write(&src.join(first), &gguf_with_tensors(&[("general.type", "model")], Some(0), Some(2), false));
+        write(&src.join(second), &gguf_with_split(&[], Some(1), Some(2)));
+        write(&src.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+
+        let preview = lib.import_scan(&src).unwrap();
+        if cfg!(windows) && src.join("Base-00002-of-00002.gguf").is_file() {
+            assert_eq!(preview.candidates[0].files, [first, second]);
+            assert!(lib.import_selected(&src, &preview.ids(), &crate::progress::NullSink).is_ok());
+        } else {
+            assert!(preview.candidates[0].files.iter().any(|file| file == "Addon.gguf"));
+            assert!(matches!(lib.import_folder(&src, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+        }
     }
 
     #[test]
