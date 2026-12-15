@@ -518,8 +518,8 @@ pub struct EngineTuning {
     /// Windows rule (a fifth of the RAM, 5-8 GiB) or the engine's own default applies instead of a figure Plinth computed from
     /// the free RAM.
     pub ram_keep_gib: Option<u32>,
-    /// `--pool-workers` and `--prefill` (Strata GGUF route). `pool_workers` is Plinth's own verified value; `prefill` is
-    /// written only when a person set it, so an unset chunk is the engine's own `auto`.
+    /// `--pool-workers` and `--prefill` (Strata GGUF route). `pool_workers` is Plinth's own verified value; an unset
+    /// Strata `prefill` is filled only by the GGUF server launch, not the native route.
     pub pool_workers: u32,
     pub prefill: Option<u32>,
     /// The Strata GGUF route's `--mmap-experts`: on unless the person turned it off. Off is the flag absent, and the engine then
@@ -549,10 +549,9 @@ impl EngineTuning {
         // conversation cache below.
         let kv = if extra_flag_word(&opts.extra_args, "--kv").is_some() { None } else { Some(t.cache_type.map_or(fallback_kv, |c| c.engine_word(engine))) };
         let conversation_cache = if extra_flag_word(&opts.extra_args, "--conversation-cache-mib").is_some() { None } else { t.conversation_cache_mib };
-        // A value nobody set is left out of the engine line for both Strata routes: the engine's own policy (conversation cache:
-        // auto; prefill: auto; VRAM reserve: 640 MiB / the control's WDDM value; RAM kept: the control's Windows rule) is the
-        // safer authority, and Plinth does not raise a budget or lower a margin from a document. PolyStrata keeps its own
-        // older defaults here: its audit line owns those values, and this branch does not change that engine.
+        // Unset conversation cache, VRAM reserve and RAM keep leave the engine/control policy in charge.
+        // Strata GGUF supplies a positive prefill at argv construction; the native route does not use it.
+        // PolyStrata keeps its own older defaults here.
         // One source for both the launch and its memory estimate.
         let own_threads = (engine == EngineId::Polystrata).then(|| extra_flag_word(&opts.extra_args, "--threads")).flatten().and_then(|w| w.trim().parse::<u32>().ok());
         let own_reserve = last_option(&opts.extra_args, &["--vram-reserve-mib", "--vram-reserve"]);

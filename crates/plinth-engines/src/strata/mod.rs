@@ -595,9 +595,9 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: Option<&Path>, profi
         a.extend(["--pool-workers".into(), t.pool_workers.to_string()]);
     }
     if !own("--prefill") {
-        if let Some(prefill) = t.prefill {
-            a.extend(["--prefill".into(), prefill.to_string()]);
-        }
+        // The converted GGUF engine's server requires a positive chunk. Use the previously measured
+        // 256-token launch value rather than leaving the engine's zero default or raising the memory budget.
+        a.extend(["--prefill".into(), t.prefill.unwrap_or(256).to_string()]);
     }
     if !own("--ple-io") {
         a.extend(["--ple-io".into(), "direct".into()]);
@@ -2432,17 +2432,22 @@ mod tests {
     #[test]
     fn an_unset_strata_memory_setting_keeps_the_engine_default_and_a_set_one_is_written() {
         // The engine's own policy is the authority when nobody set a value: the native route writes no `--vram-reserve` (the
-        // engine's 640 / the control's WDDM value stands), and the GGUF route writes no reserve, prefill, RAM-keep or
-        // conversation-cache flag (the engine's floor/the control's Windows rule/the engine's auto sizing stand). A saved
-        // number is kept and written exactly once.
+        // engine's 640 / the control's WDDM value stands), and the GGUF route leaves reserve, RAM-keep and conversation cache
+        // to the engine. The GGUF server needs a positive prefill; a native launch must not inherit that flag.
         let hw = HardwareFacts::default();
         let t = control::EngineTuning::for_engine(EngineId::Strata, &LaunchOptions::default(), &hw);
         let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(0), &t, None, &[]).join(" ");
         assert!(!n.contains("--vram-reserve"), "unset native reserve leaves the engine policy: {n}");
         let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 1024, &gpu(0), &t, false, &[]).join(" ");
-        for absent in ["--vram-reserve-mib", "--prefill", "--ram-keep-gib", "--conversation-cache-mib"] {
+        for absent in ["--vram-reserve-mib", "--ram-keep-gib", "--conversation-cache-mib"] {
             assert!(!g.contains(absent), "{absent} is not Plinth's when nobody set it: {g}");
         }
+        assert!(!n.contains("--prefill"), "native does not use the GGUF server default: {n}");
+        assert_eq!(g.matches("--prefill 256").count(), 1, "GGUF serve needs a positive prefill: {g}");
+        let extra = vec!["--prefill".into(), "1024".into()];
+        let g_override = gguf_args(Path::new("pk"), Path::new("t.gguf"), None, Path::new("prof.bin"), 1024, &gpu(0), &t, false, &extra);
+        assert_eq!(g_override.iter().filter(|a| *a == "--prefill").count(), 1);
+        assert!(g_override.ends_with(&extra), "explicit extra value prevails: {g_override:?}");
         // a saved `0` is a choice too (cache off, reserve 0), and a number is passed as it is, never replaced by Plinth's default
         let set = LaunchOptions { tuning: Tuning { vram_reserve_mib: Some(0), conversation_cache_mib: Some(ConversationCache::Mib(0)), ram_keep_gib: Some(3), prefill: Some(512), ..Default::default() }, ..Default::default() };
         let t = control::EngineTuning::for_engine(EngineId::Strata, &set, &hw);
