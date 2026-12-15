@@ -6,10 +6,12 @@
 //! import keeps it with its folder, and the launch reads it only when the person asks for automatic drafting.
 //!
 //! [`sibling`] is the one rule for the file a launch may pair with a model: a `.gguf` in the model's own folder whose
-//! name says draft ([`plinth_core::native::is_gguf_draft`]). With several, the one that shares the longest name prefix
+//! name says draft and whose header does not prove a complete model with embedded MTP layers
+//! ([`is_draft_file_path`], [`plinth_runtime::gguf_peek::is_gguf_draft`]). With several, the one that shares the longest name prefix
 //! with the model wins (so `Qwen3-8B-MTP-Q8_0.gguf` pairs with `Qwen3-8B-Q4_K_M.gguf` and not with a neighbouring
-//! model's draft), then an `mtp` file, then the first by name. Nothing reads the file's header here: the engine's own
-//! loader does that, and a file it cannot open is reported by the start (see [`crate::inputs`]).
+//! model's draft), then an `mtp` file, then the first by name. A draft-named file is checked against its GGUF header
+//! (a complete model with embedded MTP layers is not a draft); the engine's own loader opens the chosen draft, and a
+//! file it cannot open is reported by the start (see [`crate::inputs`]).
 //!
 //! The draft setting is `Tuning::drafting` (`Auto` when unset): `Auto` pairs a sibling draft, `Off` never does. A
 //! missing file is not an error in Auto — the model simply starts without a drafter — so nothing here hardcodes the
@@ -20,6 +22,12 @@ use std::path::{Path, PathBuf};
 /// Whether a file name is a GGUF draft (MTP) layer, as the library and the import group it.
 pub fn is_draft_file(name: &str) -> bool {
     plinth_core::native::is_gguf_draft(name)
+}
+
+/// Whether the file at `path` is a GGUF draft layer: its name says draft and its header does not
+/// prove a complete model with embedded MTP blocks. An unreadable header keeps the name rule.
+pub fn is_draft_file_path(path: &Path) -> bool {
+    plinth_runtime::gguf_peek::is_gguf_draft(path)
 }
 
 /// Whether a draft file is specifically an MTP layer (`mtp` or `MTP` in its name): what llama.cpp is told as
@@ -42,7 +50,7 @@ pub fn sibling(model_first: &Path) -> Option<PathBuf> {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())) {
             let name = e.file_name().to_string_lossy().into_owned();
-            if !is_draft_file(&name) || e.path() == model_first {
+            if e.path() == model_first || !is_draft_file_path(&e.path()) {
                 continue;
             }
             let draft_stem = stem(&name.to_ascii_lowercase()).to_ascii_lowercase();
@@ -81,6 +89,59 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, b"GGUF").unwrap();
         p
+    }
+
+    fn structured_gguf(arch: &str, blocks: Option<u32>, nextn: Option<u32>, tensors: &[&str]) -> Vec<u8> {
+        fn s(b: &mut Vec<u8>, v: &str) {
+            b.extend((v.len() as u64).to_le_bytes());
+            b.extend(v.as_bytes());
+        }
+        let mut kvs: Vec<(String, u32, Vec<u8>)> = Vec::new();
+        let mut arch_value = Vec::new();
+        s(&mut arch_value, arch);
+        kvs.push(("general.architecture".into(), 8, arch_value));
+        if let Some(b) = blocks {
+            kvs.push((format!("{arch}.block_count"), 4, b.to_le_bytes().to_vec()));
+        }
+        if let Some(n) = nextn {
+            kvs.push((format!("{arch}.nextn_predict_layers"), 4, n.to_le_bytes().to_vec()));
+        }
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend((tensors.len() as u64).to_le_bytes());
+        out.extend((kvs.len() as u64).to_le_bytes());
+        for (k, t, v) in &kvs {
+            s(&mut out, k);
+            out.extend(t.to_le_bytes());
+            out.extend(v);
+        }
+        for name in tensors {
+            s(&mut out, name);
+            out.extend(1u32.to_le_bytes());
+            out.extend(4u64.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+            out.extend(0u64.to_le_bytes());
+        }
+        out
+    }
+
+    /// A full model whose name contains `MTP` (a quant with embedded next-token layers) is never another model's
+    /// draft; only a true draft-only header is paired.
+    #[test]
+    fn a_full_mtp_named_model_is_not_paired_as_a_draft() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().join("Qwen3.8-27B-Q4_K_M.gguf");
+        std::fs::write(&base, structured_gguf("qwen35", Some(65), Some(1), &["blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"])).unwrap();
+        let full_mtp = d.path().join("Qwen3.8-27B-MTP-Q8_0.gguf");
+        std::fs::write(&full_mtp, structured_gguf("qwen35", Some(65), Some(1), &["blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"])).unwrap();
+        assert_eq!(sibling(&base), None, "the MTP-named full model is not a draft");
+        assert_eq!(sibling(&full_mtp), None);
+        // A real draft-only header beside them is still paired.
+        let draft = d.path().join("Qwen3.8-27B-Q4_K_M-MTP-Q8_0.gguf");
+        std::fs::write(&draft, structured_gguf("qwen4exp-mtp", Some(1), None, &["mtp.fc_embedding.weight", "mtp.layers.0.self_attn.q_proj.weight"])).unwrap();
+        assert_eq!(sibling(&base), Some(draft.clone()));
+        assert!(is_draft_file_path(&draft));
+        assert!(!is_draft_file_path(&full_mtp));
     }
 
     /// Issue #163: the draft file is a companion of the family, and Auto pairs it without any other setting.

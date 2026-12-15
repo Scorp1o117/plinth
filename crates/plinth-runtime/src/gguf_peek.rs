@@ -53,14 +53,37 @@ impl R {
         if len > MAX_STRING {
             return None;
         }
+        self.skip_bytes(len)
+    }
+    fn skip_bytes(&mut self, mut left: u64) -> Option<()> {
         let mut buf = [0u8; 8192];
-        let mut left = len;
         while left > 0 {
             let n = usize::try_from(left.min(buf.len() as u64)).ok()?;
             self.exact(&mut buf[..n])?;
             left -= n as u64;
         }
         Some(())
+    }
+    fn unsigned(&mut self, t: u32) -> Option<u64> {
+        match t {
+            0 => Some(u64::from(self.u8()?)),
+            1 => i64::from(self.u8()? as i8).try_into().ok(),
+            2 => {
+                let mut b = [0u8; 2];
+                self.exact(&mut b)?;
+                Some(u64::from(u16::from_le_bytes(b)))
+            }
+            3 => {
+                let mut b = [0u8; 2];
+                self.exact(&mut b)?;
+                i64::from(i16::from_le_bytes(b)).try_into().ok()
+            }
+            4 => Some(u64::from(self.u32()?)),
+            5 => i64::from(self.u32()? as i32).try_into().ok(),
+            10 => Some(self.u64()?),
+            11 => i64::try_from(self.u64()? as i64).ok().and_then(|v| v.try_into().ok()),
+            _ => None,
+        }
     }
     fn skip_value(&mut self, t: u32) -> Option<()> {
         match t {
@@ -156,6 +179,203 @@ pub fn is_adapter(path: &Path) -> bool {
     general_type(path).is_some_and(|t| t.eq_ignore_ascii_case("adapter"))
 }
 
+/// What a GGUF header says about a file whose name suggests a draft companion.
+///
+/// The file name is only a hint (issue #163): a repository that ships full quants with embedded
+/// multi-token-prediction layers can put `MTP` in the model file's own name. The header proves what
+/// the file actually is: a full model has a base trunk (layers before the next-token layers) and
+/// embedded MTP/next-token weights; a pure draft has only draft layers and no base trunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GgufStructure {
+    /// A complete base model with embedded MTP/next-token layers (the `MTP` in its name names a feature).
+    CompleteModelWithMtp,
+    /// Only draft/MTP layers: no base transformer trunk (a true companion draft layer).
+    DraftOnly,
+    /// Not a readable model header, or the structure does not prove either side.
+    Other,
+}
+
+fn block_index(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("blk.")?;
+    let (index, tail) = rest.split_once('.')?;
+    if tail.is_empty() || index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    index.parse().ok()
+}
+
+fn tensor_has_draft_word(name: &str) -> bool {
+    const WORDS: [&str; 6] = ["mtp", "nextn", "draft", "dflash", "dflash2", "eagle"];
+    name
+        .split(['.', '_', '-', '/', '\\'])
+        .filter(|w| !w.is_empty())
+        .any(|w| WORDS.contains(&w))
+}
+
+/// Read the metadata and tensor names of a local GGUF header (no tensor data) and classify its
+/// base-trunk and draft-layer structure. Returns [`GgufStructure::Other`] for unreadable or
+/// non-GGUF files, adapters and projectors.
+pub fn structure(path: &Path) -> GgufStructure {
+    use GgufStructure::{CompleteModelWithMtp, DraftOnly, Other};
+    fn read(path: &Path) -> Option<GgufStructure> {
+        let f = File::open(path).ok()?;
+        let mut r = R { inner: BufReader::with_capacity(1 << 16, f) };
+        let mut magic = [0u8; 4];
+        r.exact(&mut magic)?;
+        if &magic != b"GGUF" {
+            return None;
+        }
+        let version = r.u32()?;
+        if !(2..=3).contains(&version) {
+            return None;
+        }
+        let tensors = r.u64()?;
+        let kv_count = r.u64()?;
+        if tensors > 1_000_000 || kv_count > MAX_KV {
+            return None;
+        }
+        let mut kind: Option<String> = None;
+        let mut arch: Option<String> = None;
+        let mut block_keys: Vec<(String, u64)> = Vec::new();
+        let mut nextn_keys: Vec<(String, u64)> = Vec::new();
+        let mut split_count: Option<u64> = None;
+        let mut split_no: Option<u64> = None;
+        for _ in 0..kv_count {
+            let key = r.string()?;
+            let t = r.u32()?;
+            if key == "general.type" && t == 8 {
+                kind = Some(r.string()?);
+            } else if key == "general.architecture" && t == 8 {
+                arch = Some(r.string()?);
+            } else if key == "split.count" && matches!(t, 0 | 1 | 2 | 3 | 4 | 5 | 10 | 11) {
+                split_count = Some(r.unsigned(t)?);
+            } else if key == "split.no" && matches!(t, 0 | 1 | 2 | 3 | 4 | 5 | 10 | 11) {
+                split_no = Some(r.unsigned(t)?);
+            } else if key.ends_with(".block_count") || key.ends_with(".nextn_predict_layers") {
+                if matches!(t, 0 | 1 | 2 | 3 | 4 | 5 | 10 | 11) {
+                    let value = r.unsigned(t)?;
+                    if key.ends_with(".block_count") {
+                        block_keys.push((key, value));
+                    } else {
+                        nextn_keys.push((key, value));
+                    }
+                } else {
+                    r.skip_value(t)?;
+                }
+            } else {
+                r.skip_value(t)?;
+            }
+        }
+        if kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("adapter") || k.eq_ignore_ascii_case("mmproj")) {
+            return Some(Other);
+        }
+        let arch_lower = arch.as_deref().map(str::to_ascii_lowercase);
+        let pick = |keys: &[(String, u64)], suffix: &str| -> Option<u64> {
+            if let Some(a) = &arch_lower {
+                let want = format!("{a}.{suffix}");
+                return keys.iter().find(|(k, _)| k.eq_ignore_ascii_case(&want)).map(|(_, v)| *v);
+            }
+            (keys.len() == 1).then(|| keys[0].1)
+        };
+        let block_count = pick(&block_keys, "block_count");
+        let nextn = pick(&nextn_keys, "nextn_predict_layers");
+        let trunk_blocks = match (block_count, nextn) {
+            (Some(blocks), Some(layers)) if layers > 0 && blocks >= layers => Some(blocks - layers),
+            (Some(blocks), _) => Some(blocks),
+            _ => None,
+        };
+        let mut parsed = 0u64;
+        let mut draft_named = 0u64;
+        let mut trunk_block_tensors = 0u64;
+        let mut nextn_block_tensors = 0u64;
+        for _ in 0..tensors {
+            let name = r.string()?.to_ascii_lowercase();
+            let n_dims = r.u32()?;
+            if n_dims > 8 {
+                return None;
+            }
+            r.skip_bytes(u64::from(n_dims) * 8 + 4 + 8)?;
+            parsed += 1;
+            let draft_name = tensor_has_draft_word(&name);
+            if draft_name {
+                draft_named += 1;
+            }
+            if let Some(index) = block_index(&name) {
+                match trunk_blocks {
+                    Some(trunk) if index < trunk => {
+                        if !draft_name {
+                            trunk_block_tensors += 1;
+                        }
+                    }
+                    Some(_) => nextn_block_tensors += 1,
+                    None => {
+                        if !draft_name {
+                            trunk_block_tensors += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let metadata_trunk = matches!((block_count, nextn), (Some(b), Some(n)) if n > 0 && b > n);
+        // A shard of a multi-file model can hold only the next-token layer's weights (or no tensors at all); its
+        // header still states the full model's trunk block count, and the other shard carries the base layers.
+        let split_part = split_count.is_some_and(|count| count > 1) || split_no.is_some_and(|no| no > 0);
+        if metadata_trunk && split_part {
+            return Some(CompleteModelWithMtp);
+        }
+        // Every tensor is in a draft namespace (`mtp.*`, `nextn.*`, ...): no base model weights.
+        if parsed > 0 && draft_named == parsed {
+            return Some(DraftOnly);
+        }
+        // An assistant/draft architecture declares as many next-token layers as all of its blocks.
+        if let (Some(blocks), Some(layers)) = (block_count, nextn) {
+            if blocks > 0 && layers > 0 && layers >= blocks {
+                return Some(DraftOnly);
+            }
+        }
+        let metadata_draft = nextn.is_some_and(|n| n > 0);
+        let has_trunk = trunk_block_tensors > 0 || (parsed == 0 && metadata_trunk);
+        let has_draft = metadata_draft || draft_named > 0 || nextn_block_tensors > 0;
+        if has_trunk && has_draft {
+            return Some(CompleteModelWithMtp);
+        }
+        if parsed > 0 && trunk_block_tensors == 0 && has_draft {
+            return Some(DraftOnly);
+        }
+        Some(Other)
+    }
+    read(path).unwrap_or(Other)
+}
+
+/// The role of a model file at `path`: the same name rule as [`plinth_core::native::file_role`],
+/// refined for a GGUF whose name says draft by its header structure. A full model with embedded
+/// MTP/next-token layers is the model, not a companion; a pure draft stays a draft; an unreadable
+/// header keeps the conservative name rule (true draft protection, issues #163/#170).
+pub fn file_role(path: &Path) -> plinth_core::native::PackRole {
+    use plinth_core::native::PackRole;
+    let role = plinth_core::native::file_role(&path.to_string_lossy());
+    if role == PackRole::Draft && structure(path) == GgufStructure::CompleteModelWithMtp {
+        PackRole::Main
+    } else {
+        role
+    }
+}
+
+/// Whether `path` is a companion of a model family rather than a model, with a draft-named GGUF
+/// verified against its header (see [`file_role`]).
+pub fn is_companion(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).map(str::to_owned).unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let lower = name.to_ascii_lowercase();
+    (plinth_core::native::is_pack(&name) || lower.ends_with(".gguf")) && file_role(path).is_sidecar()
+}
+
+/// Whether `path` is a true GGUF draft (MTP) layer: its name says draft and its header does not
+/// prove a complete model with embedded MTP layers.
+pub fn is_gguf_draft(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).map(str::to_owned).unwrap_or_else(|| path.to_string_lossy().into_owned());
+    name.to_ascii_lowercase().ends_with(".gguf") && file_role(path) == plinth_core::native::PackRole::Draft
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,6 +402,93 @@ mod tests {
         out.extend(0u32.to_le_bytes());
         out.extend(0u64.to_le_bytes());
         out
+    }
+
+    fn structured(arch: &str, kind: Option<&str>, blocks: Option<u32>, nextn: Option<u32>, split: Option<(u32, u32)>, tensors: &[&str]) -> Vec<u8> {
+        fn s(out: &mut Vec<u8>, v: &str) {
+            out.extend((v.len() as u64).to_le_bytes());
+            out.extend(v.as_bytes());
+        }
+        let mut kvs: Vec<(String, u32, Vec<u8>)> = Vec::new();
+        let put_s = |k: String, v: &str, kvs: &mut Vec<(String, u32, Vec<u8>)>| {
+            let mut b = Vec::new();
+            s(&mut b, v);
+            kvs.push((k, 8, b));
+        };
+        let put_u = |k: String, v: u32, kvs: &mut Vec<(String, u32, Vec<u8>)>| kvs.push((k, 4, v.to_le_bytes().to_vec()));
+        if let Some(k) = kind { put_s("general.type".into(), k, &mut kvs); }
+        put_s("general.architecture".into(), arch, &mut kvs);
+        if let Some(b) = blocks { put_u(format!("{arch}.block_count"), b, &mut kvs); }
+        if let Some(n) = nextn { put_u(format!("{arch}.nextn_predict_layers"), n, &mut kvs); }
+        if let Some((no, count)) = split { put_u("split.no".into(), no, &mut kvs); put_u("split.count".into(), count, &mut kvs); }
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend((tensors.len() as u64).to_le_bytes());
+        out.extend((kvs.len() as u64).to_le_bytes());
+        for (k, t, v) in &kvs { s(&mut out, k); out.extend(t.to_le_bytes()); out.extend(v); }
+        for name in tensors {
+            s(&mut out, name);
+            out.extend(1u32.to_le_bytes());
+            out.extend(4u64.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+            out.extend(0u64.to_le_bytes());
+        }
+        out
+    }
+
+    /// The name word `MTP` is checked against the GGUF header: a complete trunk with embedded next-token layers is
+    /// the model; only draft layers stay a companion; an unreadable header keeps the conservative name rule.
+    #[test]
+    fn draft_named_files_are_classified_by_their_header_structure() {
+        use plinth_core::native::PackRole;
+        let dir = tempfile::tempdir().unwrap();
+        let full_name = "Qwen3.8-27B-TBrill-TurboFCFusion-735-882-Here-Uncen-NEO-CODER-MAX-MTP-Q8_0.gguf";
+        let full = dir.path().join(full_name);
+        let bytes = structured("qwen35", Some("model"), Some(65), Some(1), None, &["token_embd.weight", "blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"]);
+        std::fs::write(&full, &bytes).unwrap();
+        assert_eq!(structure(&full), GgufStructure::CompleteModelWithMtp);
+        assert_eq!(file_role(&full), PackRole::Main);
+        assert!(!is_companion(&full));
+        assert!(!is_gguf_draft(&full));
+        // no general.type still complete
+        let plain = dir.path().join("Plain-MTP-Q8_0.gguf");
+        std::fs::write(&plain, structured("qwen35", None, Some(65), Some(1), None, &["blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"])).unwrap();
+        assert_eq!(file_role(&plain), PackRole::Main);
+
+        let mtp = dir.path().join("mtp-Qwen4-Q8_0.gguf");
+        std::fs::write(&mtp, structured("qwen4exp-mtp", None, Some(1), None, None, &["mtp.fc_embedding.weight", "mtp.layers.0.self_attn.q_proj.weight"])).unwrap();
+        assert_eq!(structure(&mtp), GgufStructure::DraftOnly);
+        assert_eq!(file_role(&mtp), PackRole::Draft);
+        assert!(is_companion(&mtp) && is_gguf_draft(&mtp));
+
+        let assistant = dir.path().join("assistant-mtp.gguf");
+        std::fs::write(&assistant, structured("gemma4-assistant", Some("model"), Some(2), Some(2), None, &["token_embd.weight", "blk.0.attn_norm.weight", "nextn.pre_projection.weight"])).unwrap();
+        assert_eq!(structure(&assistant), GgufStructure::DraftOnly);
+        assert_eq!(file_role(&assistant), PackRole::Draft);
+
+        // Split shards: a later shard can hold only next-token weights; the header's split count and trunk block
+        // count still say it is part of the complete model.
+        let shard = dir.path().join("Split-MTP-00002-of-00002.gguf");
+        std::fs::write(&shard, structured("qwen35", Some("model"), Some(65), Some(1), Some((1, 2)), &["blk.64.attn_q.weight"])).unwrap();
+        assert_eq!(structure(&shard), GgufStructure::CompleteModelWithMtp);
+        assert_eq!(file_role(&shard), PackRole::Main);
+
+        // Name-only fallback: unreadable, adapter and native companions keep the previous classifications.
+        let junk = dir.path().join("Junk-MTP.gguf");
+        std::fs::write(&junk, b"GGUF").unwrap();
+        assert_eq!(structure(&junk), GgufStructure::Other);
+        assert_eq!(file_role(&junk), PackRole::Draft);
+        let adapter = dir.path().join("Adapter-MTP.gguf");
+        std::fs::write(&adapter, structured("llama", Some("adapter"), None, None, None, &["blk.0.attn_q.weight"])).unwrap();
+        assert_eq!(structure(&adapter), GgufStructure::Other);
+        assert_eq!(file_role(&adapter), PackRole::Draft);
+        let mmproj = dir.path().join("mmproj-BF16.gguf");
+        std::fs::write(&mmproj, structured("clip", Some("mmproj"), None, None, None, &["mm.0.weight"])).unwrap();
+        assert_eq!(file_role(&mmproj), PackRole::Vision);
+        assert!(is_companion(&mmproj));
+        let pack = dir.path().join("MTP/Qwen4-MTP.strata");
+        assert_eq!(file_role(&pack), PackRole::Draft);
+        assert!(!is_gguf_draft(&pack));
     }
 
     #[test]
