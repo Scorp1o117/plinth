@@ -318,6 +318,27 @@ mod tests {
         assert_eq!(sibling(&second), Some(draft), "the family name comes from the split base");
     }
 
+    /// An unrelated bracketed GGUF in `MTP/` (for example a projector with unmatched brackets) is ordinary text
+    /// for the shard parser, not a reason for the draft scan to panic while a split model auto-loads.
+    #[test]
+    fn an_unmatched_bracket_in_a_draft_subfolder_does_not_panic() {
+        let d = tempfile::tempdir().unwrap();
+        let base = "Model-Q4_K_M";
+        let first = d.path().join(format!("{base}-00001-of-00002.gguf"));
+        let second = d.path().join(format!("{base}-00002-of-00002.gguf"));
+        std::fs::write(
+            &first,
+            structured_gguf("qwen35", Some(65), Some(1), Some((0, 2)), &["token_embd.weight", "blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"]),
+        )
+        .unwrap();
+        std::fs::write(&second, structured_gguf("qwen35", Some(65), Some(1), Some((1, 2)), &["blk.0.attn_q.weight"])).unwrap();
+        let sub = d.path().join(MTP_DIR);
+        std::fs::create_dir_all(&sub).unwrap();
+        let odd = gguf(&sub, "mmproj-[BF16]-[backup.gguf");
+        assert!(!is_draft_file_path(&odd));
+        assert_eq!(sibling(&first), None);
+    }
+
     /// A downloader-renamed copy of the model's own later shard is still that resolved model part, not a draft.
     #[test]
     fn a_renamed_own_later_shard_is_not_paired_as_a_draft() {
