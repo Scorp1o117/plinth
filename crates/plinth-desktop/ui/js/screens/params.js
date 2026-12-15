@@ -408,6 +408,7 @@ function buildSwitchDraft(oldFile, oldEngine, newEngine) {
 async function load() {
   const model = T.id;
   stateGeneration += 1;
+  const generation = stateGeneration;
   engineSwitchPending = null;
   const request = T.reading = Symbol();
   T.loadedFor = model;
@@ -452,6 +453,7 @@ async function load() {
   T.vals.embedding = !!T.file_?.embedding;
   T.saved = snapshot();
   await loadCatalog();
+  if (request !== T.reading || model !== T.id || generation !== stateGeneration) return;
   const savedEngine = T.file_?.engine || '';
   const selectedEngine = selectedEngineFor(T.id);
   loadedSelection = selectedEngine;
@@ -461,7 +463,11 @@ async function load() {
     T.engine = savedEngine;
   } else {
     const chosen = savedEngine || selectedEngine;
-    if (chosen && chosen !== T.engine) { T.engine = chosen; await loadCatalog(); }
+    if (chosen && chosen !== T.engine) {
+      T.engine = chosen;
+      await loadCatalog();
+      if (request !== T.reading || model !== T.id || generation !== stateGeneration) return;
+    }
   }
   T.saved = snapshot();
   if (request === T.reading) T.reading = null;
@@ -1355,6 +1361,9 @@ export const actions = {
     if (!n || engineSwitchPending) return;
     commitNumbers(); stopRefresh();
     const model = T.id, oldFile = T.file_, generation = stateGeneration;
+    const pending = engineSwitchPending = { model, generation };
+    const selected = loadedSelection;
+    engineConflict = selected && selected !== n.from ? { saved: n.from, selected } : null;
     engineSwitchNote = null;
     T.engine = n.from;
     T.vals = fromFile(T.file_);
@@ -1363,8 +1372,11 @@ export const actions = {
     T.vals.embedding = !!T.file_?.embedding;
     T.saved = snapshot();
     await loadCatalog();
-    if (T.id !== model || T.file_ !== oldFile || T.reading || stateGeneration !== generation) return;
-    const selected = loadedSelection;
+    if (T.id !== model || T.file_ !== oldFile || T.reading || stateGeneration !== generation) {
+      if (engineSwitchPending === pending) engineSwitchPending = null;
+      return;
+    }
+    engineSwitchPending = null;
     engineConflict = selected && selected !== n.from ? { saved: n.from, selected } : null;
     await render();
   },

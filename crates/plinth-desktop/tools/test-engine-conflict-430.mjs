@@ -107,6 +107,7 @@ const fingerprint = () => ({ identity: 'fixture', mtime_ms: 1000 + ++version, si
 let settings = { presets: {}, current_model: null };
 let catalogDown = false;
 let catalogGate = null;
+let catalogGateRelease = null;
 
 globalThis.window.__TAURI__ = {
   core: {
@@ -176,12 +177,13 @@ const rowsFor = (names, { two = false } = {}) => {
 };
 let seq = 0;
 async function open({
-  disk = null, diskExtra = null, engine = 'strata', current = null, name = null, two = false, row = null, hash = null, repo = REPO, catalog = true,
+  disk = null, diskExtra = null, engine = 'strata', current = null, name = null, two = false, row = null, hash = null, repo = REPO, catalog = true, gateCatalog = false,
 } = {}) {
   const fileName = name || `model-${++seq}.gguf`;
   const id = two ? `${repo}/${row || 'v2'}/${fileName}` : `${repo}/main/${fileName}`;
   const rows = rowsFor([fileName], { two });
   catalogDown = !catalog; catalogGate = null;
+  if (gateCatalog) catalogGate = new Promise((resolve) => { catalogGateRelease = resolve; });
   onDisk.clear(); writes.length = 0; saveCalls.length = 0; calls.length = 0; hubCalls.length = 0; settingsWrites.length = 0;
   viewEl.innerHTML = '';
   const file = disk ? { ...disk, model: id } : (diskExtra ? launchFile(id, diskExtra) : null);
@@ -560,4 +562,153 @@ test('same-name different row: the v2 selection does not inherit main\'s PolyStr
   assert.match(command(), /^polystrata\.exe /, 'main keeps its own PolyStrata launch file');
   assert.equal(diskJson(onDisk.get(mainId)), before, 'main file unchanged');
   assert.equal(settingsWrites.length, 0, 'opening another row did not rewrite the selection');
+});
+
+test('a stale initial-load catalog response cannot overwrite a newer model switch draft', async () => {
+  const openingA = open({ diskExtra: {
+    engine: 'polystrata', context: 8192, tuning: { threads: 8, drafting: 'off' }, extra_args: ['--temp', '0.7'],
+  }, engine: 'strata', name: 'stale-load-a.gguf', gateCatalog: true });
+  for (let i = 0; i < 50 && !hubCalls.some((r) => r.path === '/params/catalog'); i++) await new Promise((r) => setImmediate(r));
+  assert.ok(hubCalls.some((r) => r.path === '/params/catalog'), 'model A initial catalog is waiting');
+  assert.ok(catalogGateRelease, 'model A catalog gate is armed');
+  const b = await open({ diskExtra: {
+    engine: 'polystrata', context: 4096, alias: 'second-model', tuning: { threads: 4, cache_type: 'q8_0' },
+  }, engine: 'strata', name: 'stale-load-b.gguf' });
+  await params.actions['params-engine-switch']();
+  assert.equal(conflict(), false, 'model B switched draft is ready');
+  assert.equal(switchNote(), true, 'model B switched notice is drawn');
+  assert.match(command(), /^strata\.exe /, 'model B draft is Strata');
+  has(EN['tuning.unsaved_changes'], 'model B draft is unsaved');
+  const draftHtml = html();
+  catalogGateRelease();
+  await openingA;
+  await params.render();
+  assert.equal(conflict(), false, 'stale initial load does not bring the conflict back');
+  assert.equal(switchNote(), true, 'stale initial load does not clear model B notice');
+  assert.match(command(), /^strata\.exe /, 'stale initial load does not reset model B engine');
+  assert.match(html(), /id="ctx-num"[^>]*value="4096"/, 'model B context stays on the page');
+  has(EN['tuning.unsaved_changes'], 'model B draft stays unsaved');
+  assert.equal(html(), draftHtml, 'stale initial load leaves model B rendered state and snapshot unchanged');
+  assert.equal(writes.length, 0, 'stale initial load wrote nothing');
+  await params.actions['params-save'](btn());
+  assert.equal(saveCalls.length, 1, 'one explicit Save for model B');
+  const saved = saveCalls[0].file;
+  assert.equal(saved.model, b.id);
+  assert.equal(saved.engine, 'strata');
+  assert.equal(saved.context, 4096);
+  assert.equal(saved.alias, 'second-model');
+  assert.equal(saved.tuning?.cache_type, 'q8_0');
+  assert.ok(!('threads' in (saved.tuning || {})), 'model B no longer carries stale model A threads');
+});
+
+test('Back keeps the page non-writable while its catalog is pending', async () => {
+  const { id, before } = await open({ diskExtra: {
+    context: 8192,
+    tuning: { conversation_cache_mib: 'auto', vram_reserve_mib: 1024, threads: 8, drafting: 'off' },
+    extra_args: ['--temp', '0.7'],
+  }, engine: 'strata' });
+  await params.actions['params-engine-switch']();
+  assert.equal(switchNote(), true);
+  const catalogsBefore = hubCalls.filter((r) => r.path === '/params/catalog').length;
+  let release;
+  catalogGate = new Promise((resolve) => { release = resolve; });
+  const backing = params.actions['params-engine-back']();
+  for (let i = 0; i < 50 && hubCalls.filter((r) => r.path === '/params/catalog').length === catalogsBefore; i++) await new Promise((r) => setImmediate(r));
+  assert.ok(hubCalls.filter((r) => r.path === '/params/catalog').length > catalogsBefore, 'Back catalog is waiting');
+  // A re-render while Back is waiting must not expose writable controls for the old configuration.
+  await params.render();
+  profName.value = 'back-pending-profile';
+  await params.actions['params-save'](btn());
+  await params.actions['params-save-start'](btn());
+  await params.actions['params-save-profile'](btn());
+  profName.value = '';
+  assert.equal(writes.length, 0, 'zero launch-file POSTs while Back waits');
+  assert.equal(saveCalls.length, 0, 'no /models/params POST while Back waits');
+  assert.equal(settingsWrites.length, 0, 'no profile/settings write while Back waits');
+  assert.equal(calls.filter(([c]) => ['instance_start', 'instance_switch', 'instance_stop', 'prepare_run'].includes(c)).length, 0, 'no start/switch/stop/run while Back waits');
+  assert.equal(diskJson(onDisk.get(id)), before, 'the saved launch file is unchanged while Back waits');
+  assert.equal(conflict(), true, 'the conflict prompt is up while Back waits for its catalog');
+  assert.ok(!html().includes('id="params-save"'), 'no Save control is drawn while Back waits');
+  release();
+  await backing;
+  assert.equal(conflict(), true, 'Back completes to the original conflict prompt');
+  assert.equal(diskJson(onDisk.get(id)), before, 'the saved launch file is unchanged after Back');
+  assert.equal(writes.length, 0, 'Back wrote nothing');
+});
+
+test('Back catalog failure stays non-writable and restores the conflict prompt without writes', async () => {
+  const { id, before } = await open({ diskExtra: {
+    context: 8192, tuning: { conversation_cache_mib: 'auto', threads: 8 }, extra_args: ['--temp', '0.7'],
+  }, engine: 'strata' });
+  await params.actions['params-engine-switch']();
+  const catalogsBefore = hubCalls.filter((r) => r.path === '/params/catalog').length;
+  let rejectGate;
+  catalogGate = new Promise((_, reject) => { rejectGate = reject; });
+  const backing = params.actions['params-engine-back']();
+  for (let i = 0; i < 50 && hubCalls.filter((r) => r.path === '/params/catalog').length === catalogsBefore; i++) await new Promise((r) => setImmediate(r));
+  assert.ok(hubCalls.filter((r) => r.path === '/params/catalog').length > catalogsBefore, 'Back catalog is waiting');
+  await params.render();
+  profName.value = 'back-failure-profile';
+  await params.actions['params-save'](btn());
+  await params.actions['params-save-start'](btn());
+  await params.actions['params-save-profile'](btn());
+  profName.value = '';
+  assert.equal(writes.length, 0, 'zero launch-file POSTs before Back catalog failure');
+  assert.equal(saveCalls.length, 0, 'no /models/params POST before Back catalog failure');
+  assert.equal(settingsWrites.length, 0, 'no profile/settings write before Back catalog failure');
+  assert.equal(calls.filter(([c]) => ['instance_start', 'instance_switch', 'instance_stop', 'prepare_run'].includes(c)).length, 0, 'no start/switch/stop/run before Back catalog failure');
+  rejectGate(new Error('catalog unavailable'));
+  await backing;
+  assert.equal(conflict(), true, 'Back catalog failure still returns to the conflict prompt');
+  assert.equal(diskJson(onDisk.get(id)), before, 'the saved launch file is unchanged after Back catalog failure');
+  assert.equal(writes.length, 0, 'Back catalog failure wrote nothing');
+  await params.actions['params-save'](btn());
+  await params.actions['params-save-start'](btn());
+  await params.actions['params-save-profile'](btn());
+  assert.equal(writes.length, 0, 'the restored conflict still refuses every save after the catalog failure');
+});
+
+test('a stale Back continuation after another model opens writes and changes nothing on either model', async () => {
+  await open({ diskExtra: {
+    context: 8192, tuning: { conversation_cache_mib: 'auto', threads: 8 }, extra_args: ['--temp', '0.7'],
+  }, engine: 'strata' });
+  await params.actions['params-engine-switch']();
+  const catalogsBefore = hubCalls.filter((r) => r.path === '/params/catalog').length;
+  let release;
+  catalogGate = new Promise((resolve) => { release = resolve; });
+  const backing = params.actions['params-engine-back']();
+  for (let i = 0; i < 50 && hubCalls.filter((r) => r.path === '/params/catalog').length === catalogsBefore; i++) await new Promise((r) => setImmediate(r));
+  assert.ok(hubCalls.filter((r) => r.path === '/params/catalog').length > catalogsBefore, 'Back catalog is waiting');
+  profName.value = 'back-race-profile';
+  await params.actions['params-save'](btn());
+  await params.actions['params-save-start'](btn());
+  await params.actions['params-save-profile'](btn());
+  profName.value = '';
+  assert.equal(writes.length, 0, 'zero launch-file POSTs from the stale Back view before another model opens');
+  assert.equal(saveCalls.length, 0, 'no /models/params POST from the stale Back view');
+  assert.equal(settingsWrites.length, 0, 'no profile/settings write from the stale Back view');
+  assert.equal(calls.filter(([c]) => ['instance_start', 'instance_switch', 'instance_stop', 'prepare_run'].includes(c)).length, 0, 'no start/switch/stop/run from the stale Back view');
+  const c = await open({
+    diskExtra: { engine: 'llama_cpp', context: 2048, alias: 'third-model', tuning: { threads: 2 } },
+    engine: 'llama_cpp', name: 'back-race-c.gguf',
+  });
+  const cBefore = diskJson(onDisk.get(c.id));
+  assert.equal(conflict(), false, 'model C has no conflict');
+  assert.equal(switchNote(), false, 'model C has no switch notice');
+  assert.match(command(), /^llama-server\.exe /, 'model C is loaded');
+  release();
+  await backing;
+  await params.render();
+  assert.equal(conflict(), false, 'stale Back did not bring a conflict back to model C');
+  assert.equal(switchNote(), false, 'stale Back did not add a switch notice to model C');
+  assert.match(command(), /^llama-server\.exe /, 'stale Back did not change model C engine');
+  assert.match(html(), /id="ctx-num"[^>]*value="2048"/, 'stale Back did not change model C context');
+  assert.equal(diskJson(onDisk.get(c.id)), cBefore, 'model C launch file is unchanged');
+  assert.equal(writes.length, 0, 'stale Back wrote nothing');
+  await params.actions['params-save'](btn());
+  assert.equal(saveCalls.length, 1, 'model C explicit Save writes once');
+  assert.equal(saveCalls[0].file.model, c.id);
+  assert.equal(saveCalls[0].file.engine, 'llama_cpp');
+  assert.equal(saveCalls[0].file.context, 2048);
+  assert.equal(saveCalls[0].file.alias, 'third-model');
 });
