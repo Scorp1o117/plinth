@@ -381,7 +381,16 @@ fn strata_reports_missing_gguf_tool_without_downloading_or_editing_control() {
     let helper = build.components["control_dir"].join("tools").join("make_profile.py");
     let original = std::fs::read(&helper).unwrap();
     std::fs::remove_file(&helper).unwrap();
-    let error = strata.gguf_inputs(&build).unwrap_err().to_string();
+    let error = strata.gguf_inputs(&build).unwrap_err();
+    assert!(matches!(
+        &error,
+        crate::Error::Io { path, source } if path == &helper && source.kind() == std::io::ErrorKind::NotFound
+    ));
+    let coded = error.coded();
+    assert_eq!(coded.code, Code::IoError);
+    assert_eq!(coded.params["path"], helper.to_string_lossy().as_ref());
+    assert!(coded.params["detail"].as_str().unwrap().contains("managed Strata"));
+    let error = error.to_string();
     assert!(error.contains("Strata GGUF preparation requires"), "{error}");
     assert!(error.contains("make_profile.py"), "{error}");
     assert!(error.contains("managed Strata"), "{error}");

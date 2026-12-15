@@ -204,9 +204,15 @@ impl StrataAdapter {
                 // absence before suggesting installation; other I/O problems keep their old path.
                 if matches!(std::fs::metadata(path), Err(cause) if cause.kind() == std::io::ErrorKind::NotFound) {
                     if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-                        return Error::Unsupported(format!(
-                            "Strata GGUF preparation requires tools/{name}, which is missing from this Control folder. Use a managed Strata installation in Plinth, or select a complete Control folder. Plinth did not change the imported installation."
-                        ));
+                        return Error::Io {
+                            path: path.clone(),
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                format!(
+                                    "Strata GGUF preparation requires tools/{name}, which is missing from this Control folder. Use a managed Strata installation in Plinth, or select a complete Control folder. Plinth did not change the imported installation."
+                                ),
+                            ),
+                        };
                     }
                 }
             }
