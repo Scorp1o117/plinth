@@ -401,6 +401,110 @@ test('when the catalog is unavailable, compatible serialized tuning survives via
   assert.ok(!('threads' in (saveCalls[0].file.tuning || {})), 'unsupported threads not carried');
 });
 
+test('a deferred same-row switch stays non-writable until the draft is built, then saves once', async () => {
+  const { id, before } = await open({ diskExtra: {
+    context: 8192,
+    tuning: { conversation_cache_mib: 'auto', vram_reserve_mib: 1024, threads: 8, drafting: 'off' },
+    extra_args: ['--temp', '0.7'],
+  }, engine: 'strata' });
+  let release;
+  catalogGate = new Promise((resolve) => { release = resolve; });
+  const switching = params.actions['params-engine-switch']();
+  for (let i = 0; i < 50 && !hubCalls.some((r) => r.path === '/params/catalog'); i++) await new Promise((r) => setImmediate(r));
+  assert.ok(hubCalls.some((r) => r.path === '/params/catalog'), 'the switch is waiting for the Strata catalog');
+  // A store re-render while the catalog is pending keeps the conflict prompt and its buttons disabled.
+  await params.render();
+  assert.equal(conflict(), true, 'the conflict prompt stays up while the draft is being built');
+  assert.ok(!html().includes('id="params-save"'), 'no Save control is drawn while pending');
+  assert.match(html(), /data-action="params-engine-switch"[^>]*disabled/, 'the switch action is disabled while pending');
+  // Stale-view clicks on every write/start action and on the prompt actions must not write or leave the prompt.
+  await params.actions['params-save'](btn());
+  await params.actions['params-save-start'](btn());
+  await params.actions['params-save-profile'](btn());
+  await params.actions['params-engine-keep']();
+  await params.actions['params-engine-back']();
+  await params.actions['params-engine-switch']();
+  assert.equal(writes.length, 0, 'zero POSTs while the switch draft is pending');
+  assert.equal(saveCalls.length, 0, 'no /models/params POST while pending');
+  assert.equal(calls.filter(([c]) => ['instance_start', 'instance_switch', 'instance_stop', 'prepare_run'].includes(c)).length, 0, 'no start/switch/stop/run while pending');
+  assert.equal(conflict(), true, 'still on the conflict prompt');
+  assert.equal(diskJson(onDisk.get(id)), before, 'the saved launch file is unchanged while pending');
+  // Release the catalog: the draft is built with the dropped values listed, still writing nothing.
+  release();
+  await switching;
+  assert.equal(conflict(), false, 'the switch completes after the catalog arrives');
+  assert.equal(switchNote(), true, 'the dropped-values notice is drawn only once the draft exists');
+  has('CPU threads = 8', 'old threads are named as dropped');
+  has('--temp 0.7', 'old raw arguments are named as dropped');
+  assert.ok(!command().includes('--temp'), 'old raw arguments are not in the draft');
+  assert.equal(writes.length, 0, 'building the draft writes nothing');
+  assert.equal(diskJson(onDisk.get(id)), before, 'the saved launch file is unchanged before explicit Save');
+  await params.actions['params-save'](btn());
+  assert.equal(saveCalls.length, 1, 'one explicit Save after the draft is ready');
+  assert.equal(writes.length, 1, 'one launch-file POST in total');
+  const saved = saveCalls[0].file;
+  assert.equal(saved.engine, 'strata');
+  assert.equal(saved.context, 8192);
+  assert.equal(saved.tuning?.vram_reserve_mib, 1024);
+  assert.ok(!('threads' in (saved.tuning || {})), 'old threads are not written');
+  assert.ok(!('drafting' in (saved.tuning || {})), 'old drafting is not written');
+  assert.ok(!('conversation_cache_mib' in (saved.tuning || {})), 'old auto is not written');
+  assert.deepEqual(saved.extra_args || [], [], 'old raw arguments are not written');
+  assert.equal(calls.filter(([c]) => ['instance_start', 'instance_switch', 'instance_stop', 'prepare_run'].includes(c)).length, 0, 'save did not start/convert');
+});
+
+test('a failed catalog request during a switch ends with a fallback draft and no write before explicit Save', async () => {
+  const { id, before } = await open({ diskExtra: {
+    context: 8192,
+    tuning: { cache_type: 'q8_0', conversation_cache_mib: 1024, threads: 8 },
+    extra_args: ['--temp', '0.7'],
+  }, engine: 'strata' });
+  catalogDown = true;
+  await params.actions['params-engine-switch']();
+  assert.equal(conflict(), false, 'the switch finishes after the catalog failure');
+  assert.equal(switchNote(), true, 'a draft is still built');
+  has('CPU threads = 8', 'unsupported threads are listed as dropped');
+  lacks('cache precision =', 'the fallback table keeps the compatible cache precision');
+  assert.equal(writes.length, 0, 'the failed catalog built a draft without writing');
+  assert.equal(diskJson(onDisk.get(id)), before, 'the saved file is unchanged');
+  await params.actions['params-save'](btn());
+  assert.equal(saveCalls.length, 1, 'one explicit Save writes the draft');
+  assert.equal(saveCalls[0].file.engine, 'strata');
+  assert.equal(saveCalls[0].file.context, 8192);
+  assert.equal(saveCalls[0].file.tuning?.cache_type, 'q8_0');
+  assert.equal(saveCalls[0].file.tuning?.conversation_cache_mib, 1024);
+  assert.ok(!('threads' in (saveCalls[0].file.tuning || {})), 'unsupported threads are not written');
+  assert.deepEqual(saveCalls[0].file.extra_args || [], [], 'old raw arguments are not written');
+});
+
+test('a stale switch catalog response after the same model reloads is ignored', async () => {
+  const { id, before } = await open({ diskExtra: {
+    context: 8192,
+    tuning: { cache_type: 'q8_0', conversation_cache_mib: 'auto', vram_reserve_mib: 1024, threads: 8, drafting: 'off' },
+    extra_args: ['--temp', '0.7'],
+  }, engine: 'strata' });
+  let release;
+  catalogGate = new Promise((resolve) => { release = resolve; });
+  const switching = params.actions['params-engine-switch']();
+  for (let i = 0; i < 50 && !hubCalls.some((r) => r.path === '/params/catalog'); i++) await new Promise((r) => setImmediate(r));
+  assert.ok(hubCalls.some((r) => r.path === '/params/catalog'), 'the Strata catalog request is pending');
+  // The same exact row becomes PolyStrata again and the page reloads while the old switch response is still in flight.
+  S.current = { ...S.current, engine: 'polystrata' };
+  await params.render();
+  assert.equal(conflict(), false, 'the saved PolyStrata file matches the new PolyStrata selection');
+  assert.match(command(), /^polystrata\.exe /);
+  assert.match(command(), /--threads 8/, 'the current PolyStrata catalog is loaded');
+  release();
+  await switching;
+  await params.render();
+  assert.equal(conflict(), false, 'the stale switch did not bring the conflict back');
+  assert.equal(switchNote(), false, 'the stale switch did not build a draft');
+  assert.equal(command().startsWith('polystrata.exe'), true, 'the stale switch did not change the engine');
+  assert.match(command(), /--threads 8/, 'the stale Strata catalog response did not replace the PolyStrata catalog');
+  assert.equal(writes.length, 0, 'the old response wrote nothing');
+  assert.equal(diskJson(onDisk.get(id)), before, 'the saved file is unchanged');
+});
+
 test('same-engine control: Strata file + Strata selection loads normally with numbers and raw args intact', async () => {
   const { id, before } = await open({ diskExtra: { engine: 'strata', context: 4096, tuning: { conversation_cache_mib: 2048 }, extra_args: ['--temp', '0.7'] }, engine: 'strata' });
   assert.equal(conflict(), false);

@@ -41,6 +41,8 @@ let loadedSelection = '';
 let engineSwitchNote = null;
 // Bumped when a model load or save applies a file, so an awaited engine-switch continuation can tell the page moved on.
 let stateGeneration = 0;
+// A switch awaiting the selected engine's catalog: keep the conflict prompt up and refuse every write until the draft exists.
+let engineSwitchPending = null;
 
 const NUM_DEFAULTS = { ctx: null, ngl: 99, cpu_moe: false, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', mmap_experts: '', vision_gpu: '', vision_max_tokens: '', projector_on_cpu: '', drafting: '', devices: '', alias: '', embedding: false, yarn: '', extra_args: [] };
 
@@ -406,6 +408,7 @@ function buildSwitchDraft(oldFile, oldEngine, newEngine) {
 async function load() {
   const model = T.id;
   stateGeneration += 1;
+  engineSwitchPending = null;
   const request = T.reading = Symbol();
   T.loadedFor = model;
   T.problem = null;
@@ -467,10 +470,10 @@ async function load() {
 async function loadCatalog() {
   T.catalog = [];
   T.owned = [];
-  const model = T.id;
+  const model = T.id, generation = stateGeneration;
   try {
     const r = await ask('GET', '/params/catalog', null, `engine=${encodeURIComponent(T.engine)}&native=${nativeStrata() ? 'true' : 'false'}&model=${encodeURIComponent(T.id)}`);
-    if (model !== T.id) return;
+    if (model !== T.id || generation !== stateGeneration) return;
     T.owned = r?.owned_flags || [];
     T.catalog = r?.params || [];
   } catch { /* the local catalog remains available */ }
@@ -478,6 +481,7 @@ async function loadCatalog() {
 
 function applyLoaded(r) {
   stateGeneration += 1;
+  engineSwitchPending = null;
   T.file_ = r?.file || null;
   T.fingerprint = r?.fingerprint || null;
   T.path = r?.path || T.path;
@@ -538,7 +542,7 @@ async function recover(replace, button) {
 }
 
 async function save(expected = T.fingerprint) {
-  if (T.busy || T.reading || T.problem || engineConflict) return false;
+  if (T.busy || T.reading || T.problem || engineConflict || engineSwitchPending) return false;
   const model = T.id;
   T.busy = true;
   T.err = '';
@@ -973,13 +977,14 @@ function engineConflictHtml() {
   if (!k) return '';
   const original = ENGINE_NAME[k.saved] || k.saved;
   const selected = ENGINE_NAME[k.selected] || k.selected;
+  const pending = engineSwitchPending ? ' disabled aria-disabled="true"' : '';
   return `<div class="notice caution" id="params-engine-conflict" role="alert" tabindex="-1">${ico('warning')}<div class="grow">
     <p class="t-item">${th('params.engine_conflict_title', { original, selected })}</p>
     <p class="t-meta">${th('params.engine_conflict_body', { original, selected })}</p>
     ${T.path ? `<p class="t-meta mono">${esc(T.path)}</p>` : ''}
     <div class="chips">
-      <button class="btn btn-outline sm" data-action="params-engine-keep">${th('params.engine_conflict_keep', { original })}</button>
-      <button class="btn btn-primary sm" data-action="params-engine-switch">${th('params.engine_conflict_switch', { selected })}</button>
+      <button class="btn btn-outline sm" data-action="params-engine-keep"${pending}>${th('params.engine_conflict_keep', { original })}</button>
+      <button class="btn btn-primary sm" data-action="params-engine-switch"${pending}>${th('params.engine_conflict_switch', { selected })}</button>
     </div>
   </div></div>`;
 }
@@ -1313,7 +1318,7 @@ function extraOk(btn) {
 export const actions = {
   async 'params-engine-keep'() {
     const c = engineConflict;
-    if (!c) return;
+    if (!c || engineSwitchPending) return;
     commitNumbers(); stopRefresh();
     const model = T.id, oldFile = T.file_, generation = stateGeneration;
     T.engine = c.saved;
@@ -1330,19 +1335,24 @@ export const actions = {
   },
   async 'params-engine-switch'() {
     const c = engineConflict;
-    if (!c || T.reading) return;
+    if (!c || T.reading || engineSwitchPending) return;
     commitNumbers(); stopRefresh();
     const model = T.id, oldFile = T.file_, generation = stateGeneration;
+    const pending = engineSwitchPending = { model, generation };
     T.engine = c.selected;
-    engineConflict = null;
     await loadCatalog();
-    if (T.id !== model || T.file_ !== oldFile || T.reading || stateGeneration !== generation) return;
+    if (T.id !== model || T.file_ !== oldFile || T.reading || stateGeneration !== generation) {
+      if (engineSwitchPending === pending) engineSwitchPending = null;
+      return;
+    }
+    engineSwitchPending = null;
+    engineConflict = null;
     buildSwitchDraft(oldFile, c.saved, c.selected);
     await render();
   },
   async 'params-engine-back'() {
     const n = engineSwitchNote;
-    if (!n) return;
+    if (!n || engineSwitchPending) return;
     commitNumbers(); stopRefresh();
     const model = T.id, oldFile = T.file_, generation = stateGeneration;
     engineSwitchNote = null;
@@ -1361,7 +1371,7 @@ export const actions = {
   async 'params-save'(b) {
     commitNumbers(); stopRefresh();
     if (!extraOk(b)) return;
-    if (engineConflict || rawBlocking().length || T.conflict || T.problem) return refuse(b);
+    if (engineConflict || engineSwitchPending || rawBlocking().length || T.conflict || T.problem) return refuse(b);
     const ok = await save();
     if (ok) { T.err = ''; render(); } else if (T.conflict) render(); else { bad(b); render(); }
   },
@@ -1369,7 +1379,7 @@ export const actions = {
     commitNumbers(); stopRefresh();
     if (!extraOk(b)) return;
     // an open conflict is never a silent stop: the page shows its own controls and nothing is started
-    if (engineConflict || rawBlocking().length || T.conflict || T.problem) return refuse(b);
+    if (engineConflict || engineSwitchPending || rawBlocking().length || T.conflict || T.problem) return refuse(b);
     // Never a start while the engine holds a model: this one's own would be a second start, another model's would stop
     // it first (there is no silent switch from a parameter page).
     if (liveState()) { const i = instOf(); T.err = t('params.start_over_running', { port: Number(i?.port) || 0 }); bad(b); return render(); }
@@ -1380,7 +1390,7 @@ export const actions = {
   },
   async 'params-save-profile'(b) {
     commitNumbers(); stopRefresh();
-    if (engineConflict || rawBlocking().length || T.conflict || T.problem) return refuse(b);
+    if (engineConflict || engineSwitchPending || rawBlocking().length || T.conflict || T.problem) return refuse(b);
     const name = ($('#params-prof-name')?.value || '').trim();
     // The name is checked against the profiles the model has *on disk*, read fresh: a cached (or never read) list let a
     // new profile take an existing one's name and overwrite it. A list that cannot be read is not an empty list — then
