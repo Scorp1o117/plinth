@@ -200,6 +200,10 @@ fn kind_of(label: &str) -> Kind {
 }
 
 fn flag_kind(flag: &str) -> Option<(&'static str, Kind)> {
+    // llama.cpp's long-option lookup turns underscores into hyphens (b12971 common/arg.cpp); accept both spellings
+    // for matching only and keep the person's original argument verbatim for the engine.
+    let flag = crate::types::extra_args::canonical_flag(flag);
+    let flag = flag.as_ref();
     LLAMA_OVERRIDE_GROUPS.iter().find_map(|(label, flags)| flags.iter().find(|f| **f == flag).map(|_| (*label, kind_of(label))))
 }
 
@@ -355,6 +359,10 @@ mod tests {
         assert_eq!(over(&["--no-mmproj-offload"]).mmproj_offload, Some(false));
         assert_eq!(over(&["-ctk", "q8_0"]).cache_k.as_ref().map(KvWord::word), Some("q8_0"));
         assert_eq!(over(&["--cache-type-k=bf16"]).cache_k.as_ref().map(KvWord::word), Some("bf16"));
+        // llama.cpp normalises underscores in long option names, so the same setting under that spelling is read too.
+        assert_eq!(over(&["--cache_type_k", "q4_0"]).cache_k.as_ref().map(KvWord::word), Some("q4_0"));
+        assert_eq!(over(&["--cache_type_k_draft", "q4_0"]).draft_cache_k.as_ref().map(KvWord::word), Some("q4_0"));
+        assert_eq!(over(&["--spec_draft_type_v", "q4_0"]).draft_cache_v.as_ref().map(KvWord::word), Some("q4_0"));
     }
 
     #[test]

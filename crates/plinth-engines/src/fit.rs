@@ -2265,9 +2265,17 @@ mod tests {
         assert_eq!(draft_target.extras.len(), 1, "{draft_target:?}");
         assert_eq!(draft_target.extras[0].kv_bytes, draft_base.extras[0].kv_bytes, "the target -ctk must not change the draft cache");
         assert!(draft_target.need_vram_bytes < draft_base.need_vram_bytes, "the target cache itself is smaller");
-        let with_draft_flag = LaunchOptions { draft_model: Some(draft), extra_args: ["-ctk", "q4_0", "-ctvd", "q4_0"].map(String::from).to_vec(), ..Default::default() };
+        let with_draft_flag = LaunchOptions { draft_model: Some(draft.clone()), extra_args: ["-ctk", "q4_0", "-ctvd", "q4_0"].map(String::from).to_vec(), ..Default::default() };
         let draft_lowered = run(&m, &with_draft_flag, &h, Backend::Cuda12, EngineId::LlamaCpp);
         assert!(draft_lowered.extras[0].kv_bytes < draft_base.extras[0].kv_bytes, "-ctvd q4_0 lowers the draft V cache: {draft_base:?} / {draft_lowered:?}");
+        // The long underscored spelling llama.cpp normalises is the same override, not the f16 default.
+        let hyphen = LaunchOptions { draft_model: Some(draft.clone()), extra_args: ["-ctk", "q4_0", "--cache-type-k-draft", "q4_0"].map(String::from).to_vec(), ..Default::default() };
+        let underscore = LaunchOptions { draft_model: Some(draft), extra_args: ["-ctk", "q4_0", "--cache_type_k_draft", "q4_0"].map(String::from).to_vec(), ..Default::default() };
+        let hyphen = run(&m, &hyphen, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        let underscore = run(&m, &underscore, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert_eq!(underscore.extras[0].kv_bytes, hyphen.extras[0].kv_bytes, "the underscored spelling is read like the hyphenated one");
+        assert_eq!(underscore.need_vram_bytes, hyphen.need_vram_bytes);
+        assert!(hyphen.extras[0].kv_bytes < draft_base.extras[0].kv_bytes, "--cache-type-k-draft q4_0 lowers the draft K cache");
 
         // MTP blocks are the other speculative cache: same rule.
         let b = llama(9).kv("llama.nextn_predict_layers", V::U32(1)).kv("llama.block_count", V::U32(9));
