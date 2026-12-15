@@ -7,7 +7,9 @@
 //!
 //! [`sibling`] is the one rule for the file a launch may pair with a model: a `.gguf` in the model's own folder whose
 //! name says draft and whose header does not prove a complete model with embedded MTP layers
-//! ([`is_draft_file_path`], [`plinth_runtime::gguf_peek::is_gguf_draft`]). With several, the one that shares the longest name prefix
+//! ([`is_draft_file_path`], [`plinth_runtime::gguf_peek::is_gguf_draft`]). The model's own resolved shard files are
+//! excluded before candidates are ranked, so a later shard whose header looks draft-only is never paired as its model's
+//! draft; a real draft beside the model stays eligible. With several, the one that shares the longest name prefix
 //! with the model wins (so `Qwen3-8B-MTP-Q8_0.gguf` pairs with `Qwen3-8B-Q4_K_M.gguf` and not with a neighbouring
 //! model's draft), then an `mtp` file, then the first by name. A draft-named file is checked against its GGUF header
 //! (a complete model with embedded MTP layers is not a draft); the engine's own loader opens the chosen draft, and a
@@ -41,16 +43,22 @@ pub fn is_mtp_file(name: &str) -> bool {
 /// its draft in a subfolder (`MTP/`, `mtp/`) is read too; the folders are looked at in that order, never higher up.
 pub fn sibling(model_first: &Path) -> Option<PathBuf> {
     let dir = model_first.parent()?;
-    let raw = stem(model_first.file_name().and_then(|n| n.to_str()).unwrap_or_default());
+    let file_name = model_first.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     // a split model names its first part `...-00001-of-00002`: the family's name is the base
-    let model = plinth_core::shard::parse_shard_name(raw).map(|s| s.base).unwrap_or_else(|| raw.to_string()).to_ascii_lowercase();
+    let model = plinth_core::shard::parse_shard_name(file_name)
+        .map(|s| s.base)
+        .unwrap_or_else(|| stem(file_name).to_string())
+        .to_ascii_lowercase();
+    // The model's own parts are never its draft (issue #163/#170): resolve the set exactly as the model loader does,
+    // so a later shard with only nextn tensors and no model-wide layer counts is ruled out before candidates rank.
+    let own = OwnFiles::resolve(model_first);
     let mut found: Vec<(u8, usize, u8, String, PathBuf)> = Vec::new();
     for d in [Some(dir.to_path_buf()), Some(dir.join(MTP_DIR)), Some(dir.join("mtp"))] {
         let Some(d) = d.filter(|d| d.is_dir()) else { continue };
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())) {
             let name = e.file_name().to_string_lossy().into_owned();
-            if e.path() == model_first || !is_draft_file_path(&e.path()) {
+            if own.contains(&e.path()) || !is_draft_file_path(&e.path()) {
                 continue;
             }
             let draft_stem = stem(&name.to_ascii_lowercase()).to_ascii_lowercase();
@@ -67,6 +75,67 @@ pub fn sibling(model_first: &Path) -> Option<PathBuf> {
 
 /// The `MTP/` folder of a package, where a repository that ships a draft layer beside its model keeps it.
 const MTP_DIR: &str = "MTP";
+
+/// The model's own files that must never be ranked as drafts: its resolved split shards, compared by file identity as
+/// well as path (Windows paths are case-insensitive, and a second link to a shard is the same file).
+struct OwnFiles {
+    paths: Vec<PathBuf>,
+    identities: Vec<plinth_runtime::filelock::FileIdentity>,
+}
+
+impl OwnFiles {
+    fn resolve(model_first: &Path) -> Self {
+        let mut paths = match crate::types::ModelFiles::from_gguf(model_first) {
+            Ok(model) => model.shards,
+            Err(_) => split_family_names(model_first),
+        };
+        if !paths.iter().any(|p| same_path(p, model_first)) {
+            paths.push(model_first.to_path_buf());
+        }
+        let identities = paths.iter().filter_map(|p| plinth_runtime::filelock::identity_of(p).ok()).collect();
+        Self { paths, identities }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.paths.iter().any(|own| same_path(own, path))
+            || plinth_runtime::filelock::identity_of(path).ok().is_some_and(|id| self.identities.contains(&id))
+    }
+}
+
+/// Same path spelling, with Windows' case-insensitive and separator-insensitive comparison. File identity is the
+/// stronger check in [`OwnFiles::contains`]; this stays useful when an identity cannot be read.
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+        if norm(a) == norm(b) {
+            return true;
+        }
+    }
+    false
+}
+
+/// When the model itself cannot be opened (a missing or unreadable shard) the split family's existing files still
+/// look like its own parts by name, including downloader-renamed copies, and are not candidates for a draft.
+fn split_family_names(model_first: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![model_first.to_path_buf()];
+    let (Some(dir), Some(name)) = (model_first.parent(), model_first.file_name().and_then(|n| n.to_str())) else {
+        return paths;
+    };
+    let Some(parsed) = plinth_core::shard::parse_shard_name(name) else { return paths };
+    let Ok(rd) = std::fs::read_dir(dir) else { return paths };
+    for e in rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())) {
+        let Some(name) = e.file_name().to_str().map(str::to_owned) else { continue };
+        let Some(part) = plinth_core::shard::parse_shard_name(&name) else { continue };
+        if part.total == parsed.total && part.base.eq_ignore_ascii_case(&parsed.base) {
+            paths.push(e.path());
+        }
+    }
+    paths
+}
 
 fn last(name: &str) -> &str {
     name.rsplit(['/', '\\']).next().unwrap_or(name)
@@ -91,7 +160,7 @@ mod tests {
         p
     }
 
-    fn structured_gguf(arch: &str, blocks: Option<u32>, nextn: Option<u32>, tensors: &[&str]) -> Vec<u8> {
+    fn structured_gguf(arch: &str, blocks: Option<u32>, nextn: Option<u32>, split: Option<(u32, u32)>, tensors: &[&str]) -> Vec<u8> {
         fn s(b: &mut Vec<u8>, v: &str) {
             b.extend((v.len() as u64).to_le_bytes());
             b.extend(v.as_bytes());
@@ -105,6 +174,10 @@ mod tests {
         }
         if let Some(n) = nextn {
             kvs.push((format!("{arch}.nextn_predict_layers"), 4, n.to_le_bytes().to_vec()));
+        }
+        if let Some((no, count)) = split {
+            kvs.push(("split.no".into(), 4, no.to_le_bytes().to_vec()));
+            kvs.push(("split.count".into(), 4, count.to_le_bytes().to_vec()));
         }
         let mut out = b"GGUF".to_vec();
         out.extend(3u32.to_le_bytes());
@@ -131,14 +204,14 @@ mod tests {
     fn a_full_mtp_named_model_is_not_paired_as_a_draft() {
         let d = tempfile::tempdir().unwrap();
         let base = d.path().join("Qwen3.8-27B-Q4_K_M.gguf");
-        std::fs::write(&base, structured_gguf("qwen35", Some(65), Some(1), &["blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"])).unwrap();
+        std::fs::write(&base, structured_gguf("qwen35", Some(65), Some(1), None, &["blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"])).unwrap();
         let full_mtp = d.path().join("Qwen3.8-27B-MTP-Q8_0.gguf");
-        std::fs::write(&full_mtp, structured_gguf("qwen35", Some(65), Some(1), &["blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"])).unwrap();
+        std::fs::write(&full_mtp, structured_gguf("qwen35", Some(65), Some(1), None, &["blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"])).unwrap();
         assert_eq!(sibling(&base), None, "the MTP-named full model is not a draft");
         assert_eq!(sibling(&full_mtp), None);
         // A real draft-only header beside them is still paired.
         let draft = d.path().join("Qwen3.8-27B-Q4_K_M-MTP-Q8_0.gguf");
-        std::fs::write(&draft, structured_gguf("qwen4exp-mtp", Some(1), None, &["mtp.fc_embedding.weight", "mtp.layers.0.self_attn.q_proj.weight"])).unwrap();
+        std::fs::write(&draft, structured_gguf("qwen4exp-mtp", Some(1), None, None, &["mtp.fc_embedding.weight", "mtp.layers.0.self_attn.q_proj.weight"])).unwrap();
         assert_eq!(sibling(&base), Some(draft.clone()));
         assert!(is_draft_file_path(&draft));
         assert!(!is_draft_file_path(&full_mtp));
@@ -181,5 +254,114 @@ mod tests {
         let first = gguf(d.path(), "m-MTP-00001-of-00002.gguf");
         gguf(d.path(), "m-MTP-00002-of-00002.gguf");
         assert_eq!(sibling(&model), Some(first));
+    }
+
+    /// A later shard of a split MTP-named full model may hold only next-token tensors and omit the model-wide layer
+    /// counts, so its own header looks draft-only. The model's own resolved shard set is excluded before candidates
+    /// are ranked: with no independent draft the answer is None, and a real companion is still chosen.
+    #[test]
+    fn a_split_models_own_nextn_only_later_shard_is_not_paired_as_its_draft() {
+        let d = tempfile::tempdir().unwrap();
+        let base = "Qwen3.8-27B-MTP-Q8_0";
+        let first = d.path().join(format!("{base}-00001-of-00002.gguf"));
+        let second = d.path().join(format!("{base}-00002-of-00002.gguf"));
+        std::fs::write(
+            &first,
+            structured_gguf("qwen35", Some(65), Some(1), Some((0, 2)), &["token_embd.weight", "blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"]),
+        )
+        .unwrap();
+        std::fs::write(&second, structured_gguf("qwen35", None, None, Some((1, 2)), &["blk.64.nextn.eh_proj.weight"])).unwrap();
+        assert!(is_draft_file_path(&second), "the fixture reproduces the misleading later-shard header");
+        assert_eq!(sibling(&first), None, "a split model's own shard is never its draft");
+        assert_eq!(sibling(&second), None, "opened by a later shard, the same family still excludes itself");
+
+        // A real independent draft is still paired, over another family's draft too.
+        let draft = d.path().join(format!("{base}-draft.gguf"));
+        std::fs::write(
+            &draft,
+            structured_gguf("qwen4exp-mtp", Some(1), None, None, &["mtp.fc_embedding.weight", "mtp.layers.0.self_attn.q_proj.weight"]),
+        )
+        .unwrap();
+        let other = d.path().join("another-model-MTP-Q8_0.gguf");
+        std::fs::write(&other, structured_gguf("qwen4exp-mtp", Some(1), None, None, &["mtp.fc_embedding.weight"])).unwrap();
+        assert_eq!(sibling(&first), Some(draft.clone()), "an independent companion still pairs");
+        assert_eq!(sibling(&second), Some(draft), "the family name comes from the split base");
+    }
+
+    /// A downloader-renamed copy of the model's own later shard is still that resolved model part, not a draft.
+    #[test]
+    fn a_renamed_own_later_shard_is_not_paired_as_a_draft() {
+        let d = tempfile::tempdir().unwrap();
+        let base = "Qwen3.8-27B-MTP-Q8_0";
+        let first = d.path().join(format!("{base}-00001-of-00002.gguf"));
+        let second = d.path().join(format!("{base}-00002-of-00002-2.gguf"));
+        std::fs::write(
+            &first,
+            structured_gguf("qwen35", Some(65), Some(1), Some((0, 2)), &["token_embd.weight", "blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"]),
+        )
+        .unwrap();
+        std::fs::write(&second, structured_gguf("qwen35", None, None, Some((1, 2)), &["blk.64.nextn.eh_proj.weight"])).unwrap();
+        assert!(is_draft_file_path(&second));
+        assert_eq!(sibling(&first), None);
+    }
+
+    /// File identity, not only the path spelling, excludes a model shard (for example a second link to it).
+    #[test]
+    fn a_linked_copy_of_an_own_shard_is_not_paired_as_a_draft() {
+        let d = tempfile::tempdir().unwrap();
+        let base = "Qwen3.8-27B-MTP-Q8_0";
+        let first = d.path().join(format!("{base}-00001-of-00002.gguf"));
+        let second = d.path().join(format!("{base}-00002-of-00002.gguf"));
+        std::fs::write(
+            &first,
+            structured_gguf("qwen35", Some(65), Some(1), Some((0, 2)), &["token_embd.weight", "blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"]),
+        )
+        .unwrap();
+        std::fs::write(&second, structured_gguf("qwen35", None, None, Some((1, 2)), &["blk.64.nextn.eh_proj.weight"])).unwrap();
+        let link = d.path().join(format!("{base}-draft.gguf"));
+        std::fs::hard_link(&second, &link).unwrap();
+        assert!(is_draft_file_path(&link));
+        assert_eq!(sibling(&first), None, "the same file identity as a shard is not an independent draft");
+    }
+
+    /// A missing part is not hidden by the sibling rule: the fallback still excludes the family's existing files,
+    /// a genuine draft is still paired, and opening the model reports the missing shard as before.
+    #[test]
+    fn a_missing_part_is_left_to_the_model_loader_and_a_real_draft_is_still_paired() {
+        let d = tempfile::tempdir().unwrap();
+        let base = "Qwen3.8-27B-MTP-Q8_0";
+        let first = d.path().join(format!("{base}-00001-of-00002.gguf"));
+        std::fs::write(
+            &first,
+            structured_gguf("qwen35", Some(65), Some(1), Some((0, 2)), &["token_embd.weight", "blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"]),
+        )
+        .unwrap();
+        assert_eq!(sibling(&first), None);
+        let draft = d.path().join(format!("{base}-draft.gguf"));
+        std::fs::write(&draft, structured_gguf("qwen4exp-mtp", Some(1), None, None, &["mtp.fc_embedding.weight"])).unwrap();
+        assert_eq!(sibling(&first), Some(draft));
+        assert!(matches!(crate::types::ModelFiles::from_gguf(&first), Err(crate::Error::ShardMissing { .. })));
+    }
+
+    /// Windows paths are case-insensitive: a differently cased spelling of the model path still resolves and excludes
+    /// the model's own shards while leaving an independent draft pair-able.
+    #[cfg(windows)]
+    #[test]
+    fn a_differently_cased_model_path_still_excludes_its_own_shards() {
+        let d = tempfile::tempdir().unwrap();
+        let base = "Qwen3.8-27B-MTP-Q8_0";
+        let first = d.path().join(format!("{base}-00001-of-00002.gguf"));
+        let second = d.path().join(format!("{base}-00002-of-00002.gguf"));
+        std::fs::write(
+            &first,
+            structured_gguf("qwen35", Some(65), Some(1), Some((0, 2)), &["token_embd.weight", "blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"]),
+        )
+        .unwrap();
+        std::fs::write(&second, structured_gguf("qwen35", None, None, Some((1, 2)), &["blk.64.nextn.eh_proj.weight"])).unwrap();
+        let alt_first = d.path().join(format!("{}-00001-of-00002.gguf", base.to_ascii_lowercase()));
+        assert_eq!(sibling(&alt_first), None);
+        let draft = d.path().join(format!("{base}-draft.gguf"));
+        std::fs::write(&draft, structured_gguf("qwen4exp-mtp", Some(1), None, None, &["mtp.fc_embedding.weight", "mtp.layers.0.self_attn.q_proj.weight"])).unwrap();
+        assert_eq!(sibling(&alt_first), Some(draft));
     }
 }
