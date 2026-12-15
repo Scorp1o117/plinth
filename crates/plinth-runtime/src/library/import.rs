@@ -1432,13 +1432,17 @@ mod tests {
     }
 
     fn gguf_with_split(kv: &[(&str, &str)], part: Option<u16>, count: Option<u16>) -> Vec<u8> {
+        gguf_with_tensors(kv, part, count, true)
+    }
+
+    fn gguf_with_tensors(kv: &[(&str, &str)], part: Option<u16>, count: Option<u16>, tensor: bool) -> Vec<u8> {
         fn s(out: &mut Vec<u8>, v: &str) {
             out.extend((v.len() as u64).to_le_bytes());
             out.extend(v.as_bytes());
         }
         let mut out = b"GGUF".to_vec();
         out.extend(3u32.to_le_bytes());
-        out.extend(1u64.to_le_bytes());
+        out.extend(u64::from(tensor).to_le_bytes());
         out.extend((kv.len() as u64 + u64::from(part.is_some()) + u64::from(count.is_some())).to_le_bytes());
         for (k, v) in kv {
             s(&mut out, k);
@@ -1452,12 +1456,14 @@ mod tests {
                 out.extend(value.to_le_bytes());
             }
         }
-        s(&mut out, "blk.0.w");
-        out.extend(2u32.to_le_bytes());
-        out.extend(4u64.to_le_bytes());
-        out.extend(4u64.to_le_bytes());
-        out.extend(0u32.to_le_bytes());
-        out.extend(0u64.to_le_bytes());
+        if tensor {
+            s(&mut out, "blk.0.w");
+            out.extend(2u32.to_le_bytes());
+            out.extend(4u64.to_le_bytes());
+            out.extend(4u64.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+            out.extend(0u64.to_le_bytes());
+        }
         out
     }
 
@@ -1524,6 +1530,30 @@ mod tests {
         write(&src.join(base), &gguf(&[("general.type", "model")]));
         write(&src.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
         assert_eq!(lib.import_scan(&src).unwrap().candidates[0].files, [base]);
+    }
+
+    #[test]
+    fn metadata_only_first_shard_is_kept_but_an_empty_standalone_is_not_a_base() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let src = d.path().join("Split");
+        let first = "Base-00001-of-00002.gguf";
+        let second = "Base-00002-of-00002.gguf";
+        let adapter = gguf(&[("general.type", "adapter")]);
+        write(&src.join(first), &gguf_with_tensors(&[("general.type", "model")], Some(0), Some(2), false));
+        write(&src.join(second), &gguf_with_split(&[], Some(1), Some(2)));
+        write(&src.join("Addon.gguf"), &adapter);
+        let preview = lib.import_scan(&src).unwrap();
+        assert_eq!(preview.candidates[0].files, [first, second]);
+        let imported = lib.import_folder(&src, &crate::progress::NullSink).unwrap();
+        assert!(imported.model_dir.join(first).is_file());
+        assert!(imported.model_dir.join(second).is_file());
+        assert!(!imported.model_dir.join("Addon.gguf").exists());
+
+        let empty = d.path().join("EmptyStandalone");
+        write(&empty.join("Base.gguf"), &gguf_with_tensors(&[("general.type", "model")], None, None, false));
+        write(&empty.join("Addon.gguf"), &adapter);
+        assert!(matches!(lib.import_folder(&empty, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
     }
 
     #[test]

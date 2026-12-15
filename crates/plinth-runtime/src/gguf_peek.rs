@@ -185,8 +185,10 @@ pub(crate) fn import_role(path: &Path) -> ImportRole {
     let Some(metadata) = import_metadata(path) else { return Other };
     match metadata.kind.as_deref() {
         Some(kind) if kind.eq_ignore_ascii_case("adapter") => Adapter,
-        Some(kind) if kind.eq_ignore_ascii_case("model") && metadata.tensors > 0 => match (metadata.split_no, metadata.split_count) {
-            (None, None) | (Some(Some(0)), Some(Some(1..))) => PrimaryModel,
+        Some(kind) if kind.eq_ignore_ascii_case("model") => match (metadata.split_no, metadata.split_count) {
+            // llama.cpp can put metadata, but no tensors, in the first shard of a multi-file model.
+            (Some(Some(0)), Some(Some(2..))) => PrimaryModel,
+            (None, None) | (Some(Some(0)), Some(Some(1))) if metadata.tensors > 0 => PrimaryModel,
             _ => Other,
         },
         _ => Other,
