@@ -1172,7 +1172,7 @@ export async function render() {
         <p class="t-meta mono" id="params-path">${esc(T.path || '')}</p>
         <div class="chips"><button class="btn btn-pebble sm" data-action="params-reveal">${ico('folder', true)}${t('params.show_in_folder')}</button>
         <button class="btn btn-outline sm" data-action="params-reload">${ico('refresh', true)}${t('params.reload')}</button>
-        <button class="btn btn-ghost sm" data-action="params-reset" ${exists && !blocked ? '' : 'aria-disabled="true"'}>${ico('reset', true)}${t('params.reset')}</button></div>
+        <button class="btn btn-ghost sm" data-action="params-reset" ${exists && !conflicted && !engineSwitchPending ? '' : 'aria-disabled="true"'}>${ico('reset', true)}${t('params.reset')}</button></div>
         <p class="t-meta">${t('params.file_note')}</p>
       </section>
       <section class="card" aria-labelledby="h-cmd">

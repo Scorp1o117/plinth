@@ -1026,3 +1026,46 @@ test('a stale Revert response does not clear another model\'s pending engine swi
   assert.equal(switchNote(), true, 'model B switched draft is drawn');
   assert.match(command(), /^strata\.exe /, 'model B draft is Strata');
 });
+
+test('extra arguments conflicting with a control block Save but leave launch-file Reset available and reset clears it', async () => {
+  const { id, before } = await open({ diskExtra: {
+    engine: 'strata', context: 8192, extra_args: ['-c', '8192'],
+  }, engine: 'strata' });
+  has('id="params-raw-conflict"', 'the raw conflict notice is drawn');
+  const resetBtn = html().match(/<button[^>]*data-action="params-reset"[^>]*>/);
+  const saveBtn = html().match(/<button[^>]*id="params-save"[^>]*>/);
+  assert.ok(resetBtn && saveBtn, 'both controls are drawn');
+  assert.match(saveBtn[0], /aria-disabled="true"/, 'Save stays blocked by the raw conflict');
+  assert.ok(!/aria-disabled="true"/.test(resetBtn[0]), 'Reset is not disabled by the raw conflict');
+  assert.equal(diskJson(onDisk.get(id)), before, 'opening with a raw conflict writes nothing');
+  await params.actions['params-reset']();
+  assert.equal(resetCalls.length, 1, 'Reset POST sent');
+  assert.equal(onDisk.has(id), false, 'launch file removed');
+  lacks('id="params-raw-conflict"', 'the raw conflict is cleared with the file');
+  assert.match(command(), /^strata\.exe /, 'the selected engine is loaded after reset');
+  assert.equal(writes.length, 0, 'reset does not write a launch file');
+  assert.equal(settingsWrites.length, 0, 'reset does not rewrite the selection');
+  assert.equal(calls.filter(([c]) => c === 'instance_start').length, 0, 'reset does not start anything');
+});
+
+test('Reset stays disabled while Keep waits for its catalog', async () => {
+  const { id, before } = await open({ diskExtra: {
+    engine: 'polystrata', context: 8192, tuning: { drafting: 'off' },
+  }, engine: 'strata' });
+  assert.equal(conflict(), true);
+  const catalogsBefore = hubCalls.filter((r) => r.path === '/params/catalog').length;
+  let release;
+  catalogGate = new Promise((resolve) => { release = resolve; });
+  const keeping = params.actions['params-engine-keep']();
+  for (let i = 0; i < 50 && hubCalls.filter((r) => r.path === '/params/catalog').length <= catalogsBefore; i++) await new Promise((r) => setImmediate(r));
+  assert.ok(hubCalls.filter((r) => r.path === '/params/catalog').length > catalogsBefore, 'Keep catalog is waiting');
+  await params.render();
+  const resetBtn = html().match(/<button[^>]*data-action="params-reset"[^>]*>/);
+  assert.ok(resetBtn, 'the normal page is drawn while Keep waits');
+  assert.match(resetBtn[0], /aria-disabled="true"/, 'Reset is disabled while the switch catalog is pending');
+  await params.actions['params-reset']();
+  assert.equal(resetCalls.length, 0, 'Reset action refuses while Keep waits');
+  release();
+  await keeping;
+  assert.equal(diskJson(onDisk.get(id)), before, 'the launch file is unchanged after pending Keep');
+});
