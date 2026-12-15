@@ -784,11 +784,20 @@ fn engine(alias: &str, build: Option<String>, follow_active: bool, args: LibArgs
                     let mut updated = store.get(alias).map_err(manage_err)?;
                     updated.engine = wanted.clone();
                     store.put(&updated).map_err(manage_err)?;
-                    out::note(format!(
-                        "no gateway holds {} (and nothing answers at {base}), so nothing routes yet: the next gateway start loads {}",
-                        gateway_lock::path(&lib).display(),
-                        store.path(alias).map(|p| p.display().to_string()).unwrap_or_else(|_| alias.to_string())
-                    ));
+                    let lock = gateway_lock::path(&lib);
+                    let definition = store.path(alias).map(|p| p.display().to_string()).unwrap_or_else(|_| alias.to_string());
+                    let note = if matches!(found.answer, Answer::Nothing) {
+                        format!(
+                            "no gateway holds {} (and nothing answers at {base}), so nothing routes yet: the next gateway start loads {definition}",
+                            lock.display()
+                        )
+                    } else {
+                        format!(
+                            "no gateway holds {}; a service answers at {base}, but it does not route this library's instances. The next multi-instance gateway start for this library loads {definition}",
+                            lock.display()
+                        )
+                    };
+                    out::note(note);
                     (updated, "cli")
                 }
             }

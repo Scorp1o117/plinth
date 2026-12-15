@@ -1272,6 +1272,13 @@ fn a_single_model_gateway_for_this_library_is_named_for_what_it_is_and_another_l
     let created = instance(&rig, &["create", "coder", "--model", "owner/repo/rev/model.gguf"]);
     assert_eq!(created.code, 0, "{}{}", created.stdout, created.stderr);
     assert_eq!(created.json()["written_by"], "cli", "{}", created.stdout);
+    let followed = instance(&rig, &["engine", "coder", "--follow-active"]);
+    assert_eq!(followed.code, 0, "{}{}", followed.stdout, followed.stderr);
+    assert_eq!(followed.json()["follow_active"], true, "{}", followed.stdout);
+    assert_eq!(followed.json()["written_by"], "cli", "{}", followed.stdout);
+    assert!(followed.stderr.contains("single-model mode"), "{}", followed.stderr);
+    assert!(!followed.stderr.contains("nothing answers"), "{}", followed.stderr);
+    assert!(followed.stderr.contains("The next multi-instance gateway start"), "{}", followed.stderr);
     let started = instance(&rig, &["start", "coder"]);
     assert_eq!(started.code, 3, "{}{}", started.stdout, started.stderr);
     assert_eq!(started.error()["error"]["code"], "gateway_unreachable", "{}", started.stderr);
