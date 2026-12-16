@@ -149,7 +149,7 @@ pub enum CompatStatus {
     NothingPrepared,
     /// The prepared files are what the new build would make itself: they keep working.
     Compatible,
-    /// They have to be made again, but it is small and automatic at the next start (PolyStrata's tokenizer).
+    /// They have to be made again: PolyStrata can rebuild a tokenizer when the update restarts a running model.
     SmallRebuild,
     /// They do not work with the new build. Converting takes `conversion_bytes` and about `conversion_minutes`; nothing is
     /// converted by the update, and a model keeps using the old build until the person converts.
@@ -186,6 +186,17 @@ impl DerivedCompat {
         };
         Self { status, what: what.into(), detail: detail.into(), conversion_bytes: bytes, conversion_minutes: minutes }
     }
+}
+
+fn polystrata_tokenizer_rebuild() -> DerivedCompat {
+    DerivedCompat::new(
+        CompatStatus::SmallRebuild,
+        "tokenizer",
+        format!(
+            "The updated PolyStrata build needs a new tokenizer. If the update restarts a running model, Plinth can rebuild it then. Otherwise use Prepare (or `plinth engine prepare`) before starting. API requests do not rebuild it. About {} for the verified files; the size may differ for your model.",
+            plinth_core::tmpl::fmt_bytes(TOKENIZER_BYTES as f64, false)
+        ),
+    )
 }
 
 /// What an update leaves in the build folder it made.
@@ -732,7 +743,7 @@ impl Updater {
                 let ad = crate::polystrata::PolyStrataAdapter::new(self.lib.clone());
                 let prepared = ad.tokenizer_status(current).is_ok_and(|(_, s)| s.usable());
                 Some(if prepared {
-                    DerivedCompat::new(CompatStatus::SmallRebuild, "tokenizer", "PolyStrata's converted tokenizer (14 MB) is made again at the next start (a few seconds). Nothing else was prepared.")
+                    polystrata_tokenizer_rebuild()
                 } else {
                     DerivedCompat::new(CompatStatus::NothingPrepared, "tokenizer", "Nothing was converted for the installed PolyStrata build, so nothing can become unusable.")
                 })
@@ -1470,7 +1481,7 @@ impl Updater {
             EngineId::Polystrata => {
                 let ad = crate::polystrata::PolyStrataAdapter::new(self.lib.clone());
                 Some(if ad.tokenizer_status(current).is_ok_and(|(_, s)| s.usable()) {
-                    DerivedCompat::new(CompatStatus::SmallRebuild, "tokenizer", "PolyStrata's converted tokenizer (14 MB) is made again at the next start (a few seconds).")
+                    polystrata_tokenizer_rebuild()
                 } else {
                     DerivedCompat::new(CompatStatus::NothingPrepared, "tokenizer", "Nothing was converted for the old PolyStrata build.")
                 })
@@ -2003,8 +2014,14 @@ mod tests {
 
     #[test]
     fn small_rebuilds_and_unknowns_carry_their_numbers() {
-        let s = DerivedCompat::new(CompatStatus::SmallRebuild, "tokenizer", "x");
+        let s = polystrata_tokenizer_rebuild();
+        assert_eq!((s.status, s.what.as_str()), (CompatStatus::SmallRebuild, "tokenizer"));
         assert_eq!((s.conversion_bytes, s.conversion_minutes), (Some(14_000_000), Some(1)));
+        assert!(s.detail.contains("If the update restarts a running model"));
+        assert!(s.detail.contains("Otherwise use Prepare"));
+        assert!(s.detail.contains("API requests do not rebuild"));
+        assert!(s.detail.contains("14 MB for the verified files"));
+        assert!(!s.detail.contains("at the next start"));
         let u = DerivedCompat::new(CompatStatus::Unknown, "gguf", "x");
         assert_eq!((u.conversion_bytes, u.conversion_minutes), (None, None));
     }
