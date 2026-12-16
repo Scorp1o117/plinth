@@ -398,7 +398,7 @@ impl ModelStore {
     pub fn set_ple_gguf(&self, id: &str, file: Option<&str>) -> Result<ModelMeta, ManageError> {
         if let Some(f) = file {
             let path = resolve_model_file(&self.lib, f).map_err(|m| ManageError::new(404, Code::MmprojNotFound, m))?;
-            validate_ple_choice(&self.lib, id, &path).map_err(|e| ManageError::new(400, Code::StrataNoPleSource, e.coded().english()))?;
+            validate_ple_choice(&self.lib, id, &path).map_err(|e| manage_ple_choice_error(e))?;
         }
         self.update(id, |m| {
             m.ple_gguf = file.map(str::to_string);
@@ -605,11 +605,49 @@ pub fn resolve_draft_with(
 }
 
 fn validate_ple_choice(lib: &Library, model_id: &str, path: &Path) -> crate::Result<PathBuf> {
-    let owner = resolve_model(lib, model_id).ok().and_then(|p| crate::types::ModelFiles::from_gguf(&p).ok());
-    match owner {
-        Some(model) => crate::qwen4::validate_ple_choice_for_model(&model, path),
-        None => crate::qwen4::validate_ple_file(path),
+    match resolve_model(lib, model_id).ok() {
+        Some(owner) if owner.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) => {
+            match crate::qwen4::open_gguf_with_ple(&owner, Some(path)) {
+                Ok(model) => crate::qwen4::validate_ple_choice_for_model(&model, path),
+                // Keep the old test fixtures whose owner is not even a GGUF header: only the chosen table's own
+                // structure can be checked there. A real GGUF that is missing a proven last piece or has a broken
+                // selected table is refused with its own code and reason above, never silently falls back.
+                Err(crate::Error::NotGguf { .. }) => crate::qwen4::validate_ple_file(path),
+                Err(e) => Err(e),
+            }
+        }
+        _ => crate::qwen4::validate_ple_file(path),
     }
+}
+
+fn manage_ple_choice_error(e: crate::Error) -> ManageError {
+    let coded = e.coded();
+    let mut m = ManageError::new(400, coded.code, coded.english());
+    if !coded.params.is_empty() {
+        m.params = coded.params;
+    }
+    m
+}
+
+/// Resolves a value sent by the desktop's PLE picker to the library file id the settings store keeps: a library id
+/// is kept as it is, while an absolute path is looked up among the library's model files and referenced imports.
+/// A file outside the library is refused (never copied, renamed or moved) with the path and library root named.
+pub fn ple_setting_file_id(lib: &Library, value: &str) -> Result<String, ManageError> {
+    let path = Path::new(value);
+    if path.is_absolute() {
+        if let Some(id) = crate::manage::model_id_of_file(lib, path) {
+            return Ok(id);
+        }
+        let mut m = ManageError::new(
+            400,
+            Code::StrataPleOutsideLibrary,
+            format!("{} is not a file in the model library; Plinth did not copy or move it. Add it to the library (or use the CLI with --ple-gguf for a one-off run) and choose it again.", path.display()),
+        );
+        m.params.insert("file".into(), value.into());
+        m.params.insert("root".into(), lib.root().display().to_string().into());
+        return Err(m);
+    }
+    Ok(value.to_string())
 }
 
 /// The PLE table file a launch uses (issue #62) for `model_id`: the model's own chosen file
@@ -624,8 +662,15 @@ pub fn resolve_ple(lib: &Library, model_id: &str, meta: &ModelMeta, ple: Option<
         return Ok(None);
     }
     let Some(id) = meta.ple_gguf.as_deref().or(ple) else { return Ok(None) };
-    let path = resolve_model_file(lib, id).map_err(|m| ManageError::new(404, Code::StrataNoPleSource, m))?;
-    validate_ple_choice(lib, model_id, &path).map(Some).map_err(|e| ManageError::new(400, Code::StrataNoPleSource, e.coded().english()))
+    let path = resolve_model_file(lib, id).map_err(|m| {
+        let mut e = ManageError::new(404, Code::StrataNoPleSource, m);
+        e.params.insert("model".into(), model_id.into());
+        e.params.insert("tensor".into(), crate::qwen4::PLE_TENSOR.into());
+        e.params.insert("file".into(), id.into());
+        e.params.insert("renamed".into(), "".into());
+        e
+    })?;
+    validate_ple_choice(lib, model_id, &path).map(Some).map_err(manage_ple_choice_error)
 }
 
 #[cfg(test)]

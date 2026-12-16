@@ -1131,9 +1131,10 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
         // A plan is approved by the content of the model files, so the files Plinth has no digest for are read once here (those
         // it imported or downloaded are not), before the plan is made and shown. The read tells the prepare screen which file and
         // which part it is on, and how many bytes of it are done.
-        let model = qeng::model_files(&mpath)?;
-        // The PLE table Strata's GGUF route will read (the saved per-model choice, validated) is read by content here too.
+        // Resolve the saved PLE choice before opening the model: a Strata GGUF whose last split piece is missing opens
+        // through the explicit table only when the headers prove it is a pure compatible PLE table for that piece.
         let ple_opts = qeng::ple_options(&plinth_engines::Library::new(&r), &r, &mpath, plinth_engines::adapter::SideInputs::for_engine(id))?;
+        let model = qeng::model_files_for_launch(&mpath, id, ple_opts.ple_gguf.as_deref())?;
         let ple_path = ple_opts.ple_gguf.clone();
         let sink = PlanRead { h: h2, shards: model.shards.clone(), ple: ple_path.clone() };
         let read = qeng::resolve_model_for_approval_with_ple(&r, &model, ple_path.as_deref(), &sink);

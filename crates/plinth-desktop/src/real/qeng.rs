@@ -180,6 +180,17 @@ pub fn model_files(path: &Path) -> Result<ModelFiles, UiErr> {
     ModelFiles::open(path).map_err(|e| errors::from_engines(&e))
 }
 
+/// Opens the model for a launch/prepare of `engine`: for Strata's GGUF route the explicit PLE choice may fill a proven
+/// missing last split piece (see [`plinth_engines::qwen4::open_gguf_with_ple`]); every other engine and native pack
+/// keeps the strict opener and its missing-shard refusal.
+pub(crate) fn model_files_for_launch(path: &Path, engine: EngineId, ple: Option<&Path>) -> Result<ModelFiles, UiErr> {
+    if engine == EngineId::Strata && !is_native_strata_selection(path) && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+        plinth_engines::qwen4::open_gguf_with_ple(path, ple).map_err(|e| errors::from_engines(&e))
+    } else {
+        model_files(path)
+    }
+}
+
 /// What the conversion of this model is expected to write, when no build is installed yet and the adapter cannot plan: the
 /// verified file set (content proven by its SHA-256) has its measured sizes, any other file or files that only have its sizes the upper bound of its own tensors (never the reference model's
 /// size). The plan made after the install is the one the approval is held to.
@@ -214,7 +225,14 @@ fn identity_now_with_ple(lib: &EngLibrary, model: &ModelFiles, ple: Option<&Path
 }
 
 fn ple_ui_err(id: &str, e: plinth_engines::manage::ManageError) -> UiErr {
-    ui(Code::StrataNoPleSource, &[("model", json!(id)), ("tensor", json!(plinth_engines::qwen4::PLE_TENSOR)), ("file", json!(e.message.clone())), ("renamed", json!(""))], &[errors::GO_PREPARE])
+    let mut coded = e.coded();
+    if coded.code == Code::StrataNoPleSource {
+        coded.params.entry("model").or_insert_with(|| json!(id));
+        coded.params.entry("tensor").or_insert_with(|| json!(plinth_engines::qwen4::PLE_TENSOR));
+        coded.params.entry("file").or_insert_with(|| json!(e.message.clone()));
+        coded.params.entry("renamed").or_insert_with(|| json!(""));
+    }
+    UiErr::of(coded)
 }
 
 /// A selection that opens the Strata native-pack route (including a selected `.strata` companion, which
@@ -320,10 +338,10 @@ pub fn hold_to_approved(root: &Path, model_path: &Path, approved: Option<&plinth
 /// [`hold_to_approved`] for one engine: a Strata GGUF model's saved PLE choice is part of the identity that is rechecked,
 /// so a PLE table replaced after approval makes the reuse/start path refuse with `plan_input_changed`.
 pub fn hold_to_approved_for_engine(root: &Path, model_path: &Path, engine: EngineId, approved: Option<&plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
-    let model = model_files(model_path)?;
     let lib = EngLibrary::new(root);
+    let ple = if engine == EngineId::Strata { saved_ple(&lib, root, model_path, engine)? } else { None };
+    let model = model_files_for_launch(model_path, engine, ple.as_deref())?;
     let now = if engine == EngineId::Strata {
-        let ple = saved_ple(&lib, root, model_path, engine)?;
         identity_now_with_ple(&lib, &model, ple.as_deref())?
     } else {
         identity_now(&lib, &model)?
@@ -334,7 +352,7 @@ pub fn hold_to_approved_for_engine(root: &Path, model_path: &Path, engine: Engin
 /// [`hold_to_approved`] with the launch options already resolved (the start's actual PLE choice, not only the saved model
 /// setting): the identity is the one the plan named, so a PLE changed between plan/prepare and the start is refused.
 pub fn hold_to_approved_with_ple(root: &Path, model_path: &Path, ple: Option<&Path>, approved: Option<&plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
-    let model = model_files(model_path)?;
+    let model = model_files_for_launch(model_path, EngineId::Strata, ple)?;
     let now = identity_now_with_ple(&EngLibrary::new(root), &model, ple)?;
     plinth_engines::qwen4::hold_to_approved(approved, Some(&now), &model).map_err(|e| errors::from_engines(&e))
 }
@@ -425,13 +443,16 @@ pub struct QPlan {
 /// The prepare plan for a Qwen4 engine. Blocking: call from `spawn_blocking`.
 pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, facts: &HardwareFacts, free: Option<u64>, sink: &dyn Progress) -> Result<QPlan, UiErr> {
     let a = make(app, root, id)?;
-    let model = model_files(model_path)?;
+    let lib = EngLibrary::new(root);
+    // Resolve the explicit PLE choice before opening the model: for a Strata GGUF with a proven missing last PLE
+    // piece the model opens through that choice, and the choice is part of the approval identity below.
+    let ple_opts = ple_options(&lib, root, model_path, a.side_inputs())?;
+    let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref())?;
     let strata_native = model_path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("strata"));
     let sup = a.probe_model(&model, facts);
     if sup.level == SupportLevel::Unsupported {
         return Err(ui(Code::QengUnsupported, &[("engine", json!(label(id))), ("reason", json!(sup.reasons.join(" ")))], &[errors::SWITCH_LLAMACPP]));
     }
-    let lib = EngLibrary::new(root);
     // The native Basalt pack is a model of its own. Next to a GGUF on Basalt the plan shows an offer for it (with the proof that the
     // selected GGUF is the same weights or the plain statement that it is another model); the plan itself is always the selected
     // model, for a GGUF its own conversion. The offer never changes what is prepared or started.
@@ -507,9 +528,8 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         notices.push(plinth_engines::basalt::native_pack::unverified_coded(pack, size, plinth_engines::model_digest::known(&lib, pack).as_deref()));
     }
     let mut exact = false;
-    // The PLE table the person chose for this model (issue #62), when Strata's GGUF route would read one:
-    // the plan, the conversion and the start all use it, validated before anything is planned.
-    let ple_opts = ple_options(&lib, root, model_path, a.side_inputs())?;
+    // The PLE table the person chose for this model (issue #62), resolved above before the model open, when Strata's
+    // GGUF route would read one: the plan, the conversion and the start all use it.
     // the identity of the model's files, whether or not an engine is installed: the approval is of the files, not of a build
     // (including the selected PLE table when Strata's GGUF route reads one outside the model's own shards)
     let inputs = if id == EngineId::Strata {
@@ -582,6 +602,7 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         // digests Plinth holds for it, a native pack by its pack, its PLE table and its four tokenizer files. Only an identity of
         // content (`hashed`) can be approved; the run holds the files to it at every step, and the start too.
         "inputs": inputs,
+        "ple_table": ple_opts.ple_gguf.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "steps_detail": steps, "warnings": warnings, "problems": problems, "notices": notices,
     });
     Ok(QPlan { json, big, needs_prepare })
@@ -902,9 +923,9 @@ pub(crate) fn prepare_step(
     sink: &dyn Progress,
 ) -> Result<bool, plinth_engines::Error> {
     let a = make(app, root, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
-    let model = model_files(model_path).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     let ple_opts = ple_options(&EngLibrary::new(root), root, model_path, a.side_inputs())
         .map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
+    let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref()).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     let plan = a.plan_for_hardware(&model, &ple_opts, facts)?;
     // The files must be the ones the user approved, by content. A file Plinth holds no digest for (it changed since it was read) is
     // read once (the sink shows the file and its size), and its digest is then compared with the approved one. The plan is not used
@@ -1029,12 +1050,12 @@ pub fn ready_or_explain(app: &App, root: &Path, id: EngineId, model_path: &Path,
 /// resolves the same PLE choice the start will use and an explicit named profile bypasses broken plain settings.
 pub fn ready_or_explain_for_profile(app: &App, root: &Path, id: EngineId, model_path: &Path, facts: &HardwareFacts, profile: Option<&str>) -> Result<Vec<String>, UiErr> {
     let a = make(app, root, id)?;
-    let model = model_files(model_path)?;
+    let ple_opts = ple_options_for_profile(&EngLibrary::new(root), root, model_path, a.side_inputs(), profile)?;
+    let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref())?;
     if a.installed().is_empty() {
         return Err(ui(Code::QengNotInstalled, &[("engine", json!(label(id)))], &[errors::GO_PREPARE]));
     }
     super::launch_check::specialist(a.as_ref(), facts)?;
-    let ple_opts = ple_options_for_profile(&EngLibrary::new(root), root, model_path, a.side_inputs(), profile)?;
     let plan = a.plan_for_hardware(&model, &ple_opts, facts).map_err(|e| errors::from_engines(&e))?;
     if let Some(d) = &plan.derived {
         if d.state != "ready" {
@@ -2252,5 +2273,272 @@ mod ple_launch_regression_tests {
         let plain = effective_ple_for_profile_with_params(&lib, &root, &model_path, EngineId::Strata, side, Some("Plain named"), Some(params.path()))
             .unwrap_or_else(|u| panic!("a named profile without its own PLE still ignores the broken default: {}", u.plain()));
         assert_eq!(plain, None);
+    }
+}
+
+
+#[cfg(test)]
+mod ple_step_b_desktop_tests {
+    use super::*;
+    use plinth_core::fingerprint::write_stamp;
+    use plinth_core::msg::HasCode;
+    use plinth_engines::adapter::EngineAdapter;
+    use plinth_engines::modelmeta::{LaunchProfile, ModelStore};
+    use plinth_engines::qwen4::PLE_TENSOR;
+    use plinth_hub::gguf::builder::{GgufBuilder, V};
+
+    fn write(path: &Path, bytes: &[u8]) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+        path.to_path_buf()
+    }
+
+    fn split_main(path: &Path, total_tensors: Option<u32>, ple_meta: bool) -> PathBuf {
+        let mut b = GgufBuilder::new()
+            .kv("general.architecture", V::Str("qwen4exp".into()))
+            .kv("qwen4exp.block_count", V::U32(41))
+            .kv("split.no", V::U32(0))
+            .kv("split.count", V::U32(2));
+        if let Some(t) = total_tensors {
+            b = b.kv("split.tensors.count", V::U32(t));
+        }
+        if ple_meta {
+            b = b
+                .kv("qwen4exp.embedding_length", V::U32(2048))
+                .kv("qwen4exp.embedding_length_per_layer_input", V::U32(128))
+                .kv("qwen4exp.ple.head_offsets", V::ArrU32(vec![0, 10, 20]))
+                .kv("qwen4exp.ple.head_vocab_sizes", V::ArrU32(vec![10, 10, 10]));
+        }
+        let bytes = b.tensor("blk.0.attn_q.weight", &[4, 4], 0).build(64);
+        write(path, &bytes)
+    }
+
+    fn ple_table(path: &Path, ne0: u64, split: Option<(u32, u32, u32)>, fill: u8) -> PathBuf {
+        let mut b = GgufBuilder::new();
+        if let Some((no, count, tensors)) = split {
+            b = b.kv("split.no", V::U32(no)).kv("split.count", V::U32(count)).kv("split.tensors.count", V::U32(tensors));
+        }
+        let need = ((ne0 / 32 * 34 * 32) as usize).max(1);
+        let mut bytes = b.tensor(PLE_TENSOR, &[ne0, 32], 8).build(need);
+        if let Some(last) = bytes.last_mut() {
+            *last ^= fill;
+        }
+        write(path, &bytes)
+    }
+
+    fn hw() -> HardwareFacts {
+        let gpu = plinth_engines::GpuFacts {
+            name: "RTX 5070 Ti".into(),
+            vendor: plinth_engines::GpuVendor::Nvidia,
+            vram_total_mib: 16_303,
+            vram_free_mib: Some(16_000),
+            compute_capability: Some((12, 0)),
+            driver_version: Some("621.40".into()),
+        };
+        HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None }
+    }
+
+    fn strata_build(root: &Path) -> PathBuf {
+        let build = root.join("engines/strata/0.1.74-cuda13");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(build.join("strata-q4-lite.exe"), b"exe").unwrap();
+        let ctl = root.parent().unwrap().join(format!("ctl-{}", root.file_name().unwrap().to_string_lossy()));
+        std::fs::create_dir_all(ctl.join("tools")).unwrap();
+        std::fs::create_dir_all(ctl.join("serve")).unwrap();
+        for t in ["strata_tokenizer.py", "qwen4_split_gguf.py", "iq_pack.py", "make_profile.py"] {
+            std::fs::write(ctl.join("tools").join(t), format!("# {t}")).unwrap();
+        }
+        std::fs::write(ctl.join("serve").join("server.py"), "# strata").unwrap();
+        let py = root.parent().unwrap().join("python.exe");
+        std::fs::write(&py, b"stub").unwrap();
+        std::fs::write(
+            build.join("engine.json"),
+            json!({
+                "engine": "strata", "version": "0.1.74", "backend": "cuda13", "commit": null, "mode": "downloaded", "server_exe": "strata-q4-lite.exe", "bin_dir": "",
+                "components": { "python": py.to_string_lossy(), "control_dir": ctl.to_string_lossy() }, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(build.join("derived-identity.json"), json!({ "control_version": "strata-control 0.1.74" }).to_string()).unwrap();
+        build
+    }
+
+    fn present_model(main: &Path) -> ModelFiles {
+        let facts = plinth_engines::gguf::read_facts(main).unwrap();
+        ModelFiles { name: "set".into(), shards: vec![main.to_path_buf()], total_bytes: std::fs::metadata(main).unwrap().len(), facts, companions: vec![] }
+    }
+
+    fn stamp_derived(root: &Path, main: &Path) {
+        let lib = EngLibrary::new(root);
+        let m = present_model(main);
+        plinth_engines::qwen4::resolve_content(&lib, &m, &plinth_engines::NoProgress).unwrap();
+        let a = StrataAdapter::new(lib.clone());
+        let b = a.installed().into_iter().next().expect("the fake Strata build");
+        let inputs = a.gguf_inputs_for(&b, Some(&m)).unwrap();
+        let (dir, _) = a.gguf_status_for(&b, &m).unwrap();
+        for f in ["trunk40.gguf", "expert-profile.bin", "pack/dense.bin", "pack/tokenizer/tokenizer.json"] {
+            write(&dir.join(f), b"x");
+        }
+        let files: Vec<PathBuf> = ["trunk40.gguf", "expert-profile.bin", "pack/dense.bin", "pack/tokenizer/tokenizer.json"].map(PathBuf::from).to_vec();
+        write_stamp(&dir, &inputs, &files).unwrap();
+    }
+
+    struct Fx {
+        _t: tempfile::TempDir,
+        root: PathBuf,
+        lib: EngLibrary,
+        main: PathBuf,
+        model_id: String,
+        ple: PathBuf,
+        ple_id: String,
+        ple_b: PathBuf,
+        ple_b_id: String,
+    }
+
+    fn fixture(tag: &str) -> Fx {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        strata_build(&root);
+        let main = split_main(&root.join("models/o/split/main/set-00001-of-00002.gguf"), Some(2), true);
+        let ple = ple_table(&root.join("models/o/shared/main/Alt-PLE.gguf"), 128, Some((1, 2, 2)), 1 + tag.as_bytes()[0]);
+        let ple_b = ple_table(&root.join("models/o/shared/main/Other-PLE.gguf"), 128, Some((1, 2, 2)), 9 + tag.as_bytes()[0]);
+        Fx {
+            _t: t,
+            root: root.clone(),
+            lib: EngLibrary::new(&root),
+            main,
+            model_id: "o/split/main/set-00001-of-00002.gguf".into(),
+            ple,
+            ple_id: "o/shared/main/Alt-PLE.gguf".into(),
+            ple_b,
+            ple_b_id: "o/shared/main/Other-PLE.gguf".into(),
+        }
+    }
+
+    #[test]
+    fn a_proven_missing_last_ple_shard_is_planned_prepared_read_back_and_started_by_strata() {
+        let fx = fixture("a");
+        let side = plinth_engines::adapter::SideInputs::for_engine(EngineId::Strata);
+        ModelStore::new(&fx.lib).set_ple_gguf(&fx.model_id, Some(&fx.ple_id)).unwrap();
+        let meta = ModelStore::new(&fx.lib).get(&fx.model_id).unwrap();
+        assert_eq!(meta.ple_gguf.as_deref(), Some(fx.ple_id.as_str()));
+        let opts = ple_options(&fx.lib, &fx.root, &fx.main, side).unwrap();
+        assert_eq!(opts.ple_gguf.as_deref(), Some(fx.ple.as_path()), "the saved choice resolves only after the headers prove it");
+
+        let app = Arc::new(App::for_test(&fx.root));
+        let q = plan_blocking(&app, &fx.root, EngineId::Strata, &fx.main, &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("a proven missing last PLE piece plans: {}", u.plain()));
+        let steps = q.json["steps_detail"].as_array().unwrap().iter().map(|s| s.as_str().unwrap_or_default()).collect::<Vec<_>>().join("\n");
+        assert!(steps.contains("Alt-PLE.gguf") && steps.contains("--ple-gguf"), "the plan names the explicit table: {steps}");
+        assert!(!q.json["inputs"]["hashed"].as_bool().unwrap_or(true), "the plan is a preview before the one read");
+        let model = present_model(&fx.main);
+        resolve_model_for_approval_with_ple(&fx.root, &model, Some(&fx.ple), &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("the selected PLE table can be read for approval: {}", u.plain()));
+        let q = plan_blocking(&app, &fx.root, EngineId::Strata, &fx.main, &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        let approved = check_approvable(&json!({ "q4": q.json.clone() }), "set").unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert!(approved.approvable());
+        hold_to_approved_for_engine(&fx.root, &fx.main, EngineId::Strata, Some(&approved)).unwrap_or_else(|u| panic!("{}", u.plain()));
+        hold_to_approved_with_ple(&fx.root, &fx.main, Some(&fx.ple), Some(&approved)).unwrap_or_else(|u| panic!("{}", u.plain()));
+
+        stamp_derived(&fx.root, &fx.main);
+        let q = plan_blocking(&app, &fx.root, EngineId::Strata, &fx.main, &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert_eq!(approved_inputs(&json!({ "q4": q.json.clone() })).unwrap(), approved, "the prepared plan still names the same files");
+        let cap = approved_write_cap(&json!({ "confirm": { "write_bytes": 0 }, "q4": { "derived": { "written_bytes": 0 } } }));
+        assert!(!prepare_step(&app, &fx.root, EngineId::Strata, &fx.main, &hw(), &approved, cap, &plinth_engines::NoProgress)
+            .unwrap_or_else(|e| panic!("the approved reuse prepares: {e}")));
+        ready_or_explain(&app, &fx.root, EngineId::Strata, &fx.main, &hw()).unwrap_or_else(|u| panic!("{}", u.plain()));
+
+        let mut bytes = std::fs::read(&fx.ple).unwrap();
+        *bytes.last_mut().unwrap() ^= 0x55;
+        std::fs::write(&fx.ple, &bytes).unwrap();
+        std::fs::File::options().write(true).open(&fx.ple).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(30)).unwrap();
+        let e = hold_to_approved_for_engine(&fx.root, &fx.main, EngineId::Strata, Some(&approved)).unwrap_err();
+        assert_eq!(e.coded.code, Code::PlanInputChanged, "{}", e.plain());
+        let e = hold_to_approved_with_ple(&fx.root, &fx.main, Some(&fx.ple), Some(&approved)).unwrap_err();
+        assert_eq!(e.coded.code, Code::PlanInputChanged, "{}", e.plain());
+        let e = prepare_step(&app, &fx.root, EngineId::Strata, &fx.main, &hw(), &approved, cap, &plinth_engines::NoProgress).unwrap_err();
+        assert_eq!(e.coded().code, Code::PlanInputChanged, "{e}");
+
+        ple_table(&fx.root.join("models/o/shared/main/Wrong-Shape.gguf"), 64, Some((1, 2, 2)), 4);
+        let e = ModelStore::new(&fx.lib).set_ple_gguf(&fx.model_id, Some("o/shared/main/Wrong-Shape.gguf")).unwrap_err();
+        assert_eq!(e.code, "strata_no_ple_source", "{e:?}");
+    }
+
+    #[test]
+    fn explicit_reselection_invalidates_the_old_approval_and_clearing_restores_the_missing_shard_refusal() {
+        let fx = fixture("b");
+        let side = plinth_engines::adapter::SideInputs::for_engine(EngineId::Strata);
+        ModelStore::new(&fx.lib).set_ple_gguf(&fx.model_id, Some(&fx.ple_id)).unwrap();
+        let model = present_model(&fx.main);
+        resolve_model_for_approval_with_ple(&fx.root, &model, Some(&fx.ple), &plinth_engines::NoProgress).unwrap();
+        let app = Arc::new(App::for_test(&fx.root));
+        let q = plan_blocking(&app, &fx.root, EngineId::Strata, &fx.main, &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        let approved = check_approvable(&json!({ "q4": q.json.clone() }), "set").unwrap();
+
+        ModelStore::new(&fx.lib).set_ple_gguf(&fx.model_id, Some(&fx.ple_b_id)).unwrap();
+        let e = hold_to_approved_for_engine(&fx.root, &fx.main, EngineId::Strata, Some(&approved)).unwrap_err();
+        assert_eq!(e.coded.code, Code::PlanInputChanged, "{}", e.plain());
+        let q2 = plan_blocking(&app, &fx.root, EngineId::Strata, &fx.main, &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert_ne!(approved_inputs(&json!({ "q4": q2.json.clone() })).unwrap(), approved);
+        let opts = ple_options(&fx.lib, &fx.root, &fx.main, side).unwrap();
+        assert_eq!(opts.ple_gguf.as_deref(), Some(fx.ple_b.as_path()));
+
+        ModelStore::new(&fx.lib).set_ple_gguf(&fx.model_id, None).unwrap();
+        let e = plan_blocking(&app, &fx.root, EngineId::Strata, &fx.main, &hw(), None, &plinth_engines::NoProgress).err().unwrap_or_else(|| panic!("expected a refusal"));
+        assert_eq!(e.coded.code, Code::ShardMissing, "{}", e.plain());
+        assert_eq!(e.coded.params.get("ple_reason").and_then(|v| v.as_str()).unwrap_or(""), "", "the plain missing-shard refusal has no pairing reason: {:?}", e.coded.params);
+    }
+
+    #[test]
+    fn a_named_strata_profile_and_a_plain_launch_both_open_the_proven_missing_last_piece_for_strata_only() {
+        let fx = fixture("c");
+        let side = plinth_engines::adapter::SideInputs::for_engine(EngineId::Strata);
+        let store = ModelStore::new(&fx.lib);
+        let mut named = LaunchProfile::new("Named Strata");
+        named.engine = EngineId::Strata;
+        named.ple_gguf = Some(fx.ple_b_id.clone());
+        store.save_profile(&fx.model_id, named).unwrap();
+        stamp_derived(&fx.root, &fx.main);
+        let app = Arc::new(App::for_test(&fx.root));
+
+        // A named profile resolves and starts with its own explicit table (the model-level setting is unset here).
+        let opts = ple_options_for_profile(&fx.lib, &fx.root, &fx.main, side, Some("Named Strata")).unwrap();
+        assert_eq!(opts.ple_gguf.as_deref(), Some(fx.ple_b.as_path()));
+        ready_or_explain_for_profile(&app, &fx.root, EngineId::Strata, &fx.main, &hw(), Some("Named Strata"))
+            .unwrap_or_else(|u| panic!("the named profile starts on the proven table: {}", u.plain()));
+
+        // The ordinary launch with the model's saved choice reaches readiness too.
+        store.set_ple_gguf(&fx.model_id, Some(&fx.ple_id)).unwrap();
+        ready_or_explain(&app, &fx.root, EngineId::Strata, &fx.main, &hw())
+            .unwrap_or_else(|u| panic!("the ordinary launch starts on the saved proven table: {}", u.plain()));
+
+        let e = plan_blocking(&app, &fx.root, EngineId::Polystrata, &fx.main, &hw(), None, &plinth_engines::NoProgress).err().unwrap_or_else(|| panic!("expected a refusal"));
+        assert_eq!(e.coded.code, Code::ShardMissing, "{}", e.plain());
+    }
+
+    #[test]
+    fn missing_split_metadata_or_a_conflicting_ple_split_keeps_the_original_refusal_in_the_desktop_plan() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        strata_build(&root);
+        let app = Arc::new(App::for_test(&root));
+        ple_table(&root.join("models/o/shared/main/Alt-PLE.gguf"), 128, Some((1, 2, 2)), 3);
+        let main = split_main(&root.join("models/o/nocount/main/set-00001-of-00002.gguf"), None, true);
+        write(&root.join("models/o/nocount/main/plinth.model.json"), json!({"schema": 1, "models": {"set-00001-of-00002.gguf": {"ple_gguf": "o/shared/main/Alt-PLE.gguf"}}}).to_string().as_bytes());
+        let e = plan_blocking(&app, &root, EngineId::Strata, &main, &hw(), None, &plinth_engines::NoProgress).err().unwrap_or_else(|| panic!("expected a refusal"));
+        assert_eq!(e.coded.code, Code::ShardMissing, "{}", e.plain());
+        assert_eq!(e.coded.params["ple_reason"], "split_proof", "{}", e.plain());
+
+        let main = split_main(&root.join("models/o/conflict/main/set-00001-of-00002.gguf"), Some(2), true);
+        ple_table(&root.join("models/o/shared/main/Engram.gguf"), 128, Some((0, 1, 882)), 3);
+        write(&root.join("models/o/conflict/main/plinth.model.json"), json!({"schema": 1, "models": {"set-00001-of-00002.gguf": {"ple_gguf": "o/shared/main/Engram.gguf"}}}).to_string().as_bytes());
+        let e = plan_blocking(&app, &root, EngineId::Strata, &main, &hw(), None, &plinth_engines::NoProgress).err().unwrap_or_else(|| panic!("expected a refusal"));
+        assert_eq!(e.coded.code, Code::ShardMissing, "{}", e.plain());
+        assert_eq!(e.coded.params["ple_reason"], "table_split", "{}", e.plain());
     }
 }

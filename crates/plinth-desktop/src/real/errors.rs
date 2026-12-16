@@ -55,7 +55,8 @@ pub fn default_next(code: Code) -> Vec<Next> {
         C::DownloadCancelled | C::StepCancelled | C::NotRunning => &[],
         C::StartOutOfMemory => &[TRY_AGAIN, CHOOSE_SMALLER, OPEN_LOGS],
         C::StartUnknownArch => &[CHOOSE_OTHER_MODEL, OPEN_LOGS],
-        C::StartModelUnreadable | C::ShardMissing => &[REPREPARE, OPEN_LOGS],
+        C::StartModelUnreadable => &[REPREPARE, OPEN_LOGS],
+        C::ShardMissing => &[CHOOSE_PLE, REPREPARE, OPEN_LOGS],
         C::StartPortInUse | C::StartFailed | C::NoBuild => LOGS,
         // Windows' application control policy refused the unsigned engine (issue #172): the sentence says what to change in
         // Windows Security, and trying again after that is the next step; the logs hold Windows' own words.

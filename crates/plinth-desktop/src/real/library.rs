@@ -807,7 +807,22 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
         Some(path) => {
             let (a, r, f) = (app.clone(), root.clone(), facts.clone());
             tokio::task::spawn_blocking(move || {
-                let model = super::qeng::model_files(&path).ok()?;
+                let lib = plinth_engines::Library::new(&r);
+                let ple = super::qeng::ple_options(&lib, &r, &path, plinth_engines::adapter::SideInputs::for_engine(plinth_engines::EngineId::Strata))
+                    .ok().and_then(|o| o.ple_gguf);
+                let model = match super::qeng::model_files_for_launch(&path, plinth_engines::EngineId::Strata, ple.as_deref()) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        // Keep an incomplete split selectable (so the Prepare page can offer the explicit PLE choice
+                        // and show the refusal with its reason); recommendation reads the present file's header only.
+                        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) { return None; }
+                        let facts = plinth_engines::gguf::read_facts(&path).ok()?;
+                        let bytes = std::fs::metadata(&path).ok()?.len();
+                        let file = path.file_name()?.to_string_lossy();
+                        let name = plinth_core::shard::parse_shard_name(&file).map(|p| p.base).or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))?;
+                        plinth_engines::ModelFiles { name, shards: vec![path], total_bytes: bytes, facts, companions: vec![] }
+                    }
+                };
                 let of = |id: plinth_engines::EngineId| super::qeng::make(&a, &r, id).ok();
                 Some(plinth_engines::recommend::engine_order_with(&f, &model, &of))
             })
@@ -2355,5 +2370,34 @@ mod tests {
         assert_eq!(library_probe(&app, "acme/versions", None, Some("model-Q8_0.gguf")).await.unwrap()["ctx_train"], 6144, "the identityless probe is unchanged (main)");
         std::fs::remove_file(v2.join("model-Q8_0.gguf")).unwrap();
         assert!(listed_probe(&app, "acme/versions", Some("v2"), Some("model-Q8_0.gguf"), v2_id).await.is_err(), "a vanished row is not answered by main");
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_split_stays_selectable_in_local_card_and_offers_strata_without_a_chosen_ple() {
+        use plinth_hub::gguf::builder::{GgufBuilder, V};
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("Qwen4 Split").join("imported");
+        let bytes = GgufBuilder::new()
+            .kv("general.architecture", V::Str("qwen4exp".into()))
+            .kv("qwen4exp.block_count", V::U32(41))
+            .kv("qwen4exp.embedding_length", V::U32(2048))
+            .kv("qwen4exp.embedding_length_per_layer_input", V::U32(128))
+            .kv("qwen4exp.ple.head_offsets", V::ArrU32(vec![0, 10]))
+            .kv("qwen4exp.ple.head_vocab_sizes", V::ArrU32(vec![10, 10]))
+            .kv("split.no", V::U32(0))
+            .kv("split.count", V::U32(2))
+            .kv("split.tensors.count", V::U32(2))
+            .tensor("blk.0.attn_q.weight", &[4, 4], 0)
+            .build(64);
+        write(&rev.join("set-00001-of-00002.gguf"), &bytes);
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(library.clone());
+        let card = local_card(&app, "local/Qwen4 Split").await.unwrap_or_else(|e| panic!("an incomplete split must stay selectable: {e}"));
+        assert_eq!(card["files"][0]["name"], "set-00001-of-00002.gguf", "{card}");
+        assert!(card["engines"].as_array().is_some_and(|a| a.iter().any(|x| x == "strata")), "Strata stays offered for the incomplete qwen4 split: {card}");
+        assert!(card["engine_order"].as_array().is_some_and(|a| a.iter().any(|x| x["engine"] == "strata")), "{card}");
+        assert_eq!(std::fs::read_dir(&rev).unwrap().count(), 1, "carding writes nothing next to the model");
     }
 }

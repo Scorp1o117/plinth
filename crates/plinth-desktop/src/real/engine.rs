@@ -545,24 +545,41 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
         let ad = tokio::task::spawn_blocking(move || adapter(&a2, &r2)).await.map_err(|e| internal_plain(e.to_string())).map_err(fail)?;
         Arc::new(ad)
     };
+    let lib = EngLibrary::new(&root);
+    // Resolve the PLE table the chosen profile / launch file / saved setting will use before the strict model open:
+    // for Strata's GGUF route a proven missing last PLE piece opens through that explicit table; other engines keep
+    // the strict opener. This is the same resolution the options below use, so prepare/approval/start agree.
+    let pre_open_ple = if q4 == Some(EngineId::Strata) {
+        match model_id.as_deref() {
+            Some(_id) => qeng::ple_options_for_profile(&lib, &root, &path, adapter_dyn.side_inputs(), wanted.as_deref())
+                .map_err(fail)?
+                .ple_gguf,
+            None => None,
+        }
+    } else {
+        None
+    };
     let p2 = path.clone();
-    let model = tokio::task::spawn_blocking(move || if q4.is_some() { qeng::model_files(&p2).map_err(|u| plinth_engines::Error::Unsupported(u.english())) } else { ModelFiles::from_gguf(&p2) })
-        .await
-        .map_err(|e| internal_plain(e.to_string()))
-        .map_err(fail)?
-        .map_err(|e| errors::from_engines(&e))
-        .map_err(fail)?;
+    let ple_open = pre_open_ple.clone();
+    let model = tokio::task::spawn_blocking(move || -> Result<ModelFiles, UiErr> {
+        match q4 {
+            Some(engine) => qeng::model_files_for_launch(&p2, engine, ple_open.as_deref()),
+            None => ModelFiles::from_gguf(&p2).map_err(|e| errors::from_engines(&e)),
+        }
+    })
+    .await
+    .map_err(|e| internal_plain(e.to_string()))
+    .map_err(fail)?
+    .map_err(fail)?;
     // The model this start loads is the one that was approved, by its content: looked up again by name, it may be another file now.
     if q4.is_some() && approved.is_some() {
-        let engine_id = q4.unwrap_or(EngineId::LlamaCpp);
-        let (r2, p2, a2) = (root.clone(), path.clone(), approved.clone());
-        tokio::task::spawn_blocking(move || qeng::hold_to_approved_for_engine(&r2, &p2, engine_id, a2.as_ref()))
+        let (r2, p2, ple, a2) = (root.clone(), path.clone(), pre_open_ple.clone(), approved.clone());
+        tokio::task::spawn_blocking(move || qeng::hold_to_approved_with_ple(&r2, &p2, ple.as_deref(), a2.as_ref()))
             .await
             .map_err(|e| internal_plain(e.to_string()))
             .map_err(fail)?
             .map_err(fail)?;
     }
-    let lib = EngLibrary::new(&root);
     let wanted = wanted.as_deref();
     // Match last_good::preview even for callers that did not supply the UI default.
     let implicit = if let (Some(id), None) = (model_id.as_deref(), wanted) {

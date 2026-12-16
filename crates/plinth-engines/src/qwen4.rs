@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use plinth_core::fingerprint::SourceInput;
+use plinth_core::msg::HasCode;
 
 use crate::hardware::HardwareFacts;
 use crate::hwclass::{self, AmdFamily, HwClass, IntelKind, Needed, NvidiaGen};
@@ -995,6 +996,108 @@ pub fn validate_ple_file(path: &Path) -> crate::Result<std::path::PathBuf> {
 /// file. Conflicts with the model's own PLE-holding shard(s) are refused exactly as they are at plan time.
 pub(crate) fn validate_ple_choice_for_model(model: &ModelFiles, path: &Path) -> crate::Result<std::path::PathBuf> {
     gguf_ple_source_with(model, Some(path)).map(|_| path.to_path_buf())
+}
+
+fn ple_pair_refusal(orig: &crate::Error, reason: &str) -> crate::Error {
+    let mut coded = orig.coded();
+    coded.params.insert("ple_reason".into(), reason.into());
+    crate::Error::Refused { code: coded.code, message: orig.to_string(), params: coded.params }
+}
+
+/// Opens a GGUF for the Strata GGUF route with the person's explicit PLE choice. A complete model opens exactly as
+/// [`ModelFiles::from_gguf`] always has. When the last piece of a split is missing, the choice may fill it only when
+/// the GGUF headers prove that the missing piece holds one tensor — the PLE table — and the chosen file is a pure PLE
+/// table with the matching layout and split counters (if it carries any): the model's header must declare its PLE
+/// layout, every present shard must agree on the split number/count/tensor total, no present shard may already hold
+/// the PLE tensor, and `sum(present tensor counts) + 1 == split.tensors.count`. Anything short of that keeps the
+/// original `ShardMissing` refusal, with a `ple_reason` parameter explaining what could not be proven. No file is
+/// copied, renamed, moved or written; the selected table stays where it is and is not added to `shards`.
+pub fn open_gguf_with_ple(path: &Path, chosen: Option<&Path>) -> crate::Result<ModelFiles> {
+    match ModelFiles::from_gguf(path) {
+        Ok(model) => Ok(model),
+        Err(orig @ crate::Error::ShardMissing { .. }) => match chosen {
+            Some(chosen) => pair_missing_ple_shard(path, chosen, orig),
+            None => Err(orig),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+fn pair_missing_ple_shard(path: &Path, chosen: &Path, orig: crate::Error) -> crate::Result<ModelFiles> {
+    // Reuse step A's intrinsic table validation first: a missing file, a file without the tensor, a mixed-weight file,
+    // an adapter, a truncated table or an unsupported type/shape/data range is the existing PLE refusal.
+    validate_ple_file(chosen)?;
+    let chosen_info = crate::ple_gguf::read(chosen).map_err(|e| ple_bad(path.to_string_lossy().as_ref(), chosen, format!("it is not a readable GGUF file ({e})")))?;
+    let scan = crate::types::split_parts_of(path).ok_or_else(|| ple_pair_refusal(&orig, "split_proof"))?;
+    let missing: Vec<usize> = scan.present.iter().enumerate().filter_map(|(i, p)| p.is_none().then_some(i)).collect();
+    if scan.total < 2 || missing.len() != 1 || missing[0] + 1 != scan.total as usize {
+        return Err(ple_pair_refusal(&orig, "split_proof"));
+    }
+    let present: Vec<std::path::PathBuf> = scan.present.iter().flatten().cloned().collect();
+    let mut infos = Vec::with_capacity(present.len());
+    for p in &present {
+        let info = crate::ple_gguf::read(p).map_err(|_| ple_pair_refusal(&orig, "split_proof"))?;
+        if info.general_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("adapter")) {
+            return Err(crate::Error::NotGguf {
+                path: p.clone(),
+                reason: "this is a LoRA adapter, not a model: it holds only the small trained deltas that go on top of a base model, so no engine can run it on its own. Use the base model it was trained for (and, where the engine supports it, load this file onto that model as an adapter)".into(),
+            });
+        }
+        infos.push(info);
+    }
+    let arch = infos[0].architecture.clone().filter(|a| !a.is_empty()).ok_or_else(|| ple_pair_refusal(&orig, "split_proof"))?;
+    let total_tensors = infos[0].split_tensors_count.ok_or_else(|| ple_pair_refusal(&orig, "split_proof"))?;
+    let mut present_tensors = 0u64;
+    let first_info = &infos[0];
+    for (i, info) in infos.iter().enumerate() {
+        if info.architecture.as_deref() != Some(arch.as_str())
+            || info.split_count != Some(scan.total as u64)
+            || info.split_no != Some(i as u64)
+            || info.split_tensors_count != Some(total_tensors)
+            || info.embedding_length != first_info.embedding_length
+            || info.embedding_length_per_layer_input != first_info.embedding_length_per_layer_input
+            || info.ngram_size != first_info.ngram_size
+            || info.heads_per_ngram != first_info.heads_per_ngram
+            || info.ple_head_offsets != first_info.ple_head_offsets
+            || info.ple_head_vocab_sizes != first_info.ple_head_vocab_sizes
+        {
+            return Err(ple_pair_refusal(&orig, "split_proof"));
+        }
+        if info.ple_tensor_count > 0 {
+            return Err(ple_pair_refusal(&orig, "present_ple"));
+        }
+        present_tensors = present_tensors.checked_add(info.tensor_count).ok_or_else(|| ple_pair_refusal(&orig, "split_proof"))?;
+    }
+    if present_tensors.checked_add(1) != Some(total_tensors) {
+        return Err(ple_pair_refusal(&orig, "split_proof"));
+    }
+    let model = ModelFiles::from_present_parts(scan.base, present)?;
+    let Some(spec) = model_ple_spec(&model) else { return Err(ple_pair_refusal(&orig, "model_metadata")) };
+    // The proof needs the model header itself to state its PLE width (directly, or by the geometry formula),
+    // not the fallback 128 of the qwen4exp contract; and it must state the PLE head ranges.
+    let header_dim = infos[0].embedding_length_per_layer_input.or_else(|| {
+        let emb = infos[0].embedding_length?;
+        let denom = infos[0].ngram_size?.checked_sub(1)?.checked_mul(infos[0].heads_per_ngram?)?;
+        (denom != 0 && emb % denom == 0).then_some(emb / denom)
+    });
+    if spec.arch.is_none()
+        || spec.row_error.is_some()
+        || header_dim.filter(|d| *d > 0) != spec.expected_dim.filter(|d| *d > 0)
+        || spec.expected_dim.filter(|d| *d > 0).is_none()
+        || spec.row_end.filter(|r| *r > 0).is_none()
+    {
+        return Err(ple_pair_refusal(&orig, "model_metadata"));
+    }
+    let has_split_keys = chosen_info.split_no.is_some() || chosen_info.split_count.is_some() || chosen_info.split_tensors_count.is_some();
+    if has_split_keys
+        && (chosen_info.split_no != Some((scan.total - 1) as u64)
+            || chosen_info.split_count != Some(scan.total as u64)
+            || chosen_info.split_tensors_count != Some(total_tensors))
+    {
+        return Err(ple_pair_refusal(&orig, "table_split"));
+    }
+    validate_ple_for_model(&model, chosen)?;
+    Ok(model)
 }
 
 /// The GGUF file that holds the PLE table of a GGUF model: what the Strata GGUF route passes as `--ple-gguf`. `None` when this
