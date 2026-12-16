@@ -33,13 +33,16 @@
 //! The file is checked whenever it is read and before it is written: a newer `schema` than this version knows,
 //! bad profile names, out-of-range numbers and ids that leave the library are refused with a plain message. An
 //! entry that does not pass is reported for that model only (`settings_error`); the other models of the folder,
-//! and fields this version does not know, are kept as they are when something is saved. Writes go through a
-//! temporary file and a rename, one writer at a time.
+//! and fields this version does not know, are kept as they are when something is saved. Writes hold an OS lock on a
+//! stable `plinth.model.json.lock` sidecar in that folder for the whole read, change, validation and atomic replace
+//! (temporary file and rename), so processes sharing the folder never overwrite each other's snapshot.
 
 use plinth_core::msg::{Code, HasCode};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -308,7 +311,82 @@ pub(crate) fn read_dir_entries(dir: &Path) -> BTreeMap<String, Result<ModelMeta,
     }
 }
 
-static WRITE_LOCK: Mutex<()> = Mutex::new(());
+/// The longest a settings write waits for another Plinth process before refusing with a retryable answer.
+const WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_LOCK_RETRY: Duration = Duration::from_millis(10);
+
+// The settings folders this thread is inside a write for, so a re-entrant update is refused instead of deadlocking.
+thread_local! {
+    static HELD_SETTINGS_DIRS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The cross-process write lock of one folder's `plinth.model.json`: a stable sidecar file that is never renamed,
+/// so every writer locks the same identity while the settings file itself is atomically replaced. The OS releases
+/// the lock when the holder exits, including after a crash.
+struct SettingsWriteLock {
+    _file: File,
+    dir: PathBuf,
+}
+
+impl SettingsWriteLock {
+    fn acquire(dir: &Path) -> Result<Self, ManageError> {
+        let nested = HELD_SETTINGS_DIRS.with(|held| held.borrow().iter().any(|held_dir| held_dir == dir));
+        if nested {
+            return Err(ManageError::new(
+                409,
+                Code::SettingsNotSaved,
+                format!(
+                    "{} is already being changed by this Plinth process; finish that change and try again.",
+                    dir.join(FILE_NAME).display()
+                ),
+            ));
+        }
+        let path = dir.join(format!("{FILE_NAME}.lock"));
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| ManageError::new(500, Code::SettingsNotSaved, format!("cannot lock {}: {e}", path.display())))?;
+        let deadline = Instant::now() + WRITE_LOCK_TIMEOUT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(ManageError::new(
+                            409,
+                            Code::SettingsNotSaved,
+                            format!(
+                                "{} is being saved by another Plinth process (waited {} seconds); nothing was changed. Try again when it finishes.",
+                                dir.join(FILE_NAME).display(),
+                                WRITE_LOCK_TIMEOUT.as_secs()
+                            ),
+                        ));
+                    }
+                    std::thread::sleep(WRITE_LOCK_RETRY);
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(ManageError::new(500, Code::SettingsNotSaved, format!("cannot lock {}: {e}", path.display())));
+                }
+            }
+        }
+        HELD_SETTINGS_DIRS.with(|held| held.borrow_mut().push(dir.to_path_buf()));
+        Ok(Self { _file: file, dir: dir.to_path_buf() })
+    }
+}
+
+impl Drop for SettingsWriteLock {
+    fn drop(&mut self) {
+        HELD_SETTINGS_DIRS.with(|held| {
+            let mut held = held.borrow_mut();
+            if let Some(index) = held.iter().rposition(|held_dir| held_dir == &self.dir) {
+                held.remove(index);
+            }
+        });
+    }
+}
 
 fn write_atomic(dir: &Path, f: &FolderFile) -> Result<(), String> {
     let target = dir.join(FILE_NAME);
@@ -355,7 +433,7 @@ impl ModelStore {
     /// when `f` or the validation fails.
     pub fn update<R>(&self, id: &str, f: impl FnOnce(&mut ModelMeta) -> Result<R, ManageError>) -> Result<R, ManageError> {
         let (dir, file) = self.locate(id)?;
-        let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _lock = SettingsWriteLock::acquire(&dir)?;
         let mut folder = read_folder(&dir).map_err(invalid)?;
         let mut meta = entry_of(&folder, &file, &dir).map_err(invalid)?;
         let out = f(&mut meta)?;
@@ -621,6 +699,8 @@ pub fn resolve_ple(lib: &Library, meta: &ModelMeta, ple: Option<&str>, side: cra
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
 
     fn lib_with(files: &[&str]) -> (tempfile::TempDir, Library) {
         let d = tempfile::tempdir().unwrap();
@@ -1060,5 +1140,357 @@ mod tests {
         let (_d2, lib2) = lib_with(&[M]);
         let plain = lib2.root().join("models").join(M);
         assert_eq!(resolve_draft_with(&lib2, None, side, &plain, Some(Drafting::Auto)).unwrap(), None);
+    }
+
+    // ---- cross-process settings writes (real child processes, temporary libraries only) --------------------------------------
+
+    const CHILD_TEST: &str = "modelmeta::tests::modelmeta_lock_child_fixture";
+    const CHILD_ENV: &str = "PLINTH_MODELMETA_TEST_CHILD";
+    const ROOT_ENV: &str = "PLINTH_MODELMETA_TEST_ROOT";
+    const ROLE_ENV: &str = "PLINTH_MODELMETA_TEST_ROLE";
+    const KIND_ENV: &str = "PLINTH_MODELMETA_TEST_KIND";
+    const MODEL_ENV: &str = "PLINTH_MODELMETA_TEST_MODEL";
+    const NAME_ENV: &str = "PLINTH_MODELMETA_TEST_NAME";
+    const BARRIER_WAIT: Duration = Duration::from_millis(1500);
+
+    fn touch(path: &Path) {
+        std::fs::write(path, b"1").unwrap();
+    }
+
+    fn wait_for_file(path: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if path.exists() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn spawn_fixture(files: &[&str]) -> (tempfile::TempDir, Library) {
+        let d = tempfile::tempdir().unwrap();
+        let lib_root = d.path().join("lib");
+        for p in files {
+            let f = lib_root.join("models").join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        (d, Library::new(&lib_root))
+    }
+
+    /// The exact body `save_profile` runs inside `ModelStore::update`.
+    fn save_like_normal_profile_save(m: &mut ModelMeta, name: &str) {
+        let p = LaunchProfile::new(name);
+        match m.profiles.iter_mut().find(|slot| slot.name == p.name) {
+            Some(slot) => *slot = p,
+            None => m.profiles.push(p),
+        }
+    }
+
+    /// A child process for the concurrency tests below. As a normal test it does nothing; only the parent sets `CHILD_ENV`.
+    #[test]
+    fn modelmeta_lock_child_fixture() {
+        let Ok(mode) = std::env::var(CHILD_ENV) else { return };
+        let root = PathBuf::from(std::env::var(ROOT_ENV).expect("child root"));
+        let lib = Library::new(root.join("lib"));
+        let store = ModelStore::new(&lib);
+        let model = std::env::var(MODEL_ENV).unwrap_or_else(|_| M.to_string());
+        match mode.as_str() {
+            "barrier" => {
+                let role = std::env::var(ROLE_ENV).expect("role");
+                let kind = std::env::var(KIND_ENV).unwrap_or_else(|_| "profile".to_string());
+                let name = std::env::var(NAME_ENV).unwrap_or_else(|_| format!("Profile {role}"));
+                let other = if role == "alpha" { "beta" } else { "alpha" };
+                assert!(wait_for_file(&root.join("gate"), Duration::from_secs(20)), "gate did not open");
+                store
+                    .update(&model, |m| {
+                        touch(&root.join(format!("{role}_read")));
+                        // On the old process-local mutex both processes read the old file and meet here. With the
+                        // cross-process lock the second process cannot read until the first writes, so this wait times out.
+                        let _ = wait_for_file(&root.join(format!("{other}_read")), BARRIER_WAIT);
+                        match kind.as_str() {
+                            "profile" => save_like_normal_profile_save(m, &name),
+                            "auto_load" => m.auto_load = AutoLoadPolicy::Allow,
+                            other => panic!("unknown barrier kind {other}"),
+                        }
+                        Ok(())
+                    })
+                    .expect("barrier update succeeds");
+            }
+            "save_once" => {
+                let name = std::env::var(NAME_ENV).expect("name");
+                assert!(wait_for_file(&root.join("gate"), Duration::from_secs(20)), "gate did not open");
+                store.save_profile(&model, LaunchProfile::new(name)).expect("save_profile succeeds");
+            }
+            "read_loop" => {
+                touch(&root.join("reader_ready"));
+                let mut reads = 0u64;
+                while !root.join("stop_reads").exists() {
+                    let meta = store.get(&model).expect("an ordinary read during a write succeeds");
+                    meta.validate().expect("a read during a write sees complete valid settings");
+                    reads += 1;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::fs::write(root.join("read_count"), reads.to_string()).unwrap();
+            }
+            "hold" => {
+                store
+                    .update(&model, |_m| {
+                        touch(&root.join("held"));
+                        let release = root.join("release");
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        while !release.exists() && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Ok(())
+                    })
+                    .expect("hold update finishes");
+            }
+            other => panic!("unknown child mode {other}"),
+        }
+    }
+
+    fn spawn_child(root: &Path, mode: &str, envs: &[(&str, &str)], tag: &str) -> Child {
+        let log = std::fs::File::create(root.join(format!("{tag}.log"))).unwrap();
+        let err = log.try_clone().unwrap();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.arg("--exact")
+            .arg(CHILD_TEST)
+            .arg("--nocapture")
+            .env(CHILD_ENV, mode)
+            .env(ROOT_ENV, root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(err));
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.spawn().unwrap()
+    }
+
+    fn child_log(root: &Path, tag: &str) -> String {
+        std::fs::read_to_string(root.join(format!("{tag}.log"))).unwrap_or_default()
+    }
+
+    fn wait_child(mut child: Child, root: &Path, tag: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait().expect("check child") {
+                Some(status) => return status.success(),
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("child {tag} timed out after {timeout:?}; log:\n{}", child_log(root, tag));
+                }
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
+    fn expect_child_ok(child: Child, root: &Path, tag: &str) {
+        assert!(wait_child(child, root, tag, Duration::from_secs(30)), "child {tag} failed; log:\n{}", child_log(root, tag));
+    }
+
+    fn run_barrier_pair(
+        root: &Path,
+        alpha_model: &str,
+        alpha_kind: &str,
+        alpha_name: &str,
+        beta_model: &str,
+        beta_kind: &str,
+        beta_name: &str,
+    ) {
+        let alpha = spawn_child(
+            root,
+            "barrier",
+            &[(ROLE_ENV, "alpha"), (KIND_ENV, alpha_kind), (MODEL_ENV, alpha_model), (NAME_ENV, alpha_name)],
+            "alpha",
+        );
+        let beta = spawn_child(
+            root,
+            "barrier",
+            &[(ROLE_ENV, "beta"), (KIND_ENV, beta_kind), (MODEL_ENV, beta_model), (NAME_ENV, beta_name)],
+            "beta",
+        );
+        touch(&root.join("gate"));
+        expect_child_ok(alpha, root, "alpha");
+        expect_child_ok(beta, root, "beta");
+    }
+
+    #[test]
+    fn concurrent_ordinary_profile_saves_keep_alpha_and_beta() {
+        let (d, lib) = spawn_fixture(&[M]);
+        run_barrier_pair(d.path(), M, "profile", "Alpha", M, "profile", "Beta");
+        let meta = ModelStore::new(&lib).get(M).unwrap();
+        let mut names: Vec<&str> = meta.profiles.iter().map(|p| p.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Alpha", "Beta"], "both ordinary concurrent saves must survive");
+    }
+
+    #[test]
+    fn concurrent_save_profile_calls_keep_every_profile() {
+        let (d, lib) = spawn_fixture(&[M]);
+        let root = d.path();
+        let names: Vec<String> = (0..6).map(|i| format!("Worker {i}")).collect();
+        let children: Vec<Child> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| spawn_child(root, "save_once", &[(MODEL_ENV, M), (NAME_ENV, name.as_str())], &format!("saver-{i}")))
+            .collect();
+        touch(&root.join("gate"));
+        for (i, child) in children.into_iter().enumerate() {
+            expect_child_ok(child, root, &format!("saver-{i}"));
+        }
+        let meta = ModelStore::new(&lib).get(M).unwrap();
+        let mut got: Vec<&str> = meta.profiles.iter().map(|p| p.name.as_str()).collect();
+        got.sort();
+        let mut want: Vec<&str> = names.iter().map(String::as_str).collect();
+        want.sort();
+        assert_eq!(got, want, "every ordinary save_profile process exits 0 and no profile is lost");
+    }
+
+    #[test]
+    fn concurrent_different_settings_on_one_model_are_kept() {
+        let (d, lib) = spawn_fixture(&[M]);
+        run_barrier_pair(d.path(), M, "profile", "Alpha", M, "auto_load", "");
+        let meta = ModelStore::new(&lib).get(M).unwrap();
+        assert_eq!(meta.auto_load, AutoLoadPolicy::Allow);
+        assert_eq!(meta.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Alpha"]);
+    }
+
+    #[test]
+    fn concurrent_different_models_in_the_same_folder_are_kept() {
+        const SECOND: &str = "o/r/main/second.gguf";
+        let (d, lib) = spawn_fixture(&[M, SECOND]);
+        run_barrier_pair(d.path(), M, "profile", "Alpha", SECOND, "profile", "Beta");
+        let store = ModelStore::new(&lib);
+        assert_eq!(store.get(M).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Alpha"]);
+        assert_eq!(store.get(SECOND).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Beta"]);
+    }
+
+    #[test]
+    fn ordinary_reads_during_writes_see_complete_settings() {
+        let (d, lib) = spawn_fixture(&[M]);
+        let root = d.path();
+        let store = ModelStore::new(&lib);
+        store.save_profile(M, LaunchProfile::new("Seed")).unwrap();
+        let reader = spawn_child(root, "read_loop", &[(MODEL_ENV, M)], "reader");
+        assert!(wait_for_file(&root.join("reader_ready"), Duration::from_secs(10)), "reader did not start");
+        for i in 0..12 {
+            let mut p = LaunchProfile::new(format!("Write {i}"));
+            p.context = Some(1024 + i as u32);
+            store.save_profile(M, p).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        touch(&root.join("stop_reads"));
+        expect_child_ok(reader, root, "reader");
+        let count: u64 = std::fs::read_to_string(root.join("read_count")).unwrap().parse().unwrap();
+        assert!(count > 0, "the reader must have observed at least one settings snapshot");
+        let meta = store.get(M).unwrap();
+        assert_eq!(meta.profiles.len(), 13);
+        let raw: Value = serde_json::from_slice(&std::fs::read(lib.root().join("models/o/r/main").join(FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(raw["schema"], 1);
+    }
+
+    #[test]
+    fn lock_contention_fails_retryably_and_leaves_the_file_unchanged() {
+        let (d, lib) = spawn_fixture(&[M]);
+        let root = d.path();
+        let store = ModelStore::new(&lib);
+        store.save_profile(M, LaunchProfile::new("Original")).unwrap();
+        let settings_path = lib.root().join("models/o/r/main").join(FILE_NAME);
+        let before = std::fs::read(&settings_path).unwrap();
+        let holder = spawn_child(root, "hold", &[(MODEL_ENV, M)], "holder");
+        assert!(wait_for_file(&root.join("held"), Duration::from_secs(15)), "holder did not take the lock");
+        let started = Instant::now();
+        let e = store.save_profile(M, LaunchProfile::new("Blocked")).unwrap_err();
+        let waited = started.elapsed();
+        assert_eq!((e.status, e.code.as_str()), (409, "settings_not_saved"), "{e:?}");
+        assert!(e.message.to_lowercase().contains("try again"), "the refusal says it is retryable: {}", e.message);
+        assert!(waited < Duration::from_secs(15), "the wait is bounded: {waited:?}");
+        assert_eq!(std::fs::read(&settings_path).unwrap(), before, "a refused write leaves the file byte-for-byte unchanged");
+        assert_eq!(store.get(M).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Original"]);
+        assert!(!settings_path.with_file_name(format!("{FILE_NAME}.tmp")).exists());
+        touch(&root.join("release"));
+        expect_child_ok(holder, root, "holder");
+        store.save_profile(M, LaunchProfile::new("After")).unwrap();
+        let meta = store.get(M).unwrap();
+        let mut names: Vec<&str> = meta.profiles.iter().map(|p| p.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["After", "Original"]);
+    }
+
+    #[test]
+    fn killed_writer_releases_the_lock_and_the_next_save_recovers() {
+        let (d, lib) = spawn_fixture(&[M]);
+        let root = d.path();
+        let store = ModelStore::new(&lib);
+        store.save_profile(M, LaunchProfile::new("Original")).unwrap();
+        let settings_path = lib.root().join("models/o/r/main").join(FILE_NAME);
+        let before = std::fs::read(&settings_path).unwrap();
+        let mut holder = spawn_child(root, "hold", &[(MODEL_ENV, M)], "holder");
+        assert!(wait_for_file(&root.join("held"), Duration::from_secs(15)), "holder did not take the lock");
+        let _ = holder.kill();
+        let _ = holder.wait();
+        let started = Instant::now();
+        store.save_profile(M, LaunchProfile::new("Recovered")).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3), "the dead process' lock is released by the OS: {:?}", started.elapsed());
+        let meta = store.get(M).unwrap();
+        let mut names: Vec<&str> = meta.profiles.iter().map(|p| p.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Original", "Recovered"]);
+        assert_ne!(std::fs::read(&settings_path).unwrap(), before);
+    }
+
+    #[test]
+    fn unrelated_model_folders_do_not_wait_on_each_others_lock() {
+        const OTHER: &str = "o/q/main/other.gguf";
+        let (d, lib) = spawn_fixture(&[M, OTHER]);
+        let root = d.path();
+        let store = ModelStore::new(&lib);
+        let holder = spawn_child(root, "hold", &[(MODEL_ENV, M)], "holder");
+        assert!(wait_for_file(&root.join("held"), Duration::from_secs(15)), "holder did not take the lock");
+        let started = Instant::now();
+        store.save_profile(OTHER, LaunchProfile::new("Independent")).unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "a different model folder has its own lock file and does not wait: {elapsed:?}");
+        touch(&root.join("release"));
+        expect_child_ok(holder, root, "holder");
+        assert_eq!(store.get(OTHER).unwrap().profiles[0].name, "Independent");
+    }
+
+    #[test]
+    fn nested_update_on_the_same_settings_file_is_refused_without_a_deadlock() {
+        let (_d, lib) = spawn_fixture(&[M]);
+        let store = ModelStore::new(&lib);
+        let started = Instant::now();
+        store
+            .update(M, |m| {
+                m.auto_load = AutoLoadPolicy::Allow;
+                let e = store.save_profile(M, LaunchProfile::new("Nested")).unwrap_err();
+                assert_eq!((e.status, e.code.as_str()), (409, "settings_not_saved"), "{e:?}");
+                assert!(e.message.to_lowercase().contains("try again"), "{}", e.message);
+                Ok(())
+            })
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "a nested update is refused at once: {:?}", started.elapsed());
+        let meta = store.get(M).unwrap();
+        assert_eq!(meta.auto_load, AutoLoadPolicy::Allow);
+        assert!(meta.profiles.is_empty());
+    }
+
+    #[test]
+    fn settings_lock_sidecar_is_stable_across_replacements_of_the_settings_file() {
+        let (_d, lib) = spawn_fixture(&[M]);
+        let store = ModelStore::new(&lib);
+        store.save_profile(M, LaunchProfile::new("One")).unwrap();
+        let lock = lib.root().join("models/o/r/main").join(format!("{FILE_NAME}.lock"));
+        let first = plinth_runtime::filelock::identity_of(&lock).unwrap();
+        store.save_profile(M, LaunchProfile::new("Two")).unwrap();
+        let second = plinth_runtime::filelock::identity_of(&lock).unwrap();
+        assert_eq!(first, second, "the lock lives on a stable sidecar, not on the settings file that is replaced");
     }
 }
