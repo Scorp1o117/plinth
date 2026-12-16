@@ -108,18 +108,19 @@ fn profile_save_merge_keeps_unnamed_fields() {
     std::fs::write(dir.join("m.gguf"), b"fixture").unwrap();
     let id = "o/m/main/m.gguf";
 
-    let first = with_lib(&lib, &["models", "profile", "save", id, "p", "--context", "2048", "--gpu-layers", "3", "--threads", "7", "--batch-size", "128", "--preset", "long_context"]);
+    let first = with_lib(&lib, &["models", "profile", "save", id, "Mixed", "--context", "2048", "--gpu-layers", "3", "--threads", "7", "--batch-size", "128", "--preset", "long_context"]);
     assert_eq!(first.code, 0, "{}", first.stderr);
-    let merged = with_lib(&lib, &["models", "profile", "save", id, "p", "--merge", "--context", "4096"]);
+    let merged = with_lib(&lib, &["models", "profile", "save", id, "mixed", "--merge", "--context", "4096"]);
     assert_eq!(merged.code, 0, "{}", merged.stderr);
     let p = &merged.json()["profile"];
+    assert_eq!(p["name"], "Mixed", "{p}");
     assert_eq!(p["context"], 4096, "{p}");
     assert_eq!(p["gpu_layers"], 3, "{p}");
     assert_eq!(p["tuning"]["threads"], 7, "{p}");
     assert_eq!(p["tuning"]["batch"], 128, "{p}");
     assert_eq!(p["preset"], "long_context", "{p}");
 
-    let replaced = with_lib(&lib, &["models", "profile", "save", id, "p", "--context", "8192"]);
+    let replaced = with_lib(&lib, &["models", "profile", "save", id, "Mixed", "--context", "8192"]);
     assert_eq!(replaced.code, 0, "{}", replaced.stderr);
     let p = &replaced.json()["profile"];
     assert_eq!(p["context"], 8192, "{p}");

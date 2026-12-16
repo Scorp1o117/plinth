@@ -695,7 +695,7 @@ fn profile(cmd: ProfileCommand) -> Res<u8> {
                     .update(&model, |m| {
                         let mut p = m.profile(&name).cloned().unwrap_or_else(|| LaunchProfile::new(name.clone()));
                         apply(&mut p);
-                        match m.profiles.iter_mut().find(|slot| slot.name == name) {
+                        match m.profiles.iter_mut().find(|slot| slot.name == p.name) {
                             Some(slot) => *slot = p.clone(),
                             None => m.profiles.push(p.clone()),
                         }
