@@ -725,6 +725,43 @@ async fn a_deleted_modelscope_file_list_is_not_found_while_malformed_answers_sta
 }
 
 #[tokio::test]
+async fn a_modelscope_file_envelope_404_falls_back_to_the_next_endpoint() {
+    let digest = format!("{:064x}", 7);
+    let stale = Fake::start(|_| {
+        Response::json(serde_json::json!({"Code":404,"Success":false,"Message":"repository not found","Data":null}))
+    })
+    .await;
+    let d = digest.clone();
+    let good = Fake::start(move |r| {
+        let p = r.path.split('?').next().unwrap_or("");
+        if p == "/api/v1/models/team/model/repo/files" {
+            Response::json(serde_json::json!({"Code":200,"Success":true,"Data":{"Files":[
+                ms_file("model-Q4_0.gguf", 10, &d)
+            ]}}))
+        } else {
+            Response::status(404)
+        }
+    })
+    .await;
+    let client = MsClient::new(ms_config(vec![stale.url.clone(), good.url.clone()])).unwrap();
+    let (files, endpoint) = client.files("team/model", "main").await.unwrap();
+    assert_eq!(endpoint, good.url, "an HTTP 200 envelope 404 from a stale mirror falls through");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "model-Q4_0.gguf");
+    assert_eq!(files[0].sha256.as_deref(), Some(digest.as_str()));
+    assert_eq!(stale.requests().len(), 1, "the stale mirror is asked once, then the next endpoint answers");
+
+    let missing = Fake::start(|_| {
+        Response::json(serde_json::json!({"Code":404,"Success":false,"Message":"repository not found","Data":null}))
+    })
+    .await;
+    let missing_http = Fake::start(|_| Response::status(404)).await;
+    let client = MsClient::new(ms_config(vec![missing.url.clone(), missing_http.url.clone()])).unwrap();
+    let e = client.files("team/model", "main").await.unwrap_err();
+    assert!(matches!(e, HubError::NotFound { .. }), "all mirrors missing the repository is still NotFound: {e:?}");
+}
+
+#[tokio::test]
 async fn a_modelscope_only_plan_uses_modelscope_identity_and_never_needs_hugging_face() {
     let data = llama_gguf(100);
     let fake = modelscope_repo(&data).await;

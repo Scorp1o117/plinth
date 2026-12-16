@@ -279,6 +279,73 @@ impl MsClient {
         Err(HubError::Unreachable { what: what.to_string(), attempts: notes.join("; ") })
     }
 
+    /// One `repo/files` request across the configured endpoints, with one retry on a transient
+    /// failure. An HTTP 200 `Code: 404` envelope means this endpoint does not have the repository,
+    /// so it falls through to the next endpoint just like an HTTP 404. Only when every endpoint
+    /// reports missing does the repository count as gone.
+    async fn get_files_page(&self, build: impl Fn(&str) -> Result<Url>, max_body: u64, what: &str) -> Result<(Vec<RepoFile>, String)> {
+        let mut notes = Vec::new();
+        let mut saw_auth = false;
+        let mut saw_404 = false;
+        for i in self.endpoint_order() {
+            let base = self.inner.cfg.endpoints[i].trim_end_matches('/').to_string();
+            let url = build(&base)?;
+            for attempt in 0..=self.inner.cfg.retries {
+                match self.get_once(&url, None, max_body).await {
+                    Ok(r) if matches!(r.status, 200 | 206) => match parse_files_checked(&r.body) {
+                        Ok(files) => return Ok((files, base)),
+                        Err(FilesParseError::NotFound(_)) => {
+                            saw_404 = true;
+                            notes.push(format!("{base}: file list Code 404"));
+                            self.inner.counters.failed_attempts.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                        Err(FilesParseError::Invalid(detail)) => {
+                            return Err(HubError::BadResponse { endpoint: base, what: what.to_string(), detail });
+                        }
+                    },
+                    Ok(r) if r.status == 404 => {
+                        saw_404 = true;
+                        notes.push(format!("{base}: HTTP 404"));
+                        self.inner.counters.failed_attempts.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    Ok(r) if r.status == 401 || r.status == 403 => {
+                        notes.push(format!("{base}: HTTP {}", r.status));
+                        saw_auth = true;
+                        self.inner.counters.failed_attempts.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    Ok(r) => {
+                        notes.push(format!("{base}: HTTP {}", r.status));
+                        self.inner.counters.failed_attempts.fetch_add(1, Ordering::Relaxed);
+                        if attempt == self.inner.cfg.retries {
+                            self.mark_dead(i);
+                        } else {
+                            tokio::time::sleep(self.inner.cfg.retry_backoff * (attempt + 1)).await;
+                        }
+                    }
+                    Err(e) => {
+                        notes.push(format!("{base}: {e}"));
+                        self.inner.counters.failed_attempts.fetch_add(1, Ordering::Relaxed);
+                        if attempt == self.inner.cfg.retries {
+                            self.mark_dead(i);
+                        } else {
+                            tokio::time::sleep(self.inner.cfg.retry_backoff * (attempt + 1)).await;
+                        }
+                    }
+                }
+            }
+        }
+        if saw_auth {
+            return Err(HubError::AuthRequired { what: what.to_string() });
+        }
+        if saw_404 && notes.iter().all(|n| n.ends_with("HTTP 404") || n.ends_with("file list Code 404")) {
+            return Err(HubError::NotFound { what: what.to_string() });
+        }
+        Err(HubError::Unreachable { what: what.to_string(), attempts: notes.join("; ") })
+    }
+
     fn usage_counters(&self) -> Usage {
         let c = &self.inner.counters;
         Usage {
@@ -386,20 +453,10 @@ impl MsClient {
             if requests > 256 {
                 break;
             }
-            let r = self
-                .get(
-                    |base| files_url(base, repo, rev, root.as_deref()),
-                    None,
-                    32 << 20,
-                    &what,
-                )
+            let (files, answered_by) = self
+                .get_files_page(|base| files_url(base, repo, rev, root.as_deref()), 32 << 20, &what)
                 .await?;
-            endpoint = r.endpoint.clone();
-            let files = match parse_files_checked(&r.body) {
-                Ok(files) => files,
-                Err(FilesParseError::NotFound(_)) => return Err(HubError::NotFound { what: what.clone() }),
-                Err(FilesParseError::Invalid(detail)) => return Err(HubError::BadResponse { endpoint: endpoint.clone(), what: what.clone(), detail }),
-            };
+            endpoint = answered_by;
             let hit_cap = files.len() >= FILE_LIST_LIMIT;
             let mut dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
             if hit_cap {
