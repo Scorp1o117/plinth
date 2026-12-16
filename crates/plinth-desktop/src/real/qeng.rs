@@ -247,10 +247,43 @@ pub(crate) fn ple_for_launch(
     plinth_engines::modelmeta::resolve_ple(lib, model_id, &meta, profile_ple, side).map_err(|e| ple_ui_err(model_id, e))
 }
 
-/// The PLE table a plain launch (no named profile) of `model_path` uses for `engine`. The saved model setting,
-/// per-model launch file and default profile follow the same precedence as `start_resolved`, and the effective
-/// launch file / default profile is read only for the engine the caller is preparing or starting. `params_root`
-/// is the launch-file folder (`None` is Plinth's data folder; tests pass a throw-away folder).
+/// The PLE table a launch of `model_path` uses for `engine`. An explicit named profile (`Some(name)`) supplies its
+/// own PLE reference and never reads the ordinary per-model launch file or default profile, matching
+/// `resolve_launch(..., Some(name), ...)`. Without a named profile, the saved model setting, per-model launch file
+/// and default profile follow the same precedence as `start_resolved`, and the effective launch file / default
+/// profile is read only for the engine the caller is preparing or starting. `params_root` is the launch-file folder
+/// (`None` is Plinth's data folder; tests pass a throw-away folder).
+fn effective_ple_for_profile_with_params(
+    lib: &EngLibrary,
+    root: &Path,
+    model_path: &Path,
+    engine: EngineId,
+    side: plinth_engines::adapter::SideInputs,
+    profile: Option<&str>,
+    params_root: Option<&Path>,
+) -> Result<Option<PathBuf>, UiErr> {
+    if engine != EngineId::Strata || !side.ple || is_native_strata_selection(model_path) {
+        return Ok(None);
+    }
+    let Some(id) = library_model_id(lib, root, model_path) else { return Ok(None) };
+    let Ok(meta) = plinth_engines::modelmeta::ModelStore::new(lib).get(&id) else { return Ok(None) };
+    let launch_ple = match profile {
+        Some(name) => meta.profile(name).filter(|p| p.engine == engine).and_then(|p| p.ple_gguf.clone()),
+        None => {
+            let launch = plinth_engines::modelmeta::resolve_launch_with_params(lib, &id, None, false, params_root)
+                .map_err(|e| ui(Code::ParamsFileInvalid, &[("detail", json!(e.message.clone()))], &[errors::GO_PARAMS]))?;
+            if launch.profile.as_deref() == Some(plinth_engines::modelmeta::PARAMS_FILE_PROFILE)
+                || (launch.profile.is_some() && launch.engine == engine)
+            {
+                launch.ple
+            } else {
+                None
+            }
+        }
+    };
+    plinth_engines::modelmeta::resolve_ple(lib, &id, &meta, launch_ple.as_deref(), side).map_err(|e| ple_ui_err(&id, e))
+}
+
 fn effective_ple_with_params(
     lib: &EngLibrary,
     root: &Path,
@@ -259,23 +292,7 @@ fn effective_ple_with_params(
     side: plinth_engines::adapter::SideInputs,
     params_root: Option<&Path>,
 ) -> Result<Option<PathBuf>, UiErr> {
-    if engine != EngineId::Strata || !side.ple || is_native_strata_selection(model_path) {
-        return Ok(None);
-    }
-    let Some(id) = library_model_id(lib, root, model_path) else { return Ok(None) };
-    let Ok(meta) = plinth_engines::modelmeta::ModelStore::new(lib).get(&id) else { return Ok(None) };
-    let launch = plinth_engines::modelmeta::resolve_launch_with_params(lib, &id, None, false, params_root).map_err(|e| {
-        let path = e.params.get("path").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-        ui(Code::ParamsFileInvalid, &[("detail", json!(e.message.clone())), ("path", json!(path))], &[errors::GO_PARAMS])
-    })?;
-    let launch_ple = if launch.profile.as_deref() == Some(plinth_engines::modelmeta::PARAMS_FILE_PROFILE)
-        || (launch.profile.is_some() && launch.engine == engine)
-    {
-        launch.ple.as_deref()
-    } else {
-        None
-    };
-    plinth_engines::modelmeta::resolve_ple(lib, &id, &meta, launch_ple, side).map_err(|e| ple_ui_err(&id, e))
+    effective_ple_for_profile_with_params(lib, root, model_path, engine, side, None, params_root)
 }
 
 /// [`effective_ple_with_params`] with Plinth's data folder for launch files.
@@ -861,8 +878,14 @@ async fn held(root: &Path, model_path: &Path, engine: EngineId, approved: &plint
 /// library; a file outside it has no saved choice. An unreadable or invalid choice is left to the
 /// plan/start refusal, which names it — the plan is never made with a different file silently.
 pub(crate) fn ple_options(lib: &EngLibrary, root: &Path, model_path: &Path, side: plinth_engines::adapter::SideInputs) -> Result<LaunchOptions, UiErr> {
+    ple_options_for_profile(lib, root, model_path, side, None)
+}
+
+/// [`ple_options`] for an explicit named profile (or the plain launch when `profile` is `None`): a named profile
+/// resolves its own PLE choice without reading a malformed ordinary launch file or a broken default profile.
+pub(crate) fn ple_options_for_profile(lib: &EngLibrary, root: &Path, model_path: &Path, side: plinth_engines::adapter::SideInputs, profile: Option<&str>) -> Result<LaunchOptions, UiErr> {
     let mut opts = LaunchOptions::default();
-    if let Some(p) = effective_ple(lib, root, model_path, EngineId::Strata, side)? {
+    if let Some(p) = effective_ple_for_profile_with_params(lib, root, model_path, EngineId::Strata, side, profile, None)? {
         opts.ple_gguf = Some(p);
     }
     Ok(opts)
@@ -999,13 +1022,19 @@ pub async fn install_run(app: Arc<App>, h: AppHandle, task: String, root: PathBu
 /// Before a start: the converted files must already be there. A start never begins a conversion by itself.
 /// `Ok` holds the model-scope warnings to show at the start; the engine decides whether it can run the model.
 pub fn ready_or_explain(app: &App, root: &Path, id: EngineId, model_path: &Path, facts: &HardwareFacts) -> Result<Vec<String>, UiErr> {
+    ready_or_explain_for_profile(app, root, id, model_path, facts, None)
+}
+
+/// [`ready_or_explain`] for a start with the actual selected profile (`None` for a plain launch), so readiness
+/// resolves the same PLE choice the start will use and an explicit named profile bypasses broken plain settings.
+pub fn ready_or_explain_for_profile(app: &App, root: &Path, id: EngineId, model_path: &Path, facts: &HardwareFacts, profile: Option<&str>) -> Result<Vec<String>, UiErr> {
     let a = make(app, root, id)?;
     let model = model_files(model_path)?;
     if a.installed().is_empty() {
         return Err(ui(Code::QengNotInstalled, &[("engine", json!(label(id)))], &[errors::GO_PREPARE]));
     }
     super::launch_check::specialist(a.as_ref(), facts)?;
-    let ple_opts = ple_options(&EngLibrary::new(root), root, model_path, a.side_inputs())?;
+    let ple_opts = ple_options_for_profile(&EngLibrary::new(root), root, model_path, a.side_inputs(), profile)?;
     let plan = a.plan_for_hardware(&model, &ple_opts, facts).map_err(|e| errors::from_engines(&e))?;
     if let Some(d) = &plan.derived {
         if d.state != "ready" {
@@ -2177,5 +2206,51 @@ mod ple_launch_regression_tests {
         let approved = check_approvable(&json!({ "q4": q.json.clone() }), "m").unwrap_or_else(|u| panic!("{}", u.plain()));
         hold_to_approved_for_engine(&root, &pack, EngineId::Strata, Some(&approved)).unwrap_or_else(|u| panic!("{}", u.plain()));
         hold_to_approved_for_engine(&root, &draft, EngineId::Strata, Some(&approved)).unwrap_or_else(|u| panic!("{}", u.plain()));
+    }
+
+    #[test]
+    fn a_named_profile_ignores_broken_plain_launch_settings_while_plain_launch_stays_strict() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let lib = EngLibrary::new(&root);
+        let model_path = model_gguf(&root.join("models/ws429test/plain/main/model.gguf"), 1);
+        let model_id = "ws429test/plain/main/model.gguf";
+        let ple_path = ple_gguf(&root.join("models/ws429test/shared/main/PLE.gguf"), 1);
+        let store = ModelStore::new(&lib);
+        let mut good = LaunchProfile::new("Good named");
+        good.engine = EngineId::Strata;
+        good.ple_gguf = Some("ws429test/shared/main/PLE.gguf".into());
+        store.save_profile(model_id, good).unwrap();
+        let side = SideInputs::for_engine(EngineId::Strata);
+
+        // A malformed per-model launch file blocks the ordinary launch, but an explicit named profile ignores it.
+        let params = tempfile::tempdir().unwrap();
+        let file = LaunchFiles::new(params.path()).path_for(model_id).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!(r#"{{"schemaVersion": 1, "model": "{model_id}", "context": 9}}"#)).unwrap();
+        let e = effective_ple_for_profile_with_params(&lib, &root, &model_path, EngineId::Strata, side, None, Some(params.path())).unwrap_err();
+        assert_eq!(e.coded.code, Code::ParamsFileInvalid, "ordinary launch stays strict: {}", e.plain());
+        let named = effective_ple_for_profile_with_params(&lib, &root, &model_path, EngineId::Strata, side, Some("Good named"), Some(params.path()))
+            .unwrap_or_else(|u| panic!("the named profile does not read the broken launch file: {}", u.plain()));
+        assert_eq!(named.as_deref(), Some(ple_path.as_path()), "the named profile resolves its own PLE table");
+        std::fs::remove_file(&file).unwrap();
+
+        // A default profile referencing a deleted PLE table blocks the ordinary launch, not an explicit named profile.
+        let mut bad = LaunchProfile::new("Bad default");
+        bad.engine = EngineId::Strata;
+        bad.ple_gguf = Some("ws429test/missing/main/gone.gguf".into());
+        store.save_profile(model_id, bad).unwrap();
+        store.set_default_profile(model_id, Some("Bad default")).unwrap();
+        let e = effective_ple_for_profile_with_params(&lib, &root, &model_path, EngineId::Strata, side, None, Some(params.path())).unwrap_err();
+        assert_eq!(e.coded.code, Code::StrataNoPleSource, "ordinary launch still resolves and refuses the deleted default PLE: {}", e.plain());
+        let named = effective_ple_for_profile_with_params(&lib, &root, &model_path, EngineId::Strata, side, Some("Good named"), Some(params.path()))
+            .unwrap_or_else(|u| panic!("the named profile does not read the broken default profile: {}", u.plain()));
+        assert_eq!(named.as_deref(), Some(ple_path.as_path()));
+        let mut plain = LaunchProfile::new("Plain named");
+        plain.engine = EngineId::Strata;
+        store.save_profile(model_id, plain).unwrap();
+        let plain = effective_ple_for_profile_with_params(&lib, &root, &model_path, EngineId::Strata, side, Some("Plain named"), Some(params.path()))
+            .unwrap_or_else(|u| panic!("a named profile without its own PLE still ignores the broken default: {}", u.plain()));
+        assert_eq!(plain, None);
     }
 }

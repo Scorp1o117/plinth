@@ -524,10 +524,12 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
         super::launch_check::listener(&host.gateway).map_err(fail)?;
         Some(host)
     };
+    let wanted = profile.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
     let adapter_dyn: Arc<dyn EngineAdapter> = if let Some(id) = q4 {
         let (a2, r2, p2) = (app.clone(), root.clone(), path.clone());
+        let wanted_for_ready = wanted.clone();
         let facts = engine_facts(&*app.hardware().await);
-        let pre = tokio::task::spawn_blocking(move || qeng::ready_or_explain(&a2, &r2, id, &p2, &facts).and_then(|w| qeng::make(&a2, &r2, id).map(|a| (w, a))))
+        let pre = tokio::task::spawn_blocking(move || qeng::ready_or_explain_for_profile(&a2, &r2, id, &p2, &facts, wanted_for_ready.as_deref()).and_then(|w| qeng::make(&a2, &r2, id).map(|a| (w, a))))
             .await
             .map_err(|e| UiErr::new(Coded::new(Code::InternalError).with("detail", e.to_string()), &[]))
             .map_err(fail)?
@@ -561,7 +563,7 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
             .map_err(fail)?;
     }
     let lib = EngLibrary::new(&root);
-    let wanted = profile.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    let wanted = wanted.as_deref();
     // Match last_good::preview even for callers that did not supply the UI default.
     let implicit = if let (Some(id), None) = (model_id.as_deref(), wanted) {
         let has_file = launch_file_of(id).map_err(fail)?;
