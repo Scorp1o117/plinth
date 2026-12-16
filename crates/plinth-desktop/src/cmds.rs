@@ -7,7 +7,7 @@ use crate::{
     run,
 };
 use plinth_core::msg::Code;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc};
 use tauri::{AppHandle, Emitter, State};
@@ -985,10 +985,17 @@ pub struct SettingsReq {
     patch: Value,
 }
 
+fn present_option<'de, D>(de: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(de)?))
+}
+
 #[derive(Deserialize)]
 pub struct ModelSettingsReq {
     model: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_option")]
     ple_gguf: Option<Option<String>>,
 }
 

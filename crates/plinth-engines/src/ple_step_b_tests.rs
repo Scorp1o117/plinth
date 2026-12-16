@@ -310,3 +310,92 @@ fn walk(dir: &Path) -> Vec<String> {
     out.sort();
     out
 }
+
+fn shard_with_builtin_ple(dir: &Path, total_tensors: u32, ple_meta: bool) -> PathBuf {
+    let mut b = Builder::new()
+        .str("general.architecture", if ple_meta { "qwen4exp" } else { "llama" })
+        .u32("split.no", 0)
+        .u32("split.count", 2)
+        .u32("split.tensors.count", total_tensors)
+        .tensor_typed("blk.0.attn_q.weight", &[4, 4], 0, 0)
+        .tensor_typed(PLE_TENSOR, &[NE0, ROWS], Q8_0, 0);
+    if ple_meta {
+        b = b
+            .u32("qwen4exp.block_count", 41)
+            .u32("qwen4exp.embedding_length", 2048)
+            .u32("qwen4exp.embedding_length_per_layer_input", NE0 as u32)
+            .u32_array("qwen4exp.ple.head_offsets", &[0, 10, 20])
+            .u32_array("qwen4exp.ple.head_vocab_sizes", &[10, 10, 10]);
+    }
+    write(dir, "set-00001-of-00002.gguf", b.build())
+}
+
+fn plain_split_shard(dir: &Path, arch: &str) -> PathBuf {
+    let mut b = Builder::new()
+        .str("general.architecture", arch)
+        .u32("split.no", 0)
+        .u32("split.count", 2)
+        .u32("split.tensors.count", 2)
+        .tensor("blk.0.attn_q.weight");
+    if arch == "qwen4exp" {
+        b = b.u32("qwen4exp.block_count", 41);
+    }
+    write(dir, "set-00001-of-00002.gguf", b.build())
+}
+
+#[test]
+fn a_normal_missing_shard_or_a_missing_ordinary_weight_cannot_be_passed_off_as_the_ple_table() {
+    let t = tempfile::tempdir().unwrap();
+    let shared = t.path().join("shared");
+    let chosen = ple_table(&shared, "Alt-PLE.gguf", NE0, ROWS, Some((1, 2, 2)), 1);
+
+    // A normal split model that does not declare the Qwen4 PLE layout cannot be paired, even when the chosen file is
+    // a structurally valid pure table and the tensor counts would fit one missing piece.
+    let plain = plain_split_shard(&t.path().join("plain"), "llama");
+    let e = qwen4::open_gguf_with_ple(&plain, Some(&chosen)).unwrap_err();
+    assert_eq!(e.coded().code, Code::ShardMissing, "{e}");
+    assert_eq!(e.coded().params.get("ple_reason").and_then(|v| v.as_str()), Some("model_metadata"), "{:?}", e.coded().params);
+    assert!(matches!(ModelFiles::from_gguf(&plain), Err(Error::ShardMissing { .. })), "the strict opener keeps the ordinary refusal");
+
+    // The present shard already holds the model's PLE table; the missing last piece holds exactly one ordinary weight.
+    // The chosen pure table matches the split counters and shape, but it must not masquerade as that missing piece.
+    let present_ple = shard_with_builtin_ple(&t.path().join("present-ple"), 3, true);
+    let chosen3 = ple_table(&shared, "Alt-PLE-3.gguf", NE0, ROWS, Some((1, 2, 3)), 2);
+    let e = qwen4::open_gguf_with_ple(&present_ple, Some(&chosen3)).unwrap_err();
+    assert_eq!(e.coded().code, Code::ShardMissing, "{e}");
+    assert_eq!(e.coded().params.get("ple_reason").and_then(|v| v.as_str()), Some("present_ple"), "{:?}", e.coded().params);
+    assert!(matches!(ModelFiles::from_gguf(&present_ple), Err(Error::ShardMissing { .. })));
+
+    // Same ordinary-weight layout on a model without Qwen4 PLE metadata: a present PLE tensor is still recognised and
+    // refuses before the model header is even considered.
+    let no_meta = shard_with_builtin_ple(&t.path().join("no-meta"), 3, false);
+    let e = qwen4::open_gguf_with_ple(&no_meta, Some(&chosen3)).unwrap_err();
+    assert_eq!(e.coded().code, Code::ShardMissing, "{e}");
+    assert_eq!(e.coded().params.get("ple_reason").and_then(|v| v.as_str()), Some("present_ple"), "{:?}", e.coded().params);
+}
+
+#[test]
+fn a_zero_width_denominator_in_the_header_is_insufficient_proof_not_a_panic() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let main = {
+        let mut b = Builder::new()
+            .str("general.architecture", "qwen4exp")
+            .u32("qwen4exp.block_count", 41)
+            .u32("qwen4exp.embedding_length", 2048)
+            .u32("qwen4exp.ple.ngram_size", 1)
+            .u32("qwen4exp.ple.heads_per_ngram", 1)
+            .u32_array("qwen4exp.ple.head_offsets", &[0, 10, 20])
+            .u32_array("qwen4exp.ple.head_vocab_sizes", &[10, 10, 10])
+            .u32("split.no", 0)
+            .u32("split.count", 2)
+            .u32("split.tensors.count", 2)
+            .tensor("blk.0.attn_q.weight");
+        let folder = lib.root().join("models/o/zero/main");
+        write(&folder, "set-00001-of-00002.gguf", b.build())
+    };
+    let chosen = ple_table(&lib.root().join("models/o/shared/main"), "ple.gguf", NE0, ROWS, Some((1, 2, 2)), 1);
+    let e = qwen4::open_gguf_with_ple(&main, Some(&chosen)).unwrap_err();
+    assert_eq!(e.coded().code, Code::ShardMissing, "{e}");
+    assert_eq!(e.coded().params.get("ple_reason").and_then(|v| v.as_str()), Some("model_metadata"), "{:?}", e.coded().params);
+}

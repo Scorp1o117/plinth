@@ -9,7 +9,7 @@ use super::{
     settings,
     state::{now_ms, App, LogLine},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use plinth_core::msg::{Code, Coded};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -633,10 +633,18 @@ pub struct SettingsReq {
     patch: Value,
 }
 
+/// Distinguishes a missing field (outer `None`) from an explicit JSON `null` (inner `None`, meaning clear).
+fn present_option<'de, D>(de: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(de)?))
+}
+
 #[derive(Deserialize)]
 pub struct ModelSettingsReq {
     model: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_option")]
     ple_gguf: Option<Option<String>>,
 }
 
@@ -1064,4 +1072,19 @@ pub fn about_info(handle: AppHandle) -> Value {
         "notices": found.as_ref().map(|(_, t)| t.as_str()).unwrap_or(""),
         "notices_path": found.as_ref().map(|(p, _)| p.display().to_string()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_settings_request_distinguishes_a_missing_ple_field_from_json_null_clear() {
+        let missing: ModelSettingsReq = serde_json::from_value(json!({ "model": "m" })).unwrap();
+        assert!(missing.ple_gguf.is_none(), "a missing field is still required");
+        let clear: ModelSettingsReq = serde_json::from_value(json!({ "model": "m", "ple_gguf": null })).unwrap();
+        assert!(matches!(clear.ple_gguf, Some(None)), "JSON null must mean clear, not an absent field");
+        let set: ModelSettingsReq = serde_json::from_value(json!({ "model": "m", "ple_gguf": "o/main/PLE.gguf" })).unwrap();
+        assert!(matches!(set.ple_gguf, Some(Some(ref s)) if s == "o/main/PLE.gguf"));
+    }
 }

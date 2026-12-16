@@ -808,6 +808,10 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
             let (a, r, f) = (app.clone(), root.clone(), facts.clone());
             tokio::task::spawn_blocking(move || {
                 let lib = plinth_engines::Library::new(&r);
+                // An incomplete split cannot be opened by PolyStrata/Basalt at all: only Strata's explicit PLE pairing can
+                // fill a proven missing last piece, so its card must lead with Strata even on cards that otherwise prefer
+                // PolyStrata. Complete models and native packs keep the ordinary recommendation order.
+                let missing_split = matches!(plinth_engines::ModelFiles::from_gguf(&path), Err(plinth_engines::Error::ShardMissing { .. }));
                 let ple = super::qeng::ple_options(&lib, &r, &path, plinth_engines::adapter::SideInputs::for_engine(plinth_engines::EngineId::Strata))
                     .ok().and_then(|o| o.ple_gguf);
                 let model = match super::qeng::model_files_for_launch(&path, plinth_engines::EngineId::Strata, ple.as_deref()) {
@@ -824,7 +828,16 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
                     }
                 };
                 let of = |id: plinth_engines::EngineId| super::qeng::make(&a, &r, id).ok();
-                Some(plinth_engines::recommend::engine_order_with(&f, &model, &of))
+                let mut order = plinth_engines::recommend::engine_order_with(&f, &model, &of);
+                if missing_split {
+                    if let Some(pos) = order.iter().position(|c| c.engine == plinth_engines::EngineId::Strata) {
+                        if pos > 0 {
+                            let strata = order.remove(pos);
+                            order.insert(0, strata);
+                        }
+                    }
+                }
+                Some(order)
             })
             .await
             .ok()
@@ -2393,11 +2406,76 @@ mod tests {
             .build(64);
         write(&rev.join("set-00001-of-00002.gguf"), &bytes);
         let app = Arc::new(App::for_test(d.path()));
+        // Blackwell/RTX 50: PolyStrata is normally the first seat for complete GGUFs, but an incomplete split can only
+        // be prepared as Strata's explicit PLE pairing, so the card must lead with Strata and show its PLE controls.
+        let profile: plinth_runtime::hardware::HardwareProfile = serde_json::from_value(json!({
+            "gpus": [{"name":"RTX 5070 Ti fixture","vendor":"nvidia","integrated":false,"vram_total_mib":16384,
+                "driver_version":"621.47","compute_capability":"12.0","source":"nvidia_smi"}],
+            "volumes":[], "notes":[], "probe_ms":0, "summary":{"gpu_class":"high_end","tips":[],"storage":[]}
+        })).unwrap();
+        *app.hw.lock().unwrap() = Some(Arc::new(profile));
         app.settings.lock().unwrap().active_library = Some(library.clone());
         let card = local_card(&app, "local/Qwen4 Split").await.unwrap_or_else(|e| panic!("an incomplete split must stay selectable: {e}"));
         assert_eq!(card["files"][0]["name"], "set-00001-of-00002.gguf", "{card}");
+        assert_eq!(card["engine_default"], "strata", "an incomplete split must default to the one engine that can pair its PLE piece: {card}");
+        assert_eq!(card["engine_order"][0]["engine"], "strata", "{card}");
         assert!(card["engines"].as_array().is_some_and(|a| a.iter().any(|x| x == "strata")), "Strata stays offered for the incomplete qwen4 split: {card}");
         assert!(card["engine_order"].as_array().is_some_and(|a| a.iter().any(|x| x["engine"] == "strata")), "{card}");
         assert_eq!(std::fs::read_dir(&rev).unwrap().count(), 1, "carding writes nothing next to the model");
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_split_with_a_proven_saved_ple_still_defaults_to_strata_on_blackwell() {
+        use plinth_hub::gguf::builder::{GgufBuilder, V};
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("Qwen4 Split Saved").join("imported");
+        let bytes = GgufBuilder::new()
+            .kv("general.architecture", V::Str("qwen4exp".into()))
+            .kv("qwen4exp.block_count", V::U32(41))
+            .kv("qwen4exp.embedding_length", V::U32(2048))
+            .kv("qwen4exp.embedding_length_per_layer_input", V::U32(128))
+            .kv("qwen4exp.ple.head_offsets", V::ArrU32(vec![0, 10]))
+            .kv("qwen4exp.ple.head_vocab_sizes", V::ArrU32(vec![10, 10]))
+            .kv("split.no", V::U32(0))
+            .kv("split.count", V::U32(2))
+            .kv("split.tensors.count", V::U32(2))
+            .tensor("blk.0.attn_q.weight", &[4, 4], 0)
+            .build(64);
+        write(&rev.join("set-00001-of-00002.gguf"), &bytes);
+        let ple = GgufBuilder::new()
+            .kv("split.no", V::U32(1))
+            .kv("split.count", V::U32(2))
+            .kv("split.tensors.count", V::U32(2))
+            .tensor("per_layer_token_embd.weight", &[128, 32], 8)
+            .build(128 / 32 * 34 * 32);
+        let ple_dir = library.join("models").join("local").join("Shared PLE").join("imported");
+        write(&ple_dir.join("Alt-PLE.gguf"), &ple);
+        write(
+            &rev.join("plinth.model.json"),
+            json!({"schema": 1, "models": {"set-00001-of-00002.gguf": {"ple_gguf": "local/Shared PLE/imported/Alt-PLE.gguf"}}})
+                .to_string()
+                .as_bytes(),
+        );
+        let app = Arc::new(App::for_test(d.path()));
+        let profile: plinth_runtime::hardware::HardwareProfile = serde_json::from_value(json!({
+            "gpus": [{"name":"RTX 5070 Ti fixture","vendor":"nvidia","integrated":false,"vram_total_mib":16384,
+                "driver_version":"621.47","compute_capability":"12.0","source":"nvidia_smi"}],
+            "volumes":[], "notes":[], "probe_ms":0, "summary":{"gpu_class":"high_end","tips":[],"storage":[]}
+        })).unwrap();
+        *app.hw.lock().unwrap() = Some(Arc::new(profile));
+        app.settings.lock().unwrap().active_library = Some(library.clone());
+        let path = rev.join("set-00001-of-00002.gguf");
+        let lib = plinth_engines::Library::new(&library);
+        let opts = crate::real::qeng::ple_options(&lib, &library, &path, plinth_engines::adapter::SideInputs::for_engine(plinth_engines::EngineId::Strata)).unwrap();
+        assert_eq!(opts.ple_gguf.as_deref(), Some(ple_dir.join("Alt-PLE.gguf").as_path()), "the saved proven PLE pairing resolves");
+        assert!(crate::real::qeng::model_files_for_launch(&path, plinth_engines::EngineId::Strata, opts.ple_gguf.as_deref()).is_ok());
+        let before: Vec<_> = std::fs::read_dir(&rev).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let card = local_card(&app, "local/Qwen4 Split Saved").await.unwrap_or_else(|e| panic!("a saved pairing must stay selectable: {e}"));
+        assert_eq!(card["engine_default"], "strata", "{card}");
+        assert_eq!(card["engine_order"][0]["engine"], "strata", "{card}");
+        let after: Vec<_> = std::fs::read_dir(&rev).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(before.len(), after.len(), "carding writes nothing next to the model");
     }
 }

@@ -573,8 +573,8 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
     .map_err(fail)?;
     // The model this start loads is the one that was approved, by its content: looked up again by name, it may be another file now.
     if q4.is_some() && approved.is_some() {
-        let (r2, p2, ple, a2) = (root.clone(), path.clone(), pre_open_ple.clone(), approved.clone());
-        tokio::task::spawn_blocking(move || qeng::hold_to_approved_with_ple(&r2, &p2, ple.as_deref(), a2.as_ref()))
+        let (r2, p2, ple, a2, engine_id) = (root.clone(), path.clone(), pre_open_ple.clone(), approved.clone(), q4.unwrap_or(EngineId::LlamaCpp));
+        tokio::task::spawn_blocking(move || qeng::hold_to_approved_for_start(&r2, &p2, engine_id, ple.as_deref(), a2.as_ref()))
             .await
             .map_err(|e| internal_plain(e.to_string()))
             .map_err(fail)?

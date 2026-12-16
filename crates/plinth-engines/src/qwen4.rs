@@ -1078,7 +1078,10 @@ fn pair_missing_ple_shard(path: &Path, chosen: &Path, orig: crate::Error) -> cra
     let header_dim = infos[0].embedding_length_per_layer_input.or_else(|| {
         let emb = infos[0].embedding_length?;
         let denom = infos[0].ngram_size?.checked_sub(1)?.checked_mul(infos[0].heads_per_ngram?)?;
-        (denom != 0 && emb % denom == 0).then_some(emb / denom)
+        if denom == 0 || emb % denom != 0 {
+            return None;
+        }
+        Some(emb / denom)
     });
     if spec.arch.is_none()
         || spec.row_error.is_some()

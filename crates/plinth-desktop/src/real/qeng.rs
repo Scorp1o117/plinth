@@ -357,6 +357,16 @@ pub fn hold_to_approved_with_ple(root: &Path, model_path: &Path, ple: Option<&Pa
     plinth_engines::qwen4::hold_to_approved(approved, Some(&now), &model).map_err(|e| errors::from_engines(&e))
 }
 
+/// Holds a start's approved files to what the started engine actually reads: Strata's GGUF route uses its
+/// resolved PLE choice in the approval identity; every other engine keeps the ordinary model identity.
+pub fn hold_to_approved_for_start(root: &Path, model_path: &Path, engine: EngineId, ple: Option<&Path>, approved: Option<&plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
+    if engine == EngineId::Strata {
+        hold_to_approved_with_ple(root, model_path, ple, approved)
+    } else {
+        hold_to_approved_for_engine(root, model_path, engine, approved)
+    }
+}
+
 /// Before a plan is shown for approval: reads the model files that Plinth has no digest for (once, with progress), so that the
 /// identity in the plan is of content and not a preview. A GGUF model's parts and a native pack's `.strata` pack and PLE table are
 /// large and are read here exactly once (the record remembers them while size and time stay the same); the tokenizer files are read
@@ -2280,12 +2290,13 @@ mod ple_launch_regression_tests {
 #[cfg(test)]
 mod ple_step_b_desktop_tests {
     use super::*;
-    use plinth_core::fingerprint::write_stamp;
+    use plinth_core::fingerprint::{write_stamp, write_stamp_with};
     use plinth_core::msg::HasCode;
     use plinth_engines::adapter::EngineAdapter;
     use plinth_engines::modelmeta::{LaunchProfile, ModelStore};
     use plinth_engines::qwen4::PLE_TENSOR;
     use plinth_hub::gguf::builder::{GgufBuilder, V};
+    use std::collections::BTreeMap;
 
     fn write(path: &Path, bytes: &[u8]) -> PathBuf {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2519,6 +2530,172 @@ mod ple_step_b_desktop_tests {
 
         let e = plan_blocking(&app, &fx.root, EngineId::Polystrata, &fx.main, &hw(), None, &plinth_engines::NoProgress).err().unwrap_or_else(|| panic!("expected a refusal"));
         assert_eq!(e.coded.code, Code::ShardMissing, "{}", e.plain());
+    }
+
+    fn poly_build(root: &Path) -> PathBuf {
+        let build = root.join("engines/polystrata/0.1.66-cuda13");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(build.join("strata-poly.exe"), b"exe").unwrap();
+        let tag = root.file_name().unwrap().to_string_lossy().into_owned();
+        let ctl = root.parent().unwrap().join(format!("ctl-poly-{tag}"));
+        std::fs::create_dir_all(ctl.join("tools")).unwrap();
+        std::fs::create_dir_all(ctl.join("serve")).unwrap();
+        std::fs::write(ctl.join("tools/strata_tokenizer.py"), b"# tok").unwrap();
+        std::fs::write(ctl.join("serve/server.py"), b"# srv").unwrap();
+        let py = root.parent().unwrap().join(format!("py-poly-{tag}.exe"));
+        std::fs::write(&py, b"stub").unwrap();
+        std::fs::write(
+            build.join("engine.json"),
+            json!({
+                "engine": "polystrata", "version": "0.1.66", "backend": "cuda13", "commit": null, "mode": "downloaded",
+                "server_exe": "strata-poly.exe", "bin_dir": "",
+                "components": { "python": py.to_string_lossy(), "control_dir": ctl.to_string_lossy() },
+                "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(build.join("derived-identity.json"), json!({ "control_version": "strata-control 0.1.74" }).to_string()).unwrap();
+        build
+    }
+
+    fn basalt_build(root: &Path) -> PathBuf {
+        let build = root.join("engines/basalt/v0.7.4-cuda13");
+        std::fs::create_dir_all(build.join("src/bin")).unwrap();
+        std::fs::write(build.join("src/bin/basalt.exe"), b"exe").unwrap();
+        std::fs::create_dir_all(build.join("tools")).unwrap();
+        std::fs::write(build.join("tools/model_file.py"), "VERSION = 2\n").unwrap();
+        let conv = build.join("converter");
+        for f in plinth_engines::basalt::CONVERTER_FILES {
+            let p = conv.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, format!("# {f}")).unwrap();
+        }
+        let tag = root.file_name().unwrap().to_string_lossy().into_owned();
+        let py = root.parent().unwrap().join(format!("py-basalt-{tag}.exe"));
+        std::fs::write(&py, b"stub").unwrap();
+        std::fs::write(
+            build.join("engine.json"),
+            json!({
+                "engine": "basalt", "version": "v0.7.4", "backend": "cuda13", "commit": null, "mode": "downloaded",
+                "server_exe": "src/bin/basalt.exe", "bin_dir": "src/bin",
+                "components": { "converter_dir": conv.to_string_lossy(), "python": py.to_string_lossy() },
+                "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        build
+    }
+
+    fn complete_qwen4(path: &Path, with_ple: bool) -> PathBuf {
+        let mut b = GgufBuilder::new()
+            .kv("general.architecture", V::Str("qwen4exp".into()))
+            .kv("qwen4exp.block_count", V::U32(41))
+            .kv("qwen4exp.embedding_length", V::U32(2048))
+            .kv("qwen4exp.embedding_length_per_layer_input", V::U32(128))
+            .kv("qwen4exp.ple.head_offsets", V::ArrU32(vec![0, 10, 20]))
+            .kv("qwen4exp.ple.head_vocab_sizes", V::ArrU32(vec![10, 10, 10]))
+            .tensor("blk.0.attn_q.weight", &[4, 4], 0);
+        if with_ple {
+            b = b.tensor(PLE_TENSOR, &[128, 32], 8);
+        }
+        let bytes = b.build(if with_ple { 8192 } else { 256 });
+        write(path, &bytes)
+    }
+
+    fn stamp_poly_tokenizer(root: &Path, model: &ModelFiles) {
+        let lib = EngLibrary::new(root);
+        plinth_engines::qwen4::resolve_content(&lib, model, &plinth_engines::NoProgress).unwrap();
+        let a = PolyStrataAdapter::new(lib.clone());
+        let b = a.installed().into_iter().next().expect("the fake PolyStrata build");
+        let inputs = a.tokenizer_inputs_for(&b, Some(model)).unwrap();
+        let (dir, _) = a.tokenizer_status_for(&b, model).unwrap();
+        write(&dir.join("tokenizer/tokenizer.json"), b"{}");
+        write_stamp(&dir, &inputs, &[PathBuf::from("tokenizer/tokenizer.json")]).unwrap();
+    }
+
+    fn stamp_basalt_pack(root: &Path, model: &ModelFiles) {
+        let lib = EngLibrary::new(root);
+        plinth_engines::qwen4::resolve_content(&lib, model, &plinth_engines::NoProgress).unwrap();
+        let a = BasaltAdapter::new(lib.clone());
+        let b = a.installed().into_iter().next().expect("the fake Basalt build");
+        let inputs = a.pack_inputs_for(&b, model, None).unwrap();
+        let (dir, _) = a.pack_status_for(&b, model, None).unwrap();
+        write(&dir.join(plinth_engines::basalt::PACK_NAME), b"pack");
+        write_stamp_with(
+            &dir,
+            &inputs,
+            &[PathBuf::from(plinth_engines::basalt::PACK_NAME)],
+            BTreeMap::from([(plinth_engines::convert::VERIFY_RULE_KEY.to_string(), plinth_engines::basalt::verify_rule_id())]),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn complete_qwen4_on_non_strata_engines_prepares_and_starts_with_the_ordinary_identity_with_and_without_ple() {
+        let _e = super::budget_env::BudgetEnv::unset();
+        for with_ple in [true, false] {
+            for engine in [EngineId::Polystrata, EngineId::Basalt] {
+                let t = tempfile::tempdir().unwrap();
+                let root = t.path().join("lib");
+                if engine == EngineId::Polystrata {
+                    poly_build(&root);
+                } else {
+                    basalt_build(&root);
+                }
+                let model = complete_qwen4(&root.join("models/o/complete/main/Qwen4.gguf"), with_ple);
+                let lib = EngLibrary::new(&root);
+                let m = ModelFiles::from_gguf(&model).unwrap();
+                resolve_model_for_approval(&root, &m, &plinth_engines::NoProgress).unwrap();
+                let ordinary = identity_now(&lib, &m).unwrap();
+                assert!(ordinary.approvable());
+                assert_eq!(ordinary, plinth_engines::qwen4::input_identity(&lib, &m));
+                if with_ple {
+                    let ple_aware = identity_now_with_ple(&lib, &m, None).unwrap();
+                    assert_ne!(ple_aware, ordinary, "Strata's PLE-aware identity differs when the table is inside the shard");
+                    // The engine-specific dispatch still holds Strata to the PLE-aware identity, not the ordinary one.
+                    let e = hold_to_approved_for_start(&root, &model, EngineId::Strata, None, Some(&ordinary)).unwrap_err();
+                    assert_eq!(e.coded.code, Code::PlanInputChanged, "{}", e.plain());
+                    hold_to_approved_for_start(&root, &model, EngineId::Strata, None, Some(&ple_aware))
+                        .unwrap_or_else(|u| panic!("Strata keeps the PLE-aware identity: {}", u.plain()));
+                } else {
+                    let e = identity_now_with_ple(&lib, &m, None).unwrap_err();
+                    assert_eq!(e.coded.code, Code::StrataNoPleSource, "{engine:?}: {}", e.plain());
+                }
+                let app = Arc::new(App::for_test(&root));
+                let q = plan_blocking(&app, &root, engine, &model, &hw(), None, &plinth_engines::NoProgress)
+                    .unwrap_or_else(|u| panic!("{engine:?} with_ple={with_ple} plans: {}", u.plain()));
+                assert_eq!(approved_inputs(&json!({ "q4": q.json.clone() })).unwrap(), ordinary, "{engine:?} with_ple={with_ple}: {}", q.json);
+                assert!(q.json["ple_table"].is_null(), "{engine:?} with_ple={with_ple} must not resolve a Strata PLE table");
+                let approved = check_approvable(&json!({ "q4": q.json.clone() }), "Qwen4").unwrap_or_else(|u| panic!("{engine:?}: {}", u.plain()));
+                hold_to_approved_for_engine(&root, &model, engine, Some(&approved))
+                    .unwrap_or_else(|u| panic!("{engine:?} with_ple={with_ple} held: {}", u.plain()));
+                hold_to_approved_for_start(&root, &model, engine, None, Some(&approved))
+                    .unwrap_or_else(|u| panic!("{engine:?} with_ple={with_ple} start approval: {}", u.plain()));
+                match engine {
+                    EngineId::Polystrata => stamp_poly_tokenizer(&root, &m),
+                    EngineId::Basalt => stamp_basalt_pack(&root, &m),
+                    _ => unreachable!(),
+                }
+                let q2 = plan_blocking(&app, &root, engine, &model, &hw(), None, &plinth_engines::NoProgress)
+                    .unwrap_or_else(|u| panic!("{engine:?} with_ple={with_ple} after stamp: {}", u.plain()));
+                assert_eq!(approved_inputs(&json!({ "q4": q2.json.clone() })).unwrap(), approved, "{engine:?} with_ple={with_ple} keeps the same identity after preparing");
+                let cap = approved_write_cap(&json!({ "confirm": { "write_bytes": 0 }, "q4": { "derived": { "written_bytes": 0 } } }));
+                assert!(!prepare_step(&app, &root, engine, &model, &hw(), &approved, cap, &plinth_engines::NoProgress)
+                    .unwrap_or_else(|e| panic!("{engine:?} with_ple={with_ple} prepare: {e}")));
+                // Replacing the complete model after approval is still refused for every engine.
+                let before = std::fs::read(&model).unwrap();
+                let mut changed = before.clone();
+                *changed.last_mut().unwrap() ^= 0x55;
+                std::fs::write(&model, &changed).unwrap();
+                std::fs::File::options().write(true).open(&model).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(30)).unwrap();
+                let e = hold_to_approved_for_start(&root, &model, engine, None, Some(&approved)).unwrap_err();
+                assert_eq!(e.coded.code, Code::PlanInputChanged, "{engine:?} with_ple={with_ple}: {}", e.plain());
+                let e = hold_to_approved_for_engine(&root, &model, engine, Some(&approved)).unwrap_err();
+                assert_eq!(e.coded.code, Code::PlanInputChanged, "{engine:?} with_ple={with_ple}: {}", e.plain());
+            }
+        }
     }
 
     #[test]

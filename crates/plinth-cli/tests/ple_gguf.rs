@@ -391,6 +391,62 @@ fn last_error(o: &Out) -> Value {
     v["error"].clone()
 }
 
+/// First shard of a two-part Qwen4 split whose header has no per-layer input width and a zero geometry denominator
+/// (`ngram_size = 1`), so proving the width would divide by zero if the check were done eagerly.
+fn split_main_zero_denominator(path: &Path) {
+    let mut kvs = Vec::new();
+    gguf_kv_str(&mut kvs, "general.architecture", "qwen4exp");
+    gguf_kv_u32(&mut kvs, "qwen4exp.block_count", 41);
+    gguf_kv_u32(&mut kvs, "qwen4exp.embedding_length", 2048);
+    gguf_kv_u32(&mut kvs, "qwen4exp.ple.ngram_size", 1);
+    gguf_kv_u32(&mut kvs, "qwen4exp.ple.heads_per_ngram", 1);
+    gguf_kv_u32_array(&mut kvs, "qwen4exp.ple.head_offsets", &[0, 10, 20]);
+    gguf_kv_u32_array(&mut kvs, "qwen4exp.ple.head_vocab_sizes", &[10, 10, 10]);
+    gguf_kv_u32(&mut kvs, "split.no", 0);
+    gguf_kv_u32(&mut kvs, "split.count", 2);
+    gguf_kv_u32(&mut kvs, "split.tensors.count", 2);
+    let mut tensors = Vec::new();
+    gguf_tensor(&mut tensors, "blk.0.attn_q.weight", &[4, 4], 0, 0);
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    b.extend(10u64.to_le_bytes());
+    b.extend(kvs);
+    b.extend(tensors);
+    b.resize(b.len().div_ceil(32) * 32, 0);
+    b.extend(vec![3u8; 64]);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, b).unwrap();
+}
+
+/// First shard of a two-part Qwen4 split that already holds its PLE tensor plus an ordinary weight; the missing
+/// second part holds one ordinary weight (`total_tensors` is 3).
+fn split_main_with_present_ple(path: &Path, total_tensors: u32) {
+    let mut kvs = Vec::new();
+    gguf_kv_str(&mut kvs, "general.architecture", "qwen4exp");
+    gguf_kv_u32(&mut kvs, "qwen4exp.block_count", 41);
+    gguf_kv_u32(&mut kvs, "qwen4exp.embedding_length", 2048);
+    gguf_kv_u32(&mut kvs, "qwen4exp.embedding_length_per_layer_input", 128);
+    gguf_kv_u32_array(&mut kvs, "qwen4exp.ple.head_offsets", &[0, 10, 20]);
+    gguf_kv_u32_array(&mut kvs, "qwen4exp.ple.head_vocab_sizes", &[10, 10, 10]);
+    gguf_kv_u32(&mut kvs, "split.no", 0);
+    gguf_kv_u32(&mut kvs, "split.count", 2);
+    gguf_kv_u32(&mut kvs, "split.tensors.count", total_tensors);
+    let mut tensors = Vec::new();
+    gguf_tensor(&mut tensors, "blk.0.attn_q.weight", &[4, 4], 0, 0);
+    gguf_tensor(&mut tensors, "per_layer_token_embd.weight", &[128, 32], 8, 64);
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(2u64.to_le_bytes());
+    b.extend(9u64.to_le_bytes());
+    b.extend(kvs);
+    b.extend(tensors);
+    b.resize(b.len().div_ceil(32) * 32, 0);
+    b.extend(vec![1u8; 64]);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, b).unwrap();
+}
+
 #[test]
 fn engine_prepare_plan_only_pairs_a_missing_last_shard_only_with_a_proven_compatible_ple() {
     let r = root("step-b-prepare");
@@ -508,6 +564,30 @@ fn engine_prepare_keeps_the_shard_refusal_and_explains_when_the_headers_do_not_p
     let o = prepare(&dir.join("set-00001-of-00003.gguf"));
     assert_eq!(o.error_code(), "shard_missing", "{}", o.stderr);
     assert_eq!(last_error(&o)["params"]["ple_reason"], "split_proof", "{}", o.stderr);
+
+    // the present shard already holds PLE, so the one missing piece holds an ordinary weight: a matching pure table
+    // must not fill it in as if it were the PLE piece.
+    let present_ple = r.join("present-ple").join("set-00001-of-00002.gguf");
+    split_main_with_present_ple(&present_ple, 3);
+    let chosen3 = r.join("elsewhere").join("ple-3-Q8.gguf");
+    split_ple(&chosen3, 128, 32, Some((1, 2, 3)), 4);
+    let o = plinth(
+        &["engine", "prepare", present_ple.to_str().unwrap(), "--engine", "strata", "--plan-only", "--library", lib.to_str().unwrap(), "--ple-gguf", chosen3.to_str().unwrap()],
+        &r,
+    );
+    assert_eq!(o.error_code(), "shard_missing", "{}", o.stderr);
+    assert_eq!(last_error(&o)["params"]["ple_reason"], "present_ple", "{}", o.stderr);
+
+    // A zero geometry denominator in the header is not a crash: it is insufficient proof and keeps shard_missing.
+    let zero = r.join("zero-denominator").join("set-00001-of-00002.gguf");
+    split_main_zero_denominator(&zero);
+    let o = plinth(
+        &["engine", "prepare", zero.to_str().unwrap(), "--engine", "strata", "--plan-only", "--library", lib.to_str().unwrap(), "--ple-gguf", ple.to_str().unwrap()],
+        &r,
+    );
+    assert_ne!(o.code, 101, "the CLI must not panic: {}", o.stderr);
+    assert_eq!(o.error_code(), "shard_missing", "{}", o.stderr);
+    assert_eq!(last_error(&o)["params"]["ple_reason"], "model_metadata", "{}", o.stderr);
 }
 
 #[test]
