@@ -77,6 +77,7 @@ codes! {
     HubNotFound = "hub_not_found" ["what"] Text;
     HubAuthRequired = "hub_auth_required" ["what"] Text;
     HubUnreachable = "hub_unreachable" ["what", "attempts"] Text;
+    HubTimeout = "hub_timeout" [] Text;
     HubHttp = "hub_http" ["endpoint", "status", "what"] Text;
     HubBadResponse = "hub_bad_response" ["endpoint", "what", "detail"] Text;
     HubBadHeader = "hub_bad_header" ["kind", "detail"] Text;

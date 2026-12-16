@@ -237,6 +237,28 @@ test('a failed next page keeps the current cards and cursor, names the failure a
   assert.match(viewEl.innerHTML, /role="status">No more results/);
 });
 
+test('a timed-out next page shows the localized timeout error, keeps the cards and retries the same cursor', async () => {
+  reset();
+  await search('timeout', async () => ({ cards: cards(['t/a0', 't/a1']), next: 'search-t', has_more: true }));
+  searchHandler = async () => { throw JSON.stringify({ code: 'hub_timeout', params: {} }); };
+  models.actions['models-more']();
+  await until(() => !isLoading(), 'timeout drawn');
+  assert.deepEqual(shown(), ['t/a0', 't/a1']);
+  assert.match(viewEl.innerHTML, /class="t-meta load-more-error" role="alert"/);
+  assert.match(viewEl.innerHTML, /The search source took too long to answer\. Try again in a moment, or check your network\./);
+  assert.doesNotMatch(viewEl.innerHTML, /hub_timeout/);
+  assert.equal(searchCalls.at(-1).cursor, 'search-t');
+  assert.match(moreButtonHtml(), /data-action="models-more"/);
+
+  searchHandler = async () => ({ cards: cards(['t/a2']), next: null, has_more: false });
+  models.actions['models-more']();
+  await until(() => !isLoading(), 'timeout retry drawn');
+  assert.equal(searchCalls.at(-1).cursor, 'search-t', 'the timed-out page keeps its cursor');
+  assert.deepEqual(shown(), ['t/a0', 't/a1', 't/a2']);
+  assert.doesNotMatch(viewEl.innerHTML, /load-more-error/);
+  assert.match(viewEl.innerHTML, /role="status">No more results/);
+});
+
 test('a partial first page keeps usable cards and retries into ordered complete results', async () => {
   reset();
   await search('partial', async () => ({ cards: cards(['p/a0', 'p/a2']), next: 'search-p1', has_more: true }));

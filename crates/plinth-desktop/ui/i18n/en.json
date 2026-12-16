@@ -1604,6 +1604,7 @@
   "msg.hub_pack_unavailable": "{file} cannot be prepared with {engine}. {detail}",
   "msg.hub_pack_unverified": "This pack is a candidate for {engine}. Plinth checks the files during download. Whether it runs depends on the engine's load result.",
   "msg.hub_route_not_allowed": "This route is not allowed.",
+  "msg.hub_timeout": "The search source took too long to answer. Try again in a moment, or check your network.",
   "msg.hub_unreachable": "Could not reach Hugging Face. Both hf-mirror.com and huggingface.co failed. Check your network, or set a proxy under Settings, Network.",
   "msg.hw_cpu": "Processor: {name} ({cores} cores, {threads} threads)",
   "msg.hw_cpu_threads": "Processor: {name} ({threads} threads)",

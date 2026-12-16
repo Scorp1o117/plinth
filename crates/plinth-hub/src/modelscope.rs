@@ -395,7 +395,11 @@ impl MsClient {
                 )
                 .await?;
             endpoint = r.endpoint.clone();
-            let files = parse_files(&r.body).map_err(|detail| HubError::BadResponse { endpoint: endpoint.clone(), what: what.clone(), detail })?;
+            let files = match parse_files_checked(&r.body) {
+                Ok(files) => files,
+                Err(FilesParseError::NotFound(_)) => return Err(HubError::NotFound { what: what.clone() }),
+                Err(FilesParseError::Invalid(detail)) => return Err(HubError::BadResponse { endpoint: endpoint.clone(), what: what.clone(), detail }),
+            };
             let hit_cap = files.len() >= FILE_LIST_LIMIT;
             let mut dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
             if hit_cap {
@@ -632,15 +636,30 @@ struct MsFile {
     sha256: Option<String>,
 }
 
-/// Parse one `repo/files` answer. A missing repository is reported as its own failure, never as an
-/// empty list.
-pub fn parse_files(body: &[u8]) -> std::result::Result<Vec<RepoFile>, String> {
-    let env: FilesEnvelope = serde_json::from_slice(body).map_err(|e| format!("not the files envelope: {e}"))?;
+enum FilesParseError {
+    /// The envelope identifies a repository that no longer exists (`Success: false`, `Code: 404`).
+    NotFound(String),
+    /// A malformed or otherwise unsuccessful answer: keep it retryable rather than treating the
+    /// hit as permanently gone.
+    Invalid(String),
+}
+
+impl FilesParseError {
+    fn detail(&self) -> &str {
+        match self {
+            FilesParseError::NotFound(detail) | FilesParseError::Invalid(detail) => detail,
+        }
+    }
+}
+
+fn parse_files_checked(body: &[u8]) -> std::result::Result<Vec<RepoFile>, FilesParseError> {
+    let env: FilesEnvelope = serde_json::from_slice(body).map_err(|e| FilesParseError::Invalid(format!("not the files envelope: {e}")))?;
     if !env.success || env.code != 200 {
         let detail = env.message.trim();
-        return Err(if detail.is_empty() { format!("files answer Code {}", env.code) } else { detail.to_string() });
+        let detail = if detail.is_empty() { format!("files answer Code {}", env.code) } else { detail.to_string() };
+        return Err(if env.code == 404 { FilesParseError::NotFound(detail) } else { FilesParseError::Invalid(detail) });
     }
-    let data = env.data.ok_or_else(|| "no Data in the files answer".to_string())?;
+    let data = env.data.ok_or_else(|| FilesParseError::Invalid("no Data in the files answer".to_string()))?;
     let mut files: Vec<RepoFile> = data
         .files
         .into_iter()
@@ -654,6 +673,12 @@ pub fn parse_files(body: &[u8]) -> std::result::Result<Vec<RepoFile>, String> {
         .collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
+}
+
+/// Parse one `repo/files` answer. A missing repository is reported as its own failure, never as an
+/// empty list.
+pub fn parse_files(body: &[u8]) -> std::result::Result<Vec<RepoFile>, String> {
+    parse_files_checked(body).map_err(|e| e.detail().to_string())
 }
 
 fn describe(e: &reqwest::Error) -> String {
@@ -799,6 +824,12 @@ mod tests {
         assert_eq!(files[2].sha256, None, "an invalid digest is dropped, never trusted");
         let missing = br#"{"Code":10990101004,"Success":false,"Message":"revision not found","Data":null}"#;
         assert!(parse_files(missing).is_err());
+        let gone = br#"{"Code":404,"Success":false,"Message":"repository not found","Data":null}"#;
+        assert!(matches!(parse_files_checked(gone), Err(FilesParseError::NotFound(_))), "a deleted repository keeps its missing status");
+        let malformed = br#"not json"#;
+        assert!(matches!(parse_files_checked(malformed), Err(FilesParseError::Invalid(_))), "malformed answers stay retryable");
+        let failed = br#"{"Code":500,"Success":false,"Message":"temporary failure","Data":null}"#;
+        assert!(matches!(parse_files_checked(failed), Err(FilesParseError::Invalid(_))), "a non-404 failure envelope stays retryable");
     }
 
     #[test]

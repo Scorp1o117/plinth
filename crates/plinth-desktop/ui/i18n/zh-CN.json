@@ -1604,6 +1604,7 @@
   "msg.hub_pack_unavailable": "{file} 无法使用 {engine} 准备。{detail}",
   "msg.hub_pack_unverified": "此包可尝试使用 {engine}。Plinth 会在下载时校验文件，能否运行以引擎实际加载结果为准",
   "msg.hub_route_not_allowed": "这个接口不在允许的范围里",
+  "msg.hub_timeout": "搜索来源太久没有响应，已超时。稍后再试，或检查网络",
   "msg.hub_unreachable": "连不上 Hugging Face。hf-mirror.com 和 huggingface.co 都试过了，请检查网络，或到“设置”页的“网络”里填代理",
   "msg.hw_cpu": "处理器：{name}（{cores} 核 {threads} 线程）",
   "msg.hw_cpu_threads": "处理器：{name}（{threads} 线程）",

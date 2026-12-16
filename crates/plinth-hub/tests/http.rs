@@ -701,6 +701,30 @@ async fn a_modelscope_probe_reads_the_same_report_from_a_modelscope_layout() {
 }
 
 #[tokio::test]
+async fn a_deleted_modelscope_file_list_is_not_found_while_malformed_answers_stay_retryable() {
+    let fake = Fake::start(|r| {
+        let p = r.path.split('?').next().unwrap_or("");
+        if p == "/api/v1/models/gone/repo/repo/files" {
+            Response::json(serde_json::json!({"Code":404,"Success":false,"Message":"repository not found","Data":null}))
+        } else if p == "/api/v1/models/broken/repo/repo/files" {
+            Response::json(serde_json::json!({"Code":500,"Success":false,"Message":"temporary failure","Data":null}))
+        } else if p == "/api/v1/models/garbled/repo/repo/files" {
+            Response { status: 200, headers: vec![], body: b"not json".to_vec() }
+        } else {
+            Response::status(404)
+        }
+    })
+    .await;
+    let client = MsClient::new(ms_config(vec![fake.url.clone()])).unwrap();
+    let gone = client.files("gone/repo", "main").await.unwrap_err();
+    assert!(matches!(gone, HubError::NotFound { .. }), "Code 404 must end the hit as missing: {gone:?}");
+    let broken = client.files("broken/repo", "main").await.unwrap_err();
+    assert!(matches!(broken, HubError::BadResponse { .. }), "a non-404 failed envelope stays retryable: {broken:?}");
+    let garbled = client.files("garbled/repo", "main").await.unwrap_err();
+    assert!(matches!(garbled, HubError::BadResponse { .. }), "malformed bodies stay retryable: {garbled:?}");
+}
+
+#[tokio::test]
 async fn a_modelscope_only_plan_uses_modelscope_identity_and_never_needs_hugging_face() {
     let data = llama_gguf(100);
     let fake = modelscope_repo(&data).await;
