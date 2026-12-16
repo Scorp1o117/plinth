@@ -281,12 +281,14 @@ impl MsClient {
 
     /// One `repo/files` request across the configured endpoints, with one retry on a transient
     /// failure. An HTTP 200 `Code: 404` envelope means this endpoint does not have the repository,
-    /// so it falls through to the next endpoint just like an HTTP 404. Only when every endpoint
-    /// reports missing does the repository count as gone.
+    /// so it falls through to the next endpoint just like an HTTP 404. Other failed envelopes and
+    /// malformed bodies are retryable, so they retry once and then fall through too; only when
+    /// every endpoint reports missing does the repository count as gone.
     async fn get_files_page(&self, build: impl Fn(&str) -> Result<Url>, max_body: u64, what: &str) -> Result<(Vec<RepoFile>, String)> {
         let mut notes = Vec::new();
         let mut saw_auth = false;
         let mut saw_404 = false;
+        let mut last_invalid: Option<(String, String)> = None;
         for i in self.endpoint_order() {
             let base = self.inner.cfg.endpoints[i].trim_end_matches('/').to_string();
             let url = build(&base)?;
@@ -301,7 +303,14 @@ impl MsClient {
                             break;
                         }
                         Err(FilesParseError::Invalid(detail)) => {
-                            return Err(HubError::BadResponse { endpoint: base, what: what.to_string(), detail });
+                            notes.push(format!("{base}: {detail}"));
+                            self.inner.counters.failed_attempts.fetch_add(1, Ordering::Relaxed);
+                            last_invalid = Some((base.clone(), detail));
+                            if attempt == self.inner.cfg.retries {
+                                self.mark_dead(i);
+                            } else {
+                                tokio::time::sleep(self.inner.cfg.retry_backoff * (attempt + 1)).await;
+                            }
                         }
                     },
                     Ok(r) if r.status == 404 => {
@@ -342,6 +351,9 @@ impl MsClient {
         }
         if saw_404 && notes.iter().all(|n| n.ends_with("HTTP 404") || n.ends_with("file list Code 404")) {
             return Err(HubError::NotFound { what: what.to_string() });
+        }
+        if let Some((endpoint, detail)) = last_invalid {
+            return Err(HubError::BadResponse { endpoint, what: what.to_string(), detail });
         }
         Err(HubError::Unreachable { what: what.to_string(), attempts: notes.join("; ") })
     }

@@ -778,3 +778,54 @@ async fn a_modelscope_only_plan_uses_modelscope_identity_and_never_needs_hugging
         assert!(o.fallbacks.is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_modelscope_transient_failed_envelope_also_falls_back_to_the_next_endpoint() {
+    let digest = format!("{:064x}", 7);
+    let d = digest.clone();
+    let good = Fake::start(move |r| {
+        let p = r.path.split('?').next().unwrap_or("");
+        if p == "/api/v1/models/team/model/repo/files" {
+            Response::json(serde_json::json!({"Code":200,"Success":true,"Data":{"Files":[
+                ms_file("model-Q4_0.gguf", 10, &d)
+            ]}}))
+        } else {
+            Response::status(404)
+        }
+    })
+    .await;
+
+    // A mirror answering HTTP 200 with a retryable failure envelope is retried once on that
+    // mirror and then falls through to the next endpoint, just like an HTTP 5xx answer.
+    let broken = Fake::start(|_| {
+        Response::json(serde_json::json!({"Code":500,"Success":false,"Message":"temporary failure","Data":null}))
+    })
+    .await;
+    let client = MsClient::new(ms_config(vec![broken.url.clone(), good.url.clone()])).unwrap();
+    let (files, endpoint) = client.files("team/model", "main").await.unwrap();
+    assert_eq!(endpoint, good.url, "a failed file-list envelope from one mirror must not hide the next");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "model-Q4_0.gguf");
+    assert_eq!(files[0].sha256.as_deref(), Some(digest.as_str()));
+    assert_eq!(broken.requests().len(), 2, "the failed envelope is retried once on the same endpoint");
+    assert_eq!(good.requests().len(), 1);
+
+    // A malformed HTTP 200 body from one mirror is also retried and falls through to the next.
+    let garbled = Fake::start(|_| Response { status: 200, headers: vec![], body: b"<html>bad gateway</html>".to_vec() }).await;
+    let client = MsClient::new(ms_config(vec![garbled.url.clone(), good.url.clone()])).unwrap();
+    let (files, endpoint) = client.files("team/model", "main").await.unwrap();
+    assert_eq!(endpoint, good.url, "a malformed file-list body from one mirror must not hide the next");
+    assert_eq!(files.len(), 1);
+    assert_eq!(garbled.requests().len(), 2, "the malformed body is retried once on the same endpoint");
+
+    // A missing mirror next to a transient failure stays retryable, never NotFound.
+    let missing = Fake::start(|_| {
+        Response::json(serde_json::json!({"Code":404,"Success":false,"Message":"repository not found","Data":null}))
+    })
+    .await;
+    let client = MsClient::new(ms_config(vec![missing.url.clone(), broken.url.clone()])).unwrap();
+    let e = client.files("team/model", "main").await.unwrap_err();
+    assert!(matches!(e, HubError::BadResponse { .. }), "missing plus transient is retryable, not NotFound: {e:?}");
+    assert_eq!(missing.requests().len(), 1, "envelope 404 is not retried");
+}
+
