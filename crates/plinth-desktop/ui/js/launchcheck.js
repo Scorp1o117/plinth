@@ -51,7 +51,9 @@ const prepare = ['choose-location', 'act.go_prepare'];
 const logs = ['open-logs', 'act.open_logs'];
 
 function recovery(code, p, raw) {
-  const what = hasKey('msg.' + code + '.what') ? t('msg.' + code + '.what', p) : t('launchCheck.unknown');
+  const what = hasKey('msg.' + code + '.what') ? t('msg.' + code + '.what', p)
+    : hasKey('msg.' + code) ? t('msg.' + code, p)
+    : t('launchCheck.unknown');
   switch (code) {
     case 'gateway_port_taken': return [t('launchCheck.port', { port: Number(p.port) || '—' }), settings];
     case 'gateway_open_failed': case 'gateway_failed': return [t('launchCheck.gateway'), settings];

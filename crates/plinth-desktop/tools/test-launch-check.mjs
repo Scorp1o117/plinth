@@ -122,3 +122,18 @@ test('missing shard and PLE messages name a downloader rename only when a rename
     }
   }
 });
+
+test('flat coded launch failures keep the backend sentence and its next step', () => {
+  setLanguage('en');
+  const detail = "this model's launch file starts Strata; this start uses llama.cpp. Change the engine in Prepare or edit the file.";
+  const invalid = { code: 'params_file_invalid', params: { detail } };
+  const issue = launchIssue(invalid);
+  assert.equal(issue.action, 'open-params');
+  assert.match(issue.reason, /This launch file cannot be used: this model's launch file starts Strata; this start uses llama\.cpp\. Change the engine in Prepare or edit the file\./);
+  assert.doesNotMatch(issue.reason, /cause is unclear/i);
+  assert.match(launchNotice(invalid), /this model(?:'|&#39;)s launch file starts Strata/);
+  // The other flat Text codes routed to the parameter editor carry their detail/path too, not the unknown fallback.
+  assert.match(launchIssue({ code: 'params_file_conflict', params: { path: 'C:/models/m.launch.json' } }).reason, /m\.launch\.json changed outside Plinth/);
+  assert.match(launchIssue({ code: 'params_file_unwritable', params: { detail: 'permission denied' } }).reason, /permission denied/);
+  assert.match(launchIssue({ code: 'invalid_preset', params: { detail: 'bad preset' } }).reason, /bad preset/);
+});
