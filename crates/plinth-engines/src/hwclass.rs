@@ -430,6 +430,7 @@ mod tests {
             ("AMD Radeon 890M", AmdFamily::Unknown),
             ("AMD Radeon(TM) Graphics", AmdFamily::Unknown),
             ("AMD Ryzen AI Max+ 395 w/ Radeon 8060S", AmdFamily::Igpu),
+            ("AMD Radeon Graphics (Strix Halo)", AmdFamily::Igpu),
             // a gfx target reads the same way, and the vendor's own strings are accepted
             ("gfx1201", AmdFamily::Rdna4),
             ("gfx1100", AmdFamily::Rdna3),
@@ -445,6 +446,30 @@ mod tests {
         for (name, want) in cases {
             assert_eq!(AmdFamily::of_name(name), want, "{name}");
             assert_eq!(AmdFamily::of_name(name).hip().is_some(), want != AmdFamily::Unknown, "{name}");
+        }
+    }
+
+    #[test]
+    fn linux_pci_ids_name_their_amd_family() {
+        use plinth_runtime::hardware::{linux::marketing_name, GpuVendor as Vendor};
+        let cases = [
+            (0x7550, AmdFamily::Rdna4, false),
+            (0x744c, AmdFamily::Rdna3, false),
+            (0x747e, AmdFamily::Rdna3, false),
+            (0x7480, AmdFamily::Rdna3, false),
+            (0x73bf, AmdFamily::Rdna2, false),
+            (0x73df, AmdFamily::Rdna2, false),
+            (0x73ff, AmdFamily::Rdna2, false),
+            (0x1586, AmdFamily::Igpu, true),
+            (0x7421, AmdFamily::Unknown, false),
+            (0x743f, AmdFamily::Unknown, false),
+            (0x7460, AmdFamily::Unknown, false),
+            (0x9999, AmdFamily::Unknown, false),
+        ];
+        for (id, want, integrated) in cases {
+            let (name, igpu) = marketing_name(Vendor::Amd, id);
+            assert_eq!(AmdFamily::of_name(&name), want, "{id:04x} {name}");
+            assert_eq!(igpu, integrated, "{id:04x} {name}");
         }
     }
 
