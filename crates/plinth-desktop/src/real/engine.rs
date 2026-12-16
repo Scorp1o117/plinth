@@ -436,7 +436,7 @@ fn ple_choice(lib: &EngLibrary, id: &str, profile_ple: Option<&str>, side: plint
         Ok(m) => m,
         Err(_) => return Ok(None),
     };
-    resolve_ple(lib, &meta, profile_ple, side).map_err(|e| ui(Code::StrataNoPleSource, &[("model", json!(id)), ("tensor", json!(plinth_engines::qwen4::PLE_TENSOR)), ("file", json!(e.message.clone())), ("renamed", json!(""))], &[errors::GO_PREPARE]))
+    resolve_ple(lib, id, &meta, profile_ple, side).map_err(|e| ui(Code::StrataNoPleSource, &[("model", json!(id)), ("tensor", json!(plinth_engines::qwen4::PLE_TENSOR)), ("file", json!(e.message.clone())), ("renamed", json!(""))], &[errors::GO_PREPARE]))
 }
 
 /// Is there a per-model launch file for this model (issue #219)? A file that exists but cannot be parsed still counts,

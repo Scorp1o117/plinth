@@ -225,7 +225,7 @@ fn saved_ple(lib: &EngLibrary, root: &Path, model_path: &Path, engine: EngineId)
     }
     let Some((_, _, id)) = super::hub::split_model_path(root, model_path) else { return Ok(None) };
     let Ok(meta) = plinth_engines::modelmeta::ModelStore::new(lib).get(&id) else { return Ok(None) };
-    plinth_engines::modelmeta::resolve_ple(lib, &meta, None, plinth_engines::adapter::SideInputs::for_engine(engine))
+    plinth_engines::modelmeta::resolve_ple(lib, &id, &meta, None, plinth_engines::adapter::SideInputs::for_engine(engine))
         .map_err(|e| ple_ui_err(&id, e))
 }
 
@@ -806,7 +806,7 @@ pub(crate) fn ple_options(lib: &EngLibrary, root: &Path, model_path: &Path, side
     }
     let Some((_, _, id)) = super::hub::split_model_path(root, model_path) else { return Ok(opts) };
     let Ok(meta) = plinth_engines::modelmeta::ModelStore::new(lib).get(&id) else { return Ok(opts) };
-    if let Some(p) = plinth_engines::modelmeta::resolve_ple(lib, &meta, None, side).map_err(|e| ple_ui_err(&id, e))? {
+    if let Some(p) = plinth_engines::modelmeta::resolve_ple(lib, &id, &meta, None, side).map_err(|e| ple_ui_err(&id, e))? {
         opts.ple_gguf = Some(p);
     }
     Ok(opts)

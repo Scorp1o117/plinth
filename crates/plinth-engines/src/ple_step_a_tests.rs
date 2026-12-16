@@ -442,3 +442,80 @@ async fn the_host_refuses_a_selected_ple_that_changed_between_approval_and_start
     assert_eq!(e.coded().params["model"], "single");
     assert!(host.running().is_none(), "nothing was started on the changed PLE");
 }
+
+#[test]
+fn a_saved_external_ple_resolves_through_modelmeta_into_the_plan_and_approval_identity() {
+    use crate::adapter::SideInputs;
+    use crate::modelmeta::{resolve_ple, ModelStore};
+
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    strata_build(&lib, t.path());
+    let strata = StrataAdapter::new(lib.clone());
+    let side = SideInputs::for_engine(EngineId::Strata);
+    let model_dir = lib.root().join("models/o/plain/main");
+    let model_path = qwen4_model(&model_dir, "model.gguf", true);
+    let model_id = "o/plain/main/model.gguf";
+    let ple = ple_table(&lib.root().join("models/o/shared/main"), "PLE.gguf", NE0, ROWS, Q8_0, 1);
+    let ple_id = "o/shared/main/PLE.gguf";
+    let store = ModelStore::new(&lib);
+    store.set_ple_gguf(model_id, Some(ple_id)).unwrap();
+    let meta = store.get(model_id).unwrap();
+    let resolved = resolve_ple(&lib, model_id, &meta, None, side).unwrap().unwrap();
+    assert_eq!(resolved, ple);
+
+    let m = ModelFiles::from_gguf(&model_path).unwrap();
+    stamp_strata_gguf(&lib, t.path(), &m);
+    let opts = LaunchOptions { ple_gguf: Some(resolved), ..Default::default() };
+    let preview = strata.plan(&m, &opts).unwrap();
+    let log = Events(Default::default());
+    let approved = strata.resolve_inputs(preview, &log).unwrap();
+    assert!(log.0.lock().unwrap().iter().any(|e| e.task == "hash ple"));
+    let approved_id = approved.input_identity.clone().unwrap();
+    assert!(approved_id.hashed && approved_id.approvable());
+    let prepared = strata.prepare(&approved, &NoProgress).unwrap();
+    let preset = strata.presets().remove(0);
+    let spec = strata.launch_spec(&prepared, &preset, &HardwareFacts::default());
+    assert_eq!(PathBuf::from(value_after(&run_args(&spec), "--ple-gguf")), ple);
+
+    // replacing the saved table after approval is still refused before prepare and by a fresh plan
+    let mut bytes = std::fs::read(&ple).unwrap();
+    *bytes.last_mut().unwrap() ^= 0x5a;
+    std::fs::write(&ple, &bytes).unwrap();
+    std::fs::File::options().write(true).open(&ple).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(30)).unwrap();
+    assert_eq!(strata.prepare(&approved, &NoProgress).unwrap_err().coded().code, Code::PlanInputChanged);
+    let fresh = strata.plan(&m, &opts).unwrap();
+    assert_eq!(qwen4::check_against_approved(&approved_id, &fresh).unwrap_err().coded().code, Code::PlanInputChanged);
+}
+
+#[test]
+fn a_saved_weight_carrying_model_shard_resolves_through_modelmeta_into_the_launch() {
+    use crate::adapter::SideInputs;
+    use crate::modelmeta::{resolve_ple, ModelStore};
+    use crate::qwen4_tests::gguf;
+
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    strata_build(&lib, t.path());
+    let strata = StrataAdapter::new(lib.clone());
+    let side = SideInputs::for_engine(EngineId::Strata);
+    let model_path = gguf(&lib.root().join("models/o/own/main"), "model.gguf", true, 1);
+    let model_id = "o/own/main/model.gguf";
+    let store = ModelStore::new(&lib);
+    store.set_ple_gguf(model_id, Some(model_id)).unwrap();
+    let meta = store.get(model_id).unwrap();
+    assert_eq!(meta.ple_gguf.as_deref(), Some(model_id));
+    let resolved = resolve_ple(&lib, model_id, &meta, None, side).unwrap().unwrap();
+    assert_eq!(resolved, model_path);
+
+    let m = ModelFiles::from_gguf(&model_path).unwrap();
+    stamp_strata_gguf(&lib, t.path(), &m);
+    let opts = LaunchOptions { ple_gguf: Some(resolved), ..Default::default() };
+    let approved = strata.resolve_inputs(strata.plan(&m, &opts).unwrap(), &NoProgress).unwrap();
+    assert_eq!(qwen4::check_approved_inputs(&lib, &approved).map_err(|e| e.to_string()), Ok(()));
+    let prepared = strata.prepare(&approved, &NoProgress).unwrap();
+    assert_eq!(prepared.artifacts.get("ple"), Some(&model_path));
+    let preset = strata.presets().remove(0);
+    let spec = strata.launch_spec(&prepared, &preset, &HardwareFacts::default());
+    assert_eq!(PathBuf::from(value_after(&run_args(&spec), "--ple-gguf")), model_path);
+}

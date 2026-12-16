@@ -985,6 +985,13 @@ pub fn validate_ple_file(path: &Path) -> crate::Result<std::path::PathBuf> {
     validate_ple_structure(&label, path, true).map(|_| path.to_path_buf())
 }
 
+/// Validates a PLE choice in the context of the model that will read it: one of the owning model's own shards may carry
+/// ordinary weights beside the PLE tensor, while a file outside its shards must still be a standalone table-only PLE
+/// file. Conflicts with the model's own PLE-holding shard(s) are refused exactly as they are at plan time.
+pub(crate) fn validate_ple_choice_for_model(model: &ModelFiles, path: &Path) -> crate::Result<std::path::PathBuf> {
+    gguf_ple_source_with(model, Some(path)).map(|_| path.to_path_buf())
+}
+
 /// The GGUF file that holds the PLE table of a GGUF model: what the Strata GGUF route passes as `--ple-gguf`. `None` when this
 /// model has no table to pass and does not need one (see the last paragraph).
 ///
