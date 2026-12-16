@@ -209,6 +209,26 @@ fn identity_now(lib: &EngLibrary, model: &ModelFiles) -> Result<plinth_engines::
     plinth_engines::qwen4::identity_now(lib, model).map_err(|e| errors::from_engines(&e))
 }
 
+fn identity_now_with_ple(lib: &EngLibrary, model: &ModelFiles, ple: Option<&Path>) -> Result<plinth_engines::types::InputIdentity, UiErr> {
+    plinth_engines::qwen4::identity_now_with_ple(lib, model, ple).map_err(|e| errors::from_engines(&e))
+}
+
+fn ple_ui_err(id: &str, e: plinth_engines::manage::ManageError) -> UiErr {
+    ui(Code::StrataNoPleSource, &[("model", json!(id)), ("tensor", json!(plinth_engines::qwen4::PLE_TENSOR)), ("file", json!(e.message.clone())), ("renamed", json!(""))], &[errors::GO_PREPARE])
+}
+
+/// Resolves the saved per-model PLE choice for a model below the library, for Strata only, and returns its refusal when the
+/// saved file is gone or invalid instead of silently planning with another source.
+fn saved_ple(lib: &EngLibrary, root: &Path, model_path: &Path, engine: EngineId) -> Result<Option<PathBuf>, UiErr> {
+    if engine != EngineId::Strata {
+        return Ok(None);
+    }
+    let Some((_, _, id)) = super::hub::split_model_path(root, model_path) else { return Ok(None) };
+    let Ok(meta) = plinth_engines::modelmeta::ModelStore::new(lib).get(&id) else { return Ok(None) };
+    plinth_engines::modelmeta::resolve_ple(lib, &meta, None, plinth_engines::adapter::SideInputs::for_engine(engine))
+        .map_err(|e| ple_ui_err(&id, e))
+}
+
 /// A plan can be approved only with an identity of content for its model files: `Err` is the coded refusal (`plan_inputs_unresolved`).
 pub fn check_approvable(plan: &Value, model: &str) -> Result<plinth_engines::types::InputIdentity, UiErr> {
     approved_inputs(plan).filter(|i| i.approvable()).ok_or_else(|| ui(Code::PlanInputsUnresolved, &[("model", json!(model))], &[errors::REPREPARE_RETRY]))
@@ -217,8 +237,28 @@ pub fn check_approvable(plan: &Value, model: &str) -> Result<plinth_engines::typ
 /// The files of the model at `model_path` against the identity the user approved: `plan_input_changed` when they are not those
 /// files, `plan_inputs_unresolved` when there is no approval of content to hold them to. Blocking, reads no model file.
 pub fn hold_to_approved(root: &Path, model_path: &Path, approved: Option<&plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
+    hold_to_approved_for_engine(root, model_path, EngineId::Strata, approved)
+}
+
+/// [`hold_to_approved`] for one engine: a Strata GGUF model's saved PLE choice is part of the identity that is rechecked,
+/// so a PLE table replaced after approval makes the reuse/start path refuse with `plan_input_changed`.
+pub fn hold_to_approved_for_engine(root: &Path, model_path: &Path, engine: EngineId, approved: Option<&plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
     let model = model_files(model_path)?;
-    let now = identity_now(&EngLibrary::new(root), &model)?;
+    let lib = EngLibrary::new(root);
+    let now = if engine == EngineId::Strata {
+        let ple = saved_ple(&lib, root, model_path, engine)?;
+        identity_now_with_ple(&lib, &model, ple.as_deref())?
+    } else {
+        identity_now(&lib, &model)?
+    };
+    plinth_engines::qwen4::hold_to_approved(approved, Some(&now), &model).map_err(|e| errors::from_engines(&e))
+}
+
+/// [`hold_to_approved`] with the launch options already resolved (the start's actual PLE choice, not only the saved model
+/// setting): the identity is the one the plan named, so a PLE changed between plan/prepare and the start is refused.
+pub fn hold_to_approved_with_ple(root: &Path, model_path: &Path, ple: Option<&Path>, approved: Option<&plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
+    let model = model_files(model_path)?;
+    let now = identity_now_with_ple(&EngLibrary::new(root), &model, ple)?;
     plinth_engines::qwen4::hold_to_approved(approved, Some(&now), &model).map_err(|e| errors::from_engines(&e))
 }
 
@@ -228,7 +268,18 @@ pub fn hold_to_approved(root: &Path, model_path: &Path, approved: Option<&plinth
 /// by every plan. The caller loads the model first, so that its sink can name each part of the set (the prepare screen shows
 /// "part n of m").
 pub fn resolve_model_for_approval(root: &Path, model: &ModelFiles, sink: &dyn plinth_engines::adapter::Progress) -> Result<(), UiErr> {
-    plinth_engines::qwen4::resolve_content(&EngLibrary::new(root), model, sink).map_err(|e| errors::from_engines(&e))
+    resolve_model_for_approval_with_ple(root, model, None, sink)
+}
+
+/// [`resolve_model_for_approval`] including the chosen PLE table a Strata GGUF launch will read, so the approval identity
+/// is of content before the plan is shown. Runs in the caller's blocking worker with progress and cancellation.
+pub fn resolve_model_for_approval_with_ple(root: &Path, model: &ModelFiles, ple: Option<&Path>, sink: &dyn plinth_engines::adapter::Progress) -> Result<(), UiErr> {
+    let lib = EngLibrary::new(root);
+    if ple.is_some() {
+        plinth_engines::qwen4::resolve_content_with_ple(&lib, model, ple, sink).map_err(|e| errors::from_engines(&e))
+    } else {
+        plinth_engines::qwen4::resolve_content(&lib, model, sink).map_err(|e| errors::from_engines(&e))
+    }
 }
 
 fn installed_for(a: &dyn EngineAdapter, facts: &HardwareFacts) -> Vec<InstalledBuild> {
@@ -379,11 +430,16 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         notices.push(plinth_engines::basalt::native_pack::unverified_coded(pack, size, plinth_engines::model_digest::known(&lib, pack).as_deref()));
     }
     let mut exact = false;
-    // the identity of the model's files, whether or not an engine is installed: the approval is of the files, not of a build
-    let inputs = identity_now(&lib, &model)?;
     // The PLE table the person chose for this model (issue #62), when Strata's GGUF route would read one:
     // the plan, the conversion and the start all use it, validated before anything is planned.
-    let ple_opts = ple_options(&lib, root, model_path, a.side_inputs());
+    let ple_opts = ple_options(&lib, root, model_path, a.side_inputs())?;
+    // the identity of the model's files, whether or not an engine is installed: the approval is of the files, not of a build
+    // (including the selected PLE table when Strata's GGUF route reads one outside the model's own shards)
+    let inputs = if id == EngineId::Strata {
+        identity_now_with_ple(&lib, &model, ple_opts.ple_gguf.as_deref())?
+    } else {
+        identity_now(&lib, &model)?
+    };
     if !installed.is_empty() {
         let plan: PrepPlan = a.plan_for_hardware(&model, &ple_opts, facts).map_err(|e| errors::from_engines(&e))?;
         steps = plan.steps.iter().map(|s| json!(s)).collect();
@@ -590,7 +646,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
             return;
         }
     };
-    if let Err(u) = held(&root, &model_path, &approved).await {
+    if let Err(u) = held(&root, &model_path, id, &approved).await {
         ev_err(&h, &task, "check", &u);
         return;
     }
@@ -634,7 +690,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     ev(&h, &task, "download", "done", json!({ "pct": 1.0, "message": mp(Code::QengReady, &[("name", json!(name))]) }));
     // the same files as were approved, now that the engine is installed (the first install takes a while, and it is no reason
     // to take other files)
-    if let Err(u) = held(&root, &model_path, &approved).await {
+    if let Err(u) = held(&root, &model_path, id, &approved).await {
         ev_err(&h, &task, "convert", &u);
         return;
     }
@@ -695,7 +751,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
         Ok(Ok(true)) => ev(&h, &task, "convert", "done", json!({ "pct": 1.0, "message": m(Code::QengConvertDone) })),
         Ok(Ok(false)) => {
             // nothing is converted and what is reused is only the one that belongs to these files: they are still the approved ones
-            if let Err(u) = held(&root, &model_path, &approved).await {
+            if let Err(u) = held(&root, &model_path, id, &approved).await {
                 ev_err(&h, &task, "convert", &u);
                 return;
             }
@@ -730,9 +786,9 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
 }
 
 /// [`hold_to_approved`] off the async thread.
-async fn held(root: &Path, model_path: &Path, approved: &plinth_engines::types::InputIdentity) -> Result<(), UiErr> {
+async fn held(root: &Path, model_path: &Path, engine: EngineId, approved: &plinth_engines::types::InputIdentity) -> Result<(), UiErr> {
     let (r, p, a) = (root.to_path_buf(), model_path.to_path_buf(), approved.clone());
-    tokio::task::spawn_blocking(move || hold_to_approved(&r, &p, Some(&a))).await.map_err(|e| ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[]))?
+    tokio::task::spawn_blocking(move || hold_to_approved_for_engine(&r, &p, engine, Some(&a))).await.map_err(|e| ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[]))?
 }
 
 /// The convert step of a run, blocking. Plans again now that a build exists, reads the model files Plinth has no digest for (the sink
@@ -743,17 +799,17 @@ async fn held(root: &Path, model_path: &Path, approved: &plinth_engines::types::
 /// this model (issue #62), when the engine reads one. Looked up by the model's id below the library;
 /// a model outside the library has no saved choice. An unreadable or invalid choice is left to the
 /// plan/start refusal, which names it — the plan is never made with a different file silently.
-fn ple_options(lib: &EngLibrary, root: &Path, model_path: &Path, side: plinth_engines::adapter::SideInputs) -> LaunchOptions {
+pub(crate) fn ple_options(lib: &EngLibrary, root: &Path, model_path: &Path, side: plinth_engines::adapter::SideInputs) -> Result<LaunchOptions, UiErr> {
     let mut opts = LaunchOptions::default();
     if !side.ple {
-        return opts;
+        return Ok(opts);
     }
-    let Some((_, _, id)) = super::hub::split_model_path(root, model_path) else { return opts };
-    let Ok(meta) = plinth_engines::modelmeta::ModelStore::new(lib).get(&id) else { return opts };
-    if let Ok(Some(p)) = plinth_engines::modelmeta::resolve_ple(lib, &meta, None, side) {
+    let Some((_, _, id)) = super::hub::split_model_path(root, model_path) else { return Ok(opts) };
+    let Ok(meta) = plinth_engines::modelmeta::ModelStore::new(lib).get(&id) else { return Ok(opts) };
+    if let Some(p) = plinth_engines::modelmeta::resolve_ple(lib, &meta, None, side).map_err(|e| ple_ui_err(&id, e))? {
         opts.ple_gguf = Some(p);
     }
-    opts
+    Ok(opts)
 }
 
 pub(crate) fn prepare_step(
@@ -768,7 +824,9 @@ pub(crate) fn prepare_step(
 ) -> Result<bool, plinth_engines::Error> {
     let a = make(app, root, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     let model = model_files(model_path).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
-    let plan = a.plan_for_hardware(&model, &ple_options(&EngLibrary::new(root), root, model_path, a.side_inputs()), facts)?;
+    let ple_opts = ple_options(&EngLibrary::new(root), root, model_path, a.side_inputs())
+        .map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
+    let plan = a.plan_for_hardware(&model, &ple_opts, facts)?;
     // The files must be the ones the user approved, by content. A file Plinth holds no digest for (it changed since it was read) is
     // read once (the sink shows the file and its size), and its digest is then compared with the approved one. The plan is not used
     // before that.
@@ -891,7 +949,8 @@ pub fn ready_or_explain(app: &App, root: &Path, id: EngineId, model_path: &Path,
         return Err(ui(Code::QengNotInstalled, &[("engine", json!(label(id)))], &[errors::GO_PREPARE]));
     }
     super::launch_check::specialist(a.as_ref(), facts)?;
-    let plan = a.plan_for_hardware(&model, &LaunchOptions::default(), facts).map_err(|e| errors::from_engines(&e))?;
+    let ple_opts = ple_options(&EngLibrary::new(root), root, model_path, a.side_inputs())?;
+    let plan = a.plan_for_hardware(&model, &ple_opts, facts).map_err(|e| errors::from_engines(&e))?;
     if let Some(d) = &plan.derived {
         if d.state != "ready" {
             return Err(ui(

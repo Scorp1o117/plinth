@@ -1049,6 +1049,7 @@ fn path_rel(_lib: &Library, p: &Path, plan: &PlanRec) -> Option<String> {
 pub struct PlanRead {
     h: AppHandle,
     shards: Vec<PathBuf>,
+    ple: Option<PathBuf>,
 }
 
 impl PlanRead {
@@ -1060,10 +1061,29 @@ impl PlanRead {
 
 impl plinth_engines::adapter::Progress for PlanRead {
     fn event(&self, e: plinth_engines::adapter::ProgressEvent) {
-        if let Some(p) = plan_read_event(&e, &self.shards).or_else(|| plan_base_event(&e)) {
+        if let Some(p) = plan_read_event(&e, &self.shards)
+            .or_else(|| plan_ple_read_event(&e, self.ple.as_deref()))
+            .or_else(|| plan_base_event(&e))
+        {
             let _ = self.h.emit("task://progress", p);
         }
     }
+}
+
+/// The plan read of the chosen PLE table outside the model's shards (task `hash ple`), shown as its own file line while the
+/// large file is read once, with the same progress fields as a model part.
+pub fn plan_ple_read_event(e: &plinth_engines::adapter::ProgressEvent, ple: Option<&Path>) -> Option<Value> {
+    if e.task != "hash ple" {
+        return None;
+    }
+    let file = ple?.file_name().map(|f| f.to_string_lossy().into_owned())?;
+    let pct = e.total_bytes.filter(|t| *t > 0).map(|t| (e.done_bytes as f64 / t as f64).clamp(0.0, 1.0)).unwrap_or(0.0);
+    Some(json!({
+        "task_id": "plan", "kind": "plan", "step": "check", "state": "running",
+        "file": file, "part": 1, "parts": 1,
+        "bytes_done": e.done_bytes, "bytes_total": e.total_bytes,
+        "pct": pct, "message": e.message, "ts_ms": now_ms(),
+    }))
 }
 
 /// The event that shows the read of the official base pack a Basalt patch would apply to: one file, so part 1 of 1.
@@ -1112,8 +1132,11 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
         // it imported or downloaded are not), before the plan is made and shown. The read tells the prepare screen which file and
         // which part it is on, and how many bytes of it are done.
         let model = qeng::model_files(&mpath)?;
-        let sink = PlanRead { h: h2, shards: model.shards.clone() };
-        let read = qeng::resolve_model_for_approval(&r, &model, &sink);
+        // The PLE table Strata's GGUF route will read (the saved per-model choice, validated) is read by content here too.
+        let ple_opts = qeng::ple_options(&plinth_engines::Library::new(&r), &r, &mpath, plinth_engines::adapter::SideInputs::for_engine(id))?;
+        let ple_path = ple_opts.ple_gguf.clone();
+        let sink = PlanRead { h: h2, shards: model.shards.clone(), ple: ple_path.clone() };
+        let read = qeng::resolve_model_for_approval_with_ple(&r, &model, ple_path.as_deref(), &sink);
         if let Err(e) = read {
             sink.finish();
             return Err(e);
@@ -1310,6 +1333,20 @@ mod tests {
         // A note that is not about switching (the verifying/storing notes) stays the phase the state names.
         let verifying = Coded::new(Code::ProgressVerifying);
         assert_eq!(download_phase(&ev(TaskState::Verifying, Some(verifying))).0, "verifying");
+    }
+
+    #[test]
+    fn a_plan_read_of_a_chosen_ple_table_names_the_file_it_is_reading() {
+        let ple = Path::new(r"D:\models\chosen-ple.gguf");
+        let e = ProgressEvent { task: "hash ple".into(), done_bytes: 50, total_bytes: Some(200), message: None };
+        let p = plan_ple_read_event(&e, Some(ple)).expect("the chosen PLE read has a progress line");
+        assert_eq!(p["kind"], "plan");
+        assert_eq!(p["state"], "running");
+        assert_eq!(p["file"], "chosen-ple.gguf");
+        assert_eq!(p["pct"], 0.25);
+        assert!(plan_ple_read_event(&e, None).is_none());
+        let other = ProgressEvent { task: "hash weights:shard-1".into(), done_bytes: 1, total_bytes: Some(2), message: None };
+        assert!(plan_ple_read_event(&other, Some(ple)).is_none());
     }
 
     #[test]

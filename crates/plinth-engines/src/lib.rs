@@ -66,6 +66,7 @@ pub mod multigpu;
 pub mod native_step;
 pub mod params;
 pub mod model_digest;
+pub(crate) mod ple_gguf;
 pub mod mtp;
 pub mod modelmeta;
 pub mod net;
@@ -76,6 +77,8 @@ pub mod port;
 pub mod qwen4;
 #[cfg(test)]
 mod qwen4_tests;
+#[cfg(test)]
+mod ple_step_a_tests;
 pub mod recommend;
 pub mod routes;
 pub mod runner;

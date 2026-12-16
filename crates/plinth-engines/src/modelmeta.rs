@@ -689,8 +689,11 @@ mod tests {
 
     #[test]
     fn a_chosen_ple_table_is_validated_saved_and_resolved_for_strata_only() {
-        // a real GGUF header holding the PLE tensor, and one without it
-        let ple_bytes = crate::gguf::testutil::Builder::new().str("general.architecture", "qwen4exp").tensor("per_layer_token_embd.weight").build();
+        // a real table-only GGUF holding the PLE tensor (Q8_0 [128, 2]), and one without it
+        let ple_bytes = crate::gguf::testutil::Builder::new()
+            .tensor_typed("per_layer_token_embd.weight", &[128, 2], 8, 0)
+            .data(128 / 32 * 34 * 2)
+            .build();
         let plain_bytes = crate::gguf::testutil::Builder::new().str("general.architecture", "llama").tensor("t").build();
         let ple_id = "o/shared/main/PLE-Q4.gguf";
         let bad_id = "o/shared/main/not-ple.gguf";

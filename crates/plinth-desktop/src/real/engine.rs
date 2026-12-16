@@ -563,8 +563,9 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
         .map_err(fail)?;
     // The model this start loads is the one that was approved, by its content: looked up again by name, it may be another file now.
     if q4.is_some() && approved.is_some() {
+        let engine_id = q4.unwrap_or(EngineId::LlamaCpp);
         let (r2, p2, a2) = (root.clone(), path.clone(), approved.clone());
-        tokio::task::spawn_blocking(move || qeng::hold_to_approved(&r2, &p2, a2.as_ref()))
+        tokio::task::spawn_blocking(move || qeng::hold_to_approved_for_engine(&r2, &p2, engine_id, a2.as_ref()))
             .await
             .map_err(|e| internal_plain(e.to_string()))
             .map_err(fail)?
@@ -639,6 +640,16 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
     }
     if let Some(id) = model_id.as_deref() {
         last_good::apply_once(app, &lib, id, adapter_dyn.id(), preset_id, profile_used.as_deref(), &mut opts).map_err(fail)?;
+    }
+    // The actual resolved PLE table (saved choice, profile or launch file) is part of the approval identity: check it now,
+    // before an existing model is stopped, and let the host check it again under its locks before the process starts.
+    if approved.is_some() && q4 == Some(EngineId::Strata) {
+        let (r2, p2, ple, a2) = (root.clone(), path.clone(), opts.ple_gguf.clone(), approved.clone());
+        tokio::task::spawn_blocking(move || qeng::hold_to_approved_with_ple(&r2, &p2, ple.as_deref(), a2.as_ref()))
+            .await
+            .map_err(|e| internal_plain(e.to_string()))
+            .map_err(fail)?
+            .map_err(fail)?;
     }
     // A stale restore must fail before stopping the running model. Validate the
     // actual resolved options once, then use that same set for the new start.

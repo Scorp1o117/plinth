@@ -378,13 +378,62 @@ pub fn resolve_content(lib: &Library, model: &ModelFiles, sink: &dyn crate::adap
     Ok(())
 }
 
-/// The identity of the model's input files as they are now, from the digests Plinth already has (no file is read): `hashed` when
-/// every part has one, else a preview of path, size and modification time per part.
-pub fn input_identity(lib: &Library, model: &ModelFiles) -> InputIdentity {
-    let parts = shard_identities(lib, model);
+/// Only a GGUF model selects a PLE table through [`gguf_ple_source_with`]; native `.strata`/`.basalt` packs have their own
+/// companion rules and must not be parsed as GGUF here.
+fn is_gguf_model(model: &ModelFiles) -> bool {
+    model
+        .shards
+        .first()
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_none_or(|e| !e.eq_ignore_ascii_case("strata") && !e.eq_ignore_ascii_case("basalt"))
+}
+
+/// Like [`resolve_content`], and for the Strata GGUF route also reads the PLE table that this launch actually selects (the
+/// model's own part, or the person's chosen file outside the shards) once, with progress and cancellation. The selection is
+/// validated first, so a missing, conflicting or malformed PLE table is refused before any large model file is read.
+pub fn resolve_content_with_ple(lib: &Library, model: &ModelFiles, chosen: Option<&Path>, sink: &dyn crate::adapter::Progress) -> crate::Result<()> {
+    let selected = if is_gguf_model(model) { gguf_ple_source_with(model, chosen)? } else { None };
+    resolve_content(lib, model, sink)?;
+    if let Some(selected) = selected {
+        if !model.shards.iter().chain(model.companions.iter()).any(|p| same_file(p, &selected)) {
+            model_digest::ensure(lib, "ple", &selected, sink)?;
+        }
+    }
+    Ok(())
+}
+
+fn identity_from_parts(parts: &[(String, String, bool)]) -> InputIdentity {
     let hashed = parts.iter().all(|(_, _, h)| *h);
     let joined = parts.iter().map(|(role, id, _)| format!("{role}={id}")).collect::<Vec<_>>().join("\n");
     InputIdentity { id: plinth_core::hash::sha256_bytes(joined.as_bytes()), hashed }
+}
+
+/// The identity of the model's input files as they are now, from the digests Plinth already has (no file is read): `hashed` when
+/// every part has one, else a preview of path, size and modification time per part.
+pub fn input_identity(lib: &Library, model: &ModelFiles) -> InputIdentity {
+    identity_from_parts(&shard_identities(lib, model))
+}
+
+/// The identity of what a Strata GGUF launch reads, including the PLE table actually selected (the model's own part, or a
+/// chosen file outside the shards). The chosen PLE is a content role of its own (`ple:selected`, never `weights:shard-*`),
+/// carries the file identity as well as the SHA-256 (so a same-size, same-time replacement at the same path is not taken for
+/// the approved file), and is a preview until [`resolve_content_with_ple`] has read it. A conflict or invalid selection is an
+/// error here too: no approval is made for a selection that cannot be carried out.
+pub fn input_identity_with_ple(lib: &Library, model: &ModelFiles, chosen: Option<&Path>) -> crate::Result<InputIdentity> {
+    let mut parts = shard_identities(lib, model);
+    if is_gguf_model(model) {
+        if let Some(selected) = gguf_ple_source_with(model, chosen)? {
+            if !model.shards.iter().chain(model.companions.iter()).any(|p| same_file(p, &selected)) {
+                let token = file_token(&selected);
+                match model_digest::known(lib, &selected) {
+                    Some(sha) => parts.push(("ple:selected".into(), format!("{sha}:{token}"), true)),
+                    None => parts.push((format!("{UNHASHED}ple"), format!("{}:{token}", file_identity(&selected)), false)),
+                }
+            }
+        }
+    }
+    Ok(identity_from_parts(&parts))
 }
 
 fn plan_refusal(code: plinth_core::msg::Code, model: &ModelFiles, message: String) -> crate::Error {
@@ -398,7 +447,13 @@ fn plan_refusal(code: plinth_core::msg::Code, model: &ModelFiles, message: Strin
 /// still have the identity the plan was approved with. A file replaced, restored or edited since is refused with a coded
 /// error that tells the user to plan again.
 pub fn check_approved_inputs(lib: &Library, plan: &PrepPlan) -> crate::Result<()> {
-    check_identity(plan, || Ok(input_identity(lib, &plan.model)))
+    check_identity(plan, || {
+        if plan.engine == crate::types::EngineId::Strata && is_gguf_model(&plan.model) {
+            input_identity_with_ple(lib, &plan.model, plan.options.ple_gguf.as_deref())
+        } else {
+            Ok(input_identity(lib, &plan.model))
+        }
+    })
 }
 
 /// [`check_approved_inputs`] with the identity of the files as they are now given by `now_of`: the same two refusals for a plan
@@ -490,11 +545,27 @@ pub fn identity_now(lib: &Library, model: &ModelFiles) -> crate::Result<InputIde
     }
 }
 
+/// [`identity_now`] for a Strata GGUF launch with its selected PLE table: native packs keep their pack/PLE/tokenizer identity,
+/// any other model includes the chosen PLE file selected by [`gguf_ple_source_with`].
+pub fn identity_now_with_ple(lib: &Library, model: &ModelFiles, chosen: Option<&Path>) -> crate::Result<InputIdentity> {
+    if is_strata_native(model.first()) {
+        native_input_identity(lib, model)
+    } else if is_gguf_model(model) {
+        input_identity_with_ple(lib, model, chosen)
+    } else {
+        Ok(input_identity(lib, model))
+    }
+}
+
 /// Makes a preview plan executable: reads each part that has no digest once (with progress), plans again so that the derived
 /// folder, the sizes and the steps are those of the files as they are now, and returns the plan with the identity of their
 /// content. The approved write cap stays.
 pub fn resolve_plan(lib: &Library, plan: PrepPlan, replan: impl Fn(&ModelFiles, &crate::types::LaunchOptions) -> crate::Result<PrepPlan>, sink: &dyn crate::adapter::Progress) -> crate::Result<PrepPlan> {
-    resolve_content(lib, &plan.model, sink)?;
+    if plan.engine == crate::types::EngineId::Strata && is_gguf_model(&plan.model) {
+        resolve_content_with_ple(lib, &plan.model, plan.options.ple_gguf.as_deref(), sink)?;
+    } else {
+        resolve_content(lib, &plan.model, sink)?;
+    }
     let mut fresh = replan(&plan.model, &plan.options)?;
     fresh.write_cap = plan.write_cap;
     Ok(fresh)
@@ -623,40 +694,305 @@ pub fn native_ple(model: &ModelFiles) -> std::path::PathBuf {
 /// The tensor Strata's `--ple-gguf` reads.
 pub const PLE_TENSOR: &str = "per_layer_token_embd.weight";
 
-/// Validates a caller-chosen PLE file (issue #62): it must exist and really hold the tensor
-/// Strata reads. Returns the file, or a coded refusal naming what is wrong with it — a file
-/// without the tensor is never passed on as `--ple-gguf`.
-pub fn validate_ple_file(path: &Path) -> crate::Result<std::path::PathBuf> {
+/// The same file, whatever the spelling of the two paths: canonicalization covers symlinks and Windows case, and the
+/// volume/file identity covers a hard link under another path.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(x), Ok(y)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if x == y {
+            return true;
+        }
+    }
+    match (plinth_runtime::filelock::identity_of(a), plinth_runtime::filelock::identity_of(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn file_token(path: &Path) -> String {
+    plinth_runtime::filelock::identity_of(path).map(|id| id.token()).unwrap_or_else(|_| "unreadable".into())
+}
+
+/// A cheap version token for a selected PLE file: size, modification time, volume/file identity and a sample of its bytes.
+/// It catches an in-place edit of the same size as well as a replacement at the same path between two launch steps.
+pub(crate) fn ple_version(path: &Path) -> String {
+    let (size, mtime) = plinth_runtime::digests::stat(path).unwrap_or((0, 0));
+    let sample = plinth_runtime::digests::witness(path).unwrap_or_default();
+    format!("{size}|{mtime}|{}|{sample}", file_token(path))
+}
+
+fn ple_params(model_label: &str, path: &Path) -> serde_json::Map<String, serde_json::Value> {
     let mut params = serde_json::Map::new();
-    params.insert("model".into(), path.to_string_lossy().into_owned().into());
+    params.insert("model".into(), model_label.to_string().into());
     params.insert("tensor".into(), PLE_TENSOR.into());
     params.insert("file".into(), path.to_string_lossy().into_owned().into());
     params.insert("renamed".into(), String::new().into());
+    params
+}
+
+fn ple_missing(model_label: &str, path: &Path) -> crate::Error {
+    crate::Error::refused(
+        plinth_core::msg::Code::StrataNoPleSource,
+        format!("The chosen PLE file {} does not exist or is not a file. Choose the GGUF file that holds {} (--ple-gguf), or use another engine for this model.", path.display(), PLE_TENSOR),
+        ple_params(model_label, path),
+    )
+}
+
+fn ple_no_tensor(model_label: &str, path: &Path) -> crate::Error {
+    crate::Error::refused(
+        plinth_core::msg::Code::StrataNoPleSource,
+        format!("{} holds no {} tensor, so Strata cannot read its per-layer token table from it. Choose a GGUF file that really contains that tensor (--ple-gguf), or use another engine for this model.", path.display(), PLE_TENSOR),
+        ple_params(model_label, path),
+    )
+}
+
+fn ple_bad(model_label: &str, path: &Path, reason: impl AsRef<str>) -> crate::Error {
+    crate::Error::refused(
+        plinth_core::msg::Code::StrataNoPleSource,
+        format!(
+            "The PLE table {} cannot be used: {}. Choose a GGUF file that holds {} in the layout Strata reads (--ple-gguf), or use another engine for this model. Nothing is converted.",
+            path.display(),
+            reason.as_ref(),
+            PLE_TENSOR
+        ),
+        ple_params(model_label, path),
+    )
+}
+
+fn ple_conflict(model: &ModelFiles, holders: &[std::path::PathBuf], chosen: Option<&Path>) -> crate::Error {
+    let model_label = model.shards.first().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| model.name.clone());
+    let list = holders.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+    let message = match chosen {
+        Some(c) => format!(
+            "The model {model_label} already reads its PLE table ({PLE_TENSOR}) from {list}, but you chose a different PLE file {}. Plinth will not ignore the choice or silently use the model's part instead. Choose that same file, clear the PLE choice, or use another engine for this model. Nothing is converted.",
+            c.display()
+        ),
+        None => format!(
+            "More than one part of the model {model_label} holds {PLE_TENSOR}: {list}. Plinth cannot tell which one Strata should read; choose one explicitly (--ple-gguf) or use another engine for this model. Nothing is converted."
+        ),
+    };
+    let file = chosen.map(Path::to_path_buf).unwrap_or_else(|| holders.first().cloned().unwrap_or_default());
+    crate::Error::refused(plinth_core::msg::Code::StrataNoPleSource, message, ple_params(&model_label, &file))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PleKind {
+    Normal,
+    F8,
+    Nvfp4,
+}
+
+/// Validate the intrinsic GGUF structure of a candidate PLE file against the Strata v0.2.31 contract. When
+/// `require_table_only` is set (a file chosen outside the model's own shards, or [`validate_ple_file`]), the file must hold
+/// only `per_layer_token_embd.weight`; a model's own part may carry other tensors too, as long as the PLE tensor fits inside
+/// the file's data section at its own offset.
+fn validate_ple_structure(model_label: &str, path: &Path, require_table_only: bool) -> crate::Result<(crate::ple_gguf::GgufLite, usize, PleKind)> {
     if !path.is_file() {
-        params.insert("file".into(), path.to_string_lossy().into_owned().into());
-        return Err(crate::Error::refused(
-            plinth_core::msg::Code::StrataNoPleSource,
-            format!("The chosen PLE file {} does not exist or is not a file. Choose the GGUF file that holds {} (--ple-gguf), or use another engine for this model.", path.display(), PLE_TENSOR),
-            params,
-        ));
+        return Err(ple_missing(model_label, path));
     }
-    if !crate::gguf::has_tensor(path, PLE_TENSOR) {
-        params.insert("file".into(), path.to_string_lossy().into_owned().into());
-        return Err(crate::Error::refused(
-            plinth_core::msg::Code::StrataNoPleSource,
-            format!("{} holds no {} tensor, so Strata cannot read its per-layer token table from it. Choose a GGUF file that really contains that tensor (--ple-gguf), or use another engine for this model.", path.display(), PLE_TENSOR),
-            params,
-        ));
+    let info = crate::ple_gguf::read(path).map_err(|e| ple_bad(model_label, path, format!("it is not a readable GGUF file ({e})")))?;
+    if info.general_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("adapter")) {
+        return Err(ple_bad(model_label, path, "it declares general.type=adapter (a LoRA adapter), not a model or a PLE table"));
+    }
+    let ple_indices: Vec<usize> = info.tensors.iter().enumerate().filter(|(_, t)| t.name == PLE_TENSOR).map(|(i, _)| i).collect();
+    match ple_indices.as_slice() {
+        [] => Err(ple_no_tensor(model_label, path)),
+        [idx] => {
+            if require_table_only && info.tensors.len() != 1 {
+                return Err(ple_bad(
+                    model_label,
+                    path,
+                    format!("it holds {} tensors, not only {PLE_TENSOR}; a standalone PLE table must hold only that tensor", info.tensors.len()),
+                ));
+            }
+            let t = &info.tensors[*idx];
+            if t.dims.len() != 2 || t.dims[0] == 0 || t.dims[1] == 0 {
+                return Err(ple_bad(model_label, path, format!("its {PLE_TENSOR} tensor is not a non-empty 2-D table (shape {:?})", t.dims)));
+            }
+            let kind = match t.ggml_type {
+                2 | 6 | 7 | 8 | 20 | 30 => PleKind::Normal,
+                24 => {
+                    let scale_ok = info.ple_scale.is_some_and(|s| s.is_finite() && s > 0.0);
+                    match info.ple_format.as_deref() {
+                        Some("f8_e4m3") if scale_ok => PleKind::F8,
+                        Some("nvfp4x16") if scale_ok => PleKind::Nvfp4,
+                        Some(f) => {
+                            return Err(ple_bad(
+                                model_label,
+                                path,
+                                format!("its {PLE_TENSOR} uses I8 with strata.ple.format={f:?}, but Strata needs \"f8_e4m3\" or \"nvfp4x16\" and a positive strata.ple.scale"),
+                            ))
+                        }
+                        None => {
+                            return Err(ple_bad(
+                                model_label,
+                                path,
+                                format!("its {PLE_TENSOR} uses I8 without strata.ple.format = f8_e4m3/nvfp4x16 and a positive strata.ple.scale"),
+                            ))
+                        }
+                    }
+                }
+                other => {
+                    return Err(ple_bad(
+                        model_label,
+                        path,
+                        format!("its {PLE_TENSOR} is ggml type {other}, which is not a format Strata can read (IQ4_NL, Q5_0, Q5_1, Q8_0, Q4_0, BF16, or I8 FP8/NVFP4 with metadata)"),
+                    ))
+                }
+            };
+            let need = crate::ple_gguf::GgufLite::tensor_bytes(t).map_err(|e| ple_bad(model_label, path, e))?;
+            if info.data_start > info.file_len {
+                return Err(ple_bad(model_label, path, format!("its data section starts at {} past the file size {}", info.data_start, info.file_len)));
+            }
+            let have = info.file_len - info.data_start;
+            if t.offset > have || need > have - t.offset {
+                return Err(ple_bad(
+                    model_label,
+                    path,
+                    format!(
+                        "its {PLE_TENSOR} needs {need} bytes at data offset {} but the file holds only {have} bytes from data_start {} (truncated or damaged)",
+                        t.offset, info.data_start
+                    ),
+                ));
+            }
+            if require_table_only && (t.offset != 0 || need != have) {
+                return Err(ple_bad(
+                    model_label,
+                    path,
+                    format!(
+                        "its only tensor is {need} bytes at offset {} but the file's data section holds {have} bytes from data_start {}; a table-only PLE file must start at offset 0 and fill its data section exactly",
+                        t.offset, info.data_start
+                    ),
+                ));
+            }
+            Ok((info, *idx, kind))
+        }
+        _ => Err(ple_bad(model_label, path, format!("it lists {PLE_TENSOR} more than once"))),
+    }
+}
+
+struct ModelPleSpec {
+    arch: Option<String>,
+    expected_dim: Option<u64>,
+    row_end: Option<u64>,
+    row_error: Option<String>,
+}
+
+fn model_ple_spec(model: &ModelFiles) -> Option<ModelPleSpec> {
+    let first = model.shards.first()?.clone();
+    let Ok(info) = crate::ple_gguf::read(&first) else {
+        return Some(ModelPleSpec { arch: model.facts.architecture.clone(), expected_dim: None, row_end: None, row_error: None });
+    };
+    let arch = info.architecture.clone().or_else(|| model.facts.architecture.clone());
+    let expected_dim = info.embedding_length_per_layer_input.or_else(|| {
+        let emb = info.embedding_length?;
+        let denom = info.ngram_size?.checked_sub(1)?.checked_mul(info.heads_per_ngram?)?;
+        if denom == 0 || emb % denom != 0 {
+            return None;
+        }
+        Some(emb / denom)
+    }).or_else(|| (arch.as_deref() == Some(ARCH)).then_some(128));
+    let (row_end, row_error) = match (&info.ple_head_offsets, &info.ple_head_vocab_sizes) {
+        (Some(offsets), Some(vocabs)) => {
+            if offsets.len() != vocabs.len() || offsets.is_empty() {
+                (
+                    None,
+                    Some(format!(
+                        "the model header's ple.head_offsets ({} entries) and ple.head_vocab_sizes ({} entries) are inconsistent",
+                        offsets.len(),
+                        vocabs.len()
+                    )),
+                )
+            } else {
+                let mut end = 0u64;
+                let mut err = None;
+                for (&o, &v) in offsets.iter().zip(vocabs) {
+                    match o.checked_add(v) {
+                        Some(e) => end = end.max(e),
+                        None => {
+                            err = Some("the model header's PLE head range overflows 64 bits".to_string());
+                            break;
+                        }
+                    }
+                }
+                if err.is_some() {
+                    (None, err)
+                } else {
+                    (Some(end), None)
+                }
+            }
+        }
+        _ => (None, None),
+    };
+    Some(ModelPleSpec { arch, expected_dim, row_end, row_error })
+}
+
+fn validate_ple_for_model(model: &ModelFiles, path: &Path) -> crate::Result<std::path::PathBuf> {
+    let model_label = model.shards.first().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| model.name.clone());
+    let in_shards = model.shards.iter().any(|p| same_file(p, path));
+    let (info, idx, kind) = validate_ple_structure(&model_label, path, !in_shards)?;
+    let t = &info.tensors[idx];
+    if let Some(spec) = model_ple_spec(model) {
+        if let (Some(march), Some(carch)) = (spec.arch.as_deref(), info.architecture.as_deref()) {
+            if !carch.eq_ignore_ascii_case(march) && !carch.eq_ignore_ascii_case("strata-ple") {
+                return Err(ple_bad(&model_label, path, format!("its header declares architecture {carch:?}, but the model declares {march:?}")));
+            }
+        }
+        if let Some(err) = spec.row_error {
+            return Err(ple_bad(&model_label, path, err));
+        }
+        if let Some(expected) = spec.expected_dim {
+            let expected_ne0 = match kind {
+                PleKind::Nvfp4 => expected / 2 + expected / 16,
+                PleKind::F8 | PleKind::Normal => expected,
+            };
+            if t.dims[0] != expected_ne0 {
+                return Err(ple_bad(
+                    &model_label,
+                    path,
+                    format!(
+                        "its {PLE_TENSOR} has shape {:?}, but the model header expects row width {expected_ne0} (embedding_length_per_layer_input is {expected})",
+                        t.dims
+                    ),
+                ));
+            }
+        }
+        if let Some(row_end) = spec.row_end {
+            if t.dims[1] < row_end {
+                return Err(ple_bad(
+                    &model_label,
+                    path,
+                    format!(
+                        "its {PLE_TENSOR} has {} rows, fewer than the {row_end} rows the model header's ple.head_offsets/ple.head_vocab_sizes require",
+                        t.dims[1]
+                    ),
+                ));
+            }
+        }
     }
     Ok(path.to_path_buf())
+}
+
+/// Validates a caller-chosen PLE file (issue #62): it must exist, be a readable GGUF that holds the tensor Strata reads in
+/// the layout Strata's engine reads (a table-only file when chosen outside the model's own parts). Returns the file, or a
+/// coded refusal naming what is wrong with it — a file without the tensor, with other tensors, truncated, an adapter, or
+/// of an unsupported shape/type is never passed on as `--ple-gguf`. The model-specific shape and row checks live in
+/// [`gguf_ple_source_with`].
+pub fn validate_ple_file(path: &Path) -> crate::Result<std::path::PathBuf> {
+    let label = path.to_string_lossy().into_owned();
+    validate_ple_structure(&label, path, true).map(|_| path.to_path_buf())
 }
 
 /// The GGUF file that holds the PLE table of a GGUF model: what the Strata GGUF route passes as `--ple-gguf`. `None` when this
 /// model has no table to pass and does not need one (see the last paragraph).
 ///
-/// The PLE source comes first: a shard that holds the tensor, else the caller's chosen file
-/// ([`validate_ple_file`], issue #62) when one is given. A chosen file
-/// that does not hold the tensor is refused, never silently replaced by a shard guess.
+/// The selected source is validated against the model's header and the engine's table contract. A shard that holds the tensor
+/// is the automatic source; the caller's chosen file (issue #62) is used only when no shard holds the tensor. An explicit
+/// choice that differs from the model's own PLE part, or a missing/invalid choice, is refused rather than silently ignored; a
+/// model with more than one PLE-holding part is a conflict unless the choice names one of them. A chosen file that does not
+/// hold the tensor is refused, never silently replaced by a shard guess.
 ///
 /// What the pinned engine says (`strata.exe --help`, 0.1.77): `--ple-gguf PATH` is the n-gram/PLE shard, "the model's shard that
 /// holds per_layer_token_embd.weight", and without it the first layer's PLE is silently skipped, which changes every number. It
@@ -673,16 +1009,46 @@ pub fn gguf_ple_source(model: &ModelFiles) -> crate::Result<Option<std::path::Pa
     gguf_ple_source_with(model, None)
 }
 
-/// [`gguf_ple_source`] with the caller's chosen PLE file (issue #62): a shard that holds the
-/// tensor wins; otherwise the chosen file, validated by [`validate_ple_file`]; otherwise `None`
-/// for a model that has no table, or the coded refusal that names where the table usually is and
-/// that another engine can be used (for a model whose header says it should have one).
+/// [`gguf_ple_source`] with the caller's chosen PLE file (issue #62): the model's PLE-holding part(s), validated, or the chosen
+/// file, validated; conflicts are refused, never silently resolved by picking one.
 pub fn gguf_ple_source_with(model: &ModelFiles, chosen: Option<&Path>) -> crate::Result<Option<std::path::PathBuf>> {
-    if let Some(p) = model.shards.iter().find(|p| crate::gguf::read_facts(p).is_ok_and(|f| f.has_per_layer_token_embd)) {
-        return Ok(Some(p.clone()));
+    let holders: Vec<std::path::PathBuf> = model
+        .shards
+        .iter()
+        .filter(|p| crate::gguf::read_facts(p).is_ok_and(|f| f.has_per_layer_token_embd))
+        .cloned()
+        .collect();
+    if holders.len() > 1 {
+        if let Some(c) = chosen {
+            if let Some(matched) = holders.iter().find(|p| same_file(p, c)) {
+                validate_ple_for_model(model, matched)?;
+                return Ok(Some(matched.clone()));
+            }
+            // The choice is not one of the model's PLE parts: report its own problem if it has one, else the conflict.
+            return match validate_ple_for_model(model, c) {
+                Ok(_) => Err(ple_conflict(model, &holders, Some(c))),
+                Err(e) => Err(e),
+            };
+        }
+        return Err(ple_conflict(model, &holders, None));
+    }
+    if let Some(auto) = holders.first() {
+        if let Some(c) = chosen {
+            if same_file(auto, c) {
+                validate_ple_for_model(model, auto)?;
+                return Ok(Some(auto.clone()));
+            }
+            return match validate_ple_for_model(model, c) {
+                Ok(_) => Err(ple_conflict(model, &holders, Some(c))),
+                Err(e) => Err(e),
+            };
+        }
+        validate_ple_for_model(model, auto)?;
+        return Ok(Some(auto.clone()));
     }
     if let Some(p) = chosen {
-        return validate_ple_file(p).map(Some);
+        validate_ple_for_model(model, p)?;
+        return Ok(Some(p.to_path_buf()));
     }
     if !declares_ple(model) {
         return Ok(None);

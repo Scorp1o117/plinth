@@ -123,10 +123,32 @@ fn library_with_build(root: &Path) -> PathBuf {
     lib
 }
 
+/// A standalone PLE table: one Q8_0 [128, 2] tensor filling its data section exactly (272 bytes).
+fn ple_table(path: &Path) {
+    fn s(out: &mut Vec<u8>, v: &str) {
+        out.extend((v.len() as u64).to_le_bytes());
+        out.extend(v.as_bytes());
+    }
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    s(&mut b, "per_layer_token_embd.weight");
+    b.extend(2u32.to_le_bytes());
+    b.extend(128u64.to_le_bytes());
+    b.extend(2u64.to_le_bytes());
+    b.extend(8u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    b.resize(b.len().div_ceil(32) * 32, 0);
+    b.extend(vec![7u8; 128 / 32 * 34 * 2]);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, b).unwrap();
+}
+
 /// A valid chosen PLE table (holds the tensor) kept in its own folder.
 fn chosen_ple(root: &Path) -> PathBuf {
     let p = root.join("elsewhere").join("Qwen4-35B-A3B-PLE-Q4.gguf");
-    gguf(&p, &["per_layer_token_embd.weight"]);
+    ple_table(&p);
     p
 }
 
@@ -257,7 +279,7 @@ fn a_downloader_renamed_second_shard_opens_as_one_model() {
     let model = r.join("model");
     std::fs::create_dir_all(&model).unwrap();
     gguf(&model.join("set-00001-of-00002.gguf"), &["blk.0.attn_q.weight"]);
-    gguf(&model.join("set-00002-of-00002-2.gguf"), &["per_layer_token_embd.weight"]);
+    ple_table(&model.join("set-00002-of-00002-2.gguf"));
     let o = plinth(
         &["engine", "prepare", model.join("set-00001-of-00002.gguf").to_str().unwrap(), "--engine", "strata", "--plan-only", "--library", lib.to_str().unwrap()],
         &r,
