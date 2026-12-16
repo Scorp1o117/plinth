@@ -1855,7 +1855,7 @@
   "msg.qeng_model_unverified.what": "{engine} 可能跑不了这个模型",
   "msg.qeng_model_unverified.why": "只验证过 Qwen4-35B-A3B。Plinth 会照常启动，跑不了时显示引擎自己的错误",
   "msg.qeng_needs_convert.what": "{engine} 还需要先转换这个模型",
-  "msg.qeng_needs_convert.why": "要写入约 {size, size} 的转换文件（{drive} 盘剩余 {free, select, none {未知} other {{free, mem}}}）。到“准备”页确认大小后再开始，不会自动进行",
+  "msg.qeng_needs_convert.why": "要写入约 {size, size} 的转换文件（{drive, select, none {转换目标位置} other {{drive} 盘}}{free, select, none {剩余空间未知} other {剩余 {free, mem}}}）。到“准备”页确认大小后再开始，不会自动进行",
   "msg.qeng_not_installed.what": "{engine} 还没有安装",
   "msg.qeng_not_installed.why": "到“准备”页安装并准备这个模型，Plinth 会先给你看大小再开始",
   "msg.qeng_ram_shortfall.what": "空闲内存比验证时少",

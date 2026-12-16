@@ -1855,7 +1855,7 @@
   "msg.qeng_model_unverified.what": "{engine} may not run this model",
   "msg.qeng_model_unverified.why": "It has only been verified with Qwen4-35B-A3B. Plinth starts it anyway; if the engine cannot run it, the engine's own error is shown.",
   "msg.qeng_needs_convert.what": "{engine} needs to convert this model first",
-  "msg.qeng_needs_convert.why": "It will write about {size, size} of converted files ({free, select, none {free space on drive {drive} is unknown} other {{free, mem} free on drive {drive}}}). Confirm the size in Prepare first. It never starts by itself.",
+  "msg.qeng_needs_convert.why": "It will write about {size, size} of converted files ({free, select, none {free space} other {{free, mem} free}} {drive, select, none {at the conversion destination} other {on drive {drive}}}{free, select, none { is unknown} other {}}). Confirm the size in Prepare first. It never starts by itself.",
   "msg.qeng_not_installed.what": "{engine} is not installed",
   "msg.qeng_not_installed.why": "Go to Prepare to install it and prepare this model. Plinth shows you the size before it starts.",
   "msg.qeng_ram_shortfall.what": "Less free memory than the verified run had",

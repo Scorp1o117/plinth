@@ -59,7 +59,7 @@ test('typed failures lead to one relevant navigation action, with no automatic r
 test('launch preparation shows the actual write size and free space, including unknown space (#351)', () => {
   for (const [lang, known, unknown] of [
     ['en', '189 GB free on drive D', 'free space on drive D is unknown'],
-    ['zh-CN', 'D 盘剩余 189 GB', 'D 盘剩余 未知'],
+    ['zh-CN', 'D 盘剩余 189 GB', 'D 盘剩余空间未知'],
   ]) {
     setLanguage(lang);
     const code = 'qeng_needs_convert', params = { engine: 'PolyStrata', size: 14_000_000, drive: 'D', free: 203_176_484_864 };
@@ -78,6 +78,35 @@ test('launch preparation shows the actual write size and free space, including u
     const old = launchIssue({ code, params: { engine: 'PolyStrata' } });
     assert.equal(old.action, 'choose-location');
     assert.equal(old.reason, t('msg.qeng_needs_convert.what', { engine: 'PolyStrata' }));
+  }
+});
+
+test('only drive letters name a drive; preparation sizes survive Unix, UNC and missing labels (#351)', () => {
+  const code = 'qeng_needs_convert';
+  const free = 203_176_484_864;
+  for (const [lang, known, unknown, driveWord] of [
+    ['en', '189 GB free at the conversion destination', 'free space at the conversion destination is unknown', 'on drive'],
+    ['zh-CN', '转换目标位置剩余 189 GB', '转换目标位置剩余空间未知', '盘剩余'],
+  ]) {
+    setLanguage(lang);
+    for (const drive of ['/', '\\', '/mnt/private', '\\\\private\\share', 'D\n', null, undefined, '']) {
+      const params = { engine: 'PolyStrata', size: 14_000_000, drive, free };
+      const issue = launchIssue({ code, params });
+      assert.match(issue.reason, /14 MB/);
+      assert.ok(issue.reason.includes(known), issue.reason);
+      assert.ok(!issue.reason.includes(driveWord), issue.reason);
+      const html = launchNotice({ code, params });
+      assert.doesNotMatch(html, /private|share/);
+      assert.match(html, /data-action="choose-location"/);
+      assert.equal(html.match(/data-action=/g)?.length, 1);
+      const noReading = launchIssue({ code, params: { ...params, free: null } });
+      assert.match(noReading.reason, /14 MB/);
+      assert.ok(noReading.reason.includes(unknown), noReading.reason);
+    }
+    const zero = launchIssue({ code, params: { engine: 'PolyStrata', size: 0, drive: '/', free: 0 } });
+    assert.match(zero.reason, /0 MB.*0 MB/);
+    const windows = launchIssue({ code, params: { engine: 'PolyStrata', size: 14_000_000, drive: 'd', free } });
+    assert.ok(windows.reason.includes(lang === 'en' ? 'free on drive D' : 'D 盘剩余'), windows.reason);
   }
 });
 

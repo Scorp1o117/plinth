@@ -64,10 +64,12 @@ function recovery(code, p, raw) {
     case 'qeng_unsupported': return [t('launchCheck.hardware'), engines];
     case 'start_unknown_arch': case 'engine_unknown': return [t('launchCheck.arch'), engines];
     case 'qeng_needs_convert': {
-      // New errors carry the measurements; an old history entry may have only the headline.
+      // Sizes are measured at the conversion target. The legacy drive hint is only a letter on Windows;
+      // a slash or backslash is not a volume label. Missing hints must not hide real measurements.
       const sizeKnown = Number.isFinite(p.size) && p.size >= 0;
-      const driveKnown = typeof p.drive === 'string' && p.drive.length > 0;
-      return [sizeKnown && driveKnown ? msgText({ code, params: { ...p, free: Number.isFinite(p.free) && p.free >= 0 ? p.free : null } }) : what, prepare];
+      const drive = typeof p.drive === 'string' && p.drive.length === 1 && /[a-z]/i.test(p.drive) ? p.drive.toUpperCase() : null;
+      const free = Number.isFinite(p.free) && p.free >= 0 ? p.free : null;
+      return [sizeKnown ? msgText({ code, params: { ...p, drive, free } }) : what, prepare];
     }
     case 'start_pack_too_old': return [what, prepare];
     case 'strata_ple_missing': case 'strata_tokenizer_missing': case 'strata_no_ple_source': return [what, prepare];
