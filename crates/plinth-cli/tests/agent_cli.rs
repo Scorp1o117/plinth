@@ -97,6 +97,36 @@ fn has_keys(v: &Value, keys: &[&str]) {
 
 // ------------------------------------------------------------------------------------------------ shapes
 
+/// A sparse profile update keeps the fields it does not name when `--merge` is given, while plain
+/// `save` keeps its documented replace semantics.
+#[test]
+fn profile_save_merge_keeps_unnamed_fields() {
+    let d = scratch("profile-merge");
+    let lib = d.join("lib");
+    let dir = lib.join("models").join("o").join("m").join("main");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("m.gguf"), b"fixture").unwrap();
+    let id = "o/m/main/m.gguf";
+
+    let first = with_lib(&lib, &["models", "profile", "save", id, "p", "--context", "2048", "--gpu-layers", "3", "--threads", "7", "--batch-size", "128", "--preset", "long_context"]);
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    let merged = with_lib(&lib, &["models", "profile", "save", id, "p", "--merge", "--context", "4096"]);
+    assert_eq!(merged.code, 0, "{}", merged.stderr);
+    let p = &merged.json()["profile"];
+    assert_eq!(p["context"], 4096, "{p}");
+    assert_eq!(p["gpu_layers"], 3, "{p}");
+    assert_eq!(p["tuning"]["threads"], 7, "{p}");
+    assert_eq!(p["tuning"]["batch"], 128, "{p}");
+    assert_eq!(p["preset"], "long_context", "{p}");
+
+    let replaced = with_lib(&lib, &["models", "profile", "save", id, "p", "--context", "8192"]);
+    assert_eq!(replaced.code, 0, "{}", replaced.stderr);
+    let p = &replaced.json()["profile"];
+    assert_eq!(p["context"], 8192, "{p}");
+    assert!(p.get("gpu_layers").is_none(), "{p}");
+    assert!(p.get("tuning").is_none(), "{p}");
+}
+
 #[test]
 fn hash_prints_files_with_size_and_sha256() {
     let d = scratch("hash");
