@@ -478,13 +478,18 @@ fn listed_model_path_for(root: &Path, repo: &str, revision: Option<&str>, file: 
             return None;
         }
     }
+    let prepared = prepared_file(absolute, &have)?;
     let resolved = match purpose {
-        LibraryPathUse::Launch => coherent_mixed_split(listed, &have)?,
-        // The selected first shard contains the header even when the complete
-        // split cannot be handed to an engine as an adjacent set.
-        LibraryPathUse::Probe => absolute,
+        // Check the main file a companion redirected to, not only the companion itself.
+        LibraryPathUse::Launch => {
+            let first = have.iter().find(|f| f.absolute == prepared)?;
+            coherent_mixed_split(first, &have)?
+        }
+        // The selected first shard (or redirected main) contains the header even when
+        // the complete split cannot be handed to an engine as an adjacent set.
+        LibraryPathUse::Probe => prepared,
     };
-    prepared_file(resolved, &have)
+    Some(resolved)
 }
 
 /// Resolve a split inside the selected row, never another revision. Physical aliases count only
@@ -520,6 +525,24 @@ fn coherent_mixed_split(first: &FolderFile, files: &[FolderFile]) -> Option<Path
     std::iter::once(first_dir).chain(parts.values().filter_map(|p| p.absolute.parent()))
         .find(|dir| coherent(dir))
         .map(|dir| dir.join(Path::new(&first.path).file_name().expect("parsed shard has a basename")))
+}
+
+/// Keep a split set together when the same first shard has a library hard link but a later sibling still lives
+/// in the import source. A same-size file is not evidence that it is the selected file.
+fn mixed_import_first_shard(dir: &Path, files: &[FolderFile], first: &FolderFile) -> Option<PathBuf> {
+    let part = plinth_core::shard::parse_shard_name(&first.path)?;
+    if part.index != 1 || !first.absolute.starts_with(dir) {
+        return None;
+    }
+    let mut external = files.iter().filter(|f| !f.absolute.starts_with(dir) &&
+        plinth_core::shard::parse_shard_name(&f.path).is_some_and(|p| p.base == part.base && p.total == part.total && p.index != 1));
+    let sibling = external.next()?;
+    let parent = sibling.absolute.parent()?;
+    if external.any(|other| other.absolute.parent() != Some(parent)) {
+        return None;
+    }
+    let original = parent.join(Path::new(&first.path).file_name()?);
+    same_file::is_same_file(&first.absolute, &original).ok()?.then_some(original)
 }
 
 /// One folder name of the library layout (`models/<owner>/<repo>/<revision>/`): a plain component and nothing else, so a
@@ -630,17 +653,10 @@ pub(super) fn resolve_model_file(root: &Path, repo: &str, revision: Option<&str>
         }
         // A file the import referenced in place (another volume) is not in the folder: its absolute path is the model.
         let mut files = folder_files(&rev_dir);
-        // A split GGUF opens later shards beside the first. If one is still referenced,
-        // use the complete original set instead of handing the engine an isolated first link.
-        for i in 0..files.len() {
-            let f = &files[i];
-            if f.absolute.starts_with(&rev_dir) { continue; }
-            let Some(shard) = plinth_core::shard::parse_shard_name(&f.path) else { continue };
-            let first = format!("{}-00001-of-{:05}.gguf", shard.base, shard.total);
-            let Some(index) = files.iter().position(|p| p.path == first && p.absolute.starts_with(&rev_dir)) else { continue };
-            let original = f.absolute.with_file_name(Path::new(&first).file_name()?);
-            if std::fs::File::open(&original).and_then(|file| file.metadata()).is_ok_and(|m| m.is_file() && m.len() == files[index].size) {
-                files[index].absolute = original;
+        let original_paths: Vec<_> = files.iter().map(|first| mixed_import_first_shard(&rev_dir, &files, first)).collect();
+        for (file, original) in files.iter_mut().zip(original_paths) {
+            if let Some(original) = original {
+                file.absolute = original;
             }
         }
         let pinned = rev_dir.file_name().and_then(|name| name.to_str()).is_some_and(plinth_hub::probe::is_commit);
@@ -670,7 +686,6 @@ pub(super) fn resolve_model_file(root: &Path, repo: &str, revision: Option<&str>
                 selected.filter(|_| matching.next().is_none()).map(|entry| entry.path.clone())
             };
             Some(ResolvedModelFile { path, revision: identity.clone(), file: f.path.clone(), launch_file })
-        };
         };
         if exact_file {
             if let Some(f) = candidates.iter().find(|f| f.path == file) { return selected(f); }
@@ -761,7 +776,7 @@ fn preparation_launch_uses_the_redirected_main_gguf_identity() {
     assert_eq!(resolve_choice(root, repo, None, file, Some(&id)).1, Some(confirmed.path.clone()));
     let ui = serde_json::json!({"presets": {(repo): {(file): {"ctx": 8192}, (companion): {"ctx": 2048}}}});
     assert_eq!(super::settings::preset_for(&ui, repo, file)["ctx"], 8192);
-    std::fs::remove_file(confirmed.path).unwrap();
+    std::fs::remove_file(&confirmed.path).unwrap();
     assert_eq!(resolve_choice(root, repo, None, file, Some(&id)).1, None);
 }
 
@@ -1368,12 +1383,20 @@ mod tests {
         assert_eq!(std::fs::read(path.with_file_name(LAST)).unwrap(), b"last");
         let id = format!("{}/imported/{FIRST}", rep.manifest_id);
         assert_eq!(resolve_choice(&root, &rep.manifest_id, None, FIRST, Some(&id)).1, Some(path.clone()));
+        assert_eq!(std::fs::read(path.with_file_name(LAST)).unwrap(), b"last");
+        assert!(resolve_choice(&root, &rep.manifest_id, None, LAST, Some(&id)).1.is_none());
+        let local_first = rep.model_dir.join(FIRST);
         // A different file of the same length at the original source is not the selected first shard.
         std::fs::remove_file(src.join(FIRST)).unwrap();
         write(&src.join(FIRST), b"other");
-        assert!(resolve_choice(&root, &rep.manifest_id, None, FIRST, Some(&id)).1.is_none());
+        assert_eq!(resolve_choice(&root, &rep.manifest_id, None, FIRST, Some(&id)).1, None, "the exact row cannot launch a mixed split without a coherent first shard");
+        assert_eq!(find_model_path(&root, &rep.manifest_id, FIRST), Some(local_first.clone()), "a same-size replacement is not the imported shard");
         std::fs::remove_file(src.join(FIRST)).unwrap();
-        std::fs::hard_link(rep.model_dir.join(FIRST), src.join(FIRST)).unwrap();
+        std::fs::hard_link(&local_first, src.join(FIRST)).unwrap();
+        std::fs::remove_file(src.join(LAST)).unwrap();
+        assert_eq!(resolve_choice(&root, &rep.manifest_id, None, FIRST, Some(&id)).1, Some(local_first.clone()));
+        assert_eq!(find_model_path(&root, &rep.manifest_id, FIRST), Some(local_first));
+        write(&src.join(LAST), b"last");
         lib.import_folder(&src, &sink).unwrap();
         assert_eq!(find_model_path(&root, &rep.manifest_id, FIRST).unwrap(), rep.model_dir.join(FIRST));
     }
