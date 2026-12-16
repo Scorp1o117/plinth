@@ -316,17 +316,6 @@ pub fn plan_install(lib: &Library, engine: EngineId) -> Result<InstallPlan> {
     plan_install_for_platform(lib, engine, HostPlatform::host())
 }
 
-/// The Strata packages of one platform (the CUDA pair on Linux, the full Windows set there).
-fn strata_packages_for(platform: HostPlatform) -> &'static [assets::Package] {
-    match platform {
-        HostPlatform::Linux => &[
-            assets::Package { backend: Backend::Cuda13, version: "0.1.77", asset: assets::STRATA_ENGINE_LINUX_CUDA13 },
-            assets::Package { backend: Backend::Cuda12, version: "0.1.77", asset: assets::STRATA_ENGINE_LINUX_CUDA12 },
-        ],
-        _ => assets::STRATA_PACKAGES,
-    }
-}
-
 /// The PolyStrata packages of one platform (CUDA 13 only on Linux).
 fn poly_packages_for(platform: HostPlatform) -> &'static [assets::Package] {
     match platform {
@@ -353,11 +342,13 @@ fn plan_install_for_platform(lib: &Library, engine: EngineId, platform: HostPlat
     let (mut items, note) = match engine {
         EngineId::Strata => (
             vec![comp(strata_control_component())],
-            Some(
+            Some(if platform == HostPlatform::Linux {
+                "Strata ships CUDA 12/13 and HIP (RDNA 2-4, Strix Halo) packages on Linux. Plinth installs the one this PC's card needs.".to_string()
+            } else {
                 "Strata ships one engine package per card family: CUDA 13 for Turing and newer, CUDA 12 for Pascal and Volta (and any card on a \
                  driver older than 580), HIP for RDNA 2, 3 and 4, and SYCL for Intel Arc. Plinth installs the one this PC's card needs."
-                    .to_string(),
-            ),
+                    .to_string()
+            }),
         ),
         EngineId::Polystrata => (vec![comp(strata_control_component()), comp(Component::PolyControl)], None),
         EngineId::Basalt => (
@@ -367,7 +358,7 @@ fn plan_install_for_platform(lib: &Library, engine: EngineId, platform: HostPlat
         EngineId::LlamaCpp => return Err(Error::Unsupported("llama.cpp is installed by its own adapter (`plinth engine install --engine llama_cpp`).".into())),
     };
     let extra = match engine {
-        EngineId::Strata => packages(strata_packages_for(HostPlatform::host())),
+        EngineId::Strata => packages(assets::strata_packages_for(HostPlatform::host())),
         EngineId::Polystrata => {
             // The CUDA package needs NVIDIA's three runtime libraries next to the executable; a HIP package carries its own
             // ROCm runtime and fetches nothing.
@@ -1551,8 +1542,9 @@ mod tests {
             let s = plan_install_for_platform(&lib, EngineId::Strata, HostPlatform::Linux).unwrap();
             assert_eq!(s.items[0].name, "strata-control-linux");
             let engines: Vec<&Asset> = s.items.iter().filter(|i| i.name == "engine").flat_map(|i| i.assets.iter()).collect();
-            assert_eq!(engines.len(), 2, "only the two CUDA packages are offered on Linux");
-            assert!(engines.contains(&&assets::STRATA_ENGINE_LINUX_CUDA13));
+            assert_eq!(engines.len(), assets::STRATA_LINUX_PACKAGES.len());
+            assert!(engines.contains(&&assets::STRATA_ENGINE_LINUX_HIP_RDNA3));
+            assert!(engines.iter().all(|a| a.name.contains("-linux-x86_64-")));
             let p = plan_install_for_platform(&lib, EngineId::Polystrata, HostPlatform::Linux).unwrap();
             assert!(p.all_assets().contains(&assets::POLY_ENGINE_LINUX));
             assert!(!p.all_assets().contains(&assets::POLY_ENGINE));

@@ -2260,9 +2260,14 @@ mod tests {
             assert!(asset_matches_backend_for(EngineId::Strata, p.backend, p.asset.name, HostPlatform::Windows), "{:?}", p.backend);
             assert!(!asset_matches_backend_for(EngineId::Polystrata, p.backend, p.asset.name, HostPlatform::Windows));
         }
-        // The Linux names answer on Linux and never on Windows.
-        assert!(asset_matches_backend_for(EngineId::Strata, Backend::Cuda13, assets::STRATA_ENGINE_LINUX_CUDA13.name, HostPlatform::Linux));
-        assert!(!asset_matches_backend_for(EngineId::Strata, Backend::Cuda13, assets::STRATA_ENGINE_LINUX_CUDA13.name, HostPlatform::Windows));
+        // The Linux names answer on Linux and never on Windows, each for its own backend only.
+        for p in assets::STRATA_LINUX_PACKAGES {
+            assert!(asset_matches_backend_for(EngineId::Strata, p.backend, p.asset.name, HostPlatform::Linux), "{:?}", p.backend);
+            assert!(!asset_matches_backend_for(EngineId::Strata, p.backend, p.asset.name, HostPlatform::Windows), "{:?}", p.backend);
+            for other in assets::STRATA_LINUX_PACKAGES.iter().filter(|o| o.backend != p.backend) {
+                assert!(!asset_matches_backend_for(EngineId::Strata, other.backend, p.asset.name, HostPlatform::Linux), "{} is not {:?}", p.asset.name, other.backend);
+            }
+        }
         assert!(asset_matches_backend_for(EngineId::Polystrata, Backend::Cuda13, assets::POLY_ENGINE_LINUX.name, HostPlatform::Linux));
         assert!(!asset_matches_backend_for(EngineId::Polystrata, Backend::Cuda13, assets::POLY_ENGINE_LINUX.name, HostPlatform::Windows));
     }
