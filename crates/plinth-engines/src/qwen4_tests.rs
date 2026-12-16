@@ -396,7 +396,12 @@ fn strata_reports_missing_gguf_tool_without_downloading_or_editing_control() {
     assert!(error.contains("managed Strata"), "{error}");
     assert!(!helper.exists());
     std::fs::create_dir(&helper).unwrap();
-    let unreadable = strata.gguf_inputs(&build).unwrap_err().to_string();
+    let unreadable = strata.gguf_inputs(&build).unwrap_err();
+    assert!(matches!(
+        &unreadable,
+        crate::Error::Io { path, source } if path == &helper && source.kind() != std::io::ErrorKind::NotFound
+    ), "a directory is not an absent helper: {unreadable:?}");
+    let unreadable = unreadable.to_string();
     assert!(!unreadable.contains("which is missing"), "{unreadable}");
     std::fs::remove_dir(&helper).unwrap();
     std::fs::write(helper, original).unwrap();

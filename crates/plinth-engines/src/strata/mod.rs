@@ -199,10 +199,12 @@ impl StrataAdapter {
             None => qwen4::gguf_sources(),
         };
         let tools = control::tool_shas(&env.control_dir, &GGUF_TOOLS).map_err(|error| {
-            if let Error::Io { path, .. } = &error {
-                // The shared hash helper currently reports any read failure as NotFound. Confirm
-                // absence before suggesting installation; other I/O problems keep their old path.
-                if matches!(std::fs::metadata(path), Err(cause) if cause.kind() == std::io::ErrorKind::NotFound) {
+            if let Error::Io { path, source } = &error {
+                // Only a genuinely absent helper gets the installation hint. Confirm absence as
+                // well as the error kind; a directory or a locked file keeps its real I/O error.
+                if source.kind() == std::io::ErrorKind::NotFound
+                    && matches!(std::fs::metadata(path), Err(cause) if cause.kind() == std::io::ErrorKind::NotFound)
+                {
                     if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
                         return Error::Io {
                             path: path.clone(),
