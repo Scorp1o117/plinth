@@ -230,7 +230,7 @@ fn collect(root: &Path, out: &mut Vec<LibraryModel>) {
             let lower = name.to_ascii_lowercase();
             // A family's companions are never models of their own (issues #75, #94, #163): a GGUF projector, a
             // `*-MTP.gguf` draft layer, a native pack's `Vision`/`MTP` companion.
-            if !(lower.ends_with(".gguf") || lower.ends_with(".basalt")) || is_projector_file(&lower) || plinth_core::native::is_companion(&lower) {
+            if !(lower.ends_with(".gguf") || lower.ends_with(".basalt")) || is_projector_file(&lower) || plinth_runtime::gguf_peek::is_companion(&file.absolute) {
                 continue;
             }
             let (shards, size) = match shard_of(name) {

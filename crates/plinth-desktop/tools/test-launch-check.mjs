@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { setCatalogs, setLanguage } from '../ui/js/i18n.js';
+import { msgText, setCatalogs, setLanguage } from '../ui/js/i18n.js';
 import { beforeLaunch, launchAdvice, launchIssue, launchNotice } from '../ui/js/launchcheck.js';
 
 for (const lang of ['zh-CN', 'en']) {
@@ -86,4 +86,39 @@ test('download completion is scoped to a launch failure and reworded on language
 
 test('invalid launch files lead to the parameter editor', () => {
   assert.equal(launchIssue({code:'params_file_invalid'}).action, 'open-params');
+});
+
+test('missing shard and PLE messages name a downloader rename only when a renamed copy was given', () => {
+  const missing = 'Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf';
+  const renamed = 'Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002-2.gguf';
+  for (const [lang, generic, specific, genericZh, specificZh, qualify] of [
+    ['en', 'If a download tool renamed a part', 'looks renamed by a downloader', '', '', 'once every piece is in place'],
+    ['zh-CN', '', '', '如果某个分片被下载工具改了名', '看起来被下载工具改了名', '所有分片就位后'],
+  ]) {
+    setLanguage(lang);
+    const shard = { expected: 2, missing };
+    const ple = { model: 'Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf', tensor: 'per_layer_token_embd.weight', file: missing };
+    // Missing value, null, empty string and the literal "none" all choose the none branch.
+    for (const renamedParams of [{}, { renamed: null }, { renamed: '' }, { renamed: 'none' }]) {
+      const shardText = msgText({ code: 'shard_missing', params: { ...shard, ...renamedParams } });
+      assert.ok(shardText.includes(missing), `${lang}: ${shardText}`);
+      assert.ok(shardText.includes(lang === 'en' ? generic : genericZh), `${lang}: ${shardText}`);
+      assert.ok(!shardText.includes(lang === 'en' ? specific : specificZh), `${lang}: ${shardText}`);
+      assert.ok(!shardText.includes('  '), `${lang}: ${shardText}`);
+      const pleText = msgText({ code: 'strata_no_ple_source', params: { ...ple, ...renamedParams } });
+      assert.ok(!pleText.includes(lang === 'en' ? specific : specificZh), `${lang}: ${pleText}`);
+      assert.ok(!pleText.includes(lang === 'en' ? 'downloader' : '下载工具'), `${lang}: ${pleText}`);
+      assert.ok(pleText.includes(qualify), `${lang}: ${pleText}`);
+    }
+    // A real renamed file name is still named and called out in both languages.
+    for (const name of [missing, renamed]) {
+      const shardText = msgText({ code: 'shard_missing', params: { ...shard, renamed: name } });
+      assert.ok(shardText.includes(name) && shardText.includes(lang === 'en' ? specific : specificZh), `${lang}: ${shardText}`);
+      assert.ok(!shardText.includes(lang === 'en' ? generic : genericZh), `${lang}: ${shardText}`);
+      assert.ok(!shardText.includes('  '), `${lang}: ${shardText}`);
+      const pleText = msgText({ code: 'strata_no_ple_source', params: { ...ple, renamed: name } });
+      assert.ok(pleText.includes(name) && pleText.includes(lang === 'en' ? specific : specificZh), `${lang}: ${pleText}`);
+      assert.ok(!pleText.includes('  '), `${lang}: ${pleText}`);
+    }
+  }
 });

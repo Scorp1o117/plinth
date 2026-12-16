@@ -128,7 +128,7 @@ impl AmdFamily {
             return AmdFamily::Rdna1;
         }
         // The Windows integrated package covers Strix Halo. A generic APU name is not evidence for this target.
-        if n.contains("8050s") || n.contains("8060s") || n.contains("strix halo") {
+        if n.contains("8050s") || n.contains("8060s") || n.contains("8065s") || n.contains("strix halo") {
             return AmdFamily::Igpu;
         }
         AmdFamily::Unknown
