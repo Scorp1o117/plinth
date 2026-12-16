@@ -20,7 +20,6 @@ const MAX_ARRAY: u64 = 4_000_000;
 
 #[derive(Debug, Clone)]
 pub(crate) struct TensorDesc {
-    pub name: String,
     pub dims: Vec<u64>,
     pub ggml_type: u32,
     pub offset: u64,
@@ -44,7 +43,12 @@ pub(crate) struct GgufLite {
     pub ple_head_vocab_sizes: Option<Vec<u64>>,
     pub ple_format: Option<String>,
     pub ple_scale: Option<f64>,
-    pub tensors: Vec<TensorDesc>,
+    /// Total tensor directory entries, parsed without retaining their descriptors.
+    pub tensor_count: u64,
+    /// How many entries were named `per_layer_token_embd.weight`.
+    pub ple_tensor_count: u64,
+    /// The first PLE descriptor (when present), the only tensor descriptor kept.
+    pub ple_tensor: Option<TensorDesc>,
     pub header_end: u64,
     pub data_start: u64,
     pub file_len: u64,
@@ -135,6 +139,33 @@ impl R {
         let mut b = vec![0u8; len as usize];
         self.take(len, &mut b)?;
         Ok(String::from_utf8_lossy(&b).into_owned())
+    }
+    /// Consume a length-prefixed string and test whether it equals the ASCII `expected` without
+    /// retaining the bytes. Raw-byte equality matches `from_utf8_lossy(..) == expected` because
+    /// lossy decoding never turns invalid UTF-8 into ASCII characters.
+    fn string_is(&mut self, expected: &str) -> Result<bool, String> {
+        let len = self.u64()?;
+        if len > MAX_STRING {
+            return Err(self.bad("implausibly long string in header"));
+        }
+        let want = expected.as_bytes();
+        let mut same = len == want.len() as u64;
+        let mut matched = 0usize;
+        let mut left = len;
+        let mut buf = [0u8; 256];
+        while left > 0 {
+            let n = left.min(buf.len() as u64) as usize;
+            self.take(n as u64, &mut buf[..n])?;
+            if same {
+                if &buf[..n] == &want[matched..matched + n] {
+                    matched += n;
+                } else {
+                    same = false;
+                }
+            }
+            left -= n as u64;
+        }
+        Ok(same)
     }
     fn skip_string(&mut self) -> Result<(), String> {
         let len = self.u64()?;
@@ -429,20 +460,37 @@ pub(crate) fn read(path: &Path) -> Result<GgufLite, String> {
     let architecture = string_of(&map, "general.architecture");
     let general_type = string_of(&map, "general.type");
     let alignment = uint_of(&map, "general.alignment").unwrap_or(32);
-    let mut tensors = Vec::with_capacity(tensor_count.min(65_536) as usize);
+    // Stream the tensor directory: every entry is still read and structurally checked, but only
+    // the PLE descriptor (and how many times it appeared) is kept, so skipped names and shapes do
+    // not accumulate in memory.
+    let mut ple_tensor_count = 0u64;
+    let mut ple_tensor = None;
     for _ in 0..tensor_count {
-        let name = r.string()?;
+        let is_ple = r.string_is(crate::qwen4::PLE_TENSOR)?;
         let n_dims = r.u32()?;
         if n_dims == 0 || n_dims > 8 {
             return Err(r.bad(format!("a tensor has {n_dims} dimensions; only 1 to 8 are valid")));
         }
-        let mut dims = Vec::with_capacity(n_dims as usize);
-        for _ in 0..n_dims {
-            dims.push(r.u64()?);
-        }
+        let dims = if is_ple {
+            let mut dims = Vec::with_capacity(n_dims as usize);
+            for _ in 0..n_dims {
+                dims.push(r.u64()?);
+            }
+            Some(dims)
+        } else {
+            for _ in 0..n_dims {
+                r.u64()?;
+            }
+            None
+        };
         let ggml_type = r.u32()?;
         let offset = r.u64()?;
-        tensors.push(TensorDesc { name, dims, ggml_type, offset });
+        if let Some(dims) = dims {
+            ple_tensor_count += 1;
+            if ple_tensor.is_none() {
+                ple_tensor = Some(TensorDesc { dims, ggml_type, offset });
+            }
+        }
     }
     let header_end = r.pos;
     let alignment = alignment.max(1);
@@ -474,10 +522,132 @@ pub(crate) fn read(path: &Path) -> Result<GgufLite, String> {
         ple_head_vocab_sizes,
         ple_format: string_of(&map, "strata.ple.format"),
         ple_scale: float_of(&map, "strata.ple.scale"),
-        tensors,
+        tensor_count,
+        ple_tensor_count,
+        ple_tensor,
         header_end,
         data_start,
         file_len: len,
     };
     Ok(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::testutil::Builder;
+    use crate::qwen4::{validate_ple_file, PLE_TENSOR};
+
+    fn write_gguf(dir: &Path, name: &str, bytes: Vec<u8>) -> std::path::PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    fn push_name(out: &mut Vec<u8>, name: &str) {
+        out.extend((name.len() as u64).to_le_bytes());
+        out.extend(name.as_bytes());
+    }
+
+    fn tensor_entry(out: &mut Vec<u8>, name: &str, dims: &[u64], ty: u32, offset: u64) {
+        push_name(out, name);
+        out.extend((dims.len() as u32).to_le_bytes());
+        for d in dims {
+            out.extend(d.to_le_bytes());
+        }
+        out.extend(ty.to_le_bytes());
+        out.extend(offset.to_le_bytes());
+    }
+
+    fn raw_gguf(tensor_count: u64, tensors: &[u8]) -> Vec<u8> {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(tensor_count.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(tensors);
+        b
+    }
+
+    #[test]
+    fn tensor_directory_is_streamed_and_retains_only_the_ple_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = Builder::new();
+        let mut skipped_name_bytes = 0usize;
+        for i in 0..512 {
+            let name = format!("blk.{i:04}.{}", "w".repeat(128));
+            skipped_name_bytes += name.len();
+            b = b.tensor_typed(&name, &[4, 4], 0, 64 + i as u64);
+        }
+        b = b.tensor_typed(PLE_TENSOR, &[128, 32], 8, 0);
+        for i in 512..1024 {
+            let name = format!("blk.{i:04}.{}", "w".repeat(128));
+            skipped_name_bytes += name.len();
+            b = b.tensor_typed(&name, &[4, 4], 0, 64 + i as u64);
+        }
+        // Tiny synthetic header: 1024 skipped names plus the one PLE tensor.
+        let p = write_gguf(dir.path(), "many.gguf", b.data(128 / 32 * 34 * 32).build());
+        let info = read(&p).unwrap();
+        assert_eq!(info.tensor_count, 1025);
+        assert_eq!(info.ple_tensor_count, 1);
+        let t = info.ple_tensor.as_ref().expect("the one PLE descriptor is kept");
+        assert_eq!(t.dims, vec![128, 32]);
+        assert_eq!((t.ggml_type, t.offset), (8, 0));
+        let retained = std::mem::size_of::<TensorDesc>() + t.dims.capacity() * std::mem::size_of::<u64>();
+        assert!(skipped_name_bytes > 128 * 1024, "the skipped names sum to {skipped_name_bytes} bytes");
+        assert!(retained < 256, "retained tensor state is bounded at {retained} bytes");
+    }
+
+    #[test]
+    fn skipped_entries_are_still_structurally_checked_after_the_ple_tensor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tensors = Vec::new();
+        tensor_entry(&mut tensors, PLE_TENSOR, &[128, 2], 8, 0);
+        tensor_entry(&mut tensors, "blk.0.weight", &[], 0, 0);
+        let p = write_gguf(dir.path(), "bad-dims.gguf", raw_gguf(2, &tensors));
+        let e = read(&p).unwrap_err();
+        assert!(e.contains("a tensor has 0 dimensions; only 1 to 8 are valid"), "{e}");
+
+        // A long non-PLE name is consumed in bounded chunks, but a short file still hits EOF inside it.
+        let mut tensors = Vec::new();
+        tensor_entry(&mut tensors, PLE_TENSOR, &[128, 2], 8, 0);
+        tensors.extend(1024u64.to_le_bytes());
+        tensors.extend(b"blk.".iter());
+        let p = write_gguf(dir.path(), "truncated-name.gguf", raw_gguf(2, &tensors));
+        let e = read(&p).unwrap_err();
+        assert!(e.contains("the file ends inside the header"), "{e}");
+
+        // The per-string limit is unchanged and rejected from its length alone.
+        let mut tensors = Vec::new();
+        tensors.extend((MAX_STRING + 1).to_le_bytes());
+        let p = write_gguf(dir.path(), "huge-name.gguf", raw_gguf(1, &tensors));
+        let e = read(&p).unwrap_err();
+        assert!(e.contains("implausibly long string in header"), "{e}");
+    }
+
+    #[test]
+    fn duplicate_ple_entries_and_mixed_weights_are_still_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let dup = Builder::new()
+            .tensor_typed(PLE_TENSOR, &[128, 2], 8, 0)
+            .tensor_typed(PLE_TENSOR, &[128, 2], 8, 0)
+            .data(128 / 32 * 34 * 2)
+            .build();
+        let p = write_gguf(dir.path(), "duplicate.gguf", dup);
+        let info = read(&p).unwrap();
+        assert_eq!((info.tensor_count, info.ple_tensor_count), (2, 2));
+        assert!(info.ple_tensor.is_some());
+        let e = validate_ple_file(&p).unwrap_err();
+        assert!(e.to_string().contains("more than once"), "{e}");
+
+        let mixed = Builder::new()
+            .tensor_typed(PLE_TENSOR, &[128, 2], 8, 0)
+            .tensor_typed("blk.0.attn_q.weight", &[4, 4], 0, 128 / 32 * 34 * 2)
+            .data(128 / 32 * 34 * 2 + 64)
+            .build();
+        let p = write_gguf(dir.path(), "mixed.gguf", mixed);
+        let info = read(&p).unwrap();
+        assert_eq!((info.tensor_count, info.ple_tensor_count), (2, 1));
+        let e = validate_ple_file(&p).unwrap_err();
+        assert!(e.to_string().contains("it holds 2 tensors, not only"), "{e}");
+    }
 }

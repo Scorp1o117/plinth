@@ -794,7 +794,7 @@ enum PleKind {
 /// `require_table_only` is set (a file chosen outside the model's own shards, or [`validate_ple_file`]), the file must hold
 /// only `per_layer_token_embd.weight`; a model's own part may carry other tensors too, as long as the PLE tensor fits inside
 /// the file's data section at its own offset.
-fn validate_ple_structure(model_label: &str, path: &Path, require_table_only: bool) -> crate::Result<(crate::ple_gguf::GgufLite, usize, PleKind)> {
+fn validate_ple_structure(model_label: &str, path: &Path, require_table_only: bool) -> crate::Result<(crate::ple_gguf::GgufLite, PleKind)> {
     if !path.is_file() {
         return Err(ple_missing(model_label, path));
     }
@@ -802,18 +802,17 @@ fn validate_ple_structure(model_label: &str, path: &Path, require_table_only: bo
     if info.general_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("adapter")) {
         return Err(ple_bad(model_label, path, "it declares general.type=adapter (a LoRA adapter), not a model or a PLE table"));
     }
-    let ple_indices: Vec<usize> = info.tensors.iter().enumerate().filter(|(_, t)| t.name == PLE_TENSOR).map(|(i, _)| i).collect();
-    match ple_indices.as_slice() {
-        [] => Err(ple_no_tensor(model_label, path)),
-        [idx] => {
-            if require_table_only && info.tensors.len() != 1 {
+    match info.ple_tensor_count {
+        0 => Err(ple_no_tensor(model_label, path)),
+        1 => {
+            if require_table_only && info.tensor_count != 1 {
                 return Err(ple_bad(
                     model_label,
                     path,
-                    format!("it holds {} tensors, not only {PLE_TENSOR}; a standalone PLE table must hold only that tensor", info.tensors.len()),
+                    format!("it holds {} tensors, not only {PLE_TENSOR}; a standalone PLE table must hold only that tensor", info.tensor_count),
                 ));
             }
-            let t = &info.tensors[*idx];
+            let t = info.ple_tensor.as_ref().ok_or_else(|| ple_bad(model_label, path, format!("its {PLE_TENSOR} tensor could not be summarized")))?;
             if t.dims.len() != 2 || t.dims[0] == 0 || t.dims[1] == 0 {
                 return Err(ple_bad(model_label, path, format!("its {PLE_TENSOR} tensor is not a non-empty 2-D table (shape {:?})", t.dims)));
             }
@@ -873,7 +872,7 @@ fn validate_ple_structure(model_label: &str, path: &Path, require_table_only: bo
                     ),
                 ));
             }
-            Ok((info, *idx, kind))
+            Ok((info, kind))
         }
         _ => Err(ple_bad(model_label, path, format!("it lists {PLE_TENSOR} more than once"))),
     }
@@ -938,8 +937,8 @@ fn model_ple_spec(model: &ModelFiles) -> Option<ModelPleSpec> {
 fn validate_ple_for_model(model: &ModelFiles, path: &Path) -> crate::Result<std::path::PathBuf> {
     let model_label = model.shards.first().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| model.name.clone());
     let in_shards = model.shards.iter().any(|p| same_file(p, path));
-    let (info, idx, kind) = validate_ple_structure(&model_label, path, !in_shards)?;
-    let t = &info.tensors[idx];
+    let (info, kind) = validate_ple_structure(&model_label, path, !in_shards)?;
+    let t = info.ple_tensor.as_ref().ok_or_else(|| ple_bad(&model_label, path, format!("its {PLE_TENSOR} tensor could not be summarized")))?;
     if let Some(spec) = model_ple_spec(model) {
         if let (Some(march), Some(carch)) = (spec.arch.as_deref(), info.architecture.as_deref()) {
             if !carch.eq_ignore_ascii_case(march) && !carch.eq_ignore_ascii_case("strata-ple") {
