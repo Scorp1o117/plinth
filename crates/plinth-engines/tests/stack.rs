@@ -1264,3 +1264,28 @@ async fn a_request_driven_start_refuses_unprepared_files_without_converting() {
     assert!(h.running().is_some());
     h.stop().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_driven_start_reports_the_small_preparation_in_mb_351() {
+    use plinth_core::msg::{Code, HasCode};
+    use plinth_engines::host::LoadOrigin;
+    let t = tempfile::tempdir().unwrap();
+    let (h, _base) = host(t.path(), local_cfg()).await;
+    let prepares = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut a = FakeAdapter::new(&h.library, "tokenizer-missing");
+    a.engine = Some(EngineId::Polystrata);
+    a.derived_state = Some("missing".into());
+    a.derived_needs_bytes = 14_000_000;
+    a.prepares = Some(prepares.clone());
+    let model = own_model(t.path());
+    let e = h.switch_to_ready(
+        Arc::new(a), &model, &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(),
+        &fast(), &NoProgress, LoadOrigin::Manual, None,
+    ).await.unwrap_err();
+    assert_eq!(e.coded().code, Code::NeedsPreparation);
+    let report = e.to_string();
+    assert!(report.contains("about 14 MB"), "{report}");
+    assert!(report.contains("nothing was converted or started"), "{report}");
+    assert_eq!(prepares.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(h.running().is_none());
+}

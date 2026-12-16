@@ -223,9 +223,9 @@ pub fn library_list(m: M<'_>) -> Vec<LibEntry> {
 }
 
 /// The role of a file in its model family, as the real backend's `file_kind` names it (issue #163).
-fn mock_file_kind(name: &str) -> &'static str {
-    use plinth_core::native::{file_role, PackRole};
-    match file_role(name) {
+fn mock_file_kind(path: &Path) -> &'static str {
+    use plinth_core::native::PackRole;
+    match plinth_runtime::gguf_peek::file_role(path) {
         PackRole::Vision => "mmproj",
         PackRole::Draft => "draft",
         PackRole::Ple => "ple",
@@ -283,7 +283,7 @@ pub fn library_import_folder(m: M<'_>, req: ImportReq) -> R<Value> {
         let id = format!("lib-{}", g.library.len() + 1);
         let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "imported-model".into());
         let repo_for_id = guess.clone().unwrap_or_else(|| format!("local/{name}"));
-        let lf: Vec<LibFile> = files.iter().map(|f| LibFile { id: format!("{repo_for_id}/main/{}", f.0), name: f.0.clone(), size_gb: f.1 as f64 / 1e9, hash_state: "unchecked", kind: mock_file_kind(&f.0) }).collect();
+        let lf: Vec<LibFile> = files.iter().map(|f| LibFile { id: format!("{repo_for_id}/main/{}", f.0), name: f.0.clone(), size_gb: f.1 as f64 / 1e9, hash_state: "unchecked", kind: mock_file_kind(&p.join(&f.0)) }).collect();
         // The row's size is its model files only: a projector or a draft layer is attached, not part of the model (issue #163).
         let size_gb: f64 = lf.iter().filter(|f| f.kind == "model").map(|f| f.size_gb).sum();
         g.library.push(LibEntry { id, repo: guess.clone().unwrap_or_else(|| format!("local/{name}")), name, revision: String::new(), source: "import", path: req.path.clone(), files: lf, size_gb, added_ms: now_ms() });

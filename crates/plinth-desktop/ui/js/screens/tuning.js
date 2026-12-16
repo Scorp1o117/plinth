@@ -11,7 +11,9 @@ import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
 
 const el = () => $('[data-view=tuning]');
-const T = { repo: '', vals: null, saved: '', probe: null, catalog: [], catFor: '' };
+const T = { repo: '', vals: null, saved: '', probe: null, catalog: [], catFor: '', extraErr: '' };
+/** A store update that arrived while the extra-arguments box had focus; replayed when the box is left. */
+let pendingUpdate = false;
 // The conversation-memory formats this surface offers come from the catalog (`GET /params/catalog`, the one judge the
 // plans and the launch use) through the mapping it shares with the Parameters page (js/kv.js), so the two screens can
 // never offer a different precision. An older management API that answers no catalog gets the same adapter list of
@@ -88,6 +90,7 @@ async function ensure() {
     // it here would rewrite a number nobody touched (issue #279 review). A saved value above what this model states is
     // bounded by the control's own ceiling when the person moves it.
     T.saved = JSON.stringify(T.vals);
+    T.extraErr = '';
   }
   return true;
 }
@@ -201,6 +204,12 @@ watchPointer();
 // A box that is left commits, whatever the browser's `change` says: text typed back to what it was fires no `change`,
 // and the draft would then stay and keep the page from redrawing.
 watchFocusOut((box) => { if (el()?.contains(box) && commitNumbers().changed) refresh(); });
+// The extra-arguments box is not a number draft; if a store update was held while it had focus, replay it when the box is
+// left even if the text did not change (the browser then fires no change event).
+document.addEventListener('focusout', (e) => {
+  if (e.target?.id !== 'p-extra_args' || !el()?.contains(e.target)) return;
+  setTimeout(() => { if (pendingUpdate) refresh(); }, 0);
+});
 
 /* ---------- saved launch profiles ---------- */
 // A profile is a named set of launch options kept in the model's own folder (plinth.model.json): engine, preset, context
@@ -395,6 +404,7 @@ function commitNumbers() {
 }
 
 export async function render() {
+  pendingUpdate = false;
   stopRefresh();
   const ok = await ensure();
   if (!ok) {
@@ -473,7 +483,7 @@ export async function render() {
         ${param('threads', t('tuning.cpu_threads'), whyOr('threads', t('tuning.the_part_kept_in_memory')), `<input class="input" id="p-threads" type="number" min="0" max="64" value="${esc(v.threads)}" placeholder="${ta('tuning.all_physical_cores')}" data-p="threads" ${d}${off('threads')}>`)}
       </div>
       ${engineOpts.length ? `<details class="more" id="engine-opts"><summary class="t-meta">${t('tuning.engine_options')}</summary><p class="t-meta">${t('tuning.engine_options_hint')}</p><div class="param-grid">${engineOpts.join('')}</div></details>` : ''}
-      <div class="param" data-k="extra_args"><div class="lbl"><label for="p-extra_args">${t('tuning.extra_args')}</label></div><input class="input" id="p-extra_args" data-p="extra_args" value="${esc(formatExtraArgs(v.extra_args))}" placeholder="${ta('tuning.extra_args_placeholder')}" autocomplete="off" spellcheck="false" ${d}><p class="why">${t('tuning.extra_args_hint')}</p><p class="why" id="extra-err" role="alert" hidden></p></div>
+      <div class="param" data-k="extra_args"><div class="lbl"><label for="p-extra_args">${t('tuning.extra_args')}</label></div><input class="input" id="p-extra_args" data-p="extra_args" value="${esc(formatExtraArgs(v.extra_args))}" placeholder="${ta('tuning.extra_args_placeholder')}" autocomplete="off" spellcheck="false" ${d}><p class="why">${t('tuning.extra_args_hint')}</p><p class="why" id="extra-err" role="alert"${T.extraErr ? '' : ' hidden'}>${esc(T.extraErr)}</p></div>
     </section>
     <div class="stack">
       <section class="card" aria-labelledby="h-est">
@@ -501,6 +511,7 @@ export function update(what) {
   // A box someone is typing in is never replaced: the draft would be lost, and so would the click under the pointer.
   // The redraw the draft's own commit asks for brings everything up to date.
   if (hasDraft(el())) return;
+  if (document.activeElement?.id === 'p-extra_args' && el().contains(document.activeElement)) { pendingUpdate = true; return; }
   if (what === 'hub') {
     // do not rebuild the page under a name or a number being typed
     const a = document.activeElement;
@@ -570,7 +581,7 @@ export const actions = {
   async 'tune-reset'() {
     const c = cardOf(S.current.repo);
     for (const box of el()?.querySelectorAll('input[data-draft]') || []) clearDraft(box);
-    T.vals = defaults(c, fileOf(c, S.current.file)); render(); toast(t('tuning.restored_recommended_values'), 'reset');
+    T.vals = defaults(c, fileOf(c, S.current.file)); T.extraErr = ''; render(); toast(t('tuning.restored_recommended_values'), 'reset');
   },
   async 'tune-copy'(b) { if (commitNumbers().changed) refresh(); copyButton(b, argv()); },
   // The extra arguments are judged where they were typed (js/extraargs.js, the same rules the backend enforces at the
@@ -663,15 +674,30 @@ export function onChange(e) {
 /** Enter commits the box it is in (a browser fires `change` on Enter only inside a form). */
 export function onKey(e) {
   const box = e.target;
-  if (e.key !== 'Enter' || !isTypedNumber(box) || !el().contains(box)) return;
+  if (e.key !== 'Enter' || !el().contains(box)) return;
   // Enter that picks an input method's candidate is not a commit (js/compose.js)
   if (imeKeystroke(e)) return;
+  if (box.id === 'p-extra_args') {
+    e.preventDefault?.();
+    const r = parseExtraArgs(box.value);
+    if (r.error) {
+      // Keep the invalid text until the browser's own Enter change event (if any) or the redraw restores the last good
+      // list, so that change event cannot turn the restored text into a valid commit and clear the refusal sentence.
+      showExtraErr(extraMsg(r));
+      refresh();
+      return;
+    }
+    onExtra(box, true);
+    return;
+  }
+  if (!isTypedNumber(box)) return;
   if (commitNumbers().changed) refresh();
 }
 
 // cheap partial refresh: estimate, command, dirty flag. The scroll position and the focused control are kept, so a number
 // can be dragged or typed past a redraw. 120 ms is the shortest pause that does not redraw between two keystrokes.
 function refresh() {
+  pendingUpdate = false;
   stopRefresh();
   refresh.t = afterPress(120, () => {
     // a draft is never replaced: the box that holds it redraws the page when it commits
@@ -691,21 +717,30 @@ function extraMsg(r) {
   return t(r.error, p);
 }
 function showExtraErr(msg) {
+  T.extraErr = msg || '';
   const e = $('#extra-err');
   if (!e) return;
   e.hidden = !msg;
-  if (msg) e.textContent = msg;
+  e.textContent = msg || '';
 }
 function onExtra(box, commit = false) {
   const r = parseExtraArgs(box.value);
   if (r.error) {
     showExtraErr(extraMsg(r));
-    if (commit) box.value = formatExtraArgs(T.vals.extra_args);
+    if (commit) {
+      box.value = formatExtraArgs(T.vals.extra_args);
+      // refresh the command preview and estimate for the restored last-good list, keeping the refusal sentence for the redraw
+      refresh();
+    }
     return;
   }
   showExtraErr('');
   T.vals.extra_args = r.args;
-  if (commit) box.value = box.value.trim() ? box.value : formatExtraArgs(r.args);
+  // Typing keeps the box: a full redraw replaces it, drops the caret/selection and can land inside an input method's
+  // composition. The values and the unsaved marks follow each valid edit; the redraw (preview, estimate, fit) waits
+  // for the box to be left or an explicit action.
+  if (!commit) { syncPending(); return; }
+  box.value = box.value.trim() ? box.value : formatExtraArgs(r.args);
   refresh();
 }
 /** True when the field's text parses; otherwise says why in the field and shakes the button. */

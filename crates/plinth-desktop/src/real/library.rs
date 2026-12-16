@@ -37,8 +37,8 @@ pub(super) fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, u64)>, depth:
 /// `mmproj` for a vision projector (a GGUF `mmproj*.gguf`, a `Vision.strata`), `draft` for a draft layer (a GGUF
 /// `*-MTP.gguf`, an `MTP/` `.strata` pack), `ple` for a per-layer token table, `model` for everything else. No companion
 /// is a model of its own (issues #75, #94 and #163): the screen lists it under the family with its role and size.
-pub(super) fn file_kind(name: &str) -> &'static str {
-    match plinth_core::native::file_role(name) {
+pub(super) fn file_kind(path: &Path) -> &'static str {
+    match plinth_runtime::gguf_peek::file_role(path) {
         plinth_core::native::PackRole::Vision => "mmproj",
         plinth_core::native::PackRole::Draft => "draft",
         plinth_core::native::PackRole::Ple => "ple",
@@ -143,8 +143,8 @@ pub fn list_with_warnings(root: &Path) -> (Vec<Value>, Vec<FolderCap>) {
                 // `*-MTP.gguf`) are not models of their own (issues #75, #94 and #163): the row lists the model under
                 // them, with every file and its role, so the picker can show each one. A folder that holds only
                 // companions keeps them listed, so the model is still visible and its plan can say what is missing.
-                let main: Vec<&FolderFile> = all.iter().copied().filter(|f| file_kind(&f.path) == "model").collect();
-                let companions: Vec<&FolderFile> = all.iter().copied().filter(|f| file_kind(&f.path) != "model").collect();
+                let main: Vec<&FolderFile> = all.iter().copied().filter(|f| file_kind(&f.absolute) == "model").collect();
+                let companions: Vec<&FolderFile> = all.iter().copied().filter(|f| file_kind(&f.absolute) != "model").collect();
                 let listed: Vec<&FolderFile> = if main.is_empty() { all.clone() } else { main.iter().copied().chain(companions).collect() };
                 if listed.is_empty() {
                     continue;
@@ -158,7 +158,7 @@ pub fn list_with_warnings(root: &Path) -> (Vec<Value>, Vec<FolderCap>) {
                     "name": repo_name,
                     "source": if import { "import" } else { "download" },
                     "path": rev.path().to_string_lossy(),
-                    "files": listed.iter().map(|f| json!({ "name": f.path, "size_gb": gb(f.size), "size_bytes": f.size, "hash_state": "ok", "id": format!("{owner}/{repo_name}/{revision}/{}", f.path), "kind": file_kind(&f.path) })).collect::<Vec<_>>(),
+                    "files": listed.iter().map(|f| json!({ "name": f.path, "size_gb": gb(f.size), "size_bytes": f.size, "hash_state": "ok", "id": format!("{owner}/{repo_name}/{revision}/{}", f.path), "kind": file_kind(&f.absolute) })).collect::<Vec<_>>(),
                     "size_gb": gb(size),
                     "added_ms": added,
                 });
@@ -222,20 +222,22 @@ pub fn import_with_file(root: &Path, repo: &str, revision: Option<&str>, file: &
 /// the engine is never handed a 0.38 GB draft layer. A selection that already names the model, or any other file, is
 /// returned as it is.
 fn prepared_file(path: PathBuf) -> PathBuf {
-    use plinth_core::native::{file_role, PackRole};
-    if file_role(&path.to_string_lossy()) == PackRole::Main {
+    use plinth_core::native::PackRole;
+    let role = plinth_runtime::gguf_peek::file_role(&path);
+    if role == PackRole::Main {
         return path;
     }
     if plinth_core::native::is_pack(&path.to_string_lossy()) {
         return plinth_engines::qwen4::native_package(&path).map(|p| p.pack).unwrap_or(path);
     }
     // a GGUF companion: the first main file beside it (shard 1 of a split). A PLE table belongs to a native package,
-    // so a main pack wins for it; every other GGUF companion is paired with the GGUF model.
+    // so a main pack wins for it; every other GGUF companion is paired with the GGUF model. The role of each
+    // candidate is read from its header when its name says draft, so a full model whose name contains MTP is main.
     let Some(dir) = path.parent() else { return path };
-    let ple = file_role(&path.to_string_lossy()) == PackRole::Ple;
+    let ple = role == PackRole::Ple;
     let entries: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     let main_pack = {
-        let mut packs: Vec<PathBuf> = entries.iter().filter(|p| plinth_core::native::is_pack(&p.to_string_lossy()) && file_role(&p.to_string_lossy()) == PackRole::Main).cloned().collect();
+        let mut packs: Vec<PathBuf> = entries.iter().filter(|p| plinth_core::native::is_pack(&p.to_string_lossy()) && plinth_runtime::gguf_peek::file_role(p) == PackRole::Main).cloned().collect();
         packs.sort();
         packs.into_iter().next()
     };
@@ -245,7 +247,7 @@ fn prepared_file(path: PathBuf) -> PathBuf {
         }
     }
     let mut main: Vec<PathBuf> = entries.into_iter()
-        .filter(|p| file_role(&p.to_string_lossy()) == PackRole::Main && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")))
+        .filter(|p| plinth_runtime::gguf_peek::file_role(p) == PackRole::Main && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")))
         .collect();
     main.sort();
     let picked = main.into_iter().find(|p| p.to_string_lossy().contains("00001-of-") || !p.to_string_lossy().contains("-of-"));
@@ -509,19 +511,19 @@ pub fn find_model_path_at(root: &Path, repo: &str, revision: Option<&str>, file:
                     } else { None }
                 }).flatten().unwrap_or_else(|| stem.to_string());
                 candidates.iter()
-                    .filter(|f| pack_engine(&f.path).is_none() && !plinth_core::native::is_companion(&f.path))
+                    .filter(|f| pack_engine(&f.path).is_none() && !plinth_runtime::gguf_peek::is_companion(&f.absolute))
                     .filter(|f| {
                         let pfx = if stem.len() > variant_id.len() { stem } else { &variant_id[..] };
                         f.path.to_ascii_lowercase().contains(&pfx.to_ascii_lowercase())
                     })
                     .min_by_key(|f| f.path.to_ascii_lowercase())
             })
-            .or_else(|| if fl.is_empty() || exact_pack { None } else { candidates.iter().find(|f| pack_engine(&f.path).is_none() && f.path.to_ascii_lowercase().contains(&fl) && !plinth_core::native::is_companion(&f.path)) });
+            .or_else(|| if fl.is_empty() || exact_pack { None } else { candidates.iter().find(|f| pack_engine(&f.path).is_none() && f.path.to_ascii_lowercase().contains(&fl) && !plinth_runtime::gguf_peek::is_companion(&f.absolute)) });
         if let Some(p) = pick {
             return Some(prepared_file(p.absolute.clone()));
         }
         if best.is_none() && !exact_pack && !exact_ask {
-            best = candidates.iter().find(|f| (fl.is_empty() || pack_engine(&f.path).is_none()) && !plinth_core::native::is_companion(&f.path) && (f.path.contains("00001-of-") || !f.path.contains("-of-"))).map(|f| prepared_file(f.absolute.clone()));
+            best = candidates.iter().find(|f| (fl.is_empty() || pack_engine(&f.path).is_none()) && !plinth_runtime::gguf_peek::is_companion(&f.absolute) && (f.path.contains("00001-of-") || !f.path.contains("-of-"))).map(|f| prepared_file(f.absolute.clone()));
         }
     }
     best
@@ -560,11 +562,14 @@ pub(super) fn find_pinned_model_path(root: &Path, repo: &str, revision: &str, fi
         || [owner, name].iter().any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains(['/', '\\', ':']))
         || file.contains(['\\', ':']) || !path.components().all(|c| matches!(c, Component::Normal(_)))
         || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-        || path.file_name().and_then(|base| base.to_str()).is_some_and(|n| plinth_engines::vision::is_mmproj_file(n) || plinth_core::native::is_companion(n))
+        || path.file_name().and_then(|base| base.to_str()).is_some_and(|n| plinth_engines::vision::is_mmproj_file(n))
     {
         return None;
     }
     let model = root.join("models").join(owner).join(name).join(revision).join(path);
+    if plinth_runtime::gguf_peek::is_companion(&model) {
+        return None;
+    }
     model.is_file().then_some(model)
 }
 
@@ -769,12 +774,18 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
     let hw = hub_hardware(&*app.hardware().await);
     let files = entry["files"].as_array().cloned().unwrap_or_default();
     let lower = |f: &Value| f["name"].as_str().unwrap_or("").to_ascii_lowercase();
-    let ggufs: Vec<&Value> = files.iter().filter(|f| { let n = lower(f); n.ends_with(".gguf") && !plinth_core::native::is_companion(&n) }).collect();
+    let dir = Path::new(entry["path"].as_str().unwrap_or(""));
+    let have = folder_files(dir);
+    let companion = |f: &Value| {
+        let name = f["name"].as_str().unwrap_or("");
+        have.iter().find(|x| x.path == name).map_or_else(|| plinth_core::native::is_companion(name), |x| plinth_runtime::gguf_peek::is_companion(&x.absolute))
+    };
+    let ggufs: Vec<&Value> = files.iter().filter(|f| { let n = lower(f); n.ends_with(".gguf") && !companion(f) }).collect();
     // A `.strata` or `.basalt` pack is the model itself: nothing else in the folder counts towards its size. A companion
     // of a model family (the Vision picture file or a GGUF projector, an `MTP/` draft layer or a GGUF `*-MTP.gguf`)
     // is not a model, so the card names the model beside it (issues #75, #94 and #163).
     let packs: Vec<&Value> = files.iter().filter(|f| pack_engine(&lower(f)).is_some()).collect();
-    let mains: Vec<&Value> = packs.iter().copied().filter(|f| !plinth_core::native::is_companion(&lower(f))).collect();
+    let mains: Vec<&Value> = packs.iter().copied().filter(|f| !companion(f)).collect();
     let packs: Vec<&Value> = if mains.is_empty() { packs } else { mains };
     let native = !packs.is_empty();
     if ggufs.is_empty() && !native {
@@ -1118,6 +1129,153 @@ mod tests {
         u32le(&mut b, 4);
         u32le(&mut b, 32);
         b
+    }
+
+    fn structured_gguf(arch: &str, kind: Option<&str>, blocks: Option<u32>, nextn: Option<u32>, tensors: &[&str]) -> Vec<u8> {
+        fn s(b: &mut Vec<u8>, v: &str) {
+            b.extend((v.len() as u64).to_le_bytes());
+            b.extend(v.as_bytes());
+        }
+        let mut kvs: Vec<(String, u32, Vec<u8>)> = Vec::new();
+        if let Some(kind) = kind {
+            let mut v = Vec::new();
+            s(&mut v, kind);
+            kvs.push(("general.type".into(), 8, v));
+        }
+        let mut v = Vec::new();
+        s(&mut v, arch);
+        kvs.push(("general.architecture".into(), 8, v));
+        if let Some(blocks) = blocks {
+            kvs.push((format!("{arch}.block_count"), 4, blocks.to_le_bytes().to_vec()));
+        }
+        if let Some(nextn) = nextn {
+            kvs.push((format!("{arch}.nextn_predict_layers"), 4, nextn.to_le_bytes().to_vec()));
+        }
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend((tensors.len() as u64).to_le_bytes());
+        out.extend((kvs.len() as u64).to_le_bytes());
+        for (key, t, value) in &kvs {
+            s(&mut out, key);
+            out.extend(t.to_le_bytes());
+            out.extend(value);
+        }
+        for name in tensors {
+            s(&mut out, name);
+            out.extend(1u32.to_le_bytes());
+            out.extend(4u64.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+            out.extend(0u64.to_le_bytes());
+        }
+        out
+    }
+
+    /// The reported Windows layout: a full MTP-named model and its projector import as one model; the listing labels
+    /// the model `model` and the projector `mmproj`, the size counts the model only, selecting either prepares the
+    /// model, a saved profile reloads for that model, and the full model is not paired as its own draft.
+    #[tokio::test]
+    async fn an_mtp_named_full_model_lists_and_reselects_consistently() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let src = d.path().join("Qwen3.8-27B-TBrill-TurboFCFusion-735-882-Here-Uncen-NEO-CODER-MAX-MTP-Q8_0");
+        let model_name = "Qwen3.8-27B-TBrill-TurboFCFusion-735-882-Here-Uncen-NEO-CODER-MAX-MTP-Q8_0.gguf";
+        write(
+            &src.join(model_name),
+            &structured_gguf("qwen35", Some("model"), Some(65), Some(1), &["token_embd.weight", "output.weight", "blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"]),
+        );
+        write(&src.join("mmproj-BF16.gguf"), &structured_gguf("clip", Some("mmproj"), None, None, &["mm.0.weight"]));
+        let before = (std::fs::read(src.join(model_name)).unwrap(), std::fs::read(src.join("mmproj-BF16.gguf")).unwrap());
+        let lib = Library::open(&library).unwrap();
+        let rep = lib.import_folder(&src, &plinth_runtime::progress::NullSink).unwrap();
+        let model = rep.model_dir.join(model_name);
+        let projector = rep.model_dir.join("mmproj-BF16.gguf");
+        assert!(model.is_file() && projector.is_file());
+
+        let listed = list(&library);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        let files = listed[0]["files"].as_array().unwrap();
+        let by = |name: &str| files.iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("no {name} in {files:?}"));
+        assert_eq!(by(model_name)["kind"], "model");
+        assert_eq!(by("mmproj-BF16.gguf")["kind"], "mmproj");
+        let model_size = std::fs::metadata(rep.model_dir.join(model_name)).unwrap().len() as f64 / 1e9;
+        assert!((listed[0]["size_gb"].as_f64().unwrap() - model_size).abs() < 1e-9, "only the model counts in the row size: {}", listed[0]);
+
+        let repo = "local/Qwen3.8-27B-TBrill-TurboFCFusion-735-882-Here-Uncen-NEO-CODER-MAX-MTP-Q8_0";
+        assert_eq!(find_model_path(&library, repo, ""), Some(model.clone()));
+        assert_eq!(find_model_path(&library, repo, model_name), Some(model.clone()));
+        assert_eq!(find_model_path(&library, repo, "mmproj-BF16.gguf"), Some(model.clone()), "a projector selection prepares the full model");
+        let model_id = format!("{repo}/imported/{model_name}");
+        let projector_id = format!("{repo}/imported/mmproj-BF16.gguf");
+        assert_eq!(resolve_choice(&library, repo, None, model_name, Some(&model_id)).1, Some(model.clone()));
+        assert_eq!(resolve_choice(&library, repo, None, "mmproj-BF16.gguf", Some(&projector_id)).1, Some(model.clone()));
+
+        // Saved settings and launch resolution use the same model file and do not turn it into a draft.
+        let eng_lib = plinth_engines::Library::new(&library);
+        let store = plinth_engines::modelmeta::ModelStore::new(&eng_lib);
+        let mut profile = plinth_engines::modelmeta::LaunchProfile::new("mtp-full");
+        profile.context = Some(12_288);
+        store.save_profile(&model_id, profile).unwrap();
+        store.set_default_profile(&model_id, Some("mtp-full")).unwrap();
+        assert_eq!(store.get(&model_id).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["mtp-full"]);
+        let params = d.path().join("params");
+        let launch = plinth_engines::modelmeta::resolve_launch_with_params(&eng_lib, &model_id, None, false, Some(&params)).unwrap();
+        assert_eq!(launch.model_path, model);
+        assert_eq!(launch.options.context, Some(12_288));
+        assert_eq!(plinth_engines::draft::sibling(&model), None, "the full model is not its own draft");
+        let side = plinth_engines::adapter::SideInputs::for_engine(plinth_engines::EngineId::LlamaCpp);
+        assert_eq!(plinth_engines::modelmeta::resolve_draft_with(&eng_lib, None, side, &model, None).unwrap(), None);
+        let model_files = plinth_engines::ModelFiles::open(&model).unwrap();
+        let opts = plinth_engines::LaunchOptions::default();
+        let inputs = plinth_engines::inputs::ResolvedInputs::resolve(&model_files, &opts, side).unwrap();
+        assert_eq!(inputs.projector(), Some(projector.as_path()), "the launch pairs the projector beside the model");
+        assert!(inputs.draft().is_none(), "the main model is not passed back as a draft");
+
+        // The gateway listing sees the same model, with its projector.
+        let models = plinth_engines::manage::list_library_models(&eng_lib);
+        let row = models.iter().find(|m| m.id.ends_with(model_name)).unwrap_or_else(|| panic!("no gateway model in {models:?}"));
+        assert!(row.vision, "the projector beside it is paired: {row:?}");
+
+        // The app card names the model, not the projector or a draft.
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(library.clone());
+        let card = local_card(&app, repo).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(card["files"][0]["name"], model_name, "{card}");
+        assert_eq!(card["files"][0]["verdict"]["engine"], "llama_cpp", "{card}");
+        assert_eq!(std::fs::read(src.join(model_name)).unwrap(), before.0);
+        assert_eq!(std::fs::read(src.join("mmproj-BF16.gguf")).unwrap(), before.1);
+    }
+
+    /// A true draft beside the base stays a companion (draft kind, not counted in the model size), a selection of
+    /// either resolves to the base, and Auto drafting still pairs the true draft rather than the model.
+    #[tokio::test]
+    async fn a_true_draft_beside_the_base_keeps_its_role_and_pairs_for_launch() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let src = d.path().join("BaseAndDraft");
+        let base = "Qwen3.8-27B-Q4_K_M.gguf";
+        let draft = "Qwen3.8-27B-MTP-Q8_0.gguf";
+        write(&src.join(base), &structured_gguf("qwen35", Some("model"), Some(32), Some(1), &["blk.0.attn_q.weight", "blk.31.nextn.eh_proj.weight"]));
+        write(&src.join(draft), &structured_gguf("qwen35", None, Some(1), Some(1), &["blk.0.nextn.eh_proj.weight", "blk.0.nextn.enorm.weight"]));
+        let lib = Library::open(&library).unwrap();
+        let rep = lib.import_folder(&src, &plinth_runtime::progress::NullSink).unwrap();
+        let base_path = rep.model_dir.join(base);
+        let draft_path = rep.model_dir.join(draft);
+        let listed = list(&library);
+        let files = listed[0]["files"].as_array().unwrap();
+        let kind = |name: &str| files.iter().find(|f| f["name"] == name).unwrap()["kind"].clone();
+        assert_eq!(kind(base), "model");
+        assert_eq!(kind(draft), "draft");
+        let repo = "local/BaseAndDraft";
+        assert_eq!(find_model_path(&library, repo, base), Some(base_path.clone()));
+        assert_eq!(find_model_path(&library, repo, draft), Some(base_path.clone()));
+        assert_eq!(find_model_path(&library, repo, ""), Some(base_path.clone()));
+        assert_eq!(plinth_engines::draft::sibling(&base_path), Some(draft_path.clone()));
+        let eng_lib = plinth_engines::Library::new(&library);
+        let side = plinth_engines::adapter::SideInputs::for_engine(plinth_engines::EngineId::LlamaCpp);
+        assert_eq!(plinth_engines::modelmeta::resolve_draft_with(&eng_lib, None, side, &base_path, None).unwrap(), Some(draft_path.clone()));
+        assert_eq!(plinth_engines::draft::sibling(&draft_path), None, "a draft is not paired with itself");
     }
 
     /// Issue #378: an unpinned selection with `main` and `v2` holding the same file reads `main` (the backend's

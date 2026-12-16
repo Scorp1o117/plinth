@@ -401,11 +401,12 @@ pub struct FolderCap {
 
 /// Files a capped folder keeps first: the model itself (weights, a native pack's companion) and the small text files engines
 /// read beside it. Everything else fills the cap afterwards, so an imported source tree can never push the weights out.
-fn is_model_file(name: &str) -> bool {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+fn is_model_file(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).map(str::to_owned).unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(&name);
     let lower = base.to_ascii_lowercase();
-    is_weight_file(base)
-        || plinth_core::native::is_companion(base)
+    (ModelFormat::of(base).is_some() && !crate::gguf_peek::is_companion(path))
+        || crate::gguf_peek::is_companion(path)
         || guess_role(base) == Role::Tokenizer
         || matches!(
             lower.as_str(),
@@ -458,8 +459,9 @@ pub(crate) fn walk_folder_files(model_dir: &Path) -> (Vec<FolderFile>, Vec<Folde
         if total > FOLDER_MAX_FILES {
             // One key of each entry: a model file first (`false`), then by name, so the kept set is the same on every walk.
             files.sort_by_cached_key(|e| {
+                let path = e.path();
                 let name = e.file_name();
-                (!is_model_file(&name.to_string_lossy()), name)
+                (!is_model_file(&path), name)
             });
             files.truncate(FOLDER_MAX_FILES);
             caps.push(FolderCap { dir: dir.to_path_buf(), files: total, listed: FOLDER_MAX_FILES });
@@ -507,7 +509,7 @@ pub(crate) fn referenced_files(model_dir: &Path, out: &mut Vec<FolderFile>) {
 /// and the screen says so instead of "no weights in this folder". Read-only, and bounded like [`folder_files`] (six
 /// folders down).
 pub fn pack_companions(dir: &Path) -> Vec<String> {
-    folder_files(dir).into_iter().map(|f| f.path).filter(|p| plinth_core::native::is_companion(p)).collect()
+    folder_files(dir).into_iter().filter(|f| crate::gguf_peek::is_companion(&f.absolute)).map(|f| f.path).collect()
 }
 
 /// A folder as a person reads it: the absolute path when the folder is there (a relative path, a `.` or a link is

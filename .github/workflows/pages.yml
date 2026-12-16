@@ -59,11 +59,15 @@ jobs:
           node scripts/render-release-site.mjs _release/release.json _release/latest.json _pages
           node --check _pages/app.js
 
+      # Re-runs share a run ID and can retain artifacts from earlier attempts.
       - name: Upload site artifact
         uses: actions/upload-pages-artifact@v5
         with:
+          name: github-pages-${{ github.run_attempt }}
           path: _pages
 
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}

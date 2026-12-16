@@ -16,19 +16,33 @@ import { t, th, ta, raw } from '../i18n.js';
 
 const el = () => $('[data-view=params]');
 const ID_RE = /^#\/models\/params\/(.+)$/;
+/** A store update that arrived while the extra-arguments box had focus; replayed when the box is left. */
+let pendingUpdate = false;
 
 // Every value the person did not choose is '' : an empty value is Plinth's default. The launch file leaves such a
 // field out, so a file that sets nothing starts exactly what Plinth would choose for this PC and engine.
 const T = {
   id: '', repo: '', file: '', entry: null, engine: 'llama_cpp', preset: 'balanced', alias: '', embedding: false,
   vals: null, saved: '', probe: null, catalog: [], loadedFor: '', file_: null, fingerprint: null, conflict: null, revision: null,
-  keep: {}, touched: new Set(), busy: false, err: '', q: '', path: '', fileOpen: false,
+  keep: {}, touched: new Set(), busy: false, err: '', extraErr: '', q: '', path: '', fileOpen: false, advOpen: false,
 };
 
 // A `.strata` pack is the Strata *native* route, which reads fewer options than the GGUF route: its catalog and its
 // accepted tuning fields are the native ones (`GET /params/catalog?native=true`).
 const nativeStrata = () => T.engine === 'strata' && /\.strata$/i.test(T.file || '');
 const tuningSupport = () => TUNING_OF[!nativeStrata() || T.engine !== 'strata' ? T.engine : 'strata_native'] || {};
+
+// The saved launch file and the engine chosen for this exact model row can disagree (the selection moved on while the
+// file stayed). The page asks which one the person wants instead of silently drawing the old engine's parameters.
+let engineConflict = null;
+// The selection identity this page last loaded from S.current (currentId's exact-row rule), so a changed selection reloads once.
+let loadedSelection = '';
+// Values deliberately not copied into a new engine's draft after the person chose to switch; shown, never dropped silently.
+let engineSwitchNote = null;
+// Bumped when a model load or save applies a file, so an awaited engine-switch continuation can tell the page moved on.
+let stateGeneration = 0;
+// A switch awaiting the selected engine's catalog: keep the conflict prompt up and refuse every write until the draft exists.
+let engineSwitchPending = null;
 
 const NUM_DEFAULTS = { ctx: null, ngl: 99, cpu_moe: false, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', mmap_experts: '', vision_gpu: '', vision_max_tokens: '', projector_on_cpu: '', drafting: '', devices: '', alias: '', embedding: false, yarn: '', extra_args: [] };
 
@@ -54,7 +68,7 @@ const deviceMode = (v) => (Array.isArray(v) ? 'chosen' : v === 'cpu' ? 'cpu' : '
 
 // The preset is a launch choice of its own (it is in the file), so a page is unsaved when either the preset or a value
 // changed: comparing only `T.vals` left a new preset with no Save to press (it was never written).
-const snapshot = () => JSON.stringify([T.preset, T.vals]);
+const snapshot = () => JSON.stringify([T.engine, T.preset, T.vals]);
 // A number being typed is a draft (js/numinput.js), and an uncommitted draft is an unsaved change too.
 const dirty = () => snapshot() !== T.saved || hasDraft(el());
 /** The model a draft belongs to: a draft of one model is never committed into another's file. */
@@ -63,6 +77,12 @@ watchPointer();
 // A box that is left commits, whatever the browser's `change` says: text typed back to what it was fires no `change`,
 // and the draft would then stay and keep the page from redrawing.
 watchFocusOut((box) => { if (el()?.contains(box) && commitNumbers().changed) refresh(); });
+// The extra-arguments box is not a number draft; if a store update was held while it had focus, replay it when the box is
+// left even if the text did not change (the browser then fires no change event).
+document.addEventListener('focusout', (e) => {
+  if (e.target?.id !== 'p-extra_args' || !el()?.contains(e.target)) return;
+  setTimeout(() => { if (pendingUpdate) refresh(); }, 0);
+});
 // The model the engine is holding right now (running, starting or stopping), or null. `liveState` is the guard that
 // keeps the bar and the start action from offering a second start for a model that already has one.
 function instOf() {
@@ -96,6 +116,15 @@ function rowFor(id) {
     for (const f of l.files || []) if (f.id === id) return { repo: l.repo, revision: l.revision, entry: f, lib: l };
   }
   return null;
+}
+
+/** The engine the app's selection names for this exact library row (the page's own currentId rule), or ''. Another
+ *  row of the same repository never supplies this page's engine; a missing or identityless selection leaves the
+ *  file/row to decide. */
+function selectedEngineFor(id) {
+  const cur = S.current;
+  if (!cur?.engine || !id) return '';
+  return currentId() === id ? cur.engine : '';
 }
 
 /** The library id of the model the app is looking at, for the `#/prepare/config` entry (no id in the address). Only a
@@ -318,10 +347,71 @@ function tuningOf(v) {
   return tu;
 }
 
+/** Whether the catalog (or the fallback adapter table) says this tuning field belongs to the engine being configured. */
+function engineSupportsTuning(field) {
+  const spec = specOf(`tuning.${field}`);
+  if (spec) return !!spec.supported;
+  const ui = UI_KEY[`tuning.${field}`] || field;
+  return !!tuningSupport()[ui];
+}
+
+function engineFieldLabel(field) {
+  const spec = specOf(`tuning.${field}`);
+  if (spec?.label) return t(spec.label);
+  const ui = UI_KEY[`tuning.${field}`] || field;
+  const key = `params.field.${ui}`;
+  const label = t(key);
+  return label === key ? field : label;
+}
+
+/** Build the new-engine draft from the old file without inheriting its structured 'auto' or raw extra args. Values
+ *  valid for the new engine (context, preset, numeric/shared tuning, cards) are kept; values that do not belong to it are
+ *  listed in engineSwitchNote instead of disappearing silently. Nothing is written to disk here. */
+function buildSwitchDraft(oldFile, oldEngine, newEngine) {
+  T.engine = newEngine;
+  T.vals = fromFile(oldFile);
+  T.preset = oldFile?.preset || 'balanced';
+  T.vals.alias = oldFile?.alias || '';
+  T.vals.embedding = !!oldFile?.embedding;
+  if (!T.keep.tuning) T.keep.tuning = {};
+  const dropped = [];
+  const oldArgs = [...(oldFile?.extra_args || [])];
+  if (oldArgs.length) {
+    dropped.push(t('params.engine_dropped_extra', { args: formatExtraArgs(oldArgs) }));
+    T.vals.extra_args = [];
+  }
+  const sawAuto = String(T.vals.conversation_cache_mib ?? '').trim().toLowerCase() === 'auto'
+    || String(T.keep.tuning?.conversation_cache_mib ?? '').trim().toLowerCase() === 'auto';
+  for (const [field, val] of Object.entries({ ...(T.keep.tuning || {}) })) {
+    if (field === 'conversation_cache_mib' && String(val ?? '').trim().toLowerCase() === 'auto') {
+      delete T.keep.tuning[field];
+      T.vals.conversation_cache_mib = '';
+      continue;
+    }
+    const keepDraftingOff = field === 'drafting' && val === 'off' && newEngine === 'strata' && !nativeStrata();
+    const cacheAccepted = field !== 'cache_type' || kvAccepted(newEngine, String(val ?? ''));
+    if (!keepDraftingOff && (!engineSupportsTuning(field) || !cacheAccepted)) {
+      dropped.push(`${engineFieldLabel(field)} = ${typeof val === 'string' ? val : JSON.stringify(val)}`);
+      delete T.keep.tuning[field];
+      const ui = UI_KEY[`tuning.${field}`];
+      if (ui && ui in T.vals) T.vals[ui] = Array.isArray(NUM_DEFAULTS[ui]) ? [] : NUM_DEFAULTS[ui];
+    }
+  }
+  if (sawAuto) {
+    dropped.push(t('params.engine_dropped_auto'));
+    T.vals.conversation_cache_mib = '';
+    if (T.keep.tuning) delete T.keep.tuning.conversation_cache_mib;
+  }
+  engineSwitchNote = { from: oldEngine, to: newEngine, dropped };
+}
+
 /* ---------- reading and writing the file ---------- */
 
 async function load() {
   const model = T.id;
+  stateGeneration += 1;
+  const generation = stateGeneration;
+  engineSwitchPending = null;
   const request = T.reading = Symbol();
   T.loadedFor = model;
   T.problem = null;
@@ -359,31 +449,54 @@ async function load() {
   T.engine = fileEngine || (S.current?.repo === T.repo ? S.current.engine : '') || inst || rowEngine;
   T.preset = T.file_?.preset || 'balanced';
   T.q = '';
+  T.extraErr = '';
   T.vals = fromFile(T.file_);
   T.vals.alias = T.file_?.alias || '';
   T.vals.embedding = !!T.file_?.embedding;
   T.saved = snapshot();
   await loadCatalog();
+  if (request !== T.reading || model !== T.id || generation !== stateGeneration) return;
+  const savedEngine = T.file_?.engine || '';
+  const selectedEngine = selectedEngineFor(T.id);
+  loadedSelection = selectedEngine;
+  engineSwitchNote = null;
+  engineConflict = savedEngine && selectedEngine && savedEngine !== selectedEngine ? { saved: savedEngine, selected: selectedEngine } : null;
+  if (engineConflict) {
+    T.engine = savedEngine;
+  } else {
+    const chosen = savedEngine || selectedEngine;
+    if (chosen && chosen !== T.engine) {
+      T.engine = chosen;
+      await loadCatalog();
+      if (request !== T.reading || model !== T.id || generation !== stateGeneration) return;
+    }
+  }
+  T.saved = snapshot();
   if (request === T.reading) T.reading = null;
 }
 
 async function loadCatalog() {
   T.catalog = [];
   T.owned = [];
-  const model = T.id;
+  const model = T.id, generation = stateGeneration;
   try {
     const r = await ask('GET', '/params/catalog', null, `engine=${encodeURIComponent(T.engine)}&native=${nativeStrata() ? 'true' : 'false'}&model=${encodeURIComponent(T.id)}`);
-    if (model !== T.id) return;
+    if (model !== T.id || generation !== stateGeneration) return;
     T.owned = r?.owned_flags || [];
     T.catalog = r?.params || [];
   } catch { /* the local catalog remains available */ }
 }
 
 function applyLoaded(r) {
+  stateGeneration += 1;
+  engineSwitchPending = null;
   T.file_ = r?.file || null;
   T.fingerprint = r?.fingerprint || null;
   T.path = r?.path || T.path;
   T.conflict = null;
+  engineConflict = null;
+  engineSwitchNote = null;
+  loadedSelection = selectedEngineFor(T.id);
   if (r?.file) {
     T.preset = r.file.preset || T.preset;
     T.vals = fromFile(r.file);
@@ -408,7 +521,7 @@ function fileProblem(e) {
 
 async function recover(replace, button) {
   const problem = T.problem, model = T.id;
-  if (T.busy || T.reading || !problem?.recoverable || !problem.fingerprint) return;
+  if (T.busy || T.reading || engineConflict || engineSwitchPending || !problem?.recoverable || !problem.fingerprint) return;
   commitNumbers(); stopRefresh();
   if (replace && !(dirty() || T.file_)) return;
   if (replace && !extraOk(button)) return;
@@ -437,7 +550,7 @@ async function recover(replace, button) {
 }
 
 async function save(expected = T.fingerprint) {
-  if (T.busy || T.reading || T.problem) return false;
+  if (T.busy || T.reading || T.problem || engineConflict || engineSwitchPending) return false;
   const model = T.id;
   T.busy = true;
   T.err = '';
@@ -659,7 +772,7 @@ function controlFor(p, v, c, d) {
     return param(key, label, why, `<input class="input" id="p-${ui}" type="number" min="0" step="1" value="${esc(String(v[ui] ?? ''))}" placeholder="${ta('params.default')}" data-p="${ui}" ${dis}>`);
   }
   if (key === 'extra_args') {
-    return `<div class="param" data-pkey="extra_args"><div class="lbl"><label for="p-extra_args">${label}</label></div><input class="input" id="p-extra_args" data-p="extra_args" value="${esc(formatExtraArgs(v.extra_args))}" placeholder="${ta('tuning.extra_args_placeholder')}" autocomplete="off" spellcheck="false" ${d}><p class="why">${esc(why)}</p><p class="why" id="extra-err" role="alert" hidden></p></div>`;
+    return `<div class="param" data-pkey="extra_args"><div class="lbl"><label for="p-extra_args">${label}</label></div><input class="input" id="p-extra_args" data-p="extra_args" value="${esc(formatExtraArgs(v.extra_args))}" placeholder="${ta('tuning.extra_args_placeholder')}" autocomplete="off" spellcheck="false" ${d}><p class="why">${esc(why)}</p><p class="why" id="extra-err" role="alert"${T.extraErr ? '' : ' hidden'}>${esc(T.extraErr)}</p></div>`;
   }
   return '';
 }
@@ -867,6 +980,37 @@ function rawPrecedenceHtml() {
   </div></div>`;
 }
 
+function engineConflictHtml() {
+  const k = engineConflict;
+  if (!k) return '';
+  const original = ENGINE_NAME[k.saved] || k.saved;
+  const selected = ENGINE_NAME[k.selected] || k.selected;
+  const pending = engineSwitchPending ? ' disabled aria-disabled="true"' : '';
+  return `<div class="notice caution" id="params-engine-conflict" role="alert" tabindex="-1">${ico('warning')}<div class="grow">
+    <p class="t-item">${th('params.engine_conflict_title', { original, selected })}</p>
+    <p class="t-meta">${th('params.engine_conflict_body', { original, selected })}</p>
+    ${T.path ? `<p class="t-meta mono">${esc(T.path)}</p>` : ''}
+    <div class="chips">
+      <button class="btn btn-outline sm" data-action="params-engine-keep"${pending}>${th('params.engine_conflict_keep', { original })}</button>
+      <button class="btn btn-primary sm" data-action="params-engine-switch"${pending}>${th('params.engine_conflict_switch', { selected })}</button>
+    </div>
+  </div></div>`;
+}
+
+function engineSwitchHtml() {
+  const n = engineSwitchNote;
+  if (!n || !T.file_) return '';
+  const original = ENGINE_NAME[n.from] || n.from;
+  const selected = ENGINE_NAME[n.to] || n.to;
+  const dropped = n.dropped.join('; ');
+  return `<div class="notice" id="params-engine-switch-note" role="status" tabindex="-1">${ico('info')}<div class="grow">
+    <p class="t-item">${th('params.engine_switch_title', { selected })}</p>
+    <p class="t-meta">${th('params.engine_switch_body', { original, selected })}</p>
+    ${dropped ? `<p class="t-meta" id="params-engine-dropped">${th('params.engine_switch_dropped', { original, dropped })}</p>` : ''}
+    <div class="chips"><button class="btn btn-ghost sm" data-action="params-engine-back">${th('params.engine_switch_back', { original })}</button></div>
+  </div></div>`;
+}
+
 function controlsHtml() {
   const c = cardOf(T.repo), d = T.busy ? 'disabled' : '';
   const specs = T.catalog.filter((p) => UI_KEY[p.key]);
@@ -879,7 +1023,7 @@ function controlsHtml() {
   const extra = specs.some((p) => p.key === 'extra_args') ? '' : controlFor({ key: 'extra_args', label: 'tuning.extra_args', description: 'params.extra_args_why' }, T.vals, c, d);
   const maybe = (html, k) => (html ? `<section class="param-group" data-group="${k}"><h3 class="t-item">${t(GROUP_KEY[k])}</h3><div class="param-grid">${html}</div></section>` : '');
   return maybe(basic, 'basics') + maybe(memory, 'memory') + maybe(speed, 'speed')
-    + `<details class="more" id="params-advanced"><summary class="t-meta">${t('params.group_advanced')}</summary><div class="param-grid">${advanced}${extra}</div></details>`;
+    + `<details class="more" id="params-advanced"${T.advOpen ? ' open' : ''}><summary class="t-meta">${t('params.group_advanced')}</summary><div class="param-grid">${advanced}${extra}</div></details>`;
 }
 
 // The library is read once, in the background (issue #137): a read from inside `render` answers with a `refresh`
@@ -887,6 +1031,7 @@ function controlsHtml() {
 let libAsked = 0;
 
 export async function render() {
+  pendingUpdate = false;
   stopRefresh();
   ensureModels();
   if (!libAsked && !(S.library || []).length && !S.libraryIndexing) { libAsked = 1; loadLibrary().catch(() => { /* the page words the failure */ }); }
@@ -902,16 +1047,24 @@ export async function render() {
     el().innerHTML = `<div class="page-head"><div><p class="t-eyebrow">${t('params.eyebrow')}</p><h1 class="t-display" id="h-params" tabindex="-1">${t('params.title')}</h1></div><div class="chips">${link ? '' : `<button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button>`}</div></div><section class="card">${indexing ? `<div class="loading-row" role="status">${ico('loader').replace('class="icon', 'class="icon spin')}<span class="t-item">${t('assets.indexing_the_library')}</span></div>` : `<p class="t-item">${t('tuning.parameters_follow_the_model_pick')}</p>`}<div class="chips"><button class="btn btn-primary" data-action="goto" data-to="models/downloaded">${ico('discover', true)}${t('common.choose_a_model')}</button>${link ? `<button class="btn btn-ghost" data-action="goto" data-to="models/downloaded">${t('params.back_models')}</button>` : ''}</div></section>`;
     return;
   }
-  if (T.id !== id || T.loadedFor !== id) { T.id = id; await load(); }
-  // The page follows the engine picked on Prepare while this model has no launch file of its own. A launch file's
-  // engine is the file's (a start refuses a mismatch with its own sentence), but with no file the selection's engine
-  // is what a start uses; without this the page kept the engine it first loaded with and saved that engine's options
-  // and cache word under the new choice without saying so.
-  if (!T.file_ && S.current?.repo === T.repo && S.current?.engine && S.current.engine !== T.engine) {
-    T.id = id;
-    await load();
-  }
+  const selectedNow = selectedEngineFor(id);
+  if (T.id !== id || T.loadedFor !== id || loadedSelection !== selectedNow) { T.id = id; await load(); }
   if (T.reading || T.id !== id) return;
+  if (engineConflict) {
+    const k = engineConflict;
+    const original = ENGINE_NAME[k.saved] || k.saved;
+    const selected = ENGINE_NAME[k.selected] || k.selected;
+    el().innerHTML = `
+  <div class="page-head">
+    <div><p class="t-eyebrow">${esc(elName())} · ${esc(T.entry?.quant || '')} · ${esc(original)} → ${esc(selected)}</p>
+      <h1 class="t-display" id="h-params" tabindex="-1">${t('params.title')}</h1></div>
+    <div class="chips">${link ? `<button class="btn btn-ghost sm" data-action="goto" data-to="models/downloaded">${t('params.back_models')}</button>` : `<button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button>`}<span class="badge sand" id="params-dirty">${t('params.badge_conflict')}</span></div>
+  </div>
+  <p class="t-meta">${t('params.intro')}</p>
+  ${engineConflictHtml()}`;
+    applyVars(el());
+    return;
+  }
   const c = cardOf(T.repo), v = T.vals;
   // The context the file stated is drawn as it is: the slider cannot show a length that is not one of its steps, and
   // snapping it here would rewrite a number nobody touched on the next save (issue #279 review).
@@ -924,7 +1077,7 @@ export async function render() {
   const busyPort = Number(busy?.port) || 0;
   const rep = fitNow(T.id, { engine: T.engine, context: v.ctx, tuning: tuningOf(v), extra_args: [...(v.extra_args || [])] });
   const fv = fitText(rep), exr = extraRows(rep);
-  const rc = rawBlocking(), conflicted = !!(T.problem || T.conflict), blocked = conflicted || rc.length > 0;
+  const rc = rawBlocking(), conflicted = !!(T.problem || T.conflict), blocked = conflicted || rc.length > 0 || !!engineSwitchPending;
   const exists = !!T.file_ && !T.problem;
   // The library has no row for this id: the page says so rather than showing another model's details as this model's.
   const noMeta = !T.entry;
@@ -942,6 +1095,10 @@ export async function render() {
   const domFold = $('#params-file-fold');
   T.fileOpen = domFold ? !!domFold.open : !!T.fileOpen;
   const fileOpen = T.fileOpen;
+  // The advanced controls fold is independent of the launch-file fold: an invalid extra-args commit redraws the page
+  // with the restored list and its error, and closing the fold under it would hide both the sentence and the field.
+  const domAdv = $('#params-advanced');
+  T.advOpen = domAdv ? !!domAdv.open : !!T.advOpen;
   // The way out of a blocked save stays one click away at the top and in the bar, wherever the page was left.
   const resolveBtn = blocked ? `<button class="btn btn-outline sm" id="params-resolve" data-action="params-jump-conflict">${ico('warning', true)}${t('params.jump_to_conflict')}</button>` : '';
   const barText = T.problem ? t('params.unreadable') : conflicted
@@ -971,6 +1128,7 @@ export async function render() {
   ${running ? `<div class="notice" id="params-running">${ico('refresh')}<span class="grow">${port ? t('params.running_note_port', { port }) : t('params.running_note')}</span></div>` : ''}
   ${busy ? `<div class="notice" id="params-other-running">${ico('info')}<span class="grow">${t('params.other_running_note', { model: otherName(busy), port: busyPort })}</span></div>` : ''}
   ${recoveryHtml()}
+  ${engineSwitchHtml()}
   ${conflictHtml()}
   ${rawConflictHtml()}
   ${rawPrecedenceHtml()}
@@ -1014,7 +1172,7 @@ export async function render() {
         <p class="t-meta mono" id="params-path">${esc(T.path || '')}</p>
         <div class="chips"><button class="btn btn-pebble sm" data-action="params-reveal">${ico('folder', true)}${t('params.show_in_folder')}</button>
         <button class="btn btn-outline sm" data-action="params-reload">${ico('refresh', true)}${t('params.reload')}</button>
-        <button class="btn btn-ghost sm" data-action="params-reset" ${exists ? '' : 'aria-disabled="true"'}>${ico('reset', true)}${t('params.reset')}</button></div>
+        <button class="btn btn-ghost sm" data-action="params-reset" ${exists && !conflicted && !engineSwitchPending ? '' : 'aria-disabled="true"'}>${ico('reset', true)}${t('params.reset')}</button></div>
         <p class="t-meta">${t('params.file_note')}</p>
       </section>
       <section class="card" aria-labelledby="h-cmd">
@@ -1036,6 +1194,7 @@ export async function render() {
 
 /* ---------- partial refresh ---------- */
 function refresh() {
+  pendingUpdate = false;
   stopRefresh();
   refresh.t = afterPress(120, () => {
     // a draft is never replaced: the box that holds it redraws the page when it commits
@@ -1054,16 +1213,18 @@ function refresh() {
 /** A redraw that is still waiting has nothing left to do once another one starts. */
 function stopRefresh() { refresh.t?.cancel(); refresh.t = null; }
 
-/** The unsaved-changes badge and the Save button follow a draft, without redrawing the page under the box. */
+/** The unsaved-changes badge and the Save/Revert buttons follow a draft, without redrawing the page under the box. */
 function syncPending() {
   const root = el();
-  if (!root || T.problem || T.conflict) return;
+  if (!root || T.problem || T.conflict || engineConflict || engineSwitchPending) return;
   const d = dirty(), raw = rawBlocking().length > 0, save = root.querySelector('#params-save'), badge = root.querySelector('#params-dirty');
   if (badge) {
     badge.className = `badge ${raw ? 'sand' : d ? 'sand' : 'sage'}`;
     badge.textContent = raw ? t('params.badge_raw_conflict') : d ? t('tuning.unsaved_changes') : t('common.saved');
   }
   if (save) { if (!raw && d && !T.busy) save.removeAttribute('aria-disabled'); else save.setAttribute('aria-disabled', 'true'); }
+  const revert = root.querySelector('[data-action="params-revert"]');
+  if (revert) { if (d && !T.busy) revert.removeAttribute('aria-disabled'); else revert.setAttribute('aria-disabled', 'true'); }
 }
 
 /**
@@ -1108,21 +1269,31 @@ function applyFilter() {
 /* ---------- extra args and numbers ---------- */
 function extraMsg(r) { return t(r.error, { n: r.n, arg: r.arg, ch: r.ch }); }
 function showExtraErr(msg) {
+  T.extraErr = msg || '';
   const e = $('#extra-err');
   if (!e) return;
   e.hidden = !msg;
-  if (msg) e.textContent = msg;
+  e.textContent = msg || '';
 }
 function onExtra(box, commit = false) {
   const r = parseExtraArgs(box.value);
   if (r.error) {
     showExtraErr(extraMsg(r));
-    if (commit) box.value = formatExtraArgs(T.vals.extra_args);
+    if (commit) {
+      box.value = formatExtraArgs(T.vals.extra_args);
+      // The restored last-good list may carry raw flags whose conflict notice was never drawn; refresh the preview/fit
+      // and keep the refusal sentence in T.extraErr so the redraw shows it beside the restored field.
+      refresh();
+    }
     return;
   }
   showExtraErr('');
   T.vals.extra_args = r.args;
-  if (commit) box.value = box.value.trim() ? box.value : formatExtraArgs(r.args);
+  // Typing keeps the box: a full redraw replaces it, closes the advanced fold, drops the caret/selection and can
+  // land inside an input method's composition. The values and the unsaved marks follow each valid edit; the redraw
+  // (command preview, fit, conflict notice) waits for the box to be left or an explicit action.
+  if (!commit) { syncPending(); return; }
+  box.value = box.value.trim() ? box.value : formatExtraArgs(r.args);
   refresh();
 }
 /**
@@ -1134,7 +1305,7 @@ async function refuse(b) {
   await render();
   const box = el()?.querySelector('#p-extra_args');
   if (box && typed != null && !parseExtraArgs(typed).error) box.value = typed;
-  const n = el()?.querySelector('#params-raw-conflict') || el()?.querySelector('#params-problem') || el()?.querySelector('#params-conflict');
+  const n = el()?.querySelector('#params-engine-conflict') || el()?.querySelector('#params-raw-conflict') || el()?.querySelector('#params-problem') || el()?.querySelector('#params-conflict');
   if (n) { n.scrollIntoView?.({ block: 'center' }); n.focus?.(); }
   if (b) bad(b);
 }
@@ -1153,10 +1324,73 @@ function extraOk(btn) {
 
 /* ---------- actions ---------- */
 export const actions = {
+  async 'params-engine-keep'() {
+    const c = engineConflict;
+    if (!c || T.reading || engineSwitchPending) return;
+    commitNumbers(); stopRefresh();
+    const model = T.id, oldFile = T.file_, generation = stateGeneration;
+    const pending = engineSwitchPending = { model, generation };
+    T.engine = c.saved;
+    engineConflict = null;
+    engineSwitchNote = null;
+    T.vals = fromFile(T.file_);
+    T.preset = T.file_?.preset || 'balanced';
+    T.vals.alias = T.file_?.alias || '';
+    T.vals.embedding = !!T.file_?.embedding;
+    T.saved = snapshot();
+    await loadCatalog();
+    if (T.id !== model || T.file_ !== oldFile || T.reading || stateGeneration !== generation) {
+      if (engineSwitchPending === pending) engineSwitchPending = null;
+      return;
+    }
+    engineSwitchPending = null;
+    await render();
+  },
+  async 'params-engine-switch'() {
+    const c = engineConflict;
+    if (!c || T.reading || engineSwitchPending) return;
+    commitNumbers(); stopRefresh();
+    const model = T.id, oldFile = T.file_, generation = stateGeneration;
+    const pending = engineSwitchPending = { model, generation };
+    T.engine = c.selected;
+    await loadCatalog();
+    if (T.id !== model || T.file_ !== oldFile || T.reading || stateGeneration !== generation) {
+      if (engineSwitchPending === pending) engineSwitchPending = null;
+      return;
+    }
+    engineSwitchPending = null;
+    engineConflict = null;
+    buildSwitchDraft(oldFile, c.saved, c.selected);
+    await render();
+  },
+  async 'params-engine-back'() {
+    const n = engineSwitchNote;
+    if (!n || T.reading || engineSwitchPending) return;
+    commitNumbers(); stopRefresh();
+    const model = T.id, oldFile = T.file_, generation = stateGeneration;
+    const pending = engineSwitchPending = { model, generation };
+    const selected = loadedSelection;
+    engineConflict = selected && selected !== n.from ? { saved: n.from, selected } : null;
+    engineSwitchNote = null;
+    T.engine = n.from;
+    T.vals = fromFile(T.file_);
+    T.preset = T.file_?.preset || 'balanced';
+    T.vals.alias = T.file_?.alias || '';
+    T.vals.embedding = !!T.file_?.embedding;
+    T.saved = snapshot();
+    await loadCatalog();
+    if (T.id !== model || T.file_ !== oldFile || T.reading || stateGeneration !== generation) {
+      if (engineSwitchPending === pending) engineSwitchPending = null;
+      return;
+    }
+    engineSwitchPending = null;
+    engineConflict = selected && selected !== n.from ? { saved: n.from, selected } : null;
+    await render();
+  },
   async 'params-save'(b) {
     commitNumbers(); stopRefresh();
     if (!extraOk(b)) return;
-    if (rawBlocking().length || T.conflict || T.problem) return refuse(b);
+    if (engineConflict || engineSwitchPending || rawBlocking().length || T.conflict || T.problem) return refuse(b);
     const ok = await save();
     if (ok) { T.err = ''; render(); } else if (T.conflict) render(); else { bad(b); render(); }
   },
@@ -1164,7 +1398,7 @@ export const actions = {
     commitNumbers(); stopRefresh();
     if (!extraOk(b)) return;
     // an open conflict is never a silent stop: the page shows its own controls and nothing is started
-    if (rawBlocking().length || T.conflict || T.problem) return refuse(b);
+    if (engineConflict || engineSwitchPending || rawBlocking().length || T.conflict || T.problem) return refuse(b);
     // Never a start while the engine holds a model: this one's own would be a second start, another model's would stop
     // it first (there is no silent switch from a parameter page).
     if (liveState()) { const i = instOf(); T.err = t('params.start_over_running', { port: Number(i?.port) || 0 }); bad(b); return render(); }
@@ -1175,7 +1409,7 @@ export const actions = {
   },
   async 'params-save-profile'(b) {
     commitNumbers(); stopRefresh();
-    if (rawBlocking().length || T.conflict || T.problem) return refuse(b);
+    if (engineConflict || engineSwitchPending || rawBlocking().length || T.conflict || T.problem) return refuse(b);
     const name = ($('#params-prof-name')?.value || '').trim();
     // The name is checked against the profiles the model has *on disk*, read fresh: a cached (or never read) list let a
     // new profile take an existing one's name and overwrite it. A list that cannot be read is not an empty list — then
@@ -1200,15 +1434,35 @@ export const actions = {
     render();
   },
   async 'params-revert'() {
+    if (T.reading || T.busy || engineSwitchPending) return;
+    const model = T.id, oldFile = T.file_, beforeGeneration = stateGeneration;
     const ok = await confirmDialog({ title: t('params.revert_title'), body: `<p>${t('params.revert_body')}</p>`, ok: t('params.revert') });
-    if (!ok) return;
+    if (!ok || model !== T.id || T.file_ !== oldFile || T.reading || T.busy || engineSwitchPending || stateGeneration !== beforeGeneration) return;
     for (const box of el()?.querySelectorAll('input[data-draft]') || []) clearDraft(box);
+    const oldEngine = T.engine;
+    const fileEngine = T.file_?.engine || T.engine;
+    const generation = stateGeneration;
+    const pending = engineSwitchPending = { model, generation };
+    const selected = selectedEngineFor(T.id);
+    const nextConflict = T.file_?.engine && selected && T.file_.engine !== selected ? { saved: T.file_.engine, selected } : null;
+    engineConflict = nextConflict;
+    engineSwitchNote = null;
+    T.engine = fileEngine;
     T.vals = fromFile(T.file_);
     T.preset = T.file_?.preset || 'balanced';
     T.vals.alias = T.file_?.alias || '';
     T.vals.embedding = !!T.file_?.embedding;
-    T.err = ''; T.conflict = null;
-    render();
+    T.err = ''; T.conflict = null; T.extraErr = '';
+    T.saved = snapshot();
+    if (oldEngine !== T.engine) await loadCatalog();
+    if (T.id !== model || T.file_ !== oldFile || T.reading || stateGeneration !== generation) {
+      if (engineSwitchPending === pending) engineSwitchPending = null;
+      return;
+    }
+    engineSwitchPending = null;
+    loadedSelection = selected;
+    engineConflict = nextConflict;
+    await render();
   },
   async 'params-reload'() {
     if (dirty() && !(await confirmDialog({ title: t('params.reload_title'), body: `<p>${t('params.reload_body')}</p>`, ok: t('params.reload') }))) return;
@@ -1222,16 +1476,16 @@ export const actions = {
   'params-backup-reset'(b) { return recover(false, b); },
   'params-backup-replace'(b) { return recover(true, b); },
   async 'params-reset'() {
-    if (T.problem || T.reading || T.busy) return;
+    if (T.problem || T.reading || T.busy || engineConflict || engineSwitchPending) return;
     const model = T.id, expected = T.fingerprint;
     const ok = await confirmDialog({ title: t('params.reset_title'), body: `<p>${t('params.reset_body')}</p>`, ok: t('params.reset'), danger: true });
-    if (!ok || model !== T.id || T.reading || T.busy) return;
+    if (!ok || model !== T.id || T.reading || T.busy || engineConflict || engineSwitchPending) return;
     try {
       await ask('POST', '/models/params/reset', { model, expected });
       if (model !== T.id) return;
-      T.file_ = null; T.fingerprint = null; T.conflict = null;
-      T.vals = fromFile(null); T.saved = snapshot();
       toast(t('params.reset_done'), 'reset');
+      await load();
+      if (model !== T.id) return;
     } catch (e) {
       if (model !== T.id) return;
       if (e.params?.fingerprint) fileProblem(e);
@@ -1248,7 +1502,7 @@ export const actions = {
   async 'params-force-save'(b) {
     commitNumbers(); stopRefresh();
     if (!extraOk(b)) return;
-    if (rawBlocking().length) return refuse(b);
+    if (engineConflict || engineSwitchPending || rawBlocking().length) return refuse(b);
     if (!T.conflict) return;
     const expected = T.conflict.disk?.fingerprint || null;
     T.conflict = null;
@@ -1270,13 +1524,13 @@ export const actions = {
   },
   // The way back to a blocked save, from wherever the page was left: the notice is focused as well as scrolled to.
   'params-jump-conflict'() {
-    const n = $('#params-problem') || $('#params-conflict') || $('#params-raw-conflict');
+    const n = $('#params-engine-conflict') || $('#params-problem') || $('#params-conflict') || $('#params-raw-conflict');
     if (!n) return;
     n.scrollIntoView({ block: 'center' });
     if (typeof n.focus === 'function') n.focus();
   },
-  'params-raw-drop'(b) { commitNumbers(); stopRefresh(); dropRaw(b.dataset.k); T.err = ''; render(); },
-  'params-raw-use'(b) { commitNumbers(); stopRefresh(); useRaw(b.dataset.k); T.err = ''; render(); },
+  'params-raw-drop'(b) { commitNumbers(); stopRefresh(); dropRaw(b.dataset.k); T.err = ''; showExtraErr(''); render(); },
+  'params-raw-use'(b) { commitNumbers(); stopRefresh(); useRaw(b.dataset.k); T.err = ''; showExtraErr(''); render(); },
   'params-copy'(b) { if (commitNumbers().changed) refresh(); copyButton(b, argv()); },
 };
 
@@ -1350,9 +1604,23 @@ export function onChange(e) {
 /** Enter commits the box it is in (a browser fires `change` on Enter only inside a form). */
 export function onKey(e) {
   const box = e.target;
-  if (e.key !== 'Enter' || !isTypedNumber(box) || !el().contains(box)) return;
+  if (e.key !== 'Enter' || !el().contains(box)) return;
   // Enter that picks an input method's candidate is not a commit (js/compose.js)
   if (imeKeystroke(e)) return;
+  if (box.id === 'p-extra_args') {
+    e.preventDefault?.();
+    const r = parseExtraArgs(box.value);
+    if (r.error) {
+      // Keep the invalid text until the browser's own Enter change event (if any) or the redraw restores the last good
+      // list, so that change event cannot turn the restored text into a valid commit and clear the refusal sentence.
+      showExtraErr(extraMsg(r));
+      refresh();
+      return;
+    }
+    onExtra(box, true);
+    return;
+  }
+  if (!isTypedNumber(box)) return;
   if (commitNumbers().changed) refresh();
 }
 
@@ -1360,6 +1628,7 @@ export function update(what) {
   // A box someone is typing in is never replaced: the draft would be lost, and so would the click under the pointer.
   // The redraw the draft's own commit asks for brings everything up to date.
   if (hasDraft(el())) return;
+  if (document.activeElement?.id === 'p-extra_args' && el().contains(document.activeElement)) { pendingUpdate = true; return; }
   if (what === 'hub') {
     const a = document.activeElement;
     if (a && /^p-|^ctx-num$|^params-/.test(a.id) && el().contains(a)) return;
