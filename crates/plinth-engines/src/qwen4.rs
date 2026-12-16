@@ -416,15 +416,21 @@ pub fn input_identity(lib: &Library, model: &ModelFiles) -> InputIdentity {
 }
 
 /// The identity of what a Strata GGUF launch reads, including the PLE table actually selected (the model's own part, or a
-/// chosen file outside the shards). The chosen PLE is a content role of its own (`ple:selected`, never `weights:shard-*`),
-/// carries the file identity as well as the SHA-256 (so a same-size, same-time replacement at the same path is not taken for
-/// the approved file), and is a preview until [`resolve_content_with_ple`] has read it. A conflict or invalid selection is an
-/// error here too: no approval is made for a selection that cannot be carried out.
+/// chosen file outside the shards). The chosen PLE is a content role of its own (`ple:selected`, never `weights:shard-*`):
+/// a selected model shard is named by its canonical index and the digest already carried for that shard (hard-link aliases
+/// of the same shard agree and the file is not hashed twice), and a chosen file outside the shards carries the file identity
+/// as well as the SHA-256 (so a same-size, same-time replacement at the same path is not taken for the approved file). It is
+/// a preview until [`resolve_content_with_ple`] has read it. A conflict or invalid selection is an error here too: no
+/// approval is made for a selection that cannot be carried out. The selection is only part of this approval identity, never
+/// of the conversion fingerprint (`conversion_sources`).
 pub fn input_identity_with_ple(lib: &Library, model: &ModelFiles, chosen: Option<&Path>) -> crate::Result<InputIdentity> {
     let mut parts = shard_identities(lib, model);
     if is_gguf_model(model) {
         if let Some(selected) = gguf_ple_source_with(model, chosen)? {
-            if !model.shards.iter().chain(model.companions.iter()).any(|p| same_file(p, &selected)) {
+            if let Some(index) = model.shards.iter().position(|p| same_file(p, &selected)) {
+                let (_, digest, hashed) = parts[index].clone();
+                parts.push(("ple:selected".into(), format!("shard-{}:{digest}", index + 1), hashed));
+            } else {
                 let token = file_token(&selected);
                 match model_digest::known(lib, &selected) {
                     Some(sha) => parts.push(("ple:selected".into(), format!("{sha}:{token}"), true)),

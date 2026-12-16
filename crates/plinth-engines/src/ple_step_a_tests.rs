@@ -519,3 +519,53 @@ fn a_saved_weight_carrying_model_shard_resolves_through_modelmeta_into_the_launc
     let spec = strata.launch_spec(&prepared, &preset, &HardwareFacts::default());
     assert_eq!(PathBuf::from(value_after(&run_args(&spec), "--ple-gguf")), model_path);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_between_two_valid_internal_ple_shards_rejects_the_old_approval() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    strata_build(&lib, t.path());
+    let strata = StrataAdapter::new(lib.clone());
+    let dir = t.path().join("split");
+    let m = two_part(&dir, true, true);
+    let first = m.shards[0].clone();
+    let second = m.shards[1].clone();
+    // A hard-link alias of the selected first shard is the same source, not a second file to hash.
+    let alias = dir.join("alias-00001-of-00002.gguf");
+    std::fs::hard_link(&first, &alias).unwrap();
+    let opts_first = LaunchOptions { ple_gguf: Some(first.clone()), ..Default::default() };
+    let opts_alias = LaunchOptions { ple_gguf: Some(alias.clone()), ..Default::default() };
+    let opts_second = LaunchOptions { ple_gguf: Some(second.clone()), ..Default::default() };
+
+    let log = Events(Default::default());
+    let approved_plan = strata.resolve_inputs(strata.plan(&m, &opts_first).unwrap(), &log).unwrap();
+    let approved = approved_plan.input_identity.clone().unwrap();
+    assert!(approved.hashed);
+    let tasks: Vec<String> = log.0.lock().unwrap().iter().map(|e| e.task.clone()).collect();
+    assert!(!tasks.iter().any(|t| t == "hash ple"), "an internal PLE shard is hashed once as model weights, not again as a side file: {tasks:?}");
+
+    let alias_identity = qwen4::input_identity_with_ple(&lib, &m, Some(&alias)).unwrap();
+    assert_eq!(alias_identity, approved, "a hard-link alias of the selected shard resolves to the same approval identity");
+    let alias_plan = strata.plan(&m, &opts_alias).unwrap();
+    assert_eq!(alias_plan.input_identity, Some(approved.clone()), "the launch choice through the hard-link alias agrees with the shard it names");
+
+    let switched_preview = strata.plan(&m, &opts_second).unwrap();
+    assert_eq!(
+        approved_plan.derived.as_ref().map(|d| &d.fingerprint),
+        switched_preview.derived.as_ref().map(|d| &d.fingerprint),
+        "the selected PLE shard stays out of the conversion fingerprint"
+    );
+    assert_ne!(switched_preview.input_identity, Some(approved.clone()), "choosing the other internal PLE shard changes the approval identity");
+    assert_eq!(qwen4::check_against_approved(&approved, &switched_preview).unwrap_err().coded().code, Code::PlanInputChanged);
+
+    stamp_strata_gguf(&lib, t.path(), &m);
+    let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+    let host = EngineHost::new(lib.clone(), gw);
+    let adapter: Arc<dyn EngineAdapter> = Arc::new(StrataAdapter::new(lib.clone()));
+    let e = host
+        .switch_to_approved(adapter, &m, &opts_second, PresetId::Balanced, &HardwareFacts::default(), &StartOptions::default(), Some(&approved), &NoProgress)
+        .await
+        .unwrap_err();
+    assert_eq!(e.coded().code, Code::PlanInputChanged, "the host refuses the old approval after the internal PLE source switches: {e}");
+    assert!(host.running().is_none(), "nothing was started on the switched PLE source");
+}

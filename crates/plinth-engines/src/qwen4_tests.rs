@@ -807,7 +807,8 @@ fn a_plan_of_files_nobody_has_hashed_is_a_preview_and_prepare_refuses_it_until_i
         let log = Events(Default::default());
         let resolved = a.resolve_inputs(plan, &log).unwrap();
         let id = resolved.input_identity.clone().unwrap();
-        assert!(id.hashed && id.id != preview.id && id == qwen4::input_identity(&lib, &m), "{engine}");
+        let expected = if engine == "Strata" { qwen4::input_identity_with_ple(&lib, &m, None).unwrap() } else { qwen4::input_identity(&lib, &m) };
+        assert!(id.hashed && id.id != preview.id && id == expected, "{engine}");
         assert!(log.0.lock().unwrap().iter().any(|e| e.task == "hash weights:shard-1" && e.message.as_deref().is_some_and(|m| m.contains("m.gguf") && m.contains("GB"))), "{engine}");
         // the plan is made again for the files as they are: a second resolve changes nothing
         assert_eq!(a.resolve_inputs(resolved.clone(), &NoProgress).unwrap().input_identity, resolved.input_identity, "{engine}");
