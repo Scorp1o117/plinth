@@ -194,7 +194,7 @@ test('a new search keeps only its own answer: the older page and the older searc
   assert.deepEqual(shown(), ['q2/b0', 'q2/b1']);
   assert.match(moreButtonHtml(), /data-action="models-more"/);
 
-  staleMore.resolve({ cards: cards(['q1/a2', 'q1/a3']), next: null, has_more: false });
+  staleMore.resolve({ cards: cards(['q1/a2', 'q1/a3']), next: null, has_more: false, replace: true });
   await tick(); await tick(); await tick();
   assert.deepEqual(shown(), ['q2/b0', 'q2/b1'], 'the stale page is never appended to the new query');
   assert.match(moreButtonHtml(), /data-action="models-more"/, 'the new query keeps its own cursor');
@@ -268,6 +268,40 @@ test('a partial first page keeps usable cards and retries into ordered complete 
   assert.equal(searchCalls.at(-1).cursor, 'search-p2');
   assert.deepEqual(shown(), ['p/a0', 'p/a1', 'p/a2', 'p/a3', 'p/a4']);
   assert.equal(moreButtonHtml(), '');
+});
+
+test('a persistent failed hit still pages on, keeps shown cards on error, and recovery replaces with the complete ranked list', async () => {
+  reset();
+  await search('persistent', async () => ({ cards: cards(['p/a0', 'p/a1', 'p/a2', 'p/a3', 'p/a4', 'p/a5']), next: 'search-p', has_more: true }));
+  const next = deferred();
+  searchHandler = async () => next.promise;
+  models.actions['models-more']();
+  await until(() => searchCalls.some((c) => c.cursor === 'search-p'), 'second page request');
+  models.actions['models-more']();
+  assert.equal(searchCalls.filter((c) => c.cursor === 'search-p').length, 1, 'a second click while busy is ignored');
+  next.resolve({ cards: cards(['p/a6', 'p/a8', 'p/a9', 'p/a10', 'p/a11', 'p/a12']), next: 'search-p', has_more: true });
+  await until(() => !isLoading(), 'second page drawn');
+  const twelve = ['p/a0', 'p/a1', 'p/a2', 'p/a3', 'p/a4', 'p/a5', 'p/a6', 'p/a8', 'p/a9', 'p/a10', 'p/a11', 'p/a12'];
+  assert.deepEqual(shown(), twelve, 'later healthy cards load while the early hit stays pending');
+  assert.match(moreButtonHtml(), /data-action="models-more"/, 'the pending retry keeps the cursor');
+
+  // With no forward cards left, the explicit retry reports the outage and keeps every shown card.
+  searchHandler = async () => { throw JSON.stringify({ code: 'hub_unreachable', params: {} }); };
+  models.actions['models-more']();
+  await until(() => !isLoading(), 'persistent error drawn');
+  assert.deepEqual(shown(), twelve, 'a failed retry never clears the displayed cards');
+  assert.match(viewEl.innerHTML, /class="t-meta load-more-error" role="alert"/);
+  assert.match(moreButtonHtml(), /data-action="models-more"/);
+
+  // Recovery replaces the whole displayed list in ranked order, including the recovered card.
+  const ranked = ['p/a0', 'p/a1', 'p/a2', 'p/a3', 'p/a4', 'p/a5', 'p/a6', 'p/a7', 'p/a8', 'p/a9', 'p/a10', 'p/a11', 'p/a12'];
+  searchHandler = async () => ({ cards: cards(ranked), next: null, has_more: false, replace: true });
+  models.actions['models-more']();
+  await until(() => !isLoading(), 'recovered page drawn');
+  assert.deepEqual(shown(), ranked, 'nothing shown before is lost and the recovered hit returns to its ranked slot');
+  assert.doesNotMatch(viewEl.innerHTML, /load-more-error/);
+  assert.equal(moreButtonHtml(), '');
+  assert.match(viewEl.innerHTML, /role="status">No more results/);
 });
 
 test('the button is translated in Chinese, marked busy while loading, and keeps keyboard focus after the page lands', async () => {
