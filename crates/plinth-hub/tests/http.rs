@@ -829,3 +829,23 @@ async fn a_modelscope_transient_failed_envelope_also_falls_back_to_the_next_endp
     assert_eq!(missing.requests().len(), 1, "envelope 404 is not retried");
 }
 
+#[tokio::test]
+async fn a_modelscope_failed_envelope_message_resembling_404_does_not_count_as_missing() {
+    // A transient Code 500 envelope may carry free-form provider text that happens to end in the
+    // client's missing diagnostics ("HTTP 404" / "file list Code 404"). Next to a real 404 mirror
+    // the result is still mixed missing/transient and must stay retryable, never NotFound.
+    for message in ["Upstream returned HTTP 404", "file list Code 404"] {
+        let missing = Fake::start(|_| Response::status(404)).await;
+        let failed = Fake::start(move |_| {
+            Response::json(serde_json::json!({"Code":500,"Success":false,"Message":message,"Data":null}))
+        })
+        .await;
+        for endpoints in [vec![missing.url.clone(), failed.url.clone()], vec![failed.url.clone(), missing.url.clone()]] {
+            let client = MsClient::new(ms_config(endpoints)).unwrap();
+            let e = client.files("team/model", "main").await.unwrap_err();
+            assert!(matches!(e, HubError::BadResponse { .. }), "a transient envelope mentioning {message:?} stays retryable, not NotFound: {e:?}");
+        }
+        assert_eq!(missing.requests().len(), 2, "the real 404 mirror is asked once in each ordering");
+        assert_eq!(failed.requests().len(), 4, "the failed envelope is retried once per lookup in each ordering");
+    }
+}

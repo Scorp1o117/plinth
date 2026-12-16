@@ -288,6 +288,10 @@ impl MsClient {
         let mut notes = Vec::new();
         let mut saw_auth = false;
         let mut saw_404 = false;
+        // Any non-missing outcome (transient HTTP failure, invalid envelope/body, network error).
+        // Kept as a typed flag so a provider message that happens to look like a 404 diagnostic
+        // can never turn a mixed missing/transient result into NotFound.
+        let mut saw_other = false;
         let mut last_invalid: Option<(String, String)> = None;
         for i in self.endpoint_order() {
             let base = self.inner.cfg.endpoints[i].trim_end_matches('/').to_string();
@@ -303,6 +307,7 @@ impl MsClient {
                             break;
                         }
                         Err(FilesParseError::Invalid(detail)) => {
+                            saw_other = true;
                             notes.push(format!("{base}: {detail}"));
                             self.inner.counters.failed_attempts.fetch_add(1, Ordering::Relaxed);
                             last_invalid = Some((base.clone(), detail));
@@ -326,6 +331,7 @@ impl MsClient {
                         break;
                     }
                     Ok(r) => {
+                        saw_other = true;
                         notes.push(format!("{base}: HTTP {}", r.status));
                         self.inner.counters.failed_attempts.fetch_add(1, Ordering::Relaxed);
                         if attempt == self.inner.cfg.retries {
@@ -335,6 +341,7 @@ impl MsClient {
                         }
                     }
                     Err(e) => {
+                        saw_other = true;
                         notes.push(format!("{base}: {e}"));
                         self.inner.counters.failed_attempts.fetch_add(1, Ordering::Relaxed);
                         if attempt == self.inner.cfg.retries {
@@ -349,7 +356,7 @@ impl MsClient {
         if saw_auth {
             return Err(HubError::AuthRequired { what: what.to_string() });
         }
-        if saw_404 && notes.iter().all(|n| n.ends_with("HTTP 404") || n.ends_with("file list Code 404")) {
+        if saw_404 && !saw_other {
             return Err(HubError::NotFound { what: what.to_string() });
         }
         if let Some((endpoint, detail)) = last_invalid {
