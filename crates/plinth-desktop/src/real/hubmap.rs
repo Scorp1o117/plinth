@@ -602,13 +602,14 @@ async fn probe_session_page(app: &Arc<App>, session: &Arc<SearchSession>, root: 
     };
     let (got, next_rel, errors) = discovery::probe_page_errors(remaining_len, 0, target, deadline, probe).await;
     // Record transient failures separately from the last error: a permanent failure finishing
-    // later must not hide an earlier outage. A short page with any transient failure is retryable,
-    // so keep `next` at the page's start and return that transient error; the same cursor probes
-    // these hits again once the connection is back. Permanent-only failures are refilled and
-    // consumed as before (#294).
+    // later must not hide an earlier outage. Any transient failure is retryable, even when later
+    // hits fill the page: otherwise that matching repository is consumed without ever being shown.
+    // Keep `next` at the page's start and return that transient error; the same cursor probes these
+    // hits again once the connection is back. Permanent-only failures are refilled and consumed as
+    // before (#294).
     let last_err = errors.last().map(|(_, e)| e.clone());
     let transient_err = errors.iter().find_map(|(_, e)| transient_probe_error(e).then(|| e.clone()));
-    let retryable = got.len() < target && transient_err.is_some();
+    let retryable = transient_err.is_some();
     state.next = if retryable { start } else { start + next_rel };
     let replace = was_partial_first_page && !retryable;
     if !retryable {
@@ -1661,4 +1662,33 @@ mod tests {
         assert_eq!(page["next"], Value::Null);
     }
 
+    #[tokio::test]
+    async fn a_full_page_with_a_transient_failure_keeps_the_failed_hit_retryable() {
+        let repos = [
+            ("hf/ok0", ScriptedProbeOutcome::Ok, 0),
+            ("hf/outage", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/ok1", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok2", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok3", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok4", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok5", ScriptedProbeOutcome::Ok, 0),
+        ];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        // Six probes can still fill the page while one earlier ranked hit is only temporarily down.
+        let first = search_page(&app, "fullpage", "trending", None).await.expect("a full page still shows usable cards");
+        assert_eq!(page_repos(&first), vec!["hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5"]);
+        let cursor = first["next"].as_str().expect("the transient failure keeps a retry cursor even when the page fills");
+        recover_outage(&state, "hf/outage").await;
+        let recovered = search_page(&app, "fullpage", "trending", Some(cursor)).await.unwrap();
+        assert_eq!(page_repos(&recovered), vec!["hf/ok0", "hf/outage", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4"]);
+        assert_eq!(recovered["replace"], json!(true));
+        assert_eq!(recovered["has_more"], json!(true));
+        let next = recovered["next"].as_str().expect("the tail hit stays available");
+        let tail = search_page(&app, "fullpage", "trending", Some(next)).await.unwrap();
+        assert_eq!(page_repos(&tail), vec!["hf/ok5"]);
+        assert_eq!(tail["has_more"], json!(false));
+        assert_eq!(tail["next"], Value::Null);
+    }
 }
