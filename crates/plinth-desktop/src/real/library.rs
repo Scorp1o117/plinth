@@ -695,6 +695,59 @@ fn candidates_json(candidates: &[plinth_runtime::ImportCandidate]) -> Vec<Value>
         .collect()
 }
 
+#[derive(Clone, Copy)]
+enum ImportWeight<'a> {
+    File(&'a str),
+    Split(&'a str, u32),
+}
+
+impl ImportWeight<'_> {
+    fn same_group(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::File(a), Self::File(b)) => a == b,
+            (Self::Split(a, n), Self::Split(b, m)) => n == m && a.eq_ignore_ascii_case(b),
+            _ => false,
+        }
+    }
+}
+
+fn import_weight(path: &str) -> Option<ImportWeight<'_>> {
+    use plinth_runtime::library::{guess_role, is_weight_file, shard_of, ModelFormat};
+    // Safetensors files may share a single checkpoint. The scan already identifies
+    // separate model folders; do not count individual safetensors files.
+    if !is_weight_file(path)
+        || ModelFormat::of(path) == Some(ModelFormat::Safetensors)
+        || guess_role(path) == plinth_core::manifest::Role::Lora
+    {
+        return None;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    Some(match shard_of(name) {
+        Some((_, total, base)) => ImportWeight::Split(base, total),
+        None => ImportWeight::File(path),
+    })
+}
+
+/// A preview hint, not a new definition of an importable model. Inspect only the
+/// bounded scan's names; do not read weights or assign companions to a file.
+fn import_folder_hint(candidates: &[plinth_runtime::ImportCandidate]) -> Option<&'static str> {
+    let mut common_split: Option<ImportWeight<'_>> = None;
+    let mut one_split = true;
+    for candidate in candidates {
+        let mut weights = candidate.files.iter().filter_map(|path| import_weight(path));
+        match weights.next() {
+            Some(weight) if weights.any(|other| !weight.same_group(other)) => return Some("mixed_weights"),
+            Some(weight @ ImportWeight::Split(..)) => {
+                one_split &= common_split.is_none_or(|group| group.same_group(weight));
+                common_split = Some(weight);
+            }
+            _ => one_split = false,
+        }
+    }
+    // Be cautious when several folders show the same split shard naming.
+    (candidates.len() > 1 && !one_split).then_some("multiple_folders")
+}
+
 /// The folders Plinth itself imported from: each import's recorded source folder. They are the one place outside the
 /// library that Plinth opens for a person, for the prepare page's "open the model folder" action (issues #75, #94): the
 /// tokenizer folder and the PLE table belong in the package there.
@@ -767,6 +820,7 @@ pub async fn import_folder(
     let mut result = json!({
         "path": path, "local_repo": first.id, "added": false, "total_gb": gb(total), "same_volume": same, "guess_repo": guess,
         "candidates": candidates_json(&scan.candidates),
+        "folder_hint": if confirm { None } else { import_folder_hint(&scan.candidates) },
         "files_scanned": scan.files_scanned,
         "depth_limited": scan.depth_limited,
         // the files of the first model, for a screen that only shows one
@@ -1897,6 +1951,80 @@ mod tests {
         assert_eq!(v[1]["id"], "local/Packed");
         assert_eq!(v[1]["format"], "basalt");
         assert_eq!(v[1]["file_count"], 1);
+        assert_eq!(import_folder_hint(&scan.candidates), Some("multiple_folders"));
+    }
+
+    #[test]
+    fn import_folder_guidance_distinguishes_weights_shards_and_companions() {
+        use plinth_core::native::{PACK, PLE_FILES, VISION_PACK};
+        let d = tempfile::tempdir().unwrap();
+        let cases: &[(&str, &[&str], usize, Option<&str>)] = &[
+            ("mixed files", &["first.gguf", "second.gguf", "mmproj-F16.gguf"], 1, Some("mixed_weights")),
+            ("mixed shard sets", &["a-00001-of-00002.gguf", "a-00002-of-00002.gguf", "b-00001-of-00002.gguf"], 1, Some("mixed_weights")),
+            ("mixed native packs", &["Compact.strata", "Balanced.strata", VISION_PACK], 1, Some("mixed_weights")),
+            ("separate folders", &["first/model.gguf", "second/model.gguf"], 2, Some("multiple_folders")),
+            ("standalone", &["model.gguf"], 1, None),
+            ("projector", &["model.gguf", "mmproj-F16.gguf", "model-MTP.gguf"], 1, None),
+            ("adapter", &["model.gguf", "tune-LoRA.gguf"], 1, None),
+            ("sharded", &["long-00001-of-00002.gguf", "long-00002-of-00002 (1).gguf", "mmproj-F16.gguf"], 1, None),
+            ("one split set across folders", &["one/long-00001-of-00002.gguf", "two/long-00002-of-00002.gguf"], 2, None),
+            ("native bundle", &[PACK, PLE_FILES[0], VISION_PACK, "MTP/model-MTP.strata", "tokenizer/tokenizer.json"], 1, None),
+            ("safetensors checkpoint", &["config.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"], 1, None),
+        ];
+        for (name, files, count, hint) in cases {
+            let root = d.path().join(name);
+            for file in *files {
+                write(&root.join(file), file.as_bytes());
+            }
+            let scan = plinth_runtime::scan_import(&root).unwrap();
+            assert_eq!(scan.candidates.len(), *count, "{name}");
+            assert_eq!(import_folder_hint(&scan.candidates), *hint, "{name}");
+            for file in *files {
+                assert_eq!(std::fs::read(root.join(file)).unwrap(), file.as_bytes(), "{name}: {file}");
+            }
+        }
+    }
+
+    #[test]
+    fn import_folder_guidance_leaves_an_existing_mixed_folder_import_available() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("mixed");
+        write(&src.join("first.gguf"), b"first");
+        write(&src.join("second.gguf"), b"second");
+        let scan = plinth_runtime::scan_import(&src).unwrap();
+        assert_eq!(import_folder_hint(&scan.candidates), Some("mixed_weights"));
+        let lib = Library::open(d.path().join("lib")).unwrap();
+        let result = lib.import_selected(&src, &scan.ids(), &plinth_runtime::progress::NullSink).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].manifest_id, "local/mixed");
+        assert_eq!(result[0].files.len(), 2);
+        assert_eq!(std::fs::read(src.join("first.gguf")).unwrap(), b"first");
+        assert_eq!(std::fs::read(src.join("second.gguf")).unwrap(), b"second");
+    }
+
+    #[test]
+    fn import_folder_guidance_leaves_unchecked_nested_model_out_of_import() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("collection");
+        let parent = root.join("Qwen [Q4]/Qwen [Q4]-Q4_K_M.gguf");
+        let child = root.join("Qwen [Q4]/NVFP4/NVFP4.basalt");
+        write(&parent, b"parent fixture");
+        write(&child, b"nested fixture");
+
+        let scan = plinth_runtime::scan_import(&root).unwrap();
+        assert_eq!(scan.candidates.len(), 2);
+        assert_eq!(import_folder_hint(&scan.candidates), Some("multiple_folders"));
+
+        let lib = Library::open(d.path().join("lib")).unwrap();
+        let selected = ["local/Qwen [Q4]".to_owned()];
+        let result = lib.import_selected(&root, &selected, &plinth_runtime::progress::NullSink).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].manifest_id, selected[0]);
+        assert_eq!(result[0].files.len(), 1);
+        assert_eq!(std::fs::read(&parent).unwrap(), b"parent fixture");
+        assert_eq!(std::fs::read(&child).unwrap(), b"nested fixture");
     }
 
     /// Issue #94: a Strata folder imported without its `tokenizer/` folder (and without the PLE table) is a warning in the
