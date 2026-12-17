@@ -77,6 +77,7 @@ codes! {
     HubNotFound = "hub_not_found" ["what"] Text;
     HubAuthRequired = "hub_auth_required" ["what"] Text;
     HubUnreachable = "hub_unreachable" ["what", "attempts"] Text;
+    HubTimeout = "hub_timeout" [] Text;
     HubHttp = "hub_http" ["endpoint", "status", "what"] Text;
     HubBadResponse = "hub_bad_response" ["endpoint", "what", "detail"] Text;
     HubBadHeader = "hub_bad_header" ["kind", "detail"] Text;
@@ -531,6 +532,9 @@ codes! {
     LibMoveLink = "lib_move_link" ["path"] Text;
     // A folder that cannot be resolved at all (a symlink that points at itself, a path the system cannot follow).
     LibFolderUnusable = "lib_folder_unusable" ["path"] WhatWhy;
+    // The folder in use cannot be taken out of the known folders (issue #292): the library is there now, so the person
+    // switches to another folder first. Nothing on the disk is touched either way.
+    LibRootInUse = "lib_root_in_use" [] WhatWhy;
     // A move refused because something is still writing into the library, a download was left unfinished, or a model
     // depends on files outside the root (issue #125, follow-up).
     LibMoveWriting = "lib_move_writing" ["tasks"] WhatWhy;

@@ -524,12 +524,360 @@ pub fn offline_error(e: &str) -> bool {
 }
 
 /// Hits asked of each registry for one free-text search. More than the page shows, so a hit that
-/// fails to probe can be replaced by the next match instead of leaving the page short (#294).
-const SEARCH_HITS_PER_REGISTRY: usize = 20;
+/// fails to probe can be replaced by the next match instead of leaving the page short (#294), and
+/// "Load more" can continue through the ranked matches without asking the registry again. ModelScope
+/// caps one search page at 50; fifty per registry is the per-search ceiling.
+const SEARCH_HITS_PER_REGISTRY: usize = 50;
 /// Cards one search page shows.
 const SEARCH_CARDS: usize = 6;
+/// How many recent searches keep their hit list for "Load more". Older cursors simply end.
+const SEARCH_SESSIONS: usize = 8;
+/// One page's total probe budget.
+const SEARCH_PAGE_DEADLINE: Duration = Duration::from_secs(40);
+/// Pending retries get a bounded slice of a page so a stalled retry cannot hold the whole page.
+const SEARCH_RETRY_WINDOW: Duration = Duration::from_secs(2);
+
+struct SearchState {
+    hits: Vec<(discovery::ModelHit, RepoSource)>,
+    /// First hit not yet tried in ranked order. Transient failures never rewind this cursor, so one
+    /// persistently unavailable repository cannot block later healthy hits and other sources (#294).
+    next: usize,
+    /// Hits that failed transiently and have not been shown yet. They are retried separately from
+    /// `next`, at their original ranked position.
+    pending: std::collections::BTreeSet<usize>,
+    /// Cards already returned to the UI, by ranked hit index, so recovering a pending hit can
+    /// replace the displayed list in original order without dropping pages already shown.
+    delivered: std::collections::BTreeMap<usize, Value>,
+    /// The first page answered with usable cards while a transient failure stayed pending. Its
+    /// completed retry replaces the partial first view in ranked order (#294).
+    partial_first_page: bool,
+    /// Rotation into the sorted pending set, so stalled retries do not always retry the same hits
+    /// first across repeated Load more clicks.
+    retry_start: usize,
+}
+
+/// One free-text search's ordered, deduplicated hits. The cursor is opaque to the UI; each page
+/// starts where the previous page stopped, and the session is shared by its cursor until it falls
+/// out of the recent-search ring.
+pub struct SearchSession {
+    cursor: String,
+    state: tokio::sync::Mutex<SearchState>,
+}
+
+struct ProbedPage {
+    cards: Vec<Value>,
+    has_more: bool,
+    last_err: Option<String>,
+    transient_err: Option<String>,
+    replace: bool,
+    /// Probes were canceled before finishing (the page deadline or a bounded retry window) and
+    /// the page did not produce its cards; a continuation must report this instead of an empty
+    /// success, while the session keeps its cursor and pending hits.
+    timed_out: bool,
+}
+
+fn search_page_json(cards: Vec<Value>, next: Option<String>) -> Value {
+    json!({ "cards": cards, "next": next, "has_more": next.is_some() })
+}
+
+fn search_page_replace_json(cards: Vec<Value>, next: Option<String>) -> Value {
+    json!({ "cards": cards, "next": next, "has_more": next.is_some(), "replace": true })
+}
+
+/// A probe failed because the registry could not be reached or answered badly, not because the
+/// repository has no usable model. Such hits stay pending for retry after the network returns
+/// instead of treating the outage as the end of the list or blocking forward pagination.
+fn transient_probe_error(err: &str) -> bool {
+    let code = serde_json::from_str::<Value>(err).ok().and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+    matches!(code.as_str(), "hub_unreachable" | "hub_timeout" | "hub_http" | "hub_bad_response" | "hub_io")
+}
+
+async fn probe_search_hit(app: Arc<App>, root: std::path::PathBuf, hw: Hardware, facts: HardwareFacts, repo: String, source: RepoSource) -> Result<Value, String> {
+    let (rep, _) = probe_cached_source(&app, &repo, "main", Some(source)).await?;
+    card_from_probe(&app, &root, &rep, &hw, &facts)
+}
+
+/// Probe one further page of `session`'s hits. The session lock is held across probing so two calls
+/// for the same cursor cannot deliver the same hit twice; a new query uses a new session and never
+/// waits on this one. One page deadline bounds the whole page; a forward-only page keeps the
+/// `discovery::probe_page_errors` backfill (#304), and a pending-only page retries up to the page
+/// target. When both lanes have work they share the total concurrency and deadline, while pending
+/// retries are capped and get only a bounded slice of the page, so stalled retries cannot occupy
+/// every probe slot and leave healthy forward hits untried (#294).
+///
+/// Failed probes are refilled from the following forward hits, preserving hit order. Pending
+/// transient failures are retried at their original rank while the forward cursor advances past
+/// every forward hit this page finished probing; a forward probe canceled by the page deadline is
+/// kept pending instead of being silently consumed. A full page therefore still returns its healthy
+/// cards when another hit is down, and later pages remain reachable. When a pending hit recovers,
+/// the response replaces the displayed list with every delivered card in ranked order, so nothing
+/// is duplicated, omitted or lost from earlier pages.
+async fn probe_session_page(app: &Arc<App>, session: &Arc<SearchSession>, root: &std::path::Path, hw: &Hardware, facts: &HardwareFacts, target: usize, page_budget: Duration) -> ProbedPage {
+    let mut state = session.state.lock().await;
+    let total = state.hits.len();
+    let start = state.next.min(total);
+    let was_partial_first_page = state.partial_first_page;
+    let has_pending = !state.pending.is_empty();
+    if target == 0 || (start >= total && !has_pending) {
+        return ProbedPage { cards: vec![], has_more: false, last_err: None, transient_err: None, replace: false, timed_out: false };
+    }
+    let mut pending: Vec<usize> = state.pending.iter().copied().filter(|i| *i < total).collect();
+    let pending_total = pending.len();
+    if pending_total > 1 {
+        state.retry_start %= pending_total;
+        pending.rotate_left(state.retry_start);
+    }
+    let pending_len = pending.len();
+    let forward_len = total - start;
+    let mut pending_items: Vec<(usize, String, RepoSource)> = Vec::with_capacity(pending_len);
+    for &idx in &pending {
+        let (h, source) = &state.hits[idx];
+        pending_items.push((idx, h.id.clone(), *source));
+    }
+    let mut forward_items: Vec<(usize, String, RepoSource)> = Vec::with_capacity(forward_len);
+    for idx in start..total {
+        let (h, source) = &state.hits[idx];
+        forward_items.push((idx, h.id.clone(), *source));
+    }
+    let deadline = tokio::time::Instant::now() + page_budget;
+    let (app_c, root_c, hw_c, facts_c) = (app.clone(), root.to_path_buf(), hw.clone(), facts.clone());
+    let mut got: Vec<(usize, Value)> = Vec::new();
+    let mut errors: Vec<(usize, bool, String)> = Vec::new();
+    let mut forward_started = 0usize;
+    let mut pending_attempted = 0usize;
+    let mut timed_out_forward: Vec<usize> = Vec::new();
+    let deadline_expired: bool;
+
+    if pending_len == 0 {
+        // Forward-only page: the original #304 probe_page_errors scheduler, unchanged.
+        let todo = Arc::new(forward_items.clone());
+        let todo_probe = todo.clone();
+        let (app, root, hw, facts) = (app_c.clone(), root_c.clone(), hw_c.clone(), facts_c.clone());
+        let probe = move |j: usize| {
+            let (app, root, hw, facts) = (app.clone(), root.clone(), hw.clone(), facts.clone());
+            let (_, repo, source) = todo_probe[j].clone();
+            async move { probe_search_hit(app, root, hw, facts, repo, source).await }
+        };
+        let (got_rel, consumed, errors_rel) = discovery::probe_page_errors(forward_len, 0, target, deadline, probe).await;
+        got = got_rel.into_iter().map(|(j, v)| (forward_items[j].0, v)).collect();
+        errors = errors_rel.into_iter().map(|(j, e)| (forward_items[j].0, false, e)).collect();
+        forward_started = consumed.min(forward_len);
+        // A probe that started but was still running at the deadline was canceled without a
+        // result. It is neither delivered nor permanently failed, so keep it retryable instead
+        // of advancing past it and losing the ranked hit forever.
+        let mut completed = std::collections::BTreeSet::new();
+        completed.extend(got.iter().map(|(idx, _)| *idx));
+        completed.extend(errors.iter().map(|(idx, _, _)| *idx));
+        timed_out_forward.extend((start..start + forward_started).filter(|idx| !completed.contains(idx)));
+        deadline_expired = got.len() < target && !timed_out_forward.is_empty();
+    } else if forward_len == 0 {
+        // Pending-only last page: retry pending hits up to the page target as before.
+        let todo = Arc::new(pending_items.clone());
+        let todo_probe = todo.clone();
+        let (app, root, hw, facts) = (app_c.clone(), root_c.clone(), hw_c.clone(), facts_c.clone());
+        let probe = move |j: usize| {
+            let (app, root, hw, facts) = (app.clone(), root.clone(), hw.clone(), facts.clone());
+            let (_, repo, source) = todo_probe[j].clone();
+            async move { probe_search_hit(app, root, hw, facts, repo, source).await }
+        };
+        let (got_rel, consumed, errors_rel) = discovery::probe_page_errors(pending_len, 0, target, deadline, probe).await;
+        got = got_rel.into_iter().map(|(j, v)| (pending_items[j].0, v)).collect();
+        errors = errors_rel.into_iter().map(|(j, e)| (pending_items[j].0, true, e)).collect();
+        pending_attempted = consumed.min(pending_len);
+        // The pending-only scheduler aborts probes still running at the page deadline without
+        // recording an error. Distinguish that from a completed failure: any started pending hit
+        // with no result was canceled at the deadline.
+        let mut completed = std::collections::BTreeSet::new();
+        completed.extend(got.iter().map(|(idx, _)| *idx));
+        completed.extend(errors.iter().map(|(idx, _, _)| *idx));
+        let unfinished = pending_items[..pending_attempted].iter().any(|(idx, _, _)| !completed.contains(idx));
+        deadline_expired = got.len() < target && unfinished;
+    } else {
+        // Retry and forward lanes share the page deadline and the total concurrency, but pending
+        // retries are capped and get a bounded slice of the page so stalled retries cannot
+        // occupy every probe slot and leave forward hits untried (#294 follow-up).
+        const PENDING_RETRY_SLOTS: usize = 1;
+        let retry_window = SEARCH_RETRY_WINDOW.min(page_budget / 2);
+        let retry_deadline = (tokio::time::Instant::now() + retry_window).min(deadline);
+        let mut retry_open = true;
+        let mut pending_next = 0usize;
+        let mut forward_next = 0usize;
+        let mut deadline_hit = false;
+        let mut pending_set: tokio::task::JoinSet<(usize, Result<Value, String>)> = tokio::task::JoinSet::new();
+        let mut forward_set: tokio::task::JoinSet<(usize, Result<Value, String>)> = tokio::task::JoinSet::new();
+        loop {
+            if got.len() >= target {
+                break;
+            }
+            // Successes + in-flight probes never exceed the page target, so filling the page costs
+            // no extra probes and an in-flight forward hit is not consumed without being delivered.
+            while got.len() + pending_set.len() + forward_set.len() < target {
+                if retry_open && pending_next < pending_len && pending_set.len() < PENDING_RETRY_SLOTS {
+                    let (hit_idx, repo, source) = pending_items[pending_next].clone();
+                    pending_next += 1;
+                    pending_attempted += 1;
+                    let (app, root, hw, facts) = (app_c.clone(), root_c.clone(), hw_c.clone(), facts_c.clone());
+                    pending_set.spawn(async move {
+                        let res = probe_search_hit(app, root, hw, facts, repo, source).await;
+                        (hit_idx, res)
+                    });
+                    continue;
+                }
+                if forward_next < forward_len {
+                    let (hit_idx, repo, source) = forward_items[forward_next].clone();
+                    forward_next += 1;
+                    forward_started += 1;
+                    let (app, root, hw, facts) = (app_c.clone(), root_c.clone(), hw_c.clone(), facts_c.clone());
+                    forward_set.spawn(async move {
+                        let res = probe_search_hit(app, root, hw, facts, repo, source).await;
+                        (hit_idx, res)
+                    });
+                    continue;
+                }
+                break;
+            }
+            if pending_set.is_empty() && forward_set.is_empty() {
+                break;
+            }
+            if retry_open && !pending_set.is_empty() && tokio::time::Instant::now() >= retry_deadline {
+                retry_open = false;
+                pending_set.abort_all();
+                while pending_set.join_next().await.is_some() {}
+                continue;
+            }
+            let wake = if retry_open && !pending_set.is_empty() { retry_deadline.min(deadline) } else { deadline };
+            let event = tokio::select! {
+                res = pending_set.join_next(), if !pending_set.is_empty() => Some((true, res)),
+                res = forward_set.join_next(), if !forward_set.is_empty() => Some((false, res)),
+                _ = tokio::time::sleep_until(wake) => None,
+            };
+            match event {
+                Some((_, Some(Ok((idx, Ok(card)))))) => got.push((idx, card)),
+                Some((is_pending, Some(Ok((idx, Err(err)))))) => errors.push((idx, is_pending, err)),
+                Some((_, _)) => {}
+                None => {
+                    if tokio::time::Instant::now() >= deadline {
+                        deadline_hit = true;
+                        break;
+                    }
+                    if retry_open && !pending_set.is_empty() {
+                        retry_open = false;
+                        pending_set.abort_all();
+                        while pending_set.join_next().await.is_some() {}
+                    }
+                }
+            }
+        }
+        pending_set.abort_all();
+        forward_set.abort_all();
+        got.sort_by_key(|(idx, _)| *idx);
+        errors.sort_by_key(|(idx, _, _)| *idx);
+        // The mixed scheduler can also cancel a started forward probe at the page deadline.
+        // Successes were delivered and failures were recorded; any other started forward rank
+        // stays retryable at its original position rather than being consumed silently.
+        let mut completed = std::collections::BTreeSet::new();
+        completed.extend(got.iter().map(|(idx, _)| *idx));
+        completed.extend(errors.iter().map(|(idx, _, _)| *idx));
+        timed_out_forward.extend((start..start + forward_started).filter(|idx| !completed.contains(idx)));
+        let unfinished_pending = pending_items[..pending_attempted].iter().any(|(idx, _, _)| !completed.contains(idx));
+        deadline_expired = got.len() < target && (deadline_hit || unfinished_pending);
+    }
+
+    let last_err = errors.last().map(|(_, _, e)| e.clone());
+    let transient_err = errors.iter().find_map(|(_, _, e)| transient_probe_error(e).then(|| e.clone()));
+    let last_delivered = state.delivered.keys().next_back().copied();
+    let mut recovered = false;
+    let mut out_of_order = false;
+    let mut new_cards: Vec<(usize, Value)> = Vec::new();
+    for (idx, card) in got {
+        if state.pending.remove(&idx) {
+            recovered = true;
+            // Recovered hits belong before an already shown lower-ranked card, so the UI must
+            // replace its list to restore original order. Hits after everything shown can append.
+            if last_delivered.is_some_and(|last| idx < last) {
+                out_of_order = true;
+            }
+        }
+        state.delivered.insert(idx, card.clone());
+        new_cards.push((idx, card));
+    }
+    for (idx, was_pending, err) in errors {
+        if was_pending {
+            if !transient_probe_error(&err) {
+                // A pending hit that is now permanently unusable must not be retried forever.
+                state.pending.remove(&idx);
+            }
+        } else if transient_probe_error(&err) {
+            state.pending.insert(idx);
+        }
+    }
+    for idx in timed_out_forward {
+        state.pending.insert(idx);
+    }
+    state.next = start + forward_started.min(forward_len);
+    if state.pending.is_empty() {
+        state.retry_start = 0;
+    } else if pending_attempted > 0 {
+        state.retry_start = (state.retry_start + pending_attempted) % state.pending.len();
+    } else {
+        state.retry_start %= state.pending.len();
+    }
+    let has_more = state.next < total || !state.pending.is_empty();
+    let replace = out_of_order
+        || (was_partial_first_page && !new_cards.is_empty() && (recovered || state.pending.is_empty()));
+    if state.pending.is_empty() {
+        state.partial_first_page = false;
+    }
+    let cards = if replace {
+        state.delivered.values().cloned().collect()
+    } else {
+        new_cards.sort_by_key(|(idx, _)| *idx);
+        new_cards.into_iter().map(|(_, card)| card).collect()
+    };
+    ProbedPage { cards, has_more, last_err, transient_err, replace, timed_out: deadline_expired }
+}
+
+/// Continue a free-text search from an opaque cursor. An unknown or expired cursor ends quietly
+/// (no cards, no next), so a stale request can never show cards from another query.
+async fn search_more_with_budget(app: &Arc<App>, cursor: &str, page_budget: Duration) -> Result<Value, String> {
+    let session = app.searches.lock().unwrap().iter().find(|s| s.cursor == cursor).cloned();
+    let Some(session) = session else {
+        return Ok(search_page_json(vec![], None));
+    };
+    let prof = app.hardware().await;
+    let hw = hub_hardware(&prof);
+    let facts = engine_facts(&prof);
+    let root = app.library_root().await;
+    let page = probe_session_page(app, &session, &root, &hw, &facts, SEARCH_CARDS, page_budget).await;
+    if page.cards.is_empty() {
+        if let Some(err) = page.transient_err {
+            return Err(err);
+        }
+        if page.timed_out {
+            return Err(errors::coded_string(&Coded::new(Code::HubTimeout)));
+        }
+    }
+    let next = page.has_more.then(|| cursor.to_string());
+    if page.replace {
+        Ok(search_page_replace_json(page.cards, next))
+    } else {
+        Ok(search_page_json(page.cards, next))
+    }
+}
 
 pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value>, String> {
+    let page = search_page(app, query, sort, None).await?;
+    Ok(page["cards"].as_array().cloned().unwrap_or_default())
+}
+
+pub async fn search_page(app: &Arc<App>, query: &str, sort: &str, cursor: Option<&str>) -> Result<Value, String> {
+    search_page_with_budget(app, query, sort, cursor, SEARCH_PAGE_DEADLINE).await
+}
+
+async fn search_page_with_budget(app: &Arc<App>, query: &str, sort: &str, cursor: Option<&str>, page_budget: Duration) -> Result<Value, String> {
+    if let Some(cursor) = cursor.map(str::trim).filter(|c| !c.is_empty()) {
+        return search_more_with_budget(app, cursor, page_budget).await;
+    }
     let prof = app.hardware().await;
     let hw = hub_hardware(&prof);
     let facts = engine_facts(&prof);
@@ -543,12 +891,12 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
             out = cat.entries.iter().map(|e| card_from_entry(app, &root, e, &hw, &facts, None)).collect();
         }
         out.truncate(24);
-        return Ok(out);
+        return Ok(search_page_json(out, None));
     }
     // A folder of this PC (`local/<folder>`, the id the import returns) is read from the library before anything is parsed as a Hub
     // id: the folder part is a real folder name, so it may hold a space ("Qwen3 8B"), which `parse_repo` refuses as a Hub id.
     if let Some(repo) = super::library::local_repo(q) {
-        return super::library::local_card(app, &repo).await.map(|c| vec![c]);
+        return Ok(search_page_json(vec![super::library::local_card(app, &repo).await?], None));
     }
     if let Some(link) = parse_link(q) {
         let (rep, _) = probe_cached_source(app, &link.repo, &link.revision, link.source).await?;
@@ -576,7 +924,7 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
                 file["revision"] = json!(rep.revision);
             }
         }
-        return Ok(vec![card]);
+        return Ok(search_page_json(vec![card], None));
     }
     // Free text: ask each registry the settings allow for GGUF repositories, in source order, then
     // probe the best few in parallel. The two searches return the same hit shape, so a repository
@@ -609,7 +957,9 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
         match hits {
             Ok(hs) => {
                 for h in hs {
-                    if seen.insert(h.id.clone()) {
+                    // Repository ids are case-insensitive on both registries; one card per repository
+                    // across both sources and across every page.
+                    if seen.insert(h.id.to_ascii_lowercase()) {
                         listed.push((h, kind));
                     }
                 }
@@ -627,33 +977,47 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
                 let low = q.to_lowercase();
                 let hits: Vec<Value> = cat.entries.iter().filter(|e| e.repo.to_lowercase().contains(&low)).map(|e| card_from_entry(app, &root, e, &hw, &facts, None)).collect();
                 if !hits.is_empty() {
-                    return Ok(hits);
+                    return Ok(search_page_json(hits, None));
                 }
             }
             return Err(msg);
         }
         return Err(errors::from_hub(&HubError::NotFound { what: q.into() }));
     }
-    // Probe until the page is full or the hits run out, refilling each slot as
-    // its probe fails: a hit that fails to probe must not shrink the page when
-    // later matches were never tried (#294), and one slow hit must not hold
-    // the backfill up until the deadline. One deadline bounds the whole search.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
-    let (got, probe_err) = discovery::probe_until_full(listed.len(), SEARCH_CARDS, deadline, |i| {
-        let (h, kind) = &listed[i];
-        let (app, repo, kind) = (app.clone(), h.id.clone(), *kind);
-        let (root, hw, facts) = (root.clone(), hw.clone(), facts.clone());
-        async move {
-            let (rep, _) = probe_cached_source(&app, &repo, "main", Some(kind)).await?;
-            card_from_probe(&app, &root, &rep, &hw, &facts)
+    // Probe the first page until it is full, refilling each failed slot from the next hit and keeping
+    // the rest of the ordered list for later pages (#294).
+    let cursor = format!("search-{}", app.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1);
+    let session = Arc::new(SearchSession {
+        cursor: cursor.clone(),
+        state: tokio::sync::Mutex::new(SearchState { hits: listed, next: 0, pending: std::collections::BTreeSet::new(), delivered: std::collections::BTreeMap::new(), partial_first_page: false, retry_start: 0 }),
+    });
+    {
+        let mut recent = app.searches.lock().unwrap();
+        recent.push_front(session.clone());
+        while recent.len() > SEARCH_SESSIONS {
+            recent.pop_back();
         }
-    })
-    .await;
-    let last_err = probe_err.unwrap_or_default();
-    if got.is_empty() {
-        return Err(if last_err.is_empty() { errors::from_hub(&HubError::NotFound { what: q.into() }) } else { last_err });
     }
-    Ok(got.into_iter().map(|g| g.1).collect())
+    let page = probe_session_page(app, &session, &root, &hw, &facts, SEARCH_CARDS, page_budget).await;
+    if page.cards.is_empty() {
+        let last_err = page.transient_err.or(page.last_err).unwrap_or_default();
+        if !last_err.is_empty() {
+            return Err(last_err);
+        }
+        if page.timed_out {
+            return Err(errors::coded_string(&Coded::new(Code::HubTimeout)));
+        }
+        return Err(errors::from_hub(&HubError::NotFound { what: q.into() }));
+    }
+    // A short or full first page with usable cards is shown now, not turned into an error.
+    // Pending transient failures keep the same cursor for an explicit retry; forward hits that did
+    // not fill this page stay available for later, and recovery replaces the displayed list in
+    // ranked order.
+    if page.transient_err.is_some() {
+        session.state.lock().await.partial_first_page = true;
+    }
+    let next = page.has_more.then_some(cursor);
+    Ok(search_page_json(page.cards, next))
 }
 
 pub async fn probe_json(app: &Arc<App>, repo: &str, revision: Option<&str>, source: Option<&str>) -> Result<Value, String> {
@@ -863,4 +1227,1381 @@ mod tests {
         assert_eq!(pack["pack_vision"], json!("unknown"), "{pack}");
         assert_eq!(pack["understands_images"], json!(false), "{pack}");
     }
+    fn search_fixture_app(dir: &std::path::Path, url: &str) -> Arc<App> {
+        let app = Arc::new(App::for_test(dir));
+        {
+            let mut settings = app.settings.lock().unwrap();
+            settings.endpoints = vec![url.into()];
+            settings.modelscope_endpoints = vec![url.into()];
+            settings.active_library = Some(dir.to_path_buf());
+        }
+        let profile: plinth_runtime::HardwareProfile = serde_json::from_value(json!({
+            "gpus": [{"name":"RTX 5070 Ti fixture","vendor":"nvidia","integrated":false,"vram_total_mib":16384,
+                "driver_version":"621.47","compute_capability":"12.0","source":"nvidia_smi"}],
+            "volumes":[], "notes":[], "probe_ms":0, "summary":{"gpu_class":"high_end","tips":[],"storage":[]}
+        })).unwrap();
+        *app.hw.lock().unwrap() = Some(Arc::new(profile));
+        app
+    }
+
+    /// A tiny loopback registry that serves both a Hugging Face and a ModelScope search plus
+    /// the metadata and the small GGUF header each probe reads. No weights are served and no
+    /// model is downloaded.
+    async fn search_fixture_server(gguf: Vec<u8>, bad: &'static [&'static str]) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let sha = plinth_core::hash::sha256_bytes(&gguf);
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let gguf = Arc::new(gguf);
+        let outage = Arc::new(AtomicUsize::new(0));
+        let outage_server = outage.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let gguf = gguf.clone();
+                let sha = sha.clone();
+                let outage = outage_server.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let Ok(n) = socket.read(&mut chunk).await else { return };
+                        if n == 0 { return; }
+                        request.extend_from_slice(&chunk[..n]);
+                    }
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    let target = text.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                    let is_search = (path == "/api/models" && query.contains("filter=gguf"))
+                        || (path == "/openapi/v1/models" && query.contains("filter.library=gguf"));
+                    let outage_mode = outage.load(Ordering::SeqCst);
+                    if outage_mode != 0 && !is_search && !(outage_mode == 2 && path.contains("/hf/g8")) {
+                        let body = b"{\"error\":\"outage\"}";
+                        let header = format!("HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(body).await;
+                        return;
+                    }
+                    let range = text.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if !k.eq_ignore_ascii_case("range") { return None; }
+                        let spec = v.trim().strip_prefix("bytes=")?;
+                        let (a, b) = spec.split_once('-')?;
+                        Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+                    });
+                    let hf_hits: Vec<serde_json::Value> = (0..16).map(|i| json!({"id": format!("hf/g{i}"), "downloads": 1000 - i, "tags": ["gguf"]})).chain(std::iter::once(json!({"id": "shared/both", "downloads": 5, "tags": ["gguf"]}))).collect();
+                    let ms_hits: Vec<serde_json::Value> = vec![
+                        json!({"id": "HF/G0", "downloads": 999, "likes": 1, "tags": ["library:gguf"]}),
+                        json!({"id": "shared/both", "downloads": 500, "likes": 1, "tags": ["library:gguf"]}),
+                        json!({"id": "ms/m0", "downloads": 400, "likes": 1, "tags": ["library:gguf"]}),
+                        json!({"id": "ms/m1", "downloads": 300, "likes": 1, "tags": ["library:gguf"]}),
+                        json!({"id": "ms/m2", "downloads": 200, "likes": 1, "tags": ["library:gguf"]}),
+                        json!({"id": "ms/m3", "downloads": 100, "likes": 1, "tags": ["library:gguf"]}),
+                        json!({"id": "ms/m4", "downloads": 50, "likes": 1, "tags": ["library:gguf"]}),
+                    ];
+                    let mut status = "200 OK";
+                    let mut extra_header = String::new();
+                    let valid = |repo: &str| !bad.iter().any(|b| b.eq_ignore_ascii_case(repo));
+                    let body: Vec<u8> = if path == "/api/models" && query.contains("filter=gguf") {
+                        serde_json::to_vec(&hf_hits).unwrap()
+                    } else if path == "/openapi/v1/models" && query.contains("filter.library=gguf") {
+                        serde_json::to_vec(&json!({"success": true, "data": {"models": ms_hits, "total_count": 7}})).unwrap()
+                    } else if let Some(repo) = path.strip_prefix("/api/models/").and_then(|r| r.split("/tree/").next()).filter(|_| path.contains("/tree/")) {
+                        let entries = if valid(repo) {
+                            vec![json!({"type": "file", "path": "model-Q4_0.gguf", "size": gguf.len(), "lfs": {"oid": sha, "size": gguf.len()}})]
+                        } else { vec![] };
+                        serde_json::to_vec(&entries).unwrap()
+                    } else if path.starts_with("/api/models/") && !path.contains("/resolve/") {
+                        serde_json::to_vec(&json!({"sha": rev, "downloads": 1, "likes": 0, "tags": ["gguf"], "pipeline_tag": "text-generation"})).unwrap()
+                    } else if let Some(repo) = path.strip_prefix("/api/v1/models/").and_then(|r| r.strip_suffix("/repo/files")) {
+                        let files: Vec<serde_json::Value> = if valid(repo) {
+                            vec![json!({"Path": "model-Q4_0.gguf", "Type": "blob", "Size": gguf.len(), "Sha256": sha})]
+                        } else { vec![] };
+                        serde_json::to_vec(&json!({"Code": 200, "Success": true, "Data": {"Files": files}})).unwrap()
+                    } else if let Some(repo) = path.strip_prefix("/openapi/v1/models/") {
+                        if path.ends_with("/revisions") {
+                            status = "404 Not Found";
+                            Vec::new()
+                        } else {
+                            serde_json::to_vec(&json!({"success": true, "data": {"id": repo, "tags": ["library:gguf"], "downloads": 1, "likes": 0, "tasks": ["text-generation"], "gated": false, "private": false}})).unwrap()
+                        }
+                    } else if path.contains("/resolve/") && path.ends_with("model-Q4_0.gguf") {
+                        let bytes = &gguf[..];
+                        if let Some((a, b)) = range {
+                            let end = b.min(bytes.len().saturating_sub(1));
+                            status = "206 Partial Content";
+                            extra_header = format!("Content-Range: bytes {a}-{end}/{}\r\n", bytes.len());
+                            bytes[a.min(bytes.len())..=end.min(bytes.len().saturating_sub(1))].to_vec()
+                        } else { bytes.to_vec() }
+                    } else {
+                        status = "404 Not Found";
+                        Vec::new()
+                    };
+                    let header = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n{extra_header}Connection: close\r\n\r\n", body.len());
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        (url, outage)
+    }
+
+    #[tokio::test]
+    async fn a_search_loads_further_pages_on_demand_with_stable_order_backfill_dedupe_and_an_end() {
+        use plinth_hub::gguf::builder::{GgufBuilder, V};
+        let gguf = GgufBuilder::new()
+            .kv("general.architecture", V::Str("llama".into()))
+            .kv("llama.context_length", V::U32(4096))
+            .kv("llama.embedding_length", V::U32(256))
+            .kv("llama.block_count", V::U32(2))
+            .kv("llama.feed_forward_length", V::U32(512))
+            .kv("llama.attention.head_count", V::U32(8))
+            .kv("llama.attention.head_count_kv", V::U32(4))
+            .tensor("blk.0.attn_q.weight", &[256, 256], 2)
+            .build(4096);
+        let bad: &'static [&'static str] = &["hf/g1", "hf/g3", "hf/g9", "ms/m1"];
+        let (url, outage) = search_fixture_server(gguf, bad).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = search_fixture_app(dir.path(), &url);
+        let repos = |page: &Value| -> Vec<String> {
+            page["cards"].as_array().unwrap().iter().map(|c| c["repo"].as_str().unwrap().to_string()).collect()
+        };
+
+        // Page one: hf/g1 and hf/g3 fail and are refilled by hf/g6 and hf/g7; the rest wait.
+        let p1 = search_page(&app, "pagetest", "trending", None).await.unwrap();
+        assert_eq!(repos(&p1), vec!["hf/g0", "hf/g2", "hf/g4", "hf/g5", "hf/g6", "hf/g7"]);
+        assert_eq!(p1["has_more"], json!(true));
+        let cursor = p1["next"].as_str().expect("a next cursor").to_string();
+
+        // A network outage while loading the next page is named as an error and leaves the cursor
+        // retryable: once the registry answers again the same cursor returns that page, not an end.
+        outage.store(1, std::sync::atomic::Ordering::SeqCst);
+        let failed = search_page(&app, "pagetest", "trending", Some(&cursor)).await;
+        assert!(failed.is_err(), "a next page that could not reach the registry must not look empty: {failed:?}");
+        let failure = failed.unwrap_err();
+        assert!(
+            failure.contains("hub_http") || failure.contains("hub_unreachable") || failure.contains("hub_bad_response"),
+            "the transient failure keeps its code for the UI: {failure}"
+        );
+        outage.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // Page two continues after those hits: hf/g9 fails, hf/g10 fills its slot, order stays ranked.
+        let p2 = search_page(&app, "pagetest", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(repos(&p2), vec!["hf/g8", "hf/g10", "hf/g11", "hf/g12", "hf/g13", "hf/g14"]);
+        assert_eq!(p2["has_more"], json!(true));
+
+        // Page three reaches the end of Hugging Face and ModelScope's unique matches; the duplicate HF/G0
+        // and shared/both rows from ModelScope are never listed a second time. ModelScope's bad ms/m1 is
+        // refilled by ms/m2..ms/m4, so the page still fills and the whole list ends here.
+        let p3 = search_page(&app, "pagetest", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(repos(&p3), vec!["hf/g15", "shared/both", "ms/m0", "ms/m2", "ms/m3", "ms/m4"]);
+        assert_eq!(p3["has_more"], json!(false), "the whole ranked list has been tried");
+        assert_eq!(p3["next"], Value::Null);
+
+        // The merged order across pages is HF's ranked order then ModelScope's, with no repeat.
+        let all: Vec<String> = [&p1, &p2, &p3].iter().flat_map(|p| repos(p)).collect();
+        let mut unique = all.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), all.len(), "no repository is shown on two pages: {all:?}");
+        assert_eq!(all.len(), 18, "16 HF hits plus 5 unique ModelScope hits minus 3 failed HF probes");
+        let shared = all.iter().filter(|r| r.eq_ignore_ascii_case("shared/both")).count();
+        assert_eq!(shared, 1, "a repository found in both registries is shown once");
+        let g0 = all.iter().filter(|r| r.eq_ignore_ascii_case("hf/g0")).count();
+        assert_eq!(g0, 1, "the ModelScope duplicate HF/G0 is not shown again");
+        let m0 = p3["cards"].as_array().unwrap().iter().find(|c| c["repo"] == "ms/m0").unwrap();
+        assert_eq!(m0["source"], json!("modelscope"));
+        // Source order is stable: HF cards on page 1, ModelScope cards after the HF tail.
+        let p3_sources: Vec<&str> = p3["cards"].as_array().unwrap().iter().map(|c| c["source"].as_str().unwrap()).collect();
+        assert_eq!(p3_sources, vec!["huggingface", "huggingface", "modelscope", "modelscope", "modelscope", "modelscope"]);
+
+        // An expired or unknown cursor ends quietly, never showing cards from another query.
+        let end = search_page(&app, "other", "trending", Some("search-does-not-exist")).await.unwrap();
+        assert!(repos(&end).is_empty());
+        assert_eq!(end["next"], Value::Null);
+        // Asking past the end of the list with the same cursor is also a quiet end.
+        let end = search_page(&app, "pagetest", "trending", Some(&cursor)).await.unwrap();
+        assert!(repos(&end).is_empty());
+        assert_eq!(end["has_more"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn a_partial_next_page_outage_keeps_the_cursor_retryable() {
+        use plinth_hub::gguf::builder::{GgufBuilder, V};
+        let gguf = GgufBuilder::new()
+            .kv("general.architecture", V::Str("llama".into()))
+            .kv("llama.context_length", V::U32(4096))
+            .kv("llama.embedding_length", V::U32(256))
+            .kv("llama.block_count", V::U32(2))
+            .kv("llama.feed_forward_length", V::U32(512))
+            .kv("llama.attention.head_count", V::U32(8))
+            .kv("llama.attention.head_count_kv", V::U32(4))
+            .tensor("blk.0.attn_q.weight", &[256, 256], 2)
+            .build(4096);
+        let bad: &'static [&'static str] = &["hf/g1", "hf/g3", "hf/g9", "ms/m1"];
+        let (url, outage) = search_fixture_server(gguf, bad).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = search_fixture_app(dir.path(), &url);
+        let repos = |page: &Value| -> Vec<String> {
+            page["cards"].as_array().unwrap().iter().map(|c| c["repo"].as_str().unwrap().to_string()).collect()
+        };
+        let p1 = search_page(&app, "pagetest", "trending", None).await.unwrap();
+        assert_eq!(repos(&p1), vec!["hf/g0", "hf/g2", "hf/g4", "hf/g5", "hf/g6", "hf/g7"]);
+        let cursor = p1["next"].as_str().expect("a next cursor").to_string();
+        // Connectivity drops after the first probe of the next page has already answered: one card
+        // is still shown now, while the failed hits stay pending behind the same cursor.
+        outage.store(2, std::sync::atomic::Ordering::SeqCst);
+        let partial = search_page(&app, "pagetest", "trending", Some(&cursor)).await.expect("usable cards are not discarded by a partial outage");
+        outage.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(repos(&partial), vec!["hf/g8"]);
+        assert_eq!(partial["has_more"], json!(true));
+        assert_eq!(partial["next"].as_str(), Some(cursor.as_str()));
+        // After reconnecting the same cursor retries the pending hits and then reaches the tail.
+        let p2 = search_page(&app, "pagetest", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(repos(&p2), vec!["hf/g10", "hf/g11", "hf/g12", "hf/g13", "hf/g14", "hf/g15"]);
+        assert_eq!(p2["has_more"], json!(true));
+        let p3 = search_page(&app, "pagetest", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(repos(&p3), vec!["shared/both", "ms/m0", "ms/m2", "ms/m3", "ms/m4"]);
+        assert_eq!(p3["has_more"], json!(false));
+        let all: Vec<String> = [&p1, &partial, &p2, &p3].iter().flat_map(|p| repos(p)).collect();
+        let mut unique = all.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), all.len(), "no repeat: {all:?}");
+        assert_eq!(all.len(), 18, "nothing lost after the outage: {all:?}");
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum ScriptedProbeOutcome {
+        Ok,
+        Outage503,
+        NoGguf,
+        Missing404,
+    }
+
+    type ScriptedProbes = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (ScriptedProbeOutcome, u64)>>>;
+
+    fn scripted_test_gguf() -> Vec<u8> {
+        use plinth_hub::gguf::builder::{GgufBuilder, V};
+        GgufBuilder::new()
+            .kv("general.architecture", V::Str("llama".into()))
+            .kv("llama.context_length", V::U32(4096))
+            .kv("llama.embedding_length", V::U32(256))
+            .kv("llama.block_count", V::U32(2))
+            .kv("llama.feed_forward_length", V::U32(512))
+            .kv("llama.attention.head_count", V::U32(8))
+            .kv("llama.attention.head_count_kv", V::U32(4))
+            .tensor("blk.0.attn_q.weight", &[256, 256], 2)
+            .build(4096)
+    }
+
+    /// Loopback Hub fixture with one scripted outcome per repository. A delayed failure lets a test
+    /// fix which error finishes last, so the old single `last_err` overwrite is deterministic.
+    type ScriptedFilesRequests = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>;
+
+    async fn scripted_probe_server(gguf: Vec<u8>, repos: &[(&str, ScriptedProbeOutcome, u64)]) -> (String, ScriptedProbes) {
+        let (url, state, _) = scripted_probe_server_counted(gguf, repos).await;
+        (url, state)
+    }
+
+    async fn scripted_probe_server_counted(gguf: Vec<u8>, repos: &[(&str, ScriptedProbeOutcome, u64)]) -> (String, ScriptedProbes, ScriptedFilesRequests) {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let sha = plinth_core::hash::sha256_bytes(&gguf);
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let gguf = Arc::new(gguf);
+        let state: ScriptedProbes = Arc::new(Mutex::new(repos.iter().map(|(repo, outcome, delay)| (repo.to_string(), (*outcome, *delay))).collect::<HashMap<_, _>>()));
+        let state_server = state.clone();
+        let files_requests: ScriptedFilesRequests = Arc::new(Mutex::new(HashMap::new()));
+        let files_requests_server = files_requests.clone();
+        let hf_ids: Vec<String> = repos.iter().filter(|(repo, _, _)| !repo.starts_with("ms/")).map(|(repo, _, _)| (*repo).to_string()).collect();
+        let ms_ids: Vec<String> = repos.iter().filter(|(repo, _, _)| repo.starts_with("ms/")).map(|(repo, _, _)| (*repo).to_string()).collect();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let gguf = gguf.clone();
+                let sha = sha.clone();
+                let state = state_server.clone();
+                let hf_ids = hf_ids.clone();
+                let ms_ids = ms_ids.clone();
+                let files_requests = files_requests_server.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let Ok(n) = socket.read(&mut chunk).await else { return };
+                        if n == 0 { return; }
+                        request.extend_from_slice(&chunk[..n]);
+                    }
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    let target = text.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                    let hf_repo = path
+                        .strip_prefix("/api/models/")
+                        .map(|rest| {
+                            let end = rest.find("/tree/").or_else(|| rest.find("/resolve/")).or_else(|| rest.find("/revision/")).unwrap_or(rest.len());
+                            &rest[..end]
+                        })
+                        .or_else(|| path.strip_prefix('/').and_then(|rest| rest.split("/resolve/").next()).filter(|_| path.contains("/resolve/")));
+                    let ms_repo = path
+                        .strip_prefix("/api/v1/models/")
+                        .and_then(|rest| rest.strip_suffix("/repo/files"))
+                        .or_else(|| path.strip_prefix("/openapi/v1/models/").map(|rest| rest.strip_suffix("/revisions").unwrap_or(rest)));
+                    let repo = hf_repo.or(ms_repo);
+                    if path.ends_with("/repo/files") {
+                        if let Some(repo) = repo {
+                            *files_requests.lock().unwrap().entry(repo.to_string()).or_insert(0) += 1;
+                        }
+                    }
+                    let (outcome, delay) = repo.and_then(|r| state.lock().unwrap().get(r).cloned()).unwrap_or((ScriptedProbeOutcome::Ok, 0));
+                    if outcome == ScriptedProbeOutcome::Outage503 {
+                        if delay > 0 && (path.contains("/tree/") || path.ends_with("/repo/files")) {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        }
+                        let body = b"{\"error\":\"outage\"}";
+                        let header = format!("HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(body).await;
+                        return;
+                    }
+                    if outcome == ScriptedProbeOutcome::Ok && delay > 0 && (path.contains("/tree/") || path.ends_with("/repo/files")) {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    }
+                    let range = text.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if !k.eq_ignore_ascii_case("range") { return None; }
+                        let spec = v.trim().strip_prefix("bytes=")?;
+                        let (a, b) = spec.split_once('-')?;
+                        Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+                    });
+                    let mut status = "200 OK";
+                    let mut extra_header = String::new();
+                    let body: Vec<u8> = if path == "/api/models" && query.contains("filter=gguf") {
+                        let hits: Vec<Value> = hf_ids.iter().enumerate().map(|(i, id)| json!({"id": id, "downloads": 1000 - i, "tags": ["gguf"]})).collect();
+                        serde_json::to_vec(&hits).unwrap()
+                    } else if path == "/openapi/v1/models" && query.contains("filter.library=gguf") {
+                        let models: Vec<Value> = ms_ids.iter().enumerate().map(|(i, id)| json!({"id": id, "downloads": 1000 - i, "likes": 1, "tags": ["library:gguf"]})).collect();
+                        let total = models.len();
+                        serde_json::to_vec(&json!({"success": true, "data": {"models": models, "total_count": total}})).unwrap()
+                    } else if path.contains("/resolve/") && path.ends_with("model-Q4_0.gguf") {
+                        if outcome == ScriptedProbeOutcome::NoGguf {
+                            status = "404 Not Found";
+                            Vec::new()
+                        } else {
+                            let bytes = &gguf[..];
+                            if let Some((a, b)) = range {
+                                let end = b.min(bytes.len().saturating_sub(1));
+                                status = "206 Partial Content";
+                                extra_header = format!("Content-Range: bytes {a}-{end}/{}\r\n", bytes.len());
+                                bytes[a.min(bytes.len())..=end.min(bytes.len().saturating_sub(1))].to_vec()
+                            } else {
+                                bytes.to_vec()
+                            }
+                        }
+                    } else if let Some(_repo) = path.strip_prefix("/api/v1/models/").and_then(|rest| rest.strip_suffix("/repo/files")) {
+                        if outcome == ScriptedProbeOutcome::Missing404 {
+                            serde_json::to_vec(&json!({"Code": 404, "Success": false, "Message": "repository not found", "Data": null})).unwrap()
+                        } else {
+                            let files: Vec<Value> = if outcome == ScriptedProbeOutcome::NoGguf {
+                                vec![]
+                            } else {
+                                vec![json!({"Path": "model-Q4_0.gguf", "Type": "blob", "Size": gguf.len(), "Sha256": sha})]
+                            };
+                            serde_json::to_vec(&json!({"Code": 200, "Success": true, "Data": {"Files": files}})).unwrap()
+                        }
+                    } else if let Some(repo) = path.strip_prefix("/openapi/v1/models/") {
+                        if path.ends_with("/revisions") {
+                            status = "404 Not Found";
+                            Vec::new()
+                        } else {
+                            let repo = repo.strip_suffix("/revisions").unwrap_or(repo);
+                            serde_json::to_vec(&json!({"success": true, "data": {"id": repo, "tags": ["library:gguf"], "downloads": 1, "likes": 0, "tasks": ["text-generation"], "gated": false, "private": false}})).unwrap()
+                        }
+                    } else if repo.is_some() {
+                        if path.contains("/tree/") {
+                            if outcome == ScriptedProbeOutcome::NoGguf && delay > 0 {
+                                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                            }
+                            let entries = if outcome == ScriptedProbeOutcome::NoGguf {
+                                vec![]
+                            } else {
+                                vec![json!({"type": "file", "path": "model-Q4_0.gguf", "size": gguf.len(), "lfs": {"oid": sha, "size": gguf.len()}})]
+                            };
+                            serde_json::to_vec(&entries).unwrap()
+                        } else if !path.contains("/resolve/") {
+                            serde_json::to_vec(&json!({"sha": rev, "downloads": 1, "likes": 0, "tags": ["gguf"], "pipeline_tag": "text-generation"})).unwrap()
+                        } else {
+                            status = "404 Not Found";
+                            Vec::new()
+                        }
+                    } else {
+                        status = "404 Not Found";
+                        Vec::new()
+                    };
+                    let header = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n{extra_header}Connection: close\r\n\r\n", body.len());
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        (url, state, files_requests)
+    }
+
+    fn seed_search_session(app: &Arc<App>, cursor: &str, repos: &[&str]) {
+        let hits = repos
+            .iter()
+            .map(|id| {
+                (
+                    discovery::ModelHit {
+                        id: (*id).to_string(),
+                        downloads: 0,
+                        likes: 0,
+                        trending_score: None,
+                        pipeline_tag: None,
+                        library_name: None,
+                        created_at: None,
+                        is_gguf: true,
+                        base_model: None,
+                        relation: None,
+                        quant_tags: vec![],
+                    },
+                    RepoSource::HuggingFace,
+                )
+            })
+            .collect();
+        app.searches.lock().unwrap().push_front(Arc::new(SearchSession {
+            cursor: cursor.to_string(),
+            state: tokio::sync::Mutex::new(SearchState { hits, next: 0, pending: std::collections::BTreeSet::new(), delivered: std::collections::BTreeMap::new(), partial_first_page: false, retry_start: 0 }),
+        }));
+    }
+
+    fn page_repos(page: &Value) -> Vec<String> {
+        page["cards"].as_array().unwrap().iter().map(|c| c["repo"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn scripted_search_app(dir: &std::path::Path, url: &str) -> Arc<App> {
+        let app = search_fixture_app(dir, url);
+        // The probe fixture answers one attempt per request, so the scripted delay decides which
+        // failure finishes last instead of a 300 ms client retry backoff.
+        let cfg = plinth_hub::HubConfig {
+            endpoints: vec![url.to_string()],
+            retries: 0,
+            retry_backoff: std::time::Duration::ZERO,
+            request_timeout: std::time::Duration::from_secs(25),
+            // Keep the fixture HTTP pool wide enough that probe-slot concurrency, not the
+            // client's request semaphore, decides which scripted delays overlap.
+            max_concurrency: 64,
+            ..plinth_hub::HubConfig::default()
+        };
+        *app.hub.lock().unwrap() = Some(Arc::new(plinth_hub::HfClient::new(cfg).unwrap()));
+        app
+    }
+
+    async fn recover_outage(state: &ScriptedProbes, repo: &str) {
+        state.lock().unwrap().insert(repo.to_string(), (ScriptedProbeOutcome::Ok, 0));
+    }
+
+    async fn first_page_short_case(repos: &[(&str, ScriptedProbeOutcome, u64)], expected_initial: &[&str], expected_after_recovery: &[&str]) {
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let first = search_page(&app, "scripted", "trending", None).await.expect("a partial first page keeps its usable cards");
+        assert_eq!(page_repos(&first), expected_initial.iter().map(|r| r.to_string()).collect::<Vec<_>>());
+        assert_eq!(first["has_more"], json!(true));
+        let cursor = first["next"].as_str().expect("the partial page keeps a retry cursor").to_string();
+        // An explicit retry during the outage names the transient error and keeps the partial cards' cursor.
+        let failed = search_page(&app, "scripted", "trending", Some(&cursor)).await;
+        let failure = failed.expect_err("a transient failure must not be hidden by a later permanent error");
+        assert!(transient_probe_error(&failure), "the transient error is preserved: {failure}");
+        assert_ne!(error_code(&failure), "card_no_gguf", "a permanent card error must not replace the transient one: {failure}");
+        recover_outage(&state, repos.iter().find(|(_, outcome, _)| *outcome == ScriptedProbeOutcome::Outage503).unwrap().0).await;
+        let recovered = search_page(&app, "scripted", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(page_repos(&recovered), expected_after_recovery.iter().map(|r| r.to_string()).collect::<Vec<_>>());
+        assert_eq!(recovered["replace"], json!(true), "the recovered page replaces the partial page so cards keep ranked order");
+        assert_eq!(recovered["has_more"], json!(false));
+        assert_eq!(recovered["next"], Value::Null);
+        let end = search_page(&app, "scripted", "trending", Some(&cursor)).await.unwrap();
+        assert!(page_repos(&end).is_empty(), "a finished cursor does not repeat results: {end}");
+        assert_eq!(end["next"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_partial_first_page_shows_usable_cards_and_retries_after_the_outage() {
+        let repos = [
+            ("hf/ok1", ScriptedProbeOutcome::Ok, 0),
+            ("hf/outage", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/bad", ScriptedProbeOutcome::NoGguf, 0),
+            ("hf/ok2", ScriptedProbeOutcome::Ok, 0),
+        ];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let first = search_page(&app, "firstpage", "trending", None).await.expect("a partial first page keeps its usable cards");
+        assert_eq!(page_repos(&first), vec!["hf/ok1", "hf/ok2"]);
+        assert_eq!(first["has_more"], json!(true));
+        let cursor = first["next"].as_str().expect("a retry cursor").to_string();
+        assert!(cursor.starts_with("search-"));
+        // The retry while the registry is still down is explicit: same cursor, transient error, no duplicate cards.
+        let failed = search_page(&app, "firstpage", "trending", Some(&cursor)).await;
+        let failure = failed.expect_err("a retry during the outage reports the transient error");
+        assert!(transient_probe_error(&failure), "{failure}");
+        recover_outage(&state, "hf/outage").await;
+        let recovered = search_page(&app, "firstpage", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(page_repos(&recovered), vec!["hf/ok1", "hf/outage", "hf/ok2"]);
+        assert_eq!(recovered["replace"], json!(true));
+        assert_eq!(recovered["has_more"], json!(false));
+        assert_eq!(recovered["next"], Value::Null);
+        let end = search_page(&app, "firstpage", "trending", Some(&cursor)).await.unwrap();
+        assert!(page_repos(&end).is_empty());
+        assert_eq!(end["next"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_recovered_first_page_advances_to_the_tail_and_ends_without_retrying_forever() {
+        let repos = [
+            ("hf/ok0", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok1", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok2", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok3", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok4", ScriptedProbeOutcome::Ok, 0),
+            ("hf/outage", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/bad1", ScriptedProbeOutcome::NoGguf, 0),
+            ("hf/bad2", ScriptedProbeOutcome::NoGguf, 0),
+            ("hf/bad3", ScriptedProbeOutcome::NoGguf, 0),
+        ];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let first = search_page(&app, "firstpage", "trending", None).await.expect("a partial first page keeps its usable cards");
+        assert_eq!(page_repos(&first), vec!["hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4"]);
+        let cursor = first["next"].as_str().expect("a retry cursor").to_string();
+        recover_outage(&state, "hf/outage").await;
+        let recovered = search_page(&app, "firstpage", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(page_repos(&recovered), vec!["hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/outage"]);
+        assert_eq!(recovered["replace"], json!(true));
+        // The permanent tail was consumed with the first page; recovery ends without retrying it.
+        assert_eq!(recovered["has_more"], json!(false));
+        assert_eq!(recovered["next"], Value::Null);
+        let end = search_page(&app, "firstpage", "trending", Some(&cursor)).await.unwrap();
+        assert!(page_repos(&end).is_empty());
+        assert_eq!(end["has_more"], json!(false));
+        assert_eq!(end["next"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn an_all_offline_first_page_stays_an_error_and_a_new_search_recovers() {
+        let repos = [
+            ("hf/a", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/b", ScriptedProbeOutcome::Outage503, 0),
+        ];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let failed = search_page(&app, "firstpage", "trending", None).await;
+        let failure = failed.expect_err("an all-offline first page must not look like a usable empty page");
+        assert!(transient_probe_error(&failure), "{failure}");
+        recover_outage(&state, "hf/a").await;
+        recover_outage(&state, "hf/b").await;
+        let recovered = search_page(&app, "firstpage", "trending", None).await.unwrap();
+        assert_eq!(page_repos(&recovered), vec!["hf/a", "hf/b"]);
+        assert_eq!(recovered["has_more"], json!(false));
+        assert_eq!(recovered["next"], Value::Null);
+        assert_ne!(recovered["replace"], json!(true), "a fresh search is not a retry replacement");
+    }
+
+    #[tokio::test]
+    async fn a_permanent_failure_first_page_keeps_usable_cards_and_ends_without_retry() {
+        let repos = [
+            ("hf/bad1", ScriptedProbeOutcome::NoGguf, 0),
+            ("hf/ok", ScriptedProbeOutcome::Ok, 0),
+            ("hf/bad2", ScriptedProbeOutcome::NoGguf, 0),
+        ];
+        let (url, _) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let page = search_page(&app, "firstpage", "trending", None).await.unwrap();
+        assert_eq!(page_repos(&page), vec!["hf/ok"]);
+        assert_eq!(page["has_more"], json!(false));
+        assert_eq!(page["next"], Value::Null);
+        assert_ne!(page["replace"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn a_partial_first_page_keeps_a_transient_failure_before_a_permanent_one() {
+        first_page_short_case(
+            &[("hf/ok", ScriptedProbeOutcome::Ok, 0), ("hf/outage", ScriptedProbeOutcome::Outage503, 0), ("hf/bad", ScriptedProbeOutcome::NoGguf, 150)],
+            &["hf/ok"],
+            &["hf/ok", "hf/outage"],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_partial_first_page_keeps_a_transient_failure_after_a_permanent_one() {
+        first_page_short_case(
+            &[("hf/ok", ScriptedProbeOutcome::Ok, 0), ("hf/bad", ScriptedProbeOutcome::NoGguf, 0), ("hf/outage", ScriptedProbeOutcome::Outage503, 150)],
+            &["hf/ok"],
+            &["hf/ok", "hf/outage"],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_first_page_partial_outage_does_not_share_state_with_another_query() {
+        let repos = [
+            ("hf/a", ScriptedProbeOutcome::Ok, 0),
+            ("hf/b", ScriptedProbeOutcome::Outage503, 0),
+        ];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let first = search_page(&app, "query-one", "trending", None).await.expect("partial first page keeps usable cards");
+        let cursor = first["next"].as_str().expect("retry cursor").to_string();
+        // A second query gets its own session and cursor while the first one is still retryable.
+        let second = search_page(&app, "query-two", "trending", None).await.expect("another query has its own first page");
+        let second_cursor = second["next"].as_str().expect("second query retry cursor").to_string();
+        assert_ne!(cursor, second_cursor);
+        recover_outage(&state, "hf/b").await;
+        let recovered = search_page(&app, "query-one", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(page_repos(&recovered), vec!["hf/a", "hf/b"]);
+        assert_eq!(recovered["replace"], json!(true));
+        assert_eq!(recovered["next"], Value::Null);
+    }
+
+    fn error_code(err: &str) -> String {
+        serde_json::from_str::<Value>(err).ok().and_then(|v| v["code"].as_str().map(str::to_string)).unwrap_or_default()
+    }
+
+    async fn short_page_case(repos: &[(&str, ScriptedProbeOutcome, u64)], expected_after_recovery: &[&str]) {
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = search_fixture_app(dir.path(), &url);
+        // The probe fixture answers one attempt per request, so the scripted delay decides which
+        // failure finishes last instead of a 300 ms client retry backoff.
+        let cfg = plinth_hub::HubConfig {
+            endpoints: vec![url.clone()],
+            retries: 0,
+            retry_backoff: std::time::Duration::ZERO,
+            request_timeout: std::time::Duration::from_secs(25),
+            ..plinth_hub::HubConfig::default()
+        };
+        *app.hub.lock().unwrap() = Some(Arc::new(plinth_hub::HfClient::new(cfg).unwrap()));
+        let cursor = "search-short-page";
+        seed_search_session(&app, cursor, &repos.iter().map(|(repo, _, _)| *repo).collect::<Vec<_>>());
+        let first = search_page(&app, "scripted", "trending", Some(cursor)).await;
+        let mut displayed = Vec::new();
+        match first {
+            Ok(page) => {
+                displayed = page_repos(&page);
+                assert_eq!(page["has_more"], json!(true), "the pending transient hit keeps a cursor: {page}");
+                assert_eq!(page["next"].as_str(), Some(cursor));
+                // An explicit retry during the outage keeps the pending failure, not a later permanent error.
+                let failed = search_page(&app, "scripted", "trending", Some(cursor)).await;
+                let failure = failed.expect_err("a transient failure must not be hidden by a later permanent error");
+                assert!(transient_probe_error(&failure), "the transient error is preserved: {failure}");
+                assert_ne!(error_code(&failure), "card_no_gguf", "a permanent card error must not replace the transient one: {failure}");
+            }
+            Err(failure) => {
+                assert!(transient_probe_error(&failure), "the transient error is preserved: {failure}");
+                assert_ne!(error_code(&failure), "card_no_gguf", "a permanent card error must not replace the transient one: {failure}");
+            }
+        }
+        state.lock().unwrap().insert(repos.iter().find(|(_, outcome, _)| *outcome == ScriptedProbeOutcome::Outage503).unwrap().0.to_string(), (ScriptedProbeOutcome::Ok, 0));
+        let recovered = search_page(&app, "scripted", "trending", Some(cursor)).await.unwrap();
+        displayed.extend(page_repos(&recovered));
+        assert_eq!(displayed, expected_after_recovery.iter().map(|r| r.to_string()).collect::<Vec<_>>());
+        assert_eq!(recovered["has_more"], json!(false));
+        assert_eq!(recovered["next"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_short_page_with_a_success_keeps_a_transient_failure_before_a_permanent_one() {
+        // The permanent failure finishes last on the old head and overwrote the 503 in `last_err`.
+        short_page_case(&[("hf/ok", ScriptedProbeOutcome::Ok, 0), ("hf/outage", ScriptedProbeOutcome::Outage503, 0), ("hf/bad", ScriptedProbeOutcome::NoGguf, 150)], &["hf/ok", "hf/outage"]).await;
+    }
+
+    #[tokio::test]
+    async fn a_short_page_with_a_success_keeps_a_transient_failure_after_a_permanent_one() {
+        short_page_case(&[("hf/ok", ScriptedProbeOutcome::Ok, 0), ("hf/bad", ScriptedProbeOutcome::NoGguf, 0), ("hf/outage", ScriptedProbeOutcome::Outage503, 150)], &["hf/ok", "hf/outage"]).await;
+    }
+
+    #[tokio::test]
+    async fn an_all_failure_short_page_keeps_a_transient_failure_before_a_permanent_one() {
+        short_page_case(&[("hf/outage", ScriptedProbeOutcome::Outage503, 0), ("hf/bad", ScriptedProbeOutcome::NoGguf, 150)], &["hf/outage"]).await;
+    }
+
+    #[tokio::test]
+    async fn an_all_failure_short_page_keeps_a_transient_failure_after_a_permanent_one() {
+        short_page_case(&[("hf/bad", ScriptedProbeOutcome::NoGguf, 0), ("hf/outage", ScriptedProbeOutcome::Outage503, 150)], &["hf/outage"]).await;
+    }
+
+    #[tokio::test]
+    async fn a_pure_permanent_short_page_still_ends_without_a_retry() {
+        let (url, _) = scripted_probe_server(scripted_test_gguf(), &[("hf/ok", ScriptedProbeOutcome::Ok, 0), ("hf/bad1", ScriptedProbeOutcome::NoGguf, 0), ("hf/bad2", ScriptedProbeOutcome::NoGguf, 0)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = search_fixture_app(dir.path(), &url);
+        let mixed = "search-permanent-mixed";
+        seed_search_session(&app, mixed, &["hf/ok", "hf/bad1", "hf/bad2"]);
+        let page = search_page(&app, "scripted", "trending", Some(mixed)).await.unwrap();
+        assert_eq!(page_repos(&page), vec!["hf/ok"]);
+        assert_eq!(page["has_more"], json!(false));
+        assert_eq!(page["next"], Value::Null);
+        let all_bad = "search-permanent-all-bad";
+        seed_search_session(&app, all_bad, &["hf/bad1", "hf/bad2"]);
+        let page = search_page(&app, "scripted", "trending", Some(all_bad)).await.unwrap();
+        assert!(page_repos(&page).is_empty());
+        assert_eq!(page["has_more"], json!(false));
+        assert_eq!(page["next"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_full_page_with_a_transient_failure_keeps_the_failed_hit_retryable() {
+        let repos = [
+            ("hf/ok0", ScriptedProbeOutcome::Ok, 0),
+            ("hf/outage", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/ok1", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok2", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok3", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok4", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok5", ScriptedProbeOutcome::Ok, 0),
+        ];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        // Six probes can still fill the page while one earlier ranked hit is only temporarily down.
+        let first = search_page(&app, "fullpage", "trending", None).await.expect("a full page still shows usable cards");
+        assert_eq!(page_repos(&first), vec!["hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5"]);
+        let cursor = first["next"].as_str().expect("the transient failure keeps a retry cursor even when the page fills");
+        recover_outage(&state, "hf/outage").await;
+        let recovered = search_page(&app, "fullpage", "trending", Some(cursor)).await.unwrap();
+        assert_eq!(page_repos(&recovered), vec!["hf/ok0", "hf/outage", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5"]);
+        assert_eq!(recovered["replace"], json!(true), "the already shown later card is kept in ranked order");
+        assert_eq!(recovered["has_more"], json!(false));
+        assert_eq!(recovered["next"], Value::Null);
+        let end = search_page(&app, "fullpage", "trending", Some(cursor)).await.unwrap();
+        assert!(page_repos(&end).is_empty());
+        assert_eq!(end["next"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_persistent_transient_failure_advances_and_recovers_in_ranked_order() {
+        let repos = [
+            ("hf/ok0", ScriptedProbeOutcome::Ok, 0),
+            ("hf/outage", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/ok1", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok2", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok3", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok4", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok5", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok6", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok7", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok8", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok9", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok10", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok11", ScriptedProbeOutcome::Ok, 0),
+        ];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let first = search_page(&app, "persistent", "trending", None).await.expect("a full first page shows usable cards");
+        assert_eq!(page_repos(&first), vec!["hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5"]);
+        let cursor = first["next"].as_str().expect("the pending hit keeps a cursor").to_string();
+        // While the early hit stays 503, Load more must still return the next healthy page.
+        let second = search_page(&app, "persistent", "trending", Some(&cursor)).await.expect("persistent outage must not block later pages");
+        assert_eq!(page_repos(&second), vec!["hf/ok6", "hf/ok7", "hf/ok8", "hf/ok9", "hf/ok10", "hf/ok11"]);
+        assert_eq!(second["replace"], Value::Null, "new forward cards append");
+        assert_eq!(second["next"], json!(cursor));
+        // One explicit retry while still down reports the failure once, never loops by itself.
+        let failed = search_page(&app, "persistent", "trending", Some(&cursor)).await;
+        assert!(failed.is_err(), "no new cards and a still-down pending hit names the outage");
+        recover_outage(&state, "hf/outage").await;
+        let recovered = search_page(&app, "persistent", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(recovered["replace"], json!(true), "recovery replaces with the ranked full list");
+        assert_eq!(page_repos(&recovered), vec!["hf/ok0", "hf/outage", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5", "hf/ok6", "hf/ok7", "hf/ok8", "hf/ok9", "hf/ok10", "hf/ok11"]);
+        assert_eq!(recovered["has_more"], json!(false));
+        assert_eq!(recovered["next"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_middle_page_persistent_failure_still_pages_on_and_recovery_keeps_shown_cards() {
+        let repos = [
+            ("hf/a0", ScriptedProbeOutcome::Ok, 0), ("hf/a1", ScriptedProbeOutcome::Ok, 0),
+            ("hf/a2", ScriptedProbeOutcome::Ok, 0), ("hf/a3", ScriptedProbeOutcome::Ok, 0),
+            ("hf/a4", ScriptedProbeOutcome::Ok, 0), ("hf/a5", ScriptedProbeOutcome::Ok, 0),
+            ("hf/a6", ScriptedProbeOutcome::Ok, 0), ("hf/a7", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/a8", ScriptedProbeOutcome::Ok, 0), ("hf/a9", ScriptedProbeOutcome::Ok, 0),
+            ("hf/a10", ScriptedProbeOutcome::Ok, 0), ("hf/a11", ScriptedProbeOutcome::Ok, 0),
+            ("hf/a12", ScriptedProbeOutcome::Ok, 0), ("hf/a13", ScriptedProbeOutcome::Ok, 0),
+            ("hf/a14", ScriptedProbeOutcome::Ok, 0), ("hf/a15", ScriptedProbeOutcome::Ok, 0),
+            ("hf/a16", ScriptedProbeOutcome::Ok, 0), ("hf/a17", ScriptedProbeOutcome::Ok, 0),
+            ("hf/a18", ScriptedProbeOutcome::Ok, 0),
+        ];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let p1 = search_page(&app, "middle", "trending", None).await.unwrap();
+        assert_eq!(page_repos(&p1), vec!["hf/a0", "hf/a1", "hf/a2", "hf/a3", "hf/a4", "hf/a5"]);
+        let cursor = p1["next"].as_str().expect("first page cursor").to_string();
+        let p2 = search_page(&app, "middle", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(page_repos(&p2), vec!["hf/a6", "hf/a8", "hf/a9", "hf/a10", "hf/a11", "hf/a12"]);
+        assert_eq!(p2["replace"], Value::Null, "the pending hit does not force the forward page to restart");
+        assert_eq!(p2["next"], json!(cursor));
+        // While a7 stays down, the next page and its healthy cards still load.
+        let p3 = search_page(&app, "middle", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(page_repos(&p3), vec!["hf/a13", "hf/a14", "hf/a15", "hf/a16", "hf/a17", "hf/a18"]);
+        assert_eq!(p3["next"], json!(cursor));
+        let shown_before_recovery: Vec<String> = [&p1, &p2, &p3].iter().flat_map(|p| page_repos(p)).collect();
+        assert_eq!(shown_before_recovery.len(), 18);
+        assert!(!shown_before_recovery.contains(&"hf/a7".to_string()));
+        // No more forward hits: an explicit retry names the outage once instead of looping.
+        let failed = search_page(&app, "middle", "trending", Some(&cursor)).await;
+        let failure = failed.expect_err("the pending failure is reported when there is nothing new to show");
+        assert!(transient_probe_error(&failure), "{failure}");
+        recover_outage(&state, "hf/a7").await;
+        let recovered = search_page(&app, "middle", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(recovered["replace"], json!(true));
+        let mut ranked = vec!["hf/a0", "hf/a1", "hf/a2", "hf/a3", "hf/a4", "hf/a5", "hf/a6", "hf/a7", "hf/a8", "hf/a9", "hf/a10", "hf/a11", "hf/a12", "hf/a13", "hf/a14", "hf/a15", "hf/a16", "hf/a17", "hf/a18"];
+        assert_eq!(page_repos(&recovered), ranked.iter().map(|r| r.to_string()).collect::<Vec<_>>());
+        // Every earlier card is still present alongside the recovered hit, in original rank order.
+        for card in &shown_before_recovery {
+            assert!(ranked.contains(&card.as_str()));
+        }
+        assert_eq!(recovered["has_more"], json!(false));
+        assert_eq!(recovered["next"], Value::Null);
+        ranked.sort();
+        ranked.dedup();
+        assert_eq!(ranked.len(), 19);
+    }
+
+    #[tokio::test]
+    async fn a_persistent_failure_still_reaches_other_sources_and_mixed_failures_recover_ranked() {
+        let repos = [
+            ("hf/ok0", ScriptedProbeOutcome::Ok, 0),
+            ("hf/outage", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/bad", ScriptedProbeOutcome::NoGguf, 0),
+            ("hf/ok1", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok2", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok3", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok4", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok5", ScriptedProbeOutcome::Ok, 0),
+            ("ms/m0", ScriptedProbeOutcome::Ok, 0),
+            ("ms/m1", ScriptedProbeOutcome::Ok, 0),
+            ("ms/m2", ScriptedProbeOutcome::Ok, 0),
+            ("ms/m3", ScriptedProbeOutcome::Ok, 0),
+            ("ms/m4", ScriptedProbeOutcome::Ok, 0),
+            ("ms/m5", ScriptedProbeOutcome::Ok, 0),
+        ];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let first = search_page(&app, "sources", "trending", None).await.expect("the healthy HF cards show despite a transient and a permanent failure");
+        assert_eq!(page_repos(&first), vec!["hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5"]);
+        let cursor = first["next"].as_str().expect("pending HF hit keeps cursor").to_string();
+        // Still down on HF: the next page reaches ModelScope's healthy cards.
+        let second = search_page(&app, "sources", "trending", Some(&cursor)).await.expect("other source stays reachable");
+        assert_eq!(page_repos(&second), vec!["ms/m0", "ms/m1", "ms/m2", "ms/m3", "ms/m4", "ms/m5"]);
+        assert!(second["cards"].as_array().unwrap().iter().all(|c| c["source"] == json!("modelscope")));
+        assert_eq!(second["next"], json!(cursor));
+        let failed = search_page(&app, "sources", "trending", Some(&cursor)).await;
+        assert!(transient_probe_error(&failed.expect_err("only pending outage remains")), "the pending error is transient");
+        recover_outage(&state, "hf/outage").await;
+        let recovered = search_page(&app, "sources", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(recovered["replace"], json!(true));
+        let expected = vec!["hf/ok0", "hf/outage", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5", "ms/m0", "ms/m1", "ms/m2", "ms/m3", "ms/m4", "ms/m5"];
+        assert_eq!(page_repos(&recovered), expected.iter().map(|r| r.to_string()).collect::<Vec<_>>());
+        assert!(!page_repos(&recovered).contains(&"hf/bad".to_string()), "the permanent failure is never shown");
+        assert_eq!(recovered["has_more"], json!(false));
+        assert_eq!(recovered["next"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_pending_hit_that_becomes_permanent_is_consumed_and_ends_without_retry() {
+        let repos = [("hf/ok", ScriptedProbeOutcome::Ok, 0), ("hf/flaky", ScriptedProbeOutcome::Outage503, 0)];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let first = search_page(&app, "flaky", "trending", None).await.unwrap();
+        assert_eq!(page_repos(&first), vec!["hf/ok"]);
+        let cursor = first["next"].as_str().expect("pending retry cursor").to_string();
+        state.lock().unwrap().insert("hf/flaky".to_string(), (ScriptedProbeOutcome::NoGguf, 0));
+        let ended = search_page(&app, "flaky", "trending", Some(&cursor)).await.expect("a permanent failure ends quietly, not with a retry loop");
+        assert!(page_repos(&ended).is_empty());
+        assert_eq!(ended["has_more"], json!(false));
+        assert_eq!(ended["next"], Value::Null);
+        let again = search_page(&app, "flaky", "trending", Some(&cursor)).await.unwrap();
+        assert!(page_repos(&again).is_empty());
+        assert_eq!(again["next"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn concurrent_load_more_calls_for_one_cursor_do_not_duplicate_cards() {
+        let repos = [
+            ("hf/c0", ScriptedProbeOutcome::Ok, 0), ("hf/c1", ScriptedProbeOutcome::Ok, 0),
+            ("hf/c2", ScriptedProbeOutcome::Ok, 0), ("hf/c3", ScriptedProbeOutcome::Ok, 0),
+            ("hf/c4", ScriptedProbeOutcome::Ok, 0), ("hf/c5", ScriptedProbeOutcome::Ok, 0),
+            ("hf/c6", ScriptedProbeOutcome::Ok, 0), ("hf/c7", ScriptedProbeOutcome::Ok, 0),
+            ("hf/c8", ScriptedProbeOutcome::Ok, 0), ("hf/c9", ScriptedProbeOutcome::Ok, 0),
+            ("hf/c10", ScriptedProbeOutcome::Ok, 0), ("hf/c11", ScriptedProbeOutcome::Ok, 0),
+            ("hf/c12", ScriptedProbeOutcome::Ok, 0),
+        ];
+        let (url, _) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let first = search_page(&app, "clicks", "trending", None).await.unwrap();
+        let cursor = first["next"].as_str().expect("cursor").to_string();
+        let (a, b) = tokio::join!(
+            search_page(&app, "clicks", "trending", Some(&cursor)),
+            search_page(&app, "clicks", "trending", Some(&cursor)),
+        );
+        let a = a.unwrap();
+        let b = b.unwrap();
+        let mut all = page_repos(&first);
+        all.extend(page_repos(&a));
+        all.extend(page_repos(&b));
+        let mut unique = all.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), all.len(), "the same cursor never delivers a card twice: {all:?}");
+        assert_eq!(all.len(), 13, "the repeat call continues forward instead of repeating: {all:?}");
+    }
+
+    #[tokio::test]
+    async fn stalled_pending_retries_do_not_starve_forward_probes_and_recover_ranked() {
+        let repos = [
+            ("hf/out0", ScriptedProbeOutcome::Outage503, 0), ("hf/out1", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/out2", ScriptedProbeOutcome::Outage503, 0), ("hf/out3", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/out4", ScriptedProbeOutcome::Outage503, 0), ("hf/out5", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/ok0", ScriptedProbeOutcome::Ok, 0), ("hf/ok1", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok2", ScriptedProbeOutcome::Ok, 0), ("hf/ok3", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok4", ScriptedProbeOutcome::Ok, 0), ("hf/ok5", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok6", ScriptedProbeOutcome::Ok, 0), ("hf/ok7", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok8", ScriptedProbeOutcome::Ok, 0), ("hf/ok9", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok10", ScriptedProbeOutcome::Ok, 0), ("hf/ok11", ScriptedProbeOutcome::Ok, 0),
+        ];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let first = search_page(&app, "stalled", "trending", None).await.expect("the healthy first page shows despite six 503 hits");
+        assert_eq!(page_repos(&first), vec!["hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5"]);
+        let cursor = first["next"].as_str().expect("six pending hits keep a retry cursor").to_string();
+        // All six pending retries now stall beyond the page deadline. They must not take every
+        // probe slot: the remaining healthy forward hits still need to be tried and delivered.
+        {
+            let mut st = state.lock().unwrap();
+            for i in 0..6 {
+                st.insert(format!("hf/out{i}"), (ScriptedProbeOutcome::Outage503, 5_000));
+            }
+        }
+        let second = search_page_with_budget(&app, "stalled", "trending", Some(&cursor), Duration::from_millis(600))
+            .await
+            .expect("healthy later hits still load while the pending retries stall");
+        assert_eq!(page_repos(&second), vec!["hf/ok6", "hf/ok7", "hf/ok8", "hf/ok9", "hf/ok10", "hf/ok11"]);
+        assert_eq!(second["next"].as_str(), Some(cursor.as_str()), "the stalled pending hits stay retryable");
+        assert_eq!(second["has_more"], json!(true));
+        let session = {
+            let recent = app.searches.lock().unwrap();
+            recent.iter().find(|s| s.cursor == cursor).cloned().expect("session")
+        };
+        {
+            let st = session.state.lock().await;
+            assert_eq!((st.next, st.pending.len(), st.retry_start), (18, 6, 1), "forward advanced and the next click starts with the next pending retry");
+        }
+        // Last page only has pending retries; when they recover, the displayed list is replaced
+        // in ranked order with the earlier and later cards, without duplicates or omissions.
+        {
+            let mut st = state.lock().unwrap();
+            for i in 0..6 {
+                st.insert(format!("hf/out{i}"), (ScriptedProbeOutcome::Ok, 0));
+            }
+        }
+        let recovered = search_page_with_budget(&app, "stalled", "trending", Some(&cursor), Duration::from_millis(600)).await.unwrap();
+        assert_eq!(recovered["replace"], json!(true));
+        let expected = vec![
+            "hf/out0", "hf/out1", "hf/out2", "hf/out3", "hf/out4", "hf/out5",
+            "hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5",
+            "hf/ok6", "hf/ok7", "hf/ok8", "hf/ok9", "hf/ok10", "hf/ok11",
+        ];
+        assert_eq!(page_repos(&recovered), expected.iter().map(|r| r.to_string()).collect::<Vec<_>>());
+        assert_eq!(recovered["has_more"], json!(false));
+        assert_eq!(recovered["next"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_pending_retry_can_recover_while_forward_hits_remain_without_duplicates_or_gaps() {
+        let repos = [
+            ("hf/out0", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/ok0", ScriptedProbeOutcome::Ok, 0), ("hf/ok1", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok2", ScriptedProbeOutcome::Ok, 0), ("hf/ok3", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok4", ScriptedProbeOutcome::Ok, 0), ("hf/ok5", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok6", ScriptedProbeOutcome::Ok, 0), ("hf/ok7", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok8", ScriptedProbeOutcome::Ok, 0), ("hf/ok9", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok10", ScriptedProbeOutcome::Ok, 0), ("hf/ok11", ScriptedProbeOutcome::Ok, 0),
+        ];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let first = search_page(&app, "mixedrecover", "trending", None).await.unwrap();
+        assert_eq!(page_repos(&first), vec!["hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5"]);
+        let cursor = first["next"].as_str().expect("pending cursor").to_string();
+        recover_outage(&state, "hf/out0").await;
+        let recovered = search_page_with_budget(&app, "mixedrecover", "trending", Some(&cursor), Duration::from_millis(600)).await.unwrap();
+        assert_eq!(recovered["replace"], json!(true));
+        assert_eq!(
+            page_repos(&recovered),
+            vec!["hf/out0", "hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5", "hf/ok6", "hf/ok7", "hf/ok8", "hf/ok9", "hf/ok10"]
+        );
+        assert_eq!(recovered["has_more"], json!(true));
+        let tail = search_page(&app, "mixedrecover", "trending", Some(&cursor)).await.unwrap();
+        assert_eq!(page_repos(&tail), vec!["hf/ok11"]);
+        assert_eq!(tail["replace"], Value::Null, "a later forward page appends after the ranked replacement");
+        assert_eq!(tail["has_more"], json!(false));
+        assert_eq!(tail["next"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn forward_hits_left_unattempted_at_the_page_deadline_are_not_lost() {
+        let repos = [
+            ("hf/out0", ScriptedProbeOutcome::Outage503, 0), ("hf/out1", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/out2", ScriptedProbeOutcome::Outage503, 0), ("hf/out3", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/out4", ScriptedProbeOutcome::Outage503, 0), ("hf/out5", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/ok0", ScriptedProbeOutcome::Ok, 0), ("hf/ok1", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok2", ScriptedProbeOutcome::Ok, 0), ("hf/ok3", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok4", ScriptedProbeOutcome::Ok, 0), ("hf/ok5", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok6", ScriptedProbeOutcome::Ok, 0), ("hf/ok7", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok8", ScriptedProbeOutcome::Ok, 0), ("hf/ok9", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok10", ScriptedProbeOutcome::Ok, 0), ("hf/ok11", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok12", ScriptedProbeOutcome::Ok, 0),
+        ];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let first = search_page(&app, "deadline", "trending", None).await.unwrap();
+        assert_eq!(page_repos(&first), vec!["hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5"]);
+        let cursor = first["next"].as_str().expect("pending cursor").to_string();
+        {
+            let mut st = state.lock().unwrap();
+            for i in 0..6 {
+                st.insert(format!("hf/out{i}"), (ScriptedProbeOutcome::Outage503, 5_000));
+            }
+            // Six forward hits stall past the overall deadline too; ok12 is the seventh and stays unattempted.
+            for i in 6..12 {
+                st.insert(format!("hf/ok{i}"), (ScriptedProbeOutcome::Ok, 5_000));
+            }
+        }
+        let stalled = search_page_with_budget(&app, "deadline", "trending", Some(&cursor), Duration::from_millis(600)).await
+            .expect_err("stalled probes must name the timeout, not look like an empty success");
+        assert_eq!(error_code(&stalled), "hub_timeout", "{stalled}");
+        let session = {
+            let recent = app.searches.lock().unwrap();
+            recent.iter().find(|s| s.cursor == cursor).cloned().expect("session")
+        };
+        {
+            let st = session.state.lock().await;
+            assert_eq!(st.next, 18, "only the six attempted forward hits were consumed; ok12 is still next");
+            let queued: Vec<usize> = (0..6).chain(12..18).collect();
+            assert_eq!(st.pending.iter().copied().collect::<Vec<_>>(), queued, "the stalled pending retries and the six canceled forward probes stay queued");
+        }
+        // The next click reaches the unattempted healthy hit instead of skipping it.
+        let next = search_page_with_budget(&app, "deadline", "trending", Some(&cursor), Duration::from_millis(600)).await.unwrap();
+        assert_eq!(page_repos(&next), vec!["hf/ok12"]);
+        {
+            let st = session.state.lock().await;
+            assert_eq!(st.next, 19);
+            assert_eq!(st.pending.len(), 12, "the stalled pending retries and canceled forward probes stay queued");
+        }
+    }
+
+    #[tokio::test]
+    async fn pure_forward_probes_canceled_at_the_deadline_recover_in_rank_order() {
+        let repos = [
+            ("hf/ok0", ScriptedProbeOutcome::Ok, 0), ("hf/ok1", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok2", ScriptedProbeOutcome::Ok, 0), ("hf/ok3", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok4", ScriptedProbeOutcome::Ok, 0), ("hf/ok5", ScriptedProbeOutcome::Ok, 0),
+            ("hf/slow6", ScriptedProbeOutcome::Ok, 5_000), ("hf/slow7", ScriptedProbeOutcome::Ok, 5_000),
+            ("hf/slow8", ScriptedProbeOutcome::Ok, 5_000), ("hf/slow9", ScriptedProbeOutcome::Ok, 5_000),
+            ("hf/slow10", ScriptedProbeOutcome::Ok, 5_000), ("hf/slow11", ScriptedProbeOutcome::Ok, 5_000),
+            ("hf/ok12", ScriptedProbeOutcome::Ok, 0),
+        ];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let first = search_page(&app, "puredeadline", "trending", None).await.unwrap();
+        assert_eq!(page_repos(&first), vec!["hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5"]);
+        let cursor = first["next"].as_str().expect("cursor").to_string();
+        // Pure forward-only page: all six started probes are still running at the deadline, so
+        // the seventh forward hit stays unattempted. The canceled probes must stay retryable.
+        let stalled = search_page_with_budget(&app, "puredeadline", "trending", Some(&cursor), Duration::from_millis(600)).await
+            .expect_err("stalled probes must name the timeout, not look like an empty success");
+        assert_eq!(error_code(&stalled), "hub_timeout", "{stalled}");
+        let session = {
+            let recent = app.searches.lock().unwrap();
+            recent.iter().find(|s| s.cursor == cursor).cloned().expect("session")
+        };
+        {
+            let st = session.state.lock().await;
+            assert_eq!(st.next, 12, "the unstarted seventh forward hit is still next");
+            assert_eq!(st.pending.iter().copied().collect::<Vec<_>>(), (6..12).collect::<Vec<_>>(), "started-but-unfinished forward probes stay retryable");
+            assert_eq!(st.delivered.keys().copied().collect::<Vec<_>>(), (0..6).collect::<Vec<_>>());
+        }
+        // Recover only rank 7. The next click is still blocked by stalled rank 6 for its retry
+        // window, then reaches the unstarted healthy rank 12.
+        recover_outage(&state, "hf/slow7").await;
+        let next = search_page_with_budget(&app, "puredeadline", "trending", Some(&cursor), Duration::from_millis(600)).await.unwrap();
+        assert_eq!(page_repos(&next), vec!["hf/ok12"]);
+        assert_eq!(next["replace"], Value::Null);
+        // The click after that retries the recovered rank 7 and must replace the displayed list so
+        // it appears at its original rank before already-shown rank 12, without duplicates.
+        let recovered = search_page_with_budget(&app, "puredeadline", "trending", Some(&cursor), Duration::from_millis(600)).await.unwrap();
+        assert_eq!(recovered["replace"], json!(true));
+        assert_eq!(
+            page_repos(&recovered),
+            vec!["hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5", "hf/slow7", "hf/ok12"]
+        );
+        // Recover the rest: the full ranked list returns with no duplicate or missing hit.
+        for name in ["hf/slow6", "hf/slow8", "hf/slow9", "hf/slow10", "hf/slow11"] {
+            recover_outage(&state, name).await;
+        }
+        let mut complete = search_page_with_budget(&app, "puredeadline", "trending", Some(&cursor), Duration::from_millis(1_000)).await.unwrap();
+        while complete["next"].is_string() {
+            complete = search_page_with_budget(&app, "puredeadline", "trending", Some(&cursor), Duration::from_millis(1_000)).await.unwrap();
+        }
+        assert_eq!(complete["replace"], json!(true));
+        let expected: Vec<String> = repos.iter().map(|(name, _, _)| name.to_string()).collect();
+        assert_eq!(page_repos(&complete), expected);
+        assert_eq!(complete["has_more"], json!(false));
+        assert_eq!(complete["next"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn pure_forward_deadline_pending_excludes_success_and_permanent_failure() {
+        let repos = [
+            ("hf/ok0", ScriptedProbeOutcome::Ok, 0), ("hf/ok1", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok2", ScriptedProbeOutcome::Ok, 0), ("hf/ok3", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok4", ScriptedProbeOutcome::Ok, 0), ("hf/ok5", ScriptedProbeOutcome::Ok, 0),
+            ("hf/good6", ScriptedProbeOutcome::Ok, 0), ("hf/bad7", ScriptedProbeOutcome::NoGguf, 0),
+            ("hf/slow8", ScriptedProbeOutcome::Ok, 5_000), ("hf/slow9", ScriptedProbeOutcome::Ok, 5_000),
+            ("hf/slow10", ScriptedProbeOutcome::Ok, 5_000), ("hf/slow11", ScriptedProbeOutcome::Ok, 5_000),
+            ("hf/slow12", ScriptedProbeOutcome::Ok, 5_000), ("hf/good13", ScriptedProbeOutcome::Ok, 0),
+        ];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let first = search_page(&app, "puresuccess", "trending", None).await.unwrap();
+        let cursor = first["next"].as_str().expect("cursor").to_string();
+        let stalled = search_page_with_budget(&app, "puresuccess", "trending", Some(&cursor), Duration::from_millis(600)).await.unwrap();
+        assert_eq!(page_repos(&stalled), vec!["hf/good6"], "the completed success is delivered once");
+        let session = {
+            let recent = app.searches.lock().unwrap();
+            recent.iter().find(|s| s.cursor == cursor).cloned().expect("session")
+        };
+        {
+            let st = session.state.lock().await;
+            assert_eq!(st.next, 13, "the unattempted healthy tail remains next");
+            assert_eq!(st.pending.iter().copied().collect::<Vec<_>>(), vec![8, 9, 10, 11, 12], "only unfinished forward probes are pending");
+            assert_eq!(st.delivered.keys().copied().collect::<Vec<_>>(), (0..7).collect::<Vec<_>>());
+        }
+        for name in ["hf/slow8", "hf/slow9", "hf/slow10", "hf/slow11", "hf/slow12"] {
+            recover_outage(&state, name).await;
+        }
+        let rest = search_page_with_budget(&app, "puresuccess", "trending", Some(&cursor), Duration::from_millis(1_000)).await.unwrap();
+        assert_eq!(
+            page_repos(&rest),
+            vec!["hf/slow8", "hf/slow9", "hf/slow10", "hf/slow11", "hf/slow12", "hf/good13"]
+        );
+        assert_eq!(rest["has_more"], json!(false));
+        assert_eq!(rest["next"], Value::Null);
+        let shown: Vec<String> = page_repos(&first).into_iter().chain(page_repos(&stalled)).chain(page_repos(&rest)).collect();
+        assert_eq!(
+            shown,
+            vec!["hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5", "hf/good6", "hf/slow8", "hf/slow9", "hf/slow10", "hf/slow11", "hf/slow12", "hf/good13"]
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_lane_probes_canceled_at_the_deadline_recover_in_rank_order() {
+        let repos = [
+            ("hf/out0", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/ok0", ScriptedProbeOutcome::Ok, 0), ("hf/ok1", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok2", ScriptedProbeOutcome::Ok, 0), ("hf/ok3", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok4", ScriptedProbeOutcome::Ok, 0), ("hf/ok5", ScriptedProbeOutcome::Ok, 0),
+            ("hf/slow6", ScriptedProbeOutcome::Ok, 5_000), ("hf/slow7", ScriptedProbeOutcome::Ok, 5_000),
+            ("hf/slow8", ScriptedProbeOutcome::Ok, 5_000), ("hf/slow9", ScriptedProbeOutcome::Ok, 5_000),
+            ("hf/slow10", ScriptedProbeOutcome::Ok, 5_000), ("hf/slow11", ScriptedProbeOutcome::Ok, 5_000),
+            ("hf/ok12", ScriptedProbeOutcome::Ok, 0),
+        ];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let first = search_page(&app, "mixeddeadline", "trending", None).await.unwrap();
+        assert_eq!(page_repos(&first), vec!["hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5"]);
+        let cursor = first["next"].as_str().expect("pending cursor").to_string();
+        state.lock().unwrap().insert("hf/out0".to_string(), (ScriptedProbeOutcome::Outage503, 5_000));
+        // Mixed page: a stalled pending retry and six forward probes; the seventh forward hit
+        // stays unattempted. Both lanes time out without results.
+        let stalled = search_page_with_budget(&app, "mixeddeadline", "trending", Some(&cursor), Duration::from_millis(600)).await
+            .expect_err("stalled probes must name the timeout, not look like an empty success");
+        assert_eq!(error_code(&stalled), "hub_timeout", "{stalled}");
+        let session = {
+            let recent = app.searches.lock().unwrap();
+            recent.iter().find(|s| s.cursor == cursor).cloned().expect("session")
+        };
+        {
+            let st = session.state.lock().await;
+            assert_eq!(st.next, 13, "the unstarted seventh forward hit is still next");
+            assert_eq!(st.pending.iter().copied().collect::<Vec<_>>(), vec![0, 7, 8, 9, 10, 11, 12]);
+            assert_eq!(st.delivered.keys().copied().collect::<Vec<_>>(), (1..7).collect::<Vec<_>>());
+        }
+        // Recover rank 7 only: the partial first page replaces its displayed list so the
+        // recovered rank sits in original order before the unstarted seventh hit.
+        recover_outage(&state, "hf/slow6").await;
+        let next = search_page_with_budget(&app, "mixeddeadline", "trending", Some(&cursor), Duration::from_millis(600)).await.unwrap();
+        assert_eq!(page_repos(&next), vec!["hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5", "hf/slow6", "hf/ok12"]);
+        assert_eq!(next["replace"], json!(true));
+        {
+            let st = session.state.lock().await;
+            assert_eq!(st.next, 14);
+            assert_eq!(st.pending.iter().copied().collect::<Vec<_>>(), vec![0, 8, 9, 10, 11, 12]);
+        }
+        // Recovering the early rank 0 later must replace the list in original ranked order.
+        for name in ["hf/out0", "hf/slow7", "hf/slow8", "hf/slow9", "hf/slow10", "hf/slow11"] {
+            recover_outage(&state, name).await;
+        }
+        let complete = search_page_with_budget(&app, "mixeddeadline", "trending", Some(&cursor), Duration::from_millis(1_000)).await.unwrap();
+        assert_eq!(complete["replace"], json!(true));
+        let expected: Vec<String> = repos.iter().map(|(name, _, _)| name.to_string()).collect();
+        assert_eq!(page_repos(&complete), expected);
+        assert_eq!(complete["has_more"], json!(false));
+        assert_eq!(complete["next"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn mixed_lane_deadline_pending_excludes_success_and_permanent_failure() {
+        let repos = [
+            ("hf/out0", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/ok0", ScriptedProbeOutcome::Ok, 0), ("hf/ok1", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok2", ScriptedProbeOutcome::Ok, 0), ("hf/ok3", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok4", ScriptedProbeOutcome::Ok, 0), ("hf/ok5", ScriptedProbeOutcome::Ok, 0),
+            ("hf/good6", ScriptedProbeOutcome::Ok, 0), ("hf/bad7", ScriptedProbeOutcome::NoGguf, 0),
+            ("hf/tail9", ScriptedProbeOutcome::Ok, 5_000), ("hf/tail10", ScriptedProbeOutcome::Ok, 5_000),
+            ("hf/tail11", ScriptedProbeOutcome::Ok, 5_000), ("hf/tail12", ScriptedProbeOutcome::Ok, 5_000),
+        ];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let first = search_page(&app, "mixedsuccess", "trending", None).await.unwrap();
+        let cursor = first["next"].as_str().expect("pending cursor").to_string();
+        let stalled = search_page_with_budget(&app, "mixedsuccess", "trending", Some(&cursor), Duration::from_millis(600)).await.unwrap();
+        assert_eq!(page_repos(&stalled), vec!["hf/good6"], "the completed success is delivered once");
+        let session = {
+            let recent = app.searches.lock().unwrap();
+            recent.iter().find(|s| s.cursor == cursor).cloned().expect("session")
+        };
+        {
+            let st = session.state.lock().await;
+            assert_eq!(st.next, 13);
+            assert_eq!(st.pending.iter().copied().collect::<Vec<_>>(), vec![0, 9, 10, 11, 12]);
+            assert_eq!(st.delivered.keys().copied().collect::<Vec<_>>(), (1..8).collect::<Vec<_>>());
+        }
+        for name in ["hf/out0", "hf/tail9", "hf/tail10", "hf/tail11", "hf/tail12"] {
+            recover_outage(&state, name).await;
+        }
+        let recovered = search_page_with_budget(&app, "mixedsuccess", "trending", Some(&cursor), Duration::from_millis(1_000)).await.unwrap();
+        assert_eq!(recovered["replace"], json!(true));
+        assert_eq!(
+            page_repos(&recovered),
+            vec!["hf/out0", "hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5", "hf/good6", "hf/tail9", "hf/tail10", "hf/tail11", "hf/tail12"]
+        );
+        assert_eq!(recovered["has_more"], json!(false));
+        assert_eq!(recovered["next"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn pending_only_continuation_timed_out_at_the_page_deadline_is_a_timeout_error_and_stays_retryable() {
+        let repos = [
+            ("hf/out0", ScriptedProbeOutcome::Outage503, 0), ("hf/out1", ScriptedProbeOutcome::Outage503, 0),
+            ("hf/out2", ScriptedProbeOutcome::Outage503, 0), ("hf/ok0", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok1", ScriptedProbeOutcome::Ok, 0), ("hf/ok2", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok3", ScriptedProbeOutcome::Ok, 0), ("hf/ok4", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok5", ScriptedProbeOutcome::Ok, 0),
+        ];
+        let (url, state) = scripted_probe_server(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let first = search_page(&app, "pendingtimeout", "trending", None).await.expect("the healthy first page shows despite three 503 hits");
+        assert_eq!(page_repos(&first), vec!["hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "hf/ok4", "hf/ok5"]);
+        let cursor = first["next"].as_str().expect("pending cursor").to_string();
+        {
+            let mut st = state.lock().unwrap();
+            for i in 0..3 {
+                st.insert(format!("hf/out{i}"), (ScriptedProbeOutcome::Outage503, 5_000));
+            }
+        }
+        // Pending-only page: every outstanding retry stalls past the page deadline. It must name a
+        // localized timeout instead of returning an empty success, and keep the same cursor/queue.
+        for _ in 0..2 {
+            let failed = search_page_with_budget(&app, "pendingtimeout", "trending", Some(&cursor), Duration::from_millis(600)).await
+                .expect_err("a pending-only retry that hits the page deadline must be reported");
+            assert_eq!(error_code(&failed), "hub_timeout", "{failed}");
+            assert!(transient_probe_error(&failed), "the timeout is retryable: {failed}");
+            let session = {
+                let recent = app.searches.lock().unwrap();
+                recent.iter().find(|s| s.cursor == cursor).cloned().expect("session")
+            };
+            let st = session.state.lock().await;
+            assert_eq!(st.next, repos.len());
+            assert_eq!(st.pending.iter().copied().collect::<Vec<_>>(), vec![0, 1, 2], "every stalled retry stays queued");
+            assert_eq!(st.delivered.len(), 6, "already shown cards are kept");
+        }
+        // Recovery with the same cursor replaces the displayed list in original ranked order and ends.
+        {
+            let mut st = state.lock().unwrap();
+            for i in 0..3 {
+                st.insert(format!("hf/out{i}"), (ScriptedProbeOutcome::Ok, 0));
+            }
+        }
+        let recovered = search_page_with_budget(&app, "pendingtimeout", "trending", Some(&cursor), Duration::from_millis(1_000)).await.unwrap();
+        assert_eq!(recovered["replace"], json!(true));
+        let expected: Vec<String> = repos.iter().map(|(name, _, _)| name.to_string()).collect();
+        assert_eq!(page_repos(&recovered), expected);
+        assert_eq!(recovered["has_more"], json!(false));
+        assert_eq!(recovered["next"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn deleted_modelscope_hit_is_consumed_so_pagination_backfills_and_ends_without_retrying_it() {
+        let repos = [
+            ("hf/ok0", ScriptedProbeOutcome::Ok, 0), ("hf/ok1", ScriptedProbeOutcome::Ok, 0),
+            ("hf/ok2", ScriptedProbeOutcome::Ok, 0), ("hf/ok3", ScriptedProbeOutcome::Ok, 0),
+            ("ms/gone", ScriptedProbeOutcome::Missing404, 0),
+            ("ms/m1", ScriptedProbeOutcome::Ok, 0), ("ms/m2", ScriptedProbeOutcome::Ok, 0),
+            ("ms/m3", ScriptedProbeOutcome::Ok, 0), ("ms/m4", ScriptedProbeOutcome::Ok, 0),
+            ("ms/m5", ScriptedProbeOutcome::Ok, 0),
+        ];
+        let (url, _state, files_requests) = scripted_probe_server_counted(scripted_test_gguf(), &repos).await;
+        let dir = tempfile::tempdir().unwrap();
+        let app = scripted_search_app(dir.path(), &url);
+        let first = search_page(&app, "deletedms", "trending", None).await.expect("the deleted ModelScope hit must not fail or block the page");
+        assert_eq!(page_repos(&first), vec!["hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "ms/m1", "ms/m2"], "the missing hit is backfilled by the next healthy hit");
+        assert_eq!(first["has_more"], json!(true));
+        assert_eq!(files_requests.lock().unwrap().get("ms/gone").copied(), Some(1), "the missing hit is probed once");
+        let cursor = first["next"].as_str().expect("cursor").to_string();
+        let second = search_page(&app, "deletedms", "trending", Some(&cursor)).await.expect("the deleted hit is not queued for retry");
+        assert_eq!(page_repos(&second), vec!["ms/m3", "ms/m4", "ms/m5"]);
+        assert_eq!(second["has_more"], json!(false), "the list ends after the usable results instead of retrying the deleted repository");
+        assert_eq!(second["next"], Value::Null);
+        let end = search_page(&app, "deletedms", "trending", Some(&cursor)).await.unwrap();
+        assert!(page_repos(&end).is_empty());
+        assert_eq!(end["has_more"], json!(false));
+        assert_eq!(end["next"], Value::Null);
+        assert_eq!(files_requests.lock().unwrap().get("ms/gone").copied(), Some(1), "later pages and the quiet end never retry the deleted repository");
+        let all: Vec<String> = page_repos(&first).into_iter().chain(page_repos(&second)).collect();
+        assert!(!all.iter().any(|repo| repo == "ms/gone"));
+        assert_eq!(all, vec!["hf/ok0", "hf/ok1", "hf/ok2", "hf/ok3", "ms/m1", "ms/m2", "ms/m3", "ms/m4", "ms/m5"]);
+    }
+
 }

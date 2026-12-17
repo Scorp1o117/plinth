@@ -14,27 +14,72 @@ import { quantOf } from '../modelidentity.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=models]');
-const M = { tab: 'rec', tier: null, query: '', list: [], picks: null, loading: false, error: null, imp: null, detail: null, sel: null, probe: null, mtp: new Map(), mtpTask: null, mtpConfirm: null, mtpMode: 'safe' };
+const M = { tab: 'rec', tier: null, query: '', list: [], picks: null, loading: false, error: null, loadingMore: false, next: null, moreError: null, searched: false, imp: null, detail: null, sel: null, probe: null, mtp: new Map(), mtpTask: null, mtpConfirm: null, mtpMode: 'safe' };
 const TIERS = [[4, '4 GB'], [8, '8 GB'], [12, '12 GB'], [16, '16 GB'], [24, lz('models.24_gb_and_up')]];
 let started = false;
 
 let searchVersion = 0;
 async function load() {
   const version = ++searchVersion;
-  M.loading = true; M.error = null; draw();
+  M.loading = true; M.error = null; M.loadingMore = false; M.next = null; M.moreError = null; M.searched = false; draw();
   try {
     const query = M.query.trim();
     const recommended = !query && M.tab === 'rec';
-    const result = recommended ? await api.starters(M.tier) : await api.search(query, !query && M.tab === 'dl' ? 'downloads' : 'trending');
-    if (version !== searchVersion) return;
-    M.picks = recommended ? result : null;
-    M.list = recommended ? result.picks.map((p) => ({ ...p.card, _role: p.role })) : result;
+    if (recommended) {
+      const result = await api.starters(M.tier);
+      if (version !== searchVersion) return;
+      M.picks = result;
+      M.list = result.picks.map((p) => ({ ...p.card, _role: p.role }));
+    } else {
+      const page = await api.searchPage(query, !query && M.tab === 'dl' ? 'downloads' : 'trending');
+      if (version !== searchVersion) return;
+      M.picks = null;
+      M.list = Array.isArray(page) ? page : (page?.cards || []);
+      M.next = Array.isArray(page) ? null : (page?.next || null);
+      M.searched = !!query;
+    }
     M.list.forEach((c) => S.cards.set(c.repo, c));
   } catch (e) {
     if (version !== searchVersion) return;
-    M.error = { what: t('models.no_results'), why: e.message, next: [{ label: t('models.see_recommendations'), action: 'models-reset' }] }; M.list = [];
+    M.error = { what: t('models.no_results'), why: e.message, next: [{ label: t('models.see_recommendations'), action: 'models-reset' }] }; M.list = []; M.next = null;
   }
   M.loading = false; draw();
+}
+
+/** Load the next six cards of the current search. The cursor and query version are fixed when the
+ *  click starts: a response that arrives after a new search is dropped, never appended to it. */
+async function loadMore() {
+  if (M.loading || M.loadingMore || !M.next) return;
+  const version = searchVersion;
+  const cursor = M.next;
+  const keepFocus = document.activeElement?.dataset?.action === 'models-more';
+  M.loadingMore = true; M.moreError = null; draw();
+  if (keepFocus) el().querySelector('[data-action="models-more"]')?.focus();
+  try {
+    const query = M.query.trim();
+    const page = await api.searchPage(query, !query && M.tab === 'dl' ? 'downloads' : 'trending', cursor);
+    if (version !== searchVersion) return;
+    const cards = Array.isArray(page) ? page : (page && Array.isArray(page.cards) ? page.cards : []);
+    const replace = !Array.isArray(page) && page && page.replace === true;
+    const seen = new Set(replace ? [] : M.list.map((c) => String(c.repo || '').toLowerCase()));
+    const fresh = [];
+    for (const c of cards) {
+      const key = String(c.repo || '').toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      fresh.push(c);
+    }
+    // A completed retry of a partial first page replaces it, so recovered cards return to their
+    // ranked positions instead of being appended after lower-ranked cards. Normal pages append.
+    M.list = replace ? fresh : M.list.concat(fresh);
+    fresh.forEach((c) => S.cards.set(c.repo, c));
+    M.next = !Array.isArray(page) && page && page.next ? page.next : null;
+  } catch (e) {
+    if (version !== searchVersion) return;
+    M.moreError = e.message;
+  }
+  M.loadingMore = false; draw();
+  if (keepFocus) el().querySelector('[data-action="models-more"]')?.focus();
 }
 
 /* ---------- the native Basalt pack (no conversion, and faster than converting a GGUF) ---------- */
@@ -239,11 +284,14 @@ function draw() {
   </div>
   ${!M.query && M.tab === 'rec' ? `<div class="tier-row" role="group" aria-label="${ta('models.see_recommendations_by_vram_tier')}"><span class="t-meta">${t('models.try_another_vram_tier')}</span>${TIERS.map(([v, l]) => `<button class="chip tier${Math.min(24, tierNow) === v || (tierNow > 20 && v === 24) ? ' on' : ''}" data-action="models-tier" data-v="${v}" aria-pressed="${Math.abs(tierNow - v) < 3 && (v === 24 ? tierNow > 20 : true)}">${l}</button>`).join('')}${M.picks ? `<span class="t-meta">· ${esc(t('tier.' + M.picks.tier))}</span>` : ''}</div>` : ''}
   <div class="grid g-8-4 models-grid">
-    <div class="stack" aria-live="polite" aria-busy="${M.loading}">
+    <div class="stack" id="models-results" aria-live="polite" aria-busy="${M.loading || M.loadingMore}">
       ${M.loading ? `<div class="loading-row">${ico('loader').replace('class="icon', 'class="icon spin')}<span class="t-item">${t('models.reading_model_info')}</span></div>` : ''}
       ${M.error ? `${errorBlock(M.error, { 'models-reset': 'models-reset' })}` : ''}
       ${!M.loading ? M.list.map(cardHtml).join('') : ''}
       ${!M.loading && !M.error && !M.list.length ? t('models.nothing_here') : ''}
+      ${!M.loading && M.moreError ? `<p class="t-meta load-more-error" role="alert">${esc(t('models.load_more_failed', { why: M.moreError }))}</p>` : ''}
+      ${!M.loading && M.next ? `<div class="load-more-row"><button type="button" class="btn btn-outline" data-action="models-more" aria-controls="models-results" aria-label="${ta('models.load_more')}" aria-busy="${M.loadingMore}" ${M.loadingMore ? 'aria-disabled="true"' : ''}>${M.loadingMore ? `${ico('loader').replace('class="icon', 'class="icon spin')}${t('models.loading_more')}` : t('models.load_more')}</button></div>` : ''}
+      ${!M.loading && !M.loadingMore && !M.next && !M.error && M.list.length && M.searched ? `<p class="t-meta" role="status">${t('models.no_more_results')}</p>` : ''}
     </div>
     <div class="stack">${importHtml()}
       <section class="card"><header><h2 class="t-card">${t('models.how_is_the_verdict_made')}</h2></header><p class="t-meta">${t('models.runs_smoothly_will_be_slower')}${hint('verified', t('models.description'))}</p></section>
@@ -286,6 +334,7 @@ export function searchFromLibrary(query) {
   M.query = query.trim();
   M.tab = 'rec';
   M.list = [];
+  M.next = null; M.loadingMore = false; M.moreError = null; M.searched = false;
   if (M.loading) { searchVersion++; M.loading = false; }
   go('models/find');
 }
@@ -426,6 +475,7 @@ export const pick = useModel;
 
 export const actions = {
   'models-search'() { M.query = $('#q').value; M.tab = 'rec'; load(); },
+  'models-more'() { loadMore(); },
   'models-reset'() { M.query = ''; M.tab = 'rec'; load(); },
   async 'catalog-refresh'(b) { b.setAttribute('aria-disabled', 'true'); try { const r = await api.catalogRefresh(); toast(t('models.model_catalog_updated_other', { count: r.count })); M.tab = 'rec'; load(); } catch (e) { toast(e.message, 'error'); bad(b); } finally { b.removeAttribute('aria-disabled'); } },
   'models-tab'(b) { M.tab = b.dataset.tab; M.query = ''; load(); },

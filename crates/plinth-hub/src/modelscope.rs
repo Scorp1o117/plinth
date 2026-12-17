@@ -279,6 +279,92 @@ impl MsClient {
         Err(HubError::Unreachable { what: what.to_string(), attempts: notes.join("; ") })
     }
 
+    /// One `repo/files` request across the configured endpoints, with one retry on a transient
+    /// failure. An HTTP 200 `Code: 404` envelope means this endpoint does not have the repository,
+    /// so it falls through to the next endpoint just like an HTTP 404. Other failed envelopes and
+    /// malformed bodies are retryable, so they retry once and then fall through too; only when
+    /// every endpoint reports missing does the repository count as gone.
+    async fn get_files_page(&self, build: impl Fn(&str) -> Result<Url>, max_body: u64, what: &str) -> Result<(Vec<RepoFile>, String)> {
+        let mut notes = Vec::new();
+        let mut saw_auth = false;
+        let mut saw_404 = false;
+        // Any non-missing outcome (transient HTTP failure, invalid envelope/body, network error).
+        // Kept as a typed flag so a provider message that happens to look like a 404 diagnostic
+        // can never turn a mixed missing/transient result into NotFound.
+        let mut saw_other = false;
+        let mut last_invalid: Option<(String, String)> = None;
+        for i in self.endpoint_order() {
+            let base = self.inner.cfg.endpoints[i].trim_end_matches('/').to_string();
+            let url = build(&base)?;
+            for attempt in 0..=self.inner.cfg.retries {
+                match self.get_once(&url, None, max_body).await {
+                    Ok(r) if matches!(r.status, 200 | 206) => match parse_files_checked(&r.body) {
+                        Ok(files) => return Ok((files, base)),
+                        Err(FilesParseError::NotFound(_)) => {
+                            saw_404 = true;
+                            notes.push(format!("{base}: file list Code 404"));
+                            self.inner.counters.failed_attempts.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                        Err(FilesParseError::Invalid(detail)) => {
+                            saw_other = true;
+                            notes.push(format!("{base}: {detail}"));
+                            self.inner.counters.failed_attempts.fetch_add(1, Ordering::Relaxed);
+                            last_invalid = Some((base.clone(), detail));
+                            if attempt == self.inner.cfg.retries {
+                                self.mark_dead(i);
+                            } else {
+                                tokio::time::sleep(self.inner.cfg.retry_backoff * (attempt + 1)).await;
+                            }
+                        }
+                    },
+                    Ok(r) if r.status == 404 => {
+                        saw_404 = true;
+                        notes.push(format!("{base}: HTTP 404"));
+                        self.inner.counters.failed_attempts.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    Ok(r) if r.status == 401 || r.status == 403 => {
+                        notes.push(format!("{base}: HTTP {}", r.status));
+                        saw_auth = true;
+                        self.inner.counters.failed_attempts.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    Ok(r) => {
+                        saw_other = true;
+                        notes.push(format!("{base}: HTTP {}", r.status));
+                        self.inner.counters.failed_attempts.fetch_add(1, Ordering::Relaxed);
+                        if attempt == self.inner.cfg.retries {
+                            self.mark_dead(i);
+                        } else {
+                            tokio::time::sleep(self.inner.cfg.retry_backoff * (attempt + 1)).await;
+                        }
+                    }
+                    Err(e) => {
+                        saw_other = true;
+                        notes.push(format!("{base}: {e}"));
+                        self.inner.counters.failed_attempts.fetch_add(1, Ordering::Relaxed);
+                        if attempt == self.inner.cfg.retries {
+                            self.mark_dead(i);
+                        } else {
+                            tokio::time::sleep(self.inner.cfg.retry_backoff * (attempt + 1)).await;
+                        }
+                    }
+                }
+            }
+        }
+        if saw_auth {
+            return Err(HubError::AuthRequired { what: what.to_string() });
+        }
+        if saw_404 && !saw_other {
+            return Err(HubError::NotFound { what: what.to_string() });
+        }
+        if let Some((endpoint, detail)) = last_invalid {
+            return Err(HubError::BadResponse { endpoint, what: what.to_string(), detail });
+        }
+        Err(HubError::Unreachable { what: what.to_string(), attempts: notes.join("; ") })
+    }
+
     fn usage_counters(&self) -> Usage {
         let c = &self.inner.counters;
         Usage {
@@ -386,16 +472,10 @@ impl MsClient {
             if requests > 256 {
                 break;
             }
-            let r = self
-                .get(
-                    |base| files_url(base, repo, rev, root.as_deref()),
-                    None,
-                    32 << 20,
-                    &what,
-                )
+            let (files, answered_by) = self
+                .get_files_page(|base| files_url(base, repo, rev, root.as_deref()), 32 << 20, &what)
                 .await?;
-            endpoint = r.endpoint.clone();
-            let files = parse_files(&r.body).map_err(|detail| HubError::BadResponse { endpoint: endpoint.clone(), what: what.clone(), detail })?;
+            endpoint = answered_by;
             let hit_cap = files.len() >= FILE_LIST_LIMIT;
             let mut dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
             if hit_cap {
@@ -632,15 +712,30 @@ struct MsFile {
     sha256: Option<String>,
 }
 
-/// Parse one `repo/files` answer. A missing repository is reported as its own failure, never as an
-/// empty list.
-pub fn parse_files(body: &[u8]) -> std::result::Result<Vec<RepoFile>, String> {
-    let env: FilesEnvelope = serde_json::from_slice(body).map_err(|e| format!("not the files envelope: {e}"))?;
+enum FilesParseError {
+    /// The envelope identifies a repository that no longer exists (`Success: false`, `Code: 404`).
+    NotFound(String),
+    /// A malformed or otherwise unsuccessful answer: keep it retryable rather than treating the
+    /// hit as permanently gone.
+    Invalid(String),
+}
+
+impl FilesParseError {
+    fn detail(&self) -> &str {
+        match self {
+            FilesParseError::NotFound(detail) | FilesParseError::Invalid(detail) => detail,
+        }
+    }
+}
+
+fn parse_files_checked(body: &[u8]) -> std::result::Result<Vec<RepoFile>, FilesParseError> {
+    let env: FilesEnvelope = serde_json::from_slice(body).map_err(|e| FilesParseError::Invalid(format!("not the files envelope: {e}")))?;
     if !env.success || env.code != 200 {
         let detail = env.message.trim();
-        return Err(if detail.is_empty() { format!("files answer Code {}", env.code) } else { detail.to_string() });
+        let detail = if detail.is_empty() { format!("files answer Code {}", env.code) } else { detail.to_string() };
+        return Err(if env.code == 404 { FilesParseError::NotFound(detail) } else { FilesParseError::Invalid(detail) });
     }
-    let data = env.data.ok_or_else(|| "no Data in the files answer".to_string())?;
+    let data = env.data.ok_or_else(|| FilesParseError::Invalid("no Data in the files answer".to_string()))?;
     let mut files: Vec<RepoFile> = data
         .files
         .into_iter()
@@ -654,6 +749,12 @@ pub fn parse_files(body: &[u8]) -> std::result::Result<Vec<RepoFile>, String> {
         .collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
+}
+
+/// Parse one `repo/files` answer. A missing repository is reported as its own failure, never as an
+/// empty list.
+pub fn parse_files(body: &[u8]) -> std::result::Result<Vec<RepoFile>, String> {
+    parse_files_checked(body).map_err(|e| e.detail().to_string())
 }
 
 fn describe(e: &reqwest::Error) -> String {
@@ -799,6 +900,12 @@ mod tests {
         assert_eq!(files[2].sha256, None, "an invalid digest is dropped, never trusted");
         let missing = br#"{"Code":10990101004,"Success":false,"Message":"revision not found","Data":null}"#;
         assert!(parse_files(missing).is_err());
+        let gone = br#"{"Code":404,"Success":false,"Message":"repository not found","Data":null}"#;
+        assert!(matches!(parse_files_checked(gone), Err(FilesParseError::NotFound(_))), "a deleted repository keeps its missing status");
+        let malformed = br#"not json"#;
+        assert!(matches!(parse_files_checked(malformed), Err(FilesParseError::Invalid(_))), "malformed answers stay retryable");
+        let failed = br#"{"Code":500,"Success":false,"Message":"temporary failure","Data":null}"#;
+        assert!(matches!(parse_files_checked(failed), Err(FilesParseError::Invalid(_))), "a non-404 failure envelope stays retryable");
     }
 
     #[test]

@@ -293,6 +293,10 @@ pub struct App {
     pub chat_cancel: Mutex<HashSet<String>>,
     pub seq: AtomicU64,
     pub probes: Mutex<HashMap<String, (Instant, Arc<ProbeReport>, u64)>>,
+    /// The recent free-text model searches, kept so "Load more" continues through the same
+    /// ordered, deduplicated hit list and never repeats or reorders a previous page. A small
+    /// ring: a new query starts a new cursor and old cursors fall out without affecting it.
+    pub searches: Mutex<VecDeque<Arc<super::hubmap::SearchSession>>>,
     pub hub: Mutex<Option<Arc<HfClient>>>,
     /// The ModelScope client (issue: ModelScope as a full source), built from the same settings and
     /// cleared whenever a network setting changes.
@@ -835,6 +839,7 @@ impl App {
             chat_cancel: Mutex::new(HashSet::new()),
             seq: AtomicU64::new(0),
             probes: Mutex::new(HashMap::new()),
+            searches: Mutex::new(VecDeque::new()),
             hub: Mutex::new(None),
             ms_hub: Mutex::new(None),
             catalog: Mutex::new(Arc::new(super::hubmap::load_catalog(dir))),

@@ -53,6 +53,8 @@ pub fn default_next(code: Code) -> Vec<Next> {
         C::IoError => &[CHOOSE_LOCATION, OPEN_LOGS],
         C::SettingsInvalid => &[OPEN_SETTINGS],
         C::DownloadCancelled | C::StepCancelled | C::NotRunning => &[],
+        // The folder in use stays in the list; the person switches in the same card, so no button leads elsewhere.
+        C::LibRootInUse => &[],
         C::StartOutOfMemory => &[TRY_AGAIN, CHOOSE_SMALLER, OPEN_LOGS],
         C::StartUnknownArch => &[CHOOSE_OTHER_MODEL, OPEN_LOGS],
         C::StartModelUnreadable => &[REPREPARE, OPEN_LOGS],
