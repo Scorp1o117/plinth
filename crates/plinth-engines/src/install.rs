@@ -537,6 +537,21 @@ fn fresh_dir(p: &Path) -> Result<()> {
     std::fs::create_dir_all(p).at(p)
 }
 
+/// Moves a completed staging folder to its final name without replacing a target that appeared meanwhile. Windows
+/// refuses to move a folder while any program holds a file in it open (error 5, or 32 for the folder itself); the
+/// bounded retry in [`crate::fsretry::rename_no_replace`] waits for a short-lived scanner or a process that is just
+/// exiting. A persistent lock, an existing target and every other error keep the operation, both paths and the
+/// original OS error number, and are never reported as a missing write permission.
+fn move_into_place(operation: &'static str, from: &Path, to: &Path) -> Result<()> {
+    crate::fsretry::rename_no_replace(from, to).map_err(|e| Error::InstallMove {
+        operation,
+        from: from.to_path_buf(),
+        to: to.to_path_buf(),
+        os_error: e.raw_os_error,
+        source: e.error,
+    })
+}
+
 /// Runs `body` into `<final>.partial`; on success writes the receipt and renames to `final`. On any
 /// error (including cancel) the partial folder is removed.
 fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<()>) -> Result<PathBuf> {
@@ -564,7 +579,7 @@ fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<(
         if dest.exists() {
             std::fs::remove_dir_all(&dest).at(&dest)?;
         }
-        std::fs::rename(&partial, &dest).at(&dest)
+        move_into_place("move a component folder into place", &partial, &dest)
     });
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&partial);
@@ -801,7 +816,7 @@ fn install_engine_files(
         if dest.exists() {
             std::fs::remove_dir_all(&dest).at(&dest)?;
         }
-        std::fs::rename(&staging, &dest).at(&dest)?;
+        move_into_place("move the engine build into place", &staging, &dest)?;
         let _ = std::fs::remove_file(&archive);
         engine_build::installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: engine.label().into() })
     };
@@ -1345,4 +1360,345 @@ mod tests {
         // and the drive is the one the unpacking writes to: nothing has been unpacked yet
         assert!(!lib.engines_dir(EngineId::Strata).exists());
     }
+
+    // ---- moving a finished engine folder into place (issue #361) ----
+
+    use plinth_core::msg::{Code, HasCode};
+
+    /// Writes the test archive where the downloader would have put the verified asset; nothing leaves the machine.
+    struct FakeArchive(Vec<u8>);
+    impl Downloader for FakeArchive {
+        fn download(&self, req: &DownloadRequest, _: &dyn Progress) -> Result<()> {
+            std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+            std::fs::write(&req.dest, &self.0).unwrap();
+            Ok(())
+        }
+    }
+
+    /// A PolyStrata-shaped zip: the engine, its companion files and one file a real handle can hold open.
+    fn a_poly_engine_zip() -> Vec<u8> {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let o = zip::write::SimpleFileOptions::default();
+        for (name, body) in [
+            ("strata-poly.exe", &b"fake poly engine"[..]),
+            ("strata-vision.exe", &b"fake poly vision"[..]),
+            ("held.bin", &b"held by a real handle"[..]),
+            ("BUILD.json", &b"{\"version\":\"0.1.66\",\"cuda\":\"13.0\",\"src\":\"abc\"}"[..]),
+        ] {
+            w.start_file(name, o).unwrap();
+            w.write_all(body).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    fn poly_engine_asset() -> Asset {
+        Asset {
+            name: "test-poly-engine.zip",
+            url: "https://example.invalid/test-poly-engine.zip",
+            size: 1,
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        }
+    }
+
+    fn poly_engine_meta() -> BuildMeta {
+        BuildMeta {
+            build: BuildRef { engine: EngineId::Polystrata, version: "0.1.66".into(), backend: Backend::Cuda13 },
+            commit: Some("abc".into()),
+            server_exe_rel: PathBuf::from("strata-poly.exe"),
+            linked_components: vec![],
+            external_components: vec![],
+            library_components: vec![],
+            imported_from: PathBuf::new(),
+        }
+    }
+
+    /// Runs the real `install_engine_files` path with a tiny zip, the real `extract_zip` and this machine's disk
+    /// checks. Downloads are written by `FakeArchive` to the library's own downloads folder; nothing runs and no
+    /// network or model is touched.
+    fn install_poly_engine<F>(lib: &Library, archive_bytes: &[u8], finish: F) -> Result<InstalledBuild>
+    where
+        F: Fn(&Path) -> Result<(BuildMeta, String)>,
+    {
+        let dl = FakeArchive(archive_bytes.to_vec());
+        let sink = crate::adapter::NoProgress;
+        let ctx = Ctx { lib, dl: &dl, sink: &sink, budget: None, mirrors: EngineMirrors::none() };
+        let asset = poly_engine_asset();
+        let upstream = crate::build_manifest::Upstream::pinned("test/polystrata", "v0.1.66", std::slice::from_ref(&asset));
+        let unpack = |archive: &Path, staging: &Path| {
+            extract::extract_zip(archive, staging, &|n| Some(PathBuf::from(n)), "unpack polystrata engine", &sink, None).map(|_| ())
+        };
+        install_engine_files(&ctx, EngineId::Polystrata, &asset, upstream, &unpack, &finish)
+    }
+
+    fn poly_dest(lib: &Library) -> PathBuf {
+        lib.engines_dir(EngineId::Polystrata).join("0.1.66-cuda13")
+    }
+
+    #[test]
+    fn a_poly_engine_install_unpacks_and_moves_without_a_lock() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let zip = a_poly_engine_zip();
+        let done = install_poly_engine(&lib, &zip, |staging| {
+            assert!(staging.join("strata-poly.exe").is_file(), "the archive was unpacked before the move");
+            Ok((poly_engine_meta(), "0.1.66-cuda13".into()))
+        })
+        .unwrap();
+        let dest = poly_dest(&lib);
+        assert_eq!(done.root, dest);
+        assert_eq!(std::fs::read(dest.join("strata-poly.exe")).unwrap(), b"fake poly engine");
+        assert!(dest.join("engine.json").is_file() && dest.join("BUILD.json").is_file());
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists(), "the staging folder is gone after the move");
+        assert!(!lib.downloads_dir().join("test-poly-engine.zip").exists(), "the archive is removed only after a completed move");
+    }
+
+    #[test]
+    fn a_poly_engine_install_replaces_an_existing_target_after_the_new_build_is_checked() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = poly_dest(&lib);
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("old.txt"), b"old").unwrap();
+        let done = install_poly_engine(&lib, &a_poly_engine_zip(), |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap();
+        assert_eq!(done.root, dest);
+        assert!(dest.join("strata-poly.exe").is_file());
+        assert!(!dest.join("old.txt").exists(), "an existing target folder is replaced by the checked build");
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists());
+    }
+
+    #[test]
+    fn a_bad_archive_fails_at_unpack_and_keeps_the_target_and_cleans_staging() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = poly_dest(&lib);
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("old.txt"), b"old").unwrap();
+        let err = install_poly_engine(&lib, b"not a zip", |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap_err();
+        let archive = lib.downloads_dir().join("test-poly-engine.zip");
+        match &err {
+            Error::Archive { archive: got, reason } => {
+                assert_eq!(got, &archive);
+                assert!(!reason.is_empty());
+            }
+            other => panic!("expected an archive error at unpack, got {other:?}"),
+        }
+        let c = err.coded();
+        assert_eq!(c.code, Code::ArchiveUnreadable);
+        assert_eq!(c.params["archive"], archive.to_string_lossy().to_string());
+        assert_eq!(std::fs::read(dest.join("old.txt")).unwrap(), b"old", "unpack failed before the target was touched");
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists(), "the unfinished staging is cleaned");
+        assert!(archive.is_file(), "a failed unpack keeps the archive for the retry");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_held_existing_target_stops_before_the_switch_and_keeps_path_and_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = poly_dest(&lib);
+        std::fs::create_dir_all(&dest).unwrap();
+        let held = dest.join("old.bin");
+        std::fs::write(&held, b"old").unwrap();
+        let _hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&held).unwrap();
+        let err = install_poly_engine(&lib, &a_poly_engine_zip(), |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap_err();
+        match &err {
+            Error::Io { path, source } => {
+                assert_eq!(path, &dest);
+                assert_eq!(source.raw_os_error(), Some(32));
+            }
+            other => panic!("expected the existing-target removal to fail, got {other:?}"),
+        }
+        let c = err.coded();
+        assert_eq!(c.code, Code::IoError);
+        assert_eq!(c.params["path"], dest.to_string_lossy().to_string());
+        assert!(c.params["detail"].as_str().unwrap().contains("os error 32"), "{}", c.params["detail"]);
+        assert!(held.is_file(), "the held target stays where it was");
+        assert!(!dest.join("strata-poly.exe").exists(), "no new build was placed over the held target");
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists(), "the new staging folder is cleaned");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_short_lived_handle_on_the_staging_folder_is_waited_for_and_the_install_finishes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let zip = a_poly_engine_zip();
+        let t0 = std::time::Instant::now();
+        let done = install_poly_engine(&lib, &zip, |staging| {
+            // A real handle that still allows readers (FILE_SHARE_READ | WRITE | DELETE), as a scanner's handle
+            // does: the manifest can read the folder, but Windows still refuses to move a folder with an open file.
+            let held = std::fs::OpenOptions::new().read(true).share_mode(7).open(staging.join("held.bin")).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                drop(held);
+            });
+            Ok((poly_engine_meta(), "0.1.66-cuda13".into()))
+        })
+        .unwrap();
+        let waited = t0.elapsed();
+        assert!(waited >= std::time::Duration::from_millis(200), "the move did not wait for the transient handle: {waited:?}");
+        let dest = poly_dest(&lib);
+        assert_eq!(done.root, dest);
+        assert!(dest.join("held.bin").is_file() && dest.join("strata-poly.exe").is_file());
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_persistent_handle_fails_with_in_use_details_and_no_permission_prompt() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let zip = a_poly_engine_zip();
+        let dest = poly_dest(&lib);
+        let held: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+        let t0 = std::time::Instant::now();
+        let err = install_poly_engine(&lib, &zip, |staging| {
+            let f = std::fs::OpenOptions::new().read(true).share_mode(7).open(staging.join("held.bin")).unwrap();
+            *held.lock().unwrap() = Some(f);
+            Ok((poly_engine_meta(), "0.1.66-cuda13".into()))
+        })
+        .unwrap_err();
+        let waited = t0.elapsed();
+        assert!(waited >= std::time::Duration::from_secs(4), "the bounded wait was not spent: {waited:?}");
+        assert!(waited < std::time::Duration::from_secs(12), "the bounded wait did not end: {waited:?}");
+        let staging = lib.engines_dir(EngineId::Polystrata).join(".installing");
+        match &err {
+            Error::InstallMove { operation, from, to, os_error, source } => {
+                assert_eq!(*operation, "move the engine build into place");
+                assert_eq!(from, &staging);
+                assert_eq!(to, &dest);
+                assert_eq!(*os_error, Some(5));
+                assert!(source.to_string().contains("os error 5"), "{source}");
+                assert!(source.to_string().contains("Another program still has files in it open"), "{source}");
+            }
+            other => panic!("expected the move to fail, got {other:?}"),
+        }
+        let c = err.coded();
+        assert_eq!(c.code, Code::EngineInstallMoveFailed);
+        assert_eq!(c.params["path"], dest.to_string_lossy().to_string());
+        assert_eq!(c.params["operation"], "move the engine build into place");
+        assert_eq!(c.params["os_error"], "5");
+        let detail = c.params["detail"].as_str().unwrap();
+        assert!(detail.contains("os error 5") && detail.contains("Another program still has files in it open"), "{detail}");
+        let en = c.english();
+        assert!(en.contains("Could not put the engine files in place") && en.contains(&dest.to_string_lossy().to_string()), "{en}");
+        assert!(en.contains("Another program still has files in it open"), "{en}");
+        assert!(!en.contains("No permission to write here") && !en.contains("folder of your own"), "misleading permission prompt: {en}");
+        assert!(c.missing().is_empty(), "{:?}", c.missing());
+        assert!(!dest.exists(), "nothing may be published at the final name after a failed move");
+
+        // Let go of the handle: the next attempt cleans the abandoned staging folder and succeeds.
+        drop(held.lock().unwrap().take());
+        let done = install_poly_engine(&lib, &zip, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap();
+        assert_eq!(done.root, dest);
+        assert!(dest.join("strata-poly.exe").is_file());
+        assert!(!staging.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_concurrent_target_created_during_the_wait_is_not_overwritten() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let zip = a_poly_engine_zip();
+        let dest = poly_dest(&lib);
+        let thread_dest = dest.clone();
+        let t0 = std::time::Instant::now();
+        let err = install_poly_engine(&lib, &zip, |staging| {
+            let held = std::fs::OpenOptions::new().read(true).share_mode(7).open(staging.join("held.bin")).unwrap();
+            let target = thread_dest.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                std::fs::create_dir_all(&target).unwrap();
+                std::fs::write(target.join("concurrent.txt"), b"keep").unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                drop(held);
+            });
+            Ok((poly_engine_meta(), "0.1.66-cuda13".into()))
+        })
+        .unwrap_err();
+        let waited = t0.elapsed();
+        assert!(waited < std::time::Duration::from_secs(3), "an existing target is refused at once, not retried like a lock: {waited:?}");
+        match &err {
+            Error::InstallMove { operation, to, os_error, source, .. } => {
+                assert_eq!(*operation, "move the engine build into place");
+                assert_eq!(to, &dest);
+                assert_eq!(*os_error, Some(183));
+                assert!(source.to_string().contains("os error 183"), "{source}");
+            }
+            other => panic!("expected the concurrent target to refuse the move, got {other:?}"),
+        }
+        let c = err.coded();
+        assert_eq!(c.code, Code::EngineInstallMoveFailed);
+        assert_eq!(c.params["path"], dest.to_string_lossy().to_string());
+        assert_eq!(c.params["operation"], "move the engine build into place");
+        assert_eq!(c.params["os_error"], "183");
+        assert_eq!(std::fs::read(dest.join("concurrent.txt")).unwrap(), b"keep", "the concurrent target was overwritten or deleted");
+        assert!(!dest.join("strata-poly.exe").exists(), "the new staging was moved over the concurrent target");
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists(), "the new staging is cleaned");
+    }
+
+    #[test]
+    fn a_non_retryable_move_failure_keeps_its_error_code_path_and_operation() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("new.txt"), b"new").unwrap();
+        let dest = t.path().join("missing-parent").join("dest");
+        let t0 = std::time::Instant::now();
+        let err = move_into_place("move the engine build into place", &src, &dest).unwrap_err();
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1), "a missing parent is not a lock");
+        let os_code = match &err {
+            Error::InstallMove { operation, from, to, os_error, source } => {
+                assert_eq!(*operation, "move the engine build into place");
+                assert_eq!(from, &src);
+                assert_eq!(to, &dest);
+                assert!(source.to_string().contains(&format!("os error {}", os_error.unwrap())), "{source}");
+                os_error.unwrap()
+            }
+            other => panic!("expected a move error, got {other:?}"),
+        };
+        let c = err.coded();
+        assert_eq!(c.code, Code::EngineInstallMoveFailed);
+        assert_eq!(c.params["path"], dest.to_string_lossy().to_string());
+        assert_eq!(c.params["operation"], "move the engine build into place");
+        assert_eq!(c.params["os_error"], os_code.to_string());
+        assert!(src.join("new.txt").is_file(), "the source folder is untouched by a failed move");
+        assert!(!dest.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_component_install_also_waits_for_a_short_lived_handle_on_its_partial_folder() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dl = FakeArchive(Vec::new());
+        let sink = crate::adapter::NoProgress;
+        let ctx = Ctx { lib: &lib, dl: &dl, sink: &sink, budget: None, mirrors: EngineMirrors::none() };
+        let t0 = std::time::Instant::now();
+        let dir = build_component(&ctx, Component::PolyCuda, &|partial| {
+            let held = partial.join("held.bin");
+            std::fs::write(&held, b"held").unwrap();
+            let f = std::fs::OpenOptions::new().read(true).share_mode(0).open(&held).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                drop(f);
+            });
+            Ok(())
+        })
+        .unwrap();
+        let waited = t0.elapsed();
+        assert!(waited >= std::time::Duration::from_millis(200), "the component move did not wait for the transient handle: {waited:?}");
+        assert_eq!(dir, component_dir(&lib, Component::PolyCuda));
+        assert!(dir.join(RECEIPT).is_file() && dir.join("held.bin").is_file());
+        let partial = PathBuf::from(format!("{}.partial", dir.display()));
+        assert!(!partial.exists());
+    }
+
 }

@@ -20,30 +20,79 @@ pub(crate) fn is_in_use(e: &io::Error) -> bool {
     cfg!(windows) && matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33))
 }
 
+/// An I/O failure from the bounded retry, with the OS error number of the last attempt kept beside it. The number is
+/// the one an actual attempt returned (error 5, 32 or 33 for a lock that never cleared, or 183 for an existing target);
+/// `error` is that attempt's error, with the in-use explanation added after the wait runs out.
+#[derive(Debug)]
+pub(crate) struct RetryError {
+    pub error: io::Error,
+    pub raw_os_error: Option<i32>,
+}
+
 /// Runs `op` until it succeeds, fails with an error that is not "in use", or `limit` has passed
 /// since the first try. `pause` is called between tries. An "in use" error that lasts is returned
-/// as an error whose text says what was probably holding the files.
-pub(crate) fn retry_in_use<T>(limit: Duration, mut pause: impl FnMut(), mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+/// as an error whose text says what was probably holding the files, with its OS number kept beside it.
+fn retry_in_use_detailed<T>(limit: Duration, mut pause: impl FnMut(), mut op: impl FnMut() -> io::Result<T>) -> Result<T, RetryError> {
     let t0 = Instant::now();
     loop {
         match op() {
             Ok(v) => return Ok(v),
             Err(e) if is_in_use(&e) => {
                 if t0.elapsed() >= limit {
-                    return Err(io::Error::new(
-                        e.kind(),
-                        format!("{e}. Another program still has files in it open (a model that was just stopped, or security software scanning them); try again in a moment"),
-                    ));
+                    let raw_os_error = e.raw_os_error();
+                    return Err(RetryError {
+                        error: io::Error::new(
+                            e.kind(),
+                            format!("{e}. Another program still has files in it open (a model that was just stopped, or security software scanning them); try again in a moment"),
+                        ),
+                        raw_os_error,
+                    });
                 }
                 pause();
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(RetryError { raw_os_error: e.raw_os_error(), error: e }),
         }
     }
 }
 
+/// Runs `op` until it succeeds, fails with an error that is not "in use", or `limit` has passed
+/// since the first try. `pause` is called between tries. An "in use" error that lasts is returned
+/// as an error whose text says what was probably holding the files.
+pub(crate) fn retry_in_use<T>(limit: Duration, pause: impl FnMut(), op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    retry_in_use_detailed(limit, pause, op).map_err(|e| e.error)
+}
+
 pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     retry_in_use(SETTLE, || std::thread::sleep(PAUSE), || std::fs::rename(from, to))
+}
+
+/// Moves `from` to `to` only when `to` does not exist, waiting the bounded [`SETTLE`] time only for the errors that
+/// mean a file in the folder is in use. Unlike [`rename`], a target that appears while the source is held — even an
+/// empty folder or a file — is refused with "already exists" and is never replaced or deleted. On Windows the move is
+/// one `MoveFileExW` call without `MOVEFILE_REPLACE_EXISTING`; the other systems (the Linux test build) check the
+/// target first and then use `std::fs::rename`.
+pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> Result<(), RetryError> {
+    retry_in_use_detailed(SETTLE, || std::thread::sleep(PAUSE), || rename_no_replace_once(from, to))
+}
+
+#[cfg(windows)]
+fn rename_no_replace_once(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both paths are null-terminated wide strings that outlive the call; flags 0 is a move without replacing
+    // an existing target. The source and destination are siblings in the library, so no cross-volume copy is wanted.
+    let moved = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) };
+    if moved == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+#[cfg(not(windows))]
+fn rename_no_replace_once(from: &Path, to: &Path) -> io::Result<()> {
+    if to.exists() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists", to.display())));
+    }
+    std::fs::rename(from, to)
 }
 
 pub(crate) fn remove_dir_all(dir: &Path) -> io::Result<()> {
@@ -54,6 +103,7 @@ pub(crate) fn remove_dir_all(dir: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::path::Path;
 
     fn in_use() -> io::Error {
         io::Error::from_raw_os_error(32)
@@ -109,5 +159,99 @@ mod tests {
         assert!(b.is_dir() && !a.exists());
         remove_dir_all(&b).unwrap();
         assert!(!b.exists());
+    }
+
+    #[test]
+    fn no_replace_moves_to_a_free_name_and_refuses_any_existing_target() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("new.txt"), b"new").unwrap();
+        let free = t.path().join("free");
+        rename_no_replace(&src, &free).unwrap();
+        assert!(free.join("new.txt").is_file() && !src.exists());
+
+        for (name, prepare) in [
+            ("file", (|p: &Path| std::fs::write(p, b"keep").unwrap()) as fn(&Path)),
+            ("empty-dir", (|p: &Path| std::fs::create_dir(p).unwrap()) as fn(&Path)),
+            ("full-dir", (|p: &Path| {
+                std::fs::create_dir(p).unwrap();
+                std::fs::write(p.join("old.txt"), b"keep").unwrap();
+            }) as fn(&Path)),
+        ] {
+            let src = t.path().join(format!("src-{name}"));
+            let dest = t.path().join(format!("dest-{name}"));
+            std::fs::create_dir(&src).unwrap();
+            std::fs::write(src.join("new.txt"), b"new").unwrap();
+            prepare(&dest);
+            let t0 = Instant::now();
+            let e = rename_no_replace(&src, &dest).unwrap_err();
+            assert!(t0.elapsed() < Duration::from_secs(1), "{name} waited as if the target were a lock");
+            assert_eq!(e.error.kind(), io::ErrorKind::AlreadyExists, "{name}: {e:?}");
+            assert!(src.join("new.txt").is_file(), "{name} moved the source");
+            if dest.is_dir() {
+                assert!(!dest.join("new.txt").exists(), "{name} overwrote the target folder");
+            } else {
+                assert_eq!(std::fs::read(&dest).unwrap(), b"keep", "{name} overwrote the target file");
+            }
+            #[cfg(windows)]
+            assert_eq!(e.raw_os_error, Some(183), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_non_retryable_move_error_is_returned_at_once() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let dest = t.path().join("missing-parent").join("dest");
+        let t0 = Instant::now();
+        let e = rename_no_replace(&src, &dest).unwrap_err();
+        assert!(t0.elapsed() < Duration::from_secs(1), "a missing parent is not a lock");
+        assert_eq!(e.error.kind(), io::ErrorKind::NotFound, "{e:?}");
+        assert_eq!(e.raw_os_error, e.error.raw_os_error());
+        assert!(e.raw_os_error.is_some());
+        assert!(src.is_dir() && !dest.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_short_lived_handle_is_waited_for_by_no_replace() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let (src, dest) = (t.path().join("src"), t.path().join("dest"));
+        std::fs::create_dir(&src).unwrap();
+        let held = src.join("held.bin");
+        std::fs::write(&held, b"held").unwrap();
+        let f = std::fs::OpenOptions::new().read(true).share_mode(0).open(&held).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(f);
+        });
+        let t0 = Instant::now();
+        rename_no_replace(&src, &dest).unwrap();
+        let waited = t0.elapsed();
+        release.join().unwrap();
+        assert!(waited >= Duration::from_millis(200), "the move did not wait for the handle: {waited:?}");
+        assert!(dest.join("held.bin").is_file() && !src.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_persistent_lock_keeps_its_os_error_number_beside_the_explanation() {
+        let tries = Cell::new(0);
+        let r: Result<(), RetryError> = retry_in_use_detailed(
+            Duration::from_millis(60),
+            || std::thread::sleep(Duration::from_millis(20)),
+            || {
+                tries.set(tries.get() + 1);
+                Err(io::Error::from_raw_os_error(5))
+            },
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.raw_os_error, Some(5));
+        assert_eq!(e.error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(e.error.to_string().contains("Another program still has files in it open"), "{}", e.error);
+        assert!(e.error.to_string().contains("os error 5"), "{}", e.error);
     }
 }
