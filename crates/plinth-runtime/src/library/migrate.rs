@@ -1143,9 +1143,9 @@ fn rename_dir_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     const AT_FDCWD: i32 = -100;
     const RENAME_NOREPLACE: u32 = 1;
     let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte");
-    let from = CString::new(from.as_os_str().as_bytes()).map_err(|_| invalid())?;
-    let to = CString::new(to.as_os_str().as_bytes()).map_err(|_| invalid())?;
-    let rc = unsafe { renameat2(AT_FDCWD, from.as_ptr(), AT_FDCWD, to.as_ptr(), RENAME_NOREPLACE) };
+    let from_c = CString::new(from.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let to_c = CString::new(to.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let rc = unsafe { renameat2(AT_FDCWD, from_c.as_ptr(), AT_FDCWD, to_c.as_ptr(), RENAME_NOREPLACE) };
     if rc == 0 {
         return Ok(());
     }
@@ -1171,9 +1171,9 @@ fn rename_dir_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
     const RENAME_EXCL: u32 = 0x0000_0004;
     let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte");
-    let from = CString::new(from.as_os_str().as_bytes()).map_err(|_| invalid())?;
-    let to = CString::new(to.as_os_str().as_bytes()).map_err(|_| invalid())?;
-    let rc = unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) };
+    let from_c = CString::new(from.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let to_c = CString::new(to.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let rc = unsafe { renamex_np(from_c.as_ptr(), to_c.as_ptr(), RENAME_EXCL) };
     if rc == 0 {
         Ok(())
     } else {
