@@ -87,12 +87,25 @@ function selectedRow() {
   return row;
 }
 
+/** Whether this listed file is the page's current selection. A file id names its own folder; a commit names its
+ *  revision; a selection saved before ids existed (repo + file) names the unpinned main-first row the backend
+ *  resolves, never another folder that only shares the name. */
+function selectionMatches(l, file, cur = S.current) {
+  if (!cur || cur.repo !== l.repo || cur.file !== file.name) return false;
+  if (cur.library_id) return cur.library_id === file.id;
+  if (cur.revision) return cur.revision === l.revision;
+  if (l.id === l.repo + '@main') return true;
+  if (l.revision) return false;
+  const rows = (S.library || []).filter((r) => r.repo === l.repo && !r.revision);
+  const holds = (r) => mainEntries(r).some(({ file: f }) => f.name === cur.file);
+  const picked = rows.find((r) => r.id === l.repo + '@main' && holds(r)) || rows.find(holds);
+  return picked?.id === l.id;
+}
+
 /** The card and its Launch Parameters action must agree even if saving the picker preference failed. */
 function rowSelection(l, entries = mainEntries(l)) {
   if (entries.length < 2) return preferredFile(l);
-  const cur = S.current;
-  const selected = cur?.repo === l.repo && entries.find(({ file }) => file.name === cur.file &&
-    (cur.library_id ? cur.library_id === file.id : cur.revision ? cur.revision === l.revision : l.id === l.repo + '@main'));
+  const selected = entries.find(({ file }) => selectionMatches(l, file));
   const saved = entries.find(({ file }) => file.name === S.settings?.library_files?.[l.id]);
   return (selected || saved || entries[0]).file;
 }
@@ -509,8 +522,7 @@ export async function useFile(l, w, switching) {
   closeFiles();
   // Resolve only the engine. A card may recommend a different quant or omit this file entirely.
   const sameFile = previous?.repo === l.repo && previous.file === w.name
-    && (previous.revision || null) === revision
-    && (previous.library_id ? previous.library_id === entry.id : revision || l.id === l.repo + '@main');
+    && (previous.revision || null) === revision && selectionMatches(l, entry, previous);
   if (!sameFile && /\.gguf$/i.test(w.name)) {
     const id = entry.id || library_id || idOf(l.repo, w.name, revision);
     if (id) sel.engine = await paramsEngineFor(l, entry, revision, id);
@@ -567,13 +579,7 @@ async function openParamsFor(l) {
     toast(t('assets.row_not_identified'), 'info');
     return;
   }
-  const isTarget = () => {
-    const cur = S.current;
-    return !!f && cur?.repo === l.repo && cur.file === f.name && (cur.revision || null) === revision
-      // A selection saved before file ids existed is the old default: an unpinned start reads the folder named `main`,
-      // so only that row is already the selection. Any other folder is an explicit choice and gets its own id.
-      && (cur.library_id ? cur.library_id === f.id : revision != null || l.id === `${l.repo}@main`);
-  };
+  const isTarget = () => !!f && (S.current?.revision || null) === revision && selectionMatches(l, f);
   if (!isTarget()) {
     if (S.run && runActive(S.run)) {
       const yes = await confirmDialog({ title: t('assets.params_stops_download'), body: t('assets.params_stops_download_body'), ok: t('assets.params_stops_download_ok') });

@@ -353,7 +353,7 @@ export function volumeOptions(sel) {
   }).join('');
 }
 
-export const planKeyOf = (cur, root = P.root || S.settings?.library_root) => (cur ? `${cur.repo}|${cur.file}|${cur.revision}|${cur.engine}|${cur.source || ''}|${cur.smart_source_commit || ''}|${root}|${S.settings?.mock_fail}|${S.library.length}` : '');
+export const planKeyOf = (cur, root = P.root || S.settings?.library_root) => (cur ? `${cur.repo}|${cur.file}|${cur.revision}|${cur.library_id || ''}|${cur.engine}|${cur.source || ''}|${cur.smart_source_commit || ''}|${root}|${S.settings?.mock_fail}|${S.library.length}` : '');
 
 /** The loading note of the plan preview: no plan yet (or a different engine's), while the request runs. */
 function planLoadingBlock() {
@@ -381,7 +381,7 @@ export async function ensurePlan(force = false) {
   P.loading = true; P.err = null; P.errObj = null; P.errKey = '';
   const promise = (async () => {
     let plan, error;
-    try { plan = await api.plan(cur.repo, cur.file, cur.engine, root, cur.revision, cur.source, cur.smart_source_commit); } catch (e) { error = e; }
+    try { plan = await api.plan(cur.repo, cur.file, cur.engine, root, cur.revision, cur.source, cur.smart_source_commit, cur.library_id || null); } catch (e) { error = e; }
     // A newer request (another engine, another location) has taken over: its answer is the page's, ours is dropped.
     if (token !== P.token) {
       if (planKeyOf(S.current) === key) return P.plan;

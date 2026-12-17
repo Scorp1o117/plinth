@@ -183,6 +183,17 @@ test('the models page pick of an explicit file the card does not list keeps that
   assert.equal(location.hash, '#/workspace');
 });
 
+test('Launch Parameters keeps a legacy repo+file selection on its imported row (#364)', async () => {
+  const legacy = { repo: 'local/Twins', file: Q8, engine: 'llama_cpp' };
+  setup({ current: legacy });
+  // No library id, no revision, and no picker preference: an upgrade from a build before file ids existed.
+  assert.equal(S.settings.library_files[TWINS.id], undefined);
+  await assets.actions['asset-params']({ dataset: { id: TWINS.id } });
+  assert.equal(location.hash, '#/models/params/' + encodeURIComponent(TWINS.files[1].id), 'the old current file Q8 is opened, not the first file Q4');
+  assert.deepEqual(saved(), legacy, 'opening Launch Parameters does not silently change the saved selection');
+  assert.equal(writes('current_model').length, 0, 'no selection write happens for the row already selected');
+});
+
 test('a Find Models selection opens Launch Parameters for the same imported file', async () => {
   setup();
   S.settings.library_files[TWINS.id] = Q4;

@@ -280,10 +280,27 @@ fn effective_ple_for_profile_with_params(
     profile: Option<&str>,
     params_root: Option<&Path>,
 ) -> Result<Option<PathBuf>, UiErr> {
+    effective_ple_for_profile_with_id(lib, root, model_path, None, engine, side, profile, params_root)
+}
+
+/// [`effective_ple_for_profile_with_params`] with the logical library row id already resolved by the caller.
+/// A verified source alias of a mixed split is outside every sidecar row, so path inference would lose the
+/// selected row's saved PLE table; the explicit id keeps prepare, approval and start on the same table.
+fn effective_ple_for_profile_with_id(
+    lib: &EngLibrary,
+    root: &Path,
+    model_path: &Path,
+    model_id: Option<&str>,
+    engine: EngineId,
+    side: plinth_engines::adapter::SideInputs,
+    profile: Option<&str>,
+    params_root: Option<&Path>,
+) -> Result<Option<PathBuf>, UiErr> {
     if engine != EngineId::Strata || !side.ple || is_native_strata_selection(model_path) {
         return Ok(None);
     }
-    let Some(id) = library_model_id(lib, root, model_path) else { return Ok(None) };
+    let Some(id) = model_id.map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned)
+        .or_else(|| library_model_id(lib, root, model_path)) else { return Ok(None) };
     let Ok(meta) = plinth_engines::modelmeta::ModelStore::new(lib).get(&id) else { return Ok(None) };
     let launch_ple = match profile {
         Some(name) => meta.profile(name).filter(|p| p.engine == engine).and_then(|p| p.ple_gguf.clone()),
@@ -320,8 +337,12 @@ fn effective_ple(lib: &EngLibrary, root: &Path, model_path: &Path, engine: Engin
 
 /// Resolves the PLE choice a plain launch of a model below (or referenced by) the library uses, for Strata only,
 /// and returns its refusal when the chosen file is gone or invalid instead of silently planning with another source.
+fn saved_ple_with_model(lib: &EngLibrary, root: &Path, model_path: &Path, engine: EngineId, model_id: Option<&str>) -> Result<Option<PathBuf>, UiErr> {
+    effective_ple_for_profile_with_id(lib, root, model_path, model_id, engine, plinth_engines::adapter::SideInputs::for_engine(engine), None, None)
+}
+
 fn saved_ple(lib: &EngLibrary, root: &Path, model_path: &Path, engine: EngineId) -> Result<Option<PathBuf>, UiErr> {
-    effective_ple(lib, root, model_path, engine, plinth_engines::adapter::SideInputs::for_engine(engine))
+    saved_ple_with_model(lib, root, model_path, engine, None)
 }
 
 /// A plan can be approved only with an identity of content for its model files: `Err` is the coded refusal (`plan_inputs_unresolved`).
@@ -338,8 +359,14 @@ pub fn hold_to_approved(root: &Path, model_path: &Path, approved: Option<&plinth
 /// [`hold_to_approved`] for one engine: a Strata GGUF model's saved PLE choice is part of the identity that is rechecked,
 /// so a PLE table replaced after approval makes the reuse/start path refuse with `plan_input_changed`.
 pub fn hold_to_approved_for_engine(root: &Path, model_path: &Path, engine: EngineId, approved: Option<&plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
+    hold_to_approved_for_model(root, model_path, engine, None, approved)
+}
+
+/// [`hold_to_approved_for_engine`] for a start that already carries the logical library row id (a verified
+/// mixed-split source alias is not named by a sidecar row, so only the id can recover the selected PLE table).
+pub fn hold_to_approved_for_model(root: &Path, model_path: &Path, engine: EngineId, model_id: Option<&str>, approved: Option<&plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
     let lib = EngLibrary::new(root);
-    let ple = if engine == EngineId::Strata { saved_ple(&lib, root, model_path, engine)? } else { None };
+    let ple = if engine == EngineId::Strata { saved_ple_with_model(&lib, root, model_path, engine, model_id)? } else { None };
     let model = model_files_for_launch(model_path, engine, ple.as_deref())?;
     let now = if engine == EngineId::Strata {
         identity_now_with_ple(&lib, &model, ple.as_deref())?
@@ -452,11 +479,16 @@ pub struct QPlan {
 
 /// The prepare plan for a Qwen4 engine. Blocking: call from `spawn_blocking`.
 pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, facts: &HardwareFacts, free: Option<u64>, sink: &dyn Progress) -> Result<QPlan, UiErr> {
+    plan_blocking_for_model(app, root, id, model_path, None, facts, free, sink)
+}
+
+/// [`plan_blocking`] with the logical library row id, so the selected PLE table is resolved for a source alias too.
+pub fn plan_blocking_for_model(app: &App, root: &Path, id: EngineId, model_path: &Path, model_id: Option<&str>, facts: &HardwareFacts, free: Option<u64>, sink: &dyn Progress) -> Result<QPlan, UiErr> {
     let a = make(app, root, id)?;
     let lib = EngLibrary::new(root);
     // Resolve the explicit PLE choice before opening the model: for a Strata GGUF with a proven missing last PLE
     // piece the model opens through that choice, and the choice is part of the approval identity below.
-    let ple_opts = ple_options(&lib, root, model_path, a.side_inputs())?;
+    let ple_opts = ple_options_with_model(&lib, root, model_path, model_id, a.side_inputs())?;
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref())?;
     let strata_native = model_path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("strata"));
     let sup = a.probe_model(&model, facts);
@@ -765,6 +797,8 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
         super::hub::split_model_path(&root, &model_path).map(|(_, _, id)| id)
             .or_else(|| plinth_engines::manage::model_id_of_file(&EngLibrary::new(&root), &model_path))
     }).flatten();
+    let launch_target = resolved_row.as_ref().and_then(|choice| choice.launch_target(&plan.repo));
+    let model_id = launch_target.as_ref().map(|(_, id)| id.clone()).or_else(|| legacy_library_id.clone());
     // The files the user approved are the files this run works on, held to the identity in the plan at every step below. A run
     // without an approval of content (a plan made by something that did not resolve it) does not start.
     let model_stem = model_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -775,7 +809,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
             return;
         }
     };
-    if let Err(u) = held(&root, &model_path, id, &approved).await {
+    if let Err(u) = held(&root, &model_path, id, model_id.as_deref(), &approved).await {
         ev_err(&h, &task, "check", &u);
         return;
     }
@@ -819,7 +853,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     ev(&h, &task, "download", "done", json!({ "pct": 1.0, "message": mp(Code::QengReady, &[("name", json!(name))]) }));
     // the same files as were approved, now that the engine is installed (the first install takes a while, and it is no reason
     // to take other files)
-    if let Err(u) = held(&root, &model_path, id, &approved).await {
+    if let Err(u) = held(&root, &model_path, id, model_id.as_deref(), &approved).await {
         ev_err(&h, &task, "convert", &u);
         return;
     }
@@ -827,8 +861,8 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     // 3. convert (plan again now that a build exists: the sizes are exact)
     ev(&h, &task, "convert", "running", json!({ "message": m(Code::QengConvertPreparing), "pct": 0.0 }));
     let planned = {
-        let (a2, r2, m2, f2, free) = (app.clone(), root.clone(), model_path.clone(), facts.clone(), super::hw::free_bytes_for(&hw, &root));
-        tokio::task::spawn_blocking(move || plan_blocking(&a2, &r2, id, &m2, &f2, free, &plinth_engines::NoProgress)).await
+        let (a2, r2, m2, f2, free, mid) = (app.clone(), root.clone(), model_path.clone(), facts.clone(), super::hw::free_bytes_for(&hw, &root), model_id.clone());
+        tokio::task::spawn_blocking(move || plan_blocking_for_model(&a2, &r2, id, &m2, mid.as_deref(), &f2, free, &plinth_engines::NoProgress)).await
     };
     let qp = match planned {
         Ok(Ok(q)) => q,
@@ -865,7 +899,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
             },
         );
     }
-    let (a2, r2, m2, c2, h2, t2, approved2) = (app.clone(), root.clone(), model_path.clone(), ctl.clone(), h.clone(), task.clone(), approved.clone());
+    let (a2, r2, m2, c2, h2, t2, approved2, mid) = (app.clone(), root.clone(), model_path.clone(), ctl.clone(), h.clone(), task.clone(), approved.clone(), model_id.clone());
     let res = tokio::task::spawn_blocking(move || -> Result<bool, plinth_engines::Error> {
         let sink = Sink {
             ctl: c2,
@@ -873,14 +907,14 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
                 ev(&h2, &t2, "convert", "running", json!({ "message": e.message.clone().unwrap_or_else(|| e.task.clone()), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
             },
         };
-        prepare_step(&a2, &r2, id, &m2, &facts, &approved2, write_cap, &sink)
+        prepare_step_for_model(&a2, &r2, id, &m2, mid.as_deref(), &facts, &approved2, write_cap, &sink)
     })
     .await;
     match res {
         Ok(Ok(true)) => ev(&h, &task, "convert", "done", json!({ "pct": 1.0, "message": m(Code::QengConvertDone) })),
         Ok(Ok(false)) => {
             // nothing is converted and what is reused is only the one that belongs to these files: they are still the approved ones
-            if let Err(u) = held(&root, &model_path, id, &approved).await {
+            if let Err(u) = held(&root, &model_path, id, model_id.as_deref(), &approved).await {
                 ev_err(&h, &task, "convert", &u);
                 return;
             }
@@ -904,7 +938,6 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
         // the start is held to the approved files too: it looks the model up again by name, and a file put there since is refused
         // the parameter set the tuning screen saved for this file, exactly as the Studio's Start passes it: a set
         // saved before the download is the one this first start uses, and a launch file or profile still wins
-        let launch_target = resolved_row.as_ref().and_then(|choice| choice.launch_target(&plan.repo));
         let (file, library_id) = match launch_target.as_ref() {
             Some((file, id)) => (*file, Some(id.as_str())),
             None if exact_row => {
@@ -924,9 +957,9 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
 }
 
 /// [`hold_to_approved`] off the async thread.
-async fn held(root: &Path, model_path: &Path, engine: EngineId, approved: &plinth_engines::types::InputIdentity) -> Result<(), UiErr> {
-    let (r, p, a) = (root.to_path_buf(), model_path.to_path_buf(), approved.clone());
-    tokio::task::spawn_blocking(move || hold_to_approved_for_engine(&r, &p, engine, Some(&a))).await.map_err(|e| ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[]))?
+async fn held(root: &Path, model_path: &Path, engine: EngineId, model_id: Option<&str>, approved: &plinth_engines::types::InputIdentity) -> Result<(), UiErr> {
+    let (r, p, a, mid) = (root.to_path_buf(), model_path.to_path_buf(), approved.clone(), model_id.map(str::to_owned));
+    tokio::task::spawn_blocking(move || hold_to_approved_for_model(&r, &p, engine, mid.as_deref(), Some(&a))).await.map_err(|e| ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[]))?
 }
 
 /// The convert step of a run, blocking. Plans again now that a build exists, reads the model files Plinth has no digest for (the sink
@@ -939,14 +972,22 @@ async fn held(root: &Path, model_path: &Path, engine: EngineId, approved: &plint
 /// library; a file outside it has no saved choice. An unreadable or invalid choice is left to the
 /// plan/start refusal, which names it — the plan is never made with a different file silently.
 pub(crate) fn ple_options(lib: &EngLibrary, root: &Path, model_path: &Path, side: plinth_engines::adapter::SideInputs) -> Result<LaunchOptions, UiErr> {
-    ple_options_for_profile(lib, root, model_path, side, None)
+    ple_options_with_model(lib, root, model_path, None, side)
+}
+
+pub(crate) fn ple_options_with_model(lib: &EngLibrary, root: &Path, model_path: &Path, model_id: Option<&str>, side: plinth_engines::adapter::SideInputs) -> Result<LaunchOptions, UiErr> {
+    ple_options_for_profile_with_model(lib, root, model_path, model_id, side, None)
 }
 
 /// [`ple_options`] for an explicit named profile (or the plain launch when `profile` is `None`): a named profile
 /// resolves its own PLE choice without reading a malformed ordinary launch file or a broken default profile.
 pub(crate) fn ple_options_for_profile(lib: &EngLibrary, root: &Path, model_path: &Path, side: plinth_engines::adapter::SideInputs, profile: Option<&str>) -> Result<LaunchOptions, UiErr> {
+    ple_options_for_profile_with_model(lib, root, model_path, None, side, profile)
+}
+
+pub(crate) fn ple_options_for_profile_with_model(lib: &EngLibrary, root: &Path, model_path: &Path, model_id: Option<&str>, side: plinth_engines::adapter::SideInputs, profile: Option<&str>) -> Result<LaunchOptions, UiErr> {
     let mut opts = LaunchOptions::default();
-    if let Some(p) = effective_ple_for_profile_with_params(lib, root, model_path, EngineId::Strata, side, profile, None)? {
+    if let Some(p) = effective_ple_for_profile_with_id(lib, root, model_path, model_id, EngineId::Strata, side, profile, None)? {
         opts.ple_gguf = Some(p);
     }
     Ok(opts)
@@ -962,8 +1003,22 @@ pub(crate) fn prepare_step(
     write_cap: u64,
     sink: &dyn Progress,
 ) -> Result<bool, plinth_engines::Error> {
+    prepare_step_for_model(app, root, id, model_path, None, facts, approved, write_cap, sink)
+}
+
+pub(crate) fn prepare_step_for_model(
+    app: &Arc<App>,
+    root: &Path,
+    id: EngineId,
+    model_path: &Path,
+    model_id: Option<&str>,
+    facts: &HardwareFacts,
+    approved: &plinth_engines::types::InputIdentity,
+    write_cap: u64,
+    sink: &dyn Progress,
+) -> Result<bool, plinth_engines::Error> {
     let a = make(app, root, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
-    let ple_opts = ple_options(&EngLibrary::new(root), root, model_path, a.side_inputs())
+    let ple_opts = ple_options_with_model(&EngLibrary::new(root), root, model_path, model_id, a.side_inputs())
         .map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref()).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     let plan = a.plan_for_hardware(&model, &ple_opts, facts)?;
@@ -1089,8 +1144,14 @@ pub fn ready_or_explain(app: &App, root: &Path, id: EngineId, model_path: &Path,
 /// [`ready_or_explain`] for a start with the actual selected profile (`None` for a plain launch), so readiness
 /// resolves the same PLE choice the start will use and an explicit named profile bypasses broken plain settings.
 pub fn ready_or_explain_for_profile(app: &App, root: &Path, id: EngineId, model_path: &Path, facts: &HardwareFacts, profile: Option<&str>) -> Result<Vec<String>, UiErr> {
+    ready_or_explain_for_model(app, root, id, model_path, None, facts, profile)
+}
+
+/// Readiness for a start whose logical library row id is already resolved, so the selected row's PLE table is
+/// resolved even when the physical first shard is a verified source alias that no sidecar row names directly.
+pub fn ready_or_explain_for_model(app: &App, root: &Path, id: EngineId, model_path: &Path, model_id: Option<&str>, facts: &HardwareFacts, profile: Option<&str>) -> Result<Vec<String>, UiErr> {
     let a = make(app, root, id)?;
-    let ple_opts = ple_options_for_profile(&EngLibrary::new(root), root, model_path, a.side_inputs(), profile)?;
+    let ple_opts = ple_options_for_profile_with_model(&EngLibrary::new(root), root, model_path, model_id, a.side_inputs(), profile)?;
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref())?;
     if a.installed().is_empty() {
         return Err(ui(Code::QengNotInstalled, &[("engine", json!(label(id)))], &[errors::GO_PREPARE]));
@@ -2747,5 +2808,34 @@ mod ple_step_b_desktop_tests {
         let e = plan_blocking(&app, &root, EngineId::Strata, &main, &hw(), None, &plinth_engines::NoProgress).err().unwrap_or_else(|| panic!("expected a refusal"));
         assert_eq!(e.coded.code, Code::ShardMissing, "{}", e.plain());
         assert_eq!(e.coded.params["ple_reason"], "table_split", "{}", e.plain());
+    }
+
+    #[test]
+    fn strata_preflight_resolves_the_selected_rows_ple_for_a_source_alias() {
+        let fx = fixture("alias");
+        let side = plinth_engines::adapter::SideInputs::for_engine(EngineId::Strata);
+        ModelStore::new(&fx.lib).set_ple_gguf(&fx.model_id, Some(&fx.ple_id)).unwrap();
+        let source = fx.root.parent().unwrap().join("elsewhere").join("Split");
+        std::fs::create_dir_all(&source).unwrap();
+        let alias = source.join(fx.main.file_name().unwrap());
+        std::fs::copy(&fx.main, &alias).unwrap();
+        assert_eq!(plinth_engines::manage::model_id_of_file(&fx.lib, &alias), None, "the source alias is not listed by any sidecar");
+        let opts = ple_options_for_profile_with_model(&fx.lib, &fx.root, &alias, Some(&fx.model_id), side, None)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert_eq!(opts.ple_gguf.as_deref(), Some(fx.ple.as_path()), "preflight uses the selected row's PLE table");
+        stamp_derived(&fx.root, &alias);
+        let app = Arc::new(App::for_test(&fx.root));
+        ready_or_explain_for_model(&app, &fx.root, EngineId::Strata, &alias, Some(&fx.model_id), &hw(), None)
+            .unwrap_or_else(|u| panic!("the preflight uses the selected PLE table: {}", u.plain()));
+        let model_for_approval = model_files_for_launch(&alias, EngineId::Strata, Some(&fx.ple)).unwrap_or_else(|u| panic!("{}", u.plain()));
+        resolve_model_for_approval_with_ple(&fx.root, &model_for_approval, Some(&fx.ple), &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("the selected PLE table is read for approval: {}", u.plain()));
+        let q = plan_blocking_for_model(&app, &fx.root, EngineId::Strata, &alias, Some(&fx.model_id), &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("the source alias plan uses the selected PLE table: {}", u.plain()));
+        let steps = q.json["steps_detail"].as_array().unwrap().iter().map(|s| s.as_str().unwrap_or_default()).collect::<Vec<_>>().join("\n");
+        assert!(steps.contains("Alt-PLE.gguf") && steps.contains("--ple-gguf"), "the plan names the selected table: {steps}");
+        let approved = check_approvable(&json!({ "q4": q.json.clone() }), "set").unwrap_or_else(|u| panic!("{}", u.plain()));
+        hold_to_approved_for_model(&fx.root, &alias, EngineId::Strata, Some(&fx.model_id), Some(&approved))
+            .unwrap_or_else(|u| panic!("approval keeps the same selected PLE table: {}", u.plain()));
     }
 }

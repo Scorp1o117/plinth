@@ -85,6 +85,9 @@ pub struct PlanReq {
     /// `huggingface` / `modelscope` from the screen, when the chosen card names its registry. A
     /// `modelscope:` or `modelrepo:` address in `repo` does the same without this field.
     pub source: Option<String>,
+    /// The exact library file id the person picked (`owner/repo/<folder>/<file>`), when the selection
+    /// carries one. It names the row that must be prepared and never falls back to another folder.
+    pub library_id: Option<String>,
 }
 
 /// Which registry supplies each file of a plan, and whether a fallback happened.
@@ -305,7 +308,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             tokio::task::spawn_blocking(move || super::library::matching_import(&root, &files)).await.map_err(|e| e.to_string())?
         };
         if let Some(local) = imported {
-            let mut j = Box::pin(plan(app, h, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone(), revision: None, smart_source_commit: None, source: None })).await?;
+            let mut j = Box::pin(plan(app, h, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone(), revision: None, smart_source_commit: None, source: None, library_id: None })).await?;
             j["preferred_local"] = json!(local);
             j["hub_repo"] = json!(req.repo);
             return Ok(j);
@@ -1117,21 +1120,35 @@ pub fn plan_read_event(e: &plinth_engines::adapter::ProgressEvent, shards: &[Pat
 /// the conversion reads them in place and writes only into `derived/` of the library.
 async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engines::EngineId, hw: &Arc<plinth_runtime::HardwareProfile>, root: &Path, name: String, quant: String, verdict: Value) -> Result<Value, String> {
     let file = req.file.clone().unwrap_or_default();
+    let listed_id = req.library_id.as_deref().map(str::trim).filter(|id| !id.is_empty()).map(str::to_string);
     let selection = if req.revision.is_none() {
-        let (r2, repo2, file2) = (root.to_path_buf(), req.repo.clone(), file.clone());
-        tokio::task::spawn_blocking(move || super::library::resolve_model_file(&r2, &repo2, None, &file2, false))
-            .await
-            .map_err(|e| e.to_string())?
+        let (r2, repo2, file2, id2) = (root.to_path_buf(), req.repo.clone(), file.clone(), listed_id.clone());
+        tokio::task::spawn_blocking(move || match id2 {
+            Some(id) => super::library::resolve_listed_model_file(&r2, &repo2, None, &file2, &id, super::library::ShardCheck::CachedOrFresh),
+            None => super::library::resolve_model_file(&r2, &repo2, None, &file2, false),
+        })
+        .await
+        .map_err(|e| e.to_string())?
     } else {
         None
     };
     let model_path = match req.revision.as_deref() {
-        Some(revision) => super::library::find_pinned_model_path(root, &req.repo, revision, &file),
+        Some(revision) => super::library::find_pinned_model_path(root, &req.repo, revision, &file).filter(|path| {
+            listed_id.as_deref().is_none_or(|id| {
+                let actual = super::hub::split_model_path(root, path).map(|(_, _, id)| id)
+                    .or_else(|| plinth_engines::manage::model_id_of_file(&plinth_engines::Library::new(root), path));
+                actual.is_some_and(|actual| actual.eq_ignore_ascii_case(id))
+            })
+        }),
         None => selection.as_ref().map(|choice| choice.path.clone()),
     };
     let Some(model_path) = model_path else {
         return Err(err(Code::PlanNeedsFiles, &[("engine", json!(qeng::label(id)))]));
     };
+    // The exact logical row identity the start will carry; a mixed-split source alias has no sidecar row of its own.
+    let selected_library_id = selection.as_ref().and_then(|choice| choice.launch_target(&req.repo).map(|(_, id)| id))
+        .or_else(|| listed_id.clone());
+    let ple_model_id = selected_library_id.clone();
     // The identity mismatch affects unpinned GGUF. Leave the existing native-package and pinned routes alone.
     let selection = selection.filter(|choice| !plinth_hub::probe::is_commit(&choice.revision)
         && choice.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")));
@@ -1144,7 +1161,7 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
         // which part it is on, and how many bytes of it are done.
         // Resolve the saved PLE choice before opening the model: a Strata GGUF whose last split piece is missing opens
         // through the explicit table only when the headers prove it is a pure compatible PLE table for that piece.
-        let ple_opts = qeng::ple_options(&plinth_engines::Library::new(&r), &r, &mpath, plinth_engines::adapter::SideInputs::for_engine(id))?;
+        let ple_opts = qeng::ple_options_with_model(&plinth_engines::Library::new(&r), &r, &mpath, ple_model_id.as_deref(), plinth_engines::adapter::SideInputs::for_engine(id))?;
         let model = qeng::model_files_for_launch(&mpath, id, ple_opts.ple_gguf.as_deref())?;
         let ple_path = ple_opts.ple_gguf.clone();
         let sink = PlanRead { h: h2, shards: model.shards.clone(), ple: ple_path.clone() };
@@ -1154,7 +1171,7 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
             return Err(e);
         }
         // the plan may read the official Basalt base pack once too (when Plinth holds no digest for it), with the same progress
-        let plan = qeng::plan_blocking(&a, &r, id, &mpath, &f, free, &sink);
+        let plan = qeng::plan_blocking_for_model(&a, &r, id, &mpath, ple_model_id.as_deref(), &f, free, &sink);
         sink.finish();
         plan
     })
@@ -1238,7 +1255,7 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
     }
     pj = json!({
         "id": id_s, "repo": req.repo, "name": name, "file": file_name, "quant": quant, "engine": id.as_str(), "engine_name": qeng::label(id),
-        "library_root": root.to_string_lossy(), "source_exact_row": selection.is_some(), "downloads": [{ "name": file_name, "size_gb": model_gb, "reuse": true }],
+        "library_root": root.to_string_lossy(), "source_exact_row": selection.is_some(), "library_id": selected_library_id, "downloads": [{ "name": file_name, "size_gb": model_gb, "reuse": true }],
         // A Q4 plan's model files are already local (download or import); its engine install stays
         // on its own path. No model download source is offered here (issue #80).
         "source_order": "huggingface_only", "source_plan": [],
@@ -1558,7 +1575,7 @@ mod tests {
         let req = PlanReq {
             repo: repo.into(), file: Some(relative.into()), engine: Some("polystrata".into()),
             library_root: Some(root.to_string_lossy().into_owned()), revision: None,
-            smart_source_commit: None, source: None,
+            smart_source_commit: None, source: None, library_id: None,
         };
         let pj = plan_q4(&state, &handle, &req, plinth_engines::EngineId::Polystrata, &hw, &root,
             "RPBizkit-Gemma4-v2-26B-A4B".into(), "Q4_K_M".into(), Value::Null).await.expect("plan_q4");
@@ -1580,6 +1597,74 @@ mod tests {
         assert_eq!(plan.json["source_exact_row"], json!(true), "the run must opt into exact-row lookup: {pj}");
         assert_eq!(plan.json["file"], json!(relative), "{pj}");
         assert_eq!(pj["file"], json!(relative), "{pj}");
+    }
+
+    /// #364: an unpinned downloaded row selected by its exact library file id must plan that row's own
+    /// file (v2 here), never the main-first folder, and a stale/unknown id is refused rather than
+    /// substituted with another row. The persisted plan names the selected folder and relative file.
+    #[tokio::test]
+    async fn plan_q4_prepares_the_exact_selected_library_row_and_refuses_a_missing_one() {
+        fn u32b(out: &mut Vec<u8>, v: u32) { out.extend(v.to_le_bytes()); }
+        fn u64b(out: &mut Vec<u8>, v: u64) { out.extend(v.to_le_bytes()); }
+        fn text(out: &mut Vec<u8>, v: &str) { u64b(out, v.len() as u64); out.extend(v.as_bytes()); }
+        fn fixture(fill: u8) -> Vec<u8> {
+            let mut b = b"GGUF".to_vec();
+            u32b(&mut b, 3); u64b(&mut b, 1); u64b(&mut b, 9);
+            text(&mut b, "general.architecture"); u32b(&mut b, 8); text(&mut b, "gemma4");
+            text(&mut b, "general.name"); u32b(&mut b, 8); text(&mut b, "RPBizkit fixture");
+            text(&mut b, "general.file_type"); u32b(&mut b, 4); u32b(&mut b, 17);
+            for (key, value) in [
+                ("gemma4.block_count", 2u32), ("gemma4.embedding_length", 64), ("gemma4.context_length", 4096),
+                ("gemma4.attention.head_count", 2), ("gemma4.attention.head_count_kv", 1), ("gemma4.feed_forward_length", 128),
+            ] {
+                text(&mut b, key); u32b(&mut b, 4); u32b(&mut b, value);
+            }
+            text(&mut b, "blk.0.attn_q.weight"); u32b(&mut b, 2); u64b(&mut b, 64); u64b(&mut b, 64); u32b(&mut b, 8); u64b(&mut b, 0);
+            b.extend(std::iter::repeat(fill).take(170_000));
+            b
+        }
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let repo = "synthetic/RPBizkit-GGUF";
+        let relative = "nested/RPBizkit-Gemma4-v2-26B-A4B.Q4_K_M.gguf";
+        for (folder, fill) in [("main", 4u8), ("v2", 2u8)] {
+            let path = root.join("models").join(repo).join(folder).join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, fixture(fill)).unwrap();
+        }
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        let tauri_app = tauri::Builder::default().any_thread().manage(state.clone())
+            .build(tauri::generate_context!()).expect("an isolated Tauri handle");
+        let handle = tauri_app.handle().clone();
+        let gpu = plinth_runtime::hardware::GpuInfo {
+            name: "synthetic RTX 5070 Ti".into(), vendor: plinth_runtime::hardware::GpuVendor::Nvidia,
+            integrated: false, virtual_display: false, vram_total_mib: Some(16_303), vram_free_mib: Some(16_000),
+            driver_version: Some("621.40".into()), compute_capability: Some("12.0".into()),
+            pci_bus_id: None, uuid: None, source: plinth_runtime::hardware::GpuSource::NvidiaSmi,
+        };
+        let hw = Arc::new(plinth_runtime::HardwareProfile {
+            cpu: None, memory: Some(plinth_runtime::hardware::MemoryInfo { total_bytes: 32 << 30, free_bytes: 16 << 30 }),
+            gpus: vec![gpu], cuda_driver_version: Some("13.1".into()), volumes: vec![], os: None,
+            summary: Default::default(), notes: vec![], probe_ms: 0,
+        });
+        let v2_id = format!("{repo}/v2/{relative}");
+        let req = PlanReq {
+            repo: repo.into(), file: Some(relative.into()), engine: Some("polystrata".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(v2_id.clone()),
+        };
+        let pj = plan_q4(&state, &handle, &req, plinth_engines::EngineId::Polystrata, &hw, &root,
+            "RPBizkit-Gemma4-v2-26B-A4B".into(), "Q4_K_M".into(), Value::Null).await.expect("plan_q4 v2");
+        let plan = state.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored plan");
+        assert_eq!(plan.revision, "v2", "the selected v2 row is planned, not main: {pj}");
+        assert_eq!(plan.file_label, relative);
+        assert_eq!(pj["source_exact_row"], json!(true));
+        assert_eq!(pj["library_id"], json!(v2_id), "{pj}");
+        let missing = PlanReq { library_id: Some(format!("{repo}/gone/{relative}")), ..req };
+        let err = plan_q4(&state, &handle, &missing, plinth_engines::EngineId::Polystrata, &hw, &root,
+            "RPBizkit-Gemma4-v2-26B-A4B".into(), "Q4_K_M".into(), Value::Null).await
+            .expect_err("a gone exact row must not fall back to another folder");
+        assert!(err.contains("plan_needs_files"), "a gone row is refused by name: {err}");
     }
 
 }

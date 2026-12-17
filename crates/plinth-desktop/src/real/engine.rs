@@ -555,8 +555,9 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
     let adapter_dyn: Arc<dyn EngineAdapter> = if let Some(id) = q4 {
         let (a2, r2, p2) = (app.clone(), root.clone(), path.clone());
         let wanted_for_ready = wanted.clone();
+        let model_for_ready = model_id.clone();
         let facts = engine_facts(&*app.hardware().await);
-        let pre = tokio::task::spawn_blocking(move || qeng::ready_or_explain_for_profile(&a2, &r2, id, &p2, &facts, wanted_for_ready.as_deref()).and_then(|w| qeng::make(&a2, &r2, id).map(|a| (w, a))))
+        let pre = tokio::task::spawn_blocking(move || qeng::ready_or_explain_for_model(&a2, &r2, id, &p2, model_for_ready.as_deref(), &facts, wanted_for_ready.as_deref()).and_then(|w| qeng::make(&a2, &r2, id).map(|a| (w, a))))
             .await
             .map_err(|e| UiErr::new(Coded::new(Code::InternalError).with("detail", e.to_string()), &[]))
             .map_err(fail)?
@@ -578,7 +579,7 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
     // the strict opener. This is the same resolution the options below use, so prepare/approval/start agree.
     let pre_open_ple = if q4 == Some(EngineId::Strata) {
         match model_id.as_deref() {
-            Some(_id) => qeng::ple_options_for_profile(&lib, &root, &path, adapter_dyn.side_inputs(), wanted.as_deref())
+            Some(id) => qeng::ple_options_for_profile_with_model(&lib, &root, &path, Some(id), adapter_dyn.side_inputs(), wanted.as_deref())
                 .map_err(fail)?
                 .ple_gguf,
             None => None,

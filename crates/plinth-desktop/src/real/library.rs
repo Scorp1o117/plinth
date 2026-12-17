@@ -471,7 +471,42 @@ fn first_shard_alias_is_verified(root: &Path, rev_dir: &Path, rel: &str, selecte
     digest_is(root, selected, &entry.sha256, check) && digest_is(root, candidate, &entry.sha256, check)
 }
 
+/// A later split shard of a source set is accepted only when the import manifest proves its bytes (size and
+/// SHA-256). A legacy folder without a manifest can only prove the same file identity for the selected path.
+fn later_shard_alias_is_verified(root: &Path, rev_dir: &Path, rel: &str, selected: &Path, candidate: &Path, check: ShardCheck) -> bool {
+    if !candidate.is_file() {
+        return false;
+    }
+    let (Ok(selected_meta), Ok(candidate_meta)) = (std::fs::metadata(selected), std::fs::metadata(candidate)) else { return false };
+    if !selected_meta.is_file() || !candidate_meta.is_file() || selected_meta.len() != candidate_meta.len() {
+        return false;
+    }
+    let Ok(manifest) = plinth_core::manifest::Variant::load(&rev_dir.join(MANIFEST_FILE)) else {
+        return same_file_identity(selected, candidate);
+    };
+    let Some(entry) = manifest.files.iter().find(|f| f.path == rel) else { return false };
+    if entry.size != candidate_meta.len() {
+        return false;
+    }
+    if !digest_is(root, candidate, &entry.sha256, check) {
+        return false;
+    }
+    if candidate != selected && !same_file_identity(selected, candidate) && !digest_is(root, selected, &entry.sha256, check) {
+        return false;
+    }
+    true
+}
+
+struct ListedResolution {
+    path: PathBuf,
+    launch_file: Option<String>,
+}
+
 fn listed_model_path_for(root: &Path, repo: &str, revision: Option<&str>, file: &str, library_id: &str, purpose: LibraryPathUse) -> Option<PathBuf> {
+    listed_model_resolution_for(root, repo, revision, file, library_id, purpose, ShardCheck::Fresh).map(|r| r.path)
+}
+
+fn listed_model_resolution_for(root: &Path, repo: &str, revision: Option<&str>, file: &str, library_id: &str, purpose: LibraryPathUse, check: ShardCheck) -> Option<ListedResolution> {
     let (owner, name, folder, rel) = id_parts(library_id)?;
     let asked_repo = repo.trim().trim_end_matches('/');
     if !format!("{owner}/{name}").eq_ignore_ascii_case(asked_repo) {
@@ -502,7 +537,7 @@ fn listed_model_path_for(root: &Path, repo: &str, revision: Option<&str>, file: 
             return None;
         }
         let path = find_pinned_model_path(root, row_repo, commit, rel)?;
-        return model_id_of(root, &path).filter(|actual| actual.eq_ignore_ascii_case(library_id)).map(|_| path);
+        return model_id_of(root, &path).filter(|actual| actual.eq_ignore_ascii_case(library_id)).map(|_| ListedResolution { path, launch_file: Some(rel.to_string()) });
     }
     // An ordinary row (a download folder named `main`/`v2`/..., an import's `imported`): a revision given here is the
     // row's own folder name (what the parameters page passes to its probe); it is not a remote revision and cannot name
@@ -535,17 +570,30 @@ fn listed_model_path_for(root: &Path, repo: &str, revision: Option<&str>, file: 
         }
     }
     let prepared = prepared_file(absolute, &have)?;
-    let resolved = match purpose {
+    match purpose {
         // Check the main file a companion redirected to, not only the companion itself.
         LibraryPathUse::Launch => {
             let first = have.iter().find(|f| f.absolute == prepared)?;
-            coherent_mixed_split(root, dir_raw, first, &have, ShardCheck::Fresh)?
+            let path = coherent_mixed_split(root, dir_raw, first, &have, check)?;
+            Some(ListedResolution { path, launch_file: Some(first.path.clone()) })
         }
         // The selected first shard (or redirected main) contains the header even when
         // the complete split cannot be handed to an engine as an adjacent set.
-        LibraryPathUse::Probe => prepared,
-    };
-    Some(resolved)
+        LibraryPathUse::Probe => Some(ListedResolution { path: prepared, launch_file: None }),
+    }
+}
+
+/// Resolve the exact listed row id for Prepare, keeping the selected logical file and its launch identity even
+/// when the byte-identical source alias is outside the library folder.
+pub(super) fn resolve_listed_model_file(root: &Path, repo: &str, revision: Option<&str>, file: &str, library_id: &str, check: ShardCheck) -> Option<ResolvedModelFile> {
+    let listed = listed_model_resolution_for(root, repo, revision, file, library_id, LibraryPathUse::Launch, check)?;
+    let (_owner, _name, folder, rel) = id_parts(library_id)?;
+    Some(ResolvedModelFile {
+        path: listed.path,
+        revision: folder.to_string(),
+        file: rel.to_string(),
+        launch_file: listed.launch_file,
+    })
 }
 
 /// Resolve a split inside the selected row, never another revision. Physical aliases count only
@@ -572,19 +620,19 @@ fn coherent_mixed_split(root: &Path, rev_dir: &Path, first: &FolderFile, files: 
     if parts.len() != shard.total as usize { return None; }
     let coherent = |dir: &Path| {
         parts.values().all(|p| {
+            let Some(part) = plinth_core::shard::parse_shard_name(&p.path) else { return false };
             let Some(name) = Path::new(&p.path).file_name() else { return false };
             let candidate = dir.join(name);
             if !candidate.is_file() {
                 return false;
             }
-            if candidate == p.absolute {
-                return true;
+            if part.index == 1 {
+                if candidate == p.absolute || identity_of(&candidate).ok().zip(identity_of(&p.absolute).ok()).is_some_and(|(a, b)| a == b) {
+                    return true;
+                }
+                return first_shard_alias_is_verified(root, rev_dir, &p.path, &p.absolute, &candidate, check);
             }
-            if identity_of(&candidate).ok().zip(identity_of(&p.absolute).ok()).is_some_and(|(a, b)| a == b) {
-                return true;
-            }
-            plinth_core::shard::parse_shard_name(&p.path).is_some_and(|part| part.index == 1
-                && first_shard_alias_is_verified(root, rev_dir, &p.path, &p.absolute, &candidate, check))
+            later_shard_alias_is_verified(root, rev_dir, &p.path, &p.absolute, &candidate, check)
         })
     };
     std::iter::once(first_dir).chain(parts.values().filter_map(|p| p.absolute.parent()))
@@ -595,19 +643,39 @@ fn coherent_mixed_split(root: &Path, rev_dir: &Path, first: &FolderFile, files: 
 /// Keep a split set together when the same first shard has a library link but a later sibling still lives
 /// in the import source. A same-size file is not evidence that it is the selected file.
 fn mixed_import_first_shard(root: &Path, dir: &Path, files: &[FolderFile], first: &FolderFile, check: ShardCheck) -> Option<PathBuf> {
-    let part = plinth_core::shard::parse_shard_name(&first.path)?;
+    use std::collections::BTreeMap;
+    use plinth_core::shard::parse_shard_name;
+    let part = parse_shard_name(&first.path)?;
     if part.index != 1 || !first.absolute.starts_with(dir) {
         return None;
     }
-    let mut external = files.iter().filter(|f| !f.absolute.starts_with(dir) &&
-        plinth_core::shard::parse_shard_name(&f.path).is_some_and(|p| p.base == part.base && p.total == part.total && p.index != 1));
-    let sibling = external.next()?;
+    let mut parts = BTreeMap::new();
+    for f in files {
+        let Some(other) = parse_shard_name(&f.path) else { continue };
+        if other.base != part.base || other.total != part.total || other.renamed { continue; }
+        if parts.insert(other.index, f).is_some() { return None; }
+    }
+    let external: Vec<&FolderFile> = parts.iter()
+        .filter_map(|(index, f)| (*index != 1 && !f.absolute.starts_with(dir)).then_some(*f))
+        .collect();
+    let sibling = *external.first()?;
     let parent = sibling.absolute.parent()?;
-    if external.any(|other| other.absolute.parent() != Some(parent)) {
+    if external.iter().any(|other| other.absolute.parent() != Some(parent)) {
         return None;
     }
-    let original = parent.join(Path::new(&first.path).file_name()?);
-    first_shard_alias_is_verified(root, dir, &first.path, &first.absolute, &original, check).then_some(original)
+    for (index, p) in &parts {
+        let name = Path::new(&p.path).file_name()?;
+        let candidate = parent.join(name);
+        let verified = if *index == 1 {
+            first_shard_alias_is_verified(root, dir, &p.path, &p.absolute, &candidate, check)
+        } else {
+            later_shard_alias_is_verified(root, dir, &p.path, &p.absolute, &candidate, check)
+        };
+        if !verified {
+            return None;
+        }
+    }
+    Some(parent.join(Path::new(&first.path).file_name()?))
 }
 
 /// One folder name of the library layout (`models/<owner>/<repo>/<revision>/`): a plain component and nothing else, so a
@@ -1667,6 +1735,38 @@ mod tests {
         assert_eq!(resolve_choice(&library, &mixed.manifest_id, None, FIRST, None).1, Some(library_first));
         assert_eq!(std::fs::read(source_first).unwrap(), b"first-byte");
         assert_eq!(std::fs::read(src.join(LAST)).unwrap(), b"last-bytes");
+    }
+
+    #[test]
+    fn prepared_mixed_split_rejects_a_tampered_later_source_shard() {
+        const FIRST: &str = "m-00001-of-00002.gguf";
+        const LAST: &str = "m-00002-of-00002.gguf";
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let src = root.join("elsewhere").join("Split");
+        write(&src.join(FIRST), b"first-byte");
+        write(&src.join(LAST), b"last-bytes");
+        let library = root.join("lib");
+        let lib = Library::open(&library).unwrap();
+        let sink = plinth_runtime::progress::NullSink;
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let original = lib.import_folder_with(cas, &src, &sink).unwrap();
+        std::fs::copy(src.join(FIRST), original.model_dir.join(FIRST)).unwrap();
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let mixed = lib.import_folder_with(cas, &src, &sink).unwrap();
+        let library_first = mixed.model_dir.join(FIRST);
+        let source_first = src.join(FIRST);
+        let id = format!("{}/imported/{FIRST}", mixed.manifest_id);
+        assert_eq!(resolve_model_file_with(&library, &mixed.manifest_id, None, FIRST, false, ShardCheck::CachedOrFresh).unwrap().path, source_first);
+        assert_eq!(listed_model_path(&library, &mixed.manifest_id, None, FIRST, &id), Some(source_first.clone()));
+        // The import manifest proves the first shard, but a later source shard is what the engine would read beside it.
+        let mut changed = std::fs::read(src.join(LAST)).unwrap();
+        changed[0] ^= 0x55;
+        write(&src.join(LAST), &changed);
+        let prepared = resolve_model_file_with(&library, &mixed.manifest_id, None, FIRST, false, ShardCheck::CachedOrFresh).unwrap();
+        assert_eq!(prepared.path, library_first, "a tampered later source shard is never accepted for Prepare");
+        assert_eq!(listed_model_path(&library, &mixed.manifest_id, None, FIRST, &id), None, "the exact row refuses the tampered source set at launch");
+        assert_eq!(resolve_choice(&library, &mixed.manifest_id, None, FIRST, Some(&id)).1, None);
     }
 
     #[test]
