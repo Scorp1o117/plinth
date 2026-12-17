@@ -47,6 +47,40 @@ const CHUNK: usize = 1 << 20;
 /// How much is copied between two progress events without a new file starting.
 const EMIT_EVERY: u64 = 8 << 20;
 
+/// How many times a cross-volume copy re-enumerates all managed roots and reconciles late source changes before it
+/// gives up safely without publishing. Each pass reconciles the live source into staging and confirms the result.
+const MAX_CONVERGENCE_PASSES: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_RECONCILE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    static MEASURE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_after_reconcile_hook() {
+    AFTER_RECONCILE_TEST_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn run_after_reconcile_hook() {}
+
+#[cfg(test)]
+fn run_measure_hook() {
+    MEASURE_TEST_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn run_measure_hook() {}
+
 /// Why a move was refused. Each one is a code the screen words; nothing here builds a sentence for a person.
 #[derive(Debug, thiserror::Error)]
 pub enum MoveError {
@@ -262,11 +296,11 @@ pub fn plan_move_with(source: &Path, target: &Path, opts: MoveOptions) -> Result
     if target.exists() && !is_empty(&target) {
         return Err(MoveError::TargetNotEmpty { path: target }.into());
     }
-    let dirs: Vec<String> = LAYOUT_DIRS.iter().filter(|d| source.join(d).is_dir()).map(|d| d.to_string()).collect();
+    let dirs = managed_dirs(&source);
     if dirs.is_empty() {
         return Err(MoveError::SourceMissing { path: source }.into());
     }
-    let (files, bytes) = measure(&source, &dirs)?;
+    let (files, bytes) = measure(&source, &dirs, None)?;
     let same_volume = !opts.force_copy && on_one_volume(&source, &target);
     let free_bytes = if same_volume { 0 } else { opts.available_bytes.unwrap_or_else(|| available_at(&target)) };
     let parts = partial_names(&source.join("downloads"));
@@ -341,10 +375,16 @@ fn rollback_rename(target: &Path, source: &Path, moved: &[&String], existed: boo
     }
 }
 
-/// Another volume: copy into a staging folder next to the target, check every file and reconcile writes that happened
-/// against the still-live source, then rename the staging folder into place. The source folders are never hidden,
-/// renamed or deleted: writers outside Plinth cannot be excluded, so the source stays at its original path and is
-/// reported in `left_behind`. Any failure or cancel before publication removes only the staging folder; the source and
+/// Managed layout folders currently present at a library root, in the stable [`LAYOUT_DIRS`] order.
+fn managed_dirs(source: &Path) -> Vec<String> {
+    LAYOUT_DIRS.iter().filter(|d| source.join(d).is_dir()).map(|d| d.to_string()).collect()
+}
+
+/// Another volume: copy into a staging folder next to the target, then converge every managed root that exists at the
+/// still-live source (including roots first created during the copy), confirm the staged copy is stable, and only then
+/// rename the staging folder into place. The source folders are never hidden, renamed or deleted: writers outside Plinth
+/// cannot be excluded, so the source stays at its original path and is reported in `left_behind`. Any failure, cancel
+/// or failure to stabilize within the bounded passes before publication removes only the staging folder; the source and
 /// anything already at the target stay untouched. Publication itself is the commit point and is never rolled back.
 fn copy_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Result<MoveOutcome> {
     let staging = staging_dir(&plan.target);
@@ -366,7 +406,11 @@ fn copy_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Resu
     };
     let result = (|| -> Result<()> {
         fs::create_dir_all(&staging).at(&staging)?;
-        for d in &plan.dirs {
+        let initial_dirs = managed_dirs(&plan.source);
+        if initial_dirs.is_empty() {
+            return Err(MoveError::SourceMissing { path: plan.source.clone() }.into());
+        }
+        for d in &initial_dirs {
             state.copy_dir(&plan.source.join(d), &staging.join(d), d)?;
         }
         Ok(())
@@ -385,25 +429,98 @@ fn copy_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Resu
     // hooks and a killed process see the point after the copy and before publication.
     state.emit(MoveState::Running);
 
-    // Catch writes that happened while the first pass ran. This refreshes the private staging copy; it never touches
-    // or hides the live source.
-    if let Err(e) = reconcile_tree(plan, &staging, cancel) {
-        let kind = if matches!(e, Error::Cancelled) { MoveState::Cancelled } else { MoveState::Failed };
-        return Err(fail_and_clean(&staging, &state, sink, e, kind));
-    }
-    for d in &plan.dirs {
-        if let Err(e) = verify_tree_equal(&plan.source.join(d), &staging.join(d), cancel) {
+    // Converge the live source into staging. Re-enumerate every managed root on each pass (a repaired environment's
+    // `venvs` may first appear mid-copy), reconcile files added/replaced/removed during the copy, and verify twice so a
+    // source change during the first comparison is seen and retried. When the source keeps changing past the bound,
+    // fail safely before publication: only staging is removed and the source stays intact at its old path.
+    let mut dirs: Vec<String> = Vec::new();
+    let mut last_error: Option<Error> = None;
+    let mut converged = false;
+    for _attempt in 0..MAX_CONVERGENCE_PASSES {
+        if cancel.is_cancelled() {
+            return Err(fail_and_clean(&staging, &state, sink, Error::Cancelled, MoveState::Cancelled));
+        }
+        let current_dirs = managed_dirs(&plan.source);
+        if current_dirs.is_empty() {
+            let err: Error = MoveError::SourceMissing { path: plan.source.clone() }.into();
+            return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
+        }
+        if let Err(e) = sync_staging_dirs(&staging, &current_dirs, cancel) {
             let kind = if matches!(e, Error::Cancelled) { MoveState::Cancelled } else { MoveState::Failed };
             return Err(fail_and_clean(&staging, &state, sink, e, kind));
         }
+        for d in &current_dirs {
+            if let Err(e) = reconcile_dir(&plan.source.join(d), &staging.join(d), cancel) {
+                let kind = if matches!(e, Error::Cancelled) { MoveState::Cancelled } else { MoveState::Failed };
+                return Err(fail_and_clean(&staging, &state, sink, e, kind));
+            }
+        }
+        run_after_reconcile_hook();
+        let mut mismatch: Option<Error> = None;
+        for d in &current_dirs {
+            match verify_tree_equal(&plan.source.join(d), &staging.join(d), cancel) {
+                Ok(()) => {}
+                Err(e) if matches!(e, Error::Cancelled) => {
+                    return Err(fail_and_clean(&staging, &state, sink, e, MoveState::Cancelled));
+                }
+                Err(e) if matches!(e, Error::Move(MoveError::VerifyFailed { .. })) => {
+                    mismatch = Some(e);
+                    break;
+                }
+                Err(e) => return Err(fail_and_clean(&staging, &state, sink, e, MoveState::Failed)),
+            }
+        }
+        if mismatch.is_none() && managed_dirs(&plan.source) != current_dirs {
+            mismatch = Some(MoveError::VerifyFailed { path: plan.source.clone() }.into());
+        }
+        if mismatch.is_none() {
+            for d in &current_dirs {
+                match verify_tree_equal(&plan.source.join(d), &staging.join(d), cancel) {
+                    Ok(()) => {}
+                    Err(e) if matches!(e, Error::Cancelled) => {
+                        return Err(fail_and_clean(&staging, &state, sink, e, MoveState::Cancelled));
+                    }
+                    Err(e) if matches!(e, Error::Move(MoveError::VerifyFailed { .. })) => {
+                        mismatch = Some(e);
+                        break;
+                    }
+                    Err(e) => return Err(fail_and_clean(&staging, &state, sink, e, MoveState::Failed)),
+                }
+            }
+            if mismatch.is_none() && managed_dirs(&plan.source) != current_dirs {
+                mismatch = Some(MoveError::VerifyFailed { path: plan.source.clone() }.into());
+            }
+        }
+        if let Some(e) = mismatch {
+            last_error = Some(e);
+            continue;
+        }
+        dirs = current_dirs;
+        converged = true;
+        break;
+    }
+    if !converged {
+        let err = last_error.unwrap_or_else(|| MoveError::VerifyFailed { path: plan.source.clone() }.into());
+        return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
     }
     if cancel.is_cancelled() {
         return Err(fail_and_clean(&staging, &state, sink, Error::Cancelled, MoveState::Cancelled));
     }
-    let (actual_files, actual_bytes) = match measure(&staging, &plan.dirs) {
+    let (actual_files, actual_bytes) = match measure(&staging, &dirs, Some(cancel)) {
         Ok(v) => v,
-        Err(e) => return Err(fail_and_clean(&staging, &state, sink, e, MoveState::Failed)),
+        Err(e) => {
+            let kind = if matches!(e, Error::Cancelled) { MoveState::Cancelled } else { MoveState::Failed };
+            return Err(fail_and_clean(&staging, &state, sink, e, kind));
+        }
     };
+    // Check cancellation both during the final measurement traversal and immediately before changing the target.
+    if cancel.is_cancelled() {
+        return Err(fail_and_clean(&staging, &state, sink, Error::Cancelled, MoveState::Cancelled));
+    }
+    if managed_dirs(&plan.source) != dirs {
+        let err: Error = MoveError::VerifyFailed { path: plan.source.clone() }.into();
+        return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
+    }
     // The plan checked the target was empty, but another writer may have put files there during the copy. Never remove
     // or overwrite content that appeared there.
     if plan.target.exists() {
@@ -411,10 +528,16 @@ fn copy_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Resu
             let err: Error = MoveError::TargetNotEmpty { path: plan.target.clone() }.into();
             return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
         }
+        if cancel.is_cancelled() {
+            return Err(fail_and_clean(&staging, &state, sink, Error::Cancelled, MoveState::Cancelled));
+        }
         if let Err(e) = fs::remove_dir(&plan.target) {
             let err = Error::io(&plan.target, e);
             return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
         }
+    }
+    if cancel.is_cancelled() {
+        return Err(fail_and_clean(&staging, &state, sink, Error::Cancelled, MoveState::Cancelled));
     }
     if let Err(e) = fs::rename(&staging, &plan.target).at(&staging) {
         let err: Error = if plan.target.exists() && !is_empty(&plan.target) {
@@ -424,9 +547,10 @@ fn copy_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Resu
         };
         return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
     }
-    // Publication is the commit point: the placed target is never removed or rolled back, so files another writer adds
-    // to the new root stay there. The verified source copy stays at the old root too: writers outside Plinth cannot be
-    // excluded, so a final digest is not treated as mutual exclusion.
+    // Publication is the commit point: the placed target is never removed or rolled back, and a cancellation arriving
+    // after this rename is not reported as Cancelled, so files another writer adds to the new root stay there. The
+    // verified source copy stays at the old root too: writers outside Plinth cannot be excluded, so a final digest is
+    // not treated as mutual exclusion.
     let left_behind = source_layout_paths(plan);
     state.files_done = actual_files;
     state.files_total = actual_files;
@@ -458,9 +582,16 @@ fn source_layout_paths(plan: &MovePlan) -> Vec<PathBuf> {
     out
 }
 
-fn reconcile_tree(plan: &MovePlan, staging: &Path, cancel: &CancelToken) -> Result<()> {
-    for d in &plan.dirs {
-        reconcile_dir(&plan.source.join(d), &staging.join(d), cancel)?;
+/// Keep only the currently existing managed roots in the private staging copy; roots that disappeared from the live
+/// source are removed from staging (never from the source).
+fn sync_staging_dirs(staging: &Path, dirs: &[String], cancel: &CancelToken) -> Result<()> {
+    for d in LAYOUT_DIRS {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if !dirs.iter().any(|keep| keep == d) {
+            remove_any(&staging.join(d))?;
+        }
     }
     Ok(())
 }
@@ -758,38 +889,55 @@ fn emit(sink: &dyn MoveSink, state: MoveState, files_done: u64, files_total: u64
     sink.emit(&MoveProgress { state, files_done, files_total, bytes_done, bytes_total, label: label.to_string(), message: None });
 }
 
-/// How many files and how many bytes (hard links counted once) the move takes.
-fn measure(source: &Path, dirs: &[String]) -> Result<(u64, u64)> {
+/// How many files and how many bytes (hard links counted once) the move takes. When `cancel` is supplied the
+/// traversal checks it for every directory entry so cancellation during the final measurement is honored.
+fn measure(source: &Path, dirs: &[String], cancel: Option<&CancelToken>) -> Result<(u64, u64)> {
     let mut files = 0u64;
     let mut bytes = 0u64;
     let mut seen: HashMap<FileIdentity, ()> = HashMap::new();
     for d in dirs {
-        walk(&source.join(d), &mut |p: &Path, size: u64| {
-            files += 1;
-            match filelock::identity_of(p) {
-                Ok(id) => {
-                    if seen.insert(id, ()).is_none() {
-                        bytes += size;
-                    }
+        walk(
+            &source.join(d),
+            &mut |p: &Path, size: u64| {
+                if cancel.is_some_and(|c| c.is_cancelled()) {
+                    return Err(Error::Cancelled);
                 }
-                // The identity cannot be read (another program holds the file): count it as its own copy, which is the
-                // worst case the free-space check has to cover.
-                Err(_) => bytes += size,
-            }
-            Ok(())
-        })?;
+                files += 1;
+                match filelock::identity_of(p) {
+                    Ok(id) => {
+                        if seen.insert(id, ()).is_none() {
+                            bytes += size;
+                        }
+                    }
+                    // The identity cannot be read (another program holds the file): count it as its own copy, which is
+                    // the worst case the free-space check has to cover.
+                    Err(_) => bytes += size,
+                }
+                Ok(())
+            },
+            cancel,
+        )?;
     }
     Ok((files, bytes))
 }
 
-fn walk(dir: &Path, f: &mut impl FnMut(&Path, u64) -> Result<()>) -> Result<()> {
+fn walk(dir: &Path, f: &mut impl FnMut(&Path, u64) -> Result<()>, cancel: Option<&CancelToken>) -> Result<()> {
+    if cancel.is_some() {
+        run_measure_hook();
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(Error::Cancelled);
+        }
+    }
     let mut entries = fs::read_dir(dir).at(dir)?.collect::<std::io::Result<Vec<_>>>().at(dir)?;
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(Error::Cancelled);
+        }
         let p = e.path();
         let kind = e.file_type().at(&p)?;
         if kind.is_dir() {
-            walk(&p, f)?;
+            walk(&p, f, cancel)?;
         } else if kind.is_file() {
             f(&p, e.metadata().at(&p)?.len())?;
         } else {
@@ -1045,11 +1193,15 @@ mod tests {
         let sink = CollectMoveSink::default();
         let out = move_library(&plan, &sink, &CancelToken::default()).unwrap();
         assert!(!out.copied);
+        assert!(out.left_behind.is_empty(), "a clean same-volume rename leaves no managed path: {:?}", out.left_behind);
         for dir in ["store", "models", "engines", "runs"] {
             assert!(target.join(dir).is_dir(), "{dir} moved");
             assert!(!src.join(dir).exists(), "{dir} is not left behind");
         }
         assert!(target.join("models/local/M/imported/m.gguf").is_file());
+        assert_eq!(fs::read(target.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+        assert_eq!(fs::read(target.join("models/local/M/imported/plinth.manifest.json")).unwrap(), b"{}");
+        assert!(same_file::is_same_file(target.join("store/sha256/aa/blob"), target.join("models/local/M/imported/m.gguf")).unwrap());
         assert_eq!(fs::metadata(target.join("store/sha256/aa/blob")).unwrap().len(), 4096);
         assert_eq!(fs::read(src.join("notes.txt")).unwrap(), b"mine", "the root keeps what the person put there");
         assert_eq!(sink.events().last().unwrap().state, MoveState::Done);
@@ -1371,6 +1523,187 @@ mod tests {
             self.one.emit(p);
             self.two.emit(p);
         }
+    }
+
+    /// Devin severe finding at 11c0d58: a managed folder (`venvs`) that first appears at the source while the
+    /// cross-volume copy is running must be re-enumerated, reconciled and included before publication.
+    #[test]
+    fn a_managed_folder_first_created_during_a_cross_volume_copy_is_converged_and_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        assert!(!src.join("venvs").exists());
+        write(&src.join("store/aaa-large-first.bin"), &vec![b'Q'; 9 << 20]);
+        let target = d.path().join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        assert!(!plan.dirs.iter().any(|dir| dir == "venvs"), "{:?}", plan.dirs);
+        let repair = src.join("venvs/basalt/v0.8.0-cuda13/repair.txt");
+        let created = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let created2 = created.clone();
+        let repair2 = repair.clone();
+        let sink = FnMoveSink(move |p: &MoveProgress| {
+            if p.state == MoveState::Running
+                && p.bytes_done >= 8 << 20
+                && !created2.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                write(&repair2, b"repaired environment created during the copy");
+                write(&repair2.with_file_name("uv.lock"), b"version = 1\n");
+            }
+        });
+        let collect = CollectMoveSink::default();
+        let both = PairSinks { one: &sink, two: &collect };
+        let out = move_library(&plan, &both, &CancelToken::default()).unwrap();
+        assert!(created.load(std::sync::atomic::Ordering::SeqCst), "the venvs tree first appeared during the copy");
+        assert!(out.left_behind.contains(&src.join("venvs")), "{:?}", out.left_behind);
+        assert_eq!(fs::read(&repair).unwrap(), b"repaired environment created during the copy");
+        assert_eq!(fs::read(target.join("venvs/basalt/v0.8.0-cuda13/repair.txt")).unwrap(), b"repaired environment created during the copy");
+        assert_eq!(fs::read(target.join("venvs/basalt/v0.8.0-cuda13/uv.lock")).unwrap(), b"version = 1\n");
+        assert_eq!(collect.events().last().unwrap().state, MoveState::Done);
+        assert!(leftover_staging(&target).is_none());
+    }
+
+    struct ThreadHookGuard {
+        measure: bool,
+    }
+
+    impl ThreadHookGuard {
+        fn after_reconcile(hook: impl FnMut() + 'static) -> Self {
+            super::AFTER_RECONCILE_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+            Self { measure: false }
+        }
+
+        fn measure(hook: impl FnMut() + 'static) -> Self {
+            super::MEASURE_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+            Self { measure: true }
+        }
+    }
+
+    impl Drop for ThreadHookGuard {
+        fn drop(&mut self) {
+            if self.measure {
+                super::MEASURE_TEST_HOOK.with(|slot| *slot.borrow_mut() = None);
+            } else {
+                super::AFTER_RECONCILE_TEST_HOOK.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+    }
+
+    /// A same-name replacement that happens after reconcile but before verification must be picked up by a bounded
+    /// convergence pass instead of publishing the stale bytes or failing while the source is still changing once.
+    #[test]
+    fn a_same_name_replacement_after_reconcile_is_converged_before_publication() {
+        let old_bytes = b"old-content-1234";
+        let new_bytes = b"new-content-5678";
+        assert_eq!(old_bytes.len(), new_bytes.len());
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let file = src.join("store/late-replacement.txt");
+        write(&file, old_bytes);
+        let target = d.path().join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let file2 = file.clone();
+        let _guard = ThreadHookGuard::after_reconcile(move || {
+            if calls2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                let tmp = file2.with_extension("plinth-replacement-tmp");
+                fs::write(&tmp, new_bytes).unwrap();
+                fs::rename(&tmp, &file2).unwrap();
+            }
+        });
+        let out = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap();
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2, "the move converged again after the replacement");
+        assert_eq!(fs::read(&file).unwrap(), new_bytes, "the live source keeps the replacement");
+        assert_eq!(fs::read(target.join("store/late-replacement.txt")).unwrap(), new_bytes, "the target gets the replacement");
+        assert!(out.left_behind.contains(&src.join("store")), "{:?}", out.left_behind);
+        assert!(leftover_staging(&target).is_none());
+    }
+
+    /// A source that keeps replacing a file on every convergence pass must fail safely after the bounded number of
+    /// passes: the target is never published, staging is gone, and the source remains whole at its old path.
+    #[test]
+    fn a_source_that_never_stabilizes_fails_safely_within_the_bound() {
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let file = src.join("store/unstable.txt");
+        write(&file, b"version-000000");
+        let target = d.path().join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let file2 = file.clone();
+        let _guard = ThreadHookGuard::after_reconcile(move || {
+            let n = calls2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            fs::write(&file2, format!("version-{n:06}")).unwrap();
+        });
+        let collect = CollectMoveSink::default();
+        let err = move_library(&plan, &collect, &CancelToken::default()).unwrap_err();
+        let attempts = calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(attempts, super::MAX_CONVERGENCE_PASSES, "the convergence loop is bounded");
+        assert!(matches!(err, Error::Move(MoveError::VerifyFailed { .. })), "{err:?}");
+        assert!(!target.exists(), "an unstable copy is never published");
+        assert!(leftover_staging(&target).is_none(), "only the private staging folder was removed");
+        assert!(sealed_entries(&src).is_empty());
+        assert_eq!(fs::read(&file).unwrap(), format!("version-{attempts:06}").as_bytes(), "the last source write stays at the old root");
+        assert_eq!(fs::read(src.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+        assert_eq!(collect.events().last().unwrap().state, MoveState::Failed);
+    }
+
+    /// Cancellation that arrives during the final `measure()` traversal must clean staging and return Cancelled
+    /// without changing the target or the source.
+    #[test]
+    fn cancelling_during_the_final_measure_stops_before_publication() {
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let target = d.path().join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        let cancel = CancelToken::default();
+        let cancel2 = cancel.clone();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired2 = fired.clone();
+        let _guard = ThreadHookGuard::measure(move || {
+            if !fired2.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                cancel2.cancel();
+            }
+        });
+        let collect = CollectMoveSink::default();
+        let err = move_library(&plan, &collect, &cancel).unwrap_err();
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "the cancellation landed inside the final measure");
+        assert!(matches!(err, Error::Cancelled), "{err:?}");
+        assert!(!target.exists(), "cancellation during measure does not publish");
+        assert!(leftover_staging(&target).is_none(), "staging was cleaned");
+        assert_eq!(fs::read(src.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+        assert_eq!(collect.events().last().unwrap().state, MoveState::Cancelled);
+    }
+
+    /// A cancellation that arrives after publication is the commit point: it must not roll back/delete either copy or
+    /// be reported as Cancelled; the move finishes Done with the target's new content preserved.
+    #[test]
+    fn a_cancel_after_publication_is_done_and_preserves_both_copies() {
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let target = d.path().join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        let cancel = CancelToken::default();
+        let cancel2 = cancel.clone();
+        let target2 = target.clone();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired2 = fired.clone();
+        let sink = FnMoveSink(move |p: &MoveProgress| {
+            if p.state == MoveState::Done && !fired2.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                write(&target2.join("store/published-target-only.txt"), b"written at publication");
+                cancel2.cancel();
+            }
+        });
+        let collect = CollectMoveSink::default();
+        let both = PairSinks { one: &sink, two: &collect };
+        let out = move_library(&plan, &both, &cancel).unwrap();
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(out.copied);
+        assert_eq!(fs::read(target.join("store/published-target-only.txt")).unwrap(), b"written at publication");
+        assert_eq!(fs::read(target.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+        assert_eq!(fs::read(src.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+        assert_eq!(collect.events().last().unwrap().state, MoveState::Done, "publication is never reported as Cancelled");
+        assert!(leftover_staging(&target).is_none());
     }
 
     /// A package installed into the source environment after the directory was listed during the copy must reach the

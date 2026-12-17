@@ -5733,6 +5733,31 @@ mod serve_python_env_tests {
         std::fs::write(dir.join("METADATA"), format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")).unwrap();
     }
 
+    /// Every path, kind, size and SHA-256 under a fixture folder: used to prove the old and new library copies are
+    /// both complete before the old location is made unavailable.
+    fn snapshot_tree(dir: &Path) -> Vec<(String, &'static str, u64, String)> {
+        fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, &'static str, u64, String)>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for e in entries {
+                let p = e.path();
+                let rel = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+                if p.is_dir() {
+                    out.push((rel, "dir", 0, String::new()));
+                    walk(base, &p, out);
+                } else if p.is_file() {
+                    let bytes = std::fs::read(&p).unwrap();
+                    out.push((rel, "file", bytes.len() as u64, plinth_core::hash::sha256_bytes(&bytes)));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if dir.is_dir() {
+            walk(dir, dir, &mut out);
+        }
+        out
+    }
+
     fn build_at(root: &Path, python: Option<&Path>, locked: bool) -> InstalledBuild {
         std::fs::create_dir_all(root.join("bin")).unwrap();
         std::fs::write(root.join("bin").join("basalt.exe"), b"exe").unwrap();
@@ -6186,23 +6211,40 @@ mod serve_python_env_tests {
             other => panic!("the isolated environment must be ready before the move: {other:?}"),
         }
 
+        let build_before = snapshot_tree(&root);
+        let env_before = snapshot_tree(&isolated);
         let new_lib = t.path().join("new lib");
         let plan = plinth_runtime::plan_move_with(&lib, &new_lib, plinth_runtime::MoveOptions { force_copy: true, available_bytes: None }).unwrap();
         assert!(plan.dirs.iter().any(|dir| dir == "venvs"), "the move plan includes the isolated environment folder: {:?}", plan.dirs);
-        plinth_runtime::move_library(&plan, &plinth_runtime::NullMoveSink, &plinth_runtime::CancelToken::default()).unwrap();
-        assert!(!lib.join("venvs").exists(), "the old library no longer has the environment");
-        std::fs::remove_dir_all(&lib).unwrap();
+        let out = plinth_runtime::move_library(&plan, &plinth_runtime::NullMoveSink, &plinth_runtime::CancelToken::default()).unwrap();
+        assert!(out.copied);
+        assert!(out.left_behind.contains(&lib.join("venvs")), "the kept source is reported: {:?}", out.left_behind);
+
+        // A cross-volume move keeps the source copy: both the old root and the new root must be complete byte for byte
+        // before the old location is made unavailable.
+        let new_root = new_lib.join("engines").join("basalt").join("v0.8.0-cuda13");
+        let new_env = new_lib.join("venvs").join("basalt").join("v0.8.0-cuda13");
+        assert_eq!(snapshot_tree(&root), build_before, "the old build stays complete at the old root");
+        assert_eq!(snapshot_tree(&isolated), env_before, "the old environment stays complete at the old root");
+        assert_eq!(snapshot_tree(&new_root), build_before, "the moved build is complete and matches its source bytes");
+        assert_eq!(snapshot_tree(&new_env), env_before, "the moved environment is complete and matches its source bytes");
+        let expected_py = new_env.join(".venv").join("Scripts").join("python.exe");
+        assert!(isolated.join(".venv").join("Scripts").join("python.exe").is_file(), "the source interpreter is still present");
+        assert!(expected_py.is_file(), "the moved interpreter is present before hiding the old location");
+
+        // Temporarily rename only the fixture's old library location so it is inaccessible while its verified copy
+        // remains intact; the moved build must select the interpreter at the new target rather than falling back.
+        let old_unavailable = t.path().join("old lib unavailable");
+        std::fs::rename(&lib, &old_unavailable).unwrap();
         assert!(!lib.exists(), "the old library location is unavailable");
 
-        let new_root = new_lib.join("engines").join("basalt").join("v0.8.0-cuda13");
         let moved = crate::engine_build::installed_from(&new_root).expect("the moved build still has its record");
-        let expected_py = new_lib.join("venvs").join("basalt").join("v0.8.0-cuda13").join(".venv").join("Scripts").join("python.exe");
         match serve_python_env(&moved) {
             ServePythonEnv::Ready { python, packages } => {
                 assert_eq!(python, expected_py, "the selected interpreter is the moved isolated environment, not the shared Python");
                 assert_eq!(packages, 9);
             }
-            other => panic!("the moved isolated environment must satisfy uv.lock after the old location is gone: {other:?}"),
+            other => panic!("the moved isolated environment must satisfy uv.lock after the old location is unavailable: {other:?}"),
         }
         let dirs = crate::engine_build::dll_search_dirs(&moved);
         assert!(dirs.iter().any(|d| d == expected_py.parent().unwrap()), "the launch search path names the moved environment: {dirs:?}");
@@ -6215,6 +6257,9 @@ mod serve_python_env_tests {
         let prefix = String::from_utf8_lossy(&out.stdout).trim().to_string();
         assert!(prefix.to_ascii_lowercase().contains(&new_lib.to_string_lossy().to_ascii_lowercase()), "the moved interpreter reports its new prefix: {prefix}");
         assert!(!prefix.to_ascii_lowercase().contains(&lib.to_string_lossy().to_ascii_lowercase()), "the moved interpreter does not name the old location: {prefix}");
+
+        std::fs::rename(&old_unavailable, &lib).unwrap();
+        assert_eq!(snapshot_tree(&lib.join("venvs").join("basalt").join("v0.8.0-cuda13")), env_before, "the temporarily renamed source fixture is restored intact");
 
         // Without the moved environment the recorded bare Python is checked and reported as not ready (the recovery
         // message then names the new isolated folder), never silently treated as healthy.

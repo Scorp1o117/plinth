@@ -933,7 +933,8 @@ fn cli_library_move_carries_repaired_environment_and_keeps_rollback_and_manifest
     assert!(plan.dirs.iter().any(|d| d == "venvs"), "the move plan includes venvs: {:?}", plan.dirs);
     plinth_runtime::move_library(&plan, &plinth_runtime::NullMoveSink, &plinth_runtime::CancelToken::default()).unwrap();
     assert!(lib.join("venvs").is_dir(), "the old library keeps its verified copy at the old path");
-    assert_eq!(snapshot_tree(&lib.join("venvs").join("basalt").join("v0.8.0-cuda13")), recovery_before, "the kept old copy is byte for byte intact");
+    assert_eq!(snapshot_tree(&lib.join("venvs").join("basalt").join("v0.8.0-cuda13")), recovery_before, "the kept old environment copy is byte for byte intact");
+    assert_eq!(snapshot_tree(&lib.join("engines/basalt/v0.8.0-cuda13")), build_before, "the kept old build copy is byte for byte intact");
     std::fs::remove_dir_all(&lib).unwrap();
     assert!(!lib.exists(), "the old location is unavailable");
     let moved_s = moved.to_string_lossy().into_owned();
