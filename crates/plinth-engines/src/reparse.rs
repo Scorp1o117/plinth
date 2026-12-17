@@ -14,13 +14,8 @@ use std::path::Path;
 
 /// Windows `FILE_ATTRIBUTE_REPARSE_POINT`.
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-/// Cloud Files residency flags: a known Cloud Files entry with any of these attributes may fetch its
-/// content from the provider when its bytes are opened or read.
-const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
-const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+/// Cloud Files residency flag used by the remote-placeholder tests.
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
-const FILE_ATTRIBUTE_REMOTE_MASK: u32 =
-    FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 /// Windows `FILE_FLAG_OPEN_NO_RECALL`: metadata handles must never trigger a Cloud Files recall.
 const FILE_FLAG_OPEN_NO_RECALL: u32 = 0x0010_0000;
 /// Windows `FILE_FLAG_OPEN_REPARSE_POINT` and `FILE_FLAG_BACKUP_SEMANTICS`.
@@ -56,111 +51,20 @@ pub(crate) fn reparse_point_is_link(attributes: u32, tag: u32) -> bool {
     !is_cloud_files_tag(tag)
 }
 
-pub(crate) fn cloud_attributes_may_recall(attributes: u32) -> bool {
-    attributes & FILE_ATTRIBUTE_REMOTE_MASK != 0
-}
-
 /// How a cached component archive at `path` may be used before the budget and disk prechecks.
-/// Only `Local` may be opened/hashed for the incremental estimate; `CloudRemote` may call the
-/// provider on content access and must reserve the full need instead; `Protected` paths are never
-/// overwritten, removed, or followed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CacheFileKind {
-    Missing,
-    Local,
-    CloudRemote,
-    Protected,
-}
+/// Shared with the runtime downloader's cache guard so the precheck, reuse and final publication
+/// agree on one classification and one synthetic test hook.
+pub(crate) use plinth_runtime::cache_guard::CacheFileKind;
 
-/// Classifies a cache path using metadata only. On Windows the metadata handle is opened with
-/// `FILE_READ_ATTRIBUTES` and `FILE_FLAG_OPEN_NO_RECALL` (and `OPEN_REPARSE_POINT`), so a Cloud
-/// Files placeholder is never hydrated by this check; no content is opened or read.
+/// Classifies a cache path using metadata only, without following links or recalling Cloud Files content.
 pub(crate) fn cache_file_kind(path: &Path) -> CacheFileKind {
-    #[cfg(test)]
-    if let Some(kind) = testing::cache_file_kind(path) {
-        return kind;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        let mut open = std::fs::OpenOptions::new();
-        open.access_mode(FILE_READ_ATTRIBUTES);
-        open.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL);
-        let file = match open.open(path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CacheFileKind::Missing,
-            Err(_) => return CacheFileKind::Protected,
-        };
-        let meta = match file.metadata() {
-            Ok(meta) => meta,
-            Err(_) => return CacheFileKind::Protected,
-        };
-        if meta.file_type().is_symlink() {
-            return CacheFileKind::Protected;
-        }
-        let Some((attributes, tag)) = file_attribute_tag(&file) else {
-            return CacheFileKind::Protected;
-        };
-        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            if !is_cloud_files_tag(tag) || reparse_point_is_link(attributes, tag) {
-                return CacheFileKind::Protected;
-            }
-            if cloud_attributes_may_recall(attributes) {
-                return CacheFileKind::CloudRemote;
-            }
-        }
-        if meta.is_file() {
-            CacheFileKind::Local
-        } else {
-            CacheFileKind::Protected
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => CacheFileKind::Local,
-            Ok(_) => CacheFileKind::Protected,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => CacheFileKind::Missing,
-            Err(_) => CacheFileKind::Protected,
-        }
-    }
+    plinth_runtime::cache_guard::cache_file_kind(path)
 }
 
-/// Opens a cache file for content verification only when it is classified `Local` both before and
-/// after opening. On Windows the content handle carries `FILE_FLAG_OPEN_NO_RECALL` and its handle
-/// attributes are checked as well, so a placeholder that became remote fails closed without a
-/// provider callback.
+/// Opens a cache file for content verification only when it is classified `Local` before and after
+/// opening, through the runtime cache guard's no-recall handle and identity checks.
 pub(crate) fn open_local_cache_content(path: &Path) -> Option<std::fs::File> {
-    if cache_file_kind(path) != CacheFileKind::Local {
-        return None;
-    }
-    let mut open = std::fs::OpenOptions::new();
-    open.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        open.custom_flags(FILE_FLAG_OPEN_NO_RECALL);
-    }
-    let file = open.open(path).ok()?;
-    if cache_file_kind(path) != CacheFileKind::Local {
-        return None;
-    }
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    #[cfg(windows)]
-    {
-        if let Some((attributes, tag)) = file_attribute_tag(&file) {
-            if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                && (!is_cloud_files_tag(tag) || reparse_point_is_link(attributes, tag) || cloud_attributes_may_recall(attributes))
-            {
-                return None;
-            }
-        } else {
-            return None;
-        }
-    }
+    let file = plinth_runtime::cache_guard::open_local_cache_content(path)?;
     #[cfg(test)]
     testing::note_content_read();
     Some(file)
@@ -271,27 +175,17 @@ pub(crate) fn handle_is_link(path: &Path, file: &std::fs::File, meta: &std::fs::
     }
 }
 
-/// Test-only synthetic reparse metadata. Thread-local so tests running in parallel do not share or
-/// alter each other, and no real sync folder or filesystem reparse point is touched.
+/// Test-only synthetic reparse metadata. Rules live in the runtime cache guard's process-wide hook,
+/// keyed by their exact temporary paths, so the runtime downloader's worker threads see the same
+/// classification the test placed on its cache path while parallel tests stay isolated.
 #[cfg(test)]
 pub(crate) mod testing {
-    use std::cell::{Cell, RefCell};
-    use std::path::{Path, PathBuf};
+    use std::cell::Cell;
+    use std::path::Path;
 
-    #[derive(Debug, Clone, Copy)]
-    pub(crate) enum SyntheticReparse {
-        /// Classify the path as a reparse point carrying this tag.
-        Tag(u32),
-        /// Classify the path as a reparse point carrying this tag and these file attributes.
-        TagWithAttributes { tag: u32, attributes: u32 },
-        /// Classify the path as a reparse point whose tag could not be read.
-        Unreadable,
-    }
-
-    type Rule = Box<dyn Fn(&Path) -> Option<SyntheticReparse>>;
+    pub(crate) use plinth_runtime::cache_guard::SyntheticReparse;
 
     thread_local! {
-        static RULES: RefCell<Vec<Rule>> = const { RefCell::new(Vec::new()) };
         static CONTENT_READS: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -310,23 +204,12 @@ pub(crate) mod testing {
         CONTENT_READS.with(|n| n.set(n.get().saturating_add(1)));
     }
 
-    struct PopOnDrop;
-    impl Drop for PopOnDrop {
-        fn drop(&mut self) {
-            RULES.with(|rules| {
-                rules.borrow_mut().pop();
-            });
-        }
-    }
-
-    /// Runs `f` with a thread-local synthetic classification rule.
+    /// Runs `f` with a synthetic classification rule shared with the runtime cache guard.
     pub(crate) fn with_rule<R>(
-        rule: impl Fn(&Path) -> Option<SyntheticReparse> + 'static,
+        rule: impl Fn(&Path) -> Option<SyntheticReparse> + Send + Sync + 'static,
         f: impl FnOnce() -> R,
     ) -> R {
-        RULES.with(|rules| rules.borrow_mut().push(Box::new(rule)));
-        let _pop = PopOnDrop;
-        f()
+        plinth_runtime::cache_guard::test_hooks::with_rule(rule, f)
     }
 
     /// Marks exactly `path` as a reparse point with synthetic `tag` while `f` runs.
@@ -353,29 +236,6 @@ pub(crate) mod testing {
         )
     }
 
-    pub(crate) fn cache_file_kind(path: &Path) -> Option<super::CacheFileKind> {
-        use super::{CacheFileKind, cloud_attributes_may_recall, is_cloud_files_tag, reparse_point_is_link};
-        lookup(path).map(|kind| match kind {
-            SyntheticReparse::Tag(tag) => {
-                if is_cloud_files_tag(tag) {
-                    CacheFileKind::Local
-                } else {
-                    CacheFileKind::Protected
-                }
-            }
-            SyntheticReparse::TagWithAttributes { tag, attributes } => {
-                if !is_cloud_files_tag(tag) || reparse_point_is_link(attributes, tag) {
-                    CacheFileKind::Protected
-                } else if cloud_attributes_may_recall(attributes) {
-                    CacheFileKind::CloudRemote
-                } else {
-                    CacheFileKind::Local
-                }
-            }
-            SyntheticReparse::Unreadable => CacheFileKind::Protected,
-        })
-    }
-
     /// Marks exactly `path` as a reparse point whose tag cannot be read while `f` runs.
     pub(crate) fn with_unreadable<R>(path: &Path, f: impl FnOnce() -> R) -> R {
         let target = path.to_path_buf();
@@ -383,10 +243,7 @@ pub(crate) mod testing {
     }
 
     pub(crate) fn lookup(path: &Path) -> Option<SyntheticReparse> {
-        RULES.with(|rules| {
-            let rules = rules.borrow();
-            rules.iter().rev().find_map(|rule| rule(path))
-        })
+        plinth_runtime::cache_guard::test_hooks::lookup(path)
     }
 }
 

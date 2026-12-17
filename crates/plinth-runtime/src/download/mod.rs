@@ -684,36 +684,37 @@ impl Job {
         let manifest_id = req.manifest_id();
 
         // 1. Dedup before download.
+        let mut asset_replaceable: Option<crate::cache_guard::CacheEntry> = None;
         if let (Target::Asset { dest, .. }, Some(hash)) = (&target, req.expected_sha256.clone()) {
-            // A pinned asset that is already in place and correct is not fetched again.
+            // A pinned asset that is already in place and correct is not fetched again. Protected entries are
+            // refused without reading; a local cache is hashed through a no-recall handle; a CloudRemote entry
+            // is opened only after the engine's budget/space gate has allowed this downloader call.
             let dest = dest.clone();
-            let size = req.expected_size;
-            let present = tokio::task::spawn_blocking(move || -> Option<u64> {
-                let len = std::fs::metadata(&dest).ok()?.len();
-                if size.is_some_and(|s| s != len) {
-                    return None;
+            let size = req.expected_size.unwrap_or(0);
+            let dedup = tokio::task::spawn_blocking(move || crate::cache_guard::check_asset_cache(&dest, &hash, size))
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))??;
+            match dedup {
+                crate::cache_guard::AssetDedup::Verified { size: len } => {
+                    let Target::Asset { dest, .. } = &target else { unreachable!() };
+                    return Ok(DownloadOutcome {
+                        task_id,
+                        placement: DownloadPlacement::AlreadyInStore,
+                        sha256: req.expected_sha256.clone().unwrap_or_default(),
+                        size: len,
+                        blob: dest.clone(),
+                        materialized: dest.clone(),
+                        verified: true,
+                        resumed_bytes: 0,
+                        endpoint: None,
+                        source: None,
+                        failed_endpoints: vec![],
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    });
                 }
-                let (sha, _) = plinth_core::hash::sha256_file(&dest).ok()?;
-                (sha == hash).then_some(len)
-            })
-            .await
-            .map_err(|e| Error::Internal(e.to_string()))?;
-            if let Some(len) = present {
-                let Target::Asset { dest, .. } = &target else { unreachable!() };
-                return Ok(DownloadOutcome {
-                    task_id,
-                    placement: DownloadPlacement::AlreadyInStore,
-                    sha256: req.expected_sha256.clone().unwrap_or_default(),
-                    size: len,
-                    blob: dest.clone(),
-                    materialized: dest.clone(),
-                    verified: true,
-                    resumed_bytes: 0,
-                    endpoint: None,
-                    source: None,
-                    failed_endpoints: vec![],
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                });
+                crate::cache_guard::AssetDedup::NotVerified { replaceable } => {
+                    asset_replaceable = replaceable;
+                }
             }
         }
         if let (Target::Store | Target::Staged { .. }, Some(hash)) = (&target, req.expected_sha256.clone()) {
@@ -1229,6 +1230,7 @@ impl Job {
         // The completed file's bytes were charged on the partial file as they came in; the meter stays here so the record can
         // follow them to where they end up (the store blob, the asset's destination, or the quarantine folder).
         tally = job.tally.take().or(tally);
+        let publish_control = job.control.clone();
         drop(job); // closes the file handles
 
         let verified = req.expected_sha256.is_some();
@@ -1254,20 +1256,27 @@ impl Job {
         let manifest_id2 = staged.is_none().then_some(manifest_id);
         if let Target::Asset { dest, .. } = &target {
             let (part2, state2, dest2) = (part.clone(), state_path.clone(), dest.clone());
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                if let Some(p) = dest2.parent() {
-                    std::fs::create_dir_all(p).at(p)?;
-                }
-                // Same volume as the partial file, so this is an atomic rename.
-                if dest2.exists() {
-                    std::fs::remove_file(&dest2).at(&dest2)?;
-                }
-                std::fs::rename(&part2, &dest2).at(&dest2)?;
-                let _ = std::fs::remove_file(&state2);
-                Ok(())
+            let control = publish_control.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let cancelled = || matches!(*control.borrow(), Control::Pause | Control::Cancel | Control::CancelKeep);
+                crate::cache_guard::publish_asset(&part2, &state2, &dest2, asset_replaceable, &cancelled)
             })
             .await
-            .map_err(|e| Error::Internal(e.to_string()))??;
+            .map_err(|e| Error::Internal(e.to_string()))?;
+            match result {
+                Ok(()) => {}
+                Err(Error::Cancelled) => {
+                    if matches!(*publish_control.borrow(), Control::Cancel) {
+                        let freed = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                        if really_deleted(&part) {
+                            let _ = std::fs::remove_file(&state_path);
+                            give_the_part_back(&inner, &part, freed, tally.as_ref(), "the cancelled download's partial file");
+                        }
+                    }
+                    return Err(Error::Cancelled);
+                }
+                Err(e) => return Err(e),
+            }
             // The file was renamed onto its destination, so the bytes it holds stayed: the record moves with it.
             if let Some(t) = &tally {
                 let _ = t.rename_charged(&part, dest);

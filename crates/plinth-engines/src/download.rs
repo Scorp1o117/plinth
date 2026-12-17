@@ -295,6 +295,42 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    /// Loopback HTTP server whose GET response is held between the headers and the body until `release` is sent.
+    /// HEAD answers immediately. This is the deterministic barrier used to create a competing cache entry while the
+    /// real `RuntimeDownloader` is still transferring bytes.
+    fn serve_gated(body: Vec<u8>) -> (String, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let body_server = body.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                let (body, started, release) = (body_server.clone(), started_tx.clone(), release_rx.clone());
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    let mut head = false;
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        head |= line.starts_with("HEAD");
+                    }
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    if !head {
+                        let _ = started.send(());
+                        let _ = release.lock().unwrap().recv();
+                        let _ = s.write_all(&body);
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/gated.bin"), started_rx, release_tx)
+    }
+
     /// HTTP/1.1 server answering every request with the whole body (a server that ignores `Range`).
     fn serve(body: Vec<u8>) -> String {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -699,5 +735,518 @@ mod tests {
         let req = request(vec![url], dir.path(), &good);
         downloader.download(&req, &NoProgress).unwrap();
         assert_eq!(std::fs::read(&req.dest).unwrap(), good, "a tampered cache is not reused; the verified bytes replace it");
+    }
+
+    // ---- PR #366 P2: protection must hold through RuntimeDownloader's final publication ----
+
+    use plinth_runtime::cache_guard::test_hooks;
+
+    const TAG_UNKNOWN: u32 = 0x8000_0017;
+    const TAG_CLOUD: u32 = 0x9000_001A;
+    const REPARSE: u32 = 0x400;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    const OCCUPANT: &[u8] = b"protected cache occupant keep 91f2";
+
+    struct HookGate {
+        entered: std::sync::Mutex<bool>,
+        release: std::sync::Mutex<bool>,
+        entered_cv: std::sync::Condvar,
+        release_cv: std::sync::Condvar,
+    }
+
+    impl HookGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entered: std::sync::Mutex::new(false),
+                release: std::sync::Mutex::new(false),
+                entered_cv: std::sync::Condvar::new(),
+                release_cv: std::sync::Condvar::new(),
+            })
+        }
+
+        fn enter_and_wait(&self) {
+            *self.entered.lock().unwrap() = true;
+            self.entered_cv.notify_all();
+            let mut released = self.release.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !*released {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                released = self.release_cv.wait_timeout(released, left).unwrap().0;
+            }
+        }
+
+        fn wait_entered(&self) {
+            let mut entered = self.entered.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !*entered {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!left.is_zero(), "the publication hook was not reached");
+                entered = self.entered_cv.wait_timeout(entered, left).unwrap().0;
+            }
+        }
+
+        fn release(&self) {
+            *self.release.lock().unwrap() = true;
+            self.release_cv.notify_all();
+        }
+    }
+
+    struct FlagSink {
+        cancel: Arc<AtomicBool>,
+        observed: Arc<AtomicBool>,
+    }
+
+    impl Progress for FlagSink {
+        fn event(&self, _: ProgressEvent) {}
+        fn cancelled(&self) -> bool {
+            let cancelled = self.cancel.load(Ordering::SeqCst);
+            if cancelled {
+                self.observed.store(true, Ordering::SeqCst);
+            }
+            cancelled
+        }
+    }
+
+    fn replaced_backups(dest: &Path) -> Vec<std::path::PathBuf> {
+        let parent = dest.parent().unwrap();
+        let prefix = format!(".{}.replaced-", dest.file_name().unwrap().to_string_lossy());
+        let mut out: Vec<std::path::PathBuf> = std::fs::read_dir(parent)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    fn download_parts(root: &Path) -> Vec<std::path::PathBuf> {
+        let downloads = root.join("downloads");
+        let mut out: Vec<std::path::PathBuf> = std::fs::read_dir(downloads)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        name.ends_with(".part") || name.ends_with(".part.json")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    #[cfg(windows)]
+    fn make_directory_link(link: &Path, target: &Path) -> bool {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    fn make_directory_link(link: &Path, target: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[test]
+    fn protected_unknown_tag_created_during_download_is_preserved_without_read() {
+        use crate::reparse::testing::{with_rule, SyntheticReparse};
+        let body = vec![7u8; 4096];
+        let (url, started, release) = serve_gated(body.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![url], dir.path(), &body);
+        let dest = req.dest.clone();
+        test_hooks::reset_content_reads(&dest);
+        let created = Arc::new(AtomicBool::new(false));
+        let rule_dest = dest.clone();
+        let rule_created = created.clone();
+        let rule = move |p: &Path| {
+            (p == rule_dest && rule_created.load(Ordering::SeqCst)).then_some(SyntheticReparse::Tag(TAG_UNKNOWN))
+        };
+        let helper_dest = dest.clone();
+        let helper_created = created.clone();
+        let helper = std::thread::spawn(move || {
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::fs::create_dir_all(helper_dest.parent().unwrap()).unwrap();
+            std::fs::write(&helper_dest, OCCUPANT).unwrap();
+            helper_created.store(true, Ordering::SeqCst);
+            release.send(()).unwrap();
+        });
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        let res = with_rule(rule, || downloader.download(&req, &NoProgress));
+        helper.join().unwrap();
+        assert_eq!(std::fs::read(&dest).ok().as_deref(), Some(OCCUPANT), "protected entry bytes must survive: res={res:?}");
+        assert!(res.is_err(), "publishing over a protected cache entry must fail closed: {res:?}");
+        assert_eq!(test_hooks::content_reads(&dest), 0, "a protected entry must not have its content read");
+        assert!(replaced_backups(&dest).is_empty());
+    }
+
+    #[test]
+    fn concurrent_plain_file_created_during_download_is_preserved() {
+        let body = vec![7u8; 4096];
+        let (url, started, release) = serve_gated(body.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![url], dir.path(), &body);
+        let dest = req.dest.clone();
+        let helper_dest = dest.clone();
+        let helper = std::thread::spawn(move || {
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::fs::create_dir_all(helper_dest.parent().unwrap()).unwrap();
+            std::fs::write(&helper_dest, OCCUPANT).unwrap();
+            release.send(()).unwrap();
+        });
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        let res = downloader.download(&req, &NoProgress);
+        helper.join().unwrap();
+        assert_eq!(std::fs::read(&dest).ok().as_deref(), Some(OCCUPANT), "a concurrent plain file must survive: res={res:?}");
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains(&dest.to_string_lossy().to_string()), "{err}");
+        assert!(replaced_backups(&dest).is_empty());
+    }
+
+    #[test]
+    fn protected_unknown_tag_present_before_download_is_refused_without_read() {
+        use crate::reparse::testing::with_tag;
+        let body = vec![7u8; 4096];
+        let url = serve(body.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![url], dir.path(), &body);
+        std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req.dest, OCCUPANT).unwrap();
+        test_hooks::reset_content_reads(&req.dest);
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        let res = with_tag(&req.dest, TAG_UNKNOWN, || downloader.download(&req, &NoProgress));
+        assert_eq!(std::fs::read(&req.dest).ok().as_deref(), Some(OCCUPANT), "protected entry must not be replaced: res={res:?}");
+        assert!(res.is_err(), "a protected entry must be refused before any download: {res:?}");
+        assert_eq!(test_hooks::content_reads(&req.dest), 0, "a protected entry must not be read");
+        assert!(replaced_backups(&req.dest).is_empty());
+    }
+
+    #[test]
+    fn link_created_during_download_is_left_in_place_and_target_preserved() {
+        let body = vec![7u8; 4096];
+        let (url, started, release) = serve_gated(body.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![url], dir.path(), &body);
+        let dest = req.dest.clone();
+        let target_dir = dir.path().join("link-target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let target_file = target_dir.join("keep.txt");
+        std::fs::write(&target_file, b"link target keep 76aa").unwrap();
+        let helper_dest = dest.clone();
+        let helper_target = target_file.clone();
+        let helper = std::thread::spawn(move || {
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::fs::create_dir_all(helper_dest.parent().unwrap()).unwrap();
+            let file_link = {
+                #[cfg(windows)]
+                {
+                    std::os::windows::fs::symlink_file(&helper_target, &helper_dest).is_ok()
+                }
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(&helper_target, &helper_dest).is_ok()
+                }
+                #[cfg(not(any(windows, unix)))]
+                {
+                    false
+                }
+            };
+            if !file_link {
+                let target_dir = helper_target.parent().unwrap();
+                assert!(make_directory_link(&helper_dest, target_dir), "could not create a link at the cache path");
+            }
+            release.send(()).unwrap();
+        });
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        let res = downloader.download(&req, &NoProgress);
+        helper.join().unwrap();
+        assert!(res.is_err(), "a link at the cache path must be refused: {res:?}");
+        let meta = std::fs::symlink_metadata(&dest).unwrap();
+        assert!(crate::reparse::metadata_is_link(&dest, &meta), "the link itself must remain at the cache path");
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"link target keep 76aa", "the link target's bytes must be untouched");
+        assert!(replaced_backups(&dest).is_empty());
+    }
+
+    #[test]
+    fn remote_cloud_entry_created_during_download_is_preserved_without_content_read() {
+        use crate::reparse::testing::{with_rule, SyntheticReparse};
+        let body = vec![7u8; 4096];
+        let (url, started, release) = serve_gated(body.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![url], dir.path(), &body);
+        let dest = req.dest.clone();
+        test_hooks::reset_content_reads(&dest);
+        let created = Arc::new(AtomicBool::new(false));
+        let rule_dest = dest.clone();
+        let rule_created = created.clone();
+        let rule = move |p: &Path| {
+            (p == rule_dest && rule_created.load(Ordering::SeqCst)).then_some(SyntheticReparse::TagWithAttributes {
+                tag: TAG_CLOUD,
+                attributes: REPARSE | RECALL_ON_DATA_ACCESS,
+            })
+        };
+        let helper_dest = dest.clone();
+        let helper_created = created.clone();
+        let helper = std::thread::spawn(move || {
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::fs::create_dir_all(helper_dest.parent().unwrap()).unwrap();
+            std::fs::write(&helper_dest, OCCUPANT).unwrap();
+            helper_created.store(true, Ordering::SeqCst);
+            release.send(()).unwrap();
+        });
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        let res = with_rule(rule, || downloader.download(&req, &NoProgress));
+        helper.join().unwrap();
+        assert_eq!(std::fs::read(&dest).ok().as_deref(), Some(OCCUPANT), "a remote cloud entry that appeared must survive: res={res:?}");
+        assert!(res.is_err(), "a remote cloud entry that appeared must not be replaced: {res:?}");
+        assert_eq!(test_hooks::content_reads(&dest), 0, "publication must not read cloud content");
+        assert!(replaced_backups(&dest).is_empty());
+    }
+
+    #[test]
+    fn plain_file_created_at_final_commit_boundary_is_preserved() {
+        let body = vec![7u8; 4096];
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![serve(body.clone())], dir.path(), &body);
+        let dest = req.dest.clone();
+        let gate = HookGate::new();
+        let gate_h = gate.clone();
+        test_hooks::pause_before_commit(&dest, move || gate_h.enter_and_wait());
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        let req_t = req.clone();
+        let handle = std::thread::spawn(move || downloader.download(&req_t, &NoProgress));
+        gate.wait_entered();
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, OCCUPANT).unwrap();
+        gate.release();
+        let res = handle.join().unwrap();
+        assert!(res.is_err(), "a file inserted after the checks must not be overwritten: {res:?}");
+        assert_eq!(std::fs::read(&dest).unwrap(), OCCUPANT);
+        assert!(replaced_backups(&dest).is_empty());
+    }
+
+    #[test]
+    fn protected_item_created_at_final_commit_boundary_is_preserved() {
+        use crate::reparse::testing::{with_rule, SyntheticReparse};
+        let body = vec![7u8; 4096];
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![serve(body.clone())], dir.path(), &body);
+        let dest = req.dest.clone();
+        test_hooks::reset_content_reads(&dest);
+        let created = Arc::new(AtomicBool::new(false));
+        let rule_dest = dest.clone();
+        let rule_created = created.clone();
+        let rule = move |p: &Path| {
+            (p == rule_dest && rule_created.load(Ordering::SeqCst)).then_some(SyntheticReparse::Tag(TAG_UNKNOWN))
+        };
+        let gate = HookGate::new();
+        let gate_h = gate.clone();
+        let created_main = created.clone();
+        let dest_main = dest.clone();
+        with_rule(rule, move || {
+            test_hooks::pause_before_commit(&dest_main, move || gate_h.enter_and_wait());
+            let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+            let req_t = req.clone();
+            let handle = std::thread::spawn(move || downloader.download(&req_t, &NoProgress));
+            gate.wait_entered();
+            std::fs::create_dir_all(dest_main.parent().unwrap()).unwrap();
+            std::fs::write(&dest_main, OCCUPANT).unwrap();
+            created_main.store(true, Ordering::SeqCst);
+            gate.release();
+            let res = handle.join().unwrap();
+            assert!(res.is_err(), "a protected item inserted at the commit boundary must not be overwritten: {res:?}");
+            assert_eq!(std::fs::read(&dest_main).unwrap(), OCCUPANT);
+            assert_eq!(test_hooks::content_reads(&dest_main), 0, "the protected item must not be read");
+            assert!(replaced_backups(&dest_main).is_empty());
+        });
+    }
+
+    #[test]
+    fn corrupt_cache_is_replaced_cleanly_and_verified_cache_is_reused() {
+        let body = vec![7u8; 4096];
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![serve(body.clone())], dir.path(), &body);
+        std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req.dest, vec![9u8; body.len()]).unwrap();
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        downloader.download(&req, &NoProgress).unwrap();
+        assert_eq!(std::fs::read(&req.dest).unwrap(), body, "a corrupted local cache is replaced by the verified download");
+        assert!(replaced_backups(&req.dest).is_empty(), "the parked old cache is cleaned after a successful commit");
+        assert!(download_parts(dir.path()).is_empty(), "partial and state files are cleaned after success");
+
+        let mut reuse = req.clone();
+        reuse.urls = vec!["http://127.0.0.1:9/never".into()];
+        downloader.download(&reuse, &NoProgress).unwrap();
+        assert_eq!(std::fs::read(&req.dest).unwrap(), body, "a verified local cache is reused without network access");
+        assert!(replaced_backups(&req.dest).is_empty());
+
+        std::fs::write(&req.dest, vec![8u8; 123]).unwrap();
+        let req_small = request(vec![serve(body.clone())], dir.path(), &body);
+        downloader.download(&req_small, &NoProgress).unwrap();
+        assert_eq!(std::fs::read(&req_small.dest).unwrap(), body, "a wrong-size corrupted cache is replaced too");
+        assert!(replaced_backups(&req_small.dest).is_empty());
+        assert!(download_parts(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn corrupt_cache_replaced_during_download_is_preserved() {
+        let body = vec![7u8; 4096];
+        let corrupt = vec![9u8; body.len()];
+        let (url, started, release) = serve_gated(body.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![url], dir.path(), &body);
+        std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req.dest, &corrupt).unwrap();
+        let saved = req.dest.parent().unwrap().join("saved-old-cache.bin");
+        let helper_dest = req.dest.clone();
+        let helper_saved = saved.clone();
+        let helper = std::thread::spawn(move || {
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::fs::rename(&helper_dest, &helper_saved).unwrap();
+            std::fs::write(&helper_dest, OCCUPANT).unwrap();
+            release.send(()).unwrap();
+        });
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        let res = downloader.download(&req, &NoProgress);
+        helper.join().unwrap();
+        assert!(res.is_err(), "a cache entry replaced during the download must not be overwritten: {res:?}");
+        assert_eq!(std::fs::read(&req.dest).unwrap(), OCCUPANT);
+        assert_eq!(std::fs::read(&saved).unwrap(), corrupt);
+        assert!(replaced_backups(&req.dest).is_empty());
+    }
+
+    #[test]
+    fn competitor_after_parking_keeps_old_cache_named_for_recovery() {
+        let body = vec![7u8; 4096];
+        let corrupt = vec![9u8; body.len()];
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![serve(body.clone())], dir.path(), &body);
+        std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req.dest, &corrupt).unwrap();
+        let gate = HookGate::new();
+        let gate_h = gate.clone();
+        test_hooks::pause_before_commit(&req.dest, move || gate_h.enter_and_wait());
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        let req_t = req.clone();
+        let handle = std::thread::spawn(move || downloader.download(&req_t, &NoProgress));
+        gate.wait_entered();
+        std::fs::write(&req.dest, OCCUPANT).unwrap();
+        gate.release();
+        let err = handle.join().unwrap().unwrap_err().to_string();
+        let backups = replaced_backups(&req.dest);
+        assert_eq!(backups.len(), 1, "the old cache stays in one named hidden recovery copy: {err}");
+        assert!(err.contains(&req.dest.to_string_lossy().to_string()), "{err}");
+        assert!(err.contains(&backups[0].to_string_lossy().to_string()), "the error names the recovery copy: {err}");
+        assert_eq!(std::fs::read(&req.dest).unwrap(), OCCUPANT, "the competing item is untouched");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), corrupt, "the previous cache bytes remain recoverable");
+    }
+
+    #[test]
+    fn cancel_at_final_commit_restores_old_cache_and_resumes_without_refetch() {
+        let body = vec![7u8; 4096];
+        let corrupt = vec![9u8; body.len()];
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![serve(body.clone())], dir.path(), &body);
+        std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req.dest, &corrupt).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicBool::new(false));
+        let gate = HookGate::new();
+        let gate_h = gate.clone();
+        let cancel_h = cancel.clone();
+        test_hooks::pause_before_commit(&req.dest, move || {
+            cancel_h.store(true, Ordering::SeqCst);
+            gate_h.enter_and_wait();
+        });
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        let req_t = req.clone();
+        let sink = FlagSink { cancel: cancel.clone(), observed: observed.clone() };
+        let handle = std::thread::spawn(move || downloader.download(&req_t, &sink));
+        gate.wait_entered();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !observed.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "the downloader never observed cancellation");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        gate.release();
+        let res = handle.join().unwrap();
+        assert!(matches!(res, Err(Error::Cancelled)), "expected cancellation at the commit boundary, got {res:?}");
+        assert_eq!(std::fs::read(&req.dest).unwrap(), corrupt, "the old cache is restored after cancellation");
+        assert!(replaced_backups(&req.dest).is_empty());
+        let parts = download_parts(dir.path());
+        assert!(parts.iter().any(|p| p.to_string_lossy().ends_with(".part")), "the verified partial is kept for resume: {parts:?}");
+        assert!(parts.iter().any(|p| p.to_string_lossy().ends_with(".part.json")), "the resume state is kept: {parts:?}");
+
+        let mut retry = req.clone();
+        retry.urls = vec!["http://127.0.0.1:9/never".into()];
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        downloader.download(&retry, &NoProgress).unwrap();
+        assert_eq!(std::fs::read(&req.dest).unwrap(), body, "the complete partial is verified and published without a new network request");
+        assert!(replaced_backups(&req.dest).is_empty());
+        assert!(download_parts(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn disk_budget_refusal_keeps_the_asset_cache_untouched() {
+        use plinth_runtime::budget::Budget;
+        let body = vec![7u8; 4096];
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec!["http://127.0.0.1:9/budget.bin".into()], dir.path(), &body);
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path())
+            .unwrap()
+            .with_budget(Some(Budget::new(dir.path(), 100)));
+        let err = downloader.download(&req, &NoProgress).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Disk budget") && msg.contains("PLINTH_MAX_NEW_BYTES"), "{msg}");
+        assert!(!req.dest.exists());
+        assert!(download_parts(dir.path()).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_windows_handle_on_corrupt_cache_is_waited_for_then_publish_succeeds() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let body = vec![7u8; 4096];
+        let corrupt = vec![9u8; body.len()];
+        let (url, started, release) = serve_gated(body.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![url], dir.path(), &body);
+        std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req.dest, &corrupt).unwrap();
+        let helper_dest = req.dest.clone();
+        let helper = std::thread::spawn(move || {
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&helper_dest).unwrap();
+            release.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        let t0 = std::time::Instant::now();
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        downloader.download(&req, &NoProgress).unwrap();
+        let waited = t0.elapsed();
+        helper.join().unwrap();
+        assert!(waited >= Duration::from_millis(200), "the final publication did not wait for the transient real handle: {waited:?}");
+        assert_eq!(std::fs::read(&req.dest).unwrap(), body);
+        assert!(replaced_backups(&req.dest).is_empty());
+        assert!(download_parts(dir.path()).is_empty());
     }
 }

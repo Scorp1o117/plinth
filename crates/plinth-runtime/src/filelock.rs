@@ -124,6 +124,13 @@ pub fn file_identity(file: &File) -> Option<FileIdentity> {
     }
 }
 
+/// The identity recorded in `meta` on Unix platforms, for comparing an opened handle with the entry it was opened from.
+#[cfg(unix)]
+pub(crate) fn metadata_identity(meta: &std::fs::Metadata) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    Some(FileIdentity { volume: meta.dev(), index: meta.ino() })
+}
+
 /// The identity of the file `path` names now.
 pub fn identity_of(path: &Path) -> LockResult<FileIdentity> {
     let file = File::open(path).map_err(|e| {
