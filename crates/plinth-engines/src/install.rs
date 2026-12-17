@@ -543,13 +543,26 @@ fn fresh_dir(p: &Path) -> Result<()> {
 /// exiting. A persistent lock, an existing target and every other error keep the operation, both paths and the
 /// original OS error number, and are never reported as a missing write permission.
 fn move_into_place(operation: &'static str, from: &Path, to: &Path) -> Result<()> {
-    crate::fsretry::rename_no_replace(from, to).map_err(|e| Error::InstallMove {
-        operation,
-        from: from.to_path_buf(),
-        to: to.to_path_buf(),
-        os_error: e.raw_os_error,
-        source: e.error,
-    })
+    move_into_place_when(operation, from, to, &|| false)
+}
+
+fn move_into_place_when(
+    operation: &'static str,
+    from: &Path,
+    to: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    match crate::fsretry::rename_no_replace_cancellable(from, to, cancelled) {
+        Ok(()) => Ok(()),
+        Err(crate::fsretry::MoveError::Cancelled) => Err(Error::Cancelled),
+        Err(crate::fsretry::MoveError::Io(e)) => Err(Error::InstallMove {
+            operation,
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+            os_error: e.raw_os_error,
+            source: e.error,
+        }),
+    }
 }
 
 /// Runs `body` into `<final>.partial`; on success writes the receipt and renames to `final`. On any
@@ -566,9 +579,15 @@ fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<(
         b.check(&format!("install {}", c.label()), c.assets().iter().map(|a| a.size).sum::<u64>().saturating_mul(3))?;
     }
     need_space(ctx.lib, c.assets().iter().map(|a| a.size).sum::<u64>() * 2 + (512 << 20), c.label())?;
+    if ctx.sink.cancelled() {
+        return Err(Error::Cancelled);
+    }
     let partial = PathBuf::from(format!("{}.partial", dest.display()));
     fresh_dir(&partial)?;
     let result = body(&partial).and_then(|()| {
+        if ctx.sink.cancelled() {
+            return Err(Error::Cancelled);
+        }
         let receipt = serde_json::json!({
             "component": c.id(),
             "assets": c.assets().iter().map(|a| serde_json::json!({"name": a.name, "size": a.size, "sha256": a.sha256})).collect::<Vec<_>>(),
@@ -576,10 +595,13 @@ fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<(
         });
         let rp = partial.join(RECEIPT);
         std::fs::write(&rp, serde_json::to_vec_pretty(&receipt).expect("json")).at(&rp)?;
+        if ctx.sink.cancelled() {
+            return Err(Error::Cancelled);
+        }
         if dest.exists() {
             std::fs::remove_dir_all(&dest).at(&dest)?;
         }
-        move_into_place("move a component folder into place", &partial, &dest)
+        move_into_place_when("move a component folder into place", &partial, &dest, &|| ctx.sink.cancelled())
     });
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&partial);
@@ -790,6 +812,9 @@ fn install_engine_files(
     if let Some(done) = engine_build::installed_builds(ctx.lib, engine).into_iter().next() {
         return Ok(done);
     }
+    if ctx.sink.cancelled() {
+        return Err(Error::Cancelled);
+    }
     if let Some(b) = &ctx.budget {
         b.check(&format!("install {}", engine.label()), asset.size.saturating_mul(3))?;
     }
@@ -799,11 +824,17 @@ fn install_engine_files(
     let staging = parent.join(".installing");
     fresh_dir(&staging)?;
     let run = || -> Result<InstalledBuild> {
+        if ctx.sink.cancelled() {
+            return Err(Error::Cancelled);
+        }
         let archive = ctx.fetch(asset)?;
         // what the archive really unpacks to, now that it is here and before anything is written
         check_unpack_space(ctx.lib, &archive, engine.label())?;
         unpack(&archive, &staging)?;
         let (meta, dir_name) = finish(&staging)?;
+        if ctx.sink.cancelled() {
+            return Err(Error::Cancelled);
+        }
         engine_build::write_engine_json(&staging, &meta, InstallMode::Downloaded, true)?;
         // what the pinned checksums made, recorded before anything in the folder is run: an update that meets this build again
         // checks its files against it before it reuses it
@@ -813,10 +844,13 @@ fn install_engine_files(
             let _ = crate::caps::record_build(ctx.lib, &staged);
         }
         let dest = parent.join(&dir_name);
+        if ctx.sink.cancelled() {
+            return Err(Error::Cancelled);
+        }
         if dest.exists() {
             std::fs::remove_dir_all(&dest).at(&dest)?;
         }
-        move_into_place("move the engine build into place", &staging, &dest)?;
+        move_into_place_when("move the engine build into place", &staging, &dest, &|| ctx.sink.cancelled())?;
         let _ = std::fs::remove_file(&archive);
         engine_build::installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: engine.label().into() })
     };
@@ -1420,15 +1454,40 @@ mod tests {
     where
         F: Fn(&Path) -> Result<(BuildMeta, String)>,
     {
-        let dl = FakeArchive(archive_bytes.to_vec());
         let sink = crate::adapter::NoProgress;
-        let ctx = Ctx { lib, dl: &dl, sink: &sink, budget: None, mirrors: EngineMirrors::none() };
+        install_poly_engine_with_sink(lib, archive_bytes, &sink, finish)
+    }
+
+    fn install_poly_engine_with_sink<F>(lib: &Library, archive_bytes: &[u8], sink: &dyn Progress, finish: F) -> Result<InstalledBuild>
+    where
+        F: Fn(&Path) -> Result<(BuildMeta, String)>,
+    {
+        let dl = FakeArchive(archive_bytes.to_vec());
+        let ctx = Ctx { lib, dl: &dl, sink, budget: None, mirrors: EngineMirrors::none() };
         let asset = poly_engine_asset();
         let upstream = crate::build_manifest::Upstream::pinned("test/polystrata", "v0.1.66", std::slice::from_ref(&asset));
         let unpack = |archive: &Path, staging: &Path| {
-            extract::extract_zip(archive, staging, &|n| Some(PathBuf::from(n)), "unpack polystrata engine", &sink, None).map(|_| ())
+            extract::extract_zip(archive, staging, &|n| Some(PathBuf::from(n)), "unpack polystrata engine", sink, None).map(|_| ())
         };
         install_engine_files(&ctx, EngineId::Polystrata, &asset, upstream, &unpack, &finish)
+    }
+
+    struct CancelSink(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Progress for CancelSink {
+        fn event(&self, _: crate::adapter::ProgressEvent) {}
+        fn cancelled(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// Simulates a cancel request that is already true as soon as the final folder has appeared: a move that
+    /// succeeded must still be reported as success, never converted to a cancellation afterwards.
+    struct AfterMoveSink(PathBuf);
+    impl Progress for AfterMoveSink {
+        fn event(&self, _: crate::adapter::ProgressEvent) {}
+        fn cancelled(&self) -> bool {
+            self.0.exists()
+        }
     }
 
     fn poly_dest(lib: &Library) -> PathBuf {
@@ -1717,6 +1776,182 @@ mod tests {
         assert!(dir.join(RECEIPT).is_file() && dir.join("held.bin").is_file());
         let partial = PathBuf::from(format!("{}.partial", dir.display()));
         assert!(!partial.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cancel_during_the_final_move_wait_stops_without_publishing_and_keeps_the_archive() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let zip = a_poly_engine_zip();
+        let dest = poly_dest(&lib);
+        let staging = lib.engines_dir(EngineId::Polystrata).join(".installing");
+        std::fs::create_dir_all(staging.parent().unwrap()).unwrap();
+        std::fs::write(staging.parent().unwrap().join("sibling.txt"), b"keep").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sink = CancelSink(cancel.clone());
+        let cancel_thread = cancel.clone();
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        let t0 = std::time::Instant::now();
+        let res = install_poly_engine_with_sink(&lib, &zip, &sink, |staging_now| {
+            let held = std::fs::OpenOptions::new().read(true).share_mode(7).open(staging_now.join("held.bin")).unwrap();
+            let cancel_thread = cancel_thread.clone();
+            let holder = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                cancel_thread.store(true, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                drop(held);
+            });
+            handle_tx.send(holder).unwrap();
+            Ok((poly_engine_meta(), "0.1.66-cuda13".into()))
+        });
+        let elapsed = t0.elapsed();
+        let holder = handle_rx.recv().unwrap();
+        match &res {
+            Err(Error::Cancelled) => {}
+            other => panic!("expected cancellation during the final move wait, got {other:?}"),
+        }
+        assert!(elapsed < std::time::Duration::from_millis(450), "cancellation did not stop the retry wait promptly: {elapsed:?}");
+        assert!(!dest.exists(), "nothing may be published after cancellation");
+        assert!(lib.downloads_dir().join("test-poly-engine.zip").is_file(), "the archive is kept for a retry after cancellation");
+        assert_eq!(std::fs::read(staging.parent().unwrap().join("sibling.txt")).unwrap(), b"keep", "cleanup touched something outside our staging");
+        holder.join().unwrap();
+        // The best-effort cleanup could not remove a folder still held open; the next attempt cleans it and finishes.
+        assert!(!dest.exists());
+        let done = install_poly_engine(&lib, &zip, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap();
+        assert_eq!(done.root, dest);
+        assert!(dest.join("strata-poly.exe").is_file() && !staging.exists());
+        assert!(!lib.downloads_dir().join("test-poly-engine.zip").exists());
+    }
+
+    #[test]
+    fn a_cancel_before_the_final_move_keeps_an_existing_target_and_cleans_its_partial() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sink = CancelSink(cancel.clone());
+        let dl = FakeArchive(Vec::new());
+        let ctx = Ctx { lib: &lib, dl: &dl, sink: &sink, budget: None, mirrors: EngineMirrors::none() };
+        let dest = component_dir(&lib, Component::PolyCuda);
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("keep.txt"), b"keep").unwrap();
+        let cancel_in_body = cancel.clone();
+        let err = build_component(&ctx, Component::PolyCuda, &|partial| {
+            std::fs::write(partial.join("held.bin"), b"new").unwrap();
+            cancel_in_body.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "expected Cancelled, got {err:?}");
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), b"keep", "cancellation must not delete the existing target");
+        assert!(!dest.join("held.bin").exists(), "nothing from the cancelled install may be published");
+        let partial = PathBuf::from(format!("{}.partial", dest.display()));
+        assert!(!partial.exists(), "only our own partial folder is cleaned");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cancel_during_the_retry_wait_keeps_a_competing_target_that_appeared() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let zip = a_poly_engine_zip();
+        let dest = poly_dest(&lib);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sink = CancelSink(cancel.clone());
+        let cancel_thread = cancel.clone();
+        let target = dest.clone();
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        let res = install_poly_engine_with_sink(&lib, &zip, &sink, |staging_now| {
+            let held = std::fs::OpenOptions::new().read(true).share_mode(7).open(staging_now.join("held.bin")).unwrap();
+            let target = target.clone();
+            let cancel_thread = cancel_thread.clone();
+            let holder = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                std::fs::create_dir_all(&target).unwrap();
+                std::fs::write(target.join("concurrent.txt"), b"keep").unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                cancel_thread.store(true, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                drop(held);
+            });
+            handle_tx.send(holder).unwrap();
+            Ok((poly_engine_meta(), "0.1.66-cuda13".into()))
+        });
+        match &res {
+            Err(Error::Cancelled) => {}
+            other => panic!("expected cancellation, got {other:?}"),
+        }
+        handle_rx.recv().unwrap().join().unwrap();
+        assert_eq!(std::fs::read(dest.join("concurrent.txt")).unwrap(), b"keep", "the competing target was replaced or removed");
+        assert!(!dest.join("strata-poly.exe").exists(), "the cancelled staging was published");
+        assert!(lib.downloads_dir().join("test-poly-engine.zip").is_file(), "the archive is kept after cancellation");
+    }
+
+    #[test]
+    fn a_cancellation_seen_only_after_the_final_move_does_not_turn_success_into_cancel() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = poly_dest(&lib);
+        let sink = AfterMoveSink(dest.clone());
+        let done = install_poly_engine_with_sink(&lib, &a_poly_engine_zip(), &sink, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap();
+        assert_eq!(done.root, dest);
+        assert!(dest.join("strata-poly.exe").is_file(), "the completed move stayed published");
+        assert!(!lib.downloads_dir().join("test-poly-engine.zip").exists(), "success still cleaned the archive");
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_component_cancel_during_the_final_move_wait_stops_without_publishing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sink = CancelSink(cancel.clone());
+        let dl = FakeArchive(Vec::new());
+        let ctx = Ctx { lib: &lib, dl: &dl, sink: &sink, budget: None, mirrors: EngineMirrors::none() };
+        let dest = component_dir(&lib, Component::PolyCuda);
+        let partial = PathBuf::from(format!("{}.partial", dest.display()));
+        let cancel_thread = cancel.clone();
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        let t0 = std::time::Instant::now();
+        let res = build_component(&ctx, Component::PolyCuda, &|partial| {
+            let held = partial.join("held.bin");
+            std::fs::write(&held, b"held").unwrap();
+            let f = std::fs::OpenOptions::new().read(true).share_mode(7).open(&held).unwrap();
+            let cancel_thread = cancel_thread.clone();
+            let holder = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                cancel_thread.store(true, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                drop(f);
+            });
+            handle_tx.send(holder).unwrap();
+            Ok(())
+        });
+        let elapsed = t0.elapsed();
+        let holder = handle_rx.recv().unwrap();
+        match &res {
+            Err(Error::Cancelled) => {}
+            other => panic!("expected Cancelled, got {other:?}"),
+        }
+        assert!(elapsed < std::time::Duration::from_millis(450), "component cancellation did not stop promptly: {elapsed:?}");
+        assert!(!dest.exists(), "nothing may be published after component cancellation");
+        holder.join().unwrap();
+        cancel.store(false, Ordering::SeqCst);
+        let dir = build_component(&ctx, Component::PolyCuda, &|_| Ok(())).unwrap();
+        assert_eq!(dir, dest);
+        assert!(dest.join(RECEIPT).is_file() && !partial.exists());
     }
 
 }
