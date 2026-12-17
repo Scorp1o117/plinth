@@ -1564,7 +1564,10 @@ impl Updater {
             return Err("The Python interpreter needed to test the converter is missing.".into());
         }
         if let crate::basalt::ServePythonEnv::Problem { detail } = crate::basalt::serve_python_env(b) {
-            return Err(format!("{detail}. Plinth did not switch to it or change your Python environment."));
+            return Err(format!(
+                "{detail}. Plinth stopped the in-app update before switching and removed its staging folder, so there is no build folder here to repair; your current build stays active and your Python environment was not changed. To use Basalt {} now, import an unpacked official release with `plinth engine import --engine basalt --verify-official <folder> --release {}` and run `uv sync --locked` in the imported build folder to make its .venv.",
+                t.release_tag, t.release_tag
+            ));
         }
         let own = b.root.join("converter");
         if b.components.get("converter_dir").map(|p| p.as_path()) != Some(own.as_path()) {
@@ -2630,7 +2633,10 @@ mod tests {
         let (_tmp_u, u) = strata_updater();
         let err = u.check_basalt_components(&b, &target).expect_err("an environment missing the nine locked packages must not pass");
         assert!(err.contains("lacks jinja2") && err.contains("pypdf") && err.contains("pillow") && err.contains("tqdm"), "{err}");
-        assert!(err.contains("uv.lock") && err.contains("uv sync --locked") && err.contains("did not switch to it or change your Python environment"), "{err}");
+        assert!(
+            err.contains("uv.lock") && err.contains("in-app update") && err.contains("staging folder") && err.contains("verify-official") && err.contains("uv sync --locked") && err.contains("your Python environment was not changed"),
+            "{err}"
+        );
         // The same build passes once its environment has all pinned versions (the repair path, done by the user).
         for (n, v) in deps {
             let dir = site.join(format!("{n}-{v}.dist-info"));
@@ -2735,6 +2741,7 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path, on_step:
                     record_step(&mut steps, on_step, SmokeStep { name: "serve_python".into(), ok: true, detail: format!("{} satisfies uv.lock ({} packages)", python.display(), packages) });
                 }
                 crate::basalt::ServePythonEnv::Problem { detail } => {
+                    let detail = format!("{detail}. For a build already imported or in the library, run `uv sync --locked` in its build folder to make its .venv; Plinth did not change the environment.");
                     if failure.is_none() {
                         failure = Some(format!("serve_python: {detail}"));
                     }

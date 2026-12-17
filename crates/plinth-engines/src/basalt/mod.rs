@@ -970,7 +970,7 @@ pub(crate) fn serve_python_env(build: &InstalledBuild) -> ServePythonEnv {
     let what = if parts.is_empty() {
         format!("could not check the Python environment of {exe} against uv.lock (exit {})", status.code().map_or("unknown".into(), |c| c.to_string()))
     } else {
-        format!("the Python environment of {} {} (pinned by uv.lock); the release needs a Python environment matching uv.lock (run `uv sync --locked` in the build folder to make its .venv)", exe, parts.join(" and "))
+        format!("the Python environment of {} {} (pinned by uv.lock)", exe, parts.join(" and "))
     };
     ServePythonEnv::Problem { detail: what }
 }
