@@ -748,7 +748,7 @@ mod tests {
             mode: crate::types::InstallMode::Referenced,
         };
         let note = referenced_import_note(&build).expect("a referenced build gets source guidance");
-        let source_s = source.to_string_lossy().to_string();
+        let source_s = plinth_runtime::library::resolved_display(&source).to_string_lossy().to_string();
         assert!(note.contains("uv sync --locked") && note.contains(&source_s), "{note}");
         assert!(!note.contains(&root.to_string_lossy().to_string()), "the note does not point at the library record folder: {note}");
         assert!(!source.join(".venv").exists());
