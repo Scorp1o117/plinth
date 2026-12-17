@@ -146,8 +146,10 @@ user is what gives a file reached through another library or a hard link one loc
 
 ## Library and import
 
-Layout is exactly ADR 0002 (`store/ models/ engines/ derived/ runs/ downloads/`, plus
-`downloads/quarantine/`). `Library::default_root(&profile)` returns `X:\Plinth` for the fixed disk
+Layout is ADR 0002 (`store/ models/ engines/ derived/ runs/ downloads/`, plus
+`downloads/quarantine/`) and an optional `venvs/<engine>/<build>/` for repaired Python environments
+(kept outside build folders so install manifests stay intact; moved with the library).
+`Library::default_root(&profile)` returns `X:\Plinth` for the fixed disk
 with the most free space.
 
 `Library::import_folder(src)`: each file is hashed once and hardlinked into the store (`Cas::import`,

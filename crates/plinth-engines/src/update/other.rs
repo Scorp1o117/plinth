@@ -1569,7 +1569,7 @@ impl Updater {
             let retry = format!("run `plinth engine update basalt --library {lib_q}` again");
             let detail = basalt_env_fix_sentence(b, &detail, &retry);
             return Err(format!(
-                "{detail}. Plinth stopped the in-app update before switching and removed its staging folder, so there is no build folder here to repair; your current build stays active and your Python environment was not changed. To use Basalt {} now, import an unpacked official release with `plinth engine import --engine basalt --verify-official <folder> --release {} --library {lib_q}` and run `uv sync --locked` in the imported build folder to make its .venv. The failed update left its verified package in the library downloads folder; if that package is gone, add `--yes` to the import command to fetch it again.",
+                "{detail} Plinth stopped the in-app update before switching and removed its staging folder, so there is no build folder here to repair; your current build stays active and your Python environment was not changed. To use Basalt {} now, import an unpacked official release with `plinth engine import --engine basalt --verify-official <folder> --release {} --library {lib_q}`; then run `uv sync --locked` in the build's real project folder named by the import result (the imported build folder when Plinth linked the files into the library, or the source folder for a cross-volume reference import) to make its .venv. The failed update left its verified package in the library downloads folder; if that package is gone, add `--yes` to the import command to fetch it again.",
                 t.release_tag, t.release_tag
             ));
         }
@@ -1714,11 +1714,15 @@ fn rollback_refused(prev: &InstalledBuild, current: &InstalledBuild, why: &str) 
     let mut params = serde_json::Map::new();
     params.insert("build".into(), prev.build.version.clone().into());
     params.insert("why".into(), why.into());
-    Error::refused(
-        Code::RollbackBuildUntrusted,
-        format!("Plinth stayed on {}: the earlier build {} is not what Plinth installed ({}).", current.build.version, prev.build.version, why),
-        params,
-    )
+    let mut text = format!("Plinth stayed on {}: the earlier build {} is not what Plinth installed ({}).", current.build.version, prev.build.version, why);
+    if prev.mode == InstallMode::Referenced {
+        let root = plinth_runtime::library::resolved_display(&crate::basalt::serve_root(prev));
+        let quoted = crate::types::quote_cmd(&root.to_string_lossy());
+        text.push_str(&format!(
+            " That earlier build is used where it is, in {quoted} (the real source folder where its `uv.lock` and `pyproject.toml` are; the library folder holds only its record). Its Python environment, when needed, is prepared in that folder with `uv sync --locked`; Plinth did not write to that folder. Preparing the environment does not change this refusal."
+        ));
+    }
+    Error::refused(Code::RollbackBuildUntrusted, text, params)
 }
 
 /// For the proof: makes the start-up test of an update fail, to show that the old build stays active.
@@ -2661,15 +2665,20 @@ mod tests {
 /// manifest and can use its own build folder.
 fn basalt_env_fix_sentence(b: &InstalledBuild, detail: &str, retry: &str) -> String {
     let fix = match b.mode {
-        InstallMode::Downloaded => {
-            let dir = crate::basalt::absolute_path(&crate::basalt::prepare_isolated_env(b));
-            let quoted = crate::types::quote_cmd(&dir.to_string_lossy());
-            format!(
-                "For this downloaded build, Plinth keeps its build folder exactly as the install manifest records it (a `.venv` there would make rollback refuse it). Run `uv sync --locked` in the isolated environment folder {quoted} (Plinth put `uv.lock` and `pyproject.toml` there and did not overwrite or delete any existing environment), then {retry}. Plinth did not change the Python environment."
-            )
-        }
+        InstallMode::Downloaded => match crate::basalt::prepare_isolated_env(b) {
+            Ok(dir) => {
+                let dir = crate::basalt::absolute_path(&dir);
+                let quoted = crate::types::quote_cmd(&dir.to_string_lossy());
+                format!(
+                    "For this downloaded build, Plinth keeps its build folder exactly as the install manifest records it (a `.venv` there would make rollback refuse it). Run `uv sync --locked` in the isolated environment folder {quoted} (it holds `uv.lock` and `pyproject.toml`; Plinth copied them there where missing and did not overwrite or delete any existing file or environment), then {retry}. Plinth did not change the Python environment."
+                )
+            }
+            Err(e) => format!(
+                "Plinth could not prepare the isolated environment folder for this downloaded build: {e}. Plinth did not change the build folder or the Python environment, and no `uv sync --locked` repair is offered in that unprepared path; fix or move the blocking entry yourself, then {retry}."
+            ),
+        },
         InstallMode::Referenced => {
-            let root = crate::basalt::absolute_path(&crate::basalt::serve_root(b));
+            let root = plinth_runtime::library::resolved_display(&crate::basalt::serve_root(b));
             let quoted = crate::types::quote_cmd(&root.to_string_lossy());
             format!(
                 "This build is used where it is, in {quoted} (the real build folder where its `uv.lock` and `pyproject.toml` are; the library folder holds only its record). Run `uv sync --locked` in that folder to make its `.venv`, then {retry}. Plinth did not write to that folder or change the Python environment."

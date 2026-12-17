@@ -466,8 +466,28 @@ impl BasaltAdapter {
             missing: scanned.missing.clone(),
         };
         let build = self.import_recognised(&found, false, Some(release), RELEASE_EXE_PINS, sink)?;
+        if let Some(note) = referenced_import_note(&build) {
+            notes.push(note);
+        }
         Ok(OfficialImport { build, missing: scanned.missing, files: verified.files, notes })
     }
+}
+
+/// The repair guidance an official cross-volume (referenced) import adds to its result: the library folder only holds
+/// `engine.json`, so the real project files (and the `uv.lock`) are in the source folder. Nothing is written there.
+fn referenced_import_note(build: &InstalledBuild) -> Option<String> {
+    if build.mode != crate::types::InstallMode::Referenced {
+        return None;
+    }
+    let root = plinth_runtime::library::resolved_display(&super::serve_root(build));
+    let quoted = crate::types::quote_cmd(&root.to_string_lossy());
+    let mut note = format!(
+        "This build is used where it is, in {quoted} (the real source folder where its `uv.lock` and `pyproject.toml` are; the library folder holds only its record). Plinth did not write to that folder."
+    );
+    if root.join("uv.lock").is_file() {
+        note.push_str(" Run `uv sync --locked` in that folder to make its `.venv` before using it.");
+    }
+    Some(note)
 }
 
 #[cfg(test)]
@@ -704,5 +724,39 @@ mod tests {
         let r = ad.import_official_folder(&v, &NoProgress).unwrap();
         assert_eq!(r.build.build.version, "v0.7.4");
         assert_eq!(crate::engine_build::installed_builds(&lib, EngineId::Basalt).len(), 2, "the same release is not imported twice");
+    }
+
+    /// A cross-volume referenced build's repair note names the source folder (where `uv.lock` is) and not the library
+    /// record folder; it is read-only and legacy records are not changed by it either.
+    #[test]
+    fn a_referenced_import_note_points_at_the_real_source_folder_read_only() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = t.path().join("lib");
+        let source = t.path().join("source v0.8.0");
+        std::fs::create_dir_all(source.join("bin")).unwrap();
+        std::fs::write(source.join("bin").join("basalt.exe"), b"exe").unwrap();
+        std::fs::write(source.join("uv.lock"), b"version = 1\n").unwrap();
+        let root = lib.join("engines").join("basalt").join("v0.8.0-cuda13");
+        std::fs::create_dir_all(&root).unwrap();
+        let build = InstalledBuild {
+            build: crate::types::BuildRef { engine: EngineId::Basalt, version: "v0.8.0".into(), backend: Backend::Cuda13 },
+            root: root.clone(),
+            bin_dir: source.join("bin"),
+            server_exe: source.join("bin").join("basalt.exe"),
+            commit: None,
+            components: std::collections::BTreeMap::new(),
+            mode: crate::types::InstallMode::Referenced,
+        };
+        let note = referenced_import_note(&build).expect("a referenced build gets source guidance");
+        let source_s = source.to_string_lossy().to_string();
+        assert!(note.contains("uv sync --locked") && note.contains(&source_s), "{note}");
+        assert!(!note.contains(&root.to_string_lossy().to_string()), "the note does not point at the library record folder: {note}");
+        assert!(!source.join(".venv").exists());
+        let mut hardlinked = build.clone();
+        hardlinked.mode = crate::types::InstallMode::Hardlinked;
+        assert!(referenced_import_note(&hardlinked).is_none(), "only a referenced build needs the source-folder note");
+        let mut downloaded = build;
+        downloaded.mode = crate::types::InstallMode::Downloaded;
+        assert!(referenced_import_note(&downloaded).is_none());
     }
 }

@@ -346,6 +346,26 @@ fn venv(py: &Path, dir: &Path) -> Option<PathBuf> {
     ok.then(|| dir.join("Scripts").join("python.exe")).filter(|p| p.is_file())
 }
 
+/// A self-built temporary folder on a volume other than the one `near` is on (Windows only: the tests use another
+/// drive letter so `import_build` fails its hard link and takes the real cross-volume referenced route).
+fn other_volume_tempdir(near: &Path) -> Option<tempfile::TempDir> {
+    let near_s = near.to_string_lossy().to_ascii_uppercase();
+    let near_letter = near_s.chars().next()?;
+    for letter in ['D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z'] {
+        if letter == near_letter {
+            continue;
+        }
+        let root = PathBuf::from(format!("{letter}:\\"));
+        if !root.is_dir() {
+            continue;
+        }
+        if let Ok(dir) = tempfile::Builder::new().prefix("plinth-462-cross-").tempdir_in(&root) {
+            return Some(dir);
+        }
+    }
+    None
+}
+
 /// Every directory under `engines/basalt`, including dot-prefixed staging folders.
 fn engine_folders(lib: &Path) -> Vec<String> {
     let dir = lib.join("engines").join("basalt");
@@ -414,6 +434,8 @@ fn cli_update_blocks_on_locked_python_and_official_import_keeps_the_repair_files
     assert!(msg.contains("downloads folder") && msg.contains("--yes"), "{msg}");
     assert!(msg.contains("lacks jinja2") && msg.contains("pypdf"), "{msg}");
     assert!(msg.contains("still active and unchanged"), "{msg}");
+    assert!(msg.contains("real project folder") && msg.contains("source folder"), "the update recovery points at the import result's real folder, including a cross-volume source folder: {msg}");
+    assert!(!msg.contains("in the imported build folder"), "the old unconditional imported-build-folder wording is gone: {msg}");
     assert_eq!(engine_folders(&lib), ["v0.6.2-cuda13"], "no staging folder or half-made build remains");
     let cached = lib.join("downloads").join(&engine_name);
     assert!(cached.is_file(), "the failed update keeps its verified package: {}", cached.display());
@@ -733,4 +755,202 @@ fn cli_referenced_build_guidance_points_to_the_real_source_folder_without_touchi
     assert_eq!(snapshot_tree(&source), source_before, "the source folder is not modified");
     assert!(!source.join(".venv").exists(), "Plinth did not create an environment in the source folder");
     assert_eq!(active_name(&lib), "v0.6.2-cuda13");
+}
+
+/// Author comment 7800837291 / independent review: a regular file sitting at the intended isolated recovery folder
+/// must make preparation fail precisely. The update must not claim Plinth put `uv.lock`/`pyproject.toml` there or
+/// tell the user to run `uv sync --locked` in that unprepared path; the user's file and the old build stay untouched.
+#[test]
+fn cli_blocked_isolated_environment_reports_preparation_failure_not_a_success_instruction() {
+    let Some(py) = python() else {
+        eprintln!("no Python here: the blocked isolated environment CLI test is skipped");
+        return;
+    };
+    let exe = fake_engine();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let lib = root.join("my lib");
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    let Some(bare_py) = venv(&py, &root.join("bare-venv")) else {
+        eprintln!("python -m venv is not available: the blocked isolated environment CLI test is skipped");
+        return;
+    };
+    write_old_build(&lib, &exe, &bare_py);
+    let (engine_name, engine_bytes) = basalt_package_with_exe(&exe);
+    let (conv_name, conv_bytes) = converter_package_working();
+    let server = start_server();
+    server.files.lock().unwrap().insert(engine_name.clone(), engine_bytes.clone());
+    server.files.lock().unwrap().insert(conv_name.clone(), conv_bytes.clone());
+    std::fs::write(root.join("data").join("settings.json"), serde_json::json!({ "github_mirrors": [server.base.clone()], "proxy": null }).to_string()).unwrap();
+    cache_release(&lib, &server.base, (&engine_name, &engine_bytes), (&conv_name, &conv_bytes));
+
+    let recovery = lib.join("venvs").join("basalt").join("v0.8.0-cuda13");
+    std::fs::create_dir_all(recovery.parent().unwrap()).unwrap();
+    std::fs::write(&recovery, b"a user's own file, keep it").unwrap();
+    let venvs_before = snapshot_tree(&lib.join("venvs"));
+    let lib_s = lib.to_string_lossy().into_owned();
+    let out = run(root, &["engine", "update", "basalt", "--library", &lib_s, "--json"]);
+    assert_eq!(out.code, 6, "a failed update exits 6; stdout={:?} stderr={:?}", out.stdout, out.stderr);
+    let rep = out.json();
+    assert_eq!(rep["outcome"], "failed", "{rep}");
+    let msg = rep["message"].as_str().unwrap_or_default();
+    assert!(msg.contains(&recovery.to_string_lossy().to_string()), "the failure names the blocking path: {msg}");
+    assert!(msg.contains("could not prepare") || msg.contains("not a folder"), "the failure reports that preparation failed: {msg}");
+    assert!(!msg.contains("Plinth put `uv.lock`") && !msg.contains("Plinth put uv.lock"), "the message does not claim the files were put there: {msg}");
+    assert!(!msg.contains("in the isolated environment folder"), "the message does not tell the user to repair in the unprepared folder: {msg}");
+    assert_eq!(std::fs::read(&recovery).unwrap(), b"a user's own file, keep it");
+    assert_eq!(snapshot_tree(&lib.join("venvs")), venvs_before, "the existing recovery path is unchanged");
+    assert_eq!(engine_folders(&lib), ["v0.6.2-cuda13"], "the old build stays and no half-made build remains");
+    assert!(lib.join("downloads").join(&engine_name).is_file(), "the verified package stays in downloads");
+    assert!(bare_py.is_file(), "the user's bare Python is untouched");
+}
+
+/// Item 3: a real cross-volume official import through the public CLI creates a `manifest:false` referenced record.
+/// Its import output and the rollback refusal both point recovery at the real source folder (where `uv.lock` and
+/// `pyproject.toml` are) and never write to it; the safety refusal for a new manifest-less record stays in place.
+#[test]
+fn cli_cross_volume_referenced_import_guides_to_real_source_without_writing_and_keeps_safety() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let Some(other) = other_volume_tempdir(root) else {
+        eprintln!("no second writable volume here: the real cross-volume CLI import test is skipped");
+        return;
+    };
+    let lib = root.join("lib cross");
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    let (engine_name, engine_bytes) = basalt_package();
+    let (conv_name, conv_bytes) = converter_package();
+    let server = start_server();
+    server.files.lock().unwrap().insert(engine_name.clone(), engine_bytes.clone());
+    server.files.lock().unwrap().insert(conv_name.clone(), conv_bytes.clone());
+    std::fs::write(root.join("data").join("settings.json"), serde_json::json!({ "github_mirrors": [server.base.clone()], "proxy": null }).to_string()).unwrap();
+    cache_release(&lib, &server.base, (&engine_name, &engine_bytes), (&conv_name, &conv_bytes));
+
+    let source = unpack(&engine_bytes, other.path());
+    let source_before = snapshot_tree(&source);
+    let lib_s = lib.to_string_lossy().into_owned();
+    let source_s = source.to_string_lossy().into_owned();
+    let out = run(
+        root,
+        &[
+            "engine", "import", "--engine", "basalt", "--verify-official", &source_s,
+            "--release", "v0.8.0", "--library", &lib_s, "--yes", "--json",
+        ],
+    );
+    assert_eq!(out.code, 0, "the real cross-volume official import succeeds; stdout={:?} stderr={:?}", out.stdout, out.stderr);
+    let imported = out.last_json();
+    assert_eq!(imported["imported"]["mode"], "referenced", "{imported}");
+    let record = PathBuf::from(imported["imported"]["root"].as_str().expect("the imported record root"));
+    assert_eq!(record, lib.join("engines").join("basalt").join("v0.8.0-cuda13"));
+    assert!(!record.join("uv.lock").exists() && !record.join("pyproject.toml").exists(), "the library record folder holds no project files");
+    let engine_json: Value = serde_json::from_slice(&std::fs::read(record.join("engine.json")).unwrap()).unwrap();
+    assert_eq!(engine_json["mode"], "referenced", "{engine_json}");
+    assert_eq!(engine_json["manifest"], false, "a real official cross-volume import records manifest:false: {engine_json}");
+    assert_eq!(PathBuf::from(engine_json["imported_from"].as_str().unwrap()).canonicalize().unwrap(), source.canonicalize().unwrap());
+    let notes = imported["notes"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+    assert!(notes.contains("uv sync --locked") && notes.contains(&source_s), "the import result guides repair at the real source folder: {notes}");
+    assert!(!notes.contains(&record.to_string_lossy().to_string()), "the import repair guidance does not point at the library record folder: {notes}");
+    assert_eq!(snapshot_tree(&source), source_before, "the source folder has zero writes");
+    assert!(!source.join(".venv").exists(), "Plinth did not create an environment in the source folder");
+
+    // Make the referenced build the previous build and roll back towards it: the safety refusal stays, and its recovery
+    // guidance still names the real source folder with the valid `uv sync --locked` command there.
+    write_old_build(&lib, BASIC_EXE, Path::new("C:/plinth-test-not-a-python/python.exe"));
+    plinth_engines::active::write(
+        &plinth_engines::Library::new(lib.clone()),
+        plinth_engines::EngineId::Basalt,
+        "v0.6.2-cuda13",
+        Some("v0.8.0-cuda13"),
+        "test",
+    )
+    .unwrap();
+    let out = run(root, &["engine", "rollback", "basalt", "--library", &lib_s]);
+    assert_ne!(out.code, 0, "a new manifest:false record is still refused by the rollback safety check; stdout={:?} stderr={:?}", out.stdout, out.stderr);
+    let text = format!("{}\n{}", out.stdout, out.stderr);
+    assert!(text.contains("installed without an install manifest"), "the safety refusal is preserved: {text}");
+    assert!(text.contains(&source_s) && text.contains("uv sync --locked"), "the refusal recovery guidance names the real source folder: {text}");
+    assert!(!text.contains(&record.to_string_lossy().to_string()), "the refusal guidance does not point at the library record folder: {text}");
+    assert_eq!(active_name(&lib), "v0.6.2-cuda13");
+    assert_eq!(snapshot_tree(&source), source_before, "rollback refusal did not write to the source folder");
+}
+
+/// Item 1 end to end through the public CLI: after the user explicitly moves the library, the repaired v0.8.0
+/// isolated environment moved with it; with the old library location removed, rollback to the old build and back
+/// to v0.8.0 both succeed, the moved interpreter is the selected one, and the build manifest stays intact.
+#[test]
+fn cli_library_move_carries_repaired_environment_and_keeps_rollback_and_manifest() {
+    let Some(py) = python() else {
+        eprintln!("no Python here: the moved library CLI test is skipped");
+        return;
+    };
+    let exe = fake_engine();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let lib = root.join("old lib");
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    let Some(bare_py) = venv(&py, &root.join("bare-venv")) else {
+        eprintln!("python -m venv is not available: the moved library CLI test is skipped");
+        return;
+    };
+    write_old_build(&lib, &exe, &bare_py);
+    let (engine_name, engine_bytes) = basalt_package_with_exe(&exe);
+    let (conv_name, conv_bytes) = converter_package_working();
+    let server = start_server();
+    server.files.lock().unwrap().insert(engine_name.clone(), engine_bytes.clone());
+    server.files.lock().unwrap().insert(conv_name.clone(), conv_bytes.clone());
+    std::fs::write(root.join("data").join("settings.json"), serde_json::json!({ "github_mirrors": [server.base.clone()], "proxy": null }).to_string()).unwrap();
+    cache_release(&lib, &server.base, (&engine_name, &engine_bytes), (&conv_name, &conv_bytes));
+    let lib_s = lib.to_string_lossy().into_owned();
+    let out = run(root, &["engine", "update", "basalt", "--library", &lib_s, "--json"]);
+    assert_eq!(out.code, 6, "the bare Python blocks the update; stdout={:?} stderr={:?}", out.stdout, out.stderr);
+    let recovery = lib.join("venvs").join("basalt").join("v0.8.0-cuda13");
+    let Some(_recovery_py) = venv(&py, &recovery.join(".venv")) else {
+        eprintln!("python -m venv is not available: the moved library CLI test is skipped");
+        return;
+    };
+    install_packages(&recovery.join(".venv").join("Lib").join("site-packages"));
+    let out = run(root, &["engine", "update", "basalt", "--library", &lib_s, "--json"]);
+    assert_eq!(out.code, 0, "the repaired update succeeds; stdout={:?} stderr={:?}", out.stdout, out.stderr);
+    assert_eq!(active_name(&lib), "v0.8.0-cuda13");
+    let build_before = snapshot_tree(&lib.join("engines/basalt/v0.8.0-cuda13"));
+    let recovery_before = snapshot_tree(&recovery);
+    assert!(plinth_engines::build_manifest::verify(&lib.join("engines/basalt/v0.8.0-cuda13")).is_ok());
+
+    let moved = root.join("moved lib");
+    let plan = plinth_runtime::plan_move_with(&lib, &moved, plinth_runtime::MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+    assert!(plan.dirs.iter().any(|d| d == "venvs"), "the move plan includes venvs: {:?}", plan.dirs);
+    plinth_runtime::move_library(&plan, &plinth_runtime::NullMoveSink, &plinth_runtime::CancelToken::default()).unwrap();
+    assert!(!lib.join("venvs").exists(), "the old library no longer holds the isolated environment");
+    std::fs::remove_dir_all(&lib).unwrap();
+    assert!(!lib.exists(), "the old location is unavailable");
+    let moved_s = moved.to_string_lossy().into_owned();
+    let moved_recovery = moved.join("venvs").join("basalt").join("v0.8.0-cuda13");
+    let moved_build = moved.join("engines/basalt/v0.8.0-cuda13");
+    assert_eq!(snapshot_tree(&moved_recovery), recovery_before, "the repaired environment moved byte for byte");
+    assert_eq!(snapshot_tree(&moved_build), build_before, "the downloaded build folder is unchanged by the move");
+    assert!(!moved_build.join(".venv").exists(), "no .venv is inside the moved downloaded build");
+    assert!(plinth_engines::build_manifest::verify(&moved_build).is_ok(), "the manifest still verifies at the new root");
+    let moved_installed = plinth_engines::engine_build::installed_from(&moved_build).expect("the moved record parses");
+    let expected_py = moved_recovery.join(".venv").join("Scripts").join("python.exe");
+    let dirs = plinth_engines::engine_build::dll_search_dirs(&moved_installed);
+    assert!(dirs.iter().any(|d| d == expected_py.parent().unwrap()), "the launch path selects the moved environment: {dirs:?}");
+    assert!(!dirs.iter().any(|d| d.starts_with(&lib)), "the launch path no longer points at the old library: {dirs:?}");
+    let py_out = Command::new(&expected_py).args(["-B", "-c", "import sys; print(sys.prefix)"]).output().unwrap();
+    assert!(py_out.status.success(), "{}", String::from_utf8_lossy(&py_out.stderr));
+    let prefix = String::from_utf8_lossy(&py_out.stdout).trim().to_string();
+    assert!(prefix.to_ascii_lowercase().contains(&moved.to_string_lossy().to_ascii_lowercase()), "the moved interpreter reports the new prefix: {prefix}");
+    assert!(!prefix.to_ascii_lowercase().contains(&lib.to_string_lossy().to_ascii_lowercase()), "the moved interpreter does not use the old location: {prefix}");
+
+    let out = run(root, &["engine", "rollback", "basalt", "--library", &moved_s, "--json"]);
+    assert_eq!(out.code, 0, "rollback to the old build works with the old library gone; stdout={:?} stderr={:?}", out.stdout, out.stderr);
+    assert_eq!(out.json()["to"], "v0.6.2", "{}", out.stdout);
+    assert_eq!(active_name(&moved), "v0.6.2-cuda13");
+    assert!(plinth_engines::build_manifest::verify(&moved_build).is_ok());
+    let out = run(root, &["engine", "rollback", "basalt", "--library", &moved_s, "--json"]);
+    assert_eq!(out.code, 0, "rollback back to the moved repaired build works (its environment still satisfies uv.lock); stdout={:?} stderr={:?}", out.stdout, out.stderr);
+    assert_eq!(out.json()["to"], "v0.8.0", "{}", out.stdout);
+    assert_eq!(active_name(&moved), "v0.8.0-cuda13");
+    assert!(plinth_engines::build_manifest::verify(&moved_build).is_ok());
+    assert_eq!(snapshot_tree(&moved_recovery), recovery_before, "rollback leaves the moved environment untouched");
+    assert!(!lib.exists(), "the old location stays gone");
 }

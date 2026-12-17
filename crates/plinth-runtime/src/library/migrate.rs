@@ -1,9 +1,10 @@
 //! Moving a model library root (issue #125): what a move would take, and the move itself.
 //!
-//! A library root (ADR 0002, "Data root") is one folder with six managed sub-folders: `store/`, `models/`, `engines/`,
-//! `derived/`, `runs/` and `downloads/`. Switching the active root to another folder only changes which one Plinth uses:
-//! no file moves, and the old folder stays a known root. *Moving* the library is this module: everything under those six
-//! folders goes to the new root, and the old root keeps only what the person put there themselves.
+//! A library root (ADR 0002, "Data root") is one folder with managed sub-folders: `store/`, `models/`, `engines/`,
+//! `derived/`, `runs/`, `downloads/` and `venvs/` (the isolated recovery environments of repaired builds, kept outside
+//! the build folders so install manifests stay intact). Switching the active root to another folder only changes which
+//! one Plinth uses: no file moves, and the old folder stays a known root. *Moving* the library is this module: everything
+//! under those managed folders goes to the new root, and the old root keeps only what the person put there themselves.
 //!
 //! The bytes: on one volume a move is a rename, which is instant and copies nothing. Across volumes every file is copied,
 //! checked against its source (SHA-256 of the bytes written), and only then is the source folder taken away. A hard link
@@ -28,8 +29,10 @@ use crate::error::{Error, IoContext, Result};
 use crate::filelock::{self, FileIdentity};
 
 /// The folders a library root holds. A move takes these and nothing else: a file the person keeps in the root itself
-/// stays where it is, so a bookkeeping file next to the library is never swept away with it.
-pub const LAYOUT_DIRS: [&str; 6] = ["store", "models", "engines", "derived", "runs", "downloads"];
+/// stays where it is, so a bookkeeping file next to the library is never swept away with it. `venvs` holds the isolated
+/// recovery environments of repaired builds; moving the library must take them so the selected interpreter does not stay
+/// behind in the old location.
+pub const LAYOUT_DIRS: [&str; 7] = ["store", "models", "engines", "derived", "runs", "downloads", "venvs"];
 
 /// The staging folder of a copy: `<target>.plinth-migrating`, next to the target so the final step is one rename.
 pub const STAGING_SUFFIX: &str = ".plinth-migrating";
@@ -43,7 +46,7 @@ const EMIT_EVERY: u64 = 8 << 20;
 /// Why a move was refused. Each one is a code the screen words; nothing here builds a sentence for a person.
 #[derive(Debug, thiserror::Error)]
 pub enum MoveError {
-    /// The source folder is not a library root: it does not exist, or holds none of the six managed folders.
+    /// The source folder is not a library root: it does not exist, or holds none of the managed folders.
     #[error("there is no model library in {path}")]
     SourceMissing { path: PathBuf },
     /// The target already holds files. Only an empty folder (or a new one) is taken, so a move can never mix two libraries.
@@ -1012,5 +1015,59 @@ mod tests {
             assert!(src.join(dir).is_dir(), "{dir} is back in the old root");
         }
         assert!(!target.exists(), "the new root this move made was removed");
+    }
+
+    /// A repaired Basalt environment lives under `<library>/venvs/<engine>/<build>`. A move must take it with the
+    /// library (copying and checking it like every other managed folder), so the new root still holds the interpreter
+    /// and project files without depending on the old location.
+    #[test]
+    fn a_move_takes_the_isolated_environment_of_a_repaired_build() {
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let env = src.join("venvs").join("basalt").join("v0.8.0-cuda13");
+        write(&env.join("uv.lock"), b"version = 1\n");
+        write(&env.join("pyproject.toml"), b"[project]\nname = \"basalt\"\n");
+        write(&env.join(".venv").join("pyvenv.cfg"), b"home = C:/Python312\n");
+        let metadata = env.join(".venv").join("Lib").join("site-packages").join("demo-1.0.dist-info").join("METADATA");
+        write(&metadata, b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n");
+
+        let target = d.path().join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        assert!(plan.dirs.iter().any(|dir| dir == "venvs"), "the isolated environment folder is part of the move: {:?}", plan.dirs);
+        let out = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap();
+        assert!(out.left_behind.is_empty());
+        assert!(!src.join("venvs").exists(), "the old location no longer holds the environment");
+        assert_eq!(fs::read(target.join("venvs/basalt/v0.8.0-cuda13/uv.lock")).unwrap(), b"version = 1\n");
+        assert_eq!(fs::read(target.join("venvs/basalt/v0.8.0-cuda13/pyproject.toml")).unwrap(), b"[project]\nname = \"basalt\"\n");
+        assert_eq!(fs::read(target.join("venvs/basalt/v0.8.0-cuda13/.venv/pyvenv.cfg")).unwrap(), b"home = C:/Python312\n");
+        assert_eq!(fs::read(target.join("venvs/basalt/v0.8.0-cuda13/.venv/Lib/site-packages/demo-1.0.dist-info/METADATA")).unwrap(), b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n");
+        assert_eq!(fs::read(src.join("notes.txt")).unwrap(), b"mine", "the old root keeps only what the person put there");
+    }
+
+    /// If a move cannot write its staging copy (here the target's parent is a user's file), the isolated environment
+    /// stays whole in the old library, the blocking file is untouched and a non-empty target is never overwritten.
+    #[test]
+    fn a_failed_move_keeps_the_isolated_environment_and_never_overwrites_the_target() {
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let env = src.join("venvs").join("basalt").join("v0.8.0-cuda13");
+        write(&env.join("uv.lock"), b"version = 1\n");
+        write(&env.join(".venv").join("Scripts").join("python.exe"), b"stand-in interpreter");
+        let blocker = d.path().join("blocker");
+        write(&blocker, b"a user file where the target's parent would be");
+        let target = blocker.join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        let err = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(!target.exists() && leftover_staging(&target).is_none(), "nothing was written into the target");
+        assert_eq!(fs::read(src.join("venvs/basalt/v0.8.0-cuda13/uv.lock")).unwrap(), b"version = 1\n");
+        assert_eq!(fs::read(src.join("venvs/basalt/v0.8.0-cuda13/.venv/Scripts/python.exe")).unwrap(), b"stand-in interpreter");
+        assert_eq!(fs::read(&blocker).unwrap(), b"a user file where the target's parent would be", "the blocking file is unchanged");
+
+        let busy = d.path().join("busy");
+        write(&busy.join("venvs").join("keep.txt"), b"user file in the target");
+        assert!(matches!(plan_move(&src, &busy), Err(Error::Move(MoveError::TargetNotEmpty { .. }))));
+        assert_eq!(fs::read(busy.join("venvs/keep.txt")).unwrap(), b"user file in the target");
+        assert!(src.join("venvs/basalt/v0.8.0-cuda13/uv.lock").is_file());
     }
 }

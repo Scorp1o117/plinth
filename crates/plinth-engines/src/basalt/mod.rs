@@ -899,32 +899,121 @@ pub(crate) fn absolute_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Why the isolated recovery folder could not be prepared. Every case names the exact path (and the OS error for an
+/// I/O failure), so the caller reports what happened instead of claiming the project files were placed.
+#[derive(Debug)]
+pub(crate) enum PrepareIsolatedEnvError {
+    NotADirectory { path: PathBuf, kind: &'static str },
+    NotRegularFile { path: PathBuf, kind: &'static str },
+    Inspect { path: PathBuf, source: std::io::Error },
+    CreateDir { path: PathBuf, source: std::io::Error },
+    MissingProjectFile { path: PathBuf, reason: &'static str },
+    Copy { from: PathBuf, to: PathBuf, source: std::io::Error },
+}
+
+fn entry_kind(meta: &std::fs::Metadata) -> &'static str {
+    let t = meta.file_type();
+    if t.is_symlink() {
+        "a link"
+    } else if t.is_dir() {
+        "a folder"
+    } else if t.is_file() {
+        "a regular file"
+    } else {
+        "a special file"
+    }
+}
+
+impl std::fmt::Display for PrepareIsolatedEnvError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PrepareIsolatedEnvError::NotADirectory { path, kind } => {
+                write!(f, "{} already exists and is not a folder ({kind}); Plinth left it unchanged", path.display())
+            }
+            PrepareIsolatedEnvError::NotRegularFile { path, kind } => {
+                write!(f, "{} already exists and is not a regular file ({kind}); Plinth left it unchanged", path.display())
+            }
+            PrepareIsolatedEnvError::Inspect { path, source } => write!(f, "could not inspect {}: {source}", path.display()),
+            PrepareIsolatedEnvError::CreateDir { path, source } => {
+                write!(f, "could not create the isolated environment folder {}: {source}", path.display())
+            }
+            PrepareIsolatedEnvError::MissingProjectFile { path, reason } => {
+                write!(f, "the build has no {} to copy into the isolated environment ({reason})", path.display())
+            }
+            PrepareIsolatedEnvError::Copy { from, to, source } => {
+                write!(f, "could not copy {} to {}: {source}", from.display(), to.display())
+            }
+        }
+    }
+}
+
 /// Prepare the isolated recovery environment folder of a build: create it when missing and copy the
 /// build's `uv.lock` and `pyproject.toml` there when they are not there yet. Never writes into the build
 /// folder, never overwrites or deletes an existing file or environment. The caller points the person at
 /// the returned folder to run `uv sync --locked`; a later update/rollback/launch uses its `.venv`.
-pub(crate) fn prepare_isolated_env(build: &InstalledBuild) -> PathBuf {
+///
+/// Every failure (a regular file or link where the folder belongs, a failed directory creation, an unusable
+/// destination, a missing project file or a failed copy) is returned as a precise error and never as a usable
+/// folder. Files copied before a later failure are removed again, while anything that already existed is kept.
+pub(crate) fn prepare_isolated_env(build: &InstalledBuild) -> std::result::Result<PathBuf, PrepareIsolatedEnvError> {
     let dir = engine_build::isolated_env_dir(build);
-    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
-        if !meta.file_type().is_dir() {
-            return dir;
+    let dir_exists = match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return Err(PrepareIsolatedEnvError::NotADirectory { path: dir, kind: entry_kind(&meta) });
+            }
+            true
         }
-    }
-    if std::fs::create_dir_all(&dir).is_err() {
-        return dir;
-    }
+        Err(_) => false,
+    };
     let project = serve_root(build);
+    let mut todo: Vec<(PathBuf, PathBuf)> = Vec::new();
     for name in ["uv.lock", "pyproject.toml"] {
         let dest = dir.join(name);
-        if std::fs::symlink_metadata(&dest).is_ok() {
+        let mut present = false;
+        if dir_exists {
+            match std::fs::symlink_metadata(&dest) {
+                Ok(meta) => {
+                    let usable = meta.file_type().is_file() || (meta.file_type().is_symlink() && dest.is_file());
+                    if !usable {
+                        return Err(PrepareIsolatedEnvError::NotRegularFile { path: dest, kind: entry_kind(&meta) });
+                    }
+                    present = true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => return Err(PrepareIsolatedEnvError::Inspect { path: dest, source }),
+            }
+        }
+        if present {
             continue;
         }
         let src = project.join(name);
-        if src.is_file() {
-            let _ = std::fs::copy(&src, &dest);
+        match std::fs::metadata(&src) {
+            Ok(meta) if meta.is_file() => todo.push((src, dest)),
+            Ok(_) => return Err(PrepareIsolatedEnvError::MissingProjectFile { path: src, reason: "it is not a regular file" }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PrepareIsolatedEnvError::MissingProjectFile { path: src, reason: "it does not exist" })
+            }
+            Err(source) => return Err(PrepareIsolatedEnvError::Inspect { path: src, source }),
         }
     }
-    dir
+    if !dir_exists {
+        std::fs::create_dir_all(&dir).map_err(|source| PrepareIsolatedEnvError::CreateDir { path: dir.clone(), source })?;
+    }
+    let mut created: Vec<PathBuf> = Vec::new();
+    for (src, dest) in todo {
+        if let Err(source) = std::fs::copy(&src, &dest) {
+            // Both destination paths were absent before this preparation (or unusable and refused earlier), so a
+            // partial file a failed copy left behind is ours to take back; existing files were never touched.
+            let _ = std::fs::remove_file(&dest);
+            for p in &created {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(PrepareIsolatedEnvError::Copy { from: src, to: dest, source });
+        }
+        created.push(dest);
+    }
+    Ok(dir)
 }
 
 /// The interpreter `basalt serve` will choose for this build. The official launcher prefers `.venv` in the directory above
@@ -5611,6 +5700,24 @@ mod serve_python_env_tests {
         }
     }
 
+    fn venv_copies(py: &Path, dir: &Path) -> Option<(PathBuf, PathBuf)> {
+        plinth_runtime::dialogs::no_system_error_dialogs();
+        let out = Command::new(py).args(["-m", "venv", "--without-pip", "--copies"]).arg(dir).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        if cfg!(windows) {
+            let python = dir.join("Scripts").join("python.exe");
+            let site = dir.join("Lib").join("site-packages");
+            python.is_file().then(|| (python, site))
+        } else {
+            let python = dir.join("bin").join("python");
+            let lib = dir.join("lib");
+            let site = std::fs::read_dir(&lib).ok()?.flatten().map(|e| e.path().join("site-packages")).find(|p| p.is_dir())?;
+            python.is_file().then_some((python, site))
+        }
+    }
+
     fn clear_packages(site: &Path) {
         let _ = std::fs::create_dir_all(site);
         for e in std::fs::read_dir(site).into_iter().flatten().flatten() {
@@ -6020,6 +6127,162 @@ mod serve_python_env_tests {
         let why = crate::build_manifest::verify(&root).expect_err("a .venv inside a manifest build is still tampering");
         assert!(why.contains(".venv/Lib/site-packages/example.txt") && why.contains("was added"), "{why}");
         assert!(rogue.join("example.txt").is_file(), "the existing environment is never deleted automatically");
+    }
+
+    /// Moving a library takes the repaired isolated environment with it. Once the old library location is gone the
+    /// moved interpreter is still the one `serve_python_env` selects and still satisfies `uv.lock`; the downloaded
+    /// build's manifest stays intact, the launch search path names the new environment and not the old library.
+    #[cfg(windows)]
+    #[test]
+    fn a_moved_library_still_uses_its_moved_isolated_environment_when_the_old_location_is_gone() {
+        let Some(py) = test_python() else {
+            eprintln!("no Python here: the moved isolated environment test is skipped");
+            return;
+        };
+        let t = tempfile::tempdir().unwrap();
+        let lib = t.path().join("old lib");
+        let root = lib.join("engines").join("basalt").join("v0.8.0-cuda13");
+        let Some((recorded_py, recorded_site)) = venv(&py, &t.path().join("bare-venv")) else {
+            eprintln!("python -m venv is not available: the moved isolated environment test is skipped");
+            return;
+        };
+        clear_packages(&recorded_site);
+        let _unused = build_at(&root, Some(&recorded_py), true);
+        std::fs::write(root.join("pyproject.toml"), b"[project]\nname = \"basalt\"\n").unwrap();
+        let meta = crate::engine_build::BuildMeta {
+            build: BuildRef { engine: EngineId::Basalt, version: "v0.8.0".into(), backend: Backend::Cuda13 },
+            commit: None,
+            server_exe_rel: PathBuf::from("bin").join("basalt.exe"),
+            linked_components: vec![],
+            external_components: vec![("python".into(), recorded_py.clone())],
+            library_components: vec![],
+            imported_from: root.clone(),
+        };
+        crate::engine_build::write_engine_json(&root, &meta, InstallMode::Downloaded, true).unwrap();
+        crate::build_manifest::write(
+            &root,
+            EngineId::Basalt,
+            "v0.8.0",
+            crate::build_manifest::Upstream::new("jesdga95/basalt", "v0.8.0", vec![], crate::update::ChecksumTrust::GithubOfficial),
+        )
+        .unwrap();
+        let isolated = lib.join("venvs").join("basalt").join("v0.8.0-cuda13");
+        std::fs::create_dir_all(&isolated).unwrap();
+        std::fs::copy(root.join("uv.lock"), isolated.join("uv.lock")).unwrap();
+        std::fs::copy(root.join("pyproject.toml"), isolated.join("pyproject.toml")).unwrap();
+        let Some((isolated_py, isolated_site)) = venv_copies(&py, &isolated.join(".venv")) else {
+            eprintln!("python -m venv --copies is not available: the moved isolated environment test is skipped");
+            return;
+        };
+        for (name, version) in DEPS {
+            set_package(&isolated_site, name, version);
+        }
+        let build = crate::engine_build::installed_from(&root).expect("the fixture build is complete before the move");
+        match serve_python_env(&build) {
+            ServePythonEnv::Ready { python, packages } => {
+                assert_eq!(python, isolated_py);
+                assert_eq!(packages, 9);
+            }
+            other => panic!("the isolated environment must be ready before the move: {other:?}"),
+        }
+
+        let new_lib = t.path().join("new lib");
+        let plan = plinth_runtime::plan_move_with(&lib, &new_lib, plinth_runtime::MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        assert!(plan.dirs.iter().any(|dir| dir == "venvs"), "the move plan includes the isolated environment folder: {:?}", plan.dirs);
+        plinth_runtime::move_library(&plan, &plinth_runtime::NullMoveSink, &plinth_runtime::CancelToken::default()).unwrap();
+        assert!(!lib.join("venvs").exists(), "the old library no longer has the environment");
+        std::fs::remove_dir_all(&lib).unwrap();
+        assert!(!lib.exists(), "the old library location is unavailable");
+
+        let new_root = new_lib.join("engines").join("basalt").join("v0.8.0-cuda13");
+        let moved = crate::engine_build::installed_from(&new_root).expect("the moved build still has its record");
+        let expected_py = new_lib.join("venvs").join("basalt").join("v0.8.0-cuda13").join(".venv").join("Scripts").join("python.exe");
+        match serve_python_env(&moved) {
+            ServePythonEnv::Ready { python, packages } => {
+                assert_eq!(python, expected_py, "the selected interpreter is the moved isolated environment, not the shared Python");
+                assert_eq!(packages, 9);
+            }
+            other => panic!("the moved isolated environment must satisfy uv.lock after the old location is gone: {other:?}"),
+        }
+        let dirs = crate::engine_build::dll_search_dirs(&moved);
+        assert!(dirs.iter().any(|d| d == expected_py.parent().unwrap()), "the launch search path names the moved environment: {dirs:?}");
+        assert!(!dirs.iter().any(|d| d.starts_with(&lib)), "the launch search path no longer points at the old library: {dirs:?}");
+        assert!(crate::build_manifest::verify(&moved.root).is_ok(), "the downloaded build still matches its manifest after the move");
+        assert!(!moved.root.join(".venv").exists(), "the move did not create a .venv inside the downloaded build");
+
+        let out = Command::new(&expected_py).args(["-B", "-c", "import sys; print(sys.prefix)"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let prefix = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(prefix.to_ascii_lowercase().contains(&new_lib.to_string_lossy().to_ascii_lowercase()), "the moved interpreter reports its new prefix: {prefix}");
+        assert!(!prefix.to_ascii_lowercase().contains(&lib.to_string_lossy().to_ascii_lowercase()), "the moved interpreter does not name the old location: {prefix}");
+
+        // Without the moved environment the recorded bare Python is checked and reported as not ready (the recovery
+        // message then names the new isolated folder), never silently treated as healthy.
+        std::fs::remove_dir_all(new_lib.join("venvs")).unwrap();
+        match serve_python_env(&moved) {
+            ServePythonEnv::Problem { detail } => assert!(detail.contains("lacks ") || detail.contains("could not"), "{detail}"),
+            other => panic!("without its moved environment the recorded bare Python must fail the lock check: {other:?}"),
+        }
+    }
+
+    /// Author comment 7800837291: preparing an isolated environment must report every failure precisely instead of
+    /// returning the folder as if the files were placed. Existing user files/environments are never overwritten or
+    /// deleted, and a failed copy/creation leaves no half-prepared project files behind.
+    #[test]
+    fn prepare_isolated_env_reports_blocking_paths_and_copy_failures_without_touching_existing_files() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = t.path().join("lib");
+        let root = lib.join("engines").join("basalt").join("v0.8.0-cuda13");
+        let build = build_at(&root, None, true);
+        std::fs::write(root.join("pyproject.toml"), b"[project]\nname = \"basalt\"\n").unwrap();
+        let recovery = lib.join("venvs").join("basalt").join("v0.8.0-cuda13");
+
+        // 1. the intended recovery folder is a user's regular file: exact failure, file kept as it is.
+        std::fs::create_dir_all(recovery.parent().unwrap()).unwrap();
+        std::fs::write(&recovery, b"a user's own file, keep it").unwrap();
+        let err = prepare_isolated_env(&build).expect_err("a regular file at the recovery folder is a failure, not a prepared folder");
+        let text = err.to_string();
+        assert!(text.contains(&recovery.display().to_string()) && text.contains("regular file") && text.contains("not a folder"), "{text}");
+        assert_eq!(std::fs::read(&recovery).unwrap(), b"a user's own file, keep it");
+        std::fs::remove_file(&recovery).unwrap();
+
+        // 2. a parent entry that is a file makes create_dir_all fail: the error names the folder and the OS failure.
+        std::fs::remove_dir(recovery.parent().unwrap()).unwrap();
+        let parent_blocker = lib.join("venvs").join("basalt");
+        std::fs::write(&parent_blocker, b"blocking parent").unwrap();
+        let err = prepare_isolated_env(&build).expect_err("a failed directory creation is not success");
+        let text = err.to_string();
+        assert!(text.contains("could not create") && text.contains(&recovery.display().to_string()), "{text}");
+        assert_eq!(std::fs::read(&parent_blocker).unwrap(), b"blocking parent");
+        std::fs::remove_file(&parent_blocker).unwrap();
+
+        // 3. a destination that is a directory where a project file belongs cannot be copied onto: precise failure and
+        //    the existing directory/content are untouched.
+        std::fs::create_dir_all(recovery.join("uv.lock")).unwrap();
+        std::fs::write(recovery.join("uv.lock").join("keep.txt"), b"keep").unwrap();
+        let err = prepare_isolated_env(&build).expect_err("an unusable destination is reported, not silently skipped");
+        let text = err.to_string();
+        assert!(text.contains(&recovery.join("uv.lock").display().to_string()) && text.contains("not a regular file"), "{text}");
+        assert_eq!(std::fs::read(recovery.join("uv.lock").join("keep.txt")).unwrap(), b"keep");
+        std::fs::remove_dir_all(recovery.join("uv.lock")).unwrap();
+
+        // 4. a missing project file is reported before anything is copied, so no half-prepared folder is left behind.
+        std::fs::remove_file(root.join("pyproject.toml")).unwrap();
+        let err = prepare_isolated_env(&build).expect_err("a missing project file is a preparation failure");
+        let text = err.to_string();
+        assert!(text.contains("pyproject.toml") && text.contains(&root.join("pyproject.toml").display().to_string()), "{text}");
+        assert!(!recovery.join("uv.lock").exists(), "nothing was copied before the missing file was noticed");
+
+        // 5. a fresh preparation copies both files, and an existing destination file is never overwritten.
+        std::fs::write(root.join("pyproject.toml"), b"[project]\nname = \"basalt\"\n").unwrap();
+        let dir = prepare_isolated_env(&build).expect("a fresh folder is prepared");
+        assert_eq!(dir, recovery);
+        assert_eq!(std::fs::read(recovery.join("uv.lock")).unwrap(), uv_lock_text().as_bytes());
+        assert_eq!(std::fs::read(recovery.join("pyproject.toml")).unwrap(), b"[project]\nname = \"basalt\"\n");
+        std::fs::write(recovery.join("uv.lock"), b"user edited lock").unwrap();
+        let dir = prepare_isolated_env(&build).expect("an existing prepared folder is accepted without overwriting");
+        assert_eq!(dir, recovery);
+        assert_eq!(std::fs::read(recovery.join("uv.lock")).unwrap(), b"user edited lock", "an existing project file is preserved");
     }
 }
 
