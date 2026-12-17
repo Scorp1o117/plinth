@@ -443,6 +443,11 @@ pub struct InstanceRunner {
     /// How long a `Loading` answer may last when the request does not say. Per runner for the
     /// same reason as the poll interval.
     ready_timeout: Arc<StdMutex<Option<Duration>>>,
+    /// For tests: the next spawned launch's job process query (and terminate) fail for this long
+    /// after cleanup starts, so stop can report `CleanupStuck` with a real child alive.
+    next_job_fault: Arc<StdMutex<Option<Duration>>>,
+    /// For tests: how long a stop waits for the tree to empty before reporting `CleanupStuck`.
+    stop_confirm_margin: Arc<StdMutex<Duration>>,
 }
 
 /// The runner's mutable present, behind one short-held std mutex (never held across an await that
@@ -802,6 +807,8 @@ impl InstanceRunner {
             events,
             poll_interval: Arc::new(StdMutex::new(Duration::from_millis(250))),
             ready_timeout: Arc::new(StdMutex::new(None)),
+            next_job_fault: Arc::new(StdMutex::new(None)),
+            stop_confirm_margin: Arc::new(StdMutex::new(STOP_CONFIRM_MARGIN)),
         })
     }
 
@@ -883,6 +890,19 @@ impl InstanceRunner {
     pub fn set_poll_for_tests(&self, poll: Duration, ready_timeout: Duration) {
         *self.poll_interval.lock().unwrap_or_else(|p| p.into_inner()) = poll;
         *self.ready_timeout.lock().unwrap_or_else(|p| p.into_inner()) = Some(ready_timeout);
+    }
+
+    /// For tests: make the next launched job's process count/terminate fail for `age` from its
+    /// creation, so a stop against a real child reports `CleanupStuck` deterministically.
+    #[doc(hidden)]
+    pub fn fail_next_job_query_for_tests(&self, age: Duration) {
+        *self.next_job_fault.lock().unwrap_or_else(|p| p.into_inner()) = Some(age);
+    }
+
+    /// For tests: shorten this runner's stop confirmation wait (default: 30 s).
+    #[doc(hidden)]
+    pub fn set_stop_confirm_margin_for_tests(&self, margin: Duration) {
+        *self.stop_confirm_margin.lock().unwrap_or_else(|p| p.into_inner()) = margin;
     }
 
     fn published_outcome(&self, v: InstanceView) -> RunnerOutcome {
@@ -1218,7 +1238,8 @@ impl InstanceRunner {
             self.kill_tree();
         }
         // 3) Confirm the job is empty; only then release the port.
-        let confirmed = self.wait_tree_down(STOP_CONFIRM_MARGIN).await;
+        let confirm_margin = *self.stop_confirm_margin.lock().unwrap_or_else(|p| p.into_inner());
+        let confirmed = self.wait_tree_down(confirm_margin).await;
         let view2 = self.view();
         if confirmed {
             if let Some(run_dir) = view2.run_dir.as_deref() {
@@ -1458,12 +1479,17 @@ impl InstanceRunner {
                 ),
             }
         })?;
-        let job = JobObject::new().map_err(|e| RunnerFailure::Failed {
+        let mut job = JobObject::new().map_err(|e| RunnerFailure::Failed {
             detail: format!(
                 "cannot create the job object for instance {:?}: {e}",
                 self.alias
             ),
         })?;
+        if let Some(age) = self.next_job_fault.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            job.fail_query_for_tests(age);
+            job.fail_terminate_for_tests(age);
+            job.start_failure_windows();
+        }
         let mut cmd = Command::new(&resolved.executable);
         plinth_runtime::dialogs::no_system_error_dialogs();
         cmd.args(&resolved.args)

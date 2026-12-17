@@ -379,7 +379,13 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             if let Some(adopted) = adopted {
                 // Explicit engine choices win: do not replace a different requested engine with an instance's.
                 if super::instance_adopt::engine_choice_allows(req.engine.as_deref(), &adopted.engine) {
-                    return Ok(plan_adopt(app, &req, &root, &card, &files, name.clone(), quant.clone(), &adopted, &sel, selected_size, selected_sha.as_deref()));
+                    // Bind the adoption approval to every live shard of the selected row. An
+                    // incomplete split (for example a missing PLE-last part the Strata explicit
+                    // table can pair, #356) is not adopted: it falls through to the ordinary plan
+                    // which applies the engine's own explicit-PLE rules.
+                    if let Some(shards) = snapshot_adopt_shards(&root, &sel).await {
+                        return Ok(plan_adopt(app, &req, &root, &card, &files, name.clone(), quant.clone(), &adopted, &sel, selected_size, selected_sha.as_deref(), &shards));
+                    }
                 }
             }
         }
@@ -780,6 +786,23 @@ fn download_phase(p: &TaskProgress) -> (&'static str, Option<Value>) {
     (phase, retry)
 }
 
+/// Snapshot every shard of the selected live row by exact path, size and content digest: this
+/// is the whole-file identity the adopt plan is approved for and rechecked against before start.
+async fn snapshot_adopt_shards(root: &Path, sel: &super::instance_adopt::RowSelection) -> Option<Vec<Value>> {
+    let paths = super::instance_adopt::row_shard_paths(sel)?;
+    let mut out = Vec::with_capacity(paths.len());
+    for (file, path) in paths {
+        let size = std::fs::metadata(&path).ok()?.len();
+        let (r2, p2) = (root.to_path_buf(), path);
+        let sha = tokio::task::spawn_blocking(move || super::instance_adopt::digest_for_path(&r2, &p2))
+            .await
+            .ok()
+            .flatten()?;
+        out.push(json!({ "file": file, "size": size, "sha256": sha }));
+    }
+    Some(out)
+}
+
 async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode: String, ctl: Arc<TaskCtl>) {
     // An adopt plan starts the recorded instance verbatim: no download, no conversion, no re-planning.
     // The plan carries the exact row id it was made for and is re-checked here before any start.
@@ -803,7 +826,14 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
             )
             .filter(|m| m.engine == plan.engine);
             let row_ok = verify_plan_row(&plan.library_root, &expected_id, expected_row_size, expected_sha.as_deref()).await;
-            let Some(_matched) = matched.filter(|_| row_ok) else {
+            let shards_ok = match plan.json.get("adopt_shards") {
+                Some(v) => {
+                    let expected = v.as_array().cloned().unwrap_or_default();
+                    !expected.is_empty() && verify_plan_shards(&plan.library_root, &expected_id, &expected).await
+                }
+                None => true,
+            };
+            let Some(_matched) = matched.filter(|_| row_ok && shards_ok) else {
                 let u = errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {alias:?} no longer names the approved row {expected_id:?}, its content or its engine")))], &[]);
                 ev_err(&h, &task, "launch", &u);
                 return;
@@ -1240,6 +1270,7 @@ fn plan_adopt(
     sel: &super::instance_adopt::RowSelection,
     selected_size: Option<u64>,
     selected_sha256: Option<&str>,
+    approved_shards: &[Value],
 ) -> Value {
     let id = app.next_id("plan");
     let engine = adopted.engine.clone();
@@ -1253,7 +1284,7 @@ fn plan_adopt(
         "adopt_instance": true, "adopt_alias": adopted.alias, "adopt_library_id": sel.library_id,
         "adopt_folder": sel.folder, "adopt_revision": sel.revision,
         "adopt_size_bytes": selected_size.unwrap_or(sel.size_bytes), "adopt_row_bytes": sel.size_bytes,
-        "adopt_sha256": selected_sha256,
+        "adopt_sha256": selected_sha256, "adopt_shards": approved_shards,
         "ok": true, "library_root": root.to_string_lossy(), "downloads": downloads,
         "download_gb": 0.0, "reuse_gb": gb(total), "disk_needed_gb": 0.0, "free_gb": 0.0, "problems": [],
         "engine_order": json!([{ "engine": engine, "name": label, "tier": "native", "fallback": false,
@@ -1352,6 +1383,10 @@ async fn verify_plan_row(root: &Path, expected_id: &str, expected_size: Option<u
     if sel.library_id != expected_id {
         return false;
     }
+    // Every shard of a split row must still be present (and unambiguous) at recheck time.
+    if super::instance_adopt::row_shard_paths(&sel).is_none() {
+        return false;
+    }
     if let Some(size) = expected_size {
         if sel.size_bytes != size {
             return false;
@@ -1364,6 +1399,45 @@ async fn verify_plan_row(root: &Path, expected_id: &str, expected_size: Option<u
             .ok()
             .flatten();
         if !current.is_some_and(|s| s.eq_ignore_ascii_case(expected)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Recheck the adopt plan's approved set of all shards against the live row: exact file names,
+/// order, sizes and content digests. A later shard replaced with equal-length bytes or missing
+/// makes the old approval fail instead of launching changed weights.
+async fn verify_plan_shards(root: &Path, expected_id: &str, expected: &[Value]) -> bool {
+    let Some((repo, folder, file, _)) = super::instance_adopt::parse_row_id(expected_id) else { return false };
+    let revision = plinth_hub::probe::is_commit(&folder).then(|| folder.clone());
+    let Some(sel) = super::instance_adopt::resolve_selection_row_with_id(root, &repo, revision.as_deref(), &file, Some(expected_id)) else {
+        return false;
+    };
+    if sel.library_id != expected_id {
+        return false;
+    }
+    let Some(paths) = super::instance_adopt::row_shard_paths(&sel) else { return false };
+    if paths.len() != expected.len() {
+        return false;
+    }
+    for ((file, path), want) in paths.iter().zip(expected) {
+        let Some(want_file) = want["file"].as_str() else { return false };
+        let Some(want_size) = want["size"].as_u64() else { return false };
+        let Some(want_sha) = want["sha256"].as_str().filter(|s| !s.is_empty()) else { return false };
+        if want_file != file {
+            return false;
+        }
+        let Ok(meta) = std::fs::metadata(path) else { return false };
+        if meta.len() != want_size {
+            return false;
+        }
+        let (r2, p2) = (root.to_path_buf(), path.clone());
+        let current = tokio::task::spawn_blocking(move || super::instance_adopt::digest_for_path(&r2, &p2))
+            .await
+            .ok()
+            .flatten();
+        if !current.is_some_and(|s| s.eq_ignore_ascii_case(want_sha)) {
             return false;
         }
     }
@@ -1831,5 +1905,54 @@ mod tests {
         assert_eq!(crate::real::library::resolve_choice(&root, "acme/versions", None, "model-Q8_0.gguf", Some(&id)).1.unwrap(), v2);
         // The native/other-engine path looks the plan's folder up by its own identity too.
         assert_eq!(crate::real::library::find_model_path_at(&root, "acme/versions", Some("v2"), "model-Q8_0.gguf").unwrap(), v2);
+    }
+
+    #[tokio::test]
+    async fn split_adopt_plan_binds_later_shards() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let dir = root.join("models/acme/split/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("model-00001-of-00002.gguf");
+        let second = dir.join("model-00002-of-00002.gguf");
+        std::fs::write(&first, b"AAAA").unwrap();
+        std::fs::write(&second, b"BBBB").unwrap();
+        let id = "acme/split/main/model-00001-of-00002.gguf";
+        let first_sha = plinth_core::hash::sha256_file(&first).unwrap().0;
+        put_saved_instance_for_test(&root, "split-instance", id, "model-00001-of-00002.gguf", 8, Some(&first_sha));
+        let sel = crate::real::instance_adopt::resolve_selection_row(&root, "acme/split", None, "model-00001-of-00002.gguf").unwrap();
+        let adopted = crate::real::instance_adopt::find_for_row(&root, id, Some(8), Some(&first_sha)).expect("split record matches total bytes and first digest");
+        let app = Arc::new(App::for_test(t.path()));
+        let req = PlanReq {
+            repo: "local/split".into(),
+            file: None,
+            engine: None,
+            library_root: Some(root.display().to_string()),
+            revision: None,
+            smart_source_commit: None,
+            source: None,
+            library_id: Some(id.into()),
+        };
+        let files = vec![("model-00001-of-00002.gguf".to_string(), 4u64, Some(first_sha.clone()))];
+        let shards = snapshot_adopt_shards(&root, &sel).await.expect("all shards snapshot");
+        assert_eq!(shards.len(), 2, "the approval binds every shard: {shards:?}");
+        let plan = plan_adopt(&app, &req, &root, &json!({}), &files, "split".into(), "Q4".into(), &adopted, &sel, Some(8), Some(&first_sha), &shards);
+        let expected_shards = plan["adopt_shards"].as_array().cloned().expect("adopt_shards persisted");
+        let expected_row = plan["adopt_row_bytes"].as_u64().or_else(|| plan["adopt_size_bytes"].as_u64());
+        let expected_sha = plan["adopt_sha256"].as_str().map(str::to_string);
+        assert!(verify_plan_shards(&root, id, &expected_shards).await, "unchanged shards verify");
+        // Equal-length replacement of the later shard: the old approval must not verify.
+        std::fs::write(&second, b"CCCC").unwrap();
+        assert!(!verify_plan_shards(&root, id, &expected_shards).await, "replaced later shard must not reuse the old approval");
+        // A fresh plan for the new bytes does verify.
+        let fresh = snapshot_adopt_shards(&root, &sel).await.expect("fresh snapshot");
+        assert!(verify_plan_shards(&root, id, &fresh).await, "a new plan for the new bytes verifies");
+        // Missing later shard: neither the old approval nor a fresh snapshot is usable.
+        std::fs::remove_file(&second).unwrap();
+        assert!(!verify_plan_shards(&root, id, &expected_shards).await, "missing later shard must not reuse the old approval");
+        assert!(!verify_plan_shards(&root, id, &fresh).await, "missing later shard cannot form a new approval");
+        assert!(snapshot_adopt_shards(&root, &sel).await.is_none(), "incomplete split is not adoptable");
+        assert!(!verify_plan_row(&root, id, expected_row, expected_sha.as_deref()).await, "missing later shard fails the row recheck too");
     }
 }

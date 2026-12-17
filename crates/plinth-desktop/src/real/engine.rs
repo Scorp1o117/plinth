@@ -455,6 +455,22 @@ fn arg_after(args: &[String], flag: &str) -> Option<String> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
 }
 
+/// Whether the host still serves an adopted registry publication: its runner owns the live
+/// process, port and model locks until the exact adopted identity is stopped and cleared.
+async fn active_adopted_run(app: &Arc<App>) -> Option<AdoptedRun> {
+    let g = app.slot.lock().await;
+    match &*g {
+        Slot::Host(h) => h.adopted_run(),
+        _ => None,
+    }
+}
+
+/// A switch from a page showing an error (for example a failed `CleanupStuck` stop) must still
+/// stop the adopted run that actually owns the process before a successor may start.
+fn stop_before_start(switching: bool, adopted_pending: bool) -> bool {
+    switching || adopted_pending
+}
+
 /// Start (or switch to) a model. The instance state is pushed to the UI as it changes.
 /// Start a model without any new download or conversion that needs confirmation. The optional
 /// approval holds the start to the content recorded by a specialist engine's prepare plan.
@@ -465,6 +481,8 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
 
 #[allow(clippy::too_many_arguments)]
 async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, library_id: Option<&str>, switching: bool) -> Result<(), UiErr> {
+    let adopted_pending = active_adopted_run(app).await.is_some();
+    let stop_first = stop_before_start(switching, adopted_pending);
     let fail_with = |u: UiErr, offer: Option<FallbackOffer>| -> UiErr {
         let u = super::launch_check::redacted(u);
         app.log(handle, "error", "engines", format!("Start failed: {}", u.english()));
@@ -512,7 +530,7 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
     let show_starting = || set_instance(app, handle, |i| {
         *i = Instance { state: "starting", repo: repo.into(), revision: super::library::loaded_revision(&root, &path), library_id: model_id.clone(), name: name.clone(), file: file.into(), engine: eng_id.into(), message: Some(Coded::new(Code::InstPreparing)), ..Instance::stopped() };
     });
-    if !switching { show_starting(); }
+    if !stop_first { show_starting(); }
     // A download can change the selected library while the old host still serves requests.
     // Check its listener in place. Rebind only after validating the new model and options.
     let cross_library = switching && matches!(&*app.slot.lock().await, Slot::Host(h) if h.library.root() != root);
@@ -669,7 +687,9 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
     }
     // A stale restore must fail before stopping the running model. Validate the
     // actual resolved options once, then use that same set for the new start.
-    if switching {
+    if stop_first {
+        // Retried by the adopted publication's actual runner identity inside; a failure keeps
+        // the publication/page ownership and returns before anything of the successor starts.
         stop_instance_locked(app, handle).await?;
         show_starting();
     }
@@ -895,9 +915,6 @@ pub(super) async fn stop_instance_locked(app: &Arc<App>, handle: &AppHandle) -> 
         let i = app.instance.lock().unwrap();
         (i.state, i.instance_id.clone())
     };
-    if state == "stopped" {
-        return Ok(());
-    }
     let host = {
         let g = app.slot.lock().await;
         match &*g {
@@ -906,6 +923,11 @@ pub(super) async fn stop_instance_locked(app: &Arc<App>, handle: &AppHandle) -> 
         }
     };
     let adopted = host.as_ref().and_then(|h| h.adopted_run());
+    // A stopped-looking page does not free an adopted runner that still owns the live process:
+    // only the absence of an adopted publication makes Stop a true no-op.
+    if state == "stopped" && adopted.is_none() {
+        return Ok(());
+    }
     set_instance(app, handle, |i| {
         i.state = "stopping";
         i.message = Some(Coded::new(Code::InstStopping));
@@ -1432,6 +1454,11 @@ mod tests {
         assert_eq!(switch_action("error"), Ok(SwitchAction::Start), "a failed start holds no process");
         assert_eq!(switch_action("starting"), Err("starting"), "a load in flight is busy");
         assert_eq!(switch_action("stopping"), Err("stopping"), "a stop in flight is busy");
+        // A failed stop leaves the page on `error` while the adopted runner still owns the
+        // process/port/locks: every start path must still stop that actual adoption first.
+        assert!(stop_before_start(false, true), "error page with a live adopted publication must retry stop");
+        assert!(stop_before_start(true, false), "a running native model still stops before the switch");
+        assert!(!stop_before_start(false, false), "a genuinely free page starts directly");
     }
 
     /// Issue #378: the context saved on the tuning screen before a model was downloaded used to reach only the

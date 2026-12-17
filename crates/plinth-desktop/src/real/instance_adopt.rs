@@ -120,6 +120,45 @@ pub(super) fn resolve_selection_row_with_id(
     Some(RowSelection { library_id, repo: parsed_repo, folder, revision, file, size_bytes, path })
 }
 
+/// The exact shard files of the selected row, in launch order, with their names relative to
+/// the shard folder: the same plain-name-first / unique-downloader-rename resolution the launch
+/// resolver (`ModelFiles::from_gguf`) uses. `None` when any part is missing or ambiguous.
+pub(super) fn row_shard_paths(sel: &RowSelection) -> Option<Vec<(String, PathBuf)>> {
+    let name = Path::new(&sel.file).file_name()?.to_str()?;
+    let Some(parsed) = plinth_core::shard::parse_shard_name(name) else {
+        return Some(vec![(name.to_string(), sel.path.clone())]);
+    };
+    let dir = sel.path.parent()?;
+    let total = parsed.total;
+    let mut out = Vec::with_capacity(total as usize);
+    for index in 1..=total {
+        let plain_name = format!("{}-{index:05}-of-{total:05}.gguf", parsed.base);
+        let plain = dir.join(&plain_name);
+        let (file, path) = if plain.is_file() {
+            (plain_name, plain)
+        } else {
+            let mut found: Option<(String, PathBuf)> = None;
+            let rd = std::fs::read_dir(dir).ok()?;
+            for e in rd.flatten() {
+                let p = e.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(n) = p.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
+                if plinth_core::shard::looks_like_renamed_shard(&n, &parsed.base, index, total) {
+                    if found.is_some() {
+                        return None; // two renamed copies and no plain name: which file is the part is unknown
+                    }
+                    found = Some((n, p));
+                }
+            }
+            found?
+        };
+        out.push((file, path));
+    }
+    Some(out)
+}
+
 /// Total bytes of the live model row the selection names. A saved split GGUF instance records
 /// the sum of all its shards; the selected row id names the first shard, whose own size alone
 /// would never equal the record and would make Studio skip the recorded instance.

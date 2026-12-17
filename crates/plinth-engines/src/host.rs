@@ -384,47 +384,74 @@ impl EngineHost {
         let adopted_ev = adopted.clone();
         let publication: Arc<StdMutex<()>> = Arc::new(StdMutex::new(()));
         let publication_ev = publication.clone();
-        // Clears a supervisor-run publication and says why its generation ended, in the same value
-        // the watch sends. An adopted registry publication is cleared by its own runner lifecycle,
-        // never by an unrelated supervisor event (whose port or alias may coincide).
-        let clear_running = move |port: u16, why: Ended| -> bool {
-            let _serial = publication_ev.lock().unwrap_or_else(|p| p.into_inner());
-            let mut r = running_ev.lock().unwrap();
-            let is_adopted = r.as_ref().is_some_and(|i| {
-                adopted_ev.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|a| a.generation == i.generation)
-            });
-            if !is_adopted && r.as_ref().is_some_and(|i| i.port == port) {
-                let info = r.take().expect("just checked");
-                let mut st = publish_ev.lock().unwrap();
-                st.seq += 1;
-                st.last_end = Some((info.generation, why));
-                let _ = running_tx_ev.send(Published { seq: st.seq, generation: info.generation, run: None, last_end: st.last_end.clone() });
-                return true;
-            }
-            false
-        };
+        // Supervisor events and publication changes are serialized by the same host publication
+        // lock, and metrics events are scoped to the exact supervisor instance id. A late
+        // supervisor Started/Ready/Crashed/Stopped after an adopted takeover can therefore
+        // never clear the adopted publication or rewrite the adopted run's metrics state.
         tokio::spawn(async move {
             while let Ok(ev) = events.recv().await {
+                let _serial = publication_ev.lock().unwrap_or_else(|p| p.into_inner());
+                let adopted_present = adopted_ev.lock().unwrap_or_else(|p| p.into_inner()).is_some();
                 match ev {
-                    EngineEvent::Started { status } => m.engine_started(&status),
-                    EngineEvent::Ready { .. } => m.engine_ready(),
+                    EngineEvent::Started { status } => {
+                        let running_allows = running_ev.lock().unwrap().as_ref().is_none_or(|i| i.instance == status.id);
+                        if !adopted_present && running_allows {
+                            m.engine_started(&status);
+                        }
+                    }
+                    EngineEvent::Ready { status } => {
+                        if !adopted_present {
+                            m.engine_supervisor_ready(&status.id);
+                        }
+                    }
                     EngineEvent::Crashed { status } => {
                         let (code, tail) = match &status.state {
                             crate::supervisor::InstanceState::Crashed { exit_code, log_tail } => (*exit_code, log_tail.clone()),
                             _ => (None, String::new()),
                         };
                         let detail = crate::error::last_engine_error_line(&tail);
-                        // The reason travels with the cleared publish, before the metrics service gets the error: the app
-                        // must not take a crash for an ordinary stop when it reads the publish first.
-                        let cleared = clear_running(status.port, Ended::Crashed { exit_code: code, detail, run_dir: Some(status.run_dir.clone()) });
+                        let cleared = if adopted_present {
+                            false
+                        } else {
+                            let mut r = running_ev.lock().unwrap();
+                            let is_adopted = r.as_ref().is_some_and(|i| {
+                                adopted_ev.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|a| a.generation == i.generation)
+                            });
+                            if !is_adopted && r.as_ref().is_some_and(|i| i.port == status.port && i.instance == status.id) {
+                                let info = r.take().expect("just checked");
+                                let why = Ended::Crashed { exit_code: code, detail, run_dir: Some(status.run_dir.clone()) };
+                                let mut st = publish_ev.lock().unwrap();
+                                st.seq += 1;
+                                st.last_end = Some((info.generation, why));
+                                let _ = running_tx_ev.send(Published { seq: st.seq, generation: info.generation, run: None, last_end: st.last_end.clone() });
+                                true
+                            } else {
+                                false
+                            }
+                        };
                         if cleared {
                             backend.clear_if_port(status.port);
                         }
-                        m.engine_error(format!("the engine exited (exit code {})", code.map_or("unknown".to_string(), |c| c.to_string())));
+                        if !adopted_present {
+                            m.engine_supervisor_error(&status.id, format!("the engine exited (exit code {})", code.map_or("unknown".to_string(), |c| c.to_string())));
+                        }
                     }
                     EngineEvent::Stopped { status } => {
-                        clear_running(status.port, Ended::Stopped);
-                        m.engine_stopped()
+                        if !adopted_present {
+                            let mut r = running_ev.lock().unwrap();
+                            let is_adopted = r.as_ref().is_some_and(|i| {
+                                adopted_ev.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|a| a.generation == i.generation)
+                            });
+                            if !is_adopted && r.as_ref().is_some_and(|i| i.port == status.port && i.instance == status.id) {
+                                let info = r.take().expect("just checked");
+                                let mut st = publish_ev.lock().unwrap();
+                                st.seq += 1;
+                                st.last_end = Some((info.generation, Ended::Stopped));
+                                let _ = running_tx_ev.send(Published { seq: st.seq, generation: info.generation, run: None, last_end: st.last_end.clone() });
+                            }
+                            drop(r);
+                            m.engine_supervisor_stopped(&status.id);
+                        }
                     }
                 }
             }
@@ -925,6 +952,13 @@ impl EngineHost {
         // point. A caller with no record (the update restart, a test) gets one built here: resolve, lock, and resolve again, so the
         // files it locks are the files it uses.
         let side = adapter.side_inputs();
+        // A successor must never be planned or started over an adopted registry publication:
+        // its runner owns the old process, port and model locks until an exact stop clears it.
+        if self.adopted_run().is_some() {
+            return Err(crate::error::Error::Unsupported(
+                "the adopted instance is still published on this host; stop it before starting another model".into(),
+            ));
+        }
         let (record, locks) = match estimated {
             Some(record) => {
                 let locks = crate::mtp::lock_paths(&record.lock_paths())?;
