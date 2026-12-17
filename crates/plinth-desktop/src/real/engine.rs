@@ -513,8 +513,13 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
     // The exact row the selection names, when it carries one: a row that is gone refuses the start, and no other folder is
     // substituted for it (no `main`, no first folder, no download).
     let (root2, repo2, file2, rev2, id2) = (root.clone(), repo.to_string(), file.to_string(), revision.map(str::to_string), library_id.map(str::to_string));
+    let allow_missing_last = q4 == Some(EngineId::Strata);
     let (repo, path) = tokio::task::spawn_blocking(move || {
-        super::library::resolve_choice(&root2, &repo2, rev2.as_deref(), &file2, id2.as_deref())
+        if allow_missing_last {
+            super::library::resolve_choice_allowing_missing_last(&root2, &repo2, rev2.as_deref(), &file2, id2.as_deref())
+        } else {
+            super::library::resolve_choice(&root2, &repo2, rev2.as_deref(), &file2, id2.as_deref())
+        }
     })
     .await
     .map_err(|e| fail(ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[errors::OPEN_LOGS])))?;

@@ -303,7 +303,9 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         let verdict = card["files"].as_array().and_then(|a| a.iter().find(|f| f["variant_id"] == v.id.as_str())).map(|f| f["verdict"].clone()).unwrap_or(Value::Null);
         let files = v.files.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect::<Vec<_>>();
         // Keep local reuse for ordinary selections. A pinned download uses the content store instead.
-        let imported = if pinned || req.smart_source_commit.is_some() { None } else {
+        // An explicit library row is an exact choice: it must never be replaced by a matching import.
+        let exact_row = req.library_id.as_deref().map(str::trim).is_some_and(|id| !id.is_empty());
+        let imported = if pinned || req.smart_source_commit.is_some() || exact_row { None } else {
             let (root, files) = (root.clone(), files.clone());
             tokio::task::spawn_blocking(move || super::library::matching_import(&root, &files)).await.map_err(|e| e.to_string())?
         };
@@ -1123,7 +1125,9 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
     let listed_id = req.library_id.as_deref().map(str::trim).filter(|id| !id.is_empty()).map(str::to_string);
     let selection = if req.revision.is_none() {
         let (r2, repo2, file2, id2) = (root.to_path_buf(), req.repo.clone(), file.clone(), listed_id.clone());
+        let allow_missing_last = id == plinth_engines::EngineId::Strata;
         tokio::task::spawn_blocking(move || match id2 {
+            Some(id) if allow_missing_last => super::library::resolve_listed_model_file_allowing_missing_last(&r2, &repo2, None, &file2, &id, super::library::ShardCheck::CachedOrFresh),
             Some(id) => super::library::resolve_listed_model_file(&r2, &repo2, None, &file2, &id, super::library::ShardCheck::CachedOrFresh),
             None => super::library::resolve_model_file(&r2, &repo2, None, &file2, false),
         })
@@ -1667,4 +1671,290 @@ mod tests {
         assert!(err.contains("plan_needs_files"), "a gone row is refused by name: {err}");
     }
 
+
+    /// These public-plan fixtures speak to a fake Hub on loopback; keep inherited proxies out, as the
+    /// native Hub tests do, so the runner's proxy cannot decide whether 127.0.0.1 is reachable.
+    fn loopback_isolated(test: &str) -> bool {
+        const CHILD: &str = "PLINTH_TEST_PREPARE_PLAN_LOOPBACK_CHILD";
+        const PROXY_VARS: [&str; 6] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"];
+        const NO_PROXY_VARS: [&str; 2] = ["NO_PROXY", "no_proxy"];
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let name = format!("real::prepare::tests::{test}");
+        let synthetic_proxy = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free loopback port");
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        for case in ["no proxy", "synthetic loopback proxy"] {
+            let mut command = std::process::Command::new(std::env::current_exe().expect("the test binary has a path"));
+            command.arg(&name).arg("--exact").arg("--test-threads=1").arg("--nocapture").env(CHILD, case);
+            for name in PROXY_VARS {
+                command.env_remove(name);
+            }
+            for name in NO_PROXY_VARS {
+                command.env_remove(name);
+            }
+            command.env("NO_PROXY", "127.0.0.1,localhost").env("no_proxy", "127.0.0.1,localhost");
+            if case.contains("synthetic") {
+                for name in PROXY_VARS {
+                    command.env(name, &synthetic_proxy);
+                }
+            }
+            let output = command.output().unwrap_or_else(|e| panic!("could not run {name} with {case}: {e}"));
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("running 1 test") && stdout.contains("1 passed; 0 failed"),
+                "{name} failed with {case} ({:?})\nstdout:\n{stdout}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stderr));
+        }
+        false
+    }
+
+    async fn plan_fake_hub(commit: &str, file: &str, bytes: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let bytes = Arc::new(bytes);
+        let commit = commit.to_string();
+        let file = file.to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let bytes = bytes.clone();
+                let commit = commit.clone();
+                let file = file.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0; 4096];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let Ok(n) = socket.read(&mut chunk).await else { return };
+                        if n == 0 { return; }
+                        request.extend_from_slice(&chunk[..n]);
+                    }
+                    let request = String::from_utf8_lossy(&request);
+                    let path = request.split_whitespace().nth(1).unwrap_or("");
+                    let mut status = "200 OK";
+                    let mut range_header = String::new();
+                    let data = if path.starts_with("/api/models/") && path.contains("/tree/") {
+                        let tree = vec![json!({
+                            "type": "file", "path": file, "size": bytes.len(),
+                            "lfs": {"oid": plinth_core::hash::sha256_bytes(&bytes), "size": bytes.len()},
+                        })];
+                        serde_json::to_vec(&tree).unwrap()
+                    } else if path.starts_with("/api/models/") && !path.contains("/tree/") {
+                        json!({"sha": commit}).to_string().into_bytes()
+                    } else if path.contains("/resolve/") && path.ends_with(&format!("/{file}")) {
+                        let body = bytes.as_ref().clone();
+                        if let Some(range) = request.lines().find_map(|l| l.strip_prefix("range: bytes=")) {
+                            let (start, end) = range.trim().split_once('-').unwrap();
+                            let start = start.parse::<usize>().unwrap();
+                            let end = end.parse::<usize>().unwrap_or(body.len() - 1).min(body.len() - 1);
+                            status = "206 Partial Content";
+                            range_header = format!("Content-Range: bytes {start}-{end}/{}\r\n", body.len());
+                            body[start..=end].to_vec()
+                        } else {
+                            body
+                        }
+                    } else {
+                        status = "404 Not Found";
+                        Vec::new()
+                    };
+                    let header = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n{range_header}Connection: close\r\n\r\n", data.len());
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&data).await;
+                });
+            }
+        });
+        url
+    }
+
+    fn plan_model_bytes() -> Vec<u8> {
+        use plinth_hub::gguf::builder::{GgufBuilder, V};
+        GgufBuilder::new()
+            .kv("general.architecture", V::Str("llama".into()))
+            .kv("llama.block_count", V::U32(2))
+            .tensor("blk.0.attn_q.weight", &[4, 4], 0)
+            .build(64)
+    }
+
+    fn plan_ple_bytes(fill: u8) -> Vec<u8> {
+        use plinth_engines::qwen4::PLE_TENSOR;
+        use plinth_hub::gguf::builder::GgufBuilder;
+        let need = (32 / 32 * 34 * 4) as usize;
+        let mut b = GgufBuilder::new().tensor(PLE_TENSOR, &[32, 4], 8).build(0);
+        b.extend(vec![fill; need]);
+        b
+    }
+
+    fn plan_fake_strata(root: &Path) {
+        let build = root.join("engines/strata/0.1.74-cuda13");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(build.join("strata-q4-lite.exe"), b"exe").unwrap();
+        let tag = root.file_name().unwrap().to_string_lossy().into_owned();
+        let ctl = root.parent().unwrap().join(format!("ctl-plan-{tag}"));
+        std::fs::create_dir_all(ctl.join("tools")).unwrap();
+        std::fs::create_dir_all(ctl.join("serve")).unwrap();
+        for t in ["strata_tokenizer.py", "qwen4_split_gguf.py", "iq_pack.py", "make_profile.py"] {
+            std::fs::write(ctl.join("tools").join(t), format!("# {t}")).unwrap();
+        }
+        std::fs::write(ctl.join("serve").join("server.py"), "# strata").unwrap();
+        let py = root.parent().unwrap().join(format!("py-plan-{tag}.exe"));
+        std::fs::write(&py, b"stub").unwrap();
+        std::fs::write(
+            build.join("engine.json"),
+            json!({
+                "engine": "strata", "version": "0.1.74", "backend": "cuda13", "commit": null, "mode": "downloaded",
+                "server_exe": "strata-q4-lite.exe", "bin_dir": "",
+                "components": {"python": py.to_string_lossy(), "control_dir": ctl.to_string_lossy()},
+                "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+            }).to_string(),
+        ).unwrap();
+        std::fs::write(build.join("derived-identity.json"), json!({"control_version": "strata-control 0.1.74"}).to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn public_plan_keeps_explicit_download_row_over_matching_import_and_prefers_import_when_unspecified() {
+        let test = "public_plan_keeps_explicit_download_row_over_matching_import_and_prefers_import_when_unspecified";
+        if !loopback_isolated(test) {
+            return;
+        }
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let repo = "synthetic/Plan-GGUF";
+        let file = "model-Q4_K_M.gguf";
+        let bytes = plan_model_bytes();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let url = plan_fake_hub(commit, file, bytes.clone()).await;
+        plan_fake_strata(&root);
+        let download = root.join("models").join(repo).join("main");
+        let download_file = download.join(file);
+        std::fs::create_dir_all(&download).unwrap();
+        std::fs::write(&download_file, &bytes).unwrap();
+        let download_id = format!("{repo}/main/{file}");
+        let download_ple = download.join("PLE-Download.gguf");
+        std::fs::write(&download_ple, plan_ple_bytes(1)).unwrap();
+        let import_dir = root.join("models/local/Plan-Import/imported");
+        std::fs::create_dir_all(&import_dir).unwrap();
+        let import_file = import_dir.join(file);
+        std::fs::write(&import_file, &bytes).unwrap();
+        let import_id = format!("local/Plan-Import/imported/{file}");
+        let import_ple = import_dir.join("PLE-Import.gguf");
+        std::fs::write(&import_ple, plan_ple_bytes(2)).unwrap();
+        let englib = plinth_engines::Library::new(&root);
+        let store = plinth_engines::modelmeta::ModelStore::new(&englib);
+        store.set_ple_gguf(&download_id, Some(&format!("{repo}/main/PLE-Download.gguf"))).unwrap();
+        store.set_ple_gguf(&import_id, Some("local/Plan-Import/imported/PLE-Import.gguf")).unwrap();
+        let mut dp = plinth_engines::modelmeta::LaunchProfile::new("Download profile");
+        dp.engine = plinth_engines::EngineId::Strata;
+        dp.context = Some(8192);
+        store.save_profile(&download_id, dp).unwrap();
+        store.set_default_profile(&download_id, Some("Download profile")).unwrap();
+        let mut ip = plinth_engines::modelmeta::LaunchProfile::new("Import profile");
+        ip.engine = plinth_engines::EngineId::Strata;
+        ip.context = Some(4096);
+        store.save_profile(&import_id, ip).unwrap();
+        store.set_default_profile(&import_id, Some("Import profile")).unwrap();
+
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        state.settings.lock().unwrap().active_library = Some(root.clone());
+        state.settings.lock().unwrap().endpoints = vec![url];
+        let tauri_app = tauri::Builder::default().any_thread().manage(state.clone())
+            .build(tauri::generate_context!()).expect("an isolated Tauri handle");
+        let handle = tauri_app.handle().clone();
+
+        let make_req = |library_id: Option<String>| PlanReq {
+            repo: repo.into(), file: Some(file.into()), engine: Some("strata".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id,
+        };
+        let pj = plan(&state, &handle, make_req(Some(download_id.clone()))).await.expect("the explicit download row plans without matching_import substitution");
+        assert_eq!(pj["repo"], json!(repo), "the download row is kept: {pj}");
+        assert_eq!(pj["library_id"], json!(download_id), "{pj}");
+        assert!(pj["preferred_local"].is_null(), "no preferred_local substitution: {pj}");
+        let selected_ple = pj["q4"]["ple_table"].as_str().unwrap_or_default();
+        assert_eq!(std::fs::canonicalize(selected_ple).ok(), download_ple.canonicalize().ok(), "the download row's PLE is used: {pj}");
+        let steps = pj["q4"]["steps_detail"].as_array().unwrap().iter().map(|s| s.as_str().unwrap_or_default()).collect::<Vec<_>>().join("\n");
+        assert!(steps.contains("PLE-Download.gguf") && !steps.contains("PLE-Import.gguf"), "the download row's saved config is used, not the import's: {steps}");
+        let stored = state.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored plan");
+        assert_eq!(stored.revision, "main");
+        assert_eq!(stored.file_label, file);
+
+        // An unspecified selection keeps the existing local-reuse preference.
+        let chosen = plan(&state, &handle, make_req(None)).await.expect("an unspecified selection still prefers the matching import");
+        assert_eq!(chosen["repo"], json!("local/Plan-Import"), "{chosen}");
+        assert_eq!(chosen["preferred_local"], json!("local/Plan-Import"), "{chosen}");
+        assert_eq!(chosen["hub_repo"], json!(repo), "{chosen}");
+        assert_eq!(std::fs::canonicalize(chosen["q4"]["ple_table"].as_str().unwrap_or_default()).ok(), import_ple.canonicalize().ok(), "the preferred import's PLE is used: {chosen}");
+
+        // Deleting the explicitly named row must refuse, never fall back to the still-present matching import.
+        std::fs::remove_dir_all(root.join("models").join(repo)).unwrap();
+        let err = plan(&state, &handle, make_req(Some(download_id.clone()))).await.expect_err("a deleted explicit row must be refused");
+        assert!(err.contains("plan_needs_files"), "the deleted row is refused by name: {err}");
+    }
+
+    struct PlanCrossVolume;
+    impl plinth_core::cas::Linker for PlanCrossVolume {
+        fn hard_link(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+            #[cfg(windows)]
+            let code = 17;
+            #[cfg(not(windows))]
+            let code = 18;
+            Err(std::io::Error::from_raw_os_error(code))
+        }
+    }
+
+    fn plan_split_part(no: u32, count: u32, fill: u8) -> Vec<u8> {
+        use plinth_hub::gguf::builder::{GgufBuilder, V};
+        let mut b = GgufBuilder::new()
+            .kv("general.architecture", V::Str("llama".into()))
+            .kv("llama.block_count", V::U32(2))
+            .tensor(&format!("blk.{no}.attn_q.weight"), &[4, 4], 0)
+            .build(64);
+        if let Some(last) = b.last_mut() { *last ^= fill; }
+        b
+    }
+
+    async fn plan_mixed_renamed(tag: &str, first: &str, last: &str) -> Result<Value, String> {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let src = d.path().join("elsewhere").join(format!("SplitPlan-{tag}"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join(first), plan_split_part(0, 2, 1)).unwrap();
+        std::fs::write(src.join(last), plan_split_part(1, 2, 2)).unwrap();
+        let lib = plinth_runtime::Library::open(&root).unwrap();
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(PlanCrossVolume)).unwrap();
+        let original = lib.import_folder_with(cas, &src, &plinth_runtime::progress::NullSink).unwrap();
+        std::fs::copy(src.join(first), original.model_dir.join(first)).unwrap();
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(PlanCrossVolume)).unwrap();
+        let mixed = lib.import_folder_with(cas, &src, &plinth_runtime::progress::NullSink).unwrap();
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        state.settings.lock().unwrap().active_library = Some(root.clone());
+        let tauri_app = tauri::Builder::default().any_thread().manage(state.clone())
+            .build(tauri::generate_context!()).expect("an isolated Tauri handle");
+        let handle = tauri_app.handle().clone();
+        let row_id = format!("{}/imported/{first}", mixed.manifest_id);
+        let req = PlanReq {
+            repo: mixed.manifest_id, file: Some(first.into()), engine: Some("strata".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(row_id.clone()),
+        };
+        let pj = plan(&state, &handle, req).await?;
+        assert_eq!(pj["library_id"], json!(row_id), "{pj}");
+        assert_eq!(pj["source_exact_row"], json!(true), "{pj}");
+        assert!(pj["q4"]["inputs"]["hashed"].as_bool().unwrap_or(false), "the mixed renamed set is content-approved: {pj}");
+        let stored = state.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored plan");
+        assert_eq!(stored.revision, "imported");
+        assert_eq!(stored.file_label, first);
+        // Keep the fixture directory path alive in the error string for debugging.
+        Ok(pj)
+    }
+
+    #[tokio::test]
+    async fn public_plan_prepares_mixed_imports_with_renamed_first_and_later_shards() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        plan_mixed_renamed("first", "m-00001-of-00002-2.gguf", "m-00002-of-00002.gguf").await
+            .unwrap_or_else(|e| panic!("the public Prepare entrypoint opens a mixed import with a renamed first shard: {e}"));
+        plan_mixed_renamed("later", "m-00001-of-00002.gguf", "m-00002-of-00002-2.gguf").await
+            .unwrap_or_else(|e| panic!("the public Prepare entrypoint opens a mixed import with a renamed later shard: {e}"));
+    }
 }
