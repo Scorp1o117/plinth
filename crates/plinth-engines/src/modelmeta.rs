@@ -959,6 +959,7 @@ mod tests {
     #[test]
     fn profile_lookup_folds_non_ascii_case_like_validation() {
         let (_d, lib) = lib_with(&[M]);
+        let params = tempfile::tempdir().unwrap();
         let s = ModelStore::new(&lib);
         let mut p = LaunchProfile::new("Équipe");
         p.context = Some(2048);
@@ -966,13 +967,23 @@ mod tests {
         let m = s.get(M).unwrap();
         assert_eq!(m.profile("équipe").map(|p| p.name.as_str()), Some("Équipe"));
         assert_eq!(s.set_default_profile(M, Some("équipe")).unwrap().default_profile.as_deref(), Some("Équipe"));
-        let l = resolve_launch(&lib, M, Some("équipe"), false).unwrap();
+        let l = resolve_launch_with_params(&lib, M, Some("équipe"), false, Some(params.path())).unwrap();
         assert_eq!((l.profile.as_deref(), l.options.context), (Some("Équipe"), Some(2048)));
         // Plain save stays exact-name replace with the existing duplicate refusal; the saved profile keeps its spelling.
         assert_eq!(s.save_profile(M, LaunchProfile::new("équipe")).unwrap_err().status, 422);
         let m = s.get(M).unwrap();
         assert_eq!(m.profiles.len(), 1);
         assert_eq!(m.profiles[0].name, "Équipe");
+        // A differently cased lookup resolves the saved spelling, and a plain launch follows it when that
+        // spelling is the non-ASCII default.
+        let mut p = LaunchProfile::new("Ä");
+        p.context = Some(3072);
+        s.save_profile(M, p).unwrap();
+        let m = s.get(M).unwrap();
+        assert_eq!(m.profile("ä").map(|p| p.name.as_str()), Some("Ä"));
+        assert_eq!(s.set_default_profile(M, Some("ä")).unwrap().default_profile.as_deref(), Some("Ä"));
+        let l = resolve_launch_with_params(&lib, M, None, false, Some(params.path())).unwrap();
+        assert_eq!((l.profile.as_deref(), l.options.context), (Some("Ä"), Some(3072)));
         // ASCII case folding still works.
         s.save_profile(M, LaunchProfile::new("Work")).unwrap();
         assert_eq!(s.get(M).unwrap().profile("work").map(|p| p.name.as_str()), Some("Work"));

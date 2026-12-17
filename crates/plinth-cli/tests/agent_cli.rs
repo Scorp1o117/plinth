@@ -1250,4 +1250,49 @@ fn profile_save_merge_folds_non_ascii_case_and_keeps_saved_name() {
     assert_eq!(l["profiles"][0]["name"], "Équipe", "{l}");
     assert_eq!(l["profiles"][0]["context"], 4096, "{l}");
     assert_eq!(l["default_profile"], "Équipe", "{l}");
+
+    let first = with_lib(&lib, &["models", "profile", "save", id, "Ä", "--context", "2048", "--gpu-layers", "4"]);
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    let merged = with_lib(&lib, &["models", "profile", "save", id, "ä", "--merge", "--context", "3072"]);
+    assert_eq!(merged.code, 0, "{}", merged.stderr);
+    let p = &merged.json()["profile"];
+    assert_eq!(p["name"], "Ä", "{p}");
+    assert_eq!(p["context"], 3072, "{p}");
+    assert_eq!(p["gpu_layers"], 4, "{p}");
+
+    let listed = with_lib(&lib, &["models", "profile", "list", id]);
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let l = listed.json();
+    assert_eq!(l["profiles"].as_array().map(Vec::len), Some(2), "{l}");
+    assert_eq!(l["profiles"][1]["name"], "Ä", "{l}");
+    assert_eq!(l["profiles"][1]["context"], 3072, "{l}");
+}
+
+/// A merge rejected by validation does not write a partial profile or leave the atomic-write temporary file.
+#[test]
+fn rejected_profile_merge_leaves_original_bytes_and_no_temp_file() {
+    let d = scratch("profile-merge-rejected");
+    let lib = d.join("lib");
+    let dir = lib.join("models").join("o").join("m").join("main");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("m.gguf"), b"fixture").unwrap();
+    let id = "o/m/main/m.gguf";
+
+    let first = with_lib(&lib, &["models", "profile", "save", id, "Équipe", "--context", "2048", "--gpu-layers", "3"]);
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    let file = dir.join("plinth.model.json");
+    let before = std::fs::read(&file).unwrap();
+
+    let rejected = with_lib(&lib, &["models", "profile", "save", id, "équipe", "--merge", "--context", "128"]);
+    assert_ne!(rejected.code, 0, "the invalid merge unexpectedly succeeded");
+    assert_eq!(rejected.error()["error"]["code"], "invalid_model_settings", "{}", rejected.stderr);
+    assert_eq!(std::fs::read(&file).unwrap(), before, "the rejected merge rewrote the settings file");
+    assert!(!dir.join("plinth.model.json.tmp").exists(), "the rejected merge left a temporary file");
+
+    let listed = with_lib(&lib, &["models", "profile", "list", id]);
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let l = listed.json();
+    assert_eq!(l["profiles"].as_array().map(Vec::len), Some(1), "{l}");
+    assert_eq!(l["profiles"][0]["name"], "Équipe", "{l}");
+    assert_eq!(l["profiles"][0]["context"], 2048, "{l}");
 }
