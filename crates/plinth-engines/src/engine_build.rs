@@ -448,6 +448,46 @@ fn collect_files(from: &Path, to: &Path, out: &mut Vec<(PathBuf, PathBuf)>) -> R
 /// the three instead of recording nothing, and whoever names what is missing can name it from disk.
 pub const RUNTIME_DLL_KEY: &str = "runtime_dll:";
 
+/// The library root of a build that sits in the usual `<library>/engines/<engine>/<name>` layout (a build
+/// being staged directly in `<library>/engines/<engine>/.installing-…` is one too). `None` for a build kept
+/// somewhere else (tests, or a folder outside a library).
+pub(crate) fn library_root_of(build: &InstalledBuild) -> Option<PathBuf> {
+    let engine_dir = build.root.parent()?;
+    if engine_dir.file_name()? != build.build.engine.as_str() {
+        return None;
+    }
+    let engines = engine_dir.parent()?;
+    if engines.file_name()? != "engines" {
+        return None;
+    }
+    engines.parent().map(Path::to_path_buf)
+}
+
+/// The isolated recovery environment folder of a build: outside the build folder so the files of a
+/// downloaded build (and its install manifest) are never changed when a person prepares their `.venv`
+/// with `uv sync --locked`. For a library build it is `<library>/venvs/<engine>/<build-folder-name>`;
+/// for a build kept elsewhere it is a sibling `.plinth-env-<build-folder-name>` folder.
+pub(crate) fn isolated_env_dir(build: &InstalledBuild) -> PathBuf {
+    if let Some(lib) = library_root_of(build) {
+        lib.join("venvs").join(build.build.engine.as_str()).join(build.build.dir_name())
+    } else {
+        let parent = build.root.parent().unwrap_or_else(|| Path::new("."));
+        parent.join(format!(".plinth-env-{}", build.build.dir_name()))
+    }
+}
+
+/// The interpreter in the isolated recovery environment of a downloaded build, when it exists. Imported
+/// builds (hardlinked or referenced) keep their own `.venv` where the official launcher looks for it, so
+/// only a downloaded build uses this isolated path.
+pub(crate) fn isolated_env_python(build: &InstalledBuild) -> Option<PathBuf> {
+    if build.mode != InstallMode::Downloaded {
+        return None;
+    }
+    let venv = isolated_env_dir(build).join(".venv");
+    let py = if cfg!(windows) { venv.join("Scripts").join("python.exe") } else { venv.join("bin").join("python") };
+    py.is_file().then_some(py)
+}
+
 /// The folders a spawned engine process loads its own libraries from, in the order the loader tries them: the executable's
 /// own folder first (Windows searches it before anything else, and it is the one place the person's `PATH` cannot outvote),
 /// then the folders the build records for its runtime libraries (one per `runtime_dll:…` record, then `runtime_dir` itself),
@@ -473,6 +513,11 @@ pub fn dll_search_dirs(build: &InstalledBuild) -> Vec<PathBuf> {
     }
     if let Some(rt) = build.components.get("runtime_dir") {
         add(rt.clone());
+    }
+    // A downloaded build's isolated recovery environment is put ahead of the carried/shared interpreter,
+    // so `basalt serve`'s own `python` lookup on PATH finds the environment the person repaired for it.
+    if let Some(py) = isolated_env_python(build).and_then(|p| p.parent().map(Path::to_path_buf)) {
+        add(py);
     }
     if let Some(py) = build.components.get("python").and_then(|p| p.parent()) {
         add(py.to_path_buf());

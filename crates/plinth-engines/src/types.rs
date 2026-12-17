@@ -1337,7 +1337,7 @@ impl LaunchSpec {
 }
 
 /// Quotes one argument for `cmd.exe` / the MSVC argv parser. Plain words pass through unchanged.
-fn quote_cmd(a: &str) -> String {
+pub(crate) fn quote_cmd(a: &str) -> String {
     let plain = !a.is_empty()
         && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/\\=,+@".contains(c));
     if plain {

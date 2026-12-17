@@ -835,10 +835,19 @@ pub(crate) enum ServePythonEnv {
     Problem { detail: String },
 }
 
-/// The lock-file check run by the build's interpreter: the same project-dependency selection and wording as the official
-/// v0.8.0 `serve/doctor.py`, using only `tomllib` and `importlib.metadata` so a bare interpreter gets a clear result.
+/// The lock-file check run by the build's interpreter: the same Python version rule (`MIN_PYTHON = (3, 12)`,
+/// checked before reading `uv.lock`) and project-dependency selection and wording as the official v0.8.0
+/// `serve/doctor.py`, using only the standard library so a bare interpreter gets a clear result.
 const SERVE_ENV_CHECK_PY: &str = r##"
 import json, sys
+MIN_PYTHON = (3, 12)
+if sys.version_info[:2] < MIN_PYTHON:
+    print(json.dumps({
+        "python": sys.executable,
+        "python_too_old": ".".join(str(v) for v in sys.version_info[:3]),
+        "needs_python": ".".join(str(v) for v in MIN_PYTHON),
+    }))
+    sys.exit(3)
 from pathlib import Path
 root = Path(sys.argv[1])
 try:
@@ -868,21 +877,69 @@ except Exception as error:
     sys.exit(4)
 "##;
 
-/// The interpreter `basalt serve` will choose for this build. The official launcher prefers `.venv` in the directory above
-/// `bin/`, else the `python`/`python3` Plinth puts first on the launch PATH (the build's recorded Python); this mirrors that
-/// order so a repaired `.venv` is accepted and an inherited Python is checked as it will really run.
-fn serve_python_and_root(build: &InstalledBuild) -> (PathBuf, PathBuf) {
-    let root = build
+/// The folder where the build's own `uv.lock` and `pyproject.toml` sit: the executable's grandparent
+/// (`<root>/bin/basalt.exe` for a downloaded or hardlinked build, and the real source folder for a
+/// cross-volume referenced build whose library folder holds only `engine.json`).
+pub(crate) fn serve_root(build: &InstalledBuild) -> PathBuf {
+    build
         .server_exe
         .parent()
         .and_then(Path::parent)
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| build.root.clone());
+        .unwrap_or_else(|| build.root.clone())
+}
+
+/// Resolve a path from the calling directory, so a relative `--library` (or a relative build root kept in
+/// memory before the child process changes its working directory) means the same folder to every step.
+pub(crate) fn absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::absolute(path).unwrap_or_else(|_| std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf()))
+    }
+}
+
+/// Prepare the isolated recovery environment folder of a build: create it when missing and copy the
+/// build's `uv.lock` and `pyproject.toml` there when they are not there yet. Never writes into the build
+/// folder, never overwrites or deletes an existing file or environment. The caller points the person at
+/// the returned folder to run `uv sync --locked`; a later update/rollback/launch uses its `.venv`.
+pub(crate) fn prepare_isolated_env(build: &InstalledBuild) -> PathBuf {
+    let dir = engine_build::isolated_env_dir(build);
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if !meta.file_type().is_dir() {
+            return dir;
+        }
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return dir;
+    }
+    let project = serve_root(build);
+    for name in ["uv.lock", "pyproject.toml"] {
+        let dest = dir.join(name);
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            continue;
+        }
+        let src = project.join(name);
+        if src.is_file() {
+            let _ = std::fs::copy(&src, &dest);
+        }
+    }
+    dir
+}
+
+/// The interpreter `basalt serve` will choose for this build. The official launcher prefers `.venv` in the directory above
+/// `bin/`, else the `python`/`python3` Plinth puts first on the launch PATH. Plinth puts a downloaded build's isolated
+/// recovery environment there before the carried/shared Python, then the build's recorded Python; this mirrors that order
+/// so a repaired `.venv` is accepted and an inherited Python is checked as it will really run.
+fn serve_python_and_root(build: &InstalledBuild) -> (PathBuf, PathBuf) {
+    let root = absolute_path(&serve_root(build));
     let venv = if cfg!(windows) { root.join(".venv").join("Scripts").join("python.exe") } else { root.join(".venv").join("bin").join("python") };
     let python = if venv.is_file() {
         venv
+    } else if let Some(p) = engine_build::isolated_env_python(build) {
+        absolute_path(&p)
     } else if let Some(p) = build.components.get("python").filter(|p| p.is_file()) {
-        p.clone()
+        absolute_path(p)
     } else {
         PathBuf::from(if cfg!(windows) { "python" } else { "python3" })
     };
@@ -952,6 +1009,9 @@ pub(crate) fn serve_python_env(build: &InstalledBuild) -> ServePythonEnv {
         };
     };
     let exe = v.get("python").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| python.display().to_string());
+    if let (Some(found), Some(need)) = (v.get("python_too_old").and_then(Value::as_str), v.get("needs_python").and_then(Value::as_str)) {
+        return ServePythonEnv::Problem { detail: format!("{exe} is Python {found}; the server needs Python {need} or newer") };
+    }
     if let Some(error) = v.get("error").and_then(Value::as_str) {
         return ServePythonEnv::Problem { detail: format!("uv.lock at {} cannot be read ({error}); the release's files are incomplete, so download Basalt again", lock.display()) };
     }
@@ -5697,6 +5757,269 @@ mod serve_python_env_tests {
             }
             other => panic!("the repaired recorded interpreter must pass: {other:?}"),
         }
+    }
+
+    fn python_version(py: &Path) -> Option<(u32, u32)> {
+        let out = Command::new(py).args(["-c", "import sys; print('%d.%d' % sys.version_info[:2])"]).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout);
+        let mut it = s.trim().split('.');
+        Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+    }
+
+    /// A real interpreter of the wanted major.minor, from the test environment or the machine's uv installs.
+    fn find_python(want: (u32, u32)) -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(v) = std::env::var(format!("PLINTH_TEST_PYTHON_{}{}", want.0, want.1)) {
+            candidates.push(PathBuf::from(v));
+        }
+        candidates.push(PathBuf::from(format!("python{}.{}", want.0, want.1)));
+        candidates.push(PathBuf::from(format!("python{}{}", want.0, want.1)));
+        #[cfg(windows)]
+        {
+            for base in [
+                std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("uv").join("python")),
+                std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("uv").join("python")),
+            ] {
+                if let Some(base) = base {
+                    if let Ok(rd) = std::fs::read_dir(&base) {
+                        for e in rd.flatten() {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            if name.contains(&format!("{}.{}", want.0, want.1)) {
+                                let p = e.path().join("python.exe");
+                                if p.is_file() {
+                                    candidates.push(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        candidates.into_iter().find(|p| python_version(p) == Some(want))
+    }
+
+    /// Runs the fixed check script under a real interpreter with `sys.version_info` replaced, to test the
+    /// upstream doctor's version boundary even where only one interpreter is installed.
+    fn run_with_version(py: &Path, root: &Path, script: &Path, version: (u32, u32, u32)) -> (i32, String, String) {
+        let script_s = serde_json::to_string(&script.to_string_lossy().replace('\\', "/")).unwrap();
+        let root_s = serde_json::to_string(&root.to_string_lossy().replace('\\', "/")).unwrap();
+        let code = format!(
+            "import sys\nsys.version_info = ({}, {}, {}, 'final', 0)\nsys.argv = ['serve_env_check', {}]\nexec(compile(open({}, encoding='utf-8').read(), 'serve_env_check', 'exec'), {{'__name__': '__main__'}})",
+            version.0, version.1, version.2, root_s, script_s
+        );
+        let out = Command::new(py).args(["-B", "-c", &code]).current_dir(root).env("PYTHONDONTWRITEBYTECODE", "1").output().expect("run version probe");
+        (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+
+    fn relative_from(from: &Path, to: &Path) -> Option<PathBuf> {
+        let f: Vec<_> = from.components().collect();
+        let t: Vec<_> = to.components().collect();
+        if f.first() != t.first() {
+            return None;
+        }
+        let mut common = 0;
+        while common < f.len() && common < t.len() && f[common] == t[common] {
+            common += 1;
+        }
+        let mut out = PathBuf::new();
+        for _ in common..f.len() {
+            out.push("..");
+        }
+        for c in &t[common..] {
+            out.push(c.as_os_str());
+        }
+        Some(out)
+    }
+
+    /// The upstream v0.8.0 `serve/doctor.py` refuses Python before 3.12 before it reads `uv.lock`
+    /// (`MIN_PYTHON = (3, 12)`), and older releases without `uv.lock` stay not-applicable.
+    #[test]
+    fn the_python_version_rule_matches_the_upstream_doctor() {
+        let Some(py) = test_python() else {
+            eprintln!("no Python 3 here: the upstream version rule test is skipped");
+            return;
+        };
+        let t = tempfile::tempdir().unwrap();
+
+        // 3.12 (or newer, the interpreter CI provides) with all nine pinned packages passes.
+        let py312 = find_python((3, 12)).or_else(|| py.is_file().then_some(py.clone()).filter(|p| python_version(p).is_some_and(|v| v >= (3, 12))));
+        if let Some(py312) = py312 {
+            let root = t.path().join("py312-build");
+            let Some((venv_py, site)) = venv(&py312, &root.join(".venv")) else {
+                eprintln!("python -m venv is not available: the 3.12 side of the version test is skipped");
+                return;
+            };
+            for (name, version) in DEPS {
+                set_package(&site, name, version);
+            }
+            let build = build_at(&root, Some(&venv_py), true);
+            match serve_python_env(&build) {
+                ServePythonEnv::Ready { python, packages } => {
+                    assert_eq!(python, venv_py);
+                    assert_eq!(packages, 9);
+                }
+                other => panic!("Python 3.12 with the pinned packages must pass: {other:?}"),
+            }
+        }
+
+        // 3.11 with every locked package pinned still fails: the server needs Python 3.12 or newer.
+        if let Some(py311) = find_python((3, 11)) {
+            let root = t.path().join("py311-build");
+            let Some((venv_py, site)) = venv(&py311, &root.join(".venv")) else {
+                panic!("python -m venv is not available for {}", py311.display());
+            };
+            for (name, version) in DEPS {
+                set_package(&site, name, version);
+            }
+            let build = build_at(&root, Some(&venv_py), true);
+            match serve_python_env(&build) {
+                ServePythonEnv::Problem { detail } => {
+                    assert!(detail.contains("Python 3.11") && detail.contains("3.12 or newer"), "{detail}");
+                    assert!(!detail.contains("lacks ") && !detail.contains("has "), "the version rule fires before package checks: {detail}");
+                }
+                other => panic!("Python 3.11 must be refused even with every package pinned: {other:?}"),
+            }
+            // The upstream doctor's check order: version before uv.lock, so a broken lock does not hide it.
+            std::fs::write(root.join("uv.lock"), "not a lock file [[[\n").unwrap();
+            match serve_python_env(&build) {
+                ServePythonEnv::Problem { detail } => {
+                    assert!(detail.contains("Python 3.11") && detail.contains("3.12 or newer"), "{detail}");
+                    assert!(!detail.contains("cannot be read"), "{detail}");
+                }
+                other => panic!("the version rule must be checked before uv.lock: {other:?}"),
+            }
+            // Old releases (v0.7.1) ship no uv.lock and are not subject to the v0.8 check.
+            let old_root = t.path().join("py311-old");
+            let old = build_at(&old_root, Some(&venv_py), false);
+            assert_eq!(serve_python_env(&old), ServePythonEnv::NotApplicable);
+        } else {
+            eprintln!("no Python 3.11 found: the 3.11 binary case is checked only by the version probe below");
+        }
+
+        // The same 3.11/3.12 boundary through the exact script, with sys.version_info replaced.
+        let script_root = t.path().join("boundary-build");
+        let _script_build = build_at(&script_root, Some(&py), true);
+        let script = script_root.join("serve_env_check.py");
+        std::fs::write(&script, SERVE_ENV_CHECK_PY).unwrap();
+        let (code, out, err) = run_with_version(&py, &script_root, &script, (3, 11, 15));
+        assert_eq!(code, 3, "3.11 must be refused by the check script: stdout={out:?} stderr={err:?}");
+        let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("not JSON ({e}): {out:?}"));
+        assert_eq!(v["python_too_old"], "3.11.15", "{v}");
+        assert_eq!(v["needs_python"], "3.12", "{v}");
+        std::fs::write(script_root.join("uv.lock"), "not a lock file [[[\n").unwrap();
+        let (code, out, err) = run_with_version(&py, &script_root, &script, (3, 11, 15));
+        assert_eq!(code, 3, "the version rule fires before reading uv.lock: stdout={out:?} stderr={err:?}");
+        let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("not JSON ({e}): {out:?}"));
+        assert_eq!(v["python_too_old"], "3.11.15", "{v}");
+        let (code, out, err) = run_with_version(&py, &script_root, &script, (3, 12, 0));
+        assert_ne!(code, 3, "3.12 is not refused for its version: stdout={out:?} stderr={err:?}");
+        let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("not JSON ({e}): {out:?}"));
+        assert!(v.get("python_too_old").is_none(), "{v}");
+    }
+
+    /// A relative build root (as a relative `--library` produces) is resolved from the calling directory
+    /// before the check script's working directory changes.
+    #[test]
+    fn a_relative_build_root_is_resolved_before_spawning_the_check_python() {
+        let Some(py) = test_python() else {
+            eprintln!("no Python here: the relative build root test is skipped");
+            return;
+        };
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("nested").join("relative-build");
+        let venv_holder = t.path().join("env-holder");
+        let Some((venv_py, site)) = venv(&py, &venv_holder) else {
+            eprintln!("python -m venv is not available: the relative build root test is skipped");
+            return;
+        };
+        for (name, version) in DEPS {
+            set_package(&site, name, version);
+        }
+        let build_abs = build_at(&root, Some(&venv_py), true);
+        let Ok(cwd) = std::env::current_dir() else { return };
+        let Some(rel_root) = relative_from(&cwd, &root) else {
+            eprintln!("temp folder is on another volume: the relative build root test is skipped");
+            return;
+        };
+        let rel_build = InstalledBuild {
+            root: rel_root.clone(),
+            bin_dir: rel_root.join("bin"),
+            server_exe: rel_root.join("bin").join("basalt.exe"),
+            ..build_abs
+        };
+        match serve_python_env(&rel_build) {
+            ServePythonEnv::Ready { python, packages } => {
+                assert_eq!(packages, 9);
+                assert!(python.is_absolute(), "the checked interpreter is reported as an absolute path: {}", python.display());
+            }
+            other => panic!("a relative build root must resolve from the calling directory: {other:?}"),
+        }
+    }
+
+    /// A downloaded build's repair environment lives in an isolated folder outside the build, so the build's
+    /// install manifest and its later rollback stay intact; `.venv` inside the build is still tampering.
+    #[test]
+    fn an_isolated_environment_keeps_the_downloaded_build_manifest_intact() {
+        let Some(py) = test_python() else {
+            eprintln!("no Python here: the isolated recovery environment test is skipped");
+            return;
+        };
+        let t = tempfile::tempdir().unwrap();
+        let lib = t.path().join("lib");
+        let root = lib.join("engines").join("basalt").join("v0.8.0-cuda13");
+        let Some((recorded_py, recorded_site)) = venv(&py, &t.path().join("bare-venv")) else {
+            eprintln!("python -m venv is not available: the isolated recovery environment test is skipped");
+            return;
+        };
+        clear_packages(&recorded_site);
+        let build = build_at(&root, Some(&recorded_py), true);
+        std::fs::write(root.join("pyproject.toml"), b"[project]\nname = \"basalt\"\n").unwrap();
+        crate::build_manifest::write(
+            &root,
+            EngineId::Basalt,
+            "v0.8.0",
+            crate::build_manifest::Upstream::new("jesdga95/basalt", "v0.8.0", vec![], crate::update::ChecksumTrust::GithubOfficial),
+        )
+        .unwrap();
+        assert!(crate::build_manifest::verify(&root).is_ok(), "the downloaded build starts as its manifest says");
+
+        let isolated = lib.join("venvs").join("basalt").join("v0.8.0-cuda13");
+        std::fs::create_dir_all(&isolated).unwrap();
+        std::fs::copy(root.join("uv.lock"), isolated.join("uv.lock")).unwrap();
+        std::fs::copy(root.join("pyproject.toml"), isolated.join("pyproject.toml")).unwrap();
+        let Some((isolated_py, isolated_site)) = venv(&py, &isolated.join(".venv")) else {
+            eprintln!("python -m venv is not available: the isolated recovery environment test is skipped");
+            return;
+        };
+        for (name, version) in DEPS {
+            set_package(&isolated_site, name, version);
+        }
+
+        match serve_python_env(&build) {
+            ServePythonEnv::Ready { python, packages } => {
+                assert_eq!(python, isolated_py, "the build's isolated environment is used");
+                assert_eq!(packages, 9);
+            }
+            other => panic!("the isolated environment must satisfy the build's uv.lock: {other:?}"),
+        }
+        assert!(crate::build_manifest::verify(&root).is_ok(), "checking did not change the build folder");
+        assert!(!root.join(".venv").exists(), "no .venv is created inside the downloaded build");
+        let dirs = crate::engine_build::dll_search_dirs(&build);
+        assert!(
+            dirs.iter().any(|d| d == isolated_py.parent().unwrap() && d.join(if cfg!(windows) { "python.exe" } else { "python" }).is_file()),
+            "the launch search path includes the isolated environment: {dirs:?}"
+        );
+
+        // A .venv put inside the downloaded build itself is still an added file to its manifest: not exempt.
+        let rogue = root.join(".venv").join("Lib").join("site-packages");
+        std::fs::create_dir_all(&rogue).unwrap();
+        std::fs::write(rogue.join("example.txt"), b"x").unwrap();
+        let why = crate::build_manifest::verify(&root).expect_err("a .venv inside a manifest build is still tampering");
+        assert!(why.contains(".venv/Lib/site-packages/example.txt") && why.contains("was added"), "{why}");
+        assert!(rogue.join("example.txt").is_file(), "the existing environment is never deleted automatically");
     }
 }
 

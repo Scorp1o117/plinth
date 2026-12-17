@@ -1564,8 +1564,12 @@ impl Updater {
             return Err("The Python interpreter needed to test the converter is missing.".into());
         }
         if let crate::basalt::ServePythonEnv::Problem { detail } = crate::basalt::serve_python_env(b) {
+            let lib = crate::basalt::absolute_path(self.lib.root());
+            let lib_q = crate::types::quote_cmd(&lib.to_string_lossy());
+            let retry = format!("run `plinth engine update basalt --library {lib_q}` again");
+            let detail = basalt_env_fix_sentence(b, &detail, &retry);
             return Err(format!(
-                "{detail}. Plinth stopped the in-app update before switching and removed its staging folder, so there is no build folder here to repair; your current build stays active and your Python environment was not changed. To use Basalt {} now, import an unpacked official release with `plinth engine import --engine basalt --verify-official <folder> --release {}` and run `uv sync --locked` in the imported build folder to make its .venv. The failed update left its verified package in the library downloads folder; if that package is gone, add `--yes` to the import command to fetch it again.",
+                "{detail}. Plinth stopped the in-app update before switching and removed its staging folder, so there is no build folder here to repair; your current build stays active and your Python environment was not changed. To use Basalt {} now, import an unpacked official release with `plinth engine import --engine basalt --verify-official <folder> --release {} --library {lib_q}` and run `uv sync --locked` in the imported build folder to make its .venv. The failed update left its verified package in the library downloads folder; if that package is gone, add `--yes` to the import command to fetch it again.",
                 t.release_tag, t.release_tag
             ));
         }
@@ -2650,6 +2654,38 @@ mod tests {
     }
 }
 
+/// Where a Basalt build's Python environment may be repaired without touching the files a downloaded build's
+/// install manifest covers: a downloaded build uses an isolated folder outside the build (the build folder stays
+/// exactly as recorded, so manifest verification and rollback keep working); a referenced build's real files are
+/// in its source folder, which Plinth only names and never writes to; an imported hardlinked build has no
+/// manifest and can use its own build folder.
+fn basalt_env_fix_sentence(b: &InstalledBuild, detail: &str, retry: &str) -> String {
+    let fix = match b.mode {
+        InstallMode::Downloaded => {
+            let dir = crate::basalt::absolute_path(&crate::basalt::prepare_isolated_env(b));
+            let quoted = crate::types::quote_cmd(&dir.to_string_lossy());
+            format!(
+                "For this downloaded build, Plinth keeps its build folder exactly as the install manifest records it (a `.venv` there would make rollback refuse it). Run `uv sync --locked` in the isolated environment folder {quoted} (Plinth put `uv.lock` and `pyproject.toml` there and did not overwrite or delete any existing environment), then {retry}. Plinth did not change the Python environment."
+            )
+        }
+        InstallMode::Referenced => {
+            let root = crate::basalt::absolute_path(&crate::basalt::serve_root(b));
+            let quoted = crate::types::quote_cmd(&root.to_string_lossy());
+            format!(
+                "This build is used where it is, in {quoted} (the real build folder where its `uv.lock` and `pyproject.toml` are; the library folder holds only its record). Run `uv sync --locked` in that folder to make its `.venv`, then {retry}. Plinth did not write to that folder or change the Python environment."
+            )
+        }
+        InstallMode::Hardlinked => {
+            let root = crate::basalt::absolute_path(&crate::basalt::serve_root(b));
+            let quoted = crate::types::quote_cmd(&root.to_string_lossy());
+            format!(
+                "Run `uv sync --locked` in its build folder {quoted} to make its `.venv`, then {retry}. Plinth did not change the Python environment."
+            )
+        }
+    };
+    format!("{detail}. {fix}")
+}
+
 /// The start-up test a build of Strata, PolyStrata or Basalt must pass before Plinth uses it: its own version or help
 /// probe, with the build's runtime and Python on the path. This is the same test the updater runs before it switches to a
 /// new build; `None` expects the build's own version (a found build). llama.cpp has its own test in
@@ -2741,7 +2777,11 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path, on_step:
                     record_step(&mut steps, on_step, SmokeStep { name: "serve_python".into(), ok: true, detail: format!("{} satisfies uv.lock ({} packages)", python.display(), packages) });
                 }
                 crate::basalt::ServePythonEnv::Problem { detail } => {
-                    let detail = format!("{detail}. For a build already imported or in the library, run `uv sync --locked` in its build folder to make its .venv; Plinth did not change the environment.");
+                    let retry = match crate::engine_build::library_root_of(b).map(|p| crate::basalt::absolute_path(&p)) {
+                        Some(lib) => format!("run the same command again with `--library {}`", crate::types::quote_cmd(&lib.to_string_lossy())),
+                        None => "run the same command again".to_string(),
+                    };
+                    let detail = basalt_env_fix_sentence(b, &detail, &retry);
                     if failure.is_none() {
                         failure = Some(format!("serve_python: {detail}"));
                     }
