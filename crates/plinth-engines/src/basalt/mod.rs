@@ -5657,7 +5657,8 @@ mod serve_python_env_tests {
         //     recorded/on-PATH interpreter; a .venv whose python executable exists but cannot run is reported, not skipped.
         let incomplete_root = t.path().join("incomplete");
         let incomplete = build_at(&incomplete_root, Some(&venv_py), true);
-        std::fs::create_dir_all(incomplete_root.join(".venv").join("Scripts")).unwrap();
+        let venv_bin = incomplete_root.join(".venv").join(if cfg!(windows) { "Scripts" } else { "bin" });
+        std::fs::create_dir_all(&venv_bin).unwrap();
         match serve_python_env(&incomplete) {
             ServePythonEnv::Ready { python, packages } => {
                 assert_eq!(python, venv_py);
@@ -5665,7 +5666,7 @@ mod serve_python_env_tests {
             }
             other => panic!("an incomplete .venv without python must fall back to the recorded interpreter: {other:?}"),
         }
-        let broken = incomplete_root.join(".venv").join("Scripts").join("python.exe");
+        let broken = venv_bin.join(if cfg!(windows) { "python.exe" } else { "python" });
         std::fs::write(&broken, b"not a python executable").unwrap();
         match serve_python_env(&incomplete) {
             ServePythonEnv::Problem { detail } => assert!(detail.contains("could not be started to check uv.lock"), "{detail}"),
