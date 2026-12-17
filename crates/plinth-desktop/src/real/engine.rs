@@ -463,6 +463,22 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     start_resolved(app, handle, repo, file, engine, preset, profile, approved, revision, library_id, false).await
 }
 
+/// The library row id the instance records for a resolved start file. resolve_choice has already validated the supplied
+/// id. A co-located first shard can be opened through a hardlink or a manifest-matched copy outside the row; keep the
+/// row's id instead of guessing from that alias. Do not retain a companion id when the resolver redirected it to a
+/// different file.
+pub(super) fn launch_model_id(root: &Path, path: &Path, revision: Option<&str>, library_id: Option<&str>) -> Option<String> {
+    let split_id = library_id.map(str::trim).filter(|id| {
+        revision.is_none() && id.rsplit('/').next().is_some_and(|name| {
+            path.file_name().and_then(|n| n.to_str()) == Some(name)
+                && plinth_core::shard::parse_shard_name(name).is_some_and(|s| s.index == 1 && s.total > 1)
+        })
+    });
+    split_id.map(str::to_owned)
+        .or_else(|| super::hub::split_model_path(root, path).map(|t| t.2))
+        .or_else(|| plinth_engines::manage::model_id_of_file(&EngLibrary::new(root), path))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, library_id: Option<&str>, switching: bool) -> Result<(), UiErr> {
     let fail_with = |u: UiErr, offer: Option<FallbackOffer>| -> UiErr {
@@ -507,21 +523,9 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
     let Some(path) = path else {
         return Err(fail(ui(Code::ModelFilesMissing, &[("path", json!(root.display().to_string())), ("repo", json!(repo))], &[GO_PREPARE])));
     };
-    let lib = EngLibrary::new(&root);
     // A referenced import stays on its source volume. Its library id comes from the import sidecar. The instance carries
     // the exact row it loaded, so the page never has to guess it from repo/file/revision (two folders can hold both).
-    // resolve_choice has already validated the supplied id. A co-located first shard can be
-    // opened through a hardlink outside the row; keep the row's id instead of guessing from that alias.
-    // Do not retain a companion id when the resolver redirected it to a different file.
-    let split_id = library_id.map(str::trim).filter(|id| {
-        revision.is_none() && id.rsplit('/').next().is_some_and(|name| {
-            path.file_name().and_then(|n| n.to_str()) == Some(name)
-                && plinth_core::shard::parse_shard_name(name).is_some_and(|s| s.index == 1 && s.total > 1)
-        })
-    });
-    let model_id = split_id.map(str::to_owned)
-        .or_else(|| super::hub::split_model_path(&root, &path).map(|t| t.2))
-        .or_else(|| plinth_engines::manage::model_id_of_file(&lib, &path));
+    let model_id = launch_model_id(&root, &path, revision, library_id);
     let eng_label = q4.map(qeng::label).unwrap_or("llama.cpp");
     let eng_id = q4.map(|i| i.as_str()).unwrap_or("llama_cpp");
     let show_starting = || set_instance(app, handle, |i| {

@@ -539,7 +539,7 @@ fn listed_model_path_for(root: &Path, repo: &str, revision: Option<&str>, file: 
         // Check the main file a companion redirected to, not only the companion itself.
         LibraryPathUse::Launch => {
             let first = have.iter().find(|f| f.absolute == prepared)?;
-            coherent_mixed_split(first, &have)?
+            coherent_mixed_split(root, dir_raw, first, &have, ShardCheck::Fresh)?
         }
         // The selected first shard (or redirected main) contains the header even when
         // the complete split cannot be handed to an engine as an adjacent set.
@@ -549,8 +549,9 @@ fn listed_model_path_for(root: &Path, repo: &str, revision: Option<&str>, file: 
 }
 
 /// Resolve a split inside the selected row, never another revision. Physical aliases count only
-/// if they name the same file as that row's entry, not merely something of the same size.
-fn coherent_mixed_split(first: &FolderFile, files: &[FolderFile]) -> Option<PathBuf> {
+/// if they name the same file as that row's entry or (for the first shard) both copies match the
+/// import manifest's SHA-256; a same-size replacement is never accepted.
+fn coherent_mixed_split(root: &Path, rev_dir: &Path, first: &FolderFile, files: &[FolderFile], check: ShardCheck) -> Option<PathBuf> {
     use std::collections::BTreeMap;
     use plinth_core::shard::parse_shard_name;
     use plinth_runtime::filelock::identity_of;
@@ -573,9 +574,17 @@ fn coherent_mixed_split(first: &FolderFile, files: &[FolderFile]) -> Option<Path
         parts.values().all(|p| {
             let Some(name) = Path::new(&p.path).file_name() else { return false };
             let candidate = dir.join(name);
-            candidate.is_file() && (candidate == p.absolute
-                || identity_of(&candidate).ok().zip(identity_of(&p.absolute).ok())
-                    .is_some_and(|(a, b)| a == b))
+            if !candidate.is_file() {
+                return false;
+            }
+            if candidate == p.absolute {
+                return true;
+            }
+            if identity_of(&candidate).ok().zip(identity_of(&p.absolute).ok()).is_some_and(|(a, b)| a == b) {
+                return true;
+            }
+            plinth_core::shard::parse_shard_name(&p.path).is_some_and(|part| part.index == 1
+                && first_shard_alias_is_verified(root, rev_dir, &p.path, &p.absolute, &candidate, check))
         })
     };
     std::iter::once(first_dir).chain(parts.values().filter_map(|p| p.absolute.parent()))
@@ -1470,7 +1479,7 @@ mod tests {
     }
 
     #[test]
-    fn listed_mixed_split_can_probe_without_an_adjacent_launch_set() {
+    fn listed_mixed_split_probe_reads_the_header_and_launch_uses_the_manifest_matched_source_set() {
         const FIRST: &str = "m-00001-of-00002.gguf";
         const LAST: &str = "m-00002-of-00002.gguf";
         let d = tempfile::tempdir().unwrap();
@@ -1483,8 +1492,8 @@ mod tests {
         let sink = plinth_runtime::progress::NullSink;
         let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
         let original = lib.import_folder_with(cas, &src, &sink).unwrap();
-        // A separate physical copy of the exact first shard is enough for
-        // header facts but is not an alias to the source directory.
+        // A separate physical, byte-identical library copy is enough for header facts; the exact launch accepts
+        // it only by manifest verification and opens the complete adjacent source set.
         std::fs::copy(src.join(FIRST), original.model_dir.join(FIRST)).unwrap();
         let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
         let mixed = lib.import_folder_with(cas, &src, &sink).unwrap();
@@ -1493,9 +1502,17 @@ mod tests {
         let path = listed_model_path_for(&root, &mixed.manifest_id, None, FIRST, &id, LibraryPathUse::Probe).unwrap();
         assert_eq!(path, mixed.model_dir.join(FIRST));
         assert_eq!(plinth_engines::gguf_meta::read_meta(&path).unwrap().context_length, Some(8192));
-        assert_eq!(std::fs::read(path).unwrap(), header);
-        assert!(listed_model_path(&root, &mixed.manifest_id, None, FIRST, &id).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), header);
+        let launched = listed_model_path(&root, &mixed.manifest_id, None, FIRST, &id).unwrap();
+        assert_eq!(launched, src.join(FIRST), "launch uses the complete source set after manifest verification");
+        assert_eq!(std::fs::read(launched.with_file_name(LAST)).unwrap(), b"last");
         assert!(listed_model_path_for(&root, &mixed.manifest_id, Some("main"), FIRST, &id, LibraryPathUse::Probe).is_none());
+        // A same-size replacement at the source fails the manifest check at launch while preview still reads the library copy.
+        let mut changed = header.clone();
+        *changed.last_mut().unwrap() ^= 0x55;
+        std::fs::write(src.join(FIRST), &changed).unwrap();
+        assert_eq!(listed_model_path_for(&root, &mixed.manifest_id, None, FIRST, &id, LibraryPathUse::Probe).unwrap(), path);
+        assert!(listed_model_path(&root, &mixed.manifest_id, None, FIRST, &id).is_none());
     }
 
     #[test]
@@ -1650,6 +1667,44 @@ mod tests {
         assert_eq!(resolve_choice(&library, &mixed.manifest_id, None, FIRST, None).1, Some(library_first));
         assert_eq!(std::fs::read(source_first).unwrap(), b"first-byte");
         assert_eq!(std::fs::read(src.join(LAST)).unwrap(), b"last-bytes");
+    }
+
+    #[test]
+    fn prepare_and_start_mixed_split_opens_the_source_set_and_keeps_the_selected_row_id() {
+        const FIRST: &str = "m-00001-of-00002.gguf";
+        const LAST: &str = "m-00002-of-00002.gguf";
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let src = root.join("elsewhere").join("Split");
+        write(&src.join(FIRST), b"first-byte");
+        write(&src.join(LAST), b"last-bytes");
+        let library = root.join("lib");
+        let lib = Library::open(&library).unwrap();
+        let sink = plinth_runtime::progress::NullSink;
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let original = lib.import_folder_with(cas, &src, &sink).unwrap();
+        // Independent byte-identical library copy (not a hardlink), with the import manifest's first-shard SHA-256.
+        std::fs::copy(src.join(FIRST), original.model_dir.join(FIRST)).unwrap();
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let mixed = lib.import_folder_with(cas, &src, &sink).unwrap();
+        let expected_source = src.join(FIRST);
+        assert!(!same_file_identity(&mixed.model_dir.join(FIRST), &expected_source), "fixture uses an independent copy, not a hardlink");
+        let row_id = format!("{}/imported/{}", mixed.manifest_id, FIRST);
+        // Prepare phase: qeng's exact-row Fresh resolution accepts both manifest-matched copies.
+        let prepared = resolve_model_file_with(&library, &mixed.manifest_id, None, FIRST, false, ShardCheck::Fresh).unwrap();
+        assert_eq!(prepared.path, expected_source, "Prepare selects the complete source set");
+        assert_eq!(prepared.file, FIRST);
+        let (launch_file, target_id) = prepared.launch_target(&mixed.manifest_id).unwrap();
+        assert_eq!(launch_file, FIRST);
+        assert_eq!(target_id, row_id, "the selected library row id is retained");
+        assert_eq!(std::fs::read(prepared.path.with_file_name(LAST)).unwrap(), b"last-bytes");
+        // Start phase: engine start_resolved opens the same exact row id and the adjacent complete source set.
+        let started = resolve_choice(&library, &mixed.manifest_id, None, launch_file, Some(&target_id)).1
+            .expect("Prepare & Start opens the complete source set for an independent matching first shard");
+        assert_eq!(started, expected_source);
+        assert_eq!(std::fs::read(started.with_file_name(LAST)).unwrap(), b"last-bytes");
+        let recorded = crate::real::engine::launch_model_id(&library, &started, None, Some(&target_id));
+        assert_eq!(recorded.as_deref(), Some(row_id.as_str()), "the instance keeps the selected library row id");
     }
 
     #[test]
