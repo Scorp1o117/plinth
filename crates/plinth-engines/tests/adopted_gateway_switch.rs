@@ -395,3 +395,48 @@ async fn adopted_run_is_not_evicted_when_switching_is_off_or_the_named_model_den
     let _ = rig.lib;
     let _ = rig.alpha_model_path;
 }
+
+/// Codex r4968207048: while the gateway switch has stopped the old adopted alpha and beta is
+/// ready but not yet published (`switch.probing`), a concurrent registry restart publishes
+/// alpha2. The switch must not overwrite alpha2's publication without stopping it: either the
+/// restart is serialized before the switch (alpha2 stopped/released before beta is published).
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_switch_probing_serializes_concurrent_registry_adoption_without_orphan() {
+    let rig = rig(None).await;
+    let c = client();
+    let gate = rig.host.gate("switch.probing");
+    let request = tokio::spawn({
+        let (c, base) = (c.clone(), rig.base.clone());
+        async move {
+            post(&c, &base, "/v1/chat/completions", &json!({"model": "beta", "messages": [{"role": "user", "content": "hi"}]})).await
+        }
+    });
+    gate.reached().await;
+    assert!(rig.host.adopted_run().is_none(), "old alpha adoption was cleared before successor publish");
+    let (a2_port, a2_pid, a2_token, a2_runner, a2_pub, _a2_instance) = start_alpha_with_registry(&rig).await;
+    assert_eq!(rig.host.adopted_run().map(|a| a.generation), Some(a2_pub));
+    gate.open();
+    let (s, _retry, v) = request.await.unwrap();
+    assert_eq!(s, 200, "gateway switch still succeeds on beta: {v}");
+    assert_eq!(v["seen_model"], "beta", "{v}");
+    let run = rig.host.running().expect("beta published");
+    assert_eq!(run.model_name, "beta");
+    let backend_port = rig.host.gateway.backend().map(|b| b.port);
+    let models = models_on(rig.gw_port).await;
+    let orphan_alive = plinth_engines::job::process_alive(a2_pid);
+    let orphan_port = !port_free(a2_port);
+    let orphan_lock = plinth_engines::mtp::maintenance_lock(&rig.alpha_lock_path).is_err();
+    let orphan_runner = a2_runner.view().state == RunnerState::Running;
+    // Always clean up this test's own alpha2/beta before failing, so a red run leaves no child.
+    if orphan_alive {
+        let _ = rig.reg.stop_generation("alpha", a2_token).await;
+        wait_until(|| !plinth_engines::job::process_alive(a2_pid), Duration::from_secs(15), "alpha2 cleanup").await;
+    }
+    rig.host.stop().await.unwrap();
+    assert_eq!(backend_port, Some(run.port), "gateway route must be beta");
+    assert_eq!(models, vec![run.alias.clone()], "gateway advertises beta");
+    assert!(!orphan_alive, "ORPHAN: alpha2 child stayed alive after beta published (pid={a2_pid} port={a2_port})");
+    assert!(!orphan_port, "ORPHAN: alpha2 port stayed bound after beta published");
+    assert!(!orphan_lock, "ORPHAN: alpha2 model lock stayed held after beta published");
+    assert!(!orphan_runner, "ORPHAN: alpha2 runner stayed Running after beta published");
+}

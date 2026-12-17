@@ -114,6 +114,8 @@ fn build_app() -> Arc<App> {
         library_writer_gate: Mutex::new(()),
         eng_update: Mutex::new(engupd::Status::default()),
         instances: Mutex::new(None),
+        #[cfg(test)]
+        test_gates: Mutex::new(HashMap::new()),
     });
     if let Some(text) = remote_note {
         eprintln!("{text}");

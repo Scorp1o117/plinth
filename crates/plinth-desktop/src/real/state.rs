@@ -32,6 +32,33 @@ thread_local! {
     pub(crate) static RESTORE_UI_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// A deterministic test pause point owned by the app (test builds only).
+#[cfg(test)]
+pub(crate) struct TestGate {
+    reached: tokio::sync::Semaphore,
+    go: tokio::sync::Semaphore,
+}
+
+#[cfg(test)]
+impl TestGate {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self { reached: tokio::sync::Semaphore::new(0), go: tokio::sync::Semaphore::new(0) })
+    }
+
+    pub(crate) async fn reached(&self) {
+        self.reached.acquire().await.expect("gate closed").forget();
+    }
+
+    pub(crate) fn open(&self) {
+        self.go.add_permits(1);
+    }
+
+    async fn pass(&self) {
+        self.reached.add_permits(1);
+        self.go.acquire().await.expect("gate closed").forget();
+    }
+}
+
 /// Memory, VRAM and free disk space are in GiB (what Windows shows as GB); file and download sizes are decimal GB (what the Hub shows).
 pub const GIB: f64 = 1073741824.0;
 pub fn gb(bytes: u64) -> f64 {
@@ -320,6 +347,9 @@ pub struct App {
     /// engine host of a library and dropped when that library changes; never a `static`, so two libraries' definitions
     /// can never be served by one app.
     pub instances: Mutex<Option<Arc<super::instances::Instances>>>,
+    /// Named pause points used only by deterministic unit tests.
+    #[cfg(test)]
+    pub(crate) test_gates: Mutex<HashMap<&'static str, Arc<TestGate>>>,
 }
 
 /// The gate a library move holds until it ends, however it ends: while it lives no new task may start.
@@ -850,6 +880,22 @@ impl App {
             library_writer_gate: Mutex::new(()),
             eng_update: Mutex::new(super::engupd::Status::default()),
             instances: Mutex::new(None),
+            test_gates: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Register a deterministic pause point for the next time the code reaches `point`.
+    pub(crate) fn test_gate(&self, point: &'static str) -> Arc<TestGate> {
+        let g = TestGate::new();
+        self.test_gates.lock().unwrap().insert(point, g.clone());
+        g
+    }
+
+    /// Wait at `point` when a test registered a gate for it; a no-op otherwise.
+    pub(crate) async fn cross_test_gate(&self, point: &'static str) {
+        let g = self.test_gates.lock().unwrap().remove(point);
+        if let Some(g) = g {
+            g.pass().await;
         }
     }
 }

@@ -1319,9 +1319,10 @@ pub(crate) async fn start_adopted(app: &Arc<App>, h: &AppHandle, matched: &super
 
 /// The shared direct adopted start. It is the only path that starts/publishes a saved instance
 /// from Studio or Prepare: under `switch_gate` it re-verifies the active library and approved
-/// definition/row/shards, stops the host's current adopted publication by its exact runner identity
-/// (a failure keeps ownership/route/locks and returns before any successor starts), then starts and
-/// publishes the instance.
+/// definition/row/shards, binds acquisition and launch to the approved library/definition snapshot,
+/// stops the host's current adopted publication by its exact runner identity (a failure keeps
+/// ownership/route/locks and returns before any successor starts), then starts and publishes the
+/// instance while holding the host operation lock so a gateway switch cannot interleave.
 pub(super) async fn start_adopted_inner(
     app: &Arc<App>,
     h: Option<&AppHandle>,
@@ -1329,20 +1330,50 @@ pub(super) async fn start_adopted_inner(
     approved_shards: Option<&[Value]>,
 ) -> Result<(), UiErr> {
     let _gate = app.switch_gate.lock().await;
-    let active = app.library_root().await;
-    if !same_library_root(&active, &matched.library_root) {
-        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the approved instance belongs to library {} but the active library is {}; nothing was started and the active library was not changed", matched.library_root.display(), active.display())))], &[]));
-    }
     let root = matched.library_root.clone();
+    let active = app.library_root().await;
+    if !same_library_root(&active, &root) {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the approved instance belongs to library {} but the active library is {}; nothing was started and the active library was not changed", root.display(), active.display())))], &[]));
+    }
     let current = super::instance_adopt::verify_alias_checked(&root, &matched.alias, &matched.library_id, Some(matched.size_bytes), matched.sha256.as_deref())
         .filter(|m| m.engine == matched.engine && m.config == matched.config);
     if current.is_none() {
         return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {:?} changed after approval; nothing was started", matched.alias)))], &[]));
     }
     if let Some(shards) = approved_shards {
+        #[cfg(test)]
+        app.cross_test_gate("adopted.shards").await;
         if shards.is_empty() || !verify_plan_shards(&root, &matched.library_id, shards).await {
             return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {:?} no longer matches its approved shards; nothing was started", matched.alias)))], &[]));
         }
+    }
+    // The async shard verification is a real await: settings can switch the active library A -> B
+    // while it runs. Refuse such a change before acquiring any layer/host or stopping/starting
+    // anything; never let the later lookup follow the new active library to B's same-named alias.
+    let active_after_verify = app.library_root().await;
+    if !same_library_root(&active_after_verify, &root) {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the active library changed to {} while the approved instance for {} was being verified; nothing was started and the active library was not changed", active_after_verify.display(), root.display())))], &[]));
+    }
+    // Acquire the layer for the approved root explicitly, never by re-reading the active setting.
+    let layer = super::instances::ensure_for_root(app, h, &root).await?;
+    let definition = super::instances::definition_snapshot(&layer, &matched.alias)?;
+    // Compare the raw persisted definition (the same normalized config snapshot the approval
+    // bound) so older records with omitted optional fields normalize exactly as the approval did.
+    let unchanged = super::instance_adopt::verify_alias_checked(&root, &matched.alias, &matched.library_id, Some(matched.size_bytes), matched.sha256.as_deref())
+        .filter(|m| m.engine == matched.engine && m.config == matched.config);
+    if unchanged.is_none() {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {:?} changed after approval; nothing was started", matched.alias)))], &[]));
+    }
+    // Validate and prepare the successor before stopping the model that works now. A missing
+    // model/build/config refusal leaves the current adopted/supervisor publication untouched.
+    let launch = super::instances::prepare_definition_launch(&layer, &definition).await?;
+    #[cfg(test)]
+    app.cross_test_gate("adopted.before.operation").await;
+    let host = super::engine::host_for_root(app, &root).await?;
+    let _op = host.operation().await;
+    let active_before_start = app.library_root().await;
+    if !same_library_root(&active_before_start, &root) {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the active library changed to {} while the approved instance for {} was being prepared; nothing was started", active_before_start.display(), root.display())))], &[]));
     }
     let outcome = super::engine::stop_current_adopted_for_start(app, h, &matched.alias, false).await?;
     if outcome == super::engine::StartStopOutcome::KeptCurrent {
@@ -1369,9 +1400,18 @@ pub(super) async fn start_adopted_inner(
         };
     });
     let result: Result<(), UiErr> = async {
-        let layer = super::instances::ensure_inner(app, h).await?;
         let watch = super::instances::subscribe_adoption(&layer, &matched.alias).await;
-        let row = super::instances::start(&layer, &matched.alias).await?;
+        let prepared = super::instances::PreparedStart { definition, launch };
+        let row = super::instances::start_prepared(&layer, prepared).await?;
+        // If the active library changed while the engine was starting, do not publish a run for
+        // a library that is no longer active: stop the exact runner just started and refuse.
+        let active_after_start = app.library_root().await;
+        if !same_library_root(&active_after_start, &root) {
+            if let Some(token) = super::instances::runner_token(&layer, &matched.alias).await {
+                let _ = super::instances::stop_generation(&layer, &matched.alias, token).await;
+            }
+            return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the active library changed to {} while instance {:?} was starting; it was stopped and not published", active_after_start.display(), matched.alias)))], &[]));
+        }
         super::cmds::publish_instance_inner(app, h, &layer, &matched.alias, row["port"].as_u64(), watch).await?;
         Ok(())
     }
@@ -2170,6 +2210,9 @@ mod tests {
             let model_path = lib_root.join("models").join(definition.model.library_id.replace('/', std::path::MAIN_SEPARATOR_STR));
             let size = definition.model.size_bytes;
             Box::pin(async move {
+                if !model_path.is_file() {
+                    return Err(plinth_engines::manage::ManageError::new(404, Code::ModelFilesMissing, format!("the model file is gone: {}", model_path.display())));
+                }
                 let helper = plinth_engines::contract::fake::helper_executable();
                 assert!(helper.is_file(), "run the fake helper build first (looked for {})", helper.display());
                 let engine = plinth_engines::contract::fake::FakeEngine::with_config(
@@ -2370,5 +2413,495 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "fixture cleanup did not finish");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// A launcher that records which definition it was asked to prepare and refuses before any
+    /// child exists, so a misbound start is visible without leaking a process in a red run.
+    struct RecordingLauncher {
+        attempts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl plinth_engines::instances::InstanceLauncher for RecordingLauncher {
+        fn prepare<'a>(
+            &'a self,
+            definition: &'a plinth_engines::instances::Instance,
+        ) -> plinth_engines::instances::LaunchFut<'a, Result<plinth_engines::instances::InstanceLaunch, plinth_engines::manage::ManageError>> {
+            let id = definition.model.library_id.clone();
+            let attempts = self.attempts.clone();
+            Box::pin(async move {
+                attempts.lock().unwrap().push(id);
+                Err(plinth_engines::manage::ManageError::new(404, Code::ModelFilesMissing, "recording launcher: nothing may be started for the wrong library"))
+            })
+        }
+    }
+
+    /// Codex r4968207066: with no engine host yet and two libraries holding the same alias,
+    /// switching settings from A to B during the async shard verification must safely refuse
+    /// before acquiring/starting B's definition (and must never launch A's approval against B).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_adopted_refuses_library_switch_during_shard_verification() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let root_a = t.path().join("lib-a");
+        let root_b = t.path().join("lib-b");
+        let id_a = "local/alpha/main/alpha.gguf";
+        let id_b = "local/beta/main/beta.gguf";
+        let file_a = root_a.join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let file_b = root_b.join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        std::fs::create_dir_all(file_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(file_b.parent().unwrap()).unwrap();
+        std::fs::write(&file_a, b"AAAA").unwrap();
+        std::fs::write(&file_b, b"BBBB").unwrap();
+        let sha_a = plinth_core::hash::sha256_file(&file_a).unwrap().0;
+        let sha_b = plinth_core::hash::sha256_file(&file_b).unwrap().0;
+        put_saved_instance_for_test(&root_a, "alpha", id_a, "alpha.gguf", 4, Some(&sha_a));
+        put_saved_instance_for_test(&root_b, "alpha", id_b, "beta.gguf", 4, Some(&sha_b));
+
+        let data = t.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let attempts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let layer_b = Arc::new(
+            crate::real::instances::Instances::build(
+                &plinth_engines::Library::new(&root_b),
+                None,
+                Arc::new(RecordingLauncher { attempts: attempts.clone() }),
+                &data,
+                true,
+            )
+            .expect("layer B builds without a gateway"),
+        );
+        let app = Arc::new(App::for_test(t.path()));
+        app.settings.lock().unwrap().active_library = Some(root_a.clone());
+        // No engine host exists yet; the only built layer in memory belongs to B (the exact
+        // acquisition a stale active-root lookup would pick once settings move to B).
+        *app.instances.lock().unwrap() = Some(layer_b.clone());
+        assert!(matches!(*app.slot.lock().await, crate::real::state::Slot::Empty), "no host is built before the start");
+
+        let matched_a = match_instance_for(&root_a, "local/alpha", "alpha.gguf", None, Some(id_a)).await.expect("alpha A matches");
+        let sel = crate::real::instance_adopt::resolve_selection_row(&root_a, "local/alpha", None, "alpha.gguf").unwrap();
+        let shards = snapshot_adopt_shards(&root_a, &sel).await.expect("shards snapshot");
+        let gate = app.test_gate("adopted.shards");
+        let task = tokio::spawn({
+            let (app, matched, shards) = (app.clone(), matched_a.clone(), shards.clone());
+            async move { start_adopted_inner(&app, None, &matched, Some(&shards)).await }
+        });
+        gate.reached().await;
+        crate::real::settings::set(&app, json!({ "library_root": root_b.to_string_lossy() }))
+            .await
+            .expect("settings switch A to B succeeds");
+        assert_eq!(app.settings.lock().unwrap().active_library.as_deref(), Some(root_b.as_path()));
+        gate.open();
+        let err = tokio::time::timeout(Duration::from_secs(15), task)
+            .await
+            .expect("start_adopted must not deadlock")
+            .expect("join")
+            .expect_err("an active library change during shard verification must be refused");
+        assert_eq!(err.coded.code, Code::InstanceInvalid, "{}", err.english());
+        assert!(attempts.lock().unwrap().is_empty(), "the B definition of the same alias must never be prepared or started: {:?}", attempts.lock().unwrap());
+        assert!(!layer_b.registry.get("alpha").await.unwrap().view.is_published(), "B's alpha must not start");
+        assert!(matches!(*app.slot.lock().await, crate::real::state::Slot::Empty), "the refusal creates no host for the wrong library");
+        assert_eq!(app.settings.lock().unwrap().active_library.as_deref(), Some(root_b.as_path()), "the refusal leaves the chosen active library untouched");
+        let _ = sha_b;
+        let _ = id_b;
+    }
+    /// Devin 0002: `instances_start` for a successor whose model file is gone must refuse
+    /// before stopping the adopted alpha. Alpha keeps its process, port, model lock, adoption,
+    /// gateway route and page state; beta never starts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn instances_start_missing_successor_keeps_adopted_alpha_online() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let ad1 = host.adopted_run().expect("alpha adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let alpha_port = runner_a.view().port.expect("alpha port");
+        let alpha_pid = runner_a.view().pid.expect("alpha pid");
+        let alpha_token = engine::adopted_page_token(&ad1);
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let queue = inst.registry.queue_handle("alpha").await.expect("alpha queue");
+        assert_eq!(host.gateway.backend().map(|b| b.port), Some(alpha_port));
+        assert!(queue.wall().is_none(), "alpha queue is open before the failed start");
+
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        std::fs::remove_file(&beta_model).unwrap();
+        let err = crate::real::cmds::instances_start_inner(&app, None, "beta").await.expect_err("missing beta model must refuse the start");
+        assert_eq!(err.coded.code, Code::ModelFilesMissing, "{}", err.english());
+
+        assert!(plinth_engines::job::process_alive(alpha_pid), "alpha child stays alive on failed successor validation");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_err(), "alpha port stays bound");
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_err(), "alpha model lock stays held");
+        assert_eq!(host.adopted_run().map(|a| a.generation), Some(ad1.generation), "adoption ownership unchanged");
+        assert_eq!(host.running().unwrap().instance, alpha_token, "host running identity unchanged");
+        assert_eq!(host.gateway.backend().map(|b| b.port), Some(alpha_port), "gateway backend stays on alpha");
+        assert_eq!(runner_a.view().state, plinth_engines::runner::RunnerState::Running, "alpha runner stays Running");
+        assert!(queue.wall().is_none(), "alpha queue stays open/routable");
+        drop(queue.acquire().await.expect("alpha queue can still be acquired"));
+        {
+            let page = app.instance.lock().unwrap();
+            assert_eq!((page.state, page.alias.as_str(), page.instance_id.as_str()), ("running", "alpha", alpha_token.as_str()));
+        }
+        let beta = inst.registry.get("beta").await.unwrap();
+        assert_eq!(beta.view.state, plinth_engines::runner::RunnerState::Stopped, "no beta process started");
+        assert!(!beta.view.is_published());
+        let _ = beta_model;
+
+        {
+            let _gate = app.switch_gate.lock().await;
+            engine::stop_instance_locked_inner(&app, None).await.expect("alpha stops cleanly");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while plinth_engines::job::process_alive(alpha_pid) || plinth_engines::mtp::maintenance_lock(&alpha_model).is_err() {
+            assert!(std::time::Instant::now() < deadline, "cleanup did not finish");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Codex r4968207048 desktop side: a direct adopted start (Studio/Prepare) must wait for the
+    /// host's operation lock while another switch owns it, then replace the old model exactly.
+    /// No alpha2/port/model-lock orphan, and no lock-order deadlock.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_adopted_waits_for_host_operation_and_has_no_orphan() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let alpha_port = runner_a.view().port.unwrap();
+        let alpha_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let holder_host = host.clone();
+        let holder = tokio::spawn(async move {
+            let _op = holder_host.operation().await;
+            let _ = locked_tx.send(());
+            let _ = release_rx.await;
+        });
+        locked_rx.await.expect("holder acquired the host operation");
+        let gate = app.test_gate("adopted.before.operation");
+        let mut beta_task = tokio::spawn({
+            let (app, matched_b) = (app.clone(), matched_b.clone());
+            async move { start_adopted_inner(&app, None, &matched_b, None).await }
+        });
+        gate.reached().await;
+        gate.open();
+        let early = tokio::time::timeout(Duration::from_millis(400), &mut beta_task).await;
+        assert!(early.is_err(), "the start must wait while the host operation lock is held");
+        assert!(plinth_engines::job::process_alive(alpha_pid), "alpha stays alive while the start waits");
+        assert_eq!(host.running().unwrap().alias, "alpha", "alpha remains the published owner while waiting");
+        assert_eq!(inst.registry.get("beta").await.unwrap().view.state, plinth_engines::runner::RunnerState::Stopped, "beta has not started while waiting");
+        release_tx.send(()).unwrap();
+        holder.await.expect("holder task joins");
+        let beta_result = tokio::time::timeout(Duration::from_secs(25), beta_task)
+            .await
+            .expect("start must not deadlock after the operation releases")
+            .expect("join");
+        beta_result.expect("beta starts after the host operation releases");
+        let beta = inst.registry.get("beta").await.unwrap();
+        let beta_port = beta.view.port.expect("beta port");
+        let beta_pid = beta.view.pid.expect("beta pid");
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        assert!(!plinth_engines::job::process_alive(alpha_pid), "alpha was stopped by the serialized start");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_ok(), "alpha port released");
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok(), "alpha model lock released");
+        assert!(host.gateway.backend().map(|b| b.port) == Some(beta_port), "gateway route is beta");
+        assert_eq!(host.running().unwrap().alias, "beta");
+        {
+            let _gate = app.switch_gate.lock().await;
+            engine::stop_instance_locked_inner(&app, None).await.expect("beta stops cleanly");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while plinth_engines::job::process_alive(beta_pid) || plinth_engines::mtp::maintenance_lock(&beta_model).is_err() {
+            assert!(std::time::Instant::now() < deadline, "beta cleanup did not finish");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn desktop_routing_rig(t: &tempfile::TempDir) -> (Arc<App>, plinth_engines::Library, Arc<crate::real::instances::Instances>, Arc<plinth_engines::host::EngineHost>, String, String) {
+        let lib = plinth_engines::Library::new(t.path().join("lib"));
+        let id_a = "local/alpha/main/alpha.gguf";
+        let id_b = "local/beta/main/beta.gguf";
+        for (id, bytes) in [(id_a, &b"GGUF-ALPHA"[..]), (id_b, &b"GGUF-BETA!"[..])] {
+            let p = lib.root().join("models").join(id.replace('/', std::path::MAIN_SEPARATOR_STR));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+            let sha = plinth_core::hash::sha256_file(&p).unwrap().0;
+            let alias = if id == id_a { "alpha" } else { "beta" };
+            let def = plinth_engines::instances::Instance::new(
+                alias,
+                None,
+                plinth_engines::instances::EngineRef::new(plinth_engines::types::EngineId::LlamaCpp, "b100", plinth_engines::types::Backend::Cpu, None),
+                plinth_engines::instances::ModelRef { sha256: Some(sha), library_id: id.into(), name: id.rsplit('/').next().unwrap().into(), size_bytes: bytes.len() as u64, shards: 1 },
+                plinth_engines::instances::LaunchParams::default(),
+            );
+            plinth_engines::instances::InstanceStore::new(&lib).put(&def).unwrap();
+        }
+        let build_dir = lib.root().join("engines/llama_cpp/b100-cpu");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::write(build_dir.join("llama-server.exe"), b"fake").unwrap();
+        std::fs::write(build_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b100", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        let data = t.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let gw = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+        let inst = Arc::new(crate::real::instances::Instances::build(&lib, Some(&gw), Arc::new(RealChildLauncher { lib: lib.clone() }), &data, true).unwrap());
+        assert!(inst.routing, "the gateway is attached for multi-instance routing");
+        let host = Arc::new(plinth_engines::host::EngineHost::new(lib.clone(), gw));
+        host.set_adopted_registry(Some(inst.registry.clone()));
+        let app = Arc::new(App::for_test(t.path()));
+        app.settings.lock().unwrap().active_library = Some(lib.root().to_path_buf());
+        *app.slot.lock().await = crate::real::state::Slot::Host(host.clone());
+        *app.instances.lock().unwrap() = Some(inst.clone());
+        (app, lib, inst, host, id_a.into(), id_b.into())
+    }
+
+    /// Devin 0001: with multi-instance routing on, starting beta must not stop the unrelated
+    /// adopted alpha. Alpha's process, listener, model lock and per-alias queue/HTTP route stay
+    /// usable while beta runs, and both aliases are reachable through the gateway.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn routing_mode_start_keeps_unrelated_alpha_routed_and_listening() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_routing_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let alpha_port = runner_a.view().port.expect("alpha port");
+        let alpha_pid = runner_a.view().pid.expect("alpha pid");
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+        let queue_a = inst.registry.queue_handle("alpha").await.expect("alpha queue");
+        drop(queue_a.acquire().await.expect("alpha queue open before beta start"));
+
+        let out = crate::real::cmds::instances_start_inner(&app, None, "beta").await.expect("beta starts in routing mode");
+        assert_eq!(out["state"], "running");
+        let runner_b = inst.registry.runner_handle("beta").await.unwrap();
+        let beta_port = runner_b.view().port.expect("beta port");
+        let beta_pid = runner_b.view().pid.expect("beta pid");
+        let beta_model = lib.root().join("models").join("local/beta/main/beta.gguf".replace('/', std::path::MAIN_SEPARATOR_STR));
+
+        assert!(plinth_engines::job::process_alive(alpha_pid), "unrelated alpha child must stay alive");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_err(), "unrelated alpha port stays bound/listening");
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_err(), "unrelated alpha model lock stays held");
+        assert_eq!(runner_a.view().state, plinth_engines::runner::RunnerState::Running, "alpha runner stays Running");
+        assert!(runner_a.view().is_published(), "alpha stays published in the registry");
+        assert_eq!(runner_b.view().state, plinth_engines::runner::RunnerState::Running, "beta runner is Running");
+        assert!(plinth_engines::job::process_alive(beta_pid), "beta child is alive");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", beta_port)).is_err(), "beta port is bound/listening");
+        assert!(queue_a.wall().is_none(), "alpha queue stays open (not walled by beta start)");
+        drop(queue_a.acquire().await.expect("alpha queue still acquires after beta start"));
+        let queue_b = inst.registry.queue_handle("beta").await.expect("beta queue");
+        drop(queue_b.acquire().await.expect("beta queue acquires"));
+
+        let c = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let health = c.get(format!("http://127.0.0.1:{gw_port}/i/alpha/health")).send().await.expect("gateway alpha health answers");
+        assert_eq!(health.status().as_u16(), 200, "alpha health route is reachable while beta runs");
+        let health_v: Value = health.json().await.unwrap();
+        assert_eq!(health_v["alias"], "alpha");
+        assert_eq!(health_v["state"], "running");
+        assert_eq!(health_v["port"], json!(alpha_port));
+        let chat = c
+            .post(format!("http://127.0.0.1:{gw_port}/i/alpha/v1/chat/completions"))
+            .json(&json!({"model": "alpha", "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .expect("alpha chat route answers");
+        assert_eq!(chat.status().as_u16(), 200, "alpha is routed and its listener works");
+        let chat_text = chat.text().await.unwrap();
+        assert!(chat_text.contains("answer from alpha"), "the routed answer came from alpha: {chat_text}");
+        let beta_health = c.get(format!("http://127.0.0.1:{gw_port}/i/beta/health")).send().await.expect("gateway beta health answers");
+        assert_eq!(beta_health.status().as_u16(), 200);
+        assert_eq!(beta_health.json::<Value>().await.unwrap()["alias"], "beta");
+
+        let _ = betaless_cleanup(&app, &inst, &host, alpha_pid, beta_pid, &alpha_model, &beta_model).await;
+    }
+
+    async fn betaless_cleanup(
+        app: &Arc<App>,
+        inst: &Arc<crate::real::instances::Instances>,
+        host: &Arc<plinth_engines::host::EngineHost>,
+        alpha_pid: u32,
+        beta_pid: u32,
+        alpha_model: &Path,
+        beta_model: &Path,
+    ) -> Result<(), UiErr> {
+        crate::real::instances::stop(inst, "alpha").await?;
+        crate::real::cmds::instances_stop_inner(app, None, "beta").await?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while plinth_engines::job::process_alive(alpha_pid)
+            || plinth_engines::job::process_alive(beta_pid)
+            || plinth_engines::mtp::maintenance_lock(alpha_model).is_err()
+            || plinth_engines::mtp::maintenance_lock(beta_model).is_err()
+        {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = host.stop().await;
+        Ok(())
+    }
+
+    /// The instances-screen command path on a CleanupStuck stop keeps alpha's ownership and
+    /// returns 409 StopFailed without starting beta or leaking beta's prepared model lock; after
+    /// alpha exits cleanly a retry starts beta and publishes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn instances_start_cleanup_stuck_preserves_owner_then_retry_succeeds() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        runner_a.fail_next_job_query_for_tests(Duration::from_secs(4));
+        runner_a.set_stop_confirm_margin_for_tests(Duration::from_millis(250));
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let ad1 = host.adopted_run().expect("alpha adopted");
+        let alpha_port = runner_a.view().port.expect("alpha port");
+        let alpha_pid = runner_a.view().pid.expect("alpha pid");
+        let alpha_token = engine::adopted_page_token(&ad1);
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let queue = inst.registry.queue_handle("alpha").await.expect("alpha queue");
+
+        let err = crate::real::cmds::instances_start_inner(&app, None, "beta").await.expect_err("CleanupStuck must refuse beta start");
+        assert_eq!(err.coded.code, Code::StopFailed, "{}", err.english());
+        assert!(plinth_engines::job::process_alive(alpha_pid), "alpha child preserved");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_err(), "alpha port preserved");
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_err(), "alpha model lock preserved");
+        assert_eq!(host.adopted_run().map(|a| a.generation), Some(ad1.generation), "adoption ownership preserved");
+        assert_eq!(host.running().unwrap().instance, alpha_token, "host identity preserved");
+        assert_eq!(host.gateway.backend().map(|b| b.port), Some(alpha_port), "gateway route preserved");
+        assert_eq!(queue.wall(), Some(plinth_engines::instances::registry::QueueRefusal::Stopping), "alpha queue walled Stopping");
+        assert_eq!(queue.acquire().await.err(), Some(plinth_engines::instances::registry::QueueRefusal::Stopping));
+        assert_eq!(runner_a.view().state, plinth_engines::runner::RunnerState::Stopping);
+        {
+            let page = app.instance.lock().unwrap();
+            assert_eq!((page.state, page.alias.as_str(), page.instance_id.as_str()), ("running", "alpha", alpha_token.as_str()));
+        }
+        let beta = inst.registry.get("beta").await.unwrap();
+        assert_eq!(beta.view.state, plinth_engines::runner::RunnerState::Stopped, "beta did not start");
+        assert!(plinth_engines::mtp::maintenance_lock(&beta_model).is_ok(), "refused beta preparation released its model lock");
+
+        let c = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
+        let _ = c.post(format!("http://127.0.0.1:{alpha_port}/shutdown")).send().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        loop {
+            if !plinth_engines::job::process_alive(alpha_pid)
+                && runner_a.view().state == plinth_engines::runner::RunnerState::Stopped
+                && std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_ok()
+                && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok()
+                && host.adopted_run().is_none()
+                && host.running().is_none()
+                && host.gateway.backend().is_none()
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "alpha cleanup did not finish");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let out = crate::real::cmds::instances_start_inner(&app, None, "beta").await.expect("beta starts after cleanup completes");
+        assert_eq!(out["state"], "running");
+        let beta = inst.registry.get("beta").await.unwrap();
+        let beta_pid = beta.view.pid.expect("beta pid");
+        assert_eq!(host.running().unwrap().alias, "beta");
+        assert_eq!(host.gateway.backend().map(|b| b.port), beta.view.port);
+        {
+            let _gate = app.switch_gate.lock().await;
+            engine::stop_instance_locked_inner(&app, None).await.expect("beta stops cleanly");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while plinth_engines::job::process_alive(beta_pid) || plinth_engines::mtp::maintenance_lock(&beta_model).is_err() {
+            assert!(std::time::Instant::now() < deadline, "beta cleanup did not finish");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    /// `instances_restart` validates the successor before stopping anything: a missing model on
+    /// the restart target refuses without stopping the adopted alpha or taking the gateway offline.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn instances_restart_missing_model_keeps_adopted_alpha_online() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let ad1 = host.adopted_run().expect("alpha adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let alpha_port = runner_a.view().port.unwrap();
+        let alpha_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        std::fs::remove_file(&beta_model).unwrap();
+        let err = crate::real::cmds::instances_restart_inner(&app, None, "beta").await.expect_err("missing beta model must refuse the restart");
+        assert_eq!(err.coded.code, Code::ModelFilesMissing, "{}", err.english());
+        assert!(plinth_engines::job::process_alive(alpha_pid), "alpha stays alive");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_err(), "alpha port stays bound");
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_err(), "alpha model lock stays held");
+        assert_eq!(host.adopted_run().map(|a| a.generation), Some(ad1.generation));
+        assert_eq!(host.gateway.backend().map(|b| b.port), Some(alpha_port));
+        assert_eq!(app.instance.lock().unwrap().state, "running");
+        {
+            let _gate = app.switch_gate.lock().await;
+            engine::stop_instance_locked_inner(&app, None).await.expect("alpha stops cleanly");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while plinth_engines::job::process_alive(alpha_pid) || plinth_engines::mtp::maintenance_lock(&alpha_model).is_err() {
+            assert!(std::time::Instant::now() < deadline, "cleanup did not finish");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// In multi-instance routing mode restarting beta leaves unrelated alpha running, listening
+    /// and routed; the restart still stops/replaces beta with a fresh generation and publishes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn routing_mode_restart_replaces_only_target_and_keeps_alpha_routed() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_routing_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        crate::real::cmds::instances_start_inner(&app, None, "beta").await.expect("beta starts");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let alpha_port = runner_a.view().port.unwrap();
+        let alpha_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let runner_b = inst.registry.runner_handle("beta").await.unwrap();
+        let old_beta_gen = runner_b.view().generation;
+        let old_beta_pid = runner_b.view().pid.unwrap();
+        let gw_port = host.gateway.addr().port();
+
+        let out = crate::real::cmds::instances_restart_inner(&app, None, "beta").await.expect("beta restarts");
+        assert_eq!(out["state"], "running", "{out}");
+        assert_eq!(out["stop"]["state"], "stopped", "{out}");
+        assert_eq!(out["start"]["state"], "running", "{out}");
+        let runner_b_after = inst.registry.runner_handle("beta").await.unwrap();
+        assert!(runner_b_after.view().generation > old_beta_gen, "restart created a fresh beta generation");
+        let new_beta_pid = runner_b_after.view().pid.unwrap();
+        assert!(!plinth_engines::job::process_alive(old_beta_pid) || old_beta_pid == new_beta_pid, "old beta runner stopped");
+        assert!(plinth_engines::job::process_alive(alpha_pid), "unrelated alpha stays alive through beta's restart");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_err(), "alpha port stays bound");
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_err(), "alpha model lock stays held");
+        let queue_a = inst.registry.queue_handle("alpha").await.unwrap();
+        assert!(queue_a.wall().is_none(), "alpha queue stays open");
+        drop(queue_a.acquire().await.expect("alpha queue works after beta restart"));
+        let c = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let chat = c
+            .post(format!("http://127.0.0.1:{gw_port}/i/alpha/v1/chat/completions"))
+            .json(&json!({"model": "alpha", "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .expect("alpha route answers after beta restart");
+        assert_eq!(chat.status().as_u16(), 200);
+        assert!(chat.text().await.unwrap().contains("answer from alpha"));
+        assert!(plinth_engines::job::process_alive(new_beta_pid), "new beta process is alive");
+
+        let beta_model = lib.root().join("models").join("local/beta/main/beta.gguf".replace('/', std::path::MAIN_SEPARATOR_STR));
+        let _ = betaless_cleanup(&app, &inst, &host, alpha_pid, new_beta_pid, &alpha_model, &beta_model).await;
     }
 }

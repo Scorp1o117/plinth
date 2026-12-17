@@ -752,20 +752,49 @@ pub async fn instance_remove(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<
     Ok(out)
 }
 
+fn same_instance_root(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b || plinth_runtime::library::resolved_display(a) == plinth_runtime::library::resolved_display(b)
+}
+
 /// Start one instance. Idempotent: one that already runs answers with its state and nothing is started twice.
 #[tauri::command]
 pub async fn instances_start(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<Value> {
     let app = app.inner().clone();
+    instances_start_inner(&app, Some(&handle), &req.alias).await.map_err(|u| u.plain())
+}
+
+/// The command body with an optional window handle (backend tests drive the same path).
+pub(super) async fn instances_start_inner(app: &Arc<App>, handle: Option<&AppHandle>, alias: &str) -> Result<Value, UiErr> {
     let _gate = app.switch_gate.lock().await;
-    let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
+    let layer = instances::ensure_inner(app, handle).await?;
     // Refuse an unknown/unreadable alias before touching the current adopted publication.
-    instances::definition_exists(&layer, &req.alias).map_err(|u| u.plain())?;
-    let outcome = engine::stop_current_adopted_for_start(&app, Some(&handle), &req.alias, false).await.map_err(|u| u.plain())?;
-    let watch = instances::subscribe_adoption(&layer, &req.alias).await;
-    let out = instances::start(&layer, &req.alias).await.map_err(|u| u.plain())?;
-    app.log(&handle, "info", "instances", format!("Instance {} is {}", req.alias, out["state"].as_str().unwrap_or("?")));
+    instances::definition_exists(&layer, alias)?;
+    // Validate and prepare the successor before stopping the model that is working now. A missing
+    // model/build/config is refused here while the current adopted/supervisor publication, route,
+    // process, port and locks stay exactly as they are.
+    let prepared = instances::prepare_start(&layer, alias).await?;
+    let root = layer.library.root().to_path_buf();
+    // Serialize the whole stop-old/start-new/publish replacement with every host switch.
+    let host = engine::host_for_root(app, &root).await?;
+    let _op = host.operation().await;
+    let active = app.library_root().await;
+    if !same_instance_root(&active, &root) {
+        return Err(UiErr::of(Coded::new(Code::InstanceInvalid).with(
+            "detail",
+            format!("the active library changed to {} while {} was being prepared for {}; nothing was stopped or started", active.display(), alias, root.display()),
+        )));
+    }
+    let watch = instances::subscribe_adoption(&layer, alias).await;
+    let outcome = engine::stop_current_adopted_for_start(app, handle, alias, false).await?;
+    let out = match prepared {
+        instances::PreparedStartOutcome::AlreadyRunning(row) => row,
+        instances::PreparedStartOutcome::Prepared(prepared) => instances::start_prepared(&layer, prepared).await?,
+    };
+    if let Some(h) = handle {
+        app.log(h, "info", "instances", format!("Instance {} is {}", alias, out["state"].as_str().unwrap_or("?")));
+    }
     if outcome != engine::StartStopOutcome::KeptCurrent {
-        publish_instance(&app, &handle, &layer, &req.alias, out["port"].as_u64(), watch).await.map_err(|u| u.plain())?;
+        publish_instance_inner(app, handle, &layer, alias, out["port"].as_u64(), watch).await?;
     }
     Ok(out)
 }
@@ -774,15 +803,25 @@ pub async fn instances_start(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<
 #[tauri::command]
 pub async fn instances_stop(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<Value> {
     let app = app.inner().clone();
+    instances_stop_inner(&app, Some(&handle), &req.alias).await.map_err(|u| u.plain())
+}
+
+pub(super) async fn instances_stop_inner(app: &Arc<App>, handle: Option<&AppHandle>, alias: &str) -> Result<Value, UiErr> {
     let _gate = app.switch_gate.lock().await;
-    let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
-    let host = engine::ensure_host(&app, &handle, &app.library_root().await).await.ok();
+    let layer = instances::ensure_inner(app, handle).await?;
+    let host = engine::current_host(app).await;
+    let _op = match &host {
+        Some(h) => Some(h.operation().await),
+        None => None,
+    };
     let adopted_before = host
         .as_ref()
         .and_then(|h| h.adopted_run())
-        .filter(|a| a.alias.eq_ignore_ascii_case(&req.alias));
-    let out = instances::stop(&layer, &req.alias).await.map_err(|u| u.plain())?;
-    app.log(&handle, "info", "instances", format!("Instance {} is {}", req.alias, out["state"].as_str().unwrap_or("?")));
+        .filter(|a| a.alias.eq_ignore_ascii_case(alias));
+    let out = instances::stop(&layer, alias).await?;
+    if let Some(h) = handle {
+        app.log(h, "info", "instances", format!("Instance {} is {}", alias, out["state"].as_str().unwrap_or("?")));
+    }
     // A stop through this screen clears only the exact adopted publication that ended, never a
     // newer replacement or the ordinary supervisor model; the page is moved to stopped too.
     if let (Some(h), Some(ad)) = (&host, adopted_before) {
@@ -791,7 +830,7 @@ pub async fn instances_stop(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<V
         if app.instance.lock().unwrap().instance_id == token {
             *app.run_dir.lock().unwrap() = None;
             *app.launch_spec.lock().unwrap() = None;
-            engine::set_instance(&app, &handle, |i| {
+            engine::set_instance_opt(app, handle, |i| {
                 if i.instance_id == token {
                     *i = super::state::Instance::stopped();
                 }
@@ -805,18 +844,46 @@ pub async fn instances_stop(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<V
 #[tauri::command]
 pub async fn instances_restart(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<Value> {
     let app = app.inner().clone();
+    instances_restart_inner(&app, Some(&handle), &req.alias).await.map_err(|u| u.plain())
+}
+
+pub(super) async fn instances_restart_inner(app: &Arc<App>, handle: Option<&AppHandle>, alias: &str) -> Result<Value, UiErr> {
     let _gate = app.switch_gate.lock().await;
-    let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
-    instances::definition_exists(&layer, &req.alias).map_err(|u| u.plain())?;
-    // Stop the current adopted publication first by its exact identity; a failed cleanup keeps
-    // ownership/route/locks and returns before the restart starts anything.
-    engine::stop_current_adopted_for_start(&app, Some(&handle), &req.alias, true).await.map_err(|u| u.plain())?;
-    let watch = instances::subscribe_adoption(&layer, &req.alias).await;
-    let out = instances::restart(&layer, &req.alias).await.map_err(|u| u.plain())?;
-    app.log(&handle, "info", "instances", format!("Instance {} restarted; it is {}", req.alias, out["state"].as_str().unwrap_or("?")));
+    let layer = instances::ensure_inner(app, handle).await?;
+    instances::definition_exists(&layer, alias)?;
+    // Validate/prepare the restarted successor before stopping the old one: a missing model,
+    // invalid build or config refusal leaves the working instance and gateway backend untouched.
+    let prepared = instances::prepare_restart(&layer, alias).await?;
+    let root = layer.library.root().to_path_buf();
+    let host = engine::host_for_root(app, &root).await?;
+    let _op = host.operation().await;
+    let active = app.library_root().await;
+    if !same_instance_root(&active, &root) {
+        return Err(UiErr::of(Coded::new(Code::InstanceInvalid).with(
+            "detail",
+            format!("the active library changed to {} while {} was being prepared for {}; nothing was stopped or started", active.display(), alias, root.display()),
+        )));
+    }
+    let watch = instances::subscribe_adoption(&layer, alias).await;
+    // Stop the current adopted publication first by its exact identity (in multi-instance routing
+    // mode an unrelated adopted alias is left running); a failed cleanup keeps ownership/route/locks
+    // and returns before the restart starts anything.
+    engine::stop_current_adopted_for_start(app, handle, alias, true).await?;
+    let stopped = instances::stop(&layer, alias).await?;
+    let started = instances::start_prepared(&layer, prepared).await?;
+    let out = json!({
+        "schema": plinth_engines::instances::SCHEMA,
+        "alias": alias,
+        "state": started["state"],
+        "stop": stopped,
+        "start": started,
+    });
+    if let Some(h) = handle {
+        app.log(h, "info", "instances", format!("Instance {} restarted; it is {}", alias, out["state"].as_str().unwrap_or("?")));
+    }
     // The restarted process has a fresh port and runner generation: republish the unified backend
     // and the desktop page for that exact new row, never leave `/v1` on the old port.
-    publish_instance(&app, &handle, &layer, &req.alias, out["start"]["port"].as_u64(), watch).await.map_err(|u| u.plain())?;
+    publish_instance_inner(app, handle, &layer, alias, out["start"]["port"].as_u64(), watch).await?;
     Ok(out)
 }
 

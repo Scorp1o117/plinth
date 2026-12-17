@@ -938,136 +938,219 @@ pub(super) async fn stop_instance_locked(app: &Arc<App>, handle: &AppHandle) -> 
     stop_instance_locked_inner(app, Some(handle)).await
 }
 
+/// The host currently stored in the app's slot, if any.
+pub(super) async fn current_host(app: &Arc<App>) -> Option<Arc<EngineHost>> {
+    let g = app.slot.lock().await;
+    match &*g {
+        Slot::Host(h) => Some(h.clone()),
+        _ => None,
+    }
+}
+
+fn same_host_root(a: &Path, b: &Path) -> bool {
+    a == b || plinth_runtime::library::resolved_display(a) == plinth_runtime::library::resolved_display(b)
+}
+
+/// The host bound to one explicit library root. A start bound to an approved library must
+/// acquire the host of that same library, never a host swapped in for another library.
+pub(super) async fn host_for_root(app: &Arc<App>, root: &Path) -> Result<Arc<EngineHost>, UiErr> {
+    let Some(host) = current_host(app).await else {
+        return Err(UiErr::of(Coded::new(Code::InternalState)));
+    };
+    if same_host_root(host.library.root(), root) {
+        return Ok(host);
+    }
+    Err(UiErr::of(Coded::new(Code::LibMoveBlockedRunning).with("detail", format!(
+        "the engine host belongs to library {} but the approved library is {}",
+        host.library.root().display(), root.display()
+    ))))
+}
+
 /// The stop body with an optional Tauri handle: commands pass `Some` and update/emit the page;
 /// a backend test with no window still stops the exact run and updates the same page state.
+/// Serializes with a host switch through the host's operation lock before deciding whether the
+/// current publication is an adopted registry run or an ordinary supervisor run.
 pub(super) async fn stop_instance_locked_inner(app: &Arc<App>, handle: Option<&AppHandle>) -> Result<(), UiErr> {
+    let host = current_host(app).await;
+    if let Some(h) = &host {
+        let _op = h.operation().await;
+        if let Some(ad) = h.adopted_run() {
+            return stop_adopted_under_operation(app, handle, h, ad).await;
+        }
+    }
+    stop_supervisor_body(app, handle, host.as_ref()).await
+}
+
+/// Stops the exact adopted publication under a caller-held host operation lock. The registry
+/// owns the process/port/model locks until the exact generation confirms cleanup; a refused stop
+/// keeps the publication, route and locks and reports the truthful error state.
+async fn stop_adopted_under_operation(
+    app: &Arc<App>,
+    handle: Option<&AppHandle>,
+    host: &Arc<EngineHost>,
+    ad: AdoptedRun,
+) -> Result<(), UiErr> {
+    let token_before = app.instance.lock().unwrap().instance_id.clone();
+    set_instance_opt(app, handle, |i| {
+        i.state = "stopping";
+        i.message = Some(Coded::new(Code::InstStopping));
+    });
+    let layer = match super::instances::layer(app) {
+        Ok(l) => l,
+        Err(u) => {
+            let coded = Coded::new(Code::StopFailed).with("detail", u.english());
+            set_instance_opt(app, handle, |i| {
+                if i.instance_id == token_before {
+                    i.state = "error";
+                    i.message = Some(coded.clone());
+                }
+            });
+            return Err(stop_failed_error(u.english()));
+        }
+    };
+    // A newer same-alias launch, or a runner removed and recreated with the same numeric
+    // generation, is not the run this workspace published: clear only the stale publication
+    // and leave the current runner untouched.
+    let current_token = super::instances::runner_token(&layer, &ad.alias).await;
+    if current_token != Some(ad.runner_token()) {
+        host.clear_adopted_generation(ad.generation, plinth_engines::host::Ended::Replaced);
+        *app.run_dir.lock().unwrap() = None;
+        *app.launch_spec.lock().unwrap() = None;
+        set_instance_opt(app, handle, |i| {
+            if i.instance_id == token_before {
+                *i = Instance::stopped();
+            }
+        });
+        return Ok(());
+    }
+    let stopped = super::instances::stop_generation(&layer, &ad.alias, ad.runner_token()).await;
+    match stopped {
+        Ok(_) => {
+            host.clear_adopted_generation(ad.generation, plinth_engines::host::Ended::Stopped);
+            *app.run_dir.lock().unwrap() = None;
+            *app.launch_spec.lock().unwrap() = None;
+            set_instance_opt(app, handle, |i| {
+                if i.instance_id == token_before || i.state == "stopping" {
+                    *i = Instance::stopped();
+                }
+            });
+            Ok(())
+        }
+        Err(u) => {
+            let detail = u
+                .coded
+                .params
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| u.english());
+            // The stop did not complete: the registry still owns the run and the host keeps
+            // its publication unless the runner itself emitted a terminal event.
+            if let Some(handle) = handle {
+                app.log(handle, "error", "engines", format!("The instance could not be stopped: {detail}"));
+            }
+            let coded = Coded::new(Code::StopFailed).with("detail", detail.clone());
+            set_instance_opt(app, handle, |i| {
+                if i.instance_id == token_before {
+                    i.state = "error";
+                    i.message = Some(coded.clone());
+                }
+            });
+            Err(stop_failed_error(detail))
+        }
+    }
+}
+
+/// Stops an ordinary supervisor model (no adopted publication) and updates the page.
+async fn stop_supervisor_body(app: &Arc<App>, handle: Option<&AppHandle>, host: Option<&Arc<EngineHost>>) -> Result<(), UiErr> {
     let (state, token_before) = {
         let i = app.instance.lock().unwrap();
         (i.state, i.instance_id.clone())
     };
-    let host = {
-        let g = app.slot.lock().await;
-        match &*g {
-            Slot::Host(h) => Some(h.clone()),
-            _ => None,
-        }
-    };
-    let adopted = host.as_ref().and_then(|h| h.adopted_run());
-    // A stopped-looking page does not free an adopted runner that still owns the live process:
-    // only the absence of an adopted publication makes Stop a true no-op.
-    if state == "stopped" && adopted.is_none() {
+    if state == "stopped" {
         return Ok(());
     }
     set_instance_opt(app, handle, |i| {
         i.state = "stopping";
         i.message = Some(Coded::new(Code::InstStopping));
     });
-    if let Some(ad) = adopted {
-        let layer = match super::instances::layer(app) {
-            Ok(l) => l,
-            Err(u) => {
-                let coded = Coded::new(Code::StopFailed).with("detail", u.english());
-                set_instance_opt(app, handle, |i| {
-                    if i.instance_id == token_before {
-                        i.state = "error";
-                        i.message = Some(coded.clone());
-                    }
-                });
-                return Err(stop_failed_error(u.english()));
-            }
-        };
-        // A newer same-alias launch, or a runner removed and recreated with the same numeric
-        // generation, is not the run this workspace published: clear only the stale publication
-        // and leave the current runner untouched.
-        let current_token = super::instances::runner_token(&layer, &ad.alias).await;
-        if current_token != Some(ad.runner_token()) {
-            if let Some(h) = &host {
-                h.clear_adopted_generation(ad.generation, plinth_engines::host::Ended::Replaced);
-            }
-            *app.run_dir.lock().unwrap() = None;
-            *app.launch_spec.lock().unwrap() = None;
-            set_instance_opt(app, handle, |i| {
-                if i.instance_id == token_before {
-                    *i = Instance::stopped();
-                }
-            });
-            return Ok(());
-        }
-        let stopped = super::instances::stop_generation(&layer, &ad.alias, ad.runner_token()).await;
-        match stopped {
-            Ok(_) => {
-                if let Some(h) = &host {
-                    h.clear_adopted_generation(ad.generation, plinth_engines::host::Ended::Stopped);
-                }
-                *app.run_dir.lock().unwrap() = None;
-                *app.launch_spec.lock().unwrap() = None;
-                set_instance_opt(app, handle, |i| {
-                    if i.instance_id == token_before || i.state == "stopping" {
-                        *i = Instance::stopped();
-                    }
-                });
-                Ok(())
-            }
-            Err(u) => {
-                let detail = u
-                    .coded
-                    .params
-                    .get("detail")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| u.english());
-                // The stop did not complete: the registry still owns the run and the host keeps
-                // its publication unless the runner itself emitted a terminal event.
+    let mut failure: Option<String> = None;
+    if let Some(h) = host {
+        match h.stop().await {
+            Ok(st) => {
                 if let Some(handle) = handle {
-                    app.log(handle, "error", "engines", format!("The instance could not be stopped: {detail}"));
-                }
-                let coded = Coded::new(Code::StopFailed).with("detail", detail.clone());
-                set_instance_opt(app, handle, |i| {
-                    if i.instance_id == token_before {
-                        i.state = "error";
-                        i.message = Some(coded.clone());
-                    }
-                });
-                Err(stop_failed_error(detail))
-            }
-        }
-    } else {
-        let mut failure: Option<String> = None;
-        if let Some(h) = &host {
-            match h.stop().await {
-                Ok(st) => {
-                    if let Some(handle) = handle {
-                        app.log(handle, "info", "engines", format!("The instance stopped ({}) and its port is free", st.id));
-                    }
-                }
-                Err(plinth_engines::Error::NotRunning) => {}
-                Err(e) => {
-                    if let Some(handle) = handle {
-                        app.log(handle, "error", "engines", format!("A problem while stopping: {e}"));
-                    }
-                    failure = Some(e.to_string());
+                    app.log(handle, "info", "engines", format!("The instance stopped ({}) and its port is free", st.id));
                 }
             }
-        }
-        if let Some(detail) = failure {
-            let coded = Coded::new(Code::StopFailed).with("detail", detail.clone());
-            set_instance_opt(app, handle, |i| {
-                if i.instance_id == token_before || i.state == "stopping" {
-                    i.state = "error";
-                    i.message = Some(coded.clone());
+            Err(plinth_engines::Error::NotRunning) => {}
+            Err(e) => {
+                if let Some(handle) = handle {
+                    app.log(handle, "error", "engines", format!("A problem while stopping: {e}"));
                 }
-            });
-            return Err(stop_failed_error(detail));
+                failure = Some(e.to_string());
+            }
         }
-        *app.run_dir.lock().unwrap() = None;
-        *app.launch_spec.lock().unwrap() = None;
+    }
+    if let Some(detail) = failure {
+        let coded = Coded::new(Code::StopFailed).with("detail", detail.clone());
         set_instance_opt(app, handle, |i| {
             if i.instance_id == token_before || i.state == "stopping" {
-                *i = Instance::stopped();
+                i.state = "error";
+                i.message = Some(coded.clone());
             }
         });
-        Ok(())
+        return Err(stop_failed_error(detail));
     }
+    *app.run_dir.lock().unwrap() = None;
+    *app.launch_spec.lock().unwrap() = None;
+    set_instance_opt(app, handle, |i| {
+        if i.instance_id == token_before || i.state == "stopping" {
+            *i = Instance::stopped();
+        }
+    });
+    Ok(())
+}
+
+/// Stops an ordinary supervisor model for a caller already holding the host operation lock.
+async fn stop_supervisor_under_operation(app: &Arc<App>, handle: Option<&AppHandle>, host: &Arc<EngineHost>) -> Result<(), UiErr> {
+    let token_before = app.instance.lock().unwrap().instance_id.clone();
+    set_instance_opt(app, handle, |i| {
+        i.state = "stopping";
+        i.message = Some(Coded::new(Code::InstStopping));
+    });
+    let mut failure: Option<String> = None;
+    match host.stop_under_operation().await {
+        Ok(st) => {
+            if let Some(handle) = handle {
+                app.log(handle, "info", "engines", format!("The instance stopped ({}) and its port is free", st.id));
+            }
+        }
+        Err(plinth_engines::Error::NotRunning) => {}
+        Err(e) => {
+            if let Some(handle) = handle {
+                app.log(handle, "error", "engines", format!("A problem while stopping: {e}"));
+            }
+            failure = Some(e.to_string());
+        }
+    }
+    if let Some(detail) = failure {
+        let coded = Coded::new(Code::StopFailed).with("detail", detail.clone());
+        set_instance_opt(app, handle, |i| {
+            if i.instance_id == token_before || i.state == "stopping" {
+                i.state = "error";
+                i.message = Some(coded.clone());
+            }
+        });
+        return Err(stop_failed_error(detail));
+    }
+    *app.run_dir.lock().unwrap() = None;
+    *app.launch_spec.lock().unwrap() = None;
+    set_instance_opt(app, handle, |i| {
+        if i.instance_id == token_before || i.state == "stopping" || i.state == "stopped" {
+            *i = Instance::stopped();
+        }
+    });
+    Ok(())
 }
 
 /// What the shared pre-start ownership check did with the host's current adopted publication.
@@ -1077,63 +1160,95 @@ pub(super) enum StartStopOutcome {
     NoAdopted,
     /// The target alias is the exact adopted runner already published; an idempotent start keeps it.
     KeptCurrent,
-    /// The exact adopted publication was stopped and cleared; its process, port and locks are free.
+    /// Multi-instance routing is on and the adopted publication belongs to another alias: it is unrelated
+    /// and stays running, routed and listening.
+    KeptUnrelated,
+    /// The exact adopted publication (or the previous supervisor model) was stopped and cleared; its
+    /// process, port and locks are free.
     Stopped,
 }
 
 /// Every direct adopted start entry (Studio `instance_start`, the Prepare adopt plan, the instances
-/// screen start/restart) calls this while holding `switch_gate`.
+/// screen start/restart) calls this while holding `switch_gate` AND the host's operation lock.
 ///
+/// - In multi-instance routing mode an adopted publication of another alias is unrelated and is
+///   left alone; in the single-backend mode it is the model being replaced and is stopped.
 /// - If the target is the exact adopted runner already published, a plain start keeps it (idempotent).
-/// - Otherwise the host's adopted publication is stopped through the exact runner generation.
+/// - Otherwise the host's adopted publication is stopped through the exact runner generation, or the
+///   previous supervisor model is stopped through the same host operation lock.
 ///   On any failure (for example `CleanupStuck`) the host publication, route, process, port and
 ///   model locks stay intact, the page is restored to the state it had, and the caller returns
 ///   before starting any successor.
 /// - A newer same-alias runner (a restart or a recreated runner) is left untouched by the exact
-///   token check inside `stop_instance_locked_inner`.
+///   token check inside `stop_adopted_under_operation`.
 pub(super) async fn stop_current_adopted_for_start(
     app: &Arc<App>,
     handle: Option<&AppHandle>,
     target_alias: &str,
     restarting: bool,
 ) -> Result<StartStopOutcome, UiErr> {
-    let host = {
-        let g = app.slot.lock().await;
-        match &*g {
-            Slot::Host(h) => Some(h.clone()),
-            _ => None,
-        }
-    };
-    let Some(ad) = host.as_ref().and_then(|h| h.adopted_run()) else {
+    let Some(host) = current_host(app).await else {
         return Ok(StartStopOutcome::NoAdopted);
     };
-    if !restarting && ad.alias.eq_ignore_ascii_case(target_alias) {
-        if let Ok(layer) = super::instances::layer(app) {
-            let token = super::instances::runner_token(&layer, &ad.alias).await;
-            if token == Some(ad.runner_token()) {
-                let live = layer.registry.get(&ad.alias).await;
-                if live.as_ref().is_some_and(|l| l.view.is_published() && l.view.generation == ad.runner_generation) {
-                    return Ok(StartStopOutcome::KeptCurrent);
+    let routing = super::instances::layer(app).ok().is_some_and(|l| l.routing);
+    if let Some(ad) = host.adopted_run() {
+        if routing && !ad.alias.eq_ignore_ascii_case(target_alias) {
+            return Ok(StartStopOutcome::KeptUnrelated);
+        }
+        if !restarting && ad.alias.eq_ignore_ascii_case(target_alias) {
+            if let Ok(layer) = super::instances::layer(app) {
+                let token = super::instances::runner_token(&layer, &ad.alias).await;
+                if token == Some(ad.runner_token()) {
+                    let live = layer.registry.get(&ad.alias).await;
+                    if live.as_ref().is_some_and(|l| l.view.is_published() && l.view.generation == ad.runner_generation) {
+                        return Ok(StartStopOutcome::KeptCurrent);
+                    }
                 }
             }
         }
-    }
-    let snapshot = app.instance.lock().unwrap().clone();
-    match stop_instance_locked_inner(app, handle).await {
-        Ok(()) => Ok(StartStopOutcome::Stopped),
-        Err(e) => {
-            {
-                let mut i = app.instance.lock().unwrap();
-                if i.instance_id == snapshot.instance_id {
-                    *i = snapshot;
+        let snapshot = app.instance.lock().unwrap().clone();
+        return match stop_adopted_under_operation(app, handle, &host, ad).await {
+            Ok(()) => Ok(StartStopOutcome::Stopped),
+            Err(e) => {
+                {
+                    let mut i = app.instance.lock().unwrap();
+                    if i.instance_id == snapshot.instance_id {
+                        *i = snapshot;
+                    }
                 }
+                if let Some(handle) = handle {
+                    app.emit_instance(handle);
+                }
+                Err(e)
             }
-            if let Some(handle) = handle {
-                app.emit_instance(handle);
-            }
-            Err(e)
-        }
+        };
     }
+    if routing {
+        return Ok(StartStopOutcome::NoAdopted);
+    }
+    // Single-backend mode: the host may currently serve an ordinary supervisor model (for example
+    // the successor a gateway switch just published). It is the model this start replaces and must
+    // be stopped under the same operation lock before an adopted registry runner is published, or
+    // its supervisor process/port/locks would be left with no owner.
+    if host.running().is_some() || host.supervisor.status().await.is_some_and(|s| !matches!(s.state, plinth_engines::supervisor::InstanceState::Crashed { .. })) {
+        let snapshot = app.instance.lock().unwrap().clone();
+        return match stop_supervisor_under_operation(app, handle, &host).await {
+            Ok(()) => Ok(StartStopOutcome::Stopped),
+            Err(e) => {
+                {
+                    let mut i = app.instance.lock().unwrap();
+                    if i.instance_id == snapshot.instance_id {
+                        *i = snapshot;
+                    }
+                }
+                if let Some(handle) = handle {
+                    app.emit_instance(handle);
+                }
+                Err(e)
+            }
+        };
+    }
+    Ok(StartStopOutcome::NoAdopted)
 }
 
 /// What an explicit model switch does from the state the instance is in (issue #163). `Start` is the plain start of a

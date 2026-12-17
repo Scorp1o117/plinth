@@ -42,7 +42,7 @@ use plinth_engines::{
     gateway::Gateway,
     host::EngineHost,
     instances::{
-        attach, migrate_default, GatewayLock, Instance, InstanceLauncher, InstanceRegistry, InstanceStore, MigrationOutcome, RegistryInstance,
+        attach, migrate_default, GatewayLock, Instance, InstanceLauncher, InstanceLaunch, InstanceRegistry, InstanceStore, MigrationOutcome, RegistryInstance,
     },
     library::{utc_iso, Library},
     manage::ManageError,
@@ -265,19 +265,43 @@ pub async fn ensure(app: &Arc<App>, handle: &tauri::AppHandle) -> Result<Arc<Ins
     ensure_inner(app, Some(handle)).await
 }
 
+fn same_library_root(a: &Path, b: &Path) -> bool {
+    a == b || plinth_runtime::library::resolved_display(a) == plinth_runtime::library::resolved_display(b)
+}
+
 /// The same lookup with an optional handle: an already-bound layer of the active library is
 /// returned without touching Tauri; only creating a new host needs the window handle.
 pub(super) async fn ensure_inner(app: &Arc<App>, handle: Option<&tauri::AppHandle>) -> Result<Arc<Instances>, UiErr> {
     let root = app.library_root().await;
     let built = lock(app).clone();
     if let Some(inst) = built {
-        if inst.library.root() == root {
+        if same_library_root(inst.library.root(), &root) {
             return Ok(inst);
         }
     }
     let Some(handle) = handle else { return Err(UiErr::of(Coded::new(Code::InternalState))) };
     super::engine::ensure_host(app, handle, &root).await?;
     layer(app)
+}
+
+/// Acquire the layer for an explicitly named library root (the approved library of an adopt
+/// plan), never looking up whichever library settings happen to name now. If the active layer
+/// or host is bound to another root, a host is created/swapped for `root` only as the normal
+/// host path allows; the caller re-checks the active library before starting anything.
+pub(super) async fn ensure_for_root(app: &Arc<App>, handle: Option<&tauri::AppHandle>, root: &Path) -> Result<Arc<Instances>, UiErr> {
+    let built = lock(app).clone();
+    if let Some(inst) = built {
+        if same_library_root(inst.library.root(), root) {
+            return Ok(inst);
+        }
+    }
+    let Some(handle) = handle else { return Err(UiErr::of(Coded::new(Code::InternalState))) };
+    super::engine::ensure_host(app, handle, root).await?;
+    let inst = layer(app)?;
+    if !same_library_root(inst.library.root(), root) {
+        return Err(UiErr::of(Coded::new(Code::InstanceInvalid).with("detail", format!("the acquired instance layer belongs to library {} instead of the approved library {}", inst.library.root().display(), root.display()))));
+    }
+    Ok(inst)
 }
 
 /// Whether any instance of this host is running, starting or stopping: its runner owns a child process, a port and the
@@ -371,25 +395,74 @@ pub async fn remove(inst: &Instances, alias: &str) -> Result<Value, UiErr> {
     Ok(json!({ "schema": plinth_engines::instances::SCHEMA, "removed": true, "alias": alias }))
 }
 
-/// `POST /plinth/v1/instances/<alias>/start`: idempotent — one that already runs answers with its state and nothing
-/// is started twice. The host's launcher prepares the launch from the record (§1.3's identity check included), and
-/// the registry's runner owns the publish gate; the answer is the state after it, never a promise.
-pub async fn start(inst: &Instances, alias: &str) -> Result<Value, UiErr> {
+/// A launch prepared from one exact definition snapshot before any previously running model is stopped. Its
+/// shared start locks are held from preparation until the runner starts or the value is dropped.
+pub(super) struct PreparedStart {
+    pub definition: Instance,
+    pub launch: InstanceLaunch,
+}
+
+/// What [`prepare_start`] found: the alias already has a published runner (idempotent start, no new launch), or a
+/// successor launch was prepared and is ready to be started once the previous publication is stopped.
+pub(super) enum PreparedStartOutcome {
+    AlreadyRunning(Value),
+    Prepared(PreparedStart),
+}
+
+/// Read one exact definition snapshot from the layer's store.
+pub(super) fn definition_snapshot(inst: &Instances, alias: &str) -> Result<Instance, UiErr> {
+    definition(inst, alias)
+}
+
+/// Prepare a launch for one exact definition snapshot (the launcher validates the model, build and plan before
+/// any previously running model is touched).
+pub(super) async fn prepare_definition_launch(inst: &Instances, definition: &Instance) -> Result<InstanceLaunch, UiErr> {
+    inst.launcher.prepare(definition).await.map_err(managed)
+}
+
+/// Prepare a start without stopping anything yet: an idempotent already-published alias answers with its row,
+/// otherwise the successor is fully validated/prepared (and its shared model locks taken) here.
+pub(super) async fn prepare_start(inst: &Instances, alias: &str) -> Result<PreparedStartOutcome, UiErr> {
     // The record is resolved first, the way the CLI resolves it (§1.5): a file that cannot be used is
     // `instance_unreadable` with the parse's own sentence, and only a missing one is `instance_unknown`.
     let definition = definition(inst, alias)?;
     let live = inst.registry.get(&definition.alias).await;
     if live.as_ref().is_some_and(|l| l.view.is_published()) {
-        return Ok(row(&definition, live.as_ref()));
+        return Ok(PreparedStartOutcome::AlreadyRunning(row(&definition, live.as_ref())));
     }
     let launch = inst.launcher.prepare(&definition).await.map_err(managed)?;
-    let outcome = launch.start_for(&inst.registry, &definition).await.map_err(managed)?;
+    Ok(PreparedStartOutcome::Prepared(PreparedStart { definition, launch }))
+}
+
+/// Prepare a restart's successor launch before the old runner is stopped, so a model/config refusal
+/// leaves the currently working instance and gateway intact.
+pub(super) async fn prepare_restart(inst: &Instances, alias: &str) -> Result<PreparedStart, UiErr> {
+    let definition = definition(inst, alias)?;
+    let launch = inst.launcher.prepare(&definition).await.map_err(managed)?;
+    Ok(PreparedStart { definition, launch })
+}
+
+/// Start a launch previously returned by [`prepare_start`]/[`prepare_restart`], holding the registry to the same
+/// exact definition snapshot. Returns the alias's row after the publish gate.
+pub(super) async fn start_prepared(inst: &Instances, prepared: PreparedStart) -> Result<Value, UiErr> {
+    let alias = prepared.definition.alias.clone();
+    let outcome = prepared.launch.start_for(&inst.registry, &prepared.definition).await.map_err(managed)?;
     if !outcome.published {
         // A start that ended without publishing: its own state, and the engine's own words when it left any.
         let detail = outcome.error.as_ref().map(|f| f.detail().to_string()).unwrap_or_default();
-        return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", definition.alias).with("detail", detail)));
+        return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", alias).with("detail", detail)));
     }
-    row_after(inst, &definition.alias).await
+    row_after(inst, &alias).await
+}
+
+/// `POST /plinth/v1/instances/<alias>/start`: idempotent — one that already runs answers with its state and nothing
+/// is started twice. The host's launcher prepares the launch from the record (§1.3's identity check included), and
+/// the registry's runner owns the publish gate; the answer is the state after it, never a promise.
+pub async fn start(inst: &Instances, alias: &str) -> Result<Value, UiErr> {
+    match prepare_start(inst, alias).await? {
+        PreparedStartOutcome::AlreadyRunning(row) => Ok(row),
+        PreparedStartOutcome::Prepared(prepared) => start_prepared(inst, prepared).await,
+    }
 }
 
 /// Receivers subscribed before a registry start/restart so an immediate exit or replacement cannot

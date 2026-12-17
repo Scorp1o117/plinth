@@ -148,6 +148,14 @@ impl Gate {
     }
 }
 
+/// The result of one attempt to publish a supervisor start while another thread may have adopted a registry runner in
+/// the meantime. Everything happens under the host's publication lock, so an adoption either happened before the
+/// attempt (the switch must stop that exact publication first) or after it (serialized after the switch).
+enum PublishAttempt {
+    Published,
+    Adopted(AdoptedRun),
+}
+
 /// Which conversions a start may run. A person's own start has approved what the plan said; the restart that follows an engine
 /// update has not approved anything, so it runs no conversion at all, except the one the documentation names: PolyStrata's
 /// tokenizer (about 14 MB, a few seconds), which that engine makes again at its first start after an update by itself.
@@ -785,6 +793,11 @@ impl EngineHost {
     /// Records the model the host serves now and tells the watchers of [`running_watch`](Self::running_watch).
     fn publish_running(&self, info: RunInfo) {
         let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+        self.publish_running_locked(info);
+    }
+
+    /// The body of [`publish_running`](Self::publish_running) for a caller already holding `publication`.
+    fn publish_running_locked(&self, info: RunInfo) {
         {
             let mut r = self.running.lock().unwrap();
             *self.adopted.lock().unwrap() = None;
@@ -1201,35 +1214,66 @@ impl EngineHost {
         // Publishing the backend and the running model is conditional on that instance still being the current, alive one: its exit
         // watcher records a crash under the supervisor's lock, and this check takes the same lock, so an engine that died during the
         // probe cannot be published as ready (there would be no second crash event to clean the records up again).
-        let published = self
-            .supervisor
-            .publish_if_alive(&status.id, || {
-                self.gateway.set_backend(Some(ActiveBackend {
-                    port: spec.endpoint.port,
-                    alias: spec.endpoint.alias.clone(),
-                    native_messages: native,
-                    engine: Some(adapter.id()),
-                }));
-                *self.last_switch.lock().unwrap() = Some(Restart { adapter, model: model.clone(), opts: opts.clone(), preset: preset.id, hw: hw.clone(), ready_timeout: start.ready_timeout, origin });
-                self.publish_running(RunInfo {
-                    engine: plan.engine,
-                    build: plan.build.build.clone(),
-                    commit: plan.build.commit.clone(),
-                    model_name: model.name.clone(),
-                    model_path: model.shards.first().cloned().unwrap_or_default(),
-                    options: opts.clone(),
-                    preset: preset.id,
-                    hardware: hw.clone(),
-                    origin,
-                    port: spec.endpoint.port,
-                    alias: spec.endpoint.alias.clone(),
-                    instance: status.id.clone(),
-                    ready_ms: crate::metrics::now_ms(),
-                    generation: NEXT_GENERATION.fetch_add(1, Ordering::SeqCst) + 1,
-                });
-            })
-            .await;
-        if published.is_none() {
+        // A registry adoption published while this switch was starting the successor (for example a desktop restart that ran
+        // without taking the host operation lock) is an exact publication that must be stopped before the successor can replace it;
+        // overwriting it silently would leave its process, port and model locks running with no owner. Check and publish under the
+        // one publication lock so an adoption either comes before this check (we stop it and retry) or after the publish.
+        let mut published = false;
+        loop {
+            let attempt = self
+                .supervisor
+                .publish_if_alive(&status.id, || {
+                    let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(ad) = self.adopted_run() {
+                        return PublishAttempt::Adopted(ad);
+                    }
+                    self.gateway.set_backend(Some(ActiveBackend {
+                        port: spec.endpoint.port,
+                        alias: spec.endpoint.alias.clone(),
+                        native_messages: native,
+                        engine: Some(adapter.id()),
+                    }));
+                    *self.last_switch.lock().unwrap() = Some(Restart { adapter: adapter.clone(), model: model.clone(), opts: opts.clone(), preset: preset.id, hw: hw.clone(), ready_timeout: start.ready_timeout, origin });
+                    self.publish_running_locked(RunInfo {
+                        engine: plan.engine,
+                        build: plan.build.build.clone(),
+                        commit: plan.build.commit.clone(),
+                        model_name: model.name.clone(),
+                        model_path: model.shards.first().cloned().unwrap_or_default(),
+                        options: opts.clone(),
+                        preset: preset.id,
+                        hardware: hw.clone(),
+                        origin,
+                        port: spec.endpoint.port,
+                        alias: spec.endpoint.alias.clone(),
+                        instance: status.id.clone(),
+                        ready_ms: crate::metrics::now_ms(),
+                        generation: NEXT_GENERATION.fetch_add(1, Ordering::SeqCst) + 1,
+                    });
+                    PublishAttempt::Published
+                })
+                .await;
+            match attempt {
+                Some(PublishAttempt::Published) => {
+                    published = true;
+                    break;
+                }
+                Some(PublishAttempt::Adopted(ad)) => {
+                    match self.stop_adopted_for_switch(&ad).await {
+                        Ok(()) => continue,
+                        Err(e) => {
+                            // The successor was started but cannot be published while the adopted run still owns the
+                            // gateway and locks. Stop it before returning the structured refusal; the adopted run keeps
+                            // its publication, route, process, port and model locks.
+                            let _ = self.supervisor.stop().await;
+                            return Err(e);
+                        }
+                    }
+                }
+                None => break,
+            }
+        }
+        if !published {
             // The process may have exited a moment ago without the exit watcher having recorded it yet: give it a moment, so the error
             // carries the crash and its last log lines like every other start-up failure.
             let mut crash = None;
@@ -1476,6 +1520,21 @@ impl EngineHost {
                 other => return other,
             }
         }
+    }
+
+    /// The host's one operation lock, exposed for the desktop's registry start/restart/publish
+    /// paths so they are serialized with every host switch, gateway load and stop. Holding this
+    /// guard across stopping the old adopted publication, starting the registry runner and
+    /// publishing it makes the whole replacement one operation.
+    #[doc(hidden)]
+    pub async fn operation(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.op.lock().await
+    }
+
+    /// Stops the supervisor instance for a caller that already holds [`operation`](Self::operation).
+    #[doc(hidden)]
+    pub async fn stop_under_operation(&self) -> Result<InstanceStatus> {
+        self.stop_locked().await
     }
 
     /// Stops the instance. Takes the operation lock: a stop requested while a start is in progress waits for
