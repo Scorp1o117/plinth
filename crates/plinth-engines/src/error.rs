@@ -26,6 +26,26 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    /// The existing destination could not be moved aside before the replacement, so it is still untouched at `path`.
+    #[error("could not move the existing folder aside at {path}: {source}")]
+    InstallMoveAside {
+        path: PathBuf,
+        os_error: Option<i32>,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// A replacement parked the previous folder under `backup` but could neither publish the new folder nor move the
+    /// previous one back. The backup is kept (never removed automatically) and the message tells the person where it is.
+    #[error("could not put the new files in place at {destination}; the previous folder is kept at {backup} for recovery: {reason}")]
+    InstallNeedsRecovery {
+        operation: &'static str,
+        destination: PathBuf,
+        backup: PathBuf,
+        os_error: Option<i32>,
+        reason: String,
+    },
+
     #[error("json error in {path}: {source}")]
     Json {
         path: PathBuf,
@@ -242,6 +262,16 @@ impl plinth_core::msg::HasCode for Error {
                 .with("operation", *operation)
                 .with("os_error", os_error.map(|n| n.to_string()).unwrap_or_default())
                 .with("detail", source.to_string()),
+            Error::InstallMoveAside { path, os_error, source } => Coded::new(Code::EngineInstallMoveFailed)
+                .path("path", path)
+                .with("operation", "move the existing folder aside for replacement")
+                .with("os_error", os_error.map(|n| n.to_string()).unwrap_or_default())
+                .with("detail", source.to_string()),
+            Error::InstallNeedsRecovery { operation, destination, backup, os_error, reason } => Coded::new(Code::EngineInstallMoveFailed)
+                .path("path", destination)
+                .with("operation", *operation)
+                .with("os_error", os_error.map(|n| n.to_string()).unwrap_or_default())
+                .with("detail", format!("{reason} The previous folder is kept at {} for recovery.", backup.display())),
             Error::Json { path, source } => Coded::new(Code::JsonUnreadable).path("path", path).with("detail", source.to_string()),
             Error::NotGguf { path, reason } => Coded::new(Code::NotGguf).path("path", path).with("reason", reason.clone()),
             Error::ShardMissing { expected, missing, renamed } => Coded::new(Code::ShardMissing).with("expected", *expected).with("missing", missing.clone()).with("renamed", renamed.clone()).with("ple_reason", ""),
@@ -432,6 +462,18 @@ mod code_tests {
                 to: p.clone(),
                 os_error: Some(5),
                 source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Access is denied. (os error 5). Another program still has files in it open"),
+            },
+            Error::InstallMoveAside {
+                path: p.clone(),
+                os_error: Some(5),
+                source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Access is denied. (os error 5). Another program still has files in it open"),
+            },
+            Error::InstallNeedsRecovery {
+                operation: "move the engine build into place",
+                destination: p.clone(),
+                backup: p.join("0.1.66-cuda13.replaced-1-0"),
+                os_error: Some(183),
+                reason: s(),
             },
             Error::Json { path: p.clone(), source: serde_json::from_str::<u8>("x").unwrap_err() },
             Error::NotGguf { path: p.clone(), reason: s() },

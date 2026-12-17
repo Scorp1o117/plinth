@@ -10,8 +10,9 @@
 //! * `engines/<engine>/<version>-<backend>/` holds the engine files and an `engine.json` that points
 //!   at the components it needs (`lib:` paths, relative to the library root).
 //!
-//! Downloads go through [`Downloader`] (pinned size and SHA-256, mirror first, resumable); archives
-//! are deleted once extracted. Nothing is written outside the library.
+//! Downloads go through [`Downloader`] (pinned size and SHA-256, mirror first, resumable); a verified
+//! archive is kept until the completed folder is committed, so a cancelled or failed attempt can reuse it
+//! after the downloader checks it again. Nothing is written outside the library.
 
 use std::path::{Path, PathBuf};
 
@@ -565,8 +566,102 @@ fn move_into_place_when(
     }
 }
 
+/// Lexically appends a suffix to a path without changing its namespace prefix (long path, UNC or local DOS device).
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn unoccupied_replacement_backup(to: &Path) -> Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let candidate = sibling_with_suffix(to, &format!(".replaced-{}-{n}", std::process::id()));
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Err(e) => return Err(Error::Io { path: candidate, source: e }),
+        }
+    }
+}
+
+/// Moves the existing destination aside under a fresh sibling name so the replacement can be published without
+/// overwriting anything. Returns `None` when there was no target to park. On any error (including cancellation) the
+/// existing target stays at `to`.
+fn park_existing_target(to: &Path, cancelled: &dyn Fn() -> bool) -> Result<Option<PathBuf>> {
+    match std::fs::symlink_metadata(to) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::Io { path: to.to_path_buf(), source: e }),
+    }
+    let backup = unoccupied_replacement_backup(to)?;
+    match crate::fsretry::rename_no_replace_cancellable(to, &backup, cancelled) {
+        Ok(()) => Ok(Some(backup)),
+        Err(crate::fsretry::MoveError::Cancelled) => Err(Error::Cancelled),
+        Err(crate::fsretry::MoveError::Io(e)) => Err(Error::InstallMoveAside {
+            path: to.to_path_buf(),
+            os_error: e.raw_os_error,
+            source: e.error,
+        }),
+    }
+}
+
+/// Best-effort removal of the exact parked folder this replacement created (never a discovered or shared name).
+fn remove_parked_copy(path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_dir() => {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
+/// Puts `from` at `to` as one replacement step. An existing `to` is parked under a unique sibling first; a failure
+/// or cancellation before publishing restores it from there, so the old folder is never deleted before the new one is
+/// accepted. A competing target that appears meanwhile is never overwritten: the no-replace move refuses it, and if
+/// the parked old folder cannot be put back, the recovery error keeps and names that copy.
+fn replace_into_place_when(operation: &'static str, from: &Path, to: &Path, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    if cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let parked = park_existing_target(to, cancelled)?;
+    match move_into_place_when(operation, from, to, cancelled) {
+        Ok(()) => {
+            if let Some(backup) = parked {
+                remove_parked_copy(&backup);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let Some(backup) = parked else { return Err(error); };
+            match crate::fsretry::rename_no_replace(&backup, to) {
+                Ok(()) => Err(error),
+                Err(rollback) => {
+                    let (os_error, reason) = match &error {
+                        Error::InstallMove { os_error, source, .. } => (*os_error, format!("{source}; putting the previous folder back failed: {}", rollback.error)),
+                        other => (None, format!("{other}; putting the previous folder back failed: {}", rollback.error)),
+                    };
+                    Err(Error::InstallNeedsRecovery {
+                        operation,
+                        destination: to.to_path_buf(),
+                        backup,
+                        os_error: os_error.or(rollback.raw_os_error),
+                        reason,
+                    })
+                }
+            }
+        }
+    }
+}
+
 /// Runs `body` into `<final>.partial`; on success writes the receipt and renames to `final`. On any
-/// error (including cancel) the partial folder is removed.
+/// error (including cancel) the partial folder is removed, and a committed replacement removes the
+/// archives it fetched; a cancelled or failed one keeps those verified archives for a retry.
 fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<()>) -> Result<PathBuf> {
     let dest = component_dir(ctx.lib, c);
     if let Some(done) = installed_component(ctx.lib, c) {
@@ -598,15 +693,16 @@ fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<(
         if ctx.sink.cancelled() {
             return Err(Error::Cancelled);
         }
-        if dest.exists() {
-            std::fs::remove_dir_all(&dest).at(&dest)?;
-        }
-        move_into_place_when("move a component folder into place", &partial, &dest, &|| ctx.sink.cancelled())
+        replace_into_place_when("move a component folder into place", &partial, &dest, &|| ctx.sink.cancelled())
     });
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&partial);
     }
     result?;
+    for asset in c.assets() {
+        let archive = ctx.lib.downloads_dir().join(asset.name);
+        let _ = std::fs::remove_file(&archive);
+    }
     Ok(dest)
 }
 
@@ -657,8 +753,6 @@ pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
             }
             let tools = partial.join("tools");
             std::fs::copy(&prof, tools.join("make_profile.py")).at(tools.join("make_profile.py"))?;
-            let _ = std::fs::remove_file(&zip);
-            let _ = std::fs::remove_file(&prof);
             Ok(())
         }
         Component::StrataControlLinux => {
@@ -677,8 +771,6 @@ pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
             platform::make_executable(&partial.join("python/bin/python3.12"));
             let tools = partial.join("tools");
             std::fs::copy(&prof, tools.join("make_profile.py")).at(tools.join("make_profile.py"))?;
-            let _ = std::fs::remove_file(&tar);
-            let _ = std::fs::remove_file(&prof);
             Ok(())
         }
         Component::PolyControl => {
@@ -688,7 +780,6 @@ pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
             if !ok {
                 return Err(Error::Archive { archive: zip, reason: "no PolyStrata terminal folder (serve/server.py and tools/strata_tokenizer.py) in the source".into() });
             }
-            let _ = std::fs::remove_file(&zip);
             Ok(())
         }
         Component::PolyCudaLinux | Component::BasaltCudaLinux => {
@@ -701,7 +792,6 @@ pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
                     return Err(Error::Unsupported(format!("The CUDA archive did not contain {d}.")));
                 }
             }
-            let _ = std::fs::remove_file(&tar);
             Ok(())
         }
         Component::PolyCuda | Component::BasaltCuda => {
@@ -717,7 +807,6 @@ pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
                     (n.contains("/bin/") && dlls.contains(&file)).then(|| PathBuf::from(file))
                 };
                 extract::extract_zip(&zip, partial, &map, &format!("unpack {}", a.name), ctx.sink, ctx.budget.as_ref())?;
-                let _ = std::fs::remove_file(&zip);
             }
             for d in dlls {
                 if !partial.join(d).is_file() {
@@ -730,7 +819,6 @@ pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
             let zip = ctx.fetch(&assets::BASALT_SOURCE_071)?;
             extract::extract_zip(&zip, partial, &basalt_071_converter_entry, "unpack basalt-converter", ctx.sink, ctx.budget.as_ref())?;
             check_converter_files(partial, &zip)?;
-            let _ = std::fs::remove_file(&zip);
             Ok(())
         }        Component::BasaltSource => {
             let zip = ctx.fetch(&assets::BASALT_SOURCE)?;
@@ -772,7 +860,6 @@ pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
             if !partial.join("data").join("profiles").join("qwen4exp-41x256.prof").is_file() {
                 return Err(Error::Archive { archive: zip, reason: "no qwen4exp-41x256.prof model profile".into() });
             }
-            let _ = std::fs::remove_file(&zip);
             Ok(())
         }
     })
@@ -847,10 +934,7 @@ fn install_engine_files(
         if ctx.sink.cancelled() {
             return Err(Error::Cancelled);
         }
-        if dest.exists() {
-            std::fs::remove_dir_all(&dest).at(&dest)?;
-        }
-        move_into_place_when("move the engine build into place", &staging, &dest, &|| ctx.sink.cancelled())?;
+        replace_into_place_when("move the engine build into place", &staging, &dest, &|| ctx.sink.cancelled())?;
         let _ = std::fs::remove_file(&archive);
         engine_build::installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: engine.label().into() })
     };
@@ -1563,16 +1647,20 @@ mod tests {
         let _hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&held).unwrap();
         let err = install_poly_engine(&lib, &a_poly_engine_zip(), |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap_err();
         match &err {
-            Error::Io { path, source } => {
+            Error::InstallMoveAside { path, os_error, source } => {
                 assert_eq!(path, &dest);
-                assert_eq!(source.raw_os_error(), Some(32));
+                assert_eq!(*os_error, Some(5), "moving the held target aside keeps Windows' own error number");
+                assert!(source.to_string().contains("Another program still has files in it open"), "{source}");
             }
-            other => panic!("expected the existing-target removal to fail, got {other:?}"),
+            other => panic!("expected the held existing target to refuse parking, got {other:?}"),
         }
         let c = err.coded();
-        assert_eq!(c.code, Code::IoError);
+        assert_eq!(c.code, Code::EngineInstallMoveFailed);
         assert_eq!(c.params["path"], dest.to_string_lossy().to_string());
-        assert!(c.params["detail"].as_str().unwrap().contains("os error 32"), "{}", c.params["detail"]);
+        assert_eq!(c.params["os_error"], "5");
+        let detail = c.params["detail"].as_str().unwrap();
+        assert!(detail.contains("os error 5") && detail.contains("Another program still has files in it open"), "{detail}");
+        assert!(!c.english().contains("No permission to write here"), "misleading permission prompt: {}", c.english());
         assert!(held.is_file(), "the held target stays where it was");
         assert!(!dest.join("strata-poly.exe").exists(), "no new build was placed over the held target");
         assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists(), "the new staging folder is cleaned");
@@ -1954,4 +2042,486 @@ mod tests {
         assert!(dest.join(RECEIPT).is_file() && !partial.exists());
     }
 
+    struct CancelWhenMissing(PathBuf);
+    impl Progress for CancelWhenMissing {
+        fn event(&self, _: crate::adapter::ProgressEvent) {}
+        fn cancelled(&self) -> bool {
+            !self.0.exists()
+        }
+    }
+
+    struct CancelWhenFileAppears(PathBuf);
+    impl Progress for CancelWhenFileAppears {
+        fn event(&self, _: crate::adapter::ProgressEvent) {}
+        fn cancelled(&self) -> bool {
+            self.0.exists()
+        }
+    }
+
+    struct CancelAndCompeteSink {
+        dest: PathBuf,
+        created: std::sync::atomic::AtomicBool,
+    }
+    impl Progress for CancelAndCompeteSink {
+        fn event(&self, _: crate::adapter::ProgressEvent) {}
+        fn cancelled(&self) -> bool {
+            if self.dest.exists() {
+                return false;
+            }
+            if !self.created.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                std::fs::create_dir_all(&self.dest).unwrap();
+                std::fs::write(self.dest.join("concurrent.txt"), b"concurrent keep").unwrap();
+            }
+            true
+        }
+    }
+
+    struct CachedFixtureDownloader {
+        bytes: Vec<u8>,
+        writes: std::sync::atomic::AtomicUsize,
+    }
+    impl CachedFixtureDownloader {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self { bytes, writes: std::sync::atomic::AtomicUsize::new(0) }
+        }
+        fn writes(&self) -> usize {
+            self.writes.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    impl Downloader for CachedFixtureDownloader {
+        fn download(&self, req: &DownloadRequest, _: &dyn Progress) -> Result<()> {
+            std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+            if std::fs::read(&req.dest).is_ok_and(|present| present == self.bytes) {
+                return Ok(());
+            }
+            std::fs::write(&req.dest, &self.bytes).unwrap();
+            self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    struct HoldingPartialDownloader {
+        bytes: Vec<u8>,
+        partial: PathBuf,
+        held: std::sync::Mutex<Option<std::fs::File>>,
+    }
+    #[cfg(windows)]
+    impl Downloader for HoldingPartialDownloader {
+        fn download(&self, req: &DownloadRequest, _: &dyn Progress) -> Result<()> {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+            std::fs::write(&req.dest, &self.bytes).unwrap();
+            let mut held = self.held.lock().unwrap();
+            if held.is_none() {
+                std::fs::create_dir_all(&self.partial).unwrap();
+                let marker = self.partial.join("held-marker.bin");
+                std::fs::write(&marker, b"held").unwrap();
+                *held = Some(std::fs::OpenOptions::new().read(true).share_mode(7).open(&marker).unwrap());
+            }
+            Ok(())
+        }
+    }
+
+    fn digest_of(path: &Path) -> String {
+        crate::download::sha256_file(path).unwrap()
+    }
+
+    fn digest_bytes(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    fn replacement_backups(dest: &Path) -> Vec<PathBuf> {
+        let parent = dest.parent().unwrap();
+        let name = dest.file_name().unwrap().to_string_lossy().into_owned();
+        let prefix = format!("{name}.replaced-");
+        std::fs::read_dir(parent)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&prefix))
+            .collect()
+    }
+
+    #[test]
+    fn an_existing_engine_target_survives_cancel_at_the_replacement_boundary_and_is_retried() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = poly_dest(&lib);
+        std::fs::create_dir_all(&dest).unwrap();
+        let old_body = b"old engine keep";
+        std::fs::write(dest.join("keep.txt"), old_body).unwrap();
+        let old_digest = digest_of(&dest.join("keep.txt"));
+        let parent = dest.parent().unwrap().to_path_buf();
+        std::fs::write(parent.join("sibling.txt"), b"sibling keep").unwrap();
+        let zip = a_poly_engine_zip();
+        let sink = CancelWhenMissing(dest.clone());
+
+        let err = install_poly_engine_with_sink(&lib, &zip, &sink, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "expected Cancelled at the replacement boundary, got {err:?}");
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), old_body);
+        assert_eq!(digest_of(&dest.join("keep.txt")), old_digest, "the old target's digest must not change on cancellation");
+        assert!(!dest.join("strata-poly.exe").exists(), "cancelled replacement must not publish the new engine");
+        assert_eq!(std::fs::read(parent.join("sibling.txt")).unwrap(), b"sibling keep", "cleanup must stay inside our own paths");
+        assert!(replacement_backups(&dest).is_empty(), "a successful rollback leaves no parked copy behind");
+        let archive = lib.downloads_dir().join("test-poly-engine.zip");
+        assert_eq!(std::fs::read(&archive).unwrap(), zip, "cancellation keeps the verified archive bytes");
+        assert_eq!(digest_of(&archive), digest_bytes(&zip));
+        let staging = lib.engines_dir(EngineId::Polystrata).join(".installing");
+        assert!(!staging.exists(), "the failed attempt cleans its own staging folder");
+
+        let done = install_poly_engine(&lib, &zip, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap();
+        assert_eq!(done.root, dest);
+        assert_eq!(std::fs::read(dest.join("strata-poly.exe")).unwrap(), b"fake poly engine");
+        assert_eq!(digest_of(&dest.join("strata-poly.exe")), digest_bytes(b"fake poly engine"));
+        assert!(!dest.join("keep.txt").exists(), "the retry replaces the old folder");
+        assert_eq!(std::fs::read(parent.join("sibling.txt")).unwrap(), b"sibling keep");
+        assert!(replacement_backups(&dest).is_empty());
+        assert!(!staging.exists());
+        assert!(!archive.exists(), "only a committed install removes the archive");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_engine_replacement_restores_the_old_folder_and_keeps_the_archive() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = poly_dest(&lib);
+        std::fs::create_dir_all(&dest).unwrap();
+        let old_body = b"old engine keep";
+        std::fs::write(dest.join("keep.txt"), old_body).unwrap();
+        let old_digest = digest_of(&dest.join("keep.txt"));
+        let parent = dest.parent().unwrap().to_path_buf();
+        std::fs::write(parent.join("sibling.txt"), b"sibling keep").unwrap();
+        let zip = a_poly_engine_zip();
+        let held: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+        let err = install_poly_engine(&lib, &zip, |staging_now| {
+            let f = std::fs::OpenOptions::new().read(true).share_mode(7).open(staging_now.join("held.bin")).unwrap();
+            *held.lock().unwrap() = Some(f);
+            Ok((poly_engine_meta(), "0.1.66-cuda13".into()))
+        })
+        .unwrap_err();
+        match &err {
+            Error::InstallMove { to, os_error, .. } => {
+                assert_eq!(to, &dest);
+                assert_eq!(*os_error, Some(5));
+            }
+            other => panic!("expected the final move to fail while the staging file is held, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), old_body);
+        assert_eq!(digest_of(&dest.join("keep.txt")), old_digest, "the old target is restored after a failed move");
+        assert!(!dest.join("strata-poly.exe").exists());
+        assert!(replacement_backups(&dest).is_empty(), "the restored old target is no longer parked");
+        assert_eq!(std::fs::read(parent.join("sibling.txt")).unwrap(), b"sibling keep");
+        let archive = lib.downloads_dir().join("test-poly-engine.zip");
+        assert_eq!(std::fs::read(&archive).unwrap(), zip, "a failed move keeps the archive for a retry");
+        assert_eq!(digest_of(&archive), digest_bytes(&zip));
+        let staging = lib.engines_dir(EngineId::Polystrata).join(".installing");
+        drop(held.lock().unwrap().take());
+        let done = install_poly_engine(&lib, &zip, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap();
+        assert_eq!(done.root, dest);
+        assert_eq!(std::fs::read(dest.join("strata-poly.exe")).unwrap(), b"fake poly engine");
+        assert!(!dest.join("keep.txt").exists());
+        assert!(!staging.exists() && !archive.exists());
+        assert!(replacement_backups(&dest).is_empty());
+    }
+
+    #[test]
+    fn a_cancelled_component_replacement_keeps_old_files_and_its_verified_archive_for_retry() {
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = component_dir(&lib, Component::PolyControl);
+        std::fs::create_dir_all(&dest).unwrap();
+        let old_body = b"old component keep";
+        std::fs::write(dest.join("keep.txt"), old_body).unwrap();
+        let old_digest = digest_of(&dest.join("keep.txt"));
+        let parent = dest.parent().unwrap().to_path_buf();
+        std::fs::write(parent.join("neighbor.txt"), b"neighbor keep").unwrap();
+        let zip = a_poly_control_zip();
+        let fixture = Arc::new(CachedFixtureDownloader::new(zip.clone()));
+        let dl: Arc<dyn Downloader> = fixture.clone();
+        let provided = Some(dl);
+        let sink = CancelWhenMissing(dest.clone());
+
+        let err = with_ctx(&lib, &provided, &sink, |ctx| install_component(ctx, Component::PolyControl)).unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "expected Cancelled at the component replacement boundary, got {err:?}");
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), old_body);
+        assert_eq!(digest_of(&dest.join("keep.txt")), old_digest, "the old component digest must survive cancellation");
+        assert!(!poly_control_root(&dest).exists(), "cancelled component replacement must not publish the new files");
+        assert_eq!(std::fs::read(parent.join("neighbor.txt")).unwrap(), b"neighbor keep");
+        assert!(replacement_backups(&dest).is_empty());
+        let archive = lib.downloads_dir().join(assets::POLY_CONTROL.name);
+        assert_eq!(std::fs::read(&archive).unwrap(), zip, "the downloaded component archive must remain on cancellation");
+        assert_eq!(digest_of(&archive), digest_bytes(&zip));
+        assert_eq!(fixture.writes(), 1);
+        let partial = PathBuf::from(format!("{}.partial", dest.display()));
+        assert!(!partial.exists(), "the failed component attempt cleans only its own partial folder");
+
+        let dir = with_ctx(&lib, &provided, &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap();
+        assert_eq!(dir, dest);
+        assert!(receipt_proves(&dest, Component::PolyControl));
+        assert_eq!(poly_control_dir(&lib), Some(poly_control_root(&dest)));
+        assert!(!dest.join("keep.txt").exists());
+        assert_eq!(std::fs::read(parent.join("neighbor.txt")).unwrap(), b"neighbor keep");
+        assert!(replacement_backups(&dest).is_empty());
+        assert!(!partial.exists());
+        assert!(!archive.exists(), "only a committed component install removes its archive");
+        assert_eq!(fixture.writes(), 1, "the retry reuses the verified archive instead of writing it again");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_component_replacement_restores_the_old_folder_and_keeps_the_archive() {
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = component_dir(&lib, Component::PolyControl);
+        std::fs::create_dir_all(&dest).unwrap();
+        let old_body = b"old component keep";
+        std::fs::write(dest.join("keep.txt"), old_body).unwrap();
+        let old_digest = digest_of(&dest.join("keep.txt"));
+        let zip = a_poly_control_zip();
+        let partial = PathBuf::from(format!("{}.partial", dest.display()));
+        let fixture = Arc::new(HoldingPartialDownloader { bytes: zip.clone(), partial: partial.clone(), held: std::sync::Mutex::new(None) });
+        let dl: Arc<dyn Downloader> = fixture.clone();
+        let provided = Some(dl);
+        let err = with_ctx(&lib, &provided, &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap_err();
+        match &err {
+            Error::InstallMove { to, os_error, .. } => {
+                assert_eq!(to, &dest);
+                assert_eq!(*os_error, Some(5));
+            }
+            other => panic!("expected the component move to fail while the partial file is held, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), old_body);
+        assert_eq!(digest_of(&dest.join("keep.txt")), old_digest, "the old component is restored after a failed move");
+        assert!(!poly_control_root(&dest).exists());
+        assert!(replacement_backups(&dest).is_empty());
+        let archive = lib.downloads_dir().join(assets::POLY_CONTROL.name);
+        assert_eq!(std::fs::read(&archive).unwrap(), zip, "the component archive is kept after a failed move");
+        assert_eq!(digest_of(&archive), digest_bytes(&zip), "the kept archive still has the verified bytes");
+
+        drop(fixture.held.lock().unwrap().take());
+        let retry: Arc<dyn Downloader> = Arc::new(CachedFixtureDownloader::new(zip.clone()));
+        let dir = with_ctx(&lib, &Some(retry), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap();
+        assert_eq!(dir, dest);
+        assert!(receipt_proves(&dest, Component::PolyControl));
+        assert!(!dest.join("keep.txt").exists());
+        assert!(!partial.exists() && !archive.exists());
+        assert!(replacement_backups(&dest).is_empty());
+    }
+
+    #[test]
+    fn a_blocked_rollback_keeps_the_old_engine_folder_at_a_clear_recovery_path_and_never_overwrites_the_competitor() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = poly_dest(&lib);
+        std::fs::create_dir_all(&dest).unwrap();
+        let old_body = b"old engine keep";
+        std::fs::write(dest.join("keep.txt"), old_body).unwrap();
+        let old_digest = digest_of(&dest.join("keep.txt"));
+        let parent = dest.parent().unwrap().to_path_buf();
+        std::fs::write(parent.join("sibling.txt"), b"sibling keep").unwrap();
+        let zip = a_poly_engine_zip();
+        let sink = CancelAndCompeteSink { dest: dest.clone(), created: std::sync::atomic::AtomicBool::new(false) };
+        let err = install_poly_engine_with_sink(&lib, &zip, &sink, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap_err();
+        let backups = replacement_backups(&dest);
+        assert_eq!(backups.len(), 1, "the old target must stay as one recoverable parked copy, got {err:?}");
+        let backup = &backups[0];
+        assert_eq!(std::fs::read(backup.join("keep.txt")).unwrap(), old_body);
+        assert_eq!(digest_of(&backup.join("keep.txt")), old_digest, "the recoverable copy keeps the old digest");
+        let message = err.to_string();
+        assert!(message.contains(&backup.to_string_lossy().to_string()), "the error must name the recoverable copy {backup:?}: {message}");
+        assert!(message.contains("kept"), "the error must say the old folder is kept: {message}");
+        let coded = err.coded();
+        assert_eq!(coded.code, Code::EngineInstallMoveFailed);
+        assert_eq!(coded.params["path"], dest.to_string_lossy().to_string());
+        assert!(coded.params["detail"].as_str().unwrap().contains(&backup.to_string_lossy().to_string()), "{coded:?}");
+        assert_eq!(std::fs::read(dest.join("concurrent.txt")).unwrap(), b"concurrent keep", "the competing target must not be overwritten");
+        assert_eq!(digest_of(&dest.join("concurrent.txt")), digest_bytes(b"concurrent keep"));
+        assert!(!dest.join("strata-poly.exe").exists());
+        assert_eq!(std::fs::read(parent.join("sibling.txt")).unwrap(), b"sibling keep");
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists(), "only our own staging is cleaned");
+        let archive = lib.downloads_dir().join("test-poly-engine.zip");
+        assert_eq!(std::fs::read(&archive).unwrap(), zip, "the archive remains for a later retry");
+        assert_eq!(digest_of(&archive), digest_bytes(&zip));
+    }
+
+    #[test]
+    fn an_existing_engine_replacement_that_completes_after_cancellation_is_not_reported_as_cancelled() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = poly_dest(&lib);
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("old.txt"), b"old").unwrap();
+        let parent = dest.parent().unwrap().to_path_buf();
+        std::fs::write(parent.join("sibling.txt"), b"sibling keep").unwrap();
+        let zip = a_poly_engine_zip();
+        let sink = CancelWhenFileAppears(dest.join("strata-poly.exe"));
+        let done = install_poly_engine_with_sink(&lib, &zip, &sink, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap();
+        assert_eq!(done.root, dest);
+        assert_eq!(std::fs::read(dest.join("strata-poly.exe")).unwrap(), b"fake poly engine");
+        assert_eq!(digest_of(&dest.join("strata-poly.exe")), digest_bytes(b"fake poly engine"));
+        assert!(!dest.join("old.txt").exists());
+        assert_eq!(std::fs::read(parent.join("sibling.txt")).unwrap(), b"sibling keep");
+        assert!(replacement_backups(&dest).is_empty(), "a completed replacement cleans the parked old folder");
+        assert!(!lib.downloads_dir().join("test-poly-engine.zip").exists());
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists());
+    }
+
+    #[test]
+    fn an_existing_component_replacement_that_completes_after_cancellation_is_not_reported_as_cancelled() {
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = component_dir(&lib, Component::PolyControl);
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("old.txt"), b"old").unwrap();
+        let parent = dest.parent().unwrap().to_path_buf();
+        std::fs::write(parent.join("neighbor.txt"), b"neighbor keep").unwrap();
+        let zip = a_poly_control_zip();
+        let fixture = Arc::new(CachedFixtureDownloader::new(zip.clone()));
+        let dl: Arc<dyn Downloader> = fixture.clone();
+        let provided = Some(dl);
+        let sink = CancelWhenFileAppears(poly_control_root(&dest).join("serve").join("server.py"));
+        let dir = with_ctx(&lib, &provided, &sink, |ctx| install_component(ctx, Component::PolyControl)).unwrap();
+        assert_eq!(dir, dest);
+        assert!(receipt_proves(&dest, Component::PolyControl));
+        assert_eq!(poly_control_dir(&lib), Some(poly_control_root(&dest)));
+        assert!(!dest.join("old.txt").exists());
+        assert_eq!(std::fs::read(parent.join("neighbor.txt")).unwrap(), b"neighbor keep");
+        assert!(replacement_backups(&dest).is_empty(), "a completed replacement cleans the parked old folder");
+        assert!(!lib.downloads_dir().join(assets::POLY_CONTROL.name).exists());
+        assert!(!PathBuf::from(format!("{}.partial", dest.display())).exists());
+        assert_eq!(fixture.writes(), 1);
+    }
+
+    #[test]
+    fn a_failed_replacement_restores_the_old_folder_when_the_new_move_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let dest = t.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let old_body = b"old keep";
+        std::fs::write(dest.join("keep.txt"), old_body).unwrap();
+        let old_digest = digest_of(&dest.join("keep.txt"));
+        let sibling = t.path().join("sibling.txt");
+        std::fs::write(&sibling, b"sibling keep").unwrap();
+        let missing_source = t.path().join("missing-source");
+        let err = replace_into_place_when("move the test folder into place", &missing_source, &dest, &|| false).unwrap_err();
+        match &err {
+            Error::InstallMove { operation, to, .. } => {
+                assert_eq!(*operation, "move the test folder into place");
+                assert_eq!(to, &dest);
+            }
+            other => panic!("expected the failed new move error, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), old_body);
+        assert_eq!(digest_of(&dest.join("keep.txt")), old_digest, "the old folder is back after a failed new move");
+        assert!(replacement_backups(&dest).is_empty());
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"sibling keep");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_long_existing_engine_path_survives_cancel_and_replaces_on_retry() {
+        let t = tempfile::tempdir().unwrap();
+        let mut long = t.path().join("long-library");
+        for i in 0..8 {
+            long.push(format!("segment-{i}-{}", "x".repeat(24)));
+        }
+        std::fs::create_dir_all(&long).unwrap();
+        let lib = Library::new(long.join("lib"));
+        let dest = poly_dest(&lib);
+        assert!(dest.as_os_str().len() > 260, "the destination must be a long Windows path: {}", dest.display());
+        std::fs::create_dir_all(&dest).unwrap();
+        let old_body = b"long old keep";
+        std::fs::write(dest.join("keep.txt"), old_body).unwrap();
+        let old_digest = digest_of(&dest.join("keep.txt"));
+        let zip = a_poly_engine_zip();
+        let sink = CancelWhenMissing(dest.clone());
+        let err = install_poly_engine_with_sink(&lib, &zip, &sink, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err:?}");
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), old_body);
+        assert_eq!(digest_of(&dest.join("keep.txt")), old_digest);
+        assert!(replacement_backups(&dest).is_empty());
+        assert!(lib.downloads_dir().join("test-poly-engine.zip").is_file());
+        let done = install_poly_engine(&lib, &zip, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap();
+        assert_eq!(done.root, dest);
+        assert_eq!(std::fs::read(dest.join("strata-poly.exe")).unwrap(), b"fake poly engine");
+        assert!(!dest.join("keep.txt").exists());
+        assert!(replacement_backups(&dest).is_empty());
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_local_dos_device_path_replaces_an_existing_target_and_restores_it_on_failure() {
+        let t = tempfile::tempdir().unwrap();
+        let abs = std::path::absolute(t.path()).unwrap();
+        if !abs.to_string_lossy().starts_with(|c: char| c.is_ascii_alphabetic()) {
+            eprintln!("skipping DOS device replacement because tempdir is not on a drive path: {}", abs.display());
+            return;
+        }
+        let b = char::from(92u8);
+        let dos = |p: &Path| PathBuf::from(format!("{b}{b}.{b}{}", p.to_string_lossy()));
+        let old = abs.join("dest");
+        let new = abs.join("new");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("keep.txt"), b"old keep").unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("new.txt"), b"new").unwrap();
+        replace_into_place_when("move the test folder into place", &dos(&new), &dos(&old), &|| false).unwrap();
+        assert_eq!(std::fs::read(old.join("new.txt")).unwrap(), b"new");
+        assert!(!old.join("keep.txt").exists());
+        assert!(!new.exists());
+        assert!(replacement_backups(&old).is_empty());
+
+        std::fs::write(old.join("keep.txt"), b"old keep").unwrap();
+        let old_digest = digest_of(&old.join("keep.txt"));
+        let missing = abs.join("missing-source");
+        let err = replace_into_place_when("move the test folder into place", &dos(&missing), &dos(&old), &|| false).unwrap_err();
+        assert!(matches!(err, Error::InstallMove { .. }), "{err:?}");
+        assert_eq!(std::fs::read(old.join("keep.txt")).unwrap(), b"old keep");
+        assert_eq!(digest_of(&old.join("keep.txt")), old_digest);
+        assert!(replacement_backups(&old).is_empty());
+    }
+
+    #[test]
+    fn a_component_blocked_rollback_keeps_the_old_folder_and_archive_without_overwriting_the_competitor() {
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = component_dir(&lib, Component::PolyControl);
+        std::fs::create_dir_all(&dest).unwrap();
+        let old_body = b"old component keep";
+        std::fs::write(dest.join("keep.txt"), old_body).unwrap();
+        let old_digest = digest_of(&dest.join("keep.txt"));
+        let parent = dest.parent().unwrap().to_path_buf();
+        std::fs::write(parent.join("neighbor.txt"), b"neighbor keep").unwrap();
+        let zip = a_poly_control_zip();
+        let fixture = Arc::new(CachedFixtureDownloader::new(zip.clone()));
+        let dl: Arc<dyn Downloader> = fixture.clone();
+        let sink = CancelAndCompeteSink { dest: dest.clone(), created: std::sync::atomic::AtomicBool::new(false) };
+        let err = with_ctx(&lib, &Some(dl), &sink, |ctx| install_component(ctx, Component::PolyControl)).unwrap_err();
+        let backups = replacement_backups(&dest);
+        assert_eq!(backups.len(), 1, "the old component must stay as one recoverable copy, got {err:?}");
+        let backup = &backups[0];
+        assert_eq!(std::fs::read(backup.join("keep.txt")).unwrap(), old_body);
+        assert_eq!(digest_of(&backup.join("keep.txt")), old_digest);
+        let message = err.to_string();
+        assert!(message.contains(&backup.to_string_lossy().to_string()), "{message}");
+        assert!(message.contains("kept"), "{message}");
+        assert_eq!(std::fs::read(dest.join("concurrent.txt")).unwrap(), b"concurrent keep");
+        assert_eq!(digest_of(&dest.join("concurrent.txt")), digest_bytes(b"concurrent keep"));
+        assert!(!poly_control_root(&dest).exists());
+        assert_eq!(std::fs::read(parent.join("neighbor.txt")).unwrap(), b"neighbor keep");
+        assert!(!PathBuf::from(format!("{}.partial", dest.display())).exists(), "only our own partial is cleaned");
+        let archive = lib.downloads_dir().join(assets::POLY_CONTROL.name);
+        assert_eq!(std::fs::read(&archive).unwrap(), zip);
+        assert_eq!(digest_of(&archive), digest_bytes(&zip));
+        assert_eq!(fixture.writes(), 1);
+    }
 }

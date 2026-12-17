@@ -649,4 +649,24 @@ mod tests {
         no_auth(&mirror_seen);
         no_auth(&official_seen);
     }
+    #[test]
+    fn a_cached_archive_is_reused_only_after_its_size_and_digest_are_verified() {
+        let good = vec![7u8; 4096];
+        let tampered = vec![9u8; good.len()];
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec!["http://127.0.0.1:9/cached.zip".into()], dir.path(), &good);
+        std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req.dest, &good).unwrap();
+
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        downloader.download(&req, &NoProgress).unwrap();
+        assert_eq!(std::fs::read(&req.dest).unwrap(), good, "a verified cached archive is reused unchanged without a network request");
+
+        // Same size, different digest: the cache must be checked again, never trusted by name or length.
+        std::fs::write(&req.dest, &tampered).unwrap();
+        let url = serve(good.clone());
+        let req = request(vec![url], dir.path(), &good);
+        downloader.download(&req, &NoProgress).unwrap();
+        assert_eq!(std::fs::read(&req.dest).unwrap(), good, "a tampered cache is not reused; the verified bytes replace it");
+    }
 }
