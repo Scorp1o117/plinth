@@ -995,17 +995,31 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
     // here could not judge (this PC has no build for its engine, or the pack is not the published one), the one engine that reads
     // that pack: `.basalt` is Basalt's, `.strata` is Strata's.
     let engine = fields["engine_default"].as_str().map(str::to_string).or_else(|| packs.first().and_then(|f| pack_engine(&lower(f)).map(str::to_string)));
-    let Some(engine) = engine else { return Err(errors::err(Code::LibStrataRefused, &[])) };
+    let Some(mut engine) = engine else { return Err(errors::err(Code::LibStrataRefused, &[])) };
     if order.is_empty() {
         fields["engines"] = json!([engine]);
         fields["engine_default"] = json!(engine);
     }
-    let label = engine.parse::<plinth_engines::EngineId>().map(|id| id.label().to_string()).unwrap_or_else(|_| engine.clone());
     let first = if native {
         packs.iter().find(|f| pack_engine(&lower(f)) == Some(engine.as_str())).or_else(|| packs.first()).and_then(|f| f["name"].as_str()).unwrap_or("").to_string()
     } else {
         ggufs[0]["name"].as_str().unwrap_or("").to_string()
     };
+    // Adopt the recorded instance only when it names exactly this card file's live library row: its
+    // exact id (repository, revision folder and file with extension) and size must agree. A repo
+    // prefix never decides the engine of another revision, file or format.
+    let mut adopt_alias: Option<String> = None;
+    if let Some(file_row) = entry["files"].as_array().and_then(|fs| fs.iter().find(|f| f["name"].as_str() == Some(first.as_str()))) {
+        if let (Some(id), Some(size)) = (file_row["id"].as_str(), file_row["size_bytes"].as_u64()) {
+            if let Some(adopted) = super::instance_adopt::find_for_row(&root, id, Some(size), None) {
+                engine = adopted.engine;
+                fields["engines"] = json!([engine]);
+                fields["engine_default"] = json!(engine);
+                adopt_alias = Some(adopted.alias);
+            }
+        }
+    }
+    let label = engine.parse::<plinth_engines::EngineId>().map(|id| id.label().to_string()).unwrap_or_else(|_| engine.clone());
     let mut verdict = json!({ "level": level, "reason": reason, "vram_gb": size_gb.min(vram), "ram_gb": (size_gb - vram).max(0.0), "disk_gb": size_gb, "ctx": 4096, "engine": engine, "engine_note": Coded::new(Code::LocalEngineNote), "verified": false, "estimate": true, "gpu_layers": Value::Null, "total_layers": 0, "cpu_moe": false });
     // A `.basalt` pack is Basalt's own file, but "verified" is a claim about the bytes: it is made only when the pack's digest is a
     // pack Plinth published ([`plinth_engines::basalt::native_pack::is_verified`]). Any other pack is carded as unverified — the
@@ -1057,7 +1071,7 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
         "summary": Coded::new(Code::LocalSummary), "downloads": 0, "likes": 0, "verified": native && !unverified_basalt,
         "engines": fields["engines"].clone(), "engine_default": fields["engine_default"].clone(), "engine_order": fields["engine_order"].clone(),
         "files": [{ "name": first, "quant": plinth_runtime::library::guess_quant(&name, &[PathBuf::from(&first)]).unwrap_or_default(), "size_gb": size_gb, "split": if native { 1 } else { ggufs.len() }, "recommended": true, "verdict": verdict.clone(), "variant_id": "" }],
-        "recommended": 0, "verdict": verdict, "moe": false, "offline": false, "local": true,
+        "recommended": 0, "verdict": verdict, "moe": false, "offline": false, "local": true, "adopt_alias": adopt_alias,
     }))
 }
 

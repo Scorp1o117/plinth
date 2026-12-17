@@ -491,6 +491,51 @@ pub async fn engine_install(handle: AppHandle, app: A<'_>, req: EngineReq) -> R<
     });
     Ok(task)
 }
+/// Publish an instance this screen just started as the unified port's backend and as the run the monitor and
+/// the speed test read, preserving the record's exact library identity in `app.instance`.
+pub(super) async fn publish_instance(app: &Arc<App>, handle: &AppHandle, layer: &instances::Instances, alias: &str, port: Option<u64>) {
+    let port = match port {
+        Some(p) if p != 0 => p as u16,
+        _ => return,
+    };
+    let root = app.library_root().await;
+    let Ok(host) = engine::ensure_host(app, handle, &root).await else { return };
+    let Ok(def) = layer.store.get(alias) else { return };
+    let lib = plinth_engines::library::Library::new(&root);
+    if let Ok(info) = plinth_engines::manage::run_info_for_instance(&lib, &def, port) {
+        host.adopt_run(info);
+    }
+    host.gateway.set_backend(Some(plinth_engines::gateway::ActiveBackend {
+        port,
+        alias: alias.to_string(),
+        native_messages: false,
+        engine: Some(def.engine.id),
+    }));
+    // The chat page reads `app.instance`; keep the record's exact row id, repository, revision and file,
+    // never a synthesized `repo/imported/file` identity or a repository prefix guess.
+    let identity = super::instance_adopt::identity_of_library_id(&def.model.library_id);
+    let repo = identity.as_ref().map(|i| i.repo.clone()).unwrap_or_default();
+    let revision = identity.as_ref().and_then(|i| i.revision.clone());
+    let file = identity.as_ref().map(|i| i.file.clone()).unwrap_or_else(|| def.model.name.clone());
+    let engine = def.engine.id.to_string();
+    let ctx = def.launch.context.unwrap_or(0);
+    let library_id = def.model.library_id.clone();
+    let name = alias.to_string();
+    engine::set_instance(app, handle, move |i| {
+        i.state = "running";
+        i.port = port;
+        i.alias = name.clone();
+        i.repo = repo;
+        i.revision = revision;
+        i.name = name;
+        i.file = file;
+        i.engine = engine;
+        i.ctx = ctx;
+        i.started_ms = super::state::now_ms();
+        i.library_id = Some(library_id);
+    });
+}
+
 #[derive(Deserialize)]
 pub struct StartReq {
     repo: String,
@@ -516,6 +561,20 @@ pub fn instance_start(handle: AppHandle, app: A<'_>, req: StartReq) -> R<()> {
     }
     let app = app.inner().clone();
     tauri::async_runtime::spawn(async move {
+        // A recorded instance whose model is exactly the selected live library row is started as-is,
+        // but only when the caller did not make an explicit engine/preset/profile choice that differs
+        // (explicit choices win, and a profile or preset names its own launch).
+        let root = app.library_root().await;
+        let explicit_preset = !req.preset.is_null() && req.preset != json!({});
+        let explicit_profile = req.profile.as_deref().is_some_and(|p| !p.trim().is_empty());
+        if !explicit_preset && !explicit_profile {
+            if let Some(matched) = super::prepare::match_instance_for(&root, &req.repo, &req.file, req.revision.as_deref(), req.library_id.as_deref()) {
+                if req.engine.is_empty() || req.engine.eq_ignore_ascii_case(&matched.engine) {
+                    let _ = super::prepare::start_adopted(&app, &handle, &matched).await;
+                    return;
+                }
+            }
+        }
         // On failure `start_instance` has already put the instance into the error state and written the log.
         let _ = engine::start_instance_approved(&app, &handle, &req.repo, &req.file, &req.engine, req.preset, req.profile, None, req.revision.as_deref(), req.library_id.as_deref()).await;
     });
@@ -614,6 +673,7 @@ pub async fn instances_start(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<
     let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
     let out = instances::start(&layer, &req.alias).await.map_err(|u| u.plain())?;
     app.log(&handle, "info", "instances", format!("Instance {} is {}", req.alias, out["state"].as_str().unwrap_or("?")));
+    publish_instance(&app, &handle, &layer, &req.alias, out["port"].as_u64()).await;
     Ok(out)
 }
 
@@ -624,6 +684,14 @@ pub async fn instances_stop(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<V
     let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
     let out = instances::stop(&layer, &req.alias).await.map_err(|u| u.plain())?;
     app.log(&handle, "info", "instances", format!("Instance {} is {}", req.alias, out["state"].as_str().unwrap_or("?")));
+    // A stop through this screen must also clear what the unified port, the monitor and the speed test report,
+    // otherwise `/v1/models` keeps naming a model whose process just ended.
+    if let Ok(host) = engine::ensure_host(&app, &handle, &app.library_root().await).await {
+        if host.running().map(|r| r.instance == req.alias).unwrap_or(false) {
+            host.clear_run();
+            host.gateway.set_backend(None);
+        }
+    }
     Ok(out)
 }
 

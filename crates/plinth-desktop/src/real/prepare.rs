@@ -323,6 +323,30 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     if verdict["level"] == "unsupported" {
         return Err(err(Code::PlanUnsupported, &[]));
     }
+    // An instance may be adopted only for the exact live library row file of the selected model:
+    // its id (repository, revision folder and file name with its extension), size and basename
+    // must agree. Unpinned Hub selections not in the library, other revisions, other repositories
+    // and other formats are never adopted.
+    {
+        let first_file = files.first().map(|f| f.0.clone()).unwrap_or_default();
+        let sel_rev = if req.repo.starts_with("local/") { None } else { Some(revision.as_str()) };
+        if let Some(sel) = super::instance_adopt::resolve_selection_row(&root, &req.repo, sel_rev, &first_file) {
+            let selected_size = if req.repo.starts_with("local/") {
+                Some(sel.size_bytes)
+            } else if files.len() == 1 {
+                files.first().map(|f| f.1)
+            } else {
+                Some(files.iter().map(|f| f.1).sum())
+            };
+            if let Some(adopted) = super::instance_adopt::find_for_row(&root, &sel.library_id, selected_size, None) {
+                // Explicit engine choices win: do not replace a different requested engine with an instance's.
+                let asked = req.engine.as_deref().map(str::trim).filter(|e| !e.is_empty());
+                if asked.is_none_or(|e| e.eq_ignore_ascii_case(&adopted.engine)) {
+                    return Ok(plan_adopt(app, &req, &root, &card, &files, name.clone(), quant.clone(), &adopted, &sel));
+                }
+            }
+        }
+    }
     // The engine: the one asked for, else the card's recommended default ([`plinth_engines::recommend`]: the card class and the
     // model family decide, and llama.cpp is the last entry). A choice already made for this model is passed in by the screen and
     // wins here.
@@ -567,6 +591,7 @@ fn check_plan_root(root: &Path) -> Result<(), String> {
 pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, confirmed: bool) -> Result<String, String> {
     let mut plan = app.plans.lock().unwrap().get(plan_id).cloned().ok_or_else(|| err(Code::PlanExpired, &[]))?;
     let native_download = !plan.json["native_download"].is_null();
+    let adopt = plan.json["adopt_instance"].as_bool() == Some(true);
     if native_download && mode == "prepare_and_start" {
         plan.json["confirm"] = plan.json["native_download"]["start_confirm"].clone();
         plan.json["problems"] = plan.json["native_download"]["start_problems"].clone();
@@ -588,7 +613,7 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, c
         return Err(err(Code::PlanEngineChanged, &[("engine", json!(plan.engine))]));
     }
     // A plan is approved by the identity of its model files, by content: a plan without one is not approved, whatever it shows.
-    if qeng::is_q4(&plan.engine) && !native_download {
+    if !adopt && qeng::is_q4(&plan.engine) && !native_download {
         let stem = std::path::Path::new(&plan.file_label).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         qeng::check_approvable(&plan.json, &stem).map_err(|u| u.plain())?;
     }
@@ -631,7 +656,7 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, c
     tauri::async_runtime::spawn(async move {
         // `done` is set however the future ends (return, early error, panic), so the task never stays "busy".
         let _done = DoneOnDrop(ctl.clone());
-        if qeng::is_q4(&plan.engine) && !native_download {
+        if !adopt && qeng::is_q4(&plan.engine) && !native_download {
             qeng::run(app2, handle, t, plan, mode, ctl).await
         } else {
             run(app2, handle, t, plan, mode, ctl).await
@@ -719,6 +744,38 @@ fn download_phase(p: &TaskProgress) -> (&'static str, Option<Value>) {
 }
 
 async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode: String, ctl: Arc<TaskCtl>) {
+    // An adopt plan starts the recorded instance verbatim: no download, no conversion, no re-planning.
+    // The plan carries the exact row id it was made for and is re-checked here before any start.
+    if plan.json["adopt_instance"].as_bool() == Some(true) {
+        let alias = plan.json["adopt_alias"].as_str().unwrap_or_default().to_string();
+        let expected_id = plan.json["adopt_library_id"].as_str().unwrap_or_default().to_string();
+        ev(&h, &task, "check", "done", json!({ "message": m(Code::PrepCheckDone) }));
+        ev(&h, &task, "download", "done", json!({ "pct": 1.0, "message": m(Code::PrepAllReused) }));
+        ev(&h, &task, "convert", "skipped", json!({ "message": m(Code::PrepNoConvert) }));
+        if mode == "prepare_and_start" {
+            ev(&h, &task, "launch", "running", json!({ "message": mp(Code::PrepStarting, &[("name", json!(alias))]) }));
+            let matched = super::instance_adopt::verify_alias(&plan.library_root, &alias, &expected_id)
+                .filter(|m| m.engine == plan.engine);
+            let Some(_matched) = matched else {
+                let u = errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {alias:?} no longer names the approved row {expected_id:?} or its engine")))], &[]);
+                ev_err(&h, &task, "launch", &u);
+                return;
+            };
+            match super::instances::ensure(&app, &h).await {
+                Ok(layer) => match super::instances::start(&layer, &alias).await {
+                    Ok(row) => {
+                        super::cmds::publish_instance(&app, &h, &layer, &alias, row["port"].as_u64()).await;
+                        ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true }))
+                    }
+                    Err(u) => ev_err(&h, &task, "launch", &u),
+                },
+                Err(u) => ev_err(&h, &task, "launch", &u),
+            }
+        } else {
+            ev(&h, &task, "launch", "ready", json!({ "message": m(Code::PrepReadyAnytime), "finished": true }));
+        }
+        return;
+    }
     let name = plan.repo.rsplit('/').next().unwrap_or(&plan.repo).to_string();
     app.log(&h, "info", "prepare", format!("Preparing {} · {} · task {task}", plan.repo, plan.engine));
     let local = plan.repo.starts_with("local/");
@@ -1115,6 +1172,69 @@ pub fn plan_read_event(e: &plinth_engines::adapter::ProgressEvent, shards: &[Pat
 
 /// The plan for Strata, PolyStrata or Basalt. The model files must already be in the library (imported or downloaded):
 /// the conversion reads them in place and writes only into `derived/` of the library.
+///
+/// A model that has a recorded instance at its exact live library row starts that instance instead
+/// of re-planning: nothing is downloaded or converted. The plan carries the exact row id and alias;
+/// the run re-checks both before starting. The instance's own strict model identity is still enforced
+/// by the registry (`instances::model::resolve`).
+#[allow(clippy::too_many_arguments)]
+fn plan_adopt(
+    app: &Arc<App>,
+    req: &PlanReq,
+    root: &Path,
+    card: &Value,
+    files: &[(String, u64, Option<String>)],
+    name: String,
+    quant: String,
+    adopted: &super::instance_adopt::AdoptMatch,
+    sel: &super::instance_adopt::RowSelection,
+) -> Value {
+    let id = app.next_id("plan");
+    let engine = adopted.engine.clone();
+    let label = engine.parse::<plinth_engines::EngineId>().map(|i| i.label().to_string()).unwrap_or_else(|_| engine.clone());
+    let total: u64 = files.iter().map(|f| f.1).sum();
+    let downloads: Vec<Value> = files.iter().map(|(p, s, _)| json!({ "name": p, "size_gb": gb(*s), "reuse": true })).collect();
+    let pj = json!({
+        "id": id, "repo": req.repo, "name": name, "file": sel.file, "quant": quant,
+        "engine": engine, "engine_name": label.clone(),
+        "engine_install": { "needed": false, "label": label, "size_mb": 0 },
+        "adopt_instance": true, "adopt_alias": adopted.alias, "adopt_library_id": sel.library_id,
+        "adopt_folder": sel.folder, "adopt_revision": sel.revision,
+        "ok": true, "library_root": root.to_string_lossy(), "downloads": downloads,
+        "download_gb": 0.0, "reuse_gb": gb(total), "disk_needed_gb": 0.0, "free_gb": 0.0, "problems": [],
+        "engine_order": json!([{ "engine": engine, "name": label, "tier": "native", "fallback": false,
+            "reason": { "code": "engine_choice_instance", "params": { "alias": adopted.alias } } }]),
+        "engine_default": engine,
+        "confirm": { "download_bytes": 0, "write_bytes": 0, "target": root.to_string_lossy(), "ledger_root": root.to_string_lossy(), "free_bytes": 0 },
+        "steps": [], "warnings": [], "notices": [], "derived": Value::Null, "verdict": card["verdict"].clone(),
+    });
+    app.plans.lock().unwrap().insert(id.clone(), PlanRec { id: id.clone(), repo: req.repo.clone(), revision: sel.folder.clone(), file_label: sel.file.clone(), engine: engine.clone(), library_root: root.to_path_buf(), files: files.to_vec(), json: pj.clone() });
+    pj
+}
+
+/// Start a recorded instance and publish it as the desktop's single `/v1` backend, keeping the
+/// record's exact library identity in the app state.
+pub(crate) async fn start_adopted(app: &Arc<App>, h: &AppHandle, matched: &super::instance_adopt::AdoptMatch) -> Result<(), UiErr> {
+    let layer = super::instances::ensure(app, h).await?;
+    let row = super::instances::start(&layer, &matched.alias).await?;
+    super::cmds::publish_instance(app, h, &layer, &matched.alias, row["port"].as_u64()).await;
+    Ok(())
+}
+
+/// The recorded instance whose model is exactly the selected live library row, when the workbench
+/// starts a model. Matching is by the exact row id (repository, revision folder, file with its
+/// extension) and basename, never by a stripped stem or a repository prefix.
+pub(crate) fn match_instance_for(
+    root: &Path,
+    repo: &str,
+    file: &str,
+    revision: Option<&str>,
+    library_id: Option<&str>,
+) -> Option<super::instance_adopt::AdoptMatch> {
+    let sel = super::instance_adopt::resolve_selection_row_with_id(root, repo, revision, file, library_id)?;
+    super::instance_adopt::find_for_row(root, &sel.library_id, None, None)
+}
+
 async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engines::EngineId, hw: &Arc<plinth_runtime::HardwareProfile>, root: &Path, name: String, quant: String, verdict: Value) -> Result<Value, String> {
     let file = req.file.clone().unwrap_or_default();
     let model_path = match req.revision.as_deref() {

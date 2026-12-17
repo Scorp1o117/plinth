@@ -16,6 +16,7 @@ mod guard;
 mod hfupd;
 mod hub;
 mod hubmap;
+mod instance_adopt;
 mod instances;
 mod launch_check;
 mod native_hub;

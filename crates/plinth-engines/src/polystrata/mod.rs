@@ -29,6 +29,8 @@ use crate::qwen4::{self, Gate, GGUF_SHARDS};
 use crate::supervisor::free_port;
 use crate::types::*;
 
+pub mod bridge;
+
 const WHAT: &str = "the UD-Q4_K_XL GGUF files, read directly";
 /// The gate is informational for the memory figures: a shortfall is a warning, never `Unsupported`, because the free-memory
 /// check at start and the engine itself decide whether the model runs (audit rows 6 and 7). The driver is still a refusal
