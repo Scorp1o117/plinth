@@ -668,6 +668,10 @@ fn coherent_mixed_split(root: &Path, rev_dir: &Path, first: &FolderFile, files: 
         return None;
     }
     let first_dir = first.absolute.parent()?;
+    // `shard.base` is parsed from the row-relative path (for example `Q4_K_M/model`), which keeps
+    // same-named sibling folders apart while grouping the row. The physical lookup inside one
+    // directory needs only the file's own shard base (`model`), never the subfolder twice.
+    let physical_base = physical_shard_base(&first.absolute)?;
     let allow_missing_last = split_policy == SplitPolicy::AllowMissingLast;
     let mixed = parts.values().any(|f| f.absolute.parent() != Some(first_dir));
     if !mixed {
@@ -678,7 +682,7 @@ fn coherent_mixed_split(root: &Path, rev_dir: &Path, first: &FolderFile, files: 
         let mut first_path = None;
         for index in 1..=shard.total {
             if let Some(p) = parts.get(&index) {
-                let actual = split_part_file(first_dir, &shard.base, index, shard.total)?;
+                let actual = split_part_file(first_dir, &physical_base, index, shard.total)?;
                 if !same_file_identity(&p.absolute, &actual) {
                     let ok = if index == 1 {
                         first_shard_alias_is_verified(root, rev_dir, &p.path, &p.absolute, &actual, check)
@@ -689,7 +693,7 @@ fn coherent_mixed_split(root: &Path, rev_dir: &Path, first: &FolderFile, files: 
                 }
                 if index == 1 { first_path = Some(actual); }
             } else if allow_missing_last && index == shard.total {
-                if split_part_exists(first_dir, &shard.base, index, shard.total) { return None; }
+                if split_part_exists(first_dir, &physical_base, index, shard.total) { return None; }
             } else {
                 return None;
             }
@@ -701,7 +705,7 @@ fn coherent_mixed_split(root: &Path, rev_dir: &Path, first: &FolderFile, files: 
     for dir in std::iter::once(first_dir).chain(parts.values().filter_map(|p| p.absolute.parent())) {
         if !dirs.contains(&dir) { dirs.push(dir); }
     }
-    dirs.into_iter().find_map(|dir| split_coherent_in_dir(root, rev_dir, dir, &shard, &parts, check, allow_missing_last))
+    dirs.into_iter().find_map(|dir| split_coherent_in_dir(root, rev_dir, dir, &shard, &physical_base, &parts, check, allow_missing_last))
 }
 
 /// Collect the row's matching split entries by part number the way the engine pairs them: a plain expected
@@ -728,6 +732,13 @@ fn split_parts<'a>(files: &'a [FolderFile], shard: &plinth_core::shard::ShardNam
         }
     }
     Some(parts.into_iter().map(|(index, (f, _))| (index, f)).collect())
+}
+
+/// The physical file-name shard base used for directory-local pairing (`Q4_K_M/m` -> `m`), while the
+/// row-relative path stays the listing identity and preserves same-named sibling directory boundaries.
+fn physical_shard_base(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    plinth_core::shard::parse_shard_name(name).map(|s| s.base)
 }
 
 /// The file the engine's split opener will actually pair for one part in `dir`: the plain expected name
@@ -776,6 +787,7 @@ fn split_coherent_in_dir(
     rev_dir: &Path,
     dir: &Path,
     shard: &plinth_core::shard::ShardName,
+    physical_base: &str,
     parts: &std::collections::BTreeMap<u32, &FolderFile>,
     check: ShardCheck,
     allow_missing_last: bool,
@@ -784,7 +796,7 @@ fn split_coherent_in_dir(
     let mut present = 0usize;
     for index in 1..=shard.total {
         if let Some(p) = parts.get(&index) {
-            let actual = split_part_file(dir, &shard.base, index, shard.total)?;
+            let actual = split_part_file(dir, physical_base, index, shard.total)?;
             let ok = if index == 1 {
                 first_shard_alias_is_verified(root, rev_dir, &p.path, &p.absolute, &actual, check)
             } else {
@@ -796,7 +808,7 @@ fn split_coherent_in_dir(
         } else if allow_missing_last && index == shard.total {
             // Strata's explicit-PLE proof only applies when the last piece is really absent. If a physical
             // final shard is present (listed or not), the strict opener would pair it without this row's proof.
-            if split_part_exists(dir, &shard.base, index, shard.total) { return None; }
+            if split_part_exists(dir, physical_base, index, shard.total) { return None; }
         } else {
             return None;
         }
@@ -813,6 +825,7 @@ fn mixed_import_first_shard(root: &Path, dir: &Path, files: &[FolderFile], first
     if part.index != 1 || part.total <= 1 || !first.absolute.starts_with(dir) {
         return None;
     }
+    let physical_base = physical_shard_base(&first.absolute)?;
     let parts = split_parts(files, &part)?;
     let first_entry = parts.get(&1)?;
     if first_entry.path != first.path || first_entry.absolute != first.absolute {
@@ -826,7 +839,7 @@ fn mixed_import_first_shard(root: &Path, dir: &Path, files: &[FolderFile], first
     if external.iter().any(|other| other.absolute.parent() != Some(parent)) {
         return None;
     }
-    split_coherent_in_dir(root, dir, parent, &part, &parts, check, true)
+    split_coherent_in_dir(root, dir, parent, &part, &physical_base, &parts, check, true)
 }
 
 /// One folder name of the library layout (`models/<owner>/<repo>/<revision>/`): a plain component and nothing else, so a
@@ -3952,6 +3965,145 @@ mod tests {
         assert_eq!(before.len(), after.len(), "carding writes nothing next to the model");
     }
 
+    /// Codex r4967715696: a split under quantization/multi-level subfolders must pair physical shard
+    /// names inside its own directory while the library-relative path stays the row's identity. Same-named
+    /// sibling folders never lend pieces to each other; missing/renamed/ambiguous pieces stay actionable.
+    #[test]
+    fn nested_split_shards_pair_inside_their_own_directory_and_keep_relative_identity() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+
+        // Multi-level same-directory split: exact row Prepare/Start and the engine opener agree.
+        let repo = "synthetic/Nested-Split-GGUF";
+        let dir = root.join("models").join(repo).join("main").join("nested").join("Q4_K_M").join("deep");
+        let rel = "nested/Q4_K_M/deep/m-00001-of-00002.gguf";
+        write(&dir.join("m-00001-of-00002.gguf"), &gguf_bytes(4096));
+        write(&dir.join("m-00002-of-00002.gguf"), &gguf_bytes(8192));
+        let id = format!("{repo}/main/{rel}");
+        let exact = resolve_listed_model_file(&root, repo, None, rel, &id, ShardCheck::CachedOrFresh)
+            .expect("a complete multi-level nested split resolves in its actual directory");
+        assert_eq!(exact.path, dir.join("m-00001-of-00002.gguf"));
+        assert_eq!(exact.file, rel, "the row keeps its library-relative file identity");
+        assert_eq!(resolve_choice(&root, repo, None, rel, Some(&id)).1, Some(exact.path.clone()));
+        let opened = plinth_engines::ModelFiles::from_gguf(&exact.path).unwrap();
+        assert_eq!(opened.shards, vec![dir.join("m-00001-of-00002.gguf"), dir.join("m-00002-of-00002.gguf")]);
+
+        // Same-named sibling folders: each split pairs only inside its own directory.
+        let sib_repo = "synthetic/Nested-Siblings-GGUF";
+        let sib = root.join("models").join(sib_repo).join("main");
+        for (folder, fill) in [("Q4_K_M", 1u8), ("Q6_K", 2u8)] {
+            write(&sib.join(folder).join("m-00001-of-00002.gguf"), &gguf_bytes(4096 + fill as u32));
+            write(&sib.join(folder).join("m-00002-of-00002.gguf"), &gguf_bytes(8192 + fill as u32));
+            let rel = format!("{folder}/m-00001-of-00002.gguf");
+            let id = format!("{sib_repo}/main/{rel}");
+            let exact = resolve_listed_model_file(&root, sib_repo, None, &rel, &id, ShardCheck::CachedOrFresh)
+                .unwrap_or_else(|| panic!("{folder}: nested sibling row resolves"));
+            assert_eq!(exact.path, sib.join(folder).join("m-00001-of-00002.gguf"), "{folder}");
+            let opened = plinth_engines::ModelFiles::from_gguf(&exact.path).unwrap();
+            assert_eq!(opened.shards, vec![sib.join(folder).join("m-00001-of-00002.gguf"), sib.join(folder).join("m-00002-of-00002.gguf")], "{folder}");
+        }
+
+        // A part in another same-named sibling folder is never borrowed to complete the set.
+        let cross_repo = "synthetic/Nested-Cross-GGUF";
+        let cross = root.join("models").join(cross_repo).join("main");
+        write(&cross.join("Q4_K_M").join("m-00001-of-00002.gguf"), &gguf_bytes(4096));
+        write(&cross.join("Q6_K").join("m-00002-of-00002.gguf"), &gguf_bytes(8192));
+        let cross_rel = "Q4_K_M/m-00001-of-00002.gguf";
+        let cross_id = format!("{cross_repo}/main/{cross_rel}");
+        assert!(resolve_listed_model_file(&root, cross_repo, None, cross_rel, &cross_id, ShardCheck::CachedOrFresh).is_none(), "no cross-directory pairing");
+        let missing = listed_split_missing(&root, cross_repo, cross_rel, &cross_id).expect("a missing nested piece keeps the engine's ShardMissing");
+        assert!(matches!(missing, plinth_engines::Error::ShardMissing { expected: 2, .. }), "{missing:?}");
+
+        // Missing nested piece stays actionable and creates nothing beside the selected row.
+        let missing_repo = "synthetic/Nested-Missing-GGUF";
+        let missing_dir = root.join("models").join(missing_repo).join("main").join("nested").join("Q4_K_M");
+        let missing_rel = "nested/Q4_K_M/m-00001-of-00002.gguf";
+        write(&missing_dir.join("m-00001-of-00002.gguf"), &gguf_bytes(4096));
+        let missing_id = format!("{missing_repo}/main/{missing_rel}");
+        assert!(resolve_listed_model_file(&root, missing_repo, None, missing_rel, &missing_id, ShardCheck::CachedOrFresh).is_none());
+        let missing = listed_split_missing(&root, missing_repo, missing_rel, &missing_id).expect("missing nested shard is named");
+        assert!(matches!(missing, plinth_engines::Error::ShardMissing { expected: 2, .. }), "{missing:?}");
+        assert_eq!(std::fs::read_dir(&missing_dir).unwrap().count(), 1, "resolution never creates or renames shards");
+
+        // Downloader-renamed nested shard resolves; two renamed copies stay ambiguous and never delete/rename files.
+        let ren_repo = "synthetic/Nested-Renamed-GGUF";
+        let ren_dir = root.join("models").join(ren_repo).join("main").join("nested").join("Q4_K_M");
+        let ren_rel = "nested/Q4_K_M/m-00001-of-00002.gguf";
+        write(&ren_dir.join("m-00001-of-00002.gguf"), &gguf_bytes(4096));
+        write(&ren_dir.join("m-00002-of-00002-2.gguf"), &gguf_bytes(8192));
+        let ren_id = format!("{ren_repo}/main/{ren_rel}");
+        let resolved = resolve_listed_model_file(&root, ren_repo, None, ren_rel, &ren_id, ShardCheck::CachedOrFresh).expect("unique renamed nested piece resolves");
+        assert_eq!(resolved.path, ren_dir.join("m-00001-of-00002.gguf"));
+        assert_eq!(plinth_engines::ModelFiles::from_gguf(&resolved.path).unwrap().shards, vec![ren_dir.join("m-00001-of-00002.gguf"), ren_dir.join("m-00002-of-00002-2.gguf")]);
+        write(&ren_dir.join("m-00002-of-00002-3.gguf"), &gguf_bytes(8192));
+        assert!(resolve_listed_model_file(&root, ren_repo, None, ren_rel, &ren_id, ShardCheck::CachedOrFresh).is_none(), "ambiguous renamed nested pieces are refused");
+        assert!(ren_dir.join("m-00002-of-00002-2.gguf").is_file() && ren_dir.join("m-00002-of-00002-3.gguf").is_file(), "refusal keeps every piece in place");
+    }
+
+    /// Codex r4967715696 + #356: a nested mixed import resolves the physical first shard from the source
+    /// directory only after manifest verification, refuses a tampered later shard, and the explicit-PLE
+    /// AllowMissingLast route keeps a missing nested last piece addressable without accepting a physical one.
+    #[test]
+    fn nested_mixed_import_and_ple_last_shard_keep_directory_boundaries() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+        let repo = "local/NestedMixed";
+        let rel_first = "nested/Q4_K_M/m-00001-of-00002.gguf";
+        let rel_last = "nested/Q4_K_M/m-00002-of-00002.gguf";
+        let src = d.path().join("elsewhere").join("NestedMixed");
+        let first_bytes = gguf_bytes(4096);
+        let last_bytes = gguf_bytes(8192);
+        write(&src.join(rel_first), &first_bytes);
+        write(&src.join(rel_last), &last_bytes);
+        let rev = root.join("models").join(repo).join("imported");
+        write(&rev.join(rel_first), &first_bytes);
+        write(&rev.join("plinth.import.json"), json!({
+            "schema": 1, "source_folder": src, "imported_unix": 0,
+            "referenced": [{ "path": rel_last, "absolute": src.join(rel_last), "size": last_bytes.len(), "sha256": "" }],
+        }).to_string().as_bytes());
+        write(&rev.join(MANIFEST_FILE), json!({
+            "schema": 1, "id": repo, "family": "nested", "variant": "custom", "name": "imported", "engines": ["llama_cpp", "strata"],
+            "files": [
+                { "path": rel_first, "role": "weights", "size": first_bytes.len(), "sha256": sha256(&src.join(rel_first)), "shared": false },
+                { "path": rel_last, "role": "weights", "size": last_bytes.len(), "sha256": sha256(&src.join(rel_last)), "shared": false },
+            ],
+        }).to_string().as_bytes());
+        let id = format!("{repo}/imported/{rel_first}");
+
+        let exact = resolve_listed_model_file(&root, repo, None, rel_first, &id, ShardCheck::Fresh)
+            .expect("the verified nested mixed source set resolves");
+        assert_eq!(exact.path, src.join(rel_first), "the first shard comes from the source directory holding its sibling");
+        assert_eq!(exact.file, rel_first, "the library-relative identity is kept");
+        let opened = plinth_engines::ModelFiles::from_gguf(&exact.path).unwrap();
+        assert_eq!(opened.shards, vec![src.join(rel_first), src.join(rel_last)]);
+
+        // A same-size tamper of the later nested source shard is refused, keeping the library link untouched.
+        let mut changed = last_bytes.clone();
+        *changed.last_mut().unwrap() ^= 0x55;
+        write(&src.join(rel_last), &changed);
+        assert!(resolve_listed_model_file(&root, repo, None, rel_first, &id, ShardCheck::Fresh).is_none(), "tampered nested later shard refused");
+        assert_eq!(std::fs::read(rev.join(rel_first)).unwrap(), first_bytes);
+        write(&src.join(rel_last), &last_bytes);
+
+        // Nested #356 PLE route: strict refuses a missing last piece, AllowMissingLast resolves the nested first shard.
+        let ple_repo = "local/NestedPle";
+        let ple_rev = root.join("models").join(ple_repo).join("imported");
+        let ple_rel = "nested/Q4_K_M/set-00001-of-00003.gguf";
+        write(&ple_rev.join(ple_rel), &gguf_bytes(4096));
+        write(&ple_rev.join("nested/Q4_K_M/set-00002-of-00003.gguf"), &gguf_bytes(4096));
+        let ple_id = format!("{ple_repo}/imported/{ple_rel}");
+        assert!(resolve_listed_model_file(&root, ple_repo, None, ple_rel, &ple_id, ShardCheck::CachedOrFresh).is_none(), "strict keeps refusing the missing nested last piece");
+        let allow = resolve_listed_model_file_allowing_missing_last(&root, ple_repo, None, ple_rel, &ple_id, ShardCheck::CachedOrFresh)
+            .expect("AllowMissingLast resolves a nested first shard for the explicit PLE proof");
+        assert_eq!(allow.path, ple_rev.join(ple_rel));
+        assert_eq!(allow.launch_target(ple_repo), Some((ple_rel, ple_id.clone())));
+        let missing = listed_split_missing(&root, ple_repo, ple_rel, &ple_id).expect("missing nested last is named");
+        assert!(matches!(missing, plinth_engines::Error::ShardMissing { expected: 3, .. }), "{missing:?}");
+        // A physical uppercase extension last piece in the nested directory is visible to AllowMissingLast and blocks it.
+        write(&ple_rev.join("nested/Q4_K_M/set-00003-of-00003.GGUF"), &gguf_bytes(4096));
+        assert!(split_part_exists(&ple_rev.join("nested/Q4_K_M"), "set", 3, 3));
+    }
+
     /// WSL ext4 dynamic check of the #335/#364 case-sensitive extension gap: a unique unrenamed `.GGUF`
     /// extension variant resolves exactly like the engine opener, while basename case, `+0002` decoys and
     /// multiple extension variants stay refused and `AllowMissingLast` still sees a physical uppercase last shard.
@@ -4028,6 +4180,33 @@ mod tests {
         write(&missing.join("Set-Last-00002-of-00003.gguf"), &valid);
         write(&missing.join("Set-Last-00003-of-00003.GGUF"), &valid);
         assert!(split_part_exists(&missing, "Set-Last", 3, 3), "an unlisted physical uppercase final shard must block AllowMissingLast");
+
+        // Nested quantization directory on the same case-sensitive ext4 filesystem: physical name pairing
+        // works inside the subfolder, basename case stays strict, and ambiguous nested extensions refuse.
+        let nroot = probe.join("nested-lib");
+        let nrepo = "synthetic/Nested-Case";
+        let ndir = nroot.join("models").join(nrepo).join("main").join("deep").join("Q4_K_M");
+        write(&ndir.join("Set-Nested-00001-of-00003.gguf"), &valid);
+        write(&ndir.join("Set-Nested-00002-of-00003.GGUF"), &valid);
+        write(&ndir.join("Set-Nested-00003-of-00003.gguf"), &valid);
+        let nrel = "deep/Q4_K_M/Set-Nested-00001-of-00003.gguf";
+        let nid = format!("{nrepo}/main/{nrel}");
+        let nopened = plinth_engines::ModelFiles::from_gguf(&ndir.join("Set-Nested-00001-of-00003.gguf")).unwrap();
+        assert_eq!(nopened.shards.len(), 3);
+        assert_eq!(nopened.shards[1].file_name().unwrap().to_string_lossy(), "Set-Nested-00002-of-00003.GGUF");
+        let resolved = resolve_listed_model_file(&nroot, nrepo, None, nrel, &nid, ShardCheck::CachedOrFresh)
+            .expect("the desktop exact-row resolver accepts the nested unique uppercase extension");
+        assert_eq!(resolved.path, ndir.join("Set-Nested-00001-of-00003.gguf"));
+        let ncase = probe.join("nested-basename-case");
+        write(&ncase.join("deep/Q4_K_M/Set-Nest-00001-of-00002.gguf"), &valid);
+        write(&ncase.join("deep/Q4_K_M/set-nest-00002-of-00002.GGUF"), &valid);
+        assert!(split_part_file(&ncase.join("deep/Q4_K_M"), "Set-Nest", 2, 2).is_none(), "nested basename case stays strict");
+        let namb = probe.join("nested-ambiguous");
+        write(&namb.join("deep/Q4_K_M/Set-Namb-00001-of-00002.gguf"), &valid);
+        write(&namb.join("deep/Q4_K_M/Set-Namb-00002-of-00002.GGUF"), &valid);
+        write(&namb.join("deep/Q4_K_M/Set-Namb-00002-of-00002.Gguf"), &valid);
+        assert!(split_part_file(&namb.join("deep/Q4_K_M"), "Set-Namb", 2, 2).is_none());
+        assert!(split_part_exists(&namb.join("deep/Q4_K_M"), "Set-Namb", 2, 2), "nested ambiguous extension case blocks AllowMissingLast");
 
         let _ = std::fs::remove_dir_all(&probe);
     }

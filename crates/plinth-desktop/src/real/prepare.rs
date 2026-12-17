@@ -333,31 +333,77 @@ fn exact_row_compat(path: &Path, hw: &plinth_runtime::HardwareProfile) -> Result
     exact_row_verdict(&arch, plan.as_ref(), total_layers, total_bytes, &hub_hw)
 }
 
-/// The published projector from a cached probe for the same repository and exact row folder. A non-main
-/// row never borrows a cached `main` report; missing cache metadata means no fabricated download entry.
-fn cached_exact_row_projector(app: &Arc<App>, repo: &str, folder: &str) -> Option<(String, u64, Option<String>)> {
-    let repo_l = repo.to_ascii_lowercase();
+struct CachedProjector {
+    file: String,
+    bytes: u64,
+    sha256: Option<String>,
+    source: RepoSource,
+    endpoint: String,
+}
+
+/// Split one probe cache key (`owner/name@revision#registry`, or `owner/name#auto` for main)
+/// into its repository, requested revision and requested registry. The registry is part of the
+/// cached report's identity, not an ignorable suffix: a foreign-registry report must never supply
+/// a projector for another registry's local row.
+fn probe_cache_key_parts(key: &str) -> Option<(&str, &str, Option<RepoSource>)> {
+    let (left, source) = key.rsplit_once('#')?;
+    let (repo, revision) = left.split_once('@').unwrap_or((left, "main"));
+    let source = if source.eq_ignore_ascii_case("auto") {
+        None
+    } else {
+        Some(RepoSource::parse(source)?)
+    };
+    Some((repo, revision, source))
+}
+
+/// The published projector from a cached probe for the same repository, exact row folder and known
+/// registry. A non-main row never borrows a cached `main` report, a Hugging Face/unknown-sourced row
+/// never borrows a ModelScope report, and missing/ambiguous cache metadata means no fabricated entry.
+/// The matched report's own registry and endpoint are returned so links and the downloader use the
+/// registry that actually listed the projector.
+fn cached_exact_row_projector(app: &Arc<App>, repo: &str, folder: &str, requested: Option<RepoSource>) -> Option<CachedProjector> {
     let folder_l = folder.to_ascii_lowercase();
-    let main_prefix = format!("{repo_l}#");
-    let folder_prefix = format!("{repo_l}@{folder_l}#");
     let probes = app.probes.lock().unwrap();
-    for (key, (_at, rep, _ms)) in probes.iter() {
+    let mut best: Option<(std::time::Instant, String, CachedProjector)> = None;
+    for (key, (at, rep, _ms)) in probes.iter() {
         if !rep.repo.eq_ignore_ascii_case(repo) { continue; }
-        let matches_row = if folder_l == "main" {
-            key.starts_with(&main_prefix) || folder_prefix.len() > repo_l.len() + 2 && key.starts_with(&folder_prefix)
+        let Some((key_repo, key_rev, key_source)) = probe_cache_key_parts(key) else { continue };
+        if !key_repo.eq_ignore_ascii_case(repo) { continue; }
+        if key_source.is_some_and(|k| k != rep.source) { continue; }
+        let revision_matches = if folder_l == "main" {
+            key_rev.eq_ignore_ascii_case("main")
         } else {
-            key.starts_with(&folder_prefix)
+            key_rev.eq_ignore_ascii_case(folder)
                 || rep.revision.eq_ignore_ascii_case(folder)
                 || rep.resolved_sha.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(folder))
         };
-        if !matches_row { continue; }
-        if let Some(f) = rep.mmproj.first().and_then(|g| g.files.first()) {
-            if !f.path.is_empty() {
-                return Some((f.path.clone(), f.size, f.sha256.clone()));
+        if !revision_matches { continue; }
+        let matched_source = match requested {
+            Some(want) => {
+                if rep.source != want || key_source.is_some_and(|k| k != want) { continue; }
+                want
             }
-        }
+            None => {
+                // A legacy selection without a stored registry follows the default Hugging Face
+                // authority; an explicit ModelScope report with no matching selection is omitted
+                // instead of being mislabelled as Hugging Face.
+                if rep.source != RepoSource::HuggingFace || key_source.is_some_and(|k| k != RepoSource::HuggingFace) { continue; }
+                RepoSource::HuggingFace
+            }
+        };
+        let Some(f) = rep.mmproj.first().and_then(|g| g.files.first()) else { continue };
+        if f.path.is_empty() { continue; }
+        let candidate = CachedProjector {
+            file: f.path.clone(), bytes: f.size, sha256: f.sha256.clone(),
+            source: matched_source, endpoint: rep.endpoint.clone(),
+        };
+        let take = match &best {
+            None => true,
+            Some((best_at, best_key, _)) => *at > *best_at || (*at == *best_at && key < best_key),
+        };
+        if take { best = Some((*at, key.clone(), candidate)); }
     }
-    None
+    best.map(|(_, _, projector)| projector)
 }
 
 /// Build a llama.cpp plan for an explicit existing library row without probing or substituting Hub `main`.
@@ -402,13 +448,15 @@ async fn plan_exact_llama_cpp(
         let (p, h) = (choice.path.clone(), hw.clone());
         tokio::task::spawn_blocking(move || exact_row_compat(&p, &h)).await.map_err(|e| e.to_string())??
     };
-    // The published projector can only come from trusted cached probe metadata for this same row folder;
-    // there is no Hub main fallback here. A missing projector is offered for download, never fetched silently.
+    // The published projector can only come from trusted cached probe metadata for this same row folder
+    // and known registry/revision; there is no Hub main fallback here. A missing projector is offered for
+    // download, never fetched silently, and the matched registry/endpoint travels into the plan.
+    let requested_source = req.source.as_deref().and_then(RepoSource::parse);
     let local_mm = plinth_engines::vision::multimodal_state(&choice.path, None);
     let mut mm_state = serde_json::to_value(&local_mm).unwrap_or(Value::Null);
-    let published_projector = cached_exact_row_projector(app, &req.repo, &choice.revision);
+    let published_projector = cached_exact_row_projector(app, &req.repo, &choice.revision, requested_source);
     let mut projector_entry: Option<(String, u64, Option<String>)> = None;
-    if let Some((name, bytes, sha)) = published_projector {
+    if let Some(projector) = &published_projector {
         mm_state["understands_images"] = json!(true);
         if local_mm.projector_present {
             mm_state["projector_present"] = json!(true);
@@ -416,9 +464,17 @@ async fn plan_exact_llama_cpp(
         } else {
             mm_state["projector_present"] = json!(false);
             mm_state["projector_fetchable"] = json!(true);
-            projector_entry = Some((name, bytes, sha));
+            projector_entry = Some((projector.file.clone(), projector.bytes, projector.sha256.clone()));
         }
     }
+    let plan_source = published_projector.as_ref().map(|p| p.source).or(requested_source).unwrap_or(RepoSource::HuggingFace);
+    let plan_endpoint = if let Some(projector) = &published_projector {
+        projector.endpoint.clone()
+    } else {
+        app.settings().source_plan().into_iter().find(|ep| ep.kind.as_str() == plan_source.as_str()).map(|ep| ep.endpoint).unwrap_or_default()
+    };
+    let source_explicit = requested_source.is_some();
+    let source_locked = requested_source == Some(RepoSource::ModelScope) || (source_explicit && app.settings().smart_source);
     let card = json!({
         "multimodal": mm_state,
         "projector_file": projector_entry.as_ref().map(|p| p.0.clone()).unwrap_or_default(),
@@ -452,7 +508,8 @@ async fn plan_exact_llama_cpp(
         let reused = i == 0 || !projector_missing;
         json!({
             "name": name, "size_gb": gb(*bytes), "reuse": reused,
-            "source": "huggingface", "source_endpoint": "", "identity": "huggingface", "fallback": Value::Null,
+            "source": plan_source.as_str(), "source_endpoint": plan_endpoint.clone(),
+            "identity": plan_source.as_str(), "fallback": Value::Null,
         })
     }).collect();
     let source = source_fields(app, false);
@@ -467,10 +524,10 @@ async fn plan_exact_llama_cpp(
     });
     pj["source_order"] = source["source_order"].clone();
     pj["source_plan"] = source["source_plan"].clone();
-    pj["source_authority"] = json!("huggingface");
-    pj["source_authority_endpoint"] = json!("");
-    pj["source_explicit"] = json!(false);
-    pj["source_locked"] = json!(false);
+    pj["source_authority"] = json!(plan_source.as_str());
+    pj["source_authority_endpoint"] = json!(plan_endpoint);
+    pj["source_explicit"] = json!(source_explicit);
+    pj["source_locked"] = json!(source_locked);
     pj["smart_source_commit"] = Value::Null;
     pj["source_notes"] = json!([]);
     pj["downloads"] = json!(downloads);
@@ -2446,6 +2503,79 @@ mod tests {
         }
     }
 
+    fn cached_probe_with_mmproj_at(repo: &str, rev: &str, name: &str, size: u64, sha: &str, source: plinth_hub::RepoSource, endpoint: &str) -> plinth_hub::ProbeReport {
+        let mut r = cached_probe_with_mmproj(repo, rev, name, size, sha);
+        r.source = source;
+        r.endpoint = endpoint.to_string();
+        r
+    }
+
+    fn projector_fake_llama_build(root: &Path) {
+        let dir = root.join("engines/llama_cpp/b12971-cpu");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(plinth_engines::llama_cpp::builds::server_exe_name()), b"exe").unwrap();
+        std::fs::write(dir.join("engine.json"), json!({
+            "engine": "llama_cpp", "version": "b12971", "backend": "cpu", "commit": null,
+            "mode": "hardlinked", "external_dir": null, "imported_from": null,
+            "created_at": "2026-01-01T00:00:00.000Z"
+        }).to_string()).unwrap();
+    }
+
+    async fn projector_fake_server(bytes: Vec<u8>, expected_suffix: String, hits: Arc<Mutex<Vec<String>>>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let bytes = Arc::new(bytes);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let bytes = bytes.clone();
+                let expected = expected_suffix.clone();
+                let hits = hits.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let Ok(n) = socket.read(&mut chunk).await else { return };
+                        if n == 0 || request.len() > 65536 { return; }
+                        request.extend_from_slice(&chunk[..n]);
+                    }
+                    let text = String::from_utf8_lossy(&request);
+                    let path = text.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let method = text.split_whitespace().next().unwrap_or("GET");
+                    hits.lock().unwrap().push(format!("{method} {path}"));
+                    if !path.ends_with(&expected) {
+                        let body = b"not found";
+                        let _ = socket.write_all(format!("HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await;
+                        let _ = socket.write_all(body).await;
+                        return;
+                    }
+                    if method == "HEAD" {
+                        let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n", bytes.len()).as_bytes()).await;
+                        return;
+                    }
+                    let lower = text.to_ascii_lowercase();
+                    let range = lower.lines().find_map(|l| l.strip_prefix("range: bytes="));
+                    let (status, reason, body, extra) = if let Some(r) = range {
+                        let (start_s, end_s) = r.trim().split_once('-').unwrap_or((r.trim(), ""));
+                        let start = start_s.parse::<usize>().unwrap_or(0);
+                        let end = if end_s.is_empty() { bytes.len().saturating_sub(1) } else { end_s.parse::<usize>().unwrap_or(bytes.len().saturating_sub(1)).min(bytes.len().saturating_sub(1)) };
+                        if start >= bytes.len() {
+                            (416, "Range Not Satisfiable", Vec::new(), format!("Content-Range: bytes */{}\r\n", bytes.len()))
+                        } else {
+                            (206, "Partial Content", bytes[start..=end].to_vec(), format!("Content-Range: bytes {start}-{end}/{}\r\nAccept-Ranges: bytes\r\n", bytes.len()))
+                        }
+                    } else {
+                        (200, "OK", bytes.as_ref().clone(), "Accept-Ranges: bytes\r\n".to_string())
+                    };
+                    let _ = socket.write_all(format!("HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n", body.len()).as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        url
+    }
+
     /// Devin #364 severe 1: an exact-row llama.cpp plan must never mark a split with a missing piece as ready.
     /// Ordinary missing pieces give the actionable shard_missing recovery (including renamed copies).
     #[tokio::test]
@@ -2621,5 +2751,196 @@ mod tests {
         assert_eq!(stored.files[1].0, "mmproj-F16.GGUF");
         assert_eq!(chosen["downloads"][1]["reuse"], json!(false), "{chosen}");
         assert!(!dir.join("mmproj-F16.GGUF").exists(), "even the explicit plan fetches nothing until the user starts it");
+    }
+
+    /// Withheld #364 non-severe: projector metadata must match the selected row's registry and revision.
+    /// A ModelScope probe never lends its projector to a Hugging Face/unknown-sourced row, the matched
+    /// registry and endpoint travel into the plan and downloader entries, and an explicit ModelScope
+    /// selection stays locked to that registry.
+    #[tokio::test]
+    async fn exact_llama_cpp_projector_matches_the_rows_registry_and_revision() {
+        let _budget = crate::real::qeng::budget_env::BudgetEnv::unset();
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let repo = "synthetic/Vision-Registry-GGUF";
+        let file = "model-Q4_K_M.gguf";
+        let model_bytes = arch_gguf_bytes("llama", "vision registry fixture");
+        let main_dir = root.join("models").join(repo).join("main");
+        let v2_dir = root.join("models").join(repo).join("v2");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        std::fs::create_dir_all(&v2_dir).unwrap();
+        std::fs::write(main_dir.join(file), &model_bytes).unwrap();
+        std::fs::write(v2_dir.join(file), &model_bytes).unwrap();
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        state.settings.lock().unwrap().active_library = Some(root.clone());
+        let handle = exact_llama_handle(&state);
+        let req = |folder: &str, source: Option<&str>| PlanReq {
+            repo: repo.into(), file: Some(file.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: source.map(str::to_string),
+            library_id: Some(format!("{repo}/{folder}/{file}")), download_projector: false,
+        };
+        let ms_probe = cached_probe_with_mmproj_at(repo, "main", "mmproj-ms.gguf", 4096, &"b".repeat(64), plinth_hub::RepoSource::ModelScope, "http://127.0.0.1:9/ms");
+        state.probes.lock().unwrap().insert(format!("{}@main#modelscope", repo.to_ascii_lowercase()), (std::time::Instant::now(), Arc::new(ms_probe), 0));
+
+        // Only a ModelScope probe is cached: an untrusted/unknown-source HF row and an explicit HF row omit the offer.
+        for source in [None, Some("huggingface")] {
+            let pj = plan(&state, &handle, req("main", source)).await.unwrap_or_else(|e| panic!("{source:?}: {e}"));
+            assert_eq!(pj["multimodal"]["projector_fetchable"], json!(false), "ModelScope projector is never borrowed: {pj}");
+            assert_eq!(pj["downloads"].as_array().unwrap().len(), 1, "no projector entry from the other registry: {pj}");
+            assert_eq!(pj["multimodal"]["understands_images"], json!(false), "the foreign projector never marks the row vision-capable: {pj}");
+            assert!(!main_dir.join("mmproj-ms.gguf").exists());
+        }
+
+        // A Hugging Face probe with its own endpoint is matched and carried through to every source field.
+        let hf_probe = cached_probe_with_mmproj_at(repo, "main", "mmproj-hf.gguf", 4096, &"a".repeat(64), plinth_hub::RepoSource::HuggingFace, "http://127.0.0.1:9/hf");
+        state.probes.lock().unwrap().insert(format!("{}#auto", repo.to_ascii_lowercase()), (std::time::Instant::now(), Arc::new(hf_probe), 0));
+        let pj = plan(&state, &handle, req("main", None)).await.unwrap();
+        let downloads = pj["downloads"].as_array().unwrap();
+        assert_eq!(downloads.len(), 2, "{pj}");
+        assert_eq!(downloads[1]["name"], json!("mmproj-hf.gguf"), "{pj}");
+        assert_eq!(downloads[1]["source"], json!("huggingface"), "{pj}");
+        assert_eq!(downloads[1]["source_endpoint"], json!("http://127.0.0.1:9/hf"), "{pj}");
+        assert_eq!(pj["source_authority"], json!("huggingface"), "{pj}");
+        assert_eq!(pj["source_authority_endpoint"], json!("http://127.0.0.1:9/hf"), "{pj}");
+        assert_eq!(pj["source_locked"], json!(false), "{pj}");
+        let chosen = plan(&state, &handle, req("main", Some("huggingface"))).await.unwrap();
+        assert_eq!(chosen["downloads"][1]["name"], json!("mmproj-hf.gguf"), "{chosen}");
+        assert_eq!(chosen["downloads"][1]["source_endpoint"], json!("http://127.0.0.1:9/hf"), "{chosen}");
+
+        // An explicit ModelScope row picks its own ModelScope probe even while an HF probe is also cached,
+        // and the plan locks the registry/endpoint so the downloader cannot wander to the other registry.
+        let ms_chosen = plan(&state, &handle, req("main", Some("modelscope"))).await.unwrap();
+        assert_eq!(ms_chosen["downloads"][1]["name"], json!("mmproj-ms.gguf"), "{ms_chosen}");
+        assert_eq!(ms_chosen["downloads"][1]["source"], json!("modelscope"), "{ms_chosen}");
+        assert_eq!(ms_chosen["downloads"][1]["source_endpoint"], json!("http://127.0.0.1:9/ms"), "{ms_chosen}");
+        assert_eq!(ms_chosen["source_authority"], json!("modelscope"), "{ms_chosen}");
+        assert_eq!(ms_chosen["source_authority_endpoint"], json!("http://127.0.0.1:9/ms"), "{ms_chosen}");
+        assert_eq!(ms_chosen["source_explicit"], json!(true), "{ms_chosen}");
+        assert_eq!(ms_chosen["source_locked"], json!(true), "{ms_chosen}");
+
+        // A v2 row never uses a main probe, and without its own known registry the ModelScope v2 offer is omitted.
+        state.probes.lock().unwrap().clear();
+        let ms_v2 = cached_probe_with_mmproj_at(repo, "v2", "mmproj-v2-ms.gguf", 4096, &"c".repeat(64), plinth_hub::RepoSource::ModelScope, "http://127.0.0.1:9/ms-v2");
+        state.probes.lock().unwrap().insert(format!("{}@v2#modelscope", repo.to_ascii_lowercase()), (std::time::Instant::now(), Arc::new(ms_v2), 0));
+        let unknown_v2 = plan(&state, &handle, req("v2", None)).await.unwrap();
+        assert_eq!(unknown_v2["multimodal"]["projector_fetchable"], json!(false), "{unknown_v2}");
+        assert_eq!(unknown_v2["downloads"].as_array().unwrap().len(), 1, "{unknown_v2}");
+        let ms_v2_plan = plan(&state, &handle, req("v2", Some("modelscope"))).await.unwrap();
+        assert_eq!(ms_v2_plan["revision"], json!("v2"), "{ms_v2_plan}");
+        assert_eq!(ms_v2_plan["downloads"][1]["name"], json!("mmproj-v2-ms.gguf"), "{ms_v2_plan}");
+        assert_eq!(ms_v2_plan["downloads"][1]["source_endpoint"], json!("http://127.0.0.1:9/ms-v2"), "{ms_v2_plan}");
+        assert_eq!(ms_v2_plan["source_locked"], json!(true), "{ms_v2_plan}");
+        assert!(!main_dir.join("mmproj-hf.gguf").exists() && !v2_dir.join("mmproj-v2-ms.gguf").exists(), "planning downloads nothing");
+    }
+
+    /// r4967715711: the explicit library_id keeps the selected v2 row through the projector download
+    /// plan and the real loopback download target, never main or the matching import, and a stale row is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exact_llama_cpp_projector_download_writes_only_the_selected_v2_row() {
+        let _budget = crate::real::qeng::budget_env::BudgetEnv::unset();
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let repo = "synthetic/Projector-Row-GGUF";
+        let file = "nested/model-Q4_K_M.gguf";
+        let main_bytes = arch_gguf_bytes("llama", "projector main fixture");
+        let v2_bytes = arch_gguf_bytes("gemma3", "projector v2 fixture");
+        let main_dir = root.join("models").join(repo).join("main");
+        let v2_dir = root.join("models").join(repo).join("v2");
+        let import_dir = root.join("models/local/Projector-Import/imported");
+        for dir in [&main_dir, &v2_dir, &import_dir] { std::fs::create_dir_all(dir.join("nested")).unwrap(); }
+        std::fs::write(main_dir.join(file), &main_bytes).unwrap();
+        std::fs::write(v2_dir.join(file), &v2_bytes).unwrap();
+        std::fs::write(import_dir.join(file), &main_bytes).unwrap();
+        projector_fake_llama_build(&root);
+
+        let projector_bytes = b"synthetic projector fixture bytes".to_vec();
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let suffix = format!("/{repo}/resolve/v2/mmproj-F16.GGUF");
+        let url = projector_fake_server(projector_bytes.clone(), suffix.clone(), hits.clone()).await;
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        state.settings.lock().unwrap().active_library = Some(root.clone());
+        state.settings.lock().unwrap().endpoints = vec![url.clone()];
+        let probe = cached_probe_with_mmproj_at(
+            repo, "v2", "mmproj-F16.GGUF", projector_bytes.len() as u64,
+            &plinth_core::hash::sha256_bytes(&projector_bytes), plinth_hub::RepoSource::HuggingFace, &url,
+        );
+        state.probes.lock().unwrap().insert(
+            format!("{}@v2#auto", repo.to_ascii_lowercase()),
+            (std::time::Instant::now(), Arc::new(probe), 0),
+        );
+        let handle = exact_llama_handle(&state);
+        let v2_id = format!("{repo}/v2/{file}");
+        let make_req = |download_projector: bool, library_id: String| PlanReq {
+            repo: repo.into(), file: Some(file.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(library_id),
+            download_projector,
+        };
+        let pj = plan(&state, &handle, make_req(true, v2_id.clone())).await.unwrap_or_else(|e| panic!("explicit v2 projector plan: {e}"));
+        assert_eq!(pj["library_id"], json!(v2_id), "{pj}");
+        assert_eq!(pj["revision"], json!("v2"), "the selected row's folder is planned: {pj}");
+        assert_eq!(pj["file"], json!(file), "{pj}");
+        assert_eq!(pj["source_exact_row"], json!(true), "{pj}");
+        assert!(pj["preferred_local"].is_null(), "an exact v2 row never falls back to the matching import: {pj}");
+        let downloads = pj["downloads"].as_array().unwrap();
+        assert_eq!(downloads.len(), 2, "{pj}");
+        assert_eq!(downloads[0]["reuse"], json!(true), "{pj}");
+        assert_eq!(downloads[1]["name"], json!("mmproj-F16.GGUF"), "{pj}");
+        assert_eq!(downloads[1]["reuse"], json!(false), "{pj}");
+        assert_eq!(downloads[1]["source"], json!("huggingface"), "{pj}");
+        assert_eq!(downloads[1]["source_endpoint"], json!(url), "{pj}");
+        assert_eq!(pj["source_authority_endpoint"], json!(url), "{pj}");
+        assert_eq!(pj["confirm"]["required"], json!(false), "a small loopback projector needs no big-action confirmation: {pj}");
+        let stored = state.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored explicit plan");
+        assert_eq!(stored.revision, "v2");
+        assert_eq!(stored.file_label, file);
+        assert_eq!(stored.files.len(), 2);
+        assert_eq!(stored.files[1].0, "mmproj-F16.GGUF");
+
+        use tauri::Listener;
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = seen.clone();
+        handle.listen("task://progress", move |event| {
+            if let Ok(v) = serde_json::from_str::<Value>(event.payload()) { sink.lock().unwrap().push(v); }
+        });
+        let ctl = Arc::new(TaskCtl::default());
+        run(state.clone(), handle.clone(), "task-projector".into(), stored, "download_only".into(), ctl).await;
+        let events = seen.lock().unwrap().clone();
+        assert!(events.iter().all(|e| e["state"] != "error"), "projector download run failed: {events:?}");
+        assert!(events.iter().any(|e| e["step"] == "download" && e["state"] == "done"), "download finished: {events:?}");
+
+        let project = v2_dir.join("mmproj-F16.GGUF");
+        assert_eq!(std::fs::read(&project).unwrap(), projector_bytes, "projector written in the selected v2 row's folder");
+        assert!(!main_dir.join("mmproj-F16.GGUF").exists(), "never written into main");
+        assert!(!import_dir.join("mmproj-F16.GGUF").exists(), "never written into the matching import");
+        assert_eq!(std::fs::read(main_dir.join(file)).unwrap(), main_bytes, "main model unchanged");
+        assert_eq!(std::fs::read(v2_dir.join(file)).unwrap(), v2_bytes, "v2 model unchanged");
+        assert_eq!(std::fs::read(import_dir.join(file)).unwrap(), main_bytes, "import model unchanged");
+        let hit_list = hits.lock().unwrap().clone();
+        assert!(!hit_list.is_empty(), "the projector was fetched from the loopback fixture");
+        assert!(hit_list.iter().all(|h| h.ends_with(&suffix)), "only the selected v2 projector path was requested: {hit_list:?}");
+        assert!(hit_list.iter().all(|h| !h.contains("model-Q4_K_M")), "no model weights were fetched: {hit_list:?}");
+
+        // Switching the exact selection to main plans main, not the v2 row and not the import.
+        let main_id = format!("{repo}/main/{file}");
+        let main_plan = plan(&state, &handle, make_req(false, main_id.clone())).await.unwrap();
+        assert_eq!(main_plan["library_id"], json!(main_id), "{main_plan}");
+        assert_eq!(main_plan["revision"], json!("main"), "{main_plan}");
+        assert_eq!(main_plan["file"], json!(file), "{main_plan}");
+        assert!(main_plan["preferred_local"].is_null(), "{main_plan}");
+        assert!(!main_dir.join("mmproj-F16.GGUF").exists());
+
+        // A stale/deleted v2 row is refused before any download starts and never falls back to main/import.
+        std::fs::remove_file(v2_dir.join(file)).unwrap();
+        let before = hits.lock().unwrap().len();
+        let stale = plan(&state, &handle, make_req(true, v2_id.clone())).await.expect_err("a stale v2 selection is refused");
+        assert!(stale.contains("plan_needs_files"), "the stale row refusal is explicit: {stale}");
+        assert_eq!(hits.lock().unwrap().len(), before, "a refused plan starts no download");
+        assert_eq!(std::fs::read(&project).unwrap(), projector_bytes, "existing file is not touched by the refusal");
+        assert_eq!(std::fs::read(main_dir.join(file)).unwrap(), main_bytes);
+        assert_eq!(std::fs::read(import_dir.join(file)).unwrap(), main_bytes);
     }
 }

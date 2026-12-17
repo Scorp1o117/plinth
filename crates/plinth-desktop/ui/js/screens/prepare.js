@@ -362,7 +362,7 @@ function planLoadingBlock() {
 
 /** Drops the cached plan and error (a new choice, a finished pack run): the next ensurePlan makes a fresh one. */
 export function invalidatePlan() {
-  P.plan = null; P.key = ''; P.err = null; P.errObj = null; P.errKey = ''; P.flight = null; P.token += 1;
+  P.plan = null; P.key = ''; P.err = null; P.errObj = null; P.errKey = ''; P.flight = null; P.token += 1; P.visionFetch = null;
 }
 
 export async function ensurePlan(force = false) {
@@ -377,7 +377,8 @@ export async function ensurePlan(force = false) {
   const token = ++P.token;
   // The cached plan describes the previous choice, not this key: drop it now, so the page shows the
   // loading state (and disabled buttons) instead of the old engine's plan while the new one is made.
-  if (key !== P.key) P.plan = null;
+  // The projector offer state belongs to the selected row too: a new row starts with its own offer.
+  if (key !== P.key) { P.plan = null; P.visionFetch = null; }
   P.loading = true; P.err = null; P.errObj = null; P.errKey = '';
   const promise = (async () => {
     let plan, error;
@@ -635,21 +636,29 @@ export const actions = {
   async 'prep-vision-fetch'() {
     // The offer: fetch the projector the repository ships, through the existing download path — `downloadStart`
     // plans the current model (its plan already carries the projector beside the weights) and runs it
-    // download-only, so no new download code exists for this one file.
+    // download-only, so no new download code exists for this one file. The selected exact library row id
+    // travels with the action so the backend plans that row (v2/main/imported), never Hub main or an import.
     if (P.visionFetch === 'busy') return;
     const cur = S.current;
     if (!cur) return;
+    const root = P.plan?.library_root || S.settings?.library_root;
+    const key = planKeyOf(cur, root);
+    const plan = P.plan;
+    const libraryId = cur.library_id || null;
     P.visionFetch = 'busy';
     render();
     try {
-      const r = await api.downloadStart(cur.repo, cur.file, cur.engine, P.plan?.library_root || S.settings?.library_root, false, cur.source, cur.revision, cur.revision ? undefined : P.plan?.smart_source_commit || cur.smart_source_commit, true);
+      const r = await api.downloadStart(cur.repo, cur.file, cur.engine, root, false, cur.source, cur.revision, cur.revision ? undefined : plan?.smart_source_commit || cur.smart_source_commit, true, libraryId);
+      if (planKeyOf(S.current, root) !== key) return;
       newRun(r.task_id, r.plan, 'download_only');
       P.visionFetch = 'done';
     } catch (e) {
+      if (planKeyOf(S.current, root) !== key) return;
       P.visionFetch = 'error';
       toast(e.message, 'error');
+    } finally {
+      if (planKeyOf(S.current, root) === key) render();
     }
-    render();
   },
   'prep-vision-later'() { P.visionFetch = 'later'; render(); },
   async 'prep-space-recheck'() {
