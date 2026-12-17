@@ -199,12 +199,15 @@ pub(crate) fn receipt_proves(dir: &Path, c: Component) -> bool {
 /// folder whose receipt names another source (the real `df2c3ff3` archive of 0.1.8 and older) is not this component.
 pub fn installed_component(lib: &Library, c: Component) -> Option<PathBuf> {
     let own = component_dir(lib, c);
-    let own_is_real_dir = std::fs::symlink_metadata(&own).is_ok_and(|m| !metadata_is_link(&m) && m.is_dir());
+    let own_is_real_dir = std::fs::symlink_metadata(&own)
+        .is_ok_and(|m| !crate::reparse::metadata_is_link(&own, &m) && m.is_dir());
     if own_is_real_dir && own.join(RECEIPT).is_file() {
         return Some(own);
     }
     legacy_ids(c).iter().map(|id| components_dir(lib).join(id)).find(|d| {
-        std::fs::symlink_metadata(d).is_ok_and(|m| !metadata_is_link(&m) && m.is_dir()) && d.join(RECEIPT).is_file() && receipt_proves(d, c)
+        std::fs::symlink_metadata(d).is_ok_and(|m| !crate::reparse::metadata_is_link(d, &m) && m.is_dir())
+            && d.join(RECEIPT).is_file()
+            && receipt_proves(d, c)
     })
 }
 
@@ -615,7 +618,7 @@ fn cached_archive_unpacked(path: &Path, fallback: u64) -> u64 {
 /// retry can reuse it without downloading it again. A link, a shorter file, or same-size other bytes are not a cache.
 fn component_archive_verified(path: &Path, asset: &Asset) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
-    if metadata_is_link(&meta) || !meta.is_file() || meta.len() != asset.size {
+    if crate::reparse::metadata_is_link(path, &meta) || !meta.is_file() || meta.len() != asset.size {
         return false;
     }
     crate::download::sha256_file(path).ok().is_some_and(|sha| sha.eq_ignore_ascii_case(asset.sha256))
@@ -681,7 +684,10 @@ fn move_into_place_when(
     }
 }
 
-/// Whether metadata names a link of any kind (a symbolic link or a Windows reparse point such as a junction).
+/// Test-only compatibility view of real links for probes that still pass metadata alone. Production callers use the
+/// path-aware shared classifier so Cloud Files placeholders are not mistaken for links.
+#[cfg(test)]
+#[allow(dead_code)]
 fn metadata_is_link(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
@@ -708,7 +714,7 @@ fn directory_identity(path: &Path) -> Option<FileIdentity> {
     }
     let file = open.open(path).ok()?;
     let meta = file.metadata().ok()?;
-    if metadata_is_link(&meta) || !meta.is_dir() {
+    if crate::reparse::handle_is_link(path, &file, &meta) || !meta.is_dir() {
         return None;
     }
     plinth_runtime::filelock::file_identity(&file)
@@ -761,7 +767,7 @@ fn inspect_replaceable_target(path: &Path, target: InstallTarget) -> std::result
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(TargetRefusal::Io(e)),
     };
-    if metadata_is_link(&meta) {
+    if crate::reparse::metadata_is_link(path, &meta) {
         return Err(TargetRefusal::Link);
     }
     if !meta.is_dir() {
@@ -882,7 +888,7 @@ fn restore_parked_after(operation: &'static str, backup: &Path, to: &Path, error
 fn remove_parked_copy(parked: &ParkedTarget) {
     let path = &parked.path;
     let Ok(meta) = std::fs::symlink_metadata(path) else { return };
-    if metadata_is_link(&meta) || !meta.is_dir() {
+    if crate::reparse::metadata_is_link(path, &meta) || !meta.is_dir() {
         return;
     }
     let Some(identity) = directory_identity(path) else { return };
@@ -929,7 +935,7 @@ fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<(
     // A link or a file at the component destination is refused without following it or replacing anything, even when
     // another installed copy exists.
     if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-        if metadata_is_link(&meta) {
+        if crate::reparse::metadata_is_link(&dest, &meta) {
             return Err(target_refusal_error(&dest, InstallTarget::Component(c), TargetRefusal::Link, false));
         }
         if !meta.is_dir() {
@@ -3016,7 +3022,7 @@ mod tests {
         assert!(msg.contains(&dest.to_string_lossy().to_string()), "{msg}");
         assert!(msg.to_lowercase().contains("link"), "{msg}");
         let meta = std::fs::symlink_metadata(&dest).unwrap();
-        assert!(metadata_is_link(&meta), "the link is still at dest");
+        assert!(crate::reparse::metadata_is_link(&dest, &meta), "the link is still at dest");
         assert_eq!(std::fs::read(real.join("strata-poly.exe")).unwrap(), b"real target engine exe");
         assert!(replacement_backups(&dest).is_empty());
     }
@@ -3042,7 +3048,7 @@ mod tests {
         let err = with_ctx(&lib, &Some(dl), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap_err();
         assert!(err.to_string().to_lowercase().contains("link"), "{err}");
         let meta = std::fs::symlink_metadata(&dest).unwrap();
-        assert!(metadata_is_link(&meta));
+        assert!(crate::reparse::metadata_is_link(&dest, &meta));
         assert_eq!(std::fs::read(real.join("real-marker.txt")).unwrap(), b"real component marker");
         assert!(!poly_control_root(&real).exists(), "nothing was installed through the link");
         assert!(replacement_backups(&dest).is_empty());
@@ -3381,7 +3387,7 @@ mod tests {
         if make_dir_link(&parked_path, &real) {
             remove_parked_copy(&parked);
             let meta = std::fs::symlink_metadata(&parked_path).unwrap();
-            assert!(metadata_is_link(&meta), "the link is still there");
+            assert!(crate::reparse::metadata_is_link(&parked_path, &meta), "the link is still there");
             assert_eq!(std::fs::read(real.join("keep.txt")).unwrap(), b"real keep");
         }
     }
@@ -3438,6 +3444,495 @@ mod tests {
         assert!(!dest.join(RECEIPT).exists());
         assert!(replacement_backups(&dest).is_empty());
         assert!(!PathBuf::from(format!("{}.partial", dest.display())).exists());
+    }
+
+    // ---- Cloud Files reparse points in discovery, ensure-install, replacement and rollback ----
+
+    const TAG_CLOUD: u32 = 0x9000_001A;
+    const TAG_ONEDRIVE: u32 = 0x8000_0021;
+    const TAG_UNKNOWN: u32 = 0x8000_0017;
+
+    #[test]
+    fn cloud_marked_component_with_receipt_is_ready_keeps_extra_files_and_is_not_moved() {
+        use crate::reparse::testing;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("own"));
+        let dest = component_dir(&lib, Component::PolyControl);
+        let terminal = a_poly_control_folder(&dest);
+        component_receipt(&dest, Component::PolyControl.id(), &[assets::POLY_CONTROL]);
+        std::fs::write(dest.join("extra-user-file.txt"), b"keep me 41a7").unwrap();
+        let receipt_before = std::fs::read(dest.join(RECEIPT)).unwrap();
+        let fixture = std::sync::Arc::new(CachedFixtureDownloader::new(a_poly_control_zip()));
+        let dl: std::sync::Arc<dyn Downloader> = fixture.clone();
+        testing::with_tag(&dest, TAG_CLOUD, || {
+            assert_eq!(installed_component(&lib, Component::PolyControl), Some(dest.clone()));
+            assert_eq!(poly_control_dir(&lib), Some(terminal.clone()));
+            let plan = plan_install(&lib, EngineId::Polystrata).unwrap();
+            assert!(plan.items.iter().find(|i| i.name == "polystrata-control").unwrap().present);
+            let got = with_ctx(&lib, &Some(dl.clone()), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap();
+            assert_eq!(got, dest);
+        });
+        assert_eq!(fixture.writes(), 0, "an already installed cloud component is not downloaded again");
+        assert_eq!(std::fs::read(dest.join("extra-user-file.txt")).unwrap(), b"keep me 41a7");
+        assert_eq!(std::fs::read(dest.join(RECEIPT)).unwrap(), receipt_before);
+        assert!(replacement_backups(&dest).is_empty());
+        assert!(!PathBuf::from(format!("{}.partial", dest.display())).exists());
+
+        // The legacy folder name is read as it is and never renamed or moved either.
+        let t2 = tempfile::tempdir().unwrap();
+        let lib2 = Library::new(t2.path().join("legacy"));
+        let legacy = components_dir(&lib2).join("polystrata-control-df2c3ff3");
+        let legacy_terminal = a_poly_control_folder(&legacy);
+        component_receipt(&legacy, "polystrata-control-df2c3ff3", &[assets::POLY_CONTROL]);
+        std::fs::write(legacy.join("legacy-extra.txt"), b"legacy keep 8d20").unwrap();
+        let fixture2 = std::sync::Arc::new(CachedFixtureDownloader::new(a_poly_control_zip()));
+        let dl2: std::sync::Arc<dyn Downloader> = fixture2.clone();
+        testing::with_tag(&legacy, TAG_ONEDRIVE, || {
+            assert_eq!(installed_component(&lib2, Component::PolyControl), Some(legacy.clone()));
+            assert_eq!(poly_control_dir(&lib2), Some(legacy_terminal.clone()));
+            let got = with_ctx(&lib2, &Some(dl2.clone()), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap();
+            assert_eq!(got, legacy);
+        });
+        assert_eq!(fixture2.writes(), 0);
+        assert!(!component_dir(&lib2, Component::PolyControl).exists(), "nothing is copied to the new component name");
+        assert_eq!(std::fs::read(legacy.join("legacy-extra.txt")).unwrap(), b"legacy keep 8d20");
+        assert!(legacy.join(RECEIPT).is_file());
+        assert!(replacement_backups(&legacy).is_empty());
+    }
+
+    #[test]
+    fn cloud_marked_unconfirmed_engine_and_component_folders_are_left_in_place() {
+        use crate::reparse::testing;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("engine"));
+        let dest = poly_dest(&lib);
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("my-engine-notes.txt"), b"person engine notes 77b1").unwrap();
+        let err = testing::with_tag(&dest, TAG_CLOUD, || {
+            install_poly_engine(&lib, &a_poly_engine_zip(), |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into())))
+        })
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&dest.to_string_lossy().to_string()), "{msg}");
+        assert!(msg.to_lowercase().contains("not") && msg.to_lowercase().contains("left"), "{msg}");
+        assert_eq!(std::fs::read(dest.join("my-engine-notes.txt")).unwrap(), b"person engine notes 77b1");
+        assert!(!dest.join("strata-poly.exe").exists());
+        assert!(replacement_backups(&dest).is_empty());
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists());
+
+        let t2 = tempfile::tempdir().unwrap();
+        let lib2 = Library::new(t2.path().join("component"));
+        let dest2 = component_dir(&lib2, Component::PolyCuda);
+        std::fs::create_dir_all(&dest2).unwrap();
+        for dll in ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"] {
+            std::fs::write(dest2.join(dll), format!("manual {dll} bytes")).unwrap();
+        }
+        let sentinel = b"unrelated cloud folder content 2a4f";
+        std::fs::write(dest2.join("my-notes.txt"), sentinel).unwrap();
+        let dl = FakeArchive(Vec::new());
+        let sink = crate::adapter::NoProgress;
+        let ctx = Ctx { lib: &lib2, dl: &dl, sink: &sink, budget: None, mirrors: EngineMirrors::none() };
+        let err = testing::with_tag(&dest2, TAG_CLOUD, || {
+            build_component(&ctx, Component::PolyCuda, &|partial| {
+                std::fs::write(partial.join("new-marker.txt"), b"new").unwrap();
+                Ok(())
+            })
+        })
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&dest2.to_string_lossy().to_string()), "{msg}");
+        assert!(msg.to_lowercase().contains("not") && msg.to_lowercase().contains("left"), "{msg}");
+        assert_eq!(std::fs::read(dest2.join("my-notes.txt")).unwrap(), sentinel);
+        for dll in ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"] {
+            assert_eq!(std::fs::read_to_string(dest2.join(dll)).unwrap(), format!("manual {dll} bytes"));
+        }
+        assert!(!dest2.join("new-marker.txt").exists());
+        assert!(!dest2.join(RECEIPT).exists());
+        assert!(replacement_backups(&dest2).is_empty());
+        assert!(!PathBuf::from(format!("{}.partial", dest2.display())).exists());
+    }
+
+    #[test]
+    fn cloud_marked_confirmed_component_target_requires_the_matching_receipt() {
+        use crate::reparse::testing;
+        let t = tempfile::tempdir().unwrap();
+        let dest = t.path().join("dest");
+        write_valid_old_component(&dest, Component::PolyControl);
+        std::fs::write(dest.join("old-extra.txt"), b"owned old extra").unwrap();
+        let from = t.path().join("new-stage");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("new.txt"), b"new").unwrap();
+        testing::with_tag(&dest, TAG_CLOUD, || {
+            let err = replace_into_place_when(
+                "move the test folder into place",
+                &from,
+                &dest,
+                InstallTarget::Component(Component::PolyCuda),
+                &|| false,
+            )
+            .unwrap_err();
+            assert!(err.to_string().to_lowercase().contains("not a confirmed"), "a receipt for another component proves nothing: {err}");
+            assert!(dest.join("old-extra.txt").is_file() && from.join("new.txt").is_file());
+            replace_into_place_when(
+                "move the test folder into place",
+                &from,
+                &dest,
+                InstallTarget::Component(Component::PolyControl),
+                &|| false,
+            )
+            .unwrap();
+        });
+        assert!(dest.join("new.txt").is_file());
+        assert!(!dest.join("old-extra.txt").exists(), "a confirmed Plinth-owned folder is replaced as a whole only after the new folder is accepted");
+        assert!(replacement_backups(&dest).is_empty());
+    }
+
+    #[test]
+    fn cloud_marked_engine_build_is_discovered_and_ensure_install_returns_it_untouched() {
+        use crate::reparse::testing;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = poly_dest(&lib);
+        write_valid_old_engine_build(&dest, "0.1.66", b"cloud engine exe 5c11");
+        std::fs::write(dest.join("person-extra.txt"), b"person extra 9f0c").unwrap();
+        testing::with_tag(&dest, TAG_CLOUD, || {
+            let listed = engine_build::installed_builds(&lib, EngineId::Polystrata);
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].root, dest);
+            let plan = plan_install(&lib, EngineId::Polystrata).unwrap();
+            assert!(plan.items.iter().any(|i| i.name == "engine" && i.present), "the cloud build is shown as already installed");
+            let done = install_poly_engine(&lib, &a_poly_engine_zip(), |_| panic!("an existing cloud build must not be unpacked again")).unwrap();
+            assert_eq!(done.root, dest);
+        });
+        assert_eq!(std::fs::read(dest.join("strata-poly.exe")).unwrap(), b"cloud engine exe 5c11");
+        assert_eq!(std::fs::read(dest.join("person-extra.txt")).unwrap(), b"person extra 9f0c");
+        assert!(replacement_backups(&dest).is_empty());
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists());
+        assert!(!lib.downloads_dir().join("test-poly-engine.zip").exists());
+    }
+
+    #[test]
+    fn cloud_marked_confirmed_engine_target_is_replaced_after_success() {
+        use crate::reparse::testing;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = poly_dest(&lib);
+        mark_owned_incomplete_engine_target(&dest);
+        std::fs::write(dest.join("old-extra.txt"), b"old owned extra").unwrap();
+        testing::with_tag(&dest, TAG_CLOUD, || {
+            let done = install_poly_engine(&lib, &a_poly_engine_zip(), |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap();
+            assert_eq!(done.root, dest);
+        });
+        assert!(dest.join("strata-poly.exe").is_file());
+        assert!(!dest.join("old-extra.txt").exists());
+        assert!(replacement_backups(&dest).is_empty());
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists());
+        assert!(!lib.downloads_dir().join("test-poly-engine.zip").exists());
+    }
+
+    #[test]
+    fn unknown_or_unreadable_reparse_tags_stay_conservatively_protected() {
+        use crate::reparse::testing;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("engine"));
+        let dest = poly_dest(&lib);
+        write_valid_old_engine_build(&dest, "0.1.66", b"old engine exe 6e02");
+        std::fs::write(dest.join("keep.txt"), b"keep 6e02").unwrap();
+        let err = testing::with_tag(&dest, TAG_UNKNOWN, || {
+            install_poly_engine(&lib, &a_poly_engine_zip(), |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into())))
+        })
+        .unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("link"), "an unknown tag is protected like a link: {err}");
+        testing::with_tag(&dest, TAG_UNKNOWN, || {
+            assert!(engine_build::installed_builds(&lib, EngineId::Polystrata).is_empty());
+            assert!(matches!(inspect_replaceable_target(&dest, InstallTarget::Engine(EngineId::Polystrata)), Err(TargetRefusal::Link)));
+        });
+        testing::with_unreadable(&dest, || {
+            assert!(engine_build::installed_builds(&lib, EngineId::Polystrata).is_empty());
+            assert!(matches!(inspect_replaceable_target(&dest, InstallTarget::Engine(EngineId::Polystrata)), Err(TargetRefusal::Link)));
+        });
+        assert_eq!(std::fs::read(dest.join("strata-poly.exe")).unwrap(), b"old engine exe 6e02");
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), b"keep 6e02");
+        assert!(replacement_backups(&dest).is_empty());
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists());
+
+        let dest2 = component_dir(&lib, Component::PolyControl);
+        write_valid_old_component(&dest2, Component::PolyControl);
+        std::fs::write(dest2.join("keep.txt"), b"component keep 6e02").unwrap();
+        let dl: std::sync::Arc<dyn Downloader> = std::sync::Arc::new(FakeArchive(Vec::new()));
+        let err = testing::with_tag(&dest2, TAG_UNKNOWN, || {
+            with_ctx(&lib, &Some(dl.clone()), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl))
+        })
+        .unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("link"), "{err}");
+        testing::with_tag(&dest2, TAG_UNKNOWN, || assert_eq!(installed_component(&lib, Component::PolyControl), None));
+        assert_eq!(std::fs::read(dest2.join("keep.txt")).unwrap(), b"component keep 6e02");
+        assert!(dest2.join(RECEIPT).is_file());
+        assert!(replacement_backups(&dest2).is_empty());
+
+        // Cleanup refuses an unknown-tag parked folder even when its identity was captured before.
+        let parked_path = t.path().join("parked-unknown");
+        std::fs::create_dir_all(&parked_path).unwrap();
+        std::fs::write(parked_path.join("old.txt"), b"old parked").unwrap();
+        let identity = directory_identity(&parked_path).unwrap();
+        let parked = ParkedTarget { path: parked_path.clone(), identity };
+        testing::with_tag(&parked_path, TAG_UNKNOWN, || remove_parked_copy(&parked));
+        assert_eq!(std::fs::read(parked_path.join("old.txt")).unwrap(), b"old parked");
+    }
+
+    #[test]
+    fn cloud_marked_target_survives_cancel_and_failed_move_and_is_restored() {
+        use crate::reparse::testing::{with_rule, SyntheticReparse};
+        let t = tempfile::tempdir().unwrap();
+        let dest = t.path().join("dest");
+        write_valid_old_engine_build(&dest, "0.1.66", b"old cloud engine 3b1f");
+        std::fs::write(dest.join("keep.txt"), b"old cloud keep 3b1f").unwrap();
+        let from = t.path().join("new-stage");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("new.txt"), b"new").unwrap();
+        let dest_name = dest.file_name().unwrap().to_string_lossy().to_string();
+        let backup_prefix = format!(".{dest_name}.replaced-");
+        let target = dest.clone();
+        let rule = move |p: &Path| {
+            if p == target || p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&backup_prefix)) {
+                Some(SyntheticReparse::Tag(TAG_CLOUD))
+            } else {
+                None
+            }
+        };
+        with_rule(rule, || {
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let err = replace_into_place_when(
+                "move the test folder into place",
+                &from,
+                &dest,
+                InstallTarget::Engine(EngineId::Polystrata),
+                &|| calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::Cancelled), "expected cancellation after parking, got {err:?}");
+            assert_eq!(std::fs::read(dest.join("strata-poly.exe")).unwrap(), b"old cloud engine 3b1f");
+            assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), b"old cloud keep 3b1f");
+            assert!(!dest.join("new.txt").exists());
+            assert!(from.join("new.txt").is_file());
+            assert!(replacement_backups(&dest).is_empty());
+
+            let missing = t.path().join("missing-stage");
+            let err = replace_into_place_when(
+                "move the test folder into place",
+                &missing,
+                &dest,
+                InstallTarget::Engine(EngineId::Polystrata),
+                &|| false,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::InstallMove { .. }), "expected failed move, got {err:?}");
+            assert_eq!(std::fs::read(dest.join("strata-poly.exe")).unwrap(), b"old cloud engine 3b1f");
+            assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), b"old cloud keep 3b1f");
+            assert!(!dest.join("new.txt").exists());
+            assert!(replacement_backups(&dest).is_empty());
+
+            replace_into_place_when(
+                "move the test folder into place",
+                &from,
+                &dest,
+                InstallTarget::Engine(EngineId::Polystrata),
+                &|| false,
+            )
+            .unwrap();
+            assert!(dest.join("new.txt").is_file());
+            assert!(!dest.join("keep.txt").exists());
+            assert!(replacement_backups(&dest).is_empty());
+        });
+    }
+
+    #[test]
+    fn cloud_marked_target_competitor_keeps_old_copy_and_never_overwrites() {
+        use crate::reparse::testing::{with_rule, SyntheticReparse};
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = poly_dest(&lib);
+        write_valid_old_engine_build(&dest, "0.1.66", b"old cloud engine 8a44");
+        std::fs::write(dest.join("keep.txt"), b"old cloud keep 8a44").unwrap();
+        let from = t.path().join("new-stage");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("new.txt"), b"new").unwrap();
+        let dest_name = dest.file_name().unwrap().to_string_lossy().to_string();
+        let backup_prefix = format!(".{dest_name}.replaced-");
+        let rule_prefix = backup_prefix.clone();
+        let target = dest.clone();
+        let rule = move |p: &Path| {
+            if p == target || p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&rule_prefix)) {
+                Some(SyntheticReparse::Tag(TAG_CLOUD))
+            } else {
+                None
+            }
+        };
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let race_dest = dest.clone();
+        let err = with_rule(rule, || {
+            replace_into_place_when(
+                "move the test folder into place",
+                &from,
+                &dest,
+                InstallTarget::Engine(EngineId::Polystrata),
+                &|| {
+                    if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+                        std::fs::create_dir_all(&race_dest).unwrap();
+                        std::fs::write(race_dest.join("concurrent.txt"), b"competitor keep 8a44").unwrap();
+                    }
+                    false
+                },
+            )
+            .unwrap_err()
+        });
+        let backups = replacement_backups(&dest);
+        assert_eq!(backups.len(), 1, "the old cloud folder stays in one named recovery copy: {err:?}");
+        let backup = &backups[0];
+        assert!(backup.file_name().unwrap().to_string_lossy().starts_with('.'));
+        match &err {
+            Error::InstallNeedsRecovery { destination, backup: named, .. } => {
+                assert_eq!(destination.as_path(), dest.as_path());
+                assert_eq!(named.as_path(), backup.as_path());
+            }
+            other => panic!("expected a recovery error naming the old cloud folder, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(backup.join("strata-poly.exe")).unwrap(), b"old cloud engine 8a44");
+        assert_eq!(std::fs::read(backup.join("keep.txt")).unwrap(), b"old cloud keep 8a44");
+        assert_eq!(std::fs::read(dest.join("concurrent.txt")).unwrap(), b"competitor keep 8a44");
+        assert!(!dest.join("new.txt").exists());
+        assert!(from.join("new.txt").is_file());
+        assert!(engine_build::installed_builds(&lib, EngineId::Polystrata).is_empty(), "the dot-prefixed recovery copy is not an installed build");
+        // Retrying against the competitor refuses it and never touches the recovery copy or the competitor.
+        let retry_dest = dest.clone();
+        let retry_err = with_rule(move |p: &Path| {
+            if p == retry_dest || p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&backup_prefix)) {
+                Some(SyntheticReparse::Tag(TAG_CLOUD))
+            } else {
+                None
+            }
+        }, || {
+            replace_into_place_when(
+                "move the test folder into place",
+                &from,
+                &dest,
+                InstallTarget::Engine(EngineId::Polystrata),
+                &|| false,
+            )
+        })
+        .unwrap_err();
+        assert!(retry_err.to_string().to_lowercase().contains("not a confirmed"), "{retry_err}");
+        assert_eq!(std::fs::read(dest.join("concurrent.txt")).unwrap(), b"competitor keep 8a44");
+        assert_eq!(std::fs::read(backup.join("keep.txt")).unwrap(), b"old cloud keep 8a44");
+        assert!(from.join("new.txt").is_file());
+    }
+
+    #[test]
+    fn cloud_marked_target_swapped_during_check_is_restored_and_refused() {
+        use crate::reparse::testing::{with_rule, SyntheticReparse};
+        let t = tempfile::tempdir().unwrap();
+        let dest = t.path().join("dest");
+        mark_owned_incomplete_engine_target(&dest);
+        std::fs::write(dest.join("keep.txt"), b"old owned 1d90").unwrap();
+        let saved = t.path().join("saved-old");
+        let from = t.path().join("new-stage");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("new.txt"), b"new").unwrap();
+        let dest_name = dest.file_name().unwrap().to_string_lossy().to_string();
+        let backup_prefix = format!(".{dest_name}.replaced-");
+        let target = dest.clone();
+        let rule = move |p: &Path| {
+            if p == target || p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&backup_prefix)) {
+                Some(SyntheticReparse::Tag(TAG_CLOUD))
+            } else {
+                None
+            }
+        };
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let swap_dest = dest.clone();
+        let swap_saved = saved.clone();
+        let err = with_rule(rule, || {
+            replace_into_place_when(
+                "move the test folder into place",
+                &from,
+                &dest,
+                InstallTarget::Engine(EngineId::Polystrata),
+                &|| {
+                    if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                        std::fs::rename(&swap_dest, &swap_saved).unwrap();
+                        std::fs::create_dir_all(&swap_dest).unwrap();
+                        std::fs::write(swap_dest.join("swapped.txt"), b"swapped person folder 1d90").unwrap();
+                    }
+                    false
+                },
+            )
+            .unwrap_err()
+        });
+        let msg = err.to_string();
+        assert!(msg.contains(&dest.to_string_lossy().to_string()), "{msg}");
+        assert!(msg.to_lowercase().contains("not") || msg.to_lowercase().contains("changed"), "{msg}");
+        assert_eq!(std::fs::read(dest.join("swapped.txt")).unwrap(), b"swapped person folder 1d90");
+        assert!(!dest.join("new.txt").exists());
+        assert!(from.join("new.txt").is_file());
+        assert!(replacement_backups(&dest).is_empty());
+        assert_eq!(std::fs::read(saved.join("keep.txt")).unwrap(), b"old owned 1d90");
+    }
+
+    #[test]
+    fn cloud_marked_verified_component_cache_is_reused_while_unknown_tag_is_not_trusted() {
+        use crate::reparse::testing;
+        let t = tempfile::tempdir().unwrap();
+        let downloads = t.path().join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let pinned = vec![3u8; 3000];
+        let asset = synthetic_asset("cloud-cache.zip", &pinned);
+        let path = downloads.join(asset.name);
+        std::fs::write(&path, &pinned).unwrap();
+        let total = asset.size;
+        let full = (total.saturating_mul(2).saturating_add(512 << 20), total.saturating_mul(3));
+        assert_eq!(
+            testing::with_tag(&path, TAG_CLOUD, || component_space_needs(std::slice::from_ref(&asset), &downloads)),
+            (total.saturating_add(512 << 20), total),
+            "a cloud placeholder archive with the exact pinned bytes is a verified cache"
+        );
+        assert_eq!(
+            testing::with_tag(&path, TAG_UNKNOWN, || component_space_needs(std::slice::from_ref(&asset), &downloads)),
+            full,
+            "an unknown reparse tag is not trusted as a cache"
+        );
+        assert_eq!(
+            testing::with_unreadable(&path, || component_space_needs(std::slice::from_ref(&asset), &downloads)),
+            full,
+            "an unreadable tag is not trusted as a cache"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cloud_marked_engine_build_at_a_long_path_is_discovered_and_ensured() {
+        use crate::reparse::testing;
+        let t = tempfile::tempdir().unwrap();
+        let mut long = t.path().join("long-library");
+        for i in 0..8 {
+            long.push(format!("segment-{i}-{}", "x".repeat(24)));
+        }
+        std::fs::create_dir_all(&long).unwrap();
+        let lib = Library::new(long.join("lib"));
+        let dest = poly_dest(&lib);
+        assert!(dest.as_os_str().len() > 260, "the destination must be a long Windows path: {}", dest.display());
+        write_valid_old_engine_build(&dest, "0.1.66", b"long path cloud engine 91cd");
+        std::fs::write(dest.join("extra-long.txt"), b"long extra 91cd").unwrap();
+        testing::with_tag(&dest, TAG_CLOUD, || {
+            let listed = engine_build::installed_builds(&lib, EngineId::Polystrata);
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].root, dest);
+            let done = install_poly_engine(&lib, &a_poly_engine_zip(), |_| panic!("existing long cloud build must be returned as it is")).unwrap();
+            assert_eq!(done.root, dest);
+        });
+        assert_eq!(std::fs::read(dest.join("strata-poly.exe")).unwrap(), b"long path cloud engine 91cd");
+        assert_eq!(std::fs::read(dest.join("extra-long.txt")).unwrap(), b"long extra 91cd");
+        assert!(replacement_backups(&dest).is_empty());
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists());
     }
 
 }

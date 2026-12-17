@@ -2549,6 +2549,40 @@ mod tests {
     }
 
     #[test]
+    fn cloud_marked_build_is_seen_by_update_listing_while_unknown_tags_stay_hidden() {
+        use crate::reparse::testing;
+        fn write_build(lib: &Library, folder: &str, version: &str) {
+            let d = lib.build_dir(EngineId::Strata, folder);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("strata-q4-lite.exe"), b"exe").unwrap();
+            std::fs::write(
+                d.join("engine.json"),
+                serde_json::json!({"engine": "strata", "version": version, "backend": "cuda13", "commit": null, "mode": "downloaded", "server_exe": "strata-q4-lite.exe", "bin_dir": "", "components": {}, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"}).to_string(),
+            )
+            .unwrap();
+        }
+        let (_t, u) = strata_updater();
+        let older = u.lib.build_dir(EngineId::Strata, "0.1.74-cuda13");
+        write_build(&u.lib, "0.1.74-cuda13", "0.1.74");
+        write_build(&u.lib, "0.1.75-cuda13", "0.1.75");
+        active::write(&u.lib, EngineId::Strata, "0.1.74-cuda13", Some("0.1.75-cuda13"), "test").unwrap();
+        testing::with_tag(&older, 0x9000_001A, || {
+            let entries = u.builds(EngineId::Strata);
+            let folders: Vec<&str> = entries.iter().map(|e| e.folder.as_str()).collect();
+            assert_eq!(folders, ["0.1.74-cuda13", "0.1.75-cuda13"], "the active cloud build is listed first for update/rollback");
+            assert!(entries[0].active && entries[1].previous);
+        });
+        testing::with_tag(&older, 0x8000_0017, || {
+            let folders: Vec<String> = u.builds(EngineId::Strata).into_iter().map(|e| e.folder).collect();
+            assert_eq!(folders, ["0.1.75-cuda13"], "an unknown tag is not the current build");
+        });
+        testing::with_unreadable(&older, || {
+            let folders: Vec<String> = u.builds(EngineId::Strata).into_iter().map(|e| e.folder).collect();
+            assert_eq!(folders, ["0.1.75-cuda13"], "an unreadable tag is not the current build");
+        });
+    }
+
+    #[test]
     fn names_come_from_the_end_of_a_url() {
         assert_eq!(name_of("https://github.com/o/r/releases/download/v1/a-b.zip"), "a-b.zip");
         assert_eq!(name_of("plain.zip"), "plain.zip");

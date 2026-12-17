@@ -180,8 +180,10 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Whether this entry is a link of any kind (a symbolic link, or a Windows reparse point such as a junction): the walk
-/// does not follow one, and a folder that holds one is not evidence.
+/// Test-only compatibility view of real links for probes that still pass metadata alone. Production callers use the
+/// path-aware shared classifier so Cloud Files placeholders are not mistaken for links.
+#[cfg(test)]
+#[allow(dead_code)]
 fn is_link(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
@@ -209,9 +211,10 @@ fn files_below(dir: &Path, skip: &dyn Fn(&str) -> bool) -> Option<BTreeMap<Strin
         for e in std::fs::read_dir(&d).ok()? {
             let e = e.ok()?;
             let p = e.path();
-            // the entry's own kind, never the kind of what a link points at
+            // the entry's own kind, never the kind of what a link points at; Cloud Files placeholders are
+            // regular entries, while links and unconfirmed reparse points end the walk
             let meta = std::fs::symlink_metadata(&p).ok()?;
-            if is_link(&meta) {
+            if crate::reparse::metadata_is_link(&p, &meta) {
                 return None;
             }
             if meta.is_dir() {
@@ -330,8 +333,10 @@ pub fn installed_builds(lib: &Library, engine: EngineId) -> Vec<InstalledBuild> 
                     if name.starts_with('.') || is_unprefixed_recovery_name(&name) {
                         return false;
                     }
-                    // A link where a build folder belongs is never followed or listed as an installed build.
-                    std::fs::symlink_metadata(e.path()).is_ok_and(|m| !is_link(&m) && m.is_dir())
+                    // A link or unconfirmed reparse point where a build folder belongs is never followed or
+                    // listed; a Cloud Files placeholder folder is a regular entry and is checked by its record.
+                    let path = e.path();
+                    std::fs::symlink_metadata(&path).is_ok_and(|m| !crate::reparse::metadata_is_link(&path, &m) && m.is_dir())
                 })
                 .filter_map(|e| installed_from(&e.path()))
                 .collect()
@@ -970,6 +975,77 @@ mod tests {
         assert!(!same_dir(&i.source, &i.source.join("nothing-here")), "a folder that is not there has no identity");
         let gone = i.source.parent().unwrap().join("gone");
         assert!(!source_still_is(&i.build, &gone, &gone.join("bin/basalt.exe")), "a folder that is not there is not the source");
+    }
+
+    // ---- Cloud Files reparse points are regular entries, unknown reparse points stay links ----
+
+    const TAG_CLOUD: u32 = 0x9000_001A;
+    const TAG_CLOUD_F: u32 = 0x9000_F01A;
+    const TAG_ONEDRIVE: u32 = 0x8000_0021;
+    const TAG_UNKNOWN: u32 = 0x8000_0017;
+
+    fn write_build(lib: &Library, name: &str, exe: &[u8]) {
+        let dest = lib.build_dir(EngineId::Basalt, name);
+        std::fs::create_dir_all(dest.join("src/bin")).unwrap();
+        std::fs::write(dest.join("src/bin/basalt.exe"), exe).unwrap();
+        write_engine_json(&dest, &meta(), InstallMode::Downloaded, true).unwrap();
+    }
+
+    #[test]
+    fn cloud_marked_builds_are_discovered_while_unknown_and_unreadable_tags_stay_hidden() {
+        use crate::reparse::testing;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = lib.build_dir(EngineId::Basalt, "v1-cuda13");
+        write_build(&lib, "v1-cuda13", b"cloud build exe");
+        for tag in [TAG_CLOUD, TAG_CLOUD_F, TAG_ONEDRIVE] {
+            testing::with_tag(&dest, tag, || {
+                let listed = installed_builds(&lib, EngineId::Basalt);
+                assert_eq!(listed.len(), 1, "cloud tag {tag:#010x} must stay discoverable");
+                assert_eq!(listed[0].root, dest);
+            });
+        }
+        for tag in [0xA000_0003, 0xA000_000C, TAG_UNKNOWN, 0x8000_0023, 0x8000_9999] {
+            testing::with_tag(&dest, tag, || {
+                assert!(installed_builds(&lib, EngineId::Basalt).is_empty(), "protected tag {tag:#010x} must not be listed");
+            });
+        }
+        testing::with_unreadable(&dest, || {
+            assert!(installed_builds(&lib, EngineId::Basalt).is_empty(), "an unreadable tag is never confirmed as a build");
+        });
+
+        // A cloud tag never proves ownership: a folder without engine.json is still not a build.
+        let foreign = lib.build_dir(EngineId::Basalt, "v2-cuda13");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("my-notes.txt"), b"person folder").unwrap();
+        testing::with_tag(&foreign, TAG_CLOUD, || {
+            let listed = installed_builds(&lib, EngineId::Basalt);
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].root, dest, "only the folder with a complete engine record is listed");
+        });
+        assert_eq!(std::fs::read(foreign.join("my-notes.txt")).unwrap(), b"person folder");
+    }
+
+    #[test]
+    fn cloud_marked_entries_in_an_imported_source_stay_evidence_while_unknown_tags_end_it() {
+        use crate::reparse::testing;
+        let i = ordinary();
+        testing::with_tag(&i.source.join("LICENSE"), TAG_CLOUD, || {
+            assert!(files_below(&i.source, &|_| false).is_some(), "a cloud placeholder file is still a file");
+            assert!(source_still_is(&i.build, &i.source, &i.exe), "a cloud placeholder file is still the same hardlinked file");
+        });
+        testing::with_tag(&i.source.join("serve"), TAG_ONEDRIVE, || {
+            assert!(files_below(&i.source, &|_| false).is_some(), "a cloud placeholder folder is still walked as a folder");
+            assert!(source_still_is(&i.build, &i.source, &i.exe));
+        });
+        testing::with_tag(&i.source.join("LICENSE"), TAG_UNKNOWN, || {
+            assert!(files_below(&i.source, &|_| false).is_none(), "an unknown reparse tag ends the walk");
+            assert!(!source_still_is(&i.build, &i.source, &i.exe));
+        });
+        testing::with_unreadable(&i.source.join("serve"), || {
+            assert!(files_below(&i.source, &|_| false).is_none(), "an unreadable tag ends the walk");
+            assert!(!source_still_is(&i.build, &i.source, &i.exe));
+        });
     }
 
 }
