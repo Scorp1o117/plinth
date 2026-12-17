@@ -422,7 +422,7 @@ impl ModelFiles {
 /// Whether `name` is `expected` with only the `.gguf` extension's ASCII case different. The full
 /// stem must match exactly: `parse_shard_name` reads numeric fields with `u32::from_str`, which
 /// accepts a leading `+`, so `m-+0002-of-00002.GGUF` must not stand in for `m-00002-of-00002.gguf`.
-fn extension_case_variant(name: &str, expected: &str) -> bool {
+pub fn extension_case_variant(name: &str, expected: &str) -> bool {
     let Some(stem) = expected.strip_suffix(".gguf") else { return false };
     let Some((name_stem, ext)) = name.rsplit_once('.') else { return false };
     name_stem == stem && ext.eq_ignore_ascii_case("gguf")
@@ -430,7 +430,7 @@ fn extension_case_variant(name: &str, expected: &str) -> bool {
 
 /// The unique unrenamed file in `dir` for part `index` of `base`/`total` whose `.gguf` extension
 /// differs only in case from the plain lowercase name. `Err(())` means several distinct case variants exist.
-fn unrenamed_extension_shard_in(dir: &Path, base: &str, index: u32, total: u32) -> std::result::Result<Option<PathBuf>, ()> {
+pub fn unrenamed_extension_shard_in(dir: &Path, base: &str, index: u32, total: u32) -> std::result::Result<Option<PathBuf>, ()> {
     let expected = format!("{base}-{index:05}-of-{total:05}.gguf");
     let mut found: Option<PathBuf> = None;
     for e in std::fs::read_dir(dir).map_err(|_| ())?.flatten() {

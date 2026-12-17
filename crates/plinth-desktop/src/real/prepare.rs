@@ -11,7 +11,7 @@ use super::{
     hubmap, native_hub,
     hw::{engine_facts, free_bytes_for},
     library::find_model_path,
-    state::{gb, now_ms, App, PlanRec, TaskCtl},
+    state::{gb, gib, now_ms, App, PlanRec, TaskCtl},
 };
 use plinth_core::msg::{Code, Coded};
 use plinth_hub::probe::Variant;
@@ -88,6 +88,9 @@ pub struct PlanReq {
     /// The exact library file id the person picked (`owner/repo/<folder>/<file>`), when the selection
     /// carries one. It names the row that must be prepared and never falls back to another folder.
     pub library_id: Option<String>,
+    /// Set only by the explicit "download the projector" action: a missing published vision projector
+    /// joins the run's fetch list only when the person chose that offer, never silently.
+    pub download_projector: bool,
 }
 
 /// Which registry supplies each file of a plan, and whether a fallback happened.
@@ -203,9 +206,170 @@ pub(super) fn resolve_exact_plan_row(root: &Path, repo: &str, file: &str, librar
     })
 }
 
+/// Read a local GGUF shard's full header in growing windows (same 256 MiB cap as the Hub reader).
+fn read_local_gguf_header(path: &Path) -> Option<plinth_hub::gguf::GgufHeader> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).ok()?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut window: u64 = 1 << 20;
+    let cap: u64 = 256 << 20;
+    loop {
+        let want = window.min(meta.len());
+        while (buf.len() as u64) < want {
+            let take = (want - buf.len() as u64).min(1 << 20) as usize;
+            let start = buf.len();
+            buf.resize(start + take, 0);
+            let n = file.read(&mut buf[start..]).ok()?;
+            buf.truncate(start + n);
+            if n == 0 { break; }
+        }
+        match plinth_hub::gguf::parse_header(&buf, Some(meta.len())) {
+            Ok(plinth_hub::gguf::ParseOutcome::Done(header)) => return Some(header),
+            Ok(plinth_hub::gguf::ParseOutcome::NeedMore(needed)) => {
+                if buf.len() as u64 >= meta.len() || window >= cap { return None; }
+                window = (window * 2).max(needed.min(cap)).min(cap);
+            }
+            Err(_) => return None,
+        }
+        if buf.len() as u64 >= meta.len() { return None; }
+    }
+}
+
+/// The UI verdict shape for an exact local llama.cpp row, from its real GGUF metadata and the effective
+/// hardware. Only a structurally impossible kind is refused; insufficient estimates and unverified
+/// architectures remain attemptable warnings.
+fn exact_row_verdict(
+    arch: &str,
+    plan: Option<&plinth_hub::estimate::Plan>,
+    total_layers: u32,
+    file_bytes: u64,
+    hw: &plinth_hub::estimate::Hardware,
+) -> Result<Value, String> {
+    use plinth_hub::compat::{LlamaCppBuild, ModelKind, Verdict};
+    use plinth_hub::estimate::Offload;
+    const LEVELS: [&str; 4] = ["smooth", "slow", "insufficient", "unsupported"];
+    let build = LlamaCppBuild::pinned();
+    let compat = plinth_hub::compat::judge_llama_cpp(arch, plan, None);
+    if matches!(compat.verdict, Verdict::Unsupported { .. }) {
+        return Err(err(Code::PlanUnsupported, &[]));
+    }
+    let kind = build.kind_of(arch);
+    let verified = compat.verified;
+    let mk = |level: usize, reason: Coded| {
+        let p = plan;
+        let mut v = json!({
+            "level": LEVELS[level], "reason": reason.to_json(),
+            "vram_gb": p.map(|p| gib(p.vram_bytes)).unwrap_or(0.0), "ram_gb": p.map(|p| gib(p.ram_bytes)).unwrap_or(0.0),
+            "disk_gb": gb(file_bytes), "ctx": p.map(|p| p.context).unwrap_or(0),
+            "engine": if level == 3 { "" } else { "llama_cpp" },
+            "engine_note": if level == 3 { Value::Null } else if verified { Coded::new(Code::VerdictEngineVerified).with("tag", build.tag.clone()).to_json() } else { Coded::new(Code::VerdictEngineEstimated).with("tag", build.tag.clone()).to_json() },
+            "verified": verified, "estimate": !verified,
+            "gpu_layers": Value::Null, "total_layers": total_layers, "cpu_moe": false,
+        });
+        if level == 1 && (p.is_none() || !build.supports(arch) || matches!(kind, ModelKind::Embedding)) {
+            v["level_label"] = json!("unverified");
+        }
+        if let Some(p) = p {
+            match p.offload {
+                Offload::GpuLayers { gpu_layers, total_layers } => {
+                    v["gpu_layers"] = json!(gpu_layers);
+                    v["total_layers"] = json!(total_layers);
+                }
+                Offload::CpuMoe { total_layers, .. } => {
+                    v["cpu_moe"] = json!(true);
+                    v["total_layers"] = json!(total_layers);
+                }
+                _ => {}
+            }
+        }
+        v
+    };
+    if !build.supports(arch) {
+        return Ok(mk(1, Coded::new(Code::VerdictArchUnsupported).with("arch", arch).with("tag", build.tag.clone())));
+    }
+    match kind {
+        ModelKind::Chat => {}
+        ModelKind::Embedding => return Ok(mk(1, Coded::new(Code::VerdictEmbedding))),
+        _ => return Err(err(Code::PlanUnsupported, &[])),
+    }
+    let Some(p) = plan else { return Ok(mk(1, Coded::new(Code::VerdictNoEstimate))); };
+    if !p.fits {
+        return Ok(mk(2, Coded::new(Code::VerdictNotFit)
+            .with("vram", p.vram_bytes).with("ram", p.ram_bytes)
+            .with("have_vram", hw.vram_bytes).with("have_ram", hw.ram_bytes)));
+    }
+    Ok(match p.offload {
+        Offload::FullGpu => mk(0, Coded::new(Code::VerdictFullGpu)),
+        Offload::CpuMoe { cpu_moe_layers, total_layers } => mk(1, Coded::new(Code::VerdictMoe).with("cpu_moe_layers", cpu_moe_layers).with("total_layers", total_layers)),
+        Offload::GpuLayers { gpu_layers, total_layers } => mk(1, Coded::new(Code::VerdictPartial).with("gpu_layers", gpu_layers).with("total_layers", total_layers)),
+        Offload::CpuOnly => mk(1, Coded::new(Code::VerdictCpuOnly)),
+    })
+}
+
+/// Judge an exact local llama.cpp row from the selected row's own header and the effective hardware (no Hub probe,
+/// no revision substitution). A read or shape failure is unverified, never a guessed smooth or a name-based ban.
+fn exact_row_compat(path: &Path, hw: &plinth_runtime::HardwareProfile) -> Result<Value, String> {
+    use plinth_hub::compat::LlamaCppBuild;
+    use plinth_hub::estimate::{Estimator, ModelShape, WeightProfile};
+    let model_files = plinth_engines::ModelFiles::from_gguf(path).ok();
+    let facts_arch = model_files.as_ref().and_then(|m| m.facts.architecture.clone());
+    let total_bytes = model_files.as_ref().map(|m| m.total_bytes).unwrap_or_else(|| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
+    let header = read_local_gguf_header(path);
+    let arch = header.as_ref().and_then(|h| h.architecture().map(str::to_owned)).or(facts_arch).filter(|a| !a.is_empty()).unwrap_or_else(|| "(unknown)".into());
+    let hub_hw = super::hw::hub_hardware(hw);
+    let mut total_layers = 0u32;
+    let mut plan = None;
+    if let Some(h) = &header {
+        total_layers = h.arch_u64("block_count").unwrap_or(0) as u32;
+        let traits = LlamaCppBuild::pinned().traits(&arch);
+        if let Ok(shape) = ModelShape::from_gguf(h, &traits) {
+            total_layers = shape.n_layer;
+            let complete = model_files.as_ref().map(|m| m.shards.len() == 1).unwrap_or(true);
+            let weights = WeightProfile::from_tensors(&h.tensors, shape.n_layer, total_bytes, complete);
+            plan = Some(Estimator::new(&shape, &weights, &hub_hw).recommend().plan);
+        }
+    }
+    exact_row_verdict(&arch, plan.as_ref(), total_layers, total_bytes, &hub_hw)
+}
+
+/// The published projector from a cached probe for the same repository and exact row folder. A non-main
+/// row never borrows a cached `main` report; missing cache metadata means no fabricated download entry.
+fn cached_exact_row_projector(app: &Arc<App>, repo: &str, folder: &str) -> Option<(String, u64, Option<String>)> {
+    let repo_l = repo.to_ascii_lowercase();
+    let folder_l = folder.to_ascii_lowercase();
+    let main_prefix = format!("{repo_l}#");
+    let folder_prefix = format!("{repo_l}@{folder_l}#");
+    let probes = app.probes.lock().unwrap();
+    for (key, (_at, rep, _ms)) in probes.iter() {
+        if !rep.repo.eq_ignore_ascii_case(repo) { continue; }
+        let matches_row = if folder_l == "main" {
+            key.starts_with(&main_prefix) || folder_prefix.len() > repo_l.len() + 2 && key.starts_with(&folder_prefix)
+        } else {
+            key.starts_with(&folder_prefix)
+                || rep.revision.eq_ignore_ascii_case(folder)
+                || rep.resolved_sha.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(folder))
+        };
+        if !matches_row { continue; }
+        if let Some(f) = rep.mmproj.first().and_then(|g| g.files.first()) {
+            if !f.path.is_empty() {
+                return Some((f.path.clone(), f.size, f.sha256.clone()));
+            }
+        }
+    }
+    None
+}
+
 /// Build a llama.cpp plan for an explicit existing library row without probing or substituting Hub `main`.
-/// The selected row's own revision, file path, launch identity and saved configuration are carried by the plan.
-async fn plan_exact_llama_cpp(app: &Arc<App>, req: &PlanReq, root: &Path, facts: &plinth_engines::HardwareFacts) -> Result<Value, String> {
+/// The selected row's own revision, file path, launch identity, metadata, hardware judgment and saved
+/// configuration are carried by the plan.
+async fn plan_exact_llama_cpp(
+    app: &Arc<App>,
+    req: &PlanReq,
+    root: &Path,
+    facts: &plinth_engines::HardwareFacts,
+    hw: &Arc<plinth_runtime::HardwareProfile>,
+) -> Result<Value, String> {
     let file = req.file.clone().unwrap_or_default();
     let id = req.library_id.as_deref().map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned)
         .ok_or_else(|| err(Code::PlanNeedsFiles, &[("engine", json!("llama.cpp"))]))?;
@@ -214,34 +378,85 @@ async fn plan_exact_llama_cpp(app: &Arc<App>, req: &PlanReq, root: &Path, facts:
         super::library::resolve_listed_model_file(&r2, &repo2, None, &file2, &id2, super::library::ShardCheck::CachedOrFresh)
     })
     .await
-    .map_err(|e| e.to_string())?
-    .ok_or_else(|| err(Code::PlanNeedsFiles, &[("engine", json!("llama.cpp"))]))?;
+    .map_err(|e| e.to_string())?;
+    let choice = match choice {
+        Some(c) => c,
+        None => {
+            let (r3, repo3, file3, id3) = (root.to_path_buf(), req.repo.clone(), req.file.clone().unwrap_or_default(), id.clone());
+            let missing = tokio::task::spawn_blocking(move || super::library::listed_split_missing(&r3, &repo3, &file3, &id3))
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(e) = missing {
+                return Err(errors::from_engines(&e).plain());
+            }
+            return Err(err(Code::PlanNeedsFiles, &[("engine", json!("llama.cpp"))]));
+        }
+    };
     let (file_name, selected_id) = match choice.launch_target(&req.repo) {
         Some((file, id)) => (file.to_string(), id),
         None => (choice.file.clone(), id),
     };
     let size = std::fs::metadata(&choice.path).map_err(|e| e.to_string())?.len();
-    let files = vec![(file_name.clone(), size, None::<String>)];
     let revision = choice.revision.clone();
+    let verdict = {
+        let (p, h) = (choice.path.clone(), hw.clone());
+        tokio::task::spawn_blocking(move || exact_row_compat(&p, &h)).await.map_err(|e| e.to_string())??
+    };
+    // The published projector can only come from trusted cached probe metadata for this same row folder;
+    // there is no Hub main fallback here. A missing projector is offered for download, never fetched silently.
+    let local_mm = plinth_engines::vision::multimodal_state(&choice.path, None);
+    let mut mm_state = serde_json::to_value(&local_mm).unwrap_or(Value::Null);
+    let published_projector = cached_exact_row_projector(app, &req.repo, &choice.revision);
+    let mut projector_entry: Option<(String, u64, Option<String>)> = None;
+    if let Some((name, bytes, sha)) = published_projector {
+        mm_state["understands_images"] = json!(true);
+        if local_mm.projector_present {
+            mm_state["projector_present"] = json!(true);
+            mm_state["projector_fetchable"] = json!(false);
+        } else {
+            mm_state["projector_present"] = json!(false);
+            mm_state["projector_fetchable"] = json!(true);
+            projector_entry = Some((name, bytes, sha));
+        }
+    }
+    let card = json!({
+        "multimodal": mm_state,
+        "projector_file": projector_entry.as_ref().map(|p| p.0.clone()).unwrap_or_default(),
+        "projector_bytes": projector_entry.as_ref().map(|p| p.1).unwrap_or(0),
+        "projector_sha256": projector_entry.as_ref().and_then(|p| p.2.clone()),
+    });
+    let weights_files = vec![(file_name.clone(), size, None::<String>)];
+    let all_files = with_projector_file(weights_files, &card);
+    let projector_missing = all_files.len() > 1;
+    // Only the explicit projector action (or a projector already present locally) puts the projector in
+    // the run's fetch list; the default plan still exposes the published entry as an offer.
+    let files: Vec<(String, u64, Option<String>)> = if projector_missing && !req.download_projector {
+        all_files.iter().take(1).cloned().collect()
+    } else {
+        all_files.clone()
+    };
     let bi = {
         let (a, r, f) = (app.clone(), root.to_path_buf(), facts.clone());
         tokio::task::spawn_blocking(move || engine::build_info(&a, &r, &f)).await.map_err(|e| e.to_string())?
     };
     let engine_dl = if bi.installed || bi.found_existing.is_some() { 0 } else { bi.size_mb.saturating_mul(1_000_000) };
-    // The row's file is already local; the local marker keeps space accounting on the reuse path and never changes plan.repo.
-    let space = space::plan(root, &format!("local/{}", req.repo), &revision, &files, None, engine_dl);
+    let local_flags: Vec<bool> = files.iter().enumerate().map(|(i, _)| i == 0 || !projector_missing).collect();
+    let space = space::plan_with_reuse(root, &req.repo, &revision, &files, None, engine_dl, Some(&local_flags));
     let (dl_bytes, reuse_bytes) = (space.fetch, space.reuse);
     let free = space.volumes[0].free;
     let mut problems: Vec<_> = space.problem().into_iter().collect();
     let big = Big { download_bytes: dl_bytes.saturating_add(engine_dl), write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
     if let Some(r) = big.refused() { problems.push(r); }
     let problems: Vec<Value> = problems.iter().map(|c| c.to_json()).collect();
-    let downloads = vec![json!({
-        "name": file_name, "size_gb": gb(size), "reuse": true,
-        "source": "huggingface", "source_endpoint": "", "identity": "huggingface", "fallback": Value::Null,
-    })];
+    let downloads: Vec<Value> = all_files.iter().enumerate().map(|(i, (name, bytes, _))| {
+        let reused = i == 0 || !projector_missing;
+        json!({
+            "name": name, "size_gb": gb(*bytes), "reuse": reused,
+            "source": "huggingface", "source_endpoint": "", "identity": "huggingface", "fallback": Value::Null,
+        })
+    }).collect();
     let source = source_fields(app, false);
-    let multimodal = serde_json::to_value(plinth_engines::vision::multimodal_state(&choice.path, None)).unwrap_or(Value::Null);
+    let multimodal = multimodal_state_for_plan(&card, &downloads);
     let id_s = app.next_id("plan");
     let name = req.repo.rsplit('/').next().unwrap_or(&req.repo).to_string();
     let quant = plinth_runtime::library::guess_quant(&name, &[choice.path.clone()]).unwrap_or_default();
@@ -267,8 +482,9 @@ async fn plan_exact_llama_cpp(app: &Arc<App>, req: &PlanReq, root: &Path, facts:
     pj["ok"] = json!(problems.is_empty());
     pj["problems"] = json!(problems);
     pj["needs_convert"] = json!(false);
-    pj["verdict"] = json!({"level": "smooth"});
+    pj["verdict"] = verdict;
     pj["confirm"] = big.json();
+    pj["projector_download"] = json!(req.download_projector);
     pj["multimodal"] = multimodal.clone();
     pj["run_vision"] = plan_run_vision(&multimodal);
     pj["engine_install"] = json!({ "needed": !bi.installed, "label": bi.label, "size_mb": bi.size_mb });
@@ -276,7 +492,7 @@ async fn plan_exact_llama_cpp(app: &Arc<App>, req: &PlanReq, root: &Path, facts:
     pj["engine_default"] = json!("llama_cpp");
     pj["steps"] = json!([
         { "key": "check", "label_key": "prepare.step.check", "detail": m(Code::PlanStepCheck) },
-        { "key": "download", "label_key": "prepare.step.download", "detail": m(Code::PlanStepDlReuse) },
+        { "key": "download", "label_key": "prepare.step.download", "detail": if dl_bytes == 0 { m(Code::PlanStepDlReuse) } else { mp(Code::PlanStepDownload, &[("size", json!(dl_bytes))]) } },
         { "key": "convert", "label_key": "prepare.step.convert", "detail": m(Code::PlanStepNoConvert) },
         { "key": "launch", "label_key": "prepare.step.launch", "detail": m(Code::PlanStepLaunch) },
     ]);
@@ -331,7 +547,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     // refuse a deleted one) instead of planning Hub main or a matching import.
     let exact_row = req.library_id.as_deref().map(str::trim).is_some_and(|id| !id.is_empty());
     if exact_row && !req.repo.starts_with("local/") && req.revision.is_none() && req.engine.as_deref() == Some("llama_cpp") {
-        return plan_exact_llama_cpp(app, &req, &root, &facts).await;
+        return plan_exact_llama_cpp(app, &req, &root, &facts, &hw).await;
     }
     let (name, quant, files, verdict, revision, card, source_info) = if req.repo.starts_with("local/") {
         let card = super::library::local_card(app, &req.repo).await?;
@@ -406,7 +622,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             tokio::task::spawn_blocking(move || super::library::matching_import(&root, &files)).await.map_err(|e| e.to_string())?
         };
         if let Some(local) = imported {
-            let mut j = Box::pin(plan(app, h, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone(), revision: None, smart_source_commit: None, source: None, library_id: None })).await?;
+            let mut j = Box::pin(plan(app, h, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone(), revision: None, smart_source_commit: None, source: None, library_id: None, download_projector: false })).await?;
             j["preferred_local"] = json!(local);
             j["hub_repo"] = json!(req.repo);
             return Ok(j);
@@ -833,8 +1049,16 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
     let hw = app.refresh_hardware().await;
     // Refresh the download plan after confirmation. Whole-file estimates
     // would refuse already allocated parts and fully cached downloads.
-    let space_repo = if exact_row_plan { format!("local/{}", plan.repo) } else { plan.repo.clone() };
-    let space = space::plan(&plan.library_root, &space_repo, &plan.revision, &plan.files, native_download.then_some(plan.file_label.as_str()), 0);
+    let space = if exact_row_plan {
+        // Exact-row weights are already local, but an explicitly requested missing projector is fetched:
+        // keep the per-file reuse flags the plan approved so space and progress account for it.
+        let reuse: Vec<bool> = plan.files.iter().enumerate().map(|(i, _)| {
+            plan.json["downloads"].as_array().and_then(|a| a.get(i)).and_then(|d| d["reuse"].as_bool()).unwrap_or(true)
+        }).collect();
+        space::plan_with_reuse(&plan.library_root, &plan.repo, &plan.revision, &plan.files, native_download.then_some(plan.file_label.as_str()), 0, Some(&reuse))
+    } else {
+        space::plan(&plan.library_root, &plan.repo, &plan.revision, &plan.files, native_download.then_some(plan.file_label.as_str()), 0)
+    };
     if let Some(problem) = space.problem() {
         let u = UiErr::of(problem);
         app.log(&h, "error", "prepare", format!("The check failed: {}", u.english()));
@@ -1700,6 +1924,7 @@ mod tests {
             repo: repo.into(), file: Some(relative.into()), engine: Some("polystrata".into()),
             library_root: Some(root.to_string_lossy().into_owned()), revision: None,
             smart_source_commit: None, source: None, library_id: None,
+            download_projector: false,
         };
         let pj = plan_q4(&state, &handle, &req, plinth_engines::EngineId::Polystrata, &hw, &root,
             "RPBizkit-Gemma4-v2-26B-A4B".into(), "Q4_K_M".into(), Value::Null).await.expect("plan_q4");
@@ -1776,6 +2001,7 @@ mod tests {
             repo: repo.into(), file: Some(relative.into()), engine: Some("polystrata".into()),
             library_root: Some(root.to_string_lossy().into_owned()), revision: None,
             smart_source_commit: None, source: None, library_id: Some(v2_id.clone()),
+            download_projector: false,
         };
         let pj = plan_q4(&state, &handle, &req, plinth_engines::EngineId::Polystrata, &hw, &root,
             "RPBizkit-Gemma4-v2-26B-A4B".into(), "Q4_K_M".into(), Value::Null).await.expect("plan_q4 v2");
@@ -1986,6 +2212,7 @@ mod tests {
             repo: repo.into(), file: Some(file.into()), engine: Some("strata".into()),
             library_root: Some(root.to_string_lossy().into_owned()), revision: None,
             smart_source_commit: None, source: None, library_id,
+            download_projector: false,
         };
         let pj = plan(&state, &handle, make_req(Some(download_id.clone()))).await.expect("the explicit download row plans without matching_import substitution");
         assert_eq!(pj["repo"], json!(repo), "the download row is kept: {pj}");
@@ -2057,6 +2284,7 @@ mod tests {
             repo: mixed.manifest_id, file: Some(first.into()), engine: Some("strata".into()),
             library_root: Some(root.to_string_lossy().into_owned()), revision: None,
             smart_source_commit: None, source: None, library_id: Some(row_id.clone()),
+            download_projector: false,
         };
         let pj = plan(&state, &handle, req).await?;
         assert_eq!(pj["library_id"], json!(row_id), "{pj}");
@@ -2130,6 +2358,7 @@ mod tests {
             repo: repo.into(), file: Some(file.into()), engine: Some("llama_cpp".into()),
             library_root: Some(root.to_string_lossy().into_owned()), revision: None,
             smart_source_commit: None, source: None, library_id,
+            download_projector: false,
         };
         let pj = plan(&state, &handle, req(Some(v2_id.clone()))).await
             .unwrap_or_else(|e| panic!("an explicit llama.cpp library row plans locally: {e}"));
@@ -2159,5 +2388,238 @@ mod tests {
         assert_eq!(crate::real::library::resolve_choice(&root, repo, None, file, Some(&v2_id)).1, None, "Start refuses the deleted exact row");
         assert!(!crate::real::lifecycle::auto_load_choice_present(&root, repo, None, file, Some(&v2_id), "llama_cpp"), "auto-load skips the deleted row");
         assert!(crate::real::library::listed_probe(&state, repo, None, Some(file), &v2_id).await.is_err(), "Launch Parameters refuses the deleted row");
+    }
+
+    fn exact_llama_handle(state: &Arc<App>) -> tauri::AppHandle {
+        tauri::Builder::default().any_thread().manage(state.clone())
+            .build(tauri::generate_context!()).expect("an isolated Tauri handle").handle().clone()
+    }
+
+    fn arch_gguf_bytes(arch: &str, name: &str) -> Vec<u8> {
+        use plinth_hub::gguf::builder::{GgufBuilder, V};
+        GgufBuilder::new()
+            .kv("general.architecture", V::Str(arch.into()))
+            .kv("general.name", V::Str(name.into()))
+            .kv(&format!("{arch}.block_count"), V::U32(2))
+            .kv(&format!("{arch}.embedding_length"), V::U32(64))
+            .kv(&format!("{arch}.context_length"), V::U32(4096))
+            .kv(&format!("{arch}.attention.head_count"), V::U32(2))
+            .kv(&format!("{arch}.attention.head_count_kv"), V::U32(1))
+            .kv(&format!("{arch}.feed_forward_length"), V::U32(128))
+            .tensor("blk.0.attn_q.weight", &[4, 4], 0)
+            .build(64)
+    }
+
+    fn huge_kv_gguf_bytes() -> Vec<u8> {
+        use plinth_hub::gguf::builder::{GgufBuilder, V};
+        GgufBuilder::new()
+            .kv("general.architecture", V::Str("llama".into()))
+            .kv("general.name", V::Str("Huge KV fixture".into()))
+            .kv("llama.block_count", V::U32(2000))
+            .kv("llama.embedding_length", V::U32(32768))
+            .kv("llama.context_length", V::U32(262144))
+            .kv("llama.attention.head_count", V::U32(128))
+            .kv("llama.attention.head_count_kv", V::U32(128))
+            .kv("llama.attention.key_length", V::U32(512))
+            .kv("llama.feed_forward_length", V::U32(32768))
+            .tensor("blk.0.attn_q.weight", &[4, 4], 0)
+            .build(64)
+    }
+
+    fn cached_probe_with_mmproj(repo: &str, rev: &str, name: &str, size: u64, sha: &str) -> plinth_hub::ProbeReport {
+        plinth_hub::ProbeReport {
+            schema: 1, label: "estimate", repo: repo.into(), revision: rev.into(),
+            source: plinth_hub::RepoSource::HuggingFace, resolved_sha: None,
+            endpoint: "http://127.0.0.1:9".into(), kind: plinth_hub::probe::RepoKind::Gguf,
+            info: Default::default(), file_count: 2, total_bytes: size, model: None, variants: vec![],
+            recommended_variant: None, recommendation: None, compat: vec![],
+            mmproj: vec![plinth_hub::repo::GgufGroup {
+                id: name.trim_end_matches(".gguf").trim_end_matches(".GGUF").into(),
+                kind: plinth_hub::repo::GgufKind::Mmproj, quant: None,
+                files: vec![plinth_hub::repo::RepoFile { path: name.into(), size, sha256: Some(sha.into()) }],
+                total_bytes: size, shards_expected: 1, complete: true,
+            }],
+            other_gguf: vec![], native_packs: vec![], repo_files: vec![], safetensors: None,
+            config_files: Default::default(), header: None, hardware: plinth_hub::Hardware::new(16.0, 32.0),
+            llama_cpp_tag: "b12971".into(), usage: Default::default(), notes: vec![], plan_at: None,
+            shape: None, profile: None,
+        }
+    }
+
+    /// Devin #364 severe 1: an exact-row llama.cpp plan must never mark a split with a missing piece as ready.
+    /// Ordinary missing pieces give the actionable shard_missing recovery (including renamed copies).
+    #[tokio::test]
+    async fn exact_llama_cpp_incomplete_split_refuses_with_actionable_recovery_and_no_ready_plan() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        state.settings.lock().unwrap().active_library = Some(root.clone());
+        let handle = exact_llama_handle(&state);
+
+        let repo = "synthetic/Incomplete-Split-GGUF";
+        let first = "model-00001-of-00002.gguf";
+        let first_bytes = plan_split_part(0, 2, 1);
+        let dir = root.join("models").join(repo).join("main");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(first), &first_bytes).unwrap();
+        let req = PlanReq {
+            repo: repo.into(), file: Some(first.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(format!("{repo}/main/{first}")),
+            download_projector: false,
+        };
+        let err = plan(&state, &handle, req).await.expect_err("an incomplete split must not be ready");
+        assert!(err.contains("\"shard_missing\""), "ordinary missing shard keeps the actionable code: {err}");
+        assert!(err.contains("model-00002-of-00002.gguf"), "the missing shard is named: {err}");
+        assert!(err.contains("\"expected\":2"), "the split count is carried: {err}");
+        assert!(state.plans.lock().unwrap().is_empty(), "no ready plan is stored for an incomplete split");
+        assert_eq!(resolve_exact_plan_row(&root, repo, first, &format!("{repo}/main/{first}")), None, "Start refuses the same incomplete row");
+        assert_eq!(std::fs::read(dir.join(first)).unwrap(), first_bytes, "the selected row's file is untouched");
+        let listed: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(listed, vec![first.to_string()], "planning creates, renames and deletes nothing in the row");
+
+        let repo2 = "synthetic/Ambiguous-Renamed-GGUF";
+        let first2 = "model-00001-of-00002.gguf";
+        let dir2 = root.join("models").join(repo2).join("main");
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(dir2.join(first2), &plan_split_part(0, 2, 1)).unwrap();
+        std::fs::write(dir2.join("model-00002-of-00002-2.gguf"), &plan_split_part(1, 2, 2)).unwrap();
+        std::fs::write(dir2.join("model-00002-of-00002-3.gguf"), &plan_split_part(1, 2, 3)).unwrap();
+        let req2 = PlanReq {
+            repo: repo2.into(), file: Some(first2.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(format!("{repo2}/main/{first2}")),
+            download_projector: false,
+        };
+        let err = plan(&state, &handle, req2).await.expect_err("ambiguous renamed copies must not be ready");
+        assert!(err.contains("\"shard_missing\"") && err.contains("model-00002-of-00002-2.gguf"), "the renamed candidates are actionable: {err}");
+        assert!(state.plans.lock().unwrap().is_empty(), "no plan was stored for the ambiguous split");
+        assert!(dir2.join("model-00002-of-00002-2.gguf").is_file() && dir2.join("model-00002-of-00002-3.gguf").is_file(), "the refusal never deletes or renames files");
+    }
+
+    /// Codex r4966584078: the exact llama.cpp plan judges compatibility from the selected row's own GGUF metadata and
+    /// hardware. Structurally impossible kinds are blocked; an insufficient estimate or unverified warning may still try;
+    /// file names are never a ban list and neither another folder nor Hub main replaces the selected revision.
+    #[tokio::test]
+    async fn exact_llama_cpp_compat_uses_selected_row_metadata_and_keeps_attemptable_estimates() {
+        let _budget = crate::real::qeng::budget_env::BudgetEnv::unset();
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let repo = "synthetic/Compat-Row-GGUF";
+        let main_file = "llama-name.gguf";
+        let v2_file = "eagle3-name.gguf";
+        let huge_file = "huge-context.gguf";
+        let unknown_file = "unknown-arch.gguf";
+        let main_dir = root.join("models").join(repo).join("main");
+        let v2_dir = root.join("models").join(repo).join("v2");
+        let huge_dir = root.join("models").join(repo).join("huge");
+        let unknown_dir = root.join("models").join(repo).join("unknown");
+        for p in [&main_dir, &v2_dir, &huge_dir, &unknown_dir] { std::fs::create_dir_all(p).unwrap(); }
+        let main_bytes = arch_gguf_bytes("eagle3", "draft head");
+        let v2_bytes = arch_gguf_bytes("llama", "chat model with a misleading filename");
+        let huge_bytes = huge_kv_gguf_bytes();
+        let unknown_bytes = arch_gguf_bytes("totally-new-arch", "unverified fixture");
+        std::fs::write(main_dir.join(main_file), &main_bytes).unwrap();
+        std::fs::write(v2_dir.join(v2_file), &v2_bytes).unwrap();
+        std::fs::write(huge_dir.join(huge_file), &huge_bytes).unwrap();
+        std::fs::write(unknown_dir.join(unknown_file), &unknown_bytes).unwrap();
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        state.settings.lock().unwrap().active_library = Some(root.clone());
+        state.settings.lock().unwrap().endpoints = vec!["http://127.0.0.1:9".into()];
+        let handle = exact_llama_handle(&state);
+        let req = |folder: &str, file: &str| PlanReq {
+            repo: repo.into(), file: Some(file.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(format!("{repo}/{folder}/{file}")),
+            download_projector: false,
+        };
+
+        let supported = plan(&state, &handle, req("v2", v2_file)).await
+            .unwrap_or_else(|e| panic!("a chat architecture in the selected v2 row plans even when the file name says eagle3: {e}"));
+        assert_eq!(supported["revision"], json!("v2"), "{supported}");
+        assert_ne!(supported["verdict"]["level"], json!("unsupported"), "{supported}");
+        assert!(matches!(supported["verdict"]["level"].as_str(), Some("smooth" | "slow")), "a compatible row keeps a compatibility verdict: {supported}");
+        assert_eq!(supported["ok"], json!(true), "{supported}");
+
+        let err = plan(&state, &handle, req("main", main_file)).await
+            .expect_err("a draft head selected in main is structurally unsupported even beside a compatible v2 row");
+        assert!(err.contains("plan_unsupported"), "a confirmed impossible kind is blocked: {err}");
+
+        let huge = plan(&state, &handle, req("huge", huge_file)).await
+            .unwrap_or_else(|e| panic!("an insufficient estimate warns but still plans: {e}"));
+        assert_eq!(huge["verdict"]["level"], json!("insufficient"), "an insufficient estimate warns but still plans: {huge}");
+        assert_eq!(huge["ok"], json!(true), "the estimate alone never refuses an attempt: {huge}");
+        let unknown = plan(&state, &handle, req("unknown", unknown_file)).await
+            .unwrap_or_else(|e| panic!("an unverified architecture warns but still plans: {e}"));
+        assert_eq!(unknown["verdict"]["level"], json!("slow"), "{unknown}");
+        assert_eq!(unknown["verdict"]["level_label"], json!("unverified"), "{unknown}");
+        assert_eq!(unknown["ok"], json!(true), "{unknown}");
+        assert_eq!(std::fs::read(main_dir.join(main_file)).unwrap(), main_bytes);
+        assert_eq!(std::fs::read(v2_dir.join(v2_file)).unwrap(), v2_bytes);
+        assert_eq!(std::fs::read(huge_dir.join(huge_file)).unwrap(), huge_bytes);
+        assert_eq!(std::fs::read(unknown_dir.join(unknown_file)).unwrap(), unknown_bytes);
+    }
+
+    /// Devin #364 non-severe 2: a published vision projector missing beside an exact local row is offered as an explicit
+    /// download entry (from cached repository metadata, never by requerying Hub main); default runs do not fetch it.
+    #[tokio::test]
+    async fn exact_llama_cpp_offers_missing_published_projector_without_silent_download() {
+        let _budget = crate::real::qeng::budget_env::BudgetEnv::unset();
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let repo = "synthetic/Vision-Row-GGUF";
+        let file = "nested/model-Q4_K_M.gguf";
+        let model_bytes = arch_gguf_bytes("gemma3", "vision fixture");
+        let dir = root.join("models").join(repo).join("main");
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join(file), &model_bytes).unwrap();
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        state.settings.lock().unwrap().active_library = Some(root.clone());
+        let probe = cached_probe_with_mmproj(repo, "main", "mmproj-F16.GGUF", 2_000_000_000, &"a".repeat(64));
+        state.probes.lock().unwrap().insert(format!("{}#auto", repo.to_ascii_lowercase()), (std::time::Instant::now(), Arc::new(probe), 0));
+        let handle = exact_llama_handle(&state);
+        let req = PlanReq {
+            repo: repo.into(), file: Some(file.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(format!("{repo}/main/{file}")),
+            download_projector: false,
+        };
+        let pj = plan(&state, &handle, req).await.unwrap_or_else(|e| panic!("a vision exact row with a published missing projector plans: {e}"));
+        assert_eq!(pj["multimodal"]["understands_images"], json!(true), "{pj}");
+        assert_eq!(pj["multimodal"]["projector_fetchable"], json!(true), "the published projector stays fetchable: {pj}");
+        assert_eq!(pj["multimodal"]["projector_present"], json!(false), "the projector is not local: {pj}");
+        let downloads = pj["downloads"].as_array().expect("downloads");
+        assert_eq!(downloads.len(), 2, "weights plus the published projector entry: {pj}");
+        assert_eq!(downloads[1]["name"], json!("mmproj-F16.GGUF"), "{pj}");
+        assert_eq!(downloads[1]["reuse"], json!(false), "the missing projector is a fetch, not reuse: {pj}");
+        let stored = state.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored plan");
+        assert_eq!(stored.files.len(), 1, "the default plan must not include the missing projector in the run's fetch list: {pj}");
+        assert_eq!(pj["confirm"]["required"], json!(false), "the default plan does not ask to download the big projector: {pj}");
+        assert!(guard::check_run(&pj, false).is_ok(), "the default plan needs no projector download approval: {pj}");
+        assert!(!dir.join("mmproj-F16.GGUF").exists(), "planning downloads nothing silently");
+        assert_eq!(std::fs::read(dir.join(file)).unwrap(), model_bytes, "the selected model file is untouched");
+
+        // The explicit "download the projector" action is the only path that adds it to the run's fetch list.
+        let req = PlanReq {
+            repo: repo.into(), file: Some(file.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(format!("{repo}/main/{file}")),
+            download_projector: true,
+        };
+        let chosen = plan(&state, &handle, req).await.unwrap_or_else(|e| panic!("the explicit projector download plan works: {e}"));
+        assert_eq!(chosen["projector_download"], json!(true), "{chosen}");
+        assert!(chosen["download_gb"].as_f64().unwrap_or(0.0) >= 2.0, "the explicit choice accounts for the projector fetch: {chosen}");
+        assert_eq!(chosen["confirm"]["required"], json!(true), "the explicit big projector download needs approval: {chosen}");
+        let refused = guard::check_run(&chosen, false).expect_err("the big projector download needs the user's yes");
+        assert_eq!(refused.coded.code, Code::GuardConfirmNeeded, "{}", refused.plain());
+        guard::check_run(&chosen, true).expect("confirmation approves the exact explicit projector download");
+        let stored = state.plans.lock().unwrap().get(chosen["id"].as_str().unwrap()).cloned().expect("stored explicit plan");
+        assert_eq!(stored.files.len(), 2, "the explicit plan includes the missing projector: {chosen}");
+        assert_eq!(stored.files[1].0, "mmproj-F16.GGUF");
+        assert_eq!(chosen["downloads"][1]["reuse"], json!(false), "{chosen}");
+        assert!(!dir.join("mmproj-F16.GGUF").exists(), "even the explicit plan fetches nothing until the user starts it");
     }
 }

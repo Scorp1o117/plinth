@@ -250,11 +250,14 @@ pub struct PlanArgs {
     /// The exact library file id the page picked; absent for the old repo/file lookup.
     #[serde(default)]
     library_id: Option<String>,
+    /// Explicit user choice to fetch the published vision projector (never implied by a normal plan/run).
+    #[serde(default)]
+    download_projector: bool,
 }
 
 impl From<PlanArgs> for PlanReq {
     fn from(a: PlanArgs) -> PlanReq {
-        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root, revision: a.revision, smart_source_commit: a.smart_source_commit, source: a.source, library_id: a.library_id }
+        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root, revision: a.revision, smart_source_commit: a.smart_source_commit, source: a.source, library_id: a.library_id, download_projector: a.download_projector }
     }
 }
 
@@ -350,6 +353,7 @@ pub async fn download_retry_plan(handle: AppHandle, app: A<'_>, req: TaskReq) ->
         // network pin is only needed for an automatic HF download stored under main.
         smart_source_commit: if record["revision"].is_null() { field("smart_source_commit") } else { None },
         library_id: None,
+        download_projector: false,
     };
     let result = prepare::plan(app.inner(), &handle, input).await?;
     let mut plans = app.plans.lock().unwrap();

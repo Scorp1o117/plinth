@@ -1203,7 +1203,7 @@ pub fn ready_or_explain_for_model(app: &App, root: &Path, id: EngineId, model_pa
 }
 
 #[cfg(test)]
-mod budget_env {
+pub(crate) mod budget_env {
     use std::ffi::OsString;
     use std::sync::{Mutex, MutexGuard};
 
@@ -1214,14 +1214,14 @@ mod budget_env {
     /// The budget variable for one test. A test that plans or starts a download takes it, because a limit in the environment
     /// changes what a plan is refused for and what its `confirm` block says — and a parent that starts the tests may have one
     /// set (`fulltest.ps1` does). The lock is held for the whole test and the old value comes back on drop.
-    pub(super) struct BudgetEnv {
+    pub(crate) struct BudgetEnv {
         saved: Option<OsString>,
         _lock: MutexGuard<'static, ()>,
     }
 
     impl BudgetEnv {
         /// The variable unset: what a person without `PLINTH_MAX_NEW_BYTES` gets.
-        pub(super) fn unset() -> BudgetEnv {
+        pub(crate) fn unset() -> BudgetEnv {
             let lock = BUDGET_ENV.lock().unwrap_or_else(|e| e.into_inner());
             let saved = std::env::var_os("PLINTH_MAX_NEW_BYTES");
             // SAFETY: the lock is held, so no other test of this binary touches the variable, and the value is put back on drop.
@@ -2936,6 +2936,7 @@ mod ple_step_b_desktop_tests {
             repo: fx.repo.clone(), file: Some(FIRST.into()), engine: Some("strata".into()),
             library_root: Some(fx.root.to_string_lossy().into_owned()), revision: None,
             smart_source_commit: None, source: None, library_id: Some(fx.model_id.clone()),
+            download_projector: false,
         };
         let pj = crate::real::prepare::plan(&app, &h, req).await.expect("the public Prepare entrypoint accepts the proven PLE last piece");
         assert_eq!(pj["library_id"], json!(fx.model_id), "{pj}");
@@ -2990,6 +2991,7 @@ mod ple_step_b_desktop_tests {
             repo: fx.repo.clone(), file: Some(FIRST.into()), engine: Some("strata".into()),
             library_root: Some(fx.root.to_string_lossy().into_owned()), revision: None,
             smart_source_commit: None, source: None, library_id: Some(fx.model_id.clone()),
+            download_projector: false,
         };
 
         // No explicit table keeps the original missing-shard refusal.

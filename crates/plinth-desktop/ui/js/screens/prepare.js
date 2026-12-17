@@ -642,7 +642,7 @@ export const actions = {
     P.visionFetch = 'busy';
     render();
     try {
-      const r = await api.downloadStart(cur.repo, cur.file, cur.engine, P.plan?.library_root || S.settings?.library_root, false, cur.source, cur.revision, cur.revision ? undefined : P.plan?.smart_source_commit || cur.smart_source_commit);
+      const r = await api.downloadStart(cur.repo, cur.file, cur.engine, P.plan?.library_root || S.settings?.library_root, false, cur.source, cur.revision, cur.revision ? undefined : P.plan?.smart_source_commit || cur.smart_source_commit, true);
       newRun(r.task_id, r.plan, 'download_only');
       P.visionFetch = 'done';
     } catch (e) {

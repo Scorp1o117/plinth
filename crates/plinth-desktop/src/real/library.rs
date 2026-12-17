@@ -617,6 +617,17 @@ pub(super) fn resolve_listed_model_file(root: &Path, repo: &str, revision: Optio
     resolve_listed_model_file_with_policy(root, repo, revision, file, library_id, check, SplitPolicy::Strict)
 }
 
+/// The engine's actionable `ShardMissing` error for an exact listed row whose split cannot resolve.
+/// Used after strict resolution fails so an ordinary missing or ambiguous piece names its expected
+/// count, missing file and renamed candidates instead of a generic "files needed" refusal.
+pub(super) fn listed_split_missing(root: &Path, repo: &str, file: &str, library_id: &str) -> Option<plinth_engines::Error> {
+    let path = listed_model_resolution_for(root, repo, None, file, library_id, LibraryPathUse::Probe, ShardCheck::CachedOnly, SplitPolicy::Strict)?.path;
+    match plinth_engines::ModelFiles::from_gguf(&path) {
+        Err(e @ plinth_engines::Error::ShardMissing { .. }) => Some(e),
+        _ => None,
+    }
+}
+
 /// Prepare's Strata route may resolve a mixed row with only the last split piece absent so the explicit
 /// PLE table can be proven against the present shards by the PLE-aware opener.
 pub(super) fn resolve_listed_model_file_allowing_missing_last(root: &Path, repo: &str, revision: Option<&str>, file: &str, library_id: &str, check: ShardCheck) -> Option<ResolvedModelFile> {
@@ -657,11 +668,35 @@ fn coherent_mixed_split(root: &Path, rev_dir: &Path, first: &FolderFile, files: 
         return None;
     }
     let first_dir = first.absolute.parent()?;
-    // Keep existing error/reporting behavior for ordinary co-located or incomplete local sets.
-    let mixed = parts.values().any(|f| f.absolute.parent() != Some(first_dir));
-    if !mixed { return Some(first.absolute.clone()); }
-    if split_policy == SplitPolicy::Strict && parts.len() != shard.total as usize { return None; }
     let allow_missing_last = split_policy == SplitPolicy::AllowMissingLast;
+    let mixed = parts.values().any(|f| f.absolute.parent() != Some(first_dir));
+    if !mixed {
+        // Same-directory sets are already the engine's own files: verify that every part is physically
+        // pair-able (with the #335 extension case rule) and refuse incomplete sets instead of returning
+        // the first shard as ready. No manifest digest stream is needed when the paired file is the
+        // selected file itself.
+        let mut first_path = None;
+        for index in 1..=shard.total {
+            if let Some(p) = parts.get(&index) {
+                let actual = split_part_file(first_dir, &shard.base, index, shard.total)?;
+                if !same_file_identity(&p.absolute, &actual) {
+                    let ok = if index == 1 {
+                        first_shard_alias_is_verified(root, rev_dir, &p.path, &p.absolute, &actual, check)
+                    } else {
+                        later_shard_alias_is_verified(root, rev_dir, &p.path, &p.absolute, &actual, check)
+                    };
+                    if !ok { return None; }
+                }
+                if index == 1 { first_path = Some(actual); }
+            } else if allow_missing_last && index == shard.total {
+                if split_part_exists(first_dir, &shard.base, index, shard.total) { return None; }
+            } else {
+                return None;
+            }
+        }
+        return first_path;
+    }
+    if split_policy == SplitPolicy::Strict && parts.len() != shard.total as usize { return None; }
     let mut dirs: Vec<&Path> = Vec::new();
     for dir in std::iter::once(first_dir).chain(parts.values().filter_map(|p| p.absolute.parent())) {
         if !dirs.contains(&dir) { dirs.push(dir); }
@@ -696,10 +731,16 @@ fn split_parts<'a>(files: &'a [FolderFile], shard: &plinth_core::shard::ShardNam
 }
 
 /// The file the engine's split opener will actually pair for one part in `dir`: the plain expected name
-/// wins; otherwise exactly one downloader-renamed copy is allowed. None when absent or ambiguous.
+/// wins; otherwise one unrenamed `.gguf` extension case variant with the exact same stem (#335), then
+/// exactly one downloader-renamed copy. None when absent, ambiguous or the plain copy is missing.
 fn split_part_file(dir: &Path, base: &str, index: u32, total: u32) -> Option<PathBuf> {
     let plain = dir.join(format!("{base}-{index:05}-of-{total:05}.gguf"));
     if plain.is_file() { return Some(plain); }
+    match plinth_engines::unrenamed_extension_shard_in(dir, base, index, total) {
+        Ok(Some(p)) => return Some(p),
+        Err(()) => return None,
+        Ok(None) => {}
+    }
     let mut found: Option<PathBuf> = None;
     for e in std::fs::read_dir(dir).ok()?.flatten() {
         let p = e.path();
@@ -713,11 +754,13 @@ fn split_part_file(dir: &Path, base: &str, index: u32, total: u32) -> Option<Pat
     found
 }
 
-/// Whether a part exists physically in `dir` under its plain name or any downloader-renamed name. Used when the
-/// caller allows the last piece to be absent: an unlisted physical piece must never reach `ModelFiles::from_gguf`.
+/// Whether a part exists physically in `dir` under its plain name, any unrenamed extension case
+/// variant (#335), or any downloader-renamed name. Used when the caller allows the last piece to be
+/// absent: an unlisted physical piece must never reach `ModelFiles::from_gguf`.
 fn split_part_exists(dir: &Path, base: &str, index: u32, total: u32) -> bool {
     let plain = dir.join(format!("{base}-{index:05}-of-{total:05}.gguf"));
     if plain.is_file() { return true; }
+    if !matches!(plinth_engines::unrenamed_extension_shard_in(dir, base, index, total), Ok(None)) { return true; }
     std::fs::read_dir(dir).ok().into_iter().flatten().flatten().any(|e| {
         let p = e.path();
         if !p.is_file() { return false; }
@@ -1701,7 +1744,9 @@ mod tests {
         std::fs::remove_file(src.join(FIRST)).unwrap();
         std::fs::hard_link(&local_first, src.join(FIRST)).unwrap();
         std::fs::remove_file(src.join(LAST)).unwrap();
-        assert_eq!(resolve_choice(&root, &rep.manifest_id, None, FIRST, Some(&id)).1, Some(local_first.clone()));
+        // The local first shard alone is an incomplete split: exact-row Start refuses it until the
+        // missing piece returns (an explicit Strata PLE route uses the AllowMissingLast policy).
+        assert_eq!(resolve_choice(&root, &rep.manifest_id, None, FIRST, Some(&id)).1, None);
         assert_eq!(find_model_path(&root, &rep.manifest_id, FIRST), Some(local_first));
         write(&src.join(LAST), b"last");
         lib.import_folder(&src, &sink).unwrap();
@@ -3905,5 +3950,85 @@ mod tests {
         assert_eq!(card["engine_order"][0]["engine"], "strata", "{card}");
         let after: Vec<_> = std::fs::read_dir(&rev).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(before.len(), after.len(), "carding writes nothing next to the model");
+    }
+
+    /// WSL ext4 dynamic check of the #335/#364 case-sensitive extension gap: a unique unrenamed `.GGUF`
+    /// extension variant resolves exactly like the engine opener, while basename case, `+0002` decoys and
+    /// multiple extension variants stay refused and `AllowMissingLast` still sees a physical uppercase last shard.
+    /// Runs on non-Windows tempdirs naturally, or on Windows against a case-sensitive ext4 directory named by
+    /// `PLINTH_TEST_CASE_DIR` (e.g. `\\\\wsl.localhost\\Plinth-Linux-I\\var\\tmp\\...`).
+    #[test]
+    fn case_sensitive_extension_variants_match_the_engine_and_keep_case_and_ambiguity() {
+        let env_dir = std::env::var_os("PLINTH_TEST_CASE_DIR").map(PathBuf::from);
+        if env_dir.is_none() && cfg!(windows) {
+            return;
+        }
+        let owned;
+        let base = match env_dir {
+            Some(p) => p,
+            None => { owned = tempfile::tempdir().unwrap(); owned.path().to_path_buf() }
+        };
+        std::fs::create_dir_all(&base).unwrap();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let probe = base.join(format!("plinth-case-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&probe).unwrap();
+        let valid = gguf_bytes(4096);
+
+        // Unique uppercase extension variant resolves for the complete split and agrees with the engine.
+        let root = probe.join("lib");
+        let repo = "synthetic/Case-Split";
+        let dir = root.join("models").join(repo).join("main");
+        write(&dir.join("Set-Mixed-00001-of-00003.gguf"), &valid);
+        write(&dir.join("Set-Mixed-00002-of-00003.GGUF"), &valid);
+        write(&dir.join("Set-Mixed-00003-of-00003.gguf"), &valid);
+        let opened = plinth_engines::ModelFiles::from_gguf(&dir.join("Set-Mixed-00001-of-00003.gguf")).unwrap();
+        assert_eq!(opened.shards.len(), 3);
+        assert_eq!(opened.shards[1].file_name().unwrap().to_string_lossy(), "Set-Mixed-00002-of-00003.GGUF");
+        assert_eq!(split_part_file(&dir, "Set-Mixed", 2, 3).unwrap().file_name().unwrap().to_string_lossy(), "Set-Mixed-00002-of-00003.GGUF");
+        assert!(split_part_exists(&dir, "Set-Mixed", 2, 3));
+        let row_id = format!("{repo}/main/Set-Mixed-00001-of-00003.gguf");
+        let resolved = resolve_listed_model_file(&root, repo, None, "Set-Mixed-00001-of-00003.gguf", &row_id, ShardCheck::CachedOrFresh)
+            .expect("the desktop exact-row resolver accepts the unique uppercase extension the engine opens");
+        assert_eq!(resolved.path, dir.join("Set-Mixed-00001-of-00003.gguf"));
+
+        // The full stem stays case-sensitive: a lowercase base is not the same split row.
+        let case_dir = probe.join("basename-case");
+        write(&case_dir.join("Set-Case-00001-of-00002.gguf"), &valid);
+        write(&case_dir.join("set-case-00002-of-00002.GGUF"), &valid);
+        assert!(split_part_file(&case_dir, "Set-Case", 2, 2).is_none());
+        assert!(!split_part_exists(&case_dir, "Set-Case", 2, 2));
+        assert!(matches!(plinth_engines::ModelFiles::from_gguf(&case_dir.join("Set-Case-00001-of-00002.gguf")), Err(plinth_engines::Error::ShardMissing { .. })));
+
+        // Two distinct extension-case variants are ambiguous, never a present part or a silently missing one.
+        let amb = probe.join("ambiguous");
+        write(&amb.join("Set-Amb-00001-of-00002.gguf"), &valid);
+        write(&amb.join("Set-Amb-00002-of-00002.GGUF"), &valid);
+        write(&amb.join("Set-Amb-00002-of-00002.Gguf"), &valid);
+        assert!(split_part_file(&amb, "Set-Amb", 2, 2).is_none());
+        assert!(split_part_exists(&amb, "Set-Amb", 2, 2), "an ambiguous physical last shard is never treated as absent");
+        assert!(matches!(plinth_engines::ModelFiles::from_gguf(&amb.join("Set-Amb-00001-of-00002.gguf")), Err(plinth_engines::Error::ShardMissing { .. })));
+
+        // `+0002` is a decoy count spelling, not the canonical shard or an extension variant.
+        let plus = probe.join("plus");
+        write(&plus.join("Set-Plus-00001-of-00002.gguf"), &valid);
+        write(&plus.join("Set-Plus-+0002-of-00002.GGUF"), &valid);
+        assert!(split_part_file(&plus, "Set-Plus", 2, 2).is_none());
+        assert!(!split_part_exists(&plus, "Set-Plus", 2, 2), "the +0002 decoy must not count as the missing last piece");
+        assert!(matches!(plinth_engines::ModelFiles::from_gguf(&plus.join("Set-Plus-00001-of-00002.gguf")), Err(plinth_engines::Error::ShardMissing { .. })));
+
+        // Downloader-renamed ambiguity stays refused, and a physical uppercase last shard is still visible to AllowMissingLast.
+        let ren = probe.join("renamed");
+        write(&ren.join("Set-Ren-00001-of-00002.gguf"), &valid);
+        write(&ren.join("Set-Ren-00002-of-00002-2.gguf"), &valid);
+        write(&ren.join("Set-Ren-00002-of-00002-3.gguf"), &valid);
+        assert!(split_part_file(&ren, "Set-Ren", 2, 2).is_none());
+        assert!(split_part_exists(&ren, "Set-Ren", 2, 2));
+        let missing = probe.join("physical-last");
+        write(&missing.join("Set-Last-00001-of-00003.gguf"), &valid);
+        write(&missing.join("Set-Last-00002-of-00003.gguf"), &valid);
+        write(&missing.join("Set-Last-00003-of-00003.GGUF"), &valid);
+        assert!(split_part_exists(&missing, "Set-Last", 3, 3), "an unlisted physical uppercase final shard must block AllowMissingLast");
+
+        let _ = std::fs::remove_dir_all(&probe);
     }
 }

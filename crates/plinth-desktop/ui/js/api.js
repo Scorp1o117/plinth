@@ -51,7 +51,7 @@ export const api = {
   setModelSettings: (model, settings) => call('model_settings_set', { model, ...settings }),
   removePlan: (id, delete_source = false) => call('library_remove_plan', { id, delete_source }),
   removeModel: (id, delete_source = false, sources = []) => call('library_remove', { id, delete_source, sources }),
-  downloadStart: (repo, file, engine, library_root, confirm = false, source = null, revision = null, smart_source_commit) => call('download_start', { ...(smart_source_commit ? { smart_source_commit } : {}), repo, file, engine, library_root, confirm, ...(revision ? { revision } : {}), ...(source ? { source } : {}) }),
+  downloadStart: (repo, file, engine, library_root, confirm = false, source = null, revision = null, smart_source_commit, download_projector = false) => call('download_start', { ...(smart_source_commit ? { smart_source_commit } : {}), ...(download_projector ? { download_projector: true } : {}), repo, file, engine, library_root, confirm, ...(revision ? { revision } : {}), ...(source ? { source } : {}) }),
   downloadPause: (task_id, paused) => call('download_pause', { task_id, paused }),
   downloadCancel: (task_id) => call('download_cancel', { task_id }),
   // The prepare / download runs still going (issue #130): a reloaded page binds to one again instead of losing it.
