@@ -1011,7 +1011,16 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
     let mut adopt_alias: Option<String> = None;
     if let Some(file_row) = entry["files"].as_array().and_then(|fs| fs.iter().find(|f| f["name"].as_str() == Some(first.as_str()))) {
         if let (Some(id), Some(size)) = (file_row["id"].as_str(), file_row["size_bytes"].as_u64()) {
-            if let Some(adopted) = super::instance_adopt::find_for_row(&root, id, Some(size), None) {
+            let selected_sha = if let Some(sel) = super::instance_adopt::resolve_selection_row_with_id(&root, repo, None, &first, Some(id)) {
+                let (r2, p2) = (root.clone(), sel.path);
+                tokio::task::spawn_blocking(move || super::instance_adopt::digest_for_path(&r2, &p2))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            if let Some(adopted) = super::instance_adopt::find_for_row(&root, id, Some(size), selected_sha.as_deref()) {
                 engine = adopted.engine;
                 fields["engines"] = json!([engine]);
                 fields["engine_default"] = json!(engine);

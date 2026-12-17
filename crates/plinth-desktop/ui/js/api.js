@@ -78,7 +78,7 @@ export const api = {
   engineUpdateRun: (engine, confirmed_generation = null, pick_sample = false) => call('engine_update_run', { engine, confirmed_generation, pick_sample }),
   engineUpdateCancel: () => call('engine_update_cancel'),
   engineRollback: (engine, confirmed_generation = null) => call('engine_rollback', { engine, confirmed_generation }),
-  plan: (repo, file, engine, library_root, revision, source = null, smart_source_commit) => call('prepare_plan', { ...(smart_source_commit ? { smart_source_commit } : {}), repo, file, engine, library_root, revision, ...(source ? { source } : {}) }),
+  plan: (repo, file, engine, library_root, revision, source = null, smart_source_commit, library_id = null) => call('prepare_plan', { ...(smart_source_commit ? { smart_source_commit } : {}), ...(library_id ? { library_id } : {}), repo, file, engine, library_root, revision, ...(source ? { source } : {}) }),
   run: (plan_id, mode = 'prepare_and_start', confirm = false) => call('prepare_run', { plan_id, mode, confirm }),
   basaltPack: (plan_id, confirm = false) => call('basalt_pack_run', { plan_id, confirm }),
   // MTP updates of a GGUF shard (item 112): cheap status, the one-time hash job, the plan, the upgrade and "Not now"

@@ -85,6 +85,9 @@ pub struct PlanReq {
     /// `huggingface` / `modelscope` from the screen, when the chosen card names its registry. A
     /// `modelscope:` or `modelrepo:` address in `repo` does the same without this field.
     pub source: Option<String>,
+    /// The exact library file id the selection carries, when it has one. Prepare uses it to answer
+    /// the exact row and file the person chose, never a repository's first file.
+    pub library_id: Option<String>,
 }
 
 /// Which registry supplies each file of a plan, and whether a fallback happened.
@@ -235,9 +238,32 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     }
     let (name, quant, files, verdict, revision, card, source_info) = if req.repo.starts_with("local/") {
         let card = super::library::local_card(app, &req.repo).await?;
-        let f = card["files"][0].clone();
-        let size = (f["size_gb"].as_f64().unwrap_or(0.0) * 1e9) as u64;
-        (card["name"].as_str().unwrap_or("").to_string(), f["quant"].as_str().unwrap_or("").to_string(), vec![(f["name"].as_str().unwrap_or("").to_string(), size, None::<String>)], f["verdict"].clone(), "imported".to_string(), card, None)
+        let card_first = card["files"][0]["name"].as_str().unwrap_or("").to_string();
+        // A local selection can name a file beside the card's first one. Resolve exactly the
+        // requested file (or its exact library id) before matching any recorded instance; never
+        // silently plan the card's first file when another one was chosen.
+        let requested = req
+            .file
+            .clone()
+            .filter(|f| !f.trim().is_empty())
+            .or_else(|| req.library_id.as_deref().and_then(super::instance_adopt::parse_row_id).map(|(_, _, file, _)| file))
+            .unwrap_or_else(|| card_first.clone());
+        let Some(sel) = super::instance_adopt::resolve_selection_row_with_id(&root, &req.repo, None, &requested, req.library_id.as_deref()) else {
+            return Err(err(Code::PlanNeedsFiles, &[("engine", json!("local"))]));
+        };
+        let file_name = sel.file.clone();
+        req.file = Some(file_name.clone());
+        let (r2, p2) = (root.clone(), sel.path.clone());
+        let sha = tokio::task::spawn_blocking(move || super::instance_adopt::digest_for_path(&r2, &p2))
+            .await
+            .ok()
+            .flatten();
+        let quant = if file_name == card_first {
+            card["files"][0]["quant"].as_str().unwrap_or("").to_string()
+        } else {
+            plinth_runtime::library::guess_quant(&file_name, &[PathBuf::from(&file_name)]).unwrap_or_default()
+        };
+        (card["name"].as_str().unwrap_or("").to_string(), quant, vec![(file_name, sel.size_bytes, sha)], card["verdict"].clone(), "imported".to_string(), card, None)
     } else {
         // The plan preview is made from the quick read (the CLI's `--quick`): the file list, sizes and
         // LFS hashes come from the repository listing either way, so the plan is exact where it matters
@@ -305,7 +331,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             tokio::task::spawn_blocking(move || super::library::matching_import(&root, &files)).await.map_err(|e| e.to_string())?
         };
         if let Some(local) = imported {
-            let mut j = Box::pin(plan(app, h, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone(), revision: None, smart_source_commit: None, source: None })).await?;
+            let mut j = Box::pin(plan(app, h, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone(), revision: None, smart_source_commit: None, source: None, library_id: None })).await?;
             j["preferred_local"] = json!(local);
             j["hub_repo"] = json!(req.repo);
             return Ok(j);
@@ -330,7 +356,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     {
         let first_file = files.first().map(|f| f.0.clone()).unwrap_or_default();
         let sel_rev = if req.repo.starts_with("local/") { None } else { Some(revision.as_str()) };
-        if let Some(sel) = super::instance_adopt::resolve_selection_row(&root, &req.repo, sel_rev, &first_file) {
+        if let Some(sel) = super::instance_adopt::resolve_selection_row_with_id(&root, &req.repo, sel_rev, &first_file, req.library_id.as_deref()) {
             let selected_size = if req.repo.starts_with("local/") {
                 Some(sel.size_bytes)
             } else if files.len() == 1 {
@@ -338,10 +364,14 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             } else {
                 Some(files.iter().map(|f| f.1).sum())
             };
-            if let Some(adopted) = super::instance_adopt::find_for_row(&root, &sel.library_id, selected_size, None) {
+            // Content identity of the selected bytes, when known: a Hub listing's SHA-256 or the
+            // resolved local file's digest. A record whose hash disagrees falls through to the
+            // ordinary plan rather than launching another file or an older content-store blob.
+            let selected_sha = if files.len() == 1 { files.first().and_then(|f| f.2.clone()) } else { None };
+            if let Some(adopted) = super::instance_adopt::find_for_row(&root, &sel.library_id, selected_size, selected_sha.as_deref()) {
                 // Explicit engine choices win: do not replace a different requested engine with an instance's.
                 if super::instance_adopt::engine_choice_allows(req.engine.as_deref(), &adopted.engine) {
-                    return Ok(plan_adopt(app, &req, &root, &card, &files, name.clone(), quant.clone(), &adopted, &sel));
+                    return Ok(plan_adopt(app, &req, &root, &card, &files, name.clone(), quant.clone(), &adopted, &sel, selected_size, selected_sha.as_deref()));
                 }
             }
         }
@@ -753,21 +783,34 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         ev(&h, &task, "convert", "skipped", json!({ "message": m(Code::PrepNoConvert) }));
         if mode == "prepare_and_start" {
             ev(&h, &task, "launch", "running", json!({ "message": mp(Code::PrepStarting, &[("name", json!(alias))]) }));
-            let matched = super::instance_adopt::verify_alias(&plan.library_root, &alias, &expected_id)
-                .filter(|m| m.engine == plan.engine);
-            let Some(_matched) = matched else {
-                let u = errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {alias:?} no longer names the approved row {expected_id:?} or its engine")))], &[]);
+            let expected_size = plan.json["adopt_size_bytes"].as_u64();
+            let expected_row_size = plan.json["adopt_row_bytes"].as_u64().or(expected_size);
+            let expected_sha = plan.json["adopt_sha256"].as_str().map(str::to_string);
+            let matched = super::instance_adopt::verify_alias_checked(
+                &plan.library_root,
+                &alias,
+                &expected_id,
+                expected_size,
+                expected_sha.as_deref(),
+            )
+            .filter(|m| m.engine == plan.engine);
+            let row_ok = verify_plan_row(&plan.library_root, &expected_id, expected_row_size, expected_sha.as_deref()).await;
+            let Some(_matched) = matched.filter(|_| row_ok) else {
+                let u = errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {alias:?} no longer names the approved row {expected_id:?}, its content or its engine")))], &[]);
                 ev_err(&h, &task, "launch", &u);
                 return;
             };
             match super::instances::ensure(&app, &h).await {
-                Ok(layer) => match super::instances::start(&layer, &alias).await {
-                    Ok(row) => {
-                        super::cmds::publish_instance(&app, &h, &layer, &alias, row["port"].as_u64()).await;
-                        ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true }))
+                Ok(layer) => {
+                    let watch = super::instances::subscribe_adoption(&layer, &alias).await;
+                    match super::instances::start(&layer, &alias).await {
+                        Ok(row) => match super::cmds::publish_instance(&app, &h, &layer, &alias, row["port"].as_u64(), watch).await {
+                            Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
+                            Err(u) => ev_err(&h, &task, "launch", &u),
+                        },
+                        Err(u) => ev_err(&h, &task, "launch", &u),
                     }
-                    Err(u) => ev_err(&h, &task, "launch", &u),
-                },
+                }
                 Err(u) => ev_err(&h, &task, "launch", &u),
             }
         } else {
@@ -1187,6 +1230,8 @@ fn plan_adopt(
     quant: String,
     adopted: &super::instance_adopt::AdoptMatch,
     sel: &super::instance_adopt::RowSelection,
+    selected_size: Option<u64>,
+    selected_sha256: Option<&str>,
 ) -> Value {
     let id = app.next_id("plan");
     let engine = adopted.engine.clone();
@@ -1199,6 +1244,8 @@ fn plan_adopt(
         "engine_install": { "needed": false, "label": label, "size_mb": 0 },
         "adopt_instance": true, "adopt_alias": adopted.alias, "adopt_library_id": sel.library_id,
         "adopt_folder": sel.folder, "adopt_revision": sel.revision,
+        "adopt_size_bytes": selected_size.unwrap_or(sel.size_bytes), "adopt_row_bytes": sel.size_bytes,
+        "adopt_sha256": selected_sha256,
         "ok": true, "library_root": root.to_string_lossy(), "downloads": downloads,
         "download_gb": 0.0, "reuse_gb": gb(total), "disk_needed_gb": 0.0, "free_gb": 0.0, "problems": [],
         "engine_order": json!([{ "engine": engine, "name": label, "tier": "native", "fallback": false,
@@ -1215,15 +1262,16 @@ fn plan_adopt(
 /// record's exact library identity in the app state.
 pub(crate) async fn start_adopted(app: &Arc<App>, h: &AppHandle, matched: &super::instance_adopt::AdoptMatch) -> Result<(), UiErr> {
     let layer = super::instances::ensure(app, h).await?;
+    let watch = super::instances::subscribe_adoption(&layer, &matched.alias).await;
     let row = super::instances::start(&layer, &matched.alias).await?;
-    super::cmds::publish_instance(app, h, &layer, &matched.alias, row["port"].as_u64()).await;
+    super::cmds::publish_instance(app, h, &layer, &matched.alias, row["port"].as_u64(), watch).await?;
     Ok(())
 }
 
 /// The recorded instance whose model is exactly the selected live library row, when the workbench
 /// starts a model. Matching is by the exact row id (repository, revision folder, file with its
 /// extension) and basename, never by a stripped stem or a repository prefix.
-pub(crate) fn match_instance_for(
+pub(crate) async fn match_instance_for(
     root: &Path,
     repo: &str,
     file: &str,
@@ -1231,7 +1279,52 @@ pub(crate) fn match_instance_for(
     library_id: Option<&str>,
 ) -> Option<super::instance_adopt::AdoptMatch> {
     let sel = super::instance_adopt::resolve_selection_row_with_id(root, repo, revision, file, library_id)?;
-    super::instance_adopt::find_for_row(root, &sel.library_id, None, None)
+    let (root2, path) = (root.to_path_buf(), sel.path.clone());
+    let sha = tokio::task::spawn_blocking(move || super::instance_adopt::digest_for_path(&root2, &path))
+        .await
+        .ok()
+        .flatten();
+    let adopted = super::instance_adopt::find_for_row(root, &sel.library_id, Some(sel.size_bytes), sha.as_deref())?;
+    // A migrated record with no build selected (or not following the active build) cannot be
+    // adopted by the workbench; letting the ordinary start path handle it avoids a dead end.
+    let text = std::fs::read_to_string(root.join("instances").join(format!("{}.json", adopted.alias))).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let has_pin = v["engine"]["version"].as_str().is_some_and(|s| !s.is_empty())
+        && v["engine"]["backend"].as_str().is_some_and(|s| !s.is_empty());
+    let follows = v["engine"]["follow_active"].as_bool().unwrap_or(false);
+    if !has_pin && !follows {
+        return None;
+    }
+    Some(adopted)
+}
+
+/// Recheck the row the adopt plan was made for against the live library and its current content
+/// digest before starting: a file replaced after the plan is refused, never silently swapped.
+async fn verify_plan_row(root: &Path, expected_id: &str, expected_size: Option<u64>, expected_sha: Option<&str>) -> bool {
+    let Some((repo, folder, file, _)) = super::instance_adopt::parse_row_id(expected_id) else { return false };
+    let revision = plinth_hub::probe::is_commit(&folder).then(|| folder.clone());
+    let Some(sel) = super::instance_adopt::resolve_selection_row_with_id(root, &repo, revision.as_deref(), &file, Some(expected_id)) else {
+        return false;
+    };
+    if sel.library_id != expected_id {
+        return false;
+    }
+    if let Some(size) = expected_size {
+        if sel.size_bytes != size {
+            return false;
+        }
+    }
+    if let Some(expected) = expected_sha.filter(|s| !s.is_empty()) {
+        let (r2, p2) = (root.to_path_buf(), sel.path.clone());
+        let current = tokio::task::spawn_blocking(move || super::instance_adopt::digest_for_path(&r2, &p2))
+            .await
+            .ok()
+            .flatten();
+        if !current.is_some_and(|s| s.eq_ignore_ascii_case(expected)) {
+            return false;
+        }
+    }
+    true
 }
 
 async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engines::EngineId, hw: &Arc<plinth_runtime::HardwareProfile>, root: &Path, name: String, quant: String, verdict: Value) -> Result<Value, String> {
@@ -1575,6 +1668,28 @@ mod tests {
         crate::real::settings::set(&app, json!({ "library_root": second })).await.expect("another location is chosen");
         let recovered = PlanRec { library_root: second, ..plan };
         check_plan_root(&recovered.library_root).expect("the new location's start passes");
+    }
+
+    /// Adoption persists the selected row's content identity in the plan and rechecks the live
+    /// row before starting: a same-path, same-size replacement after the plan is refused.
+    #[tokio::test]
+    async fn an_adopt_plan_rechecks_the_selected_rows_current_content_before_start() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+        let dir = root.join("models/local/LocalModel/imported");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("model.gguf");
+        std::fs::write(&file, b"GGUF-version-A").unwrap();
+        let id = "local/LocalModel/imported/model.gguf";
+        let size = b"GGUF-version-A".len() as u64;
+        let sha_a = plinth_core::hash::sha256_file(&file).unwrap().0;
+        assert!(verify_plan_row(&root, id, Some(size), Some(&sha_a)).await, "the planned row and digest verify");
+        std::fs::write(&file, b"GGUF-version-B").unwrap();
+        let sha_b = plinth_core::hash::sha256_file(&file).unwrap().0;
+        assert_eq!(sha_a.len(), sha_b.len());
+        assert!(!verify_plan_row(&root, id, Some(size), Some(&sha_a)).await, "replaced bytes are refused before start");
+        assert!(verify_plan_row(&root, id, Some(size), Some(&sha_b)).await, "a new plan for the new bytes verifies");
     }
 
     /// A prepare start must read the row the run just wrote, even when the plan's revision is a folder name and not a

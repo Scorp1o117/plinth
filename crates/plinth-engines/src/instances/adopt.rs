@@ -68,18 +68,20 @@ pub fn matches_selected_row(
     if !valid_row_id(record_library_id) || !valid_row_id(expected_library_id) {
         return false;
     }
-    if !record_library_id.eq_ignore_ascii_case(expected_library_id) {
+    // Exact listing ids: on a case-sensitive volume `Model.gguf` and `model.gguf` are two
+    // different files, so folding case here could start the other row's recorded instance.
+    if record_library_id != expected_library_id {
         return false;
     }
     let expected_name = expected_library_id.rsplit('/').next().unwrap_or("");
-    if expected_name.is_empty() || !record_name.eq_ignore_ascii_case(expected_name) {
+    if expected_name.is_empty() || record_name != expected_name {
         return false;
     }
     // The row id and the recorded name both carry the extension; keep an explicit check so a
     // record with the right id but a renamed extension (or a missing one) is never adopted.
     let expected_ext = Path::new(expected_name).extension().and_then(|e| e.to_str());
     let record_ext = Path::new(record_name).extension().and_then(|e| e.to_str());
-    if expected_ext.is_none() || record_ext.is_none() || !record_ext.unwrap().eq_ignore_ascii_case(expected_ext.unwrap()) {
+    if expected_ext.is_none() || record_ext.is_none() || record_ext.unwrap() != expected_ext.unwrap() {
         return false;
     }
     if let Some(size) = selected_size_bytes {
@@ -109,10 +111,19 @@ mod tests {
     #[test]
     fn a_legal_exact_row_match_is_adopted() {
         assert!(matches_selected_row(ID, NAME, 639_446_688, Some(SHA), ID, Some(639_446_688), Some(SHA)));
-        // Case differences in the same Windows row still name one file; the extension itself is unchanged.
-        assert!(matches_selected_row(
+        // Distinct case is a distinct listing row: never adopt the other file's instance.
+        assert!(!matches_selected_row(
             "qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-q8_0.GGUF",
             "Qwen3-0.6B-q8_0.GGUF",
+            639_446_688,
+            None,
+            ID,
+            Some(639_446_688),
+            None,
+        ));
+        assert!(!matches_selected_row(
+            "Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.GGUF",
+            "Qwen3-0.6B-Q8_0.GGUF",
             639_446_688,
             None,
             ID,

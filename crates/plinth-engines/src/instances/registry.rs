@@ -1253,6 +1253,17 @@ impl InstanceRegistry {
     /// goes through the runner (the engine's graceful plan, then the tree down, then the port
     /// released); another alias is untouched in every way.
     pub async fn stop(&self, alias: &str) -> Result<RunnerOutcome, ManageError> {
+        self.stop_inner(alias, None).await
+    }
+
+    /// Stops `alias` only when its current runner generation is exactly `expected_generation`.
+    /// A newer same-alias launch is left running and reported as a refusal, so an explicit workspace
+    /// stop never kills a replacement that took over while the stop was being prepared.
+    pub async fn stop_generation(&self, alias: &str, expected_generation: u64) -> Result<RunnerOutcome, ManageError> {
+        self.stop_inner(alias, Some(expected_generation)).await
+    }
+
+    async fn stop_inner(&self, alias: &str, expected_generation: Option<u64>) -> Result<RunnerOutcome, ManageError> {
         let Some(entry) = self.entry(alias).await else {
             return Err(mem_err(
                 404,
@@ -1276,7 +1287,7 @@ impl InstanceRegistry {
                 if let Some(port) = entry.runner.view().port {
                     spec.endpoint.port = port;
                 }
-                entry.runner.stop(&*started.engine, &spec).await
+                entry.runner.stop_if_generation(&*started.engine, &spec, expected_generation).await
             }
             None => {
                 // Never launched through this process (or already stopped): nothing to stop.

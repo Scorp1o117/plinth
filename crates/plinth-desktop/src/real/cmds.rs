@@ -2,12 +2,12 @@
 //! (see ADR 0002 and the README). Errors are plain Chinese sentences; structured errors travel in task events.
 
 use super::{
-    appdata, cache, chat, diag, engine, feedback, hfupd, hubmap, hw, instances, linuxupd, updater,
+    appdata, cache, chat, diag, engine, errors::UiErr, feedback, hfupd, hubmap, hw, instances, linuxupd, updater,
     library::{self, local_card, local_probe},
     prepare::{self, PlanReq},
     remote,
     settings,
-    state::{now_ms, App, LogLine},
+    state::{now_ms, App, LogLine, Owner},
 };
 use serde::{Deserialize, Deserializer};
 use plinth_core::msg::{Code, Coded};
@@ -247,11 +247,14 @@ pub struct PlanArgs {
     /// `huggingface` / `modelscope`, when the card came from a registry search or a link.
     #[serde(default)]
     source: Option<String>,
+    /// The exact library file id of the selection, when it has one.
+    #[serde(default)]
+    library_id: Option<String>,
 }
 
 impl From<PlanArgs> for PlanReq {
     fn from(a: PlanArgs) -> PlanReq {
-        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root, revision: a.revision, smart_source_commit: a.smart_source_commit, source: a.source }
+        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root, revision: a.revision, smart_source_commit: a.smart_source_commit, source: a.source, library_id: a.library_id }
     }
 }
 
@@ -346,6 +349,7 @@ pub async fn download_retry_plan(handle: AppHandle, app: A<'_>, req: TaskReq) ->
         // ModelScope already uses the pinned revision as its local key. The separate
         // network pin is only needed for an automatic HF download stored under main.
         smart_source_commit: if record["revision"].is_null() { field("smart_source_commit") } else { None },
+        library_id: None,
     };
     let result = prepare::plan(app.inner(), &handle, input).await?;
     let mut plans = app.plans.lock().unwrap();
@@ -493,24 +497,46 @@ pub async fn engine_install(handle: AppHandle, app: A<'_>, req: EngineReq) -> R<
 }
 /// Publish an instance this screen just started as the unified port's backend and as the run the monitor and
 /// the speed test read, preserving the record's exact library identity in `app.instance`.
-pub(super) async fn publish_instance(app: &Arc<App>, handle: &AppHandle, layer: &instances::Instances, alias: &str, port: Option<u64>) {
+pub(super) async fn publish_instance(
+    app: &Arc<App>,
+    handle: &AppHandle,
+    layer: &instances::Instances,
+    alias: &str,
+    port: Option<u64>,
+    watch: Option<instances::AdoptionWatch>,
+) -> Result<(), UiErr> {
     let port = match port {
         Some(p) if p != 0 => p as u16,
-        _ => return,
+        _ => {
+            return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", alias.to_string()).with("detail", "the instance did not publish a port")));
+        }
     };
     let root = app.library_root().await;
-    let Ok(host) = engine::ensure_host(app, handle, &root).await else { return };
-    let Ok(def) = layer.store.get(alias) else { return };
-    let lib = plinth_engines::library::Library::new(&root);
-    if let Ok(info) = plinth_engines::manage::run_info_for_instance(&lib, &def, port) {
-        host.adopt_run(info);
+    let host = engine::ensure_host(app, handle, &root).await?;
+    let def = layer.store.get(alias).map_err(|e| UiErr::of(e.coded()))?;
+    let watch = match watch {
+        Some(w) => w,
+        None => instances::subscribe_adoption(layer, alias).await.ok_or_else(|| UiErr::of(Coded::new(Code::InstanceUnknown).with("alias", alias.to_string())))?,
+    };
+    let instances::AdoptionWatch { runner, host_events, page_events } = watch;
+    let view = runner.view();
+    if !view.is_published() || view.port != Some(port) {
+        let detail = view.last_exit_line.clone().unwrap_or_else(|| format!("instance {alias:?} is not published on port {port}"));
+        return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", alias.to_string()).with("detail", detail)));
     }
-    host.gateway.set_backend(Some(plinth_engines::gateway::ActiveBackend {
-        port,
-        alias: alias.to_string(),
-        native_messages: false,
-        engine: Some(def.engine.id),
-    }));
+    let runner_generation = view.generation;
+    let pid = view.pid.unwrap_or(0);
+    let lib = plinth_engines::library::Library::new(&root);
+    let info = plinth_engines::manage::run_info_for_instance(&lib, &def, port).map_err(|e| UiErr::of(e.coded()))?;
+    let Some(publication_generation) = host.adopt_runner_run(info, runner_generation, runner.clone(), host_events) else {
+        return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", alias.to_string()).with("detail", "the instance exited before it could be published")));
+    };
+    let adopted = plinth_engines::host::AdoptedRun {
+        generation: publication_generation,
+        alias: def.alias.clone(),
+        runner_generation,
+    };
+    let token = engine::adopted_page_token(&adopted);
     // The chat page reads `app.instance`; keep the record's exact row id, repository, revision and file,
     // never a synthesized `repo/imported/file` identity or a repository prefix guess.
     let identity = super::instance_adopt::identity_of_library_id(&def.model.library_id);
@@ -520,10 +546,12 @@ pub(super) async fn publish_instance(app: &Arc<App>, handle: &AppHandle, layer: 
     let engine = def.engine.id.to_string();
     let ctx = def.launch.context.unwrap_or(0);
     let library_id = def.model.library_id.clone();
-    let name = alias.to_string();
+    let name = def.alias.clone();
+    let page_token = token.clone();
     engine::set_instance(app, handle, move |i| {
         i.state = "running";
         i.port = port;
+        i.pid = pid;
         i.alias = name.clone();
         i.repo = repo;
         i.revision = revision;
@@ -533,7 +561,31 @@ pub(super) async fn publish_instance(app: &Arc<App>, handle: &AppHandle, layer: 
         i.ctx = ctx;
         i.started_ms = super::state::now_ms();
         i.library_id = Some(library_id);
+        i.instance_id = page_token;
+        i.owner = Owner::Ui;
     });
+    engine::spawn_adopted_page_watch(app.clone(), handle.clone(), token.clone(), runner_generation, runner.clone(), page_events);
+    // Takeover race: the process may have exited between the start returning and the publication
+    // above. Recheck after the publish; a dead run is never left reported as running.
+    let after = runner.view();
+    if !after.is_published() || after.generation != runner_generation || after.port != Some(port) {
+        let why = if after.generation > runner_generation {
+            plinth_engines::host::Ended::Replaced
+        } else if after.state == plinth_engines::runner::RunnerState::Failed {
+            plinth_engines::host::Ended::Crashed {
+                exit_code: after.last_exit_code,
+                detail: after.last_exit_line.clone(),
+                run_dir: after.run_dir.clone(),
+            }
+        } else {
+            plinth_engines::host::Ended::Stopped
+        };
+        host.clear_adopted_generation(publication_generation, why.clone());
+        engine::adopted_page_exit(app, handle, &token, &why);
+        let detail = after.last_exit_line.clone().unwrap_or_else(|| format!("instance {alias:?} exited during takeover"));
+        return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", alias.to_string()).with("detail", detail)));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -568,9 +620,38 @@ pub fn instance_start(handle: AppHandle, app: A<'_>, req: StartReq) -> R<()> {
         let explicit_preset = !req.preset.is_null() && req.preset != json!({});
         let explicit_profile = req.profile.as_deref().is_some_and(|p| !p.trim().is_empty());
         if !explicit_preset && !explicit_profile {
-            if let Some(matched) = super::prepare::match_instance_for(&root, &req.repo, &req.file, req.revision.as_deref(), req.library_id.as_deref()) {
+            if let Some(matched) = super::prepare::match_instance_for(&root, &req.repo, &req.file, req.revision.as_deref(), req.library_id.as_deref()).await {
                 if req.engine.is_empty() || req.engine.eq_ignore_ascii_case(&matched.engine) {
-                    let _ = super::prepare::start_adopted(&app, &handle, &matched).await;
+                    let matched_name = matched.alias.clone();
+                    let matched_engine = matched.engine.clone();
+                    let matched_file = matched.file.clone();
+                    let matched_repo = matched.repo.clone();
+                    let matched_revision = matched.revision.clone();
+                    let matched_library_id = matched.library_id.clone();
+                    engine::set_instance(&app, &handle, move |i| {
+                        *i = super::state::Instance {
+                            state: "starting",
+                            repo: matched_repo,
+                            revision: matched_revision,
+                            library_id: Some(matched_library_id),
+                            name: matched_name.clone(),
+                            file: matched_file,
+                            engine: matched_engine,
+                            message: Some(Coded::new(Code::InstPreparing)),
+                            ..super::state::Instance::stopped()
+                        };
+                    });
+                    if let Err(u) = super::prepare::start_adopted(&app, &handle, &matched).await {
+                        let u = super::launch_check::redacted(u);
+                        app.log(&handle, "error", "engines", format!("Start failed: {}", u.english()));
+                        super::notify::send_coded(&app, &handle, "error", "model_failed", &u.coded);
+                        let coded = u.coded.clone();
+                        engine::set_instance(&app, &handle, move |i| {
+                            i.state = "error";
+                            i.message = Some(coded.clone());
+                            i.owner = Owner::Ui;
+                        });
+                    }
                     return;
                 }
             }
@@ -599,7 +680,9 @@ pub async fn instance_switch(handle: AppHandle, app: A<'_>, req: StartReq) -> R<
 #[tauri::command]
 pub fn instance_stop(handle: AppHandle, app: A<'_>) {
     let app = app.inner().clone();
-    tauri::async_runtime::spawn(async move { engine::stop_instance(&app, &handle).await });
+    tauri::async_runtime::spawn(async move {
+        let _ = engine::stop_instance(&app, &handle).await;
+    });
 }
 
 #[tauri::command]
@@ -671,9 +754,10 @@ pub async fn instance_remove(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<
 pub async fn instances_start(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<Value> {
     let app = app.inner().clone();
     let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
+    let watch = instances::subscribe_adoption(&layer, &req.alias).await;
     let out = instances::start(&layer, &req.alias).await.map_err(|u| u.plain())?;
     app.log(&handle, "info", "instances", format!("Instance {} is {}", req.alias, out["state"].as_str().unwrap_or("?")));
-    publish_instance(&app, &handle, &layer, &req.alias, out["port"].as_u64()).await;
+    publish_instance(&app, &handle, &layer, &req.alias, out["port"].as_u64(), watch).await.map_err(|u| u.plain())?;
     Ok(out)
 }
 
@@ -682,14 +766,26 @@ pub async fn instances_start(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<
 pub async fn instances_stop(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<Value> {
     let app = app.inner().clone();
     let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
+    let host = engine::ensure_host(&app, &handle, &app.library_root().await).await.ok();
+    let adopted_before = host
+        .as_ref()
+        .and_then(|h| h.adopted_run())
+        .filter(|a| a.alias.eq_ignore_ascii_case(&req.alias));
     let out = instances::stop(&layer, &req.alias).await.map_err(|u| u.plain())?;
     app.log(&handle, "info", "instances", format!("Instance {} is {}", req.alias, out["state"].as_str().unwrap_or("?")));
-    // A stop through this screen must also clear what the unified port, the monitor and the speed test report,
-    // otherwise `/v1/models` keeps naming a model whose process just ended.
-    if let Ok(host) = engine::ensure_host(&app, &handle, &app.library_root().await).await {
-        if host.running().map(|r| r.instance == req.alias).unwrap_or(false) {
-            host.clear_run();
-            host.gateway.set_backend(None);
+    // A stop through this screen clears only the exact adopted publication that ended, never a
+    // newer replacement or the ordinary supervisor model; the page is moved to stopped too.
+    if let (Some(h), Some(ad)) = (&host, adopted_before) {
+        h.clear_adopted_generation(ad.generation, plinth_engines::host::Ended::Stopped);
+        let token = engine::adopted_page_token(&ad);
+        if app.instance.lock().unwrap().instance_id == token {
+            *app.run_dir.lock().unwrap() = None;
+            *app.launch_spec.lock().unwrap() = None;
+            engine::set_instance(&app, &handle, |i| {
+                if i.instance_id == token {
+                    *i = super::state::Instance::stopped();
+                }
+            });
         }
     }
     Ok(out)
@@ -700,8 +796,12 @@ pub async fn instances_stop(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<V
 pub async fn instances_restart(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<Value> {
     let app = app.inner().clone();
     let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
+    let watch = instances::subscribe_adoption(&layer, &req.alias).await;
     let out = instances::restart(&layer, &req.alias).await.map_err(|u| u.plain())?;
     app.log(&handle, "info", "instances", format!("Instance {} restarted; it is {}", req.alias, out["state"].as_str().unwrap_or("?")));
+    // The restarted process has a fresh port and runner generation: republish the unified backend
+    // and the desktop page for that exact new row, never leave `/v1` on the old port.
+    publish_instance(&app, &handle, &layer, &req.alias, out["start"]["port"].as_u64(), watch).await.map_err(|u| u.plain())?;
     Ok(out)
 }
 

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use crate::adapter::{EngineAdapter, Progress};
 use crate::error::Result;
@@ -10,6 +10,7 @@ use crate::gateway::{self, ActiveBackend, Gateway};
 use crate::hardware::HardwareFacts;
 use crate::library::Library;
 use crate::metrics::{MetricsConfig, MetricsService};
+use crate::runner::{InstanceRunner, RunnerEvent, RunnerState};
 use crate::supervisor::{EngineEvent, InstanceState, InstanceStatus, StartOptions, Supervisor};
 use crate::types::*;
 use plinth_core::msg::Code;
@@ -83,6 +84,11 @@ pub struct EngineHost {
     _running_keep: tokio::sync::watch::Receiver<Published>,
     /// The sequence number and last end for the values sent on the watch (shared with the supervisor event pump).
     publish: Arc<std::sync::Mutex<PublishState>>,
+    /// The adopted registry publication the host currently serves, when it is not a supervisor run.
+    adopted: Arc<StdMutex<Option<AdoptedRun>>>,
+    /// Serializes publication changes (publish, replace, clear) so a late event cannot interleave
+    /// with a takeover of the same alias.
+    publication: Arc<StdMutex<()>>,
     /// Serializes everything that starts, switches or stops the instance (and an engine update that stops it).
     /// One operation at a time: a stop cannot land in the middle of a start, and two starts cannot stop each other's
     /// half-started instance. Held across the whole operation, including the wait for the model to become ready.
@@ -188,6 +194,17 @@ pub struct RunInfo {
     pub generation: u64,
 }
 
+/// One model the desktop's instance registry started and this host published on `/v1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptedRun {
+    /// The host-wide publication generation (`RunInfo::generation`) assigned to this takeover.
+    pub generation: u64,
+    /// The registry alias whose runner owns the process (the model alias can differ).
+    pub alias: String,
+    /// The runner launch generation (`InstanceView::generation`) that was published.
+    pub runner_generation: u64,
+}
+
 /// Why a published model stopped being served, sent with the generation it belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ended {
@@ -200,6 +217,52 @@ pub enum Ended {
     Stopped,
     /// Another model was started in its place.
     Replaced,
+}
+
+/// The terminal reason a runner event gives for the publication of `adopted_generation`, or
+/// `None` while that launch is still the runner's live/published one. Events of an older runner
+/// generation are ignored (late old events); a newer generation or a terminal event means the
+/// adopted launch ended.
+pub fn adopted_ended_reason(event: &RunnerEvent, adopted_generation: u64) -> Option<Ended> {
+    let view = match event {
+        RunnerEvent::Starting { view }
+        | RunnerEvent::Running { view }
+        | RunnerEvent::Crashed { view }
+        | RunnerEvent::Stopped { view }
+        | RunnerEvent::Restarting { view, .. }
+        | RunnerEvent::CleanupStuck { view } => view,
+    };
+    if view.generation < adopted_generation {
+        return None;
+    }
+    match event {
+        RunnerEvent::Crashed { view } => Some(Ended::Crashed {
+            exit_code: view.last_exit_code,
+            detail: view.last_exit_line.clone(),
+            run_dir: view.run_dir.clone(),
+        }),
+        RunnerEvent::Stopped { .. } => Some(Ended::Stopped),
+        // CleanupStuck means the tree has not emptied yet (a failed stop / deferred relaunch);
+        // it is not the confirmed exit that ends the publication. A real crash/stop/relaunch
+        // follows as its own terminal event.
+        RunnerEvent::CleanupStuck { .. } => None,
+        RunnerEvent::Restarting { view, .. }
+        | RunnerEvent::Starting { view }
+        | RunnerEvent::Running { view }
+            if view.generation > adopted_generation =>
+        {
+            if view.last_exit_code.is_some() || view.last_exit_line.is_some() {
+                Some(Ended::Crashed {
+                    exit_code: view.last_exit_code,
+                    detail: view.last_exit_line.clone(),
+                    run_dir: view.run_dir.clone(),
+                })
+            } else {
+                Some(Ended::Replaced)
+            }
+        }
+        _ => None,
+    }
 }
 
 /// What [`EngineHost::running_watch`] carries: the model the host serves now (its generation, origin and options), and the
@@ -302,16 +365,28 @@ impl EngineHost {
         let running_tx_ev = running_tx.clone();
         let publish = Arc::new(std::sync::Mutex::new(PublishState::default()));
         let publish_ev = publish.clone();
-        // Clears the published model and says why its generation ended, in the same value the watch sends.
-        let clear_running = move |port: u16, why: Ended| {
+        let adopted: Arc<StdMutex<Option<AdoptedRun>>> = Arc::new(StdMutex::new(None));
+        let adopted_ev = adopted.clone();
+        let publication: Arc<StdMutex<()>> = Arc::new(StdMutex::new(()));
+        let publication_ev = publication.clone();
+        // Clears a supervisor-run publication and says why its generation ended, in the same value
+        // the watch sends. An adopted registry publication is cleared by its own runner lifecycle,
+        // never by an unrelated supervisor event (whose port or alias may coincide).
+        let clear_running = move |port: u16, why: Ended| -> bool {
+            let _serial = publication_ev.lock().unwrap_or_else(|p| p.into_inner());
             let mut r = running_ev.lock().unwrap();
-            if r.as_ref().is_some_and(|i| i.port == port) {
+            let is_adopted = r.as_ref().is_some_and(|i| {
+                adopted_ev.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|a| a.generation == i.generation)
+            });
+            if !is_adopted && r.as_ref().is_some_and(|i| i.port == port) {
                 let info = r.take().expect("just checked");
                 let mut st = publish_ev.lock().unwrap();
                 st.seq += 1;
                 st.last_end = Some((info.generation, why));
                 let _ = running_tx_ev.send(Published { seq: st.seq, generation: info.generation, run: None, last_end: st.last_end.clone() });
+                return true;
             }
+            false
         };
         tokio::spawn(async move {
             while let Ok(ev) = events.recv().await {
@@ -319,7 +394,6 @@ impl EngineHost {
                     EngineEvent::Started { status } => m.engine_started(&status),
                     EngineEvent::Ready { .. } => m.engine_ready(),
                     EngineEvent::Crashed { status } => {
-                        backend.clear_if_port(status.port);
                         let (code, tail) = match &status.state {
                             crate::supervisor::InstanceState::Crashed { exit_code, log_tail } => (*exit_code, log_tail.clone()),
                             _ => (None, String::new()),
@@ -327,7 +401,10 @@ impl EngineHost {
                         let detail = crate::error::last_engine_error_line(&tail);
                         // The reason travels with the cleared publish, before the metrics service gets the error: the app
                         // must not take a crash for an ordinary stop when it reads the publish first.
-                        clear_running(status.port, Ended::Crashed { exit_code: code, detail, run_dir: Some(status.run_dir.clone()) });
+                        let cleared = clear_running(status.port, Ended::Crashed { exit_code: code, detail, run_dir: Some(status.run_dir.clone()) });
+                        if cleared {
+                            backend.clear_if_port(status.port);
+                        }
                         m.engine_error(format!("the engine exited (exit code {})", code.map_or("unknown".to_string(), |c| c.to_string())));
                     }
                     EngineEvent::Stopped { status } => {
@@ -347,6 +424,8 @@ impl EngineHost {
             running_tx,
             _running_keep: running_keep,
             publish,
+            adopted,
+            publication,
             op: tokio::sync::Mutex::new(()),
             gates: Default::default(),
             free_ram_override: Default::default(),
@@ -408,15 +487,119 @@ impl EngineHost {
     }
 
     /// Publishes a model that the desktop's instance registry started, so the monitor, the speed test
-    /// and `/v1` see exactly what a start made through this host publishes.
-    pub fn adopt_run(&self, info: RunInfo) {
-        self.publish_running(info);
+    /// and `/v1` see exactly what a start made through this host publishes. Returns the fresh
+    /// host-wide publication generation used to match later clear events.
+    pub fn adopt_run(&self, info: RunInfo) -> u64 {
+        self.adopt_run_for(info, 0)
+    }
+
+    /// Like [`adopt_run`](Self::adopt_run), recording the registry runner generation that owns
+    /// the process so a stop can target exactly that launch and a same-alias replacement is left
+    /// alone.
+    pub fn adopt_run_for(&self, info: RunInfo, runner_generation: u64) -> u64 {
+        self.publish_adopted(info, runner_generation)
+    }
+
+    /// Publishes an adopted run and subscribes to its registry runner lifecycle, clearing the host
+    /// publication and `/v1` backend when that exact runner generation ends (crash, stop, relaunch
+    /// or a newer generation). Returns `None` when the runner is already no longer published.
+    pub fn adopt_runner_run(
+        self: &Arc<Self>,
+        info: RunInfo,
+        runner_generation: u64,
+        runner: Arc<InstanceRunner>,
+        mut events: tokio::sync::broadcast::Receiver<RunnerEvent>,
+    ) -> Option<u64> {
+        let view = runner.view();
+        if !view.is_published() || view.generation != runner_generation {
+            return None;
+        }
+        let publication_generation = self.adopt_run_for(info, runner_generation);
+        let host = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(ev) => {
+                        if let Some(why) = adopted_ended_reason(&ev, runner_generation) {
+                            host.clear_adopted_generation(publication_generation, why);
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let v = runner.view();
+                        let live = v.generation == runner_generation && v.is_published();
+                        if !live {
+                            let why = if v.generation > runner_generation {
+                                Ended::Replaced
+                            } else if v.state == RunnerState::Failed {
+                                Ended::Crashed {
+                                    exit_code: v.last_exit_code,
+                                    detail: v.last_exit_line.clone(),
+                                    run_dir: v.run_dir.clone(),
+                                }
+                            } else {
+                                Ended::Stopped
+                            };
+                            host.clear_adopted_generation(publication_generation, why);
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        host.clear_adopted_generation(publication_generation, Ended::Stopped);
+                        break;
+                    }
+                }
+            }
+        });
+        Some(publication_generation)
+    }
+
+    /// The adopted registry publication this host currently serves, if any.
+    pub fn adopted_run(&self) -> Option<AdoptedRun> {
+        let r = self.running.lock().unwrap();
+        let adopted = self.adopted.lock().unwrap().clone();
+        adopted.filter(|a| r.as_ref().is_some_and(|i| i.generation == a.generation))
+    }
+
+    /// Clears the adopted publication with this host publication generation, and its matching
+    /// `/v1` backend, only when that generation is still the current adopted publication.
+    pub fn clear_adopted_generation(&self, generation: u64, why: Ended) -> bool {
+        let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+        let is_match = {
+            let r = self.running.lock().unwrap();
+            let a = self.adopted.lock().unwrap();
+            matches!((r.as_ref(), a.as_ref()), (Some(info), Some(ad)) if info.generation == generation && ad.generation == generation)
+        };
+        if !is_match {
+            return false;
+        }
+        self.end_running_locked(why);
+        self.gateway.clear_backend_if_generation(generation);
+        true
+    }
+
+    /// Clears an adopted publication only when it belongs to `alias` and the exact registry runner
+    /// generation `runner_generation`. A newer same-alias launch or another instance is untouched.
+    pub fn clear_adopted_alias_generation(&self, alias: &str, runner_generation: u64, why: Ended) -> bool {
+        let generation = {
+            let a = self.adopted.lock().unwrap();
+            a.as_ref()
+                .filter(|ad| ad.alias.eq_ignore_ascii_case(alias) && ad.runner_generation == runner_generation)
+                .map(|ad| ad.generation)
+        };
+        generation.is_some_and(|g| self.clear_adopted_generation(g, why))
     }
 
     /// Clears the model published for an instance that was stopped outside this host, so `/v1`, the monitor and
-    /// the speed test stop reporting a model that no longer runs.
+    /// the speed test stop reporting a model that no longer runs. Also detaches the tagged adopted
+    /// backend when the cleared publication was the adopted one.
     pub fn clear_run(&self) {
-        self.end_running(Ended::Stopped);
+        let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+        let generation = self.running.lock().unwrap().as_ref().map(|i| i.generation);
+        self.end_running_locked(Ended::Stopped);
+        if let Some(g) = generation {
+            self.gateway.clear_backend_if_generation(g);
+        }
     }
 
     /// Receives [`Published`] when the host publishes a model, and when the model of a generation ends — with the reason
@@ -428,9 +611,53 @@ impl EngineHost {
         self.running_tx.subscribe()
     }
 
+    /// Publishes an adopted run with a fresh host-wide generation and tags its gateway backend
+    /// with that generation. Any previous publication ends as `Replaced` first.
+    fn publish_adopted(&self, mut info: RunInfo, runner_generation: u64) -> u64 {
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        info.generation = generation;
+        let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+        self.end_running_locked(Ended::Replaced);
+        {
+            let mut r = self.running.lock().unwrap();
+            let mut a = self.adopted.lock().unwrap();
+            *a = Some(AdoptedRun {
+                generation,
+                alias: info.alias.clone(),
+                runner_generation,
+            });
+            *r = Some(info.clone());
+        }
+        {
+            let mut st = self.publish.lock().unwrap();
+            st.seq += 1;
+            let _ = self.running_tx.send(Published {
+                seq: st.seq,
+                generation,
+                run: Some(info.clone()),
+                last_end: st.last_end.clone(),
+            });
+        }
+        self.gateway.set_backend_tagged(
+            Some(ActiveBackend {
+                port: info.port,
+                alias: info.alias.clone(),
+                native_messages: false,
+                engine: Some(info.engine),
+            }),
+            Some(generation),
+        );
+        generation
+    }
+
     /// Records the model the host serves now and tells the watchers of [`running_watch`](Self::running_watch).
     fn publish_running(&self, info: RunInfo) {
-        *self.running.lock().unwrap() = Some(info.clone());
+        let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let mut r = self.running.lock().unwrap();
+            *self.adopted.lock().unwrap() = None;
+            *r = Some(info.clone());
+        }
         let mut st = self.publish.lock().unwrap();
         st.seq += 1;
         let _ = self.running_tx.send(Published { seq: st.seq, generation: info.generation, run: Some(info), last_end: st.last_end.clone() });
@@ -439,8 +666,19 @@ impl EngineHost {
     /// Clears the published model and tells the watchers why its generation ended. A stop or a replacement ends the
     /// generation; a crash is ended by the supervisor's crash event (see [`EngineHost::with_metrics`]).
     fn end_running(&self, why: Ended) {
+        let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+        self.end_running_locked(why);
+    }
+
+    fn end_running_locked(&self, why: Ended) {
         let mut r = self.running.lock().unwrap();
         if let Some(info) = r.take() {
+            {
+                let mut a = self.adopted.lock().unwrap();
+                if a.as_ref().is_some_and(|ad| ad.generation == info.generation) {
+                    *a = None;
+                }
+            }
             let mut st = self.publish.lock().unwrap();
             st.seq += 1;
             st.last_end = Some((info.generation, why));

@@ -249,15 +249,33 @@ impl BackendHandle {
         let mut b = self.0.backend.write().unwrap();
         if b.as_ref().is_some_and(|a| a.port == port) {
             *b = None;
+            *self.0.backend_generation.write().unwrap() = None;
             true
         } else {
             false
         }
     }
+
+    /// Detaches the backend only when it is still the publication tagged with `generation`.
+    /// An older instance's late event must never detach a newer replacement, even when the
+    /// replacement reused its port or alias.
+    pub fn clear_if_generation(&self, generation: u64) -> bool {
+        let mut tag = self.0.backend_generation.write().unwrap();
+        if *tag != Some(generation) {
+            return false;
+        }
+        let mut b = self.0.backend.write().unwrap();
+        *b = None;
+        *tag = None;
+        true
+    }
 }
 
 struct GwState {
     backend: RwLock<Option<ActiveBackend>>,
+    /// Publication identity for a backend adopted from the desktop's instance registry. `None`
+    /// for the supervisor's single-model flow and every untagged set_backend caller.
+    backend_generation: RwLock<Option<u64>>,
     chat_generation: AtomicU64,
     log: Mutex<Option<File>>,
     mode: AtomicU8,
@@ -479,6 +497,7 @@ impl Gateway {
         let addr = listener.local_addr().map_err(|e| Error::Gateway(e.to_string()))?;
         let state = Arc::new(GwState {
             backend: RwLock::new(None),
+            backend_generation: RwLock::new(None),
             chat_generation: AtomicU64::new(0),
             log: Mutex::new(None),
             mode: AtomicU8::new(cfg.messages_mode as u8),
@@ -730,9 +749,29 @@ impl Gateway {
     }
     /// Points the gateway at a (new) engine instance, or at nothing.
     pub fn set_backend(&self, b: Option<ActiveBackend>) {
+        self.set_backend_tagged(b, None);
+    }
+
+    /// Points the gateway at a backend together with the unique generation of the adopted
+    /// publication it belongs to (or `None` for the ordinary supervisor flow). A clear by an old
+    /// generation cannot detach a newer backend.
+    pub fn set_backend_tagged(&self, b: Option<ActiveBackend>, generation: Option<u64>) {
         let mut backend = self.state.backend.write().unwrap();
+        let mut tag = self.state.backend_generation.write().unwrap();
         self.state.chat_generation.fetch_add(1, Ordering::SeqCst);
         *backend = b;
+        *tag = if backend.is_some() { generation } else { None };
+    }
+
+    /// Detaches the backend only if it is the publication tagged with `generation`. Returns
+    /// whether it was that publication.
+    pub fn clear_backend_if_generation(&self, generation: u64) -> bool {
+        self.backend_handle().clear_if_generation(generation)
+    }
+
+    /// The publication generation of the current backend, when it was tagged.
+    pub fn backend_generation(&self) -> Option<u64> {
+        *self.state.backend_generation.read().unwrap()
     }
 
     /// A cheap handle that can detach a backend from another task, for example one that listens to

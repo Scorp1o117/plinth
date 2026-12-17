@@ -171,6 +171,11 @@ pub struct InstanceView {
     /// True only after the publish gate passed (health → ownership → warmup) for the current
     /// launch. The gateway forwards only to a published instance.
     pub published: bool,
+    /// The runner's launch generation: bumped at every spawn and never repeated for this runner.
+    /// A lifecycle event is only about this launch when its generation matches; a late event of an
+    /// older launch cannot be taken for a newer one with the same alias.
+    #[serde(skip)]
+    pub generation: u64,
 }
 
 impl InstanceView {
@@ -824,6 +829,7 @@ impl InstanceRunner {
             cleanup_stuck: s.cleanup_stuck,
             cleanup_active: s.cleanup_active,
             published: s.published,
+            generation: s.generation,
         }
     }
 
@@ -1093,8 +1099,37 @@ impl InstanceRunner {
     /// the job is empty, and only then releases the port and lets the model's locks go. A deliberate
     /// stop never triggers a crash restart. Stopping a stopped instance is a no-op outcome.
     pub async fn stop(&self, engine: &dyn Engine, spec: &ContractLaunchSpec) -> RunnerOutcome {
+        self.stop_if_generation(engine, spec, None).await
+    }
+
+    /// Stops this instance only when its current launch generation is `expected` (when given).
+    /// Under the runner's operation lock a newer launch is left alone and reported as a refusal,
+    /// so an explicit stop for an adopted run can never kill its same-alias replacement.
+    pub async fn stop_if_generation(
+        &self,
+        engine: &dyn Engine,
+        spec: &ContractLaunchSpec,
+        expected_generation: Option<u64>,
+    ) -> RunnerOutcome {
         let _op = self.op.lock().await;
         let view = self.view();
+        if let Some(expected) = expected_generation {
+            if view.generation != expected {
+                return RunnerOutcome {
+                    alias: self.alias.clone(),
+                    published: false,
+                    port: None,
+                    pid: None,
+                    run_dir: view.run_dir,
+                    error: Some(RunnerFailure::Refused {
+                        detail: format!(
+                            "instance {:?} was replaced by another launch before the stop reached it; the newer launch was left alone",
+                            self.alias
+                        ),
+                    }),
+                };
+            }
+        }
         if view.state == RunnerState::Stopped && view.pid.is_none() && !view.cleanup_stuck {
             return RunnerOutcome {
                 alias: self.alias.clone(),
@@ -2415,7 +2450,14 @@ async fn run_watcher(mut args: WatcherArgs) {
             }
         }
     }
-    finalize(&handle, &mut args, requested).await;
+    if requested {
+        finalize(&handle, &mut args, true).await;
+    } else {
+        // The child exited unasked with no restart policy: record the final crashed state
+        // and emit RunnerEvent::Crashed so subscribers (including adopted publication watchers)
+        // learn about the exit.
+        finalize_crash(&handle, &mut args, true).await;
+    }
 }
 
 /// After a crash with `on_failure`: waits for the crashed launch's tree to empty, then relaunches
@@ -2688,6 +2730,7 @@ fn view_of(handle: &RunnerHandle) -> InstanceView {
         cleanup_stuck: s.cleanup_stuck,
         cleanup_active: s.cleanup_active,
         published: s.published,
+        generation: s.generation,
     }
 }
 

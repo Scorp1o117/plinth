@@ -382,11 +382,39 @@ pub async fn start(inst: &Instances, alias: &str) -> Result<Value, UiErr> {
     row_after(inst, &definition.alias).await
 }
 
+/// Receivers subscribed before a registry start/restart so an immediate exit or replacement cannot
+/// race past the host lifecycle watcher and the desktop page observer.
+pub struct AdoptionWatch {
+    pub runner: Arc<plinth_engines::runner::InstanceRunner>,
+    pub host_events: tokio::sync::broadcast::Receiver<plinth_engines::runner::RunnerEvent>,
+    pub page_events: tokio::sync::broadcast::Receiver<plinth_engines::runner::RunnerEvent>,
+}
+
+/// Subscribe to one alias's runner before starting/restarting it. `None` when the alias has no
+/// loaded runner yet (the start itself will answer `instance_unknown`).
+pub async fn subscribe_adoption(inst: &Instances, alias: &str) -> Option<AdoptionWatch> {
+    let runner = inst.registry.runner_handle(alias).await?;
+    let host_events = runner.subscribe();
+    let page_events = runner.subscribe();
+    Some(AdoptionWatch { runner, host_events, page_events })
+}
+
 /// `POST /plinth/v1/instances/<alias>/stop`: waits for the runner's cleanup, like `Supervisor::stop`. Stopping one
 /// that is already stopped is not an error; an alias nothing declares is `instance_unknown`.
 pub async fn stop(inst: &Instances, alias: &str) -> Result<Value, UiErr> {
     let definition = definition(inst, alias)?;
     let outcome = inst.registry.stop(&definition.alias).await.map_err(managed)?;
+    if let Some(failure) = &outcome.error {
+        return Err(managed(failure.manage_error()));
+    }
+    row_after(inst, &definition.alias).await
+}
+
+/// Stop only the exact runner generation that was published. A same-alias replacement is left
+/// running and reported as a refusal instead of being stopped by an old workspace selection.
+pub async fn stop_generation(inst: &Instances, alias: &str, generation: u64) -> Result<Value, UiErr> {
+    let definition = definition(inst, alias)?;
+    let outcome = inst.registry.stop_generation(&definition.alias, generation).await.map_err(managed)?;
     if let Some(failure) = &outcome.error {
         return Err(managed(failure.manage_error()));
     }

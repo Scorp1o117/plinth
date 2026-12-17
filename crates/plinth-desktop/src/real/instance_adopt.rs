@@ -18,6 +18,7 @@ pub(super) struct RowSelection {
     pub revision: Option<String>,
     pub file: String,
     pub size_bytes: u64,
+    pub path: PathBuf,
 }
 
 /// One recorded instance that matches a selected library row exactly.
@@ -85,13 +86,14 @@ pub(super) fn resolve_selection_row_with_id(
     if repo.trim().is_empty() || file.trim().is_empty() {
         return None;
     }
+    let requested_file = file.trim().to_string();
     let path = if let Some(want_id) = library_id.map(str::trim).filter(|id| !id.is_empty()) {
         let (_, path) = super::library::resolve_choice(root, repo, revision, file, Some(want_id));
         let path = path?;
         let live = super::hub::split_model_path(root, &path)
             .map(|(_, _, id)| id)
             .or_else(|| plinth_engines::manage::model_id_of_file(&plinth_engines::Library::new(root), &path))?;
-        if !live.eq_ignore_ascii_case(want_id) {
+        if live != want_id {
             return None;
         }
         path
@@ -108,9 +110,24 @@ pub(super) fn resolve_selection_row_with_id(
         .map(|(_, _, id)| id)
         .or_else(|| plinth_engines::manage::model_id_of_file(&plinth_engines::Library::new(root), &path))?;
     let (parsed_repo, folder, file, _name) = parse_row_id(&library_id)?;
+    // The resolution must answer the exact requested file spelling: a case-folded lookup on a
+    // case-sensitive volume could otherwise land on a sibling row and adopt its instance.
+    if !(file == requested_file || (!requested_file.contains('/') && file.rsplit('/').next() == Some(requested_file.as_str()))) {
+        return None;
+    }
     let size_bytes = std::fs::metadata(&path).ok()?.len();
     let revision = plinth_hub::probe::is_commit(&folder).then(|| folder.clone());
-    Some(RowSelection { library_id, repo: parsed_repo, folder, revision, file, size_bytes })
+    Some(RowSelection { library_id, repo: parsed_repo, folder, revision, file, size_bytes, path })
+}
+
+/// The content digest of a selected library file: the recorded digest when valid for this file,
+/// otherwise one SHA-256 read. Used whenever adoption compares a record's hash with the bytes the
+/// person selected, so a same-size replacement cannot silently start an older content-store blob.
+pub(super) fn digest_for_path(root: &Path, path: &Path) -> Option<String> {
+    if let Some(sha) = plinth_engines::model_digest::known(&plinth_engines::Library::new(root), path) {
+        return Some(sha);
+    }
+    plinth_core::hash::sha256_file(path).ok().map(|(sha, _)| sha)
 }
 
 fn read_matches(root: &Path, expected_id: &str, selected_size: Option<u64>, selected_sha: Option<&str>) -> Vec<AdoptMatch> {
@@ -177,6 +194,18 @@ pub(super) fn find_for_row(root: &Path, expected_id: &str, selected_size: Option
 /// Re-check that the named instance still exists and still names exactly the planned row before a
 /// persisted adopt plan starts it.
 pub(super) fn verify_alias(root: &Path, alias: &str, expected_id: &str) -> Option<AdoptMatch> {
+    verify_alias_checked(root, alias, expected_id, None, None)
+}
+
+/// The same re-check with the comparison identity persisted by the plan (selected row size and
+/// content digest): both the recorded instance and the bytes that were selected must agree.
+pub(super) fn verify_alias_checked(
+    root: &Path,
+    alias: &str,
+    expected_id: &str,
+    selected_size: Option<u64>,
+    selected_sha256: Option<&str>,
+) -> Option<AdoptMatch> {
     let Ok(text) = std::fs::read_to_string(root.join("instances").join(format!("{alias}.json"))) else { return None };
     let Ok(v) = serde_json::from_str::<Value>(&text) else { return None };
     if v["alias"].as_str() != Some(alias) {
@@ -186,7 +215,7 @@ pub(super) fn verify_alias(root: &Path, alias: &str, expected_id: &str) -> Optio
     let name = v["model"]["name"].as_str().unwrap_or("");
     let size = v["model"]["size_bytes"].as_u64()?;
     let sha = v["model"]["sha256"].as_str();
-    if !plinth_engines::instances::adopt::matches_selected_row(libid, name, size, sha, expected_id, Some(size), sha) {
+    if !plinth_engines::instances::adopt::matches_selected_row(libid, name, size, sha, expected_id, selected_size.or(Some(size)), selected_sha256) {
         return None;
     }
     let (repo, folder, file, _) = parse_row_id(libid)?;
@@ -345,6 +374,38 @@ mod tests {
         let pinned = identity_of_library_id(&format!("{REPO}/{commit}/{FILE}")).unwrap();
         assert_eq!(pinned.revision.as_deref(), Some(commit));
         assert_eq!(pinned.file, FILE);
+    }
+
+    #[test]
+    fn a_known_selected_hash_mismatch_is_not_adopted_but_the_matching_hash_is() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let size = write_model(&root, REPO, "main", FILE);
+        let id = format!("{REPO}/main/{FILE}");
+        let sha_a = sha_hex(BYTES);
+        let sha_b = sha_hex(b"GGUF-tiny-fixturX");
+        assert_eq!(sha_a.len(), sha_b.len());
+        put_instance(&root, "pinned", &id, FILE, size, Some(&sha_a), EngineId::Polystrata);
+        // Same row, same size, different selected content digest: fall through to the ordinary plan.
+        assert!(find_for_row(&root, &id, Some(size), Some(&sha_b)).is_none());
+        // The same digest (case-insensitive hex only) still adopts the exact record.
+        assert_eq!(find_for_row(&root, &id, Some(size), Some(&sha_a.to_ascii_uppercase())).unwrap().alias, "pinned");
+        // The run-time recheck compares the persisted selected identity with the record too.
+        assert!(verify_alias_checked(&root, "pinned", &id, Some(size), Some(&sha_b)).is_none());
+        assert!(verify_alias_checked(&root, "pinned", &id, Some(size), Some(&sha_a)).is_some());
+    }
+
+    #[test]
+    fn distinct_case_row_ids_are_not_merged() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let size = write_model(&root, REPO, "main", FILE);
+        let upper_id = format!("{REPO}/main/{}", FILE.replace("Qwen3", "QWEN3"));
+        let lower_id = format!("{REPO}/main/{FILE}");
+        let sha = sha_hex(BYTES);
+        put_instance(&root, "upper", &upper_id, &FILE.replace("Qwen3", "QWEN3"), size, Some(&sha), EngineId::Polystrata);
+        assert!(find_for_row(&root, &lower_id, Some(size), Some(&sha)).is_none(), "case aliases are distinct listing ids");
+        assert!(verify_alias_checked(&root, "upper", &lower_id, Some(size), Some(&sha)).is_none());
     }
 
     #[test]
