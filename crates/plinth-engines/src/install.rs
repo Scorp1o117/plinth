@@ -734,56 +734,14 @@ impl InstallTarget {
         match self {
             InstallTarget::Engine(engine) => engine_build::install_record_is_for(path, engine),
             InstallTarget::Component(c) => {
-                let receipt_ok = receipt_proves(path, c)
+                receipt_proves(path, c)
                     && std::fs::read(path.join(RECEIPT))
                         .ok()
                         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
                         .and_then(|v| v.get("component").and_then(|v| v.as_str()).map(|id| id == c.id()))
-                        .unwrap_or(false);
-                receipt_ok || component_payload_present(path, c)
+                        .unwrap_or(false)
             }
         }
-    }
-}
-
-/// A folder holding the component's own extracted payload (the same files its installer checks for), without the
-/// final receipt: an interrupted or damaged Plinth component folder that can be replaced, never a foreign folder.
-fn component_payload_present(path: &Path, c: Component) -> bool {
-    let all_files = |files: &[&str]| files.iter().all(|f| path.join(f).is_file());
-    let converter_files = || {
-        crate::basalt::CONVERTER_FILES
-            .iter()
-            .copied()
-            .chain([crate::basalt::mtp::DRAFT_VOCAB_TXT])
-            .all(|f| path.join("converter").join(f).is_file())
-    };
-    match c {
-        Component::StrataControl => all_files(&[
-            "python/python.exe",
-            "serve/server.py",
-            "tools/qwen4_split_gguf.py",
-            "tools/iq_pack.py",
-            "tools/strata_tokenizer.py",
-            "BUNDLE.json",
-        ]),
-        Component::StrataControlLinux => all_files(&[
-            "python/bin/python",
-            "serve/server.py",
-            "tools/qwen4_split_gguf.py",
-            "tools/iq_pack.py",
-            "tools/strata_tokenizer.py",
-            "BUNDLE.json",
-        ]),
-        Component::PolyControl => std::fs::read_dir(path)
-            .ok()
-            .is_some_and(|rd| rd.flatten().any(|e| crate::polystrata::is_poly_control(&e.path().join("terminal")))),
-        Component::PolyCuda => all_files(&["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"]),
-        Component::BasaltCuda => all_files(&["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll", "nvblas64_13.dll"]),
-        Component::PolyCudaLinux | Component::BasaltCudaLinux => {
-            crate::llama_cpp::catalog::LINUX_CUDA13_LIBS.iter().all(|f| path.join(f).is_file())
-        }
-        Component::BasaltConverter071 => converter_files(),
-        Component::BasaltSource => converter_files() && path.join("data/profiles/qwen4exp-41x256.prof").is_file(),
     }
 }
 
@@ -2394,10 +2352,15 @@ mod tests {
     struct CachedFixtureDownloader {
         bytes: Vec<u8>,
         writes: std::sync::atomic::AtomicUsize,
+        effect: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     }
     impl CachedFixtureDownloader {
         fn new(bytes: Vec<u8>) -> Self {
-            Self { bytes, writes: std::sync::atomic::AtomicUsize::new(0) }
+            Self { bytes, writes: std::sync::atomic::AtomicUsize::new(0), effect: None }
+        }
+        fn with_effect(mut self, effect: impl Fn() + Send + Sync + 'static) -> Self {
+            self.effect = Some(std::sync::Arc::new(effect));
+            self
         }
         fn writes(&self) -> usize {
             self.writes.load(std::sync::atomic::Ordering::SeqCst)
@@ -2411,6 +2374,9 @@ mod tests {
             }
             std::fs::write(&req.dest, &self.bytes).unwrap();
             self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(effect) = &self.effect {
+                effect();
+            }
             Ok(())
         }
     }
@@ -2420,6 +2386,7 @@ mod tests {
         bytes: Vec<u8>,
         partial: PathBuf,
         held: std::sync::Mutex<Option<std::fs::File>>,
+        effect: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     }
     #[cfg(windows)]
     impl Downloader for HoldingPartialDownloader {
@@ -2427,6 +2394,9 @@ mod tests {
             use std::os::windows::fs::OpenOptionsExt;
             std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
             std::fs::write(&req.dest, &self.bytes).unwrap();
+            if let Some(effect) = &self.effect {
+                effect();
+            }
             let mut held = self.held.lock().unwrap();
             if held.is_none() {
                 std::fs::create_dir_all(&self.partial).unwrap();
@@ -2553,14 +2523,17 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let dest = component_dir(&lib, Component::PolyControl);
-        mark_owned_incomplete_component_target(&dest);
+        std::fs::create_dir_all(&dest).unwrap();
         let old_body = b"old component keep";
         std::fs::write(dest.join("keep.txt"), old_body).unwrap();
         let old_digest = digest_of(&dest.join("keep.txt"));
         let parent = dest.parent().unwrap().to_path_buf();
         std::fs::write(parent.join("neighbor.txt"), b"neighbor keep").unwrap();
         let zip = a_poly_control_zip();
-        let fixture = Arc::new(CachedFixtureDownloader::new(zip.clone()));
+        let effect_dest = dest.clone();
+        let fixture = Arc::new(CachedFixtureDownloader::new(zip.clone()).with_effect(move || {
+            write_valid_old_component(&effect_dest, Component::PolyControl);
+        }));
         let dl: Arc<dyn Downloader> = fixture.clone();
         let provided = Some(dl);
         let sink = CancelWhenMissing(dest.clone());
@@ -2581,14 +2554,13 @@ mod tests {
 
         let dir = with_ctx(&lib, &provided, &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap();
         assert_eq!(dir, dest);
-        assert!(receipt_proves(&dest, Component::PolyControl));
-        assert_eq!(poly_control_dir(&lib), Some(poly_control_root(&dest)));
-        assert!(!dest.join("keep.txt").exists());
+        assert!(receipt_proves(&dest, Component::PolyControl), "the restored receipted component is the installed one a retry finds");
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), old_body, "the restored component and its files stay in place");
         assert_eq!(std::fs::read(parent.join("neighbor.txt")).unwrap(), b"neighbor keep");
         assert!(replacement_backups(&dest).is_empty());
         assert!(!partial.exists());
-        assert!(!archive.exists(), "only a committed component install removes its archive");
-        assert_eq!(fixture.writes(), 1, "the retry reuses the verified archive instead of writing it again");
+        assert_eq!(fixture.writes(), 1);
+        assert!(archive.is_file(), "a retry that finds the restored component installed does not drop the kept archive");
     }
 
     #[cfg(windows)]
@@ -2598,13 +2570,19 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let dest = component_dir(&lib, Component::PolyControl);
-        mark_owned_incomplete_component_target(&dest);
+        std::fs::create_dir_all(&dest).unwrap();
         let old_body = b"old component keep";
         std::fs::write(dest.join("keep.txt"), old_body).unwrap();
         let old_digest = digest_of(&dest.join("keep.txt"));
         let zip = a_poly_control_zip();
         let partial = PathBuf::from(format!("{}.partial", dest.display()));
-        let fixture = Arc::new(HoldingPartialDownloader { bytes: zip.clone(), partial: partial.clone(), held: std::sync::Mutex::new(None) });
+        let effect_dest = dest.clone();
+        let fixture = Arc::new(HoldingPartialDownloader {
+            bytes: zip.clone(),
+            partial: partial.clone(),
+            held: std::sync::Mutex::new(None),
+            effect: Some(Arc::new(move || write_valid_old_component(&effect_dest, Component::PolyControl))),
+        });
         let dl: Arc<dyn Downloader> = fixture.clone();
         let provided = Some(dl);
         let err = with_ctx(&lib, &provided, &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap_err();
@@ -2628,9 +2606,9 @@ mod tests {
         let dir = with_ctx(&lib, &Some(retry), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap();
         assert_eq!(dir, dest);
         assert!(receipt_proves(&dest, Component::PolyControl));
-        assert!(!dest.join("keep.txt").exists());
-        assert!(!partial.exists() && !archive.exists());
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), old_body, "the restored old component is returned instead of being replaced");
         assert!(replacement_backups(&dest).is_empty());
+        assert!(archive.is_file(), "the kept archive stays while the restored component is the installed one");
     }
 
     #[test]
@@ -2697,12 +2675,15 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let dest = component_dir(&lib, Component::PolyControl);
-        mark_owned_incomplete_component_target(&dest);
+        std::fs::create_dir_all(&dest).unwrap();
         std::fs::write(dest.join("old.txt"), b"old").unwrap();
         let parent = dest.parent().unwrap().to_path_buf();
         std::fs::write(parent.join("neighbor.txt"), b"neighbor keep").unwrap();
         let zip = a_poly_control_zip();
-        let fixture = Arc::new(CachedFixtureDownloader::new(zip.clone()));
+        let effect_dest = dest.clone();
+        let fixture = Arc::new(CachedFixtureDownloader::new(zip.clone()).with_effect(move || {
+            write_valid_old_component(&effect_dest, Component::PolyControl);
+        }));
         let dl: Arc<dyn Downloader> = fixture.clone();
         let provided = Some(dl);
         let sink = CancelWhenFileAppears(poly_control_root(&dest).join("serve").join("server.py"));
@@ -2716,6 +2697,39 @@ mod tests {
         assert!(!lib.downloads_dir().join(assets::POLY_CONTROL.name).exists());
         assert!(!PathBuf::from(format!("{}.partial", dest.display())).exists());
         assert_eq!(fixture.writes(), 1);
+    }
+
+    #[test]
+    fn a_cancelled_component_first_install_keeps_the_archive_and_retry_reuses_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = component_dir(&lib, Component::PolyControl);
+        let zip = a_poly_control_zip();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let set_cancelled = cancelled.clone();
+        let fixture = Arc::new(CachedFixtureDownloader::new(zip.clone()).with_effect(move || {
+            set_cancelled.store(true, Ordering::SeqCst);
+        }));
+        let dl: Arc<dyn Downloader> = fixture.clone();
+        let provided = Some(dl);
+        let sink = CancelSink(cancelled);
+        let err = with_ctx(&lib, &provided, &sink, |ctx| install_component(ctx, Component::PolyControl)).unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "expected Cancelled after download, got {err:?}");
+        assert!(!dest.exists(), "a cancelled first install publishes nothing");
+        let archive = lib.downloads_dir().join(assets::POLY_CONTROL.name);
+        assert_eq!(std::fs::read(&archive).unwrap(), zip, "the verified archive stays for the retry");
+        assert_eq!(fixture.writes(), 1);
+        let partial = PathBuf::from(format!("{}.partial", dest.display()));
+        assert!(!partial.exists());
+
+        let dir = with_ctx(&lib, &provided, &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap();
+        assert_eq!(dir, dest);
+        assert!(receipt_proves(&dest, Component::PolyControl));
+        assert_eq!(poly_control_dir(&lib), Some(poly_control_root(&dest)));
+        assert!(!partial.exists() && !archive.exists());
+        assert_eq!(fixture.writes(), 1, "the retry reuses the verified archive without downloading it again");
     }
 
     #[test]
@@ -2815,14 +2829,17 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let dest = component_dir(&lib, Component::PolyControl);
-        mark_owned_incomplete_component_target(&dest);
+        std::fs::create_dir_all(&dest).unwrap();
         let old_body = b"old component keep";
         std::fs::write(dest.join("keep.txt"), old_body).unwrap();
         let old_digest = digest_of(&dest.join("keep.txt"));
         let parent = dest.parent().unwrap().to_path_buf();
         std::fs::write(parent.join("neighbor.txt"), b"neighbor keep").unwrap();
         let zip = a_poly_control_zip();
-        let fixture = Arc::new(CachedFixtureDownloader::new(zip.clone()));
+        let effect_dest = dest.clone();
+        let fixture = Arc::new(CachedFixtureDownloader::new(zip.clone()).with_effect(move || {
+            write_valid_old_component(&effect_dest, Component::PolyControl);
+        }));
         let dl: Arc<dyn Downloader> = fixture.clone();
         let sink = CancelAndCompeteSink { dest: dest.clone(), created: std::sync::atomic::AtomicBool::new(false) };
         let err = with_ctx(&lib, &Some(dl), &sink, |ctx| install_component(ctx, Component::PolyControl)).unwrap_err();
@@ -2887,16 +2904,6 @@ mod tests {
     fn mark_owned_incomplete_engine_target(dest: &Path) {
         std::fs::create_dir_all(dest).unwrap();
         engine_build::write_engine_json(dest, &poly_engine_meta(), InstallMode::Downloaded, true).unwrap();
-    }
-
-    /// An interrupted/damaged PolyStrata control component: a different (older) unpacked root with the terminal the
-    /// installer checks for, and no final receipt, so it is confirmed install content that is redone, not a foreign dir.
-    fn mark_owned_incomplete_component_target(dest: &Path) {
-        let terminal = dest.join("OldPolyStrata").join("terminal");
-        std::fs::create_dir_all(terminal.join("serve")).unwrap();
-        std::fs::create_dir_all(terminal.join("tools")).unwrap();
-        std::fs::write(terminal.join("serve").join("server.py"), b"# old serves strata-poly\n").unwrap();
-        std::fs::write(terminal.join("tools").join("strata_tokenizer.py"), b"# old tokenizer\n").unwrap();
     }
 
     struct EffectDownloader {
@@ -3399,6 +3406,38 @@ mod tests {
         assert_eq!(std::fs::read(parent.join("sibling.txt")).unwrap(), b"sibling keep");
         let backups = replacement_backups(&dest);
         assert_eq!(backups, vec![sentinel], "only the preexisting sentinel remains; this replacement's parked copy was cleaned");
+    }
+
+    #[test]
+    fn a_manually_populated_cuda_component_folder_without_a_receipt_is_left_in_place() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = component_dir(&lib, Component::PolyCuda);
+        std::fs::create_dir_all(&dest).unwrap();
+        for dll in ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"] {
+            std::fs::write(dest.join(dll), format!("manual {dll} bytes")).unwrap();
+        }
+        let sentinel = b"unrelated person's file in a manual CUDA folder 7c2e";
+        std::fs::write(dest.join("my-notes.txt"), sentinel).unwrap();
+        let dl = FakeArchive(Vec::new());
+        let sink = crate::adapter::NoProgress;
+        let ctx = Ctx { lib: &lib, dl: &dl, sink: &sink, budget: None, mirrors: EngineMirrors::none() };
+        let err = build_component(&ctx, Component::PolyCuda, &|partial| {
+            std::fs::write(partial.join("new-marker.txt"), b"new").unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&dest.to_string_lossy().to_string()), "{msg}");
+        assert!(msg.to_lowercase().contains("not") && msg.to_lowercase().contains("left"), "{msg}");
+        assert_eq!(std::fs::read(dest.join("my-notes.txt")).unwrap(), sentinel, "the unrelated sentinel survives byte for byte");
+        for dll in ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"] {
+            assert_eq!(std::fs::read_to_string(dest.join(dll)).unwrap(), format!("manual {dll} bytes"));
+        }
+        assert!(!dest.join("new-marker.txt").exists());
+        assert!(!dest.join(RECEIPT).exists());
+        assert!(replacement_backups(&dest).is_empty());
+        assert!(!PathBuf::from(format!("{}.partial", dest.display())).exists());
     }
 
 }
