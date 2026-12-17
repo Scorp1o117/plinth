@@ -812,10 +812,17 @@ fn cli_blocked_isolated_environment_reports_preparation_failure_not_a_success_in
 fn cli_cross_volume_referenced_import_guides_to_real_source_without_writing_and_keeps_safety() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();
-    let Some(other) = other_volume_tempdir(root) else {
-        eprintln!("no second writable volume here: the real cross-volume CLI import test is skipped");
-        return;
+    let drive_of = |p: &Path| -> char {
+        let s = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_string();
+        let s = s.strip_prefix("\\\\?\\").unwrap_or(&s);
+        s.chars().next().unwrap_or('?').to_ascii_uppercase()
     };
+    let other = other_volume_tempdir(root).unwrap_or_else(|| {
+        panic!("the real cross-volume CLI import test needs a second writable volume besides {}", root.display())
+    });
+    let root_drive = drive_of(root);
+    let other_drive = drive_of(other.path());
+    assert_ne!(root_drive, other_drive, "the cross-volume fixture really lives on another volume: root={root_drive} other={other_drive}");
     let lib = root.join("lib cross");
     std::fs::create_dir_all(root.join("data")).unwrap();
     let (engine_name, engine_bytes) = basalt_package();
@@ -827,6 +834,8 @@ fn cli_cross_volume_referenced_import_guides_to_real_source_without_writing_and_
     cache_release(&lib, &server.base, (&engine_name, &engine_bytes), (&conv_name, &conv_bytes));
 
     let source = unpack(&engine_bytes, other.path());
+    assert_eq!(drive_of(&source), other_drive, "the unpacked official source is on the second volume");
+    assert_eq!(drive_of(&lib), root_drive, "the library is on the first volume");
     let source_before = snapshot_tree(&source);
     let lib_s = lib.to_string_lossy().into_owned();
     let source_s = source.to_string_lossy().into_owned();
@@ -872,6 +881,9 @@ fn cli_cross_volume_referenced_import_guides_to_real_source_without_writing_and_
     assert!(!text.contains(&record.to_string_lossy().to_string()), "the refusal guidance does not point at the library record folder: {text}");
     assert_eq!(active_name(&lib), "v0.6.2-cuda13");
     assert_eq!(snapshot_tree(&source), source_before, "rollback refusal did not write to the source folder");
+    eprintln!(
+        "basalt_v080_update: cross-volume referenced import reached all assertions: root_volume={root_drive} other_volume={other_drive} mode=referenced manifest=false source_untouched=true rollback_refused=true"
+    );
 }
 
 /// Item 1 end to end through the public CLI: after the user explicitly moves the library, the repaired v0.8.0

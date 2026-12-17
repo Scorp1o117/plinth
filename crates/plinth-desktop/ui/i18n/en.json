@@ -1704,6 +1704,7 @@
   "msg.lib_move_in_progress.why": "Nothing new can be written into it until the move finishes, so this start was refused. Try again when the move is done.",
   "msg.lib_move_inside": "{target} is inside {source} (or the other way round). Choose a folder outside the library.",
   "msg.lib_move_link": "{path} is a link, not a file or a folder. Plinth does not move links; remove the link or choose another library.",
+  "msg.lib_move_source_kept": "The library changed while it was being moved. The copy was removed and nothing was deleted: the original folders are kept at {kept}, and anything written to the old location stays at {old}.",
   "msg.lib_move_source_missing": "There is no model library in {path}. Choose the folder that holds the library now.",
   "msg.lib_move_target_not_empty": "{path} already holds files. Choose an empty folder for the move, so two libraries are never mixed.",
   "msg.lib_move_unfinished.what": "An unfinished download is still in the library",

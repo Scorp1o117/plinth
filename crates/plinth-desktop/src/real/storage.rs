@@ -517,7 +517,7 @@ fn start_move(app: Arc<App>, handle: AppHandle, plan: MovePlan, gate: MoveStart)
                     if out.copied { "copied and verified" } else { "renamed on the same volume" }
                 ));
                 for dir in &out.left_behind {
-                    app.log(&handle, "warn", "library", format!("The old folder could not be taken away after the move: {}. Its files are on the new root and whole; delete the folder yourself when you have checked.", dir.display()));
+                    app.log(&handle, "warn", "library", format!("The old library still has files left untouched after the move: {}. Nothing there was deleted; check the folder before deleting it.", dir.display()));
                 }
             }
             Err(coded) => {

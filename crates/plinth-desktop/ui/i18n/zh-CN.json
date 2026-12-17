@@ -1704,6 +1704,7 @@
   "msg.lib_move_in_progress.why": "移动完成之前不能再往里写，所以这次启动被拒绝了。等移动结束再试",
   "msg.lib_move_inside": "“{target}”在“{source}”里面（或者反过来），请选模型库之外的文件夹",
   "msg.lib_move_link": "“{path}”是链接，不是文件或文件夹。Plinth 不移动链接，请先去掉这个链接或换一个模型库",
+  "msg.lib_move_source_kept": "搬动模型库时来源发生了变化。这份复制已经删除，没有删除任何东西：原来的文件夹保留在 {kept}，写到原来位置的内容留在 {old}",
   "msg.lib_move_source_missing": "“{path}”里没有模型库，请选现在放模型库的那一层文件夹",
   "msg.lib_move_target_not_empty": "“{path}”里已经有文件。移动只能放进空文件夹，避免两个模型库混在一起",
   "msg.lib_move_unfinished.what": "模型库里还有没下完的下载",

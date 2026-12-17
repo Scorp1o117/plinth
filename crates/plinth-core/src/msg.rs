@@ -528,6 +528,7 @@ codes! {
     LibMoveTargetNotEmpty = "lib_move_target_not_empty" ["path"] Text;
     LibMoveInside = "lib_move_inside" ["source", "target"] Text;
     LibMoveVerifyFailed = "lib_move_verify_failed" ["path"] Text;
+    LibMoveSourceKept = "lib_move_source_kept" ["kept", "old"] Text;
     LibMoveBadTarget = "lib_move_bad_target" ["path"] Text;
     LibMoveLink = "lib_move_link" ["path"] Text;
     // A folder that cannot be resolved at all (a symlink that points at itself, a path the system cannot follow).

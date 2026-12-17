@@ -152,6 +152,14 @@ Layout is ADR 0002 (`store/ models/ engines/ derived/ runs/ downloads/`, plus
 `Library::default_root(&profile)` returns `X:\Plinth` for the fixed disk
 with the most free space.
 
+A cross-volume library move copies and checks every file, then seals the managed source folders with an
+atomic rename inside a temporary `.plinth-moving-*` folder on the source volume. It compares the sealed
+tree with the staging copy by content digest and reconciles files added, removed or replaced while the
+copy was running before it places the new root and removes the verified sealed copy. If a writer recreates
+a managed path at the old root after sealing, or the sealed folders cannot be put back after a cancel or
+failure, nothing is deleted: the move fails and names both the kept `.plinth-moving-*` folder and the old
+location in `lib_move_source_kept`.
+
 `Library::import_folder(src)`: each file is hashed once and hardlinked into the store (`Cas::import`,
 copying forbidden). A file that cannot be linked (other volume) is hashed in place and referenced.
 The source is never moved, renamed or written; its only change is a higher link count. Output:
