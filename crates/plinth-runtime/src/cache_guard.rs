@@ -254,6 +254,88 @@ pub mod test_hooks {
     pub(crate) fn run_pause_after_commit(path: &Path) {
         run(&PAUSE_AFTER_COMMIT, path);
     }
+
+    #[cfg(target_os = "linux")]
+    struct RenameFaultEntry {
+        id: u64,
+        root: PathBuf,
+        fail_rename_noreplace: bool,
+        fail_hard_link: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    static NEXT_RENAME_FAULT: AtomicU64 = AtomicU64::new(0);
+    #[cfg(target_os = "linux")]
+    static RENAME_FAULT_COUNT: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(target_os = "linux")]
+    static RENAME_FAULTS: OnceLock<Mutex<Vec<RenameFaultEntry>>> = OnceLock::new();
+
+    #[cfg(target_os = "linux")]
+    struct PopRenameFault(u64);
+    #[cfg(target_os = "linux")]
+    impl Drop for PopRenameFault {
+        fn drop(&mut self) {
+            if let Some(faults) = RENAME_FAULTS.get() {
+                let mut faults = faults.lock().unwrap_or_else(|p| p.into_inner());
+                faults.retain(|f| f.id != self.0);
+                RENAME_FAULT_COUNT.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Deterministic Linux fault injection for the atomic no-replace rename and/or the hard-link fallback.
+    /// Only paths under `root` are affected, so parallel tests stay isolated and the filesystem is untouched.
+    #[cfg(target_os = "linux")]
+    pub fn with_rename_faults<R>(
+        root: &Path,
+        fail_rename_noreplace: bool,
+        fail_hard_link: bool,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        let id = NEXT_RENAME_FAULT.fetch_add(1, Ordering::Relaxed);
+        RENAME_FAULTS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RenameFaultEntry { id, root: root.to_path_buf(), fail_rename_noreplace, fail_hard_link });
+        RENAME_FAULT_COUNT.fetch_add(1, Ordering::AcqRel);
+        let _pop = PopRenameFault(id);
+        f()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn rename_faults(from: &Path, to: &Path) -> (bool, bool) {
+        if RENAME_FAULT_COUNT.load(Ordering::Acquire) == 0 {
+            return (false, false);
+        }
+        let Some(faults) = RENAME_FAULTS.get() else { return (false, false) };
+        let faults = faults.lock().unwrap_or_else(|p| p.into_inner());
+        let mut result = (false, false);
+        for entry in faults.iter().rev() {
+            if from.starts_with(&entry.root) || to.starts_with(&entry.root) {
+                result.0 |= entry.fail_rename_noreplace;
+                result.1 |= entry.fail_hard_link;
+            }
+        }
+        result
+    }
+
+    /// Whether this filesystem supports Linux `renameat2(RENAME_NOREPLACE)`; used by tests to skip the atomic
+    /// path on filesystems (for example WSL's drvfs) that reject the flag and exercise the hard-link fallback.
+    #[cfg(target_os = "linux")]
+    pub fn rename_noreplace_supported(dir: &Path) -> bool {
+        static NEXT_PROBE: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
+        let src = dir.join(format!(".plinth-rename-probe-src-{}-{n}", std::process::id()));
+        let dst = dir.join(format!(".plinth-rename-probe-dst-{}-{n}", std::process::id()));
+        if std::fs::write(&src, b"probe").is_err() {
+            return false;
+        }
+        let supported = super::linux_rename_noreplace_raw(&src, &dst).is_ok();
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+        supported
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -662,15 +744,74 @@ fn rename_no_replace_once(from: &Path, to: &Path) -> io::Result<()> {
     Err(io::Error::last_os_error())
 }
 
+#[cfg(target_os = "linux")]
+fn linux_rename_noreplace_raw(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn renameat2(
+            olddirfd: c_int,
+            oldpath: *const c_char,
+            newdirfd: c_int,
+            newpath: *const c_char,
+            flags: c_uint,
+        ) -> c_int;
+    }
+    const AT_FDCWD: c_int = -100;
+    const RENAME_NOREPLACE: c_uint = 1;
+    let from = CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains an interior NUL byte"))?;
+    let to = CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains an interior NUL byte"))?;
+    // SAFETY: both CStrings are NUL-terminated and live for the call; AT_FDCWD ignores the directory descriptors.
+    let rc = unsafe { renameat2(AT_FDCWD, from.as_ptr(), AT_FDCWD, to.as_ptr(), RENAME_NOREPLACE) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_rename_noreplace_unsupported(error: &io::Error) -> bool {
+    // EINVAL: this filesystem (e.g. WSL drvfs) rejects RENAME_NOREPLACE; ENOSYS: no renameat2 at all;
+    // EOPNOTSUPP/ENOTSUP: filesystem refuses the flag; EXDEV: overlay-style filesystem cannot honor it.
+    matches!(error.raw_os_error(), Some(18) | Some(22) | Some(38) | Some(95))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    if test_hooks::rename_faults(from, to).0 {
+        return Err(io::Error::from_raw_os_error(38));
+    }
+    linux_rename_noreplace_raw(from, to)
+}
+
 #[cfg(not(windows))]
-fn rename_no_replace_once(from: &Path, to: &Path) -> io::Result<()> {
-    // Hard-linking is the portable atomic no-replace primitive for regular files: it fails if `to` exists.
+fn hard_link_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if test_hooks::rename_faults(from, to).1 {
+        return Err(io::Error::from_raw_os_error(95));
+    }
+    // Hard-linking is the atomic no-replace compatible path for filesystems that support it: it fails if `to` exists.
     std::fs::hard_link(from, to)?;
     if let Err(e) = std::fs::remove_file(from) {
         // Leave both names untouched; `to` holds the verified bytes and `from` can be inspected/cleaned safely.
         return Err(e);
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn rename_no_replace_once(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    match linux_rename_noreplace(from, to) {
+        Ok(()) => return Ok(()),
+        Err(e) if linux_rename_noreplace_unsupported(&e) => {}
+        Err(e) => return Err(e),
+    }
+    hard_link_no_replace(from, to)
 }
 
 fn unoccupied_backup(dest: &Path) -> Result<PathBuf> {
@@ -883,5 +1024,60 @@ pub(crate) fn publish_asset(
                 Err(err)
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_rename_prefers_atomic_noreplace_and_keeps_hard_link_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("part-atomic");
+        let dst = dir.path().join("dest-atomic");
+        std::fs::write(&src, b"new").unwrap();
+        if test_hooks::rename_noreplace_supported(dir.path()) {
+            let res = test_hooks::with_rename_faults(dir.path(), false, true, || rename_no_replace_once(&src, &dst));
+            assert!(res.is_ok(), "atomic rename must publish when hard links are unavailable: {res:?}");
+            assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+            assert!(!src.exists());
+        }
+
+        let src2 = dir.path().join("part-fallback");
+        let dst2 = dir.path().join("dest-fallback");
+        std::fs::write(&src2, b"fallback").unwrap();
+        let res2 = test_hooks::with_rename_faults(dir.path(), true, false, || rename_no_replace_once(&src2, &dst2));
+        assert!(res2.is_ok(), "the hard-link fallback must still work: {res2:?}");
+        assert_eq!(std::fs::read(&dst2).unwrap(), b"fallback");
+        assert!(!src2.exists());
+
+        let src3 = dir.path().join("part-kept");
+        let dst3 = dir.path().join("dest-kept");
+        std::fs::write(&src3, b"new").unwrap();
+        std::fs::write(&dst3, b"keep").unwrap();
+        let err = rename_no_replace_once(&src3, &dst3).unwrap_err();
+        assert!(is_already_exists(&err), "an existing target must fail as already exists: {err:?}");
+        assert_eq!(std::fs::read(&dst3).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&src3).unwrap(), b"new");
+    }
+
+    #[test]
+    fn linux_rename_fails_safely_when_both_primitives_are_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("part");
+        let dst = dir.path().join("dest-free");
+        std::fs::write(&src, b"new").unwrap();
+        let err = test_hooks::with_rename_faults(dir.path(), true, true, || rename_no_replace_once(&src, &dst)).unwrap_err();
+        assert!(err.raw_os_error().is_some(), "the real primitive error is kept: {err:?}");
+        assert!(!dst.exists(), "a failed commit must not expose a partial or half file");
+        assert_eq!(std::fs::read(&src).unwrap(), b"new", "the source stays recoverable");
+
+        let dst2 = dir.path().join("dest-existing");
+        std::fs::write(&dst2, b"keep").unwrap();
+        let err2 = test_hooks::with_rename_faults(dir.path(), true, true, || rename_no_replace_once(&src, &dst2)).unwrap_err();
+        assert!(err2.raw_os_error().is_some(), "{err2:?}");
+        assert_eq!(std::fs::read(&dst2).unwrap(), b"keep", "an existing target is never overwritten");
+        assert_eq!(std::fs::read(&src).unwrap(), b"new");
     }
 }

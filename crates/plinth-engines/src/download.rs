@@ -1545,4 +1545,206 @@ mod tests {
         );
         assert!(download_parts(dir.path()).is_empty());
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_atomic_publish_replaces_corrupt_cache_without_hard_links() {
+        let body = vec![7u8; 4096];
+        let corrupt = vec![9u8; body.len()];
+        let dir = tempfile::tempdir().unwrap();
+        if !test_hooks::rename_noreplace_supported(dir.path()) {
+            eprintln!("filesystem does not support renameat2(RENAME_NOREPLACE); skip atomic-path success check");
+            return;
+        }
+        let req = request(vec![serve(body.clone())], dir.path(), &body);
+        std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req.dest, &corrupt).unwrap();
+        let res = test_hooks::with_rename_faults(dir.path(), false, true, || {
+            let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+            downloader.download(&req, &NoProgress)
+        });
+        assert!(res.is_ok(), "publishing must use atomic rename when hard links are unavailable: {res:?}");
+        assert_eq!(std::fs::read(&req.dest).unwrap(), body);
+        assert!(replaced_backups(&req.dest).is_empty());
+        assert!(download_parts(dir.path()).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hard_link_fallback_publishes_when_atomic_rename_is_unavailable() {
+        let body = vec![7u8; 4096];
+        let corrupt = vec![9u8; body.len()];
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![serve(body.clone())], dir.path(), &body);
+        std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req.dest, &corrupt).unwrap();
+        let res = test_hooks::with_rename_faults(dir.path(), true, false, || {
+            let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+            downloader.download(&req, &NoProgress)
+        });
+        assert!(res.is_ok(), "the hard-link compatibility path must still publish: {res:?}");
+        assert_eq!(std::fs::read(&req.dest).unwrap(), body);
+        assert!(replaced_backups(&req.dest).is_empty());
+        assert!(download_parts(dir.path()).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_changed_original_cache_identity_is_preserved_without_hard_links() {
+        let body = vec![7u8; 4096];
+        let corrupt = vec![9u8; body.len()];
+        let (url, started, release) = serve_gated(body.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![url], dir.path(), &body);
+        std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req.dest, &corrupt).unwrap();
+        let saved = req.dest.parent().unwrap().join("saved-old-cache.bin");
+        let helper_dest = req.dest.clone();
+        let helper_saved = saved.clone();
+        let helper = std::thread::spawn(move || {
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::fs::rename(&helper_dest, &helper_saved).unwrap();
+            std::fs::write(&helper_dest, OCCUPANT).unwrap();
+            release.send(()).unwrap();
+        });
+        let res = test_hooks::with_rename_faults(dir.path(), false, true, || {
+            let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+            downloader.download(&req, &NoProgress)
+        });
+        helper.join().unwrap();
+        let err = res.expect_err("a different original file at the destination must not be replaced").to_string();
+        assert!(err.contains("changed"), "the identity mismatch is reported: {err}");
+        assert_eq!(std::fs::read(&req.dest).unwrap(), OCCUPANT);
+        assert_eq!(std::fs::read(&saved).unwrap(), corrupt);
+        assert!(replaced_backups(&req.dest).is_empty());
+        let parts = download_parts(dir.path());
+        assert!(parts.iter().any(|p| p.to_string_lossy().ends_with(".part")), "the partial stays resumable: {parts:?}");
+        assert!(parts.iter().any(|p| p.to_string_lossy().ends_with(".part.json")), "the resume state stays: {parts:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_target_race_keeps_competitor_and_reports_retained_backup_without_hard_links() {
+        let body = vec![7u8; 4096];
+        let corrupt = vec![9u8; body.len()];
+        let dir = tempfile::tempdir().unwrap();
+        if !test_hooks::rename_noreplace_supported(dir.path()) {
+            eprintln!("filesystem does not support renameat2(RENAME_NOREPLACE); skip atomic-path race check");
+            return;
+        }
+        let req = request(vec![serve(body.clone())], dir.path(), &body);
+        std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req.dest, &corrupt).unwrap();
+        let gate = HookGate::new();
+        let gate_h = gate.clone();
+        test_hooks::pause_before_commit(&req.dest, move || gate_h.enter_and_wait());
+        let err = test_hooks::with_rename_faults(dir.path(), false, true, || {
+            let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+            let req_t = req.clone();
+            let handle = std::thread::spawn(move || downloader.download(&req_t, &NoProgress));
+            gate.wait_entered();
+            std::fs::write(&req.dest, OCCUPANT).unwrap();
+            gate.release();
+            handle.join().unwrap().unwrap_err().to_string()
+        });
+        let backups = replaced_backups(&req.dest);
+        assert_eq!(backups.len(), 1, "the old cache stays in one named recovery copy: {err}");
+        assert!(err.contains(&backups[0].to_string_lossy().to_string()), "the retained recovery path is reported: {err}");
+        assert_eq!(std::fs::read(&req.dest).unwrap(), OCCUPANT, "the competing item is untouched");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), corrupt, "the previous cache bytes remain recoverable");
+        let parts = download_parts(dir.path());
+        assert!(parts.iter().any(|p| p.to_string_lossy().ends_with(".part")), "the partial stays resumable: {parts:?}");
+        assert!(parts.iter().any(|p| p.to_string_lossy().ends_with(".part.json")), "the resume state stays: {parts:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_publish_fails_safely_when_both_primitives_are_unavailable() {
+        let body = vec![7u8; 4096];
+        let corrupt = vec![9u8; body.len()];
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![serve(body.clone())], dir.path(), &body);
+        let err = test_hooks::with_rename_faults(dir.path(), true, true, || {
+            let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+            downloader.download(&req, &NoProgress)
+        })
+        .expect_err("publication must fail when neither no-replace primitive is available")
+        .to_string();
+        assert!(err.contains("Could not publish"), "the publish failure is explicit: {err}");
+        assert!(!req.dest.exists(), "no half or partial file is exposed at the destination");
+        let parts = download_parts(dir.path());
+        assert!(parts.iter().any(|p| p.to_string_lossy().ends_with(".part")), "the downloaded partial stays recoverable: {parts:?}");
+        assert!(parts.iter().any(|p| p.to_string_lossy().ends_with(".part.json")), "the resume state stays recoverable: {parts:?}");
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let req2 = request(vec![serve(body.clone())], dir2.path(), &body);
+        std::fs::create_dir_all(req2.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req2.dest, &corrupt).unwrap();
+        let err2 = test_hooks::with_rename_faults(dir2.path(), true, true, || {
+            let downloader = RuntimeDownloader::for_engine_assets(dir2.path()).unwrap();
+            downloader.download(&req2, &NoProgress)
+        })
+        .expect_err("parking the old cache must fail safely when neither primitive is available")
+        .to_string();
+        assert!(err2.contains("could not be moved aside safely"), "the old cache is left untouched: {err2}");
+        assert_eq!(std::fs::read(&req2.dest).unwrap(), corrupt);
+        assert!(replaced_backups(&req2.dest).is_empty());
+        let parts2 = download_parts(dir2.path());
+        assert!(parts2.iter().any(|p| p.to_string_lossy().ends_with(".part")), "the partial stays recoverable: {parts2:?}");
+        assert!(parts2.iter().any(|p| p.to_string_lossy().ends_with(".part.json")), "the resume state stays recoverable: {parts2:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_cancel_and_resume_restores_old_cache_without_hard_links() {
+        let body = vec![7u8; 4096];
+        let corrupt = vec![9u8; body.len()];
+        let dir = tempfile::tempdir().unwrap();
+        if !test_hooks::rename_noreplace_supported(dir.path()) {
+            eprintln!("filesystem does not support renameat2(RENAME_NOREPLACE); skip atomic-path cancel check");
+            return;
+        }
+        let req = request(vec![serve(body.clone())], dir.path(), &body);
+        std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req.dest, &corrupt).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicBool::new(false));
+        let gate = HookGate::new();
+        let gate_h = gate.clone();
+        let cancel_h = cancel.clone();
+        test_hooks::pause_before_commit(&req.dest, move || {
+            cancel_h.store(true, Ordering::SeqCst);
+            gate_h.enter_and_wait();
+        });
+        let res = test_hooks::with_rename_faults(dir.path(), false, true, || {
+            let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+            let req_t = req.clone();
+            let sink = FlagSink { cancel: cancel.clone(), observed: observed.clone() };
+            let handle = std::thread::spawn(move || downloader.download(&req_t, &sink));
+            gate.wait_entered();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !observed.load(Ordering::SeqCst) {
+                assert!(std::time::Instant::now() < deadline, "the downloader never observed cancellation");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            gate.release();
+            handle.join().unwrap()
+        });
+        assert!(matches!(res, Err(Error::Cancelled)), "expected cancellation at the commit boundary: {res:?}");
+        assert_eq!(std::fs::read(&req.dest).unwrap(), corrupt, "the old cache is restored without hard links");
+        assert!(replaced_backups(&req.dest).is_empty());
+        let parts = download_parts(dir.path());
+        assert!(parts.iter().any(|p| p.to_string_lossy().ends_with(".part")), "the partial is kept for resume: {parts:?}");
+        assert!(parts.iter().any(|p| p.to_string_lossy().ends_with(".part.json")), "the resume state is kept: {parts:?}");
+
+        let retry = DownloadRequest { urls: vec!["http://127.0.0.1:9/never".into()], ..req.clone() };
+        test_hooks::with_rename_faults(dir.path(), false, true, || {
+            let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+            downloader.download(&retry, &NoProgress).unwrap();
+        });
+        assert_eq!(std::fs::read(&req.dest).unwrap(), body, "the kept partial is published on retry without a fetch");
+        assert!(replaced_backups(&req.dest).is_empty());
+        assert!(download_parts(dir.path()).is_empty());
+    }
 }
