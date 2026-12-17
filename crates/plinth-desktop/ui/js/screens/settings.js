@@ -552,7 +552,7 @@ function openMoveChoice(path) {
  *  survived cleanup. The record is shown beside every ending so nobody is told the folder was deleted. */
 function moveKeptText(p) {
   const kept = Array.isArray(p?.left_behind) ? p.left_behind.filter(Boolean) : [];
-  return kept.length ? th('storage.move_kept', { paths: kept.join(', ') }) : '';
+  return kept.length ? t('storage.move_kept', { paths: kept.join(', ') }) : '';
 }
 
 /** A move reports itself as events: the bar follows them, and the end redraws the card from the saved settings. */
