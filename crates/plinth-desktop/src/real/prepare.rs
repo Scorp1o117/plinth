@@ -98,7 +98,7 @@ struct PlanSources {
     authority: RepoSource,
     endpoint: String,
     explicit: bool,
-    /// The plan may not fall back to the other registry (an address or a ModelScope card named one).
+    /// The plan may not fall back to the other registry (an address or an explicit source named one).
     locked: bool,
     automatic_commit: Option<String>,
     origins: HashMap<String, hubplan::FileOrigin>,
@@ -187,7 +187,7 @@ async fn plan_sources(app: &Arc<App>, rep: &plinth_hub::ProbeReport, explicit: O
         authority,
         endpoint: rep.endpoint.clone(),
         explicit: explicit == Some(authority),
-        locked: address_named || explicit == Some(RepoSource::ModelScope) || (settings.smart_source && explicit.is_some()),
+        locked: address_named || explicit.is_some(),
         automatic_commit: (settings.smart_source && explicit.is_none() && !address_named && rep.info.gated.is_none()
             && rep.info.private != Some(true) && plinth_hub::probe::is_commit(&rep.revision))
             .then(|| rep.revision.clone()),
@@ -356,13 +356,30 @@ fn probe_cache_key_parts(key: &str) -> Option<(&str, &str, Option<RepoSource>)> 
     Some((repo, revision, source))
 }
 
+/// A named branch/tag revision in the row folder must match the cached probe's named revision
+/// exactly (case-sensitive). Only 40-hex commit ids compare with hash semantics (case-insensitive),
+/// including a resolved registry commit that matches a commit folder.
+fn projector_revision_matches(folder: &str, key_rev: &str, rep: &plinth_hub::ProbeReport) -> bool {
+    let same_identity = |candidate: &str| {
+        if plinth_hub::probe::is_commit(folder) && plinth_hub::probe::is_commit(candidate) {
+            candidate.eq_ignore_ascii_case(folder)
+        } else {
+            candidate == folder
+        }
+    };
+    if same_identity(key_rev) || same_identity(&rep.revision) { return true; }
+    plinth_hub::probe::is_commit(folder)
+        && rep.resolved_sha.as_deref().is_some_and(|sha| {
+            plinth_hub::probe::is_commit(sha) && sha.eq_ignore_ascii_case(folder)
+        })
+}
+
 /// The published projector from a cached probe for the same repository, exact row folder and known
 /// registry. A non-main row never borrows a cached `main` report, a Hugging Face/unknown-sourced row
 /// never borrows a ModelScope report, and missing/ambiguous cache metadata means no fabricated entry.
 /// The matched report's own registry and endpoint are returned so links and the downloader use the
 /// registry that actually listed the projector.
 fn cached_exact_row_projector(app: &Arc<App>, repo: &str, folder: &str, requested: Option<RepoSource>) -> Option<CachedProjector> {
-    let folder_l = folder.to_ascii_lowercase();
     let probes = app.probes.lock().unwrap();
     let mut best: Option<(std::time::Instant, String, CachedProjector)> = None;
     for (key, (at, rep, _ms)) in probes.iter() {
@@ -370,14 +387,7 @@ fn cached_exact_row_projector(app: &Arc<App>, repo: &str, folder: &str, requeste
         let Some((key_repo, key_rev, key_source)) = probe_cache_key_parts(key) else { continue };
         if !key_repo.eq_ignore_ascii_case(repo) { continue; }
         if key_source.is_some_and(|k| k != rep.source) { continue; }
-        let revision_matches = if folder_l == "main" {
-            key_rev.eq_ignore_ascii_case("main")
-        } else {
-            key_rev.eq_ignore_ascii_case(folder)
-                || rep.revision.eq_ignore_ascii_case(folder)
-                || rep.resolved_sha.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(folder))
-        };
-        if !revision_matches { continue; }
+        if !projector_revision_matches(folder, key_rev, rep) { continue; }
         let matched_source = match requested {
             Some(want) => {
                 if rep.source != want || key_source.is_some_and(|k| k != want) { continue; }
@@ -474,7 +484,7 @@ async fn plan_exact_llama_cpp(
         app.settings().source_plan().into_iter().find(|ep| ep.kind.as_str() == plan_source.as_str()).map(|ep| ep.endpoint).unwrap_or_default()
     };
     let source_explicit = requested_source.is_some();
-    let source_locked = requested_source == Some(RepoSource::ModelScope) || (source_explicit && app.settings().smart_source);
+    let source_locked = source_explicit;
     let card = json!({
         "multimodal": mm_state,
         "projector_file": projector_entry.as_ref().map(|p| p.0.clone()).unwrap_or_default(),
@@ -1192,6 +1202,11 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                 }
             } else {
                 settings.source_order = plinth_runtime::download::SourceOrder::HuggingFaceOnly;
+                if let Some(ep) = plan.json["source_authority_endpoint"].as_str().filter(|e| !e.is_empty()) {
+                    if !settings.endpoints.iter().any(|e| e == ep) {
+                        settings.endpoints.insert(0, ep.to_string());
+                    }
+                }
             }
         }
         let agg = Arc::new(Mutex::new(Agg { per: HashMap::new(), routes: HashMap::new() }));
@@ -2808,6 +2823,7 @@ mod tests {
         let chosen = plan(&state, &handle, req("main", Some("huggingface"))).await.unwrap();
         assert_eq!(chosen["downloads"][1]["name"], json!("mmproj-hf.gguf"), "{chosen}");
         assert_eq!(chosen["downloads"][1]["source_endpoint"], json!("http://127.0.0.1:9/hf"), "{chosen}");
+        assert_eq!(chosen["source_locked"], json!(true), "an explicit HF source is locked even without smart source: {chosen}");
 
         // An explicit ModelScope row picks its own ModelScope probe even while an HF probe is also cached,
         // and the plan locks the registry/endpoint so the downloader cannot wander to the other registry.
@@ -2943,4 +2959,333 @@ mod tests {
         assert_eq!(std::fs::read(main_dir.join(file)).unwrap(), main_bytes);
         assert_eq!(std::fs::read(import_dir.join(file)).unwrap(), main_bytes);
     }
+
+    async fn run_exact_plan_and_events(
+        state: &Arc<App>, handle: &tauri::AppHandle, task_id: &str, plan: PlanRec,
+    ) -> Vec<Value> {
+        use tauri::Listener;
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = seen.clone();
+        let tid = task_id.to_string();
+        handle.listen("task://progress", move |event| {
+            if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+                if v["task_id"].as_str() == Some(tid.as_str()) { sink.lock().unwrap().push(v); }
+            }
+        });
+        run(state.clone(), handle.clone(), task_id.to_string(), plan, "download_only".into(), Arc::new(TaskCtl::default())).await;
+        let out = seen.lock().unwrap().clone();
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explicit_projector_source_is_bound_in_preview_queue_and_real_http_both_sources() {
+        let _budget = crate::real::qeng::budget_env::BudgetEnv::unset();
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let repo = "synthetic/Explicit-Source-GGUF";
+        let file = "nested/model-Q4_K_M.gguf";
+        let model_bytes = arch_gguf_bytes("llama", "explicit source fixture");
+        let row = root.join("models").join(repo).join("main");
+        std::fs::create_dir_all(row.join("nested")).unwrap();
+        std::fs::write(row.join(file), &model_bytes).unwrap();
+        projector_fake_llama_build(&root);
+
+        let shared = "mmproj-shared.gguf";
+        let hf_bytes = b"synthetic Hugging Face projector bytes".to_vec();
+        let ms_bytes = b"synthetic ModelScope projector bytes, different digest".to_vec();
+        let hf_hits = Arc::new(Mutex::new(Vec::new()));
+        let ms_hits = Arc::new(Mutex::new(Vec::new()));
+        let suffix = format!("/{repo}/resolve/main/{shared}");
+        let hf_url = projector_fake_server(hf_bytes.clone(), suffix.clone(), hf_hits.clone()).await;
+        let ms_url = projector_fake_server(ms_bytes.clone(), suffix.clone(), ms_hits.clone()).await;
+
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        {
+            let mut probes = state.probes.lock().unwrap();
+            for (source, bytes, url) in [
+                (plinth_hub::RepoSource::HuggingFace, &hf_bytes, &hf_url),
+                (plinth_hub::RepoSource::ModelScope, &ms_bytes, &ms_url),
+            ] {
+                let sha = plinth_core::hash::sha256_bytes(bytes);
+                let probe = cached_probe_with_mmproj_at(repo, "main", shared, bytes.len() as u64, &sha, source, url);
+                probes.insert(
+                    format!("{}@main#{}", repo.to_ascii_lowercase(), source.as_str()),
+                    (std::time::Instant::now(), Arc::new(probe), 0),
+                );
+            }
+        }
+        let handle = exact_llama_handle(&state);
+        let req = |source: &str| PlanReq {
+            repo: repo.into(), file: Some(file.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: Some(source.into()),
+            library_id: Some(format!("{repo}/main/{file}")), download_projector: true,
+        };
+
+        for (source, order, smart, expected_bytes, expected_url, own_hits, other_hits, other_name) in [
+            ("huggingface", plinth_runtime::download::SourceOrder::ModelScopeOnly, false, &hf_bytes, &hf_url, &hf_hits, &ms_hits, "ModelScope"),
+            ("huggingface", plinth_runtime::download::SourceOrder::ModelScopeFirst, true, &hf_bytes, &hf_url, &hf_hits, &ms_hits, "ModelScope"),
+            ("modelscope", plinth_runtime::download::SourceOrder::HuggingFaceOnly, false, &ms_bytes, &ms_url, &ms_hits, &hf_hits, "Hugging Face"),
+            ("modelscope", plinth_runtime::download::SourceOrder::HuggingFaceFirst, true, &ms_bytes, &ms_url, &ms_hits, &hf_hits, "Hugging Face"),
+        ] {
+            {
+                let mut s = state.settings.lock().unwrap();
+                s.active_library = Some(root.clone());
+                s.endpoints = vec![hf_url.clone()];
+                s.modelscope_endpoints = vec![ms_url.clone()];
+                s.source_order = order;
+                s.smart_source = smart;
+            }
+            let settings_before = {
+                let s = state.settings.lock().unwrap();
+                (s.source_order, s.smart_source, s.endpoints.clone(), s.modelscope_endpoints.clone())
+            };
+            own_hits.lock().unwrap().clear();
+            other_hits.lock().unwrap().clear();
+            let projector_path = row.join(shared);
+            if projector_path.exists() { std::fs::remove_file(&projector_path).unwrap(); }
+            let _ = std::fs::remove_dir_all(root.join("store"));
+            let _ = std::fs::remove_dir_all(root.join("downloads"));
+
+            let pj = plan(&state, &handle, req(source)).await.unwrap_or_else(|e| panic!("{source} plan: {e}"));
+            let stored = state.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored explicit source plan");
+            let events = run_exact_plan_and_events(&state, &handle, &format!("task-explicit-{source}-{smart}"), stored.clone()).await;
+            let own = own_hits.lock().unwrap().clone();
+            let other = other_hits.lock().unwrap().clone();
+            let expected_sha = plinth_core::hash::sha256_bytes(expected_bytes);
+
+            assert!(events.iter().all(|e| e["state"] != "error"), "{source} run failed: {events:?}");
+            assert!(events.iter().any(|e| e["step"] == "download" && e["state"] == "done"), "{source} download did not finish: {events:?}");
+            assert_eq!(std::fs::read(&projector_path).unwrap().as_slice(), expected_bytes.as_slice(), "{source} wrote the selected registry's projector bytes");
+            assert_eq!(std::fs::read(row.join(file)).unwrap(), model_bytes, "{source} left the selected weights untouched");
+            assert!(!own.is_empty(), "{source} projector was fetched from its own loopback endpoint: {own:?}");
+            assert!(own.iter().all(|h| h.ends_with(&suffix)), "{source} requested only its projector path: {own:?}");
+            assert!(own.iter().all(|h| !h.contains("model-Q4_K_M")), "{source} fetched no unrelated weights: {own:?}");
+            assert!(other.is_empty(), "{source} must not contact {other_name}: {other:?}");
+
+            assert_eq!(pj["source_authority"], json!(source), "{pj}");
+            assert_eq!(pj["source_authority_endpoint"], json!(expected_url), "{pj}");
+            assert_eq!(pj["source_explicit"], json!(true), "{pj}");
+            assert_eq!(pj["source_locked"], json!(true), "{source} explicit selection must bind the plan: {pj}");
+            let downloads = pj["downloads"].as_array().unwrap();
+            assert_eq!(downloads.len(), 2, "{pj}");
+            assert_eq!(downloads[0]["reuse"], json!(true), "{pj}");
+            assert_eq!(downloads[1]["name"], json!(shared), "{pj}");
+            assert_eq!(downloads[1]["reuse"], json!(false), "{pj}");
+            assert_eq!(downloads[1]["source"], json!(source), "{pj}");
+            assert_eq!(downloads[1]["source_endpoint"], json!(expected_url), "{pj}");
+            assert_eq!(stored.files.len(), 2, "queue carries weights + projector: {pj}");
+            assert_eq!(stored.files[1].0, shared);
+            assert_eq!(stored.files[1].2.as_deref(), Some(expected_sha.as_str()), "queue keeps the selected source's projector digest: {pj}");
+
+            let settings_after = {
+                let s = state.settings.lock().unwrap();
+                (s.source_order, s.smart_source, s.endpoints.clone(), s.modelscope_endpoints.clone())
+            };
+            assert_eq!(settings_after, settings_before, "run must not change the global/settings snapshot");
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_projector_named_revisions_are_case_sensitive_and_only_resolved_commits_ignore_case() {
+        let _budget = crate::real::qeng::budget_env::BudgetEnv::unset();
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let file = "model-Q4_K_M.gguf";
+        let model_bytes = arch_gguf_bytes("llama", "named revision fixture");
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        state.settings.lock().unwrap().active_library = Some(root.clone());
+        let handle = exact_llama_handle(&state);
+        let req = |repo: &str, folder: &str, source: Option<&str>| PlanReq {
+            repo: repo.into(), file: Some(file.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: source.map(str::to_string),
+            library_id: Some(format!("{repo}/{folder}/{file}")), download_projector: true,
+        };
+        let make_row = |repo: &str, folder: &str| {
+            let dir = root.join("models").join(repo).join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), &model_bytes).unwrap();
+        };
+
+        // Only V2 is cached: a v2 row must not borrow it, while V2 itself still matches exactly.
+        // Separate repos keep the case-only folder names distinct on case-insensitive Windows volumes.
+        let repo_wrong_lower = "synthetic/Wrong-Version-Lower-GGUF";
+        make_row(repo_wrong_lower, "v2");
+        let upper_sha = "1".repeat(64);
+        let wrong = cached_probe_with_mmproj_at(repo_wrong_lower, "V2", "mmproj-V2-only.gguf", 4096, &upper_sha, plinth_hub::RepoSource::HuggingFace, "http://127.0.0.1:9/v2-upper");
+        state.probes.lock().unwrap().insert(
+            format!("{}@V2#huggingface", repo_wrong_lower.to_ascii_lowercase()),
+            (std::time::Instant::now(), Arc::new(wrong), 0),
+        );
+        let v2_lower = plan(&state, &handle, req(repo_wrong_lower, "v2", Some("huggingface"))).await.unwrap();
+        assert_eq!(v2_lower["downloads"].as_array().unwrap().len(), 1, "only-wrong-version cache must not offer a projector: {v2_lower}");
+        assert_eq!(v2_lower["multimodal"]["projector_fetchable"], json!(false), "{v2_lower}");
+        assert_eq!(v2_lower["multimodal"]["understands_images"], json!(false), "{v2_lower}");
+        let repo_wrong_upper = "synthetic/Wrong-Version-Upper-GGUF";
+        make_row(repo_wrong_upper, "V2");
+        let wrong_upper = cached_probe_with_mmproj_at(repo_wrong_upper, "V2", "mmproj-V2-only.gguf", 4096, &upper_sha, plinth_hub::RepoSource::HuggingFace, "http://127.0.0.1:9/v2-upper");
+        state.probes.lock().unwrap().insert(
+            format!("{}@V2#huggingface", repo_wrong_upper.to_ascii_lowercase()),
+            (std::time::Instant::now(), Arc::new(wrong_upper), 0),
+        );
+        let v2_upper = plan(&state, &handle, req(repo_wrong_upper, "V2", Some("huggingface"))).await.unwrap();
+        assert_eq!(v2_upper["downloads"].as_array().unwrap().len(), 2, "exact V2 row keeps its own cached projector: {v2_upper}");
+        assert_eq!(v2_upper["downloads"][1]["name"], json!("mmproj-V2-only.gguf"), "{v2_upper}");
+
+        // The special-case main branch must also be exact: a Main probe cannot answer a lowercase main row.
+        let repo_main_lower = "synthetic/Main-Case-Lower-GGUF";
+        make_row(repo_main_lower, "main");
+        let main_upper = cached_probe_with_mmproj_at(repo_main_lower, "Main", "mmproj-Main-only.gguf", 4096, &"2".repeat(64), plinth_hub::RepoSource::HuggingFace, "http://127.0.0.1:9/main-upper");
+        state.probes.lock().unwrap().insert(
+            format!("{}@Main#huggingface", repo_main_lower.to_ascii_lowercase()),
+            (std::time::Instant::now(), Arc::new(main_upper), 0),
+        );
+        let main_lower = plan(&state, &handle, req(repo_main_lower, "main", Some("huggingface"))).await.unwrap();
+        assert_eq!(main_lower["downloads"].as_array().unwrap().len(), 1, "main row must not borrow a Main branch projector: {main_lower}");
+        assert_eq!(main_lower["multimodal"]["projector_fetchable"], json!(false), "{main_lower}");
+        let repo_main_upper = "synthetic/Main-Case-Upper-GGUF";
+        make_row(repo_main_upper, "Main");
+        let main_exact_probe = cached_probe_with_mmproj_at(repo_main_upper, "Main", "mmproj-Main-only.gguf", 4096, &"2".repeat(64), plinth_hub::RepoSource::HuggingFace, "http://127.0.0.1:9/main-upper");
+        state.probes.lock().unwrap().insert(
+            format!("{}@Main#huggingface", repo_main_upper.to_ascii_lowercase()),
+            (std::time::Instant::now(), Arc::new(main_exact_probe), 0),
+        );
+        let main_exact = plan(&state, &handle, req(repo_main_upper, "Main", Some("huggingface"))).await.unwrap();
+        assert_eq!(main_exact["downloads"].as_array().unwrap().len(), 2, "exact Main row keeps its own projector: {main_exact}");
+
+        // V2/v2 cache order, same projector filename but different digest: each row gets only its own branch's digest/endpoint.
+        let repo_order_lower = "synthetic/Branch-Order-Lower-GGUF";
+        make_row(repo_order_lower, "v2");
+        let repo_order_upper = "synthetic/Branch-Order-Upper-GGUF";
+        make_row(repo_order_upper, "V2");
+        let shared = "mmproj-shared.gguf";
+        let low_digest = "3".repeat(64);
+        let up_digest = "4".repeat(64);
+        for (upper_newer, round) in [(true, "V2 newer"), (false, "v2 newer")] {
+            let now = std::time::Instant::now();
+            let (at_low, at_up) = if upper_newer {
+                (now - std::time::Duration::from_secs(20), now)
+            } else {
+                (now, now - std::time::Duration::from_secs(20))
+            };
+            for (order_repo, folder, endpoint) in [
+                (repo_order_lower, "v2", "http://127.0.0.1:9/branch-v2"),
+                (repo_order_upper, "V2", "http://127.0.0.1:9/branch-V2"),
+            ] {
+                let low = cached_probe_with_mmproj_at(order_repo, "v2", shared, 4096, &low_digest, plinth_hub::RepoSource::HuggingFace, "http://127.0.0.1:9/branch-v2");
+                let upper = cached_probe_with_mmproj_at(order_repo, "V2", shared, 4096, &up_digest, plinth_hub::RepoSource::HuggingFace, "http://127.0.0.1:9/branch-V2");
+                {
+                    let mut probes = state.probes.lock().unwrap();
+                    probes.insert(format!("{}@v2#huggingface", order_repo.to_ascii_lowercase()), (at_low, Arc::new(low), 0));
+                    probes.insert(format!("{}@V2#huggingface", order_repo.to_ascii_lowercase()), (at_up, Arc::new(upper), 0));
+                }
+                let pj = plan(&state, &handle, req(order_repo, folder, Some("huggingface"))).await.unwrap();
+                let stored = state.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().unwrap();
+                let want_digest = if folder == "v2" { &low_digest } else { &up_digest };
+                assert_eq!(pj["downloads"][1]["source_endpoint"], json!(endpoint), "{round} {folder}: {pj}");
+                assert_eq!(stored.files[1].2.as_deref(), Some(want_digest.as_str()), "{round} {folder}: {pj}");
+            }
+        }
+
+        // Only resolved commit hashes compare with hash semantics (hex case-insensitive).
+        let repo_commit = "synthetic/Commit-Hash-GGUF";
+        let commit_upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF01".to_string();
+        let commit_lower = commit_upper.to_ascii_lowercase();
+        let commit_digest = "5".repeat(64);
+        let commit_probe = cached_probe_with_mmproj_at(repo_commit, &commit_upper, "mmproj-commit.gguf", 4096, &commit_digest, plinth_hub::RepoSource::HuggingFace, "http://127.0.0.1:9/commit");
+        state.probes.lock().unwrap().insert(
+            format!("{}@{}#huggingface", repo_commit.to_ascii_lowercase(), commit_upper),
+            (std::time::Instant::now(), Arc::new(commit_probe), 0),
+        );
+        let matched = cached_exact_row_projector(&state, repo_commit, &commit_lower, Some(plinth_hub::RepoSource::HuggingFace)).expect("commit folder matches its uppercase commit probe");
+        assert_eq!(matched.file, "mmproj-commit.gguf");
+        assert_eq!(matched.endpoint, "http://127.0.0.1:9/commit");
+        assert_eq!(matched.sha256.as_deref(), Some(commit_digest.as_str()));
+        let repo_resolved = "synthetic/Commit-Resolved-GGUF";
+        let mut resolved_probe = cached_probe_with_mmproj_at(repo_resolved, "main", "mmproj-resolved.gguf", 4096, &"6".repeat(64), plinth_hub::RepoSource::HuggingFace, "http://127.0.0.1:9/resolved");
+        resolved_probe.resolved_sha = Some(commit_upper.clone());
+        state.probes.lock().unwrap().insert(
+            format!("{}@main#huggingface", repo_resolved.to_ascii_lowercase()),
+            (std::time::Instant::now(), Arc::new(resolved_probe), 0),
+        );
+        let resolved = cached_exact_row_projector(&state, repo_resolved, &commit_lower, Some(plinth_hub::RepoSource::HuggingFace)).expect("resolved commit hash matches the selected commit folder");
+        assert_eq!(resolved.file, "mmproj-resolved.gguf");
+
+        // Pure identity helper coverage for resolved_sha vs named branch and commit forms.
+        let mut rep = cached_probe_with_mmproj(repo_commit, "main", "mmproj-x.gguf", 1, &"a".repeat(64));
+        rep.resolved_sha = Some(commit_upper.clone());
+        let mut rep_upper = cached_probe_with_mmproj(repo_commit, "Main", "mmproj-x.gguf", 1, &"a".repeat(64));
+        rep_upper.resolved_sha = Some(commit_upper.clone());
+        assert!(!projector_revision_matches("v2", "V2", &rep), "named refs are case-sensitive");
+        assert!(projector_revision_matches("V2", "V2", &rep), "exact named ref matches");
+        assert!(!projector_revision_matches("main", "Main", &rep_upper), "main/Main are distinct named refs");
+        assert!(projector_revision_matches("Main", "Main", &rep_upper), "exact Main named ref matches");
+        assert!(projector_revision_matches(&commit_lower, "main", &rep), "a resolved commit hash matches the selected commit folder");
+        assert!(projector_revision_matches(&commit_lower, &commit_upper, &rep), "40-hex commit ids compare case-insensitively");
+        assert!(!projector_revision_matches("v2", &commit_upper, &rep), "a hash never matches a named branch");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cached_projector_v2_v2_download_uses_exact_branch_and_digest() {
+        let _budget = crate::real::qeng::budget_env::BudgetEnv::unset();
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let repo = "synthetic/Branch-Download-GGUF";
+        let file = "nested/model-Q4_K_M.gguf";
+        let model_bytes = arch_gguf_bytes("llama", "branch download fixture");
+        let row = root.join("models").join(repo).join("v2");
+        std::fs::create_dir_all(row.join("nested")).unwrap();
+        std::fs::write(row.join(file), &model_bytes).unwrap();
+        projector_fake_llama_build(&root);
+
+        let shared = "mmproj-shared.gguf";
+        let v2_bytes = b"synthetic v2 branch projector bytes".to_vec();
+        let upper_bytes = b"synthetic V2 branch projector bytes".to_vec();
+        let v2_hits = Arc::new(Mutex::new(Vec::new()));
+        let upper_hits = Arc::new(Mutex::new(Vec::new()));
+        let v2_url = projector_fake_server(v2_bytes.clone(), format!("/{repo}/resolve/v2/{shared}"), v2_hits.clone()).await;
+        let upper_url = projector_fake_server(upper_bytes.clone(), format!("/{repo}/resolve/V2/{shared}"), upper_hits.clone()).await;
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        {
+            let mut s = state.settings.lock().unwrap();
+            s.active_library = Some(root.clone());
+            s.endpoints = vec![v2_url.clone(), upper_url.clone()];
+            s.source_order = plinth_runtime::download::SourceOrder::HuggingFaceOnly;
+            s.smart_source = false;
+        }
+        {
+            let mut probes = state.probes.lock().unwrap();
+            let low = cached_probe_with_mmproj_at(repo, "v2", shared, v2_bytes.len() as u64, &plinth_core::hash::sha256_bytes(&v2_bytes), plinth_hub::RepoSource::HuggingFace, &v2_url);
+            let upper = cached_probe_with_mmproj_at(repo, "V2", shared, upper_bytes.len() as u64, &plinth_core::hash::sha256_bytes(&upper_bytes), plinth_hub::RepoSource::HuggingFace, &upper_url);
+            probes.insert(format!("{}@v2#huggingface", repo.to_ascii_lowercase()), (std::time::Instant::now() - std::time::Duration::from_secs(20), Arc::new(low), 0));
+            probes.insert(format!("{}@V2#huggingface", repo.to_ascii_lowercase()), (std::time::Instant::now(), Arc::new(upper), 0));
+        }
+        let handle = exact_llama_handle(&state);
+        let pj = plan(&state, &handle, PlanReq {
+            repo: repo.into(), file: Some(file.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: Some("huggingface".into()),
+            library_id: Some(format!("{repo}/v2/{file}")), download_projector: true,
+        }).await.unwrap_or_else(|e| panic!("branch v2 plan: {e}"));
+        let stored = state.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored branch plan");
+        let events = run_exact_plan_and_events(&state, &handle, "task-branch-v2", stored.clone()).await;
+        let low_hits = v2_hits.lock().unwrap().clone();
+        let up_hits = upper_hits.lock().unwrap().clone();
+        let expected_v2_sha = plinth_core::hash::sha256_bytes(&v2_bytes);
+        assert!(events.iter().all(|e| e["state"] != "error"), "v2 branch download failed: {events:?}");
+        assert_eq!(std::fs::read(row.join(shared)).unwrap(), v2_bytes, "v2 row gets the v2 branch's projector bytes");
+        assert_eq!(std::fs::read(row.join(file)).unwrap(), model_bytes, "selected weights are untouched");
+        assert!(!low_hits.is_empty() && low_hits.iter().all(|h| h.ends_with(&format!("/resolve/v2/{shared}"))), "only the v2 projector path is requested: {low_hits:?}");
+        assert!(low_hits.iter().all(|h| !h.contains("model-Q4_K_M")), "no weights are fetched: {low_hits:?}");
+        assert!(up_hits.is_empty(), "newer V2 cache entry must not be contacted for a v2 row: {up_hits:?}");
+        assert_eq!(pj["revision"], json!("v2"), "{pj}");
+        assert_eq!(pj["downloads"][1]["name"], json!(shared), "{pj}");
+        assert_eq!(pj["downloads"][1]["source_endpoint"], json!(v2_url), "{pj}");
+        assert_eq!(stored.files[1].2.as_deref(), Some(expected_v2_sha.as_str()), "queued digest is the selected v2 branch projector: {pj}");
+    }
+
 }
