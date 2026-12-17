@@ -1228,6 +1228,16 @@ mod tests {
         }
     }
 
+    /// The same read-change-replace sequence the CLI's `--merge` runs inside `ModelStore::update`.
+    fn merge_like_cli_sparse_update(m: &mut ModelMeta, requested_name: &str, change: impl FnOnce(&mut LaunchProfile)) {
+        let mut p = m.profile(requested_name).cloned().unwrap_or_else(|| LaunchProfile::new(requested_name));
+        change(&mut p);
+        match m.profiles.iter_mut().find(|slot| slot.name == p.name) {
+            Some(slot) => *slot = p.clone(),
+            None => m.profiles.push(p.clone()),
+        }
+    }
+
     /// A child process for the concurrency tests below. As a normal test it does nothing; only the parent sets `CHILD_ENV`.
     #[test]
     fn modelmeta_lock_child_fixture() {
@@ -1252,6 +1262,8 @@ mod tests {
                         match kind.as_str() {
                             "profile" => save_like_normal_profile_save(m, &name),
                             "auto_load" => m.auto_load = AutoLoadPolicy::Allow,
+                            "merge_context" => merge_like_cli_sparse_update(m, &name, |p| p.context = Some(4096)),
+                            "merge_gpu_layers" => merge_like_cli_sparse_update(m, &name, |p| p.gpu_layers = Some(7)),
                             other => panic!("unknown barrier kind {other}"),
                         }
                         Ok(())
@@ -1397,6 +1409,26 @@ mod tests {
         let meta = ModelStore::new(&lib).get(M).unwrap();
         assert_eq!(meta.auto_load, AutoLoadPolicy::Allow);
         assert_eq!(meta.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Alpha"]);
+    }
+
+    #[test]
+    fn concurrent_sparse_merges_keep_both_fields_on_the_same_profile() {
+        let (d, lib) = spawn_fixture(&[M]);
+        let store = ModelStore::new(&lib);
+        let mut seed = LaunchProfile::new("Équipe");
+        seed.context = Some(2048);
+        seed.gpu_layers = Some(3);
+        store.save_profile(M, seed).unwrap();
+
+        run_barrier_pair(d.path(), M, "merge_context", "équipe", M, "merge_gpu_layers", "Équipe");
+
+        let meta = store.get(M).unwrap();
+        assert_eq!(meta.profiles.len(), 1, "the same profile must stay one profile: {:?}", meta.profiles);
+        let p = &meta.profiles[0];
+        assert_eq!(p.name, "Équipe", "the saved spelling changed: {p:?}");
+        assert_eq!(p.context, Some(4096), "the context merge was lost: {p:?}");
+        assert_eq!(p.gpu_layers, Some(7), "the gpu_layers merge was lost: {p:?}");
+        assert!(!lib.root().join("models/o/r/main").join(format!("{FILE_NAME}.tmp")).exists(), "a successful merge left a temporary file");
     }
 
     #[test]
