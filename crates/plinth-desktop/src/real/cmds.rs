@@ -9,7 +9,7 @@ use super::{
     settings,
     state::{now_ms, App, LogLine},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use plinth_core::msg::{Code, Coded};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -633,28 +633,51 @@ pub struct SettingsReq {
     patch: Value,
 }
 
+/// Distinguishes a missing field (outer `None`) from an explicit JSON `null` (inner `None`, meaning clear).
+fn present_option<'de, D>(de: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(de)?))
+}
+
 #[derive(Deserialize)]
 pub struct ModelSettingsReq {
     model: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_option")]
     ple_gguf: Option<Option<String>>,
 }
 
 /// Save (or clear, with null) the PLE table file the person chose for a model (issue #62): the file
 /// must be a model id below the library holding `per_layer_token_embd.weight`, checked here.
+fn ple_settings_error(e: plinth_engines::manage::ManageError) -> String {
+    let coded = e.coded();
+    if matches!(coded.code, Code::StrataNoPleSource | Code::ShardMissing | Code::StrataPleOutsideLibrary) {
+        super::errors::coded_string(&coded)
+    } else {
+        super::errors::coded_string(&super::errors::coded(Code::Unsupported, &[("detail", json!(e.message))]))
+    }
+}
+
 #[tauri::command]
 pub async fn model_settings_set(app: A<'_>, req: ModelSettingsReq) -> R<Value> {
     let Some(ple) = req.ple_gguf else { return Err(super::errors::err(Code::InvalidRequest, &[("detail", json!("ple_gguf is required"))])); };
     let root = app.library_root().await;
     let id = req.model.clone();
-    let ple2 = ple.clone();
+    let lib = plinth_engines::Library::new(&root);
+    // The picker returns an absolute path; the settings store keeps a library file id. Map it here (never copy or
+    // rename the file) and let the store validate the choice in the owning model's context before saving anything.
+    let ple2 = match ple.as_deref() {
+        Some(value) => Some(plinth_engines::modelmeta::ple_setting_file_id(&lib, value).map_err(ple_settings_error)?),
+        None => None,
+    };
     tokio::task::spawn_blocking(move || {
         let lib = plinth_engines::Library::new(&root);
         plinth_engines::modelmeta::ModelStore::new(&lib).set_ple_gguf(&id, ple2.as_deref())
     })
     .await
     .map_err(|e| super::errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
-    .map_err(|e| super::errors::from_engines(&plinth_engines::Error::Unsupported(e.message)).plain())?;
+    .map_err(ple_settings_error)?;
     Ok(json!({ "ok": true }))
 }
 
@@ -1049,4 +1072,19 @@ pub fn about_info(handle: AppHandle) -> Value {
         "notices": found.as_ref().map(|(_, t)| t.as_str()).unwrap_or(""),
         "notices_path": found.as_ref().map(|(p, _)| p.display().to_string()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_settings_request_distinguishes_a_missing_ple_field_from_json_null_clear() {
+        let missing: ModelSettingsReq = serde_json::from_value(json!({ "model": "m" })).unwrap();
+        assert!(missing.ple_gguf.is_none(), "a missing field is still required");
+        let clear: ModelSettingsReq = serde_json::from_value(json!({ "model": "m", "ple_gguf": null })).unwrap();
+        assert!(matches!(clear.ple_gguf, Some(None)), "JSON null must mean clear, not an absent field");
+        let set: ModelSettingsReq = serde_json::from_value(json!({ "model": "m", "ple_gguf": "o/main/PLE.gguf" })).unwrap();
+        assert!(matches!(set.ple_gguf, Some(Some(ref s)) if s == "o/main/PLE.gguf"));
+    }
 }

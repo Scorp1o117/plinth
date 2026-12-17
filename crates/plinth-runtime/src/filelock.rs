@@ -83,6 +83,11 @@ impl FileIdentity {
     pub(crate) fn lock_name(self) -> String {
         format!("{:x}-{:016x}.lock", self.volume, self.index)
     }
+
+    /// A stable text form of the volume and file index, for records that must notice a path replaced by another file.
+    pub fn token(self) -> String {
+        format!("{:x}-{:016x}", self.volume, self.index)
+    }
 }
 
 /// The Windows file information of an open handle (volume, file index, link count).

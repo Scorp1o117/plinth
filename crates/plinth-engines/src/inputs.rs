@@ -67,6 +67,9 @@ pub struct ResolvedInputs {
     /// else the model's own shard that holds the tensor — which is already a model file and is not
     /// recorded again. `None` for an engine that reads no PLE table.
     ple: Option<InputFile>,
+    /// The selected PLE table's size/time/file identity/byte-sample at resolve time (including a PLE held in a model
+    /// shard), so [`check`](Self::check) also refuses an in-place edit after the estimate, not only a renamed replacement.
+    ple_watch: Option<(PathBuf, String)>,
     /// What the engine this set was resolved for reads besides the model's own weights.
     side: SideInputs,
     /// A native `.basalt` pack carries its tower inside the pack: the Basalt *converted* route's projector is not a side
@@ -135,21 +138,39 @@ impl ResolvedInputs {
             }
             _ => None,
         };
-        // The chosen PLE table (issue #62): validated here (it must really hold the tensor), then
-        // locked and identity-checked like every other file of the launch. A file that is already one
-        // of the model's shards is not recorded twice.
-        let ple = match (&opts.ple_gguf, side.ple) {
-            (Some(path), true) => {
-                let path = crate::qwen4::validate_ple_file(path)?;
-                if model.shards.iter().chain(model.companions.iter()).any(|p| p == &path) {
-                    None
-                } else {
-                    Some(InputFile { identity: identity_of(&path)?, path })
+        // The PLE table feature (issue #62) and its selection rules: for Strata's GGUF route the one source the plan
+        // will pass as --ple-gguf is resolved here, validated, and a conflict between an explicit choice and the
+        // model's own part (or several holding parts) is refused before the estimate. The resolved file is locked and
+        // identity-checked like every other file of the launch; one that is already a model file is not recorded twice.
+        let mut ple_watch = None;
+        let ple = if !side.ple {
+            None
+        } else if crate::qwen4::is_strata_native(model.first()) {
+            match &opts.ple_gguf {
+                Some(path) => {
+                    let path = crate::qwen4::validate_ple_file(path)?;
+                    if model.shards.iter().chain(model.companions.iter()).any(|p| crate::qwen4::same_file(p, &path)) {
+                        None
+                    } else {
+                        Some(InputFile { identity: identity_of(&path)?, path })
+                    }
                 }
+                None => None,
             }
-            _ => None,
+        } else {
+            match crate::qwen4::gguf_ple_source_with(model, opts.ple_gguf.as_deref())? {
+                Some(path) => {
+                    ple_watch = Some((path.clone(), crate::qwen4::ple_version(&path)));
+                    if model.shards.iter().chain(model.companions.iter()).any(|p| crate::qwen4::same_file(p, &path)) {
+                        None
+                    } else {
+                        Some(InputFile { identity: identity_of(&path)?, path })
+                    }
+                }
+                None => None,
+            }
         };
-        Ok(Self { model_files, projector, mmproj: opts.mmproj.clone(), draft, ple, side, native_basalt, warnings })
+        Ok(Self { model_files, projector, mmproj: opts.mmproj.clone(), draft, ple, ple_watch, side, native_basalt, warnings })
     }
 
     /// Opens `path` for a launch: the identities are read from the first opening and the model (the headers and sizes the estimate
@@ -239,6 +260,11 @@ impl ResolvedInputs {
                 Ok(now) if now == f.identity => {}
                 Ok(_) => return Err(format!("{} was replaced after the estimate", f.path.display())),
                 Err(e) => return Err(format!("{} cannot be read any more: {e}", f.path.display())),
+            }
+        }
+        if let Some((path, version)) = &self.ple_watch {
+            if crate::qwen4::ple_version(path) != *version {
+                return Err(format!("the PLE table {} was replaced or changed after the estimate", path.display()));
             }
         }
         if let Some(draft) = &self.draft {
@@ -364,9 +390,16 @@ mod tests {
     fn a_chosen_ple_table_is_validated_locked_and_checked() {
         let d = tempfile::tempdir().unwrap();
         let model = ModelFiles::from_gguf(&gguf(d.path(), "m.gguf")).unwrap();
-        // a standalone PLE table beside the model (issue #62): holds the tensor, so it validates
+        // a standalone PLE table beside the model (issue #62): a real table-only Q8_0 [128, 2] GGUF
         let ple = d.path().join("PLE-Q4.gguf");
-        std::fs::write(&ple, Builder::new().str("general.architecture", "qwen4exp").tensor("per_layer_token_embd.weight").build()).unwrap();
+        let table = |last: u8| {
+            let mut bytes = Builder::new().tensor_typed("per_layer_token_embd.weight", &[128, 2], 8, 0).data(128 / 32 * 34 * 2).build();
+            if let Some(b) = bytes.last_mut() {
+                *b ^= last;
+            }
+            bytes
+        };
+        std::fs::write(&ple, table(1)).unwrap();
         let opts = LaunchOptions { ple_gguf: Some(ple.clone()), ..Default::default() };
         let strata = ResolvedInputs::resolve(&model, &opts, SideInputs::for_engine(EngineId::Strata)).unwrap();
         assert_eq!(strata.ple(), Some(ple.as_path()));
@@ -374,7 +407,7 @@ mod tests {
         assert_eq!(strata.options(&opts).ple_gguf, Some(ple.clone()));
         // replaced after the estimate: refused
         let newer = ple.with_extension("gguf.new");
-        std::fs::write(&newer, Builder::new().str("general.architecture", "qwen4exp").tensor("per_layer_token_embd.weight").tensor("x").build()).unwrap();
+        std::fs::write(&newer, table(2)).unwrap();
         std::fs::rename(&newer, &ple).unwrap();
         assert!(strata.check(&model).unwrap_err().contains("replaced"));
 

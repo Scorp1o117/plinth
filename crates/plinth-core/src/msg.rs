@@ -85,7 +85,7 @@ codes! {
     HubIo = "hub_io" ["detail"] Text;
     // ---- plinth-engines: engines, models, the start of a model, the gateway, fit checks, updates
     NotGguf = "not_gguf" ["path", "reason"] WhatWhy;
-    ShardMissing = "shard_missing" ["expected", "missing", "renamed"] WhatWhy;
+    ShardMissing = "shard_missing" ["expected", "missing", "renamed", "ple_reason"] WhatWhy;
     AdapterFile = "adapter_file" ["path"] WhatWhy;
     NoBuild = "no_build" ["engine"] WhatWhy;
     Unsupported = "unsupported" ["detail"] WhatWhy;
@@ -124,6 +124,8 @@ codes! {
     // what changed.
     BasaltOfficialConfirmChanged = "basalt_official_confirm_changed" ["detail"] WhatWhy;
     StrataNoPleSource = "strata_no_ple_source" ["model", "tensor", "file", "renamed"] WhatWhy;
+    // A PLE file chosen in the desktop is saved as a library file id; a file outside the library was not copied or renamed.
+    StrataPleOutsideLibrary = "strata_ple_outside_library" ["file", "root"] WhatWhy;
     // A native Strata package whose companions are not where Plinth looked (issues #75 and #94): the file that is
     // missing, every place it was looked for, and the fix. `pack_dir` is the folder the files belong in, so the error
     // can offer to open it.

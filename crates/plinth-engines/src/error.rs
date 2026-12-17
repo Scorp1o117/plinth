@@ -226,7 +226,7 @@ impl plinth_core::msg::HasCode for Error {
             Error::Io { path, source } => plinth_core::msg::io_coded(path, source),
             Error::Json { path, source } => Coded::new(Code::JsonUnreadable).path("path", path).with("detail", source.to_string()),
             Error::NotGguf { path, reason } => Coded::new(Code::NotGguf).path("path", path).with("reason", reason.clone()),
-            Error::ShardMissing { expected, missing, renamed } => Coded::new(Code::ShardMissing).with("expected", *expected).with("missing", missing.clone()).with("renamed", renamed.clone()),
+            Error::ShardMissing { expected, missing, renamed } => Coded::new(Code::ShardMissing).with("expected", *expected).with("missing", missing.clone()).with("renamed", renamed.clone()).with("ple_reason", ""),
             Error::NoBuild { engine } => Coded::new(Code::NoBuild).with("engine", engine.clone()),
             Error::Unsupported(m) => Coded::new(Code::Unsupported).with("detail", m.clone()),
             Error::Download { url, reason } => Coded::new(Code::EngineDownloadFailed).with("url", url.clone()).with("reason", reason.clone()),

@@ -548,7 +548,7 @@ impl ModelStore {
     pub fn set_ple_gguf(&self, id: &str, file: Option<&str>) -> Result<ModelMeta, ManageError> {
         if let Some(f) = file {
             let path = resolve_model_file(&self.lib, f).map_err(|m| ManageError::new(404, Code::MmprojNotFound, m))?;
-            crate::qwen4::validate_ple_file(&path).map_err(|e| ManageError::new(400, Code::StrataNoPleSource, e.coded().english()))?;
+            validate_ple_choice(&self.lib, id, &path).map_err(|e| manage_ple_choice_error(e))?;
         }
         self.update(id, |m| {
             m.ple_gguf = file.map(str::to_string);
@@ -754,18 +754,73 @@ pub fn resolve_draft_with(
     Ok(crate::draft::sibling(model_path))
 }
 
-/// The PLE table file a launch uses (issue #62): the model's own chosen file (`meta.ple_gguf`), else
-/// the profile's, looked up only for an engine whose side inputs include a PLE table
-/// ([`crate::adapter::SideInputs::ple`]). For every other engine the reference is dropped without a
-/// lookup, exactly like the draft model. A chosen file that is gone, or that no longer holds the
-/// tensor, is refused with the PLE message instead of being passed to the engine unchecked.
-pub fn resolve_ple(lib: &Library, meta: &ModelMeta, ple: Option<&str>, side: crate::adapter::SideInputs) -> Result<Option<PathBuf>, ManageError> {
+fn validate_ple_choice(lib: &Library, model_id: &str, path: &Path) -> crate::Result<PathBuf> {
+    match resolve_model(lib, model_id).ok() {
+        Some(owner) if owner.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) => {
+            match crate::qwen4::open_gguf_with_ple(&owner, Some(path)) {
+                Ok(model) => crate::qwen4::validate_ple_choice_for_model(&model, path),
+                // Keep the old test fixtures whose owner is not even a GGUF header: only the chosen table's own
+                // structure can be checked there. A real GGUF that is missing a proven last piece or has a broken
+                // selected table is refused with its own code and reason above, never silently falls back.
+                Err(crate::Error::NotGguf { .. }) => crate::qwen4::validate_ple_file(path),
+                Err(e) => Err(e),
+            }
+        }
+        _ => crate::qwen4::validate_ple_file(path),
+    }
+}
+
+fn manage_ple_choice_error(e: crate::Error) -> ManageError {
+    let coded = e.coded();
+    let mut m = ManageError::new(400, coded.code, coded.english());
+    if !coded.params.is_empty() {
+        m.params = coded.params;
+    }
+    m
+}
+
+/// Resolves a value sent by the desktop's PLE picker to the library file id the settings store keeps: a library id
+/// is kept as it is, while an absolute path is looked up among the library's model files and referenced imports.
+/// A file outside the library is refused (never copied, renamed or moved) with the path and library root named.
+pub fn ple_setting_file_id(lib: &Library, value: &str) -> Result<String, ManageError> {
+    let path = Path::new(value);
+    if path.is_absolute() {
+        if let Some(id) = crate::manage::model_id_of_file(lib, path) {
+            return Ok(id);
+        }
+        let mut m = ManageError::new(
+            400,
+            Code::StrataPleOutsideLibrary,
+            format!("{} is not a file in the model library; Plinth did not copy or move it. Add it to the library (or use the CLI with --ple-gguf for a one-off run) and choose it again.", path.display()),
+        );
+        m.params.insert("file".into(), value.into());
+        m.params.insert("root".into(), lib.root().display().to_string().into());
+        return Err(m);
+    }
+    Ok(value.to_string())
+}
+
+/// The PLE table file a launch uses (issue #62) for `model_id`: the model's own chosen file
+/// (`meta.ple_gguf`), else the profile's, looked up only for an engine whose side inputs include a
+/// PLE table ([`crate::adapter::SideInputs::ple`]). For every other engine the reference is dropped
+/// without a lookup, exactly like the draft model. The file is validated in the context of the owning
+/// model (its own weight-carrying shards are allowed, external files stay table-only); a chosen file
+/// that is gone, conflicts with the model's own PLE part or no longer holds a usable table is refused
+/// with the PLE message instead of being passed to the engine unchecked.
+pub fn resolve_ple(lib: &Library, model_id: &str, meta: &ModelMeta, ple: Option<&str>, side: crate::adapter::SideInputs) -> Result<Option<PathBuf>, ManageError> {
     if !side.ple {
         return Ok(None);
     }
     let Some(id) = meta.ple_gguf.as_deref().or(ple) else { return Ok(None) };
-    let path = resolve_model_file(lib, id).map_err(|m| ManageError::new(404, Code::StrataNoPleSource, m))?;
-    crate::qwen4::validate_ple_file(&path).map(Some).map_err(|e| ManageError::new(400, Code::StrataNoPleSource, e.coded().english()))
+    let path = resolve_model_file(lib, id).map_err(|m| {
+        let mut e = ManageError::new(404, Code::StrataNoPleSource, m);
+        e.params.insert("model".into(), model_id.into());
+        e.params.insert("tensor".into(), crate::qwen4::PLE_TENSOR.into());
+        e.params.insert("file".into(), id.into());
+        e.params.insert("renamed".into(), "".into());
+        e
+    })?;
+    validate_ple_choice(lib, model_id, &path).map(Some).map_err(manage_ple_choice_error)
 }
 
 #[cfg(test)]
@@ -841,8 +896,11 @@ mod tests {
 
     #[test]
     fn a_chosen_ple_table_is_validated_saved_and_resolved_for_strata_only() {
-        // a real GGUF header holding the PLE tensor, and one without it
-        let ple_bytes = crate::gguf::testutil::Builder::new().str("general.architecture", "qwen4exp").tensor("per_layer_token_embd.weight").build();
+        // a real table-only GGUF holding the PLE tensor (Q8_0 [128, 2]), and one without it
+        let ple_bytes = crate::gguf::testutil::Builder::new()
+            .tensor_typed("per_layer_token_embd.weight", &[128, 2], 8, 0)
+            .data(128 / 32 * 34 * 2)
+            .build();
         let plain_bytes = crate::gguf::testutil::Builder::new().str("general.architecture", "llama").tensor("t").build();
         let ple_id = "o/shared/main/PLE-Q4.gguf";
         let bad_id = "o/shared/main/not-ple.gguf";
@@ -862,10 +920,10 @@ mod tests {
         let meta = s.get(M).unwrap();
         assert_eq!(meta.ple_gguf.as_deref(), Some(ple_id));
         let strata = crate::adapter::SideInputs::for_engine(EngineId::Strata);
-        let got = resolve_ple(&lib, &meta, None, strata).unwrap().unwrap();
+        let got = resolve_ple(&lib, M, &meta, None, strata).unwrap().unwrap();
         assert!(got.ends_with("PLE-Q4.gguf") && got.is_absolute(), "{got:?}");
         // llama.cpp reads no PLE table: the choice is dropped without a lookup
-        assert_eq!(resolve_ple(&lib, &meta, None, crate::adapter::SideInputs::NONE).unwrap(), None);
+        assert_eq!(resolve_ple(&lib, M, &meta, None, crate::adapter::SideInputs::NONE).unwrap(), None);
         // clearing restores the model's own shard
         s.set_ple_gguf(M, None).unwrap();
         assert!(s.get(M).unwrap().ple_gguf.is_none());
@@ -876,11 +934,165 @@ mod tests {
         let l = resolve_launch(&lib, M, Some("Strata"), false).unwrap();
         assert_eq!(l.ple.as_deref(), Some(ple_id));
         let meta = s.get(M).unwrap();
-        assert!(resolve_ple(&lib, &meta, l.ple.as_deref(), strata).unwrap().is_some());
+        assert!(resolve_ple(&lib, M, &meta, l.ple.as_deref(), strata).unwrap().is_some());
         // a bad profile value is refused whole
         let mut bad = LaunchProfile::new("bad");
         bad.ple_gguf = Some("../escape.gguf".into());
         assert!(s.save_profile(M, bad).is_err());
+    }
+
+    const PLE_NE0: u64 = 128;
+    const PLE_ROWS: u64 = 32;
+
+    fn write_model_file(lib: &Library, id: &str, bytes: &[u8]) -> PathBuf {
+        let path = lib.root().join("models").join(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn model_with_ple_bytes(ordinary: &str, fill: u8) -> Vec<u8> {
+        let table = (PLE_NE0 / 32 * 34 * PLE_ROWS) as usize;
+        let ordinary_bytes = 4 * 4 * 4;
+        let mut bytes = crate::gguf::testutil::Builder::new()
+            .str("general.architecture", "qwen4exp")
+            .u32("qwen4exp.embedding_length", 2048)
+            .u32("qwen4exp.embedding_length_per_layer_input", PLE_NE0 as u32)
+            .u32_array("qwen4exp.ple.head_offsets", &[0, 10, 20])
+            .u32_array("qwen4exp.ple.head_vocab_sizes", &[10, 10, 10])
+            .tensor_typed(ordinary, &[4, 4], 0, 0)
+            .tensor_typed(crate::qwen4::PLE_TENSOR, &[PLE_NE0, PLE_ROWS], 8, ordinary_bytes as u64)
+            .data(ordinary_bytes + table)
+            .build();
+        if let Some(last) = bytes.last_mut() {
+            *last ^= fill;
+        }
+        bytes
+    }
+
+    fn model_without_ple_bytes() -> Vec<u8> {
+        crate::gguf::testutil::Builder::new()
+            .str("general.architecture", "qwen4exp")
+            .u32("qwen4exp.embedding_length", 2048)
+            .u32("qwen4exp.embedding_length_per_layer_input", PLE_NE0 as u32)
+            .u32_array("qwen4exp.ple.head_offsets", &[0])
+            .u32_array("qwen4exp.ple.head_vocab_sizes", &[2])
+            .tensor("blk.0.attn_q.weight")
+            .build()
+    }
+
+    fn standalone_ple_bytes(fill: u8) -> Vec<u8> {
+        let table = (PLE_NE0 / 32 * 34 * PLE_ROWS) as usize;
+        let mut bytes = crate::gguf::testutil::Builder::new()
+            .tensor_typed(crate::qwen4::PLE_TENSOR, &[PLE_NE0, PLE_ROWS], 8, 0)
+            .data(table)
+            .build();
+        if let Some(last) = bytes.last_mut() {
+            *last ^= fill;
+        }
+        bytes
+    }
+
+    fn write_saved_ple(lib: &Library, folder: &str, file: &str, ple: &str) {
+        let dir = lib.root().join("models").join(folder);
+        std::fs::write(dir.join(FILE_NAME), serde_json::json!({"schema": 1, "models": {file: {"ple_gguf": ple}}}).to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_models_own_weight_carrying_ple_shard_saves_and_resolves_but_external_copies_stay_table_only() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let strata = crate::adapter::SideInputs::for_engine(EngineId::Strata);
+        let owner_id = "o/r/main/model.gguf";
+        let owner_path = write_model_file(&lib, owner_id, &model_with_ple_bytes("blk.0.attn_q.weight", 1));
+        let alias_id = "o/alias/main/model-alias.gguf";
+        let alias_path = lib.root().join("models").join(alias_id);
+        std::fs::create_dir_all(alias_path.parent().unwrap()).unwrap();
+        std::fs::hard_link(&owner_path, &alias_path).unwrap();
+        let copy_id = "o/copy/main/model.gguf";
+        write_model_file(&lib, copy_id, &model_with_ple_bytes("blk.0.attn_q.weight", 1));
+        let other_id = "o/other/main/other.gguf";
+        write_model_file(&lib, other_id, &model_with_ple_bytes("blk.0.attn_q.weight", 2));
+        let plain_id = "o/plain/main/model.gguf";
+        write_model_file(&lib, plain_id, &model_without_ple_bytes());
+        let ple_id = "o/shared/main/PLE.gguf";
+        let ple_path = write_model_file(&lib, ple_id, &standalone_ple_bytes(1));
+        let s = ModelStore::new(&lib);
+
+        // the model's own shard holding the PLE table plus ordinary weights is a valid saved choice and readback
+        s.set_ple_gguf(owner_id, Some(owner_id)).unwrap();
+        let meta = s.get(owner_id).unwrap();
+        assert_eq!(meta.ple_gguf.as_deref(), Some(owner_id));
+        assert_eq!(resolve_ple(&lib, owner_id, &meta, None, strata).unwrap(), Some(owner_path.clone()));
+
+        // a path alias (hard link) to that same shard is accepted while it is the same file identity
+        s.set_ple_gguf(owner_id, Some(alias_id)).unwrap();
+        let meta = s.get(owner_id).unwrap();
+        assert_eq!(resolve_ple(&lib, owner_id, &meta, None, strata).unwrap(), Some(alias_path.clone()));
+        // replacing the alias with an independent copy of the weight-carrying shard makes it external again and refused
+        std::fs::remove_file(&alias_path).unwrap();
+        std::fs::write(&alias_path, model_with_ple_bytes("blk.0.attn_q.weight", 1)).unwrap();
+        let e = resolve_ple(&lib, owner_id, &meta, None, strata).unwrap_err();
+        assert_eq!(e.code, "strata_no_ple_source", "{e:?}");
+
+        // an existing saved config naming the model's own shard still reads and resolves
+        write_saved_ple(&lib, "o/r/main", "model.gguf", owner_id);
+        let meta = s.get(owner_id).unwrap();
+        assert_eq!(resolve_ple(&lib, owner_id, &meta, None, strata).unwrap(), Some(owner_path.clone()));
+
+        // other models' shards and independent copies with the same file name are external and must be table-only
+        for bad in [copy_id, other_id] {
+            assert_eq!(s.set_ple_gguf(owner_id, Some(bad)).unwrap_err().code, "strata_no_ple_source", "{bad}");
+            let mut p = LaunchProfile::new("outside");
+            p.ple_gguf = Some(bad.into());
+            s.save_profile(owner_id, p).unwrap();
+            let mut clean = s.get(owner_id).unwrap();
+            clean.ple_gguf = None;
+            assert_eq!(resolve_ple(&lib, owner_id, &clean, Some(bad), strata).unwrap_err().code, "strata_no_ple_source", "{bad}");
+        }
+        // a different valid standalone table still conflicts with the model's own PLE-holding shard
+        assert_eq!(s.set_ple_gguf(owner_id, Some(ple_id)).unwrap_err().code, "strata_no_ple_source");
+        let mut clean = s.get(owner_id).unwrap();
+        clean.ple_gguf = None;
+        assert_eq!(resolve_ple(&lib, owner_id, &clean, Some(ple_id), strata).unwrap_err().code, "strata_no_ple_source");
+
+        // a model without a PLE shard still accepts a table-only external file, and rejects it after replacement
+        s.set_ple_gguf(plain_id, Some(ple_id)).unwrap();
+        let meta = s.get(plain_id).unwrap();
+        assert_eq!(resolve_ple(&lib, plain_id, &meta, None, strata).unwrap(), Some(ple_path.clone()));
+        std::fs::write(&ple_path, model_with_ple_bytes("blk.0.attn_q.weight", 3)).unwrap();
+        let e = resolve_ple(&lib, plain_id, &meta, None, strata).unwrap_err();
+        assert_eq!(e.code, "strata_no_ple_source", "{e:?}");
+    }
+
+    #[test]
+    fn multiple_weight_carrying_ple_shards_honour_the_explicit_choice_on_save_and_readback() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let strata = crate::adapter::SideInputs::for_engine(EngineId::Strata);
+        let first_id = "o/split/main/set-00001-of-00002.gguf";
+        let second_id = "o/split/main/set-00002-of-00002.gguf";
+        let first_path = write_model_file(&lib, first_id, &model_with_ple_bytes("blk.0.attn_q.weight", 1));
+        let second_path = write_model_file(&lib, second_id, &model_with_ple_bytes("blk.1.attn_q.weight", 2));
+        let s = ModelStore::new(&lib);
+        for (id, path) in [(first_id, &first_path), (second_id, &second_path)] {
+            s.set_ple_gguf(first_id, Some(id)).unwrap();
+            let meta = s.get(first_id).unwrap();
+            assert_eq!(meta.ple_gguf.as_deref(), Some(id));
+            assert_eq!(resolve_ple(&lib, first_id, &meta, None, strata).unwrap().as_ref(), Some(path));
+        }
+        // a legacy saved choice of the second part resolves as the second part, not the first
+        write_saved_ple(&lib, "o/split/main", "set-00001-of-00002.gguf", second_id);
+        let meta = s.get(first_id).unwrap();
+        assert_eq!(meta.ple_gguf.as_deref(), Some(second_id));
+        assert_eq!(resolve_ple(&lib, first_id, &meta, None, strata).unwrap(), Some(second_path.clone()));
+        // an external table-only file is not one of the two holding parts: conflict on save and readback
+        let ple_id = "o/shared/main/PLE.gguf";
+        write_model_file(&lib, ple_id, &standalone_ple_bytes(3));
+        assert_eq!(s.set_ple_gguf(first_id, Some(ple_id)).unwrap_err().code, "strata_no_ple_source");
+        let mut clean = s.get(first_id).unwrap();
+        clean.ple_gguf = None;
+        assert_eq!(resolve_ple(&lib, first_id, &clean, Some(ple_id), strata).unwrap_err().code, "strata_no_ple_source");
     }
 
     #[test]

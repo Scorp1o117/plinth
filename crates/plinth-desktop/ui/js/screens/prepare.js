@@ -1,5 +1,5 @@
 // Prepare: check, download or reuse, convert, launch. Also exports the run view the tutorial reuses.
-import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, copyText, ENGINE_NAME, quantLabel, mediaLabel, driveLetter, appControlNotice } from '../util.js';
+import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, confirmDialog, copyText, ENGINE_NAME, quantLabel, mediaLabel, driveLetter, appControlNotice } from '../util.js';
 import { spacePanel, spaceRows } from '../prepare-space.js';
 import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
 import { downloadLinks, huggingFaceLinks, linksText, planFileSource, planFirstSource, planSource } from '../links.js';
@@ -244,6 +244,24 @@ function nativePackBlock(plan) {
     <p class="t-meta">${status}</p>
     <p class="t-meta">${th('prepare.basalt_native_requires', { requires: np.requires || '' })}</p>
     ${refused ? `<p class="t-meta">${esc(msgText(refused))}</p>` : action}</div></div>`;
+}
+
+/** The explicit PLE table choice of a Strata GGUF launch (item 429): choosing is explicit, cancelling changes
+ *  nothing, and clearing returns to the model's own shard or the ordinary missing-shard refusal. */
+function pleChoiceBlock(cur, plan) {
+  if (!cur || cur.engine !== 'strata' || !/\.gguf$/i.test(String(cur.file || ''))) return '';
+  const chosen = plan?.q4?.ple_table || '';
+  const busy = S.run && !S.run.finished && !S.run.error && !S.run.cancelled;
+  return `<div class="notice" id="ple-429"><div class="grow"><p class="t-item">${t('prepare.ple_title')}</p>
+    <p class="t-meta" id="ple-429-help">${esc(t('prepare.ple_help'))}</p>
+    ${chosen ? `<p class="t-meta mono">${esc(chosen)}</p>` : ''}
+    <div class="chips"><button class="btn btn-outline sm" data-action="prep-choose-ple" ${busy ? 'aria-disabled="true"' : ''}>${ico('folder', true)}${t('prepare.ple_choose')}</button><button class="btn btn-ghost sm" data-action="prep-clear-ple" ${busy ? 'aria-disabled="true"' : ''}>${t('prepare.ple_clear')}</button></div></div></div>`;
+}
+
+function pleModelId() {
+  const cur = S.current;
+  if (!cur) return null;
+  return cur.library_id || idOf(cur.repo, cur.file, cur.revision) || null;
 }
 
 /** The native Strata package a plan prepares (issues #75 and #94): the main pack and the folder its companions belong in,
@@ -506,6 +524,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       <div class="hl-row"><span class="thumb th-sand">${ico('engine-llama')}</span><div class="grow"><p class="t-item model-name" title="${esc(ident.name)}">${esc(ident.name)}</p><p class="t-meta mono model-sub" title="${esc(fileName)}">${esc(fileName)}</p><div class="file-tags"><span class="badge mist plain" title="${ta('glossary.quant.name')}">${esc(quant)}</span><span class="t-meta">${esc(c.repo)}</span></div></div><button class="btn btn-ghost sm" data-action="choose-file">${ico('discover', true)}${t('prepare.change')}</button></div>
       <div class="field"><label for="eng">${t('common.engine')} ${hint('engine', '?')}</label><select class="input" id="eng" ${busy ? 'disabled' : ''}>${c.engines.map((id) => { const o = order.find((x) => x.engine === id); return `<option value="${id}"${cur.engine === id ? ' selected' : ''}>${esc(ENGINE_NAME[id] || id)}${o?.fallback ? ` (${t('studio.engine_fallback')})` : ''}</option>`; }).join('')}</select>${engReason ? `<p class="t-meta">${esc(msgText(engReason.reason))}</p>` : ''}</div>
       ${noticesHtml(plan)}
+      ${pleChoiceBlock(cur, plan)}
       ${appControlNotice(S.settings)}
       ${multimodalHtml(plan, true)}
       <div class="field"><label for="loc">${t('common.location')} <span class="hint">${t('prepare.models_and_temporary_download_files')}</span></label><select class="input" id="loc" ${busy ? 'disabled' : ''}>${volumeOptions(root)}</select></div>
@@ -664,21 +683,46 @@ export const actions = {
     try { await api.reveal(dir); } catch (e) { toast(e.message, 'error'); }
   },
   async 'prep-choose-ple'() {
-    // Choose the PLE table file yourself (issue #62): the GGUF holding per_layer_token_embd.weight —
-    // usually the last shard of a multi-shard model. The backend validates it (exists, holds the
-    // tensor) before saving it for this model; a file without it is refused with the PLE message.
+    // Choose the PLE table file yourself (issue #62 / item 429): the GGUF holding per_layer_token_embd.weight,
+    // usually the last shard of a multi-shard model. Cancelling the picker or the confirmation changes nothing;
+    // the existing settings command stores the chosen file id and validates it in the model's context before saving.
     const cur = S.current;
     if (!cur) return;
     const picked = await api.pickPleFile();
-    if (!picked) return;
-    const root = S.settings?.library_root || '';
-    const rel = picked.startsWith(root) ? picked.slice(root.length).replace(/^[\\/]+/, '').replace(/\\/g, '/') : picked;
-    const id = cur.library_id || idOf(cur.repo, cur.file, cur.revision) || rel;
+    if (!picked) { toast(t('prepare.ple_choice_cancelled'), 'info'); return; }
+    const yes = await confirmDialog({
+      title: t('prepare.ple_choose_title'),
+      body: `<p>${esc(t('prepare.ple_choose_confirm'))}</p><p class="t-meta mono">${esc(picked)}</p>`,
+      ok: t('prepare.ple_choose_ok'),
+      cancel: t('common.cancel'),
+    });
+    if (!yes) { toast(t('prepare.ple_choice_cancelled'), 'info'); return; }
+    const id = pleModelId();
+    if (!id) { toast(t('prepare.ple_no_model_save'), 'error'); return; }
     try {
-      await api.setModelSettings(id, { ple_gguf: rel });
+      await api.setModelSettings(id, { ple_gguf: picked });
     } catch (e) { toast(e.message, 'error'); return; }
     invalidatePlan();
-    render();
+    await render();
+  },
+  async 'prep-clear-ple'() {
+    const cur = S.current;
+    if (!cur) return;
+    const yes = await confirmDialog({
+      title: t('prepare.ple_clear_title'),
+      body: `<p>${esc(t('prepare.ple_clear_confirm'))}</p>`,
+      ok: t('prepare.ple_clear_ok'),
+      cancel: t('common.cancel'),
+    });
+    if (!yes) { toast(t('prepare.ple_clear_cancelled'), 'info'); return; }
+    const id = pleModelId();
+    if (!id) { toast(t('prepare.ple_no_model_save'), 'error'); return; }
+    try {
+      await api.setModelSettings(id, { ple_gguf: null });
+    } catch (e) { toast(e.message, 'error'); return; }
+    invalidatePlan();
+    await render();
+    toast(t('prepare.ple_cleared'), 'success');
   },
   async 'prep-use-native'() {
     const np = P.plan?.q4?.native_pack;

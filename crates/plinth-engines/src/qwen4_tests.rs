@@ -26,14 +26,36 @@ pub(crate) fn gguf(dir: &Path, name: &str, ple: bool, fill: u8) -> PathBuf {
     gguf_with(dir, name, if ple { &["per_layer_token_embd.weight"] } else { &[] }, fill)
 }
 
-/// [`gguf`] with the tensors named (after `blk.0.attn_q.weight`).
+/// [`gguf`] with the tensors named (after `blk.0.attn_q.weight`). A PLE tensor is a real Q8_0 `[128, 2]` table inside
+/// the data section so the same fixture is usable by the structure hardening; the 32 trailing fill bytes keep two files
+/// of the same shape different in content.
 pub(crate) fn gguf_with(dir: &Path, name: &str, tensors: &[&str], fill: u8) -> PathBuf {
+    let has_ple = tensors.iter().any(|t| *t == qwen4::PLE_TENSOR);
     let mut b = crate::gguf::testutil::Builder::new().str("general.architecture", "qwen4exp").u32("qwen4exp.block_count", 41).tensor("blk.0.attn_q.weight");
     for t in tensors {
-        b = b.tensor(t);
+        b = if *t == qwen4::PLE_TENSOR { b.tensor_typed(qwen4::PLE_TENSOR, &[128, 2], 8, 0) } else { b.tensor(t) };
+    }
+    if has_ple {
+        b = b.data(128 / 32 * 34 * 2);
     }
     let mut bytes = b.build();
     bytes.extend(vec![fill; 32]);
+    std::fs::create_dir_all(dir).unwrap();
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+/// A standalone PLE table for the old issue #62/#165 tests: exactly one `per_layer_token_embd.weight` tensor (Q8_0,
+/// `[128, 2]`) filling its data section.
+pub(crate) fn ple_table_gguf(dir: &Path, name: &str, fill: u8) -> PathBuf {
+    let mut bytes = crate::gguf::testutil::Builder::new()
+        .tensor_typed(qwen4::PLE_TENSOR, &[128, 2], 8, 0)
+        .data(128 / 32 * 34 * 2)
+        .build();
+    if let Some(b) = bytes.last_mut() {
+        *b ^= fill;
+    }
     std::fs::create_dir_all(dir).unwrap();
     let p = dir.join(name);
     std::fs::write(&p, bytes).unwrap();
@@ -514,7 +536,7 @@ fn the_plan_says_it_will_read_the_file_once_and_how_big_it_is() {
 
 // ---- the PLE table of Strata -----------------------------------------------------------------------------------------------
 
-fn run_args(spec: &LaunchSpec) -> Vec<String> {
+pub(crate) fn run_args(spec: &LaunchSpec) -> Vec<String> {
     fn find(v: &serde_json::Value) -> Option<Vec<String>> {
         match v {
             serde_json::Value::Array(a) if a.iter().any(|x| x == "--pack") => Some(a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()),
@@ -526,7 +548,7 @@ fn run_args(spec: &LaunchSpec) -> Vec<String> {
     spec.files.iter().find_map(|f| find(&serde_json::from_str(&f.contents).ok()?)).expect("the run file has the engine's arguments")
 }
 
-fn value_after(args: &[String], flag: &str) -> String {
+pub(crate) fn value_after(args: &[String], flag: &str) -> String {
     let i = args.iter().position(|a| a == flag).unwrap_or_else(|| panic!("{flag} is not an argument: {args:?}"));
     args[i + 1].clone()
 }
@@ -605,7 +627,7 @@ fn a_user_chosen_ple_file_is_validated_and_passed_as_ple_gguf() {
     let f = gguf(t.path(), "single.gguf", false, 1);
     let m = ModelFiles::from_gguf(&f).unwrap();
     // the chosen file: a standalone PLE table that really holds the tensor
-    let ple = gguf_with(&t.path().join("chosen"), "Qwen4-35B-A3B-PLE-Q4.gguf", &[qwen4::PLE_TENSOR], 1);
+    let ple = ple_table_gguf(&t.path().join("chosen"), "Qwen4-35B-A3B-PLE-Q4.gguf", 1);
     assert_eq!(qwen4::gguf_ple_source_with(&m, Some(&ple)).unwrap(), Some(ple.clone()));
     assert_eq!(qwen4::validate_ple_file(&ple).unwrap(), ple);
     // plan + prepare + launch carry it as --ple-gguf, and the plan names it
@@ -631,10 +653,11 @@ fn a_user_chosen_ple_file_is_validated_and_passed_as_ple_gguf() {
     let gone = t.path().join("gone.gguf");
     let e = strata.plan(&m, &LaunchOptions { ple_gguf: Some(gone), ..Default::default() }).unwrap_err();
     assert_eq!(e.coded().code, Code::StrataNoPleSource, "{e}");
-    // a shard that holds the tensor still wins over the choice (the choice is not consulted)
+    // a model whose own shard holds the tensor refuses a different or invalid explicit choice instead of ignoring it
     let holder = gguf(t.path(), "holder.gguf", true, 1);
     let m2 = ModelFiles::from_gguf(&holder).unwrap();
-    assert_eq!(qwen4::gguf_ple_source_with(&m2, Some(&bad)).unwrap(), Some(holder));
+    assert_eq!(qwen4::gguf_ple_source_with(&m2, Some(&holder)).unwrap(), Some(holder));
+    assert_eq!(qwen4::gguf_ple_source_with(&m2, Some(&bad)).unwrap_err().coded().code, Code::StrataNoPleSource);
     // without a choice the refusal names where the table usually is and the other-engine way out
     let e = strata.plan(&m, &LaunchOptions::default()).unwrap_err();
     let text = e.to_string();
@@ -705,7 +728,7 @@ fn a_model_whose_header_declares_no_per_layer_table_needs_no_ple_source() {
     // no table in any part and no chosen file: there is nothing to pass, and that is not a refusal
     assert_eq!(qwen4::gguf_ple_source(&m).unwrap(), None);
     // a chosen file is still used, and is still validated (issue #62 unchanged)
-    let ple = gguf_with(&t.path().join("chosen"), "PLE-Q4.gguf", &[qwen4::PLE_TENSOR], 1);
+    let ple = ple_table_gguf(&t.path().join("chosen"), "PLE-Q4.gguf", 1);
     assert_eq!(qwen4::gguf_ple_source_with(&m, Some(&ple)).unwrap(), Some(ple));
     let bad = gguf(t.path(), "not-a-ple.gguf", false, 1);
     assert_eq!(qwen4::gguf_ple_source_with(&m, Some(&bad)).unwrap_err().coded().code, Code::StrataNoPleSource);
@@ -821,7 +844,8 @@ fn a_plan_of_files_nobody_has_hashed_is_a_preview_and_prepare_refuses_it_until_i
         let log = Events(Default::default());
         let resolved = a.resolve_inputs(plan, &log).unwrap();
         let id = resolved.input_identity.clone().unwrap();
-        assert!(id.hashed && id.id != preview.id && id == qwen4::input_identity(&lib, &m), "{engine}");
+        let expected = if engine == "Strata" { qwen4::input_identity_with_ple(&lib, &m, None).unwrap() } else { qwen4::input_identity(&lib, &m) };
+        assert!(id.hashed && id.id != preview.id && id == expected, "{engine}");
         assert!(log.0.lock().unwrap().iter().any(|e| e.task == "hash weights:shard-1" && e.message.as_deref().is_some_and(|m| m.contains("m.gguf") && m.contains("GB"))), "{engine}");
         // the plan is made again for the files as they are: a second resolve changes nothing
         assert_eq!(a.resolve_inputs(resolved.clone(), &NoProgress).unwrap().input_identity, resolved.input_identity, "{engine}");

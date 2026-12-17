@@ -353,6 +353,16 @@ impl ModelFiles {
             }
             None => (file_name.trim_end_matches(".gguf").to_string(), vec![path.to_path_buf()]),
         };
+        Ok(Self::assemble(stem, shards)?)
+    }
+
+    /// Builds the model record from an already resolved list of present parts (used by the Strata-only
+    /// missing-PLE-last-piece pairing after its structural proof, and by [`from_gguf`](Self::from_gguf)).
+    pub(crate) fn from_present_parts(stem: String, shards: Vec<PathBuf>) -> Result<Self> {
+        Self::assemble(stem, shards)
+    }
+
+    fn assemble(stem: String, shards: Vec<PathBuf>) -> Result<Self> {
         let mut facts = gguf::read_facts(&shards[0])?;
         // A LoRA adapter is not a model: its header says so (`general.type=adapter`), and an engine
         // given it fails deep inside its own loader. Name it here, where every caller opens the file.
@@ -391,6 +401,28 @@ impl ModelFiles {
     pub fn first(&self) -> &Path {
         &self.shards[0]
     }
+}
+
+/// The present parts of a split GGUF named by `path`, resolved the same way [`ModelFiles::from_gguf`] resolves them
+/// (plain name first, then one downloader-renamed copy). A missing entry is `None`; this reads only directory entries.
+pub(crate) struct SplitParts {
+    pub base: String,
+    pub total: u32,
+    pub present: Vec<Option<PathBuf>>,
+}
+
+pub(crate) fn split_parts_of(path: &Path) -> Option<SplitParts> {
+    let file_name = path.file_name().and_then(|n| n.to_str())?;
+    let parsed = plinth_core::shard::parse_shard_name(file_name)?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let total = parsed.total;
+    let mut present = Vec::with_capacity(total as usize);
+    for i in 1..=total {
+        let plain = dir.join(format!("{}-{i:05}-of-{total:05}.gguf", parsed.base));
+        let found = if plain.is_file() { Some(plain) } else { renamed_shard_in(dir, &parsed.base, i, total) };
+        present.push(found);
+    }
+    Some(SplitParts { base: parsed.base, total, present })
 }
 
 /// The file in `dir` that is part `index` of the split `base`/`total` under a downloader-renamed
@@ -478,6 +510,8 @@ pub struct LaunchOptions {
     /// model's shards (a standalone PLE table next to a single-file model, or a shard kept in another
     /// folder). Unset: the shard that holds the tensor, as always. Validated where it is used (see
     /// [`crate::qwen4::validate_ple_file`]): a file without the tensor is refused, never passed on.
+    /// For Strata's GGUF route an explicit pure PLE file may also fill a missing last split piece only
+    /// when both headers prove the missing piece is only the PLE table (see `qwen4::open_gguf_with_ple`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ple_gguf: Option<PathBuf>,
     /// Extra engine arguments the person added (issue #74): one element per argument, appended after everything Plinth

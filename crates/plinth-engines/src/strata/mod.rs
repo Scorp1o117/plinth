@@ -1327,7 +1327,7 @@ impl EngineAdapter for StrataAdapter {
         // the files the plan was made for: the GGUF files by their digests, and for a native pack its pack, its PLE table and its
         // four tokenizer files by content, so that both routes are held to what the user approved
         let input_identity = Some(match route {
-            Route::Gguf => qwen4::input_identity(&self.library, model),
+            Route::Gguf => qwen4::input_identity_with_ple(&self.library, model, opts.ple_gguf.as_deref())?,
             Route::Native => qwen4::native_input_identity(&self.library, model)?,
         });
         Ok(PrepPlan { engine: EngineId::Strata, model: model.clone(), options: plan_options, build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity, native_pack: None })
