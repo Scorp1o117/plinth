@@ -152,6 +152,25 @@ mod tests {
     }
 
     #[test]
+    fn a_legal_pinned_commit_row_match_is_adopted() {
+        // A downloaded commit folder is a real row: the exact 40-hex folder, name, size and hash are adopted, while
+        // the same file under another folder is not.
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let pinned = format!("Qwen/Qwen3-0.6B-GGUF/{commit}/{NAME}");
+        assert!(matches_selected_row(&pinned, NAME, 639_446_688, Some(SHA), &pinned, Some(639_446_688), Some(SHA)));
+        assert!(!matches_selected_row(ID, NAME, 639_446_688, Some(SHA), &pinned, Some(639_446_688), Some(SHA)));
+        let other_commit = format!("Qwen/Qwen3-0.6B-GGUF/{}/{NAME}", "b".repeat(40));
+        assert!(!matches_selected_row(&other_commit, NAME, 639_446_688, Some(SHA), &pinned, Some(639_446_688), Some(SHA)));
+    }
+
+    #[test]
+    fn a_same_name_file_in_another_subfolder_or_library_is_not_adopted() {
+        let nested = "Qwen/Qwen3-0.6B-GGUF/main/extra/Qwen3-0.6B-Q8_0.gguf";
+        assert!(!matches_selected_row(nested, NAME, 639_446_688, Some(SHA), ID, Some(639_446_688), Some(SHA)));
+        assert!(!matches_selected_row("Other/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf", NAME, 639_446_688, Some(SHA), ID, None, None));
+    }
+
+    #[test]
     fn row_ids_with_traversal_or_wrong_shape_are_refused() {
         assert_eq!(exact_row_id("Qwen/Qwen3-0.6B-GGUF", "main", "sub/model.gguf").as_deref(), Some("Qwen/Qwen3-0.6B-GGUF/main/sub/model.gguf"));
         assert_eq!(exact_row_id("Qwen/Qwen3-0.6B-GGUF", "main", "../model.gguf"), None);

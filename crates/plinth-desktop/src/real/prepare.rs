@@ -340,8 +340,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             };
             if let Some(adopted) = super::instance_adopt::find_for_row(&root, &sel.library_id, selected_size, None) {
                 // Explicit engine choices win: do not replace a different requested engine with an instance's.
-                let asked = req.engine.as_deref().map(str::trim).filter(|e| !e.is_empty());
-                if asked.is_none_or(|e| e.eq_ignore_ascii_case(&adopted.engine)) {
+                if super::instance_adopt::engine_choice_allows(req.engine.as_deref(), &adopted.engine) {
                     return Ok(plan_adopt(app, &req, &root, &card, &files, name.clone(), quant.clone(), &adopted, &sel));
                 }
             }

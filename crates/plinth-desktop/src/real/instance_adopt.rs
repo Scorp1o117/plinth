@@ -151,6 +151,13 @@ fn read_matches(root: &Path, expected_id: &str, selected_size: Option<u64>, sele
     out
 }
 
+/// Whether an explicit engine choice from the person allows adopting an instance of `adopted_engine`.
+/// The person's choice wins: an empty or absent choice allows the instance's engine, a different
+/// engine never replaces the one that was asked for.
+pub(super) fn engine_choice_allows(asked: Option<&str>, adopted_engine: &str) -> bool {
+    asked.map(str::trim).filter(|e| !e.is_empty()).is_none_or(|e| e.eq_ignore_ascii_case(adopted_engine))
+}
+
 /// The one recorded instance whose model is exactly the selected library row file. A named instance
 /// (`alias != "default"`) wins over the default; several named matches of the same row are
 /// ambiguous and adopt nothing rather than guessing which launch parameters were meant.
@@ -197,4 +204,155 @@ pub(super) fn verify_alias(root: &Path, alias: &str, expected_id: &str) -> Optio
         size_bytes: size,
         sha256: sha.map(str::to_string),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plinth_engines::instances::{EngineRef, Instance, InstanceStore, LaunchParams, ModelRef};
+    use plinth_engines::types::{Backend, EngineId, PresetId};
+    use plinth_engines::Library;
+
+    const REPO: &str = "Qwen/Qwen3-0.6B-GGUF";
+    const FILE: &str = "Qwen3-0.6B-Q8_0.gguf";
+    const BYTES: &[u8] = b"GGUF-tiny-fixture";
+
+    fn sha_hex(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn write_model(root: &Path, repo: &str, folder: &str, file: &str) -> u64 {
+        let path = root.join("models").join(repo).join(folder).join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, BYTES).unwrap();
+        BYTES.len() as u64
+    }
+
+    fn put_instance(root: &Path, alias: &str, library_id: &str, name: &str, size: u64, sha: Option<&str>, engine: EngineId) {
+        let lib = Library::new(root);
+        let def = Instance::new(
+            alias,
+            None,
+            EngineRef::new(engine, "0.1.66", Backend::Cuda13, None),
+            ModelRef {
+                sha256: sha.map(str::to_string),
+                library_id: library_id.to_string(),
+                name: name.to_string(),
+                size_bytes: size,
+                shards: 1,
+            },
+            LaunchParams { preset: PresetId::Balanced, ..Default::default() },
+        );
+        InstanceStore::new(&lib).put(&def).unwrap();
+    }
+
+    #[test]
+    fn the_actual_registered_instance_of_an_exact_live_row_is_reused() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let size = write_model(&root, REPO, "main", FILE);
+        let id = format!("{REPO}/main/{FILE}");
+        let sha = sha_hex(BYTES);
+        put_instance(&root, "coder", &id, FILE, size, Some(&sha), EngineId::Polystrata);
+
+        // The selection resolves through the real library layout and the record is read from instances/*.json.
+        let sel = resolve_selection_row(&root, REPO, None, FILE).expect("the live row is found");
+        assert_eq!((sel.library_id.as_str(), sel.folder.as_str(), sel.file.as_str(), sel.size_bytes), (id.as_str(), "main", FILE, size));
+        let m = find_for_row(&root, &sel.library_id, Some(sel.size_bytes), Some(&sha)).expect("the exact instance is reused");
+        assert_eq!(m.alias, "coder");
+        assert_eq!(m.library_id, id);
+        assert_eq!(m.engine, "polystrata");
+        assert_eq!(m.preset.as_deref(), Some("balanced"));
+        assert!(verify_alias(&root, "coder", &id).is_some(), "the persisted alias still names the exact row");
+
+        // The same selection from another library root cannot reuse this library's record.
+        let other_root = t.path().join("other-lib");
+        write_model(&other_root, REPO, "main", FILE);
+        assert!(find_for_row(&other_root, &id, Some(size), Some(&sha)).is_none());
+
+        // A named instance wins over `default`; two named matches are ambiguous and adopt nothing.
+        put_instance(&root, "default", &id, FILE, size, Some(&sha), EngineId::Polystrata);
+        assert_eq!(find_for_row(&root, &id, Some(size), Some(&sha)).unwrap().alias, "coder");
+        put_instance(&root, "second", &id, FILE, size, Some(&sha), EngineId::Polystrata);
+        assert!(find_for_row(&root, &id, Some(size), Some(&sha)).is_none(), "ambiguous named instances are not guessed");
+    }
+
+    #[test]
+    fn a_legal_pinned_commit_row_and_its_registered_instance_are_reused() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let size = write_model(&root, REPO, commit, FILE);
+        let id = format!("{REPO}/{commit}/{FILE}");
+        let sha = sha_hex(BYTES);
+        put_instance(&root, "pinned", &id, FILE, size, Some(&sha), EngineId::Polystrata);
+
+        let sel = resolve_selection_row(&root, REPO, Some(commit), FILE).expect("the pinned row is found");
+        assert_eq!((sel.library_id.as_str(), sel.revision.as_deref()), (id.as_str(), Some(commit)));
+        assert_eq!(find_for_row(&root, &sel.library_id, Some(sel.size_bytes), Some(&sha)).unwrap().alias, "pinned");
+        assert!(verify_alias(&root, "pinned", &id).is_some());
+        // The same basename under main is a different row and never adopts the pinned instance.
+        write_model(&root, REPO, "main", FILE);
+        let main_sel = resolve_selection_row(&root, REPO, None, FILE).expect("the main row is found");
+        assert_ne!(main_sel.library_id, id);
+        assert!(find_for_row(&root, &main_sel.library_id, Some(size), Some(&sha)).is_none());
+    }
+
+    #[test]
+    fn same_name_records_from_another_library_revision_or_format_are_never_reused() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let size = write_model(&root, REPO, "main", FILE);
+        let id = format!("{REPO}/main/{FILE}");
+        let sha = sha_hex(BYTES);
+
+        // Same basename, size and hash in another repository: not this row.
+        put_instance(&root, "other-repo", &format!("Other/Qwen3-0.6B-GGUF/main/{FILE}"), FILE, size, Some(&sha), EngineId::Polystrata);
+        // Same repository and basename in another revision folder: not this row.
+        put_instance(&root, "other-rev", &format!("{REPO}/v2/{FILE}"), FILE, size, Some(&sha), EngineId::Polystrata);
+        // Same repository and basename with another format / recorded extension: not this row.
+        put_instance(&root, "other-format", &format!("{REPO}/main/Qwen3-0.6B-Q8_0.ninfer"), "Qwen3-0.6B-Q8_0.ninfer", size, Some(&sha), EngineId::Polystrata);
+        put_instance(&root, "renamed-ext", &id, "Qwen3-0.6B-Q8_0.ninfer", size, Some(&sha), EngineId::Polystrata);
+        // Same row id but another size or hash: not this file.
+        put_instance(&root, "other-size", &id, FILE, size + 1, Some(&sha), EngineId::Polystrata);
+        put_instance(&root, "other-hash", &id, FILE, size, Some(&"0".repeat(64)), EngineId::Polystrata);
+
+        assert!(find_for_row(&root, &id, Some(size), Some(&sha)).is_none(), "no lookalike record may be adopted");
+        // find_for_row filters a stale size even without a selected hash.
+        assert!(find_for_row(&root, &id, Some(size), None).is_none_or(|m| m.alias != "other-size"));
+        // verify_alias re-checks the row identity; content mismatch is enforced by instances::model::resolve at start.
+        for alias in ["other-repo", "other-rev", "other-format", "renamed-ext"] {
+            assert!(verify_alias(&root, alias, &id).is_none(), "{alias} must not verify for {id}");
+        }
+
+        // A caller carrying the exact id of the other folder resolves that folder's own live row, never main's.
+        write_model(&root, REPO, "v2", FILE);
+        let v2_id = format!("{REPO}/v2/{FILE}");
+        let v2 = resolve_selection_row_with_id(&root, REPO, None, FILE, Some(&v2_id)).expect("the pinned id resolves its own row");
+        assert_eq!((v2.library_id.as_str(), v2.folder.as_str()), (v2_id.as_str(), "v2"));
+        assert!(resolve_selection_row_with_id(&root, REPO, None, FILE, Some(&format!("{REPO}/v3/{FILE}"))).is_none(), "an unknown id is refused, never redirected to main");
+        assert!(resolve_selection_row_with_id(&root, REPO, None, "other.gguf", Some(&v2_id)).is_none(), "another file name is not answered by this id");
+    }
+
+    #[test]
+    fn identity_of_library_id_preserves_the_exact_row() {
+        let id = format!("{REPO}/main/{FILE}");
+        let identity = identity_of_library_id(&id).expect("a valid row id");
+        assert_eq!((identity.repo.as_str(), identity.folder.as_str(), identity.file.as_str(), identity.library_id.as_str()), (REPO, "main", FILE, id.as_str()));
+        assert_eq!(identity.revision, None, "a branch folder is not a commit pin");
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let pinned = identity_of_library_id(&format!("{REPO}/{commit}/{FILE}")).unwrap();
+        assert_eq!(pinned.revision.as_deref(), Some(commit));
+        assert_eq!(pinned.file, FILE);
+    }
+
+    #[test]
+    fn an_explicit_engine_choice_wins_over_adoption() {
+        assert!(engine_choice_allows(None, "polystrata"));
+        assert!(engine_choice_allows(Some("  "), "polystrata"));
+        assert!(engine_choice_allows(Some("Polystrata"), "polystrata"));
+        assert!(!engine_choice_allows(Some("llama_cpp"), "polystrata"));
+        assert!(!engine_choice_allows(Some("polystrata"), "llama_cpp"));
+    }
 }
