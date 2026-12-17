@@ -319,6 +319,22 @@ impl ModelFiles {
                         v.push(plain);
                         continue;
                     }
+                    // The same unrenamed part with a differently cased .gguf extension. Exact
+                    // canonical names win above; one extension variant is accepted, several are ambiguous.
+                    match unrenamed_extension_shard_in(dir, &parsed.base, i, count) {
+                        Ok(Some(p)) => {
+                            v.push(p);
+                            continue;
+                        }
+                        Err(()) => {
+                            return Err(Error::ShardMissing {
+                                expected: count,
+                                missing: plain.file_name().unwrap().to_string_lossy().into_owned(),
+                                renamed: String::new(),
+                            });
+                        }
+                        Ok(None) => {}
+                    }
                     // A downloader renamed this part (`...-00002-of-00002-2.gguf`): the part is there
                     // under another name, and the model is still whole. It is paired by its core, and
                     // the rename is named in the failure when no copy of the part can be paired at all.
@@ -391,6 +407,37 @@ impl ModelFiles {
     pub fn first(&self) -> &Path {
         &self.shards[0]
     }
+}
+
+/// Whether `name` is `expected` with only the `.gguf` extension's ASCII case different. The full
+/// stem must match exactly: `parse_shard_name` reads numeric fields with `u32::from_str`, which
+/// accepts a leading `+`, so `m-+0002-of-00002.GGUF` must not stand in for `m-00002-of-00002.gguf`.
+fn extension_case_variant(name: &str, expected: &str) -> bool {
+    let Some(stem) = expected.strip_suffix(".gguf") else { return false };
+    let Some((name_stem, ext)) = name.rsplit_once('.') else { return false };
+    name_stem == stem && ext.eq_ignore_ascii_case("gguf")
+}
+
+/// The unique unrenamed file in `dir` for part `index` of `base`/`total` whose `.gguf` extension
+/// differs only in case from the plain lowercase name. `Err(())` means several distinct case variants exist.
+fn unrenamed_extension_shard_in(dir: &Path, base: &str, index: u32, total: u32) -> std::result::Result<Option<PathBuf>, ()> {
+    let expected = format!("{base}-{index:05}-of-{total:05}.gguf");
+    let mut found: Option<PathBuf> = None;
+    for e in std::fs::read_dir(dir).map_err(|_| ())?.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(parsed) = plinth_core::shard::parse_shard_name(name) else { continue };
+        if !parsed.renamed && extension_case_variant(name, &expected) {
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some(p);
+        }
+    }
+    Ok(found)
 }
 
 /// The file in `dir` that is part `index` of the split `base`/`total` under a downloader-renamed
@@ -1816,6 +1863,55 @@ mod tests {
         // a renamed copy of another part does not stand in for this one
         std::fs::write(dir.path().join("m-00001-of-00002-2.gguf"), &b).unwrap();
         assert!(matches!(ModelFiles::from_gguf(&dir.path().join("m-00001-of-00002.gguf")), Err(Error::ShardMissing { .. })));
+    }
+
+    #[test]
+    fn uppercase_gguf_extension_is_found_as_an_unrenamed_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Builder::new().str("general.architecture", "llama").tensor("blk.0.w").build();
+        let b = Builder::new().str("general.architecture", "llama").tensor("per_layer_token_embd.weight").build();
+        std::fs::write(dir.path().join("m-00001-of-00002.gguf"), &a).unwrap();
+        std::fs::write(dir.path().join("m-00002-of-00002.GGUF"), &b).unwrap();
+        let m = ModelFiles::from_gguf(&dir.path().join("m-00001-of-00002.gguf")).unwrap();
+        assert_eq!(m.shards.len(), 2);
+        let second = m.shards[1].file_name().unwrap().to_string_lossy();
+        assert!(second.eq_ignore_ascii_case("m-00002-of-00002.GGUF"), "{:?}", m.shards);
+        assert!(m.facts.has_per_layer_token_embd);
+        let m = ModelFiles::from_gguf(&dir.path().join("m-00002-of-00002.GGUF")).unwrap();
+        assert!(m.first().ends_with("m-00001-of-00002.gguf"), "{:?}", m.shards);
+    }
+
+    #[test]
+    fn leading_plus_shard_number_is_not_an_extension_sibling() {
+        let a = Builder::new().str("general.architecture", "llama").tensor("blk.0.w").build();
+        let b = Builder::new().str("general.architecture", "llama").tensor("per_layer_token_embd.weight").build();
+
+        // `m-+0002-of-00002.GGUF` parses numerically as part 2 but its stem is not `m-00002-of-00002`.
+        let plus_only = tempfile::tempdir().unwrap();
+        std::fs::write(plus_only.path().join("m-00001-of-00002.gguf"), &a).unwrap();
+        std::fs::write(plus_only.path().join("m-+0002-of-00002.GGUF"), &b).unwrap();
+        let e = ModelFiles::from_gguf(&plus_only.path().join("m-00001-of-00002.gguf")).unwrap_err();
+        assert!(matches!(e, Error::ShardMissing { .. }), "{e:?}");
+
+        // Alongside a valid `.GGUF` sibling, the plus-named file is not a second match or a conflict.
+        let beside = tempfile::tempdir().unwrap();
+        std::fs::write(beside.path().join("m-00001-of-00002.gguf"), &a).unwrap();
+        std::fs::write(beside.path().join("m-00002-of-00002.GGUF"), &b).unwrap();
+        std::fs::write(beside.path().join("m-+0002-of-00002.GGUF"), &b).unwrap();
+        let m = ModelFiles::from_gguf(&beside.path().join("m-00001-of-00002.gguf")).unwrap();
+        assert_eq!(m.shards.len(), 2);
+        let second = m.shards[1].file_name().unwrap().to_string_lossy();
+        assert!(second.eq_ignore_ascii_case("m-00002-of-00002.GGUF"), "{:?}", m.shards);
+        assert!(m.facts.has_per_layer_token_embd);
+
+        // Two distinct extension spellings remain ambiguous.
+        if !cfg!(windows) {
+            let two = tempfile::tempdir().unwrap();
+            std::fs::write(two.path().join("m-00001-of-00002.gguf"), &a).unwrap();
+            std::fs::write(two.path().join("m-00002-of-00002.GGUF"), &b).unwrap();
+            std::fs::write(two.path().join("m-00002-of-00002.Gguf"), &b).unwrap();
+            assert!(matches!(ModelFiles::from_gguf(&two.path().join("m-00001-of-00002.gguf")), Err(Error::ShardMissing { .. })));
+        }
     }
 
     #[test]

@@ -953,6 +953,16 @@ fn list_dir(root: &Path, dir: &Path, st: &mut Scan) -> Result<(Vec<String>, Vec<
     Ok((files, dirs))
 }
 
+/// Whether `name` is `expected` with only the `.gguf` extension's ASCII case different. The full
+/// stem (base, part number and total) must match exactly: `parse_shard_name` reads numeric fields
+/// with `u32::from_str`, which accepts a leading `+`, so `Base-+0002-of-00002.GGUF` must not stand
+/// in for the canonical `Base-00002-of-00002.gguf`.
+fn extension_case_variant(name: &str, expected: &str) -> bool {
+    let Some(stem) = expected.strip_suffix(".gguf") else { return false };
+    let Some((name_stem, ext)) = name.rsplit_once('.') else { return false };
+    name_stem == stem && ext.eq_ignore_ascii_case("gguf")
+}
+
 /// Return header-identified adapters to leave out of a folder that also holds a confirmed GGUF base.
 fn gguf_adapters_beside_model<'a>(dir: &Path, files: &'a [String]) -> BTreeSet<&'a str> {
     let weights = || files.iter().filter(|f| ModelFormat::of(f) == Some(ModelFormat::Gguf) && is_weight_file_at(&dir.join(f)));
@@ -983,13 +993,35 @@ fn gguf_adapters_beside_model<'a>(dir: &Path, files: &'a [String]) -> BTreeSet<&
             let copies = split_groups.entry((key, part.total)).or_default().entry(part.index).or_default();
             if part.renamed {
                 copies.renamed.entry(part.base).and_modify(|slot| *slot = None).or_insert(Some(role));
-            } else if name == &part.expected || (cfg!(windows) && name.eq_ignore_ascii_case(&part.expected)) {
+            } else if name == &part.expected
+                || (cfg!(windows) && name.eq_ignore_ascii_case(&part.expected))
+                || extension_case_variant(name, &part.expected)
+            {
+                // An unrenamed shard is canonical when its stem is the expected stem and only the
+                // `.gguf` extension may differ in case (or the Windows filesystem matches it).
                 copies.canonical.push((name, role));
             }
         }
     }
 
     let regular_file = |name: &str| fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.file_type().is_file());
+    // Pick the canonical copy of a later part without letting a differently cased copy mask a
+    // broken exact shard. Exact expected names win; otherwise a unique extension-case variant is
+    // accepted only when its full stem matches (ASCII case may differ only in `.gguf`), or a
+    // filesystem match resolves the expected name (an NTFS directory may be case-insensitive).
+    let canonical_role = |copies: &Copies<'a>, expected: &str| -> std::result::Result<Option<ImportRole>, ()> {
+        if let Some((_, role)) = copies.canonical.iter().find(|(name, _)| *name == expected) {
+            return Ok(Some(*role));
+        }
+        if copies.canonical.len() == 1 {
+            let (name, role) = copies.canonical[0];
+            if extension_case_variant(name, expected) || regular_file(expected) {
+                return Ok(Some(role));
+            }
+            return Ok(None);
+        }
+        if copies.canonical.is_empty() { Ok(None) } else { Err(()) }
+    };
     // Anchor the engine's expected names to the first part. Canonical Windows names may differ
     // in case; require that the actual filesystem resolves them, since NTFS directories can be
     // case-sensitive. Downloader renames still use the engine's exact-base matching.
@@ -998,33 +1030,50 @@ fn gguf_adapters_beside_model<'a>(dir: &Path, files: &'a [String]) -> BTreeSet<&
             return false;
         }
         let Some(first) = parts.get(&1) else { return false };
-        let (base, first_role) = match first.canonical.as_slice() {
-            [(name, role)] => {
-                let Some(parsed) = plinth_core::shard::parse_shard_name(name) else { return false };
-                if *name != parsed.expected && !regular_file(&parsed.expected) {
-                    return false;
+        let mut first_candidates: Vec<(String, ImportRole)> = Vec::new();
+        if !first.canonical.is_empty() {
+            let Some((first_name, _)) = first.canonical.first() else { return false };
+            let Some(parsed) = plinth_core::shard::parse_shard_name(first_name) else { return false };
+            let base = parsed.base;
+            if !first.canonical.iter().all(|(name, _)| plinth_core::shard::parse_shard_name(name).is_some_and(|p| p.base == base)) {
+                return false;
+            }
+            let expected = format!("{base}-00001-of-{count:05}.gguf");
+            let role = if let Some((_, role)) = first.canonical.iter().find(|(name, _)| *name == expected) {
+                *role
+            } else if first.canonical.len() == 1 {
+                first.canonical[0].1
+            } else {
+                return false;
+            };
+            first_candidates.push((base, role));
+        } else {
+            // Distinct downloader-renamed first shards have their own exact bases; each can
+            // establish a complete split independently instead of making the whole group ambiguous.
+            for (base, role) in &first.renamed {
+                if let Some(role) = role {
+                    first_candidates.push((base.clone(), *role));
                 }
-                (parsed.base, *role)
             }
-            [] if first.renamed.len() == 1 => {
-                let Some((base, Some(role))) = first.renamed.first_key_value() else { return false };
-                (base.clone(), *role)
-            }
-            _ => return false,
-        };
-        if !matches!(first_role, ImportRole::MetadataOnlyFirst { count: declared } if declared == u64::from(*count)) {
+        }
+        if first_candidates.is_empty() {
             return false;
         }
 
-        parts.range(2..).all(|(&part, copies)| {
-            let expected = format!("{base}-{part:05}-of-{count:05}.gguf");
-            let role = match copies.canonical.as_slice() {
-                [(name, role)] if *name == expected || regular_file(&expected) => Some(*role),
-                [_] | [] => copies.renamed.get(&base).copied().flatten(),
-                _ => None,
-            };
-            matches!(role, Some(ImportRole::WeightShard { index, count: declared })
-                if index + 1 == u64::from(part) && declared == u64::from(*count))
+        first_candidates.into_iter().any(|(base, first_role)| {
+            if !matches!(first_role, ImportRole::MetadataOnlyFirst { count: declared } if declared == u64::from(*count)) {
+                return false;
+            }
+            parts.range(2..).all(|(&part, copies)| {
+                let expected = format!("{base}-{part:05}-of-{count:05}.gguf");
+                let role = match canonical_role(copies, &expected) {
+                    Ok(Some(role)) => Some(role),
+                    Ok(None) => copies.renamed.get(&base).copied().flatten(),
+                    Err(()) => None,
+                };
+                matches!(role, Some(ImportRole::WeightShard { index, count: declared })
+                    if index + 1 == u64::from(part) && declared == u64::from(*count))
+            })
         })
     });
     if has_model || complete_metadata_first { adapters } else { BTreeSet::new() }
@@ -1964,6 +2013,161 @@ mod tests {
             assert!(preview.candidates[0].files.iter().any(|file| file == "Addon.gguf"));
             assert!(matches!(lib.import_folder(&src, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
         }
+    }
+
+    #[test]
+    fn differently_cased_renamed_first_shards_are_not_ambiguous() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("RenamedFirsts");
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let first_a = "Base-00001-of-00002 (1).gguf";
+        let first_b = "base-00001-of-00002 (2).gguf";
+        let second = "Base-00002-of-00002.gguf";
+        let first_bytes = gguf_with_tensors(&[("general.type", "model")], Some(0), Some(2), false);
+        let second_bytes = gguf_with_split(&[], Some(1), Some(2));
+        write(&src.join(first_a), &first_bytes);
+        write(&src.join(first_b), &first_bytes);
+        write(&src.join(second), &second_bytes);
+        write(&src.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+
+        let preview = lib.import_scan(&src).unwrap();
+        assert!(preview.candidates[0].files.contains(&first_a.to_string()));
+        assert!(preview.candidates[0].files.contains(&first_b.to_string()));
+        assert!(preview.candidates[0].files.contains(&second.to_string()));
+        assert!(!preview.candidates[0].files.iter().any(|f| f == "Addon.gguf"), "differently cased renamed first shards must not be ambiguous: {:?}", preview.candidates[0].files);
+        let direct = Library::open(d.path().join("direct")).unwrap();
+        assert!(direct.import_folder(&src, &crate::progress::NullSink).is_ok());
+
+        // Two renamed copies of the same exact base remain ambiguous.
+        let dup = d.path().join("DuplicateFirst");
+        write(&dup.join("Base-00001-of-00002 (1).gguf"), &first_bytes);
+        write(&dup.join("Base-00001-of-00002 (2).gguf"), &first_bytes);
+        write(&dup.join(second), &second_bytes);
+        write(&dup.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        let scan = lib.import_scan(&dup).unwrap();
+        assert!(scan.candidates[0].files.iter().any(|f| f == "Addon.gguf"));
+        assert!(matches!(lib.import_folder(&dup, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+    }
+
+    #[test]
+    fn uppercase_gguf_extension_counts_for_unrenamed_split_shards() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let first_bytes = gguf_with_tensors(&[("general.type", "model")], Some(0), Some(2), false);
+        let second_bytes = gguf_with_split(&[], Some(1), Some(2));
+
+        let upper_last = d.path().join("UpperLast");
+        let first = "Case-00001-of-00002.gguf";
+        let second = "Case-00002-of-00002.GGUF";
+        write(&upper_last.join(first), &first_bytes);
+        write(&upper_last.join(second), &second_bytes);
+        write(&upper_last.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        let preview = lib.import_scan(&upper_last).unwrap();
+        assert!(preview.candidates[0].files.contains(&first.to_string()));
+        assert!(preview.candidates[0].files.contains(&second.to_string()));
+        assert!(!preview.candidates[0].files.iter().any(|f| f == "Addon.gguf"));
+        assert!(lib.import_selected(&upper_last, &preview.ids(), &crate::progress::NullSink).is_ok());
+
+        let upper_first = d.path().join("UpperFirst");
+        let first = "Case-00001-of-00002.GGUF";
+        let second = "Case-00002-of-00002.gguf";
+        write(&upper_first.join(first), &first_bytes);
+        write(&upper_first.join(second), &second_bytes);
+        write(&upper_first.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        let scan = lib.import_scan(&upper_first).unwrap();
+        assert!(scan.candidates[0].files.contains(&first.to_string()));
+        assert!(scan.candidates[0].files.contains(&second.to_string()));
+        assert!(!scan.candidates[0].files.iter().any(|f| f == "Addon.gguf"));
+        let direct = Library::open(d.path().join("direct")).unwrap();
+        assert!(direct.import_folder(&upper_first, &crate::progress::NullSink).is_ok());
+    }
+
+    #[test]
+    fn a_broken_uppercase_canonical_shard_is_not_masked_or_reordered() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let first_bytes = gguf_with_tensors(&[("general.type", "model")], Some(0), Some(2), false);
+        let broken = gguf_with_split(&[], Some(0), Some(2));
+        let valid = gguf_with_split(&[], Some(1), Some(2));
+
+        // A broken canonical .GGUF shard must not be hidden by a valid renamed copy.
+        let src = d.path().join("BrokenUpper");
+        let first = "Base-00001-of-00002.gguf";
+        write(&src.join(first), &first_bytes);
+        write(&src.join("Base-00002-of-00002.GGUF"), &broken);
+        write(&src.join("Base-00002-of-00002-2.gguf"), &valid);
+        write(&src.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        let scan = lib.import_scan(&src).unwrap();
+        assert!(scan.candidates[0].files.iter().any(|f| f == "Addon.gguf"));
+        assert!(matches!(lib.import_folder(&src, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+
+        // Where both spellings are distinct files, the exact lowercase canonical shard wins.
+        let both = d.path().join("BothCases");
+        let exact = both.join("Base-00002-of-00002.gguf");
+        let upper = both.join("Base-00002-of-00002.GGUF");
+        write(&both.join(first), &first_bytes);
+        write(&exact, &broken);
+        write(&upper, &valid);
+        if fs::read(&exact).unwrap() != fs::read(&upper).unwrap() {
+            write(&both.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+            let scan = lib.import_scan(&both).unwrap();
+            assert!(scan.candidates[0].files.iter().any(|f| f == "Addon.gguf"));
+            assert!(matches!(lib.import_folder(&both, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+        }
+    }
+
+    #[test]
+    fn a_leading_plus_shard_number_never_stands_in_for_the_canonical_shard() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let first_bytes = gguf_with_tensors(&[("general.type", "model")], Some(0), Some(2), false);
+        let weight_bytes = gguf_with_split(&[], Some(1), Some(2));
+        let addon = gguf(&[("general.type", "adapter")]);
+
+        // `Base-+0002-of-00002.GGUF` parses as part 2 numerically, but its stem is not the
+        // canonical `Base-00002-of-00002`; it must not complete the split or hide the adapter.
+        let plus_only = d.path().join("PlusOnly");
+        let first = "Base-00001-of-00002.gguf";
+        let plus = "Base-+0002-of-00002.GGUF";
+        write(&plus_only.join(first), &first_bytes);
+        write(&plus_only.join(plus), &weight_bytes);
+        write(&plus_only.join("Addon.gguf"), &addon);
+        let scan = lib.import_scan(&plus_only).unwrap();
+        assert!(scan.candidates[0].files.iter().any(|f| f == "Addon.gguf"), "the +0002 file must not stand in for the missing canonical shard: {:?}", scan.candidates[0].files);
+        assert!(matches!(lib.import_selected(&plus_only, &scan.ids(), &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+        assert!(matches!(lib.import_folder(&plus_only, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+
+        // Beside a valid uppercase-extension sibling, the plus-named file is ignored: the valid
+        // `.GGUF` shard completes the split and the adapter stays out.
+        let mixed = d.path().join("PlusBesideUpper");
+        let upper = "Base-00002-of-00002.GGUF";
+        write(&mixed.join(first), &first_bytes);
+        write(&mixed.join(upper), &weight_bytes);
+        write(&mixed.join(plus), &weight_bytes);
+        write(&mixed.join("Addon.gguf"), &addon);
+        let scan = lib.import_scan(&mixed).unwrap();
+        assert!(scan.candidates[0].files.contains(&upper.to_string()), "{:?}", scan.candidates[0].files);
+        assert!(!scan.candidates[0].files.iter().any(|f| f == "Addon.gguf"), "a valid .GGUF sibling must still complete the split beside a +0002 decoy: {:?}", scan.candidates[0].files);
+        let direct = Library::open(d.path().join("direct")).unwrap();
+        assert!(direct.import_folder(&mixed, &crate::progress::NullSink).is_ok());
+    }
+
+    #[test]
+    fn multiple_uppercase_extension_variants_are_ambiguous() {
+        if cfg!(windows) {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let src = d.path().join("AmbiguousUpper");
+        let first = "Base-00001-of-00002.gguf";
+        write(&src.join(first), &gguf_with_tensors(&[("general.type", "model")], Some(0), Some(2), false));
+        write(&src.join("Base-00002-of-00002.GGUF"), &gguf_with_split(&[], Some(1), Some(2)));
+        write(&src.join("Base-00002-of-00002.Gguf"), &gguf_with_split(&[], Some(1), Some(2)));
+        write(&src.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        let scan = lib.import_scan(&src).unwrap();
+        assert!(scan.candidates[0].files.iter().any(|f| f == "Addon.gguf"));
+        assert!(matches!(lib.import_folder(&src, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
     }
 
     #[test]
