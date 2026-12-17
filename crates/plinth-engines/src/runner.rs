@@ -59,6 +59,7 @@
 //! allocated. The gateway reads that view; it never owns a port or a child.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -183,6 +184,20 @@ impl InstanceView {
         self.published && self.state == RunnerState::Running
     }
 }
+
+/// The stable identity of one runner value and one of its launch generations. An alias can be
+/// removed and recreated (a fresh runner whose numeric generation restarts at 1) and a runner can
+/// restart (same runner, a newer generation), so a generation-scoped stop or event needs both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub struct RunnerToken {
+    /// Unique per `InstanceRunner` value for this process's lifetime; never reused.
+    pub runner_id: u64,
+    /// The runner's current launch generation.
+    pub generation: u64,
+}
+
+/// Every runner constructed gets a new id; an alias destroyed and recreated never reuses one.
+static NEXT_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// What happened to one instance. Pushed on the runner's own broadcast channel; a slow receiver
 /// misses the oldest events (the channel keeps 64), `view()` always has the current truth.
@@ -411,6 +426,8 @@ impl<'a> LaunchRequest<'a> {
 /// anywhere in this module: two runners constructed for two aliases of the same model are fully
 /// independent (own port reservation, own job, own stdin pipe, own logs, own operation lock).
 pub struct InstanceRunner {
+    /// Unique identity of this runner value (see [`RunnerToken`]).
+    id: u64,
     alias: String,
     library: Library,
     ports: Arc<PortRegistry>,
@@ -775,6 +792,7 @@ impl InstanceRunner {
             .expect("reqwest client");
         let (events, _) = broadcast::channel(64);
         Ok(Self {
+            id: NEXT_RUNNER_ID.fetch_add(1, Ordering::Relaxed),
             alias,
             library,
             ports,
@@ -789,6 +807,17 @@ impl InstanceRunner {
 
     pub fn alias(&self) -> &str {
         &self.alias
+    }
+
+    /// This runner value's stable id (not reused when an alias is removed and recreated).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The runner identity and current launch generation, read together under the state lock.
+    pub fn token(&self) -> RunnerToken {
+        let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        RunnerToken { runner_id: self.id, generation: s.generation }
     }
 
     /// Receives every [`RunnerEvent`] from now on.
@@ -814,23 +843,16 @@ impl InstanceRunner {
     /// launch's own job.
     pub fn view(&self) -> InstanceView {
         let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        InstanceView {
-            alias: self.alias.clone(),
-            state: s.state,
-            port: s.port,
-            engine_alias: s.engine_alias.clone(),
-            pid: s.pid,
-            pids: s.job.as_ref().map(|j| j.pids()).unwrap_or_default(),
-            run_dir: s.run_dir.clone(),
-            started_at: s.started_at.clone(),
-            restart_attempts: s.restart_attempts,
-            last_exit_line: s.last_exit_line.clone(),
-            last_exit_code: s.last_exit_code,
-            cleanup_stuck: s.cleanup_stuck,
-            cleanup_active: s.cleanup_active,
-            published: s.published,
-            generation: s.generation,
-        }
+        view_from_shared(&self.alias, &s)
+    }
+
+    /// The view and the runner/generation identity, read atomically from the same state snapshot.
+    pub fn view_with_token(&self) -> (InstanceView, RunnerToken) {
+        let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            view_from_shared(&self.alias, &s),
+            RunnerToken { runner_id: self.id, generation: s.generation },
+        )
     }
 
     /// Whether the instance is published (the publish gate passed and it is `running`).
@@ -1099,22 +1121,27 @@ impl InstanceRunner {
     /// the job is empty, and only then releases the port and lets the model's locks go. A deliberate
     /// stop never triggers a crash restart. Stopping a stopped instance is a no-op outcome.
     pub async fn stop(&self, engine: &dyn Engine, spec: &ContractLaunchSpec) -> RunnerOutcome {
-        self.stop_if_generation(engine, spec, None).await
+        self.stop_checked(engine, spec, None, |_| {}).await
     }
 
-    /// Stops this instance only when its current launch generation is `expected` (when given).
-    /// Under the runner's operation lock a newer launch is left alone and reported as a refusal,
-    /// so an explicit stop for an adopted run can never kill its same-alias replacement.
-    pub async fn stop_if_generation(
+    /// Stops this instance only when its runner identity and launch generation are exactly
+    /// `expected`. The identity check happens under the runner's operation lock, before
+    /// `on_verified` runs: the registry uses that callback to wall the instance queue only after
+    /// the stop is accepted, so a stale request never changes the replacement's queue or process.
+    pub async fn stop_checked<F>(
         &self,
         engine: &dyn Engine,
         spec: &ContractLaunchSpec,
-        expected_generation: Option<u64>,
-    ) -> RunnerOutcome {
+        expected: Option<RunnerToken>,
+        on_verified: F,
+    ) -> RunnerOutcome
+    where
+        F: FnOnce(u64),
+    {
         let _op = self.op.lock().await;
         let view = self.view();
-        if let Some(expected) = expected_generation {
-            if view.generation != expected {
+        if let Some(expected) = expected {
+            if expected.runner_id != self.id || view.generation != expected.generation {
                 return RunnerOutcome {
                     alias: self.alias.clone(),
                     published: false,
@@ -1123,13 +1150,16 @@ impl InstanceRunner {
                     run_dir: view.run_dir,
                     error: Some(RunnerFailure::Refused {
                         detail: format!(
-                            "instance {:?} was replaced by another launch before the stop reached it; the newer launch was left alone",
+                            "instance {:?} was replaced by another runner or launch before the stop reached it; the newer launch was left alone",
                             self.alias
                         ),
                     }),
                 };
             }
         }
+        // The token check and queue change are atomic with respect to spawns/relaunches because
+        // the operation lock is held here until the stop finishes.
+        on_verified(view.generation);
         if view.state == RunnerState::Stopped && view.pid.is_none() && !view.cleanup_stuck {
             return RunnerOutcome {
                 alias: self.alias.clone(),
@@ -2233,12 +2263,11 @@ async fn run_relaunch_publish_gate(
         GateOutcome::Published => {
             let publish = {
                 let s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
-                s.generation == spawned.generation && s.state == RunnerState::Running
+                (s.generation == spawned.generation && s.state == RunnerState::Running)
+                    .then(|| view_from_shared(&handle.alias, &s))
             };
-            if publish {
-                let _ = handle.events.send(RunnerEvent::Running {
-                    view: view_of(&handle),
-                });
+            if let Some(view) = publish {
+                let _ = handle.events.send(RunnerEvent::Running { view });
             }
         }
         GateOutcome::Unowned(failure) | GateOutcome::Failed(failure) => {
@@ -2294,7 +2323,7 @@ async fn teardown_failed_relaunch(
     let mut rx = spawned.cleanup_rx.clone();
     let _ = await_cleanup(&mut rx, CLEANUP_WAIT_MARGIN + Duration::from_secs(30)).await;
     handle.ports.release(&spawned.reservation);
-    {
+    let terminal = {
         let mut s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
         if s.generation == spawned.generation {
             s.state = RunnerState::Failed;
@@ -2307,11 +2336,14 @@ async fn teardown_failed_relaunch(
             }
             s.port = None;
             s.reservation = None;
+            Some(view_from_shared(&handle.alias, &s))
+        } else {
+            None
         }
+    };
+    if let Some(view) = terminal {
+        let _ = handle.events.send(RunnerEvent::Crashed { view });
     }
-    let _ = handle.events.send(RunnerEvent::Crashed {
-        view: view_of(handle),
-    });
 }
 
 struct WatcherArgs {
@@ -2660,15 +2692,30 @@ async fn finalize_inner(
             None
         }
     };
-    // The tree is empty: record the final state for this generation only.
-    {
+    // Read the fallback log line outside the state lock: `run_dir_of` takes the same mutex.
+    let fallback_tail = if crashed {
+        let dir = {
+            let s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if s.generation == args.generation { s.run_dir.clone() } else { None }
+        };
+        dir.as_deref().and_then(|d| {
+            let tail = log_tail(d, 40);
+            crate::error::last_engine_error_line(&tail).or_else(|| tail_lines_last_opt(&tail))
+        })
+    } else {
+        None
+    };
+    // The tree is empty: record the final state for this generation only, and snapshot the
+    // terminal view under the same lock before `CleanupPhase::Done` lets a new launch advance the
+    // shared generation. A late watcher event must carry its own generation, never the successor's.
+    let terminal_view = {
         let mut s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
         if s.generation == args.generation {
             if crashed {
                 s.state = RunnerState::Failed;
                 s.published = false;
                 if s.last_exit_line.is_none() {
-                    s.last_exit_line = run_dir_tail_line(handle, args.generation);
+                    s.last_exit_line = fallback_tail.clone();
                 }
             } else if requested {
                 s.state = RunnerState::Stopped;
@@ -2681,8 +2728,11 @@ async fn finalize_inner(
             s.job = None;
             s.stdin = None;
             s.running_since = None;
+            Some(view_from_shared(&handle.alias, &s))
+        } else {
+            None
         }
-    }
+    };
     if let Some(reservation) = my_reservation {
         handle.ports.release(&reservation);
     }
@@ -2691,11 +2741,12 @@ async fn finalize_inner(
     // already moved one share forward, so the invariant has no gap.
     drop(std::mem::take(&mut args.locks));
     let _ = args.cleanup_tx.send(CleanupPhase::Done);
-    let view = view_of(handle);
-    if crashed {
-        let _ = handle.events.send(RunnerEvent::Crashed { view });
-    } else if requested {
-        let _ = handle.events.send(RunnerEvent::Stopped { view });
+    if let Some(view) = terminal_view {
+        if crashed {
+            let _ = handle.events.send(RunnerEvent::Crashed { view });
+        } else if requested {
+            let _ = handle.events.send(RunnerEvent::Stopped { view });
+        }
     }
 }
 
@@ -2713,10 +2764,9 @@ fn take_reservation(handle: &RunnerHandle, generation: u64) -> Option<Reservatio
     }
 }
 
-fn view_of(handle: &RunnerHandle) -> InstanceView {
-    let s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+fn view_from_shared(alias: &str, s: &Shared) -> InstanceView {
     InstanceView {
-        alias: handle.alias.clone(),
+        alias: alias.to_string(),
         state: s.state,
         port: s.port,
         engine_alias: s.engine_alias.clone(),
@@ -2732,6 +2782,11 @@ fn view_of(handle: &RunnerHandle) -> InstanceView {
         published: s.published,
         generation: s.generation,
     }
+}
+
+fn view_of(handle: &RunnerHandle) -> InstanceView {
+    let s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+    view_from_shared(&handle.alias, &s)
 }
 
 fn record_crash(
@@ -2751,7 +2806,7 @@ fn record_crash(
 }
 
 fn record_exhausted(handle: &RunnerHandle, generation: u64, line: &str) {
-    {
+    let view = {
         let mut s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
         if s.generation == generation {
             s.state = RunnerState::Failed;
@@ -2761,29 +2816,30 @@ fn record_exhausted(handle: &RunnerHandle, generation: u64, line: &str) {
             if s.last_exit_line.is_none() {
                 s.last_exit_line = Some(line.to_string());
             }
+            Some(view_from_shared(&handle.alias, &s))
+        } else {
+            None
         }
+    };
+    if let Some(view) = view {
+        let _ = handle.events.send(RunnerEvent::Crashed { view });
     }
-    // The lock is released before `view_of` re-locks it (a std mutex is not re-entrant).
-    let view = view_of(handle);
-    let _ = handle.events.send(RunnerEvent::Crashed { view });
 }
 
 fn mark_stuck(handle: &RunnerHandle, generation: u64, active: Option<u32>) {
-    let mut announce = false;
+    let mut announce = None;
     {
         let mut s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
         if s.generation == generation && !s.cleanup_stuck {
             s.cleanup_stuck = true;
             s.cleanup_active = active;
-            announce = true;
+            announce = Some(view_from_shared(&handle.alias, &s));
         } else if s.generation == generation {
             s.cleanup_active = active;
         }
     }
-    if announce {
-        let _ = handle.events.send(RunnerEvent::CleanupStuck {
-            view: view_of(handle),
-        });
+    if let Some(view) = announce {
+        let _ = handle.events.send(RunnerEvent::CleanupStuck { view });
     }
 }
 

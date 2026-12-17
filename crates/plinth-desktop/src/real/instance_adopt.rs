@@ -120,6 +120,30 @@ pub(super) fn resolve_selection_row_with_id(
     Some(RowSelection { library_id, repo: parsed_repo, folder, revision, file, size_bytes, path })
 }
 
+/// Total bytes of the live model row the selection names. A saved split GGUF instance records
+/// the sum of all its shards; the selected row id names the first shard, whose own size alone
+/// would never equal the record and would make Studio skip the recorded instance.
+pub(super) fn row_total_bytes(sel: &RowSelection) -> Option<u64> {
+    let name = Path::new(&sel.file).file_name()?.to_str()?;
+    let Some((_, total, base)) = plinth_runtime::library::shard_of(name) else {
+        return std::fs::metadata(&sel.path).ok().map(|m| m.len());
+    };
+    let parent = sel.path.parent()?;
+    let mut sum = 0u64;
+    let mut seen = vec![false; total as usize];
+    for f in plinth_runtime::library::folder_files(parent) {
+        if f.path.contains('/') {
+            continue;
+        }
+        let Some((index, count, shard_base)) = plinth_runtime::library::shard_of(&f.path) else { continue };
+        if count == total && shard_base == base && index >= 1 && index <= total && !seen[(index - 1) as usize] {
+            seen[(index - 1) as usize] = true;
+            sum = sum.saturating_add(f.size);
+        }
+    }
+    Some(sum)
+}
+
 /// The content digest of a selected library file: the recorded digest when valid for this file,
 /// otherwise one SHA-256 read. Used whenever adoption compares a record's hash with the bytes the
 /// person selected, so a same-size replacement cannot silently start an older content-store blob.

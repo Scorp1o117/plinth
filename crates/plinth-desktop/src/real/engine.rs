@@ -786,7 +786,7 @@ pub fn spawn_event_pump(app: Arc<App>, handle: AppHandle, mut rx: tokio::sync::b
 /// The page token that ties the workspace page to one adopted registry publication. A late
 /// event or an old stop can only touch the page while this exact token is still shown.
 pub(super) fn adopted_page_token(adopted: &AdoptedRun) -> String {
-    format!("adopted:{}:{}:{}", adopted.alias, adopted.runner_generation, adopted.generation)
+    plinth_engines::host::adopted_instance_id(&adopted.alias, adopted.runner_generation, adopted.generation)
 }
 
 /// Update the workspace page when the adopted publication carrying `token` ends on its own.
@@ -924,10 +924,11 @@ pub(super) async fn stop_instance_locked(app: &Arc<App>, handle: &AppHandle) -> 
                 return Err(stop_failed_error(u.english()));
             }
         };
-        // A newer same-alias launch is not the run this workspace published: clear only the
-        // stale publication and leave the replacement running.
-        let current = layer.registry.get(&ad.alias).await.map(|r| r.view.generation);
-        if current != Some(ad.runner_generation) {
+        // A newer same-alias launch, or a runner removed and recreated with the same numeric
+        // generation, is not the run this workspace published: clear only the stale publication
+        // and leave the current runner untouched.
+        let current_token = super::instances::runner_token(&layer, &ad.alias).await;
+        if current_token != Some(ad.runner_token()) {
             if let Some(h) = &host {
                 h.clear_adopted_generation(ad.generation, plinth_engines::host::Ended::Replaced);
             }
@@ -940,7 +941,7 @@ pub(super) async fn stop_instance_locked(app: &Arc<App>, handle: &AppHandle) -> 
             });
             return Ok(());
         }
-        let stopped = super::instances::stop_generation(&layer, &ad.alias, ad.runner_generation).await;
+        let stopped = super::instances::stop_generation(&layer, &ad.alias, ad.runner_token()).await;
         match stopped {
             Ok(_) => {
                 if let Some(h) = &host {

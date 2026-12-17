@@ -10,7 +10,7 @@ use crate::gateway::{self, ActiveBackend, Gateway};
 use crate::hardware::HardwareFacts;
 use crate::library::Library;
 use crate::metrics::{MetricsConfig, MetricsService};
-use crate::runner::{InstanceRunner, RunnerEvent, RunnerState};
+use crate::runner::{InstanceRunner, RunnerEvent, RunnerState, RunnerToken};
 use crate::supervisor::{EngineEvent, InstanceState, InstanceStatus, StartOptions, Supervisor};
 use crate::types::*;
 use plinth_core::msg::Code;
@@ -203,6 +203,21 @@ pub struct AdoptedRun {
     pub alias: String,
     /// The runner launch generation (`InstanceView::generation`) that was published.
     pub runner_generation: u64,
+    /// The exact runner value's stable id; an alias removed and recreated has a different id,
+    /// even when its numeric generation restarts at the same value.
+    pub runner_id: u64,
+}
+
+impl AdoptedRun {
+    pub fn runner_token(&self) -> RunnerToken {
+        RunnerToken { runner_id: self.runner_id, generation: self.runner_generation }
+    }
+}
+
+/// The unique instance id of an adopted publication, shared by `RunInfo::instance`, the metrics
+/// state and the desktop page token so late events of an older publication cannot match a newer one.
+pub fn adopted_instance_id(alias: &str, runner_generation: u64, generation: u64) -> String {
+    format!("adopted:{alias}:{runner_generation}:{generation}")
 }
 
 /// Why a published model stopped being served, sent with the generation it belongs to.
@@ -497,7 +512,7 @@ impl EngineHost {
     /// the process so a stop can target exactly that launch and a same-alias replacement is left
     /// alone.
     pub fn adopt_run_for(&self, info: RunInfo, runner_generation: u64) -> u64 {
-        self.publish_adopted(info, runner_generation)
+        self.publish_adopted(info, runner_generation, 0, None)
     }
 
     /// Publishes an adopted run and subscribes to its registry runner lifecycle, clearing the host
@@ -510,11 +525,11 @@ impl EngineHost {
         runner: Arc<InstanceRunner>,
         mut events: tokio::sync::broadcast::Receiver<RunnerEvent>,
     ) -> Option<u64> {
-        let view = runner.view();
-        if !view.is_published() || view.generation != runner_generation {
+        let (view, token) = runner.view_with_token();
+        if !view.is_published() || token.generation != runner_generation {
             return None;
         }
-        let publication_generation = self.adopt_run_for(info, runner_generation);
+        let publication_generation = self.publish_adopted(info, runner_generation, token.runner_id, view.pid);
         let host = Arc::clone(self);
         tokio::spawn(async move {
             loop {
@@ -565,26 +580,39 @@ impl EngineHost {
     /// `/v1` backend, only when that generation is still the current adopted publication.
     pub fn clear_adopted_generation(&self, generation: u64, why: Ended) -> bool {
         let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
-        let is_match = {
+        let ended_instance = {
             let r = self.running.lock().unwrap();
             let a = self.adopted.lock().unwrap();
-            matches!((r.as_ref(), a.as_ref()), (Some(info), Some(ad)) if info.generation == generation && ad.generation == generation)
+            match (r.as_ref(), a.as_ref()) {
+                (Some(info), Some(ad)) if info.generation == generation && ad.generation == generation => Some(info.instance.clone()),
+                _ => None,
+            }
         };
-        if !is_match {
+        let Some(instance) = ended_instance else {
             return false;
-        }
-        self.end_running_locked(why);
+        };
+        self.end_running_locked(why.clone());
         self.gateway.clear_backend_if_generation(generation);
+        match &why {
+            Ended::Crashed { detail, .. } => {
+                self.metrics.engine_adopted_error(&instance, detail.clone().unwrap_or_else(|| "the engine exited".to_string()));
+            }
+            Ended::Stopped | Ended::Replaced => self.metrics.engine_adopted_stopped(&instance),
+        }
         true
     }
 
-    /// Clears an adopted publication only when it belongs to `alias` and the exact registry runner
-    /// generation `runner_generation`. A newer same-alias launch or another instance is untouched.
-    pub fn clear_adopted_alias_generation(&self, alias: &str, runner_generation: u64, why: Ended) -> bool {
+    /// Clears an adopted publication only when it belongs to `alias` and the exact runner
+    /// identity/generation pair. A newer same-alias launch or a recreated runner is untouched.
+    pub fn clear_adopted_alias_generation(&self, alias: &str, token: RunnerToken, why: Ended) -> bool {
         let generation = {
             let a = self.adopted.lock().unwrap();
             a.as_ref()
-                .filter(|ad| ad.alias.eq_ignore_ascii_case(alias) && ad.runner_generation == runner_generation)
+                .filter(|ad| {
+                    ad.alias.eq_ignore_ascii_case(alias)
+                        && ad.runner_generation == token.generation
+                        && ad.runner_id == token.runner_id
+                })
                 .map(|ad| ad.generation)
         };
         generation.is_some_and(|g| self.clear_adopted_generation(g, why))
@@ -595,10 +623,23 @@ impl EngineHost {
     /// backend when the cleared publication was the adopted one.
     pub fn clear_run(&self) {
         let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
-        let generation = self.running.lock().unwrap().as_ref().map(|i| i.generation);
+        let (generation, adopted_instance) = {
+            let r = self.running.lock().unwrap();
+            let a = self.adopted.lock().unwrap();
+            match r.as_ref() {
+                Some(info) if a.as_ref().is_some_and(|ad| ad.generation == info.generation) => {
+                    (Some(info.generation), Some(info.instance.clone()))
+                }
+                Some(info) => (Some(info.generation), None),
+                None => (None, None),
+            }
+        };
         self.end_running_locked(Ended::Stopped);
         if let Some(g) = generation {
             self.gateway.clear_backend_if_generation(g);
+        }
+        if let Some(instance) = adopted_instance {
+            self.metrics.engine_adopted_stopped(&instance);
         }
     }
 
@@ -613,9 +654,13 @@ impl EngineHost {
 
     /// Publishes an adopted run with a fresh host-wide generation and tags its gateway backend
     /// with that generation. Any previous publication ends as `Replaced` first.
-    fn publish_adopted(&self, mut info: RunInfo, runner_generation: u64) -> u64 {
+    fn publish_adopted(&self, mut info: RunInfo, runner_generation: u64, runner_id: u64, pid: Option<u32>) -> u64 {
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         info.generation = generation;
+        // Every adopted publication names a unique instance id: the page token, metrics state
+        // and monitor checks all compare this exact identity, so an earlier same-alias run's late
+        // events never match the replacement.
+        info.instance = adopted_instance_id(&info.alias, runner_generation, generation);
         let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
         self.end_running_locked(Ended::Replaced);
         {
@@ -625,6 +670,7 @@ impl EngineHost {
                 generation,
                 alias: info.alias.clone(),
                 runner_generation,
+                runner_id,
             });
             *r = Some(info.clone());
         }
@@ -647,6 +693,7 @@ impl EngineHost {
             }),
             Some(generation),
         );
+        self.metrics.engine_adopted_ready(info.engine, &info.alias, &info.instance, pid, info.port);
         generation
     }
 

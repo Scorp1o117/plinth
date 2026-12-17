@@ -22,8 +22,9 @@ use plinth_engines::instances::{
     EngineRef, Instance, InstanceRegistry, InstanceStore, LaunchParams, ModelRef as InstanceModelRef,
 };
 use plinth_engines::library::Library;
+use plinth_engines::metrics::ModelState;
 use plinth_engines::port::PortRegistry;
-use plinth_engines::runner::{InstanceView, RunnerEvent, RunnerState};
+use plinth_engines::runner::{InstanceView, RunnerEvent, RunnerState, RunnerToken};
 use plinth_engines::types::{Backend, BuildRef, EngineId, LaunchOptions, Preset, PresetId, Tuning};
 
 fn helper() -> PathBuf {
@@ -241,10 +242,21 @@ async fn adopted_run_serves_loopback_and_crash_clears_matching_publication_and_r
     let publication_generation = host
         .adopt_runner_run(run_info("alpha", port), gen, runner.clone(), events)
         .expect("the live registry run is adopted");
-    assert_eq!(host.adopted_run().unwrap(), AdoptedRun { generation: publication_generation, alias: "alpha".into(), runner_generation: gen });
+    assert_eq!(
+        host.adopted_run().unwrap(),
+        AdoptedRun { generation: publication_generation, alias: "alpha".into(), runner_generation: gen, runner_id: runner.id() }
+    );
     assert_eq!(host.running().map(|r| (r.alias, r.port, r.generation)), Some(("alpha".into(), port, publication_generation)));
     assert_eq!(host.gateway.backend().map(|b| (b.alias, b.port)), Some(("alpha".into(), port)));
     assert_eq!(host.gateway.backend_generation(), Some(publication_generation));
+    let monitor_status = host.metrics.model_status();
+    assert_eq!(monitor_status.state, ModelState::Ready, "the monitor metrics state must show the adopted run as ready");
+    assert_eq!(
+        monitor_status.instance.as_deref(),
+        host.running().as_ref().map(|r| r.instance.as_str()),
+        "the metrics instance identity matches the published adopted run"
+    );
+    assert_eq!(monitor_status.alias.as_deref(), Some("alpha"));
 
     // Real loopback probe through the unified gateway to the fake child: /v1/models and a chat request.
     assert_eq!(models_probe(gw_port).await, vec!["alpha".to_string()]);
@@ -290,7 +302,8 @@ async fn stop_generation_isolates_replacements_and_late_old_events_never_clear_t
     let out1 = start_alias(&rig.reg, &rig.engine, &rig.prepared, &rig.dir, "alpha").await;
     let port1 = out1.port.unwrap();
     let pid1 = out1.pid.unwrap();
-    let gen1 = runner.view().generation;
+    let token1 = runner.token();
+    let gen1 = token1.generation;
 
     let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
     let gw_port = gw.addr().port();
@@ -306,14 +319,15 @@ async fn stop_generation_isolates_replacements_and_late_old_events_never_clear_t
     assert_eq!(host.gateway.backend().map(|b| b.port), Some(port1));
 
     // A stop aimed at a different (newer) runner generation is refused and leaves the process running.
-    let stale = rig.reg.stop_generation("alpha", gen1 + 999).await.expect("registry answers a refused stop as an outcome");
+    let stale_token = RunnerToken { runner_id: token1.runner_id, generation: gen1 + 999 };
+    let stale = rig.reg.stop_generation("alpha", stale_token).await.expect("registry answers a refused stop as an outcome");
     assert!(stale.error.is_some(), "a stale-generation stop is refused, not applied");
     assert!(runner.view().is_published());
     assert!(plinth_engines::job::process_alive(pid1));
     assert_eq!(host.running().map(|r| r.generation), Some(pub1));
 
     // Explicit stop of the exact published generation releases process, port, lock and publication.
-    let stopped = rig.reg.stop_generation("alpha", gen1).await.unwrap();
+    let stopped = rig.reg.stop_generation("alpha", token1).await.unwrap();
     assert!(stopped.error.is_none(), "{:?}", stopped.error);
     wait_until(|| host.running().is_none() && host.gateway.backend().is_none(), Duration::from_secs(10), "stop clears publication").await;
     wait_until(|| !plinth_engines::job::process_alive(pid1), Duration::from_secs(10), "stopped child exits").await;
@@ -326,7 +340,8 @@ async fn stop_generation_isolates_replacements_and_late_old_events_never_clear_t
     let out2 = start_alias(&rig.reg, &rig.engine, &rig.prepared, &rig.dir, "alpha").await;
     let port2 = out2.port.unwrap();
     let pid2 = out2.pid.unwrap();
-    let gen2 = runner.view().generation;
+    let token2 = runner.token();
+    let gen2 = token2.generation;
     assert_ne!(gen2, gen1);
     let pub2 = host.adopt_runner_run(run_info("alpha", port2), gen2, runner.clone(), events2).unwrap();
     assert_eq!(host.running().map(|r| r.generation), Some(pub2));
@@ -338,19 +353,19 @@ async fn stop_generation_isolates_replacements_and_late_old_events_never_clear_t
     assert!(adopted_ended_reason(&late, gen2).is_none(), "an old-generation event is not terminal for the new launch");
     assert!(adopted_ended_reason(&synthetic_crash(gen2), gen2).is_some());
     assert!(!host.clear_adopted_generation(pub1, Ended::Stopped), "the old publication generation cannot clear the replacement");
-    assert!(!host.clear_adopted_alias_generation("alpha", gen1, Ended::Stopped), "old runner generation cannot clear the replacement");
+    assert!(!host.clear_adopted_alias_generation("alpha", token1, Ended::Stopped), "old runner generation cannot clear the replacement");
     assert_eq!(host.running().map(|r| r.generation), Some(pub2));
     assert_eq!(host.gateway.backend().map(|b| b.port), Some(port2));
     assert!(runner.view().is_published() && plinth_engines::job::process_alive(pid2));
     assert_eq!(models_probe(gw_port).await, vec!["alpha".to_string()]);
 
     // A stale stop for the old generation also leaves the newer same-alias process running.
-    let stale2 = rig.reg.stop_generation("alpha", gen1).await.unwrap();
+    let stale2 = rig.reg.stop_generation("alpha", token1).await.unwrap();
     assert!(stale2.error.is_some());
     assert_eq!(runner.view().generation, gen2);
     assert!(runner.view().is_published());
 
-    let stopped2 = rig.reg.stop_generation("alpha", gen2).await.unwrap();
+    let stopped2 = rig.reg.stop_generation("alpha", token2).await.unwrap();
     assert!(stopped2.error.is_none(), "{:?}", stopped2.error);
     wait_until(|| host.running().is_none() && host.gateway.backend().is_none(), Duration::from_secs(10), "second stop clears publication").await;
     wait_until(|| !plinth_engines::job::process_alive(pid2), Duration::from_secs(10), "second child exits").await;
@@ -364,8 +379,9 @@ async fn a_dead_runner_is_not_adopted_and_a_normal_supervisor_backend_is_left_al
     let runner = rig.reg.runner_handle("alpha").await.unwrap();
     let events = runner.subscribe();
     let out = start_alias(&rig.reg, &rig.engine, &rig.prepared, &rig.dir, "alpha").await;
-    let gen = runner.view().generation;
-    rig.reg.stop_generation("alpha", gen).await.unwrap();
+    let token = runner.token();
+    let gen = token.generation;
+    rig.reg.stop_generation("alpha", token).await.unwrap();
     let _ = out.port;
 
     let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
@@ -387,4 +403,117 @@ async fn a_dead_runner_is_not_adopted_and_a_normal_supervisor_backend_is_left_al
     assert!(!host.clear_adopted_generation(1, Ended::Stopped));
     assert_eq!(host.gateway.backend().map(|b| (b.alias, b.port)), Some(("supervisor-model".into(), 45123)));
     assert_eq!(host.gateway.backend_generation(), None);
+}
+
+/// Exact-stop regression: a stale generation stop for a newer same-runner launch is refused before
+/// touching the queue, and a stale stop for a runner that was removed and recreated with the same
+/// numeric generation never stops the recreated runner's live process.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_stale_stop_keeps_replacement_queue_and_recreated_runner_untouched() {
+    let rig = rig().await;
+    let old_runner = rig.reg.runner_handle("alpha").await.unwrap();
+    let _out1 = start_alias(&rig.reg, &rig.engine, &rig.prepared, &rig.dir, "alpha").await;
+    let old_token = old_runner.token();
+    let gen1 = old_token.generation;
+    let stop1 = rig.reg.stop_generation("alpha", old_token).await.unwrap();
+    assert!(stop1.error.is_none(), "{:?}", stop1.error);
+
+    let out2 = start_alias(&rig.reg, &rig.engine, &rig.prepared, &rig.dir, "alpha").await;
+    let token2 = old_runner.token();
+    let gen2 = token2.generation;
+    let pid2 = out2.pid.unwrap();
+    assert_ne!(gen1, gen2);
+    let queue = rig.reg.queue_handle("alpha").await.unwrap();
+    let stale_same_runner = rig.reg.stop_generation("alpha", old_token).await.unwrap();
+    assert!(stale_same_runner.error.is_some(), "a stale generation stop is refused");
+    assert!(queue.wall().is_none(), "a refused stale stop must not wall the replacement queue");
+    let permit = queue.acquire().await.expect("the replacement queue still admits a request");
+    drop(permit);
+    assert!(plinth_engines::job::process_alive(pid2));
+
+    let stop2 = rig.reg.stop_generation("alpha", token2).await.unwrap();
+    assert!(stop2.error.is_none(), "{:?}", stop2.error);
+    rig.reg.remove("alpha").await.unwrap();
+    rig.reg.create(definition("alpha")).await.unwrap();
+    let new_runner = rig.reg.runner_handle("alpha").await.unwrap();
+    assert!(!Arc::ptr_eq(&old_runner, &new_runner));
+    let out3 = start_alias(&rig.reg, &rig.engine, &rig.prepared, &rig.dir, "alpha").await;
+    let new_token = new_runner.token();
+    let new_gen = new_token.generation;
+    let pid3 = out3.pid.unwrap();
+    assert_eq!(new_gen, gen1, "the recreated runner restarts its numeric generation");
+    assert_ne!(new_token.runner_id, old_token.runner_id, "the recreated runner has a new identity");
+    let stale_recreated = rig.reg.stop_generation("alpha", old_token).await.unwrap();
+    assert!(stale_recreated.error.is_some(), "the removed runner's stale stop must not stop the recreated runner");
+    assert!(plinth_engines::job::process_alive(pid3), "the recreated runner's process is untouched");
+    assert!(new_runner.view().is_published());
+    let new_queue = rig.reg.queue_handle("alpha").await.unwrap();
+    assert!(new_queue.wall().is_none(), "the recreated runner's queue is untouched");
+    let stop3 = rig.reg.stop_generation("alpha", new_token).await.unwrap();
+    assert!(stop3.error.is_none(), "{:?}", stop3.error);
+}
+
+/// A stale request/publication from a runner removed and recreated under the same alias (whose
+/// numeric generation restarts at the same value) never stops, walls or clears the new runner's
+/// process, queue, gateway publication or monitor state.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_runner_identity_cannot_affect_recreated_runner_gateway_queue_or_monitor() {
+    let rig = rig().await;
+    let old_runner = rig.reg.runner_handle("alpha").await.unwrap();
+    let events1 = old_runner.subscribe();
+    let out1 = start_alias(&rig.reg, &rig.engine, &rig.prepared, &rig.dir, "alpha").await;
+    let old_token = old_runner.token();
+    let old_gen = old_token.generation;
+    let old_port = out1.port.unwrap();
+    let old_pid = out1.pid.unwrap();
+    let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+    let gw_port = gw.addr().port();
+    let host = Arc::new(EngineHost::new(rig.lib.clone(), gw));
+    let pub1 = host.adopt_runner_run(run_info("alpha", old_port), old_gen, old_runner.clone(), events1).unwrap();
+    let old_instance = host.running().unwrap().instance;
+    assert_eq!(host.metrics.model_status().instance.as_deref(), Some(old_instance.as_str()));
+    let real_old = rig.reg.stop_generation("alpha", old_token).await.unwrap();
+    assert!(real_old.error.is_none(), "{:?}", real_old.error);
+    wait_until(|| host.running().is_none() && host.gateway.backend().is_none(), Duration::from_secs(10), "old publication clears").await;
+    wait_until(|| !plinth_engines::job::process_alive(old_pid), Duration::from_secs(10), "old child exits").await;
+
+    rig.reg.remove("alpha").await.unwrap();
+    rig.reg.create(definition("alpha")).await.unwrap();
+    let new_runner = rig.reg.runner_handle("alpha").await.unwrap();
+    let events2 = new_runner.subscribe();
+    let out2 = start_alias(&rig.reg, &rig.engine, &rig.prepared, &rig.dir, "alpha").await;
+    let new_token = new_runner.token();
+    let new_port = out2.port.unwrap();
+    let new_pid = out2.pid.unwrap();
+    assert_eq!(new_token.generation, old_gen, "the recreated runner reuses the numeric generation");
+    assert_ne!(new_token.runner_id, old_token.runner_id, "the runner identity differs");
+    let pub2 = host.adopt_runner_run(run_info("alpha", new_port), new_token.generation, new_runner.clone(), events2).unwrap();
+    let new_instance = host.running().unwrap().instance;
+    assert_ne!(pub2, pub1);
+    assert_ne!(new_instance, old_instance, "the adopted instance identity is unique per publication");
+    assert_eq!(host.gateway.backend_generation(), Some(pub2));
+    assert_eq!(host.metrics.model_status().state, ModelState::Ready);
+    assert_eq!(host.metrics.model_status().instance.as_deref(), Some(new_instance.as_str()));
+
+    // Stale identity-scoped operations and publication clears are all refused.
+    let stale_stop = rig.reg.stop_generation("alpha", old_token).await.unwrap();
+    assert!(stale_stop.error.is_some(), "stale recreated-runner stop is refused");
+    assert!(!host.clear_adopted_generation(pub1, Ended::Stopped));
+    assert!(!host.clear_adopted_alias_generation("alpha", old_token, Ended::Stopped));
+    assert!(host.running().is_some());
+    assert_eq!(host.gateway.backend_generation(), Some(pub2));
+    assert_eq!(host.metrics.model_status().state, ModelState::Ready);
+    assert_eq!(host.metrics.model_status().instance.as_deref(), Some(new_instance.as_str()));
+    assert!(plinth_engines::job::process_alive(new_pid));
+    let queue = rig.reg.queue_handle("alpha").await.unwrap();
+    assert!(queue.wall().is_none(), "stale stop leaves the new queue open");
+    let permit = queue.acquire().await.expect("new queue admits");
+    drop(permit);
+    assert_eq!(models_probe(gw_port).await, vec!["alpha".to_string()]);
+
+    let stopped = rig.reg.stop_generation("alpha", new_token).await.unwrap();
+    assert!(stopped.error.is_none(), "{:?}", stopped.error);
+    wait_until(|| host.running().is_none() && host.gateway.backend().is_none(), Duration::from_secs(10), "new publication clears").await;
+    wait_until(|| !plinth_engines::job::process_alive(new_pid), Duration::from_secs(10), "new child exits").await;
+    wait_until(|| host.metrics.model_status().state != ModelState::Ready, Duration::from_secs(5), "monitor leaves ready").await;
 }

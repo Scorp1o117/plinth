@@ -358,7 +358,8 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         let sel_rev = if req.repo.starts_with("local/") { None } else { Some(revision.as_str()) };
         if let Some(sel) = super::instance_adopt::resolve_selection_row_with_id(&root, &req.repo, sel_rev, &first_file, req.library_id.as_deref()) {
             let selected_size = if req.repo.starts_with("local/") {
-                Some(sel.size_bytes)
+                // A local split row is identified by its total shard bytes, like its saved record.
+                Some(super::instance_adopt::row_total_bytes(&sel).unwrap_or(sel.size_bytes))
             } else if files.len() == 1 {
                 files.first().map(|f| f.1)
             } else {
@@ -368,7 +369,14 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             // resolved local file's digest. A record whose hash disagrees falls through to the
             // ordinary plan rather than launching another file or an older content-store blob.
             let selected_sha = if files.len() == 1 { files.first().and_then(|f| f.2.clone()) } else { None };
-            if let Some(adopted) = super::instance_adopt::find_for_row(&root, &sel.library_id, selected_size, selected_sha.as_deref()) {
+            let adopted = if req.repo.starts_with("local/") {
+                super::instance_adopt::find_for_row(&root, &sel.library_id, selected_size, selected_sha.as_deref())
+            } else {
+                // A Hub listing's size/digest must also match the live local row before adoption:
+                // otherwise the plan would select a record that its own start recheck rejects.
+                adopt_live_hub_match(&root, &sel, selected_size, selected_sha.as_deref()).await
+            };
+            if let Some(adopted) = adopted {
                 // Explicit engine choices win: do not replace a different requested engine with an instance's.
                 if super::instance_adopt::engine_choice_allows(req.engine.as_deref(), &adopted.engine) {
                     return Ok(plan_adopt(app, &req, &root, &card, &files, name.clone(), quant.clone(), &adopted, &sel, selected_size, selected_sha.as_deref()));
@@ -1268,6 +1276,39 @@ pub(crate) async fn start_adopted(app: &Arc<App>, h: &AppHandle, matched: &super
     Ok(())
 }
 
+/// Whether the live local row still matches the selection's expected total bytes and content
+/// digest. Used before a Hub selection may reuse a saved instance, so the plan and the start's
+/// own row recheck can never disagree about the bytes on disk.
+async fn live_row_matches_selection(root: &Path, sel: &super::instance_adopt::RowSelection, expected_size: Option<u64>, expected_sha: Option<&str>) -> bool {
+    let Some(live_size) = super::instance_adopt::row_total_bytes(sel) else { return false };
+    if let Some(expected_size) = expected_size {
+        if live_size != expected_size {
+            return false;
+        }
+    }
+    let Some(expected_sha) = expected_sha.map(str::trim).filter(|s| !s.is_empty()) else { return true };
+    let (root2, path) = (root.to_path_buf(), sel.path.clone());
+    let current = tokio::task::spawn_blocking(move || super::instance_adopt::digest_for_path(&root2, &path))
+        .await
+        .ok()
+        .flatten();
+    current.is_some_and(|sha| sha.eq_ignore_ascii_case(expected_sha))
+}
+
+/// A saved instance for a Hub selection, only when the live retained local row still has the
+/// Hub selection's total size and digest and the recorded instance matches that same identity.
+async fn adopt_live_hub_match(
+    root: &Path,
+    sel: &super::instance_adopt::RowSelection,
+    selected_size: Option<u64>,
+    selected_sha: Option<&str>,
+) -> Option<super::instance_adopt::AdoptMatch> {
+    if !live_row_matches_selection(root, sel, selected_size, selected_sha).await {
+        return None;
+    }
+    super::instance_adopt::find_for_row(root, &sel.library_id, selected_size.or_else(|| super::instance_adopt::row_total_bytes(sel)), selected_sha)
+}
+
 /// The recorded instance whose model is exactly the selected live library row, when the workbench
 /// starts a model. Matching is by the exact row id (repository, revision folder, file with its
 /// extension) and basename, never by a stripped stem or a repository prefix.
@@ -1284,7 +1325,9 @@ pub(crate) async fn match_instance_for(
         .await
         .ok()
         .flatten();
-    let adopted = super::instance_adopt::find_for_row(root, &sel.library_id, Some(sel.size_bytes), sha.as_deref())?;
+    // Saved split-model records store the total shard bytes, not the selected first shard's size.
+    let total_bytes = super::instance_adopt::row_total_bytes(&sel)?;
+    let adopted = super::instance_adopt::find_for_row(root, &sel.library_id, Some(total_bytes), sha.as_deref())?;
     // A migrated record with no build selected (or not following the active build) cannot be
     // adopted by the workbench; letting the ordinary start path handle it avoids a dead end.
     let text = std::fs::read_to_string(root.join("instances").join(format!("{}.json", adopted.alias))).ok()?;
@@ -1690,6 +1733,80 @@ mod tests {
         assert_eq!(sha_a.len(), sha_b.len());
         assert!(!verify_plan_row(&root, id, Some(size), Some(&sha_a)).await, "replaced bytes are refused before start");
         assert!(verify_plan_row(&root, id, Some(size), Some(&sha_b)).await, "a new plan for the new bytes verifies");
+    }
+
+    fn put_saved_instance_for_test(root: &Path, alias: &str, library_id: &str, name: &str, size: u64, sha: Option<&str>) {
+        let lib = plinth_engines::Library::new(root);
+        let def = plinth_engines::instances::Instance::new(
+            alias,
+            None,
+            plinth_engines::instances::EngineRef::new(plinth_engines::types::EngineId::LlamaCpp, "0.1.66", plinth_engines::types::Backend::Cuda13, None),
+            plinth_engines::instances::ModelRef {
+                sha256: sha.map(str::to_string),
+                library_id: library_id.to_string(),
+                name: name.to_string(),
+                size_bytes: size,
+                shards: 1,
+            },
+            plinth_engines::instances::LaunchParams { preset: plinth_engines::types::PresetId::Balanced, ..Default::default() },
+        );
+        plinth_engines::instances::InstanceStore::new(&lib).put(&def).unwrap();
+    }
+
+    /// Studio adoption of a saved split GGUF instance uses the row's total shard bytes, which is
+    /// what the instance record stores; the first shard's own size alone must not skip the match.
+    #[tokio::test]
+    async fn studio_adopts_a_saved_split_instance_by_total_row_bytes() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let dir = root.join("models/acme/split/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("model-00001-of-00002.gguf");
+        let second = dir.join("model-00002-of-00002.gguf");
+        std::fs::write(&first, b"AAAA").unwrap();
+        std::fs::write(&second, b"BBBB").unwrap();
+        let id = "acme/split/main/model-00001-of-00002.gguf";
+        let sha = plinth_core::hash::sha256_file(&first).unwrap().0;
+        put_saved_instance_for_test(&root, "split-instance", id, "model-00001-of-00002.gguf", 8, Some(&sha));
+        let matched = match_instance_for(&root, "acme/split", "model-00001-of-00002.gguf", None, Some(id)).await;
+        assert_eq!(matched.expect("the exact split row adopts its saved instance by total row bytes").alias, "split-instance");
+    }
+
+    /// Regression for the Hub reuse contradiction: a Hub listing digest matching the saved record
+    /// must not make the plan adopt that record while the live local row's bytes fail the same
+    /// plan's `verify_plan_row` recheck before start.
+    #[tokio::test]
+    async fn hub_reuse_plan_does_not_adopt_a_record_the_start_recheck_rejects() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let dir = root.join("models/acme/hub/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("model.gguf");
+        std::fs::write(&file, b"GGUF-live-B").unwrap();
+        let size = 11u64;
+        let id = "acme/hub/main/model.gguf";
+        let live_sha = plinth_core::hash::sha256_file(&file).unwrap().0;
+        let hub_sha = "a".repeat(64);
+        assert_ne!(live_sha, hub_sha);
+        put_saved_instance_for_test(&root, "hub-instance", id, "model.gguf", size, Some(&hub_sha));
+        let sel = crate::real::instance_adopt::resolve_selection_row(&root, "acme/hub", None, "model.gguf").unwrap();
+        let adopted = adopt_live_hub_match(&root, &sel, Some(size), Some(&hub_sha)).await;
+        let recheck = verify_plan_row(&root, id, Some(size), Some(&hub_sha)).await;
+        assert!(adopted.is_none(), "the Hub reuse path must not adopt {:?} while the live row fails its own start recheck", adopted.map(|a| a.alias));
+        assert!(!recheck, "the replaced live bytes are refused by the start recheck");
+        assert!(!live_row_matches_selection(&root, &sel, Some(size), Some(&hub_sha)).await);
+        // The same flow still adopts when the Hub listing identity is exactly what is on disk.
+        let root2 = t.path().join("lib2");
+        let dir2 = root2.join("models/acme/hub/main");
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(dir2.join("model.gguf"), b"GGUF-live-B").unwrap();
+        put_saved_instance_for_test(&root2, "hub-instance", id, "model.gguf", size, Some(&live_sha));
+        let sel2 = crate::real::instance_adopt::resolve_selection_row(&root2, "acme/hub", None, "model.gguf").unwrap();
+        let good = adopt_live_hub_match(&root2, &sel2, Some(size), Some(&live_sha)).await;
+        assert_eq!(good.expect("a matching live Hub row still adopts its recorded instance").alias, "hub-instance");
+        assert!(verify_plan_row(&root2, id, Some(size), Some(&live_sha)).await);
     }
 
     /// A prepare start must read the row the run just wrote, even when the plan's revision is a folder name and not a

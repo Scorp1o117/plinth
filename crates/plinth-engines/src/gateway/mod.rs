@@ -245,6 +245,9 @@ pub struct BackendHandle(Arc<GwState>);
 impl BackendHandle {
     /// Detaches the backend if (and only if) it is the instance on `port`. A newer instance that
     /// already took over is left alone.
+    // Lock order invariant for `GwState`: always `backend` before `backend_generation`. Every
+    // publication and clear path takes them in that order so concurrent backend swaps and
+    // generation clears cannot deadlock.
     pub fn clear_if_port(&self, port: u16) -> bool {
         let mut b = self.0.backend.write().unwrap();
         if b.as_ref().is_some_and(|a| a.port == port) {
@@ -260,11 +263,11 @@ impl BackendHandle {
     /// An older instance's late event must never detach a newer replacement, even when the
     /// replacement reused its port or alias.
     pub fn clear_if_generation(&self, generation: u64) -> bool {
+        let mut b = self.0.backend.write().unwrap();
         let mut tag = self.0.backend_generation.write().unwrap();
         if *tag != Some(generation) {
             return false;
         }
-        let mut b = self.0.backend.write().unwrap();
         *b = None;
         *tag = None;
         true
@@ -3783,5 +3786,49 @@ mod tests {
         let stated = vec![row("ours", json!(["text", "image"]))];
         let r = target_row(&stated, &["ours"]).expect("the target's own row");
         assert_eq!(r["architecture"]["input_modalities"], json!(["text", "image"]));
+    }
+
+    /// Regression for the lock-order deadlock between backend publication and publication-tagged
+    /// clearing: both paths must take the backend and its generation tag in one order. Eight
+    /// threads run a fixed number of swaps/clears; a blocked worker is reported instead of
+    /// hanging the suite.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_backend_publication_and_generation_clear_never_deadlock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+        let gw = Arc::new(Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap());
+        let finished = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+        let backend = ActiveBackend { port: 45123, alias: "lock-order".into(), native_messages: false, engine: Some(EngineId::LlamaCpp) };
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let gw = gw.clone();
+            let finished = finished.clone();
+            let barrier = barrier.clone();
+            let backend = backend.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..100_000 {
+                    if i % 2 == 0 {
+                        gw.set_backend_tagged(Some(backend.clone()), Some(1));
+                    } else {
+                        gw.clear_backend_if_generation(1);
+                    }
+                }
+                finished.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && finished.load(Ordering::SeqCst) < 8 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let all_finished = finished.load(Ordering::SeqCst) == 8;
+        if !all_finished {
+            panic!("gateway backend publication and generation clear deadlocked ({} of 8 threads exited)", finished.load(Ordering::SeqCst));
+        }
+        for h in handles {
+            h.join().expect("stress thread");
+        }
     }
 }

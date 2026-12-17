@@ -410,11 +410,17 @@ pub async fn stop(inst: &Instances, alias: &str) -> Result<Value, UiErr> {
     row_after(inst, &definition.alias).await
 }
 
-/// Stop only the exact runner generation that was published. A same-alias replacement is left
+/// The alias's current runner identity and generation, if the registry has that runner loaded.
+pub async fn runner_token(inst: &Instances, alias: &str) -> Option<plinth_engines::runner::RunnerToken> {
+    inst.registry.runner_handle(alias).await.map(|r| r.token())
+}
+
+/// Stop only the exact runner identity and generation that was published. A same-alias
+/// replacement, or a runner removed and recreated with the same numeric generation, is left
 /// running and reported as a refusal instead of being stopped by an old workspace selection.
-pub async fn stop_generation(inst: &Instances, alias: &str, generation: u64) -> Result<Value, UiErr> {
+pub async fn stop_generation(inst: &Instances, alias: &str, token: plinth_engines::runner::RunnerToken) -> Result<Value, UiErr> {
     let definition = definition(inst, alias)?;
-    let outcome = inst.registry.stop_generation(&definition.alias, generation).await.map_err(managed)?;
+    let outcome = inst.registry.stop_generation(&definition.alias, token).await.map_err(managed)?;
     if let Some(failure) = &outcome.error {
         return Err(managed(failure.manage_error()));
     }

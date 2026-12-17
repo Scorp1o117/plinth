@@ -519,12 +519,12 @@ pub(super) async fn publish_instance(
         None => instances::subscribe_adoption(layer, alias).await.ok_or_else(|| UiErr::of(Coded::new(Code::InstanceUnknown).with("alias", alias.to_string())))?,
     };
     let instances::AdoptionWatch { runner, host_events, page_events } = watch;
-    let view = runner.view();
+    let (view, runner_token) = runner.view_with_token();
     if !view.is_published() || view.port != Some(port) {
         let detail = view.last_exit_line.clone().unwrap_or_else(|| format!("instance {alias:?} is not published on port {port}"));
         return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", alias.to_string()).with("detail", detail)));
     }
-    let runner_generation = view.generation;
+    let runner_generation = runner_token.generation;
     let pid = view.pid.unwrap_or(0);
     let lib = plinth_engines::library::Library::new(&root);
     let info = plinth_engines::manage::run_info_for_instance(&lib, &def, port).map_err(|e| UiErr::of(e.coded()))?;
@@ -535,6 +535,7 @@ pub(super) async fn publish_instance(
         generation: publication_generation,
         alias: def.alias.clone(),
         runner_generation,
+        runner_id: runner_token.runner_id,
     };
     let token = engine::adopted_page_token(&adopted);
     // The chat page reads `app.instance`; keep the record's exact row id, repository, revision and file,
