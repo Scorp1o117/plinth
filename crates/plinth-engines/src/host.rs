@@ -547,6 +547,38 @@ impl EngineHost {
         }
     }
 
+    /// Refuse a switch while a registry runner that is not already a published route still owns a
+    /// process/port/model lock (for example a start whose library changed during launch and whose
+    /// cleanup returned `CleanupStuck`, so it was never adopted). Ignoring it would start a second
+    /// model beside the live tree. Published instances (the current adopted publication is stopped
+    /// exactly below; unrelated routed instances are allowed) do not block.
+    async fn refuse_pending_registry_switch(&self) -> Result<()> {
+        let registry = self.adopted_registry.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let Some(registry) = registry else { return Ok(()); };
+        let adopted_alias = self.adopted_run().map(|a| a.alias);
+        for inst in registry.list().await {
+            let v = &inst.view;
+            if v.is_published() {
+                continue;
+            }
+            let holds_tree = v.cleanup_stuck
+                || v.pid.is_some()
+                || matches!(v.state, RunnerState::Starting | RunnerState::Running | RunnerState::Stopping);
+            if !holds_tree {
+                continue;
+            }
+            if adopted_alias.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(&inst.definition.alias)) {
+                continue;
+            }
+            return Err(adopted_stop_refusal(format!(
+                "instance {:?} is {} and still owns its process and model locks; stop it and wait for its cleanup before starting another model",
+                inst.definition.alias,
+                v.state.as_str()
+            )));
+        }
+        Ok(())
+    }
+
     /// The engine's own free-RAM figure, as a note for the report. It is a note and never a refusal: PolyStrata maps a table of
     /// about 11.5 GB and the pages of a mapping are file-backed and clean, so the OS can drop them under pressure and the
     /// engine can read them back from disk (audit row 22). Plinth says what it knows; the engine decides whether it runs.
@@ -1101,6 +1133,9 @@ impl EngineHost {
         // The successor is planned and prepared (validated under its model locks). Only now stop
         // the adopted registry publication this host serves: on a failed cleanup the adoption,
         // gateway route, process, port and locks stay exactly as they are and nothing starts.
+        // An unadopted runner still owning its tree (for example an unapproved cleanup-stuck
+        // launch) also blocks the switch instead of letting a successor start beside it.
+        self.refuse_pending_registry_switch().await?;
         if let Some(ad) = self.adopted_run() {
             self.stop_adopted_for_switch(&ad).await?;
         }

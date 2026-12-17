@@ -182,7 +182,7 @@ pub(super) async fn ensure_host_inner(app: &Arc<App>, handle: Option<&AppHandle>
             Ok(h)
         }
         Slot::Host(h) => {
-            if h.library.root() == root {
+            if same_host_root(h.library.root(), root) {
                 *g = Slot::Host(h.clone());
                 return Ok(h);
             }
@@ -1191,6 +1191,29 @@ pub(super) async fn stop_current_adopted_for_start(
         return Ok(StartStopOutcome::NoAdopted);
     };
     let routing = super::instances::layer(app).ok().is_some_and(|l| l.routing);
+    if !routing {
+        if let Ok(layer) = super::instances::layer(app) {
+            let adopted_alias = host.adopted_run().map(|a| a.alias);
+            for other in layer.registry.list().await {
+                let v = &other.view;
+                let holds_tree = v.cleanup_stuck
+                    || v.pid.is_some()
+                    || matches!(v.state, plinth_engines::runner::RunnerState::Running | plinth_engines::runner::RunnerState::Starting | plinth_engines::runner::RunnerState::Stopping);
+                if !holds_tree || other.definition.alias.eq_ignore_ascii_case(target_alias) {
+                    continue;
+                }
+                let is_current_adopted = adopted_alias.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(&other.definition.alias));
+                if !is_current_adopted {
+                    return Err(stop_failed_error(format!(
+                        "instance {:?} is {} and still owns its process and model locks; stop it and wait for its cleanup before starting {:?}",
+                        other.definition.alias,
+                        v.state.as_str(),
+                        target_alias
+                    )));
+                }
+            }
+        }
+    }
     if let Some(ad) = host.adopted_run() {
         if routing && !ad.alias.eq_ignore_ascii_case(target_alias) {
             return Ok(StartStopOutcome::KeptUnrelated);

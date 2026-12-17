@@ -637,11 +637,15 @@ impl InstanceQueue {
     }
 
     /// Lifts the wall for a newer launch generation. A late `Running`/`Starting` event of an
-    /// older generation cannot lift a newer launch's wall or rewind its generation.
+    /// older generation cannot lift a newer launch's wall or rewind its generation, and a late
+    /// same-generation `Running` event cannot lift the `Stopping` wall of a stop whose cleanup is
+    /// still in progress.
     pub fn reset_for(&self, generation: u64) {
         let mut g = self.lock();
-        if generation >= g.generation {
+        if generation > g.generation {
             g.generation = generation;
+            g.wall = None;
+        } else if generation == g.generation && !matches!(g.wall, Some(QueueRefusal::Stopping)) {
             g.wall = None;
         }
     }
@@ -732,6 +736,22 @@ impl Drop for QueuePermit {
 // The registry
 // ---------------------------------------------------------------------------------------------
 
+/// Whether two snapshots name the same launch configuration: every semantic field that decides
+/// what a start runs, while diagnostics (`port`, `last_run`, `last_exit`) and timestamps written
+/// by this instance's own stop/exit are ignored.
+fn same_launch_definition(a: &Instance, b: &Instance) -> bool {
+    a.schema == b.schema
+        && a.alias == b.alias
+        && a.model_alias == b.model_alias
+        && a.engine == b.engine
+        && a.model == b.model
+        && a.launch == b.launch
+        && a.auto_load == b.auto_load
+        && a.keep_warm == b.keep_warm
+        && a.restart == b.restart
+        && a.queue == b.queue
+}
+
 /// What a start needs from the caller (see the module doc): the concrete engine value and the
 /// port-free prepared plan for this launch. `locks` are the model's occupancy locks, taken by
 /// the caller before the start as the runner requires.
@@ -787,10 +807,16 @@ impl Entry {
                         q.fail_all_for(view.generation, QueueRefusal::Failed(line));
                     }
                     Ok(RunnerEvent::CleanupStuck { view }) => {
-                        let line = view.last_exit_line.clone().unwrap_or_else(|| {
-                            "the previous launch's processes have not exited yet".to_string()
-                        });
-                        q.fail_all_for(view.generation, QueueRefusal::Failed(line));
+                        if view.state == RunnerState::Stopping {
+                            // A requested stop whose cleanup is stuck stays `Stopping`: the
+                            // exact loader/stopping wall must not be overwritten by a failed wall.
+                            q.fail_all_for(view.generation, QueueRefusal::Stopping);
+                        } else {
+                            let line = view.last_exit_line.clone().unwrap_or_else(|| {
+                                "the previous launch's processes have not exited yet".to_string()
+                            });
+                            q.fail_all_for(view.generation, QueueRefusal::Failed(line));
+                        }
                     }
                     // A start lifts the wall a previous stop put up: requests that arrive while the
                     // instance is `starting` queue behind that start (section 4.4), they are not
@@ -1208,8 +1234,10 @@ impl InstanceRegistry {
         }
         let mut definition = entry.definition();
         // Preparation happens outside the lifecycle lock. Never launch stale prepared
-        // arguments after another request has edited the definition in the meantime.
-        if expected.is_some_and(|snapshot| snapshot != &definition) {
+        // arguments after another request has edited the definition in the meantime. Its own
+        // stop/exit diagnostics (`port`, `last_run`, `last_exit`, timestamps) are not edits of
+        // the launch definition and must not fail a restart after the old run was stopped.
+        if expected.is_some_and(|snapshot| !same_launch_definition(snapshot, &definition)) {
             return Err(mem_err(409, Code::InstanceInvalid,
                 format!("instance {alias:?} changed during preparation; retry the start"))
                 .with("alias", alias.to_string()));
@@ -1891,6 +1919,21 @@ mod tests {
         assert_eq!(q.acquire().await.err(), Some(QueueRefusal::Failed("new failure".into())));
         q.reset_for(2);
         assert!(q.wall().is_none());
+        assert!(q.acquire().await.is_ok());
+    }
+
+    /// A late `Running` event of the same launch generation must not lift the wall a stop put
+    /// up: a stuck cleanup is still stopping, and the next launch generation is what reopens it.
+    #[tokio::test]
+    async fn late_same_generation_running_event_does_not_lift_stopping_wall() {
+        let q = InstanceQueue::new(QueueParams::default());
+        q.reset_for(1);
+        assert!(q.fail_all_for(1, QueueRefusal::Stopping));
+        q.reset_for(1);
+        assert_eq!(q.wall(), Some(QueueRefusal::Stopping));
+        assert_eq!(q.acquire().await.err(), Some(QueueRefusal::Stopping));
+        q.reset_for(2);
+        assert!(q.wall().is_none(), "a newer launch generation may reopen the queue");
         assert!(q.acquire().await.is_ok());
     }
 }

@@ -524,8 +524,12 @@ pub(super) async fn publish_instance_inner(
             return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", alias.to_string()).with("detail", "the instance did not publish a port")));
         }
     };
-    let root = app.library_root().await;
-    let host = engine::ensure_host_inner(app, handle, &root).await?;
+    let active_root = app.library_root().await;
+    let host = engine::ensure_host_inner(app, handle, &active_root).await?;
+    if !same_instance_root(layer.library.root(), host.library.root()) {
+        return Err(UiErr::of(Coded::new(Code::InstanceInvalid).with("detail", format!("the instance layer belongs to library {} but the active host belongs to {}", layer.library.root().display(), host.library.root().display()))));
+    }
+    let root = host.library.root().to_path_buf();
     let def = layer.store.get(alias).map_err(|e| UiErr::of(e.coded()))?;
     let watch = match watch {
         Some(w) => w,
@@ -784,16 +788,24 @@ pub(super) async fn instances_start_inner(app: &Arc<App>, handle: Option<&AppHan
             format!("the active library changed to {} while {} was being prepared for {}; nothing was stopped or started", active.display(), alias, root.display()),
         )));
     }
+    let prepared = instances::revalidate_prepared_start(&layer, alias, prepared).await?;
     let watch = instances::subscribe_adoption(&layer, alias).await;
     let outcome = engine::stop_current_adopted_for_start(app, handle, alias, false).await?;
     let out = match prepared {
-        instances::PreparedStartOutcome::AlreadyRunning(row) => row,
+        instances::PreparedStartOutcome::AlreadyRunning { row, .. } => row,
         instances::PreparedStartOutcome::Prepared(prepared) => instances::start_prepared(&layer, prepared).await?,
     };
     if let Some(h) = handle {
         app.log(h, "info", "instances", format!("Instance {} is {}", alias, out["state"].as_str().unwrap_or("?")));
     }
     if outcome != engine::StartStopOutcome::KeptCurrent {
+        let active_after_start = app.library_root().await;
+        if !same_instance_root(&active_after_start, &root) {
+            if let Some(token) = layer.registry.runner_handle(alias).await.map(|r| r.token()) {
+                instances::stop_generation_reported(&layer, alias, token).await?;
+            }
+            return Err(UiErr::of(Coded::new(Code::InstanceInvalid).with("detail", format!("the active library changed to {} while instance {:?} was starting; it was stopped and not published", active_after_start.display(), alias))));
+        }
         publish_instance_inner(app, handle, &layer, alias, out["port"].as_u64(), watch).await?;
     }
     Ok(out)
@@ -808,7 +820,27 @@ pub async fn instances_stop(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<V
 
 pub(super) async fn instances_stop_inner(app: &Arc<App>, handle: Option<&AppHandle>, alias: &str) -> Result<Value, UiErr> {
     let _gate = app.switch_gate.lock().await;
-    let layer = instances::ensure_inner(app, handle).await?;
+    let layer = match instances::ensure_inner(app, handle).await {
+        Ok(layer) => layer,
+        Err(switch_err) => {
+            // The active library may have changed while an old-library runner was still
+            // starting/stopping. Stop must stay controllable: if the already-bound layer owns a
+            // live runner for this alias, use that layer (never starts/publishes anything) so
+            // the exact process, port and model locks can be released/retried.
+            let active = app.library_root().await;
+            let built = instances::layer(app).ok().filter(|l| !same_instance_root(l.library.root(), &active));
+            let Some(built) = built else { return Err(switch_err); };
+            let busy = built
+                .registry
+                .get(alias)
+                .await
+                .is_some_and(|r| r.view.pid.is_some() || r.view.cleanup_stuck || matches!(r.view.state, plinth_engines::runner::RunnerState::Running | plinth_engines::runner::RunnerState::Starting | plinth_engines::runner::RunnerState::Stopping));
+            if !busy {
+                return Err(switch_err);
+            }
+            built
+        }
+    };
     let host = engine::current_host(app).await;
     let _op = match &host {
         Some(h) => Some(h.operation().await),
@@ -871,6 +903,13 @@ pub(super) async fn instances_restart_inner(app: &Arc<App>, handle: Option<&AppH
     engine::stop_current_adopted_for_start(app, handle, alias, true).await?;
     let stopped = instances::stop(&layer, alias).await?;
     let started = instances::start_prepared(&layer, prepared).await?;
+    let active_after_start = app.library_root().await;
+    if !same_instance_root(&active_after_start, &root) {
+        if let Some(token) = layer.registry.runner_handle(alias).await.map(|r| r.token()) {
+            instances::stop_generation_reported(&layer, alias, token).await?;
+        }
+        return Err(UiErr::of(Coded::new(Code::InstanceInvalid).with("detail", format!("the active library changed to {} while instance {:?} was starting; it was stopped and not published", active_after_start.display(), alias))));
+    }
     let out = json!({
         "schema": plinth_engines::instances::SCHEMA,
         "alias": alias,

@@ -405,7 +405,7 @@ pub(super) struct PreparedStart {
 /// What [`prepare_start`] found: the alias already has a published runner (idempotent start, no new launch), or a
 /// successor launch was prepared and is ready to be started once the previous publication is stopped.
 pub(super) enum PreparedStartOutcome {
-    AlreadyRunning(Value),
+    AlreadyRunning { row: Value, token: plinth_engines::runner::RunnerToken },
     Prepared(PreparedStart),
 }
 
@@ -427,11 +427,38 @@ pub(super) async fn prepare_start(inst: &Instances, alias: &str) -> Result<Prepa
     // `instance_unreadable` with the parse's own sentence, and only a missing one is `instance_unknown`.
     let definition = definition(inst, alias)?;
     let live = inst.registry.get(&definition.alias).await;
-    if live.as_ref().is_some_and(|l| l.view.is_published()) {
-        return Ok(PreparedStartOutcome::AlreadyRunning(row(&definition, live.as_ref())));
+    if let Some(live) = live.as_ref().filter(|l| l.view.is_published()) {
+        let token = inst.registry.runner_handle(&definition.alias).await.map(|r| r.token());
+        if let Some(token) = token.filter(|t| t.generation == live.view.generation) {
+            return Ok(PreparedStartOutcome::AlreadyRunning { row: row(&definition, Some(live)), token });
+        }
     }
     let launch = inst.launcher.prepare(&definition).await.map_err(managed)?;
     Ok(PreparedStartOutcome::Prepared(PreparedStart { definition, launch }))
+}
+
+/// The exact runner identity/generation when `alias` is published now.
+pub(super) async fn published_runner_token(inst: &Instances, alias: &str) -> Option<plinth_engines::runner::RunnerToken> {
+    let runner = inst.registry.runner_handle(alias).await?;
+    let (view, token) = runner.view_with_token();
+    view.is_published().then_some(token)
+}
+
+/// Revalidate an `AlreadyRunning` snapshot after acquiring the host operation lock: the cached
+/// row is only reused while that exact runner identity and generation is still published. Once
+/// stale it is discarded and the start is prepared again from the live state under the lock,
+/// before any healthy current model is stopped.
+pub(super) async fn revalidate_prepared_start(inst: &Instances, alias: &str, prepared: PreparedStartOutcome) -> Result<PreparedStartOutcome, UiErr> {
+    match prepared {
+        PreparedStartOutcome::AlreadyRunning { row, token } => {
+            if published_runner_token(inst, alias).await == Some(token) {
+                Ok(PreparedStartOutcome::AlreadyRunning { row, token })
+            } else {
+                prepare_start(inst, alias).await
+            }
+        }
+        prepared => Ok(prepared),
+    }
 }
 
 /// Prepare a restart's successor launch before the old runner is stopped, so a model/config refusal
@@ -460,7 +487,7 @@ pub(super) async fn start_prepared(inst: &Instances, prepared: PreparedStart) ->
 /// the registry's runner owns the publish gate; the answer is the state after it, never a promise.
 pub async fn start(inst: &Instances, alias: &str) -> Result<Value, UiErr> {
     match prepare_start(inst, alias).await? {
-        PreparedStartOutcome::AlreadyRunning(row) => Ok(row),
+        PreparedStartOutcome::AlreadyRunning { row, .. } => Ok(row),
         PreparedStartOutcome::Prepared(prepared) => start_prepared(inst, prepared).await,
     }
 }
@@ -488,7 +515,7 @@ pub async fn stop(inst: &Instances, alias: &str) -> Result<Value, UiErr> {
     let definition = definition(inst, alias)?;
     let outcome = inst.registry.stop(&definition.alias).await.map_err(managed)?;
     if let Some(failure) = &outcome.error {
-        return Err(managed(failure.manage_error()));
+        return Err(cleanup_failure(managed(failure.manage_error())));
     }
     row_after(inst, &definition.alias).await
 }
@@ -505,9 +532,28 @@ pub async fn stop_generation(inst: &Instances, alias: &str, token: plinth_engine
     let definition = definition(inst, alias)?;
     let outcome = inst.registry.stop_generation(&definition.alias, token).await.map_err(managed)?;
     if let Some(failure) = &outcome.error {
-        return Err(managed(failure.manage_error()));
+        return Err(cleanup_failure(managed(failure.manage_error())));
     }
     row_after(inst, &definition.alias).await
+}
+
+/// A failed cleanup is reported as `stop_failed` with the runner's own detail (for example a
+/// `CleanupStuck` sentence), never as a generic invalid-instance refusal that hides a live process.
+pub(super) fn cleanup_failure(u: UiErr) -> UiErr {
+    if u.coded.code == Code::StopFailed {
+        return u;
+    }
+    let detail = u.coded.params.get("detail").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| u.english());
+    UiErr::of(Coded::new(Code::StopFailed).with("detail", detail))
+}
+
+/// Stop one exact runner generation and report a failed cleanup truthfully. Ownership, the queue
+/// wall and the exact runner stay in the registry so the stop can be retried until the tree empties.
+pub(super) async fn stop_generation_reported(inst: &Instances, alias: &str, token: plinth_engines::runner::RunnerToken) -> Result<(), UiErr> {
+    match stop_generation(inst, alias, token).await {
+        Ok(_) => Ok(()),
+        Err(u) => Err(cleanup_failure(u)),
+    }
 }
 
 /// `POST /plinth/v1/instances/<alias>/restart`: stop then start, reported as two operations (section 4.6).

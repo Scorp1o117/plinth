@@ -1403,12 +1403,17 @@ pub(super) async fn start_adopted_inner(
         let watch = super::instances::subscribe_adoption(&layer, &matched.alias).await;
         let prepared = super::instances::PreparedStart { definition, launch };
         let row = super::instances::start_prepared(&layer, prepared).await?;
+        #[cfg(test)]
+        app.cross_test_gate("adopted.after.start").await;
         // If the active library changed while the engine was starting, do not publish a run for
         // a library that is no longer active: stop the exact runner just started and refuse.
         let active_after_start = app.library_root().await;
         if !same_library_root(&active_after_start, &root) {
+            // Do not publish an unapproved instance. Stop its exact runner generation and report
+            // a failed cleanup (for example CleanupStuck) truthfully as stop_failed; ownership,
+            // the queue wall and retryable control stay with that exact runner in the registry.
             if let Some(token) = super::instances::runner_token(&layer, &matched.alias).await {
-                let _ = super::instances::stop_generation(&layer, &matched.alias, token).await;
+                super::instances::stop_generation_reported(&layer, &matched.alias, token).await?;
             }
             return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the active library changed to {} while instance {:?} was starting; it was stopped and not published", active_after_start.display(), matched.alias)))], &[]));
         }
@@ -1701,8 +1706,14 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::real::{instances, settings};
+    use plinth_core::msg::HasCode as _;
+    use plinth_engines::adapter::{EngineAdapter, NoProgress, Progress};
     use plinth_engines::contract::Engine as _;
-    use plinth_engines::hardware::HardwareFacts;
+    use plinth_engines::hardware::{Devices, HardwareFacts};
+    use plinth_engines::host::LoadOrigin;
+    use plinth_engines::runner::RunnerState;
+    use plinth_engines::types::{Backend, BuildRef, Endpoint, FoundBuild, InstallMode, InstalledBuild, LaunchOptions, LaunchSpec, ModelFiles, PrepPlan, Prepared, Preset, Support, SupportLevel, Tuning};
     use plinth_engines::types::PresetId;
 
     #[test]
@@ -2903,5 +2914,635 @@ mod tests {
 
         let beta_model = lib.root().join("models").join("local/beta/main/beta.gguf".replace('/', std::path::MAIN_SEPARATOR_STR));
         let _ = betaless_cleanup(&app, &inst, &host, alpha_pid, new_beta_pid, &alpha_model, &beta_model).await;
+    }
+
+    fn port_free(port: u16) -> bool {
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+    }
+
+    async fn wait_until(mut check: impl FnMut() -> bool, within: Duration, what: &str) {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            if check() {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    fn http_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(6)).build().unwrap()
+    }
+
+    async fn v1_chat(port: u16, model: &str) -> (u16, String) {
+        let r = http_client()
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .json(&json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .expect("loopback chat answers");
+        (r.status().as_u16(), r.text().await.unwrap())
+    }
+
+    /// Minimal real-process adapter for beta on the single-backend host: launches the real
+    /// Windows fake-engine binary and speaks the real loopback HTTP health/chat protocol.
+    struct TestBetaAdapter {
+        lib: plinth_engines::Library,
+        exe: PathBuf,
+        alias: String,
+    }
+
+    impl EngineAdapter for TestBetaAdapter {
+        fn id(&self) -> plinth_engines::types::EngineId {
+            plinth_engines::types::EngineId::LlamaCpp
+        }
+        fn probe_support(&self, _hw: &HardwareFacts) -> Support {
+            Support { level: SupportLevel::Works, reasons: vec![], warnings: vec![] }
+        }
+        fn gpu_plan(&self, _build: &InstalledBuild, _model: &ModelFiles, _hw: &HardwareFacts, opts: &LaunchOptions) -> plinth_engines::GpuPlan {
+            plinth_engines::GpuPlan::cpu(opts.tuning.devices.clone().unwrap_or(Devices::Auto), plinth_engines::Supported::Unknown)
+        }
+        fn discover_existing(&self) -> Vec<FoundBuild> {
+            vec![]
+        }
+        fn discover_existing_readonly(&self) -> Vec<FoundBuild> {
+            vec![]
+        }
+        fn recommend_build(&self, _hw: &HardwareFacts) -> Option<BuildRef> {
+            None
+        }
+        fn install(&self, _version: &BuildRef, _sink: &dyn Progress) -> plinth_engines::Result<InstalledBuild> {
+            Err(plinth_engines::Error::Unsupported("fake".into()))
+        }
+        fn import(&self, _found: &FoundBuild, _sink: &dyn Progress) -> plinth_engines::Result<InstalledBuild> {
+            Err(plinth_engines::Error::Unsupported("fake".into()))
+        }
+        fn installed(&self) -> Vec<InstalledBuild> {
+            vec![]
+        }
+        fn presets(&self) -> Vec<Preset> {
+            vec![Preset { id: PresetId::Balanced, label: "Balanced".into(), summary: String::new() }]
+        }
+        fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> plinth_engines::Result<PrepPlan> {
+            let dir = self.lib.root().to_path_buf();
+            Ok(PrepPlan {
+                engine: self.id(),
+                model: model.clone(),
+                options: opts.clone(),
+                build: InstalledBuild {
+                    build: BuildRef { engine: self.id(), version: "fake".into(), backend: Backend::Cpu },
+                    root: dir.clone(),
+                    bin_dir: dir,
+                    server_exe: self.exe.clone(),
+                    mode: InstallMode::Referenced,
+                    commit: None,
+                    components: Default::default(),
+                },
+                steps: vec![],
+                extra_disk_bytes: 0,
+                warnings: vec![],
+                derived: None,
+                write_cap: None,
+                input_identity: None,
+                native_pack: None,
+            })
+        }
+        fn prepare(&self, plan: &PrepPlan, _sink: &dyn Progress) -> plinth_engines::Result<Prepared> {
+            Ok(Prepared {
+                engine: plan.engine,
+                model: plan.model.clone(),
+                options: plan.options.clone(),
+                build: plan.build.clone(),
+                port: plinth_engines::supervisor::free_port().map_err(|e| plinth_engines::Error::Unsupported(e.to_string()))?,
+                fingerprint: "fake".into(),
+                artifacts: Default::default(),
+            })
+        }
+        fn prepared_readonly(&self, plan: &PrepPlan) -> plinth_engines::Result<Prepared> {
+            self.prepare(plan, &NoProgress)
+        }
+        fn launch_spec(&self, prepared: &Prepared, _preset: &Preset, _hw: &HardwareFacts) -> LaunchSpec {
+            LaunchSpec {
+                engine: self.id(),
+                command: self.exe.clone(),
+                args: vec!["--port".into(), prepared.port.to_string(), "--alias".into(), self.alias.clone(), "--chat-text".into(), format!("answer from {}", self.alias)],
+                env: Default::default(),
+                cwd: self.lib.root().to_path_buf(),
+                endpoint: Endpoint { port: prepared.port, health_path: "/health".into(), alias: self.alias.clone() },
+                files: vec![],
+            }
+        }
+    }
+
+    fn beta_switch_parts(lib: &plinth_engines::Library, id_b: &str) -> (Arc<TestBetaAdapter>, ModelFiles, LaunchOptions, HardwareFacts, plinth_engines::supervisor::StartOptions) {
+        let path = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let model = ModelFiles { name: "beta".into(), shards: vec![path.clone()], total_bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(1), facts: Default::default(), companions: vec![] };
+        let opts = LaunchOptions { alias: Some("beta".into()), context: Some(512), tuning: Tuning { devices: Some(Devices::Cpu), ..Default::default() }, ..Default::default() };
+        let hw = HardwareFacts { gpus: Vec::new(), ram_total_bytes: 16 << 30, ram_free_bytes: Some(8 << 30) };
+        let start = plinth_engines::supervisor::StartOptions { ready_timeout: Duration::from_secs(20), poll_interval: Duration::from_millis(25) };
+        let adapter = Arc::new(TestBetaAdapter { lib: lib.clone(), exe: plinth_engines::contract::fake::helper_executable(), alias: "beta".into() });
+        (adapter, model, opts, hw, start)
+    }
+
+    fn equivalent_library_root(root: &Path) -> PathBuf {
+        let parent = root.parent().expect("library root has a parent");
+        #[cfg(windows)]
+        {
+            let name = root.file_name().expect("root name").to_string_lossy();
+            let alt = if name.chars().any(|c| c.is_ascii_lowercase()) { name.to_ascii_uppercase() } else { name.to_ascii_lowercase() };
+            parent.join(alt)
+        }
+        #[cfg(unix)]
+        {
+            let link = parent.join("lib-alias");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(root, &link).expect("symlink alias to the same library");
+            link
+        }
+    }
+
+    /// r4969346007: a desktop `instances_start` that cached `AlreadyRunning` before waiting on
+    /// `host.operation` must revalidate that identity/generation under the lock. After a concurrent
+    /// gateway/host switch to beta, the stale alpha row is discarded and alpha is freshly prepared,
+    /// started and published; the gateway is never left with no backend.
+    #[tokio::test(flavor = "current_thread")]
+    async fn r4969346007_stale_already_running_revalidates_and_starts_fresh_alpha() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let old_gen = runner_a.view().generation;
+        let old_port = runner_a.view().port.unwrap();
+        let old_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+
+        let gate = host.gate("switch.locked");
+        let (adapter, model, opts, hw, start) = beta_switch_parts(&lib, &id_b);
+        let switch = tokio::spawn({
+            let host = host.clone();
+            async move { host.switch_to_ready(adapter, &model, &opts, PresetId::Balanced, &hw, &start, &NoProgress, LoadOrigin::Manual, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), gate.reached()).await.expect("switch reaches switch.locked");
+        let start_task = tokio::spawn({
+            let app = app.clone();
+            async move { crate::real::cmds::instances_start_inner(&app, None, "alpha").await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let alpha_still_at_entry = plinth_engines::job::process_alive(old_pid);
+        gate.open();
+        let switch_res = tokio::time::timeout(Duration::from_secs(30), switch).await.expect("switch joins").expect("switch task");
+        let beta_pid = switch_res.as_ref().ok().and_then(|r| r.status.pid);
+        let beta_port = switch_res.as_ref().ok().map(|r| r.spec.endpoint.port);
+        let start_res = tokio::time::timeout(Duration::from_secs(30), start_task).await.expect("start joins").expect("start task");
+        let alpha_now = inst.registry.get("alpha").await.unwrap();
+        let new_gen = alpha_now.view.generation;
+        let new_port = alpha_now.view.port;
+        let new_pid = alpha_now.view.pid;
+        let new_alive = new_pid.is_some_and(plinth_engines::job::process_alive);
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let adopted = host.adopted_run().map(|a| a.runner_generation);
+        let queue = inst.registry.queue_handle("alpha").await.unwrap();
+        let queue_open = queue.wall().is_none();
+        let (http_status, http_body) = v1_chat(gw_port, "alpha").await;
+
+        let _ = crate::real::cmds::instances_stop_inner(&app, None, "alpha").await;
+        let _ = host.stop().await;
+        wait_until(|| {
+            !plinth_engines::job::process_alive(old_pid)
+                && port_free(old_port)
+                && new_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && new_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok()
+                && beta_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && beta_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&beta_model).is_ok()
+        }, Duration::from_secs(20), "r4969346007 cleanup").await;
+
+        assert!(alpha_still_at_entry, "alpha stays healthy while desktop start waits on host.operation");
+        assert!(switch_res.as_ref().is_ok_and(|r| r.spec.endpoint.alias == "beta"), "concurrent host switch to beta succeeds: {:?}", switch_res.as_ref().err().map(|e| e.to_string()));
+        let out = match start_res {
+            Ok(out) => out,
+            Err(e) => panic!("stale AlreadyRunning must be revalidated and alpha restarted: {}", e.english()),
+        };
+        assert_eq!(out["state"], "running", "{out}");
+        assert!(new_gen > old_gen, "fresh alpha generation");
+        assert!(new_alive, "alpha2 alive");
+        assert_eq!(host_running.as_ref().map(|(a, _)| a.as_str()), Some("alpha"), "host publishes alpha2");
+        assert_eq!(backend, new_port, "gateway backend is alpha2");
+        assert_eq!(adopted, Some(new_gen), "adopted identity is alpha2");
+        assert!(queue_open, "alpha queue is open");
+        assert_eq!(http_status, 200, "HTTP serves alpha2: {http_body}");
+        assert!(http_body.contains("answer from alpha"), "alpha2 answered: {http_body}");
+    }
+
+    /// r4969346007: when the stale `AlreadyRunning` row is invalid and the fresh successor cannot
+    /// be prepared, the healthy beta published by the concurrent switch must not be stopped first.
+    #[tokio::test(flavor = "current_thread")]
+    async fn r4969346007_stale_successor_failure_keeps_healthy_beta_online() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let old_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+
+        let gate = host.gate("switch.locked");
+        let (adapter, model, opts, hw, start) = beta_switch_parts(&lib, &id_b);
+        let switch = tokio::spawn({
+            let host = host.clone();
+            async move { host.switch_to_ready(adapter, &model, &opts, PresetId::Balanced, &hw, &start, &NoProgress, LoadOrigin::Manual, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), gate.reached()).await.expect("switch reaches switch.locked");
+        let start_task = tokio::spawn({
+            let app = app.clone();
+            async move { crate::real::cmds::instances_start_inner(&app, None, "alpha").await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let alpha_still_at_entry = plinth_engines::job::process_alive(old_pid);
+        std::fs::remove_file(&alpha_model).unwrap();
+        gate.open();
+        let switch_res = tokio::time::timeout(Duration::from_secs(30), switch).await.expect("switch joins").expect("switch task");
+        let beta_pid = switch_res.as_ref().ok().and_then(|r| r.status.pid);
+        let beta_port = switch_res.as_ref().ok().map(|r| r.spec.endpoint.port);
+        let start_res = tokio::time::timeout(Duration::from_secs(30), start_task).await.expect("start joins").expect("start task");
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let beta_alive = beta_pid.is_some_and(plinth_engines::job::process_alive);
+        let beta_bound = beta_port.is_some_and(|p| !port_free(p));
+        let (http_status, http_body) = v1_chat(gw_port, "beta").await;
+
+        let _ = host.stop().await;
+        wait_until(|| {
+            !plinth_engines::job::process_alive(old_pid)
+                && beta_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && beta_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&beta_model).is_ok()
+        }, Duration::from_secs(20), "stale failure cleanup").await;
+
+        assert!(alpha_still_at_entry, "alpha healthy when desktop start waits");
+        assert!(switch_res.as_ref().is_ok_and(|r| r.spec.endpoint.alias == "beta"), "switch beta succeeds");
+        assert_eq!(start_res.as_ref().err().map(|e| e.coded.code), Some(Code::ModelFilesMissing), "stale already-running must be re-prepared under the lock: {:?}", start_res.as_ref().err().map(|e| e.english()));
+        assert!(beta_alive, "healthy beta process was not stopped first");
+        assert!(beta_bound, "healthy beta port stayed bound");
+        assert_eq!(host_running.as_ref().map(|(a, _)| a.as_str()), Some("beta"), "host still publishes beta");
+        assert_eq!(backend, beta_port, "gateway backend still beta");
+        assert_eq!(http_status, 200, "HTTP still serves beta: {http_body}");
+        assert!(http_body.contains("answer from beta"), "beta answered: {http_body}");
+    }
+
+    /// r4969346023: active library changes while the approved start is running and cleanup returns
+    /// CleanupStuck. The command must report `stop_failed` truthfully, keep the exact runner token
+    /// and its process/port/model lock under control (retryable stop), keep the queue walled, and
+    /// never publish the unapproved instance. After the fault window the exact retry releases it
+    /// and the successor beta starts and serves HTTP.
+    #[tokio::test(flavor = "current_thread")]
+    async fn r4969346023_library_change_cleanup_stuck_is_truthful_and_retryable() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let root_b = t.path().join("lib-b");
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let runner = inst.registry.runner_handle("alpha").await.unwrap();
+        runner.fail_next_job_query_for_tests(Duration::from_secs(4));
+        runner.set_stop_confirm_margin_for_tests(Duration::from_millis(150));
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gate = app.test_gate("adopted.after.start");
+        let task = tokio::spawn({
+            let (app, matched) = (app.clone(), matched_a.clone());
+            async move { start_adopted_inner(&app, None, &matched, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), gate.reached()).await.expect("start reaches adopted.after.start");
+        let token = runner.token();
+        let view_at = runner.view();
+        let pid = view_at.pid.expect("alpha pid");
+        let port = view_at.port.expect("alpha port");
+        settings::set(&app, json!({"library_root": root_b.to_string_lossy()})).await.expect("switch active library during start");
+        gate.open();
+        let result = tokio::time::timeout(Duration::from_secs(20), task).await.expect("start returns").expect("join");
+        let after = runner.view();
+        let token_after = runner.token();
+        let queue = inst.registry.queue_handle("alpha").await.unwrap();
+        let queue_wall = queue.wall();
+        let acquire_after = queue.acquire().await.err();
+        let host_clean = host.adopted_run().is_none() && host.running().is_none() && host.gateway.backend().is_none();
+        let page_state = app.instance.lock().unwrap().state;
+        let alive_after = plinth_engines::job::process_alive(pid);
+        let bound_after = !port_free(port);
+        let lock_held = plinth_engines::mtp::maintenance_lock(&alpha_model).is_err();
+        let err_code = result.as_ref().err().map(|e| e.coded.code);
+        let err_detail = result.as_ref().err().map(|e| e.coded.params.get("detail").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| e.english())).unwrap_or_default();
+        let retry_while = tokio::time::timeout(Duration::from_secs(5), crate::real::cmds::instances_stop_inner(&app, None, "alpha")).await.expect("retry returns");
+        let retry_while_code = retry_while.as_ref().err().map(|e| e.coded.code);
+        let retry_while_err = retry_while.as_ref().err().map(|e| e.coded.params.get("detail").and_then(Value::as_str).unwrap_or("").to_string());
+        let _ = http_client().post(format!("http://127.0.0.1:{port}/shutdown")).send().await;
+        wait_until(|| {
+            !plinth_engines::job::process_alive(pid)
+                && port_free(port)
+                && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok()
+                && runner.view().state == RunnerState::Stopped
+        }, Duration::from_secs(25), "cleanup stuck release").await;
+        let token_same = runner.token() == token;
+        let retry_after = tokio::time::timeout(Duration::from_secs(10), instances::stop_generation(&inst, "alpha", token)).await.expect("retry after returns");
+        let (adapter, model, opts, hw, start) = beta_switch_parts(&lib, &id_b);
+        let switch_res = tokio::time::timeout(Duration::from_secs(25), host.switch_to_ready(adapter, &model, &opts, PresetId::Balanced, &hw, &start, &NoProgress, LoadOrigin::Manual, None)).await.expect("beta switch returns");
+        let beta_port = switch_res.as_ref().ok().map(|r| r.spec.endpoint.port);
+        let beta_pid = switch_res.as_ref().ok().and_then(|r| r.status.pid);
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let gw_port = host.gateway.addr().port();
+        let (http_status, http_body) = v1_chat(gw_port, "beta").await;
+        let _ = host.stop().await;
+        wait_until(|| {
+            beta_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && beta_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&beta_model).is_ok()
+        }, Duration::from_secs(20), "beta cleanup").await;
+
+        assert_eq!(err_code, Some(Code::StopFailed), "CleanupStuck must be reported truthfully: {err_detail}");
+        assert!(err_detail.contains("still running") || err_detail.contains("cleanup"), "detail names the stuck cleanup: {err_detail}");
+        assert_eq!(after.state, RunnerState::Stopping, "runner stays truthfully stopping");
+        assert!(!after.is_published(), "unapproved instance was never published");
+        assert_eq!(token_after, token, "exact runner identity/generation kept");
+        assert_eq!(queue_wall, Some(plinth_engines::instances::registry::QueueRefusal::Stopping), "queue stays walled Stopping after the late Running event");
+        assert_eq!(acquire_after, Some(plinth_engines::instances::registry::QueueRefusal::Stopping), "queue refuses while cleanup is stuck");
+        assert!(host_clean, "host route/publication stays empty for the unapproved instance");
+        assert_ne!(page_state, "running", "page does not claim the unapproved instance is running");
+        assert!(alive_after && bound_after && lock_held, "process, port and model lock stay owned by the exact runner");
+        assert_eq!(retry_while_code, Some(Code::StopFailed), "desktop stop while the library is switched still reports CleanupStuck truthfully: {:?}", retry_while_err);
+        assert!(retry_while_err.as_deref().is_some_and(|d| !d.is_empty()), "retry while still stuck keeps the cleanup detail");
+        assert!(token_same, "cleanup retains the exact runner token");
+        assert!(retry_after.is_ok(), "the exact stop retry succeeds once cleanup completes: {:?}", retry_after.err().map(|e| e.english()));
+        assert!(switch_res.is_ok(), "beta switch succeeds after alpha cleanup: {:?}", switch_res.err().map(|e| e.to_string()));
+        assert_eq!(host_running.as_ref().map(|(a, _)| a.as_str()), Some("beta"));
+        assert_eq!(backend, beta_port);
+        assert_eq!(http_status, 200, "HTTP serves beta after cleanup: {http_body}");
+        assert!(http_body.contains("answer from beta"));
+    }
+
+    /// r4969346023: while the unapproved runner's cleanup is still stuck, a host/auto-load
+    /// switch to beta must refuse with `stop_failed` instead of starting beta alongside the orphan.
+    #[tokio::test(flavor = "current_thread")]
+    async fn r4969346023_pending_cleanup_blocks_host_switch_alongside_orphan() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let root_b = t.path().join("lib-b");
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let runner = inst.registry.runner_handle("alpha").await.unwrap();
+        runner.fail_next_job_query_for_tests(Duration::from_secs(3));
+        runner.set_stop_confirm_margin_for_tests(Duration::from_millis(150));
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gate = app.test_gate("adopted.after.start");
+        let task = tokio::spawn({
+            let (app, matched) = (app.clone(), matched_a.clone());
+            async move { start_adopted_inner(&app, None, &matched, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), gate.reached()).await.expect("start reaches adopted.after.start");
+        let token = runner.token();
+        let pid = runner.view().pid.unwrap();
+        let port = runner.view().port.unwrap();
+        settings::set(&app, json!({"library_root": root_b.to_string_lossy()})).await.expect("switch active library during start");
+        gate.open();
+        let result = tokio::time::timeout(Duration::from_secs(20), task).await.expect("start returns").expect("join");
+        let alpha_alive = plinth_engines::job::process_alive(pid);
+        let alpha_bound = !port_free(port);
+        let alpha_lock = plinth_engines::mtp::maintenance_lock(&alpha_model).is_err();
+        let (adapter, model, opts, hw, start) = beta_switch_parts(&lib, &id_b);
+        let switch_res = tokio::time::timeout(Duration::from_secs(20), host.switch_to_ready(adapter, &model, &opts, PresetId::Balanced, &hw, &start, &NoProgress, LoadOrigin::Manual, None)).await.expect("beta switch returns");
+        let beta_pid = switch_res.as_ref().ok().and_then(|r| r.status.pid);
+        let beta_port = switch_res.as_ref().ok().map(|r| r.spec.endpoint.port);
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let alpha_still = plinth_engines::job::process_alive(pid) && !port_free(port) && plinth_engines::mtp::maintenance_lock(&alpha_model).is_err();
+        let _ = host.stop().await;
+        let _ = http_client().post(format!("http://127.0.0.1:{port}/shutdown")).send().await;
+        wait_until(|| {
+            !plinth_engines::job::process_alive(pid)
+                && port_free(port)
+                && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok()
+                && beta_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && beta_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&beta_model).is_ok()
+                && runner.view().state == RunnerState::Stopped
+        }, Duration::from_secs(25), "pending cleanup switch cleanup").await;
+        let _ = instances::stop_generation(&inst, "alpha", token).await;
+
+        assert_eq!(result.as_ref().err().map(|e| e.coded.code), Some(Code::StopFailed), "initial refusal is truthfully StopFailed: {:?}", result.as_ref().err().map(|e| e.english()));
+        assert_eq!(switch_res.as_ref().err().map(|e| e.coded().code), Some(Code::StopFailed), "switch must not start alongside an unapproved cleanup-stuck runner: {:?}", switch_res.as_ref().err().map(|e| e.to_string()));
+        assert!(beta_pid.is_none(), "no beta process started while alpha cleanup was stuck");
+        assert!(host_running.is_none() && backend.is_none(), "no beta publication/backend while alpha is stuck");
+        assert!(alpha_alive && alpha_bound && alpha_lock && alpha_still, "alpha process, port and model lock preserved under the blocker");
+    }
+
+    /// r4969346023: the full desktop `instances_start` path also refuses a single-backend successor
+    /// while an unadopted cleanup-stuck runner exists; it never starts beta alongside the orphan.
+    #[tokio::test(flavor = "current_thread")]
+    async fn r4969346023_desktop_start_refuses_while_unadopted_cleanup_stuck() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let root_b = t.path().join("lib-b");
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let runner = inst.registry.runner_handle("alpha").await.unwrap();
+        runner.fail_next_job_query_for_tests(Duration::from_secs(3));
+        runner.set_stop_confirm_margin_for_tests(Duration::from_millis(150));
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gate = app.test_gate("adopted.after.start");
+        let task = tokio::spawn({
+            let (app, matched) = (app.clone(), matched_a.clone());
+            async move { start_adopted_inner(&app, None, &matched, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), gate.reached()).await.expect("start reaches adopted.after.start");
+        let token = runner.token();
+        let pid = runner.view().pid.unwrap();
+        let port = runner.view().port.unwrap();
+        settings::set(&app, json!({"library_root": root_b.to_string_lossy()})).await.expect("switch active library during start");
+        gate.open();
+        let _ = tokio::time::timeout(Duration::from_secs(20), task).await.expect("start returns").expect("join");
+        settings::set(&app, json!({"library_root": lib.root().to_string_lossy()})).await.expect("switch active library back for desktop start");
+        let start_res = tokio::time::timeout(Duration::from_secs(20), crate::real::cmds::instances_start_inner(&app, None, "beta")).await.expect("desktop start returns");
+        let beta_view = inst.registry.get("beta").await.unwrap().view;
+        let beta_pid = beta_view.pid;
+        let beta_port = beta_view.port;
+        let host_clean = host.adopted_run().is_none() && host.running().is_none() && host.gateway.backend().is_none();
+        let beta_lock_free = plinth_engines::mtp::maintenance_lock(&beta_model).is_ok();
+        let alpha_stuck = plinth_engines::job::process_alive(pid) && !port_free(port) && plinth_engines::mtp::maintenance_lock(&alpha_model).is_err();
+        if beta_pid.is_some() {
+            let _ = crate::real::cmds::instances_stop_inner(&app, None, "beta").await;
+        }
+        let _ = host.stop().await;
+        let _ = http_client().post(format!("http://127.0.0.1:{port}/shutdown")).send().await;
+        wait_until(|| {
+            !plinth_engines::job::process_alive(pid)
+                && port_free(port)
+                && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok()
+                && beta_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && beta_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&beta_model).is_ok()
+                && runner.view().state == RunnerState::Stopped
+        }, Duration::from_secs(25), "desktop start guard cleanup").await;
+        let _ = instances::stop_generation(&inst, "alpha", token).await;
+
+        assert_eq!(start_res.as_ref().err().map(|e| e.coded.code), Some(Code::StopFailed), "desktop start refuses truthfully: {:?}", start_res.as_ref().err().map(|e| e.english()));
+        assert_eq!(beta_view.state, RunnerState::Stopped, "beta never started beside the stuck alpha");
+        assert!(!beta_view.is_published());
+        assert!(host_clean, "nothing was published for the refused successor");
+        assert!(beta_lock_free, "refused beta preparation released its model lock");
+        assert!(alpha_stuck, "stuck alpha keeps process, port and model lock");
+    }
+
+    /// r4968207048 desktop side: a real desktop restart waiting on the host operation while a gateway
+    /// switch pauses at `switch.probing` must serialize after the switch and finish with a fresh alpha
+    /// owning process/port/model lock/queue/route. Previously the restart stopped beta and failed
+    /// `instance_invalid` on stale diagnostics, leaving the gateway with no backend and HTTP 503.
+    #[tokio::test(flavor = "current_thread")]
+    async fn r4968207048_switch_probing_concurrent_desktop_restart_keeps_route() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let old_gen = runner_a.view().generation;
+        let alpha1_port = runner_a.view().port.unwrap();
+        let alpha1_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let queue_a = inst.registry.queue_handle("alpha").await.unwrap();
+        let gw_port = host.gateway.addr().port();
+        assert!(queue_a.wall().is_none());
+
+        let gate = host.gate("switch.probing");
+        let (adapter, model, opts, hw, start) = beta_switch_parts(&lib, &id_b);
+        let switch = tokio::spawn({
+            let host = host.clone();
+            async move { host.switch_to_ready(adapter, &model, &opts, PresetId::Balanced, &hw, &start, &NoProgress, LoadOrigin::Manual, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), gate.reached()).await.expect("switch reaches switch.probing");
+        let old_stopped_at_probe = !plinth_engines::job::process_alive(alpha1_pid) && port_free(alpha1_port) && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok();
+        let mut restart = tokio::spawn({
+            let app = app.clone();
+            async move { crate::real::cmds::instances_restart_inner(&app, None, "alpha").await }
+        });
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut restart).await;
+        let mid = inst.registry.get("alpha").await.unwrap();
+        let alpha_not_started_at_probe = !mid.view.is_published() && mid.view.generation == old_gen && host.running().is_none();
+        gate.open();
+        let switch_res = tokio::time::timeout(Duration::from_secs(30), switch).await.expect("switch joins").expect("switch task");
+        let beta_port = switch_res.as_ref().ok().map(|r| r.spec.endpoint.port);
+        let beta_pid = switch_res.as_ref().ok().and_then(|r| r.status.pid);
+        let restart_res = tokio::time::timeout(Duration::from_secs(30), restart).await.expect("restart joins").expect("restart task");
+        let alpha_after = inst.registry.get("alpha").await.unwrap();
+        let alpha2_published = alpha_after.view.is_published();
+        let alpha2_gen = alpha_after.view.generation;
+        let alpha2_port = alpha_after.view.port;
+        let alpha2_pid = alpha_after.view.pid;
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let adopted = host.adopted_run().map(|a| a.runner_generation);
+        let queue_open = queue_a.wall().is_none();
+        let (http_status, http_body) = v1_chat(gw_port, "alpha").await;
+
+        let _ = crate::real::cmds::instances_stop_inner(&app, None, "alpha").await;
+        let _ = host.stop().await;
+        wait_until(|| {
+            !plinth_engines::job::process_alive(alpha1_pid)
+                && alpha2_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && alpha2_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok()
+                && beta_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && beta_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&beta_model).is_ok()
+        }, Duration::from_secs(20), "r4968207048 desktop cleanup").await;
+
+        assert!(old_stopped_at_probe, "old alpha released process/port/lock before probing");
+        assert!(early.is_err(), "desktop restart waits for the host operation held by the switch");
+        assert!(alpha_not_started_at_probe, "no alpha2 starts while the switch holds the operation");
+        let out = match restart_res {
+            Ok(out) => out,
+            Err(e) => panic!("desktop restart after concurrent switch must succeed and keep a live owner: {}", e.english()),
+        };
+        assert_eq!(out["state"], "running", "{out}");
+        assert!(alpha2_published, "alpha2 is published");
+        assert!(alpha2_gen > old_gen, "alpha2 is a fresh generation");
+        assert_eq!(adopted, Some(alpha2_gen), "alpha2 owns adoption");
+        assert!(host_running.as_ref().is_some_and(|(a, _)| a == "alpha"), "alpha2 owns host publication: {host_running:?}");
+        assert_eq!(backend, alpha2_port, "gateway route owns alpha2");
+        assert!(queue_open, "alpha2 queue is open");
+        assert_eq!(http_status, 200, "HTTP serves alpha2: {http_body}");
+        assert!(http_body.contains("answer from alpha"), "alpha2 answered: {http_body}");
+    }
+
+    /// Devin 0001: saving the same library with an equivalent spelling (Windows case / Unix symlink)
+    /// must keep `ensure_host_inner` resolved-path aware. A desktop restart publishes and routes the
+    /// replacement instead of starting it and then refusing the host as a busy swap (no backend/503).
+    #[tokio::test(flavor = "current_thread")]
+    async fn devin_0001_restart_with_equivalent_library_path_keeps_gateway_routed() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let root = lib.root().to_path_buf();
+        let equivalent = equivalent_library_root(&root);
+        assert_ne!(format!("{}", equivalent.display()), format!("{}", root.display()), "the stored spelling differs from the host's raw root");
+        assert_eq!(plinth_runtime::library::resolved_display(&equivalent), plinth_runtime::library::resolved_display(&root), "both spellings name the same library");
+        let matched_a = match_instance_for(&root, "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let old_gen = runner_a.view().generation;
+        let old_port = runner_a.view().port.unwrap();
+        let old_pid = runner_a.view().pid.unwrap();
+        let alpha_model = root.join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+        let _ = (id_b, alpha_model.as_path());
+
+        settings::set(&app, json!({"library_root": equivalent.to_string_lossy()})).await.expect("equivalent library path saved");
+        assert_eq!(app.settings().active_library.as_deref(), Some(equivalent.as_path()));
+        assert_eq!(host.library.root(), root.as_path(), "existing host still serves the same library");
+        let restart_res = tokio::time::timeout(Duration::from_secs(30), crate::real::cmds::instances_restart_inner(&app, None, "alpha")).await.expect("restart joins");
+        let alpha_now = inst.registry.get("alpha").await.unwrap();
+        let new_gen = alpha_now.view.generation;
+        let new_port = alpha_now.view.port;
+        let new_pid = alpha_now.view.pid;
+        let new_alive = new_pid.is_some_and(plinth_engines::job::process_alive);
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let adopted = host.adopted_run().map(|a| a.runner_generation);
+        let (http_status, http_body) = v1_chat(gw_port, "alpha").await;
+
+        let _ = crate::real::cmds::instances_stop_inner(&app, None, "alpha").await;
+        let _ = host.stop().await;
+        wait_until(|| {
+            !plinth_engines::job::process_alive(old_pid)
+                && port_free(old_port)
+                && new_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && new_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok()
+        }, Duration::from_secs(20), "devin 0001 cleanup").await;
+
+        let out = match restart_res {
+            Ok(out) => out,
+            Err(e) => panic!("restart with an equivalent library path must publish and route: {}", e.english()),
+        };
+        assert_eq!(out["state"], "running", "{out}");
+        assert!(new_gen > old_gen, "restart produced a fresh generation");
+        assert!(new_alive, "replacement process alive");
+        assert_eq!(host_running.as_ref().map(|(a, _)| a.as_str()), Some("alpha"), "host publishes replacement");
+        assert_eq!(backend, new_port, "gateway backend is replacement port");
+        assert_eq!(adopted, Some(new_gen), "adoption is replacement generation");
+        assert_eq!(http_status, 200, "HTTP serves replacement after restart: {http_body}");
+        assert!(http_body.contains("answer from alpha"), "replacement answered: {http_body}");
     }
 }
