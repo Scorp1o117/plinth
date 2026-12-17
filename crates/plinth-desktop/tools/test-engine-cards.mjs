@@ -233,3 +233,51 @@ test('an unlisted build stays selectable and a sample failure offers another GGU
     assert.match(html, /data-action="select-engine" data-eng="basalt"\s*>/);
   }
 });
+
+test('Install asks only for an engine; an unidentified Radeon never suggests switching models (#307)', async () => {
+  setup();
+  const bridge = globalThis.__TAURI__;
+  const { invoke } = bridge.core, { listen } = bridge.event;
+  const calls = [];
+  let progress, failureAt;
+  const params = { engine: 'Strata', gpu: 'AMD Radeon(TM) Graphics' };
+  const error = { code: 'engine_package_unknown_radeon', params, next: [{ key: 'act.open_logs', action: 'open_logs' }] };
+  S.engines = [{ ...STRATA, installed: false, support: { level: 'limited', reasons: [] } }];
+  try {
+    bridge.event.listen = async (name, callback) => { if (name === 'task://progress') progress = callback; };
+    bridge.core.invoke = async (cmd, args) => {
+      if (cmd === 'engine_list') return S.engines;
+      calls.push([cmd, args.req]);
+      if (cmd === failureAt) throw JSON.stringify(error);
+      return cmd === 'engine_install_plan' ? { confirm: { required: false } } : 'install-307';
+    };
+    await store.wire();
+    const ultra = { repo: REPO, file: 'Qwen4-35B-A3B-Ultra.strata', engine: 'strata' };
+    for (const [current, stage] of [[null, 'engine_install_plan'], [ultra, 'engine_install_plan'], [ultra, 'engine_install'], [ultra, 'progress']]) {
+      S.current = current;
+      S.engineTask = null;
+      failureAt = stage;
+      calls.length = 0;
+      await engines.actions['eng-install']({ ...fakeEl(), dataset: { eng: 'strata' } });
+      const expected = [['engine_install_plan', { engine: 'strata' }]];
+      if (stage !== 'engine_install_plan') expected.push(['engine_install', { engine: 'strata', confirm: false }]);
+      assert.deepEqual(calls, expected);
+      if (stage === 'progress') progress({ payload: { kind: 'engine', task_id: 'install-307', state: 'error', error } });
+      assert.equal(S.engineTask?.state, 'error');
+      for (const language of ['zh-CN', 'en']) {
+        i18n.setLanguage(language);
+        engines.render();
+        const alert = viewEl.innerHTML.split('class="alert-row eng-install-error">')[1]?.split('</div></div></div>')[0] || '';
+        assert.ok(alert.includes(t('msg.engine_package_unknown_radeon.what', params).replaceAll("'", '&#39;')));
+        assert.ok(alert.includes(params.gpu) && alert.includes('gfx'));
+        assert.match(alert, /data-action="report-issue"/);
+        assert.match(alert, /data-action="open-logs"/);
+        assert.doesNotMatch(alert, /Qwen4|choose-file/);
+      }
+      assert.equal(S.current, current);
+    }
+  } finally {
+    bridge.core.invoke = invoke;
+    bridge.event.listen = listen;
+  }
+});

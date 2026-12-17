@@ -14,27 +14,72 @@ import { quantOf } from '../modelidentity.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=models]');
-const M = { tab: 'rec', tier: null, query: '', list: [], picks: null, loading: false, error: null, imp: null, detail: null, sel: null, probe: null, mtp: new Map(), mtpTask: null, mtpConfirm: null, mtpMode: 'safe' };
+const M = { tab: 'rec', tier: null, query: '', list: [], picks: null, loading: false, error: null, loadingMore: false, next: null, moreError: null, searched: false, imp: null, detail: null, sel: null, probe: null, mtp: new Map(), mtpTask: null, mtpConfirm: null, mtpMode: 'safe' };
 const TIERS = [[4, '4 GB'], [8, '8 GB'], [12, '12 GB'], [16, '16 GB'], [24, lz('models.24_gb_and_up')]];
 let started = false;
 
 let searchVersion = 0;
 async function load() {
   const version = ++searchVersion;
-  M.loading = true; M.error = null; draw();
+  M.loading = true; M.error = null; M.loadingMore = false; M.next = null; M.moreError = null; M.searched = false; draw();
   try {
     const query = M.query.trim();
     const recommended = !query && M.tab === 'rec';
-    const result = recommended ? await api.starters(M.tier) : await api.search(query, !query && M.tab === 'dl' ? 'downloads' : 'trending');
-    if (version !== searchVersion) return;
-    M.picks = recommended ? result : null;
-    M.list = recommended ? result.picks.map((p) => ({ ...p.card, _role: p.role })) : result;
+    if (recommended) {
+      const result = await api.starters(M.tier);
+      if (version !== searchVersion) return;
+      M.picks = result;
+      M.list = result.picks.map((p) => ({ ...p.card, _role: p.role }));
+    } else {
+      const page = await api.searchPage(query, !query && M.tab === 'dl' ? 'downloads' : 'trending');
+      if (version !== searchVersion) return;
+      M.picks = null;
+      M.list = Array.isArray(page) ? page : (page?.cards || []);
+      M.next = Array.isArray(page) ? null : (page?.next || null);
+      M.searched = !!query;
+    }
     M.list.forEach((c) => S.cards.set(c.repo, c));
   } catch (e) {
     if (version !== searchVersion) return;
-    M.error = { what: t('models.no_results'), why: e.message, next: [{ label: t('models.see_recommendations'), action: 'models-reset' }] }; M.list = [];
+    M.error = { what: t('models.no_results'), why: e.message, next: [{ label: t('models.see_recommendations'), action: 'models-reset' }] }; M.list = []; M.next = null;
   }
   M.loading = false; draw();
+}
+
+/** Load the next six cards of the current search. The cursor and query version are fixed when the
+ *  click starts: a response that arrives after a new search is dropped, never appended to it. */
+async function loadMore() {
+  if (M.loading || M.loadingMore || !M.next) return;
+  const version = searchVersion;
+  const cursor = M.next;
+  const keepFocus = document.activeElement?.dataset?.action === 'models-more';
+  M.loadingMore = true; M.moreError = null; draw();
+  if (keepFocus) el().querySelector('[data-action="models-more"]')?.focus();
+  try {
+    const query = M.query.trim();
+    const page = await api.searchPage(query, !query && M.tab === 'dl' ? 'downloads' : 'trending', cursor);
+    if (version !== searchVersion) return;
+    const cards = Array.isArray(page) ? page : (page && Array.isArray(page.cards) ? page.cards : []);
+    const replace = !Array.isArray(page) && page && page.replace === true;
+    const seen = new Set(replace ? [] : M.list.map((c) => String(c.repo || '').toLowerCase()));
+    const fresh = [];
+    for (const c of cards) {
+      const key = String(c.repo || '').toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      fresh.push(c);
+    }
+    // A completed retry of a partial first page replaces it, so recovered cards return to their
+    // ranked positions instead of being appended after lower-ranked cards. Normal pages append.
+    M.list = replace ? fresh : M.list.concat(fresh);
+    fresh.forEach((c) => S.cards.set(c.repo, c));
+    M.next = !Array.isArray(page) && page && page.next ? page.next : null;
+  } catch (e) {
+    if (version !== searchVersion) return;
+    M.moreError = e.message;
+  }
+  M.loadingMore = false; draw();
+  if (keepFocus) el().querySelector('[data-action="models-more"]')?.focus();
 }
 
 /* ---------- the native Basalt pack (no conversion, and faster than converting a GGUF) ---------- */
@@ -105,7 +150,7 @@ function cardHtml(c) {
     <div class="chips">
       ${eng ? `<span class="badge ${ENGINE_KIND[eng] || 'mist'}">${esc(ENGINE_NAME[eng] || eng)}</span>` : ''}
       <span class="chip line">${c.verified ? `${ico('verify', true)}${t('common.verified')}` : `${ico('flask', true)}${t('common.not_verified')}`}</span>
-      ${v.level !== 'unsupported' ? `${f.native_engine ? '' : `<span class="chip">${ico('gpu', true)}${t('models.vram_gb', { vram_gb: gb(v.vram_gb) })}${v.estimate ? t('common.estimate') : ''}</span>`}<span class="chip">${ico('disk', true)}${t('models.disk', { size_gb: fmtGb(f.size_gb) })}</span>` : ''}
+      ${f.native_engine ? '' : `${v.vram_gb > 0 ? `<span class="chip">${ico('gpu', true)}${t('models.vram_gb', { vram_gb: gb(v.vram_gb) })}${v.estimate ? t('common.estimate') : ''}</span>` : ''}<span class="chip">${ico('disk', true)}${t('models.disk', { size_gb: fmtGb(f.size_gb) })}</span>`}
       <span class="chip">${ico('download', true)}${fmtNum(c.downloads)}</span>
       ${c.source === 'modelscope' ? `<span class="chip">${esc(t('prepare.source_modelscope'))}</span>` : ''}
       ${ownVision(c)}
@@ -114,7 +159,7 @@ function cardHtml(c) {
     <div class="acts-row">
       <span class="t-meta">${c.selected_file ? esc(f.name) : th('models.recommended_file', { quant: quantLabel(f.quant) })}${c.files.length > 1 ? t('models.other', { files: c.files.length }) : ''}</span>
       <span class="chips"><button class="btn btn-outline sm" data-action="model-detail" data-repo="${esc(c.repo)}">${ico('info', true)}${t('models.details_and_files')}</button>
-      <button class="btn btn-primary sm" data-action="model-use" data-repo="${esc(c.repo)}" ${v.level === 'unsupported' ? 'aria-disabled="true"' : ''}>${ico(cur ? 'check' : 'start', true)}${cur ? t('models.selected') : t('models.use_this')}</button></span>
+      <button class="btn btn-primary sm" data-action="model-use" data-repo="${esc(c.repo)}">${ico(cur ? 'check' : 'start', true)}${cur ? t('models.selected') : t('models.use_this')}</button></span>
     </div>
   </article>`;
 }
@@ -245,11 +290,14 @@ function draw() {
   </div>
   ${!M.query && M.tab === 'rec' ? `<div class="tier-row" role="group" aria-label="${ta('models.see_recommendations_by_vram_tier')}"><span class="t-meta">${t('models.try_another_vram_tier')}</span>${TIERS.map(([v, l]) => `<button class="chip tier${Math.min(24, tierNow) === v || (tierNow > 20 && v === 24) ? ' on' : ''}" data-action="models-tier" data-v="${v}" aria-pressed="${Math.abs(tierNow - v) < 3 && (v === 24 ? tierNow > 20 : true)}">${l}</button>`).join('')}${M.picks ? `<span class="t-meta">· ${esc(t('tier.' + M.picks.tier))}</span>` : ''}</div>` : ''}
   <div class="grid g-8-4 models-grid">
-    <div class="stack" aria-live="polite" aria-busy="${M.loading}">
+    <div class="stack" id="models-results" aria-live="polite" aria-busy="${M.loading || M.loadingMore}">
       ${M.loading ? `<div class="loading-row">${ico('loader').replace('class="icon', 'class="icon spin')}<span class="t-item">${t('models.reading_model_info')}</span></div>` : ''}
       ${M.error ? `${errorBlock(M.error, { 'models-reset': 'models-reset' })}` : ''}
       ${!M.loading ? M.list.map(cardHtml).join('') : ''}
       ${!M.loading && !M.error && !M.list.length ? t('models.nothing_here') : ''}
+      ${!M.loading && M.moreError ? `<p class="t-meta load-more-error" role="alert">${esc(t('models.load_more_failed', { why: M.moreError }))}</p>` : ''}
+      ${!M.loading && M.next ? `<div class="load-more-row"><button type="button" class="btn btn-outline" data-action="models-more" aria-controls="models-results" aria-label="${ta('models.load_more')}" aria-busy="${M.loadingMore}" ${M.loadingMore ? 'aria-disabled="true"' : ''}>${M.loadingMore ? `${ico('loader').replace('class="icon', 'class="icon spin')}${t('models.loading_more')}` : t('models.load_more')}</button></div>` : ''}
+      ${!M.loading && !M.loadingMore && !M.next && !M.error && M.list.length && M.searched ? `<p class="t-meta" role="status">${t('models.no_more_results')}</p>` : ''}
     </div>
     <div class="stack">${importHtml()}
       <section class="card"><header><h2 class="t-card">${t('models.how_is_the_verdict_made')}</h2></header><p class="t-meta">${t('models.runs_smoothly_will_be_slower')}${hint('verified', t('models.description'))}</p></section>
@@ -292,12 +340,25 @@ export function searchFromLibrary(query) {
   M.query = query.trim();
   M.tab = 'rec';
   M.list = [];
+  M.next = null; M.loadingMore = false; M.moreError = null; M.searched = false;
   if (M.loading) { searchVersion++; M.loading = false; }
   go('models/find');
 }
 
 export function render() { started = true; wireMtp(); ensureModels(); if (!M.list.length && !M.loading) load(); else draw(); }
 export function update(what) {
+  if (what === 'engine-discovery') {
+    // Only this action depends on the late engine list. Leave focus, scroll and
+    // the expanded explanation in the already open dialog alone.
+    const dlg = $('#dlg-model'), slot = dlg?.open && dlg.querySelector('[data-detail-pack]');
+    if (!slot) return;
+    const card = S.cards.get(M.detail);
+    const rec = card?.files?.[card.recommended] || card?.files?.[0];
+    const html = rec && M.sel === rec.name ? packHtml(card) : '';
+    if (html || !slot.hidden) slot.innerHTML = html;
+    slot.hidden = !html;
+    return;
+  }
   // The library is read in the background (issue #137): when it lands, the pack line, the vision state and the per-file
   // settings of the cards drawn before it are correct, so redraw the list and the open dialog.
   if (what === 'hub' || what === 'library') {
@@ -333,7 +394,7 @@ function detailHtml() {
   const rec = files[c.recommended] || files[0];
   if (!rec) return detailMissingHtml('files');
   const f = files.find((x) => x.name === M.sel) || rec, v = f.verdict || {}, p = M.probe;
-  const unsupported = v.level === 'unsupported';
+  const nativePack = M.sel === rec.name ? packHtml(c) : '';
   return `<div class="in">
     <header class="dm-head"><span class="fam-card">${cardFamilyIcon(c, false)}</span><div class="grow"><p class="t-eyebrow">${esc(c.repo)}</p><h2 class="t-section" id="dm-t">${esc(c.name)}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-model" aria-label="${ta('common.close')}">${ico('close')}</button></header>
     <div class="verdict-box" data-level="${v.level}">${verdictBadge(v)}<p class="t-item">${esc(msgText(v.reason))}</p></div>
@@ -341,11 +402,11 @@ function detailHtml() {
     <div class="file-list" role="radiogroup" aria-label="${ta('models.file_version')}">${c.files.map((x) => `<button class="row${x.name === f.name ? ' sel' : ''}" role="radio" aria-checked="${x.name === f.name}" data-action="model-file" data-file="${esc(x.name)}">
       <span class="grow"><span class="t-item">${esc(quantLabel(x.quant))}${x.recommended ? t('models.recommended') : ''}</span><span class="t-meta mono">${esc(x.name)}${x.split > 1 ? t('models.other_2', { split: x.split }) : ''}</span></span>
       <span class="tail"><span class="t-item">${fmtGb(x.size_gb)}</span>${mtpChip(c, x)}${verdictBadge(x.verdict)}</span></button>`).join('')}</div>
-    ${M.sel === rec.name ? packHtml(c) : ''}
+    <div data-detail-pack${nativePack ? '' : ' hidden'}>${nativePack}</div>
     ${projectorLine(c)}
     ${mtpHtml(c, f)}
     <dl class="stat-grid">
-      ${f.native_engine ? '' : `<div class="stat"><span class="t-meta">${t('models.estimated_vram')}${v.estimate ? t('common.estimate') : ''}</span><b>${gb(v.vram_gb)} GB</b></div>
+      ${f.native_engine || !(v.vram_gb > 0) ? '' : `<div class="stat"><span class="t-meta">${t('models.estimated_vram')}${v.estimate ? t('common.estimate') : ''}</span><b>${gb(v.vram_gb)} GB</b></div>
       <div class="stat"><span class="t-meta">${t('models.estimated_memory')}</span><b>${gb(v.ram_gb)} GB</b></div>`}
       <div class="stat"><span class="t-meta">${t('models.disk_usage')}</span><b>${fmtGb(f.size_gb)}</b></div>
       <div class="stat"><span class="t-meta">${f.native_engine ? t('common.engine') : `${t('models.engine_context')} ${hint('context', '?')}`}</span><b>${esc(ENGINE_NAME[v.engine] || t('common.none'))}${f.native_engine ? '' : ` · ${v.ctx}`}</b></div>
@@ -353,7 +414,7 @@ function detailHtml() {
     ${v.engine_note ? `<p class="t-meta">${v.verified ? ico('verify', true) : ico('flask', true)} ${esc(msgText(v.engine_note))} · ${v.verified ? t('common.verified') : t('models.not_verified_estimated_from_the')}</p>` : ''}
     ${ownSettings(c.repo, f.name, f.revision)}
     <details class="how"><summary class="t-meta">${t('models.how_was_this_decided')}</summary>${p ? `<ul class="items"><li>${ico('globe', true)}<span class="grow">${th('models.source_took_ms', { endpoint: p.endpoint === 'local' ? t('lib.local_endpoint') : p.endpoint, took_ms: raw(p.took_ms) })}</span></li><li>${ico('verify', true)}<span class="grow">${th('models.read_mb_of_file_header', { header_bytes_read: raw((p.header_bytes_read / 1048576).toFixed(0)), weights_downloaded_bytes: raw(p.weights_downloaded_bytes) })}</span></li><li>${ico('cpu', true)}<span class="grow">${th('models.architecture_layers_kv_heads_trained', { arch: p.arch, layers: raw(p.layers), kv_heads: raw(p.kv_heads), ctx_train: raw(p.ctx_train) })}${p.experts ? t('models.of_experts', { experts: p.experts[0], experts2: p.experts[1] }) : ''}</span></li><li>${ico('info', true)}<span class="grow">${th('models.engine_support_list', { support_source: p.support_source })}${p.supported ? '' : t('models.without_this_structure')}</span></li></ul>` : t('models.reading_file_header')}</details>
-    <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-model">${t('models.not_now')}</button><button class="btn btn-primary" data-action="model-pick" ${unsupported ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('models.choose_this_and_prepare')}</button></div>
+    <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-model">${t('models.not_now')}</button><button class="btn btn-primary" data-action="model-pick">${ico('start', true)}${t('models.choose_this_and_prepare')}</button></div>
   </div>`;
 }
 function drawDetail() {
@@ -390,7 +451,6 @@ async function useModel(repo, file, then = 'prepare', engine = null) {
     verdict: { level: 'slow', level_label: 'unverified', engine: row.engine || base.verdict?.engine || 'llama_cpp' },
   } : null) || (file ? null : (files[c.recommended] || files[0] || null));
   if (!f) return false;
-  if (exact && f.verdict?.level === 'unsupported') return false;
   // An engine already chosen for this exact file is remembered and wins; otherwise the card's recommended default (the shared order:
   // the card class and the model family decide, e.g. PolyStrata for a plain GGUF on an RTX 50 and Basalt for its native pack; llama.cpp
   // is last). `verdict.engine` only names the engine the numbers came from. `engine` is what a caller that starts a named path asks
@@ -400,14 +460,20 @@ async function useModel(repo, file, then = 'prepare', engine = null) {
   // are already real; a catalog card's id gains its `.gguf` and its first-shard suffix here.
   const fileName = realFileName(c, f);
   const remembered = S.current?.repo === repo && (S.current.file === fileName || S.current.file === f.name) && S.current.revision === revision ? S.current.engine : null;
-  // The specialist prepare routes require local GGUF files before conversion.
+  // A file that is not in the library yet is fetched through llama.cpp's plan: a specialist engine's plan answers
+  // `plan_needs_files` until the GGUF is here, because those engines read the model files from the library. So the
+  // download is planned by llama.cpp, and the engine the card recommends (or the choice remembered for this file) is
+  // offered again on Prepare once the files have arrived. When that is not what was saved, the page says so: a choice is
+  // never replaced without a word.
   const firstDownload = revision && !f.native_engine && !librarySelection({ repo, file: fileName, revision });
-  const selectedEngine = f.native_engine || engine || (firstDownload ? 'llama_cpp' : remembered || c.engine_default || f.verdict.engine || c.engines[0]) || 'llama_cpp';
+  const recommended = f.native_engine || remembered || c.engine_default || f.verdict.engine || c.engines[0];
+  const selectedEngine = f.native_engine || engine || (firstDownload ? 'llama_cpp' : recommended) || 'llama_cpp';
   const saved = await setCurrent({ repo, file: fileName, engine: selectedEngine, ...(revision ? { revision } : {}), ...(c.source && !(S.settings?.smart_source && c.source_explicit === false && !revision) ? { source: c.source } : {}) });
   // A refused save is already worded by setCurrent; the page stays where it was, so `null` says "reported" and
   // the callers must not add their own "this model cannot be used" note (false is only a real refusal of the card).
   if (!saved.ok) return null;
   toast(t('models.selected_2', { name: c.name, quant: quantLabel(f.quant || quantOf(f.name)) }), 'success');
+  if (firstDownload && !engine && recommended && recommended !== selectedEngine) toast(t('models.download_engine_note', { engine: ENGINE_NAME[recommended] || recommended }), 'info');
   if (then) go(then);
   return true;
 }
@@ -415,6 +481,7 @@ export const pick = useModel;
 
 export const actions = {
   'models-search'() { M.query = $('#q').value; M.tab = 'rec'; load(); },
+  'models-more'() { loadMore(); },
   'models-reset'() { M.query = ''; M.tab = 'rec'; load(); },
   async 'catalog-refresh'(b) { b.setAttribute('aria-disabled', 'true'); try { const r = await api.catalogRefresh(); toast(t('models.model_catalog_updated_other', { count: r.count })); M.tab = 'rec'; load(); } catch (e) { toast(e.message, 'error'); bad(b); } finally { b.removeAttribute('aria-disabled'); } },
   'models-tab'(b) { M.tab = b.dataset.tab; M.query = ''; load(); },

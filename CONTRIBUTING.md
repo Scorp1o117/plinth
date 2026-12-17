@@ -4,6 +4,9 @@ Plinth is a one-person project, but patches are welcome. Keep changes small, exp
 verified, and say what you could not verify. `main` is pull-request only, so nothing lands
 without review.
 
+Risk-based review levels, merge readiness, issue handling and release windows are in
+[docs/maintenance-cadence.md](docs/maintenance-cadence.md).
+
 ## Requirements
 
 - **Windows 10 or 11, x64.** There is no macOS or Linux build, and the code is Windows-only.

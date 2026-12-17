@@ -660,6 +660,16 @@ fn whole_folder_target(src: &Path) -> Result<ImportTarget> {
             have.join(", ")
         )));
     }
+    // A folder that holds only companions (a projector, a pure MTP/draft layer, a native pack's sidecars) has no
+    // model to import: keep the same protection as the preview instead of falling back to treating them as a model.
+    let companions = super::pack_companions(src);
+    if !companions.is_empty() {
+        return Err(Error::InvalidRequest(format!(
+            "{} holds only companion files ({}) and no model",
+            src.display(),
+            companions.join(", ")
+        )));
+    }
     let mut rels = Vec::new();
     let mut seen = 0usize;
     collect_files_capped(src, src, &mut rels, &mut seen, SCAN_MAX_FILES)?;
@@ -815,9 +825,17 @@ pub fn is_projector_file(name: &str) -> bool {
 ///
 /// A companion of a model family is not weights of its own (issues #75, #94 and #163): the `Vision.strata` picture
 /// file, an `MTP/` draft layer, a GGUF `mmproj` and a GGUF `*-MTP.gguf` draft belong to the model beside them, so a
-/// folder that holds one of those is a support folder of the model above it, never a second model.
+/// folder that holds one of those is a support folder of the model above it, never a second model. The name-only
+/// form is the fallback; callers with the file's path use [`is_weight_file_at`], which also checks a draft-named
+/// GGUF's header to keep a full model whose name mentions MTP.
 pub fn is_weight_file(name: &str) -> bool {
     ModelFormat::of(name).is_some() && !plinth_core::native::is_companion(name)
+}
+
+/// Whether the file at `path` is model weights on its own, using its header when its name suggests a draft.
+pub fn is_weight_file_at(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).map(str::to_owned).unwrap_or_else(|| path.to_string_lossy().into_owned());
+    ModelFormat::of(&name).is_some() && !crate::gguf_peek::is_companion(path)
 }
 
 /// What a native Strata package still lacks before it can run, as coded warnings for the import preview (issues #75
@@ -936,7 +954,7 @@ fn list_dir(root: &Path, dir: &Path, st: &mut Scan) -> Result<(Vec<String>, Vec<
 }
 
 /// Whether the files directly in one folder make it a model: weights, or safetensors beside their config.
-fn holds_weights(files: &[String]) -> bool {
+fn holds_weights(dir: &Path, files: &[String]) -> bool {
     let mut config = false;
     let mut safetensors = false;
     for f in files {
@@ -945,7 +963,7 @@ fn holds_weights(files: &[String]) -> bool {
             config = true;
         } else if n.ends_with(".safetensors") {
             safetensors = true;
-        } else if is_weight_file(f) {
+        } else if is_weight_file_at(&dir.join(f)) {
             return true;
         }
     }
@@ -959,7 +977,7 @@ fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, parent: Option<us
     if depth >= SCAN_MAX_DEPTH && !dirs.is_empty() {
         return Err(Error::InvalidRequest(format!("{} exceeds the import scan depth of {SCAN_MAX_DEPTH}; choose a folder closer to the model", root.display())));
     }
-    let owner = if holds_weights(&files) {
+    let owner = if holds_weights(dir, &files) {
         let folder = dir.file_name().and_then(|n| n.to_str())
             .ok_or_else(|| Error::InvalidRequest(format!("{} has no usable folder name", dir.display())))?;
         let format = files.iter().find_map(|f| ModelFormat::of(f)).expect("a model folder has recognised weights");
@@ -991,7 +1009,8 @@ fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, parent: Option<us
         // model's claim on its subtree. A weights-holding child replaces the owner there, so the ancestor never
         // claims the descendant model's files as well (issue #71); a plain folder passes the claim on, so one
         // model's support files stay with it.
-        let child_owner = if holds_weights(&list_dir_names(&child_dir)?) { None } else { owner };
+        let child_files = list_dir_names(&child_dir)?;
+        let child_owner = if holds_weights(&child_dir, &child_files) { None } else { owner };
         walk_models(root, &child_dir, &child_rel, depth + 1, child_owner, st)?;
     }
     Ok(())
@@ -1082,6 +1101,190 @@ mod tests {
     fn write(p: &Path, bytes: &[u8]) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, bytes).unwrap();
+    }
+
+    /// A small valid GGUF v3 header: enough metadata and tensor names for the import peek (no tensor data).
+    fn gguf_fixture(
+        arch: &str, kind: Option<&str>, block_count: Option<u32>, nextn: Option<u32>,
+        split: Option<(u32, u32)>, tensors: &[&str],
+    ) -> Vec<u8> {
+        fn string(out: &mut Vec<u8>, v: &str) {
+            out.extend((v.len() as u64).to_le_bytes());
+            out.extend(v.as_bytes());
+        }
+        let mut kvs: Vec<(String, u32, Vec<u8>)> = Vec::new();
+        let push_string = |key: String, value: &str, kvs: &mut Vec<(String, u32, Vec<u8>)>| {
+            let mut v = Vec::new();
+            string(&mut v, value);
+            kvs.push((key, 8, v));
+        };
+        let push_u32 = |key: String, value: u32, kvs: &mut Vec<(String, u32, Vec<u8>)>| {
+            kvs.push((key, 4, value.to_le_bytes().to_vec()));
+        };
+        if let Some(kind) = kind { push_string("general.type".into(), kind, &mut kvs); }
+        push_string("general.architecture".into(), arch, &mut kvs);
+        if let Some(blocks) = block_count { push_u32(format!("{arch}.block_count"), blocks, &mut kvs); }
+        if let Some(layers) = nextn { push_u32(format!("{arch}.nextn_predict_layers"), layers, &mut kvs); }
+        if let Some((no, count)) = split {
+            push_u32("split.no".into(), no, &mut kvs);
+            push_u32("split.count".into(), count, &mut kvs);
+        }
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend((tensors.len() as u64).to_le_bytes());
+        out.extend((kvs.len() as u64).to_le_bytes());
+        for (key, t, value) in &kvs {
+            string(&mut out, key);
+            out.extend(t.to_le_bytes());
+            out.extend(value);
+        }
+        for (i, name) in tensors.iter().enumerate() {
+            string(&mut out, name);
+            out.extend(1u32.to_le_bytes());
+            out.extend(4u64.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+            out.extend((i as u64 * 16).to_le_bytes());
+        }
+        out
+    }
+
+    /// The reported Windows whole-folder layout: the full Q8_0 model's name contains `MTP` as a word, and
+    /// `mmproj-BF16.gguf` sits beside it. The model header has a full qwen35 trunk plus one next-token layer;
+    /// it must be a model, not a `strata_sidecar_only` folder, and the projector stays attached.
+    #[test]
+    fn reported_mtp_named_full_model_with_projector_imports() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Qwen3.8-27B-Repro");
+        let model = "Qwen3.8-27B-TBrill-TurboFCFusion-735-882-Here-Uncen-NEO-CODER-MAX-MTP-Q8_0.gguf";
+        write(
+            &src.join(model),
+            &gguf_fixture(
+                "qwen35", Some("model"), Some(65), Some(1), None,
+                &["token_embd.weight", "output.weight", "blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight", "blk.64.nextn.enorm.weight", "blk.64.attn_q.weight"],
+            ),
+        );
+        write(&src.join("mmproj-BF16.gguf"), &gguf_fixture("clip", Some("mmproj"), None, None, None, &["mm.0.weight", "v.blk.0.attn_qkv.weight"]));
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(ids(&scan), ["local/Qwen3.8-27B-Repro"], "{scan:?}");
+        let c = &scan.candidates[0];
+        assert_eq!(c.format, ModelFormat::Gguf);
+        assert_eq!(c.files, [model, "mmproj-BF16.gguf"]);
+        assert_eq!(c.file_count, 2);
+        assert_eq!(c.bytes, fs::metadata(src.join(model)).unwrap().len() + fs::metadata(src.join("mmproj-BF16.gguf")).unwrap().len());
+        assert_eq!(pack_companions(&src), ["mmproj-BF16.gguf"], "the full model is not a companion");
+        let before = [fs::read(src.join(model)).unwrap(), fs::read(src.join("mmproj-BF16.gguf")).unwrap()];
+        // Direct whole-folder import and selective import both keep the model and its projector.
+        let direct = Library::open(d.path().join("lib-direct")).unwrap();
+        let report = direct.import_folder(&src, &crate::progress::NullSink).unwrap();
+        assert_eq!(report.manifest_id, "local/Qwen3.8-27B-Repro");
+        assert!(report.model_dir.join(model).is_file());
+        assert!(report.model_dir.join("mmproj-BF16.gguf").is_file());
+        let selected = Library::open(d.path().join("lib-selected")).unwrap();
+        let reports = selected.import_selected(&src, &scan.ids(), &crate::progress::NullSink).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].model_dir.join(model).is_file());
+        assert!(reports[0].model_dir.join("mmproj-BF16.gguf").is_file());
+        assert_eq!(fs::read(src.join(model)).unwrap(), before[0]);
+        assert_eq!(fs::read(src.join("mmproj-BF16.gguf")).unwrap(), before[1]);
+        // The same full model header without `general.type` is still a model, not the sidecar-only case.
+        let plain = d.path().join("Qwen3.8-27B-NoType");
+        write(&plain.join(model), &gguf_fixture("qwen35", None, Some(65), Some(1), None, &["blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"]));
+        write(&plain.join("mmproj-BF16.gguf"), &gguf_fixture("clip", Some("mmproj"), None, None, None, &["mm.0.weight"]));
+        let plain_scan = scan_import(&plain).unwrap();
+        assert_eq!(ids(&plain_scan), ["local/Qwen3.8-27B-NoType"], "{plain_scan:?}");
+        assert_eq!(plain_scan.candidates[0].files, [model, "mmproj-BF16.gguf"]);
+    }
+
+    /// Issue #163/#170 protection: a pure MTP draft (only `mtp.*` tensors, only next-token layers, or an
+    /// assistant architecture whose next-token layers are all its blocks) stays a companion, alone with a projector it
+    /// still names no model.
+    #[test]
+    fn pure_mtp_drafts_stay_companions_and_a_companion_only_folder_still_has_no_model() {
+        let d = tempfile::tempdir().unwrap();
+        let mtp_only = gguf_fixture(
+            "qwen4exp-mtp", None, Some(1), None, None,
+            &["mtp.fc_embedding.weight", "mtp.layers.0.self_attn.q_proj.weight", "mtp.layers.0.self_attn.k_proj.weight"],
+        );
+        let nextn_only = gguf_fixture(
+            "qwen35", None, Some(1), Some(1), None,
+            &["token_embd.weight", "blk.0.nextn.eh_proj.weight", "blk.0.nextn.enorm.weight"],
+        );
+        let assistant = gguf_fixture(
+            "gemma4-assistant", Some("model"), Some(2), Some(2), None,
+            &["token_embd.weight", "output_norm.weight", "nextn.pre_projection.weight", "blk.0.attn_norm.weight", "blk.1.ffn_up.weight"],
+        );
+        let src = d.path().join("OnlyDrafts");
+        write(&src.join("Qwen3.8-27B-MTP-Q8_0.gguf"), &mtp_only);
+        write(&src.join("draft-nextn-Q8_0.gguf"), &nextn_only);
+        write(&src.join("assistant-mtp-draft-Q8_0.gguf"), &assistant);
+        write(&src.join("mmproj-BF16.gguf"), &gguf_fixture("clip", Some("mmproj"), None, None, None, &["mm.0.weight"]));
+        assert!(scan_import(&src).unwrap().candidates.is_empty(), "no draft is a model of its own");
+        for name in ["Qwen3.8-27B-MTP-Q8_0.gguf", "draft-nextn-Q8_0.gguf", "assistant-mtp-draft-Q8_0.gguf", "mmproj-BF16.gguf"] {
+            assert!(!is_weight_file_at(&src.join(name)), "{name} is a companion");
+        }
+        assert_eq!(
+            pack_companions(&src),
+            ["Qwen3.8-27B-MTP-Q8_0.gguf", "assistant-mtp-draft-Q8_0.gguf", "draft-nextn-Q8_0.gguf", "mmproj-BF16.gguf"]
+        );
+        // The direct one-folder call refuses a companion-only folder too (no model directory is made).
+        let lib = Library::open(d.path().join("lib-pure")).unwrap();
+        let err = lib.import_folder(&src, &crate::progress::NullSink).unwrap_err();
+        assert!(err.to_string().contains("companion files") && err.to_string().contains("Qwen3.8-27B-MTP-Q8_0.gguf"), "{err}");
+        assert!(!d.path().join("lib-pure/models/local").exists());
+        // Native packs keep their name rule untouched.
+        let native = d.path().join("Native");
+        write(&native.join("Qwen4-35B-A3B-Compact-abliterated.strata"), &[1u8; 32]);
+        write(&native.join("MTP/Qwen4-35B-A3B-MTP-ptq-Q4_K_M.strata"), &[2u8; 32]);
+        assert_eq!(ids(&scan_import(&native).unwrap()), ["local/Native"]);
+        assert_eq!(pack_companions(&native), ["MTP/Qwen4-35B-A3B-MTP-ptq-Q4_K_M.strata"]);
+    }
+
+    /// A true draft layer beside a base model stays in the same family: the base is the model, the draft is its
+    /// companion, and both import together (issue #163).
+    #[test]
+    fn a_base_model_with_a_true_draft_stays_one_family() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Family");
+        let base = "Qwen3.8-27B-Q4_K_M.gguf";
+        let draft = "Qwen3.8-27B-MTP-Q8_0.gguf";
+        write(&src.join(base), &gguf_fixture("qwen35", Some("model"), Some(32), Some(1), None, &["blk.0.attn_q.weight", "blk.31.ffn_up.weight", "blk.31.nextn.eh_proj.weight"]));
+        write(&src.join(draft), &gguf_fixture("qwen35", None, Some(1), Some(1), None, &["blk.0.nextn.eh_proj.weight", "blk.0.nextn.enorm.weight"]));
+        assert!(is_weight_file_at(&src.join(base)));
+        assert!(!is_weight_file_at(&src.join(draft)));
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(ids(&scan), ["local/Family"]);
+        assert_eq!(scan.candidates[0].files, [draft, base]);
+        assert_eq!(pack_companions(&src), [draft]);
+        let lib = Library::open(d.path().join("lib")).unwrap();
+        let report = lib.import_selected(&src, &scan.ids(), &crate::progress::NullSink).unwrap();
+        assert_eq!(report[0].files.len(), 2, "the true draft stays attached to its model");
+        assert!(report[0].model_dir.join(base).is_file() && report[0].model_dir.join(draft).is_file());
+    }
+
+    /// Split shards of an MTP-named full model are one model; a metadata-only first shard and a missing later
+    /// shard are still recognised as the model (the import does not claim all shards are present).
+    #[test]
+    fn split_mtp_named_full_model_and_missing_shard_keep_their_role() {
+        let d = tempfile::tempdir().unwrap();
+        let complete = d.path().join("SplitMTP");
+        let first = "Qwen3.8-27B-MTP-Q8_0-00001-of-00002.gguf";
+        let second = "Qwen3.8-27B-MTP-Q8_0-00002-of-00002.gguf";
+        write(&complete.join(first), &gguf_fixture("qwen35", Some("model"), Some(2), Some(1), Some((0, 2)), &["blk.0.attn_q.weight", "blk.1.nextn.eh_proj.weight"]));
+        write(&complete.join(second), &gguf_fixture("qwen35", Some("model"), Some(2), Some(1), Some((1, 2)), &["blk.1.attn_q.weight"]));
+        let scan = scan_import(&complete).unwrap();
+        assert_eq!(ids(&scan), ["local/SplitMTP"]);
+        assert_eq!(scan.candidates[0].files, [first, second]);
+        assert!(is_weight_file_at(&complete.join(first)) && is_weight_file_at(&complete.join(second)));
+
+        // Metadata-only first shard of a 2-part split, the second part is absent: still the model, never a draft.
+        let missing = d.path().join("MissingShard");
+        write(&missing.join(first), &gguf_fixture("qwen35", Some("model"), Some(64), Some(1), Some((0, 2)), &[]));
+        assert!(is_weight_file_at(&missing.join(first)), "metadata says this is the trunk of a 64-block model");
+        let scan = scan_import(&missing).unwrap();
+        assert_eq!(ids(&scan), ["local/MissingShard"]);
+        assert_eq!(scan.candidates[0].files, [first]);
+        let lib = Library::open(d.path().join("lib")).unwrap();
+        assert!(lib.import_folder(&missing, &crate::progress::NullSink).is_ok(), "importing a kept shard is allowed; the engine reports the missing part");
     }
 
     #[test]

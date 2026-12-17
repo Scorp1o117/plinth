@@ -2,14 +2,14 @@
 //! instance, and the watcher that tells the UI when it died.
 
 use super::{
-    errors::{self, ui, UiErr, GO_PARAMS, GO_PREPARE, GO_WORKSPACE, OPEN_SETTINGS},
+    errors::{self, ui, UiErr, GO_MODELS, GO_PARAMS, GO_PREPARE, GO_WORKSPACE, OPEN_SETTINGS},
     hw::engine_facts,
     qeng,
     state::{now_ms, App, FallbackOffer, Instance, Owner, Slot},
 };
 use plinth_engines::{
     adapter::{EngineAdapter, Progress, ProgressEvent},
-    modelmeta::{resolve_draft_with, resolve_launch, resolve_model_file, resolve_ple, MmprojSetting, ModelStore},
+    modelmeta::{resolve_draft_with, resolve_launch, resolve_model_file, MmprojSetting, ModelStore},
     download::RuntimeDownloader,
     host::EngineHost,
     llama_cpp::{catalog as lcat, LlamaCppAdapter},
@@ -46,9 +46,11 @@ pub fn adapter(app: &App, root: &Path) -> LlamaCppAdapter {
 }
 
 fn scan_adapter(app: &App, root: &Path, include_saved: bool) -> LlamaCppAdapter {
-    // RuntimeDownloader::new only stores its arguments; it cannot fail today.
-    let dl = RuntimeDownloader::new(root).expect("RuntimeDownloader::new is infallible");
-    let mut a = LlamaCppAdapter::new(EngLibrary::new(root), Arc::new(dl)).with_mirrors(plinth_engines::mirrors::EngineMirrors::of_settings(&app.settings()));
+    let settings = app.settings();
+    // First installs must use the same explicit proxy and per-source time limits as updates.
+    let config = plinth_engines::download::engine_asset_config_with_proxy(settings.proxy.as_deref());
+    let dl = RuntimeDownloader::with_config(root, config).expect("RuntimeDownloader::with_config is infallible");
+    let mut a = LlamaCppAdapter::new(EngLibrary::new(root), Arc::new(dl)).with_mirrors(plinth_engines::mirrors::EngineMirrors::of_settings(&settings));
     for d in scan_dirs(app, include_saved) {
         a = a.with_scan_dir(d, "a folder you specified");
     }
@@ -426,17 +428,6 @@ pub(crate) fn mmproj_choice(lib: &EngLibrary, id: &str) -> Option<MmprojChoice> 
     }
 }
 
-/// The PLE table file the person chose for this model (issue #62), looked up for the engine that
-/// starts: only Strata's GGUF route reads one. A file that is gone or no longer holds the tensor
-/// refuses the start with the PLE message, never a silent fallback.
-fn ple_choice(lib: &EngLibrary, id: &str, profile_ple: Option<&str>, side: plinth_engines::adapter::SideInputs) -> Result<Option<PathBuf>, UiErr> {
-    let meta = match ModelStore::new(lib).get(id) {
-        Ok(m) => m,
-        Err(_) => return Ok(None),
-    };
-    resolve_ple(lib, &meta, profile_ple, side).map_err(|e| ui(Code::StrataNoPleSource, &[("model", json!(id)), ("tensor", json!(plinth_engines::qwen4::PLE_TENSOR)), ("file", json!(e.message.clone())), ("renamed", json!(""))], &[errors::GO_PREPARE]))
-}
-
 /// Is there a per-model launch file for this model (issue #219)? A file that exists but cannot be parsed still counts,
 /// so the start refuses with its sentence instead of falling back to other options. `resolve_launch` reads and validates it.
 fn launch_file_of(id: &str) -> Result<bool, UiErr> {
@@ -450,6 +441,14 @@ fn launch_file_of(id: &str) -> Result<bool, UiErr> {
             Err(ui(code, &[("detail", json!(detail)), ("path", json!(files.path_for(id).map(|p| p.display().to_string()).unwrap_or_default()))], &[GO_PARAMS]))
         }
     }
+}
+
+/// The refusal a start gives when a saved launch profile was named but the model library does not list the file the
+/// start resolved (a source an import in place no longer holds, or a file beside it). The saved profile is kept where it
+/// is and one model's launch options are never applied to another file; the sentence names the profile and the file and
+/// offers the models page, so the file is imported into the library or the model is started from its row.
+fn profile_not_in_library(name: &str, file: &Path) -> UiErr {
+    ui(Code::ProfileNotInLibrary, &[("profile", json!(name)), ("file", json!(file.display().to_string()))], &[GO_MODELS])
 }
 
 fn arg_after(args: &[String], flag: &str) -> Option<String> {
@@ -533,10 +532,12 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
         super::launch_check::listener(&host.gateway).map_err(fail)?;
         Some(host)
     };
+    let wanted = profile.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
     let adapter_dyn: Arc<dyn EngineAdapter> = if let Some(id) = q4 {
         let (a2, r2, p2) = (app.clone(), root.clone(), path.clone());
+        let wanted_for_ready = wanted.clone();
         let facts = engine_facts(&*app.hardware().await);
-        let pre = tokio::task::spawn_blocking(move || qeng::ready_or_explain(&a2, &r2, id, &p2, &facts).and_then(|w| qeng::make(&a2, &r2, id).map(|a| (w, a))))
+        let pre = tokio::task::spawn_blocking(move || qeng::ready_or_explain_for_profile(&a2, &r2, id, &p2, &facts, wanted_for_ready.as_deref()).and_then(|w| qeng::make(&a2, &r2, id).map(|a| (w, a))))
             .await
             .map_err(|e| UiErr::new(Coded::new(Code::InternalError).with("detail", e.to_string()), &[]))
             .map_err(fail)?
@@ -552,24 +553,42 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
         let ad = tokio::task::spawn_blocking(move || adapter(&a2, &r2)).await.map_err(|e| internal_plain(e.to_string())).map_err(fail)?;
         Arc::new(ad)
     };
+    let lib = EngLibrary::new(&root);
+    // Resolve the PLE table the chosen profile / launch file / saved setting will use before the strict model open:
+    // for Strata's GGUF route a proven missing last PLE piece opens through that explicit table; other engines keep
+    // the strict opener. This is the same resolution the options below use, so prepare/approval/start agree.
+    let pre_open_ple = if q4 == Some(EngineId::Strata) {
+        match model_id.as_deref() {
+            Some(_id) => qeng::ple_options_for_profile(&lib, &root, &path, adapter_dyn.side_inputs(), wanted.as_deref())
+                .map_err(fail)?
+                .ple_gguf,
+            None => None,
+        }
+    } else {
+        None
+    };
     let p2 = path.clone();
-    let model = tokio::task::spawn_blocking(move || if q4.is_some() { qeng::model_files(&p2).map_err(|u| plinth_engines::Error::Unsupported(u.english())) } else { ModelFiles::from_gguf(&p2) })
-        .await
-        .map_err(|e| internal_plain(e.to_string()))
-        .map_err(fail)?
-        .map_err(|e| errors::from_engines(&e))
-        .map_err(fail)?;
+    let ple_open = pre_open_ple.clone();
+    let model = tokio::task::spawn_blocking(move || -> Result<ModelFiles, UiErr> {
+        match q4 {
+            Some(engine) => qeng::model_files_for_launch(&p2, engine, ple_open.as_deref()),
+            None => ModelFiles::from_gguf(&p2).map_err(|e| errors::from_engines(&e)),
+        }
+    })
+    .await
+    .map_err(|e| internal_plain(e.to_string()))
+    .map_err(fail)?
+    .map_err(fail)?;
     // The model this start loads is the one that was approved, by its content: looked up again by name, it may be another file now.
     if q4.is_some() && approved.is_some() {
-        let (r2, p2, a2) = (root.clone(), path.clone(), approved.clone());
-        tokio::task::spawn_blocking(move || qeng::hold_to_approved(&r2, &p2, a2.as_ref()))
+        let (r2, p2, ple, a2, engine_id) = (root.clone(), path.clone(), pre_open_ple.clone(), approved.clone(), q4.unwrap_or(EngineId::LlamaCpp));
+        tokio::task::spawn_blocking(move || qeng::hold_to_approved_for_start(&r2, &p2, engine_id, ple.as_deref(), a2.as_ref()))
             .await
             .map_err(|e| internal_plain(e.to_string()))
             .map_err(fail)?
             .map_err(fail)?;
     }
-    let lib = EngLibrary::new(&root);
-    let wanted = profile.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    let wanted = wanted.as_deref();
     // Match last_good::preview even for callers that did not supply the UI default.
     let implicit = if let (Some(id), None) = (model_id.as_deref(), wanted) {
         let has_file = launch_file_of(id).map_err(fail)?;
@@ -591,14 +610,14 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
             o.draft_model = resolve_draft_with(&lib, l.draft.as_deref(), adapter_dyn.side_inputs(), &path, o.tuning.drafting)
                 .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
             // the chosen PLE table (issue #62), looked up only when this engine reads one
-            o.ple_gguf = ple_choice(&lib, id, l.ple.as_deref(), adapter_dyn.side_inputs()).map_err(fail)?;
+            o.ple_gguf = qeng::ple_for_launch(&lib, &path, id, l.ple.as_deref(), adapter_dyn.side_inputs()).map_err(fail)?;
             // the profile's extra arguments are judged for the engine that starts: a list saved for another engine is
             // refused whole (saying so), never silently stripped to the part this engine takes
             plinth_engines::check_extra_args_for(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), qeng::is_strata_native_engine(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), &path), &o.extra_args)
                 .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e))], &[GO_PARAMS])))?;
             (l.preset, o, l.profile)
         }
-        (None, Some(name)) => return Err(fail(ui(Code::ProfileNotInLibrary, &[("profile", json!(name))], &[]))),
+        (None, Some(name)) => return Err(fail(profile_not_in_library(name, &path))),
         // The model's own launch file (issue #219) drives a start with no profile chosen. It is read as it is on disk,
         // and a file that cannot be used refuses the start instead of starting with different options.
         (Some(id), None) if implicit.is_some() => {
@@ -610,7 +629,7 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
             let mut o = l.options;
             o.draft_model = resolve_draft_with(&lib, l.draft.as_deref(), adapter_dyn.side_inputs(), &path, o.tuning.drafting)
                 .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
-            o.ple_gguf = ple_choice(&lib, id, l.ple.as_deref(), adapter_dyn.side_inputs()).map_err(fail)?;
+            o.ple_gguf = qeng::ple_for_launch(&lib, &path, id, l.ple.as_deref(), adapter_dyn.side_inputs()).map_err(fail)?;
             plinth_engines::check_extra_args_for(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), qeng::is_strata_native_engine(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), &path), &o.extra_args)
                 .map_err(|e| fail(ui(Code::InvalidPreset, &[("detail", json!(e))], &[GO_PARAMS])))?;
             (l.preset, o, l.profile)
@@ -620,7 +639,7 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
             let (p, mut o) = preset_options(&preset).map_err(|e| fail(ui(Code::InvalidPreset, &[("detail", json!(e))], &[GO_PARAMS])))?;
             if let Some(id) = id {
                 o.mmproj = mmproj_choice(&lib, id);
-                o.ple_gguf = ple_choice(&lib, id, None, adapter_dyn.side_inputs()).map_err(fail)?;
+                o.ple_gguf = qeng::ple_for_launch(&lib, &path, id, None, adapter_dyn.side_inputs()).map_err(fail)?;
             }
             // Auto (the default) pairs the MTP draft layer next to the model; Off leaves it out (issue #163)
             o.draft_model = resolve_draft_with(&lib, None, adapter_dyn.side_inputs(), &path, o.tuning.drafting)
@@ -637,6 +656,16 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
     }
     if let Some(id) = model_id.as_deref() {
         last_good::apply_once(app, &lib, id, adapter_dyn.id(), preset_id, profile_used.as_deref(), &mut opts).map_err(fail)?;
+    }
+    // The actual resolved PLE table (saved choice, profile or launch file) is part of the approval identity: check it now,
+    // before an existing model is stopped, and let the host check it again under its locks before the process starts.
+    if approved.is_some() && q4 == Some(EngineId::Strata) {
+        let (r2, p2, ple, a2) = (root.clone(), path.clone(), opts.ple_gguf.clone(), approved.clone());
+        tokio::task::spawn_blocking(move || qeng::hold_to_approved_with_ple(&r2, &p2, ple.as_deref(), a2.as_ref()))
+            .await
+            .map_err(|e| internal_plain(e.to_string()))
+            .map_err(fail)?
+            .map_err(fail)?;
     }
     // A stale restore must fail before stopping the running model. Validate the
     // actual resolved options once, then use that same set for the new start.
@@ -1311,4 +1340,52 @@ mod tests {
         }
     }
 
+    /// Issue #291 (the report's extra pitfall): a launch profile is stored in the model's own folder inside the model
+    /// library, so a start that resolved a file the library does not list has no model to read the profile from. The
+    /// refusal names the profile and the file and keeps the profile on disk: another file is never given this model's
+    /// options, and a model imported into the library finds its profile again.
+    #[test]
+    fn a_named_profile_for_a_file_the_library_does_not_list_names_both_and_keeps_the_profile() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("Remote").join("imported");
+        let source = d.path().join("elsewhere");
+        let kept = source.join("Remote-Q8_0.gguf");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(&kept, [9u8; 4096]).unwrap();
+        std::fs::create_dir_all(&rev).unwrap();
+        let sidecar = json!({
+            "schema": 1, "source_folder": source, "imported_unix": 0,
+            "referenced": [{ "path": "Remote-Q8_0.gguf", "absolute": kept, "size": 4096, "sha256": "" }],
+        });
+        std::fs::write(rev.join(plinth_runtime::library::IMPORT_SIDECAR), serde_json::to_vec(&sidecar).unwrap()).unwrap();
+        let lib = EngLibrary::new(&library);
+        let id = "local/Remote/imported/Remote-Q8_0.gguf";
+        ModelStore::new(&lib)
+            .update(id, |m| {
+                m.profiles = vec![serde_json::from_value(json!({ "name": "128k-q8", "context": 65536 })).unwrap()];
+                m.default_profile = Some("128k-q8".into());
+                Ok(())
+            })
+            .unwrap();
+
+        // The file the model folder lists keeps the model's identity, so its default profile is the launch's.
+        assert_eq!(plinth_engines::manage::model_id_of_file(&lib, &kept).as_deref(), Some(id), "an import in place answers for its own file");
+        assert_eq!(resolve_launch(&lib, id, None, false).unwrap().options.context, Some(65536), "the default profile applies");
+        // A file beside the source that the import did not reference is not this model: no id, so no profile.
+        let beside = source.join("Remote-MTP-Q8_0.gguf");
+        std::fs::write(&beside, [8u8; 512]).unwrap();
+        assert_eq!(plinth_engines::manage::model_id_of_file(&lib, &beside), None, "a file the library does not list has no library id");
+        let saved_file = rev.join(plinth_engines::modelmeta::FILE_NAME);
+        let saved_before = std::fs::read(&saved_file).unwrap();
+        let u = profile_not_in_library("128k-q8", &beside);
+        assert_eq!(u.coded.code, Code::ProfileNotInLibrary);
+        assert_eq!(u.coded.params["profile"], json!("128k-q8"));
+        assert_eq!(u.coded.params["file"], json!(beside.display().to_string()), "the sentence names the file the start resolved");
+        assert!(u.next.iter().any(|n| n.1 == "choose_file"), "the sentence offers the models page: {:?}", u.next);
+        // and the saved profile is still there, exactly as saved: nothing was deleted or rewritten
+        assert_eq!(ModelStore::new(&lib).get(id).unwrap().default_profile.as_deref(), Some("128k-q8"));
+        assert_eq!(std::fs::read(&saved_file).unwrap(), saved_before, "the saved settings file is byte-for-byte unchanged");
+        assert_eq!(std::fs::read(&beside).unwrap(), [8u8; 512], "the unlisted source file is unchanged too");
+    }
 }

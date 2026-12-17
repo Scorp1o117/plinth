@@ -431,7 +431,8 @@ export async function useFile(l, w, switching) {
   const ticket = ++filePickTicket;
   await rememberFile(l, w.name);
   if (ticket !== filePickTicket) return;
-  const engine = targetEngine(l, w.name);
+  const previous = S.current;
+  let engine = targetEngine(l, w.name);
   const sel = { repo: l.repo, file: w.name, engine, ...(revision ? { revision } : { library_id }) };
   // The running row and the running file of the picker land here too: go to the Studio and start nothing.
   if (isRunningSelection(sel)) {
@@ -444,8 +445,26 @@ export async function useFile(l, w, switching) {
     FP.error = null;
     drawFiles();
     try {
+      if (/\.gguf$/i.test(w.name)) {
+        const id = entry.id || library_id || idOf(l.repo, w.name, revision);
+        // A saved launch file is authoritative for this exact target, not a repository card or the old process.
+        const bound = await launchEngineFor(id);
+        if (bound) sel.engine = engine = bound;
+      }
+      if (ticket !== filePickTicket) return;
+      if (!stillRunning(target)) { closeFiles(); toast(t('assets.changed'), 'info'); return; }
+      if (S.current !== previous) { FP.busy = false; drawFiles(); return; }
+      // A launch binding can turn the provisional engine choice into the exact running selection.
+      if (isRunningSelection(sel)) {
+        closeFiles();
+        go('workspace');
+        return;
+      }
       const preset = S.settings?.presets?.[l.repo]?.[w.name] ?? null;
       const profile = await defaultProfileFor(l.repo, w.name, engine, revision, library_id);
+      if (ticket !== filePickTicket) return;
+      if (!stillRunning(target)) { closeFiles(); toast(t('assets.changed'), 'info'); return; }
+      if (S.current !== previous) { FP.busy = false; drawFiles(); return; }
       const saved = await setCurrent(sel, { report: false });
       if (!saved.ok) {
         // The selection is still the saved one; the dialog stays open with the reason, so the same button retries.
@@ -468,7 +487,6 @@ export async function useFile(l, w, switching) {
   }
   closeFiles();
   // Resolve only the engine. A card may recommend a different quant or omit this file entirely.
-  const previous = S.current;
   const sameFile = previous?.repo === l.repo && previous.file === w.name
     && (previous.revision || null) === revision
     && (previous.library_id ? previous.library_id === entry.id : revision || l.id === l.repo + '@main');
@@ -486,17 +504,23 @@ export async function useFile(l, w, switching) {
   }
 }
 
+async function launchEngineFor(id) {
+  if (!id) return null;
+  try {
+    const r = await ask('GET', '/models/params', null, `model=${encodeURIComponent(id)}`);
+    if (r?.exists !== false && r?.file?.engine) return r.file.engine;
+  } catch { /* The backend still validates malformed launch files before starting. */ }
+  return null;
+}
+
 /** The engine this row's file is bound to when it is not the current selection. Explicit bindings come first: the
  *  file's own launch file (the same value the Parameters page reads), a native pack row's engine, and the engine an
  *  instance is already serving. Without one, the card's own recommendation decides (the same order a model pick
  *  uses: the card's default, the file's verdict, then the first engine the card lists). Another model's selection is
  *  never borrowed, and a `.gguf` never picks an engine from its extension. */
 async function paramsEngineFor(l, f, revision, id) {
-  // The launch file is the strongest binding: a page and a start that read it must agree with the selection.
-  try {
-    const r = await ask('GET', '/models/params', null, `model=${encodeURIComponent(id)}`);
-    if (r?.exists !== false && r?.file?.engine) return r.file.engine;
-  } catch { /* an unreadable file is the page's own problem; the selection still needs an engine */ }
+  const bound = await launchEngineFor(id);
+  if (bound) return bound;
   if (l.engine) return l.engine;
   if (S.instance?.repo === l.repo && S.instance.file === f.name && S.instance.engine) return S.instance.engine;
   const c = S.cards.get(l.repo) || await card(l.repo).catch(() => null);

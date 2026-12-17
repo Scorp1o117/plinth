@@ -278,6 +278,9 @@ pub enum EngineCommand {
         /// Strata only: the PLE table file to pass as `--ple-gguf` when no shard of the model holds
         /// `per_layer_token_embd.weight` (issue #62). The file must really contain that tensor, or the
         /// plan is refused. Usually the last shard of a multi-shard model, kept in another folder.
+        /// When only the last split piece is missing, an explicitly named pure PLE table fills it only
+        /// when the GGUF headers prove the missing piece holds only that table; otherwise the original
+        /// missing-shard refusal stays.
         #[arg(long = "ple-gguf", value_name = "FILE")]
         ple_gguf: Option<PathBuf>,
         /// The most the conversion may have written in its work folder, in bytes (finished steps of an earlier run count). The
@@ -383,6 +386,9 @@ pub struct RunArgs {
     /// Strata only: the PLE table file to pass as `--ple-gguf` when no shard of the model holds
     /// `per_layer_token_embd.weight` (issue #62). The file must really contain that tensor, or the
     /// start is refused. Usually the last shard of a multi-shard model, kept in another folder.
+    /// When only the last split piece is missing, an explicitly named pure PLE table fills it only
+    /// when the GGUF headers prove the missing piece holds only that table; otherwise the original
+    /// missing-shard refusal stays.
     #[arg(long = "ple-gguf", value_name = "FILE")]
     ple_gguf: Option<PathBuf>,
     /// Show what would run (command line, .bat, plain-language notes) without starting the engine or the gateway.
@@ -1101,6 +1107,10 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
             return Err(out::usage(format!("{} reads GGUF files; {} is a Basalt pack. Use --engine basalt for it.", id.label(), gguf.display())));
         }
         plinth_engines::basalt::native_pack::model_files(&gguf)?
+    } else if id == EngineId::Strata {
+        // Only Strata's GGUF route may pair a differently named pure PLE table with a missing last split piece; the
+        // opener itself verifies the split and PLE headers and otherwise keeps the original shard_missing refusal.
+        plinth_engines::qwen4::open_gguf_with_ple(&gguf, ple_gguf.as_deref())?
     } else {
         ModelFiles::from_gguf(&gguf)?
     };
@@ -1507,19 +1517,24 @@ fn list(mut lib: LibraryArgs) -> Res<u8> {
         lib.scan.extend(plinth_runtime::settings::engine_scan_dirs(&data).unwrap_or_default());
     }
     let hw = HardwareFacts::probe_basic();
+    let library = lib.library()?;
     let mut engines = Vec::new();
     for id in EngineId::ALL {
         let ad = lib.adapter_for(id)?;
         let a = ad.dynamic();
         // A listing runs nothing: a build is shown by the path it is in and what the receipt or the folder name says about its version. Only a
         // real start or an import runs `llama-server.exe --version` (a build whose version is not on disk says "unknown" until then).
-        engines.push((id, a.probe_support(&hw), a.recommend_build(&hw), a.installed(), a.discover_existing_readonly(), a.presets(), derived_line(&ad)));
+        let installed = a.installed();
+        let active = plinth_engines::active::read(&library, id).and_then(|pointer| {
+            installed.iter().find(|b| plinth_engines::active::dir_name(b) == pointer.active).map(|b| b.build.clone())
+        });
+        engines.push((id, a.probe_support(&hw), a.recommend_build(&hw), installed, a.discover_existing_readonly(), a.presets(), derived_line(&ad), active));
     }
     if out::json() {
         let v = json!({
             "hardware": hw,
-            "engines": engines.iter().map(|(id, s, r, i, f, p, d)| json!({
-                "id": id, "support": s, "recommended_build": r, "installed": i, "found": f, "presets": p, "derived": d,
+            "engines": engines.iter().map(|(id, s, r, i, f, p, d, active)| json!({
+                "id": id, "support": s, "recommended_build": active.as_ref().or(r.as_ref()), "active_build": active, "install_candidate": r, "installed": i, "found": f, "presets": p, "derived": d,
             })).collect::<Vec<_>>(),
         });
         out::print_json(v)?;
@@ -1541,10 +1556,13 @@ fn list(mut lib: LibraryArgs) -> Res<u8> {
     }
     println!("  RAM  {} total, {} free\n", gb(hw.ram_total_bytes), hw.ram_free_bytes.map_or("?".into(), gb));
     println!("Engines");
-    for (id, support, rec, installed, found, presets, derived) in &engines {
+    for (id, support, rec, installed, found, presets, derived, active) in &engines {
         println!("  {}  {}", id.as_str(), level_word(support.level));
         for r in &support.reasons {
             println!("    - {r}");
+        }
+        if let Some(b) = active {
+            println!("    active: {}", b.dir_name());
         }
         if let Some(r) = rec {
             println!("    would install: {} {} ({})", id.label(), r.version, r.backend.label());
@@ -1627,9 +1645,19 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     // Two openings: the model's identities are read first and the headers the choice uses after them, so a file replaced in between
     // is refused by the Host instead of being started on the facts of the file it replaced. The launch's other files (the projector,
     // the draft model) are part of the record resolved below, once the options exist.
-    let first = ModelFiles::open(&args.gguf)?;
+    let is_native_pack = args.gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("strata") || e.eq_ignore_ascii_case("basalt"));
+    let open_model = |ple: Option<&std::path::Path>| -> plinth_engines::Result<ModelFiles> {
+        // An incomplete Strata GGUF split may be paired only when the person explicitly named a PLE file and the
+        // engine is Strata; every other engine and path stays on the strict opener.
+        if explicit == Some(EngineId::Strata) && !is_native_pack {
+            plinth_engines::qwen4::open_gguf_with_ple(&args.gguf, ple)
+        } else {
+            ModelFiles::open(&args.gguf)
+        }
+    };
+    let first = open_model(args.ple_gguf.as_deref())?;
     let model_files = plinth_engines::host::ResolvedInputs::model_identities(&first)?;
-    let model = ModelFiles::open(&args.gguf)?;
+    let model = open_model(args.ple_gguf.as_deref())?;
     // Use the common hardware and model-family ranking unless the user picked an engine. Only Basalt reads a Basalt pack.
     let (order, support) = engine_order(&args.lib, &model, &hw)?;
     let engine = match explicit {

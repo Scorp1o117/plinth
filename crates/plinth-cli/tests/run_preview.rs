@@ -85,12 +85,12 @@ fn gguf_with_ple(path: &Path) {
     s(&mut b, "qwen4exp");
     s(&mut b, "per_layer_token_embd.weight");
     b.extend(2u32.to_le_bytes());
-    b.extend(4u64.to_le_bytes());
-    b.extend(4u64.to_le_bytes());
-    b.extend(0u32.to_le_bytes());
+    b.extend(128u64.to_le_bytes());
+    b.extend(2u64.to_le_bytes());
+    b.extend(8u32.to_le_bytes()); // Q8_0
     b.extend(0u64.to_le_bytes());
     b.resize(b.len().div_ceil(32) * 32, 0);
-    b.extend(vec![7u8; 64]);
+    b.extend(vec![7u8; 128 / 32 * 34 * 2]);
     std::fs::write(path, b).unwrap();
 }
 

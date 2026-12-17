@@ -34,6 +34,10 @@ export const mediaLabel = (m) => t(`media.${m || 'unknown'}`);
 /** The bare drive letter from "D:", "D:\" or "D:\Plinth\x"; each language template adds its own marker. */
 export const driveLetter = (p) => { const s = String(p ?? ''); const m = /^[A-Za-z]/.exec(s.trim()); return m ? m[0].toUpperCase() : s.replace(/[:\\/]+$/, ''); };
 export const verdictLabel = (v) => t(v.level_label ? `verdict.label.${v.level_label}` : `verdict.level.${v.level}`);
+/** True only for a slow verdict the backend did not label itself. An unlisted architecture, a missing estimate and an
+ *  embedding model arrive as slow with `level_label: unverified`: they are not "this combination will be slower", and a
+ *  page that repeats them as one would be saying something the engine did not. */
+export const isPlainSlow = (v) => v?.level === 'slow' && !v.level_label;
 /** Verdict as a word plus a glyph. Never colour alone. */
 export const verdictBadge = (v) => `<span class="badge ${LEVEL_BADGE[v.level] || 'mist'} verdict" data-level="${v.level}">${ico(LEVEL_ICON[v.level], true)}${esc(verdictLabel(v))}</span>`;
 

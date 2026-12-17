@@ -58,7 +58,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::contract::{Engine, LaunchSpec, Prepared};
 use crate::hardware::HardwareFacts;
-use crate::instances::{Instance, InstanceStore, QueueParams};
+use crate::instances::{EngineRef, Instance, InstanceStore, QueueParams};
 use crate::library::Library;
 use crate::manage::ManageError;
 use crate::port::PortRegistry;
@@ -984,6 +984,81 @@ impl InstanceRegistry {
         Ok(stored)
     }
 
+    /// Changes which installed build an instance runs (`POST /plinth/v1/instances/<alias>/engine`):
+    /// pins `engine` or makes the record follow the active build. Only a stopped instance may be
+    /// changed (409 `instance_running` otherwise): the process that is running keeps the build it
+    /// started with, and a definition that changed under it would make configured and actual
+    /// disagree. The write goes through the store, under its lock, and the entries are updated
+    /// before this answers; ids and the routing map are unchanged by a build choice.
+    pub async fn set_engine(&self, alias: &str, engine: EngineRef) -> Result<Instance, ManageError> {
+        let key = alias.trim().to_ascii_lowercase();
+        let entries = self.inner.entries.lock().await;
+        let Some(entry) = entries.get(&key).cloned() else {
+            return Err(mem_err(
+                404,
+                Code::InstanceUnknown,
+                format!("there is no instance called {alias:?}"),
+            )
+            .with("alias", alias.to_string()));
+        };
+        // The same lifecycle guard as `remove`: a start that has not reached the runner yet still
+        // owns this definition, and changing it underneath that start is not safe.
+        let _lifecycle = match entry.lifecycle.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err(mem_err(
+                    409,
+                    Code::InstanceRunning,
+                    format!(
+                        "instance {:?} is starting; wait for the start to finish or fail before choosing its build",
+                        entry.definition().alias
+                    ),
+                )
+                .with("alias", entry.definition().alias)
+                .with("state", "starting".to_string()));
+            }
+        };
+        let view = entry.runner.view();
+        if entry.busy() {
+            return Err(mem_err(
+                409,
+                Code::InstanceRunning,
+                format!(
+                    "instance {:?} is {}; stop it before choosing another build (the running process keeps the build it started with)",
+                    entry.definition().alias,
+                    view.state.as_str()
+                ),
+            )
+            .with("alias", entry.definition().alias)
+            .with("state", view.state.as_str().to_string()));
+        }
+        let mut def = self.inner.store.get(&entry.definition().alias)?;
+        if def.engine.id != engine.id {
+            return Err(mem_err(
+                400,
+                Code::InstanceInvalid,
+                format!(
+                    "instance {:?} runs {}; this command chooses a build of that engine, it does not change the engine",
+                    def.alias,
+                    def.engine.id.label()
+                ),
+            )
+            .with("alias", def.alias.clone())
+            .with("engine", def.engine.id.as_str()));
+        }
+        def.engine = engine;
+        self.inner.store.put(&def)?;
+        let stored = self.inner.store.get(&def.alias)?;
+        entry.set_definition(stored.clone());
+        drop(_lifecycle);
+        drop(entry);
+        drop(entries);
+        // The write is now on disk: refresh the fingerprints so the next `refresh` does not
+        // re-read this same change (a running instance's definition is never replaced under it).
+        self.refresh_fingerprints().await;
+        Ok(stored)
+    }
+
     /// Removes a definition and its map ids. Refused (409 `instance_running`) while the
     /// instance is running, starting or stopping: Plinth never stops an instance to remove it.
     pub async fn remove(&self, alias: &str) -> Result<(), ManageError> {
@@ -1065,6 +1140,15 @@ impl InstanceRegistry {
         alias: &str,
         args: InstanceStart<'_>,
     ) -> Result<RunnerOutcome, ManageError> {
+        self.start_checked(alias, args, None).await
+    }
+
+    pub(super) async fn start_checked(
+        &self,
+        alias: &str,
+        args: InstanceStart<'_>,
+        expected: Option<&Instance>,
+    ) -> Result<RunnerOutcome, ManageError> {
         let Some(entry) = self.entry(alias).await else {
             return Err(mem_err(
                 404,
@@ -1090,6 +1174,13 @@ impl InstanceRegistry {
             .with("alias", alias.to_string()));
         }
         let mut definition = entry.definition();
+        // Preparation happens outside the lifecycle lock. Never launch stale prepared
+        // arguments after another request has edited the definition in the meantime.
+        if expected.is_some_and(|snapshot| snapshot != &definition) {
+            return Err(mem_err(409, Code::InstanceInvalid,
+                format!("instance {alias:?} changed during preparation; retry the start"))
+                .with("alias", alias.to_string()));
+        }
         // Section 1.3 before anything else: which file may this instance run, and is its content
         // the recorded hash? A mismatch is answered here, with both digests, and nothing starts.
         let identity = self.model_identity(&definition).await?;

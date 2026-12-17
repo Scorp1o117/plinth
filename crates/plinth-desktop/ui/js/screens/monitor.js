@@ -86,6 +86,7 @@ export function update(what) {
     if (M.tab === 'live') paint();
     else if (M.tab === 'bench') { paintBenchRun(); paintBenchList(); }
   } else if (what === 'log' && M.tab === 'logs') appendLogLine();
+  else if (what === 'log-history' && M.tab === 'logs') buildLogs();
 }
 
 /* ---------- API ---------- */

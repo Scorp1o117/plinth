@@ -37,9 +37,14 @@
 //!   back, and from then on the hash is enforced.
 //! * `engine.build_dir` is library-relative, so a moved library keeps working.
 //! * `engine.version`, `engine.backend` and `engine.build_dir` are either all present (an
-//!   installed build is selected) or all `null` (none selected yet: the recorded intent of a
+//!   installed build is pinned) or all `null` (none selected yet: the recorded intent of a
 //!   migration that found no build, which the runner blocks structurally, section 9). A
 //!   half-null triple is invalid.
+//! * `engine.follow_active` (optional, default `false`) makes the instance use the engine's
+//!   **active** build (`engines/<engine>/active.json`) instead of a pinned one. It is written
+//!   only with the all-null triple; a record that pins a build never carries it. Following the
+//!   active build is a choice about future updates: the file is not rewritten when the active
+//!   build changes.
 //! * `port` is where the instance ran last time: diagnostics only, never reserved.
 //! * `keep_warm.mode` is `manual` (default), `keep_warm` or `auto_unload` (section 6.2).
 //! * `last_run` / `last_exit` are diagnostics and the last exit's own line, kept verbatim.
@@ -151,11 +156,11 @@ fn io_err(path: &Path, e: std::io::Error) -> ManageError {
 /// (`engines/<engine>/<version>-<backend>`), never absolute.
 ///
 /// `version`, `backend` and `build_dir` are either all present (an installed build is
-/// selected) or all `null` (none selected yet): that all-null triple is the recorded intent
-/// of a migration that found no build, and the runner blocks its start structurally
-/// (section 9) — there is no fallback build to invent. A half-null triple is invalid
-/// ([`Instance::validate`]); see [`EngineRef::no_build_selected`] and
-/// [`EngineRef::has_build_selected`].
+/// pinned) or all `null` (none selected yet, or `follow_active` is set): that all-null triple
+/// is the recorded intent of a migration that found no build, and the runner blocks its start
+/// structurally (section 9) — there is no fallback build to invent. A half-null triple is
+/// invalid ([`Instance::validate`]); see [`EngineRef::no_build_selected`],
+/// [`EngineRef::follow_active`] and [`EngineRef::has_build_selected`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineRef {
@@ -165,8 +170,13 @@ pub struct EngineRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     /// Library-relative path of the build folder, `/` separators; `null` together with
-    /// `version` and `backend` when no build is selected yet.
+    /// `version` and `backend` when no build is pinned.
     pub build_dir: Option<String>,
+    /// Use the engine's active build (`engines/<engine>/active.json`) instead of pinning one,
+    /// resolved at every start. Written only with the all-null triple; a pinned record keeps
+    /// `false` so an update never changes what it runs without the person choosing it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_active: bool,
 }
 
 impl EngineRef {
@@ -184,6 +194,7 @@ impl EngineRef {
             backend: Some(backend),
             commit,
             build_dir: Some(build_dir),
+            follow_active: false,
         }
     }
 
@@ -198,6 +209,34 @@ impl EngineRef {
             backend: None,
             commit: None,
             build_dir: None,
+            follow_active: false,
+        }
+    }
+
+    /// Follow the engine's active build (`engines/<engine>/active.json`) instead of pinning
+    /// one: the all-null triple plus `follow_active: true`. A build may not be installed when
+    /// this is written; [`Instance::resolve_engine`] says so at the next start.
+    pub fn follow_active(id: EngineId) -> Self {
+        Self {
+            id,
+            version: None,
+            backend: None,
+            commit: None,
+            build_dir: None,
+            follow_active: true,
+        }
+    }
+
+    /// The build this record pins, when it pins one (`follow_active` and the all-null record
+    /// answer `None`).
+    pub fn configured_build(&self) -> Option<crate::types::BuildRef> {
+        match (&self.version, self.backend) {
+            (Some(version), Some(backend)) if !self.follow_active => Some(crate::types::BuildRef {
+                engine: self.id,
+                version: version.clone(),
+                backend,
+            }),
+            _ => None,
         }
     }
 
@@ -212,7 +251,7 @@ impl EngineRef {
     /// `instance list --json` reports the record as the valid intent it is — with this note,
     /// not as a parse error.
     pub fn no_build_note(&self) -> Option<&'static str> {
-        if self.has_build_selected() {
+        if self.has_build_selected() || self.follow_active {
             None
         } else {
             Some("no build is installed for this instance yet")
@@ -238,6 +277,7 @@ impl EngineRef {
             backend: Some(build.build.backend),
             commit: build.commit.clone(),
             build_dir: Some(build_dir),
+            follow_active: false,
         }
     }
 }
@@ -643,6 +683,12 @@ impl Instance {
             }
             validate_build_dir(e.build_dir.as_deref().unwrap_or_default())?;
         }
+        if e.follow_active && !all_null {
+            return Err(
+                "engine.follow_active is true together with engine.version, engine.backend or engine.build_dir; follow the active build (all three null) or pin one build, never both"
+                    .into(),
+            );
+        }
         validate_model_ref(&self.model)?;
         validate_launch(&self.launch)?;
         if self.queue.waiters > 4 {
@@ -702,6 +748,153 @@ impl Instance {
             }
         }
         Ok(())
+    }
+
+    /// The engine build this instance resolves to **against the builds installed now**, for a
+    /// start and for `instance show`/`instance list`. A pinned build is matched by version and
+    /// backend and is never substituted: when it is not installed, `installed` and `problem`
+    /// say so rather than falling back to another build. A `follow_active` record takes the
+    /// first installed build (the active one, `engines/<engine>/active.json`, comes first).
+    pub fn engine_selection(&self, lib: &Library) -> EngineSelection {
+        let engine = self.engine.id;
+        let configured = self.engine.configured_build();
+        let active = crate::active::read(lib, engine)
+            .map(|p| p.active)
+            .filter(|name| !name.trim().is_empty());
+        let installed = crate::engine_build::installed_builds(lib, engine);
+        let (resolved, problem) = if self.engine.follow_active {
+            match installed.into_iter().next() {
+                Some(b) => (Some(b), None),
+                None => (
+                    None,
+                    Some(format!(
+                        "instance {:?} follows the active {} build, but no {} build is installed in {} yet; install one with `plinth engine install --engine {}`",
+                        self.alias,
+                        engine.label(),
+                        engine.label(),
+                        lib.root().display(),
+                        engine.as_str()
+                    )),
+                ),
+            }
+        } else if let Some(want) = &configured {
+            match installed
+                .into_iter()
+                .find(|b| b.build.version == want.version && b.build.backend == want.backend)
+            {
+                Some(b) => (Some(b), None),
+                None => (
+                    None,
+                    Some(format!(
+                        "instance {:?} selects the {} build {}, which is not installed in {} now; install it, or choose an installed build with `plinth instance engine {} --build <build>` or make it follow the active build with `plinth instance engine {} --follow-active`",
+                        self.alias,
+                        engine.label(),
+                        want.dir_name(),
+                        lib.root().display(),
+                        self.alias,
+                        self.alias
+                    )),
+                ),
+            }
+        } else {
+            (
+                None,
+                Some(format!(
+                    "no {} build is selected for instance {:?} yet; choose one with `plinth instance engine {} --build <build>` or `--follow-active`",
+                    engine.label(),
+                    self.alias,
+                    self.alias
+                )),
+            )
+        };
+        EngineSelection {
+            configured,
+            follow_active: self.engine.follow_active,
+            active,
+            installed: resolved,
+            problem,
+        }
+    }
+
+    /// The installed build a start must use now, or the refusal that names what is wrong. The
+    /// runner calls this before anything is spawned: a pinned build that is gone is a structural
+    /// refusal, never a silent switch to whatever `active.json` points at.
+    pub fn resolve_engine(&self, lib: &Library) -> std::result::Result<crate::types::InstalledBuild, ManageError> {
+        let selection = self.engine_selection(lib);
+        match selection.installed {
+            Some(b) => Ok(b),
+            None => Err(ManageError::new(
+                400,
+                Code::InstanceInvalid,
+                selection.problem.unwrap_or_else(|| format!("instance {:?} names no usable {} build", self.alias, self.engine.id.label())),
+            )
+            .with("alias", self.alias.clone())
+            .with("engine", self.engine.id.as_str())),
+        }
+    }
+}
+
+/// What an instance's engine reference resolves to against the builds installed now: what the
+/// file says, what the engine's active pointer says, and the build a start would use.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineSelection {
+    /// The build the record pins (`None` when it follows the active build or names none).
+    pub configured: Option<crate::types::BuildRef>,
+    /// Whether the record follows `engines/<engine>/active.json`.
+    pub follow_active: bool,
+    /// The folder name the engine's active pointer names, when one could be read.
+    pub active: Option<String>,
+    /// The installed build a start would use now (`None` when nothing usable is installed).
+    pub installed: Option<crate::types::InstalledBuild>,
+    /// Why there is no installed build, in one actionable sentence (`None` when there is one).
+    pub problem: Option<String>,
+}
+
+/// The installed build `word` names, for `plinth instance engine --build` and the management
+/// route: the build folder (`b12971-cuda12`), the library-relative folder
+/// (`engines/llama_cpp/b12971-cuda12`), or a version (`b12971`, or `0.1.66` for an engine whose
+/// folders carry a backend). Nothing is invented or imported: only builds already in the library
+/// answer, and an ambiguous version names the whole folder to type instead.
+pub fn choose_installed_build(
+    lib: &Library,
+    engine: EngineId,
+    word: &str,
+) -> std::result::Result<crate::types::InstalledBuild, String> {
+    let word = word.trim().replace('\\', "/");
+    let word = word.trim_end_matches('/');
+    if word.is_empty() {
+        return Err(format!("--build needs a {} build: its folder (for example b12971-cuda12) or its version", engine.label()));
+    }
+    let installed = crate::engine_build::installed_builds(lib, engine);
+    if installed.is_empty() {
+        return Err(format!(
+            "no {} build is installed in {} yet; install one with `plinth engine install --engine {}`",
+            engine.label(),
+            lib.root().display(),
+            engine.as_str()
+        ));
+    }
+    let folder = |b: &crate::types::InstalledBuild| b.build.dir_name();
+    let relative = |b: &crate::types::InstalledBuild| format!("engines/{}/{}", engine.as_str(), folder(b));
+    if let Some(b) = installed.iter().find(|b| folder(b) == word || relative(b) == word) {
+        return Ok(b.clone());
+    }
+    let version = |v: &str| v.trim().trim_start_matches(['v', 'V']).to_string();
+    let want = version(&word);
+    let matches: Vec<&crate::types::InstalledBuild> = installed.iter().filter(|b| version(&b.build.version) == want).collect();
+    match matches.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => Err(format!(
+            "no {} build {word:?} is installed in {}; the installed builds are {}",
+            engine.label(),
+            lib.root().display(),
+            installed.iter().map(|b| folder(b)).collect::<Vec<_>>().join(", ")
+        )),
+        many => Err(format!(
+            "more than one installed {} build is called {word:?} ({}); name the whole folder",
+            engine.label(),
+            many.iter().map(|b| folder(b)).collect::<Vec<_>>().join(", ")
+        )),
     }
 }
 
@@ -1537,6 +1730,132 @@ mod tests {
             ListedInstance::Instance(list.instances[0].clone()).note(),
             Some("no build is installed for this instance yet")
         );
+    }
+
+    #[test]
+    fn a_follow_active_record_round_trips_and_never_mixes_with_a_pin() {
+        let (_d, s) = store();
+        let mut inst = sample("default");
+        inst.engine = EngineRef::follow_active(EngineId::LlamaCpp);
+        s.put(&inst).unwrap();
+        let got = s.get("default").unwrap();
+        assert!(got.engine.follow_active);
+        assert!(!got.engine.has_build_selected());
+        assert!(got.engine.no_build_note().is_none(), "following is not the same as naming no build");
+        // the file says it follows, with the triple all null: nothing is rewritten when active.json moves
+        let raw: Value =
+            serde_json::from_slice(&std::fs::read(s.path("default").unwrap()).unwrap()).unwrap();
+        assert_eq!(raw["engine"]["follow_active"], true);
+        assert_eq!(raw["engine"]["version"], Value::Null);
+        assert_eq!(raw["engine"]["backend"], Value::Null);
+        assert_eq!(raw["engine"]["build_dir"], Value::Null);
+        // the truthful shape is one or the other: follow-active with a pin is invalid
+        let mut both = sample("coder");
+        both.engine.follow_active = true;
+        let e = s.put(&both).unwrap_err();
+        assert_eq!(e.code, "instance_invalid", "{e:?}");
+        assert!(e.message.contains("follow_active"), "{}", e.message);
+        // and a record written before this field reads exactly as it did: follow_active defaults false
+        let mut old = sample("writer");
+        old.engine = EngineRef::no_build_selected(EngineId::LlamaCpp);
+        let text = serde_json::to_string(&old).unwrap();
+        assert!(!text.contains("follow_active"), "a record with no choice is left without the field: {text}");
+        let back: Instance = serde_json::from_str(&text).unwrap();
+        assert!(!back.engine.follow_active);
+    }
+
+    /// The selection resolves against what is installed now: following takes the active build,
+    /// a pin is used exactly, and a pin that is gone is a refusal with both the name and the fix.
+    #[test]
+    fn an_engine_selection_prefers_active_and_never_substitutes_a_missing_pin() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::new(d.path().join("lib"));
+        installed(&lib, "0.1.66", Backend::Cuda13);
+        installed(&lib, "0.1.67", Backend::Cuda13);
+        crate::active::write(&lib, EngineId::Polystrata, "0.1.66-cuda13", Some("0.1.67-cuda13"), "test").unwrap();
+
+        let mut following = sample("default");
+        following.engine = EngineRef::follow_active(EngineId::Polystrata);
+        let sel = following.engine_selection(&lib);
+        assert!(sel.follow_active);
+        assert_eq!(sel.active.as_deref(), Some("0.1.66-cuda13"));
+        assert_eq!(sel.installed.as_ref().map(|b| b.build.version.as_str()), Some("0.1.66"), "the active build, not the newest");
+        assert!(sel.problem.is_none());
+        assert_eq!(following.resolve_engine(&lib).unwrap().build.version, "0.1.66");
+
+        let mut pinned = sample("coder");
+        pinned.engine = EngineRef::new(EngineId::Polystrata, "0.1.67", Backend::Cuda13, None);
+        let sel = pinned.engine_selection(&lib);
+        assert_eq!(sel.configured.as_ref().map(|b| b.dir_name()), Some("0.1.67-cuda13".to_string()));
+        assert_eq!(sel.installed.as_ref().map(|b| b.build.version.as_str()), Some("0.1.67"), "the pin wins over active");
+        assert!(sel.problem.is_none());
+
+        // A pin whose folder was pruned is not replaced by the active build: the start refuses and
+        // names the build, the folder and the command that chooses another one.
+        let mut gone = sample("writer");
+        gone.engine = EngineRef::new(EngineId::Polystrata, "0.1.65", Backend::Cuda13, None);
+        let sel = gone.engine_selection(&lib);
+        assert!(sel.installed.is_none());
+        assert!(sel.configured.is_some(), "the file still says what was pinned");
+        let problem = sel.problem.unwrap();
+        assert!(problem.contains("0.1.65-cuda13"), "{problem}");
+        assert!(problem.contains("not installed"), "{problem}");
+        assert!(problem.contains("instance engine writer --build"), "{problem}");
+        let e = gone.resolve_engine(&lib).unwrap_err();
+        assert_eq!(e.code, "instance_invalid", "{e:?}");
+        assert!(e.message.contains("0.1.65-cuda13"), "{}", e.message);
+
+        // No build at all: the no-build record is still the recorded intent it was, with its note.
+        let mut none = sample("plain");
+        none.engine = EngineRef::no_build_selected(EngineId::Polystrata);
+        let sel = none.engine_selection(&lib);
+        assert!(sel.installed.is_none());
+        assert!(sel.problem.unwrap().contains("no PolyStrata build is selected"), "no build selected is its own sentence");
+    }
+
+    #[test]
+    fn choosing_an_installed_build_takes_a_folder_a_version_or_a_refusal() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::new(d.path().join("lib"));
+        installed(&lib, "0.1.66", Backend::Cuda13);
+        installed(&lib, "0.1.66", Backend::Cuda12);
+        // an exact folder, and its library-relative spelling
+        assert_eq!(choose_installed_build(&lib, EngineId::Polystrata, "0.1.66-cuda13").unwrap().build.dir_name(), "0.1.66-cuda13");
+        assert_eq!(choose_installed_build(&lib, EngineId::Polystrata, "engines/polystrata/0.1.66-cuda12").unwrap().build.dir_name(), "0.1.66-cuda12");
+        // a version that names two installed backends is ambiguous, and the sentence says which folders to type
+        let e = choose_installed_build(&lib, EngineId::Polystrata, "0.1.66").unwrap_err();
+        assert!(e.contains("more than one"), "{e}");
+        assert!(e.contains("0.1.66-cuda12") && e.contains("0.1.66-cuda13"), "{e}");
+        // nothing is invented: a build not in the library lists what is
+        let e = choose_installed_build(&lib, EngineId::Polystrata, "0.1.70").unwrap_err();
+        assert!(e.contains("is installed"), "{e}");
+        assert!(e.contains("0.1.66-cuda13"), "{e}");
+        // and an engine with nothing installed says how to install one
+        let e = choose_installed_build(&lib, EngineId::Basalt, "v0.7.1").unwrap_err();
+        assert!(e.contains("no Basalt build is installed"), "{e}");
+        assert!(e.contains("plinth engine install"), "{e}");
+    }
+
+    /// One installed PolyStrata build, made the way the engine's own importer writes it: an
+    /// `engine.json` the library's reader accepts and the executable it names.
+    fn installed(lib: &Library, version: &str, backend: Backend) {
+        let dir = lib.build_dir(EngineId::Polystrata, &format!("{version}-{}", backend.as_str()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("strata-poly.exe"), b"not a program").unwrap();
+        let record = serde_json::json!({
+            "engine": "polystrata",
+            "version": version,
+            "backend": backend,
+            "commit": null,
+            "mode": "downloaded",
+            "server_exe": "strata-poly.exe",
+            "bin_dir": "",
+            "components": {},
+            "imported_from": null,
+            "created_at": "2026-12-14T00:00:00.000Z",
+            "manifest": null,
+        });
+        std::fs::write(dir.join("engine.json"), serde_json::to_vec(&record).unwrap()).unwrap();
     }
 
     #[test]

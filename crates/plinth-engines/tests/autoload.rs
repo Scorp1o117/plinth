@@ -658,7 +658,7 @@ async fn the_fit_route_estimates_the_tuning_that_will_start_and_refuses_a_bad_on
     assert_eq!(need(&same), need(&q8), "{same}");
 
     // a cache type no engine has is refused with its own code, never silently estimated as f16
-    let (s, bad) = post(&c, url, &json!({"model": ALPHA, "tuning": {"cache_type": "q5_1"}})).await;
+    let (s, bad) = post(&c, url, &json!({"model": ALPHA, "tuning": {"cache_type": "q3_k"}})).await;
     assert_eq!(s, 422, "{bad}");
     assert_eq!(bad["error"]["type"], "invalid_model_settings", "{bad}");
 }
@@ -1407,15 +1407,14 @@ async fn auto_load_of_a_gpu_start_warns_when_the_probed_card_cannot_be_tied_to_a
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn auto_load_runs_the_processor_plan_when_the_estimate_chose_it_and_otherwise_compares_the_card() {
+async fn auto_load_keeps_the_requested_device_even_when_the_estimate_prefers_cpu() {
     use plinth_engines::{GpuFacts, GpuVendor};
     let t = tempfile::tempdir().unwrap();
     let r = rig_with(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::LlamaCpp), plinth_engines::Backend::Cuda12).await;
     let c = client();
     allow(&c, &r.base, ALPHA).await;
     let url = format!("{}/v1/chat/completions", r.base);
-    // a card so small that the best plan is the processor, with no reading of its free memory: the start is made to
-    // match the plan (nothing on the card) instead of being refused or left to the engine
+    // A tiny card without a reading is a warning. The original request still reaches the adapter.
     let tiny = HardwareFacts { gpus: vec![GpuFacts { name: "Test GPU".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 1, vram_free_mib: None, compute_capability: None, driver_version: None }], ..roomy_pc() };
     r.m.set_hardware_override(Some(tiny));
     let (s, v) = post(&c, url.clone(), &chat("alpha")).await;
@@ -1578,23 +1577,23 @@ async fn polystrata_nvfp4_profile(c: &reqwest::Client, base: &str) {
     assert_eq!(s, 200, "{v}");
 }
 
-/// Issue #288 and the owner's rule: the unified estimate asks for more video memory than the old, llama.cpp-shaped one did for
-/// a PolyStrata start (the old bound put every expert in RAM). That must not become a refusal: the estimate is shown, the
-/// verdict is not faked, and the request reaches the engine.
+/// Dynamic expert placement is unconfirmed, even if a static projection exceeds free VRAM.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_polystrata_start_the_unified_estimate_says_does_not_fit_still_reaches_the_engine() {
+async fn polystrata_reports_dynamic_placement_and_the_request_reaches_the_engine() {
     let t = tempfile::tempdir().unwrap();
     let r = rig_full(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::Polystrata), plinth_engines::Backend::Cuda12, Some(vec![device("CUDA0", "Test GPU")])).await;
     let c = client();
-    // a Qwen4-shaped model of 12 GiB on a card with 8 GiB free
+    // Qwen4-shaped fixture with 6000 MiB free.
     put_sparse_qwen4(t.path(), ALPHA, 13 << 30);
     r.m.set_hardware_override(Some(gpu_pc(Some(6000))));
     polystrata_nvfp4_profile(&c, &r.base).await;
 
-    // the estimate says the start does not fit, and does not pretend otherwise
+    // Keep the projection visible without declaring the launch impossible.
     let (s, v) = post(&c, format!("{}/plinth/v1/models/fit", r.base), &json!({"model": ALPHA, "profile": "Poly", "engine": "polystrata"})).await;
     assert_eq!(s, 200, "{v}");
-    assert_eq!((v["report"]["fits"].as_bool(), v["report"]["code"].as_str()), (Some(false), Some("not_enough_vram")), "{v}");
+    assert_eq!((v["report"]["fits"].as_bool(), v["report"]["code"].as_str()), (Some(true), None), "{v}");
+    assert!(v["report"]["unconfirmed"].as_array().is_some_and(|u| !u.is_empty()), "{v}");
+    assert!(v["report"]["offload"].is_null(), "{v}");
     assert!(v["report"]["need_vram_bytes"].as_u64().unwrap() > 6000 * (1 << 20), "the unified placement asks for weights on the card: {v}");
 
     // and the request still reaches the engine, which answers

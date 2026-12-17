@@ -187,8 +187,29 @@ pub fn overhead_for(engine: &str) -> &'static Overhead {
 pub struct KvLayer {
     /// K plus V elements stored per token (0 for layers without a KV cache).
     pub elems: u64,
+    /// Elements of the K and V planes per token; their sum is `elems`. A unified cache (MLA's one compressed
+    /// latent/rope plane) keeps `v_elems = 0` and is priced with the larger of the two formats, as before.
+    #[serde(skip)]
+    pub k_elems: u64,
+    #[serde(skip)]
+    pub v_elems: u64,
     /// Sliding-window size when the layer only attends to the last `window` tokens.
     pub window: Option<u64>,
+}
+
+impl KvLayer {
+    /// A layer whose K and V elements are known separately (standard attention).
+    pub fn split(k_elems: u64, v_elems: u64, window: Option<u64>) -> KvLayer {
+        KvLayer { elems: k_elems + v_elems, k_elems, v_elems, window }
+    }
+    /// A single-plane cache (MLA latent/rope): priced with the larger of the K and V formats.
+    pub fn unified(elems: u64, window: Option<u64>) -> KvLayer {
+        KvLayer { elems, k_elems: elems, v_elems: 0, window }
+    }
+    /// A summary layer whose total elements divide evenly between K and V (catalog/compact shape).
+    pub fn balanced(elems: u64, window: Option<u64>) -> KvLayer {
+        KvLayer::split(elems / 2, elems - elems / 2, window)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -299,14 +320,15 @@ impl ModelShape {
         let indexer = h.arch_u64("attention.indexer.key_length").unwrap_or(0);
         let kv = (0..n_run as usize)
             .map(|il| {
-                let elems = if !has_kv[il] {
-                    0
+                if !has_kv[il] {
+                    KvLayer::unified(0, if swa[il] { window } else { None })
                 } else if let Some(r) = kv_lora {
-                    r + rope_dim + 2 * indexer
+                    // MLA stores one compressed latent/rope plane; it cannot split K and V formats.
+                    KvLayer::unified(r + rope_dim + 2 * indexer, if swa[il] { window } else { None })
                 } else {
-                    kv_heads.get(il).copied().unwrap_or(0) * (key_len + val_len) + 2 * indexer
-                };
-                KvLayer { elems, window: if swa[il] { window } else { None } }
+                    let heads = kv_heads.get(il).copied().unwrap_or(0);
+                    KvLayer::split(heads * key_len + 2 * indexer, heads * val_len, if swa[il] { window } else { None })
+                }
             })
             .collect::<Vec<_>>();
 
@@ -366,14 +388,14 @@ impl ModelShape {
                 let kind = c.layer_types.get(il).map(String::as_str).unwrap_or("full_attention");
                 let linear = matches!(kind, "linear_attention" | "mamba" | "ssm" | "recurrent");
                 let sliding = kind.starts_with("sliding");
-                let elems = if linear {
-                    0
+                if linear {
+                    KvLayer::unified(0, if sliding { c.sliding_window } else { None })
                 } else if let Some(r) = c.kv_lora_rank {
-                    r + c.qk_rope_head_dim.unwrap_or(0)
+                    KvLayer::unified(r + c.qk_rope_head_dim.unwrap_or(0), if sliding { c.sliding_window } else { None })
                 } else {
-                    kv_heads * head_dim * 2
-                };
-                KvLayer { elems, window: if sliding { c.sliding_window } else { None } }
+                    let plane = kv_heads * head_dim;
+                    KvLayer::split(plane, plane, if sliding { c.sliding_window } else { None })
+                }
             })
             .collect();
         if traits.recurrent {
@@ -402,30 +424,44 @@ impl ModelShape {
 
     /// KV cache bytes of all layers at `ctx` tokens (plus recurrent state).
     pub fn kv_bytes(&self, ctx: u64, kv: KvType, ubatch: u64) -> u64 {
-        self.kv.iter().map(|l| layer_kv_bytes(l, ctx, kv, ubatch)).sum::<u64>() + self.state_bytes
+        self.kv_bytes_split(ctx, kv, kv, ubatch)
+    }
+
+    /// KV cache bytes when K and V use their own formats (`-ctk`/`-ctv`): standard-attention layers charge their
+    /// K and V elements at the matching format; a unified (MLA) layer is charged at the larger one.
+    pub fn kv_bytes_split(&self, ctx: u64, k: KvType, v: KvType, ubatch: u64) -> u64 {
+        self.kv.iter().map(|l| layer_kv_bytes(l, ctx, k, v, ubatch)).sum::<u64>() + self.state_bytes
     }
 }
 
-/// The compute buffer of one micro-batch for a model of this shape (see [`Overhead`]).
-fn compute_for(s: &ModelShape, o: &Overhead, flash_attention: bool, ubatch: u64, ctx: u64) -> u64 {
+/// The compute buffer of one micro-batch for a model described by its raw shape values (see [`Overhead`]).
+///
+/// This is the one formula behind both the memory estimate ([`Estimator`]) and the llama.cpp placement reserve, so the two
+/// cannot drift on the context mask or the score matrices Flash Attention off materialises. An unknown feed-forward width
+/// (`0`) is taken as the common 3x, matching [`ModelShape::from_gguf`] when the header has no `feed_forward_length`.
+pub fn compute_buffer_bytes(arch: &str, n_embd: u64, n_head: u64, n_ff: u64, n_vocab: Option<u64>, o: &Overhead, flash_attention: bool, ubatch: u64, ctx: u64) -> u64 {
     let ub = ubatch.max(1);
-    let n_embd = s.n_embd.max(256);
-    // an unknown feed-forward width is taken as the common 3x
-    let n_ff = if s.n_ff > 0 { s.n_ff } else { 3 * n_embd };
+    let n_embd = n_embd.max(256);
+    let n_ff = if n_ff > 0 { n_ff } else { 3 * n_embd };
     let mut b = ub * (o.gpu_compute_per_embd * n_embd + o.gpu_compute_per_ff * n_ff);
-    if LOGITS_IN_COMPUTE.contains(&s.arch.as_str()) {
-        b += ub * s.n_vocab.unwrap_or(150_000) * 4;
+    if LOGITS_IN_COMPUTE.contains(&arch) {
+        b += ub * n_vocab.unwrap_or(150_000) * 4;
     }
     // attention mask (f16, ubatch x ctx)
     b += ub * ctx * 2;
     if !flash_attention {
         // without flash attention the score matrices are materialised: heads x ctx x ubatch floats
-        b += s.n_head.max(8) * ctx * ub * 4;
+        b += n_head.max(8) * ctx * ub * 4;
     }
     b
 }
 
-fn layer_kv_bytes(l: &KvLayer, ctx: u64, kv: KvType, ubatch: u64) -> u64 {
+/// The compute buffer of one micro-batch for a model of this shape (see [`Overhead`]).
+fn compute_for(s: &ModelShape, o: &Overhead, flash_attention: bool, ubatch: u64, ctx: u64) -> u64 {
+    compute_buffer_bytes(&s.arch, s.n_embd, s.n_head, s.n_ff, s.n_vocab, o, flash_attention, ubatch, ctx)
+}
+
+fn layer_kv_bytes(l: &KvLayer, ctx: u64, k: KvType, v: KvType, ubatch: u64) -> u64 {
     if l.elems == 0 {
         return 0;
     }
@@ -433,7 +469,14 @@ fn layer_kv_bytes(l: &KvLayer, ctx: u64, kv: KvType, ubatch: u64) -> u64 {
         Some(w) => ctx.min(w + ubatch),
         None => ctx,
     };
-    (l.elems as f64 * tokens as f64 * kv.bytes_per_element()) as u64
+    let per_token = if l.v_elems == 0 {
+        // A unified plane (MLA latent/rope): price it with the wider format, as a single `kv` setting did.
+        let wider = if k.bytes_per_element() >= v.bytes_per_element() { k } else { v };
+        l.elems as f64 * wider.bytes_per_element()
+    } else {
+        l.k_elems as f64 * k.bytes_per_element() + l.v_elems as f64 * v.bytes_per_element()
+    };
+    (per_token * tokens as f64) as u64
 }
 
 /// Which architecture families the KV model must treat specially (from the pinned llama.cpp's own predicates).
@@ -782,8 +825,8 @@ impl ExtraModel {
             .iter()
             .filter(|l| l.elems > 0)
             .max_by_key(|l| l.window.is_none())
-            .map(|l| KvLayer { elems: l.elems, window: None })
-            .unwrap_or(KvLayer { elems: 0, window: None });
+            .map(|l| KvLayer { elems: l.elems, k_elems: l.k_elems, v_elems: l.v_elems, window: None })
+            .unwrap_or_else(|| KvLayer::unified(0, None));
         ExtraModel {
             kind: ExtraKind::Mtp,
             label: label.into(),
@@ -811,8 +854,8 @@ impl ExtraModel {
         (bytes > 0).then(|| ExtraModel::mtp("MTP blocks", shape, n_mtp, bytes))
     }
 
-    fn cost(&self, ctx: u64, kv: KvType, o: &Overhead, flash: bool, on_gpu: bool) -> ExtraCost {
-        let kv_bytes = self.kv.iter().map(|l| layer_kv_bytes(l, ctx, kv, o.ubatch)).sum::<u64>() + self.state_bytes;
+    fn cost(&self, ctx: u64, k: KvType, v: KvType, o: &Overhead, flash: bool, on_gpu: bool) -> ExtraCost {
+        let kv_bytes = self.kv.iter().map(|l| layer_kv_bytes(l, ctx, k, v, o.ubatch)).sum::<u64>() + self.state_bytes;
         let compute = match &self.compute_shape {
             Some(s) => compute_for(s, o, flash, o.ubatch, ctx),
             None => self.compute_fixed,
@@ -915,6 +958,13 @@ pub struct Estimator<'a> {
     pub hw: &'a Hardware,
     pub overhead: &'a Overhead,
     pub kv: KvType,
+    /// The V cache format when it differs from K (`-ctk`/`-ctv`); equal to `kv` unless a caller sets a mixed pair.
+    /// Standard-attention layers charge K and V at their own formats; MLA/unified layers keep the wider format.
+    pub kv_v: KvType,
+    /// The draft model / MTP blocks have their own cache formats: llama.cpp defaults both planes to f16 unless its
+    /// draft-cache flags (`-ctkd`/`-ctvd`, `--cache-type-{k,v}-draft`, `--spec-draft-type-{k,v}`) override them.
+    pub draft_kv: KvType,
+    pub draft_kv_v: KvType,
     /// Whether Flash Attention is on in the launch this estimate is for. It changes the compute buffer (off materialises the
     /// score matrices), so it must be the launch's own setting, not only what the card supports.
     pub flash_attention: bool,
@@ -936,7 +986,7 @@ impl<'a> Estimator<'a> {
     /// auto-load).
     pub fn for_engine(shape: &'a ModelShape, weights: &'a WeightProfile, hw: &'a Hardware, engine: &str, ubatch: u64) -> Self {
         let overhead = overhead_for(engine);
-        Estimator { shape, weights, hw, overhead, kv: KvType::F16, flash_attention: hw.flash_attention_supported(), ubatch: ubatch.max(1), extras: Vec::new() }
+        Estimator { shape, weights, hw, overhead, kv: KvType::F16, kv_v: KvType::F16, draft_kv: KvType::F16, draft_kv_v: KvType::F16, flash_attention: hw.flash_attention_supported(), ubatch: ubatch.max(1), extras: Vec::new() }
     }
 
     /// The overhead table with this estimate's micro-batch, for the costs that are sized by it.
@@ -960,7 +1010,7 @@ impl<'a> Estimator<'a> {
     }
 
     fn layer_kv(&self, il: usize, ctx: u64) -> u64 {
-        layer_kv_bytes(&self.shape.kv[il], ctx, self.kv, self.ubatch)
+        layer_kv_bytes(&self.shape.kv[il], ctx, self.kv, self.kv_v, self.ubatch)
     }
 
     /// Cost of putting a set of layers on the GPU (`on_gpu(il)`), with `experts_on_gpu(il)` deciding about experts.
@@ -999,7 +1049,7 @@ impl<'a> Estimator<'a> {
         ram.fixed = self.overhead.host_fixed_bytes;
         let overhead = self.overhead();
         for x in &self.extras {
-            let c = x.cost(ctx, self.kv, &overhead, self.flash_attention, any_gpu);
+            let c = x.cost(ctx, self.draft_kv, self.draft_kv_v, &overhead, self.flash_attention, any_gpu);
             let p = if any_gpu { &mut vram } else { &mut ram };
             p.weights += c.weights_bytes;
             p.kv += c.kv_bytes;
@@ -1012,7 +1062,7 @@ impl<'a> Estimator<'a> {
         let uv = self.hw.usable_vram();
         let ur = self.hw.usable_ram();
         let (vram, ram) = (vram_parts.total(), ram_parts.total());
-        let kv_total = self.shape.kv_bytes(ctx, self.kv, self.ubatch);
+        let kv_total = self.shape.kv_bytes_split(ctx, self.kv, self.kv_v, self.ubatch);
         let fits_vram = vram <= uv;
         let fits_ram = ram <= ur;
         let tight = !fits_ram && ram <= self.hw.ram_bytes * 95 / 100;
@@ -1033,7 +1083,7 @@ impl<'a> Estimator<'a> {
             tight,
             extras: {
                 let overhead = self.overhead();
-                self.extras.iter().map(|x| x.cost(ctx, self.kv, &overhead, self.flash_attention, !matches!(offload, Offload::CpuOnly))).collect()
+                self.extras.iter().map(|x| x.cost(ctx, self.draft_kv, self.draft_kv_v, &overhead, self.flash_attention, !matches!(offload, Offload::CpuOnly))).collect()
             },
             reasons: vec![],
         };
@@ -1253,6 +1303,10 @@ mod tests {
         // 2 (K and V) * 32 * 8192 * 8 * 128 * 2 bytes = 1 GiB
         assert_eq!(s.kv_bytes(8192, KvType::F16, 512), 1 << 30);
         assert_eq!(s.kv_bytes(8192, KvType::Q8_0, 512), (1u64 << 30) * 17 / 32);
+        // Mixed formats charge K and V separately: q4_0 K (18/32 bytes) and f16 V (2 bytes) over 32 * 8192 * 8 * 128 elements each.
+        let plane = 32u64 * 8192 * 8 * 128;
+        let expect = (plane as f64 * (18.0 / 32.0 + 2.0)) as u64;
+        assert_eq!(s.kv_bytes_split(8192, KvType::Q4_0, KvType::F16, 512), expect);
         assert_eq!(s.context_train, Some(131072));
     }
 
@@ -1608,7 +1662,7 @@ mod tests {
         assert_eq!(x.weights_bytes, (1000 + 100) * 4, "only blk.4.* (f32)");
         assert_eq!(x.kv.len(), 1);
         // 1 block * 8 heads * (128 + 128) elements * 1000 tokens * 2 bytes
-        let c = x.cost(1000, KvType::F16, overhead_for("llama_cpp"), true, true);
+        let c = x.cost(1000, KvType::F16, KvType::F16, overhead_for("llama_cpp"), true, true);
         assert_eq!(c.kv_bytes, 8 * 256 * 1000 * 2);
         // a file without the key, or an MTP key with no tensors read, adds nothing
         let plain = header(dense_llama(4, 8).tensor("blk.0.attn_q.weight", &[10, 10], 0));

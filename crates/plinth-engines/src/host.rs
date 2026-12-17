@@ -900,9 +900,9 @@ impl EngineHost {
                     return Err(crate::error::Error::refused(
                         Code::NeedsPreparation,
                         format!(
-                            "{} needs its converted files (about {:.1} GB in {}) before it can be loaded by a request; nothing was converted or started. Load it once from the models page to prepare it.",
+                            "{} needs its converted files (about {} in {}) before it can be loaded by a request; nothing was converted or started. Load it once from the models page to prepare it.",
                             adapter.id().label(),
-                            d.needs_bytes as f64 / 1e9,
+                            plinth_core::tmpl::fmt_bytes(d.needs_bytes as f64, false),
                             d.dir.display()
                         ),
                         params,
@@ -915,9 +915,9 @@ impl EngineHost {
                 return Err(crate::error::Error::refused(
                     Code::NeedsPreparation,
                     format!(
-                        "{} needs about {:.1} GB of prepared files before it can be loaded by a request; nothing was converted or started. Load it once from the models page to prepare it.",
+                        "{} needs about {} of prepared files before it can be loaded by a request; nothing was converted or started. Load it once from the models page to prepare it.",
                         adapter.id().label(),
-                        plan.extra_disk_bytes as f64 / 1e9
+                        plinth_core::tmpl::fmt_bytes(plan.extra_disk_bytes as f64, false)
                     ),
                     params,
                 ));

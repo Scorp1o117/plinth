@@ -260,7 +260,7 @@ pub enum ModelsCommand {
         #[command(subcommand)]
         command: ProfileCommand,
     },
-    /// Will the model fit now? Uses the same check as auto-load; nothing is started. Exit 0 fits, 2 does not.
+    /// Estimate memory without starting the model. Exit 0 includes uncertain estimates. Exit 2 reports a failed check. Memory warnings never block auto-load.
     #[command(after_long_help = "Example:\n  plinth models fit Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf --library . --json")]
     Fit {
         #[command(flatten)]
@@ -699,10 +699,25 @@ fn fit_cmd(lib_args: LibraryArgs, model: &str, profile: Option<&str>, context: O
     let mut order: Vec<EngineChoice> = Vec::new();
     let mut needs: Vec<EngineId> = Vec::new();
     let mut chosen = asked.unwrap_or(launch.engine);
-    if let Ok(m) = ModelFiles::from_gguf(&launch.model_path) {
-        let (o, ready) = order_for(&lib_args, &m, &hw, &launch.options);
+    let path = &launch.model_path;
+    let model = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")) {
+        plinth_engines::basalt::native_pack::model_files(path)
+    } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("strata")) {
+        plinth_engines::strata::native_model(path)
+    } else {
+        ModelFiles::from_gguf(path)
+    };
+    if let Ok(m) = &model {
+        let (o, ready) = order_for(&lib_args, m, &hw, &launch.options);
         if asked.is_none() && launch.profile.is_none() {
-            chosen = recommend::first_ready(&o, |id| ready.contains(&id)).map(|c| c.engine).unwrap_or(EngineId::LlamaCpp);
+            let shape = recommend::ModelShape::of(m);
+            chosen = if shape.basalt_pack {
+                EngineId::Basalt
+            } else if shape.native_pack {
+                EngineId::Strata
+            } else {
+                recommend::first_ready(&o, |id| ready.contains(&id)).map(|c| c.engine).unwrap_or(EngineId::LlamaCpp)
+            };
         }
         needs = o.iter().map(|c| c.engine).filter(|id| !ready.contains(id)).collect();
         order = o;
@@ -719,7 +734,7 @@ fn fit_cmd(lib_args: LibraryArgs, model: &str, profile: Option<&str>, context: O
             if launch.options.tuning.drafting == Some(plinth_engines::Drafting::Off) {
                 launch.options.mtp = false;
             }
-            match ModelFiles::from_gguf(&launch.model_path) {
+            match model {
                 Ok(m) => fit::check(&*a.dynamic(), &m, &launch.options, launch.preset, &hw),
                 Err(e) => refused(launch.engine, Code::EstimateUnavailable, e.to_string()),
             }
@@ -756,7 +771,7 @@ fn fit_cmd(lib_args: LibraryArgs, model: &str, profile: Option<&str>, context: O
         }
         if report.estimated {
             let free = |v: Option<u64>| v.map_or("unknown".to_string(), gb);
-            println!("  needs {} video memory (free {}) and {} RAM (free {})", gb(report.need_vram_bytes), free(report.free_vram_bytes), gb(report.need_ram_bytes), free(report.free_ram_bytes));
+            println!("  estimate: {} video memory (free {}) and {} RAM (free {})", gb(report.need_vram_bytes), free(report.free_vram_bytes), gb(report.need_ram_bytes), free(report.free_ram_bytes));
             if let Some(o) = &report.offload {
                 println!("  {o}");
             }

@@ -241,6 +241,22 @@ fn free_port() -> u16 {
     TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port()
 }
 
+/// One more llama.cpp build in the rig's library, imported the way `plinth engine import` does
+/// (a real `engine.json` through the engine's own writer), and its folder name.
+fn install_llama_build(rig: &Rig, version: &str) -> String {
+    let source = rig._tmp.path().join("found-builds").join(format!("{version}-cpu"));
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join(plinth_engines::llama_cpp::builds::server_exe_name()), b"not a program").unwrap();
+    let found = plinth_engines::llama_cpp::builds::detect_static(&source, "a folder this test made").expect("the source folder holds a build");
+    let build = plinth_engines::llama_cpp::builds::import(&Library::new(&rig.lib), &found, &plinth_engines::NoProgress).expect("the library takes the build");
+    build.build.dir_name()
+}
+
+/// Points the engine's `active.json` at `folder` (an update does the same after its start-up test).
+fn set_active_build(rig: &Rig, folder: &str, previous: &str) {
+    plinth_engines::active::write(&Library::new(&rig.lib), plinth_engines::EngineId::LlamaCpp, folder, Some(previous), "test").expect("the pointer is written");
+}
+
 /// The token of the throw-away profile these tests run in: the CLI child reads the same entry
 /// (`PLINTH_DATA_DIR` set, so the Credential Manager prefix is `Plinth-fixture`).
 fn fixture_token() -> plinth_runtime::local_token::LocalToken {
@@ -436,6 +452,135 @@ fn create_list_start_route_stop_remove_through_the_gateway() {
     assert_eq!(gone["error"]["params"]["alias"], "default", "the removed id is not routed to coder any more: {gone}");
     let listed = instance(&rig, &["list"]).json();
     assert_eq!(listed["instances"].as_array().unwrap().len(), 1, "{listed}");
+}
+
+/// Issue #313: an instance saves the build it was created with, an engine update moves
+/// `active.json` without rewriting that pin, and `plinth instance engine` shows both and switches
+/// safely — through the gateway while one runs, and refused while the instance runs.
+#[test]
+fn an_instance_engine_choice_shows_configured_vs_actual_and_switches_safely() {
+    let rig = Rig::new().with_gateway();
+    let created = instance(&rig, &["create", "coder", "--model", "owner/repo/rev/model.gguf"]);
+    assert_eq!(created.code, 0, "{}{}", created.stdout, created.stderr);
+    assert_eq!(created.json()["build"], "b1000-cpu", "create pins the build that is installed");
+    let before_update = std::fs::read(rig.lib.join("instances").join("coder.json")).unwrap();
+
+    // The engine update: a newer build is installed and active.json points at it. The record is
+    // not touched: the pin is the person's, not the updater's.
+    let newer = install_llama_build(&rig, "b2000");
+    assert_eq!(newer, "b2000-cpu");
+    set_active_build(&rig, &newer, "b1000-cpu");
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(rig.lib.join("instances").join("coder.json")).unwrap()).unwrap();
+    assert_eq!(on_disk["engine"]["version"], "b1000", "an engine update never rewrites an existing pin: {on_disk}");
+    assert_eq!(std::fs::read(rig.lib.join("instances").join("coder.json")).unwrap(), before_update, "the file is byte-identical after an engine update");
+
+    // The report, read-only: configured b1000, actual b1000 (the pin wins over active), active b2000.
+    let o = instance(&rig, &["engine", "coder"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let report = o.json();
+    assert_eq!(report["changed"], false, "{report}");
+    assert_eq!(report["configured"], "b1000-cpu", "{report}");
+    assert_eq!(report["build_actual"], "b1000-cpu", "the pin is what a start uses: {report}");
+    assert_eq!(report["build_active"], "b2000-cpu", "{report}");
+    assert_eq!(report["follow_active"], false, "{report}");
+    let installed: Vec<&str> = report["installed"].as_array().unwrap().iter().filter_map(|b| b["build"].as_str()).collect();
+    assert_eq!(installed, ["b2000-cpu", "b1000-cpu"], "the active build is listed first: {report}");
+    assert_eq!(report["installed"][0]["active"], true, "{report}");
+
+    // show carries the same three answers beside the row it always carried.
+    let shown = instance(&rig, &["show", "coder"]).json();
+    assert_eq!((shown["build"].as_str(), shown["build_actual"].as_str(), shown["build_active"].as_str()), (Some("b1000-cpu"), Some("b1000-cpu"), Some("b2000-cpu")), "{shown}");
+
+    // Follow active, through the gateway: the file now says so, with the triple null, and the actual
+    // build is the one active.json names.
+    let o = instance(&rig, &["engine", "coder", "--follow-active"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let switched = o.json();
+    assert_eq!((switched["changed"].as_bool(), switched["written_by"].as_str()), (Some(true), Some("gateway")), "{switched}");
+    assert_eq!(switched["follow_active"], true, "{switched}");
+    assert_eq!(switched["configured"], Value::Null, "nothing is pinned while following: {switched}");
+    assert_eq!(switched["build_actual"], "b2000-cpu", "{switched}");
+    let following: Value = serde_json::from_slice(&std::fs::read(rig.lib.join("instances").join("coder.json")).unwrap()).unwrap();
+    assert_eq!(following["engine"]["follow_active"], true, "{following}");
+    assert_eq!(following["engine"]["version"], Value::Null, "{following}");
+    assert_eq!(following["engine"]["backend"], Value::Null, "{following}");
+    assert_eq!(following["engine"]["build_dir"], Value::Null, "{following}");
+
+    // Pin the older build again: an installed build, named by folder, is accepted and written.
+    let o = instance(&rig, &["engine", "coder", "--build", "b1000-cpu"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let pinned = o.json();
+    assert_eq!((pinned["configured"].as_str(), pinned["build_actual"].as_str()), (Some("b1000-cpu"), Some("b1000-cpu")), "{pinned}");
+    assert_eq!(pinned["follow_active"], false, "{pinned}");
+
+    // A build that is not installed is a check that said no, and the record is unchanged.
+    let before = std::fs::read(rig.lib.join("instances").join("coder.json")).unwrap();
+    let o = instance(&rig, &["engine", "coder", "--build", "b9999-cpu"]);
+    assert_eq!(o.code, 2, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.error()["error"]["code"], "instance_invalid", "{}", o.stderr);
+    assert!(o.stderr.contains("b9999-cpu"), "the refusal names the build that was asked for: {}", o.stderr);
+    assert_eq!(std::fs::read(rig.lib.join("instances").join("coder.json")).unwrap(), before, "a refused switch writes nothing");
+
+    // A running instance keeps the build it started with; the person stops it first.
+    assert_eq!(instance(&rig, &["start", "coder"]).code, 0);
+    let o = instance(&rig, &["engine", "coder", "--follow-active"]);
+    assert_eq!(o.code, 4, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.error()["error"]["code"], "instance_running", "{}", o.stderr);
+    assert!(o.error()["error"]["message"].as_str().unwrap().contains("stop it before choosing another build"), "{}", o.stderr);
+    assert_eq!(instance(&rig, &["stop", "coder"]).code, 0);
+}
+
+/// Without a gateway the same command writes the file (the command line is the writer) and says
+/// that nothing routes yet; the configured answer is still what a start would use, not the active one.
+#[test]
+fn a_build_choice_without_a_gateway_writes_the_file_and_keeps_the_pin() {
+    let rig = Rig::new();
+    assert_eq!(instance(&rig, &["create", "coder", "--model", "owner/repo/rev/model.gguf"]).code, 0);
+    let newer = install_llama_build(&rig, "b2000");
+    set_active_build(&rig, &newer, "b1000-cpu");
+
+    let shown = instance(&rig, &["show", "coder"]).json();
+    assert_eq!((shown["build"].as_str(), shown["build_actual"].as_str(), shown["build_active"].as_str()), (Some("b1000-cpu"), Some("b1000-cpu"), Some("b2000-cpu")), "{shown}");
+    assert_eq!(shown["follow_active"], false, "{shown}");
+
+    let o = instance(&rig, &["engine", "coder", "--follow-active"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.json()["written_by"], "cli", "nothing serves the library, so the command line writes: {}", o.stdout);
+    assert!(o.stderr.contains("nothing routes yet"), "{}", o.stderr);
+    let following: Value = serde_json::from_slice(&std::fs::read(rig.lib.join("instances").join("coder.json")).unwrap()).unwrap();
+    assert_eq!(following["engine"]["follow_active"], true, "{following}");
+    assert_eq!(instance(&rig, &["engine", "coder"]).json()["build_actual"], "b2000-cpu");
+
+    // And back to a pin, by version: the follow flag is gone from the file, not left beside a pin.
+    let o = instance(&rig, &["engine", "coder", "--build", "b1000"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let pinned: Value = serde_json::from_slice(&std::fs::read(rig.lib.join("instances").join("coder.json")).unwrap()).unwrap();
+    assert_eq!(pinned["engine"]["version"], "b1000", "{pinned}");
+    assert!(pinned["engine"].get("follow_active").is_none(), "a pin does not carry the follow flag: {pinned}");
+}
+
+/// A new instance with no explicit choice pins the **active** build, not the newest folder; and
+/// `--build` / `--follow-active` are the two explicit choices create takes.
+#[test]
+fn a_new_instance_prefers_the_active_build_and_can_pin_or_follow() {
+    let rig = Rig::new();
+    let newer = install_llama_build(&rig, "b2000");
+    set_active_build(&rig, "b1000-cpu", &newer);
+
+    let o = instance(&rig, &["create", "default", "--model", "owner/repo/rev/model.gguf"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.json()["build"], "b1000-cpu", "the active build wins over the newest: {}", o.stdout);
+
+    let o = instance(&rig, &["create", "writer", "--model", "owner/repo/rev/model.gguf", "--build", "b2000-cpu"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.json()["build"], "b2000-cpu", "{}", o.stdout);
+
+    let o = instance(&rig, &["create", "follower", "--model", "owner/repo/rev/model.gguf", "--follow-active"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let follower = o.json();
+    assert_eq!(follower["follow_active"], true, "{follower}");
+    assert_eq!(follower["build"], Value::Null, "{follower}");
+    assert_eq!(follower["build_actual"], "b1000-cpu", "{follower}");
 }
 
 /// `remove` never stops an instance to delete it (section 4.6): a running or starting one is refused
@@ -1127,6 +1272,13 @@ fn a_single_model_gateway_for_this_library_is_named_for_what_it_is_and_another_l
     let created = instance(&rig, &["create", "coder", "--model", "owner/repo/rev/model.gguf"]);
     assert_eq!(created.code, 0, "{}{}", created.stdout, created.stderr);
     assert_eq!(created.json()["written_by"], "cli", "{}", created.stdout);
+    let followed = instance(&rig, &["engine", "coder", "--follow-active"]);
+    assert_eq!(followed.code, 0, "{}{}", followed.stdout, followed.stderr);
+    assert_eq!(followed.json()["follow_active"], true, "{}", followed.stdout);
+    assert_eq!(followed.json()["written_by"], "cli", "{}", followed.stdout);
+    assert!(followed.stderr.contains("single-model mode"), "{}", followed.stderr);
+    assert!(!followed.stderr.contains("nothing answers"), "{}", followed.stderr);
+    assert!(followed.stderr.contains("The next multi-instance gateway start"), "{}", followed.stderr);
     let started = instance(&rig, &["start", "coder"]);
     assert_eq!(started.code, 3, "{}{}", started.stdout, started.stderr);
     assert_eq!(started.error()["error"]["code"], "gateway_unreachable", "{}", started.stderr);

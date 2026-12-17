@@ -306,14 +306,31 @@ fn lc(s: &str) -> String {
 }
 
 /// The group whose header is read: the requested one, else a typical 4-bit quantisation, else the smallest.
+/// GGUF ids omit the extension and split suffix. Match actual files as well.
+pub fn matches_variant(id: &str, quant: Option<&str>, files: &[RepoFile], want: &str) -> bool {
+    let w = lc(want);
+    !w.is_empty() && (lc(id).contains(&w) || quant.is_some_and(|q| lc(q) == w)
+        || files.iter().any(|f| lc(&f.path) == w || lc(f.name()) == w))
+}
+
 fn pick_representative<'a>(groups: &[&'a GgufGroup], want: Option<&str>) -> Option<&'a GgufGroup> {
     let usable: Vec<&GgufGroup> = groups.iter().copied().filter(|g| g.complete).collect();
     if let Some(w) = want {
+        // Repositories are case-sensitive. A literal path wins over folded matches.
+        if let Some(g) = usable.iter().find(|g| g.files.iter().any(|f| f.path == w)) {
+            return Some(g);
+        }
+        if let Some(g) = usable.iter().find(|g| g.files.iter().any(|f| f.name() == w)) {
+            return Some(g);
+        }
         let w = lc(w);
+        if let Some(g) = usable.iter().find(|g| g.files.iter().any(|f| lc(&f.path) == w)) {
+            return Some(g);
+        }
         if let Some(g) = usable.iter().find(|g| lc(&g.id) == w || g.quant.as_deref().map(lc).as_deref() == Some(w.as_str())) {
             return Some(g);
         }
-        if let Some(g) = usable.iter().find(|g| lc(&g.id).contains(&w)) {
+        if let Some(g) = usable.iter().find(|g| matches_variant(&g.id, g.quant.as_deref(), &g.files, &w)) {
             return Some(g);
         }
     }
@@ -610,7 +627,12 @@ async fn probe_gguf(
     // A quick read also compares the file size with the parameter count the shape implies: a speculative-decoding head
     // declares a block count too, but its file is far too small for it (below 0.75 bits per weight; the smallest real
     // quantisations are above 1.5).
+    // LoRA tensors can have blk.* names too. Their declared file type takes precedence.
+    let is_adapter = |h: &GgufHeader| h.get_str("general.type").is_some_and(|t| t.eq_ignore_ascii_case("adapter"));
     let not_a_model = |gr: &GroupRead, file_bytes: u64| {
+        if is_adapter(&gr.header) {
+            return true;
+        }
         let layers = if gr.header.partial { gr.header.arch_u64("block_count").unwrap_or(0) > 0 } else { gr.tensors.iter().any(|t| t.name.starts_with("blk.")) };
         let arch = gr.header.architecture().unwrap_or("");
         let too_small = gr.header.partial
@@ -641,7 +663,7 @@ async fn probe_gguf(
         &kept
     };
     if let Some(w) = &opts.variant {
-        if !(lc(&rep.id).contains(&lc(w)) || rep.quant.as_deref().map(lc).as_deref() == Some(&lc(w))) {
+        if !matches_variant(&rep.id, rep.quant.as_deref(), &rep.files, w) {
             report.notes.push(format!("No variant matches {w:?}; used {} instead.", rep.id));
         }
     }
@@ -668,16 +690,19 @@ async fn probe_gguf(
     });
 
     let has_layers = if h.partial { h.arch_u64("block_count").unwrap_or(0) > 0 } else { gr.tensors.iter().any(|t| t.name.starts_with("blk.")) };
-    if !has_layers {
-        report.notes.push(format!(
-            "{} has no transformer layers: it is a companion table (for example per-layer embeddings), not a model that runs alone.",
-            rep.id
-        ));
+    let adapter = is_adapter(h);
+    if adapter || !has_layers {
+        let reason = if adapter {
+            format!("{} is a LoRA adapter. It needs a base model and cannot run alone.", rep.id)
+        } else {
+            format!("{} has no transformer layers: it is a companion file of another model.", rep.id)
+        };
+        report.notes.push(reason.clone());
         let sha = rep.first().sha256.as_deref();
         let incomplete: Vec<&GgufGroup> = all_models.iter().copied().filter(|g| !g.complete).collect();
         // An architecture llama.cpp cannot run (audio, VAD, encoders) is reported as that, not as a companion table.
         let by_arch = compat::judge_llama_cpp(&arch, None, sha);
-        let verdict = if !arch.is_empty() && !matches!(by_arch.verdict, Verdict::Runnable) {
+        let verdict = if !adapter && !arch.is_empty() && matches!(by_arch.verdict, Verdict::Unsupported { .. }) {
             by_arch
         } else if !incomplete.is_empty() {
             for g in &incomplete {
@@ -699,7 +724,7 @@ async fn probe_gguf(
                 engine: EngineId::LlamaCpp,
                 verdict: Verdict::Unsupported {
                     cause: compat::Cause::Files,
-                    reason: format!("Every model variant in this repository is an incomplete split ({} variants miss a shard); the only complete GGUF is a companion table.", incomplete.len()),
+                    reason: format!("{} model variant(s) are missing shards. {reason}", incomplete.len()),
                 },
                 verified: false,
                 experimental: false,
@@ -709,7 +734,7 @@ async fn probe_gguf(
         } else {
             EngineCompat {
                 engine: EngineId::LlamaCpp,
-                verdict: Verdict::Unsupported { cause: compat::Cause::Files, reason: "This GGUF has no transformer layers; it is a companion file of another model.".into() },
+                verdict: Verdict::Unsupported { cause: compat::Cause::Files, reason },
                 verified: false,
                 experimental: false,
                 reasons: vec![],
@@ -717,6 +742,21 @@ async fn probe_gguf(
             }
         };
         report.compat = vec![verdict];
+        return Ok(());
+    }
+    // A full tensor table can prove this is a model even without standard shape keys.
+    // Only offer the inspected group in this case: no extrapolation to other files.
+    if !h.partial && (h.architecture().is_none() || h.arch_u64("block_count").is_none()) {
+        let compat = compat::judge_llama_cpp(&arch, None, rep.first().sha256.as_deref());
+        report.notes.push("Transformer layers found, but the header lacks standard shape keys. Memory use is unknown.".into());
+        report.variants.push(Variant {
+            id: rep.id.clone(), quant: rep.quant.clone(), files: rep.files.clone(),
+            total_bytes: rep.total_bytes, shards: rep.shards_expected, complete: rep.complete,
+            bits_per_weight: None, plan: None, llama_cpp: Some(compat.verdict.clone()),
+            verified_engines: Vec::new(), header_read: true,
+        });
+        report.compat = vec![compat];
+        report.recommended_variant = Some(rep.id.clone());
         return Ok(());
     }
     let shape = ModelShape::from_gguf(h, &traits)?;
@@ -771,6 +811,7 @@ async fn probe_gguf(
             let w = if is_rep { profile.clone() } else { profile.scaled_to(g.total_bytes) };
             let mut est = Estimator::new(&shape, &w, hw);
             est.kv = opts.kv;
+            est.kv_v = opts.kv;
             let r = est.recommend();
             let v = compat::judge_llama_cpp(&arch, Some(&r.plan), sha.as_deref()).verdict;
             (Some(PlanSummary::from(&r.plan)), Some(r), Some(v))
@@ -838,6 +879,7 @@ async fn probe_gguf(
             let w = if g.id == rep.id { profile.clone() } else { profile.scaled_to(g.total_bytes) };
             let mut est = Estimator::new(&shape, &w, hw);
             est.kv = opts.kv;
+            est.kv_v = opts.kv;
             let n = shape.n_layer;
             let offload = match at.offload {
                 AtOffload::Auto => est.best_at(at.context).offload,
@@ -936,6 +978,7 @@ async fn probe_safetensors(
                     let w = WeightProfile::synthetic(bytes, shape.n_layer, expert_frac, embed_frac);
                     let mut est = Estimator::new(&shape, &w, hw);
                     est.kv = opts.kv;
+                    est.kv_v = opts.kv;
                     let r = est.recommend();
                     if q == "Q4_K_M" {
                         plan_q4 = Some(r.plan.clone());
@@ -1051,7 +1094,7 @@ pub fn human_summary(r: &ProbeReport) -> String {
             human_bytes(p.disk_bytes)
         ));
         if !p.fits {
-            s.push_str("  It does NOT fit on this PC.\n");
+            s.push_str("  Estimated memory use exceeds this PC's budget. The engine may still load it.\n");
         }
     }
     if let Some(p) = &r.plan_at {
@@ -1070,7 +1113,7 @@ pub fn human_summary(r: &ProbeReport) -> String {
             m(p.ram_parts.kv),
             m(p.ram_parts.compute),
             m(p.ram_parts.fixed),
-            if p.fits { "" } else { "; does NOT fit" }
+            if p.fits { "" } else { "; estimated over budget" }
         ));
     }
     for c in &r.compat {
@@ -1078,6 +1121,7 @@ pub fn human_summary(r: &ProbeReport) -> String {
             Verdict::Runnable => "runnable".to_string(),
             Verdict::RunnableWithOffload { .. } => "runnable with offload".to_string(),
             Verdict::NeedsConversion { .. } => "needs conversion".to_string(),
+            Verdict::Unconfirmed { reason } => format!("unconfirmed: {reason}"),
             Verdict::Unsupported { reason, .. } => format!("unsupported: {reason}"),
         };
         s.push_str(&format!("  {}: {}{}{}\n", c.engine.label(), v, if c.verified { " [verified]" } else { "" }, if c.experimental { " [experimental]" } else { "" }));
@@ -1093,6 +1137,29 @@ pub fn human_summary(r: &ProbeReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_shard_selects_its_group_before_the_default_quant() {
+        let group = |id: &str, file: &str| GgufGroup {
+            id: id.into(), kind: GgufKind::Model, quant: Some("Q4_K_M".into()),
+            files: vec![RepoFile { path: file.into(), size: 100, sha256: None }],
+            total_bytes: 100, shards_expected: 1, complete: true,
+        };
+        let a = group("a", "a.gguf");
+        let b = group("dir/b", "dir/b-00001-of-00001.gguf");
+        let mut incomplete = group("q8", "q8-00001-of-00002.gguf");
+        incomplete.complete = false;
+        incomplete.shards_expected = 2;
+        assert_eq!(pick_representative(&[&incomplete, &a], Some(&incomplete.first().path)).unwrap().id, a.id);
+        let upper = group("dir/B", "dir/B-00001-of-00001.gguf");
+        assert_eq!(pick_representative(&[&upper, &b], Some(&b.first().path)).unwrap().id, b.id);
+        for w in ["dir/b-00001-of-00001.gguf", "b-00001-of-00001.gguf"] {
+            let g = pick_representative(&[&a, &b], Some(w)).unwrap();
+            assert_eq!(g.id, b.id);
+            assert!(matches_variant(&g.id, None, &g.files, w));
+            assert!(!matches_variant(&a.id, None, &a.files, w));
+        }
+    }
 
     fn plan(offload: Offload, context: u64) -> Plan {
         Plan {

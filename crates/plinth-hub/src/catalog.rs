@@ -70,7 +70,7 @@ impl CompactShape {
         let kv = self
             .kv_runs
             .iter()
-            .flat_map(|(e, w, n)| std::iter::repeat_n(KvLayer { elems: *e, window: *w }, *n as usize))
+            .flat_map(|(e, w, n)| std::iter::repeat_n(KvLayer::balanced(*e, *w), *n as usize))
             .collect();
         ModelShape {
             arch: self.arch.clone(),
@@ -617,7 +617,7 @@ mod tests {
             n_vocab: Some(128_000),
             n_ff: 14336,
             context_train: Some(131072),
-            kv: vec![KvLayer { elems: 2 * 8 * 128, window: None }; layers as usize],
+            kv: vec![KvLayer::balanced(2 * 8 * 128, None); layers as usize],
             state_bytes: 0,
             n_expert: experts,
             n_expert_used: 2,
@@ -675,9 +675,9 @@ mod tests {
 
     #[test]
     fn shape_round_trips_through_runs() {
-        let mut kv = vec![KvLayer { elems: 10, window: None }; 3];
-        kv.push(KvLayer { elems: 10, window: Some(512) });
-        kv.push(KvLayer { elems: 0, window: None });
+        let mut kv = vec![KvLayer::balanced(10, None); 3];
+        kv.push(KvLayer::balanced(10, Some(512)));
+        kv.push(KvLayer::balanced(0, None));
         let s = ModelShape { arch: "a".into(), source: "t", n_layer: 5, n_embd: 1, n_head: 1, n_vocab: None, n_ff: 0, context_train: None, kv, state_bytes: 7, n_expert: 0, n_expert_used: 0, notes: vec![] };
         let c = CompactShape::from_shape(&s);
         assert_eq!(c.kv_runs.len(), 3);

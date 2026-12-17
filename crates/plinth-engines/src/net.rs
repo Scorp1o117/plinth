@@ -962,11 +962,22 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
             let mut request = BufReader::new(s.try_clone().unwrap());
-            let mut first = String::new();
-            let _ = request.read_line(&mut first);
-            assert!(first.starts_with("GET /health "), "{first}");
-            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            let mut line = String::new();
+            request.read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET /health "), "{line}");
+            // Consume the headers even if they arrive in another read. Closing
+            // the test socket with unread bytes can reset it instead of yielding
+            // a clean HTTP response.
+            loop {
+                line.clear();
+                assert_ne!(request.read_line(&mut line).unwrap(), 0, "request ended before the blank line");
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
         });
         let p = gateway_probe(port, std::time::Duration::from_secs(2));
         assert!(p.tcp, "{p:?}");

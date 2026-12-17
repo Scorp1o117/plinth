@@ -587,7 +587,7 @@ per instance:
 | `multigpu.rs:776-778` | `split_cache(): OnceLock<Mutex<HashMap<Key, bool>>>` | exe key | Same |
 | `devices.rs:227-229` | `cache(): OnceLock<Mutex<HashMap<Key, Vec<BackendDevice>>>>` | exe key | Same |
 | `mtp.rs:822-825` | `jobs(): OnceLock<Mutex<HashMap<String, &'static str>>>` | canonical file path | Deliberate process-wide upgrade lock: two instances reading the same file are allowed, but an upgrade must not overlap a start. Keep |
-| `modelmeta.rs:301` | `static WRITE_LOCK: Mutex<()>` | library | Library-wide write serialization, not per instance; keep |
+| `modelmeta.rs` | `plinth.model.json.lock` sidecar (no process static) | model folder | Cross-process lock held across the read-change-validate-replace; per folder, so unrelated models do not wait; no per-instance state |
 | `appcontrol.rs:75` | `STATE: OnceLock<SmartAppControl>` | machine policy | Global by nature |
 | `assets.rs:418` | `RT: OnceLock<tokio::runtime::Runtime>` | process | A shared runtime for blocking helpers; not an instance owner |
 | `download.rs:88` | `rt: OnceLock<Runtime>` | per downloader value | Per value already; no global |

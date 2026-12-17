@@ -64,6 +64,8 @@ button.link:active { transform: scale(var(--motion-press-scale)); transition-dur
 .chip.tier:active { transform: scale(var(--motion-press-scale)); transition-duration: var(--motion-instant); transition-timing-function: var(--motion-ease-exit); }
 .chip.tier.on, .chip.tier[aria-pressed="true"] { background: var(--color-action); color: var(--color-on-action); }
 .models-grid { align-items: start; }
+.load-more-row { display: flex; justify-content: center; padding: var(--space-8) 0; }
+.load-more-error { color: var(--color-ink); }
 /* the aside stays at the top of the view while the list scrolls beside it, so it never ends in a ragged bottom */
 .models-grid > .stack:last-child { position: sticky; top: var(--layout-card-gap); }
 .mcard { display: grid; gap: var(--space-12); background: var(--color-pebble); border-radius: var(--radius-card); padding: var(--layout-card-padding); border: var(--layout-outline-w) solid transparent; transition: border-color var(--t-select), background-color var(--t-base), transform var(--t-release); }

@@ -101,8 +101,9 @@ pub fn is_sidecar(name: &str) -> bool {
 /// models of their own: the family is the main file or files, and the screen lists a companion under its role and size.
 ///
 /// The GGUF rule is deliberately narrow: only a `.gguf` whose name uses a whole draft word (`mtp`, `draft`, `dflash`,
-/// `eagle`) is a draft layer; a repository that ships a full model called `...-MTP-...gguf` would be misread, which is
-/// why the import keeps a folder with no main file visible (see `plinth-runtime`'s scan) instead of dropping it.
+/// `eagle`) is a draft layer. A name is only a hint, though: callers that have the file's path resolve a draft-named
+/// GGUF against its header through `plinth_runtime::gguf_peek::file_role`, which keeps a complete model with embedded
+/// MTP/next-token layers as the model while a pure draft (or an unreadable header) stays the companion (issues #163/#170).
 pub fn file_role(name: &str) -> PackRole {
     if is_pack(name) {
         return pack_role(name);
@@ -127,7 +128,8 @@ pub fn is_companion(name: &str) -> bool {
     (is_pack(name) || n.ends_with(".gguf")) && file_role(name).is_sidecar()
 }
 
-/// Whether a `.gguf` is a draft (MTP) layer: the word in its name, as [`file_role`] reads it.
+/// Whether a `.gguf` name says draft (MTP) layer: the word in its name, as [`file_role`] reads it. Callers with the
+/// file's path use `plinth_runtime::gguf_peek::is_gguf_draft` so a full model's header wins over the name.
 pub fn is_gguf_draft(name: &str) -> bool {
     let n = last_segment(name).to_ascii_lowercase();
     n.ends_with(".gguf") && file_role(name) == PackRole::Draft

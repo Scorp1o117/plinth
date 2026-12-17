@@ -1,7 +1,6 @@
 // Logs: what the app did, in order, and the state of the unified API. Settings live in settings.js.
 import { $, esc, ico, fmtTime, copyButton } from '../util.js';
-import { S } from '../store.js';
-import { api } from '../api.js';
+import { S, readLogHistory } from '../store.js';
 import { t, th, ta, lz, msgText } from '../i18n.js';
 
 const L = { level: 'all' };
@@ -51,4 +50,4 @@ export function appendLogLine() {
 
 export function setLogLevel(level) { L.level = level; }
 export function copyLogLines(button) { copyButton(button, lines().map((l) => `${fmtTime(l.ts_ms)} [${l.level}] ${l.source}: ${l.text}`).join('\n')); }
-export async function refreshLogLines() { S.logs = await api.logs(300); }
+export async function refreshLogLines() { await readLogHistory(); }

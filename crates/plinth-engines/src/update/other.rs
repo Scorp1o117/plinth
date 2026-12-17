@@ -46,6 +46,39 @@ const BASALT_REQUANT_BYTES: u64 = 47_300_000_000;
 const REQUANT_CONVERSION_MINUTES: u32 = 10;
 const TOKENIZER_BYTES: u64 = 14_000_000;
 
+fn strata_stable_tag(tag: &str) -> bool {
+    tag.strip_prefix('v').is_some_and(|version| {
+        let mut count = 0;
+        let valid = version.split('.').all(|part| {
+            count += 1;
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<u32>().is_ok()
+        });
+        valid && count == 3
+    })
+}
+
+/// The upstream feed may refer to a fixed older official GitHub asset, not a new download host.
+fn strata_producer_tag<'a>(url: &'a str, expected_name: &str) -> Option<&'a str> {
+    let path = url.strip_prefix("https://github.com/Niko1221/Strata/releases/download/")?;
+    let (tag, file) = path.split_once('/')?;
+    (strata_stable_tag(tag) && file == expected_name && file.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+        .then_some(tag)
+}
+
+fn verify_strata_producer(
+    release: &github::GhRelease, tag: &str, name: &str, url: &str, size: u64, sha: &str,
+) -> Result<()> {
+    let valid = release.tag_name == tag && !release.prerelease && release.assets.iter().any(|a| {
+        a.name == name && a.browser_download_url == url && a.size == size && a.sha256().as_deref() == Some(sha)
+    });
+    if !valid {
+        return Err(Error::Unsupported(format!(
+            "The Strata feed and GitHub release {tag} disagree about {name} (asset, URL, checksum or size), so nothing was offered."
+        )));
+    }
+    Ok(())
+}
+
 // ---- what a release offers -------------------------------------------------------------------
 
 /// One file of a release, with where its checksum came from.
@@ -116,7 +149,7 @@ pub enum CompatStatus {
     NothingPrepared,
     /// The prepared files are what the new build would make itself: they keep working.
     Compatible,
-    /// They have to be made again, but it is small and automatic at the next start (PolyStrata's tokenizer).
+    /// They have to be made again: PolyStrata can rebuild a tokenizer when the update restarts a running model.
     SmallRebuild,
     /// They do not work with the new build. Converting takes `conversion_bytes` and about `conversion_minutes`; nothing is
     /// converted by the update, and a model keeps using the old build until the person converts.
@@ -153,6 +186,17 @@ impl DerivedCompat {
         };
         Self { status, what: what.into(), detail: detail.into(), conversion_bytes: bytes, conversion_minutes: minutes }
     }
+}
+
+fn polystrata_tokenizer_rebuild() -> DerivedCompat {
+    DerivedCompat::new(
+        CompatStatus::SmallRebuild,
+        "tokenizer",
+        format!(
+            "The updated PolyStrata build needs a new tokenizer. If the update restarts a running model, Plinth can rebuild it then. Otherwise use Prepare (or `plinth engine prepare`) before starting. API requests do not rebuild it. About {} for the verified files; the size may differ for your model.",
+            plinth_core::tmpl::fmt_bytes(TOKENIZER_BYTES as f64, false)
+        ),
+    )
 }
 
 /// What an update leaves in the build folder it made.
@@ -290,9 +334,23 @@ impl Updater {
         self.strata_from(&rel, &f, &feed_text, backend)
     }
 
+    /// Verify a reused archive using the official metadata for the release that actually published it.
+    /// Historical archives and mirrored feeds are checked against official release metadata.
+    fn strata_previous_release(&self, tag: &str) -> Option<github::GhRelease> {
+        let response = self.gh.official_get(&format!("/repos/{STRATA_REPO}/releases/tags/{tag}"))?;
+        github::parse_release(&response, "Strata engine release").ok()
+    }
+
     /// The Strata engine package a release carries, read from its feed. The feed text has already been matched to the digest
     /// GitHub publishes for it. `backend` picks the platform entry the installed build uses (see [`Self::resolve_target`]).
     fn strata_from(&self, rel: &github::GhRelease, f: &github::Fetched, feed_text: &str, backend: Backend) -> Result<EngineTarget> {
+        self.strata_from_with(rel, f, feed_text, backend, |tag| self.strata_previous_release(tag))
+    }
+
+    fn strata_from_with(
+        &self, rel: &github::GhRelease, f: &github::Fetched, feed_text: &str, backend: Backend,
+        previous: impl Fn(&str) -> Option<github::GhRelease>,
+    ) -> Result<EngineTarget> {
         let official = f.via == self.gh.api;
         let feed: Value = serde_json::from_str(feed_text).map_err(|e| Error::Unsupported(format!("The Strata feed could not be read: {e}")))?;
         let platform = crate::platform::HostPlatform::host();
@@ -310,7 +368,7 @@ impl Updater {
         let control_pkg = find("control package", feed.pointer("/control/packages").and_then(Value::as_array), &|p| p["platform"] == plat_word)?;
         // The feed is covered by the digest the API gives it, so its checksums are as good as the API's.
         let mut files = Vec::new();
-        for pkg in [&engine_pkg, &control_pkg] {
+        for (is_engine, pkg) in [(true, &engine_pkg), (false, &control_pkg)] {
             let name = name_of(&s(pkg, "url"));
             let size = pkg.get("size").and_then(Value::as_u64).unwrap_or(0);
             let sha = s(pkg, "sha256").to_ascii_lowercase();
@@ -323,6 +381,34 @@ impl Updater {
                 if backend == Backend::Sycl && name == pin.name && size == pin.size && sha == pin.sha256 && s(pkg, "url") == pin.url {
                     files.push(TargetFile { name, url: pin.url.into(), size, sha256: Some(sha), trust: ChecksumTrust::Pinned });
                     continue;
+                }
+                if is_engine {
+                    let url = s(pkg, "url");
+                    if let Some(tag) = strata_producer_tag(&url, &name).filter(|tag| {
+                        issues::compare_versions(tag, &rel.tag_name) == Some(Ordering::Less)
+                    }) {
+                        if !official {
+                            // A mirror may supply the bytes, but only GitHub's own release digest
+                            // can establish that this exact feed selected the older archive.
+                            if !strata_stable_tag(&rel.tag_name) {
+                                return Err(Error::Unsupported("The Strata feed does not name a stable release.".into()));
+                            }
+                            let current = previous(&rel.tag_name).ok_or_else(|| Error::Unsupported(
+                                "GitHub could not verify the mirrored Strata feed for this release.".into()
+                            ))?;
+                            let feed_url = format!("https://github.com/{STRATA_REPO}/releases/download/{}/strata-feed.json", rel.tag_name);
+                            verify_strata_producer(
+                                &current, &rel.tag_name, "strata-feed.json", &feed_url,
+                                feed_text.len() as u64, &sha256_hex(feed_text.as_bytes()),
+                            )?;
+                        }
+                        let release = previous(tag).ok_or_else(|| Error::Unsupported(format!(
+                            "GitHub could not verify the reused Strata engine archive {name} from {tag}."
+                        )))?;
+                        verify_strata_producer(&release, tag, &name, &url, size, &sha)?;
+                        files.push(TargetFile { name, url, size, sha256: Some(sha), trust: ChecksumTrust::GithubOfficial });
+                        continue;
+                    }
                 }
                 return Err(Error::Unsupported(format!("The Strata feed names {name}, but release {} does not carry that file.", rel.tag_name)));
             };
@@ -657,7 +743,7 @@ impl Updater {
                 let ad = crate::polystrata::PolyStrataAdapter::new(self.lib.clone());
                 let prepared = ad.tokenizer_status(current).is_ok_and(|(_, s)| s.usable());
                 Some(if prepared {
-                    DerivedCompat::new(CompatStatus::SmallRebuild, "tokenizer", "PolyStrata's converted tokenizer (14 MB) is made again at the next start (a few seconds). Nothing else was prepared.")
+                    polystrata_tokenizer_rebuild()
                 } else {
                     DerivedCompat::new(CompatStatus::NothingPrepared, "tokenizer", "Nothing was converted for the installed PolyStrata build, so nothing can become unusable.")
                 })
@@ -1395,7 +1481,7 @@ impl Updater {
             EngineId::Polystrata => {
                 let ad = crate::polystrata::PolyStrataAdapter::new(self.lib.clone());
                 Some(if ad.tokenizer_status(current).is_ok_and(|(_, s)| s.usable()) {
-                    DerivedCompat::new(CompatStatus::SmallRebuild, "tokenizer", "PolyStrata's converted tokenizer (14 MB) is made again at the next start (a few seconds).")
+                    polystrata_tokenizer_rebuild()
                 } else {
                     DerivedCompat::new(CompatStatus::NothingPrepared, "tokenizer", "Nothing was converted for the old PolyStrata build.")
                 })
@@ -1928,8 +2014,14 @@ mod tests {
 
     #[test]
     fn small_rebuilds_and_unknowns_carry_their_numbers() {
-        let s = DerivedCompat::new(CompatStatus::SmallRebuild, "tokenizer", "x");
+        let s = polystrata_tokenizer_rebuild();
+        assert_eq!((s.status, s.what.as_str()), (CompatStatus::SmallRebuild, "tokenizer"));
         assert_eq!((s.conversion_bytes, s.conversion_minutes), (Some(14_000_000), Some(1)));
+        assert!(s.detail.contains("If the update restarts a running model"));
+        assert!(s.detail.contains("Otherwise use Prepare"));
+        assert!(s.detail.contains("API requests do not rebuild"));
+        assert!(s.detail.contains("14 MB for the verified files"));
+        assert!(!s.detail.contains("at the next start"));
         let u = DerivedCompat::new(CompatStatus::Unknown, "gguf", "x");
         assert_eq!((u.conversion_bytes, u.conversion_minutes), (None, None));
     }
@@ -1995,6 +2087,61 @@ mod tests {
                 a(&format!("strata-control-0.1.75.2-{plat}.{ctl_ext}"), 63_516_583, CONTROL_SHA),
             ],
         }
+    }
+
+    #[test]
+    fn strata_reuses_an_engine_archive_from_the_verified_producer_release() {
+        let (_tmp, u) = strata_updater();
+        let mut app = strata_release_for("v0.2.31", ENGINE_SHA);
+        let previous = strata_release_for("v0.2.30", ENGINE_SHA);
+        let engine = &previous.assets[0];
+        let feed = strata_feed_text().replace(&format!("releases/download/x/{}", engine.name), &engine.browser_download_url);
+        app.assets.retain(|a| a.name != engine.name);
+
+        let official = fetched(&u.gh.api);
+        let current = u.strata_from_with(&app, &official, &feed, Backend::Cuda13, |tag| {
+            assert_eq!(tag, "v0.2.30");
+            Some(strata_release_for(tag, ENGINE_SHA))
+        }).unwrap();
+        assert_eq!(current.release_tag, "v0.2.31");
+        assert_eq!(current.files[0].url, engine.browser_download_url);
+        assert_eq!(current.files[0].trust, ChecksumTrust::GithubOfficial);
+        assert!(current.files[1].url.contains("/v0.2.31/"));
+        assert!(u.offered_is_newer(&installed(EngineId::Strata, "0.1.74"), &current));
+        assert!(!u.offered_is_newer(&installed(EngineId::Strata, "0.1.75.1"), &current));
+
+        let wrong = u.strata_from_with(&app, &official, &feed, Backend::Cuda13, |tag| {
+            Some(strata_release_for(tag, &"bb".repeat(32)))
+        }).unwrap_err();
+        assert!(wrong.to_string().contains("disagree"), "{wrong}");
+        assert!(u.strata_from_with(&app, &official, &feed, Backend::Cuda13, |_| None).is_err());
+        let mirror = fetched("https://mirror.example/https://api.github.com");
+        let feed_asset = github::GhAsset {
+            name: "strata-feed.json".into(),
+            size: feed.len() as u64,
+            digest: Some(format!("sha256:{}", sha256_hex(feed.as_bytes()))),
+            browser_download_url: format!("https://github.com/{STRATA_REPO}/releases/download/v0.2.31/strata-feed.json"),
+        };
+        let mut corroborated = app.clone();
+        corroborated.assets.push(feed_asset);
+        let matched = u.strata_from_with(&app, &mirror, &feed, Backend::Cuda13, |tag| match tag {
+            "v0.2.31" => Some(corroborated.clone()),
+            "v0.2.30" => Some(previous.clone()),
+            _ => panic!("unexpected release lookup"),
+        }).unwrap();
+        assert_eq!(matched.files[0].trust, ChecksumTrust::GithubOfficial);
+        assert_eq!(matched.files[1].trust, ChecksumTrust::MirrorOnly);
+
+        for answer in [None, Some(app.clone())] {
+            assert!(u.strata_from_with(&app, &mirror, &feed, Backend::Cuda13, |tag| {
+                assert_eq!(tag, "v0.2.31", "a feed without official corroboration cannot select a producer");
+                answer.clone()
+            }).is_err());
+        }
+        assert!(u.strata_from_with(&app, &mirror, &format!("{feed} "), Backend::Cuda13, |tag| {
+            assert_eq!(tag, "v0.2.31", "a different feed cannot select a producer");
+            Some(corroborated.clone())
+        }).is_err());
     }
 
     fn fetched(via: &str) -> github::Fetched {

@@ -7,6 +7,7 @@ use plinth_core::{
     msg::{Code, Shape},
     tmpl::{Catalog, Template},
 };
+use serde_json::{json, Map};
 use std::collections::BTreeSet;
 
 /// Parameters a code carries as data (for the log, the diagnostics zip or a button) that no sentence needs to show.
@@ -172,6 +173,54 @@ fn english_display_comes_from_the_english_catalog() {
 fn en_text(key: &str) -> String {
     let (_, en) = catalogs();
     en.get(key).unwrap().to_string()
+}
+
+#[test]
+fn a_missing_shard_is_only_called_renamed_when_a_renamed_copy_was_found() {
+    let (zh, en) = catalogs();
+    let missing = "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf";
+    let renamed = "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002-2.gguf";
+    let mut p = Map::new();
+    p.insert("expected".into(), json!(2));
+    p.insert("missing".into(), json!(missing));
+    let mut ple = Map::new();
+    ple.insert("model".into(), json!("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"));
+    ple.insert("tensor".into(), json!("per_layer_token_embd.weight"));
+    ple.insert("file".into(), json!(missing));
+    // issue #338: the log showed an empty `renamed` yet still said a downloader renamed it.
+    // A missing value, null, an empty string and the literal "none" all pick the none branch.
+    for value in [None, Some(json!(null)), Some(json!("")), Some(json!("none"))] {
+        for map in [&mut p, &mut ple] {
+            match value.clone() {
+                Some(v) => map.insert("renamed".into(), v),
+                None => map.remove("renamed"),
+            };
+        }
+        for (lang, cat, generic, specific) in [
+            ("en", &en, "If a download tool renamed a part", "looks renamed by a downloader"),
+            ("zh-CN", &zh, "如果某个分片被下载工具改了名", "看起来被下载工具改了名"),
+        ] {
+            let empty = cat.msg("shard_missing", &p);
+            assert!(empty.contains(missing) && empty.contains(generic), "{lang}: {empty}");
+            assert!(!empty.contains(specific) && !empty.contains("  "), "{lang}: {empty}");
+            let no_ple = cat.msg("strata_no_ple_source", &ple);
+            assert!(!no_ple.contains(specific), "{lang}: {no_ple}");
+            assert!(!no_ple.contains(if lang == "en" { "downloader" } else { "下载工具" }), "{lang}: {no_ple}");
+        }
+    }
+    for (lang, cat, specific) in [("en", &en, "looks renamed by a downloader"), ("zh-CN", &zh, "看起来被下载工具改了名")] {
+        p.insert("renamed".into(), json!(renamed));
+        ple.insert("renamed".into(), json!(renamed));
+        let found = cat.msg("shard_missing", &p);
+        assert!(found.contains(renamed) && found.contains(specific), "{lang}: {found}");
+        assert!(!found.contains("If a download tool renamed a part") && !found.contains("如果某个分片被下载工具改了名") && !found.contains("  "), "{lang}: {found}");
+        let ple_found = cat.msg("strata_no_ple_source", &ple);
+        assert!(ple_found.contains(renamed) && ple_found.contains(specific), "{lang}: {ple_found}");
+        assert!(!ple_found.contains("  "), "{lang}: {ple_found}");
+    }
+    // Choosing a PLE file is offered only after the split set is in place, never as a way around the shard check.
+    assert!(en.msg("strata_no_ple_source", &ple).contains("once every piece is in place"), "{}", en.msg("strata_no_ple_source", &ple));
+    assert!(zh.msg("strata_no_ple_source", &ple).contains("所有分片就位后"), "{}", zh.msg("strata_no_ple_source", &ple));
 }
 
 /// The catalog keys the Linux build shows as they are: the hardware summary and its notes, the command-line

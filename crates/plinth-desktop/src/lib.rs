@@ -111,6 +111,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             cmds::hardware_profile,
             cmds::hub_search,
+            cmds::hub_search_page,
             cmds::hub_probe,
             cmds::hub_compat,
             cmds::catalog_starters,
@@ -144,6 +145,9 @@ pub fn run() {
             cmds::settings_set,
             cmds::network_diagnose,
             cmds::library_root_add,
+            cmds::library_root_forget,
+            cmds::library_root_keep,
+            cmds::library_root_automatic,
             cmds::library_root_plan,
             cmds::library_root_activate,
             cmds::library_move_cancel,

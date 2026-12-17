@@ -184,16 +184,16 @@ fn images_0_is_a_no_for_that_model_and_says_nothing_about_the_build() {
 }
 
 #[test]
-fn an_engine_that_cannot_be_asked_and_is_not_in_the_table_is_unknown_and_off_with_the_sentence() {
+fn an_engine_that_cannot_be_asked_and_is_not_in_the_table_is_unknown_and_can_try_with_a_warning() {
     let f = Fixture::new();
     f.says("old"); // exits 2: `strata-q4-lite: unknown option <path>`
     let c = caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Record);
     let fact = c.get(Cap::NativeVision);
     assert_eq!(fact.state, Tri::Unknown, "a failed question is not a no: {fact:?}");
     assert_eq!(fact.evidence, Evidence::None);
-    assert!(!c.enabled(Cap::NativeVision), "unknown means off for pictures");
+    assert!(c.enabled(Cap::NativeVision), "unknown allows an attempt");
     let policy = Cap::NativeVision.unknown_policy();
-    assert!(!policy.assume && policy.reason.len() > 40);
+    assert!(policy.assume && policy.reason.len() > 40);
     assert!(c.sentence(Cap::NativeVision).contains(policy.reason), "{}", c.sentence(Cap::NativeVision));
     let model = c.models.values().next().unwrap();
     assert!(!model.asked && model.why.as_deref().unwrap_or("").contains("unknown option"), "{model:?}");
@@ -255,7 +255,7 @@ fn what_the_engine_said_beats_the_table_and_a_declaration_never_decides() {
     let fact = c.get(Cap::NativeVision);
     assert_eq!(fact.state, Tri::Unknown, "a declaration is not evidence: {fact:?}");
     assert_eq!(fact.evidence, Evidence::None);
-    assert!(!c.enabled(Cap::NativeVision));
+    assert!(c.enabled(Cap::NativeVision));
     assert!(
         fact.declared.iter().any(|d| matches!(d, Evidence::Declared { file, key, value } if file == "BUILD.json" && key == "vision" && value.starts_with("gpu-cuda13"))),
         "{fact:?}"
@@ -339,7 +339,7 @@ fn an_engine_that_does_not_know_features_is_unknown_and_never_no_and_the_table_s
             assert_eq!(c.get(cap).state, Tri::Unknown, "{answer} {cap:?}");
             assert_eq!(c.get(cap).evidence, Evidence::None, "{answer}: nothing the engine said");
         }
-        assert!(!c.enabled(Cap::NativeVision));
+        assert!(c.enabled(Cap::NativeVision));
         assert!(c.notes.iter().any(|n| n.contains("--features")), "{answer}: {:?}", c.notes);
         // and the measured table still decides for this exe
         assert_eq!(caps::resolve(&f.lib, &f.build(), None, Mode::Preview, &verified_no_for(&f), &runner).get(Cap::NativeVision).state, Tri::No, "{answer}");
@@ -498,7 +498,7 @@ fn the_engines_word_decides_pictures_and_the_version_in_its_name_does_not() {
     assert!(matches!(fact.evidence, Evidence::EngineSaid { .. }));
     assert_eq!(old_name.build().build.version, "0.1.74");
 
-    // a build named 0.1.99 that cannot be asked and is nobody's measured build: unknown, which is off, and the sentence says so
+    // a build named 0.1.99 that cannot be asked and is nobody's measured build: unknown, with a warning
     let new_name = Fixture::versioned("0.1.99");
     new_name.features("old");
     let fact = caps_shim::native_vision(&new_name.lib, &new_name.build());
@@ -580,9 +580,8 @@ fn the_unknown_policy_of_every_capability_says_what_plinth_does() {
         assert!(p.reason.len() > 30 && p.reason.ends_with('.'), "{cap:?}: {}", p.reason);
         assert!(!cap.key().is_empty() && !cap.label().is_empty());
     }
-    assert!(!Cap::NativeVision.unknown_policy().assume, "pictures are off while nobody knows");
-    // the quirk capabilities are harmless to apply either way, so unknown means "apply"
-    for cap in [Cap::GgufVisionNeedsFamilyName, Cap::BareVisionLast, Cap::VisionSectionFatal] {
+    assert!(!Cap::GgufVisionNeedsFamilyName.unknown_policy().assume);
+    for cap in [Cap::NativeVision, Cap::NativeVisionKeptByControl, Cap::BareVisionLast, Cap::VisionSectionFatal] {
         assert!(cap.unknown_policy().assume, "{cap:?}");
     }
 }

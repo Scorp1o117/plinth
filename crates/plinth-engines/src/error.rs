@@ -137,6 +137,11 @@ pub fn is_old_pack_refusal(text: &str) -> bool {
     text.to_lowercase().contains("layer count is not whole groups of 4")
 }
 
+// This Strata refusal is an error even though the engine does not print an `error:` marker.
+pub(crate) fn is_strata_serve_refusal(line: &str) -> bool {
+    line.trim().starts_with("strata serve: needs --spec T and --prefill CHUNK")
+}
+
 /// The last line an engine itself called an error (`error: ...`, `basalt: error: ...`, `[error] ...`), trimmed.
 /// A start failure that only carries the generic line (an HTTP status, `the engine did not become ready`, ...)
 /// hides the line the engine actually wrote before it exited; the owner of the 16 GB Basalt run
@@ -148,6 +153,9 @@ pub fn last_engine_error_line(log_tail: &str) -> Option<String> {
         let t = l.trim();
         if t.is_empty() || (t.starts_with('[') && t.ends_with(']')) {
             return None;
+        }
+        if is_strata_serve_refusal(t) {
+            return Some(t.to_owned());
         }
         let low = t.to_lowercase();
         // `error:` at the start, or after a `word:`/`word ` prefix the engine puts in front of it
@@ -218,7 +226,7 @@ impl plinth_core::msg::HasCode for Error {
             Error::Io { path, source } => plinth_core::msg::io_coded(path, source),
             Error::Json { path, source } => Coded::new(Code::JsonUnreadable).path("path", path).with("detail", source.to_string()),
             Error::NotGguf { path, reason } => Coded::new(Code::NotGguf).path("path", path).with("reason", reason.clone()),
-            Error::ShardMissing { expected, missing, renamed } => Coded::new(Code::ShardMissing).with("expected", *expected).with("missing", missing.clone()).with("renamed", renamed.clone()),
+            Error::ShardMissing { expected, missing, renamed } => Coded::new(Code::ShardMissing).with("expected", *expected).with("missing", missing.clone()).with("renamed", renamed.clone()).with("ple_reason", ""),
             Error::NoBuild { engine } => Coded::new(Code::NoBuild).with("engine", engine.clone()),
             Error::Unsupported(m) => Coded::new(Code::Unsupported).with("detail", m.clone()),
             Error::Download { url, reason } => Coded::new(Code::EngineDownloadFailed).with("url", url.clone()).with("reason", reason.clone()),

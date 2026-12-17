@@ -396,14 +396,38 @@ pub fn plan_install_for(lib: &Library, engine: EngineId, hw: &HardwareFacts) -> 
     Ok(plan)
 }
 
-/// The packaged backend for this PC. Use the adapter's gate, including driver fallbacks.
-pub fn package_backend(engine: EngineId, hw: &HardwareFacts) -> Option<Backend> {
+fn package_gate(engine: EngineId) -> Option<crate::qwen4::Gate> {
     match engine {
-        EngineId::Strata => crate::strata::GATE.package(hw),
-        EngineId::Polystrata => crate::polystrata::GATE.package(hw),
-        EngineId::Basalt => crate::basalt::GATE.package(hw),
+        EngineId::Strata => Some(crate::strata::GATE),
+        EngineId::Polystrata => Some(crate::polystrata::GATE),
+        EngineId::Basalt => Some(crate::basalt::GATE),
         EngineId::LlamaCpp => None,
     }
+}
+
+/// The packaged backend for this PC. Use the adapter's gate, including driver fallbacks.
+pub fn package_backend(engine: EngineId, hw: &HardwareFacts) -> Option<Backend> {
+    package_gate(engine)?.package(hw)
+}
+
+/// Pick the pinned build only after trying installed and local builds. Package selection is a hardware
+/// check; an adapter's full support probe also describes its verified model, which isn't an install input.
+pub fn download_build(adapter: &dyn crate::adapter::EngineAdapter, hw: &HardwareFacts) -> Result<BuildRef> {
+    use crate::hwclass::{AmdFamily, HwClass};
+    use plinth_core::msg::{Code, Coded};
+
+    adapter.recommend_build(hw).ok_or_else(|| {
+        let engine = adapter.id();
+        let coded = if cfg!(windows) && matches!(engine, EngineId::Strata | EngineId::Polystrata)
+            && HwClass::of(hw) == HwClass::Amd(AmdFamily::Unknown)
+        {
+            Coded::new(Code::EnginePackageUnknownRadeon).with("gpu", hw.primary_gpu().map(|g| g.name.as_str()).unwrap_or_default())
+        } else {
+            let reason = package_gate(engine).map(|gate| gate.check(hw).1.join(" ")).unwrap_or_default();
+            Coded::new(Code::EnginePackageUnavailable).with("reason", reason)
+        }.with("engine", engine.label());
+        Error::refused(coded.code, coded.english(), coded.params)
+    })
 }
 
 /// Whether an existing build can serve the same card as its recommended package.

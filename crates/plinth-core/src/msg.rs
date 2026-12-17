@@ -77,6 +77,7 @@ codes! {
     HubNotFound = "hub_not_found" ["what"] Text;
     HubAuthRequired = "hub_auth_required" ["what"] Text;
     HubUnreachable = "hub_unreachable" ["what", "attempts"] Text;
+    HubTimeout = "hub_timeout" [] Text;
     HubHttp = "hub_http" ["endpoint", "status", "what"] Text;
     HubBadResponse = "hub_bad_response" ["endpoint", "what", "detail"] Text;
     HubBadHeader = "hub_bad_header" ["kind", "detail"] Text;
@@ -85,11 +86,13 @@ codes! {
     HubIo = "hub_io" ["detail"] Text;
     // ---- plinth-engines: engines, models, the start of a model, the gateway, fit checks, updates
     NotGguf = "not_gguf" ["path", "reason"] WhatWhy;
-    ShardMissing = "shard_missing" ["expected", "missing", "renamed"] WhatWhy;
+    ShardMissing = "shard_missing" ["expected", "missing", "renamed", "ple_reason"] WhatWhy;
     AdapterFile = "adapter_file" ["path"] WhatWhy;
     NoBuild = "no_build" ["engine"] WhatWhy;
     Unsupported = "unsupported" ["detail"] WhatWhy;
     EngineDownloadFailed = "engine_download_failed" ["url", "reason"] WhatWhy;
+    EnginePackageUnknownRadeon = "engine_package_unknown_radeon" ["engine", "gpu"] WhatWhy;
+    EnginePackageUnavailable = "engine_package_unavailable" ["engine", "reason"] WhatWhy;
     EngineHashMismatch = "engine_hash_mismatch" ["path", "expected", "actual"] WhatWhy;
     ArchiveUnreadable = "archive_unreadable" ["archive", "reason"] WhatWhy;
     AlreadyRunning = "already_running" ["id"] WhatWhy;
@@ -122,6 +125,8 @@ codes! {
     // what changed.
     BasaltOfficialConfirmChanged = "basalt_official_confirm_changed" ["detail"] WhatWhy;
     StrataNoPleSource = "strata_no_ple_source" ["model", "tensor", "file", "renamed"] WhatWhy;
+    // A PLE file chosen in the desktop is saved as a library file id; a file outside the library was not copied or renamed.
+    StrataPleOutsideLibrary = "strata_ple_outside_library" ["file", "root"] WhatWhy;
     // A native Strata package whose companions are not where Plinth looked (issues #75 and #94): the file that is
     // missing, every place it was looked for, and the fix. `pack_dir` is the folder the files belong in, so the error
     // can offer to open it.
@@ -527,6 +532,9 @@ codes! {
     LibMoveLink = "lib_move_link" ["path"] Text;
     // A folder that cannot be resolved at all (a symlink that points at itself, a path the system cannot follow).
     LibFolderUnusable = "lib_folder_unusable" ["path"] WhatWhy;
+    // The folder in use cannot be taken out of the known folders (issue #292): the library is there now, so the person
+    // switches to another folder first. Nothing on the disk is touched either way.
+    LibRootInUse = "lib_root_in_use" [] WhatWhy;
     // A move refused because something is still writing into the library, a download was left unfinished, or a model
     // depends on files outside the root (issue #125, follow-up).
     LibMoveWriting = "lib_move_writing" ["tasks"] WhatWhy;
@@ -542,7 +550,7 @@ codes! {
     EngineDownloadNeeded = "engine_download_needed" ["size"] WhatWhy;
     ProfileUnusable = "profile_unusable" ["detail"] WhatWhy;
     ProfileEngineMismatch = "profile_engine_mismatch" ["profile", "profile_engine", "current_engine"] WhatWhy;
-    ProfileNotInLibrary = "profile_not_in_library" ["profile"] WhatWhy;
+    ProfileNotInLibrary = "profile_not_in_library" ["profile", "file"] WhatWhy;
     EngineCrashed = "engine_crashed" ["exit_code", "engine_error", "run_dir"] WhatWhy;
     InstPreparing = "inst_preparing" [] Text;
     InstLoading = "inst_loading" [] Text;

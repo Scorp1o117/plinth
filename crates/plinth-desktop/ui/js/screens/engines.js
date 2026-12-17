@@ -100,7 +100,7 @@ function engineRows() {
       </button>
       <span class="eng-act">
         <span class="eng-badges">
-          ${id === recommended && compatible && e.support?.level !== 'unsupported' ? `<span class="badge sand">${t('studio.engine_recommended')}</span>` : ''}
+          ${id === recommended && compatible ? `<span class="badge sand">${t('studio.engine_recommended')}</span>` : ''}
           ${o?.fallback ? `<span class="badge mist">${t('studio.engine_fallback')}</span>` : ''}
           ${!compatible ? `<span class="badge mist">${t('engines.not_for_this_model_short')}</span>` : ''}
           <span class="badge ${e.support?.level === 'unsupported' ? 'rose' : e.installed ? 'sage' : 'mist'}">${ico(e.support?.level === 'unsupported' ? 'warning' : e.installed ? 'check' : 'download', true)}${e.support?.level === 'unsupported' ? t('engines.unverified') : e.installed ? t('studio.installed') : t('studio.not_installed')}</span>
@@ -275,7 +275,17 @@ export const actions = {
       S.engineTask = { engine: id, state: 'running', pct: 0, message: t('studio.starting_the_install') };
       notify('engine');
       await api.engineInstall(id, confirm);
-    } catch (err) { S.engineTask = null; notify('engine'); bad(b, err.message); }
+    } catch (err) {
+      // A package can be refused before the task starts. Keep its explanation and actions on the card.
+      if (err.code === 'engine_package_unknown_radeon' || err.code === 'engine_package_unavailable') {
+        S.engineTask = { engine: id, state: 'error', error: err.coded };
+        notify('engine');
+        return;
+      }
+      S.engineTask = null;
+      notify('engine');
+      bad(b, err.message);
+    }
   },
   async 'eng-cancel'() { if (S.engineTask?.task_id) await api.downloadCancel(S.engineTask.task_id).catch(() => {}); },
   async 'scan-add'(b) {

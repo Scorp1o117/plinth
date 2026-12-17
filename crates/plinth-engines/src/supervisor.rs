@@ -817,7 +817,7 @@ pub fn startup_lines(run_dir: &Path) -> Vec<String> {
     lines
 }
 
-/// Last `n` lines of stderr then stdout (llama.cpp logs to stderr), read from the end of the files.
+/// Last `n` lines of stderr then stdout (llama.cpp logs to stderr), plus a recognized Strata child refusal.
 pub fn log_tail(run_dir: &Path, n: usize) -> String {
     let mut out = String::new();
     for name in ["stderr.log", "stdout.log"] {
@@ -825,6 +825,15 @@ pub fn log_tail(run_dir: &Path, n: usize) -> String {
         if !lines.is_empty() {
             out.push_str(&format!("[{name}]\n{}\n", lines.join("\n")));
         }
+    }
+    // Strata Control logs this child refusal separately from its generic wait message. Keep only
+    // the recognized diagnostic, not the rest of the separate engine log.
+    if let Some(line) = tail_lines(&run_dir.join("strata.log"), n)
+        .into_iter()
+        .rev()
+        .find(|line| crate::error::is_strata_serve_refusal(line))
+    {
+        out.push_str(&format!("[strata.log]\n{}\n", line.trim()));
     }
     out
 }
@@ -847,6 +856,34 @@ fn tail_lines(path: &Path, n: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strata_start_failure_reports_the_engine_refusal_not_the_control_wait_message() {
+        use plinth_core::msg::HasCode;
+        let d = tempfile::tempdir().unwrap();
+        let waiting = "Please wait and don't close this window; the server says when it is ready.";
+        let refusal = "strata serve: needs --spec T and --prefill CHUNK (and a fillable --expert-cache; the graphed hit path additionally needs --expert-profile P)";
+        std::fs::write(d.path().join("stdout.log"), waiting).unwrap();
+        std::fs::write(d.path().join("stderr.log"), "the engine process ended: exit code 2").unwrap();
+        std::fs::write(d.path().join("strata.log"), format!("error: not part of the failure detail\n{refusal}\nordinary shutdown\n")).unwrap();
+        let log_tail = log_tail(d.path(), 40);
+        assert!(!log_tail.contains("not part of the failure detail"));
+        let reason = "the engine process ended: exit code 2";
+        let e = Error::StartFailed { reason: reason.into(), log_tail, run_dir: None }.coded();
+        assert_eq!(e.params["reason"].as_str(), Some(reason));
+        assert_eq!(e.params["engine_error"].as_str(), Some(refusal));
+        assert_eq!(e.params["detail"].as_str(), Some(refusal));
+    }
+
+    #[test]
+    fn llama_error_details_are_unchanged_without_a_strata_child_log() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("stderr.log"), "llama: error: could not load model\n").unwrap();
+        std::fs::write(d.path().join("stdout.log"), "server waiting\n").unwrap();
+        let tail = log_tail(d.path(), 40);
+        assert_eq!(crate::error::last_engine_error_line(&tail).as_deref(), Some("llama: error: could not load model"));
+        assert!(!tail.contains("strata.log"));
+    }
 
     #[test]
     fn free_port_is_bindable() {

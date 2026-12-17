@@ -230,7 +230,7 @@ fn collect(root: &Path, out: &mut Vec<LibraryModel>) {
             let lower = name.to_ascii_lowercase();
             // A family's companions are never models of their own (issues #75, #94, #163): a GGUF projector, a
             // `*-MTP.gguf` draft layer, a native pack's `Vision`/`MTP` companion.
-            if !(lower.ends_with(".gguf") || lower.ends_with(".basalt")) || is_projector_file(&lower) || plinth_core::native::is_companion(&lower) {
+            if !(lower.ends_with(".gguf") || lower.ends_with(".basalt")) || is_projector_file(&lower) || plinth_runtime::gguf_peek::is_companion(&file.absolute) {
                 continue;
             }
             let (shards, size) = match shard_of(name) {
@@ -263,27 +263,25 @@ fn model_row(id: String, name: String, size_bytes: u64, shards: u32) -> LibraryM
 
 /// Fills the saved settings and the vision decision of every listed model.
 fn enrich(lib: &Library, models: &mut [LibraryModel]) {
-    use crate::modelmeta::{read_dir_entries, resolve_model_file, MmprojSetting, ModelMeta};
+    use crate::modelmeta::{entry_for_rel, read_folder_file, resolve_model_file, MmprojSetting, ModelMeta};
     use crate::types::MmprojChoice;
     use crate::vision::{self, VisionSource};
-    let mut folders: std::collections::HashMap<PathBuf, std::collections::BTreeMap<String, Result<ModelMeta, String>>> = Default::default();
+    let mut folders: std::collections::HashMap<PathBuf, Result<crate::modelmeta::FolderFile, String>> = Default::default();
     for m in models.iter_mut() {
         // The settings of a model are saved in its own folder, and the model's bytes are where the folder lists them: an
         // import from another volume leaves the weights where the user keeps them.
         let (dir, rel) = model_folder(lib, &m.id);
-        let file = rel.rsplit('/').next().unwrap_or(&rel).to_string();
         // the file where it is: one the library holds, or one the folder referenced on the other volume
         let listed = dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         let path = if listed.is_file() { listed } else { resolve_model(lib, &m.id).unwrap_or(listed) };
-        let entries = folders.entry(dir).or_insert_with_key(|dir| read_dir_entries(dir));
+        let entry = folders.entry(dir.clone()).or_insert_with_key(|dir| read_folder_file(dir));
         let mut meta = ModelMeta::default();
-        match entries.get(&file) {
-            Some(Ok(x)) => meta = x.clone(),
-            Some(Err(e)) => m.settings_error = Some(e.clone()),
-            None => {}
-        }
-        if let Some(Err(e)) = entries.get("*") {
-            m.settings_error = Some(e.clone());
+        match entry {
+            Ok(folder) => match entry_for_rel(folder, &dir, &rel) {
+                Ok(x) => meta = x,
+                Err(e) => m.settings_error = Some(e),
+            },
+            Err(e) => m.settings_error = Some(e.clone()),
         }
         m.auto_load = meta.auto_load;
         m.profiles = meta.profiles.iter().map(|p| p.name.clone()).collect();
@@ -686,11 +684,16 @@ impl crate::instances::InstanceLauncher for HostManager {
 /// `engine_unavailable` rather than started through a second, older path.
 fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<crate::instances::InstanceLaunch, ManageError> {
     let engine_id = def.engine.id;
-    if !def.engine.has_build_selected() {
-        return Err(ManageError::new(400, Code::InstanceInvalid, format!("instance {:?} names no installed {} build yet; select one before starting it", def.alias, engine_id.label())).with("alias", def.alias.clone()).with("engine", engine_id.as_str()));
-    }
+    // What the record selects, resolved against the builds installed now: a pinned build is used
+    // exactly, and a pinned build that is gone is refused here rather than replaced by the active
+    // one; a `follow_active` record takes the active build (first installed). The same resolution
+    // answers `instance show`/`instance list`, so what a person reads is what starts.
+    let selected_build = def.resolve_engine(&inner.library)?.build;
     let path = crate::instances::model::resolve(&inner.library, &def.model, &NoProgress)?.path;
     let mut options = instance_options(def)?;
+    // Pin the launch to the build the selection resolved: the adapter must not pick another one
+    // (its own order is active-first, which is not the same as an explicit pin that is old).
+    options.build = Some(selected_build);
     // The model's own vision setting is a choice about this model, not about one launch: an instance of it uses the
     // projector chosen by hand or images turned off, exactly as `plinth run` and the app do. Automatic stays automatic
     // (a projector beside the model, else the revision's shared one).

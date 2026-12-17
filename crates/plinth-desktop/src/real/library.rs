@@ -37,8 +37,8 @@ pub(super) fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, u64)>, depth:
 /// `mmproj` for a vision projector (a GGUF `mmproj*.gguf`, a `Vision.strata`), `draft` for a draft layer (a GGUF
 /// `*-MTP.gguf`, an `MTP/` `.strata` pack), `ple` for a per-layer token table, `model` for everything else. No companion
 /// is a model of its own (issues #75, #94 and #163): the screen lists it under the family with its role and size.
-pub(super) fn file_kind(name: &str) -> &'static str {
-    match plinth_core::native::file_role(name) {
+pub(super) fn file_kind(path: &Path) -> &'static str {
+    match plinth_runtime::gguf_peek::file_role(path) {
         plinth_core::native::PackRole::Vision => "mmproj",
         plinth_core::native::PackRole::Draft => "draft",
         plinth_core::native::PackRole::Ple => "ple",
@@ -143,8 +143,8 @@ pub fn list_with_warnings(root: &Path) -> (Vec<Value>, Vec<FolderCap>) {
                 // `*-MTP.gguf`) are not models of their own (issues #75, #94 and #163): the row lists the model under
                 // them, with every file and its role, so the picker can show each one. A folder that holds only
                 // companions keeps them listed, so the model is still visible and its plan can say what is missing.
-                let main: Vec<&FolderFile> = all.iter().copied().filter(|f| file_kind(&f.path) == "model").collect();
-                let companions: Vec<&FolderFile> = all.iter().copied().filter(|f| file_kind(&f.path) != "model").collect();
+                let main: Vec<&FolderFile> = all.iter().copied().filter(|f| file_kind(&f.absolute) == "model").collect();
+                let companions: Vec<&FolderFile> = all.iter().copied().filter(|f| file_kind(&f.absolute) != "model").collect();
                 let listed: Vec<&FolderFile> = if main.is_empty() { all.clone() } else { main.iter().copied().chain(companions).collect() };
                 if listed.is_empty() {
                     continue;
@@ -158,7 +158,7 @@ pub fn list_with_warnings(root: &Path) -> (Vec<Value>, Vec<FolderCap>) {
                     "name": repo_name,
                     "source": if import { "import" } else { "download" },
                     "path": rev.path().to_string_lossy(),
-                    "files": listed.iter().map(|f| json!({ "name": f.path, "size_gb": gb(f.size), "size_bytes": f.size, "hash_state": "ok", "id": format!("{owner}/{repo_name}/{revision}/{}", f.path), "kind": file_kind(&f.path) })).collect::<Vec<_>>(),
+                    "files": listed.iter().map(|f| json!({ "name": f.path, "size_gb": gb(f.size), "size_bytes": f.size, "hash_state": "ok", "id": format!("{owner}/{repo_name}/{revision}/{}", f.path), "kind": file_kind(&f.absolute) })).collect::<Vec<_>>(),
                     "size_gb": gb(size),
                     "added_ms": added,
                 });
@@ -218,38 +218,119 @@ pub fn import_with_file(root: &Path, repo: &str, revision: Option<&str>, file: &
 }
 
 /// The file Plinth prepares for a library selection: a model family's companion (the `MTP/` draft layer of issue #75,
-/// a `Vision.strata` picture file, a GGUF `*-MTP.gguf` draft of issue #163) is replaced by the main file beside it, so
-/// the engine is never handed a 0.38 GB draft layer. A selection that already names the model, or any other file, is
-/// returned as it is.
-fn prepared_file(path: PathBuf) -> PathBuf {
-    use plinth_core::native::{file_role, PackRole};
-    if file_role(&path.to_string_lossy()) == PackRole::Main {
-        return path;
+/// a `Vision.strata` picture file, a GGUF `*-MTP.gguf` draft of issue #163) is replaced by the main file of the model,
+/// so the engine is never handed a 0.38 GB draft layer. A selection that already names the model, or any other file, is
+/// returned as it is. A native pack companion with no eligible main pack in the listing is refused (`None`): it stays
+/// visible in the library, but it is never a launch identity, because the native loader can search the source folder
+/// and load a replacement pack the library never listed.
+///
+/// The main file comes from `files`, the listing of the model folder the selection belongs to, in the companion's own
+/// variant/package folder (then its ancestors) — never from the folder beside a referenced source path, and never from
+/// a sibling variant. For an import in place the listing and the source folder differ (the bytes stay on another
+/// volume), and reading the source folder paired the companion with a file this library does not list: a start of that
+/// file had no model id, so the model's own launch profile could not be read for it (issue #291).
+///
+/// The role of the selected file and of every listed candidate is read at its path when its name suggests a draft:
+/// a full model whose name contains `MTP` is the model, not a companion or another model's draft (issue #340).
+fn prepared_file(path: PathBuf, files: &[FolderFile]) -> Option<PathBuf> {
+    use plinth_core::native::PackRole;
+    let role = plinth_runtime::gguf_peek::file_role(&path);
+    if role == PackRole::Main {
+        return Some(path);
     }
+    let dir = files.iter().find(|f| f.absolute == path).map_or("", |f| rel_dir(&f.path));
+    let dirs = dir_and_ancestors(dir);
     if plinth_core::native::is_pack(&path.to_string_lossy()) {
-        return plinth_engines::qwen4::native_package(&path).map(|p| p.pack).unwrap_or(path);
+        // A native pack's companion (a draft layer, a picture file) belongs to the nearest main pack of its own format
+        // and package in the listing. When the listing holds only companions (or only another format), refuse the
+        // launch: no file in a source folder is borrowed, and a sibling variant folder is not guessed.
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        let want = if lower.ends_with(".basalt") { ".basalt" } else { ".strata" };
+        for d in &dirs {
+            if let Some(pack) = main_pack_in(d, files, Some(want)) {
+                return Some(pack);
+            }
+        }
+        return None;
     }
-    // a GGUF companion: the first main file beside it (shard 1 of a split). A PLE table belongs to a native package,
-    // so a main pack wins for it; every other GGUF companion is paired with the GGUF model.
-    let Some(dir) = path.parent() else { return path };
-    let ple = file_role(&path.to_string_lossy()) == PackRole::Ple;
-    let entries: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-    let main_pack = {
-        let mut packs: Vec<PathBuf> = entries.iter().filter(|p| plinth_core::native::is_pack(&p.to_string_lossy()) && file_role(&p.to_string_lossy()) == PackRole::Main).cloned().collect();
-        packs.sort();
-        packs.into_iter().next()
-    };
-    if ple {
-        if let Some(pack) = main_pack.clone() {
-            return pack;
+    // A PLE table belongs to a Strata native package, so a main Strata pack wins for it; every other GGUF companion is
+    // paired with the GGUF model (shard 1 of a split), then a main pack. The role of each listed candidate is read from
+    // its header when its name says draft, so a full model whose name contains MTP is main (issue #340).
+    let ple = role == PackRole::Ple;
+    for d in &dirs {
+        if ple {
+            if let Some(pack) = main_pack_in(d, files, Some(".strata")) {
+                return Some(pack);
+            }
+            if let Some(main) = main_gguf_in(d, files) {
+                return Some(main);
+            }
+        } else {
+            if let Some(main) = main_gguf_in(d, files) {
+                return Some(main);
+            }
+            if let Some(pack) = main_pack_in(d, files, None) {
+                return Some(pack);
+            }
         }
     }
-    let mut main: Vec<PathBuf> = entries.into_iter()
-        .filter(|p| file_role(&p.to_string_lossy()) == PackRole::Main && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")))
+    Some(path)
+}
+
+/// The folder part of a listing path (`Q8/MTP/x` -> `Q8/MTP`, `Model.gguf` -> `""`).
+fn rel_dir(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// `dir` down to the model folder root, deepest first (`Q8/MTP` -> `Q8/MTP`, `Q8`, `""`).
+fn dir_and_ancestors(dir: &str) -> Vec<&str> {
+    let mut out = vec![dir];
+    let mut cur = dir;
+    while let Some((parent, _)) = cur.rsplit_once('/') {
+        out.push(parent);
+        cur = parent;
+    }
+    if !cur.is_empty() {
+        out.push("");
+    }
+    out
+}
+
+/// The main pack of one listing folder, with the preference `native_package` uses among registered files: the verified
+/// package name, then the largest main pack. `want` keeps the companion's own format (`.strata` or `.basalt`).
+fn main_pack_in(dir: &str, files: &[FolderFile], want: Option<&str>) -> Option<PathBuf> {
+    use plinth_core::native::{is_pack, PackRole, PACK};
+    let mut packs: Vec<&FolderFile> = files
+        .iter()
+        .filter(|f| {
+            rel_dir(&f.path) == dir
+                && is_pack(&f.path)
+                && plinth_runtime::gguf_peek::file_role(&f.absolute) == PackRole::Main
+                && want.is_none_or(|ext| f.path.to_ascii_lowercase().ends_with(ext))
+        })
         .collect();
-    main.sort();
-    let picked = main.into_iter().find(|p| p.to_string_lossy().contains("00001-of-") || !p.to_string_lossy().contains("-of-"));
-    picked.or(main_pack).unwrap_or(path)
+    packs.sort_by(|a, b| a.path.cmp(&b.path));
+    packs
+        .iter()
+        .find(|f| f.path.rsplit('/').next().is_some_and(|n| n == PACK))
+        .copied()
+        .or_else(|| packs.iter().copied().max_by_key(|f| f.size))
+        .map(|f| f.absolute.clone())
+}
+
+/// The main GGUF of one listing folder (shard 1 of a split).
+fn main_gguf_in(dir: &str, files: &[FolderFile]) -> Option<PathBuf> {
+    use plinth_core::native::PackRole;
+    let mut main: Vec<&FolderFile> = files
+        .iter()
+        .filter(|f| rel_dir(&f.path) == dir && plinth_runtime::gguf_peek::file_role(&f.absolute) == PackRole::Main && f.path.to_ascii_lowercase().ends_with(".gguf"))
+        .collect();
+    main.sort_by(|a, b| a.path.cmp(&b.path));
+    main.iter()
+        .find(|f| f.path.contains("00001-of-") || !f.path.contains("-of-"))
+        .copied()
+        .or_else(|| main.first().copied())
+        .map(|f| f.absolute.clone())
 }
 
 /// The first shard (or only file) of a model in the library: by file name, then by variant id or quantisation. A name
@@ -387,7 +468,7 @@ pub fn listed_model_path(root: &Path, repo: &str, revision: Option<&str>, file: 
             return None;
         }
     }
-    Some(prepared_file(absolute))
+    prepared_file(absolute, &have)
 }
 
 /// One folder name of the library layout (`models/<owner>/<repo>/<revision>/`): a plain component and nothing else, so a
@@ -447,8 +528,18 @@ pub fn find_model_path_at(root: &Path, repo: &str, revision: Option<&str>, file:
         }
         revisions.sort_by_key(|e| !e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(want)));
     } else {
-        // Keep ordinary Hub selections on main when several unpinned revisions have the same name.
-        revisions.sort_by_key(|rev| rev.file_name() != "main");
+        // Keep ordinary Hub selections on main when several unpinned revisions have the same name. Among the rest, use
+        // the same order as [`list`]: the most recently modified folder first (the listing sorts by `added_ms`, newest
+        // first), with the stable scan order for equal timestamps. The UI's identityless selection follows this too.
+        let added_ms = |path: &Path| {
+            std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        };
+        revisions.sort_by_key(|rev| (rev.file_name().to_str() != Some("main"), std::cmp::Reverse(added_ms(&rev.path()))));
     }
     for rev in revisions {
         let rev_dir = rev.path();
@@ -496,6 +587,7 @@ pub fn find_model_path_at(root: &Path, repo: &str, revision: Option<&str>, file:
         let pick = candidates
             .iter()
             // an exact selection may name a companion (an old saved `MTP/...strata`): `prepared_file` hands the main file
+            // (or refuses a native companion that has no eligible listed main)
             .find(|f| f.path.eq_ignore_ascii_case(file) || (!file.contains('/') && f.path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(file))))
             .or_else(|| {
                 // A saved variant id (`UD-Q4_K_XL/Qwen4-...-UD-Q4_K_XL`, from an offline catalog card
@@ -509,19 +601,19 @@ pub fn find_model_path_at(root: &Path, repo: &str, revision: Option<&str>, file:
                     } else { None }
                 }).flatten().unwrap_or_else(|| stem.to_string());
                 candidates.iter()
-                    .filter(|f| pack_engine(&f.path).is_none() && !plinth_core::native::is_companion(&f.path))
+                    .filter(|f| pack_engine(&f.path).is_none() && !plinth_runtime::gguf_peek::is_companion(&f.absolute))
                     .filter(|f| {
                         let pfx = if stem.len() > variant_id.len() { stem } else { &variant_id[..] };
                         f.path.to_ascii_lowercase().contains(&pfx.to_ascii_lowercase())
                     })
                     .min_by_key(|f| f.path.to_ascii_lowercase())
             })
-            .or_else(|| if fl.is_empty() || exact_pack { None } else { candidates.iter().find(|f| pack_engine(&f.path).is_none() && f.path.to_ascii_lowercase().contains(&fl) && !plinth_core::native::is_companion(&f.path)) });
+            .or_else(|| if fl.is_empty() || exact_pack { None } else { candidates.iter().find(|f| pack_engine(&f.path).is_none() && f.path.to_ascii_lowercase().contains(&fl) && !plinth_runtime::gguf_peek::is_companion(&f.absolute)) });
         if let Some(p) = pick {
-            return Some(prepared_file(p.absolute.clone()));
+            return prepared_file(p.absolute.clone(), &files);
         }
         if best.is_none() && !exact_pack && !exact_ask {
-            best = candidates.iter().find(|f| (fl.is_empty() || pack_engine(&f.path).is_none()) && !plinth_core::native::is_companion(&f.path) && (f.path.contains("00001-of-") || !f.path.contains("-of-"))).map(|f| prepared_file(f.absolute.clone()));
+            best = candidates.iter().find(|f| (fl.is_empty() || pack_engine(&f.path).is_none()) && !plinth_runtime::gguf_peek::is_companion(&f.absolute) && (f.path.contains("00001-of-") || !f.path.contains("-of-"))).and_then(|f| prepared_file(f.absolute.clone(), &files));
         }
     }
     best
@@ -560,11 +652,14 @@ pub(super) fn find_pinned_model_path(root: &Path, repo: &str, revision: &str, fi
         || [owner, name].iter().any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains(['/', '\\', ':']))
         || file.contains(['\\', ':']) || !path.components().all(|c| matches!(c, Component::Normal(_)))
         || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-        || path.file_name().and_then(|base| base.to_str()).is_some_and(|n| plinth_engines::vision::is_mmproj_file(n) || plinth_core::native::is_companion(n))
+        || path.file_name().and_then(|base| base.to_str()).is_some_and(|n| plinth_engines::vision::is_mmproj_file(n))
     {
         return None;
     }
     let model = root.join("models").join(owner).join(name).join(revision).join(path);
+    if plinth_runtime::gguf_peek::is_companion(&model) {
+        return None;
+    }
     model.is_file().then_some(model)
 }
 
@@ -823,12 +918,18 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
     let hw = hub_hardware(&*app.hardware().await);
     let files = entry["files"].as_array().cloned().unwrap_or_default();
     let lower = |f: &Value| f["name"].as_str().unwrap_or("").to_ascii_lowercase();
-    let ggufs: Vec<&Value> = files.iter().filter(|f| { let n = lower(f); n.ends_with(".gguf") && !plinth_core::native::is_companion(&n) }).collect();
+    let dir = Path::new(entry["path"].as_str().unwrap_or(""));
+    let have = folder_files(dir);
+    let companion = |f: &Value| {
+        let name = f["name"].as_str().unwrap_or("");
+        have.iter().find(|x| x.path == name).map_or_else(|| plinth_core::native::is_companion(name), |x| plinth_runtime::gguf_peek::is_companion(&x.absolute))
+    };
+    let ggufs: Vec<&Value> = files.iter().filter(|f| { let n = lower(f); n.ends_with(".gguf") && !companion(f) }).collect();
     // A `.strata` or `.basalt` pack is the model itself: nothing else in the folder counts towards its size. A companion
     // of a model family (the Vision picture file or a GGUF projector, an `MTP/` draft layer or a GGUF `*-MTP.gguf`)
     // is not a model, so the card names the model beside it (issues #75, #94 and #163).
     let packs: Vec<&Value> = files.iter().filter(|f| pack_engine(&lower(f)).is_some()).collect();
-    let mains: Vec<&Value> = packs.iter().copied().filter(|f| !plinth_core::native::is_companion(&lower(f))).collect();
+    let mains: Vec<&Value> = packs.iter().copied().filter(|f| !companion(f)).collect();
     let packs: Vec<&Value> = if mains.is_empty() { packs } else { mains };
     let native = !packs.is_empty();
     if ggufs.is_empty() && !native {
@@ -850,9 +951,37 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
         Some(path) => {
             let (a, r, f) = (app.clone(), root.clone(), facts.clone());
             tokio::task::spawn_blocking(move || {
-                let model = super::qeng::model_files(&path).ok()?;
+                let lib = plinth_engines::Library::new(&r);
+                // An incomplete split cannot be opened by PolyStrata/Basalt at all: only Strata's explicit PLE pairing can
+                // fill a proven missing last piece, so its card must lead with Strata even on cards that otherwise prefer
+                // PolyStrata. Complete models and native packs keep the ordinary recommendation order.
+                let missing_split = matches!(plinth_engines::ModelFiles::from_gguf(&path), Err(plinth_engines::Error::ShardMissing { .. }));
+                let ple = super::qeng::ple_options(&lib, &r, &path, plinth_engines::adapter::SideInputs::for_engine(plinth_engines::EngineId::Strata))
+                    .ok().and_then(|o| o.ple_gguf);
+                let model = match super::qeng::model_files_for_launch(&path, plinth_engines::EngineId::Strata, ple.as_deref()) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        // Keep an incomplete split selectable (so the Prepare page can offer the explicit PLE choice
+                        // and show the refusal with its reason); recommendation reads the present file's header only.
+                        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) { return None; }
+                        let facts = plinth_engines::gguf::read_facts(&path).ok()?;
+                        let bytes = std::fs::metadata(&path).ok()?.len();
+                        let file = path.file_name()?.to_string_lossy();
+                        let name = plinth_core::shard::parse_shard_name(&file).map(|p| p.base).or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))?;
+                        plinth_engines::ModelFiles { name, shards: vec![path], total_bytes: bytes, facts, companions: vec![] }
+                    }
+                };
                 let of = |id: plinth_engines::EngineId| super::qeng::make(&a, &r, id).ok();
-                Some(plinth_engines::recommend::engine_order_with(&f, &model, &of))
+                let mut order = plinth_engines::recommend::engine_order_with(&f, &model, &of);
+                if missing_split {
+                    if let Some(pos) = order.iter().position(|c| c.engine == plinth_engines::EngineId::Strata) {
+                        if pos > 0 {
+                            let strata = order.remove(pos);
+                            order.insert(0, strata);
+                        }
+                    }
+                }
+                Some(order)
             })
             .await
             .ok()
@@ -1172,6 +1301,153 @@ mod tests {
         u32le(&mut b, 4);
         u32le(&mut b, 32);
         b
+    }
+
+    fn structured_gguf(arch: &str, kind: Option<&str>, blocks: Option<u32>, nextn: Option<u32>, tensors: &[&str]) -> Vec<u8> {
+        fn s(b: &mut Vec<u8>, v: &str) {
+            b.extend((v.len() as u64).to_le_bytes());
+            b.extend(v.as_bytes());
+        }
+        let mut kvs: Vec<(String, u32, Vec<u8>)> = Vec::new();
+        if let Some(kind) = kind {
+            let mut v = Vec::new();
+            s(&mut v, kind);
+            kvs.push(("general.type".into(), 8, v));
+        }
+        let mut v = Vec::new();
+        s(&mut v, arch);
+        kvs.push(("general.architecture".into(), 8, v));
+        if let Some(blocks) = blocks {
+            kvs.push((format!("{arch}.block_count"), 4, blocks.to_le_bytes().to_vec()));
+        }
+        if let Some(nextn) = nextn {
+            kvs.push((format!("{arch}.nextn_predict_layers"), 4, nextn.to_le_bytes().to_vec()));
+        }
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend((tensors.len() as u64).to_le_bytes());
+        out.extend((kvs.len() as u64).to_le_bytes());
+        for (key, t, value) in &kvs {
+            s(&mut out, key);
+            out.extend(t.to_le_bytes());
+            out.extend(value);
+        }
+        for name in tensors {
+            s(&mut out, name);
+            out.extend(1u32.to_le_bytes());
+            out.extend(4u64.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+            out.extend(0u64.to_le_bytes());
+        }
+        out
+    }
+
+    /// The reported Windows layout: a full MTP-named model and its projector import as one model; the listing labels
+    /// the model `model` and the projector `mmproj`, the size counts the model only, selecting either prepares the
+    /// model, a saved profile reloads for that model, and the full model is not paired as its own draft.
+    #[tokio::test]
+    async fn an_mtp_named_full_model_lists_and_reselects_consistently() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let src = d.path().join("Qwen3.8-27B-TBrill-TurboFCFusion-735-882-Here-Uncen-NEO-CODER-MAX-MTP-Q8_0");
+        let model_name = "Qwen3.8-27B-TBrill-TurboFCFusion-735-882-Here-Uncen-NEO-CODER-MAX-MTP-Q8_0.gguf";
+        write(
+            &src.join(model_name),
+            &structured_gguf("qwen35", Some("model"), Some(65), Some(1), &["token_embd.weight", "output.weight", "blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"]),
+        );
+        write(&src.join("mmproj-BF16.gguf"), &structured_gguf("clip", Some("mmproj"), None, None, &["mm.0.weight"]));
+        let before = (std::fs::read(src.join(model_name)).unwrap(), std::fs::read(src.join("mmproj-BF16.gguf")).unwrap());
+        let lib = Library::open(&library).unwrap();
+        let rep = lib.import_folder(&src, &plinth_runtime::progress::NullSink).unwrap();
+        let model = rep.model_dir.join(model_name);
+        let projector = rep.model_dir.join("mmproj-BF16.gguf");
+        assert!(model.is_file() && projector.is_file());
+
+        let listed = list(&library);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        let files = listed[0]["files"].as_array().unwrap();
+        let by = |name: &str| files.iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("no {name} in {files:?}"));
+        assert_eq!(by(model_name)["kind"], "model");
+        assert_eq!(by("mmproj-BF16.gguf")["kind"], "mmproj");
+        let model_size = std::fs::metadata(rep.model_dir.join(model_name)).unwrap().len() as f64 / 1e9;
+        assert!((listed[0]["size_gb"].as_f64().unwrap() - model_size).abs() < 1e-9, "only the model counts in the row size: {}", listed[0]);
+
+        let repo = "local/Qwen3.8-27B-TBrill-TurboFCFusion-735-882-Here-Uncen-NEO-CODER-MAX-MTP-Q8_0";
+        assert_eq!(find_model_path(&library, repo, ""), Some(model.clone()));
+        assert_eq!(find_model_path(&library, repo, model_name), Some(model.clone()));
+        assert_eq!(find_model_path(&library, repo, "mmproj-BF16.gguf"), Some(model.clone()), "a projector selection prepares the full model");
+        let model_id = format!("{repo}/imported/{model_name}");
+        let projector_id = format!("{repo}/imported/mmproj-BF16.gguf");
+        assert_eq!(resolve_choice(&library, repo, None, model_name, Some(&model_id)).1, Some(model.clone()));
+        assert_eq!(resolve_choice(&library, repo, None, "mmproj-BF16.gguf", Some(&projector_id)).1, Some(model.clone()));
+
+        // Saved settings and launch resolution use the same model file and do not turn it into a draft.
+        let eng_lib = plinth_engines::Library::new(&library);
+        let store = plinth_engines::modelmeta::ModelStore::new(&eng_lib);
+        let mut profile = plinth_engines::modelmeta::LaunchProfile::new("mtp-full");
+        profile.context = Some(12_288);
+        store.save_profile(&model_id, profile).unwrap();
+        store.set_default_profile(&model_id, Some("mtp-full")).unwrap();
+        assert_eq!(store.get(&model_id).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["mtp-full"]);
+        let params = d.path().join("params");
+        let launch = plinth_engines::modelmeta::resolve_launch_with_params(&eng_lib, &model_id, None, false, Some(&params)).unwrap();
+        assert_eq!(launch.model_path, model);
+        assert_eq!(launch.options.context, Some(12_288));
+        assert_eq!(plinth_engines::draft::sibling(&model), None, "the full model is not its own draft");
+        let side = plinth_engines::adapter::SideInputs::for_engine(plinth_engines::EngineId::LlamaCpp);
+        assert_eq!(plinth_engines::modelmeta::resolve_draft_with(&eng_lib, None, side, &model, None).unwrap(), None);
+        let model_files = plinth_engines::ModelFiles::open(&model).unwrap();
+        let opts = plinth_engines::LaunchOptions::default();
+        let inputs = plinth_engines::inputs::ResolvedInputs::resolve(&model_files, &opts, side).unwrap();
+        assert_eq!(inputs.projector(), Some(projector.as_path()), "the launch pairs the projector beside the model");
+        assert!(inputs.draft().is_none(), "the main model is not passed back as a draft");
+
+        // The gateway listing sees the same model, with its projector.
+        let models = plinth_engines::manage::list_library_models(&eng_lib);
+        let row = models.iter().find(|m| m.id.ends_with(model_name)).unwrap_or_else(|| panic!("no gateway model in {models:?}"));
+        assert!(row.vision, "the projector beside it is paired: {row:?}");
+
+        // The app card names the model, not the projector or a draft.
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(library.clone());
+        let card = local_card(&app, repo).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(card["files"][0]["name"], model_name, "{card}");
+        assert_eq!(card["files"][0]["verdict"]["engine"], "llama_cpp", "{card}");
+        assert_eq!(std::fs::read(src.join(model_name)).unwrap(), before.0);
+        assert_eq!(std::fs::read(src.join("mmproj-BF16.gguf")).unwrap(), before.1);
+    }
+
+    /// A true draft beside the base stays a companion (draft kind, not counted in the model size), a selection of
+    /// either resolves to the base, and Auto drafting still pairs the true draft rather than the model.
+    #[tokio::test]
+    async fn a_true_draft_beside_the_base_keeps_its_role_and_pairs_for_launch() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let src = d.path().join("BaseAndDraft");
+        let base = "Qwen3.8-27B-Q4_K_M.gguf";
+        let draft = "Qwen3.8-27B-MTP-Q8_0.gguf";
+        write(&src.join(base), &structured_gguf("qwen35", Some("model"), Some(32), Some(1), &["blk.0.attn_q.weight", "blk.31.nextn.eh_proj.weight"]));
+        write(&src.join(draft), &structured_gguf("qwen35", None, Some(1), Some(1), &["blk.0.nextn.eh_proj.weight", "blk.0.nextn.enorm.weight"]));
+        let lib = Library::open(&library).unwrap();
+        let rep = lib.import_folder(&src, &plinth_runtime::progress::NullSink).unwrap();
+        let base_path = rep.model_dir.join(base);
+        let draft_path = rep.model_dir.join(draft);
+        let listed = list(&library);
+        let files = listed[0]["files"].as_array().unwrap();
+        let kind = |name: &str| files.iter().find(|f| f["name"] == name).unwrap()["kind"].clone();
+        assert_eq!(kind(base), "model");
+        assert_eq!(kind(draft), "draft");
+        let repo = "local/BaseAndDraft";
+        assert_eq!(find_model_path(&library, repo, base), Some(base_path.clone()));
+        assert_eq!(find_model_path(&library, repo, draft), Some(base_path.clone()));
+        assert_eq!(find_model_path(&library, repo, ""), Some(base_path.clone()));
+        assert_eq!(plinth_engines::draft::sibling(&base_path), Some(draft_path.clone()));
+        let eng_lib = plinth_engines::Library::new(&library);
+        let side = plinth_engines::adapter::SideInputs::for_engine(plinth_engines::EngineId::LlamaCpp);
+        assert_eq!(plinth_engines::modelmeta::resolve_draft_with(&eng_lib, None, side, &base_path, None).unwrap(), Some(draft_path.clone()));
+        assert_eq!(plinth_engines::draft::sibling(&draft_path), None, "a draft is not paired with itself");
     }
 
     /// Issue #378: an unpinned selection with `main` and `v2` holding the same file reads `main` (the backend's
@@ -1725,6 +2001,30 @@ mod tests {
         assert_eq!(result[0].files.len(), 2);
         assert_eq!(std::fs::read(src.join("first.gguf")).unwrap(), b"first");
         assert_eq!(std::fs::read(src.join("second.gguf")).unwrap(), b"second");
+    }
+
+    #[test]
+    fn import_folder_guidance_leaves_unchecked_nested_model_out_of_import() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("collection");
+        let parent = root.join("Qwen [Q4]/Qwen [Q4]-Q4_K_M.gguf");
+        let child = root.join("Qwen [Q4]/NVFP4/NVFP4.basalt");
+        write(&parent, b"parent fixture");
+        write(&child, b"nested fixture");
+
+        let scan = plinth_runtime::scan_import(&root).unwrap();
+        assert_eq!(scan.candidates.len(), 2);
+        assert_eq!(import_folder_hint(&scan.candidates), Some("multiple_folders"));
+
+        let lib = Library::open(d.path().join("lib")).unwrap();
+        let selected = ["local/Qwen [Q4]".to_owned()];
+        let result = lib.import_selected(&root, &selected, &plinth_runtime::progress::NullSink).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].manifest_id, selected[0]);
+        assert_eq!(result[0].files.len(), 1);
+        assert_eq!(std::fs::read(&parent).unwrap(), b"parent fixture");
+        assert_eq!(std::fs::read(&child).unwrap(), b"nested fixture");
     }
 
     /// Issue #94: a Strata folder imported without its `tokenizer/` folder (and without the PLE table) is a warning in the
@@ -2301,5 +2601,418 @@ mod tests {
         assert_eq!(library_probe(&app, "acme/versions", None, Some("model-Q8_0.gguf")).await.unwrap()["ctx_train"], 6144, "the identityless probe is unchanged (main)");
         std::fs::remove_file(v2.join("model-Q8_0.gguf")).unwrap();
         assert!(listed_probe(&app, "acme/versions", Some("v2"), Some("model-Q8_0.gguf"), v2_id).await.is_err(), "a vanished row is not answered by main");
+    }
+
+    /// Issue #291 (the report's extra pitfall): a launch of a model whose bytes stay outside the library (an import in
+    /// place) has an identity only for the files the model folder lists. A picked family companion used to be paired with
+    /// the first main file of the **source** folder — a file this library never listed — so the start had no id at all and
+    /// a saved launch profile was refused as "this model is not in the library". The pairing now comes from the library's
+    /// own listing, so the start reads the model the row lists and its profile applies.
+    #[test]
+    fn a_companion_of_an_import_in_place_is_paired_with_the_file_the_library_lists() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let source = d.path().join("elsewhere").join("Remote");
+        let rev = library.join("models").join("local").join("Remote").join("imported");
+        // the source folder holds another model that sorts first: it was never imported, so it is not this model
+        write(&source.join("A-Other-Q4_K_M.gguf"), &[1u8; 64]);
+        write(&source.join("Remote-Q8_0.gguf"), &[9u8; 4096]);
+        write(&source.join("Remote-MTP-Q8_0.gguf"), &[8u8; 512]);
+        write(
+            &rev.join(plinth_runtime::library::IMPORT_SIDECAR),
+            serde_json::to_vec(&json!({
+                "schema": 1, "source_folder": source, "imported_unix": 0,
+                "referenced": [
+                    { "path": "Remote-Q8_0.gguf", "absolute": source.join("Remote-Q8_0.gguf"), "size": 4096, "sha256": "" },
+                    { "path": "Remote-MTP-Q8_0.gguf", "absolute": source.join("Remote-MTP-Q8_0.gguf"), "size": 512, "sha256": "" },
+                ],
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+
+        // the draft layer a person may pick from the row is prepared as the main file of the same row
+        let picked = resolve_choice(&library, "local/Remote", None, "Remote-MTP-Q8_0.gguf", None).1.unwrap_or_else(|| panic!("the companion resolves"));
+        assert_eq!(picked, source.join("Remote-Q8_0.gguf"), "the library's own main, not the first file of the source folder");
+        assert_eq!(model_id_of(&library, &picked).as_deref(), Some("local/Remote/imported/Remote-Q8_0.gguf"), "the start keeps the model's identity");
+        // and a file the library does not list is still refused, never answered with a file beside it
+        write(&source.join("Remote-NotImported-Q8_0.gguf"), &[7u8; 32]);
+        assert_eq!(resolve_choice(&library, "local/Remote", None, "Remote-NotImported-Q8_0.gguf", None).1, None);
+    }
+
+    /// Issue #291 x #340: an import in place of an MTP-named full model keeps the listed model's identity when its
+    /// true draft or projector is selected. Pairing reads the header of every listed candidate, so the full model is
+    /// the main model (not a draft) and its saved default profile reloads while the bytes stay in the source folder.
+    #[test]
+    fn a_companion_of_an_mtp_named_full_model_imported_in_place_keeps_the_listed_identity() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let repo = "local/RemoteMtp";
+        let rev = library.join("models").join("local").join("RemoteMtp").join("imported");
+        let source = d.path().join("elsewhere").join("RemoteMtp");
+        let main_name = "Qwen3.8-27B-CODER-MAX-MTP-Q8_0.gguf";
+        let draft_name = "Qwen3.8-27B-Q4_K_M-MTP-Q8_0.gguf";
+        let projector_name = "mmproj-BF16.gguf";
+        let main_bytes = structured_gguf("qwen35", Some("model"), Some(65), Some(1), &["token_embd.weight", "blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"]);
+        let draft_bytes = structured_gguf("qwen4exp-mtp", None, Some(1), None, &["mtp.fc_embedding.weight"]);
+        let projector_bytes = structured_gguf("clip", Some("mmproj"), None, None, &["mm.0.weight"]);
+        let main = source.join(main_name);
+        let draft = source.join(draft_name);
+        let projector = source.join(projector_name);
+        write(&main, &main_bytes);
+        write(&draft, &draft_bytes);
+        write(&projector, &projector_bytes);
+        // An unlisted larger main file beside them in the source folder is never borrowed by the library selection.
+        write(&source.join("Zz-Unlisted-Main.gguf"), &structured_gguf("qwen35", Some("model"), Some(80), Some(1), &["blk.0.attn_q.weight", "blk.79.nextn.eh_proj.weight"]));
+        write(
+            &rev.join(plinth_runtime::library::IMPORT_SIDECAR),
+            serde_json::to_vec(&json!({
+                "schema": 1, "source_folder": source, "imported_unix": 0,
+                "referenced": [
+                    { "path": main_name, "absolute": main.clone(), "size": main_bytes.len() as u64, "sha256": "" },
+                    { "path": draft_name, "absolute": draft.clone(), "size": draft_bytes.len() as u64, "sha256": "" },
+                    { "path": projector_name, "absolute": projector.clone(), "size": projector_bytes.len() as u64, "sha256": "" },
+                ],
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+
+        // The listed full MTP model is itself; its true draft and projector prepare it from the listing.
+        assert_eq!(resolve_choice(&library, repo, None, main_name, None).1, Some(main.clone()));
+        for name in [draft_name, projector_name] {
+            let picked = resolve_choice(&library, repo, None, name, None).1.unwrap_or_else(|| panic!("{name} resolves to the listed main"));
+            assert_eq!(picked, main, "{name} pairs with the MTP-named full model");
+        }
+        let id = format!("{repo}/imported/{main_name}");
+        assert_eq!(model_id_of(&library, &main).as_deref(), Some(id.as_str()));
+        assert_eq!(plinth_runtime::gguf_peek::file_role(&main), plinth_core::native::PackRole::Main);
+        assert_eq!(plinth_runtime::gguf_peek::file_role(&draft), plinth_core::native::PackRole::Draft);
+
+        // Save a default profile for that identity and read it back through the referenced path.
+        let eng_lib = plinth_engines::Library::new(&library);
+        let store = plinth_engines::modelmeta::ModelStore::new(&eng_lib);
+        let mut profile = plinth_engines::modelmeta::LaunchProfile::new("ref-mtp");
+        profile.context = Some(12_288);
+        store.save_profile(&id, profile).unwrap();
+        store.set_default_profile(&id, Some("ref-mtp")).unwrap();
+        let params = d.path().join("params");
+        let launch = plinth_engines::modelmeta::resolve_launch_with_params(&eng_lib, &id, None, false, Some(&params)).unwrap();
+        assert_eq!(launch.model_path, main);
+        assert_eq!(launch.options.context, Some(12_288));
+    }
+
+    /// Issue #291, the native pack companion: an import in place of a `.strata` package keeps its bytes in the source
+    /// folder, and a picked MTP draft layer still belongs to the main pack the library folder lists. Pairing it through
+    /// `native_package` read the source folder and could prepare an unlisted, larger main pack there — no library id,
+    /// so the saved launch profile was refused. The listing alone decides, and nothing in the source folder changes.
+    #[test]
+    fn a_strata_companion_of_an_import_in_place_is_paired_with_the_listed_main_pack() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let source = d.path().join("elsewhere").join("Pack");
+        let rev = library.join("models").join("local").join("Pack").join("imported");
+        let listed_main = source.join("Remote-Main.strata");
+        let unlisted_bigger = source.join("Zz-Unlisted-Main.strata");
+        let companion_rel = "MTP/Qwen4-35B-A3B-MTP-ptq-Q4_K_M.strata";
+        let companion = source.join(companion_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        write(&listed_main, &[1u8; 1024]);
+        write(&unlisted_bigger, &[2u8; 8192]);
+        write(&companion, &[3u8; 64]);
+        let untouched = || (std::fs::read(&listed_main).unwrap(), std::fs::read(&unlisted_bigger).unwrap(), std::fs::read(&companion).unwrap());
+        let before = untouched();
+        write(
+            &rev.join(plinth_runtime::library::IMPORT_SIDECAR),
+            serde_json::to_vec(&json!({
+                "schema": 1, "source_folder": source, "imported_unix": 0,
+                "referenced": [
+                    { "path": "Remote-Main.strata", "absolute": listed_main.clone(), "size": 1024, "sha256": "" },
+                    { "path": companion_rel, "absolute": companion.clone(), "size": 64, "sha256": "" },
+                ],
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+
+        let picked = resolve_choice(&library, "local/Pack", None, companion_rel, None).1.unwrap_or_else(|| panic!("the companion resolves"));
+        assert_eq!(picked, listed_main, "the listed main, not the larger main file of the source folder");
+        assert_eq!(model_id_of(&library, &picked).as_deref(), Some("local/Pack/imported/Remote-Main.strata"));
+        // The same when the row's exact companion id is sent along, as a saved selection does.
+        let companion_id = format!("local/Pack/imported/{companion_rel}");
+        let picked_by_id = resolve_choice(&library, "local/Pack", None, companion_rel, Some(&companion_id)).1.unwrap_or_else(|| panic!("the exact companion id resolves"));
+        assert_eq!(picked_by_id, listed_main);
+        assert_eq!(model_id_of(&library, &picked_by_id).as_deref(), Some("local/Pack/imported/Remote-Main.strata"));
+        assert_eq!(untouched(), before, "no source file was moved, rewritten or removed");
+    }
+
+    /// Issue #291 / review: a companion in one variant folder is paired with the main file of that variant, never with
+    /// the first main file of another variant in the same model folder (which would load another quantisation and read
+    /// its profile).
+    #[test]
+    fn a_companion_in_a_variant_folder_is_paired_with_its_own_variants_main() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("Variants").join("imported");
+        write(&rev.join("Q4").join("Model-Q4.gguf"), &[1u8; 1024]);
+        write(&rev.join("Q8").join("Model-Q8.gguf"), &[2u8; 2048]);
+        write(&rev.join("Q8").join("Model-MTP.gguf"), &[3u8; 64]);
+        write(&rev.join("Q4").join("Model.strata"), &[4u8; 1024]);
+        write(&rev.join("Q8").join("Model.strata"), &[5u8; 2048]);
+        write(&rev.join("Q8").join("MTP").join("Model-MTP.strata"), &[6u8; 64]);
+
+        let gguf = resolve_choice(&library, "local/Variants", None, "Q8/Model-MTP.gguf", None).1.unwrap_or_else(|| panic!("the Q8 draft resolves"));
+        assert_eq!(gguf, rev.join("Q8").join("Model-Q8.gguf"), "the Q8 draft pairs with the Q8 main, not Q4");
+        assert_eq!(model_id_of(&library, &gguf).as_deref(), Some("local/Variants/imported/Q8/Model-Q8.gguf"));
+        let pack = resolve_choice(&library, "local/Variants", None, "Q8/MTP/Model-MTP.strata", None).1.unwrap_or_else(|| panic!("the Q8 pack draft resolves"));
+        assert_eq!(pack, rev.join("Q8").join("Model.strata"), "the Q8 pack draft pairs with the Q8 pack, not its Q4 sibling");
+        assert_eq!(model_id_of(&library, &pack).as_deref(), Some("local/Variants/imported/Q8/Model.strata"));
+    }
+
+    /// Issue #291 / review: a native pack companion only pairs with a main pack of its own format, never with the
+    /// other native format in the same folder (which would hand a Basalt file to the Strata route or the reverse).
+    #[test]
+    fn a_native_companion_never_pairs_with_the_other_native_format() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("Mixed").join("imported");
+        write(&rev.join("Main.strata"), &[1u8; 1024]);
+        write(&rev.join("Other.basalt"), &[2u8; 8192]);
+        write(&rev.join("Draft-MTP.strata"), &[3u8; 64]);
+        write(&rev.join("Draft-MTP.basalt"), &[4u8; 64]);
+
+        let strata = resolve_choice(&library, "local/Mixed", None, "Draft-MTP.strata", None).1.unwrap_or_else(|| panic!("the strata draft resolves"));
+        assert_eq!(strata, rev.join("Main.strata"), "the Strata draft pairs with the listed Strata main, not the larger Basalt file");
+        assert_eq!(model_id_of(&library, &strata).as_deref(), Some("local/Mixed/imported/Main.strata"));
+        let basalt = resolve_choice(&library, "local/Mixed", None, "Draft-MTP.basalt", None).1.unwrap_or_else(|| panic!("the basalt draft resolves"));
+        assert_eq!(basalt, rev.join("Other.basalt"), "the Basalt draft pairs with the Basalt main");
+        assert_eq!(model_id_of(&library, &basalt).as_deref(), Some("local/Mixed/imported/Other.basalt"));
+    }
+
+    /// Issue #291 / review: equal-sized main packs keep the last path, the tie-break the UI mirrors.
+    #[test]
+    fn equal_sized_native_mains_follow_the_path_order() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("Tie").join("imported");
+        write(&rev.join("A.strata"), &[1u8; 1024]);
+        write(&rev.join("B.strata"), &[2u8; 1024]);
+        write(&rev.join("Draft-MTP.strata"), &[3u8; 64]);
+        let picked = resolve_choice(&library, "local/Tie", None, "Draft-MTP.strata", None).1.unwrap_or_else(|| panic!("the draft resolves"));
+        assert_eq!(picked, rev.join("B.strata"), "the last equal maximum is chosen in both Rust and the UI");
+    }
+
+    /// Review: a surviving native companion in an import in place is never a launch identity on its own. The library
+    /// keeps it listed, but a start must refuse it before the native loader walks the source folder and can pick an
+    /// unlisted replacement pack that was never imported (and whose bytes would run with the companion's profile).
+    #[test]
+    fn a_native_companion_without_a_listed_main_is_refused_before_the_native_loader_can_pick_an_unlisted_pack() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let source = d.path().join("elsewhere").join("Pack");
+        let rev = library.join("models").join("local").join("Pack").join("imported");
+        let companion_rel = "MTP/Draft-MTP.strata";
+        let companion = source.join(companion_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let replacement = source.join("Replacement.strata");
+        write(&companion, &[3u8; 64]);
+        write(&replacement, &[4u8; 8192]);
+        // The only listed file is the surviving companion: the main pack referenced earlier is gone from the source.
+        write(
+            &rev.join(plinth_runtime::library::IMPORT_SIDECAR),
+            serde_json::to_vec(&json!({
+                "schema": 1, "source_folder": source, "imported_unix": 0,
+                "referenced": [
+                    { "path": "Gone-Main.strata", "absolute": source.join("Gone-Main.strata"), "size": 1024, "sha256": "" },
+                    { "path": companion_rel, "absolute": companion.clone(), "size": 64, "sha256": "" },
+                ],
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        let rows = list(&library);
+        let listed: Vec<&str> = rows[0]["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+        assert_eq!(listed, vec![companion_rel], "the companion stays visible in the library");
+        // The fixture really is one the native loader redirects to the unlisted replacement when handed the companion.
+        let loaded = plinth_engines::ModelFiles::open(&companion).unwrap_or_else(|e| panic!("the replacement is a readable native model: {e}"));
+        assert_eq!(loaded.first(), replacement.as_path(), "the native loader would pick the unlisted replacement from the source folder");
+        let companion_id = format!("local/Pack/imported/{companion_rel}");
+        // Start resolution refuses the companion, by exact id and by legacy name, before the native loader is called.
+        assert_eq!(resolve_choice(&library, "local/Pack", None, companion_rel, None).1, None);
+        assert_eq!(resolve_choice(&library, "local/Pack", None, companion_rel, Some(&companion_id)).1, None);
+        // With a listed main of its own format beside it, the companion still resolves to that listed main, never the
+        // larger unlisted replacement in the source folder.
+        let listed_main_rel = "Remote-Main.strata";
+        let listed_main = source.join(listed_main_rel);
+        write(&listed_main, &[1u8; 1024]);
+        write(
+            &rev.join(plinth_runtime::library::IMPORT_SIDECAR),
+            serde_json::to_vec(&json!({
+                "schema": 1, "source_folder": source, "imported_unix": 0,
+                "referenced": [
+                    { "path": listed_main_rel, "absolute": listed_main.clone(), "size": 1024, "sha256": "" },
+                    { "path": companion_rel, "absolute": companion.clone(), "size": 64, "sha256": "" },
+                ],
+            }))
+            .unwrap()
+            .as_slice(),
+        );
+        assert_eq!(resolve_choice(&library, "local/Pack", None, companion_rel, None).1, Some(listed_main.clone()));
+        assert_eq!(resolve_choice(&library, "local/Pack", None, companion_rel, Some(&companion_id)).1, Some(listed_main));
+    }
+
+    /// Review: an identityless selection (a saved legacy companion without a library id or revision) resolves the same
+    /// row the library list shows: `main` first, then the most recently modified folder. The UI and the start must not
+    /// pick different rows when two versions list a file with the same name and have different defaults.
+    #[test]
+    fn an_identityless_companion_follows_the_same_row_order_as_the_library_list() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let repo = "acme/versions";
+        let old = library.join("models").join("acme").join("versions").join("a-old");
+        let new = library.join("models").join("acme").join("versions").join("z-new");
+        write(&old.join("Model.gguf"), &[1u8; 1024]);
+        write(&old.join("Model-MTP.gguf"), &[2u8; 64]);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        write(&new.join("Model.gguf"), &[3u8; 1024]);
+        write(&new.join("Model-MTP.gguf"), &[4u8; 64]);
+        let rows = list(&library);
+        assert_eq!(rows[0]["id"], json!("acme/versions@z-new"), "the newest row is listed first: {rows:?}");
+        assert_eq!(rows[1]["id"], json!("acme/versions@a-old"));
+        let picked = resolve_choice(&library, repo, None, "Model-MTP.gguf", None).1.unwrap_or_else(|| panic!("the legacy companion resolves"));
+        assert_eq!(picked, new.join("Model.gguf"), "the legacy companion uses the same newest row the list shows");
+    }
+
+    /// Review: two variants with the same main basename in one referenced import are resolved through their own
+    /// companions to distinct main ids, and saving a profile through one companion (the main id the UI maps it to)
+    /// never changes the other variant's profiles.
+    #[test]
+    fn two_same_named_variant_mains_resolved_through_their_companions_keep_separate_profiles() {
+        use plinth_engines::modelmeta::{LaunchProfile, ModelStore, FILE_NAME};
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let source = d.path().join("elsewhere").join("Variants");
+        let rev = library.join("models").join("local").join("Variants").join("imported");
+        let mut referenced = Vec::new();
+        for rel in ["Q4/Model.strata", "Q4/MTP/Model-MTP.strata", "Q8/Model.strata", "Q8/MTP/Model-MTP.strata"] {
+            let absolute = source.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            write(&absolute, &[9u8; 64]);
+            referenced.push(json!({ "path": rel, "absolute": absolute, "size": 64, "sha256": "" }));
+        }
+        write(
+            &rev.join(plinth_runtime::library::IMPORT_SIDECAR),
+            serde_json::to_vec(&json!({ "schema": 1, "source_folder": source, "imported_unix": 0, "referenced": referenced })).unwrap().as_slice(),
+        );
+        let q4_companion = "Q4/MTP/Model-MTP.strata";
+        let q8_companion = "Q8/MTP/Model-MTP.strata";
+        let q4_main = resolve_choice(&library, "local/Variants", None, q4_companion, None).1.unwrap_or_else(|| panic!("the Q4 companion resolves"));
+        let q8_main = resolve_choice(&library, "local/Variants", None, q8_companion, Some(&format!("local/Variants/imported/{q8_companion}"))).1.unwrap_or_else(|| panic!("the Q8 companion resolves"));
+        assert_eq!(q4_main, source.join("Q4").join("Model.strata"));
+        assert_eq!(q8_main, source.join("Q8").join("Model.strata"));
+        let q4_id = model_id_of(&library, &q4_main).unwrap();
+        let q8_id = model_id_of(&library, &q8_main).unwrap();
+        assert_eq!((q4_id.as_str(), q8_id.as_str()), ("local/Variants/imported/Q4/Model.strata", "local/Variants/imported/Q8/Model.strata"));
+        let store = ModelStore::new(&plinth_engines::Library::new(&library));
+        store.save_profile(&q8_id, LaunchProfile::new("q8-default")).unwrap();
+        assert_eq!(store.get(&q8_id).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["q8-default"]);
+        assert!(store.get(&q4_id).unwrap().profiles.is_empty(), "Q4 must not inherit the profile saved through Q8's companion");
+        store.save_profile(&q4_id, LaunchProfile::new("q4-default")).unwrap();
+        assert_eq!(store.get(&q8_id).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["q8-default"]);
+        let raw: Value = serde_json::from_slice(&std::fs::read(rev.join(FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(raw["models"]["Q4/Model.strata"]["profiles"][0]["name"], "q4-default", "{raw}");
+        assert_eq!(raw["models"]["Q8/Model.strata"]["profiles"][0]["name"], "q8-default", "{raw}");
+        assert!(raw["models"].get("Model.strata").is_none(), "no shared basename entry: {raw}");
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_split_stays_selectable_in_local_card_and_offers_strata_without_a_chosen_ple() {
+        use plinth_hub::gguf::builder::{GgufBuilder, V};
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("Qwen4 Split").join("imported");
+        let bytes = GgufBuilder::new()
+            .kv("general.architecture", V::Str("qwen4exp".into()))
+            .kv("qwen4exp.block_count", V::U32(41))
+            .kv("qwen4exp.embedding_length", V::U32(2048))
+            .kv("qwen4exp.embedding_length_per_layer_input", V::U32(128))
+            .kv("qwen4exp.ple.head_offsets", V::ArrU32(vec![0, 10]))
+            .kv("qwen4exp.ple.head_vocab_sizes", V::ArrU32(vec![10, 10]))
+            .kv("split.no", V::U32(0))
+            .kv("split.count", V::U32(2))
+            .kv("split.tensors.count", V::U32(2))
+            .tensor("blk.0.attn_q.weight", &[4, 4], 0)
+            .build(64);
+        write(&rev.join("set-00001-of-00002.gguf"), &bytes);
+        let app = Arc::new(App::for_test(d.path()));
+        // Blackwell/RTX 50: PolyStrata is normally the first seat for complete GGUFs, but an incomplete split can only
+        // be prepared as Strata's explicit PLE pairing, so the card must lead with Strata and show its PLE controls.
+        let profile: plinth_runtime::hardware::HardwareProfile = serde_json::from_value(json!({
+            "gpus": [{"name":"RTX 5070 Ti fixture","vendor":"nvidia","integrated":false,"vram_total_mib":16384,
+                "driver_version":"621.47","compute_capability":"12.0","source":"nvidia_smi"}],
+            "volumes":[], "notes":[], "probe_ms":0, "summary":{"gpu_class":"high_end","tips":[],"storage":[]}
+        })).unwrap();
+        *app.hw.lock().unwrap() = Some(Arc::new(profile));
+        app.settings.lock().unwrap().active_library = Some(library.clone());
+        let card = local_card(&app, "local/Qwen4 Split").await.unwrap_or_else(|e| panic!("an incomplete split must stay selectable: {e}"));
+        assert_eq!(card["files"][0]["name"], "set-00001-of-00002.gguf", "{card}");
+        assert_eq!(card["engine_default"], "strata", "an incomplete split must default to the one engine that can pair its PLE piece: {card}");
+        assert_eq!(card["engine_order"][0]["engine"], "strata", "{card}");
+        assert!(card["engines"].as_array().is_some_and(|a| a.iter().any(|x| x == "strata")), "Strata stays offered for the incomplete qwen4 split: {card}");
+        assert!(card["engine_order"].as_array().is_some_and(|a| a.iter().any(|x| x["engine"] == "strata")), "{card}");
+        assert_eq!(std::fs::read_dir(&rev).unwrap().count(), 1, "carding writes nothing next to the model");
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_split_with_a_proven_saved_ple_still_defaults_to_strata_on_blackwell() {
+        use plinth_hub::gguf::builder::{GgufBuilder, V};
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("Qwen4 Split Saved").join("imported");
+        let bytes = GgufBuilder::new()
+            .kv("general.architecture", V::Str("qwen4exp".into()))
+            .kv("qwen4exp.block_count", V::U32(41))
+            .kv("qwen4exp.embedding_length", V::U32(2048))
+            .kv("qwen4exp.embedding_length_per_layer_input", V::U32(128))
+            .kv("qwen4exp.ple.head_offsets", V::ArrU32(vec![0, 10]))
+            .kv("qwen4exp.ple.head_vocab_sizes", V::ArrU32(vec![10, 10]))
+            .kv("split.no", V::U32(0))
+            .kv("split.count", V::U32(2))
+            .kv("split.tensors.count", V::U32(2))
+            .tensor("blk.0.attn_q.weight", &[4, 4], 0)
+            .build(64);
+        write(&rev.join("set-00001-of-00002.gguf"), &bytes);
+        let ple = GgufBuilder::new()
+            .kv("split.no", V::U32(1))
+            .kv("split.count", V::U32(2))
+            .kv("split.tensors.count", V::U32(2))
+            .tensor("per_layer_token_embd.weight", &[128, 32], 8)
+            .build(128 / 32 * 34 * 32);
+        let ple_dir = library.join("models").join("local").join("Shared PLE").join("imported");
+        write(&ple_dir.join("Alt-PLE.gguf"), &ple);
+        write(
+            &rev.join("plinth.model.json"),
+            json!({"schema": 1, "models": {"set-00001-of-00002.gguf": {"ple_gguf": "local/Shared PLE/imported/Alt-PLE.gguf"}}})
+                .to_string()
+                .as_bytes(),
+        );
+        let app = Arc::new(App::for_test(d.path()));
+        let profile: plinth_runtime::hardware::HardwareProfile = serde_json::from_value(json!({
+            "gpus": [{"name":"RTX 5070 Ti fixture","vendor":"nvidia","integrated":false,"vram_total_mib":16384,
+                "driver_version":"621.47","compute_capability":"12.0","source":"nvidia_smi"}],
+            "volumes":[], "notes":[], "probe_ms":0, "summary":{"gpu_class":"high_end","tips":[],"storage":[]}
+        })).unwrap();
+        *app.hw.lock().unwrap() = Some(Arc::new(profile));
+        app.settings.lock().unwrap().active_library = Some(library.clone());
+        let path = rev.join("set-00001-of-00002.gguf");
+        let lib = plinth_engines::Library::new(&library);
+        let opts = crate::real::qeng::ple_options(&lib, &library, &path, plinth_engines::adapter::SideInputs::for_engine(plinth_engines::EngineId::Strata)).unwrap();
+        assert_eq!(opts.ple_gguf.as_deref(), Some(ple_dir.join("Alt-PLE.gguf").as_path()), "the saved proven PLE pairing resolves");
+        assert!(crate::real::qeng::model_files_for_launch(&path, plinth_engines::EngineId::Strata, opts.ple_gguf.as_deref()).is_ok());
+        let before: Vec<_> = std::fs::read_dir(&rev).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let card = local_card(&app, "local/Qwen4 Split Saved").await.unwrap_or_else(|e| panic!("a saved pairing must stay selectable: {e}"));
+        assert_eq!(card["engine_default"], "strata", "{card}");
+        assert_eq!(card["engine_order"][0]["engine"], "strata", "{card}");
+        let after: Vec<_> = std::fs::read_dir(&rev).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(before.len(), after.len(), "carding writes nothing next to the model");
     }
 }

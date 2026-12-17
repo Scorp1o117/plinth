@@ -318,9 +318,10 @@ pub enum MtpChoice {
     Auto,
     /// Never make a drafter: the pack is built without one, and the plan says the person asked for that.
     Off,
-    /// Ask for the drafter explicitly: the step runs on every build of [`MTP_DRAFTER_BUILDS`], measured here or not, with the
-    /// plan saying which build it was measured on and that the engine's load is the engine's own answer. A build outside
-    /// that list is refused rather than converted without the drafter that was asked for.
+    /// Ask for the drafter explicitly: the step runs on every build, measured here or not, with the plan saying which build it
+    /// was measured on and that the engine's load is the engine's own answer. The build's version is not a gate: the installed
+    /// converter is read for the options and sections the step needs ([`mtp_converter_can_draft`]), and a converter that does
+    /// not show them stops the conversion with that concrete reason instead of dropping the drafter that was asked for.
     On,
 }
 
@@ -389,8 +390,9 @@ pub fn mtp_choice_of(model: &ModelFiles) -> MtpChoice {
 /// * `Auto`: the step on the build it was proven for ([`mtp::for_build`]), none on the others (the plan says why, and how
 ///   to ask);
 /// * `Off`: never;
-/// * `On`: on every build whose converter interface is checked ([`mtp_takes_drafter`]), measured or not — and an error for
-///   a build outside that list, instead of a pack that quietly lacks the drafter the person asked for.
+/// * `On`: on every build, measured or not. The converter interface is checked from the installed converter files before the
+///   step runs ([`mtp_converter_can_draft`]), and whether the build loads the pack is the engine's own answer at start; a
+///   file without the next-token layer gets the header fact in the plan instead of a refusal.
 ///
 /// None of these reads a model file; a file without the next-token layer has no layer whatever the choice, which the plan
 /// says in its own words.
@@ -401,11 +403,9 @@ pub fn mtp_layer_for(version: &str, facts: &crate::gguf::GgufFacts, choice: MtpC
         .and_then(|(blocks, nextn)| mtp::layer_of(blocks, nextn));
     match (choice, layer) {
         (MtpChoice::Off, _) => Ok(None),
-        (MtpChoice::On, Some(layer)) if mtp_takes_drafter(version) => Ok(Some(layer)),
-        (MtpChoice::On, Some(_layer)) => Err(format!(
-            "You asked for the MTP drafter (`basalt_mtp: \"on\"`), but Basalt {version} is not a build whose drafter interface Plinth has checked ({}), so Plinth does not know that it would take a pack with one. Set `basalt_mtp` to \"auto\" to convert the pack without a drafter, or use one of those builds. Nothing was converted.",
-            MTP_DRAFTER_BUILDS.join(", ")
-        )),
+        // An explicit request is the person's: the step is planned on any build, and the installed converter's own files are
+        // the interface check (a version list is not evidence about the converter in front of Plinth).
+        (MtpChoice::On, Some(layer)) => Ok(Some(layer)),
         (MtpChoice::On, None) => Ok(None),
         (MtpChoice::Auto, Some(layer)) if mtp::for_build(version) => Ok(Some(layer)),
         (MtpChoice::Auto, _) => Ok(None),
@@ -470,12 +470,13 @@ fn pack_decisions(version: &str, model: &ModelFiles) -> Result<(bool, requant::P
         Ok(Some(layer)) if adapter => match mtp::plan(&shard_tables(&model.shards)?, layer) {
             Ok(p) => {
                 if !mtp::for_build(version) {
-                    // An explicit request on a build with the same interface: made, and said plainly. The converter's own
+                    // An explicit request on a build the step was not measured on: made, and said plainly. The converter's own
                     // options and sections are checked before the step runs (see `pack_job`), and the engine's load of the
-                    // pack is the engine's own answer; nothing here claims this build was measured.
+                    // pack is the engine's own answer; nothing here claims this build was measured or that its converter was
+                    // read from its source.
                     warnings.push(format!(
-                        "You asked for the MTP drafter (`basalt_mtp: \"on\"`), and Basalt {version} takes the converter's `--mtp-source`/`--draft-vocab` options and writes the same `mtp/*` sections as Basalt {} (Plinth's drafter step was run and its pack loaded on {} only). Plinth checks the installed converter for those options and sections before the step runs; whether this build loads the pack is the engine's own answer at start.",
-                        mtp::BUILD, mtp::BUILD
+                        "You asked for the MTP drafter (`basalt_mtp: \"on\"`), and Plinth writes it for Basalt {version} too. The drafter step was run and its pack loaded on Basalt {} only; Plinth checks the installed converter for the `--mtp-source`/`--draft-vocab` options and the `mtp/*` sections before the step runs, and whether Basalt {version} loads the pack is the engine's own answer at start.",
+                        mtp::BUILD
                     ));
                 }
                 Some(p)
@@ -3245,8 +3246,8 @@ mod tests {
         assert!(pack_decisions("b12971", &m).unwrap().2.is_none(), "no drafter is planned for a build the step is not proven for");
     }
 
-    /// The person's `basalt_mtp`: `auto` is Plinth's choice, `off` never makes one and `on` asks for it on the builds whose
-    /// converter interface was checked — not by deleting the version check, and not by taking same-named parameters on faith.
+    /// The person's `basalt_mtp`: `auto` is Plinth's choice, `off` never makes one and `on` asks for it on any build — the
+    /// installed converter's own options and sections are the interface check, never the build's version.
     #[test]
     fn the_model_setting_decides_the_drafter_and_only_a_checked_build_gets_an_explicit_one() {
         let t = tempfile::tempdir().unwrap();
@@ -3266,20 +3267,28 @@ mod tests {
         assert_eq!(mtp_layer_for("v0.7.1", &m.facts, MtpChoice::Auto).unwrap(), Some(40));
         assert_eq!(mtp_layer_for("v0.7.2", &m.facts, MtpChoice::Auto).unwrap(), None);
 
-        // `on`: the two later builds share the interface and are allowed, with the plan saying which one was measured;
-        // the step itself only runs when the installed converter shows its options and sections (pack_job)
+        // `on`: an explicit request is the person's, so it is planned on every build; the plan says which build the step
+        // was measured on, and the step itself only runs when the installed converter shows its options and sections (pack_job)
         set("on");
-        for v in ["v0.7.1", "v0.7.2", "v0.7.3"] {
+        for v in ["v0.7.0", "v0.7.1", "v0.7.2", "v0.7.3", "v0.8.0", "b12971"] {
             assert_eq!(mtp_layer_for(v, &m.facts, MtpChoice::On).unwrap(), Some(40), "{v}");
-            assert!(pack_decisions(v, &m).unwrap().2.is_some(), "the drafter is planned for {v}");
+            assert!(pack_decisions(v, &m).unwrap().2.is_some(), "the drafter is planned for {v}: a version is not the interface check");
         }
+        // a build whose pack shape needs no trunk adapter (v0.6.2) is not refused: the plan says the drafter step does not
+        // apply to that pack shape, which is a converter fact and not a drafter gate
+        assert_eq!(mtp_layer_for("v0.6.2", &m.facts, MtpChoice::On).unwrap(), Some(40));
+        let w62 = pack_decisions("v0.6.2", &m).unwrap().3.join(" ");
+        assert!(!w62.contains("is not a build whose drafter interface"), "{w62}");
+        assert!(w62.contains("needs no trunk adapter"), "{w62}");
         let w = pack_decisions("v0.7.3", &m).unwrap().3.join(" ");
         assert!(w.contains("basalt_mtp") && w.contains("v0.7.1") && w.contains("engine's own answer"), "{w}");
-        // a build outside the checked interface is refused, not converted without what was asked for
-        for v in ["v0.6.2", "v0.7.0", "v0.8.0", "b12971"] {
-            let e = mtp_layer_for(v, &m.facts, MtpChoice::On).unwrap_err();
-            assert!(e.contains("v0.7.1, v0.7.2, v0.7.3") && e.contains("Nothing was converted"), "{v}: {e}");
-            assert!(pack_decisions(v, &m).is_err(), "{v} is refused at plan time");
+        // the build the step was proven for gets no "not measured" warning, and a build nobody measured gets one that names
+        // the measured build and the converter files instead of a refusal
+        let w71 = pack_decisions("v0.7.1", &m).unwrap().3.join(" ");
+        assert!(!w71.contains("loaded on Basalt v0.7.1 only"), "{w71}");
+        for v in ["v0.7.0", "v0.8.0", "b12971"] {
+            let w = pack_decisions(v, &m).unwrap().3.join(" ");
+            assert!(w.contains("loaded on Basalt v0.7.1 only") && w.contains("--mtp-source") && w.contains("engine's own answer"), "{v}: {w}");
         }
 
         // `off`: the step is not planned on any build, and the plan says the person asked for that

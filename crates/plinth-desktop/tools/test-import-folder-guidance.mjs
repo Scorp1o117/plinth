@@ -67,13 +67,20 @@ test('a mixed directory offers bilingual advice before the selection, not an err
   }
 });
 
-test('multiple model folders can still be imported together or selected individually', async () => {
-  await scan('en', 'multiple_folders', candidate('local/first'), candidate('local/second'));
-  assert.ok(hintLine()?.includes(t('models.import_multiple_folders')));
-  assert.equal(view.innerHTML.match(/data-imp="[^"]+" checked/g)?.length, 2, 'both start ticked');
-  onChange({ target: { dataset: { imp: 'local/second' }, checked: false } });
-  await actions['imp-add']();
-  assert.deepEqual(requests.at(-1).only, ['local/first']);
+test('nested model entries use the checklist and submit only the selected parent entry', async () => {
+  for (const lang of languages) {
+    const parent = candidate('local/Qwen Q4');
+    const child = { ...candidate('local/NVFP4', 'basalt'), rel: 'Qwen Q4/NVFP4' };
+    await scan(lang, 'multiple_folders', parent, child);
+    const line = hintLine();
+    assert.ok(line?.includes(t('models.import_multiple_folders')));
+    assert.match(line, lang === 'en' ? /only its entry checked in this preview/ : /只勾选对应的导入项/);
+    assert.doesNotMatch(line, /choose.*subfolder|直接选择/);
+    assert.equal(view.innerHTML.match(/data-imp="[^"]+" checked/g)?.length, 2, 'both start ticked');
+    onChange({ target: { dataset: { imp: child.id }, checked: false } });
+    await actions['imp-add']();
+    assert.deepEqual(requests.at(-1), { path: input.value, confirm: true, only: [parent.id], replace: false });
+  }
 });
 
 test('ordinary scans and older backends render no additional guidance', async () => {

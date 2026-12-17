@@ -74,6 +74,32 @@ const subs = new Set();
 export const subscribe = (fn) => { subs.add(fn); return () => subs.delete(fn); };
 export const notify = (what) => subs.forEach((f) => f(what));
 
+// The initial snapshot can race live lines or a manual refresh. Keep only the
+// newest snapshot and replay live lines that it did not already contain.
+let logRead = 0;
+let logDuringRead = null;
+export async function readLogHistory() {
+  const seq = ++logRead;
+  const live = logDuringRead = [];
+  try {
+    const rows = await api.logs(300);
+    if (seq !== logRead) return false;
+    const seen = new Map();
+    const key = (l) => JSON.stringify([l.ts_ms, l.level, l.source, l.text]);
+    for (const l of rows) seen.set(key(l), (seen.get(key(l)) || 0) + 1);
+    const extra = live.filter((l) => {
+      const k = key(l), n = seen.get(k) || 0;
+      if (n) seen.set(k, n - 1);
+      return !n;
+    });
+    S.logs = [...rows, ...extra].slice(-500);
+    return true;
+  } finally {
+    if (seq === logRead) logDuringRead = null;
+  }
+}
+
+
 // The library is read on its own (issue #137): it can take seconds on a large one (a recursive walk of every model folder),
 // and the first screen must not wait for it. `S.libraryIndexing` is the state the screens draw while it runs — never an empty
 // library, which reads as "no models". The last request wins when two overlap.
@@ -571,7 +597,15 @@ export async function wire() {
   // asked while it was still starting, and no screen may keep that first answer.
   await listen('gateway://state', (g) => { S.gateway = g; notify('gateway'); });
   await listen('instance://state', (p) => { S.instance = p; api.gateway().then((g) => { S.gateway = g; notify('instance'); }); notify('instance'); });
-  await listen('log://line', (p) => { S.logs.push(p); if (S.logs.length > 500) S.logs.shift(); notify('log'); });
+  await listen('log://line', (p) => {
+    if (logDuringRead) {
+      logDuringRead.push(p);
+      if (logDuringRead.length > 500) logDuringRead.shift();
+    }
+    S.logs.push(p);
+    if (S.logs.length > 500) S.logs.shift();
+    notify('log');
+  });
   await listen('task://progress', (p) => {
     if (p.kind === 'engine') {
       const et = S.engineTask;
@@ -658,9 +692,8 @@ export async function init() {
   // The library is started, not awaited (issue #137): a large one takes seconds to walk, and the shell, the status pill and
   // the first screen must be up before that. `loadLibrary` notifies 'library' when it lands, and the screens draw their
   // indexing state until then.
-  await refresh(['hw', 'instance', 'gateway', 'engines', 'engine_scan', 'settings']);
+  await refresh(['hw', 'instance', 'gateway', 'settings']);
   loadLibrary();
-  S.logs = await api.logs(300);
   api.updateStatus().then((s) => { S.update = s; notify('update'); }).catch(() => {});
   // Linux packages only; the demo backend has no such command, so the card stays the Windows-style one there.
   api.linuxUpdateStatus().then((s) => { S.linux = s; notify('linux'); }).catch(() => {});
@@ -670,6 +703,16 @@ export async function init() {
   // A reload drops the page's run state while the backend task keeps downloading: bind to it again (issue #130).
   // After wire(), so the events that follow the snapshot are applied to the run this call brings back.
   await resumeRun();
+  // Engine discovery and log history are useful, but neither is required to
+  // connect the shell. Publish updates separately so one slow request cannot
+  // hold back the other. Start after wiring so live log lines are not lost.
+  for (const part of ['engines', 'engine_scan']) {
+    refresh([part]).then(() => {
+      if (part === 'engines') notify('engine-discovery');
+    }).catch((e) => console.warn('startup:', part, e?.message || e));
+  }
+  readLogHistory().then((changed) => { if (changed) notify('log-history'); })
+    .catch((e) => console.warn('startup:', 'logs', e?.message || e));
   syncMonitor();
   refreshRemote().then(() => notify('remote'));
 }
