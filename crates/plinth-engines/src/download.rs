@@ -41,18 +41,26 @@ pub trait Downloader: Send + Sync {
     fn download(&self, req: &DownloadRequest, sink: &dyn Progress) -> Result<()>;
 }
 
-pub fn sha256_file(path: &Path) -> Result<String> {
-    let mut f = File::open(path).at(path)?;
+/// SHA-256 of bytes from an already opened reader (used by the component cache precheck with a
+/// no-recall handle); read errors keep the path context.
+pub(crate) fn sha256_reader(mut reader: impl Read, path: &Path) -> Result<String> {
+    #[cfg(test)]
+    crate::reparse::testing::note_content_read();
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
-        let n = f.read(&mut buf).at(path)?;
+        let n = reader.read(&mut buf).at(path)?;
         if n == 0 {
             break;
         }
         h.update(&buf[..n]);
     }
     Ok(hex::encode(h.finalize()))
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let f = File::open(path).at(path)?;
+    sha256_reader(f, path)
 }
 
 /// The only origin that gets a Hugging Face token: Hugging Face's own HTTPS address on its default port.
@@ -649,6 +657,29 @@ mod tests {
         no_auth(&mirror_seen);
         no_auth(&official_seen);
     }
+    #[test]
+    fn a_remote_cloud_placeholder_is_verified_after_the_precheck_allows_content_access() {
+        use crate::reparse::testing;
+        let tag = 0x9000_001Au32; // IO_REPARSE_TAG_CLOUD
+        let good = vec![7u8; 4096];
+        let tampered = vec![9u8; good.len()];
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec!["http://127.0.0.1:9/cached.zip".into()], dir.path(), &good);
+        std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req.dest, &good).unwrap();
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        // After the budget/space gate has allowed the install, the downloader still verifies the
+        // placeholder's exact size and SHA-256 before reusing it (no network on a valid cache).
+        testing::with_remote_placeholder(&req.dest, tag, || downloader.download(&req, &NoProgress)).unwrap();
+        assert_eq!(std::fs::read(&req.dest).unwrap(), good);
+        // A corrupted placeholder is not reused: it is fetched again and the verified bytes replace it.
+        std::fs::write(&req.dest, &tampered).unwrap();
+        let url = serve(good.clone());
+        let req = request(vec![url], dir.path(), &good);
+        testing::with_remote_placeholder(&req.dest, tag, || downloader.download(&req, &NoProgress)).unwrap();
+        assert_eq!(std::fs::read(&req.dest).unwrap(), good);
+    }
+
     #[test]
     fn a_cached_archive_is_reused_only_after_its_size_and_digest_are_verified() {
         let good = vec![7u8; 4096];

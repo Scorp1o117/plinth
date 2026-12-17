@@ -14,6 +14,20 @@ use std::path::Path;
 
 /// Windows `FILE_ATTRIBUTE_REPARSE_POINT`.
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+/// Cloud Files residency flags: a known Cloud Files entry with any of these attributes may fetch its
+/// content from the provider when its bytes are opened or read.
+const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+const FILE_ATTRIBUTE_REMOTE_MASK: u32 =
+    FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+/// Windows `FILE_FLAG_OPEN_NO_RECALL`: metadata handles must never trigger a Cloud Files recall.
+const FILE_FLAG_OPEN_NO_RECALL: u32 = 0x0010_0000;
+/// Windows `FILE_FLAG_OPEN_REPARSE_POINT` and `FILE_FLAG_BACKUP_SEMANTICS`.
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+/// Windows `FILE_READ_ATTRIBUTES`.
+const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 /// Windows `IO_REPARSE_TAG_NAME_SURROGATE`: bit 29 of a reparse tag, set when the point stands in for
 /// another named entity in the namespace (a junction or a symbolic link).
 const IO_REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
@@ -40,6 +54,116 @@ pub(crate) fn reparse_point_is_link(attributes: u32, tag: u32) -> bool {
         return false;
     }
     !is_cloud_files_tag(tag)
+}
+
+pub(crate) fn cloud_attributes_may_recall(attributes: u32) -> bool {
+    attributes & FILE_ATTRIBUTE_REMOTE_MASK != 0
+}
+
+/// How a cached component archive at `path` may be used before the budget and disk prechecks.
+/// Only `Local` may be opened/hashed for the incremental estimate; `CloudRemote` may call the
+/// provider on content access and must reserve the full need instead; `Protected` paths are never
+/// overwritten, removed, or followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheFileKind {
+    Missing,
+    Local,
+    CloudRemote,
+    Protected,
+}
+
+/// Classifies a cache path using metadata only. On Windows the metadata handle is opened with
+/// `FILE_READ_ATTRIBUTES` and `FILE_FLAG_OPEN_NO_RECALL` (and `OPEN_REPARSE_POINT`), so a Cloud
+/// Files placeholder is never hydrated by this check; no content is opened or read.
+pub(crate) fn cache_file_kind(path: &Path) -> CacheFileKind {
+    #[cfg(test)]
+    if let Some(kind) = testing::cache_file_kind(path) {
+        return kind;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut open = std::fs::OpenOptions::new();
+        open.access_mode(FILE_READ_ATTRIBUTES);
+        open.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL);
+        let file = match open.open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CacheFileKind::Missing,
+            Err(_) => return CacheFileKind::Protected,
+        };
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(_) => return CacheFileKind::Protected,
+        };
+        if meta.file_type().is_symlink() {
+            return CacheFileKind::Protected;
+        }
+        let Some((attributes, tag)) = file_attribute_tag(&file) else {
+            return CacheFileKind::Protected;
+        };
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            if !is_cloud_files_tag(tag) || reparse_point_is_link(attributes, tag) {
+                return CacheFileKind::Protected;
+            }
+            if cloud_attributes_may_recall(attributes) {
+                return CacheFileKind::CloudRemote;
+            }
+        }
+        if meta.is_file() {
+            CacheFileKind::Local
+        } else {
+            CacheFileKind::Protected
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => CacheFileKind::Local,
+            Ok(_) => CacheFileKind::Protected,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => CacheFileKind::Missing,
+            Err(_) => CacheFileKind::Protected,
+        }
+    }
+}
+
+/// Opens a cache file for content verification only when it is classified `Local` both before and
+/// after opening. On Windows the content handle carries `FILE_FLAG_OPEN_NO_RECALL` and its handle
+/// attributes are checked as well, so a placeholder that became remote fails closed without a
+/// provider callback.
+pub(crate) fn open_local_cache_content(path: &Path) -> Option<std::fs::File> {
+    if cache_file_kind(path) != CacheFileKind::Local {
+        return None;
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        open.custom_flags(FILE_FLAG_OPEN_NO_RECALL);
+    }
+    let file = open.open(path).ok()?;
+    if cache_file_kind(path) != CacheFileKind::Local {
+        return None;
+    }
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        if let Some((attributes, tag)) = file_attribute_tag(&file) {
+            if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                && (!is_cloud_files_tag(tag) || reparse_point_is_link(attributes, tag) || cloud_attributes_may_recall(attributes))
+            {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    #[cfg(test)]
+    testing::note_content_read();
+    Some(file)
 }
 
 #[cfg(windows)]
@@ -70,9 +194,9 @@ fn file_attribute_tag(file: &std::fs::File) -> Option<(u32, u32)> {
 fn path_attribute_tag(path: &Path) -> Option<(u32, u32)> {
     use std::os::windows::fs::OpenOptionsExt;
     let mut open = std::fs::OpenOptions::new();
-    open.read(true);
-    // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
-    open.custom_flags(0x0200_0000 | 0x0020_0000);
+    // Attributes only, and never recall the data of a Cloud Files placeholder just to classify it.
+    open.access_mode(FILE_READ_ATTRIBUTES);
+    open.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL);
     let file = open.open(path).ok()?;
     file_attribute_tag(&file)
 }
@@ -81,6 +205,7 @@ fn path_attribute_tag(path: &Path) -> Option<(u32, u32)> {
 fn synthetic_is_link(path: &Path) -> Option<bool> {
     testing::lookup(path).map(|kind| match kind {
         testing::SyntheticReparse::Tag(tag) => reparse_point_is_link(FILE_ATTRIBUTE_REPARSE_POINT, tag),
+        testing::SyntheticReparse::TagWithAttributes { tag, attributes } => reparse_point_is_link(attributes, tag),
         testing::SyntheticReparse::Unreadable => true,
     })
 }
@@ -150,13 +275,15 @@ pub(crate) fn handle_is_link(path: &Path, file: &std::fs::File, meta: &std::fs::
 /// alter each other, and no real sync folder or filesystem reparse point is touched.
 #[cfg(test)]
 pub(crate) mod testing {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::path::{Path, PathBuf};
 
     #[derive(Debug, Clone, Copy)]
     pub(crate) enum SyntheticReparse {
         /// Classify the path as a reparse point carrying this tag.
         Tag(u32),
+        /// Classify the path as a reparse point carrying this tag and these file attributes.
+        TagWithAttributes { tag: u32, attributes: u32 },
         /// Classify the path as a reparse point whose tag could not be read.
         Unreadable,
     }
@@ -165,6 +292,22 @@ pub(crate) mod testing {
 
     thread_local! {
         static RULES: RefCell<Vec<Rule>> = const { RefCell::new(Vec::new()) };
+        static CONTENT_READS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Test-only observable count of cached-archive content opens/reads by the install precheck.
+    /// Metadata queries never count; a Cloud Files placeholder refused before content access must
+    /// leave this at zero.
+    pub(crate) fn reset_content_reads() {
+        CONTENT_READS.with(|n| n.set(0));
+    }
+
+    pub(crate) fn content_reads() -> usize {
+        CONTENT_READS.with(|n| n.get())
+    }
+
+    pub(crate) fn note_content_read() {
+        CONTENT_READS.with(|n| n.set(n.get().saturating_add(1)));
     }
 
     struct PopOnDrop;
@@ -190,6 +333,47 @@ pub(crate) mod testing {
     pub(crate) fn with_tag<R>(path: &Path, tag: u32, f: impl FnOnce() -> R) -> R {
         let target = path.to_path_buf();
         with_rule(move |p| (p == target).then_some(SyntheticReparse::Tag(tag)), f)
+    }
+
+    /// Marks exactly `path` as a synthetic Cloud Files placeholder with explicit file attributes,
+    /// without touching any real sync provider or filesystem reparse point.
+    pub(crate) fn with_tag_attributes<R>(path: &Path, tag: u32, attributes: u32, f: impl FnOnce() -> R) -> R {
+        let target = path.to_path_buf();
+        with_rule(move |p| (p == target).then_some(SyntheticReparse::TagWithAttributes { tag, attributes }), f)
+    }
+
+    /// Marks exactly `path` as a Cloud Files placeholder whose content is not fully local (so a
+    /// content read may call the provider). Only synthetic metadata is used.
+    pub(crate) fn with_remote_placeholder<R>(path: &Path, tag: u32, f: impl FnOnce() -> R) -> R {
+        with_tag_attributes(
+            path,
+            tag,
+            super::FILE_ATTRIBUTE_REPARSE_POINT | super::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            f,
+        )
+    }
+
+    pub(crate) fn cache_file_kind(path: &Path) -> Option<super::CacheFileKind> {
+        use super::{CacheFileKind, cloud_attributes_may_recall, is_cloud_files_tag, reparse_point_is_link};
+        lookup(path).map(|kind| match kind {
+            SyntheticReparse::Tag(tag) => {
+                if is_cloud_files_tag(tag) {
+                    CacheFileKind::Local
+                } else {
+                    CacheFileKind::Protected
+                }
+            }
+            SyntheticReparse::TagWithAttributes { tag, attributes } => {
+                if !is_cloud_files_tag(tag) || reparse_point_is_link(attributes, tag) {
+                    CacheFileKind::Protected
+                } else if cloud_attributes_may_recall(attributes) {
+                    CacheFileKind::CloudRemote
+                } else {
+                    CacheFileKind::Local
+                }
+            }
+            SyntheticReparse::Unreadable => CacheFileKind::Protected,
+        })
     }
 
     /// Marks exactly `path` as a reparse point whose tag cannot be read while `f` runs.

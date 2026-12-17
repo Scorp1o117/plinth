@@ -477,6 +477,23 @@ pub struct Ctx<'a> {
 impl Ctx<'_> {
     fn fetch(&self, a: &Asset) -> Result<PathBuf> {
         let dest = self.lib.downloads_dir().join(a.name);
+        match crate::reparse::cache_file_kind(&dest) {
+            crate::reparse::CacheFileKind::Protected => {
+                return Err(Error::Unsupported(format!(
+                    "The cached archive {} is a link or an unconfirmed filesystem entry; Plinth left it in place and did not download over it.",
+                    dest.display()
+                )));
+            }
+            crate::reparse::CacheFileKind::CloudRemote => {
+                // The placeholder may have become remote after the precheck; reserve the full download+unpack need again
+                // before the downloader opens/recalls its content.
+                if let Some(b) = &self.budget {
+                    b.check(&format!("install {}", a.name), a.size.saturating_mul(3))?;
+                }
+                need_space(self.lib, a.size.saturating_mul(2), &a.name)?;
+            }
+            _ => {}
+        }
         let urls = a.urls(&self.mirrors);
         self.dl.download(&DownloadRequest { urls, dest: dest.clone(), expected_sha256: a.sha256.into(), expected_size: a.size }, self.sink).map_err(|e| {
             // The downloader already names every source it tried; this adds the asset, so a person knows which file of
@@ -510,21 +527,66 @@ fn need_space_with(lib: &Library, bytes: u64, what: &str, free_of: &dyn Fn(&Path
 }
 
 fn fs_available(dir: &Path) -> std::io::Result<u64> {
+    #[cfg(test)]
+    if let Some(free) = AVAILABLE_SPACE_OVERRIDE.with(|slot| slot.get()) {
+        return Ok(free);
+    }
     fs4::available_space(dir)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only free-space reading, so a full component precheck can be refused without filling a real drive.
+    static AVAILABLE_SPACE_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn with_available_space<R>(free: u64, f: impl FnOnce() -> R) -> R {
+    let previous = AVAILABLE_SPACE_OVERRIDE.with(|slot| slot.replace(Some(free)));
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AVAILABLE_SPACE_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let _restore = Restore(previous);
+    f()
 }
 
 /// The component pre-checks before anything is downloaded: the free disk space the unpack and download need next to
 /// its own margin, and the bytes the disk budget (`PLINTH_MAX_NEW_BYTES`) should plan for. Both estimates are refined
-/// by [`component_space_needs_with`] for archives that are already on disk and verified.
+/// only by archives that are currently local regular files and verify to the exact pinned bytes. A Cloud Files
+/// placeholder whose data is not fully local is checked by metadata only here and keeps the full estimate; its
+/// integrity is verified again after the budget/space gate before it is unpacked.
 #[cfg(test)]
 fn component_space_needs(assets: &[Asset], downloads: &Path) -> (u64, u64) {
-    component_space_needs_with(assets, downloads, &component_archive_verified)
+    let (mut disk, mut budget) = (0u64, 0u64);
+    for asset in assets {
+        let path = downloads.join(asset.name);
+        if let Some(unpacked) = component_cache_unpacked(None, asset, &path) {
+            disk = disk.saturating_add(unpacked);
+            budget = budget.saturating_add(unpacked);
+        } else {
+            disk = disk.saturating_add(asset.size.saturating_mul(2));
+            budget = budget.saturating_add(asset.size.saturating_mul(3));
+        }
+    }
+    (disk.saturating_add(512 << 20), budget)
 }
 
 fn component_space_needs_for(c: Component, downloads: &Path) -> (u64, u64) {
-    component_space_needs_with_unpacked(&c.assets(), downloads, &component_archive_verified, &|asset, path| {
-        cached_component_archive_unpacked(c, asset, path)
-    })
+    let (mut disk, mut budget) = (0u64, 0u64);
+    for asset in c.assets() {
+        let path = downloads.join(asset.name);
+        if let Some(unpacked) = component_cache_unpacked(Some(c), &asset, &path) {
+            disk = disk.saturating_add(unpacked);
+            budget = budget.saturating_add(unpacked);
+        } else {
+            disk = disk.saturating_add(asset.size.saturating_mul(2));
+            budget = budget.saturating_add(asset.size.saturating_mul(3));
+        }
+    }
+    (disk.saturating_add(512 << 20), budget)
 }
 
 #[cfg(test)]
@@ -532,6 +594,7 @@ fn component_space_needs_with(assets: &[Asset], downloads: &Path, verified: &dyn
     component_space_needs_with_unpacked(assets, downloads, verified, &|asset, path| cached_archive_unpacked(path, asset.size))
 }
 
+#[cfg(test)]
 fn component_space_needs_with_unpacked(
     assets: &[Asset],
     downloads: &Path,
@@ -556,16 +619,48 @@ fn component_space_needs_with_unpacked(
     (disk.saturating_add(512 << 20), budget)
 }
 
+/// The unpacked size of a cache archive that is currently a local regular file with the exact pinned size and
+/// SHA-256. Returns `None` (keeping the full download+unpack reservation) for a missing/unreadable entry, a link or
+/// unknown reparse point, a Cloud Files placeholder that may recall on content access, a wrong size, or wrong bytes.
+/// The file is opened with no-recall flags and the same handle is hashed/measured; metadata is rechecked afterwards so
+/// a residency change fails closed instead of trusting a stale estimate.
+fn component_cache_unpacked(c: Option<Component>, asset: &Asset, path: &Path) -> Option<u64> {
+    use std::io::{Seek, SeekFrom};
+    if crate::reparse::cache_file_kind(path) != crate::reparse::CacheFileKind::Local {
+        return None;
+    }
+    let mut file = crate::reparse::open_local_cache_content(path)?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() != asset.size {
+        return None;
+    }
+    let sha = crate::download::sha256_reader(&mut file, path).ok()?;
+    if !sha.eq_ignore_ascii_case(asset.sha256) {
+        return None;
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let unpacked = match c {
+        Some(component) => cached_component_archive_unpacked_reader(component, asset, &mut file),
+        None => cached_archive_unpacked_reader(asset.size, &mut file),
+    };
+    if crate::reparse::cache_file_kind(path) != crate::reparse::CacheFileKind::Local {
+        return None;
+    }
+    Some(unpacked)
+}
+
 /// What a verified cached archive unpacks to for this component: the gzip trailer's decoded size for a `.tar.gz`, or
 /// the uncompressed sizes of the zip entries this component's installer will actually write (read from the central
 /// directory, not by decompressing them). Falls back to the pinned size when the archive exposes no total.
-fn cached_component_archive_unpacked(c: Component, _asset: &Asset, path: &Path) -> u64 {
-    if let Some(total) = extract::unpacked_size(path) {
+fn cached_component_archive_unpacked_reader(c: Component, asset: &Asset, file: &mut std::fs::File) -> u64 {
+    if let Some(total) = extract::unpacked_size_from_file(file) {
         return total;
     }
-    let fallback = _asset.size;
-    let Ok(file) = std::fs::File::open(path) else { return fallback };
-    let Ok(mut archive) = zip::ZipArchive::new(file) else { return fallback };
+    if std::io::Seek::seek(file, std::io::SeekFrom::Start(0)).is_err() {
+        return asset.size;
+    }
+    let fallback = asset.size;
+    let Ok(mut archive) = zip::ZipArchive::new(&mut *file) else { return fallback };
     let mut total = 0u64;
     for i in 0..archive.len() {
         let Ok(entry) = archive.by_index_raw(i) else { continue };
@@ -588,19 +683,26 @@ fn cached_component_archive_unpacked(c: Component, _asset: &Asset, path: &Path) 
     }
 }
 
+#[cfg(test)]
+fn cached_component_archive_unpacked(c: Component, asset: &Asset, path: &Path) -> u64 {
+    let Some(mut file) = crate::reparse::open_local_cache_content(path) else { return asset.size };
+    cached_component_archive_unpacked_reader(c, asset, &mut file)
+}
+
 fn selected_nvidia_dll(name: &str, dlls: &[&str]) -> bool {
     let Some(file) = name.rsplit('/').next() else { return false };
     name.contains("/bin/") && dlls.contains(&file)
 }
 
 /// The generic total for a verified archive that does not belong to a known component map (tests and future parts).
-#[cfg(test)]
-fn cached_archive_unpacked(path: &Path, fallback: u64) -> u64 {
-    if let Some(total) = extract::unpacked_size(path) {
+fn cached_archive_unpacked_reader(fallback: u64, file: &mut std::fs::File) -> u64 {
+    if let Some(total) = extract::unpacked_size_from_file(file) {
         return total;
     }
-    let Ok(file) = std::fs::File::open(path) else { return fallback };
-    let Ok(mut archive) = zip::ZipArchive::new(file) else { return fallback };
+    if std::io::Seek::seek(file, std::io::SeekFrom::Start(0)).is_err() {
+        return fallback;
+    }
+    let Ok(mut archive) = zip::ZipArchive::new(&mut *file) else { return fallback };
     let mut total = 0u64;
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index_raw(i) {
@@ -614,14 +716,18 @@ fn cached_archive_unpacked(path: &Path, fallback: u64) -> u64 {
     }
 }
 
-/// Whether `path` is the complete, published bytes of `asset` (regular file, exact size and SHA-256), so a component
-/// retry can reuse it without downloading it again. A link, a shorter file, or same-size other bytes are not a cache.
+#[cfg(test)]
+fn cached_archive_unpacked(path: &Path, fallback: u64) -> u64 {
+    let Some(mut file) = crate::reparse::open_local_cache_content(path) else { return fallback };
+    cached_archive_unpacked_reader(fallback, &mut file)
+}
+
+/// Whether `path` is the complete, published bytes of `asset` (regular, currently local file with the exact size
+/// and SHA-256), so a component retry can reuse it without downloading it again. A link, an unknown/unreadable
+/// reparse point, an online Cloud Files placeholder, a shorter file, or same-size other bytes are not a cache.
+#[cfg(test)]
 fn component_archive_verified(path: &Path, asset: &Asset) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
-    if crate::reparse::metadata_is_link(path, &meta) || !meta.is_file() || meta.len() != asset.size {
-        return false;
-    }
-    crate::download::sha256_file(path).ok().is_some_and(|sha| sha.eq_ignore_ascii_case(asset.sha256))
+    component_cache_unpacked(None, asset, path).is_some()
 }
 
 /// Kept free next to the files an engine archive unpacks to, so the drive does not end up exactly full while the last and
@@ -706,11 +812,16 @@ fn metadata_is_link(meta: &std::fs::Metadata) -> bool {
 /// an unreadable path or a platform that cannot tell the identity.
 fn directory_identity(path: &Path) -> Option<FileIdentity> {
     let mut open = std::fs::OpenOptions::new();
-    open.read(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        open.custom_flags(0x0200_0000 | 0x0020_0000); // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+        // Attributes only; never recall a cloud directory just to read its identity.
+        open.access_mode(0x0080); // FILE_READ_ATTRIBUTES
+        open.custom_flags(0x0200_0000 | 0x0020_0000 | 0x0010_0000); // BACKUP_SEMANTICS | OPEN_REPARSE_POINT | OPEN_NO_RECALL
+    }
+    #[cfg(not(windows))]
+    {
+        open.read(true);
     }
     let file = open.open(path).ok()?;
     let meta = file.metadata().ok()?;
@@ -947,12 +1058,27 @@ fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<(
         // nothing is moved
         return Ok(done);
     }
-    let (disk_needed, budget_needed) = component_space_needs_for(c, &ctx.lib.downloads_dir());
+    let downloads = ctx.lib.downloads_dir();
+    let (disk_needed, budget_needed) = component_space_needs_for(c, &downloads);
     if let Some(b) = &ctx.budget {
         // the downloads and what they unpack to (about twice as much again; the unpacking asks again, exactly)
         b.check(&format!("install {}", c.label()), budget_needed)?;
     }
     need_space(ctx.lib, disk_needed, c.label())?;
+    // A cache that was hydrated during the check may have become an online placeholder afterwards; re-check its
+    // metadata-only estimate before the body can open/recall it. Local and missing entries keep the first result.
+    if c.assets().iter().any(|asset| {
+        !matches!(
+            crate::reparse::cache_file_kind(&downloads.join(asset.name)),
+            crate::reparse::CacheFileKind::Local | crate::reparse::CacheFileKind::Missing
+        )
+    }) {
+        let (disk_again, budget_again) = component_space_needs_for(c, &downloads);
+        if let Some(b) = &ctx.budget {
+            b.check(&format!("install {}", c.label()), budget_again)?;
+        }
+        need_space(ctx.lib, disk_again, c.label())?;
+    }
     if ctx.sink.cancelled() {
         return Err(Error::Cancelled);
     }
@@ -980,6 +1106,9 @@ fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<(
     result?;
     for asset in c.assets() {
         let archive = ctx.lib.downloads_dir().join(asset.name);
+        if matches!(crate::reparse::cache_file_kind(&archive), crate::reparse::CacheFileKind::Protected) {
+            continue;
+        }
         let _ = std::fs::remove_file(&archive);
     }
     Ok(dest)
@@ -2380,6 +2509,48 @@ mod tests {
             }
             std::fs::write(&req.dest, &self.bytes).unwrap();
             self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(effect) = &self.effect {
+                effect();
+            }
+            Ok(())
+        }
+    }
+
+    /// A test downloader that, after the install precheck has allowed it, hashes/compares the cached
+    /// asset before reuse and counts its content reads and rewrites. Its effect mirrors a target
+    /// changing during the download for the replacement-boundary tests.
+    struct VerifyingCachedDownloader {
+        bytes: Vec<u8>,
+        reads: std::sync::atomic::AtomicUsize,
+        writes: std::sync::atomic::AtomicUsize,
+        effect: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    }
+    impl VerifyingCachedDownloader {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self { bytes, reads: std::sync::atomic::AtomicUsize::new(0), writes: std::sync::atomic::AtomicUsize::new(0), effect: None }
+        }
+        fn with_effect(mut self, effect: impl Fn() + Send + Sync + 'static) -> Self {
+            self.effect = Some(std::sync::Arc::new(effect));
+            self
+        }
+        fn reads(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn writes(&self) -> usize {
+            self.writes.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    impl Downloader for VerifyingCachedDownloader {
+        fn download(&self, req: &DownloadRequest, _: &dyn Progress) -> Result<()> {
+            std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+            #[cfg(test)]
+            crate::reparse::testing::note_content_read();
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let existing = std::fs::read(&req.dest).ok();
+            if existing.as_deref() != Some(self.bytes.as_slice()) {
+                std::fs::write(&req.dest, &self.bytes).unwrap();
+                self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             if let Some(effect) = &self.effect {
                 effect();
             }
@@ -3933,6 +4104,256 @@ mod tests {
         assert_eq!(std::fs::read(dest.join("extra-long.txt")).unwrap(), b"long extra 91cd");
         assert!(replacement_backups(&dest).is_empty());
         assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists());
+    }
+
+    // ---- remote Cloud Files placeholders: metadata-only precheck, then integrity verification ----
+
+    #[test]
+    fn a_remote_cloud_component_cache_is_not_read_when_the_budget_refuses() {
+        use crate::reparse::testing;
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = component_dir(&lib, Component::PolyControl);
+        let archive = lib.downloads_dir().join(assets::POLY_CONTROL.name);
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let zip = a_poly_control_zip();
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&archive).unwrap();
+            f.write_all(&zip).unwrap();
+            f.set_len(assets::POLY_CONTROL.size).unwrap();
+        }
+        let fixture = Arc::new(CachedFixtureDownloader::new(zip.clone()));
+        let dl: Arc<dyn Downloader> = fixture.clone();
+        let budget = plinth_runtime::budget::Budget::new(t.path().join("ledger"), 1);
+        let sink = crate::adapter::NoProgress;
+        let ctx = Ctx { lib: &lib, dl: dl.as_ref(), sink: &sink, budget: Some(budget), mirrors: EngineMirrors::none() };
+        testing::reset_content_reads();
+        let err = testing::with_remote_placeholder(&archive, TAG_CLOUD, || {
+            build_component(&ctx, Component::PolyControl, &|_| panic!("the body must not run when the budget refuses"))
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Budget(_)), "{err:?}");
+        assert_eq!(testing::content_reads(), 0, "a remote cloud placeholder must not have its content opened or hashed before the budget allows it");
+        assert_eq!(std::fs::metadata(&archive).unwrap().len(), assets::POLY_CONTROL.size, "the refused precheck leaves the placeholder untouched");
+        assert_eq!(&std::fs::read(&archive).unwrap()[..zip.len()], zip.as_slice());
+        assert_eq!(fixture.writes(), 0);
+        assert!(!dest.exists());
+        assert!(!PathBuf::from(format!("{}.partial", dest.display())).exists());
+    }
+
+    #[test]
+    fn a_remote_cloud_component_cache_is_not_read_when_the_disk_check_refuses() {
+        use crate::reparse::testing;
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = component_dir(&lib, Component::PolyControl);
+        let archive = lib.downloads_dir().join(assets::POLY_CONTROL.name);
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let zip = a_poly_control_zip();
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&archive).unwrap();
+            f.write_all(&zip).unwrap();
+            f.set_len(assets::POLY_CONTROL.size).unwrap();
+        }
+        let fixture = Arc::new(CachedFixtureDownloader::new(zip.clone()));
+        let dl: Arc<dyn Downloader> = fixture.clone();
+        let sink = crate::adapter::NoProgress;
+        let ctx = Ctx { lib: &lib, dl: dl.as_ref(), sink: &sink, budget: None, mirrors: EngineMirrors::none() };
+        testing::reset_content_reads();
+        let err = testing::with_remote_placeholder(&archive, TAG_CLOUD, || {
+            with_available_space(1, || build_component(&ctx, Component::PolyControl, &|_| panic!("the body must not run when disk space refuses")))
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)) && err.to_string().contains("Not enough free space"), "{err:?}");
+        assert_eq!(testing::content_reads(), 0, "a remote cloud placeholder must not have its content opened or hashed before disk space allows it");
+        assert_eq!(std::fs::metadata(&archive).unwrap().len(), assets::POLY_CONTROL.size);
+        assert_eq!(&std::fs::read(&archive).unwrap()[..zip.len()], zip.as_slice());
+        assert_eq!(fixture.writes(), 0);
+        assert!(!dest.exists());
+        assert!(!PathBuf::from(format!("{}.partial", dest.display())).exists());
+    }
+
+    #[test]
+    fn a_remote_cloud_component_cache_reserves_the_full_estimate_without_reading() {
+        use crate::reparse::testing;
+        let t = tempfile::tempdir().unwrap();
+        let downloads = t.path().join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let pinned = vec![3u8; 3000];
+        let asset = synthetic_asset("remote-cloud-cache.zip", &pinned);
+        let path = downloads.join(asset.name);
+        std::fs::write(&path, &pinned).unwrap();
+        let total = asset.size;
+        let full = (total.saturating_mul(2).saturating_add(512 << 20), total.saturating_mul(3));
+        testing::reset_content_reads();
+        let got = testing::with_remote_placeholder(&path, TAG_CLOUD, || component_space_needs(std::slice::from_ref(&asset), &downloads));
+        assert_eq!(got, full, "an online-only placeholder is not a verified local cache; it reserves the full download and unpack need");
+        assert_eq!(testing::content_reads(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), pinned);
+        // A hydrated/local Cloud Files cache keeps the incremental estimate (checked by the existing cloud cache test).
+    }
+
+    #[test]
+    fn a_cloud_cache_changing_to_remote_before_content_is_read_is_not_trusted() {
+        use crate::reparse::testing::{self, with_rule, SyntheticReparse};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let t = tempfile::tempdir().unwrap();
+        let downloads = t.path().join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let pinned = vec![3u8; 3000];
+        let asset = synthetic_asset("changing-cloud-cache.zip", &pinned);
+        let path = downloads.join(asset.name);
+        std::fs::write(&path, &pinned).unwrap();
+        let calls = AtomicUsize::new(0);
+        let tracked = path.clone();
+        let remote = 0x400u32 | 0x0040_0000u32; // FILE_ATTRIBUTE_REPARSE_POINT | RECALL_ON_DATA_ACCESS
+        let rule = move |candidate: &Path| {
+            if candidate != tracked {
+                return None;
+            }
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Some(SyntheticReparse::Tag(TAG_CLOUD))
+            } else {
+                Some(SyntheticReparse::TagWithAttributes { tag: TAG_CLOUD, attributes: remote })
+            }
+        };
+        let total = asset.size;
+        let full = (total.saturating_mul(2).saturating_add(512 << 20), total.saturating_mul(3));
+        testing::reset_content_reads();
+        let got = with_rule(rule, || component_space_needs(std::slice::from_ref(&asset), &downloads));
+        assert_eq!(got, full, "a cache that becomes an online placeholder before its bytes are opened must use the full estimate");
+        assert_eq!(testing::content_reads(), 0, "no content may be read once the residency state changes to remote");
+        assert_eq!(std::fs::read(&path).unwrap(), pinned);
+    }
+
+    #[test]
+    fn a_remote_cloud_component_archive_is_verified_after_the_gate_and_reused_on_success() {
+        use crate::reparse::testing;
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = component_dir(&lib, Component::PolyControl);
+        let archive = lib.downloads_dir().join(assets::POLY_CONTROL.name);
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let zip = a_poly_control_zip();
+        std::fs::write(&archive, &zip).unwrap();
+        let fixture = Arc::new(VerifyingCachedDownloader::new(zip.clone()));
+        let dl: Arc<dyn Downloader> = fixture.clone();
+        testing::reset_content_reads();
+        let dir = testing::with_remote_placeholder(&archive, TAG_CLOUD, || {
+            with_ctx(&lib, &Some(dl.clone()), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl))
+        })
+        .unwrap();
+        assert_eq!(dir, dest);
+        assert!(receipt_proves(&dest, Component::PolyControl));
+        assert_eq!(fixture.reads(), 1, "the archive is read once, after the gate allowed the installation");
+        assert_eq!(fixture.writes(), 0, "the verified placeholder bytes are reused without overwriting the file");
+        assert_eq!(testing::content_reads(), 1, "the precheck did not open content; only the post-gate verification did");
+        assert!(!archive.exists(), "a committed install cleans the archive as before");
+    }
+
+    #[test]
+    fn a_corrupted_remote_cloud_component_archive_is_reverified_and_replaced_only_after_the_gate() {
+        use crate::reparse::testing;
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = component_dir(&lib, Component::PolyControl);
+        let archive = lib.downloads_dir().join(assets::POLY_CONTROL.name);
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let zip = a_poly_control_zip();
+        let corrupt = vec![9u8; zip.len()];
+        std::fs::write(&archive, &corrupt).unwrap();
+        let fixture = Arc::new(VerifyingCachedDownloader::new(zip.clone()));
+        let dl: Arc<dyn Downloader> = fixture.clone();
+        testing::reset_content_reads();
+        let dir = testing::with_remote_placeholder(&archive, TAG_CLOUD, || {
+            with_ctx(&lib, &Some(dl.clone()), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl))
+        })
+        .unwrap();
+        assert_eq!(dir, dest);
+        assert!(receipt_proves(&dest, Component::PolyControl));
+        assert_eq!(fixture.reads(), 1);
+        assert_eq!(fixture.writes(), 1, "the corrupted cache was not trusted; verified bytes were fetched after the gate");
+        assert_eq!(testing::content_reads(), 1);
+        assert!(!archive.exists());
+    }
+
+    #[test]
+    fn a_remote_cloud_component_archive_is_kept_and_the_old_target_restored_on_cancel() {
+        use crate::reparse::testing;
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = component_dir(&lib, Component::PolyControl);
+        std::fs::create_dir_all(&dest).unwrap();
+        let old_body = b"old component keep while cloud cache cancels";
+        std::fs::write(dest.join("keep.txt"), old_body).unwrap();
+        let old_digest = digest_of(&dest.join("keep.txt"));
+        let archive = lib.downloads_dir().join(assets::POLY_CONTROL.name);
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let zip = a_poly_control_zip();
+        std::fs::write(&archive, &zip).unwrap();
+        let effect_dest = dest.clone();
+        let fixture = Arc::new(VerifyingCachedDownloader::new(zip.clone()).with_effect(move || {
+            write_valid_old_component(&effect_dest, Component::PolyControl);
+        }));
+        let dl: Arc<dyn Downloader> = fixture.clone();
+        let sink = CancelWhenMissing(dest.clone());
+        testing::reset_content_reads();
+        let err = testing::with_remote_placeholder(&archive, TAG_CLOUD, || {
+            with_ctx(&lib, &Some(dl.clone()), &sink, |ctx| install_component(ctx, Component::PolyControl))
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "expected cancellation at the replacement boundary, got {err:?}");
+        assert_eq!(testing::content_reads(), 1, "only the post-gate verification read the placeholder");
+        assert_eq!(fixture.reads(), 1);
+        assert_eq!(fixture.writes(), 0);
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), old_body);
+        assert_eq!(digest_of(&dest.join("keep.txt")), old_digest);
+        assert!(receipt_proves(&dest, Component::PolyControl), "the old receipted component is restored");
+        assert!(!poly_control_root(&dest).exists(), "no new component files were published");
+        assert_eq!(std::fs::read(&archive).unwrap(), zip, "the verified archive is kept for the retry");
+        assert!(replacement_backups(&dest).is_empty());
+        assert!(!PathBuf::from(format!("{}.partial", dest.display())).exists());
+    }
+
+    #[test]
+    fn a_protected_component_cache_is_left_in_place_and_never_overwritten_or_removed() {
+        use crate::reparse::testing;
+        use std::sync::Arc;
+        for (why, unreadable) in [("unknown reparse tag", false), ("unreadable metadata", true)] {
+            let t = tempfile::tempdir().unwrap();
+            let lib = Library::new(t.path().join("lib"));
+            let dest = component_dir(&lib, Component::PolyControl);
+            let archive = lib.downloads_dir().join(assets::POLY_CONTROL.name);
+            std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+            let zip = a_poly_control_zip();
+            std::fs::write(&archive, &zip).unwrap();
+            let fixture = Arc::new(CachedFixtureDownloader::new(zip.clone()));
+            let dl: Arc<dyn Downloader> = fixture.clone();
+            testing::reset_content_reads();
+            let attempt = || {
+                with_ctx(&lib, &Some(dl.clone()), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl))
+            };
+            let res = if unreadable {
+                testing::with_unreadable(&archive, attempt)
+            } else {
+                testing::with_tag(&archive, TAG_UNKNOWN, attempt)
+            };
+            let err = res.unwrap_err();
+            assert!(err.to_string().contains(&archive.to_string_lossy().to_string()), "{why}: {err}");
+            assert_eq!(testing::content_reads(), 0, "{why}: the precheck must not read protected cache content");
+            assert_eq!(std::fs::read(&archive).unwrap(), zip, "{why}: the protected cache path is untouched");
+            assert_eq!(fixture.writes(), 0, "{why}: no downloader overwrites it");
+            assert!(!dest.exists(), "{why}: nothing is installed from it");
+            assert!(!PathBuf::from(format!("{}.partial", dest.display())).exists(), "{why}");
+        }
     }
 
 }
