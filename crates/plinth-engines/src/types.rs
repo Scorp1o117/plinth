@@ -451,7 +451,9 @@ fn unrenamed_extension_shard_in(dir: &Path, base: &str, index: u32, total: u32) 
 }
 
 /// The present parts of a split GGUF named by `path`, resolved the same way [`ModelFiles::from_gguf`] resolves them
-/// (plain name first, then one downloader-renamed copy). A missing entry is `None`; this reads only directory entries.
+/// (plain name first, one unrenamed `.gguf` extension case variant with the same full stem, then one downloader-renamed
+/// copy). A missing entry is `None`; several extension variants make `split_parts_of` return `None` altogether, never
+/// an absent part. This reads only directory entries.
 pub(crate) struct SplitParts {
     pub base: String,
     pub total: u32,
@@ -466,7 +468,18 @@ pub(crate) fn split_parts_of(path: &Path) -> Option<SplitParts> {
     let mut present = Vec::with_capacity(total as usize);
     for i in 1..=total {
         let plain = dir.join(format!("{}-{i:05}-of-{total:05}.gguf", parsed.base));
-        let found = if plain.is_file() { Some(plain) } else { renamed_shard_in(dir, &parsed.base, i, total) };
+        let found = if plain.is_file() {
+            Some(plain)
+        } else {
+            // Resolve exactly like ModelFiles::from_gguf: one unrenamed `.gguf` extension case
+            // variant with the same full stem, then a unique downloader-renamed copy. Several
+            // extension variants are ambiguous, not an absent part that a PLE table may replace.
+            match unrenamed_extension_shard_in(dir, &parsed.base, i, total) {
+                Ok(Some(p)) => Some(p),
+                Err(()) => return None,
+                Ok(None) => renamed_shard_in(dir, &parsed.base, i, total),
+            }
+        };
         present.push(found);
     }
     Some(SplitParts { base: parsed.base, total, present })
@@ -1999,5 +2012,51 @@ mod tests {
         assert_eq!(m.total_bytes, (a.len() + b.len()) as u64);
         assert!(m.facts.has_per_layer_token_embd);
         assert_eq!(m.facts.block_count, Some(4));
+    }
+
+    #[test]
+    fn split_parts_of_matches_from_gguf_for_uppercase_extensions_and_rejects_ambiguity_and_plus() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Builder::new().str("general.architecture", "llama").tensor("blk.0.w").build();
+        let b = Builder::new().str("general.architecture", "llama").tensor("blk.1.w").build();
+        let c = Builder::new().str("general.architecture", "llama").tensor("blk.2.w").build();
+        std::fs::write(dir.path().join("m-00001-of-00003.gguf"), &a).unwrap();
+        std::fs::write(dir.path().join("m-00002-of-00003.GGUF"), &b).unwrap();
+        std::fs::write(dir.path().join("m-00003-of-00003.gguf"), &c).unwrap();
+        let first = dir.path().join("m-00001-of-00003.gguf");
+        let model = ModelFiles::from_gguf(&first).unwrap();
+        assert_eq!(model.shards.len(), 3);
+        let parts = split_parts_of(&first).unwrap();
+        assert_eq!(parts.total, 3);
+        assert!(
+            parts.present.iter().all(|p| p.as_ref().is_some_and(|p| p.is_file())),
+            "split_parts_of disagrees with ModelFiles::from_gguf: {:?}",
+            parts.present
+        );
+
+        if !cfg!(windows) {
+            // On a case-sensitive filesystem the unique uppercase extension resolves to that real file.
+            assert!(parts.present[1].as_ref().unwrap().file_name().unwrap().to_string_lossy().ends_with(".GGUF"));
+
+            // Two distinct uppercase extension variants are ambiguous. ModelFiles refuses them, and
+            // split_parts_of must not treat the final part as absent (which would let explicit PLE
+            // recovery silently replace it).
+            let amb = tempfile::tempdir().unwrap();
+            std::fs::write(amb.path().join("m-00001-of-00002.gguf"), &a).unwrap();
+            std::fs::write(amb.path().join("m-00002-of-00002.GGUF"), &b).unwrap();
+            std::fs::write(amb.path().join("m-00002-of-00002.Gguf"), &c).unwrap();
+            let amb_first = amb.path().join("m-00001-of-00002.gguf");
+            assert!(matches!(ModelFiles::from_gguf(&amb_first), Err(Error::ShardMissing { .. })));
+            assert!(split_parts_of(&amb_first).is_none(), "ambiguous extension variants must stay ambiguous");
+        }
+
+        // `+0002` is neither the canonical shard nor an extension-case sibling.
+        let plus = tempfile::tempdir().unwrap();
+        std::fs::write(plus.path().join("m-00001-of-00003.gguf"), &a).unwrap();
+        std::fs::write(plus.path().join("m-+0002-of-00003.GGUF"), &b).unwrap();
+        let plus_first = plus.path().join("m-00001-of-00003.gguf");
+        assert!(matches!(ModelFiles::from_gguf(&plus_first), Err(Error::ShardMissing { .. })));
+        let parts = split_parts_of(&plus_first).unwrap();
+        assert!(parts.present[1].is_none() && parts.present[2].is_none(), "{:?}", parts.present);
     }
 }

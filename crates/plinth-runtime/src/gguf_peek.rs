@@ -145,6 +145,7 @@ impl R {
 pub(crate) enum ImportRole {
     Adapter,
     PrimaryModel,
+    WeightedFirst { count: u64 },
     MetadataOnlyFirst { count: u64 },
     WeightShard { index: u64, count: u64 },
     Other,
@@ -152,10 +153,20 @@ pub(crate) enum ImportRole {
 
 struct ImportMetadata {
     kind: Option<String>,
+    architecture: Option<String>,
     tensors: u64,
     // None means absent; Some(None) means present but not an unambiguous unsigned value.
     split_no: Option<Option<u64>>,
     split_count: Option<Option<u64>>,
+}
+
+impl ImportMetadata {
+    /// A vision projector header: llama.cpp's `clip`/`mmproj` architecture, or a projector type.
+    /// Such a file is never a base model however it is named.
+    fn is_projector(&self) -> bool {
+        self.kind.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("mmproj") || kind.eq_ignore_ascii_case("projector"))
+            || self.architecture.as_deref().is_some_and(|arch| arch.eq_ignore_ascii_case("clip") || arch.eq_ignore_ascii_case("mmproj"))
+    }
 }
 
 fn import_metadata(path: &Path) -> Option<ImportMetadata> {
@@ -175,12 +186,14 @@ fn import_metadata(path: &Path) -> Option<ImportMetadata> {
     if kv_count > MAX_KV {
         return None;
     }
-    let mut metadata = ImportMetadata { kind: None, tensors, split_no: None, split_count: None };
+    let mut metadata = ImportMetadata { kind: None, architecture: None, tensors, split_no: None, split_count: None };
     for _ in 0..kv_count {
         let key = r.string()?;
         let t = r.u32()?;
         if key == "general.type" && t == 8 {
             metadata.kind = Some(r.string()?);
+        } else if key == "general.architecture" && t == 8 {
+            metadata.architecture = Some(r.string()?);
         } else if key == "split.no" || key == "split.count" {
             let slot = if key == "split.no" { &mut metadata.split_no } else { &mut metadata.split_count };
             let value = match t {
@@ -206,13 +219,16 @@ fn import_metadata(path: &Path) -> Option<ImportMetadata> {
 /// Classify using the header's zero-based shard position. An empty first shard is only
 /// a candidate; its sibling set must be checked before it can establish a base model.
 pub(crate) fn import_role(path: &Path) -> ImportRole {
-    use ImportRole::{Adapter, MetadataOnlyFirst, Other, PrimaryModel, WeightShard};
+    use ImportRole::{Adapter, MetadataOnlyFirst, Other, PrimaryModel, WeightShard, WeightedFirst};
     let Some(metadata) = import_metadata(path) else { return Other };
     // Most model GGUFs have no `general.type` at all; only an explicit adapter (or an
     // unknown type) is not a base model.
     let model = metadata.kind.as_deref().is_none_or(|kind| kind.eq_ignore_ascii_case("model"));
     if metadata.kind.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("adapter")) {
         return Adapter;
+    }
+    if metadata.is_projector() {
+        return Other;
     }
     // An untyped split header still has to agree with a shard-shaped filename: a canonical
     // later part whose header declares split 0 is a wrong-position file, not a second base model.
@@ -221,7 +237,7 @@ pub(crate) fn import_role(path: &Path) -> ImportRole {
     let named = |index: u64, count: u64| !untyped || named_part.as_ref().is_none_or(|part| u64::from(part.index) == index + 1 && u64::from(part.total) == count);
     match (metadata.split_no, metadata.split_count) {
         (Some(Some(0)), Some(Some(count @ 2..))) if model && metadata.tensors == 0 && named(0, count) => MetadataOnlyFirst { count },
-        (Some(Some(0)), Some(Some(count @ 2..))) if model && metadata.tensors > 0 && named(0, count) => PrimaryModel,
+        (Some(Some(0)), Some(Some(count @ 2..))) if model && metadata.tensors > 0 && named(0, count) => WeightedFirst { count },
         (None, None) | (Some(Some(0)), Some(Some(1))) if model && metadata.tensors > 0 => PrimaryModel,
         (Some(Some(index @ 1..)), Some(Some(count))) if index < count && metadata.tensors > 0 && model && named(index, count) => WeightShard { index, count },
         _ => Other,
@@ -407,17 +423,25 @@ pub fn structure(path: &Path) -> GgufStructure {
 }
 
 /// The role of a model file at `path`: the same name rule as [`plinth_core::native::file_role`],
-/// refined for a GGUF whose name says draft by its header structure. A full model with embedded
-/// MTP/next-token layers is the model, not a companion; a pure draft stays a draft; an unreadable
-/// header keeps the conservative name rule (true draft protection, issues #163/#170).
+/// refined by the GGUF header when the name leaves it open. A full model with embedded
+/// MTP/next-token layers is the model, not a companion; a pure draft stays a draft; a GGUF whose
+/// header declares a projector (`clip`/`mmproj`, or a projector type) is a vision companion even
+/// when its filename has no projector spelling; an unreadable header keeps the conservative name
+/// rule (true draft protection, issues #163/#170).
 pub fn file_role(path: &Path) -> plinth_core::native::PackRole {
     use plinth_core::native::PackRole;
+    let name = path.file_name().and_then(|n| n.to_str()).map(str::to_owned).unwrap_or_else(|| path.to_string_lossy().into_owned());
     let role = plinth_core::native::file_role(&path.to_string_lossy());
     if role == PackRole::Draft && structure(path) == GgufStructure::CompleteModelWithMtp {
-        PackRole::Main
-    } else {
-        role
+        return PackRole::Main;
     }
+    if role == PackRole::Main
+        && name.to_ascii_lowercase().ends_with(".gguf")
+        && import_metadata(path).is_some_and(|m| m.is_projector())
+    {
+        return PackRole::Vision;
+    }
+    role
 }
 
 /// Whether `path` is a companion of a model family rather than a model, with a draft-named GGUF

@@ -986,6 +986,9 @@ fn gguf_adapters_beside_model<'a>(dir: &Path, files: &'a [String]) -> BTreeSet<&
                 adapters.insert(name.as_str());
             }
             ImportRole::PrimaryModel => has_model = true,
+            // A weighted first shard only establishes a base once its complete split is confirmed
+            // below; otherwise a sibling LoRA must stay in the candidate so the adapter guard applies.
+            ImportRole::WeightedFirst { .. } => {}
             _ => {}
         }
         if let Some(part) = plinth_core::shard::parse_shard_name(name) {
@@ -1025,7 +1028,7 @@ fn gguf_adapters_beside_model<'a>(dir: &Path, files: &'a [String]) -> BTreeSet<&
     // Anchor the engine's expected names to the first part. Canonical Windows names may differ
     // in case; require that the actual filesystem resolves them, since NTFS directories can be
     // case-sensitive. Downloader renames still use the engine's exact-base matching.
-    let complete_metadata_first = split_groups.iter().any(|((_, count), parts)| {
+    let complete_split_first = split_groups.iter().any(|((_, count), parts)| {
         if *count < 2 || parts.len() != *count as usize {
             return false;
         }
@@ -1061,7 +1064,11 @@ fn gguf_adapters_beside_model<'a>(dir: &Path, files: &'a [String]) -> BTreeSet<&
         }
 
         first_candidates.into_iter().any(|(base, first_role)| {
-            if !matches!(first_role, ImportRole::MetadataOnlyFirst { count: declared } if declared == u64::from(*count)) {
+            if !matches!(
+                first_role,
+                ImportRole::MetadataOnlyFirst { count: declared } | ImportRole::WeightedFirst { count: declared }
+                    if declared == u64::from(*count)
+            ) {
                 return false;
             }
             parts.range(2..).all(|(&part, copies)| {
@@ -1076,7 +1083,7 @@ fn gguf_adapters_beside_model<'a>(dir: &Path, files: &'a [String]) -> BTreeSet<&
             })
         })
     });
-    if has_model || complete_metadata_first { adapters } else { BTreeSet::new() }
+    if has_model || complete_split_first { adapters } else { BTreeSet::new() }
 }
 
 /// Whether the files directly in one folder make it a model: weights, or safetensors beside their config.
@@ -1964,6 +1971,143 @@ mod tests {
         rejected();
         write(&src.join(third), &gguf_with_split(&[], Some(2), Some(3)));
         assert_eq!(lib.import_scan(&src).unwrap().candidates[0].files, [first, second, third]);
+    }
+
+    #[test]
+    fn weighted_first_shard_with_missing_later_part_keeps_adapter_guard_but_partial_import_stays_allowed() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let first = "Weighted-00001-of-00002.gguf";
+        let first_bytes = gguf_fixture(
+            "qwen35", Some("model"), Some(2), None, Some((0, 2)),
+            &["blk.0.attn_q.weight"],
+        );
+        let adapter_bytes = gguf(&[("general.architecture", "qwen3"), ("general.type", "adapter")]);
+
+        // A weighted first shard declaring split.count=2, with the later part missing and a sibling LoRA:
+        // the split is not confirmed, so the adapter must stay in the preview and the import must refuse
+        // instead of registering an unusable model while silently dropping the adapter.
+        let with_lora = d.path().join("WeightedMissingWithLoRA");
+        write(&with_lora.join(first), &first_bytes);
+        write(&with_lora.join("Addon.gguf"), &adapter_bytes);
+        let preview = lib.import_scan(&with_lora).unwrap();
+        assert_eq!(preview.candidates.len(), 1);
+        assert!(
+            preview.candidates[0].files.iter().any(|f| f == "Addon.gguf"),
+            "incomplete weighted split must not omit the sibling LoRA: {:?}",
+            preview.candidates[0].files
+        );
+        assert!(matches!(
+            lib.import_selected(&with_lora, &preview.ids(), &crate::progress::NullSink),
+            Err(Error::AdapterFile { .. })
+        ));
+        assert!(matches!(
+            lib.import_folder(&with_lora, &crate::progress::NullSink),
+            Err(Error::AdapterFile { .. })
+        ));
+        assert_eq!(fs::read(with_lora.join("Addon.gguf")).unwrap(), adapter_bytes, "source LoRA is untouched");
+        assert!(!d.path().join("library/models/local/WeightedMissingWithLoRA").exists());
+
+        // Without a LoRA the same incomplete weighted split is still an intentionally allowed partial
+        // import (not a global refusal); the missing part stays for the engine / explicit PLE contract.
+        let alone = d.path().join("WeightedMissingNoLoRA");
+        write(&alone.join(first), &first_bytes);
+        let scan = lib.import_scan(&alone).unwrap();
+        assert_eq!(scan.candidates[0].files, [first]);
+        let direct = Library::open(d.path().join("lib-direct")).unwrap();
+        let report = direct.import_folder(&alone, &crate::progress::NullSink).unwrap();
+        assert!(report.model_dir.join(first).is_file());
+        let selected_lib = Library::open(d.path().join("lib-selected")).unwrap();
+        let selected_scan = selected_lib.import_scan(&alone).unwrap();
+        let selected = selected_lib.import_selected(&alone, &selected_scan.ids(), &crate::progress::NullSink).unwrap();
+        assert!(selected[0].model_dir.join(first).is_file());
+        assert_eq!(fs::read(alone.join(first)).unwrap(), first_bytes);
+    }
+
+    #[test]
+    fn a_complete_weighted_split_beside_lora_still_imports_without_the_lora() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let src = d.path().join("WeightedCompleteWithLoRA");
+        let first = "Weighted-00001-of-00002.gguf";
+        let second = "Weighted-00002-of-00002.gguf";
+        write(&src.join(first), &gguf_fixture("qwen35", Some("model"), Some(2), None, Some((0, 2)), &["blk.0.attn_q.weight"]));
+        write(&src.join(second), &gguf_fixture("qwen35", Some("model"), Some(2), None, Some((1, 2)), &["blk.1.attn_q.weight"]));
+        write(&src.join("Addon.gguf"), &gguf(&[("general.architecture", "qwen3"), ("general.type", "adapter")]));
+        let scan = lib.import_scan(&src).unwrap();
+        assert_eq!(scan.candidates[0].files, [first, second]);
+        let selected = lib.import_selected(&src, &scan.ids(), &crate::progress::NullSink).unwrap();
+        assert!(selected[0].model_dir.join(first).is_file() && selected[0].model_dir.join(second).is_file());
+        assert!(!selected[0].model_dir.join("Addon.gguf").exists());
+        let direct = Library::open(d.path().join("lib-direct")).unwrap();
+        let report = direct.import_folder(&src, &crate::progress::NullSink).unwrap();
+        assert!(report.model_dir.join(first).is_file() && report.model_dir.join(second).is_file());
+        assert!(!report.model_dir.join("Addon.gguf").exists());
+        assert!(src.join("Addon.gguf").is_file());
+    }
+
+    #[test]
+    fn a_clip_architecture_vision_tower_is_never_a_base_model_even_without_a_projector_name() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let clip_tower = gguf_fixture("clip", None, None, None, None, &["mm.0.weight"]);
+        let adapter_bytes = gguf(&[("general.architecture", "qwen3"), ("general.type", "adapter")]);
+
+        // The supported projector filename is already excluded by name; keep that behaviour and the
+        // adapter guard when no base weights exist.
+        let supported = d.path().join("SupportedVisionTower");
+        write(&supported.join("Qwen3.8-27B-Uncensored-vision-f16.gguf"), &clip_tower);
+        write(&supported.join("Addon.gguf"), &adapter_bytes);
+        let scan = lib.import_scan(&supported).unwrap();
+        assert!(scan.candidates.iter().any(|c| c.files.iter().any(|f| f == "Addon.gguf")), "{scan:?}");
+        assert!(matches!(lib.import_folder(&supported, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+
+        // Trigger condition: the filename lacks a projector keyword, but the GGUF header declares the
+        // clip architecture of a vision tower. With a sibling LoRA and no base weights the adapter must
+        // stay, and neither import route may register the tower as a model.
+        let tower = d.path().join("ClipTowerWithLoRA");
+        write(&tower.join("tower.gguf"), &clip_tower);
+        write(&tower.join("Addon.gguf"), &adapter_bytes);
+        let scan = lib.import_scan(&tower).unwrap();
+        assert!(
+            scan.candidates.iter().any(|c| c.files.iter().any(|f| f == "Addon.gguf")),
+            "clip tower must not establish a base model and drop the LoRA: {scan:?}"
+        );
+        assert!(matches!(
+            lib.import_selected(&tower, &scan.ids(), &crate::progress::NullSink),
+            Err(Error::AdapterFile { .. })
+        ));
+        assert!(matches!(lib.import_folder(&tower, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+        assert_eq!(fs::read(tower.join("Addon.gguf")).unwrap(), adapter_bytes);
+        assert!(!d.path().join("library/models/local/ClipTowerWithLoRA").exists());
+
+        // A clip tower alone is a companion-only folder, not an importable model.
+        let only = d.path().join("ClipTowerOnly");
+        write(&only.join("tower.gguf"), &clip_tower);
+        assert!(scan_import(&only).unwrap().candidates.is_empty(), "clip tower alone is not a model");
+        assert!(lib.import_folder(&only, &crate::progress::NullSink).is_err());
+        assert!(!d.path().join("library/models/local/ClipTowerOnly").exists());
+
+        // Beside actual base weights the tower stays attached, the LoRA is left out, and source files
+        // (including the LoRA) are untouched byte for byte.
+        let with_base = d.path().join("BaseClipTowerLoRA");
+        let base = "Base-Q4_K_M.gguf";
+        let base_bytes = gguf_fixture("qwen35", None, Some(2), None, None, &["blk.0.attn_q.weight"]);
+        write(&with_base.join(base), &base_bytes);
+        write(&with_base.join("tower.gguf"), &clip_tower);
+        write(&with_base.join("Addon.gguf"), &adapter_bytes);
+        let scan = lib.import_scan(&with_base).unwrap();
+        assert_eq!(scan.candidates[0].files, [base, "tower.gguf"]);
+        let selected = lib.import_selected(&with_base, &scan.ids(), &crate::progress::NullSink).unwrap();
+        assert!(selected[0].model_dir.join(base).is_file() && selected[0].model_dir.join("tower.gguf").is_file());
+        assert!(!selected[0].model_dir.join("Addon.gguf").exists());
+        let direct = Library::open(d.path().join("direct-library")).unwrap();
+        let report = direct.import_folder(&with_base, &crate::progress::NullSink).unwrap();
+        assert!(report.model_dir.join(base).is_file() && report.model_dir.join("tower.gguf").is_file());
+        assert!(!report.model_dir.join("Addon.gguf").exists());
+        assert_eq!(fs::read(with_base.join(base)).unwrap(), base_bytes);
+        assert_eq!(fs::read(with_base.join("tower.gguf")).unwrap(), clip_tower);
+        assert_eq!(fs::read(with_base.join("Addon.gguf")).unwrap(), adapter_bytes);
     }
 
     #[test]
