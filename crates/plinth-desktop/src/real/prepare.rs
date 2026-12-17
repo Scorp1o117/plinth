@@ -1497,4 +1497,89 @@ mod tests {
         // The native/other-engine path looks the plan's folder up by its own identity too.
         assert_eq!(crate::real::library::find_model_path_at(&root, "acme/versions", Some("v2"), "model-Q8_0.gguf").unwrap(), v2);
     }
+
+    /// #360/#316 persistent regression: a downloaded unpinned GGUF row is planned as `main` with its
+    /// relative file label and exact-row marker, and `qeng::run` reopens that same approved file
+    /// (a changed input is refused as `plan_input_changed`, not `qeng_model_missing` for `imported`).
+    #[tokio::test]
+    async fn plan_q4_to_qeng_run_keeps_the_downloaded_main_row_and_approval() {
+        fn u32b(out: &mut Vec<u8>, v: u32) { out.extend(v.to_le_bytes()); }
+        fn u64b(out: &mut Vec<u8>, v: u64) { out.extend(v.to_le_bytes()); }
+        fn text(out: &mut Vec<u8>, v: &str) { u64b(out, v.len() as u64); out.extend(v.as_bytes()); }
+        fn fixture(fill: u8) -> Vec<u8> {
+            let mut b = b"GGUF".to_vec();
+            u32b(&mut b, 3); u64b(&mut b, 1); u64b(&mut b, 9);
+            text(&mut b, "general.architecture"); u32b(&mut b, 8); text(&mut b, "gemma4");
+            text(&mut b, "general.name"); u32b(&mut b, 8); text(&mut b, "RPBizkit fixture");
+            text(&mut b, "general.file_type"); u32b(&mut b, 4); u32b(&mut b, 17);
+            for (key, value) in [
+                ("gemma4.block_count", 2u32), ("gemma4.embedding_length", 64), ("gemma4.context_length", 4096),
+                ("gemma4.attention.head_count", 2), ("gemma4.attention.head_count_kv", 1), ("gemma4.feed_forward_length", 128),
+            ] {
+                text(&mut b, key); u32b(&mut b, 4); u32b(&mut b, value);
+            }
+            text(&mut b, "blk.0.attn_q.weight"); u32b(&mut b, 2); u64b(&mut b, 64); u64b(&mut b, 64); u32b(&mut b, 8); u64b(&mut b, 0);
+            b.extend(std::iter::repeat(fill).take(170_000));
+            b
+        }
+
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let repo = "synthetic/RPBizkit-GGUF";
+        let relative = "nested/RPBizkit-Gemma4-v2-26B-A4B.Q4_K_M.gguf";
+        let main = root.join("models").join(repo).join("main");
+        let model = main.join(relative);
+        std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+        std::fs::write(&model, fixture(4)).unwrap();
+        std::fs::write(main.join("nested").join("RPBizkit-Gemma4-v2-26B-A4B.Q6_K.gguf"), fixture(6)).unwrap();
+
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        let tauri_app = tauri::Builder::default().any_thread().manage(state.clone())
+            .build(tauri::generate_context!()).expect("an isolated Tauri handle");
+        let handle = tauri_app.handle().clone();
+        use tauri::Listener;
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = seen.clone();
+        handle.listen("task://progress", move |event| {
+            if let Ok(v) = serde_json::from_str::<Value>(event.payload()) { sink.lock().unwrap().push(v); }
+        });
+
+        let gpu = plinth_runtime::hardware::GpuInfo {
+            name: "synthetic RTX 5070 Ti".into(), vendor: plinth_runtime::hardware::GpuVendor::Nvidia,
+            integrated: false, virtual_display: false, vram_total_mib: Some(16_303), vram_free_mib: Some(16_000),
+            driver_version: Some("621.40".into()), compute_capability: Some("12.0".into()),
+            pci_bus_id: None, uuid: None, source: plinth_runtime::hardware::GpuSource::NvidiaSmi,
+        };
+        let hw = Arc::new(plinth_runtime::HardwareProfile {
+            cpu: None, memory: Some(plinth_runtime::hardware::MemoryInfo { total_bytes: 32 << 30, free_bytes: 16 << 30 }),
+            gpus: vec![gpu], cuda_driver_version: Some("13.1".into()), volumes: vec![], os: None,
+            summary: Default::default(), notes: vec![], probe_ms: 0,
+        });
+        let req = PlanReq {
+            repo: repo.into(), file: Some(relative.into()), engine: Some("polystrata".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None,
+        };
+        let pj = plan_q4(&state, &handle, &req, plinth_engines::EngineId::Polystrata, &hw, &root,
+            "RPBizkit-Gemma4-v2-26B-A4B".into(), "Q4_K_M".into(), Value::Null).await.expect("plan_q4");
+        let plan = state.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored plan");
+
+        // The selected input changes after approval; the persistent run must reopen the planned row
+        // and refuse the changed bytes, never look for the file under an invented `imported` folder.
+        let changed = fixture(5);
+        assert_eq!(std::fs::metadata(&model).unwrap().len(), changed.len() as u64);
+        std::fs::write(&model, changed).unwrap();
+        let ctl = Arc::new(TaskCtl::default());
+        qeng::run(state.clone(), handle.clone(), "task-316".into(), plan.clone(), "prepare_only".into(), ctl).await;
+        let events = seen.lock().unwrap().clone();
+        let errors: Vec<&Value> = events.iter().filter(|e| e["step"] == "check" && e["state"] == "error").collect();
+        assert_eq!(errors.len(), 1, "check events: {events:?}");
+        assert_eq!(errors[0]["error"]["code"], "plan_input_changed", "approved input must be held on the reopened row: {events:?}");
+        assert_eq!(plan.revision, "main", "the persisted plan keeps the downloaded row folder, not `imported`: {pj}");
+        assert_eq!(plan.file_label, relative, "the persisted plan keeps the row-relative file name: {pj}");
+        assert_eq!(plan.json["source_exact_row"], json!(true), "the run must opt into exact-row lookup: {pj}");
+        assert_eq!(plan.json["file"], json!(relative), "{pj}");
+        assert_eq!(pj["file"], json!(relative), "{pj}");
+    }
+
 }
