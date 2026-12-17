@@ -670,9 +670,11 @@ pub(crate) struct Resolved {
 
 const MIB: u64 = 1 << 20;
 
-/// Video memory kept free beside the weights and the conversation memory: the CUDA context (230 MiB measured) and the compute
-/// buffer of `-ub 256`. The per-preset margin comes on top. This was a flat 1024 MiB, about twice what was measured, on top of
-/// the same margin.
+/// Floor for the video memory kept free beside the weights and the conversation memory: the CUDA context (230 MiB measured)
+/// and the compute buffer of `-ub 256`. The per-preset margin comes on top. A launch whose own micro-batch, context or
+/// effective Flash Attention setting needs more uses that computed figure instead (see [`Basis::compute_reserve_mib`]); the
+/// measured floor stays for the dense, Flash-Attention-on case it was calibrated for. This was a flat 1024 MiB, about twice
+/// what was measured, on top of the same margin.
 const COMPUTE_RESERVE_MIB: u64 = 512;
 
 /// The context a Balanced start begins from and never goes below (capped at the model's training length).
@@ -681,25 +683,36 @@ pub const CONTEXT_FLOOR: u32 = 4096;
 const CONTEXT_STEPS: [u32; 8] = [8192, 16384, 32768, 65536, 131_072, 262_144, 524_288, 1_048_576];
 
 /// Rough KV-cache size for `ctx` tokens at `bytes_per_element` (2.0 for f16), used to leave room for it on the GPU and to
-/// choose the context. An upper bound for hybrid models; falls back to a typical 8 KV heads x 128 when the header does not say.
+/// choose the context. A model whose header says `full_attention_interval` keeps a KV cache only in those attention layers
+/// (the same rule `plinth_hub::estimate::ModelShape::from_gguf` uses for the memory estimate); without that key it is an
+/// upper bound counting every layer, falling back to a typical 8 KV heads x 128 when the header does not say.
 fn kv_estimate_mib(f: &GgufFacts, ctx: u32, bytes_per_element: f64) -> u64 {
     (kv_bytes_per_token(f, bytes_per_element) * f64::from(ctx) / MIB as f64) as u64
 }
 
-/// The conversation memory one token costs, in bytes: keys and values of every layer (see [`kv_estimate_mib`]).
+/// The conversation memory one token costs, in bytes: keys and values of every layer that keeps a KV cache (see
+/// [`kv_estimate_mib`]).
 pub(crate) fn kv_bytes_per_token(f: &GgufFacts, bytes_per_element: f64) -> f64 {
     kv_bytes_per_token_split(f, bytes_per_element, bytes_per_element)
 }
 
 /// [`kv_bytes_per_token`] with different K and V words, as `-ctk`/`-ctv` allow outside MLA models.
 pub(crate) fn kv_bytes_per_token_split(f: &GgufFacts, k_bytes: f64, v_bytes: f64) -> f64 {
-    let layers = f.block_count.unwrap_or(32);
+    let block_layers = f.block_count.unwrap_or(32);
+    // Next-token (MTP) blocks sit at the end of `block_count` and are not run layers, exactly as `ModelShape` counts them.
+    let layers = block_layers.saturating_sub(f.nextn_predict_layers.unwrap_or(0)).max(1);
+    // Hybrid models (Qwen3.5, Qwen4): every `full_attention_interval`-th layer is full attention and the others are linear
+    // attention with a small fixed state, so only those layers carry a KV cache. A header without the key keeps every layer.
+    let cached_layers = match f.full_attention_interval.filter(|interval| *interval > 1) {
+        Some(interval) => layers / interval,
+        None => layers,
+    };
     let kv_heads = f.head_count_kv.or(f.head_count).unwrap_or(8);
     let head_dim = f
         .key_length
         .or_else(|| Some(f.embedding_length? / f.head_count?))
         .unwrap_or(128);
-    (k_bytes + v_bytes) * layers as f64 * kv_heads as f64 * head_dim as f64
+    (k_bytes + v_bytes) * cached_layers as f64 * kv_heads as f64 * head_dim as f64
 }
 
 /// [`kv_estimate_mib`] with different K and V words.
@@ -735,6 +748,16 @@ struct Basis<'a> {
     vram_cap_mib: Option<u64>,
     kv_k_bytes: f64,
     kv_v_bytes: f64,
+    /// The micro-batch the launch passes (`-ub`), for the compute-buffer reserve the estimate sizes.
+    ubatch: u32,
+    /// The effective Flash Attention setting when this is llama.cpp's own placement: its compute reserve follows the launch's
+    /// context, micro-batch and this setting. `None` for another engine's placement, which keeps the flat measured floor
+    /// because it does not apply llama.cpp's `tuning.flash_attn` or size its estimate with it.
+    flash_attention: Option<bool>,
+    /// The model's feed-forward activation width and vocabulary, as the hub estimator's `ModelShape::from_gguf` reads them.
+    /// They size the compute-buffer reserve (Qwen4's logits tensor and MoE expert width are not the 3x/150k fallbacks).
+    compute_n_ff: u64,
+    compute_n_vocab: Option<u64>,
     /// A person's own `-ngl auto/all` or `--cpu-moe` is an explicit placement Plinth cannot size, even when it names no number.
     force_explicit: bool,
 }
@@ -742,6 +765,29 @@ struct Basis<'a> {
 impl Basis<'_> {
     fn kv_mib(&self, ctx: u32) -> u64 {
         kv_estimate_mib_split(&self.model.facts, ctx, self.kv_k_bytes, self.kv_v_bytes)
+    }
+
+    /// Video memory needed beside the weights and the conversation memory at `context`: the CUDA context plus the compute
+    /// buffer the hub estimator computes for this launch's micro-batch and effective Flash Attention setting (the context
+    /// mask and, with Flash Attention off, the score matrices grow with the context). Never below the measured floor.
+    fn compute_reserve_mib(&self, context: u32) -> u64 {
+        let Some(flash_attention) = self.flash_attention else {
+            return COMPUTE_RESERVE_MIB;
+        };
+        let overhead = plinth_hub::estimate::overhead_for("llama_cpp");
+        let f = &self.model.facts;
+        let compute = plinth_hub::estimate::compute_buffer_bytes(
+            f.architecture.as_deref().unwrap_or(""),
+            f.embedding_length.unwrap_or(0),
+            f.head_count.unwrap_or(0),
+            self.compute_n_ff,
+            self.compute_n_vocab,
+            overhead,
+            flash_attention,
+            u64::from(self.ubatch),
+            u64::from(context),
+        );
+        COMPUTE_RESERVE_MIB.max((overhead.gpu_context_bytes + compute).div_ceil(MIB))
     }
 
     /// The offload for `context`: what the user asked for, else what the free video memory allows after the reserve.
@@ -764,7 +810,7 @@ impl Basis<'_> {
         };
         let budget = self.vram_cap_mib.map_or(free, |c| c.min(free));
         let kv = self.kv_mib(context);
-        let reserve = COMPUTE_RESERVE_MIB + kv + self.margin_mib;
+        let reserve = self.compute_reserve_mib(context) + kv + self.margin_mib;
         let usable = budget.saturating_sub(reserve);
         let on_gpu_mib = (model.total_bytes.saturating_sub(f.ple_bytes)) / MIB;
         let layers = f.block_count;
@@ -889,12 +935,22 @@ pub(crate) struct PlacementRule {
     /// Parse the person's own llama.cpp flags (`-c`, `-ctk`, `-ngl`, ...). Only the llama.cpp adapter does: another engine's
     /// extra arguments are its own language, and reading them as llama.cpp's would change a launch nobody asked to change.
     pub llama_args: bool,
+    /// Whether the placement reserve follows this launch's context, micro-batch and effective Flash Attention (the same
+    /// inputs the llama.cpp estimate uses). Only llama.cpp's own placement does: the Strata engines do not apply
+    /// `tuning.flash_attn` or size their estimate with it, so the flat measured floor stays for them.
+    pub llama_compute_reserve: bool,
 }
 
 impl PlacementRule {
     /// llama.cpp's own placement, with its own notes and its own conversation-memory bound.
     pub(crate) fn llama_cpp() -> PlacementRule {
-        PlacementRule { notes: true, llama_args: true }
+        PlacementRule { notes: true, llama_args: true, llama_compute_reserve: true }
+    }
+
+    /// The shared placement defaults another engine borrows from the estimate, without llama.cpp's Flash Attention-aware
+    /// compute reserve: that setting and the resulting layer placement are not its own.
+    pub(crate) fn shared(notes: bool, llama_args: bool) -> PlacementRule {
+        PlacementRule { notes, llama_args, llama_compute_reserve: false }
     }
 }
 
@@ -978,10 +1034,29 @@ fn resolve_parts_with(
         None => cards.free_mib(hw),
     };
     let cpu_only = cards.is_empty() || backend == Backend::Cpu || o.force_cpu;
+    // The effective Flash Attention setting the estimate uses too: the person's own choice (`-fa`), else whether the first
+    // effective card supports it (an unread capability keeps the estimator's supported default). Only llama.cpp's own
+    // placement follows it; another engine keeps the flat measured floor (see `PlacementRule::llama_compute_reserve`).
+    let flash_attention = placement.llama_compute_reserve.then(|| {
+        let flash_supported = cards
+            .indices
+            .first()
+            .and_then(|i| hw.gpus.get(*i))
+            .and_then(|g| g.compute_capability)
+            .map_or(true, |(major, _)| major >= 7);
+        o.tuning.flash_attn.unwrap_or(flash_supported)
+    });
+    // The hub estimator sizes the compute buffer with the model's own feed-forward width and vocabulary. Read them from
+    // the header for llama.cpp's own placement reserve too (metadata only, `gguf_meta` is not part of a pack's identity);
+    // when the header cannot be read, the old fallback stays.
+    let compute_meta = placement.llama_compute_reserve.then(|| crate::gguf_meta::read_meta(model.first())).flatten();
+    let compute_n_ff = compute_meta.as_ref().map_or(0, |m| m.feed_forward_width(f.expert_count, f.expert_used_count));
+    let compute_n_vocab = compute_meta.as_ref().and_then(|m| m.vocab_size);
     let default_k_bytes = o.tuning.cache_type.map_or(CacheType::F16.bytes_per_element(), |c| c.bytes_per_element());
     let k_bytes = user.cache_k.as_ref().map_or(Some(default_k_bytes), extra::KvWord::bytes);
     let v_bytes = user.cache_v.as_ref().map_or(Some(default_k_bytes), extra::KvWord::bytes);
-    let kv_unknown = k_bytes.is_none() || v_bytes.is_none();
+    let draft_kv_unknown = matches!(user.draft_cache_k, Some(extra::KvWord::Unknown(_))) || matches!(user.draft_cache_v, Some(extra::KvWord::Unknown(_)));
+    let kv_unknown = k_bytes.is_none() || v_bytes.is_none() || draft_kv_unknown;
     let cache_k = user.cache_k.as_ref().map(|w| w.word().to_string()).filter(|w| !w.is_empty()).or_else(|| o.tuning.cache_type.map(|c| c.as_str().to_string()));
     let cache_v = user.cache_v.as_ref().map(|w| w.word().to_string()).filter(|w| !w.is_empty()).or_else(|| o.tuning.cache_type.map(|c| c.as_str().to_string()));
     let basis = Basis {
@@ -993,6 +1068,10 @@ fn resolve_parts_with(
         vram_cap_mib,
         kv_k_bytes: k_bytes.unwrap_or(CacheType::F16.bytes_per_element()),
         kv_v_bytes: v_bytes.unwrap_or(CacheType::F16.bytes_per_element()),
+        ubatch,
+        flash_attention,
+        compute_n_ff,
+        compute_n_vocab,
         force_explicit,
     };
     let train = f.context_length.and_then(|c| u32::try_from(c).ok());
@@ -1206,6 +1285,7 @@ fn context_of(model: &ModelFiles) -> (Option<u32>, crate::context::RopeScaling) 
             rope_scaling_factor: f.rope_scaling_factor,
             rope_scaling_original_context: f.rope_scaling_original_context,
             rope_freq_base: f.rope_freq_base,
+            ..Default::default()
         })
     } else {
         crate::gguf_meta::read_meta(first)
@@ -1495,6 +1575,393 @@ mod tests {
 
     fn hw_ram(vram_free: u64, ram_free_gib: u64) -> HardwareFacts {
         HardwareFacts { ram_free_bytes: Some(ram_free_gib << 30), ..hw(vram_free) }
+    }
+
+    /// Qwen3.5-9B Q4_K_M as the catalog snapshot records it: 32 blocks, full attention every 4 (8 of 32 layers keep
+    /// a KV cache; the others are linear attention with a fixed state), 4 KV heads of 256, 5680522464 bytes.
+    fn qwen35_facts() -> GgufFacts {
+        GgufFacts {
+            architecture: Some("qwen35".into()),
+            block_count: Some(32),
+            full_attention_interval: Some(4),
+            nextn_predict_layers: Some(0),
+            context_length: Some(262_144),
+            embedding_length: Some(4096),
+            head_count: Some(16),
+            head_count_kv: Some(4),
+            key_length: Some(256),
+            ..Default::default()
+        }
+    }
+
+    fn hw_8_gib() -> HardwareFacts {
+        HardwareFacts {
+            gpus: vec![GpuFacts {
+                name: "8 GB card".into(),
+                vendor: GpuVendor::Nvidia,
+                vram_total_mib: 8192,
+                vram_free_mib: Some(7500),
+                compute_capability: Some((8, 6)),
+                driver_version: Some("580.0".into()),
+            }],
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: Some(20 << 30),
+        }
+    }
+
+    fn qwen35_args(opts: LaunchOptions) -> Vec<String> {
+        build_args(&prepared(qwen35_facts(), 5_680_522_464, Backend::Cuda12, opts), PresetId::Balanced, &hw_8_gib())
+    }
+
+    fn ngl_of(args: &[String]) -> Option<String> {
+        args.windows(2).find(|w| w[0] == "-ngl").map(|w| w[1].clone())
+    }
+
+    #[test]
+    fn a_hybrid_model_counts_only_its_full_attention_layers_in_the_kv_estimate() {
+        let f = qwen35_facts();
+        // 8 full-attention layers x 4 KV heads x (256 K + 256 V) x 2 bytes = 32 KiB per token
+        assert_eq!(kv_bytes_per_token(&f, 2.0), 32.0 * 1024.0);
+        // an MTP block at the end is not a run layer; 30 run layers still hold 7 full-attention layers (positions 3..27)
+        let mut mtp = qwen35_facts();
+        mtp.block_count = Some(32);
+        mtp.nextn_predict_layers = Some(2);
+        assert_eq!(kv_bytes_per_token(&mtp, 2.0), 7.0 * 4.0 * 512.0 * 2.0);
+        // the Qwen4 shape: 41 blocks with one next-token block and full attention every 4 -> 10 cached layers
+        let mut q4 = qwen35_facts();
+        q4.block_count = Some(41);
+        q4.nextn_predict_layers = Some(1);
+        q4.head_count_kv = Some(2);
+        assert_eq!(kv_bytes_per_token(&q4, 2.0), 10.0 * 2.0 * 512.0 * 2.0);
+        // a dense model has no interval and keeps every layer
+        assert_eq!(kv_bytes_per_token(&small_dense_facts(), 2.0), 28.0 * 8.0 * 128.0 * 4.0);
+        // the local header reader passes the hybrid keys through to the same answer
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q35.gguf");
+        let bytes = crate::gguf::testutil::Builder::new()
+            .str("general.architecture", "qwen35")
+            .u32("qwen35.block_count", 32)
+            .u32("qwen35.full_attention_interval", 4)
+            .u32("qwen35.nextn_predict_layers", 0)
+            .u32("qwen35.context_length", 262_144)
+            .u32("qwen35.embedding_length", 4096)
+            .u32("qwen35.attention.head_count", 16)
+            .u32("qwen35.attention.head_count_kv", 4)
+            .u32("qwen35.attention.key_length", 256)
+            .tensor("blk.0.attn_q.weight")
+            .build();
+        std::fs::write(&path, bytes).unwrap();
+        let read = crate::gguf::read_facts(&path).unwrap();
+        assert_eq!((read.block_count, read.full_attention_interval, read.nextn_predict_layers, read.head_count_kv), (Some(32), Some(4), Some(0), Some(4)));
+        assert_eq!(kv_bytes_per_token(&read, 2.0), 32.0 * 1024.0);
+    }
+
+    fn hybrid_header(arch: &str, block: u32, interval: Option<u32>, nextn: Option<u32>, kv_heads: u32, key_len: u32, head_count: u32, embedding: u32) -> Vec<u8> {
+        let mut b = plinth_hub::gguf::builder::GgufBuilder::new()
+            .kv("general.architecture", plinth_hub::gguf::builder::V::Str(arch.into()))
+            .kv(&format!("{arch}.block_count"), plinth_hub::gguf::builder::V::U32(block))
+            .kv(&format!("{arch}.embedding_length"), plinth_hub::gguf::builder::V::U32(embedding))
+            .kv(&format!("{arch}.attention.head_count"), plinth_hub::gguf::builder::V::U32(head_count))
+            .kv(&format!("{arch}.attention.head_count_kv"), plinth_hub::gguf::builder::V::U32(kv_heads))
+            .kv(&format!("{arch}.attention.key_length"), plinth_hub::gguf::builder::V::U32(key_len))
+            .kv(&format!("{arch}.context_length"), plinth_hub::gguf::builder::V::U32(262_144));
+        if let Some(iv) = interval {
+            b = b.kv(&format!("{arch}.full_attention_interval"), plinth_hub::gguf::builder::V::U32(iv));
+        }
+        if let Some(n) = nextn {
+            b = b.kv(&format!("{arch}.nextn_predict_layers"), plinth_hub::gguf::builder::V::U32(n));
+        }
+        b.build(64)
+    }
+
+    fn facts_of_header(bytes: &[u8], name: &str) -> GgufFacts {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        crate::gguf::read_facts(&path).unwrap()
+    }
+
+    fn hub_kv_bytes_per_token(bytes: &[u8], arch: &str) -> f64 {
+        let plinth_hub::gguf::ParseOutcome::Done(header) = plinth_hub::gguf::parse_header(bytes, Some(bytes.len() as u64)).unwrap() else {
+            panic!("synthetic header should parse whole");
+        };
+        let traits = plinth_hub::compat::LlamaCppBuild::pinned().traits(arch);
+        let shape = plinth_hub::estimate::ModelShape::from_gguf(&header, &traits).unwrap();
+        shape.kv.iter().map(|l| l.elems).sum::<u64>() as f64 * 2.0
+    }
+
+    #[test]
+    fn the_placement_estimate_matches_the_hub_shape_for_dense_and_hybrid_headers() {
+        // Real architecture metadata shapes: a dense model keeps every layer; Qwen3.5/Qwen4 hybrids keep full attention every
+        // 4th layer, and Qwen4's next-token block is not a run layer.
+        let cases: [(&str, u32, Option<u32>, Option<u32>, u32, u32, u32, u32, f64); 5] = [
+            ("qwen35", 32, Some(4), Some(0), 4, 256, 16, 4096, 32_768.0),
+            ("qwen35moe", 40, Some(4), Some(0), 2, 256, 16, 2048, 20_480.0),
+            ("qwen4exp", 41, Some(4), Some(1), 2, 256, 16, 2048, 20_480.0),
+            ("qwen3next", 8, Some(4), None, 2, 256, 16, 2048, 4_096.0),
+            ("llama", 28, None, None, 8, 128, 16, 4096, 114_688.0),
+        ];
+        for (arch, block, interval, nextn, kv_heads, key_len, head_count, embedding, want) in cases {
+            let bytes = hybrid_header(arch, block, interval, nextn, kv_heads, key_len, head_count, embedding);
+            let facts = facts_of_header(&bytes, &format!("{arch}.gguf"));
+            assert_eq!(facts.full_attention_interval, interval.map(u64::from), "{arch}");
+            assert_eq!(facts.nextn_predict_layers, nextn.map(u64::from), "{arch}");
+            assert_eq!(kv_bytes_per_token(&facts, 2.0), want, "{arch} placement estimate");
+            assert_eq!(kv_bytes_per_token(&facts, 2.0), hub_kv_bytes_per_token(&bytes, arch), "{arch} differs from ModelShape");
+        }
+    }
+
+    #[test]
+    fn kv_layer_counting_handles_missing_or_odd_hybrid_metadata_without_refusing() {
+        let facts = |block: u64, interval: Option<u64>, nextn: Option<u64>| GgufFacts {
+            architecture: Some("qwen35".into()),
+            block_count: Some(block),
+            full_attention_interval: interval,
+            nextn_predict_layers: nextn,
+            embedding_length: Some(4096),
+            head_count: Some(16),
+            head_count_kv: Some(4),
+            key_length: Some(256),
+            context_length: Some(262_144),
+            ..Default::default()
+        };
+        let per_full = 4.0 * 4.0 * 256.0; // (f16 K + f16 V) x 4 KV heads x 256
+        // missing / zero / one interval: every layer counted, the same safe upper bound as a dense model
+        for interval in [None, Some(0), Some(1)] {
+            assert_eq!(kv_bytes_per_token(&facts(32, interval, Some(0)), 2.0), 32.0 * per_full, "{interval:?}");
+        }
+        // non-divisible layer counts and nextn boundaries use floor(run_layers / interval), like ModelShape::from_gguf
+        assert_eq!(kv_bytes_per_token(&facts(31, Some(4), Some(0)), 2.0), 7.0 * per_full);
+        assert_eq!(kv_bytes_per_token(&facts(33, Some(4), Some(1)), 2.0), 8.0 * per_full);
+        assert_eq!(kv_bytes_per_token(&facts(33, Some(4), Some(2)), 2.0), 7.0 * per_full);
+        assert_eq!(kv_bytes_per_token(&facts(32, Some(4), Some(32)), 2.0), 0.0);
+        assert_eq!(kv_bytes_per_token(&facts(32, Some(4), Some(40)), 2.0), 0.0);
+        assert_eq!(kv_bytes_per_token(&facts(32, Some(1000), Some(0)), 2.0), 0.0);
+        // odd metadata is never turned into a refusal or a forced CPU launch: a launch still has an argument line, and where
+        // the estimate is tight llama.cpp decides the placement (no -ngl 0).
+        for (interval, nextn) in [(None, Some(0)), (Some(0), Some(0)), (Some(1), Some(0)), (Some(1000), Some(0)), (Some(4), Some(40))] {
+            let args = build_args(
+                &prepared(facts(32, interval, nextn), 5_680_522_464, Backend::Cuda12, LaunchOptions { context: Some(65_536), ..Default::default() }),
+                PresetId::Balanced,
+                &hw_8_gib(),
+            );
+            assert!(args.windows(2).any(|w| w == ["-c", "65536"]), "{interval:?} {nextn:?}: {args:?}");
+            assert!(!args.windows(2).any(|w| w == ["-ngl", "0"]), "{interval:?} {nextn:?} became CPU: {args:?}");
+        }
+    }
+
+    #[test]
+    fn qwen35_on_an_8_gib_card_stays_on_the_gpu_and_explicit_choices_win() {
+        // f16 at 16K and 32K: all layers fit once the 24 linear layers do not add a KV cache
+        for ctx in [16_384u32, 32_768] {
+            let a = qwen35_args(LaunchOptions { context: Some(ctx), ..Default::default() });
+            assert_eq!(ngl_of(&a).as_deref(), Some("99"), "{ctx} tokens: {a:?}");
+        }
+        // f16 at 64K: still on the card (27 of 32 layers), not a silent fall back to the engine's placement
+        let a = qwen35_args(LaunchOptions { context: Some(65_536), ..Default::default() });
+        assert_eq!(ngl_of(&a).as_deref(), Some("27"), "{a:?}");
+        // the smaller caches at 64K fit more; q4_0 fits the whole model
+        let q8 = qwen35_args(LaunchOptions { context: Some(65_536), tuning: Tuning { cache_type: Some(CacheType::Q8_0), ..Default::default() }, ..Default::default() });
+        assert_eq!(ngl_of(&q8).as_deref(), Some("32"), "{q8:?}");
+        let q4 = qwen35_args(LaunchOptions { context: Some(65_536), tuning: Tuning { cache_type: Some(CacheType::Q4_0), ..Default::default() }, ..Default::default() });
+        assert_eq!(ngl_of(&q4).as_deref(), Some("99"), "{q4:?}");
+        // Balanced with no context chosen now reaches 32K on the card (it stopped at 8K on the inflated estimate)
+        let auto = qwen35_args(LaunchOptions::default());
+        assert!(auto.windows(2).any(|w| w == ["-c", "32768"]), "{auto:?}");
+        assert_eq!(ngl_of(&auto).as_deref(), Some("99"), "{auto:?}");
+        // an explicit layer count is used as written at 64K
+        let explicit = qwen35_args(LaunchOptions { context: Some(65_536), gpu_layers: Some(20), ..Default::default() });
+        assert_eq!(ngl_of(&explicit).as_deref(), Some("20"), "{explicit:?}");
+        // extra arguments win: one answer per option, the person's values on the line, and the context they name is sized
+        let extra = qwen35_args(LaunchOptions {
+            extra_args: ["-c", "65536", "-ngl", "99", "-ctk", "q8_0", "-ctv", "q8_0"].into_iter().map(String::from).collect(),
+            ..Default::default()
+        });
+        for (flag, want) in [("-c", "65536"), ("-ngl", "99"), ("-ctk", "q8_0"), ("-ctv", "q8_0")] {
+            assert_eq!(extra.windows(2).filter(|w| w[0] == flag).map(|w| w[1].as_str()).collect::<Vec<_>>(), [want], "{flag}: {extra:?}");
+        }
+        // -c alone in the extra arguments is used for the placement too (f16 64K -> 27 layers, not 64 as if empty)
+        let c_only = qwen35_args(LaunchOptions { extra_args: vec!["-c".into(), "65536".into()], ..Default::default() });
+        assert_eq!(c_only.windows(2).filter(|w| w[0] == "-c").count(), 1, "{c_only:?}");
+        assert_eq!(ngl_of(&c_only).as_deref(), Some("27"), "{c_only:?}");
+    }
+
+    #[test]
+    fn qwen35_launch_and_preview_argv_match_the_placement_and_keep_personal_flags_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("lib"));
+        let build = builds::test_build(&lib, "b12971", Backend::Cuda12, &[]);
+        let help = crate::multigpu::parse_help("-dev,  --device <dev1,dev2,..>  comma-separated list of devices\n");
+        assert_eq!(help.device, Some(crate::multigpu::ValueForm::Comma));
+        crate::multigpu::remember_help(&build.server_exe, help);
+        crate::devices::remember_devices(&build.server_exe, vec![crate::devices::BackendDevice { id: "CUDA0".into(), name: "8 GB card".into() }]);
+        let dl: Arc<dyn Downloader> = Arc::new(crate::download::RuntimeDownloader::new(lib.root()).unwrap());
+        let adapter = LlamaCppAdapter::new(lib, dl);
+        let preset = adapter.presets().into_iter().find(|p| p.id == PresetId::Balanced).unwrap();
+        let path = dir.path().join("Qwen3.5-9B-Q4_K_M.gguf");
+        std::fs::write(&path, b"GGUF-synthetic").unwrap();
+        let model = ModelFiles { name: "Qwen3.5-9B".into(), shards: vec![path], total_bytes: 5_680_522_464, facts: qwen35_facts(), companions: vec![] };
+        let hw = hw_8_gib();
+        let launch = |opts: LaunchOptions| {
+            let plan = adapter.plan(&model, &opts).unwrap();
+            let prepared = adapter.prepare(&plan, &crate::adapter::NoProgress).unwrap();
+            let preview = adapter.launch_spec_preview(&prepared, &preset, &hw);
+            let real = adapter.launch_spec(&prepared, &preset, &hw);
+            assert_eq!(preview.spec.args, real.args, "preview and launch argv differ");
+            assert_eq!(preview.spec.env, real.env, "preview and launch env differ");
+            assert!(preview.probes.is_empty(), "cached help/devices need no probe: {:?}", preview.probes);
+            (real, preview)
+        };
+        let known_plan = |preview: &LaunchPreview| {
+            assert_eq!(preview.plan.effective, crate::hardware::GpuSet { indices: vec![0] }, "plan: {:?}", preview.plan);
+            assert_eq!(preview.plan.memory(&hw), crate::gpuplan::GpuMemory::Known { total_mib: 8192, free_mib: Some(7500) });
+        };
+        let pairs = |args: &[String], flag: &str, want: &str| args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].as_str()).collect::<Vec<_>>() == [want];
+        // 32K f16: the full hybrid placement reaches the real argv with the bound device.
+        let (real, preview) = launch(LaunchOptions { context: Some(32_768), ..Default::default() });
+        known_plan(&preview);
+        assert!(pairs(&real.args, "-c", "32768"), "{:?}", real.args);
+        assert!(pairs(&real.args, "-ngl", "99"), "{:?}", real.args);
+        assert!(pairs(&real.args, "--device", "CUDA0"), "{:?}", real.args);
+        assert_eq!(real.env.get("CUDA_DEVICE_ORDER").map(String::as_str), Some("PCI_BUS_ID"));
+        // 64K q8_0: one value per flag, and the user's own -c/-ngl/-ctk/-ctv passed last and never duplicated.
+        let (real, preview) = launch(LaunchOptions { context: Some(65_536), tuning: Tuning { cache_type: Some(CacheType::Q8_0), ..Default::default() }, ..Default::default() });
+        known_plan(&preview);
+        assert!(pairs(&real.args, "-c", "65536") && pairs(&real.args, "-ngl", "32"), "{:?}", real.args);
+        assert!(pairs(&real.args, "--cache-type-k", "q8_0") && pairs(&real.args, "--cache-type-v", "q8_0"), "{:?}", real.args);
+        let (real, preview) = launch(LaunchOptions { extra_args: ["-c", "65536", "-ngl", "99", "-ctk", "q8_0", "-ctv", "q8_0"].into_iter().map(String::from).collect(), ..Default::default() });
+        known_plan(&preview);
+        for (flag, want) in [("-c", "65536"), ("-ngl", "99"), ("-ctk", "q8_0"), ("-ctv", "q8_0")] {
+            assert!(pairs(&real.args, flag, want), "{flag}: {:?}", real.args);
+            assert_eq!(real.args.iter().filter(|a| a.as_str() == flag).count(), 1, "{flag} duplicated: {:?}", real.args);
+        }
+        // A device named in the person's own extra arguments: Plinth leaves that flag and placement to the engine, and
+        // the Effective GPU figure becomes unknown instead of a sum of requested cards.
+        let (real, preview) = launch(LaunchOptions { extra_args: vec!["-dev".into(), "CUDA0".into()], ..Default::default() });
+        assert!(!real.args.windows(2).any(|w| w[0] == "--device"), "{:?}", real.args);
+        assert!(pairs(&real.args, "-dev", "CUDA0") && !real.args.iter().any(|a| a == "-ngl"), "{:?}", real.args);
+        assert!(pairs(&real.args, "-c", "4096"), "{:?}", real.args);
+        assert!(preview.plan.unknown.is_some() && !preview.plan.memory(&hw).known(), "{:?}", preview.plan);
+    }
+
+    fn hybrid_launch(fa: Option<bool>, context: Option<u32>) -> LaunchOptions {
+        LaunchOptions { context, tuning: Tuning { flash_attn: fa, ..Default::default() }, ..Default::default() }
+    }
+
+    fn qwen35_9b_file(path: &std::path::Path) -> ModelFiles {
+        let mut b = plinth_hub::gguf::builder::GgufBuilder::new()
+            .kv("general.architecture", plinth_hub::gguf::builder::V::Str("qwen35".into()))
+            .kv("qwen35.block_count", plinth_hub::gguf::builder::V::U32(32))
+            .kv("qwen35.full_attention_interval", plinth_hub::gguf::builder::V::U32(4))
+            .kv("qwen35.nextn_predict_layers", plinth_hub::gguf::builder::V::U32(0))
+            .kv("qwen35.embedding_length", plinth_hub::gguf::builder::V::U32(4096))
+            .kv("qwen35.attention.head_count", plinth_hub::gguf::builder::V::U32(16))
+            .kv("qwen35.attention.head_count_kv", plinth_hub::gguf::builder::V::U32(4))
+            .kv("qwen35.attention.key_length", plinth_hub::gguf::builder::V::U32(256))
+            .kv("qwen35.feed_forward_length", plinth_hub::gguf::builder::V::U32(12288))
+            .kv("qwen35.context_length", plinth_hub::gguf::builder::V::U32(262_144))
+            .tensor("token_embd.weight", &[4096, 32000], 1);
+        for i in 0..32 {
+            b = b.tensor(&format!("blk.{i}.attn_q.weight"), &[4096, 20680], 1);
+        }
+        std::fs::write(path, b.build(1024)).unwrap();
+        let mut m = ModelFiles::from_gguf(path).unwrap();
+        m.total_bytes = 5_683_281_920;
+        m
+    }
+
+    /// Devin's finding on PR #320, end to end on the real preview/launch arguments and the fit report: with Flash Attention
+    /// off, the auto context is the shorter 16K that fits with full GPU placement, the preview's argv is the one an explicit
+    /// 16K launch writes under the same card reading, KV, ubatch and preset, and the fit accepts it. FA on/unset keep 32K.
+    #[test]
+    fn qwen35_preview_argv_and_fit_agree_with_flash_attention_off_on_and_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("lib"));
+        let build = builds::test_build(&lib, "b12971", Backend::Cuda12, &[]);
+        let help = crate::multigpu::parse_help("-dev,  --device <dev1,dev2,..>  comma-separated list of devices\n");
+        assert_eq!(help.device, Some(crate::multigpu::ValueForm::Comma));
+        crate::multigpu::remember_help(&build.server_exe, help);
+        crate::devices::remember_devices(&build.server_exe, vec![crate::devices::BackendDevice { id: "CUDA0".into(), name: "8 GB card".into() }]);
+        let dl: Arc<dyn Downloader> = Arc::new(crate::download::RuntimeDownloader::new(lib.root()).unwrap());
+        let adapter = LlamaCppAdapter::new(lib, dl);
+        let preset = adapter.presets().into_iter().find(|p| p.id == PresetId::Balanced).unwrap();
+        let model = qwen35_9b_file(&dir.path().join("Qwen3.5-9B-Q4_K_M.gguf"));
+        let hw = hw_8_gib();
+        let launch = |opts: LaunchOptions| {
+            let plan = adapter.plan(&model, &opts).unwrap();
+            let prepared = adapter.prepare(&plan, &crate::adapter::NoProgress).unwrap();
+            let preview = adapter.launch_spec_preview(&prepared, &preset, &hw);
+            let real = adapter.launch_spec(&prepared, &preset, &hw);
+            assert_eq!(preview.spec.args, real.args, "preview and launch argv differ");
+            assert_eq!(preview.spec.env, real.env, "preview and launch env differ");
+            assert!(preview.probes.is_empty(), "cached help/devices need no probe: {:?}", preview.probes);
+            real
+        };
+        let pairs = |args: &[String], flag: &str, want: &str| args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].as_str()).collect::<Vec<_>>() == [want];
+        let fit = |opts: &LaunchOptions| crate::fit::estimate(EngineId::LlamaCpp, &model, opts, PresetId::Balanced, Backend::Cuda12, &hw);
+        for fa in [Some(false), Some(true), None] {
+            let auto_opts = LaunchOptions { tuning: Tuning { flash_attn: fa, ..Default::default() }, ..Default::default() };
+            let fit_auto = fit(&auto_opts);
+            assert!(fit_auto.fits && fit_auto.code.is_none(), "{fa:?}: {fit_auto:?}");
+            let auto_ctx = fit_auto.context.unwrap();
+            let auto_spec = launch(auto_opts);
+            assert!(pairs(&auto_spec.args, "-c", &auto_ctx.to_string()), "{fa:?}: {:?}", auto_spec.args);
+            assert!(pairs(&auto_spec.args, "-ub", "256"), "{fa:?}: the comparison holds the same micro-batch: {:?}", auto_spec.args);
+            // Same available VRAM, placement, KV, ubatch, effective FA and preset as the explicit context at the recommended size.
+            let explicit_opts = hybrid_launch(fa, Some(auto_ctx));
+            let explicit_spec = launch(explicit_opts.clone());
+            let without_port = |args: &[String]| {
+                let mut out = Vec::new();
+                let mut i = 0;
+                while i < args.len() {
+                    if args[i] == "--port" {
+                        i += 2;
+                        continue;
+                    }
+                    out.push(args[i].clone());
+                    i += 1;
+                }
+                out
+            };
+            assert_eq!(without_port(&auto_spec.args), without_port(&explicit_spec.args), "{fa:?}: auto {auto_ctx} vs explicit");
+            assert_eq!(auto_spec.env, explicit_spec.env);
+            let fit_explicit = fit(&explicit_opts);
+            assert_eq!(fit_explicit.need_vram_bytes, fit_auto.need_vram_bytes, "{fa:?}");
+            // An explicit 32K stays 32K in the argv; the fit report accepts the placement that argv writes.
+            let long_opts = hybrid_launch(fa, Some(32_768));
+            let long_spec = launch(long_opts.clone());
+            assert!(pairs(&long_spec.args, "-c", "32768"), "{fa:?}: {:?}", long_spec.args);
+            let fit_long = fit(&long_opts);
+            assert_eq!(fit_long.context, Some(32_768));
+            assert!(fit_long.fits && fit_long.code.is_none(), "{fa:?}: {fit_long:?}");
+            if fa == Some(false) {
+                assert_eq!(auto_ctx, 16_384, "FA off must not recommend the 32K the fit rejects");
+                assert!(pairs(&auto_spec.args, "-ngl", "99") && pairs(&auto_spec.args, "-fa", "off"), "{:?}", auto_spec.args);
+                assert!(pairs(&long_spec.args, "-ngl", "31"), "{:?}", long_spec.args);
+                assert_eq!(fit_long.offload.as_deref(), Some("31/32 layers on the GPU"), "{fit_long:?}");
+                // Manual layers and extra arguments still win with FA off, and are written once.
+                let manual = LaunchOptions { context: Some(32_768), gpu_layers: Some(20), tuning: Tuning { flash_attn: Some(false), ..Default::default() }, ..Default::default() };
+                let manual_spec = launch(manual.clone());
+                assert!(pairs(&manual_spec.args, "-c", "32768") && pairs(&manual_spec.args, "-ngl", "20"), "{:?}", manual_spec.args);
+                assert_eq!(fit(&manual).offload.as_deref(), Some("20/32 layers on the GPU"));
+                let extra = LaunchOptions { extra_args: ["-fa", "off", "-c", "65536", "-ngl", "20", "-ctk", "q8_0", "-ctv", "q8_0"].map(String::from).to_vec(), ..Default::default() };
+                let extra_spec = launch(extra.clone());
+                assert!(pairs(&extra_spec.args, "-c", "65536") && pairs(&extra_spec.args, "-ngl", "20") && pairs(&extra_spec.args, "-fa", "off"), "{:?}", extra_spec.args);
+                for flag in ["-c", "-ngl", "-fa", "-ctk", "-ctv"] {
+                    assert_eq!(extra_spec.args.iter().filter(|a| a.as_str() == flag).count(), 1, "{flag} duplicated: {:?}", extra_spec.args);
+                }
+                assert_eq!(fit(&extra).context, Some(65_536));
+            } else {
+                assert_eq!(auto_ctx, 32_768, "{fa:?}");
+                assert!(pairs(&auto_spec.args, "-ngl", "99"), "{:?}", auto_spec.args);
+                assert!(pairs(&long_spec.args, "-ngl", "99"), "{:?}", long_spec.args);
+                if fa == Some(true) {
+                    assert!(pairs(&auto_spec.args, "-fa", "on"), "{:?}", auto_spec.args);
+                } else {
+                    assert!(!auto_spec.args.iter().any(|a| a == "-fa"), "{:?}", auto_spec.args);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2125,4 +2592,73 @@ mod tests {
         let bad = LaunchOptions { extra_args: vec!["--port".into(), "9999".into()], ..Default::default() };
         assert!(a.plan(&p.model, &bad).is_err());
     }
+
+    /// Devin's finding on PR #320: the compute-buffer reserve fed llama.cpp's estimator the 3x-width fallback and the
+    /// 150k-vocabulary fallback for every model. Qwen4's `qwen4exp` logits tensor uses the real vocabulary (248,320) and
+    /// its MoE activation uses `expert_feed_forward_length * expert_used_count`, so the reserve underbudgeted the card
+    /// and could place more layers on the GPU than the fit estimate accepts. The header values now drive it exactly like
+    /// the estimator's own `ModelShape`.
+    #[test]
+    fn qwen4_placement_reserve_uses_the_headers_feed_forward_width_and_vocab() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qwen4-35b-a3b.gguf");
+        let bytes = plinth_hub::gguf::builder::GgufBuilder::new()
+            .kv("general.architecture", plinth_hub::gguf::builder::V::Str("qwen4exp".into()))
+            .kv("qwen4exp.block_count", plinth_hub::gguf::builder::V::U32(41))
+            .kv("qwen4exp.nextn_predict_layers", plinth_hub::gguf::builder::V::U32(1))
+            .kv("qwen4exp.full_attention_interval", plinth_hub::gguf::builder::V::U32(4))
+            .kv("qwen4exp.embedding_length", plinth_hub::gguf::builder::V::U32(2048))
+            .kv("qwen4exp.attention.head_count", plinth_hub::gguf::builder::V::U32(16))
+            .kv("qwen4exp.attention.head_count_kv", plinth_hub::gguf::builder::V::U32(2))
+            .kv("qwen4exp.attention.key_length", plinth_hub::gguf::builder::V::U32(256))
+            .kv("qwen4exp.feed_forward_length", plinth_hub::gguf::builder::V::U32(2048))
+            .kv("qwen4exp.expert_count", plinth_hub::gguf::builder::V::U32(128))
+            .kv("qwen4exp.expert_used_count", plinth_hub::gguf::builder::V::U32(8))
+            .kv("qwen4exp.expert_feed_forward_length", plinth_hub::gguf::builder::V::U32(1024))
+            .kv("qwen4exp.context_length", plinth_hub::gguf::builder::V::U32(262_144))
+            .kv("tokenizer.ggml.tokens", plinth_hub::gguf::builder::V::ArrStr(vec!["t".into(); 248_320]))
+            .tensor("token_embd.weight", &[2048, 248_320], 1)
+            .build(1024);
+        std::fs::write(&path, &bytes).unwrap();
+        let mut m = ModelFiles::from_gguf(&path).unwrap();
+        m.total_bytes = 13 << 30;
+        let meta = crate::gguf_meta::read_meta(&path).expect("header metadata");
+        assert_eq!((meta.feed_forward_length, meta.expert_feed_forward_length, meta.vocab_size), (Some(2048), Some(1024), Some(248_320)));
+        assert_eq!(meta.feed_forward_width(m.facts.expert_count, m.facts.expert_used_count), 8192);
+        // The same shape the hub estimator reads from this header.
+        let plinth_hub::gguf::ParseOutcome::Done(header) = plinth_hub::gguf::parse_header(&bytes, Some(bytes.len() as u64)).unwrap() else {
+            panic!("the synthetic header should parse whole");
+        };
+        let traits = plinth_hub::compat::LlamaCppBuild::pinned().traits("qwen4exp");
+        let shape = plinth_hub::estimate::ModelShape::from_gguf(&header, &traits).unwrap();
+        assert_eq!((shape.n_ff, shape.n_vocab), (8192, Some(248_320)));
+
+        let opts = LaunchOptions { context: Some(131_072), tuning: Tuning { flash_attn: Some(true), ..Default::default() }, ..Default::default() };
+        let free_mib = 5000;
+        let hw = HardwareFacts {
+            gpus: vec![GpuFacts { name: "card".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 16384, vram_free_mib: Some(free_mib), compute_capability: Some((8, 6)), driver_version: None }],
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: Some(20 << 30),
+        };
+        let r = resolve_parts(&m, &opts, Backend::Cuda12, PresetId::Balanced, &hw);
+        let overhead = plinth_hub::estimate::overhead_for("llama_cpp");
+        let real_compute = plinth_hub::estimate::compute_buffer_bytes("qwen4exp", 2048, 16, shape.n_ff, shape.n_vocab, overhead, true, 256, 131_072);
+        let old_compute = plinth_hub::estimate::compute_buffer_bytes("qwen4exp", 2048, 16, 0, None, overhead, true, 256, 131_072);
+        let real_reserve = COMPUTE_RESERVE_MIB.max((overhead.gpu_context_bytes + real_compute).div_ceil(MIB));
+        let old_reserve = COMPUTE_RESERVE_MIB.max((overhead.gpu_context_bytes + old_compute).div_ceil(MIB));
+        assert!(real_reserve > old_reserve, "the real Qwen4 width/vocab must need a larger reserve: {real_reserve} vs {old_reserve}");
+        let kv = kv_estimate_mib(&m.facts, 131_072, 2.0);
+        let usable = free_mib - real_reserve - kv - 512;
+        assert!(
+            r.notes.iter().any(|n| n.contains(&format!("about {usable} MiB of video memory is usable"))),
+            "the reserve did not use the header's width/vocab: {:?}",
+            r.notes
+        );
+        assert!(
+            !r.notes.iter().any(|n| n.contains(&format!("about {} MiB of video memory is usable", free_mib - old_reserve - kv - 512))),
+            "the old fallback is still in use: {:?}",
+            r.notes
+        );
+    }
+
 }

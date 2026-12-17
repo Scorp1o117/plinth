@@ -327,6 +327,8 @@ pub struct FakeAdapter {
     /// The derived-files state the plan reports (`missing`/`stale` = not prepared, `ready` = prepared).
     /// `None`: the plan has no derived files at all, like the engines that read the model in place.
     pub derived_state: Option<String>,
+    /// Output size the plan reports when it has derived files.
+    pub derived_needs_bytes: u64,
     /// Counts `prepare` calls, so a test can prove a request-driven start converted nothing.
     pub prepares: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
@@ -359,6 +361,7 @@ impl FakeAdapter {
             retry_input_change: None,
             warm_ups: std::sync::atomic::AtomicUsize::new(0),
             derived_state: None,
+            derived_needs_bytes: 0,
             prepares: None,
         }
     }
@@ -459,7 +462,7 @@ impl EngineAdapter for FakeAdapter {
                 dir: self.library.root().join("derived"),
                 fingerprint: "fake".into(),
                 state: state.clone(),
-                needs_bytes: 0,
+                needs_bytes: self.derived_needs_bytes,
                 write_exact: true,
                 written_bytes: 0,
                 free_bytes: None,
