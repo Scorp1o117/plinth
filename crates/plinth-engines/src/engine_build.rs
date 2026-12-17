@@ -124,6 +124,15 @@ pub fn install_record(dir: &Path) -> Option<InstallRecord> {
     Some(InstallRecord { created_at: j.created_at, manifest: j.manifest })
 }
 
+/// Whether `dir` holds a complete, readable Plinth engine record for `engine` (even if its executable is gone: an
+/// interrupted or damaged install folder whose record still proves it belongs to this engine's install).
+pub(crate) fn install_record_is_for(dir: &Path, engine: EngineId) -> bool {
+    std::fs::read(dir.join(ENGINE_JSON))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<EngineJson>(&bytes).ok())
+        .is_some_and(|j| j.engine == engine)
+}
+
 /// The folder an installed build was imported from, when its record says it was imported from one. A build Plinth
 /// downloaded has none (`mode: downloaded`), and a record that cannot be read answers nothing.
 pub fn imported_from(dir: &Path) -> Option<PathBuf> {
@@ -285,6 +294,19 @@ pub fn source_still_is(build: &InstalledBuild, source: &Path, source_exe: &Path)
     files_are_the_same(&build.root, source)
 }
 
+/// The old recovery name was `<build-folder>.replaced-<pid>-<counter>`; only that exact suffix shape is treated as a
+/// parked copy, so a legitimate build whose version contains `.replaced-` is still listed.
+fn is_unprefixed_recovery_name(name: &str) -> bool {
+    let Some((base, suffix)) = name.rsplit_once(".replaced-") else { return false };
+    let mut parts = suffix.split('-');
+    let (Some(pid), Some(counter), None) = (parts.next(), parts.next(), parts.next()) else { return false };
+    !base.is_empty()
+        && !pid.is_empty()
+        && !counter.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && counter.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Builds of `engine` in the library: the active one first (`active.json`, written by an update or a rollback), then
 /// the others, newest first. Without a pointer the newest build is first.
 ///
@@ -298,7 +320,22 @@ pub fn installed_builds(lib: &Library, engine: EngineId) -> Vec<InstalledBuild> 
         return crate::llama_cpp::builds::installed(lib);
     }
     let mut v: Vec<InstalledBuild> = std::fs::read_dir(lib.engines_dir(engine))
-        .map(|rd| rd.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).filter_map(|e| installed_from(&e.path())).collect())
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    let name = e.file_name();
+                    let name = name.to_string_lossy();
+                    // Dot-prefixed entries are unfinished installs and parked recovery copies; a `.replaced-<pid>-<n>`
+                    // suffix is the old unprefixed recovery name some builds left behind. Neither is an installed version.
+                    if name.starts_with('.') || is_unprefixed_recovery_name(&name) {
+                        return false;
+                    }
+                    // A link where a build folder belongs is never followed or listed as an installed build.
+                    std::fs::symlink_metadata(e.path()).is_ok_and(|m| !is_link(&m) && m.is_dir())
+                })
+                .filter_map(|e| installed_from(&e.path()))
+                .collect()
+        })
         .unwrap_or_default();
     v.sort_by(|a, b| b.build.version.cmp(&a.build.version).then_with(|| a.root.cmp(&b.root)));
     crate::active::put_active_first(lib, engine, &mut v);

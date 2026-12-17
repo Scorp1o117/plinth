@@ -17,6 +17,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use plinth_runtime::filelock::FileIdentity;
 
 use crate::adapter::Progress;
 use crate::assets::{self, Asset};
@@ -198,10 +199,13 @@ pub(crate) fn receipt_proves(dir: &Path, c: Component) -> bool {
 /// folder whose receipt names another source (the real `df2c3ff3` archive of 0.1.8 and older) is not this component.
 pub fn installed_component(lib: &Library, c: Component) -> Option<PathBuf> {
     let own = component_dir(lib, c);
-    if own.join(RECEIPT).is_file() {
+    let own_is_real_dir = std::fs::symlink_metadata(&own).is_ok_and(|m| !metadata_is_link(&m) && m.is_dir());
+    if own_is_real_dir && own.join(RECEIPT).is_file() {
         return Some(own);
     }
-    legacy_ids(c).iter().map(|id| components_dir(lib).join(id)).find(|d| d.join(RECEIPT).is_file() && receipt_proves(d, c))
+    legacy_ids(c).iter().map(|id| components_dir(lib).join(id)).find(|d| {
+        std::fs::symlink_metadata(d).is_ok_and(|m| !metadata_is_link(&m) && m.is_dir()) && d.join(RECEIPT).is_file() && receipt_proves(d, c)
+    })
 }
 
 pub fn component_ready(lib: &Library, c: Component) -> bool {
@@ -506,6 +510,117 @@ fn fs_available(dir: &Path) -> std::io::Result<u64> {
     fs4::available_space(dir)
 }
 
+/// The component pre-checks before anything is downloaded: the free disk space the unpack and download need next to
+/// its own margin, and the bytes the disk budget (`PLINTH_MAX_NEW_BYTES`) should plan for. Both estimates are refined
+/// by [`component_space_needs_with`] for archives that are already on disk and verified.
+#[cfg(test)]
+fn component_space_needs(assets: &[Asset], downloads: &Path) -> (u64, u64) {
+    component_space_needs_with(assets, downloads, &component_archive_verified)
+}
+
+fn component_space_needs_for(c: Component, downloads: &Path) -> (u64, u64) {
+    component_space_needs_with_unpacked(&c.assets(), downloads, &component_archive_verified, &|asset, path| {
+        cached_component_archive_unpacked(c, asset, path)
+    })
+}
+
+#[cfg(test)]
+fn component_space_needs_with(assets: &[Asset], downloads: &Path, verified: &dyn Fn(&Path, &Asset) -> bool) -> (u64, u64) {
+    component_space_needs_with_unpacked(assets, downloads, verified, &|asset, path| cached_archive_unpacked(path, asset.size))
+}
+
+fn component_space_needs_with_unpacked(
+    assets: &[Asset],
+    downloads: &Path,
+    verified: &dyn Fn(&Path, &Asset) -> bool,
+    unpacked_of: &dyn Fn(&Asset, &Path) -> u64,
+) -> (u64, u64) {
+    let mut disk = 0u64;
+    let mut budget = 0u64;
+    for asset in assets {
+        let path = downloads.join(asset.name);
+        if verified(&path, asset) {
+            // The archive is already on disk and checked: the only new bytes are what it unpacks to.
+            let unpacked = unpacked_of(asset, &path);
+            disk = disk.saturating_add(unpacked);
+            budget = budget.saturating_add(unpacked);
+        } else {
+            // A download plus the unpacking estimate of the bytes it will produce.
+            disk = disk.saturating_add(asset.size.saturating_mul(2));
+            budget = budget.saturating_add(asset.size.saturating_mul(3));
+        }
+    }
+    (disk.saturating_add(512 << 20), budget)
+}
+
+/// What a verified cached archive unpacks to for this component: the gzip trailer's decoded size for a `.tar.gz`, or
+/// the uncompressed sizes of the zip entries this component's installer will actually write (read from the central
+/// directory, not by decompressing them). Falls back to the pinned size when the archive exposes no total.
+fn cached_component_archive_unpacked(c: Component, _asset: &Asset, path: &Path) -> u64 {
+    if let Some(total) = extract::unpacked_size(path) {
+        return total;
+    }
+    let fallback = _asset.size;
+    let Ok(file) = std::fs::File::open(path) else { return fallback };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else { return fallback };
+    let mut total = 0u64;
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index_raw(i) else { continue };
+        let Ok(raw_name) = entry.name() else { continue };
+        let name = raw_name.replace('\\', "/");
+        let selected = match c {
+            Component::PolyCuda => selected_nvidia_dll(&name, &["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"]),
+            Component::BasaltCuda => selected_nvidia_dll(&name, &["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll", "nvblas64_13.dll"]),
+            Component::BasaltConverter071 => basalt_071_converter_entry(&name).is_some(),
+            _ => true,
+        };
+        if selected {
+            total = total.saturating_add(entry.size());
+        }
+    }
+    if total == 0 {
+        fallback
+    } else {
+        total
+    }
+}
+
+fn selected_nvidia_dll(name: &str, dlls: &[&str]) -> bool {
+    let Some(file) = name.rsplit('/').next() else { return false };
+    name.contains("/bin/") && dlls.contains(&file)
+}
+
+/// The generic total for a verified archive that does not belong to a known component map (tests and future parts).
+#[cfg(test)]
+fn cached_archive_unpacked(path: &Path, fallback: u64) -> u64 {
+    if let Some(total) = extract::unpacked_size(path) {
+        return total;
+    }
+    let Ok(file) = std::fs::File::open(path) else { return fallback };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else { return fallback };
+    let mut total = 0u64;
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index_raw(i) {
+            total = total.saturating_add(entry.size());
+        }
+    }
+    if total == 0 {
+        fallback
+    } else {
+        total
+    }
+}
+
+/// Whether `path` is the complete, published bytes of `asset` (regular file, exact size and SHA-256), so a component
+/// retry can reuse it without downloading it again. A link, a shorter file, or same-size other bytes are not a cache.
+fn component_archive_verified(path: &Path, asset: &Asset) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
+    if metadata_is_link(&meta) || !meta.is_file() || meta.len() != asset.size {
+        return false;
+    }
+    crate::download::sha256_file(path).ok().is_some_and(|sha| sha.eq_ignore_ascii_case(asset.sha256))
+}
+
 /// Kept free next to the files an engine archive unpacks to, so the drive does not end up exactly full while the last and
 /// largest file of a CUDA package is written.
 const UNPACK_MARGIN: u64 = 256 << 20;
@@ -566,19 +681,177 @@ fn move_into_place_when(
     }
 }
 
-/// Lexically appends a suffix to a path without changing its namespace prefix (long path, UNC or local DOS device).
-fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(suffix);
-    PathBuf::from(name)
+/// Whether metadata names a link of any kind (a symbolic link or a Windows reparse point such as a junction).
+fn metadata_is_link(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true; // FILE_ATTRIBUTE_REPARSE_POINT
+        }
+    }
+    false
+}
+
+/// The identity of the directory at `path`, without following a link in its last component. `None` for a link, a file,
+/// an unreadable path or a platform that cannot tell the identity.
+fn directory_identity(path: &Path) -> Option<FileIdentity> {
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        open.custom_flags(0x0200_0000 | 0x0020_0000); // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = open.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if metadata_is_link(&meta) || !meta.is_dir() {
+        return None;
+    }
+    plinth_runtime::filelock::file_identity(&file)
+}
+
+/// What an install is about to replace at its destination, and what confirms that the folder there is Plinth's own
+/// install content (never a person's file, a link, or an unconfirmed folder).
+#[derive(Debug, Clone, Copy)]
+enum InstallTarget {
+    Engine(EngineId),
+    Component(Component),
+}
+
+impl InstallTarget {
+    fn description(self) -> &'static str {
+        match self {
+            InstallTarget::Engine(_) => "engine build folder",
+            InstallTarget::Component(_) => "component folder",
+        }
+    }
+
+    fn confirms(self, path: &Path) -> bool {
+        match self {
+            InstallTarget::Engine(engine) => engine_build::install_record_is_for(path, engine),
+            InstallTarget::Component(c) => {
+                let receipt_ok = receipt_proves(path, c)
+                    && std::fs::read(path.join(RECEIPT))
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                        .and_then(|v| v.get("component").and_then(|v| v.as_str()).map(|id| id == c.id()))
+                        .unwrap_or(false);
+                receipt_ok || component_payload_present(path, c)
+            }
+        }
+    }
+}
+
+/// A folder holding the component's own extracted payload (the same files its installer checks for), without the
+/// final receipt: an interrupted or damaged Plinth component folder that can be replaced, never a foreign folder.
+fn component_payload_present(path: &Path, c: Component) -> bool {
+    let all_files = |files: &[&str]| files.iter().all(|f| path.join(f).is_file());
+    let converter_files = || {
+        crate::basalt::CONVERTER_FILES
+            .iter()
+            .copied()
+            .chain([crate::basalt::mtp::DRAFT_VOCAB_TXT])
+            .all(|f| path.join("converter").join(f).is_file())
+    };
+    match c {
+        Component::StrataControl => all_files(&[
+            "python/python.exe",
+            "serve/server.py",
+            "tools/qwen4_split_gguf.py",
+            "tools/iq_pack.py",
+            "tools/strata_tokenizer.py",
+            "BUNDLE.json",
+        ]),
+        Component::StrataControlLinux => all_files(&[
+            "python/bin/python",
+            "serve/server.py",
+            "tools/qwen4_split_gguf.py",
+            "tools/iq_pack.py",
+            "tools/strata_tokenizer.py",
+            "BUNDLE.json",
+        ]),
+        Component::PolyControl => std::fs::read_dir(path)
+            .ok()
+            .is_some_and(|rd| rd.flatten().any(|e| crate::polystrata::is_poly_control(&e.path().join("terminal")))),
+        Component::PolyCuda => all_files(&["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"]),
+        Component::BasaltCuda => all_files(&["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll", "nvblas64_13.dll"]),
+        Component::PolyCudaLinux | Component::BasaltCudaLinux => {
+            crate::llama_cpp::catalog::LINUX_CUDA13_LIBS.iter().all(|f| path.join(f).is_file())
+        }
+        Component::BasaltConverter071 => converter_files(),
+        Component::BasaltSource => converter_files() && path.join("data/profiles/qwen4exp-41x256.prof").is_file(),
+    }
+}
+
+#[derive(Debug)]
+enum TargetRefusal {
+    Io(std::io::Error),
+    Link,
+    NotDir,
+    Unconfirmed,
+    Unidentified,
+    Changed,
+}
+
+fn inspect_replaceable_target(path: &Path, target: InstallTarget) -> std::result::Result<Option<FileIdentity>, TargetRefusal> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(TargetRefusal::Io(e)),
+    };
+    if metadata_is_link(&meta) {
+        return Err(TargetRefusal::Link);
+    }
+    if !meta.is_dir() {
+        return Err(TargetRefusal::NotDir);
+    }
+    if !target.confirms(path) {
+        return Err(TargetRefusal::Unconfirmed);
+    }
+    directory_identity(path).map(Some).ok_or(TargetRefusal::Unidentified)
+}
+
+fn target_refusal_error(path: &Path, target: InstallTarget, refusal: TargetRefusal, changed_while_moving: bool) -> Error {
+    let what = target.description();
+    let shown = path.display();
+    let changed = if changed_while_moving { " after changing while Plinth was moving it aside" } else { "" };
+    match refusal {
+        TargetRefusal::Io(source) => Error::Io { path: path.to_path_buf(), source },
+        TargetRefusal::Link => Error::Unsupported(format!(
+            "{shown} is a link, not a {what}; Plinth left the link in place{changed}, did not follow it, and nothing was replaced."
+        )),
+        TargetRefusal::NotDir => Error::Unsupported(format!(
+            "{shown} is a file, not a {what}; Plinth left it in place{changed} and nothing was replaced."
+        )),
+        TargetRefusal::Unconfirmed => Error::Unsupported(format!(
+            "{shown} is not a confirmed Plinth {what} (its install record is missing or different); Plinth left it in place{changed} and nothing was replaced."
+        )),
+        TargetRefusal::Unidentified => Error::Unsupported(format!(
+            "{shown} is a {what} whose folder identity could not be confirmed; Plinth left it in place{changed} and nothing was replaced."
+        )),
+        TargetRefusal::Changed => Error::Unsupported(format!(
+            "{shown} changed while Plinth was moving it aside; it was put back in place and nothing was replaced."
+        )),
+    }
 }
 
 fn unoccupied_replacement_backup(to: &Path) -> Result<PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = to.parent().ok_or_else(|| Error::Unsupported(format!("cannot choose a recovery name for {}", to.display())))?;
+    let name = to.file_name().ok_or_else(|| Error::Unsupported(format!("cannot choose a recovery name for {}", to.display())))?;
     loop {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let candidate = sibling_with_suffix(to, &format!(".replaced-{}-{n}", std::process::id()));
+        // A dot-prefixed sibling: outside every install discovery scan, still next to the folder it holds so the
+        // diagnostic path in the recovery error leads straight to it.
+        let mut hidden = std::ffi::OsString::from(".");
+        hidden.push(name);
+        hidden.push(format!(".replaced-{}-{n}", std::process::id()));
+        let candidate = parent.join(hidden);
         match std::fs::symlink_metadata(&candidate) {
             Ok(_) => continue,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
@@ -587,74 +860,105 @@ fn unoccupied_replacement_backup(to: &Path) -> Result<PathBuf> {
     }
 }
 
-/// Moves the existing destination aside under a fresh sibling name so the replacement can be published without
-/// overwriting anything. Returns `None` when there was no target to park. On any error (including cancellation) the
-/// existing target stays at `to`.
-fn park_existing_target(to: &Path, cancelled: &dyn Fn() -> bool) -> Result<Option<PathBuf>> {
-    match std::fs::symlink_metadata(to) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(Error::Io { path: to.to_path_buf(), source: e }),
-    }
+struct ParkedTarget {
+    path: PathBuf,
+    identity: FileIdentity,
+}
+
+/// Moves the existing destination aside under a fresh hidden sibling name so the replacement can be published without
+/// overwriting anything. Returns `None` when there was no target to park. A file, a link or a folder whose install
+/// record cannot be confirmed is refused in place, never moved or followed. If the target changes between the check
+/// and the move, what was moved is put back before the error is returned (or kept under a named recovery path if a
+/// competitor now blocks putting it back).
+fn park_existing_target(operation: &'static str, to: &Path, target: InstallTarget, cancelled: &dyn Fn() -> bool) -> Result<Option<ParkedTarget>> {
+    let expected = match inspect_replaceable_target(to, target) {
+        Ok(v) => v,
+        Err(refusal) => return Err(target_refusal_error(to, target, refusal, false)),
+    };
+    let Some(expected_id) = expected else { return Ok(None); };
     let backup = unoccupied_replacement_backup(to)?;
     match crate::fsretry::rename_no_replace_cancellable(to, &backup, cancelled) {
-        Ok(()) => Ok(Some(backup)),
-        Err(crate::fsretry::MoveError::Cancelled) => Err(Error::Cancelled),
-        Err(crate::fsretry::MoveError::Io(e)) => Err(Error::InstallMoveAside {
-            path: to.to_path_buf(),
-            os_error: e.raw_os_error,
-            source: e.error,
-        }),
+        Ok(()) => {}
+        Err(crate::fsretry::MoveError::Cancelled) => return Err(Error::Cancelled),
+        Err(crate::fsretry::MoveError::Io(e)) => {
+            return Err(Error::InstallMoveAside { path: to.to_path_buf(), os_error: e.raw_os_error, source: e.error })
+        }
+    }
+    match inspect_replaceable_target(&backup, target) {
+        Ok(Some(actual)) if actual == expected_id => Ok(Some(ParkedTarget { path: backup, identity: actual })),
+        other => {
+            let refusal = match other {
+                Ok(Some(_)) | Ok(None) => TargetRefusal::Changed,
+                Err(refusal) => refusal,
+            };
+            let error = target_refusal_error(to, target, refusal, true);
+            Err(restore_parked_after(operation, &backup, to, error))
+        }
     }
 }
 
-/// Best-effort removal of the exact parked folder this replacement created (never a discovered or shared name).
-fn remove_parked_copy(path: &Path) {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_dir() => {
-            let _ = std::fs::remove_dir_all(path);
+fn restore_parked_after(operation: &'static str, backup: &Path, to: &Path, error: Error) -> Error {
+    match crate::fsretry::rename_no_replace(backup, to) {
+        Ok(()) => error,
+        Err(rollback) => {
+            let (os_error, reason) = match &error {
+                Error::InstallMove { os_error, source, .. } => {
+                    (*os_error, format!("{source}; putting the previous folder back failed: {}", rollback.error))
+                }
+                other => (None, format!("{other}; putting the previous folder back failed: {}", rollback.error)),
+            };
+            Error::InstallNeedsRecovery {
+                operation,
+                destination: to.to_path_buf(),
+                backup: backup.to_path_buf(),
+                os_error: os_error.or(rollback.raw_os_error),
+                reason,
+            }
         }
-        Ok(_) => {
-            let _ = std::fs::remove_file(path);
-        }
-        Err(_) => {}
     }
 }
 
-/// Puts `from` at `to` as one replacement step. An existing `to` is parked under a unique sibling first; a failure
+/// Best-effort removal of the exact parked folder this replacement created. It checks the folder identity again so a
+/// path replaced meanwhile by another folder or a link is never deleted; only a real directory with the parked identity
+/// is removed, and never a discovered or shared name.
+fn remove_parked_copy(parked: &ParkedTarget) {
+    let path = &parked.path;
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+    if metadata_is_link(&meta) || !meta.is_dir() {
+        return;
+    }
+    let Some(identity) = directory_identity(path) else { return };
+    if identity != parked.identity {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(path);
+}
+
+/// Puts `from` at `to` as one replacement step. An existing `to` is parked under a unique hidden sibling first; a failure
 /// or cancellation before publishing restores it from there, so the old folder is never deleted before the new one is
 /// accepted. A competing target that appears meanwhile is never overwritten: the no-replace move refuses it, and if
 /// the parked old folder cannot be put back, the recovery error keeps and names that copy.
-fn replace_into_place_when(operation: &'static str, from: &Path, to: &Path, cancelled: &dyn Fn() -> bool) -> Result<()> {
+fn replace_into_place_when(
+    operation: &'static str,
+    from: &Path,
+    to: &Path,
+    target: InstallTarget,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
     if cancelled() {
         return Err(Error::Cancelled);
     }
-    let parked = park_existing_target(to, cancelled)?;
+    let parked = park_existing_target(operation, to, target, cancelled)?;
     match move_into_place_when(operation, from, to, cancelled) {
         Ok(()) => {
-            if let Some(backup) = parked {
-                remove_parked_copy(&backup);
+            if let Some(parked) = &parked {
+                remove_parked_copy(parked);
             }
             Ok(())
         }
         Err(error) => {
-            let Some(backup) = parked else { return Err(error); };
-            match crate::fsretry::rename_no_replace(&backup, to) {
-                Ok(()) => Err(error),
-                Err(rollback) => {
-                    let (os_error, reason) = match &error {
-                        Error::InstallMove { os_error, source, .. } => (*os_error, format!("{source}; putting the previous folder back failed: {}", rollback.error)),
-                        other => (None, format!("{other}; putting the previous folder back failed: {}", rollback.error)),
-                    };
-                    Err(Error::InstallNeedsRecovery {
-                        operation,
-                        destination: to.to_path_buf(),
-                        backup,
-                        os_error: os_error.or(rollback.raw_os_error),
-                        reason,
-                    })
-                }
-            }
+            let Some(parked) = &parked else { return Err(error); };
+            Err(restore_parked_after(operation, &parked.path, to, error))
         }
     }
 }
@@ -664,16 +968,27 @@ fn replace_into_place_when(operation: &'static str, from: &Path, to: &Path, canc
 /// archives it fetched; a cancelled or failed one keeps those verified archives for a retry.
 fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<()>) -> Result<PathBuf> {
     let dest = component_dir(ctx.lib, c);
+    // A link or a file at the component destination is refused without following it or replacing anything, even when
+    // another installed copy exists.
+    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+        if metadata_is_link(&meta) {
+            return Err(target_refusal_error(&dest, InstallTarget::Component(c), TargetRefusal::Link, false));
+        }
+        if !meta.is_dir() {
+            return Err(target_refusal_error(&dest, InstallTarget::Component(c), TargetRefusal::NotDir, false));
+        }
+    }
     if let Some(done) = installed_component(ctx.lib, c) {
         // the folder that holds the pinned assets, even when an older Plinth named it differently: nothing is fetched and
         // nothing is moved
         return Ok(done);
     }
+    let (disk_needed, budget_needed) = component_space_needs_for(c, &ctx.lib.downloads_dir());
     if let Some(b) = &ctx.budget {
         // the downloads and what they unpack to (about twice as much again; the unpacking asks again, exactly)
-        b.check(&format!("install {}", c.label()), c.assets().iter().map(|a| a.size).sum::<u64>().saturating_mul(3))?;
+        b.check(&format!("install {}", c.label()), budget_needed)?;
     }
-    need_space(ctx.lib, c.assets().iter().map(|a| a.size).sum::<u64>() * 2 + (512 << 20), c.label())?;
+    need_space(ctx.lib, disk_needed, c.label())?;
     if ctx.sink.cancelled() {
         return Err(Error::Cancelled);
     }
@@ -693,7 +1008,7 @@ fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<(
         if ctx.sink.cancelled() {
             return Err(Error::Cancelled);
         }
-        replace_into_place_when("move a component folder into place", &partial, &dest, &|| ctx.sink.cancelled())
+        replace_into_place_when("move a component folder into place", &partial, &dest, InstallTarget::Component(c), &|| ctx.sink.cancelled())
     });
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&partial);
@@ -934,7 +1249,7 @@ fn install_engine_files(
         if ctx.sink.cancelled() {
             return Err(Error::Cancelled);
         }
-        replace_into_place_when("move the engine build into place", &staging, &dest, &|| ctx.sink.cancelled())?;
+        replace_into_place_when("move the engine build into place", &staging, &dest, InstallTarget::Engine(engine), &|| ctx.sink.cancelled())?;
         let _ = std::fs::remove_file(&archive);
         engine_build::installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: engine.label().into() })
     };
@@ -1601,7 +1916,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let dest = poly_dest(&lib);
-        std::fs::create_dir_all(&dest).unwrap();
+        mark_owned_incomplete_engine_target(&dest);
         std::fs::write(dest.join("old.txt"), b"old").unwrap();
         let done = install_poly_engine(&lib, &a_poly_engine_zip(), |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap();
         assert_eq!(done.root, dest);
@@ -1641,7 +1956,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let dest = poly_dest(&lib);
-        std::fs::create_dir_all(&dest).unwrap();
+        mark_owned_incomplete_engine_target(&dest);
         let held = dest.join("old.bin");
         std::fs::write(&held, b"old").unwrap();
         let _hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&held).unwrap();
@@ -2135,12 +2450,16 @@ mod tests {
     fn replacement_backups(dest: &Path) -> Vec<PathBuf> {
         let parent = dest.parent().unwrap();
         let name = dest.file_name().unwrap().to_string_lossy().into_owned();
-        let prefix = format!("{name}.replaced-");
+        let hidden = format!(".{name}.replaced-");
+        let legacy = format!("{name}.replaced-");
         std::fs::read_dir(parent)
             .unwrap()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&prefix))
+            .filter(|p| {
+                let n = p.file_name().unwrap().to_string_lossy();
+                n.starts_with(&hidden) || n.starts_with(&legacy)
+            })
             .collect()
     }
 
@@ -2149,7 +2468,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let dest = poly_dest(&lib);
-        std::fs::create_dir_all(&dest).unwrap();
+        mark_owned_incomplete_engine_target(&dest);
         let old_body = b"old engine keep";
         std::fs::write(dest.join("keep.txt"), old_body).unwrap();
         let old_digest = digest_of(&dest.join("keep.txt"));
@@ -2189,7 +2508,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let dest = poly_dest(&lib);
-        std::fs::create_dir_all(&dest).unwrap();
+        mark_owned_incomplete_engine_target(&dest);
         let old_body = b"old engine keep";
         std::fs::write(dest.join("keep.txt"), old_body).unwrap();
         let old_digest = digest_of(&dest.join("keep.txt"));
@@ -2234,7 +2553,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let dest = component_dir(&lib, Component::PolyControl);
-        std::fs::create_dir_all(&dest).unwrap();
+        mark_owned_incomplete_component_target(&dest);
         let old_body = b"old component keep";
         std::fs::write(dest.join("keep.txt"), old_body).unwrap();
         let old_digest = digest_of(&dest.join("keep.txt"));
@@ -2279,7 +2598,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let dest = component_dir(&lib, Component::PolyControl);
-        std::fs::create_dir_all(&dest).unwrap();
+        mark_owned_incomplete_component_target(&dest);
         let old_body = b"old component keep";
         std::fs::write(dest.join("keep.txt"), old_body).unwrap();
         let old_digest = digest_of(&dest.join("keep.txt"));
@@ -2319,7 +2638,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let dest = poly_dest(&lib);
-        std::fs::create_dir_all(&dest).unwrap();
+        mark_owned_incomplete_engine_target(&dest);
         let old_body = b"old engine keep";
         std::fs::write(dest.join("keep.txt"), old_body).unwrap();
         let old_digest = digest_of(&dest.join("keep.txt"));
@@ -2355,7 +2674,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let dest = poly_dest(&lib);
-        std::fs::create_dir_all(&dest).unwrap();
+        mark_owned_incomplete_engine_target(&dest);
         std::fs::write(dest.join("old.txt"), b"old").unwrap();
         let parent = dest.parent().unwrap().to_path_buf();
         std::fs::write(parent.join("sibling.txt"), b"sibling keep").unwrap();
@@ -2378,7 +2697,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let dest = component_dir(&lib, Component::PolyControl);
-        std::fs::create_dir_all(&dest).unwrap();
+        mark_owned_incomplete_component_target(&dest);
         std::fs::write(dest.join("old.txt"), b"old").unwrap();
         let parent = dest.parent().unwrap().to_path_buf();
         std::fs::write(parent.join("neighbor.txt"), b"neighbor keep").unwrap();
@@ -2403,14 +2722,14 @@ mod tests {
     fn a_failed_replacement_restores_the_old_folder_when_the_new_move_is_refused() {
         let t = tempfile::tempdir().unwrap();
         let dest = t.path().join("dest");
-        std::fs::create_dir_all(&dest).unwrap();
+        mark_owned_incomplete_engine_target(&dest);
         let old_body = b"old keep";
         std::fs::write(dest.join("keep.txt"), old_body).unwrap();
         let old_digest = digest_of(&dest.join("keep.txt"));
         let sibling = t.path().join("sibling.txt");
         std::fs::write(&sibling, b"sibling keep").unwrap();
         let missing_source = t.path().join("missing-source");
-        let err = replace_into_place_when("move the test folder into place", &missing_source, &dest, &|| false).unwrap_err();
+        let err = replace_into_place_when("move the test folder into place", &missing_source, &dest, InstallTarget::Engine(EngineId::Polystrata), &|| false).unwrap_err();
         match &err {
             Error::InstallMove { operation, to, .. } => {
                 assert_eq!(*operation, "move the test folder into place");
@@ -2436,7 +2755,7 @@ mod tests {
         let lib = Library::new(long.join("lib"));
         let dest = poly_dest(&lib);
         assert!(dest.as_os_str().len() > 260, "the destination must be a long Windows path: {}", dest.display());
-        std::fs::create_dir_all(&dest).unwrap();
+        mark_owned_incomplete_engine_target(&dest);
         let old_body = b"long old keep";
         std::fs::write(dest.join("keep.txt"), old_body).unwrap();
         let old_digest = digest_of(&dest.join("keep.txt"));
@@ -2469,20 +2788,21 @@ mod tests {
         let dos = |p: &Path| PathBuf::from(format!("{b}{b}.{b}{}", p.to_string_lossy()));
         let old = abs.join("dest");
         let new = abs.join("new");
-        std::fs::create_dir_all(&old).unwrap();
+        mark_owned_incomplete_engine_target(&old);
         std::fs::write(old.join("keep.txt"), b"old keep").unwrap();
         std::fs::create_dir_all(&new).unwrap();
         std::fs::write(new.join("new.txt"), b"new").unwrap();
-        replace_into_place_when("move the test folder into place", &dos(&new), &dos(&old), &|| false).unwrap();
+        replace_into_place_when("move the test folder into place", &dos(&new), &dos(&old), InstallTarget::Engine(EngineId::Polystrata), &|| false).unwrap();
         assert_eq!(std::fs::read(old.join("new.txt")).unwrap(), b"new");
         assert!(!old.join("keep.txt").exists());
         assert!(!new.exists());
         assert!(replacement_backups(&old).is_empty());
 
         std::fs::write(old.join("keep.txt"), b"old keep").unwrap();
+        mark_owned_incomplete_engine_target(&old);
         let old_digest = digest_of(&old.join("keep.txt"));
         let missing = abs.join("missing-source");
-        let err = replace_into_place_when("move the test folder into place", &dos(&missing), &dos(&old), &|| false).unwrap_err();
+        let err = replace_into_place_when("move the test folder into place", &dos(&missing), &dos(&old), InstallTarget::Engine(EngineId::Polystrata), &|| false).unwrap_err();
         assert!(matches!(err, Error::InstallMove { .. }), "{err:?}");
         assert_eq!(std::fs::read(old.join("keep.txt")).unwrap(), b"old keep");
         assert_eq!(digest_of(&old.join("keep.txt")), old_digest);
@@ -2495,7 +2815,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let dest = component_dir(&lib, Component::PolyControl);
-        std::fs::create_dir_all(&dest).unwrap();
+        mark_owned_incomplete_component_target(&dest);
         let old_body = b"old component keep";
         std::fs::write(dest.join("keep.txt"), old_body).unwrap();
         let old_digest = digest_of(&dest.join("keep.txt"));
@@ -2509,8 +2829,10 @@ mod tests {
         let backups = replacement_backups(&dest);
         assert_eq!(backups.len(), 1, "the old component must stay as one recoverable copy, got {err:?}");
         let backup = &backups[0];
+        assert!(backup.file_name().unwrap().to_string_lossy().starts_with('.'), "the component recovery copy is dot-prefixed: {}", backup.display());
         assert_eq!(std::fs::read(backup.join("keep.txt")).unwrap(), old_body);
         assert_eq!(digest_of(&backup.join("keep.txt")), old_digest);
+        assert!(installed_component(&lib, Component::PolyControl).is_none(), "a recovery copy is not a ready component");
         let message = err.to_string();
         assert!(message.contains(&backup.to_string_lossy().to_string()), "{message}");
         assert!(message.contains("kept"), "{message}");
@@ -2524,4 +2846,559 @@ mod tests {
         assert_eq!(digest_of(&archive), digest_bytes(&zip));
         assert_eq!(fixture.writes(), 1);
     }
+    // ---- round 3 protections: unexpected targets, hidden recovery copies, cache-aware space ----
+
+    #[cfg(unix)]
+    fn make_dir_link(link: &Path, target: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn make_dir_link(link: &Path, target: &Path) -> bool {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return true;
+        }
+        std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    fn write_valid_old_engine_build(dest: &Path, version: &str, exe_body: &[u8]) {
+        std::fs::create_dir_all(dest).unwrap();
+        std::fs::write(dest.join("strata-poly.exe"), exe_body).unwrap();
+        let mut meta = poly_engine_meta();
+        meta.build.version = version.to_string();
+        engine_build::write_engine_json(dest, &meta, InstallMode::Downloaded, true).unwrap();
+    }
+
+    fn write_valid_old_component(dest: &Path, c: Component) {
+        std::fs::create_dir_all(dest).unwrap();
+        component_receipt(dest, c.id(), &c.assets());
+    }
+
+    /// An interrupted/damaged Plinth target: its own engine.json is there, the server executable is not, so build
+    /// discovery does not list it but the installer can confirm the folder is Plinth's install content.
+    fn mark_owned_incomplete_engine_target(dest: &Path) {
+        std::fs::create_dir_all(dest).unwrap();
+        engine_build::write_engine_json(dest, &poly_engine_meta(), InstallMode::Downloaded, true).unwrap();
+    }
+
+    /// An interrupted/damaged PolyStrata control component: a different (older) unpacked root with the terminal the
+    /// installer checks for, and no final receipt, so it is confirmed install content that is redone, not a foreign dir.
+    fn mark_owned_incomplete_component_target(dest: &Path) {
+        let terminal = dest.join("OldPolyStrata").join("terminal");
+        std::fs::create_dir_all(terminal.join("serve")).unwrap();
+        std::fs::create_dir_all(terminal.join("tools")).unwrap();
+        std::fs::write(terminal.join("serve").join("server.py"), b"# old serves strata-poly\n").unwrap();
+        std::fs::write(terminal.join("tools").join("strata_tokenizer.py"), b"# old tokenizer\n").unwrap();
+    }
+
+    struct EffectDownloader {
+        bytes: Vec<u8>,
+        effect: Box<dyn Fn() + Send + Sync>,
+    }
+    impl Downloader for EffectDownloader {
+        fn download(&self, req: &DownloadRequest, _: &dyn Progress) -> Result<()> {
+            std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+            std::fs::write(&req.dest, &self.bytes).unwrap();
+            (self.effect)();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_regular_file_at_an_engine_destination_is_left_in_place_and_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = poly_dest(&lib);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let body = b"the person's engine destination file 5f0a";
+        std::fs::write(&dest, body).unwrap();
+        let zip = a_poly_engine_zip();
+        let err = install_poly_engine(&lib, &zip, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&dest.to_string_lossy().to_string()), "the refusal names the destination: {msg}");
+        assert!(msg.to_lowercase().contains("file") && msg.to_lowercase().contains("left"), "{msg}");
+        assert!(dest.is_file(), "the regular file stays at its exact path");
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert!(replacement_backups(&dest).is_empty());
+        assert!(!dest.join("strata-poly.exe").exists());
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists());
+    }
+
+    #[test]
+    fn a_regular_file_at_a_component_destination_is_left_in_place_and_refused() {
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = component_dir(&lib, Component::PolyControl);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let body = b"the person's component destination file 8a1c";
+        std::fs::write(&dest, body).unwrap();
+        let zip = a_poly_control_zip();
+        let fixture = Arc::new(CachedFixtureDownloader::new(zip));
+        let dl: Arc<dyn Downloader> = fixture;
+        let err = with_ctx(&lib, &Some(dl), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&dest.to_string_lossy().to_string()), "{msg}");
+        assert!(msg.to_lowercase().contains("file") && msg.to_lowercase().contains("left"), "{msg}");
+        assert!(dest.is_file() && std::fs::read(&dest).unwrap() == body);
+        assert!(replacement_backups(&dest).is_empty());
+        assert!(!PathBuf::from(format!("{}.partial", dest.display())).exists());
+    }
+
+    #[test]
+    fn a_foreign_folder_at_an_engine_destination_is_left_in_place_and_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = poly_dest(&lib);
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("keep.txt"), b"user folder keep").unwrap();
+        let zip = a_poly_engine_zip();
+        let err = install_poly_engine(&lib, &zip, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&dest.to_string_lossy().to_string()), "{msg}");
+        assert!(msg.to_lowercase().contains("not") && msg.to_lowercase().contains("left"), "{msg}");
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), b"user folder keep");
+        assert!(!dest.join("strata-poly.exe").exists());
+        assert!(replacement_backups(&dest).is_empty());
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists());
+    }
+
+    #[test]
+    fn a_foreign_folder_at_a_component_destination_is_left_in_place_and_refused() {
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = component_dir(&lib, Component::PolyControl);
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("keep.txt"), b"user component keep").unwrap();
+        let zip = a_poly_control_zip();
+        let fixture = Arc::new(CachedFixtureDownloader::new(zip));
+        let dl: Arc<dyn Downloader> = fixture;
+        let err = with_ctx(&lib, &Some(dl), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap_err();
+        assert!(err.to_string().contains(&dest.to_string_lossy().to_string()), "{err}");
+        assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), b"user component keep");
+        assert!(!poly_control_root(&dest).exists());
+        assert!(replacement_backups(&dest).is_empty());
+        assert!(!PathBuf::from(format!("{}.partial", dest.display())).exists());
+    }
+
+    #[test]
+    fn a_link_at_an_engine_destination_is_not_followed_and_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = poly_dest(&lib);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let real = t.path().join("real-engine-folder");
+        write_valid_old_engine_build(&real, "0.1.66", b"real target engine exe");
+        if !make_dir_link(&dest, &real) {
+            eprintln!("skipping: this system could not make a directory link");
+            return;
+        }
+        assert!(engine_build::installed_builds(&lib, EngineId::Polystrata).is_empty(), "a linked target is never listed as an installed build");
+        let zip = a_poly_engine_zip();
+        let err = install_poly_engine(&lib, &zip, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&dest.to_string_lossy().to_string()), "{msg}");
+        assert!(msg.to_lowercase().contains("link"), "{msg}");
+        let meta = std::fs::symlink_metadata(&dest).unwrap();
+        assert!(metadata_is_link(&meta), "the link is still at dest");
+        assert_eq!(std::fs::read(real.join("strata-poly.exe")).unwrap(), b"real target engine exe");
+        assert!(replacement_backups(&dest).is_empty());
+    }
+
+    #[test]
+    fn a_link_at_a_component_destination_is_not_followed_and_is_refused() {
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = component_dir(&lib, Component::PolyControl);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let real = t.path().join("real-component-folder");
+        write_valid_old_component(&real, Component::PolyControl);
+        std::fs::write(real.join("real-marker.txt"), b"real component marker").unwrap();
+        if !make_dir_link(&dest, &real) {
+            eprintln!("skipping: this system could not make a directory link");
+            return;
+        }
+        let zip = a_poly_control_zip();
+        let fixture = Arc::new(CachedFixtureDownloader::new(zip));
+        let dl: Arc<dyn Downloader> = fixture;
+        assert_eq!(installed_component(&lib, Component::PolyControl), None, "a linked component target is never listed as installed");
+        let err = with_ctx(&lib, &Some(dl), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("link"), "{err}");
+        let meta = std::fs::symlink_metadata(&dest).unwrap();
+        assert!(metadata_is_link(&meta));
+        assert_eq!(std::fs::read(real.join("real-marker.txt")).unwrap(), b"real component marker");
+        assert!(!poly_control_root(&real).exists(), "nothing was installed through the link");
+        assert!(replacement_backups(&dest).is_empty());
+    }
+
+    #[test]
+    fn a_target_that_changes_after_the_early_check_is_not_replaced() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = poly_dest(&lib);
+        let body = b"appeared after the early check 2d9b";
+        let zip = a_poly_engine_zip();
+        let target = dest.clone();
+        let dl = EffectDownloader {
+            bytes: zip.clone(),
+            effect: Box::new(move || {
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::write(&target, body).unwrap();
+            }),
+        };
+        let sink = crate::adapter::NoProgress;
+        let ctx = Ctx { lib: &lib, dl: &dl, sink: &sink, budget: None, mirrors: EngineMirrors::none() };
+        let asset = poly_engine_asset();
+        let upstream = crate::build_manifest::Upstream::pinned("test/polystrata", "v0.1.66", std::slice::from_ref(&asset));
+        let unpack = |archive: &Path, staging: &Path| {
+            extract::extract_zip(archive, staging, &|n| Some(PathBuf::from(n)), "unpack polystrata engine", &sink, None).map(|_| ())
+        };
+        let finish = |_: &Path| Ok((poly_engine_meta(), "0.1.66-cuda13".into()));
+        let err = install_engine_files(&ctx, EngineId::Polystrata, &asset, upstream, &unpack, &finish).unwrap_err();
+        assert!(err.to_string().contains(&dest.to_string_lossy().to_string()), "{err}");
+        assert!(dest.is_file() && std::fs::read(&dest).unwrap() == body, "the changed target stays exactly as it was");
+        assert!(replacement_backups(&dest).is_empty());
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists());
+    }
+
+    struct CompeteAfterSeenTarget {
+        dest: PathBuf,
+        seen: std::sync::atomic::AtomicBool,
+        created: std::sync::atomic::AtomicBool,
+    }
+    impl Progress for CompeteAfterSeenTarget {
+        fn event(&self, _: crate::adapter::ProgressEvent) {}
+        fn cancelled(&self) -> bool {
+            if self.dest.exists() {
+                self.seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                return false;
+            }
+            if !self.seen.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
+            if !self.created.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                std::fs::create_dir_all(&self.dest).unwrap();
+                std::fs::write(self.dest.join("concurrent.txt"), b"concurrent keep").unwrap();
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn a_recovery_copy_of_a_valid_old_build_is_hidden_from_discovery_and_never_returned() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = poly_dest(&lib);
+        let zip = a_poly_engine_zip();
+        let sink = CompeteAfterSeenTarget {
+            dest: dest.clone(),
+            seen: std::sync::atomic::AtomicBool::new(false),
+            created: std::sync::atomic::AtomicBool::new(false),
+        };
+        let old_exe = b"old engine exe kept for recovery";
+        let err = install_poly_engine_with_sink(&lib, &zip, &sink, |_| {
+            write_valid_old_engine_build(&dest, "0.1.66", old_exe);
+            Ok((poly_engine_meta(), "0.1.66-cuda13".into()))
+        })
+        .unwrap_err();
+        let backups = replacement_backups(&dest);
+        assert_eq!(backups.len(), 1, "the old build stays in one named recovery copy: {err:?}");
+        let backup = &backups[0];
+        assert!(backup.file_name().unwrap().to_string_lossy().starts_with('.'), "the recovery copy is dot-prefixed and outside discovery: {}", backup.display());
+        assert_eq!(std::fs::read(backup.join("strata-poly.exe")).unwrap(), old_exe);
+        assert!(backup.join("engine.json").is_file());
+        match &err {
+            Error::InstallNeedsRecovery { backup: named, destination, .. } => {
+                assert_eq!(named, backup);
+                assert_eq!(destination, &dest);
+            }
+            other => panic!("expected a recovery error naming the copy, got {other:?}"),
+        }
+        assert!(err.to_string().contains(&backup.to_string_lossy().to_string()), "{err}");
+        assert_eq!(std::fs::read(dest.join("concurrent.txt")).unwrap(), b"concurrent keep");
+        assert!(engine_build::installed_builds(&lib, EngineId::Polystrata).is_empty(), "the recovery copy is not an installed build");
+        let retry = install_poly_engine(&lib, &zip, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into())));
+        assert!(retry.is_err(), "the next install must not return the recovery copy as existing: {:?}", retry.map(|b| b.root));
+        assert_eq!(std::fs::read(dest.join("concurrent.txt")).unwrap(), b"concurrent keep", "the competitor is never replaced or cleaned");
+        assert_eq!(std::fs::read(backup.join("strata-poly.exe")).unwrap(), old_exe, "the recovery copy stays intact");
+        assert!(!dest.join("strata-poly.exe").exists());
+        // a legitimate version is still discovered, and the hidden recovery copy still is not
+        let legit = lib.engines_dir(EngineId::Polystrata).join("0.1.65-cuda13");
+        write_valid_old_engine_build(&legit, "0.1.65", b"legitimate newer library version");
+        let listed = engine_build::installed_builds(&lib, EngineId::Polystrata);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].root, legit, "only the legitimate build is listed");
+        assert!(backup.is_dir(), "the recovery copy remains locatable at the path the error named");
+    }
+
+    #[test]
+    fn a_legacy_unprefixed_replaced_copy_is_also_not_an_installed_build() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let legit = poly_dest(&lib);
+        write_valid_old_engine_build(&legit, "0.1.66", b"legitimate engine");
+        let legacy = lib.engines_dir(EngineId::Polystrata).join("0.1.66-cuda13.replaced-1-0");
+        write_valid_old_engine_build(&legacy, "0.1.66", b"legacy parked engine");
+        let listed = engine_build::installed_builds(&lib, EngineId::Polystrata);
+        assert_eq!(listed.len(), 1, "a parked copy from an older build is not an installed build: {:?}", listed.iter().map(|b| &b.root).collect::<Vec<_>>());
+        assert_eq!(listed[0].root, legit);
+        // A legitimate version whose name merely contains `.replaced-` (not the parked `<pid>-<counter>` form) is listed.
+        let odd_version = lib.engines_dir(EngineId::Polystrata).join("0.1.64.replaced-feature-cuda13");
+        write_valid_old_engine_build(&odd_version, "0.1.64.replaced-feature", b"legitimate odd version");
+        let listed = engine_build::installed_builds(&lib, EngineId::Polystrata);
+        let roots: Vec<PathBuf> = listed.iter().map(|b| b.root.clone()).collect();
+        assert!(roots.contains(&legit) && roots.contains(&odd_version), "{roots:?}");
+        assert!(!roots.contains(&legacy));
+    }
+
+    // ---- component space checks with a verified cached archive ----
+
+    fn synthetic_asset(name: &'static str, bytes: &[u8]) -> Asset {
+        let sha = digest_bytes(bytes);
+        Asset {
+            name,
+            url: "https://example.invalid/component-asset",
+            size: bytes.len() as u64,
+            sha256: Box::leak(sha.into_boxed_str()),
+        }
+    }
+
+    #[test]
+    fn a_verified_component_archive_only_requires_the_incremental_space_it_adds() {
+        let t = tempfile::tempdir().unwrap();
+        let downloads = t.path().join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let good = vec![7u8; 4096];
+        let good_asset = synthetic_asset("cached.zip", &good);
+        std::fs::write(downloads.join(good_asset.name), &good).unwrap();
+
+        let missing = vec![9u8; 2048];
+        let missing_asset = synthetic_asset("missing.zip", &missing);
+
+        let corrupt_pin = vec![1u8; 4096];
+        let corrupt_asset = synthetic_asset("corrupt.zip", &corrupt_pin);
+        std::fs::write(downloads.join(corrupt_asset.name), vec![5u8; 4096]).unwrap(); // same size, wrong SHA-256
+
+        let stale_pin = vec![3u8; 2048];
+        let stale_asset = synthetic_asset("stale.zip", &stale_pin);
+        std::fs::write(downloads.join(stale_asset.name), vec![4u8; 1024]).unwrap(); // old bytes and old size
+
+        let assets = vec![good_asset, missing_asset, corrupt_asset, stale_asset];
+        let total: u64 = assets.iter().map(|a| a.size).sum();
+        let (disk, budget) = component_space_needs(&assets, &downloads);
+        assert_eq!(
+            disk,
+            total.saturating_mul(2).saturating_add(512 << 20) - good_asset.size,
+            "only the verified archive's download bytes are already on disk"
+        );
+        let expected_budget = (total - good_asset.size).saturating_mul(3) + good_asset.size;
+        assert_eq!(budget, expected_budget, "the budget plans only the new download bytes plus unpacking; the cached archive contributes only what it unpacks");
+
+        // The smaller check is the real one: a drive that can hold the incremental need passes here even though the
+        // old download-inclusive estimate would refuse it, and one byte less still fails.
+        let lib = Library::new(t.path().join("lib"));
+        let old_estimate = total.saturating_mul(2).saturating_add(512 << 20);
+        assert!(disk < old_estimate, "the verified cache lowered the estimate ({disk} < {old_estimate})");
+        need_space_with(&lib, disk, "component", &|_| Ok(disk)).unwrap();
+        let e = need_space_with(&lib, disk, "component", &|_| Ok(disk - 1)).unwrap_err();
+        assert!(matches!(e, Error::Unsupported(_)), "{e}");
+        let trial = plinth_runtime::budget::Budget::new(t.path().join("ledger"), budget);
+        trial.check("component install", budget).unwrap();
+        assert!(trial.check("one byte over", budget + 1).is_err());
+    }
+
+    #[test]
+    fn a_corrupted_or_stale_component_cache_still_needs_its_full_budget() {
+        let t = tempfile::tempdir().unwrap();
+        let downloads = t.path().join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let pinned = vec![6u8; 5000];
+        let asset = synthetic_asset("tampered.zip", &pinned);
+        let total = asset.size;
+        let full_disk = total.saturating_mul(2).saturating_add(512 << 20);
+        let full_budget = total.saturating_mul(3);
+
+        // corrupted bytes with the right length are not reused
+        std::fs::write(downloads.join(asset.name), vec![8u8; 5000]).unwrap();
+        assert_eq!(component_space_needs(std::slice::from_ref(&asset), &downloads), (full_disk, full_budget));
+        assert_eq!(component_space_needs_with(std::slice::from_ref(&asset), &downloads, &component_archive_verified), (full_disk, full_budget));
+
+        // stale bytes from another pin, with another length, are not reused either
+        std::fs::write(downloads.join(asset.name), vec![2u8; 1234]).unwrap();
+        assert_eq!(component_space_needs(std::slice::from_ref(&asset), &downloads), (full_disk, full_budget));
+
+        // only the exact published bytes count as the cached archive
+        std::fs::write(downloads.join(asset.name), &pinned).unwrap();
+        assert_eq!(
+            component_space_needs(std::slice::from_ref(&asset), &downloads),
+            (full_disk - total, total),
+            "a verified archive needs its unpacked bytes, not another download or the full unpacking estimate"
+        );
+    }
+
+    #[test]
+    fn a_verified_component_zip_counts_its_real_unpacked_bytes_not_its_archive_size() {
+        let t = tempfile::tempdir().unwrap();
+        let downloads = t.path().join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let zip_path = downloads.join("actual.zip");
+        let body = 64 * 1024usize;
+        a_zip_with(&zip_path, "payload.bin", body);
+        let packed = std::fs::read(&zip_path).unwrap();
+        let asset = synthetic_asset("actual.zip", &packed);
+        assert!(asset.size < body as u64, "the fixture zip is compressed ({})", asset.size);
+        let (disk, budget) = component_space_needs(std::slice::from_ref(&asset), &downloads);
+        assert_eq!(disk, body as u64 + (512 << 20), "the cached archive needs only its unpacked bytes plus the free-space margin");
+        assert_eq!(budget, body as u64, "the budget plans exactly the unpacked bytes, no download");
+        // One byte short of the real unpacked size is still refused.
+        let lib = Library::new(t.path().join("lib"));
+        let e = need_space_with(&lib, disk, "component", &|_| Ok(disk - 1)).unwrap_err();
+        assert!(matches!(e, Error::Unsupported(_)), "{e}");
+        // And a corrupted archive with the same filename and length falls back to the full download+unpack budget.
+        std::fs::write(&zip_path, vec![1u8; packed.len()]).unwrap();
+        let (full_disk, full_budget) = component_space_needs(std::slice::from_ref(&asset), &downloads);
+        assert_eq!(full_disk, asset.size.saturating_mul(2).saturating_add(512 << 20));
+        assert_eq!(full_budget, asset.size.saturating_mul(3));
+    }
+
+    #[test]
+    fn a_verified_component_zip_counts_only_the_entries_its_installer_writes() {
+        use std::io::Write;
+        let t = tempfile::tempdir().unwrap();
+        let zip_path = t.path().join("cuda.zip");
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        let o = zip::write::SimpleFileOptions::default();
+        w.start_file("cuda/bin/cudart64_13.dll", o).unwrap();
+        w.write_all(&vec![1u8; 1234]).unwrap();
+        w.start_file("cuda/docs/readme.txt", o).unwrap();
+        w.write_all(&vec![2u8; 40_000]).unwrap();
+        w.finish().unwrap();
+        let asset = Asset {
+            name: "cuda.zip",
+            url: "https://example.invalid/cuda.zip",
+            size: std::fs::metadata(&zip_path).unwrap().len(),
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        };
+        assert_eq!(cached_component_archive_unpacked(Component::PolyCuda, &asset, &zip_path), 1234);
+        assert_eq!(cached_archive_unpacked(&zip_path, asset.size), 41_234);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_component_cache_is_not_trusted_as_a_verified_archive() {
+        let t = tempfile::tempdir().unwrap();
+        let downloads = t.path().join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let pinned = vec![3u8; 3000];
+        let asset = synthetic_asset("linked.zip", &pinned);
+        let real = t.path().join("real-cache.zip");
+        std::fs::write(&real, &pinned).unwrap();
+        std::os::unix::fs::symlink(&real, downloads.join(asset.name)).unwrap();
+        let total = asset.size;
+        assert_eq!(
+            component_space_needs(std::slice::from_ref(&asset), &downloads),
+            (total.saturating_mul(2).saturating_add(512 << 20), total.saturating_mul(3)),
+            "a link at the cache path is not the published archive"
+        );
+    }
+
+    // ---- boundary changes and cleanup identity ----
+
+    #[test]
+    fn a_target_swapped_between_the_check_and_the_move_is_restored_and_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let dest = t.path().join("dest");
+        mark_owned_incomplete_engine_target(&dest);
+        std::fs::write(dest.join("keep.txt"), b"old owned folder").unwrap();
+        let from = t.path().join("new-stage");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("new.txt"), b"new").unwrap();
+        let swapped_body = b"swapped regular file 9b3e";
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let err = replace_into_place_when(
+            "move the test folder into place",
+            &from,
+            &dest,
+            InstallTarget::Engine(EngineId::Polystrata),
+            &|| {
+                // Call 0 is the initial cancellation check; call 1 is the check inside the no-replace move right
+                // after the target was validated. Swap the owned folder for a regular file between the two.
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    std::fs::remove_dir_all(&dest).unwrap();
+                    std::fs::write(&dest, swapped_body).unwrap();
+                }
+                false
+            },
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&dest.to_string_lossy().to_string()), "{msg}");
+        assert!(msg.to_lowercase().contains("file"), "{msg}");
+        assert!(dest.is_file(), "the swapped file is back exactly at the destination");
+        assert_eq!(std::fs::read(&dest).unwrap(), swapped_body);
+        assert!(from.join("new.txt").is_file(), "the new folder was not published");
+        assert!(replacement_backups(&dest).is_empty(), "no recovery copy is left when the restore succeeds");
+    }
+
+    #[test]
+    fn cleanup_only_removes_the_parked_directory_with_the_parked_identity() {
+        let t = tempfile::tempdir().unwrap();
+        let parked_path = t.path().join("parked");
+        std::fs::create_dir_all(&parked_path).unwrap();
+        std::fs::write(parked_path.join("old.txt"), b"old parked").unwrap();
+        let identity = directory_identity(&parked_path).unwrap();
+        let parked = ParkedTarget { path: parked_path.clone(), identity };
+        // Another folder takes the same path before cleanup: it must not be deleted.
+        let moved_away = t.path().join("moved-away");
+        std::fs::rename(&parked_path, &moved_away).unwrap();
+        std::fs::create_dir_all(&parked_path).unwrap();
+        std::fs::write(parked_path.join("competitor.txt"), b"competitor keep").unwrap();
+        remove_parked_copy(&parked);
+        assert_eq!(std::fs::read(parked_path.join("competitor.txt")).unwrap(), b"competitor keep");
+        assert_eq!(std::fs::read(moved_away.join("old.txt")).unwrap(), b"old parked");
+        // A link in its place is not followed or deleted either.
+        std::fs::remove_dir_all(&parked_path).unwrap();
+        let real = t.path().join("real-target");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("keep.txt"), b"real keep").unwrap();
+        if make_dir_link(&parked_path, &real) {
+            remove_parked_copy(&parked);
+            let meta = std::fs::symlink_metadata(&parked_path).unwrap();
+            assert!(metadata_is_link(&meta), "the link is still there");
+            assert_eq!(std::fs::read(real.join("keep.txt")).unwrap(), b"real keep");
+        }
+    }
+
+    #[test]
+    fn a_successful_replacement_leaves_other_backup_names_and_siblings_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = poly_dest(&lib);
+        mark_owned_incomplete_engine_target(&dest);
+        std::fs::write(dest.join("keep.txt"), b"old engine keep").unwrap();
+        let parent = dest.parent().unwrap().to_path_buf();
+        let sentinel = parent.join(".0.1.66-cuda13.replaced-999999-0");
+        std::fs::create_dir_all(&sentinel).unwrap();
+        std::fs::write(sentinel.join("sentinel.txt"), b"sentinel keep").unwrap();
+        std::fs::write(parent.join("sibling.txt"), b"sibling keep").unwrap();
+        let zip = a_poly_engine_zip();
+        let done = install_poly_engine(&lib, &zip, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap();
+        assert_eq!(done.root, dest);
+        assert!(dest.join("strata-poly.exe").is_file());
+        assert_eq!(std::fs::read(sentinel.join("sentinel.txt")).unwrap(), b"sentinel keep");
+        assert_eq!(std::fs::read(parent.join("sibling.txt")).unwrap(), b"sibling keep");
+        let backups = replacement_backups(&dest);
+        assert_eq!(backups, vec![sentinel], "only the preexisting sentinel remains; this replacement's parked copy was cleaned");
+    }
+
 }
