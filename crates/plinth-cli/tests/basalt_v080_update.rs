@@ -104,18 +104,29 @@ fn converter_package() -> (String, Vec<u8>) {
 struct Server {
     base: String,
     files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    hits: Arc<Mutex<usize>>,
+}
+
+impl Server {
+    fn hits(&self) -> usize {
+        *self.hits.lock().unwrap()
+    }
 }
 
 fn start_server() -> Server {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
     let files: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let hits: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
     let files2 = files.clone();
+    let hits2 = hits.clone();
     std::thread::spawn(move || {
         for s in l.incoming() {
             let Ok(mut s) = s else { return };
             let files = files2.clone();
+            let hits = hits2.clone();
             std::thread::spawn(move || {
+                *hits.lock().unwrap() += 1;
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let mut first = String::new();
                 r.read_line(&mut first).unwrap();
@@ -154,7 +165,7 @@ fn start_server() -> Server {
             });
         }
     });
-    Server { base, files }
+    Server { base, files, hits }
 }
 
 /// A cached `/releases/latest` and `/releases/tags/v0.8.0` answer attributed to api.github.com (the same shape the
@@ -224,9 +235,10 @@ fn venv(py: &Path, dir: &Path) -> Option<PathBuf> {
     ok.then(|| dir.join("Scripts").join("python.exe")).filter(|p| p.is_file())
 }
 
-fn active_versions(lib: &Path) -> Vec<String> {
+/// Every directory under `engines/basalt`, including dot-prefixed staging folders.
+fn engine_folders(lib: &Path) -> Vec<String> {
     let dir = lib.join("engines").join("basalt");
-    let mut v: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false)).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.starts_with('.')).collect();
+    let mut v: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false)).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     v.sort();
     v
 }
@@ -288,26 +300,57 @@ fn cli_update_blocks_on_locked_python_and_official_import_keeps_the_repair_files
     assert_eq!(rep["outcome"], "failed", "{rep}");
     let msg = rep["message"].as_str().unwrap_or_default();
     assert!(msg.contains("in-app update") && msg.contains("staging folder") && msg.contains("verify-official") && msg.contains("uv sync --locked"), "{msg}");
+    assert!(msg.contains("downloads folder") && msg.contains("--yes"), "{msg}");
     assert!(msg.contains("lacks jinja2") && msg.contains("pypdf"), "{msg}");
     assert!(msg.contains("still active and unchanged"), "{msg}");
-    assert_eq!(active_versions(&lib), ["v0.6.2-cuda13"], "no staging folder or half-made build remains");
+    assert_eq!(engine_folders(&lib), ["v0.6.2-cuda13"], "no staging folder or half-made build remains");
+    let cached = lib.join("downloads").join(&engine_name);
+    assert!(cached.is_file(), "the failed update keeps its verified package: {}", cached.display());
 
-    // The usable next step in the message, through the public CLI: import an exact unpacked official v0.8.0 folder.
+    // The usable next step in the message, through the public CLI with no `--package`: it imports from the verified ZIP
+    // the failed update left in the library downloads folder, without downloading again.
     let folder = unpack(&engine_bytes, &root.join("basalt-v0.8.0-windows-x64"));
-    let package = root.join(&engine_name);
-    std::fs::write(&package, &engine_bytes).unwrap();
+    let downloads_before = server.hits();
     let out = run(
         root,
         &[
             "engine", "import", "--engine", "basalt", "--verify-official", &folder.to_string_lossy(),
-            "--release", "v0.8.0", "--package", &package.to_string_lossy(), "--library", &lib.to_string_lossy(), "--json",
+            "--release", "v0.8.0", "--library", &lib.to_string_lossy(), "--json",
         ],
     );
-    assert_eq!(out.code, 0, "official import succeeds; stdout={:?} stderr={:?}", out.stdout, out.stderr);
+    assert_eq!(out.code, 0, "the printed cached-ZIP import succeeds; stdout={:?} stderr={:?}", out.stdout, out.stderr);
+    assert_eq!(server.hits(), downloads_before, "the cached ZIP was reused, not fetched again");
     let imported = out.last_json();
     let build_root = PathBuf::from(imported["imported"]["root"].as_str().expect("the imported build root"));
     assert_eq!(imported["imported"]["version"], "v0.8.0", "{imported}");
     assert_eq!(std::fs::read_to_string(build_root.join("uv.lock")).unwrap(), lock_text());
     assert_eq!(std::fs::read(build_root.join("pyproject.toml")).unwrap(), PYPROJECT);
-    assert!(active_versions(&lib).iter().any(|n| n == "v0.8.0-cuda13"), "the imported build is in the library: {:?}", active_versions(&lib));
+    assert!(engine_folders(&lib).iter().any(|n| n == "v0.8.0-cuda13"), "the imported build is in the library: {:?}", engine_folders(&lib));
+
+    // If the cached ZIP is gone, the same command without `--yes` imports nothing and says what to do; adding `--yes`
+    // fetches the verified package and imports it.
+    std::fs::remove_file(&cached).unwrap();
+    let hits = server.hits();
+    let out = run(
+        root,
+        &[
+            "engine", "import", "--engine", "basalt", "--verify-official", &folder.to_string_lossy(),
+            "--release", "v0.8.0", "--library", &lib.to_string_lossy(), "--json",
+        ],
+    );
+    assert_eq!(out.code, 2, "without a cached ZIP and without --yes the import stops at the offer; stdout={:?} stderr={:?}", out.stdout, out.stderr);
+    let offer = out.last_json();
+    assert_eq!(offer["package_ready"], false, "{offer}");
+    assert_eq!(offer["confirmed"], false, "{offer}");
+    assert_eq!(server.hits(), hits, "nothing was downloaded without --yes");
+    let out = run(
+        root,
+        &[
+            "engine", "import", "--engine", "basalt", "--verify-official", &folder.to_string_lossy(),
+            "--release", "v0.8.0", "--library", &lib.to_string_lossy(), "--yes", "--json",
+        ],
+    );
+    assert_eq!(out.code, 0, "with --yes the missing ZIP is fetched and imported; stdout={:?} stderr={:?}", out.stdout, out.stderr);
+    assert!(server.hits() > hits, "--yes fetched the verified package");
+    assert_eq!(out.last_json()["imported"]["version"], "v0.8.0");
 }

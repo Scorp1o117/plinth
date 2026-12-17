@@ -1565,7 +1565,7 @@ impl Updater {
         }
         if let crate::basalt::ServePythonEnv::Problem { detail } = crate::basalt::serve_python_env(b) {
             return Err(format!(
-                "{detail}. Plinth stopped the in-app update before switching and removed its staging folder, so there is no build folder here to repair; your current build stays active and your Python environment was not changed. To use Basalt {} now, import an unpacked official release with `plinth engine import --engine basalt --verify-official <folder> --release {}` and run `uv sync --locked` in the imported build folder to make its .venv.",
+                "{detail}. Plinth stopped the in-app update before switching and removed its staging folder, so there is no build folder here to repair; your current build stays active and your Python environment was not changed. To use Basalt {} now, import an unpacked official release with `plinth engine import --engine basalt --verify-official <folder> --release {}` and run `uv sync --locked` in the imported build folder to make its .venv. The failed update left its verified package in the library downloads folder; if that package is gone, add `--yes` to the import command to fetch it again.",
                 t.release_tag, t.release_tag
             ));
         }
@@ -2634,7 +2634,7 @@ mod tests {
         let err = u.check_basalt_components(&b, &target).expect_err("an environment missing the nine locked packages must not pass");
         assert!(err.contains("lacks jinja2") && err.contains("pypdf") && err.contains("pillow") && err.contains("tqdm"), "{err}");
         assert!(
-            err.contains("uv.lock") && err.contains("in-app update") && err.contains("staging folder") && err.contains("verify-official") && err.contains("uv sync --locked") && err.contains("your Python environment was not changed"),
+            err.contains("uv.lock") && err.contains("in-app update") && err.contains("staging folder") && err.contains("verify-official") && err.contains("uv sync --locked") && err.contains("downloads folder") && err.contains("--yes") && err.contains("your Python environment was not changed"),
             "{err}"
         );
         // The same build passes once its environment has all pinned versions (the repair path, done by the user).
