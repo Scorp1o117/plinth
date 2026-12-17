@@ -505,6 +505,19 @@ pub(super) async fn publish_instance(
     port: Option<u64>,
     watch: Option<instances::AdoptionWatch>,
 ) -> Result<(), UiErr> {
+    publish_instance_inner(app, Some(handle), layer, alias, port, watch).await
+}
+
+/// The publication with an optional Tauri handle: a backend test without a window still publishes
+/// the adopted run, its host watcher and route; only page events/watchers are skipped.
+pub(super) async fn publish_instance_inner(
+    app: &Arc<App>,
+    handle: Option<&AppHandle>,
+    layer: &instances::Instances,
+    alias: &str,
+    port: Option<u64>,
+    watch: Option<instances::AdoptionWatch>,
+) -> Result<(), UiErr> {
     let port = match port {
         Some(p) if p != 0 => p as u16,
         _ => {
@@ -512,7 +525,7 @@ pub(super) async fn publish_instance(
         }
     };
     let root = app.library_root().await;
-    let host = engine::ensure_host(app, handle, &root).await?;
+    let host = engine::ensure_host_inner(app, handle, &root).await?;
     let def = layer.store.get(alias).map_err(|e| UiErr::of(e.coded()))?;
     let watch = match watch {
         Some(w) => w,
@@ -549,7 +562,7 @@ pub(super) async fn publish_instance(
     let library_id = def.model.library_id.clone();
     let name = def.alias.clone();
     let page_token = token.clone();
-    engine::set_instance(app, handle, move |i| {
+    engine::set_instance_opt(app, handle, move |i| {
         i.state = "running";
         i.port = port;
         i.pid = pid;
@@ -565,7 +578,9 @@ pub(super) async fn publish_instance(
         i.instance_id = page_token;
         i.owner = Owner::Ui;
     });
-    engine::spawn_adopted_page_watch(app.clone(), handle.clone(), token.clone(), runner_generation, runner.clone(), page_events);
+    if let Some(handle) = handle {
+        engine::spawn_adopted_page_watch(app.clone(), handle.clone(), token.clone(), runner_generation, runner.clone(), page_events);
+    }
     // Takeover race: the process may have exited between the start returning and the publication
     // above. Recheck after the publish; a dead run is never left reported as running.
     let after = runner.view();
@@ -582,7 +597,9 @@ pub(super) async fn publish_instance(
             plinth_engines::host::Ended::Stopped
         };
         host.clear_adopted_generation(publication_generation, why.clone());
-        engine::adopted_page_exit(app, handle, &token, &why);
+        if let Some(handle) = handle {
+            engine::adopted_page_exit(app, handle, &token, &why);
+        }
         let detail = after.last_exit_line.clone().unwrap_or_else(|| format!("instance {alias:?} exited during takeover"));
         return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", alias.to_string()).with("detail", detail)));
     }
@@ -623,35 +640,20 @@ pub fn instance_start(handle: AppHandle, app: A<'_>, req: StartReq) -> R<()> {
         if !explicit_preset && !explicit_profile {
             if let Some(matched) = super::prepare::match_instance_for(&root, &req.repo, &req.file, req.revision.as_deref(), req.library_id.as_deref()).await {
                 if req.engine.is_empty() || req.engine.eq_ignore_ascii_case(&matched.engine) {
-                    let matched_name = matched.alias.clone();
-                    let matched_engine = matched.engine.clone();
-                    let matched_file = matched.file.clone();
-                    let matched_repo = matched.repo.clone();
-                    let matched_revision = matched.revision.clone();
-                    let matched_library_id = matched.library_id.clone();
-                    engine::set_instance(&app, &handle, move |i| {
-                        *i = super::state::Instance {
-                            state: "starting",
-                            repo: matched_repo,
-                            revision: matched_revision,
-                            library_id: Some(matched_library_id),
-                            name: matched_name.clone(),
-                            file: matched_file,
-                            engine: matched_engine,
-                            message: Some(Coded::new(Code::InstPreparing)),
-                            ..super::state::Instance::stopped()
-                        };
-                    });
                     if let Err(u) = super::prepare::start_adopted(&app, &handle, &matched).await {
                         let u = super::launch_check::redacted(u);
                         app.log(&handle, "error", "engines", format!("Start failed: {}", u.english()));
                         super::notify::send_coded(&app, &handle, "error", "model_failed", &u.coded);
-                        let coded = u.coded.clone();
-                        engine::set_instance(&app, &handle, move |i| {
-                            i.state = "error";
-                            i.message = Some(coded.clone());
-                            i.owner = Owner::Ui;
-                        });
+                        // A pre-stop refusal (CleanupStuck) restores the page to the current run;
+                        // keep its truthful running state and ownership token instead of painting error.
+                        if app.instance.lock().unwrap().state != "running" {
+                            let coded = u.coded.clone();
+                            engine::set_instance(&app, &handle, move |i| {
+                                i.state = "error";
+                                i.message = Some(coded.clone());
+                                i.owner = Owner::Ui;
+                            });
+                        }
                     }
                     return;
                 }
@@ -754,11 +756,17 @@ pub async fn instance_remove(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<
 #[tauri::command]
 pub async fn instances_start(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<Value> {
     let app = app.inner().clone();
+    let _gate = app.switch_gate.lock().await;
     let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
+    // Refuse an unknown/unreadable alias before touching the current adopted publication.
+    instances::definition_exists(&layer, &req.alias).map_err(|u| u.plain())?;
+    let outcome = engine::stop_current_adopted_for_start(&app, Some(&handle), &req.alias, false).await.map_err(|u| u.plain())?;
     let watch = instances::subscribe_adoption(&layer, &req.alias).await;
     let out = instances::start(&layer, &req.alias).await.map_err(|u| u.plain())?;
     app.log(&handle, "info", "instances", format!("Instance {} is {}", req.alias, out["state"].as_str().unwrap_or("?")));
-    publish_instance(&app, &handle, &layer, &req.alias, out["port"].as_u64(), watch).await.map_err(|u| u.plain())?;
+    if outcome != engine::StartStopOutcome::KeptCurrent {
+        publish_instance(&app, &handle, &layer, &req.alias, out["port"].as_u64(), watch).await.map_err(|u| u.plain())?;
+    }
     Ok(out)
 }
 
@@ -766,6 +774,7 @@ pub async fn instances_start(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<
 #[tauri::command]
 pub async fn instances_stop(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<Value> {
     let app = app.inner().clone();
+    let _gate = app.switch_gate.lock().await;
     let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
     let host = engine::ensure_host(&app, &handle, &app.library_root().await).await.ok();
     let adopted_before = host
@@ -796,7 +805,12 @@ pub async fn instances_stop(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<V
 #[tauri::command]
 pub async fn instances_restart(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<Value> {
     let app = app.inner().clone();
+    let _gate = app.switch_gate.lock().await;
     let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
+    instances::definition_exists(&layer, &req.alias).map_err(|u| u.plain())?;
+    // Stop the current adopted publication first by its exact identity; a failed cleanup keeps
+    // ownership/route/locks and returns before the restart starts anything.
+    engine::stop_current_adopted_for_start(&app, Some(&handle), &req.alias, true).await.map_err(|u| u.plain())?;
     let watch = instances::subscribe_adoption(&layer, &req.alias).await;
     let out = instances::restart(&layer, &req.alias).await.map_err(|u| u.plain())?;
     app.log(&handle, "info", "instances", format!("Instance {} restarted; it is {}", req.alias, out["state"].as_str().unwrap_or("?")));

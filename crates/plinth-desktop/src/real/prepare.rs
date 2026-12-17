@@ -808,47 +808,16 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
     // The plan carries the exact row id it was made for and is re-checked here before any start.
     if plan.json["adopt_instance"].as_bool() == Some(true) {
         let alias = plan.json["adopt_alias"].as_str().unwrap_or_default().to_string();
-        let expected_id = plan.json["adopt_library_id"].as_str().unwrap_or_default().to_string();
         ev(&h, &task, "check", "done", json!({ "message": m(Code::PrepCheckDone) }));
         ev(&h, &task, "download", "done", json!({ "pct": 1.0, "message": m(Code::PrepAllReused) }));
         ev(&h, &task, "convert", "skipped", json!({ "message": m(Code::PrepNoConvert) }));
         if mode == "prepare_and_start" {
             ev(&h, &task, "launch", "running", json!({ "message": mp(Code::PrepStarting, &[("name", json!(alias))]) }));
-            let expected_size = plan.json["adopt_size_bytes"].as_u64();
-            let expected_row_size = plan.json["adopt_row_bytes"].as_u64().or(expected_size);
-            let expected_sha = plan.json["adopt_sha256"].as_str().map(str::to_string);
-            let matched = super::instance_adopt::verify_alias_checked(
-                &plan.library_root,
-                &alias,
-                &expected_id,
-                expected_size,
-                expected_sha.as_deref(),
-            )
-            .filter(|m| m.engine == plan.engine);
-            let row_ok = verify_plan_row(&plan.library_root, &expected_id, expected_row_size, expected_sha.as_deref()).await;
-            let shards_ok = match plan.json.get("adopt_shards") {
-                Some(v) => {
-                    let expected = v.as_array().cloned().unwrap_or_default();
-                    !expected.is_empty() && verify_plan_shards(&plan.library_root, &expected_id, &expected).await
-                }
-                None => true,
-            };
-            let Some(_matched) = matched.filter(|_| row_ok && shards_ok) else {
-                let u = errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {alias:?} no longer names the approved row {expected_id:?}, its content or its engine")))], &[]);
-                ev_err(&h, &task, "launch", &u);
-                return;
-            };
-            match super::instances::ensure(&app, &h).await {
-                Ok(layer) => {
-                    let watch = super::instances::subscribe_adoption(&layer, &alias).await;
-                    match super::instances::start(&layer, &alias).await {
-                        Ok(row) => match super::cmds::publish_instance(&app, &h, &layer, &alias, row["port"].as_u64(), watch).await {
-                            Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
-                            Err(u) => ev_err(&h, &task, "launch", &u),
-                        },
-                        Err(u) => ev_err(&h, &task, "launch", &u),
-                    }
-                }
+            match verify_adopt_plan(&app, &plan).await {
+                Ok((matched, shards)) => match start_adopted_inner(&app, Some(&h), &matched, Some(&shards)).await {
+                    Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
+                    Err(u) => ev_err(&h, &task, "launch", &u),
+                },
                 Err(u) => ev_err(&h, &task, "launch", &u),
             }
         } else {
@@ -1285,6 +1254,7 @@ fn plan_adopt(
         "adopt_folder": sel.folder, "adopt_revision": sel.revision,
         "adopt_size_bytes": selected_size.unwrap_or(sel.size_bytes), "adopt_row_bytes": sel.size_bytes,
         "adopt_sha256": selected_sha256, "adopt_shards": approved_shards,
+        "adopt_config": adopted.config,
         "ok": true, "library_root": root.to_string_lossy(), "downloads": downloads,
         "download_gb": 0.0, "reuse_gb": gb(total), "disk_needed_gb": 0.0, "free_gb": 0.0, "problems": [],
         "engine_order": json!([{ "engine": engine, "name": label, "tier": "native", "fallback": false,
@@ -1297,14 +1267,126 @@ fn plan_adopt(
     pj
 }
 
+fn same_library_root(a: &Path, b: &Path) -> bool {
+    a == b || plinth_runtime::library::resolved_display(a) == plinth_runtime::library::resolved_display(b)
+}
+
+/// Re-check an adopt plan against the active library and its approved definition/row/shards before
+/// any layer or process is touched. The plan is bound to `plan.library_root`: if the active library
+/// differs (explicitly, or because the library was switched after approval) it is refused with no
+/// start side effects and the active library is left unchanged. A changed launch/engine/model
+/// configuration, row content, or shard set is refused the same way.
+async fn verify_adopt_plan(app: &Arc<App>, plan: &PlanRec) -> Result<(super::instance_adopt::AdoptMatch, Vec<Value>), UiErr> {
+    let alias = plan.json["adopt_alias"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| errors::ui(Code::InstanceInvalid, &[("detail", json!("the adopt plan has no approved instance alias"))], &[]))?;
+    let expected_id = plan.json["adopt_library_id"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| errors::ui(Code::InstanceInvalid, &[("detail", json!("the adopt plan has no approved library row"))], &[]))?;
+    let expected_size = plan.json["adopt_size_bytes"].as_u64();
+    let expected_row_size = plan.json["adopt_row_bytes"].as_u64().or(expected_size);
+    let expected_sha = plan.json["adopt_sha256"].as_str();
+    let expected_config = plan.json.get("adopt_config").filter(|v| !v.is_null()).cloned().ok_or_else(|| errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the adopt plan for {alias:?} has no approved definition configuration")))], &[]))?;
+    let active = app.library_root().await;
+    if !same_library_root(&active, &plan.library_root) {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the approved plan belongs to library {} but the active library is {}; nothing was started and the active library was not changed", plan.library_root.display(), active.display())))], &[]));
+    }
+    let matched = super::instance_adopt::verify_alias_checked(
+        &plan.library_root,
+        alias,
+        expected_id,
+        expected_size,
+        expected_sha,
+    )
+    .filter(|m| m.engine == plan.engine && m.config == expected_config);
+    let Some(matched) = matched else {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {alias:?} no longer names the approved row {expected_id:?}, its content, engine or configuration")))], &[]));
+    };
+    if !verify_plan_row(&plan.library_root, expected_id, expected_row_size, expected_sha).await {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {alias:?} no longer matches the approved row {expected_id:?} and its content")))], &[]));
+    }
+    let Some(shards) = plan.json.get("adopt_shards").and_then(Value::as_array).filter(|a| !a.is_empty()).cloned() else {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the adopt plan for {alias:?} has no approved shard set")))], &[]));
+    };
+    if !verify_plan_shards(&plan.library_root, expected_id, &shards).await {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {alias:?} no longer matches the approved shards of {expected_id:?}")))], &[]));
+    }
+    Ok((matched, shards))
+}
+
 /// Start a recorded instance and publish it as the desktop's single `/v1` backend, keeping the
-/// record's exact library identity in the app state.
+/// record's exact library identity in the app state. Shared by Studio `instance_start` and the
+/// Prepare adopt plan; both verify the library/config/row while holding the one switch gate.
 pub(crate) async fn start_adopted(app: &Arc<App>, h: &AppHandle, matched: &super::instance_adopt::AdoptMatch) -> Result<(), UiErr> {
-    let layer = super::instances::ensure(app, h).await?;
-    let watch = super::instances::subscribe_adoption(&layer, &matched.alias).await;
-    let row = super::instances::start(&layer, &matched.alias).await?;
-    super::cmds::publish_instance(app, h, &layer, &matched.alias, row["port"].as_u64(), watch).await?;
-    Ok(())
+    start_adopted_inner(app, Some(h), matched, None).await
+}
+
+/// The shared direct adopted start. It is the only path that starts/publishes a saved instance
+/// from Studio or Prepare: under `switch_gate` it re-verifies the active library and approved
+/// definition/row/shards, stops the host's current adopted publication by its exact runner identity
+/// (a failure keeps ownership/route/locks and returns before any successor starts), then starts and
+/// publishes the instance.
+pub(super) async fn start_adopted_inner(
+    app: &Arc<App>,
+    h: Option<&AppHandle>,
+    matched: &super::instance_adopt::AdoptMatch,
+    approved_shards: Option<&[Value]>,
+) -> Result<(), UiErr> {
+    let _gate = app.switch_gate.lock().await;
+    let active = app.library_root().await;
+    if !same_library_root(&active, &matched.library_root) {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the approved instance belongs to library {} but the active library is {}; nothing was started and the active library was not changed", matched.library_root.display(), active.display())))], &[]));
+    }
+    let root = matched.library_root.clone();
+    let current = super::instance_adopt::verify_alias_checked(&root, &matched.alias, &matched.library_id, Some(matched.size_bytes), matched.sha256.as_deref())
+        .filter(|m| m.engine == matched.engine && m.config == matched.config);
+    if current.is_none() {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {:?} changed after approval; nothing was started", matched.alias)))], &[]));
+    }
+    if let Some(shards) = approved_shards {
+        if shards.is_empty() || !verify_plan_shards(&root, &matched.library_id, shards).await {
+            return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {:?} no longer matches its approved shards; nothing was started", matched.alias)))], &[]));
+        }
+    }
+    let outcome = super::engine::stop_current_adopted_for_start(app, h, &matched.alias, false).await?;
+    if outcome == super::engine::StartStopOutcome::KeptCurrent {
+        return Ok(());
+    }
+    let identity = super::instance_adopt::identity_of_library_id(&matched.library_id);
+    let repo = identity.as_ref().map(|i| i.repo.clone()).unwrap_or_default();
+    let revision = identity.as_ref().and_then(|i| i.revision.clone());
+    let file = identity.as_ref().map(|i| i.file.clone()).unwrap_or_else(|| matched.file.clone());
+    let name = matched.alias.clone();
+    let engine_id = matched.engine.clone();
+    let library_id = matched.library_id.clone();
+    super::engine::set_instance_opt(app, h, move |i| {
+        *i = super::state::Instance {
+            state: "starting",
+            repo,
+            revision,
+            library_id: Some(library_id),
+            name: name.clone(),
+            file,
+            engine: engine_id,
+            message: Some(Coded::new(Code::InstPreparing)),
+            ..super::state::Instance::stopped()
+        };
+    });
+    let result: Result<(), UiErr> = async {
+        let layer = super::instances::ensure_inner(app, h).await?;
+        let watch = super::instances::subscribe_adoption(&layer, &matched.alias).await;
+        let row = super::instances::start(&layer, &matched.alias).await?;
+        super::cmds::publish_instance_inner(app, h, &layer, &matched.alias, row["port"].as_u64(), watch).await?;
+        Ok(())
+    }
+    .await;
+    if let Err(u) = &result {
+        let coded = u.coded.clone();
+        super::engine::set_instance_opt(app, h, move |i| {
+            if i.state == "starting" {
+                i.state = "error";
+                i.message = Some(coded.clone());
+                i.owner = super::state::Owner::Ui;
+            }
+        });
+    }
+    result
 }
 
 /// Whether the live local row still matches the selection's expected total bytes and content
@@ -1579,6 +1661,9 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plinth_engines::contract::Engine as _;
+    use plinth_engines::hardware::HardwareFacts;
+    use plinth_engines::types::PresetId;
 
     #[test]
     fn each_shard_keeps_its_latest_source_through_verification() {
@@ -1954,5 +2039,336 @@ mod tests {
         assert!(!verify_plan_shards(&root, id, &fresh).await, "missing later shard cannot form a new approval");
         assert!(snapshot_adopt_shards(&root, &sel).await.is_none(), "incomplete split is not adoptable");
         assert!(!verify_plan_row(&root, id, expected_row, expected_sha.as_deref()).await, "missing later shard fails the row recheck too");
+    }
+    /// Red for r4966929559: the adopt plan must persist the approved definition/config
+    /// snapshot, not only the row id and shard bytes, so a config change after approval is refused.
+    #[tokio::test]
+    async fn adopt_plan_records_the_approved_definition_config_snapshot() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let dir = root.join("models/acme/config/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("model.gguf");
+        std::fs::write(&file, b"GGUF").unwrap();
+        let id = "acme/config/main/model.gguf";
+        put_saved_instance_for_test(&root, "alpha", id, "model.gguf", 4, None);
+        let sel = crate::real::instance_adopt::resolve_selection_row(&root, "acme/config", None, "model.gguf").unwrap();
+        let adopted = crate::real::instance_adopt::find_for_row(&root, id, Some(4), None).expect("saved instance matches row");
+        let app = Arc::new(App::for_test(t.path()));
+        let req = PlanReq {
+            repo: "local/config".into(), file: None, engine: None,
+            library_root: Some(root.display().to_string()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(id.into()),
+        };
+        let files = vec![("model.gguf".to_string(), 4u64, None)];
+        let shards = snapshot_adopt_shards(&root, &sel).await.expect("shards snapshot");
+        let plan = plan_adopt(&app, &req, &root, &json!({}), &files, "config".into(), "Q4".into(), &adopted, &sel, Some(4), None, &shards);
+        let config = plan.get("adopt_config").expect("the approved definition config must be persisted in the adopt plan");
+        assert_eq!(config["launch"]["preset"], "balanced", "the plan binds the instance launch config: {config}");
+        assert_eq!(config["model"]["library_id"], id, "the plan binds the instance row identity: {config}");
+    }
+
+    async fn make_adopt_plan_for(root: &Path, repo: &str, file: &str, id: &str, app: &Arc<App>) -> Value {
+        let path = root.join("models").join(id.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let size = std::fs::metadata(&path).unwrap().len();
+        let sha = plinth_core::hash::sha256_file(&path).unwrap().0;
+        let sel = crate::real::instance_adopt::resolve_selection_row(root, repo, None, file).expect("row resolves");
+        let adopted = crate::real::instance_adopt::find_for_row(root, id, Some(size), Some(&sha)).expect("saved instance matches the row");
+        let req = PlanReq {
+            repo: repo.to_string(), file: Some(file.to_string()), engine: None,
+            library_root: Some(root.display().to_string()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(id.to_string()),
+        };
+        let files = vec![(file.to_string(), size, Some(sha.clone()))];
+        let shards = snapshot_adopt_shards(root, &sel).await.expect("all shards snapshot");
+        plan_adopt(app, &req, root, &json!({}), &files, repo.into(), "Q4".into(), &adopted, &sel, Some(size), Some(&sha), &shards)
+    }
+
+    /// r4966929559: two roots with the same alias and different models, plan.library_root differs
+    /// from the active library, and a library/config/row change after approval is refused with no
+    /// start side effects; the active library is never changed by the refusal.
+    #[tokio::test]
+    async fn adopt_plan_refuses_cross_root_and_post_approval_config_or_library_changes() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let root_a = t.path().join("lib-a");
+        let root_b = t.path().join("lib-b");
+        let id_a = "local/alpha/main/alpha.gguf";
+        let id_b = "local/other/main/other.gguf";
+        let file_a = root_a.join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let file_b = root_b.join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        std::fs::create_dir_all(file_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(file_b.parent().unwrap()).unwrap();
+        std::fs::write(&file_a, b"AAAA").unwrap();
+        std::fs::write(&file_b, b"BBBB").unwrap();
+        let sha_a = plinth_core::hash::sha256_file(&file_a).unwrap().0;
+        let sha_b = plinth_core::hash::sha256_file(&file_b).unwrap().0;
+        put_saved_instance_for_test(&root_a, "alpha", id_a, "alpha.gguf", 4, Some(&sha_a));
+        put_saved_instance_for_test(&root_b, "alpha", id_b, "other.gguf", 4, Some(&sha_b));
+        let app = Arc::new(App::for_test(t.path()));
+        let plan_a = make_adopt_plan_for(&root_a, "local/alpha", "alpha.gguf", id_a, &app).await;
+        let plan_b = make_adopt_plan_for(&root_b, "local/other", "other.gguf", id_b, &app).await;
+        assert_eq!(plan_a["adopt_config"]["model"]["library_id"], id_a);
+        assert_eq!(plan_b["adopt_config"]["model"]["library_id"], id_b);
+
+        // Active B, plan explicitly for A: refused, active stays B, no host/layer/process created.
+        app.settings.lock().unwrap().active_library = Some(root_b.clone());
+        let err = verify_adopt_plan(&app, &PlanRec {
+            id: plan_a["id"].as_str().unwrap().into(), repo: "local/alpha".into(), revision: "imported".into(),
+            file_label: "alpha.gguf".into(), engine: "llama_cpp".into(), library_root: root_a.clone(), files: vec![], json: plan_a.clone(),
+        }).await.expect_err("plan.library_root A must not run against active library B");
+        assert_eq!(err.coded.code, Code::InstanceInvalid);
+        assert_eq!(app.settings.lock().unwrap().active_library.as_deref(), Some(root_b.as_path()), "refusal must not change the active library");
+        assert!(matches!(*app.slot.lock().await, crate::real::state::Slot::Empty), "refusal must not create a host/start side effect");
+        assert!(app.instances.lock().unwrap().is_none(), "refusal must not build an instance layer");
+
+        // Active A: the plan verifies; changing its launch config or row content after approval refuses.
+        app.settings.lock().unwrap().active_library = Some(root_a.clone());
+        let plan_rec_a = PlanRec {
+            id: plan_a["id"].as_str().unwrap().into(), repo: "local/alpha".into(), revision: "imported".into(),
+            file_label: "alpha.gguf".into(), engine: "llama_cpp".into(), library_root: root_a.clone(), files: vec![], json: plan_a.clone(),
+        };
+        let (matched, shards) = verify_adopt_plan(&app, &plan_rec_a).await.expect("active A matches plan.library_root A");
+        assert_eq!((matched.library_id.as_str(), matched.library_root.as_path()), (id_a, root_a.as_path()));
+        assert_eq!(matched.config, plan_a["adopt_config"]);
+        assert!(!shards.is_empty());
+        let inst_file = root_a.join("instances/alpha.json");
+        let original = std::fs::read_to_string(&inst_file).unwrap();
+        let mut changed: Value = serde_json::from_str(&original).unwrap();
+        changed["launch"]["preset"] = json!("long_context");
+        std::fs::write(&inst_file, serde_json::to_vec_pretty(&changed).unwrap()).unwrap();
+        assert!(verify_adopt_plan(&app, &plan_rec_a).await.is_err(), "changed launch config after approval must refuse");
+        assert_eq!(app.settings.lock().unwrap().active_library.as_deref(), Some(root_a.as_path()));
+        std::fs::write(&inst_file, &original).unwrap();
+        verify_adopt_plan(&app, &plan_rec_a).await.expect("restored config verifies");
+        std::fs::write(&file_a, b"ZZZZ").unwrap();
+        assert!(verify_adopt_plan(&app, &plan_rec_a).await.is_err(), "same-length replaced row must refuse");
+        std::fs::write(&file_a, b"AAAA").unwrap();
+        verify_adopt_plan(&app, &plan_rec_a).await.expect("restored row verifies");
+
+        // Library switched after approval (A -> B): refused, active stays B.
+        app.settings.lock().unwrap().active_library = Some(root_b.clone());
+        assert!(verify_adopt_plan(&app, &plan_rec_a).await.is_err(), "post-approval library switch must refuse the A plan");
+        assert_eq!(app.settings.lock().unwrap().active_library.as_deref(), Some(root_b.as_path()));
+        let plan_rec_b = PlanRec {
+            id: plan_b["id"].as_str().unwrap().into(), repo: "local/other".into(), revision: "imported".into(),
+            file_label: "other.gguf".into(), engine: "llama_cpp".into(), library_root: root_b.clone(), files: vec![], json: plan_b.clone(),
+        };
+        let (matched_b, _) = verify_adopt_plan(&app, &plan_rec_b).await.expect("active B matches plan.library_root B");
+        assert_eq!(matched_b.library_id, id_b, "same alias in the active root uses B's approved model only");
+    }
+
+    struct RealChildLauncher {
+        lib: plinth_engines::Library,
+    }
+
+    impl plinth_engines::instances::InstanceLauncher for RealChildLauncher {
+        fn prepare<'a>(&'a self, definition: &'a plinth_engines::instances::Instance) -> plinth_engines::instances::LaunchFut<'a, Result<plinth_engines::instances::InstanceLaunch, plinth_engines::manage::ManageError>> {
+            let alias = definition.alias.clone();
+            let lib_root = self.lib.root().to_path_buf();
+            let model_path = lib_root.join("models").join(definition.model.library_id.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let size = definition.model.size_bytes;
+            Box::pin(async move {
+                let helper = plinth_engines::contract::fake::helper_executable();
+                assert!(helper.is_file(), "run the fake helper build first (looked for {})", helper.display());
+                let engine = plinth_engines::contract::fake::FakeEngine::with_config(
+                    helper,
+                    plinth_engines::contract::fake::FakeConfig { graceful_stop: false, chat_text: format!("answer from {alias}"), ..Default::default() },
+                );
+                let build = engine.manifest().resolve(&lib_root).map_err(|e| plinth_engines::manage::ManageError::new(500, Code::Internal, e.to_string()))?;
+                let prepared = plinth_engines::contract::Prepared {
+                    build,
+                    model: plinth_engines::contract::ModelRef {
+                        name: "contract-model".into(),
+                        format: plinth_engines::contract::ModelFormat::Gguf,
+                        files: vec![model_path.clone()],
+                        companions: Vec::new(),
+                        total_bytes: size,
+                    },
+                    options: plinth_engines::types::LaunchOptions {
+                        alias: Some(alias.clone()),
+                        context: Some(512),
+                        tuning: plinth_engines::types::Tuning { devices: Some(plinth_engines::hardware::Devices::Cpu), ..Default::default() },
+                        ..Default::default()
+                    },
+                    artifacts: std::collections::BTreeMap::new(),
+                    fingerprint: "0".repeat(64),
+                };
+                let locks = plinth_engines::mtp::lock_paths(&[model_path]).map_err(|e| plinth_engines::manage::ManageError::new(500, Code::Internal, e.to_string()))?;
+                Ok(plinth_engines::instances::InstanceLaunch {
+                    engine: Arc::new(engine) as Arc<dyn plinth_engines::contract::Engine>,
+                    prepared,
+                    preset: plinth_engines::types::Preset { id: PresetId::Balanced, label: "Balanced".into(), summary: String::new() },
+                    hw: HardwareFacts { gpus: Vec::new(), ram_total_bytes: 16 << 30, ram_free_bytes: Some(8 << 30) },
+                    locks,
+                    ready_timeout: Some(Duration::from_secs(20)),
+                    poll_interval: Some(Duration::from_millis(25)),
+                })
+            })
+        }
+    }
+
+    async fn desktop_start_rig(t: &tempfile::TempDir) -> (Arc<App>, plinth_engines::Library, Arc<crate::real::instances::Instances>, Arc<plinth_engines::host::EngineHost>, String, String) {
+        let lib = plinth_engines::Library::new(t.path().join("lib"));
+        let id_a = "local/alpha/main/alpha.gguf";
+        let id_b = "local/beta/main/beta.gguf";
+        for (id, bytes) in [(id_a, &b"GGUF-ALPHA"[..]), (id_b, &b"GGUF-BETA!"[..])] {
+            let p = lib.root().join("models").join(id.replace('/', std::path::MAIN_SEPARATOR_STR));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+            let sha = plinth_core::hash::sha256_file(&p).unwrap().0;
+            let alias = if id == id_a { "alpha" } else { "beta" };
+            let def = plinth_engines::instances::Instance::new(
+                alias,
+                None,
+                plinth_engines::instances::EngineRef::new(plinth_engines::types::EngineId::LlamaCpp, "b100", plinth_engines::types::Backend::Cpu, None),
+                plinth_engines::instances::ModelRef { sha256: Some(sha), library_id: id.into(), name: id.rsplit('/').next().unwrap().into(), size_bytes: bytes.len() as u64, shards: 1 },
+                plinth_engines::instances::LaunchParams::default(),
+            );
+            plinth_engines::instances::InstanceStore::new(&lib).put(&def).unwrap();
+        }
+        // A fake llama.cpp b100 CPU build record in this test library so run_info_for_instance resolves it.
+        let build_dir = lib.root().join("engines/llama_cpp/b100-cpu");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::write(build_dir.join("llama-server.exe"), b"fake").unwrap();
+        std::fs::write(build_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b100", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        let data = t.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let inst = Arc::new(crate::real::instances::Instances::build(&lib, None, Arc::new(RealChildLauncher { lib: lib.clone() }), &data, true).unwrap());
+        let gw = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+        let host = Arc::new(plinth_engines::host::EngineHost::new(lib.clone(), gw));
+        host.set_adopted_registry(Some(inst.registry.clone()));
+        let app = Arc::new(App::for_test(t.path()));
+        app.settings.lock().unwrap().active_library = Some(lib.root().to_path_buf());
+        *app.slot.lock().await = crate::real::state::Slot::Host(host.clone());
+        *app.instances.lock().unwrap() = Some(inst.clone());
+        (app, lib, inst, host, id_a.into(), id_b.into())
+    }
+
+    /// r4966929547: the Studio direct adopted start (`start_adopted`, shared by Prepare's adopt plan)
+    /// handles a CleanupStuck stop: ownership/route/process/port/lock/page stay on alpha, beta does not
+    /// start, and after the exact old runner releases, the retry switches to beta normally.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_adopted_cleanup_stuck_keeps_ownership_and_route_then_retries() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        runner_a.fail_next_job_query_for_tests(Duration::from_secs(8));
+        runner_a.set_stop_confirm_margin_for_tests(Duration::from_millis(250));
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted with no window");
+        let ad1 = host.adopted_run().expect("alpha adopted");
+        let alpha_view = runner_a.view();
+        let alpha_port = alpha_view.port.expect("alpha port");
+        let alpha_pid = alpha_view.pid.expect("alpha pid");
+        let alpha_token = engine::adopted_page_token(&ad1);
+        assert_eq!(host.gateway.backend().map(|b| b.port), Some(alpha_port));
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_err(), "alpha holds its model lock");
+        {
+            let page = app.instance.lock().unwrap();
+            assert_eq!((page.state, page.alias.as_str(), page.instance_id.as_str()), ("running", "alpha", alpha_token.as_str()));
+        }
+
+        // beta direct start must retry the adopted stop; CleanupStuck keeps alpha's ownership and route.
+        let err = start_adopted_inner(&app, None, &matched_b, None).await.expect_err("CleanupStuck refuses the successor");
+        assert_eq!(err.coded.code, Code::StopFailed, "{}", err.english());
+        assert_eq!(host.adopted_run().map(|a| a.generation), Some(ad1.generation), "adoption generation unchanged");
+        assert_eq!(host.running().unwrap().instance, engine::adopted_page_token(&ad1), "host instance identity unchanged");
+        assert_eq!(host.gateway.backend().map(|b| b.port), Some(alpha_port), "gateway route still alpha");
+        assert!(plinth_engines::job::process_alive(alpha_pid), "alpha child preserved");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_err(), "alpha port preserved");
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_err(), "alpha model lock preserved");
+        assert_eq!(runner_a.view().state, plinth_engines::runner::RunnerState::Stopping);
+        let beta_view = inst.registry.get("beta").await.unwrap();
+        assert_eq!(beta_view.view.state, plinth_engines::runner::RunnerState::Stopped, "no beta process started");
+        assert!(!beta_view.view.is_published());
+        {
+            let page = app.instance.lock().unwrap();
+            assert_eq!((page.state, page.alias.as_str(), page.instance_id.as_str()), ("running", "alpha", alpha_token.as_str()), "page keeps its truthful current ownership");
+        }
+
+        // Let alpha exit and the watcher finish cleanup once the fault window expires.
+        let c = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
+        let _ = c.post(format!("http://127.0.0.1:{alpha_port}/shutdown")).send().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        loop {
+            if !plinth_engines::job::process_alive(alpha_pid)
+                && runner_a.view().state == plinth_engines::runner::RunnerState::Stopped
+                && std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_ok()
+                && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok()
+                && host.adopted_run().is_none() && host.running().is_none() && host.gateway.backend().is_none()
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "old cleanup did not finish");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Retry: now the exact old runner is gone and beta starts normally.
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("beta starts after cleanup release");
+        let ad_b = host.adopted_run().expect("beta adopted");
+        let beta_view = inst.registry.get("beta").await.unwrap();
+        let beta_pid = beta_view.view.pid.expect("beta pid");
+        assert_eq!(host.running().unwrap().alias, "beta");
+        assert!(plinth_engines::job::process_alive(beta_pid));
+        assert_eq!(host.gateway.backend().map(|b| b.port), beta_view.view.port);
+        assert_eq!(app.instance.lock().unwrap().instance_id, engine::adopted_page_token(&ad_b));
+        {
+            let _gate = app.switch_gate.lock().await;
+            engine::stop_instance_locked_inner(&app, None).await.expect("beta stops cleanly");
+        }
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        assert!(plinth_engines::mtp::maintenance_lock(&beta_model).is_ok(), "beta releases its model lock");
+    }
+
+    /// A stale adopted publication for an older generation of an alias must not stop or hurt a
+    /// newer same-alias runner: the shared pre-start ownership check clears only the stale host
+    /// publication and leaves the new process running, published and locked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn direct_start_ownership_check_does_not_hurt_a_newer_same_alias_process() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let current = runner_a.token();
+        let view = runner_a.view();
+        let pid = view.pid.unwrap();
+        let port = view.port.unwrap();
+        // Overwrite the host publication with a stale adoption identity (as if an old generation had
+        // somehow been published) while the registry's current runner is the new same-alias process.
+        let stale = plinth_engines::host::RunInfo {
+            engine: plinth_engines::types::EngineId::LlamaCpp,
+            build: plinth_engines::types::BuildRef { engine: plinth_engines::types::EngineId::LlamaCpp, version: "old".into(), backend: plinth_engines::types::Backend::Cpu },
+            commit: None, model_name: "alpha".into(), model_path: PathBuf::from("model.gguf"), options: plinth_engines::types::LaunchOptions::default(),
+            preset: PresetId::Balanced, hardware: HardwareFacts::default(), origin: plinth_engines::host::LoadOrigin::Manual,
+            port: 1, alias: "alpha".into(), instance: "old".into(), ready_ms: 0, generation: 0,
+        };
+        host.adopt_run(stale);
+        let outcome = engine::stop_current_adopted_for_start(&app, None, "beta", false).await.expect("stale token handled without stopping the new runner");
+        assert_eq!(outcome, engine::StartStopOutcome::Stopped);
+        assert!(host.adopted_run().is_none(), "stale host publication cleared");
+        assert_eq!(runner_a.token(), current);
+        assert_eq!(runner_a.view().state, plinth_engines::runner::RunnerState::Running, "new same-alias runner stays running");
+        assert!(runner_a.view().is_published());
+        assert!(plinth_engines::job::process_alive(pid), "new same-alias process stays alive");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err(), "new same-alias port stays bound");
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_err(), "new same-alias model lock stays held");
+        // Cleanup only the fixture's own new runner.
+        let _ = inst.registry.stop_generation("alpha", current).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while plinth_engines::job::process_alive(pid) || plinth_engines::mtp::maintenance_lock(&alpha_model).is_err() {
+            assert!(std::time::Instant::now() < deadline, "fixture cleanup did not finish");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }

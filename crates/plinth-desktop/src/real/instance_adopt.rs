@@ -25,6 +25,7 @@ pub(super) struct RowSelection {
 #[derive(Debug, Clone)]
 pub(super) struct AdoptMatch {
     pub alias: String,
+    pub library_root: PathBuf,
     pub library_id: String,
     pub repo: String,
     pub folder: String,
@@ -34,6 +35,20 @@ pub(super) struct AdoptMatch {
     pub preset: Option<String>,
     pub size_bytes: u64,
     pub sha256: Option<String>,
+    /// The approved definition's launch/row/engine configuration (without diagnostics).
+    pub config: Value,
+}
+
+/// The configuration parts of an instance definition that an approval binds: the alias, the
+/// model row/shards identity, the engine build selection and the launch parameters/docs.
+fn definition_config(v: &Value) -> Value {
+    serde_json::json!({
+        "alias": v.get("alias").cloned().unwrap_or(Value::Null),
+        "model_alias": v.get("model_alias").cloned().unwrap_or(Value::Null),
+        "engine": v.get("engine").cloned().unwrap_or(Value::Null),
+        "model": v.get("model").cloned().unwrap_or(Value::Null),
+        "launch": v.get("launch").cloned().unwrap_or(Value::Null),
+    })
 }
 
 /// The exact parts of a valid library row file id: repo (`owner/name`), row folder, file path and
@@ -56,6 +71,7 @@ pub(super) fn identity_of_library_id(library_id: &str) -> Option<AdoptMatch> {
     let revision = plinth_hub::probe::is_commit(&folder).then(|| folder.clone());
     Some(AdoptMatch {
         alias: String::new(),
+        library_root: PathBuf::new(),
         library_id: library_id.to_string(),
         repo,
         folder,
@@ -65,6 +81,7 @@ pub(super) fn identity_of_library_id(library_id: &str) -> Option<AdoptMatch> {
         preset: None,
         size_bytes: 0,
         sha256: None,
+        config: Value::Null,
     })
 }
 
@@ -217,6 +234,7 @@ fn read_matches(root: &Path, expected_id: &str, selected_size: Option<u64>, sele
         let Some(engine) = v["engine"]["id"].as_str().filter(|e| !e.is_empty()) else { continue };
         out.push(AdoptMatch {
             alias: alias.to_string(),
+            library_root: root.to_path_buf(),
             library_id: libid.to_string(),
             repo: repo.clone(),
             folder: folder.clone(),
@@ -226,6 +244,7 @@ fn read_matches(root: &Path, expected_id: &str, selected_size: Option<u64>, sele
             preset: v["launch"]["preset"].as_str().map(str::to_string),
             size_bytes: size,
             sha256: sha.map(str::to_string),
+            config: definition_config(&v),
         });
     }
     out
@@ -286,6 +305,7 @@ pub(super) fn verify_alias_checked(
     let revision = plinth_hub::probe::is_commit(&folder).then(|| folder.clone());
     Some(AdoptMatch {
         alias: alias.to_string(),
+        library_root: root.to_path_buf(),
         library_id: libid.to_string(),
         repo,
         folder,
@@ -295,6 +315,7 @@ pub(super) fn verify_alias_checked(
         preset: v["launch"]["preset"].as_str().map(str::to_string),
         size_bytes: size,
         sha256: sha.map(str::to_string),
+        config: definition_config(&v),
     })
 }
 

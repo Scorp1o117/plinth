@@ -237,6 +237,9 @@ pub fn bind(app: &Arc<App>, host: &Arc<EngineHost>, launcher: Arc<dyn InstanceLa
         }
     };
     let inst = Arc::new(inst);
+    // Every host knows the registry that owns an adopted runner's process/port/locks, so a
+    // gateway or management switch can stop exactly that runner generation before a successor.
+    host.set_adopted_registry(Some(inst.registry.clone()));
     *lock(app) = Some(inst.clone());
     inst
 }
@@ -259,6 +262,12 @@ pub fn layer(app: &App) -> Result<Arc<Instances>, UiErr> {
 /// The layer of the library the app serves now, ensuring the engine host that owns it exists: a command that arrives
 /// before any host was built brings one up for the current library root, exactly as the workspace does.
 pub async fn ensure(app: &Arc<App>, handle: &tauri::AppHandle) -> Result<Arc<Instances>, UiErr> {
+    ensure_inner(app, Some(handle)).await
+}
+
+/// The same lookup with an optional handle: an already-bound layer of the active library is
+/// returned without touching Tauri; only creating a new host needs the window handle.
+pub(super) async fn ensure_inner(app: &Arc<App>, handle: Option<&tauri::AppHandle>) -> Result<Arc<Instances>, UiErr> {
     let root = app.library_root().await;
     let built = lock(app).clone();
     if let Some(inst) = built {
@@ -266,6 +275,7 @@ pub async fn ensure(app: &Arc<App>, handle: &tauri::AppHandle) -> Result<Arc<Ins
             return Ok(inst);
         }
     }
+    let Some(handle) = handle else { return Err(UiErr::of(Coded::new(Code::InternalState))) };
     super::engine::ensure_host(app, handle, &root).await?;
     layer(app)
 }
@@ -542,6 +552,12 @@ fn migration_json(m: &Migration) -> Value {
 /// The record an operation names, resolved the way the CLI resolves it (§1.5): a file that exists but cannot be used
 /// is `instance_unreadable` with its own sentence (the file is kept untouched, never moved aside), and a name no file
 /// declares is `instance_unknown`.
+/// Whether `alias` names a readable/valid definition before a start/stop touches any running
+/// adopted publication (unknown/unreadable is refused without side effects).
+pub(super) fn definition_exists(inst: &Instances, alias: &str) -> Result<(), UiErr> {
+    definition(inst, alias).map(|_| ())
+}
+
 fn definition(inst: &Instances, alias: &str) -> Result<Instance, UiErr> {
     inst.store.get(alias).map_err(managed)
 }

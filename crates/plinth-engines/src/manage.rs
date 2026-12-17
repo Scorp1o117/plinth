@@ -65,7 +65,7 @@ impl ManageError {
     /// loaded, or a request is in flight so the model that runs may not be stopped yet. Sent as `Retry-After`.
     pub fn retry_after(&self) -> Option<u64> {
         match self.coded().code {
-            Code::AnotherModelLoading | Code::SwitchBusy => Some(crate::autoload::RETRY_AFTER_SECS),
+            Code::AnotherModelLoading | Code::SwitchBusy | Code::StopFailed => Some(crate::autoload::RETRY_AFTER_SECS),
             _ => None,
         }
     }
@@ -581,7 +581,7 @@ pub(crate) fn plain(e: &Error) -> String {
 /// The HTTP status a refusal code is answered with.
 pub(crate) fn refusal_status(code: Code) -> u16 {
     match code {
-        Code::AnotherModelRunning | Code::AnotherModelLoading | Code::NeedsPreparation | Code::SwitchBusy => 409,
+        Code::AnotherModelRunning | Code::AnotherModelLoading | Code::NeedsPreparation | Code::SwitchBusy | Code::StopFailed => 409,
         Code::EstimateUnavailable => 422,
         _ => 503,
     }

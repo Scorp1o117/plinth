@@ -163,9 +163,19 @@ async fn acquire_build(app: &Arc<App>, handle: &AppHandle, root: &Path, allow_do
 /// The engine host for `root`, created on first use around the gateway that started with the app.
 /// A new host gets its own pump for the supervisor's push events.
 pub async fn ensure_host(app: &Arc<App>, handle: &AppHandle, root: &Path) -> Result<Arc<EngineHost>, UiErr> {
+    ensure_host_inner(app, Some(handle), root).await
+}
+
+/// The host lookup/creation with an optional Tauri handle: commands pass `Some`, a library test
+/// that already installed the host passes `None` and never creates a new host without a handle.
+pub(super) async fn ensure_host_inner(app: &Arc<App>, handle: Option<&AppHandle>, root: &Path) -> Result<Arc<EngineHost>, UiErr> {
     let mut g = app.slot.lock().await;
     match std::mem::replace(&mut *g, Slot::Empty) {
         Slot::Pending(gw) => {
+            let Some(handle) = handle else {
+                *g = Slot::Pending(gw);
+                return Err(UiErr::new(Coded::new(Code::InternalState), &[]));
+            };
             let h = Arc::new(EngineHost::new(EngLibrary::new(root), gw));
             on_new_host(app, handle, &h);
             *g = Slot::Host(h.clone());
@@ -186,6 +196,10 @@ pub async fn ensure_host(app: &Arc<App>, handle: &AppHandle, root: &Path) -> Res
                 *g = Slot::Host(h);
                 return Err(UiErr::new(Coded::new(Code::LibMoveBlockedRunning), &[GO_WORKSPACE]));
             }
+            let Some(handle) = handle else {
+                *g = Slot::Host(h);
+                return Err(UiErr::new(Coded::new(Code::InternalState), &[]));
+            };
             match Arc::try_unwrap(h) {
                 Ok(old) => {
                     old.metrics.shutdown();
@@ -291,13 +305,21 @@ pub(super) fn proc_mem_mb(pid: u32) -> u32 {
 }
 
 pub(crate) fn set_instance(app: &Arc<App>, handle: &AppHandle, f: impl FnOnce(&mut Instance)) {
+    set_instance_opt(app, Some(handle), f);
+}
+
+/// The same page mutation with an optional handle: commands emit to the window; a backend test
+/// that has no Tauri window still updates the same page state and verifies it.
+pub(super) fn set_instance_opt(app: &Arc<App>, handle: Option<&AppHandle>, f: impl FnOnce(&mut Instance)) {
     {
         let mut g = app.instance.lock().unwrap();
         f(&mut g);
         // The UI owns the operation. A stopped page is free, and a new Host publication can succeed a finished UI error.
         g.owner = if g.state == "stopped" { Owner::None } else { Owner::Ui };
     }
-    app.emit_instance(handle);
+    if let Some(handle) = handle {
+        app.emit_instance(handle);
+    }
 }
 
 /// The options the Parameters screen saved for this file (the `preset` value it sends), or the sentence that refuses
@@ -476,11 +498,13 @@ fn stop_before_start(switching: bool, adopted_pending: bool) -> bool {
 /// approval holds the start to the content recorded by a specialist engine's prepare plan.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, library_id: Option<&str>) -> Result<(), UiErr> {
-    start_resolved(app, handle, repo, file, engine, preset, profile, approved, revision, library_id, false).await
+    // Every model start/switch shares the single switch gate; the body below assumes it is held.
+    let _gate = app.switch_gate.lock().await;
+    start_resolved_locked(app, handle, repo, file, engine, preset, profile, approved, revision, library_id, false).await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, library_id: Option<&str>, switching: bool) -> Result<(), UiErr> {
+async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, library_id: Option<&str>, switching: bool) -> Result<(), UiErr> {
     let adopted_pending = active_adopted_run(app).await.is_some();
     let stop_first = stop_before_start(switching, adopted_pending);
     let fail_with = |u: UiErr, offer: Option<FallbackOffer>| -> UiErr {
@@ -911,6 +935,12 @@ pub async fn stop_instance(app: &Arc<App>, handle: &AppHandle) -> Result<(), UiE
 
 /// The body of Stop for a caller that already holds `switch_gate` (the model switch itself).
 pub(super) async fn stop_instance_locked(app: &Arc<App>, handle: &AppHandle) -> Result<(), UiErr> {
+    stop_instance_locked_inner(app, Some(handle)).await
+}
+
+/// The stop body with an optional Tauri handle: commands pass `Some` and update/emit the page;
+/// a backend test with no window still stops the exact run and updates the same page state.
+pub(super) async fn stop_instance_locked_inner(app: &Arc<App>, handle: Option<&AppHandle>) -> Result<(), UiErr> {
     let (state, token_before) = {
         let i = app.instance.lock().unwrap();
         (i.state, i.instance_id.clone())
@@ -928,7 +958,7 @@ pub(super) async fn stop_instance_locked(app: &Arc<App>, handle: &AppHandle) -> 
     if state == "stopped" && adopted.is_none() {
         return Ok(());
     }
-    set_instance(app, handle, |i| {
+    set_instance_opt(app, handle, |i| {
         i.state = "stopping";
         i.message = Some(Coded::new(Code::InstStopping));
     });
@@ -937,7 +967,7 @@ pub(super) async fn stop_instance_locked(app: &Arc<App>, handle: &AppHandle) -> 
             Ok(l) => l,
             Err(u) => {
                 let coded = Coded::new(Code::StopFailed).with("detail", u.english());
-                set_instance(app, handle, |i| {
+                set_instance_opt(app, handle, |i| {
                     if i.instance_id == token_before {
                         i.state = "error";
                         i.message = Some(coded.clone());
@@ -956,7 +986,7 @@ pub(super) async fn stop_instance_locked(app: &Arc<App>, handle: &AppHandle) -> 
             }
             *app.run_dir.lock().unwrap() = None;
             *app.launch_spec.lock().unwrap() = None;
-            set_instance(app, handle, |i| {
+            set_instance_opt(app, handle, |i| {
                 if i.instance_id == token_before {
                     *i = Instance::stopped();
                 }
@@ -971,7 +1001,7 @@ pub(super) async fn stop_instance_locked(app: &Arc<App>, handle: &AppHandle) -> 
                 }
                 *app.run_dir.lock().unwrap() = None;
                 *app.launch_spec.lock().unwrap() = None;
-                set_instance(app, handle, |i| {
+                set_instance_opt(app, handle, |i| {
                     if i.instance_id == token_before || i.state == "stopping" {
                         *i = Instance::stopped();
                     }
@@ -988,9 +1018,11 @@ pub(super) async fn stop_instance_locked(app: &Arc<App>, handle: &AppHandle) -> 
                     .unwrap_or_else(|| u.english());
                 // The stop did not complete: the registry still owns the run and the host keeps
                 // its publication unless the runner itself emitted a terminal event.
-                app.log(handle, "error", "engines", format!("The instance could not be stopped: {detail}"));
+                if let Some(handle) = handle {
+                    app.log(handle, "error", "engines", format!("The instance could not be stopped: {detail}"));
+                }
                 let coded = Coded::new(Code::StopFailed).with("detail", detail.clone());
-                set_instance(app, handle, |i| {
+                set_instance_opt(app, handle, |i| {
                     if i.instance_id == token_before {
                         i.state = "error";
                         i.message = Some(coded.clone());
@@ -1003,17 +1035,23 @@ pub(super) async fn stop_instance_locked(app: &Arc<App>, handle: &AppHandle) -> 
         let mut failure: Option<String> = None;
         if let Some(h) = &host {
             match h.stop().await {
-                Ok(st) => app.log(handle, "info", "engines", format!("The instance stopped ({}) and its port is free", st.id)),
+                Ok(st) => {
+                    if let Some(handle) = handle {
+                        app.log(handle, "info", "engines", format!("The instance stopped ({}) and its port is free", st.id));
+                    }
+                }
                 Err(plinth_engines::Error::NotRunning) => {}
                 Err(e) => {
-                    app.log(handle, "error", "engines", format!("A problem while stopping: {e}"));
+                    if let Some(handle) = handle {
+                        app.log(handle, "error", "engines", format!("A problem while stopping: {e}"));
+                    }
                     failure = Some(e.to_string());
                 }
             }
         }
         if let Some(detail) = failure {
             let coded = Coded::new(Code::StopFailed).with("detail", detail.clone());
-            set_instance(app, handle, |i| {
+            set_instance_opt(app, handle, |i| {
                 if i.instance_id == token_before || i.state == "stopping" {
                     i.state = "error";
                     i.message = Some(coded.clone());
@@ -1023,12 +1061,78 @@ pub(super) async fn stop_instance_locked(app: &Arc<App>, handle: &AppHandle) -> 
         }
         *app.run_dir.lock().unwrap() = None;
         *app.launch_spec.lock().unwrap() = None;
-        set_instance(app, handle, |i| {
+        set_instance_opt(app, handle, |i| {
             if i.instance_id == token_before || i.state == "stopping" {
                 *i = Instance::stopped();
             }
         });
         Ok(())
+    }
+}
+
+/// What the shared pre-start ownership check did with the host's current adopted publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartStopOutcome {
+    /// There was no adopted publication to stop.
+    NoAdopted,
+    /// The target alias is the exact adopted runner already published; an idempotent start keeps it.
+    KeptCurrent,
+    /// The exact adopted publication was stopped and cleared; its process, port and locks are free.
+    Stopped,
+}
+
+/// Every direct adopted start entry (Studio `instance_start`, the Prepare adopt plan, the instances
+/// screen start/restart) calls this while holding `switch_gate`.
+///
+/// - If the target is the exact adopted runner already published, a plain start keeps it (idempotent).
+/// - Otherwise the host's adopted publication is stopped through the exact runner generation.
+///   On any failure (for example `CleanupStuck`) the host publication, route, process, port and
+///   model locks stay intact, the page is restored to the state it had, and the caller returns
+///   before starting any successor.
+/// - A newer same-alias runner (a restart or a recreated runner) is left untouched by the exact
+///   token check inside `stop_instance_locked_inner`.
+pub(super) async fn stop_current_adopted_for_start(
+    app: &Arc<App>,
+    handle: Option<&AppHandle>,
+    target_alias: &str,
+    restarting: bool,
+) -> Result<StartStopOutcome, UiErr> {
+    let host = {
+        let g = app.slot.lock().await;
+        match &*g {
+            Slot::Host(h) => Some(h.clone()),
+            _ => None,
+        }
+    };
+    let Some(ad) = host.as_ref().and_then(|h| h.adopted_run()) else {
+        return Ok(StartStopOutcome::NoAdopted);
+    };
+    if !restarting && ad.alias.eq_ignore_ascii_case(target_alias) {
+        if let Ok(layer) = super::instances::layer(app) {
+            let token = super::instances::runner_token(&layer, &ad.alias).await;
+            if token == Some(ad.runner_token()) {
+                let live = layer.registry.get(&ad.alias).await;
+                if live.as_ref().is_some_and(|l| l.view.is_published() && l.view.generation == ad.runner_generation) {
+                    return Ok(StartStopOutcome::KeptCurrent);
+                }
+            }
+        }
+    }
+    let snapshot = app.instance.lock().unwrap().clone();
+    match stop_instance_locked_inner(app, handle).await {
+        Ok(()) => Ok(StartStopOutcome::Stopped),
+        Err(e) => {
+            {
+                let mut i = app.instance.lock().unwrap();
+                if i.instance_id == snapshot.instance_id {
+                    *i = snapshot;
+                }
+            }
+            if let Some(handle) = handle {
+                app.emit_instance(handle);
+            }
+            Err(e)
+        }
     }
 }
 
@@ -1086,11 +1190,11 @@ pub async fn switch_instance(
         Err(_) => return Err(busy(&name)),
         Ok(SwitchAction::StopThenStart) => {
             app.log(handle, "info", "engines", format!("Checking {repo} ({file}) before switching from {name}"));
-            return start_resolved(app, handle, repo, file, engine, preset, profile, None, revision, library_id, true).await;
+            return start_resolved_locked(app, handle, repo, file, engine, preset, profile, None, revision, library_id, true).await;
         }
         Ok(SwitchAction::Start) => {}
     }
-    start_instance_approved(app, handle, repo, file, engine, preset, profile, None, revision, library_id).await
+    start_resolved_locked(app, handle, repo, file, engine, preset, profile, None, revision, library_id, false).await
 }
 
 /// Quit: stop the engine and close the gateway before the process goes.

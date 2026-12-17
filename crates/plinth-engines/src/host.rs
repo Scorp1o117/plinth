@@ -10,7 +10,8 @@ use crate::gateway::{self, ActiveBackend, Gateway};
 use crate::hardware::HardwareFacts;
 use crate::library::Library;
 use crate::metrics::{MetricsConfig, MetricsService};
-use crate::runner::{InstanceRunner, RunnerEvent, RunnerState, RunnerToken};
+use crate::instances::InstanceRegistry;
+use crate::runner::{InstanceRunner, RunnerEvent, RunnerFailure, RunnerState, RunnerToken};
 use crate::supervisor::{EngineEvent, InstanceState, InstanceStatus, StartOptions, Supervisor};
 use crate::types::*;
 use plinth_core::msg::Code;
@@ -29,6 +30,14 @@ fn inputs_refusal(model: &ModelFiles, why: &str) -> crate::error::Error {
         format!("The files of {} are not the ones Plinth estimated for this start: {why}. Nothing was started; load it again.", model.name),
         params,
     )
+}
+
+/// A switch that cannot stop the adopted runner is a temporary structured conflict (409
+/// `stop_failed`), never an internal error: the adopted run, route and locks stay as they are.
+fn adopted_stop_refusal(detail: String) -> crate::error::Error {
+    let mut params = serde_json::Map::new();
+    params.insert("detail".into(), detail.clone().into());
+    crate::error::Error::refused(Code::StopFailed, detail, params)
 }
 
 /// Stops the engine a Host start made when the start ends without publishing it: an error or a dropped future during warm-up, the
@@ -86,6 +95,10 @@ pub struct EngineHost {
     publish: Arc<std::sync::Mutex<PublishState>>,
     /// The adopted registry publication the host currently serves, when it is not a supervisor run.
     adopted: Arc<StdMutex<Option<AdoptedRun>>>,
+    /// The registry that owns an adopted runner's process, port and model locks. A switch that
+    /// replaces an adopted publication stops exactly that runner generation through it; a failed
+    /// cleanup keeps the adopted publication and route intact. `None` keeps the structured refusal.
+    adopted_registry: StdMutex<Option<InstanceRegistry>>,
     /// Serializes publication changes (publish, replace, clear) so a late event cannot interleave
     /// with a takeover of the same alias.
     publication: Arc<StdMutex<()>>,
@@ -467,6 +480,7 @@ impl EngineHost {
             _running_keep: running_keep,
             publish,
             adopted,
+            adopted_registry: StdMutex::new(None),
             publication,
             op: tokio::sync::Mutex::new(()),
             gates: Default::default(),
@@ -479,6 +493,50 @@ impl EngineHost {
     #[doc(hidden)]
     pub fn set_free_ram_override(&self, v: Option<Option<u64>>) {
         *self.free_ram_override.lock().unwrap() = v;
+    }
+
+    /// Registers the registry that can stop an adopted registry runner by its exact alias,
+    /// runner id and launch generation before a switch may start a successor.
+    pub fn set_adopted_registry(&self, registry: Option<InstanceRegistry>) {
+        *self.adopted_registry.lock().unwrap_or_else(|p| p.into_inner()) = registry;
+    }
+
+    /// Stops the exact adopted runner this publication names, or refuses with a structured
+    /// conflict while keeping the publication, gateway route, process, port and model locks.
+    async fn stop_adopted_for_switch(&self, adopted: &AdoptedRun) -> Result<()> {
+        let registry = self.adopted_registry.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let Some(registry) = registry else {
+            return Err(adopted_stop_refusal(format!(
+                "the adopted instance {:?} is still published on this host and no exact stop path is available; stop it before starting another model",
+                adopted.alias
+            )));
+        };
+        match registry.stop_generation(&adopted.alias, adopted.runner_token()).await {
+            Ok(outcome) if outcome.error.is_none() => {
+                // The registry confirmed the tree empty and released the process, port and locks.
+                // Clear only this exact publication generation; a late stop event is a no-op.
+                self.clear_adopted_generation(adopted.generation, Ended::Replaced);
+                Ok(())
+            }
+            Ok(outcome) => match outcome.error.expect("checked above") {
+                RunnerFailure::Refused { detail } => {
+                    // A concurrent restart/recreation replaced the runner: leave the newer process
+                    // untouched, clear only this stale publication generation, and refuse the switch
+                    // so the newer launch is not overwritten under its owner.
+                    self.clear_adopted_generation(adopted.generation, Ended::Replaced);
+                    Err(adopted_stop_refusal(format!("instance {:?} was replaced while switching: {detail}", adopted.alias)))
+                }
+                other => Err(adopted_stop_refusal(format!(
+                    "instance {:?} could not be stopped: {}",
+                    adopted.alias,
+                    other.detail()
+                ))),
+            },
+            Err(e) => Err(adopted_stop_refusal(format!(
+                "instance {:?} could not be stopped: {}",
+                adopted.alias, e.message
+            ))),
+        }
     }
 
     /// The engine's own free-RAM figure, as a note for the report. It is a note and never a refusal: PolyStrata maps a table of
@@ -895,6 +953,11 @@ impl EngineHost {
         self.sync_point("start.requested").await;
         let _op = self.op.lock().await;
         self.sync_point("start.locked").await;
+        // Without replace, a model that appeared meanwhile (here an adopted registry publication)
+        // keeps running: refuse like any other running model, never stop it.
+        if let Some(ad) = self.adopted_run() {
+            return Err(crate::error::Error::another_model_running(&ad.alias));
+        }
         if let Some(s) = self.supervisor.status().await {
             if !matches!(s.state, crate::supervisor::InstanceState::Crashed { .. }) {
                 return Err(crate::error::Error::another_model_running(&s.alias));
@@ -952,13 +1015,6 @@ impl EngineHost {
         // point. A caller with no record (the update restart, a test) gets one built here: resolve, lock, and resolve again, so the
         // files it locks are the files it uses.
         let side = adapter.side_inputs();
-        // A successor must never be planned or started over an adopted registry publication:
-        // its runner owns the old process, port and model locks until an exact stop clears it.
-        if self.adopted_run().is_some() {
-            return Err(crate::error::Error::Unsupported(
-                "the adopted instance is still published on this host; stop it before starting another model".into(),
-            ));
-        }
         let (record, locks) = match estimated {
             Some(record) => {
                 let locks = crate::mtp::lock_paths(&record.lock_paths())?;
@@ -1028,6 +1084,12 @@ impl EngineHost {
         {
             let (build, model_file) = (plan.build.clone(), model.shards.first().cloned());
             let _ = blocking(|| crate::caps::ensure_recorded(&self.library, &build, model_file.as_deref()));
+        }
+        // The successor is planned and prepared (validated under its model locks). Only now stop
+        // the adopted registry publication this host serves: on a failed cleanup the adoption,
+        // gateway route, process, port and locks stay exactly as they are and nothing starts.
+        if let Some(ad) = self.adopted_run() {
+            self.stop_adopted_for_switch(&ad).await?;
         }
         self.gateway.set_backend(None);
         self.end_running(Ended::Replaced);
