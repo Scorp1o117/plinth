@@ -241,6 +241,11 @@ function importHtml() {
   const sel = i?.selected || [];
   const total = i?.candidates?.length || 0;
   const all = total > 0 && sel.length === total;
+  const hasMixedWeights = i?.folder_hint === 'mixed_weights';
+  const folderHint = hasMixedWeights ? 'models.import_mixed_weights'
+    : i?.folder_hint === 'multiple_folders' ? 'models.import_multiple_folders' : null;
+  const totalLabel = hasMixedWeights ? th('models.import_entries', { n: raw(total) })
+    : total === 1 ? t('models.one_model_in_this_folder') : th('models.models_in_this_folder', { n: raw(total) });
   return `<section class="card" aria-labelledby="h-imp">
     <header><h2 class="t-card" id="h-imp">${t('common.i_already_have_model_files')}</h2>${ico('folder')}</header>
     <p class="t-meta">${t('models.choose_the_folder_that_holds')}${hint('hardlink', t('common.what_is_a_hard_link'))}</p>
@@ -248,8 +253,9 @@ function importHtml() {
     ${i?.error ? errorBlock({ what: t('common.this_folder_cant_be_used'), why: i.error, next: [{ label: t('models.choose_again'), action: 'imp-pick' }] }) : ''}
     ${i?.conflict ? `<div class="err-block" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${esc(i.conflict.what)}</p><p class="t-meta">${esc(i.conflict.why)}</p><div class="chips"><button class="btn btn-primary sm" data-action="imp-replace" ${S.importing ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('models.replace_existing')}</button><button class="btn btn-ghost sm" data-action="imp-conflict-back">${t('common.cancel')}</button></div></div></div>` : ''}
     ${total ? `<div class="imp-res">
-      <div class="acts-row"><p class="t-item">${total === 1 ? t('models.one_model_in_this_folder') : th('models.models_in_this_folder', { n: raw(total) })}${i.guess_repo ? th('models.looks_like', { guess_repo: i.guess_repo }) : ''}</p>
+      <div class="acts-row"><p class="t-item">${totalLabel}${i.guess_repo ? th('models.looks_like', { guess_repo: i.guess_repo }) : ''}</p>
         ${total > 1 ? `<button class="btn btn-ghost sm" data-action="imp-toggle" data-mode="${all ? 'none' : 'all'}">${ico(all ? 'check' : 'plus', true)}${all ? t('models.select_none') : t('models.select_all')}</button>` : ''}</div>
+      ${folderHint && !i.added && !i.error && !i.conflict ? `<p class="t-meta" id="import-folder-hint" role="status">${ico('info', true)} ${t(folderHint)}</p>` : ''}
       <ul class="items imp-cands">${candidateRows(i.candidates, sel)}</ul>
       ${i.depth_limited ? `<p class="t-meta">${ico('info', true)} ${t('models.scan_depth_limited')}</p>` : ''}
       ${importStorageHtml(i)}

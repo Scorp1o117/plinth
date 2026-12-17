@@ -9,7 +9,7 @@
 //! A folder that holds weights directly is one model, exactly as it always was, and keeps its manifest id
 //! `local/<folder name>`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -134,9 +134,9 @@ impl Library {
         if target.files.iter().any(|p| p.eq_ignore_ascii_case(MANIFEST_FILE) || p.eq_ignore_ascii_case(IMPORT_SIDECAR)) {
             return Err(Error::InvalidRequest(format!("{} contains a file name reserved for Plinth's import records", target.dir.display())));
         }
-        // A LoRA adapter is not a model (issue #81): its header says `general.type=adapter` (the
-        // 66 MB P3-LoRA-r2-F16.gguf beside a model). Refuse it here, naming what it is, instead of
-        // importing it as a model that only fails later inside an engine.
+        // Standalone or ambiguous GGUF adapter imports are still refused (issue #81). The scanner
+        // omits only adapters beside a confirmed base model (issue #334). Keep this check before
+        // hashing or linking in case any selected file's contents changed after the scan.
         for rel in &target.files {
             if rel.to_ascii_lowercase().ends_with(".gguf") && !is_projector_file(rel) {
                 let abs = target.dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -953,6 +953,139 @@ fn list_dir(root: &Path, dir: &Path, st: &mut Scan) -> Result<(Vec<String>, Vec<
     Ok((files, dirs))
 }
 
+/// Whether `name` is `expected` with only the `.gguf` extension's ASCII case different. The full
+/// stem (base, part number and total) must match exactly: `parse_shard_name` reads numeric fields
+/// with `u32::from_str`, which accepts a leading `+`, so `Base-+0002-of-00002.GGUF` must not stand
+/// in for the canonical `Base-00002-of-00002.gguf`.
+fn extension_case_variant(name: &str, expected: &str) -> bool {
+    let Some(stem) = expected.strip_suffix(".gguf") else { return false };
+    let Some((name_stem, ext)) = name.rsplit_once('.') else { return false };
+    name_stem == stem && ext.eq_ignore_ascii_case("gguf")
+}
+
+/// Return header-identified adapters to leave out of a folder that also holds a confirmed GGUF base.
+fn gguf_adapters_beside_model<'a>(dir: &Path, files: &'a [String]) -> BTreeSet<&'a str> {
+    let weights = || files.iter().filter(|f| ModelFormat::of(f) == Some(ModelFormat::Gguf) && is_weight_file_at(&dir.join(f)));
+    if weights().take(2).count() < 2 {
+        return BTreeSet::new();
+    }
+    #[derive(Default)]
+    struct Copies<'a> {
+        canonical: Vec<(&'a str, ImportRole)>,
+        renamed: BTreeMap<String, Option<ImportRole>>,
+    }
+
+    use crate::gguf_peek::ImportRole;
+    let mut has_model = false;
+    let mut adapters = BTreeSet::new();
+    let mut split_groups = BTreeMap::<(String, u32), BTreeMap<u32, Copies<'a>>>::new();
+    for name in weights() {
+        let role = crate::gguf_peek::import_role(&dir.join(name));
+        match role {
+            ImportRole::Adapter => {
+                adapters.insert(name.as_str());
+            }
+            ImportRole::PrimaryModel => has_model = true,
+            // A weighted first shard only establishes a base once its complete split is confirmed
+            // below; otherwise a sibling LoRA must stay in the candidate so the adapter guard applies.
+            ImportRole::WeightedFirst { .. } => {}
+            _ => {}
+        }
+        if let Some(part) = plinth_core::shard::parse_shard_name(name) {
+            let key = if cfg!(windows) { part.base.to_ascii_lowercase() } else { part.base.clone() };
+            let copies = split_groups.entry((key, part.total)).or_default().entry(part.index).or_default();
+            if part.renamed {
+                copies.renamed.entry(part.base).and_modify(|slot| *slot = None).or_insert(Some(role));
+            } else if name == &part.expected
+                || (cfg!(windows) && name.eq_ignore_ascii_case(&part.expected))
+                || extension_case_variant(name, &part.expected)
+            {
+                // An unrenamed shard is canonical when its stem is the expected stem and only the
+                // `.gguf` extension may differ in case (or the Windows filesystem matches it).
+                copies.canonical.push((name, role));
+            }
+        }
+    }
+
+    let regular_file = |name: &str| fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.file_type().is_file());
+    // Pick the canonical copy of a later part without letting a differently cased copy mask a
+    // broken exact shard. Exact expected names win; otherwise a unique extension-case variant is
+    // accepted only when its full stem matches (ASCII case may differ only in `.gguf`), or a
+    // filesystem match resolves the expected name (an NTFS directory may be case-insensitive).
+    let canonical_role = |copies: &Copies<'a>, expected: &str| -> std::result::Result<Option<ImportRole>, ()> {
+        if let Some((_, role)) = copies.canonical.iter().find(|(name, _)| *name == expected) {
+            return Ok(Some(*role));
+        }
+        if copies.canonical.len() == 1 {
+            let (name, role) = copies.canonical[0];
+            if extension_case_variant(name, expected) || regular_file(expected) {
+                return Ok(Some(role));
+            }
+            return Ok(None);
+        }
+        if copies.canonical.is_empty() { Ok(None) } else { Err(()) }
+    };
+    // Anchor the engine's expected names to the first part. Canonical Windows names may differ
+    // in case; require that the actual filesystem resolves them, since NTFS directories can be
+    // case-sensitive. Downloader renames still use the engine's exact-base matching.
+    let complete_split_first = split_groups.iter().any(|((_, count), parts)| {
+        if *count < 2 || parts.len() != *count as usize {
+            return false;
+        }
+        let Some(first) = parts.get(&1) else { return false };
+        let mut first_candidates: Vec<(String, ImportRole)> = Vec::new();
+        if !first.canonical.is_empty() {
+            let Some((first_name, _)) = first.canonical.first() else { return false };
+            let Some(parsed) = plinth_core::shard::parse_shard_name(first_name) else { return false };
+            let base = parsed.base;
+            if !first.canonical.iter().all(|(name, _)| plinth_core::shard::parse_shard_name(name).is_some_and(|p| p.base == base)) {
+                return false;
+            }
+            let expected = format!("{base}-00001-of-{count:05}.gguf");
+            let role = if let Some((_, role)) = first.canonical.iter().find(|(name, _)| *name == expected) {
+                *role
+            } else if first.canonical.len() == 1 {
+                first.canonical[0].1
+            } else {
+                return false;
+            };
+            first_candidates.push((base, role));
+        } else {
+            // Distinct downloader-renamed first shards have their own exact bases; each can
+            // establish a complete split independently instead of making the whole group ambiguous.
+            for (base, role) in &first.renamed {
+                if let Some(role) = role {
+                    first_candidates.push((base.clone(), *role));
+                }
+            }
+        }
+        if first_candidates.is_empty() {
+            return false;
+        }
+
+        first_candidates.into_iter().any(|(base, first_role)| {
+            if !matches!(
+                first_role,
+                ImportRole::MetadataOnlyFirst { count: declared } | ImportRole::WeightedFirst { count: declared }
+                    if declared == u64::from(*count)
+            ) {
+                return false;
+            }
+            parts.range(2..).all(|(&part, copies)| {
+                let expected = format!("{base}-{part:05}-of-{count:05}.gguf");
+                let role = match canonical_role(copies, &expected) {
+                    Ok(Some(role)) => Some(role),
+                    Ok(None) => copies.renamed.get(&base).copied().flatten(),
+                    Err(()) => None,
+                };
+                matches!(role, Some(ImportRole::WeightShard { index, count: declared })
+                    if index + 1 == u64::from(part) && declared == u64::from(*count))
+            })
+        })
+    });
+    if has_model || complete_split_first { adapters } else { BTreeSet::new() }
+}
+
 /// Whether the files directly in one folder make it a model: weights, or safetensors beside their config.
 fn holds_weights(dir: &Path, files: &[String]) -> bool {
     let mut config = false;
@@ -995,7 +1128,15 @@ fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, parent: Option<us
         // (issue #71), so they are not claimed here as well. Plain support folders below stay with this model.
         let candidate = &mut st.candidates[index];
         let base = root.join(&candidate.rel);
+        let adapters = if candidate.rel == rel && candidate.format == ModelFormat::Gguf {
+            gguf_adapters_beside_model(dir, &files)
+        } else {
+            BTreeSet::new()
+        };
         for f in &files {
+            if adapters.contains(&f.as_str()) {
+                continue;
+            }
             let path = dir.join(f);
             let relative = path.strip_prefix(&base).expect("a model owns files below its folder");
             candidate.files.push(rel_to_string(relative));
@@ -1193,6 +1334,45 @@ mod tests {
         let plain_scan = scan_import(&plain).unwrap();
         assert_eq!(ids(&plain_scan), ["local/Qwen3.8-27B-NoType"], "{plain_scan:?}");
         assert_eq!(plain_scan.candidates[0].files, [model, "mmproj-BF16.gguf"]);
+    }
+
+    /// A complete MTP-named model beside its projector and a sibling GGUF LoRA adapter: the model and projector
+    /// import as one model, the header-identified adapter is left out of the import, and the source LoRA stays
+    /// untouched. Regression for the #340/#335 integration (`gguf_adapters_beside_model` must use the path-aware
+    /// weight check, not the name-only one that treats the MTP-named model as a draft companion).
+    #[test]
+    fn full_mtp_model_with_mmproj_imports_beside_lora_adapter() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Qwen3.8-27B-WithLoRA");
+        let model = "Qwen3.8-27B-TBrill-TurboFCFusion-735-882-Here-Uncen-NEO-CODER-MAX-MTP-Q8_0.gguf";
+        let projector = "mmproj-BF16.gguf";
+        let adapter_name = "A-Repair.gguf";
+        write(
+            &src.join(model),
+            &gguf_fixture(
+                "qwen35", Some("model"), Some(65), Some(1), None,
+                &["token_embd.weight", "output.weight", "blk.0.attn_q.weight", "blk.64.nextn.eh_proj.weight"],
+            ),
+        );
+        write(&src.join(projector), &gguf_fixture("clip", Some("mmproj"), None, None, None, &["mm.0.weight", "v.blk.0.attn_qkv.weight"]));
+        let adapter = gguf(&[("general.architecture", "qwen3"), ("general.type", "adapter")]);
+        write(&src.join(adapter_name), &adapter);
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let scan = lib.import_scan(&src).unwrap();
+        assert_eq!(ids(&scan), ["local/Qwen3.8-27B-WithLoRA"], "{scan:?}");
+        let selected = lib.import_selected(&src, &scan.ids(), &crate::progress::NullSink).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(scan.candidates[0].files, [model, projector]);
+        assert!(selected[0].model_dir.join(model).is_file());
+        assert!(selected[0].model_dir.join(projector).is_file());
+        assert!(!selected[0].model_dir.join(adapter_name).exists());
+        assert_eq!(fs::read(src.join(adapter_name)).unwrap(), adapter);
+        let direct = Library::open(d.path().join("direct-library")).unwrap();
+        let report = direct.import_folder(&src, &crate::progress::NullSink).unwrap();
+        assert!(report.model_dir.join(model).is_file());
+        assert!(report.model_dir.join(projector).is_file());
+        assert!(!report.model_dir.join(adapter_name).exists());
+        assert_eq!(fs::read(src.join(adapter_name)).unwrap(), adapter);
     }
 
     /// Issue #163/#170 protection: a pure MTP draft (only `mtp.*` tensors, only next-token layers, or an
@@ -1600,32 +1780,50 @@ mod tests {
         assert_eq!(scan_import_limits(&src, 10).unwrap().files_scanned, 6);
     }
 
-    /// A folder whose only weight file is a LoRA adapter is refused as an adapter, not imported as a
-    /// model (issue #81): the header's `general.type=adapter` names it before anything is hashed.
-    #[test]
-    fn an_adapter_only_folder_is_refused_as_an_adapter() {
-        fn gguf(kv: &[(&str, &str)]) -> Vec<u8> {
-            fn s(out: &mut Vec<u8>, v: &str) {
-                out.extend((v.len() as u64).to_le_bytes());
-                out.extend(v.as_bytes());
+    fn gguf(kv: &[(&str, &str)]) -> Vec<u8> {
+        gguf_with_split(kv, None, None)
+    }
+
+    fn gguf_with_split(kv: &[(&str, &str)], part: Option<u16>, count: Option<u16>) -> Vec<u8> {
+        gguf_with_tensors(kv, part, count, true)
+    }
+
+    fn gguf_with_tensors(kv: &[(&str, &str)], part: Option<u16>, count: Option<u16>, tensor: bool) -> Vec<u8> {
+        fn s(out: &mut Vec<u8>, v: &str) {
+            out.extend((v.len() as u64).to_le_bytes());
+            out.extend(v.as_bytes());
+        }
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(u64::from(tensor).to_le_bytes());
+        out.extend((kv.len() as u64 + u64::from(part.is_some()) + u64::from(count.is_some())).to_le_bytes());
+        for (k, v) in kv {
+            s(&mut out, k);
+            out.extend(8u32.to_le_bytes());
+            s(&mut out, v);
+        }
+        for (key, value) in [("split.no", part), ("split.count", count)] {
+            if let Some(value) = value {
+                s(&mut out, key);
+                out.extend(2u32.to_le_bytes()); // GGUF UINT16
+                out.extend(value.to_le_bytes());
             }
-            let mut out = b"GGUF".to_vec();
-            out.extend(3u32.to_le_bytes());
-            out.extend(1u64.to_le_bytes());
-            out.extend((kv.len() as u64).to_le_bytes());
-            for (k, v) in kv {
-                s(&mut out, k);
-                out.extend(8u32.to_le_bytes());
-                s(&mut out, v);
-            }
+        }
+        if tensor {
             s(&mut out, "blk.0.w");
             out.extend(2u32.to_le_bytes());
             out.extend(4u64.to_le_bytes());
             out.extend(4u64.to_le_bytes());
             out.extend(0u32.to_le_bytes());
             out.extend(0u64.to_le_bytes());
-            out
         }
+        out
+    }
+
+    /// A folder whose only weight file is a LoRA adapter is refused as an adapter, not imported as a
+    /// model (issue #81): the header's `general.type=adapter` names it before anything is hashed.
+    #[test]
+    fn an_adapter_only_folder_is_refused_as_an_adapter() {
         let d = tempfile::tempdir().unwrap();
         let lib = Library::open(d.path().join("library")).unwrap();
         let src = d.path().join("P3");
@@ -1643,6 +1841,493 @@ mod tests {
         let plain = d.path().join("Plain");
         write(&plain.join("plain.gguf"), &gguf(&[("general.architecture", "llama"), ("general.type", "model")]));
         assert!(lib.import_folder(&plain, &crate::progress::NullSink).is_ok());
+    }
+
+    #[test]
+    fn a_sidecar_adapter_does_not_block_a_split_model_import() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Mixed");
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let primary = gguf_with_split(&[("general.architecture", "qwen4exp"), ("general.type", "model")], Some(0), Some(2));
+        let later = gguf_with_split(&[], Some(1), Some(2));
+        let adapter = gguf(&[("general.architecture", "qwen3"), ("general.type", "adapter")]);
+        let files = ["Base-Q4_K_M-00001-of-00002.gguf", "Base-Q4_K_M-00002-of-00002.gguf", "mmproj-Base-F16.gguf"];
+        write(&src.join(files[0]), &primary);
+        write(&src.join(files[1]), &later);
+        write(&src.join(files[2]), b"projector");
+        // Use no name-based hint: the actual GGUF header must decide.
+        write(&src.join("A-Repair.gguf"), &adapter);
+        let scan = lib.import_scan(&src).unwrap();
+        let imported = lib.import_selected(&src, &scan.ids(), &crate::progress::NullSink).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(scan.candidates[0].files, files);
+        assert_eq!(scan.candidates[0].file_count, 3);
+        assert_eq!(scan.candidates[0].bytes, (primary.len() + later.len()) as u64 + 9);
+        for f in files {
+            assert!(imported[0].model_dir.join(f).is_file());
+        }
+        assert!(!imported[0].model_dir.join("A-Repair.gguf").exists());
+        assert_eq!(fs::read(src.join("A-Repair.gguf")).unwrap(), adapter);
+        let direct = Library::open(d.path().join("direct-library")).unwrap();
+        let second = direct.import_folder(&src, &crate::progress::NullSink).unwrap();
+        assert!(second.model_dir.join(files[0]).is_file());
+        assert!(!second.model_dir.join("A-Repair.gguf").exists());
+    }
+
+    #[test]
+    fn standalone_gguf_with_a_display_suffix_can_still_import_beside_an_adapter() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Standalone");
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let base = "Base [Q4] (backup).gguf";
+        write(&src.join(base), &gguf(&[("general.type", "model")]));
+        write(&src.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        assert_eq!(lib.import_scan(&src).unwrap().candidates[0].files, [base]);
+    }
+
+    #[test]
+    fn an_untyped_model_header_still_identifies_the_base_beside_an_adapter() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let src = d.path().join("PlainBase");
+        let base = "Base-Q4_K_M.gguf";
+        // Most model GGUFs carry no general.type; only general.architecture.
+        write(&src.join(base), &gguf(&[("general.architecture", "llama")]));
+        write(&src.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        let preview = lib.import_scan(&src).unwrap();
+        assert_eq!(preview.candidates[0].files, [base]);
+        let imported = lib.import_selected(&src, &preview.ids(), &crate::progress::NullSink).unwrap();
+        assert!(imported[0].model_dir.join(base).is_file());
+        assert!(!imported[0].model_dir.join("Addon.gguf").exists());
+
+        // A metadata-only first shard without general.type plus matching weight siblings.
+        let split = d.path().join("PlainSplit");
+        let first = "Base-00001-of-00002.gguf";
+        let second = "Base-00002-of-00002.gguf";
+        write(&split.join(first), &gguf_with_tensors(&[], Some(0), Some(2), false));
+        write(&split.join(second), &gguf_with_split(&[], Some(1), Some(2)));
+        write(&split.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        let preview = lib.import_scan(&split).unwrap();
+        assert_eq!(preview.candidates[0].files, [first, second]);
+        let direct = Library::open(d.path().join("direct-library")).unwrap();
+        let report = direct.import_folder(&split, &crate::progress::NullSink).unwrap();
+        assert!(report.model_dir.join(first).is_file());
+        assert!(!report.model_dir.join("Addon.gguf").exists());
+
+        // A weighted first shard without general.type (the ordinary four-file split layout).
+        let weighted = d.path().join("PlainWeightedSplit");
+        let (w1, w2) = ("Weighted-00001-of-00002.gguf", "Weighted-00002-of-00002.gguf");
+        write(&weighted.join(w1), &gguf_with_tensors(&[("general.architecture", "llama")], Some(0), Some(2), true));
+        write(&weighted.join(w2), &gguf_with_split(&[], Some(1), Some(2)));
+        write(&weighted.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        let preview = lib.import_scan(&weighted).unwrap();
+        assert_eq!(preview.candidates[0].files, [w1, w2]);
+        assert!(lib.import_selected(&weighted, &preview.ids(), &crate::progress::NullSink).is_ok());
+    }
+
+    #[test]
+    fn metadata_only_first_shard_is_kept_but_an_empty_standalone_is_not_a_base() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let src = d.path().join("Split");
+        let first = "Base-00001-of-00002.gguf";
+        let second = "Base-00002-of-00002.gguf";
+        let adapter = gguf(&[("general.type", "adapter")]);
+        write(&src.join(first), &gguf_with_tensors(&[("general.type", "model")], Some(0), Some(2), false));
+        write(&src.join(second), &gguf_with_split(&[], Some(1), Some(2)));
+        write(&src.join("Addon.gguf"), &adapter);
+        let preview = lib.import_scan(&src).unwrap();
+        assert_eq!(preview.candidates[0].files, [first, second]);
+        let imported = lib.import_folder(&src, &crate::progress::NullSink).unwrap();
+        assert!(imported.model_dir.join(first).is_file());
+        assert!(imported.model_dir.join(second).is_file());
+        assert!(!imported.model_dir.join("Addon.gguf").exists());
+
+        let empty = d.path().join("EmptyStandalone");
+        write(&empty.join("Base.gguf"), &gguf_with_tensors(&[("general.type", "model")], None, None, false));
+        write(&empty.join("Addon.gguf"), &adapter);
+        assert!(matches!(lib.import_folder(&empty, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+    }
+
+    #[test]
+    fn metadata_only_first_shard_without_matching_weights_keeps_adapter_guard() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let src = d.path().join("Incomplete");
+        let first = "Base-00001-of-00003.gguf";
+        let second = "Base-00002-of-00003.gguf";
+        let third = "Base-00003-of-00003.gguf";
+        write(&src.join(first), &gguf_with_tensors(&[("general.type", "model")], Some(0), Some(3), false));
+        write(&src.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        let rejected = || {
+            let preview = lib.import_scan(&src).unwrap();
+            assert!(preview.candidates[0].files.iter().any(|file| file == "Addon.gguf"));
+            assert!(matches!(lib.import_selected(&src, &preview.ids(), &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+            assert!(matches!(lib.import_folder(&src, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+        };
+        rejected();
+        write(&src.join(second), &gguf_with_split(&[], Some(1), Some(3)));
+        write(&src.join(third), &gguf_with_split(&[], Some(1), Some(3))); // Wrong position.
+        rejected();
+        write(&src.join(third), &gguf_with_split(&[], Some(2), Some(3)));
+        assert_eq!(lib.import_scan(&src).unwrap().candidates[0].files, [first, second, third]);
+    }
+
+    #[test]
+    fn weighted_first_shard_with_missing_later_part_keeps_adapter_guard_but_partial_import_stays_allowed() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let first = "Weighted-00001-of-00002.gguf";
+        let first_bytes = gguf_fixture(
+            "qwen35", Some("model"), Some(2), None, Some((0, 2)),
+            &["blk.0.attn_q.weight"],
+        );
+        let adapter_bytes = gguf(&[("general.architecture", "qwen3"), ("general.type", "adapter")]);
+
+        // A weighted first shard declaring split.count=2, with the later part missing and a sibling LoRA:
+        // the split is not confirmed, so the adapter must stay in the preview and the import must refuse
+        // instead of registering an unusable model while silently dropping the adapter.
+        let with_lora = d.path().join("WeightedMissingWithLoRA");
+        write(&with_lora.join(first), &first_bytes);
+        write(&with_lora.join("Addon.gguf"), &adapter_bytes);
+        let preview = lib.import_scan(&with_lora).unwrap();
+        assert_eq!(preview.candidates.len(), 1);
+        assert!(
+            preview.candidates[0].files.iter().any(|f| f == "Addon.gguf"),
+            "incomplete weighted split must not omit the sibling LoRA: {:?}",
+            preview.candidates[0].files
+        );
+        assert!(matches!(
+            lib.import_selected(&with_lora, &preview.ids(), &crate::progress::NullSink),
+            Err(Error::AdapterFile { .. })
+        ));
+        assert!(matches!(
+            lib.import_folder(&with_lora, &crate::progress::NullSink),
+            Err(Error::AdapterFile { .. })
+        ));
+        assert_eq!(fs::read(with_lora.join("Addon.gguf")).unwrap(), adapter_bytes, "source LoRA is untouched");
+        assert!(!d.path().join("library/models/local/WeightedMissingWithLoRA").exists());
+
+        // Without a LoRA the same incomplete weighted split is still an intentionally allowed partial
+        // import (not a global refusal); the missing part stays for the engine / explicit PLE contract.
+        let alone = d.path().join("WeightedMissingNoLoRA");
+        write(&alone.join(first), &first_bytes);
+        let scan = lib.import_scan(&alone).unwrap();
+        assert_eq!(scan.candidates[0].files, [first]);
+        let direct = Library::open(d.path().join("lib-direct")).unwrap();
+        let report = direct.import_folder(&alone, &crate::progress::NullSink).unwrap();
+        assert!(report.model_dir.join(first).is_file());
+        let selected_lib = Library::open(d.path().join("lib-selected")).unwrap();
+        let selected_scan = selected_lib.import_scan(&alone).unwrap();
+        let selected = selected_lib.import_selected(&alone, &selected_scan.ids(), &crate::progress::NullSink).unwrap();
+        assert!(selected[0].model_dir.join(first).is_file());
+        assert_eq!(fs::read(alone.join(first)).unwrap(), first_bytes);
+    }
+
+    #[test]
+    fn a_complete_weighted_split_beside_lora_still_imports_without_the_lora() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let src = d.path().join("WeightedCompleteWithLoRA");
+        let first = "Weighted-00001-of-00002.gguf";
+        let second = "Weighted-00002-of-00002.gguf";
+        write(&src.join(first), &gguf_fixture("qwen35", Some("model"), Some(2), None, Some((0, 2)), &["blk.0.attn_q.weight"]));
+        write(&src.join(second), &gguf_fixture("qwen35", Some("model"), Some(2), None, Some((1, 2)), &["blk.1.attn_q.weight"]));
+        write(&src.join("Addon.gguf"), &gguf(&[("general.architecture", "qwen3"), ("general.type", "adapter")]));
+        let scan = lib.import_scan(&src).unwrap();
+        assert_eq!(scan.candidates[0].files, [first, second]);
+        let selected = lib.import_selected(&src, &scan.ids(), &crate::progress::NullSink).unwrap();
+        assert!(selected[0].model_dir.join(first).is_file() && selected[0].model_dir.join(second).is_file());
+        assert!(!selected[0].model_dir.join("Addon.gguf").exists());
+        let direct = Library::open(d.path().join("lib-direct")).unwrap();
+        let report = direct.import_folder(&src, &crate::progress::NullSink).unwrap();
+        assert!(report.model_dir.join(first).is_file() && report.model_dir.join(second).is_file());
+        assert!(!report.model_dir.join("Addon.gguf").exists());
+        assert!(src.join("Addon.gguf").is_file());
+    }
+
+    #[test]
+    fn a_clip_architecture_vision_tower_is_never_a_base_model_even_without_a_projector_name() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let clip_tower = gguf_fixture("clip", None, None, None, None, &["mm.0.weight"]);
+        let adapter_bytes = gguf(&[("general.architecture", "qwen3"), ("general.type", "adapter")]);
+
+        // The supported projector filename is already excluded by name; keep that behaviour and the
+        // adapter guard when no base weights exist.
+        let supported = d.path().join("SupportedVisionTower");
+        write(&supported.join("Qwen3.8-27B-Uncensored-vision-f16.gguf"), &clip_tower);
+        write(&supported.join("Addon.gguf"), &adapter_bytes);
+        let scan = lib.import_scan(&supported).unwrap();
+        assert!(scan.candidates.iter().any(|c| c.files.iter().any(|f| f == "Addon.gguf")), "{scan:?}");
+        assert!(matches!(lib.import_folder(&supported, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+
+        // Trigger condition: the filename lacks a projector keyword, but the GGUF header declares the
+        // clip architecture of a vision tower. With a sibling LoRA and no base weights the adapter must
+        // stay, and neither import route may register the tower as a model.
+        let tower = d.path().join("ClipTowerWithLoRA");
+        write(&tower.join("tower.gguf"), &clip_tower);
+        write(&tower.join("Addon.gguf"), &adapter_bytes);
+        let scan = lib.import_scan(&tower).unwrap();
+        assert!(
+            scan.candidates.iter().any(|c| c.files.iter().any(|f| f == "Addon.gguf")),
+            "clip tower must not establish a base model and drop the LoRA: {scan:?}"
+        );
+        assert!(matches!(
+            lib.import_selected(&tower, &scan.ids(), &crate::progress::NullSink),
+            Err(Error::AdapterFile { .. })
+        ));
+        assert!(matches!(lib.import_folder(&tower, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+        assert_eq!(fs::read(tower.join("Addon.gguf")).unwrap(), adapter_bytes);
+        assert!(!d.path().join("library/models/local/ClipTowerWithLoRA").exists());
+
+        // A clip tower alone is a companion-only folder, not an importable model.
+        let only = d.path().join("ClipTowerOnly");
+        write(&only.join("tower.gguf"), &clip_tower);
+        assert!(scan_import(&only).unwrap().candidates.is_empty(), "clip tower alone is not a model");
+        assert!(lib.import_folder(&only, &crate::progress::NullSink).is_err());
+        assert!(!d.path().join("library/models/local/ClipTowerOnly").exists());
+
+        // Beside actual base weights the tower stays attached, the LoRA is left out, and source files
+        // (including the LoRA) are untouched byte for byte.
+        let with_base = d.path().join("BaseClipTowerLoRA");
+        let base = "Base-Q4_K_M.gguf";
+        let base_bytes = gguf_fixture("qwen35", None, Some(2), None, None, &["blk.0.attn_q.weight"]);
+        write(&with_base.join(base), &base_bytes);
+        write(&with_base.join("tower.gguf"), &clip_tower);
+        write(&with_base.join("Addon.gguf"), &adapter_bytes);
+        let scan = lib.import_scan(&with_base).unwrap();
+        assert_eq!(scan.candidates[0].files, [base, "tower.gguf"]);
+        let selected = lib.import_selected(&with_base, &scan.ids(), &crate::progress::NullSink).unwrap();
+        assert!(selected[0].model_dir.join(base).is_file() && selected[0].model_dir.join("tower.gguf").is_file());
+        assert!(!selected[0].model_dir.join("Addon.gguf").exists());
+        let direct = Library::open(d.path().join("direct-library")).unwrap();
+        let report = direct.import_folder(&with_base, &crate::progress::NullSink).unwrap();
+        assert!(report.model_dir.join(base).is_file() && report.model_dir.join("tower.gguf").is_file());
+        assert!(!report.model_dir.join("Addon.gguf").exists());
+        assert_eq!(fs::read(with_base.join(base)).unwrap(), base_bytes);
+        assert_eq!(fs::read(with_base.join("tower.gguf")).unwrap(), clip_tower);
+        assert_eq!(fs::read(with_base.join("Addon.gguf")).unwrap(), adapter_bytes);
+    }
+
+    #[test]
+    fn metadata_only_split_accepts_unique_renamed_parts_but_rejects_ambiguous_or_wrong_parts() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("RenamedSplit");
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let first = "Base-00001-of-00002 (1).gguf";
+        let second = "Base-00002-of-00002-2.gguf";
+        let duplicate = "Base-00002-of-00002 copy.gguf";
+        let canonical = "Base-00002-of-00002.gguf";
+        let weights = gguf_with_split(&[], Some(1), Some(2));
+        write(&src.join(first), &gguf_with_tensors(&[("general.type", "model")], Some(0), Some(2), false));
+        write(&src.join(second), &weights);
+        write(&src.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        let scan = lib.import_scan(&src).unwrap();
+        assert_eq!(scan.candidates[0].files, [first, second]);
+        assert!(lib.import_selected(&src, &scan.ids(), &crate::progress::NullSink).is_ok());
+        let direct = Library::open(d.path().join("direct")).unwrap();
+        assert!(direct.import_folder(&src, &crate::progress::NullSink).is_ok());
+
+        let adapter_retained = || lib.import_scan(&src).unwrap().candidates[0].files.iter().any(|f| f == "Addon.gguf");
+        write(&src.join(duplicate), &weights);
+        assert!(adapter_retained());
+        write(&src.join(canonical), &gguf_with_split(&[], Some(0), Some(2)));
+        assert!(adapter_retained());
+        write(&src.join(canonical), &weights);
+        assert!(!adapter_retained());
+    }
+
+    #[test]
+    fn mixed_case_canonical_shards_follow_filesystem_lookup() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("CaseSplit");
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let first = "Base-00001-of-00002.gguf";
+        let second = "base-00002-of-00002.GGUF";
+        write(&src.join(first), &gguf_with_tensors(&[("general.type", "model")], Some(0), Some(2), false));
+        write(&src.join(second), &gguf_with_split(&[], Some(1), Some(2)));
+        write(&src.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+
+        let preview = lib.import_scan(&src).unwrap();
+        if cfg!(windows) && src.join("Base-00002-of-00002.gguf").is_file() {
+            assert_eq!(preview.candidates[0].files, [first, second]);
+            assert!(lib.import_selected(&src, &preview.ids(), &crate::progress::NullSink).is_ok());
+        } else {
+            assert!(preview.candidates[0].files.iter().any(|file| file == "Addon.gguf"));
+            assert!(matches!(lib.import_folder(&src, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+        }
+    }
+
+    #[test]
+    fn differently_cased_renamed_first_shards_are_not_ambiguous() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("RenamedFirsts");
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let first_a = "Base-00001-of-00002 (1).gguf";
+        let first_b = "base-00001-of-00002 (2).gguf";
+        let second = "Base-00002-of-00002.gguf";
+        let first_bytes = gguf_with_tensors(&[("general.type", "model")], Some(0), Some(2), false);
+        let second_bytes = gguf_with_split(&[], Some(1), Some(2));
+        write(&src.join(first_a), &first_bytes);
+        write(&src.join(first_b), &first_bytes);
+        write(&src.join(second), &second_bytes);
+        write(&src.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+
+        let preview = lib.import_scan(&src).unwrap();
+        assert!(preview.candidates[0].files.contains(&first_a.to_string()));
+        assert!(preview.candidates[0].files.contains(&first_b.to_string()));
+        assert!(preview.candidates[0].files.contains(&second.to_string()));
+        assert!(!preview.candidates[0].files.iter().any(|f| f == "Addon.gguf"), "differently cased renamed first shards must not be ambiguous: {:?}", preview.candidates[0].files);
+        let direct = Library::open(d.path().join("direct")).unwrap();
+        assert!(direct.import_folder(&src, &crate::progress::NullSink).is_ok());
+
+        // Two renamed copies of the same exact base remain ambiguous.
+        let dup = d.path().join("DuplicateFirst");
+        write(&dup.join("Base-00001-of-00002 (1).gguf"), &first_bytes);
+        write(&dup.join("Base-00001-of-00002 (2).gguf"), &first_bytes);
+        write(&dup.join(second), &second_bytes);
+        write(&dup.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        let scan = lib.import_scan(&dup).unwrap();
+        assert!(scan.candidates[0].files.iter().any(|f| f == "Addon.gguf"));
+        assert!(matches!(lib.import_folder(&dup, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+    }
+
+    #[test]
+    fn uppercase_gguf_extension_counts_for_unrenamed_split_shards() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let first_bytes = gguf_with_tensors(&[("general.type", "model")], Some(0), Some(2), false);
+        let second_bytes = gguf_with_split(&[], Some(1), Some(2));
+
+        let upper_last = d.path().join("UpperLast");
+        let first = "Case-00001-of-00002.gguf";
+        let second = "Case-00002-of-00002.GGUF";
+        write(&upper_last.join(first), &first_bytes);
+        write(&upper_last.join(second), &second_bytes);
+        write(&upper_last.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        let preview = lib.import_scan(&upper_last).unwrap();
+        assert!(preview.candidates[0].files.contains(&first.to_string()));
+        assert!(preview.candidates[0].files.contains(&second.to_string()));
+        assert!(!preview.candidates[0].files.iter().any(|f| f == "Addon.gguf"));
+        assert!(lib.import_selected(&upper_last, &preview.ids(), &crate::progress::NullSink).is_ok());
+
+        let upper_first = d.path().join("UpperFirst");
+        let first = "Case-00001-of-00002.GGUF";
+        let second = "Case-00002-of-00002.gguf";
+        write(&upper_first.join(first), &first_bytes);
+        write(&upper_first.join(second), &second_bytes);
+        write(&upper_first.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        let scan = lib.import_scan(&upper_first).unwrap();
+        assert!(scan.candidates[0].files.contains(&first.to_string()));
+        assert!(scan.candidates[0].files.contains(&second.to_string()));
+        assert!(!scan.candidates[0].files.iter().any(|f| f == "Addon.gguf"));
+        let direct = Library::open(d.path().join("direct")).unwrap();
+        assert!(direct.import_folder(&upper_first, &crate::progress::NullSink).is_ok());
+    }
+
+    #[test]
+    fn a_broken_uppercase_canonical_shard_is_not_masked_or_reordered() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let first_bytes = gguf_with_tensors(&[("general.type", "model")], Some(0), Some(2), false);
+        let broken = gguf_with_split(&[], Some(0), Some(2));
+        let valid = gguf_with_split(&[], Some(1), Some(2));
+
+        // A broken canonical .GGUF shard must not be hidden by a valid renamed copy.
+        let src = d.path().join("BrokenUpper");
+        let first = "Base-00001-of-00002.gguf";
+        write(&src.join(first), &first_bytes);
+        write(&src.join("Base-00002-of-00002.GGUF"), &broken);
+        write(&src.join("Base-00002-of-00002-2.gguf"), &valid);
+        write(&src.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        let scan = lib.import_scan(&src).unwrap();
+        assert!(scan.candidates[0].files.iter().any(|f| f == "Addon.gguf"));
+        assert!(matches!(lib.import_folder(&src, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+
+        // Where both spellings are distinct files, the exact lowercase canonical shard wins.
+        let both = d.path().join("BothCases");
+        let exact = both.join("Base-00002-of-00002.gguf");
+        let upper = both.join("Base-00002-of-00002.GGUF");
+        write(&both.join(first), &first_bytes);
+        write(&exact, &broken);
+        write(&upper, &valid);
+        if fs::read(&exact).unwrap() != fs::read(&upper).unwrap() {
+            write(&both.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+            let scan = lib.import_scan(&both).unwrap();
+            assert!(scan.candidates[0].files.iter().any(|f| f == "Addon.gguf"));
+            assert!(matches!(lib.import_folder(&both, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+        }
+    }
+
+    #[test]
+    fn a_leading_plus_shard_number_never_stands_in_for_the_canonical_shard() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let first_bytes = gguf_with_tensors(&[("general.type", "model")], Some(0), Some(2), false);
+        let weight_bytes = gguf_with_split(&[], Some(1), Some(2));
+        let addon = gguf(&[("general.type", "adapter")]);
+
+        // `Base-+0002-of-00002.GGUF` parses as part 2 numerically, but its stem is not the
+        // canonical `Base-00002-of-00002`; it must not complete the split or hide the adapter.
+        let plus_only = d.path().join("PlusOnly");
+        let first = "Base-00001-of-00002.gguf";
+        let plus = "Base-+0002-of-00002.GGUF";
+        write(&plus_only.join(first), &first_bytes);
+        write(&plus_only.join(plus), &weight_bytes);
+        write(&plus_only.join("Addon.gguf"), &addon);
+        let scan = lib.import_scan(&plus_only).unwrap();
+        assert!(scan.candidates[0].files.iter().any(|f| f == "Addon.gguf"), "the +0002 file must not stand in for the missing canonical shard: {:?}", scan.candidates[0].files);
+        assert!(matches!(lib.import_selected(&plus_only, &scan.ids(), &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+        assert!(matches!(lib.import_folder(&plus_only, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+
+        // Beside a valid uppercase-extension sibling, the plus-named file is ignored: the valid
+        // `.GGUF` shard completes the split and the adapter stays out.
+        let mixed = d.path().join("PlusBesideUpper");
+        let upper = "Base-00002-of-00002.GGUF";
+        write(&mixed.join(first), &first_bytes);
+        write(&mixed.join(upper), &weight_bytes);
+        write(&mixed.join(plus), &weight_bytes);
+        write(&mixed.join("Addon.gguf"), &addon);
+        let scan = lib.import_scan(&mixed).unwrap();
+        assert!(scan.candidates[0].files.contains(&upper.to_string()), "{:?}", scan.candidates[0].files);
+        assert!(!scan.candidates[0].files.iter().any(|f| f == "Addon.gguf"), "a valid .GGUF sibling must still complete the split beside a +0002 decoy: {:?}", scan.candidates[0].files);
+        let direct = Library::open(d.path().join("direct")).unwrap();
+        assert!(direct.import_folder(&mixed, &crate::progress::NullSink).is_ok());
+    }
+
+    #[test]
+    fn multiple_uppercase_extension_variants_are_ambiguous() {
+        if cfg!(windows) {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let src = d.path().join("AmbiguousUpper");
+        let first = "Base-00001-of-00002.gguf";
+        write(&src.join(first), &gguf_with_tensors(&[("general.type", "model")], Some(0), Some(2), false));
+        write(&src.join("Base-00002-of-00002.GGUF"), &gguf_with_split(&[], Some(1), Some(2)));
+        write(&src.join("Base-00002-of-00002.Gguf"), &gguf_with_split(&[], Some(1), Some(2)));
+        write(&src.join("Addon.gguf"), &gguf(&[("general.type", "adapter")]));
+        let scan = lib.import_scan(&src).unwrap();
+        assert!(scan.candidates[0].files.iter().any(|f| f == "Addon.gguf"));
+        assert!(matches!(lib.import_folder(&src, &crate::progress::NullSink), Err(Error::AdapterFile { .. })));
+    }
+
+    #[test]
+    fn a_vision_file_or_unverified_neighbor_does_not_make_an_adapter_importable() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("NotABase");
+        let lib = Library::open(d.path().join("library")).unwrap();
+        write(&src.join("weights.gguf"), &gguf(&[("general.type", "adapter")]));
+        write(&src.join("mmproj-F16.gguf"), &gguf(&[("general.type", "model")]));
+        write(&src.join("Unknown.gguf"), b"not a declared GGUF model");
+        // The GGUF metadata remains authoritative even when a file was renamed.
+        write(&src.join("Renamed.gguf"), &gguf_with_split(&[("general.type", "model")], Some(1), Some(2)));
+        write(&src.join("MissingPosition.gguf"), &gguf_with_split(&[("general.type", "model")], None, Some(2)));
+        let e = lib.import_folder(&src, &crate::progress::NullSink).unwrap_err();
+        assert!(matches!(e, Error::AdapterFile { .. }), "{e:?}");
+        assert!(!d.path().join("library/models/local/NotABase").exists());
     }
 
     /// A `.basalt` pack is a model of its own and is recognised as such.
