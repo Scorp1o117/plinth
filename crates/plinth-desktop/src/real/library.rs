@@ -623,6 +623,14 @@ pub(super) fn resolve_listed_model_file_allowing_missing_last(root: &Path, repo:
     resolve_listed_model_file_with_policy(root, repo, revision, file, library_id, check, SplitPolicy::AllowMissingLast)
 }
 
+/// The model path an exact library row means for the PLE settings validator: the row's own file, or the verified
+/// mixed-split source alias where the adjacent present shards actually live. The row id is the source of truth.
+pub(super) fn resolved_ple_model_path(root: &Path, library_id: &str) -> Option<PathBuf> {
+    let (owner, name, folder, rel) = id_parts(library_id)?;
+    let repo = format!("{owner}/{name}");
+    resolve_listed_model_file_allowing_missing_last(root, &repo, Some(folder), &rel, library_id, ShardCheck::CachedOrFresh).map(|choice| choice.path)
+}
+
 fn resolve_listed_model_file_with_policy(root: &Path, repo: &str, revision: Option<&str>, file: &str, library_id: &str, check: ShardCheck, split_policy: SplitPolicy) -> Option<ResolvedModelFile> {
     let listed = listed_model_resolution_for(root, repo, revision, file, library_id, LibraryPathUse::Launch, check, split_policy)?;
     let (_owner, _name, folder, rel) = id_parts(library_id)?;
@@ -661,17 +669,30 @@ fn coherent_mixed_split(root: &Path, rev_dir: &Path, first: &FolderFile, files: 
     dirs.into_iter().find_map(|dir| split_coherent_in_dir(root, rev_dir, dir, &shard, &parts, check, allow_missing_last))
 }
 
-/// Collect the row's matching split entries by part number. A duplicate part (plain plus renamed copy,
-/// or two renamed copies) is ambiguous and refused.
+/// Collect the row's matching split entries by part number the way the engine pairs them: a plain expected
+/// name wins over any downloader-renamed duplicate beside it, while two renamed copies with no plain name
+/// remain ambiguous and are refused.
 fn split_parts<'a>(files: &'a [FolderFile], shard: &plinth_core::shard::ShardName) -> Option<std::collections::BTreeMap<u32, &'a FolderFile>> {
     use plinth_core::shard::parse_shard_name;
-    let mut parts = std::collections::BTreeMap::new();
+    let mut parts: std::collections::BTreeMap<u32, (&'a FolderFile, bool)> = std::collections::BTreeMap::new();
     for f in files {
         let Some(other) = parse_shard_name(&f.path) else { continue };
         if other.base != shard.base || other.total != shard.total { continue; }
-        if parts.insert(other.index, f).is_some() { return None; }
+        match parts.get_mut(&other.index) {
+            None => {
+                parts.insert(other.index, (f, other.renamed));
+            }
+            Some((slot, slot_renamed)) => {
+                if !other.renamed {
+                    *slot = f;
+                    *slot_renamed = false;
+                } else if *slot_renamed {
+                    return None;
+                }
+            }
+        }
     }
-    Some(parts)
+    Some(parts.into_iter().map(|(index, (f, _))| (index, f)).collect())
 }
 
 /// The file the engine's split opener will actually pair for one part in `dir`: the plain expected name
@@ -690,6 +711,19 @@ fn split_part_file(dir: &Path, base: &str, index: u32, total: u32) -> Option<Pat
         }
     }
     found
+}
+
+/// Whether a part exists physically in `dir` under its plain name or any downloader-renamed name. Used when the
+/// caller allows the last piece to be absent: an unlisted physical piece must never reach `ModelFiles::from_gguf`.
+fn split_part_exists(dir: &Path, base: &str, index: u32, total: u32) -> bool {
+    let plain = dir.join(format!("{base}-{index:05}-of-{total:05}.gguf"));
+    if plain.is_file() { return true; }
+    std::fs::read_dir(dir).ok().into_iter().flatten().flatten().any(|e| {
+        let p = e.path();
+        if !p.is_file() { return false; }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { return false };
+        plinth_core::shard::looks_like_renamed_shard(name, base, index, total)
+    })
 }
 
 /// Verify one coherent directory for the present parts, using the exact files the engine will pair.
@@ -716,7 +750,11 @@ fn split_coherent_in_dir(
             if !ok { return None; }
             if index == 1 { first_path = Some(actual); }
             present += 1;
-        } else if !(allow_missing_last && index == shard.total) {
+        } else if allow_missing_last && index == shard.total {
+            // Strata's explicit-PLE proof only applies when the last piece is really absent. If a physical
+            // final shard is present (listed or not), the strict opener would pair it without this row's proof.
+            if split_part_exists(dir, &shard.base, index, shard.total) { return None; }
+        } else {
             return None;
         }
     }
@@ -1963,6 +2001,42 @@ mod tests {
         let prepared = resolve_model_file_with(&library, &mixed.manifest_id, None, FIRST, false, ShardCheck::CachedOrFresh).unwrap();
         assert_eq!(prepared.path, library_first, "an ambiguous renamed later shard is refused");
         assert_eq!(listed_model_path(&library, &mixed.manifest_id, None, FIRST, &row_id), None, "the exact row refuses ambiguous renamed copies");
+    }
+
+    /// #364 severe: a downloader duplicate of a shard beside the plain-named shard is ignored by the engine's
+    /// split opener (the plain name wins), so it must not make an otherwise complete model row unusable.
+    #[test]
+    fn renamed_duplicate_copy_does_not_block_a_complete_split_row() {
+        const FIRST: &str = "m-00001-of-00002.gguf";
+        const LAST: &str = "m-00002-of-00002.gguf";
+        for (duplicate, source) in [
+            ("m-00001-of-00002-2.gguf", FIRST),
+            ("m-00002-of-00002-2.gguf", LAST),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let root = d.path().join("lib");
+            let repo = "synthetic/Duplicate-Copy";
+            let dir = root.join("models").join(repo).join("main");
+            let first = dir.join(FIRST);
+            let last = dir.join(LAST);
+            write(&first, &gguf_bytes(4096));
+            write(&last, &gguf_bytes(8192));
+            write(&dir.join(duplicate), &std::fs::read(if source == FIRST { &first } else { &last }).unwrap());
+
+            // The engine's own opener prefers the plain name and ignores the renamed duplicate.
+            let opened = plinth_engines::ModelFiles::from_gguf(&first).unwrap_or_else(|e| panic!("{duplicate}: {e}"));
+            assert_eq!(opened.shards, vec![first.clone(), last.clone()], "{duplicate}: the plain shards are paired");
+
+            let row_id = format!("{repo}/main/{FIRST}");
+            let prepared = resolve_model_file_with(&root, repo, None, FIRST, false, ShardCheck::CachedOrFresh)
+                .unwrap_or_else(|| panic!("{duplicate}: an ordinary lookup still resolves the complete row"));
+            assert_eq!(prepared.path, first, "{duplicate}: the ordinary lookup prefers the plain shard");
+            let exact = resolve_listed_model_file(&root, repo, None, FIRST, &row_id, ShardCheck::CachedOrFresh)
+                .unwrap_or_else(|| panic!("{duplicate}: the exact row refuses a complete model the engine opens"));
+            assert_eq!(exact.path, first, "{duplicate}: Prepare keeps the exact row's plain first shard");
+            assert_eq!(listed_model_path(&root, repo, None, FIRST, &row_id), Some(first.clone()), "{duplicate}: Prepare resolves the exact row");
+            assert_eq!(resolve_choice(&root, repo, None, FIRST, Some(&row_id)).1, Some(first), "{duplicate}: Start resolves the exact row");
+        }
     }
 
     #[test]

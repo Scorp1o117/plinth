@@ -464,15 +464,18 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
 }
 
 /// The library row id the instance records for a resolved start file. resolve_choice has already validated the supplied
-/// id. A co-located first shard can be opened through a hardlink or a manifest-matched copy outside the row; keep the
-/// row's id instead of guessing from that alias. Do not retain a companion id when the resolver redirected it to a
+/// id. A co-located first shard can be opened through a hardlink or a manifest-matched copy outside the row, and a
+/// mixed split's verified source alias may carry a downloader-renamed basename; keep the selected split row's id
+/// instead of guessing from the physical alias. Do not retain a companion id when the resolver redirected it to a
 /// different file.
 pub(super) fn launch_model_id(root: &Path, path: &Path, revision: Option<&str>, library_id: Option<&str>) -> Option<String> {
     let split_id = library_id.map(str::trim).filter(|id| {
-        revision.is_none() && id.rsplit('/').next().is_some_and(|name| {
-            path.file_name().and_then(|n| n.to_str()) == Some(name)
-                && plinth_core::shard::parse_shard_name(name).is_some_and(|s| s.index == 1 && s.total > 1)
-        })
+        if revision.is_some() { return false; }
+        let Some(row_file) = id.rsplit('/').next() else { return false };
+        let Some(want) = plinth_core::shard::parse_shard_name(row_file) else { return false };
+        if want.index != 1 || want.total <= 1 { return false; }
+        let Some(actual) = path.file_name().and_then(|n| n.to_str()).and_then(plinth_core::shard::parse_shard_name) else { return false };
+        actual.index == 1 && actual.total == want.total && actual.base == want.base
     });
     split_id.map(str::to_owned)
         .or_else(|| super::hub::split_model_path(root, path).map(|t| t.2))

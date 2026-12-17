@@ -193,6 +193,97 @@ async fn plan_sources(app: &Arc<App>, rep: &plinth_hub::ProbeReport, explicit: O
     }
 }
 
+/// Resolve the exact library row when an exact-row llama.cpp plan starts: the same row id and launch identity
+/// the public plan selected, held fresh and never substituted by another folder, import, or Hub revision.
+pub(super) fn resolve_exact_plan_row(root: &Path, repo: &str, file: &str, library_id: &str) -> Option<(String, String)> {
+    let choice = super::library::resolve_listed_model_file(root, repo, None, file, library_id, super::library::ShardCheck::Fresh)?;
+    Some(match choice.launch_target(repo) {
+        Some((file, id)) => (file.to_string(), id),
+        None => (choice.file.clone(), library_id.to_string()),
+    })
+}
+
+/// Build a llama.cpp plan for an explicit existing library row without probing or substituting Hub `main`.
+/// The selected row's own revision, file path, launch identity and saved configuration are carried by the plan.
+async fn plan_exact_llama_cpp(app: &Arc<App>, req: &PlanReq, root: &Path, facts: &plinth_engines::HardwareFacts) -> Result<Value, String> {
+    let file = req.file.clone().unwrap_or_default();
+    let id = req.library_id.as_deref().map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned)
+        .ok_or_else(|| err(Code::PlanNeedsFiles, &[("engine", json!("llama.cpp"))]))?;
+    let (r2, repo2, file2, id2) = (root.to_path_buf(), req.repo.clone(), file, id.clone());
+    let choice = tokio::task::spawn_blocking(move || {
+        super::library::resolve_listed_model_file(&r2, &repo2, None, &file2, &id2, super::library::ShardCheck::CachedOrFresh)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| err(Code::PlanNeedsFiles, &[("engine", json!("llama.cpp"))]))?;
+    let (file_name, selected_id) = match choice.launch_target(&req.repo) {
+        Some((file, id)) => (file.to_string(), id),
+        None => (choice.file.clone(), id),
+    };
+    let size = std::fs::metadata(&choice.path).map_err(|e| e.to_string())?.len();
+    let files = vec![(file_name.clone(), size, None::<String>)];
+    let revision = choice.revision.clone();
+    let bi = {
+        let (a, r, f) = (app.clone(), root.to_path_buf(), facts.clone());
+        tokio::task::spawn_blocking(move || engine::build_info(&a, &r, &f)).await.map_err(|e| e.to_string())?
+    };
+    let engine_dl = if bi.installed || bi.found_existing.is_some() { 0 } else { bi.size_mb.saturating_mul(1_000_000) };
+    // The row's file is already local; the local marker keeps space accounting on the reuse path and never changes plan.repo.
+    let space = space::plan(root, &format!("local/{}", req.repo), &revision, &files, None, engine_dl);
+    let (dl_bytes, reuse_bytes) = (space.fetch, space.reuse);
+    let free = space.volumes[0].free;
+    let mut problems: Vec<_> = space.problem().into_iter().collect();
+    let big = Big { download_bytes: dl_bytes.saturating_add(engine_dl), write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
+    if let Some(r) = big.refused() { problems.push(r); }
+    let problems: Vec<Value> = problems.iter().map(|c| c.to_json()).collect();
+    let downloads = vec![json!({
+        "name": file_name, "size_gb": gb(size), "reuse": true,
+        "source": "huggingface", "source_endpoint": "", "identity": "huggingface", "fallback": Value::Null,
+    })];
+    let source = source_fields(app, false);
+    let multimodal = serde_json::to_value(plinth_engines::vision::multimodal_state(&choice.path, None)).unwrap_or(Value::Null);
+    let id_s = app.next_id("plan");
+    let name = req.repo.rsplit('/').next().unwrap_or(&req.repo).to_string();
+    let quant = plinth_runtime::library::guess_quant(&name, &[choice.path.clone()]).unwrap_or_default();
+    let mut pj = json!({
+        "id": id_s, "repo": req.repo, "name": name, "file": file_name, "quant": quant,
+        "engine": "llama_cpp", "engine_name": "llama.cpp", "revision": revision,
+        "library_root": root.to_string_lossy(), "source_exact_row": true, "library_id": selected_id,
+    });
+    pj["source_order"] = source["source_order"].clone();
+    pj["source_plan"] = source["source_plan"].clone();
+    pj["source_authority"] = json!("huggingface");
+    pj["source_authority_endpoint"] = json!("");
+    pj["source_explicit"] = json!(false);
+    pj["source_locked"] = json!(false);
+    pj["smart_source_commit"] = Value::Null;
+    pj["source_notes"] = json!([]);
+    pj["downloads"] = json!(downloads);
+    pj["download_gb"] = json!(gb(dl_bytes));
+    pj["reuse_gb"] = json!(gb(reuse_bytes));
+    pj["space"] = json!(space);
+    pj["disk_needed_gb"] = json!(gb(space.volumes[0].peak));
+    pj["free_gb"] = json!(free.map(gb));
+    pj["ok"] = json!(problems.is_empty());
+    pj["problems"] = json!(problems);
+    pj["needs_convert"] = json!(false);
+    pj["verdict"] = json!({"level": "smooth"});
+    pj["confirm"] = big.json();
+    pj["multimodal"] = multimodal.clone();
+    pj["run_vision"] = plan_run_vision(&multimodal);
+    pj["engine_install"] = json!({ "needed": !bi.installed, "label": bi.label, "size_mb": bi.size_mb });
+    pj["engine_order"] = json!(["llama_cpp"]);
+    pj["engine_default"] = json!("llama_cpp");
+    pj["steps"] = json!([
+        { "key": "check", "label_key": "prepare.step.check", "detail": m(Code::PlanStepCheck) },
+        { "key": "download", "label_key": "prepare.step.download", "detail": m(Code::PlanStepDlReuse) },
+        { "key": "convert", "label_key": "prepare.step.convert", "detail": m(Code::PlanStepNoConvert) },
+        { "key": "launch", "label_key": "prepare.step.launch", "detail": m(Code::PlanStepLaunch) },
+    ]);
+    app.plans.lock().unwrap().insert(id_s.clone(), PlanRec { id: id_s, repo: req.repo.clone(), revision, file_label: file_name, engine: "llama_cpp".into(), library_root: root.to_path_buf(), files, json: pj.clone() });
+    Ok(pj)
+}
+
 pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Value, String> {
     if let Some(e) = req.engine.as_deref().filter(|e| !e.is_empty() && *e != "llama_cpp" && qeng::engine_id(e).filter(|i| qeng::Q4.contains(i)).is_none()) {
         return Err(err(Code::PlanUnknownEngine, &[("engine", json!(e))]));
@@ -235,6 +326,12 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
                 return plan_q4(app, h, &req, id, &hw, &root, file.to_string(), id.label().into(), Value::Null).await;
             }
         }
+    }
+    // An explicit library row selected for llama.cpp is a local row, not a Hub branch: resolve the exact row (and
+    // refuse a deleted one) instead of planning Hub main or a matching import.
+    let exact_row = req.library_id.as_deref().map(str::trim).is_some_and(|id| !id.is_empty());
+    if exact_row && !req.repo.starts_with("local/") && req.revision.is_none() && req.engine.as_deref() == Some("llama_cpp") {
+        return plan_exact_llama_cpp(app, &req, &root, &facts).await;
     }
     let (name, quant, files, verdict, revision, card, source_info) = if req.repo.starts_with("local/") {
         let card = super::library::local_card(app, &req.repo).await?;
@@ -304,7 +401,6 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         let files = v.files.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect::<Vec<_>>();
         // Keep local reuse for ordinary selections. A pinned download uses the content store instead.
         // An explicit library row is an exact choice: it must never be replaced by a matching import.
-        let exact_row = req.library_id.as_deref().map(str::trim).is_some_and(|id| !id.is_empty());
         let imported = if pinned || req.smart_source_commit.is_some() || exact_row { None } else {
             let (root, files) = (root.clone(), files.clone());
             tokio::task::spawn_blocking(move || super::library::matching_import(&root, &files)).await.map_err(|e| e.to_string())?
@@ -728,6 +824,8 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
     app.log(&h, "info", "prepare", format!("Preparing {} · {} · task {task}", plan.repo, plan.engine));
     let local = plan.repo.starts_with("local/");
     let native_download = !plan.json["native_download"].is_null();
+    let exact_row_plan = !local && !plinth_hub::probe::is_commit(&plan.revision) && plan.json["source_exact_row"].as_bool() == Some(true);
+    let exact_library_id = plan.json["library_id"].as_str().map(str::to_owned);
     let _watch = qeng::spawn_watchdog(plan.library_root.clone(), ctl.clone()).await;
 
     // 1. check: space again (it changes), and remember the library choice.
@@ -735,7 +833,8 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
     let hw = app.refresh_hardware().await;
     // Refresh the download plan after confirmation. Whole-file estimates
     // would refuse already allocated parts and fully cached downloads.
-    let space = space::plan(&plan.library_root, &plan.repo, &plan.revision, &plan.files, native_download.then_some(plan.file_label.as_str()), 0);
+    let space_repo = if exact_row_plan { format!("local/{}", plan.repo) } else { plan.repo.clone() };
+    let space = space::plan(&plan.library_root, &space_repo, &plan.revision, &plan.files, native_download.then_some(plan.file_label.as_str()), 0);
     if let Some(problem) = space.problem() {
         let u = UiErr::of(problem);
         app.log(&h, "error", "prepare", format!("The check failed: {}", u.english()));
@@ -780,11 +879,12 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
     }
 
     // 2b. files
+    let reuse_plan = local || exact_row_plan;
     let to_fetch: Vec<(usize, &(String, u64, Option<String>))> = plan
         .files
         .iter()
         .enumerate()
-        .filter(|(i, _)| plan.json["downloads"][*i]["reuse"] != json!(true) || !local)
+        .filter(|(i, _)| plan.json["downloads"][*i]["reuse"] != json!(true) || !reuse_plan)
         .collect();
     let total: u64 = plan.files.iter().enumerate().filter(|(i, _)| !space.hits[*i]).map(|(_, f)| f.1).fold(0, u64::saturating_add);
     let counted: std::collections::HashSet<String> = plan.files.iter().enumerate().filter(|(i, _)| !space.hits[*i]).map(|(_, f)| format!("download:{}", key_of(&plan, &f.0))).collect();
@@ -988,7 +1088,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         ev(&h, &task, "launch", "ready", json!({ "message": m(Code::PrepReadyAnytime), "finished": true }));
         return;
     }
-    if plan.revision == "main" {
+    if plan.revision == "main" && !exact_row_plan {
         super::hfupd::remember(&app, &plan.repo, &plan.files);
     }
     let reused: f64 = plan.json["reuse_gb"].as_f64().unwrap_or(0.0);
@@ -999,15 +1099,35 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
     if mode == "prepare_and_start" {
         ev(&h, &task, "launch", "running", json!({ "message": mp(Code::PrepStarting, &[("name", json!(name))]) }));
         let revision = plinth_hub::probe::is_commit(&plan.revision).then_some(plan.revision.as_str());
-        let file = match revision {
-            Some(_) => plan.file_label.clone(),
-            None => model_path.as_deref().and_then(|p| path_rel(&lib, p, &plan)).unwrap_or_else(|| plan.file_label.clone()),
+        let (file, library_id) = if exact_row_plan {
+            let Some(id) = exact_library_id.clone() else {
+                ev_err(&h, &task, "launch", &UiErr::new(Coded::new(Code::PlanNeedsFiles).with("engine", json!("llama.cpp")), &[errors::GO_MODELS]));
+                return;
+            };
+            let (r2, repo2, file2, id2) = (plan.library_root.clone(), plan.repo.clone(), plan.file_label.clone(), id);
+            let resolved = tokio::task::spawn_blocking(move || resolve_exact_plan_row(&r2, &repo2, &file2, &id2))
+                .await
+                .ok()
+                .flatten();
+            match resolved {
+                Some((file, id)) => (file, Some(id)),
+                None => {
+                    ev_err(&h, &task, "launch", &UiErr::new(Coded::new(Code::PlanNeedsFiles).with("engine", json!("llama.cpp")), &[errors::GO_MODELS]));
+                    return;
+                }
+            }
+        } else {
+            let file = match revision {
+                Some(_) => plan.file_label.clone(),
+                None => model_path.as_deref().and_then(|p| path_rel(&lib, p, &plan)).unwrap_or_else(|| plan.file_label.clone()),
+            };
+            // The row this run just wrote, when the plan's revision is not a commit: a branch or a ModelScope folder is not
+            // a remote revision, and the old unpinned lookup would answer `main` (or whichever folder happens to be first)
+            // instead of the folder this plan downloaded. The listing's own file id is the local identity the start takes.
+            let library_id = revision.is_none().then(|| model_path.as_deref().and_then(|p| row_id_of(&lib, p))).flatten();
+            (file, library_id)
         };
         let preset = super::settings::saved_preset(&app, &plan.repo, &file);
-        // The row this run just wrote, when the plan's revision is not a commit: a branch or a ModelScope folder is not
-        // a remote revision, and the old unpinned lookup would answer `main` (or whichever folder happens to be first)
-        // instead of the folder this plan downloaded. The listing's own file id is the local identity the start takes.
-        let library_id = revision.is_none().then(|| model_path.as_deref().and_then(|p| row_id_of(&lib, p))).flatten();
         match engine::start_instance_approved(&app, &h, &plan.repo, &file, "llama_cpp", preset, None, None, revision, library_id.as_deref()).await {
             Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
             Err(u) => ev_err(&h, &task, "launch", &u),
@@ -1956,5 +2076,88 @@ mod tests {
             .unwrap_or_else(|e| panic!("the public Prepare entrypoint opens a mixed import with a renamed first shard: {e}"));
         plan_mixed_renamed("later", "m-00001-of-00002.gguf", "m-00002-of-00002-2.gguf").await
             .unwrap_or_else(|e| panic!("the public Prepare entrypoint opens a mixed import with a renamed later shard: {e}"));
+    }
+
+    /// #364 severe 3: llama.cpp's public plan must resolve an explicit library row (v2) by its exact id instead of
+    /// planning Hub main; the same selection must agree across Launch Parameters, Start, auto-load, and deletion must
+    /// refuse rather than fall back to main, a matching import, or the Hub.
+    #[tokio::test]
+    async fn public_plan_llama_cpp_uses_exact_library_row_and_surfaces_agree() {
+        let test = "public_plan_llama_cpp_uses_exact_library_row_and_surfaces_agree";
+        if !loopback_isolated(test) {
+            return;
+        }
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let repo = "synthetic/Llama-Row-GGUF";
+        let file = "model-Q4_K_M.gguf";
+        let main_bytes = plan_model_bytes();
+        let mut v2_bytes = main_bytes.clone();
+        *v2_bytes.last_mut().unwrap() ^= 0x5a;
+        let main_dir = root.join("models").join(repo).join("main");
+        let v2_dir = root.join("models").join(repo).join("v2");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        std::fs::create_dir_all(&v2_dir).unwrap();
+        std::fs::write(main_dir.join(file), &main_bytes).unwrap();
+        std::fs::write(v2_dir.join(file), &v2_bytes).unwrap();
+        // Same bytes as the Hub main row also exist in an import: an explicit v2 row (or its deletion) must never use it.
+        let import_dir = root.join("models/local/Llama-Import/imported");
+        std::fs::create_dir_all(&import_dir).unwrap();
+        std::fs::write(import_dir.join(file), &main_bytes).unwrap();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let url = plan_fake_hub(commit, file, main_bytes.clone()).await;
+        let main_id = format!("{repo}/main/{file}");
+        let v2_id = format!("{repo}/v2/{file}");
+        let englib = plinth_engines::Library::new(&root);
+        // Launch Parameters config is keyed by the exact library id: v2 has 8192, main has 4096.
+        let params = d.path().join("params");
+        for (id, ctx) in [(&main_id, 4096u32), (&v2_id, 8192u32)] {
+            let mut f = plinth_engines::launchfile::LaunchFile::new(id, plinth_engines::EngineId::LlamaCpp);
+            f.context = Some(ctx);
+            plinth_engines::launchfile::LaunchFiles::new(&params).write(id, &f, None, false).unwrap();
+        }
+        assert_eq!(plinth_engines::modelmeta::resolve_launch_with_params(&englib, &v2_id, None, false, Some(&params)).unwrap().options.context, Some(8192));
+        assert_eq!(plinth_engines::modelmeta::resolve_launch_with_params(&englib, &main_id, None, false, Some(&params)).unwrap().options.context, Some(4096));
+
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        state.settings.lock().unwrap().active_library = Some(root.clone());
+        state.settings.lock().unwrap().endpoints = vec![url];
+        let tauri_app = tauri::Builder::default().any_thread().manage(state.clone())
+            .build(tauri::generate_context!()).expect("an isolated Tauri handle");
+        let handle = tauri_app.handle().clone();
+        let req = |library_id: Option<String>| PlanReq {
+            repo: repo.into(), file: Some(file.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id,
+        };
+        let pj = plan(&state, &handle, req(Some(v2_id.clone()))).await
+            .unwrap_or_else(|e| panic!("an explicit llama.cpp library row plans locally: {e}"));
+        let stored = state.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored plan");
+        assert_eq!(pj["library_id"], json!(v2_id), "the exact row is kept: {pj}");
+        assert_eq!(pj["source_exact_row"], json!(true), "the plan opts into exact-row lookup: {pj}");
+        assert!(pj["preferred_local"].is_null(), "no import substitution: {pj}");
+        assert_eq!(stored.revision, "v2", "the planned row is v2, never Hub main: {pj}");
+        assert_eq!(stored.file_label, file);
+        assert_eq!(stored.engine, "llama_cpp");
+        assert_eq!(pj["revision"], json!("v2"), "the plan reports the selected row's revision: {pj}");
+        assert_eq!(pj["downloads"][0]["reuse"], json!(true), "the selected row's file is local reuse: {pj}");
+        assert_eq!(pj["download_gb"], json!(0.0), "no Hub download for the existing row: {pj}");
+        // Actual path and saved config agree with the selected row on the other surfaces.
+        let v2_path = v2_dir.join(file);
+        assert_eq!(resolve_exact_plan_row(&root, repo, &stored.file_label, &v2_id), Some((file.to_string(), v2_id.clone())), "Prepare's start resolves the selected v2 row freshly");
+        assert_eq!(crate::real::library::resolve_choice(&root, repo, None, file, Some(&v2_id)).1, Some(v2_path.clone()));
+        assert_eq!(crate::real::engine::launch_model_id(&root, &v2_path, None, Some(&v2_id)).as_deref(), Some(v2_id.as_str()));
+        assert!(crate::real::lifecycle::auto_load_choice_present(&root, repo, None, file, Some(&v2_id), "llama_cpp"));
+        assert!(crate::real::library::listed_probe(&state, repo, None, Some(file), &v2_id).await.is_ok(), "Launch Parameters' exact-row probe reads v2");
+
+        // Deleting the explicitly named v2 row refuses everywhere; main, the import, and the fake Hub are never substituted.
+        std::fs::remove_dir_all(&v2_dir).unwrap();
+        let err = plan(&state, &handle, req(Some(v2_id.clone()))).await.expect_err("a deleted explicit llama.cpp row must be refused");
+        assert!(err.contains("plan_needs_files"), "the deleted row refusal is explicit: {err}");
+        assert_eq!(resolve_exact_plan_row(&root, repo, file, &v2_id), None, "Prepare's start refuses the deleted v2 row");
+        assert_eq!(crate::real::library::resolve_choice(&root, repo, None, file, Some(&v2_id)).1, None, "Start refuses the deleted exact row");
+        assert!(!crate::real::lifecycle::auto_load_choice_present(&root, repo, None, file, Some(&v2_id), "llama_cpp"), "auto-load skips the deleted row");
+        assert!(crate::real::library::listed_probe(&state, repo, None, Some(file), &v2_id).await.is_err(), "Launch Parameters refuses the deleted row");
     }
 }

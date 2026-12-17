@@ -2413,7 +2413,7 @@ mod ple_launch_regression_tests {
 #[cfg(test)]
 mod ple_step_b_desktop_tests {
     use super::*;
-    use crate::real::library::{resolve_choice, resolve_choice_allowing_missing_last};
+    use crate::real::library::{resolve_choice, resolve_choice_allowing_missing_last, resolve_listed_model_file_allowing_missing_last, ShardCheck};
     use plinth_engines::adapter::SideInputs;
     use plinth_core::fingerprint::{write_stamp, write_stamp_with};
     use plinth_core::msg::HasCode;
@@ -3041,5 +3041,119 @@ mod ple_step_b_desktop_tests {
         let approved = check_approvable(&json!({ "q4": q.json.clone() }), "set").unwrap_or_else(|u| panic!("{}", u.plain()));
         hold_to_approved_for_model(&fx.root, &alias, EngineId::Strata, Some(&fx.model_id), Some(&approved))
             .unwrap_or_else(|u| panic!("approval keeps the same selected PLE table: {}", u.plain()));
+    }
+
+    /// #364 severe 1: AllowMissingLast must not skip an unlisted physical final shard sitting in the candidate source
+    /// directory. The PLE-aware opener tries ModelFiles::from_gguf first and would pair that unverified file.
+    #[test]
+    fn strata_allow_missing_last_rejects_an_unlisted_physical_last_shard() {
+        const FIRST: &str = "set-00001-of-00003.gguf";
+        const THIRD: &str = "set-00003-of-00003.gguf";
+        let fx = mixed_ple_fixture("u");
+        let src_dir = fx.source_first.parent().unwrap().to_path_buf();
+
+        // The proven case still resolves and opens its two present shards through the explicit table.
+        let ok = resolve_listed_model_file_allowing_missing_last(&fx.root, &fx.repo, None, FIRST, &fx.model_id, ShardCheck::Fresh)
+            .expect("the fixture's proven missing last piece resolves");
+        assert_eq!(ok.path, fx.source_first);
+        let opened = model_files_for_launch(&ok.path, EngineId::Strata, Some(&fx.ple)).unwrap();
+        assert_eq!(opened.shards, vec![fx.source_first.clone(), fx.source_second.clone()]);
+
+        // A real third shard appeared in the source directory but is not one of the row's verified listed parts.
+        split_part(&src_dir.join(THIRD), 2, 3, 3, "blk.2.attn_q.weight", true);
+        let resolved = resolve_listed_model_file_allowing_missing_last(&fx.root, &fx.repo, None, FIRST, &fx.model_id, ShardCheck::Fresh);
+        if let Some(choice) = resolved {
+            let bypass = model_files_for_launch(&choice.path, EngineId::Strata, Some(&fx.ple))
+                .map(|m| m.shards)
+                .unwrap_or_default();
+            panic!("an unlisted physical final shard was accepted as missing: path={:?}, opened={:?}", choice.path, bypass);
+        }
+
+        // The same holds for a downloader-renamed unlisted last shard.
+        std::fs::remove_file(src_dir.join(THIRD)).unwrap();
+        split_part(&src_dir.join("set-00003-of-00003-2.gguf"), 2, 3, 3, "blk.2.attn_q.weight", true);
+        assert!(
+            resolve_listed_model_file_allowing_missing_last(&fx.root, &fx.repo, None, FIRST, &fx.model_id, ShardCheck::Fresh).is_none(),
+            "a renamed unlisted physical final shard must also block AllowMissingLast"
+        );
+    }
+
+    /// #364 severe 4: a verified renamed source alias has a different basename from the library row's first shard.
+    /// Start must keep the row id so its PLE table/launch settings still resolve and the mixed model opens.
+    #[test]
+    fn renamed_source_alias_keeps_the_selected_row_id_and_ple_table() {
+        const FIRST: &str = "set-00001-of-00003.gguf";
+        const RENAMED_FIRST: &str = "set-00001-of-00003-2.gguf";
+        let fx = mixed_ple_fixture("r");
+        let src_dir = fx.source_first.parent().unwrap().to_path_buf();
+        let renamed = src_dir.join(RENAMED_FIRST);
+        std::fs::rename(&fx.source_first, &renamed).unwrap();
+
+        let started = resolve_choice_allowing_missing_last(&fx.root, &fx.repo, None, FIRST, Some(&fx.model_id)).1
+            .expect("the verified renamed source alias resolves for the exact row");
+        assert_eq!(started, renamed, "the source alias has a renamed basename");
+        let recorded = crate::real::engine::launch_model_id(&fx.root, &started, None, Some(&fx.model_id));
+        assert_eq!(recorded.as_deref(), Some(fx.model_id.as_str()), "Start must preserve the selected library row id for a renamed alias");
+        let opts = ple_options_with_model(&EngLibrary::new(&fx.root), &fx.root, &started, recorded.as_deref(), SideInputs::for_engine(EngineId::Strata)).unwrap();
+        assert_eq!(opts.ple_gguf.as_deref(), Some(fx.ple.as_path()), "the recorded row id resolves the saved PLE table");
+        let opened = model_files_for_launch(&started, EngineId::Strata, opts.ple_gguf.as_deref()).unwrap();
+        assert_eq!(opened.shards, vec![renamed.clone(), fx.source_second.clone()]);
+        assert!(model_files_for_launch(&started, EngineId::Strata, None).is_err(), "without the row id the incomplete mixed split cannot open");
+    }
+
+    /// #364 severe 5: the Prepare PLE picker's save path must validate against the row's verified source alias, not only
+    /// the library folder's first shard (which sees two missing pieces and rejects a legal replacement).
+    #[tokio::test]
+    async fn ple_picker_setting_accepts_a_proven_mixed_split_replacement_table() {
+        let fx = mixed_ple_fixture("p");
+        let meta = fx.root.join("models").join(&fx.repo).join("imported").join(plinth_engines::modelmeta::FILE_NAME);
+        write(&meta, br#"{"schema":1,"models":{}}"#);
+        let englib = EngLibrary::new(&fx.root);
+        assert!(ModelStore::new(&englib).get(&fx.model_id).unwrap().ple_gguf.is_none());
+        let picked = fx.ple.to_string_lossy().into_owned();
+        crate::real::cmds::save_model_ple_setting(fx.root.clone(), fx.model_id.clone(), Some(picked)).await
+            .unwrap_or_else(|e| panic!("the picker save path rejects a valid proven replacement table: {e}"));
+        assert_eq!(ModelStore::new(&englib).get(&fx.model_id).unwrap().ple_gguf.as_deref(), Some(fx.ple_id.as_str()));
+        let side = SideInputs::for_engine(EngineId::Strata);
+        let started = resolve_choice_allowing_missing_last(&fx.root, &fx.repo, None, "set-00001-of-00003.gguf", Some(&fx.model_id)).1.unwrap();
+        let opts = ple_options_with_model(&EngLibrary::new(&fx.root), &fx.root, &started, Some(&fx.model_id), side).unwrap();
+        assert_eq!(opts.ple_gguf.as_deref(), Some(fx.ple.as_path()));
+    }
+
+    /// #364 withheld internal clue: auto-load's existence check must accept Strata's proven missing-last PLE route,
+    /// while ordinary missing/invalid rows and deleted exact selections stay refused.
+    #[test]
+    fn auto_load_presence_accepts_proven_strata_ple_and_keeps_refusals() {
+        const FIRST: &str = "set-00001-of-00003.gguf";
+        let fx = mixed_ple_fixture("l");
+        assert!(
+            super::super::lifecycle::auto_load_choice_present(&fx.root, &fx.repo, None, FIRST, Some(&fx.model_id), "strata"),
+            "auto-load must not skip a ready Strata model whose saved PLE table replaces its missing last shard"
+        );
+        assert!(
+            !super::super::lifecycle::auto_load_choice_present(&fx.root, &fx.repo, None, FIRST, Some(&fx.model_id), "llama_cpp"),
+            "llama.cpp keeps the strict complete-split check"
+        );
+        assert!(
+            !super::super::lifecycle::auto_load_choice_present(&fx.root, &fx.repo, None, FIRST, Some("o/gone/imported/x.gguf"), "strata"),
+            "a deleted explicit selection is skipped, never replaced by another row"
+        );
+        let second_bytes = std::fs::read(&fx.source_second).unwrap();
+        let mut changed = second_bytes.clone();
+        *changed.last_mut().unwrap() ^= 0x55;
+        write(&fx.source_second, &changed);
+        assert!(
+            !super::super::lifecycle::auto_load_choice_present(&fx.root, &fx.repo, None, FIRST, Some(&fx.model_id), "strata"),
+            "a tampered present shard still blocks auto-load"
+        );
+        write(&fx.source_second, &second_bytes);
+
+        // Without an explicit table the ordinary missing-shard refusal still stops the model open.
+        let meta = fx.root.join("models").join(&fx.repo).join("imported").join(plinth_engines::modelmeta::FILE_NAME);
+        write(&meta, br#"{"schema":1,"models":{}}"#);
+        let started = resolve_choice_allowing_missing_last(&fx.root, &fx.repo, None, FIRST, Some(&fx.model_id)).1.expect("present shards resolve");
+        let opts = ple_options_with_model(&EngLibrary::new(&fx.root), &fx.root, &started, Some(&fx.model_id), SideInputs::for_engine(EngineId::Strata)).unwrap();
+        assert_eq!(opts.ple_gguf, None);
+        assert!(model_files_for_launch(&started, EngineId::Strata, None).is_err(), "ordinary missing last remains refused without PLE proof");
     }
 }
