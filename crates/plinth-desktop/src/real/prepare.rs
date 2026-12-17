@@ -1117,8 +1117,14 @@ pub fn plan_read_event(e: &plinth_engines::adapter::ProgressEvent, shards: &[Pat
 /// the conversion reads them in place and writes only into `derived/` of the library.
 async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engines::EngineId, hw: &Arc<plinth_runtime::HardwareProfile>, root: &Path, name: String, quant: String, verdict: Value) -> Result<Value, String> {
     let file = req.file.clone().unwrap_or_default();
-    let selection = req.revision.is_none()
-        .then(|| super::library::resolve_model_file(root, &req.repo, None, &file, false)).flatten();
+    let selection = if req.revision.is_none() {
+        let (r2, repo2, file2) = (root.to_path_buf(), req.repo.clone(), file.clone());
+        tokio::task::spawn_blocking(move || super::library::resolve_model_file(&r2, &repo2, None, &file2, false))
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        None
+    };
     let model_path = match req.revision.as_deref() {
         Some(revision) => super::library::find_pinned_model_path(root, &req.repo, revision, &file),
         None => selection.as_ref().map(|choice| choice.path.clone()),

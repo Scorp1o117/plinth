@@ -7,7 +7,7 @@ use super::{
 };
 use plinth_core::msg::{Code, Coded};
 use plinth_runtime::{
-    library::{folder_files, native_hub_commit, native_hub_manifest, FolderCap, FolderFile, FolderIndex},
+    library::{folder_files, native_hub_commit, native_hub_manifest, FolderCap, FolderFile, FolderIndex, MANIFEST_FILE},
     progress::FnSink,
     ImportPlacement, Library, TaskProgress, TaskState,
 };
@@ -337,7 +337,7 @@ fn main_gguf_in(dir: &str, files: &[FolderFile]) -> Option<PathBuf> {
 /// the library does not hold is `None`, never another file of the same folder (issue #291); an empty name is the models
 /// page's ask and picks the folder's first model.
 pub fn find_model_path(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
-    find_model_path_at(root, repo, None, file)
+    find_model_path_at_with(root, repo, None, file, ShardCheck::CachedOnly)
 }
 
 /// The selection a start resolves: the repository it names and the path of the file it names in that repository.
@@ -370,9 +370,9 @@ pub fn resolve_choice(root: &Path, repo: &str, revision: Option<&str>, file: &st
         return (repo.to_string(), listed_model_path(root, repo, None, file, id));
     }
     let asked = repo.trim().trim_end_matches('/');
-    let path = find_model_path(root, repo, file).or_else(|| {
+    let path = find_model_path_at_with(root, repo, None, file, ShardCheck::Fresh).or_else(|| {
         let local = import_with_file(root, repo, revision, file)?;
-        local.eq_ignore_ascii_case(asked).then(|| find_model_path(root, &local, file)).flatten()
+        local.eq_ignore_ascii_case(asked).then(|| find_model_path_at_with(root, &local, None, file, ShardCheck::Fresh)).flatten()
     });
     (repo.to_string(), path)
 }
@@ -413,6 +413,62 @@ pub fn listed_model_path(root: &Path, repo: &str, revision: Option<&str>, file: 
 enum LibraryPathUse {
     Launch,
     Probe,
+}
+
+/// How a first shard that is not the selected library file itself may be proven to hold the same bytes.
+/// A hard link is the same file identity. A separate copy must match the import manifest's SHA-256 on both sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShardCheck {
+    /// Read only a valid cached digest; never stream model bytes (preview/probe).
+    CachedOnly,
+    /// Use a valid cached digest, otherwise hash once in the caller's background task (Prepare).
+    CachedOrFresh,
+    /// Read the bytes now and do not trust a cached digest (launch).
+    Fresh,
+}
+
+fn same_file_identity(a: &Path, b: &Path) -> bool {
+    a == b || plinth_runtime::filelock::identity_of(a).ok().zip(plinth_runtime::filelock::identity_of(b).ok()).is_some_and(|(x, y)| x == y)
+}
+
+fn digest_is(root: &Path, path: &Path, expected: &str, check: ShardCheck) -> bool {
+    if !plinth_runtime::digests::is_sha256(expected) {
+        return false;
+    }
+    let lib = plinth_engines::Library::new(root);
+    let actual = match check {
+        ShardCheck::CachedOnly => plinth_engines::model_digest::known(&lib, path),
+        ShardCheck::CachedOrFresh => plinth_engines::model_digest::ensure(&lib, "weights", path, &plinth_engines::NoProgress).ok(),
+        ShardCheck::Fresh => {
+            let before = plinth_runtime::digests::stat(path);
+            plinth_core::hash::sha256_file(path).ok().and_then(|(sha, n)| {
+                (before.is_some() && before == plinth_runtime::digests::stat(path) && before.is_some_and(|(size, _)| size == n)).then_some(sha)
+            })
+        }
+    };
+    actual.is_some_and(|sha| sha.eq_ignore_ascii_case(expected))
+}
+
+/// A referenced later shard can hand the engine an adjacent complete set in the source directory. The library's
+/// first shard may be replaced by that directory's first shard only when it is the same file (hard link) or when
+/// two independent copies both match the import manifest's SHA-256 for the first shard.
+fn first_shard_alias_is_verified(root: &Path, rev_dir: &Path, rel: &str, selected: &Path, candidate: &Path, check: ShardCheck) -> bool {
+    if !candidate.is_file() {
+        return false;
+    }
+    let (Ok(selected_meta), Ok(candidate_meta)) = (std::fs::metadata(selected), std::fs::metadata(candidate)) else { return false };
+    if !selected_meta.is_file() || !candidate_meta.is_file() || selected_meta.len() != candidate_meta.len() {
+        return false;
+    }
+    if same_file_identity(selected, candidate) {
+        return true;
+    }
+    let Ok(manifest) = plinth_core::manifest::Variant::load(&rev_dir.join(MANIFEST_FILE)) else { return false };
+    let Some(entry) = manifest.files.iter().find(|f| f.path == rel) else { return false };
+    if entry.size != selected_meta.len() {
+        return false;
+    }
+    digest_is(root, selected, &entry.sha256, check) && digest_is(root, candidate, &entry.sha256, check)
 }
 
 fn listed_model_path_for(root: &Path, repo: &str, revision: Option<&str>, file: &str, library_id: &str, purpose: LibraryPathUse) -> Option<PathBuf> {
@@ -527,9 +583,9 @@ fn coherent_mixed_split(first: &FolderFile, files: &[FolderFile]) -> Option<Path
         .map(|dir| dir.join(Path::new(&first.path).file_name().expect("parsed shard has a basename")))
 }
 
-/// Keep a split set together when the same first shard has a library hard link but a later sibling still lives
+/// Keep a split set together when the same first shard has a library link but a later sibling still lives
 /// in the import source. A same-size file is not evidence that it is the selected file.
-fn mixed_import_first_shard(dir: &Path, files: &[FolderFile], first: &FolderFile) -> Option<PathBuf> {
+fn mixed_import_first_shard(root: &Path, dir: &Path, files: &[FolderFile], first: &FolderFile, check: ShardCheck) -> Option<PathBuf> {
     let part = plinth_core::shard::parse_shard_name(&first.path)?;
     if part.index != 1 || !first.absolute.starts_with(dir) {
         return None;
@@ -542,7 +598,7 @@ fn mixed_import_first_shard(dir: &Path, files: &[FolderFile], first: &FolderFile
         return None;
     }
     let original = parent.join(Path::new(&first.path).file_name()?);
-    same_file::is_same_file(&first.absolute, &original).ok()?.then_some(original)
+    first_shard_alias_is_verified(root, dir, &first.path, &first.absolute, &original, check).then_some(original)
 }
 
 /// One folder name of the library layout (`models/<owner>/<repo>/<revision>/`): a plain component and nothing else, so a
@@ -578,7 +634,11 @@ fn native_hub_weights(dir: &Path) -> Option<String> {
 /// version still on disk) and never silently `main` (issue #279). A repo, revision or file that is not one name inside
 /// this library is refused before anything is read.
 pub fn find_model_path_at(root: &Path, repo: &str, revision: Option<&str>, file: &str) -> Option<PathBuf> {
-    resolve_model_file(root, repo, revision, file, false).map(|choice| choice.path)
+    find_model_path_at_with(root, repo, revision, file, ShardCheck::CachedOnly)
+}
+
+pub(super) fn find_model_path_at_with(root: &Path, repo: &str, revision: Option<&str>, file: &str, check: ShardCheck) -> Option<PathBuf> {
+    resolve_model_file_with(root, repo, revision, file, false, check).map(|choice| choice.path)
 }
 
 pub(super) struct ResolvedModelFile {
@@ -598,6 +658,10 @@ impl ResolvedModelFile {
 
 /// Preserve the selected logical folder and relative file name even when the physical bytes are referenced in place.
 pub(super) fn resolve_model_file(root: &Path, repo: &str, revision: Option<&str>, file: &str, exact_file: bool) -> Option<ResolvedModelFile> {
+    resolve_model_file_with(root, repo, revision, file, exact_file, ShardCheck::CachedOrFresh)
+}
+
+pub(super) fn resolve_model_file_with(root: &Path, repo: &str, revision: Option<&str>, file: &str, exact_file: bool, check: ShardCheck) -> Option<ResolvedModelFile> {
     let (owner, name) = repo.split_once('/')?;
     if !one_folder(owner) || !one_folder(name) {
         return None;
@@ -653,7 +717,7 @@ pub(super) fn resolve_model_file(root: &Path, repo: &str, revision: Option<&str>
         }
         // A file the import referenced in place (another volume) is not in the folder: its absolute path is the model.
         let mut files = folder_files(&rev_dir);
-        let original_paths: Vec<_> = files.iter().map(|first| mixed_import_first_shard(&rev_dir, &files, first)).collect();
+        let original_paths: Vec<_> = files.iter().map(|first| mixed_import_first_shard(root, &rev_dir, &files, first, check)).collect();
         for (file, original) in files.iter_mut().zip(original_paths) {
             if let Some(original) = original {
                 file.absolute = original;
@@ -1327,6 +1391,10 @@ mod tests {
         std::fs::write(p, bytes).unwrap();
     }
 
+    fn sha256(p: &Path) -> String {
+        plinth_core::hash::sha256_file(p).unwrap().0
+    }
+
     /// A library holding `Qwen3-0.6B-Q4_K_M` imported from a folder on another volume: the store got nothing, the model
     /// folder holds only the manifest and the sidecar, and the bytes stay in the source folder.
     fn cross_volume_import(root: &Path) -> (PathBuf, PathBuf) {
@@ -1428,6 +1496,236 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), header);
         assert!(listed_model_path(&root, &mixed.manifest_id, None, FIRST, &id).is_none());
         assert!(listed_model_path_for(&root, &mixed.manifest_id, Some("main"), FIRST, &id, LibraryPathUse::Probe).is_none());
+    }
+
+    #[test]
+    fn a_companion_does_not_bypass_the_mixed_split_missing_shard_guard() {
+        const FIRST: &str = "m-00001-of-00003.gguf";
+        const SECOND: &str = "m-00002-of-00003.gguf";
+        const COMPANION: &str = "mmproj-F16.gguf";
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let src = root.join("elsewhere").join("Split");
+        write(&src.join(FIRST), &[1u8; 4096]);
+        write(&src.join(SECOND), b"second");
+        write(&src.join(COMPANION), b"vision");
+        let library = root.join("lib");
+        let lib = Library::open(&library).unwrap();
+        let sink = plinth_runtime::progress::NullSink;
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let original = lib.import_folder_with(cas, &src, &sink).unwrap();
+        // A separate copy in the library plus the remaining referenced shard: a mixed, incomplete set.
+        std::fs::copy(src.join(FIRST), original.model_dir.join(FIRST)).unwrap();
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let mixed = lib.import_folder_with(cas, &src, &sink).unwrap();
+        assert_eq!(mixed.bytes_referenced, 12);
+        let companion_id = format!("{}/imported/{COMPANION}", mixed.manifest_id);
+        let main_id = format!("{}/imported/{FIRST}", mixed.manifest_id);
+        let before: Vec<u8> = std::fs::read(mixed.model_dir.join(FIRST)).unwrap();
+        let hashes = (sha256(&mixed.model_dir.join(FIRST)), sha256(&src.join(FIRST)), sha256(&src.join(SECOND)), sha256(&src.join(COMPANION)));
+        assert!(listed_model_path(&library, &mixed.manifest_id, None, FIRST, &main_id).is_none());
+        assert_eq!(
+            listed_model_path_for(&library, &mixed.manifest_id, None, COMPANION, &companion_id, LibraryPathUse::Probe).unwrap(),
+            mixed.model_dir.join(FIRST),
+            "preview still names the main first shard"
+        );
+        assert!(
+            listed_model_path(&library, &mixed.manifest_id, None, COMPANION, &companion_id).is_none(),
+            "a companion redirect to the mixed main must keep the missing-shard refusal"
+        );
+        assert!(resolve_choice(&library, &mixed.manifest_id, None, COMPANION, Some(&companion_id)).1.is_none());
+        assert_eq!(std::fs::read(mixed.model_dir.join(FIRST)).unwrap(), before);
+        assert_eq!(hashes, (sha256(&mixed.model_dir.join(FIRST)), sha256(&src.join(FIRST)), sha256(&src.join(SECOND)), sha256(&src.join(COMPANION))));
+        assert_eq!(std::fs::read(src.join(SECOND)).unwrap(), b"second");
+        assert_eq!(std::fs::read(src.join(COMPANION)).unwrap(), b"vision");
+    }
+
+    #[test]
+    fn the_legacy_lookup_never_redirects_to_a_same_sized_replacement() {
+        const FIRST: &str = "m-00001-of-00002.gguf";
+        const LAST: &str = "m-00002-of-00002.gguf";
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let src = root.join("elsewhere").join("Split");
+        write(&src.join(FIRST), b"first-byte");
+        write(&src.join(LAST), b"last-bytes");
+        let library = root.join("lib");
+        let lib = Library::open(&library).unwrap();
+        let sink = plinth_runtime::progress::NullSink;
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let original = lib.import_folder_with(cas, &src, &sink).unwrap();
+        std::fs::copy(src.join(FIRST), original.model_dir.join(FIRST)).unwrap();
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let mixed = lib.import_folder_with(cas, &src, &sink).unwrap();
+        // Replace the original source first shard with different bytes of the same length.
+        write(&src.join(FIRST), b"other-byte");
+        let library_first = mixed.model_dir.join(FIRST);
+        let library_before = std::fs::read(&library_first).unwrap();
+        let hashes = (sha256(&library_first), sha256(&src.join(FIRST)), sha256(&src.join(LAST)));
+        let path = resolve_choice(&library, &mixed.manifest_id, None, FIRST, None).1;
+        assert_eq!(path, Some(library_first.clone()), "the library copy stays selected, never a same-size replacement");
+        assert_eq!(std::fs::read(&library_first).unwrap(), library_before);
+        assert_eq!(std::fs::read(src.join(FIRST)).unwrap(), b"other-byte");
+        assert_eq!(std::fs::read(src.join(LAST)).unwrap(), b"last-bytes");
+        assert_eq!(hashes, (sha256(&library_first), sha256(&src.join(FIRST)), sha256(&src.join(LAST))));
+    }
+
+    #[test]
+    fn a_hardlinked_first_shard_still_redirects_without_a_manifest() {
+        const FIRST: &str = "m-00001-of-00002.gguf";
+        const LAST: &str = "m-00002-of-00002.gguf";
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let src = root.join("elsewhere").join("Split");
+        write(&src.join(FIRST), b"first-byte");
+        write(&src.join(LAST), b"last-bytes");
+        let library = root.join("lib");
+        let lib = Library::open(&library).unwrap();
+        let sink = plinth_runtime::progress::NullSink;
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let original = lib.import_folder_with(cas, &src, &sink).unwrap();
+        std::fs::hard_link(src.join(FIRST), original.model_dir.join(FIRST)).unwrap();
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let mixed = lib.import_folder_with(cas, &src, &sink).unwrap();
+        assert_eq!(mixed.bytes_referenced, 10);
+        let hashes = (sha256(&mixed.model_dir.join(FIRST)), sha256(&src.join(FIRST)), sha256(&src.join(LAST)));
+        std::fs::remove_file(&mixed.manifest_path).unwrap();
+        let path = resolve_choice(&library, &mixed.manifest_id, None, FIRST, None).1;
+        assert_eq!(path, Some(src.join(FIRST)), "a hard link is the same file even when the old config has no manifest");
+        assert_eq!(std::fs::read(mixed.model_dir.join(FIRST)).unwrap(), b"first-byte");
+        assert_eq!(std::fs::read(src.join(FIRST)).unwrap(), b"first-byte");
+        assert_eq!(std::fs::read(src.join(LAST)).unwrap(), b"last-bytes");
+        assert_eq!(hashes, (sha256(&mixed.model_dir.join(FIRST)), sha256(&src.join(FIRST)), sha256(&src.join(LAST))));
+    }
+
+    #[test]
+    fn independent_matching_first_shards_respect_the_cached_only_and_cached_or_fresh_modes() {
+        const FIRST: &str = "m-00001-of-00002.gguf";
+        const LAST: &str = "m-00002-of-00002.gguf";
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let src = root.join("elsewhere").join("Split");
+        write(&src.join(FIRST), b"first-byte");
+        write(&src.join(LAST), b"last-bytes");
+        let library = root.join("lib");
+        let lib = Library::open(&library).unwrap();
+        let sink = plinth_runtime::progress::NullSink;
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let original = lib.import_folder_with(cas, &src, &sink).unwrap();
+        std::fs::copy(src.join(FIRST), original.model_dir.join(FIRST)).unwrap();
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let mixed = lib.import_folder_with(cas, &src, &sink).unwrap();
+        let library_first = mixed.model_dir.join(FIRST);
+        let source_first = src.join(FIRST);
+        let englib = plinth_engines::Library::new(&library);
+        let expected = plinth_core::hash::sha256_bytes(b"first-byte");
+        let original_hashes = (sha256(&library_first), sha256(&source_first), sha256(&src.join(LAST)));
+        assert_eq!(original_hashes, (expected.clone(), expected.clone(), sha256(&src.join(LAST))));
+        assert!(plinth_engines::model_digest::known(&englib, &library_first).is_none());
+
+        // Preview: CachedOnly has no record for the independent library copy, so it must keep that copy
+        // without streaming model bytes or writing a digest.
+        assert_eq!(find_model_path(&library, &mixed.manifest_id, FIRST), Some(library_first.clone()));
+        assert!(plinth_engines::model_digest::known(&englib, &library_first).is_none(), "preview did not hash the model file");
+
+        // Prepare: CachedOrFresh verifies both independent first shards against the manifest SHA and records them.
+        let prepared = resolve_model_file_with(&library, &mixed.manifest_id, None, FIRST, false, ShardCheck::CachedOrFresh).unwrap();
+        assert_eq!(prepared.path, source_first, "both copies match the manifest SHA");
+        assert_eq!(plinth_engines::model_digest::known(&englib, &library_first).as_deref(), Some(expected.as_str()));
+        assert_eq!(plinth_engines::model_digest::known(&englib, &source_first).as_deref(), Some(expected.as_str()));
+
+        // Preview again: both digests are now cached, so CachedOnly can prove the alias without reading bytes.
+        assert_eq!(find_model_path(&library, &mixed.manifest_id, FIRST), Some(source_first.clone()));
+        assert_eq!(original_hashes, (sha256(&library_first), sha256(&source_first), sha256(&src.join(LAST))), "resolution never rewrites the originals");
+
+        // A same-sized replacement cannot use the manifest as an alias, in Prepare or launch.
+        write(&source_first, b"other-byte");
+        let prepared = resolve_model_file_with(&library, &mixed.manifest_id, None, FIRST, false, ShardCheck::CachedOrFresh).unwrap();
+        assert_eq!(prepared.path, library_first, "the replaced source copy does not match the manifest SHA");
+        assert_eq!(resolve_choice(&library, &mixed.manifest_id, None, FIRST, None).1, Some(library_first.clone()));
+
+        // Old configuration without the manifest: independent copies are not proven equal, so no redirect.
+        write(&source_first, b"first-byte");
+        std::fs::remove_file(&mixed.manifest_path).unwrap();
+        assert_eq!(resolve_choice(&library, &mixed.manifest_id, None, FIRST, None).1, Some(library_first));
+        assert_eq!(std::fs::read(source_first).unwrap(), b"first-byte");
+        assert_eq!(std::fs::read(src.join(LAST)).unwrap(), b"last-bytes");
+    }
+
+    #[test]
+    fn launch_fresh_check_ignores_a_stale_matching_cached_digest() {
+        const FIRST: &str = "m-00001-of-00002.gguf";
+        const LAST: &str = "m-00002-of-00002.gguf";
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let src = root.join("elsewhere").join("Split");
+        let original_bytes = vec![b'a'; 512 * 1024];
+        write(&src.join(FIRST), &original_bytes);
+        write(&src.join(LAST), b"last-bytes");
+        let library = root.join("lib");
+        let lib = Library::open(&library).unwrap();
+        let sink = plinth_runtime::progress::NullSink;
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let original = lib.import_folder_with(cas, &src, &sink).unwrap();
+        std::fs::copy(src.join(FIRST), original.model_dir.join(FIRST)).unwrap();
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let mixed = lib.import_folder_with(cas, &src, &sink).unwrap();
+        let library_first = mixed.model_dir.join(FIRST);
+        let source_first = src.join(FIRST);
+        let expected = sha256(&source_first);
+
+        let prepared = resolve_model_file_with(&library, &mixed.manifest_id, None, FIRST, false, ShardCheck::CachedOrFresh).unwrap();
+        assert_eq!(prepared.path, source_first);
+
+        // Edit an unsampled middle region in place, keep the same length, and restore the recorded mtime so the cache
+        // (size + time + sampled witness) still claims the old hash while the bytes differ.
+        let old_time = std::fs::metadata(&source_first).unwrap().modified().unwrap();
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&source_first).unwrap();
+            f.seek(SeekFrom::Start(128 * 1024)).unwrap();
+            f.write_all(&[b'b'; 4096]).unwrap();
+            f.sync_all().unwrap();
+        }
+        std::fs::File::options().write(true).open(&source_first).unwrap().set_modified(old_time).unwrap();
+        assert_ne!(sha256(&source_first), expected, "the source bytes changed");
+        let englib = plinth_engines::Library::new(&library);
+        assert_eq!(plinth_engines::model_digest::known(&englib, &source_first).as_deref(), Some(expected.as_str()), "the cache key still matches the stale record");
+
+        // CachedOrFresh trusts the cache; launch uses Fresh and must read the bytes again.
+        let cached = resolve_model_file_with(&library, &mixed.manifest_id, None, FIRST, false, ShardCheck::CachedOrFresh).unwrap();
+        assert_eq!(cached.path, source_first, "cached mode documents why launch needs a fresh check");
+        let hashes = (sha256(&library_first), sha256(&source_first), sha256(&src.join(LAST)));
+        let launched = resolve_choice(&library, &mixed.manifest_id, None, FIRST, None).1;
+        assert_eq!(launched, Some(library_first.clone()), "launch must not trust the stale digest");
+        assert_eq!(sha256(&library_first), expected);
+        assert_ne!(sha256(&source_first), expected);
+        assert_eq!(std::fs::read(src.join(LAST)).unwrap(), b"last-bytes");
+        assert_eq!(hashes, (sha256(&library_first), sha256(&source_first), sha256(&src.join(LAST))));
+    }
+
+    #[test]
+    fn same_volume_split_stays_in_the_library_and_keeps_the_original_files() {
+        const FIRST: &str = "m-00001-of-00002.gguf";
+        const LAST: &str = "m-00002-of-00002.gguf";
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let src = root.join("Split");
+        write(&src.join(FIRST), b"first-byte");
+        write(&src.join(LAST), b"last-bytes");
+        let library = root.join("lib");
+        let lib = Library::open(&library).unwrap();
+        let sink = plinth_runtime::progress::NullSink;
+        let rep = lib.import_folder(&src, &sink).unwrap();
+        assert_eq!(rep.bytes_referenced, 0);
+        let library_first = rep.model_dir.join(FIRST);
+        let hashes = (sha256(&library_first), sha256(&src.join(FIRST)), sha256(&src.join(LAST)));
+        assert_eq!(resolve_choice(&library, &rep.manifest_id, None, FIRST, None).1, Some(library_first.clone()));
+        let id = format!("{}/imported/{FIRST}", rep.manifest_id);
+        assert_eq!(listed_model_path(&library, &rep.manifest_id, None, FIRST, &id), Some(library_first));
+        assert_eq!(std::fs::read(src.join(FIRST)).unwrap(), b"first-byte");
+        assert_eq!(std::fs::read(src.join(LAST)).unwrap(), b"last-bytes");
+        assert_eq!(hashes, (sha256(&rep.model_dir.join(FIRST)), sha256(&src.join(FIRST)), sha256(&src.join(LAST))));
     }
 
     /// The smallest GGUF header Plinth reads: the signature, version 3, no tensors, and the architecture it is of.

@@ -727,14 +727,30 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     let revision = plinth_hub::probe::is_commit(&plan.revision).then_some(plan.revision.as_str());
     // Retain both the exact source selection and its redirected launch identity.
     let exact_row = revision.is_none() && plan.json["source_exact_row"].as_bool() == Some(true);
-    let resolved_row = exact_row.then(|| {
-        super::library::resolve_model_file(&root, &plan.repo, Some(&plan.revision), &plan.file_label, true)
-    }).flatten();
+    let resolved_row = if exact_row {
+        let (r2, repo2, rev2, file2) = (root.clone(), plan.repo.clone(), plan.revision.clone(), plan.file_label.clone());
+        tokio::task::spawn_blocking(move || {
+            super::library::resolve_model_file_with(&r2, &repo2, Some(&rev2), &file2, true, super::library::ShardCheck::Fresh)
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
     let path = match revision {
         Some(revision) => super::library::find_pinned_model_path(&root, &plan.repo, revision, &plan.file_label),
         None if exact_row => resolved_row.as_ref().map(|choice| choice.path.clone()),
         // Existing plans keep their non-commit folder lookup; a different revision is never substituted.
-        None => super::library::find_model_path_at(&root, &plan.repo, Some(&plan.revision), &plan.file_label),
+        None => {
+            let (r2, repo2, rev2, file2) = (root.clone(), plan.repo.clone(), plan.revision.clone(), plan.file_label.clone());
+            tokio::task::spawn_blocking(move || {
+                super::library::find_model_path_at_with(&r2, &repo2, Some(&rev2), &file2, super::library::ShardCheck::Fresh)
+            })
+            .await
+            .ok()
+            .flatten()
+        }
     };
     let model_path = match path {
         Some(p) => p,

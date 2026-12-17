@@ -85,7 +85,12 @@ async fn auto_load(app: &Arc<App>, h: &AppHandle) {
     // The exact row the last selection named, when it has one. A row that is gone is skipped: no other folder (and no
     // download) is started in its place.
     let library_id = cur["library_id"].as_str();
-    let have = library::resolve_choice(&root, &repo, revision, &file, library_id).1.is_some();
+    let (root2, repo2, file2, rev2, id2) = (root.clone(), repo.clone(), file.clone(), revision.map(str::to_string), library_id.map(str::to_string));
+    let have = tokio::task::spawn_blocking(move || {
+        library::resolve_choice(&root2, &repo2, rev2.as_deref(), &file2, id2.as_deref()).1.is_some()
+    })
+    .await
+    .unwrap_or(false);
     if !have {
         app.log(h, "info", "startup", format!("Auto-load of the last model: the files of {repo} are not in the library now. Skipped"));
         return;

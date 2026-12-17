@@ -496,7 +496,12 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
     let root = app.library_root().await;
     // The exact row the selection names, when it carries one: a row that is gone refuses the start, and no other folder is
     // substituted for it (no `main`, no first folder, no download).
-    let (repo, path) = super::library::resolve_choice(&root, repo, revision, file, library_id);
+    let (root2, repo2, file2, rev2, id2) = (root.clone(), repo.to_string(), file.to_string(), revision.map(str::to_string), library_id.map(str::to_string));
+    let (repo, path) = tokio::task::spawn_blocking(move || {
+        super::library::resolve_choice(&root2, &repo2, rev2.as_deref(), &file2, id2.as_deref())
+    })
+    .await
+    .map_err(|e| fail(ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[errors::OPEN_LOGS])))?;
     let repo = repo.as_str();
     let name = repo.rsplit('/').next().unwrap_or(repo).trim_end_matches("-GGUF").to_string();
     let Some(path) = path else {
