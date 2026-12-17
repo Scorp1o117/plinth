@@ -3,17 +3,19 @@
 //! A library root (ADR 0002, "Data root") is one folder with managed sub-folders: `store/`, `models/`, `engines/`,
 //! `derived/`, `runs/`, `downloads/` and `venvs/` (the isolated recovery environments of repaired builds, kept outside
 //! the build folders so install manifests stay intact). Switching the active root to another folder only changes which
-//! one Plinth uses: no file moves, and the old folder stays a known root. *Moving* the library is this module: everything
-//! under those managed folders goes to the new root, and the old root keeps only what the person put there themselves.
+//! one Plinth uses: no file moves, and the old folder stays a known root. *Moving* the library is this module: on one
+//! volume its managed folders are renamed into the new root; across volumes they are copied to the new root and the old
+//! managed folders stay intact there as a locatable source copy, beside anything the person put in the root themselves.
 //!
 //! The bytes: on one volume a move is a rename, which is instant and copies nothing. Across volumes every file is copied
-//! and checked against its source (SHA-256 of the bytes written); the managed source folders are then sealed by an
-//! atomic rename inside a temporary folder on the source volume, reconciled by content digest against the staging copy,
-//! and only the sealed, still-matching tree is removed after the new root is placed. A hard link is copied once: the
-//! second name of the same data becomes a hard link on the target instead of a second copy, so `store/` and the links in
-//! `models/` stay one copy on the new disk. A copy that fails, is cancelled or cannot fit is taken back whole: the
-//! half-written copy lives in a staging folder next to the target, which is removed, and the source is put back (or kept
-//! in its named sealed folder if a concurrent writer recreated the old path).
+//! and checked against its source (SHA-256 of the bytes written), reconciled against the still-live source for writes
+//! that happened during the copy, and then the staging folder is renamed into place. The source folders stay where they
+//! are: writers outside Plinth cannot be excluded, so a final digest is not treated as mutual exclusion and the old copy
+//! is kept at its original, locatable path and reported in `left_behind`. A hard link is copied once: the second name of
+//! the same data becomes a hard link on the target instead of a second copy, so `store/` and the links in `models/` stay
+//! one copy on the new disk. A copy that fails, is cancelled or cannot fit is taken back whole: the half-written copy
+//! lives in a staging folder next to the target, which is removed, and neither the source nor anything already in the
+//! target is changed or deleted.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -38,10 +40,6 @@ pub const LAYOUT_DIRS: [&str; 7] = ["store", "models", "engines", "derived", "ru
 
 /// The staging folder of a copy: `<target>.plinth-migrating`, next to the target so the final step is one rename.
 pub const STAGING_SUFFIX: &str = ".plinth-migrating";
-
-/// The folder the cross-volume move temporarily renames the managed source folders into, on the source volume, so
-/// no new write can enter them through the old path while the copy is checked and cleaned up.
-const SEALED_PREFIX: &str = ".plinth-moving-";
 
 /// Bytes read or written in one go. Also the granularity at which a cancel is noticed on one large file.
 const CHUNK: usize = 1 << 20;
@@ -78,11 +76,6 @@ pub enum MoveError {
     /// a move would leave the model depending on the old folder, so it is refused instead.
     #[error("these models use files that stay outside the library: {models:?}")]
     ExternalModels { models: Vec<String> },
-    /// The source was changed while the move was running, or the sealed source could not be put back after a cancel
-    /// or failure. Nothing was deleted: the original folders are kept at `kept` and anything written to the old
-    /// location stays at `old`.
-    #[error("the library changed while it was being moved: nothing was deleted; the original folders are kept at {kept}, and the files written to the old location stay at {old}")]
-    SourceKept { kept: PathBuf, old: PathBuf },
 }
 
 impl HasCode for MoveError {
@@ -96,7 +89,6 @@ impl HasCode for MoveError {
             MoveError::Link { path } => Coded::new(Code::LibMoveLink).path("path", path),
             MoveError::Unfinished { files } => Coded::new(Code::LibMoveUnfinished).with("files", serde_json::json!(files)),
             MoveError::ExternalModels { models } => Coded::new(Code::LibMoveExternal).with("models", serde_json::json!(models)),
-            MoveError::SourceKept { kept, old } => Coded::new(Code::LibMoveSourceKept).path("kept", kept).path("old", old),
         }
     }
 }
@@ -241,10 +233,10 @@ pub struct MoveOutcome {
     pub files: u64,
     pub bytes: u64,
     pub elapsed_ms: u64,
-    /// Paths left in the old library that were not deleted: a sealed folder that could not be taken away after its
-    /// verified copy was placed, or a folder that appeared at the old root during the move. Nothing there was deleted;
-    /// a path may hold a duplicate of the new root or files written after the source was sealed. Never a reason to fail
-    /// a move.
+    /// Managed source folders left at the old library. A cross-volume move never deletes the source because writers
+    /// outside Plinth cannot be excluded; a same-volume move lists a managed path a late writer recreated after the
+    /// rename. Nothing there was deleted, and a path may hold a duplicate of the new root or files written late. Never a
+    /// reason to fail a move.
     pub left_behind: Vec<PathBuf>,
 }
 
@@ -334,7 +326,7 @@ fn rename_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Re
         done += 1;
         emit(sink, MoveState::Running, done, plan.files, 0, 0, d);
     }
-    let left_behind = source_conflicts(plan);
+    let left_behind = source_layout_paths(plan);
     emit(sink, MoveState::Done, plan.files, plan.files, 0, 0, "");
     Ok(MoveOutcome { copied: false, files: plan.files, bytes: plan.bytes, elapsed_ms: 0, left_behind })
 }
@@ -349,15 +341,16 @@ fn rollback_rename(target: &Path, source: &Path, moved: &[&String], existed: boo
     }
 }
 
-/// Another volume: copy into a staging folder next to the target, check every file, seal the source folders by an
-/// atomic rename on the source volume, reconcile any writes that happened during the copy against the sealed tree,
-/// then rename the staging folder into place and remove only the verified sealed folders. Anything that goes wrong
-/// removes the staging folder and restores the source; if that cannot be done safely, the source stays in the named
-/// sealed folder and the error says where it is.
+/// Another volume: copy into a staging folder next to the target, check every file and reconcile writes that happened
+/// against the still-live source, then rename the staging folder into place. The source folders are never hidden,
+/// renamed or deleted: writers outside Plinth cannot be excluded, so the source stays at its original path and is
+/// reported in `left_behind`. Any failure or cancel before publication removes only the staging folder; the source and
+/// anything already at the target stay untouched. Publication itself is the commit point and is never rolled back.
 fn copy_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Result<MoveOutcome> {
     let staging = staging_dir(&plan.target);
     if staging.exists() {
-        // A copy a killed Plinth left behind: it was never verified, so it is ours to remove.
+        // A copy a killed Plinth left behind: the source is still at its own path, so this unverified copy is ours to
+        // remove before starting over.
         fs::remove_dir_all(&staging).at(&staging)?;
     }
     let mut state = CopyState {
@@ -381,102 +374,60 @@ fn copy_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Resu
     match result {
         Ok(()) => {}
         Err(e) => {
-            let _ = fs::remove_dir_all(&staging);
-            let state_kind = if matches!(e, Error::Cancelled) { MoveState::Cancelled } else { MoveState::Failed };
-            let coded = e.coded();
-            let mut p = state.event(state_kind);
-            p.message = Some(coded);
-            sink.emit(&p);
-            return Err(e);
+            let kind = if matches!(e, Error::Cancelled) { MoveState::Cancelled } else { MoveState::Failed };
+            return Err(fail_and_clean(&staging, &state, sink, e, kind));
         }
     }
     if cancel.is_cancelled() {
-        let _ = fs::remove_dir_all(&staging);
-        emit(sink, MoveState::Cancelled, state.files_done, state.files_total, state.bytes_done, state.bytes_total, "");
-        return Err(Error::Cancelled);
+        return Err(fail_and_clean(&staging, &state, sink, Error::Cancelled, MoveState::Cancelled));
     }
-
-    // Freeze the source through one atomic rename per managed folder on the source volume. This closes the window
-    // between checking the source and deleting it: new writes through the old path can no longer enter these trees.
-    let seal = match seal_source(plan) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&staging);
-            let mut p = state.event(MoveState::Failed);
-            p.message = Some(e.coded());
-            sink.emit(&p);
-            return Err(e);
-        }
-    };
-    // A verification-phase event: the source is sealed now, so cancellation or test hooks see the point where the
-    // old location is no longer the live tree.
+    // A verification-phase event: the copy is complete and the source is still at its own path, so cancellation, test
+    // hooks and a killed process see the point after the copy and before publication.
     state.emit(MoveState::Running);
 
-    if let Some(conflict) = source_conflicts(plan).into_iter().next() {
-        return Err(stop_keep_sealed(plan, &seal, &staging, &state, sink, conflict));
-    }
-    if cancel.is_cancelled() {
-        return Err(stop_or_restore(plan, &seal, &staging, &state, sink, Error::Cancelled, MoveState::Cancelled));
-    }
-
-    if let Err(e) = reconcile_tree(plan, &seal, &staging, cancel) {
+    // Catch writes that happened while the first pass ran. This refreshes the private staging copy; it never touches
+    // or hides the live source.
+    if let Err(e) = reconcile_tree(plan, &staging, cancel) {
         let kind = if matches!(e, Error::Cancelled) { MoveState::Cancelled } else { MoveState::Failed };
-        return Err(stop_or_restore(plan, &seal, &staging, &state, sink, e, kind));
+        return Err(fail_and_clean(&staging, &state, sink, e, kind));
     }
-    for d in &seal.dirs {
-        if let Err(e) = verify_tree_equal(&seal.wrapper.join(d), &staging.join(d), cancel) {
+    for d in &plan.dirs {
+        if let Err(e) = verify_tree_equal(&plan.source.join(d), &staging.join(d), cancel) {
             let kind = if matches!(e, Error::Cancelled) { MoveState::Cancelled } else { MoveState::Failed };
-            return Err(stop_or_restore(plan, &seal, &staging, &state, sink, e, kind));
+            return Err(fail_and_clean(&staging, &state, sink, e, kind));
         }
     }
-
     if cancel.is_cancelled() {
-        return Err(stop_or_restore(plan, &seal, &staging, &state, sink, Error::Cancelled, MoveState::Cancelled));
+        return Err(fail_and_clean(&staging, &state, sink, Error::Cancelled, MoveState::Cancelled));
     }
-    if let Some(conflict) = source_conflicts(plan).into_iter().next() {
-        return Err(stop_keep_sealed(plan, &seal, &staging, &state, sink, conflict));
-    }
-    let (actual_files, actual_bytes) = match measure(&seal.wrapper, &seal.dirs) {
+    let (actual_files, actual_bytes) = match measure(&staging, &plan.dirs) {
         Ok(v) => v,
-        Err(e) => return Err(stop_or_restore(plan, &seal, &staging, &state, sink, e, MoveState::Failed)),
+        Err(e) => return Err(fail_and_clean(&staging, &state, sink, e, MoveState::Failed)),
     };
-
-    // Everything is written and checked: the staging folder becomes the new root in one rename.
+    // The plan checked the target was empty, but another writer may have put files there during the copy. Never remove
+    // or overwrite content that appeared there.
     if plan.target.exists() {
-        // Empty by the plan; removing it lets the rename place the new root in one step.
-        let _ = fs::remove_dir(&plan.target);
+        if !is_empty(&plan.target) {
+            let err: Error = MoveError::TargetNotEmpty { path: plan.target.clone() }.into();
+            return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
+        }
+        if let Err(e) = fs::remove_dir(&plan.target) {
+            let err = Error::io(&plan.target, e);
+            return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
+        }
     }
     if let Err(e) = fs::rename(&staging, &plan.target).at(&staging) {
-        return Err(stop_or_restore(plan, &seal, &staging, &state, sink, e, MoveState::Failed));
+        let err: Error = if plan.target.exists() && !is_empty(&plan.target) {
+            MoveError::TargetNotEmpty { path: plan.target.clone() }.into()
+        } else {
+            e
+        };
+        return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
     }
-    if let Some(conflict) = source_conflicts(plan).into_iter().next() {
-        let _ = fs::remove_dir_all(&plan.target);
-        return Err(stop_keep_sealed(plan, &seal, &staging, &state, sink, conflict));
-    }
-    // Verify the sealed source still equals the placed target before deleting the sealed copy. An open writer that
-    // changed a sealed file during the copy makes the move fail with the source put back instead of deleting it.
-    for d in &seal.dirs {
-        if let Err(e) = verify_tree_equal(&seal.wrapper.join(d), &plan.target.join(d), &CancelToken::default()) {
-            let _ = fs::remove_dir_all(&plan.target);
-            return Err(stop_or_restore(plan, &seal, &staging, &state, sink, e, MoveState::Failed));
-        }
-    }
-    if let Some(conflict) = source_conflicts(plan).into_iter().next() {
-        let _ = fs::remove_dir_all(&plan.target);
-        return Err(stop_keep_sealed(plan, &seal, &staging, &state, sink, conflict));
-    }
-
-    // Only now, with the new root in place and every file checked, is the verified sealed source removed.
-    let mut left_behind = Vec::new();
-    if fs::remove_dir_all(&seal.wrapper).is_err() {
-        left_behind.push(seal.wrapper.clone());
-    }
-    // A writer that recreated a managed path at the old root after the seal left new files there; never delete them.
-    for conflict in source_conflicts(plan) {
-        if !left_behind.contains(&conflict) {
-            left_behind.push(conflict);
-        }
-    }
+    // Publication is the commit point: the placed target is never removed or rolled back, so files another writer adds
+    // to the new root stay there. The verified source copy stays at the old root too: writers outside Plinth cannot be
+    // excluded, so a final digest is not treated as mutual exclusion.
+    let left_behind = source_layout_paths(plan);
     state.files_done = actual_files;
     state.files_total = actual_files;
     state.bytes_done = actual_bytes;
@@ -485,76 +436,19 @@ fn copy_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Resu
     Ok(MoveOutcome { copied: true, files: actual_files, bytes: actual_bytes, elapsed_ms: 0, left_behind })
 }
 
-struct Seal {
-    wrapper: PathBuf,
-    dirs: Vec<String>,
+fn fail_and_clean(staging: &Path, state: &CopyState, sink: &dyn MoveSink, cause: Error, kind: MoveState) -> Error {
+    let _ = fs::remove_dir_all(staging);
+    let mut p = state.event(kind);
+    if kind == MoveState::Failed || !matches!(cause, Error::Cancelled) {
+        p.message = Some(cause.coded());
+    }
+    sink.emit(&p);
+    cause
 }
 
-/// Atomically move each managed source folder into a fresh hidden folder on the source volume.
-fn seal_source(plan: &MovePlan) -> Result<Seal> {
-    let wrapper = sealed_dir(&plan.source)?;
-    let mut sealed: Vec<String> = Vec::new();
-    for d in &plan.dirs {
-        let from = plan.source.join(d);
-        if fs::symlink_metadata(&from).is_err() {
-            let err: Error = MoveError::SourceMissing { path: from }.into();
-            return Err(match restore_sealed(plan, &wrapper, &sealed) {
-                Ok(()) => err,
-                Err((kept, old)) => MoveError::SourceKept { kept, old }.into(),
-            });
-        }
-        let to = wrapper.join(d);
-        if let Err(e) = fs::rename(&from, &to).at(&from) {
-            return Err(match restore_sealed(plan, &wrapper, &sealed) {
-                Ok(()) => e,
-                Err((kept, old)) => MoveError::SourceKept { kept, old }.into(),
-            });
-        }
-        sealed.push((*d).to_string());
-    }
-    Ok(Seal { wrapper, dirs: sealed })
-}
-
-fn sealed_dir(source: &Path) -> Result<PathBuf> {
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    for attempt in 0..1000u32 {
-        let candidate = source.join(format!("{SEALED_PREFIX}{pid}-{nanos:x}-{attempt}"));
-        match fs::create_dir(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(Error::io(&candidate, e)),
-        }
-    }
-    Err(Error::Internal(format!("could not create a temporary sealed folder in {}", source.display())))
-}
-
-/// Put the sealed folders back at their original names. If any original path has been recreated by a concurrent
-/// writer, nothing is moved back: the caller keeps the sealed wrapper and reports it as the recovery location.
-fn restore_sealed(plan: &MovePlan, wrapper: &Path, dirs: &[String]) -> std::result::Result<(), (PathBuf, PathBuf)> {
-    for d in dirs {
-        let old = plan.source.join(d);
-        if fs::symlink_metadata(&old).is_ok() {
-            return Err((wrapper.to_path_buf(), old));
-        }
-    }
-    for d in dirs.iter().rev() {
-        let from = wrapper.join(d);
-        let to = plan.source.join(d);
-        if fs::rename(&from, &to).is_err() {
-            return Err((wrapper.to_path_buf(), to));
-        }
-    }
-    let _ = fs::remove_dir(wrapper);
-    Ok(())
-}
-
-/// Managed paths that exist at the old root after its folders were sealed. These are late writes (or a writer racing
-/// the move); they must never be deleted.
-fn source_conflicts(plan: &MovePlan) -> Vec<PathBuf> {
+/// Managed folders present at the old root: kept source folders of a cross-volume move, or paths a late writer
+/// recreated after a same-volume rename. They are never deleted by this module.
+fn source_layout_paths(plan: &MovePlan) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = LAYOUT_DIRS
         .iter()
         .map(|d| plan.source.join(d))
@@ -564,54 +458,16 @@ fn source_conflicts(plan: &MovePlan) -> Vec<PathBuf> {
     out
 }
 
-fn stop_keep_sealed(_plan: &MovePlan, seal: &Seal, staging: &Path, state: &CopyState, sink: &dyn MoveSink, conflict: PathBuf) -> Error {
-    let _ = fs::remove_dir_all(staging);
-    let err: Error = MoveError::SourceKept { kept: seal.wrapper.clone(), old: conflict }.into();
-    let mut p = state.event(MoveState::Failed);
-    p.message = Some(err.coded());
-    sink.emit(&p);
-    err
-}
-
-fn stop_or_restore(
-    plan: &MovePlan,
-    seal: &Seal,
-    staging: &Path,
-    state: &CopyState,
-    sink: &dyn MoveSink,
-    cause: Error,
-    kind: MoveState,
-) -> Error {
-    let _ = fs::remove_dir_all(staging);
-    match restore_sealed(plan, &seal.wrapper, &seal.dirs) {
-        Ok(()) => {
-            let mut p = state.event(kind);
-            if kind == MoveState::Failed || !matches!(cause, Error::Cancelled) {
-                p.message = Some(cause.coded());
-            }
-            sink.emit(&p);
-            cause
-        }
-        Err((kept, old)) => {
-            let err: Error = MoveError::SourceKept { kept, old }.into();
-            let mut p = state.event(MoveState::Failed);
-            p.message = Some(err.coded());
-            sink.emit(&p);
-            err
-        }
-    }
-}
-
-fn reconcile_tree(_plan: &MovePlan, seal: &Seal, staging: &Path, cancel: &CancelToken) -> Result<()> {
-    for d in &seal.dirs {
-        reconcile_dir(&seal.wrapper.join(d), &staging.join(d), cancel)?;
+fn reconcile_tree(plan: &MovePlan, staging: &Path, cancel: &CancelToken) -> Result<()> {
+    for d in &plan.dirs {
+        reconcile_dir(&plan.source.join(d), &staging.join(d), cancel)?;
     }
     Ok(())
 }
 
-/// Make the staging copy match the sealed source folder: copy files that appeared or changed while the first copy ran,
+/// Make the staging copy match the live source folder: copy files that appeared or changed while the first copy ran,
 /// remove files that disappeared from the source, and keep directories in sync. Every copied file is hashed against
-/// the source bytes.
+/// the source bytes. The live source itself is never changed, hidden or deleted.
 fn reconcile_dir(src: &Path, dst: &Path, cancel: &CancelToken) -> Result<()> {
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
@@ -711,6 +567,30 @@ fn copy_file_verified(from: &Path, to: &Path, cancel: &CancelToken) -> Result<()
     Ok(())
 }
 
+/// SHA-256 of one file in `CHUNK` steps so a cancel during a large comparison is noticed promptly.
+fn sha256_file_cancellable(path: &Path, cancel: &CancelToken) -> Result<(String, u64)> {
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let mut file = File::open(path).at(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; CHUNK];
+    let mut size = 0u64;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => return Err(Error::io(path, e)),
+        };
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok((hex::encode(hasher.finalize()), size))
+}
+
 /// Full recursive check that two trees have the same names, kinds, sizes and SHA-256 content digests.
 fn verify_tree_equal(a: &Path, b: &Path, cancel: &CancelToken) -> Result<()> {
     if cancel.is_cancelled() {
@@ -746,8 +626,8 @@ fn verify_tree_equal(a: &Path, b: &Path, cancel: &CancelToken) -> Result<()> {
         if !mb.is_file() {
             return Err(MoveError::VerifyFailed { path: b.to_path_buf() }.into());
         }
-        let (ha, sa) = plinth_core::hash::sha256_file(a).map_err(Error::from)?;
-        let (hb, sb) = plinth_core::hash::sha256_file(b).map_err(Error::from)?;
+        let (ha, sa) = sha256_file_cancellable(a, cancel)?;
+        let (hb, sb) = sha256_file_cancellable(b, cancel)?;
         if ha != hb || sa != sb {
             return Err(MoveError::VerifyFailed { path: b.to_path_buf() }.into());
         }
@@ -1176,7 +1056,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_checks_every_file_keeps_the_hard_links_and_then_takes_the_source_away() {
+    fn a_copy_checks_every_file_keeps_the_hard_links_and_keeps_the_source_copy() {
         let d = tempfile::tempdir().unwrap();
         let src = library(d.path());
         let target = d.path().join("Plinth2");
@@ -1185,7 +1065,9 @@ mod tests {
         let sink = CollectMoveSink::default();
         let out = move_library(&plan, &sink, &CancelToken::default()).unwrap();
         assert!(out.copied);
-        assert!(out.left_behind.is_empty());
+        for dir in ["store", "models", "engines", "runs"] {
+            assert!(out.left_behind.contains(&src.join(dir)), "{dir} is named as kept: {:?}", out.left_behind);
+        }
         assert_eq!(out.files, plan.files);
         assert_eq!(out.bytes, plan.bytes);
         // the bytes are the same, and the two names of one data are still one copy on the new volume
@@ -1193,10 +1075,11 @@ mod tests {
         let link = target.join("models/local/M/imported/m.gguf");
         assert_eq!(fs::read(&blob).unwrap(), vec![7u8; 4096]);
         assert!(same_file::is_same_file(&blob, &link).unwrap(), "the hard link is a link again, not a second copy");
-        // only now is the source gone, and only its managed folders
+        // the verified source stays at its original path, locatable by the person
         for dir in ["store", "models", "engines", "runs"] {
-            assert!(!src.join(dir).exists(), "{dir} was taken away after the check");
+            assert!(src.join(dir).is_dir(), "{dir} stays at the old root");
         }
+        assert_eq!(fs::read(src.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
         assert_eq!(fs::read(src.join("notes.txt")).unwrap(), b"mine");
         assert!(leftover_staging(&target).is_none(), "the staging folder became the target");
         let events = sink.events();
@@ -1393,8 +1276,8 @@ mod tests {
         let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
         assert!(plan.dirs.iter().any(|dir| dir == "venvs"), "the isolated environment folder is part of the move: {:?}", plan.dirs);
         let out = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap();
-        assert!(out.left_behind.is_empty());
-        assert!(!src.join("venvs").exists(), "the old location no longer holds the environment");
+        assert!(out.left_behind.contains(&src.join("venvs")), "{:?}", out.left_behind);
+        assert!(src.join("venvs/basalt/v0.8.0-cuda13/uv.lock").is_file(), "the old location keeps the environment copy");
         assert_eq!(fs::read(target.join("venvs/basalt/v0.8.0-cuda13/uv.lock")).unwrap(), b"version = 1\n");
         assert_eq!(fs::read(target.join("venvs/basalt/v0.8.0-cuda13/pyproject.toml")).unwrap(), b"[project]\nname = \"basalt\"\n");
         assert_eq!(fs::read(target.join("venvs/basalt/v0.8.0-cuda13/.venv/pyvenv.cfg")).unwrap(), b"home = C:/Python312\n");
@@ -1472,7 +1355,7 @@ mod tests {
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with(SEALED_PREFIX))
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".plinth-moving-"))
             .map(|e| e.path())
             .collect();
         v.sort();
@@ -1491,7 +1374,7 @@ mod tests {
     }
 
     /// A package installed into the source environment after the directory was listed during the copy must reach the
-    /// target; the source must still hold it until the verified copy is ready and the old folder is taken away.
+    /// target; the source stays at the old root with the package too.
     #[test]
     fn a_package_added_after_directory_enumeration_is_moved_and_verified() {
         struct LatePackageSink {
@@ -1526,14 +1409,15 @@ mod tests {
         let both = PairSinks { one: &sink, two: &collect };
         let out = move_library(&plan, &both, &CancelToken::default()).unwrap();
         assert!(injected.load(std::sync::atomic::Ordering::SeqCst), "the external install wrote after enumeration");
-        assert!(out.left_behind.is_empty(), "nothing was left behind: {:?}", out.left_behind);
+        assert!(out.left_behind.contains(&src.join("venvs")), "the kept source is reported: {:?}", out.left_behind);
         let moved_env = target.join("venvs").join("basalt").join("v0.8.0-cuda13");
         let moved_meta = moved_env.join(".venv/Lib/site-packages/pypdf-7.0.1.dist-info/METADATA");
         let meta = fs::read(&moved_meta).unwrap();
         assert_eq!(meta, b"Metadata-Version: 2.1\nName: pypdf\nVersion: 7.0.1\n");
         assert_eq!(plinth_core::hash::sha256_bytes(&meta), plinth_core::hash::sha256_bytes(b"Metadata-Version: 2.1\nName: pypdf\nVersion: 7.0.1\n"));
         assert_eq!(fs::read(moved_env.join(".venv/Lib/site-packages/aaa-large-pre-existing.bin")).unwrap(), big_bytes);
-        assert!(!src.join("venvs").exists(), "the source environment is gone only after the copy included the package");
+        assert_eq!(fs::read(env.join(".venv/Lib/site-packages/pypdf-7.0.1.dist-info/METADATA")).unwrap(), b"Metadata-Version: 2.1\nName: pypdf\nVersion: 7.0.1\n");
+        assert_eq!(fs::read(env.join(".venv/Lib/site-packages/aaa-large-pre-existing.bin")).unwrap(), big_bytes);
         assert!(sealed_entries(&src).is_empty(), "no sealed folder stays in the old root");
         assert!(leftover_staging(&target).is_none());
         assert_eq!(out.files, plan.files + 1, "the late file is counted in the finished move");
@@ -1581,7 +1465,7 @@ mod tests {
         let both = PairSinks { one: &sink, two: &collect };
         let out = move_library(&plan, &both, &CancelToken::default()).unwrap();
         assert!(done.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(out.left_behind.is_empty(), "{:?}", out.left_behind);
+        assert!(out.left_behind.contains(&src.join("venvs")), "{:?}", out.left_behind);
         let moved = target.join("venvs/basalt/v0.8.0-cuda13/.venv/Lib/site-packages/aaa-shared.txt");
         let moved_bytes = fs::read(&moved).unwrap();
         assert_eq!(moved_bytes, new_bytes, "the same-name replacement won at the target");
@@ -1589,7 +1473,7 @@ mod tests {
         assert_eq!(plinth_core::hash::sha256_bytes(&moved_bytes), plinth_core::hash::sha256_bytes(new_bytes));
         assert_eq!(out.files, plan.files);
         assert_eq!(out.bytes, plan.bytes);
-        assert!(!src.join("venvs").exists());
+        assert_eq!(fs::read(&replaced).unwrap(), new_bytes, "the live source keeps its replacement too");
         assert!(sealed_entries(&src).is_empty());
         assert!(leftover_staging(&target).is_none());
         let last = collect.events().last().unwrap().clone();
@@ -1635,8 +1519,8 @@ mod tests {
         let bytes = fs::read(&moved).unwrap();
         assert_eq!(bytes, b"Metadata-Version: 2.1\nName: late\nVersion: 7.0.1\n");
         assert_eq!(plinth_core::hash::sha256_bytes(&bytes), plinth_core::hash::sha256_bytes(b"Metadata-Version: 2.1\nName: late\nVersion: 7.0.1\n"));
-        assert!(!src.join("venvs").exists());
-        assert!(out.left_behind.is_empty());
+        assert_eq!(fs::read(site.join("late-7.0.1.dist-info/METADATA")).unwrap(), b"Metadata-Version: 2.1\nName: late\nVersion: 7.0.1\n");
+        assert!(out.left_behind.contains(&src.join("venvs")), "{:?}", out.left_behind);
         assert!(sealed_entries(&src).is_empty());
         assert!(leftover_staging(&target).is_none());
         assert_eq!(out.files, plan.files + 1);
@@ -1645,10 +1529,10 @@ mod tests {
         assert_eq!((last.state, last.files_done, last.bytes_done), (MoveState::Done, out.files, out.bytes));
     }
 
-    /// A stable cross-volume move copies every managed byte, leaves the source environment only after the verified
-    /// copy, and keeps both sides identical in content and digest before the source goes.
+    /// A stable cross-volume move copies every managed byte, keeps both sides identical in content and digest, leaves
+    /// no sealed or staging folder, and reports the source copy at the old root.
     #[test]
-    fn a_stable_move_preserves_digests_and_leaves_no_sealed_or_staging_folder() {
+    fn a_stable_move_preserves_digests_and_keeps_the_verified_source_at_the_old_root() {
         let d = tempfile::tempdir().unwrap();
         let src = library(d.path());
         let env = repaired_env(&src);
@@ -1661,21 +1545,21 @@ mod tests {
         assert!(out.copied);
         assert_eq!(out.files, plan.files);
         assert_eq!(out.bytes, plan.bytes);
-        assert!(out.left_behind.is_empty());
+        assert!(out.left_behind.contains(&src.join("venvs")), "{:?}", out.left_behind);
         let moved_env = target.join("venvs/basalt/v0.8.0-cuda13");
         assert_eq!(snapshot_files(&moved_env), before, "every path, size and digest matches the old environment");
-        assert!(!src.join("venvs").exists());
-        assert!(sealed_entries(&src).is_empty(), "the sealed source is gone after its verified copy is placed");
+        assert_eq!(snapshot_files(&env), before, "the source environment stays byte for byte at the old root");
+        assert!(sealed_entries(&src).is_empty(), "nothing is hidden in a sealed folder");
         assert!(leftover_staging(&target).is_none());
         let last = sink.events().last().unwrap().clone();
         assert_eq!((last.state, last.files_done, last.bytes_done), (MoveState::Done, plan.files, plan.bytes));
         assert_eq!((last.files_total, last.bytes_total), (plan.files, plan.bytes));
     }
 
-    /// Cancelling after the source is sealed puts every managed folder back where it was; nothing is left at the
-    /// target, no staging folder remains and the sink reports Cancelled.
+    /// Cancelling after the copy keeps the source at its original path; nothing is placed at the target, no staging
+    /// folder remains and the sink reports Cancelled.
     #[test]
-    fn a_cancel_after_the_source_is_sealed_puts_the_environment_back() {
+    fn a_cancel_after_the_copy_keeps_the_environment_at_the_old_root() {
         let d = tempfile::tempdir().unwrap();
         let src = library(d.path());
         let env = repaired_env(&src);
@@ -1695,18 +1579,18 @@ mod tests {
         let both = PairSinks { one: &sink, two: &collect };
         let err = move_library(&plan, &both, &cancel).unwrap_err();
         assert!(matches!(err, Error::Cancelled), "{err:?}");
-        assert_eq!(snapshot_files(&env), before, "the source environment is whole again");
+        assert_eq!(snapshot_files(&env), before, "the source environment is whole at its old path");
         assert!(!target.exists() && leftover_staging(&target).is_none());
-        assert!(sealed_entries(&src).is_empty(), "the seal was rolled back");
+        assert!(sealed_entries(&src).is_empty(), "nothing was hidden or left behind");
         let events = collect.events();
         let last = events.last().unwrap();
         assert_eq!(last.state, MoveState::Cancelled);
     }
 
-    /// A cancel that races a late writer recreating the old path cannot rename the sealed folder back. The move fails
-    /// with a named recovery location and keeps the original environment and the late write; nothing is deleted.
+    /// A cancel that races a late write to the source keeps the original environment and the new file at the old
+    /// location; nothing is deleted or hidden.
     #[test]
-    fn a_cancel_that_cannot_put_the_source_back_keeps_the_named_source() {
+    fn a_cancel_with_a_late_source_write_keeps_the_original_and_the_new_file() {
         let d = tempfile::tempdir().unwrap();
         let src = library(d.path());
         let env = repaired_env(&src);
@@ -1734,26 +1618,20 @@ mod tests {
         let collect = CollectMoveSink::default();
         let both = PairSinks { one: &sink, two: &collect };
         let err = move_library(&plan, &both, &cancel).unwrap_err();
-        assert!(matches!(err, Error::Move(MoveError::SourceKept { .. })), "{err:?}");
+        assert!(matches!(err, Error::Cancelled), "{err:?}");
         assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
-        let msg = err.to_string();
-        let sealed = sealed_entries(&src);
-        assert_eq!(sealed.len(), 1, "one sealed folder keeps the whole original source: {sealed:?}");
-        let kept = &sealed[0];
-        assert!(msg.contains(&kept.to_string_lossy().to_string()), "the error names the recovery folder {kept:?}: {msg}");
-        assert!(msg.contains(&src.join("venvs").to_string_lossy().to_string()), "the error names the old location: {msg}");
-        assert_eq!(snapshot_files(&kept.join("venvs/basalt/v0.8.0-cuda13")), before, "the original environment is whole in the named folder");
+        assert_eq!(snapshot_files(&env), before, "the original environment stays at the old path");
         assert_eq!(fs::read(&late).unwrap(), b"late write preserved");
+        assert!(sealed_entries(&src).is_empty(), "nothing was hidden in a sealed folder");
         assert!(!target.exists() && leftover_staging(&target).is_none());
         let last = collect.events().last().unwrap().clone();
-        assert_eq!(last.state, MoveState::Failed);
-        assert_eq!(last.message.as_ref().unwrap().code, Code::LibMoveSourceKept);
+        assert_eq!(last.state, MoveState::Cancelled);
     }
 
-    /// A late writer that recreates the old environment path after sealing makes the move fail with the source kept in
-    /// a named folder and the late file left untouched, instead of reporting success and dropping it.
+    /// A late writer that adds a file to the source after the copy runs reaches the target through the live reconcile
+    /// and stays in the source copy as well.
     #[test]
-    fn a_write_after_the_source_is_sealed_is_kept_and_reported_not_dropped() {
+    fn a_write_after_the_copy_stays_in_the_source_and_reaches_the_target() {
         let d = tempfile::tempdir().unwrap();
         let src = library(d.path());
         let env = repaired_env(&src);
@@ -1772,33 +1650,27 @@ mod tests {
                 && !ran2.swap(true, std::sync::atomic::Ordering::SeqCst)
             {
                 fs::create_dir_all(late2.parent().unwrap()).unwrap();
-                fs::write(&late2, b"late write after seal").unwrap();
+                fs::write(&late2, b"late write after copy").unwrap();
             }
         });
         let collect = CollectMoveSink::default();
         let both = PairSinks { one: &sink, two: &collect };
-        let err = move_library(&plan, &both, &CancelToken::default()).unwrap_err();
-        assert!(matches!(err, Error::Move(MoveError::SourceKept { .. })), "{err:?}");
+        let out = move_library(&plan, &both, &CancelToken::default()).unwrap();
         assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
-        let msg = err.to_string();
-        let sealed = sealed_entries(&src);
-        assert_eq!(sealed.len(), 1, "{sealed:?}");
-        let kept = &sealed[0];
-        assert!(msg.contains(&kept.to_string_lossy().to_string()), "the error names the recovery folder {kept:?}: {msg}");
-        assert!(msg.contains(&src.join("venvs").to_string_lossy().to_string()), "the error names the late write location: {msg}");
-        assert_eq!(snapshot_files(&kept.join("venvs/basalt/v0.8.0-cuda13")), before);
-        assert_eq!(fs::read(&late).unwrap(), b"late write after seal");
-        assert!(!target.exists());
+        assert_eq!(snapshot_files(&env), before, "the source environment stays whole");
+        assert_eq!(fs::read(&late).unwrap(), b"late write after copy");
+        assert_eq!(fs::read(target.join("venvs/late-writer/METADATA")).unwrap(), b"late write after copy");
+        assert!(out.left_behind.contains(&src.join("venvs")), "{:?}", out.left_behind);
+        assert!(sealed_entries(&src).is_empty());
         assert!(leftover_staging(&target).is_none());
         let last = collect.events().last().unwrap().clone();
-        assert_eq!(last.state, MoveState::Failed);
-        assert_eq!(last.message.as_ref().unwrap().code, Code::LibMoveSourceKept);
+        assert_eq!(last.state, MoveState::Done);
     }
 
-    /// If the final target placement fails after the source is sealed, the sealed folders are put back intact and the
-    /// user's file that blocked the target stays untouched.
+    /// If the final target placement fails because a user file appeared there, the source stays whole at its old path
+    /// and the target's user file is untouched.
     #[test]
-    fn a_failed_target_placement_puts_the_sealed_source_back() {
+    fn a_failed_target_placement_keeps_the_source_and_the_targets_new_file() {
         let d = tempfile::tempdir().unwrap();
         let src = library(d.path());
         let env = repaired_env(&src);
@@ -1823,12 +1695,347 @@ mod tests {
         let both = PairSinks { one: &sink, two: &collect };
         let err = move_library(&plan, &both, &CancelToken::default()).unwrap_err();
         assert!(blocker.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(!err.to_string().is_empty());
-        assert_eq!(snapshot_files(&env), before, "the sealed source came back whole after the failed placement");
+        assert!(matches!(err, Error::Move(MoveError::TargetNotEmpty { .. })), "{err:?}");
+        assert_eq!(snapshot_files(&env), before, "the source stays whole at the old path after the failed placement");
         assert_eq!(fs::read(target.join("user-target-file.txt")).unwrap(), b"target filled during move", "the target's user file is not overwritten or deleted");
         assert!(sealed_entries(&src).is_empty());
         assert!(leftover_staging(&target).is_none());
         assert!(!target.join("venvs").exists(), "no partly placed library remains in the target");
         assert_eq!(collect.events().last().unwrap().state, MoveState::Failed);
+    }
+
+    fn contains_bytes(dir: &Path, needle: &[u8]) -> bool {
+        let Ok(rd) = fs::read_dir(dir) else { return false };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if contains_bytes(&p, needle) {
+                    return true;
+                }
+            } else if ft.is_file() {
+                if let Ok(bytes) = fs::read(&p) {
+                    if bytes.windows(needle.len()).any(|w| w == needle) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// The cross-volume move keeps the old library at its original, locatable path because writers outside Plinth
+    /// cannot be excluded, and reports the kept paths in `left_behind` instead of relying on a final digest to delete it.
+    #[test]
+    fn a_cross_volume_move_keeps_the_source_copy_locatable_and_reports_it() {
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let target = d.path().join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        let out = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap();
+        assert!(out.copied);
+        assert!(out.left_behind.contains(&src.join("store")), "the kept source is named: {:?}", out.left_behind);
+        assert!(out.left_behind.contains(&src.join("models")), "the kept source is named: {:?}", out.left_behind);
+        assert_eq!(fs::read(src.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+        assert!(src.join("models/local/M/imported/m.gguf").is_file());
+        assert_eq!(fs::read(target.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+        assert!(sealed_entries(&src).is_empty(), "the source is never hidden in a temporary folder");
+        assert!(leftover_staging(&target).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_open_source_file_does_not_block_the_copy_and_its_late_write_stays_in_the_source() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let open_path = src.join("store/sha256/aa/blob");
+        let mut held = fs::OpenOptions::new().read(true).write(true).share_mode(0x7).open(&open_path).unwrap();
+        let target = d.path().join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        let out = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap();
+        assert!(out.copied);
+        assert!(out.left_behind.contains(&src.join("store")), "{:?}", out.left_behind);
+        held.seek(SeekFrom::End(0)).unwrap();
+        held.write_all(b"-late-through-open-handle").unwrap();
+        held.sync_all().unwrap();
+        drop(held);
+        let after = fs::read(&open_path).unwrap();
+        assert!(after.starts_with(&vec![7u8; 4096]));
+        assert!(after.ends_with(b"-late-through-open-handle"), "the late bytes are still in the locatable source");
+        assert!(sealed_entries(&src).is_empty());
+    }
+
+    /// The old final-digest-to-cleanup window (r4961436687): a writer appends to a source file after its digest was read
+    /// but before the move returns. The source is kept, so the late bytes remain findable at the old library.
+    #[test]
+    fn a_late_write_during_final_verification_stays_in_the_locatable_source() {
+        use std::io::Write;
+        let marker = b"LATE-FINAL-WINDOW-MARKER-6687";
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        write(&src.join("store/a_open.bin"), b"ORIGINAL-A-OPEN-CONTENT");
+        write(&src.join("store/b-large.bin"), &vec![b'L'; 32 << 20]);
+        let target = d.path().join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        let wrote = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wrote2 = wrote.clone();
+        let stop2 = stop.clone();
+        let target2 = target.clone();
+        let src2 = src.clone();
+        let t = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !target2.exists() && !stop2.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let wrappers = sealed_entries(&src2);
+            let path = wrappers.first().map(|w| w.join("store/a_open.bin")).unwrap_or_else(|| src2.join("store/a_open.bin"));
+            if let Ok(mut f) = fs::OpenOptions::new().append(true).open(&path) {
+                let _ = f.write_all(marker);
+                let _ = f.sync_all();
+                wrote2.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let outcome = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default());
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        t.join().unwrap();
+        assert!(wrote.load(std::sync::atomic::Ordering::SeqCst), "the late writer ran");
+        assert!(contains_bytes(&src, marker), "the late bytes are still in the locatable source; outcome={outcome:?}");
+        assert_eq!(fs::read(src.join("store/a_open.bin")).unwrap().starts_with(b"ORIGINAL-A-OPEN-CONTENT"), true);
+        assert!(src.join("store/b-large.bin").is_file(), "the source stays visible after verification");
+        assert!(sealed_entries(&src).is_empty());
+        match outcome {
+            Ok(out) => {
+                assert!(out.left_behind.contains(&src.join("store")), "{:?}", out.left_behind);
+                assert!(target.join("store/b-large.bin").is_file());
+            }
+            Err(Error::Move(MoveError::VerifyFailed { .. })) => {
+                assert!(!target.exists(), "a failed verification does not publish the target");
+                assert!(leftover_staging(&target).is_none());
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    /// A write into the target after publication (r4961436719) must survive; the published target is never removed or
+    /// rolled back when somebody adds a file there.
+    #[test]
+    fn a_write_to_the_published_target_is_preserved_and_never_deleted() {
+        let marker = b"TARGET-ONLY-AFTER-PUBLICATION-6719";
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        write(&src.join("store/a-large.bin"), &vec![b'B'; 32 << 20]);
+        let target = d.path().join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        let wrote = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wrote2 = wrote.clone();
+        let target2 = target.clone();
+        let t = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !target2.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let late = target2.join("venvs/target-only.bin");
+            fs::create_dir_all(late.parent().unwrap()).unwrap();
+            fs::write(&late, marker).unwrap();
+            wrote2.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let outcome = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default());
+        t.join().unwrap();
+        assert!(wrote.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(target.join("venvs/target-only.bin").is_file(), "new target content was deleted; outcome={outcome:?}");
+        assert_eq!(fs::read(target.join("venvs/target-only.bin")).unwrap(), marker);
+        assert!(target.join("store/a-large.bin").is_file(), "the published target stays whole");
+        assert!(src.join("store/a-large.bin").is_file(), "the source copy is kept too");
+        assert!(matches!(outcome, Ok(_)), "publication is the commit point: {outcome:?}");
+    }
+
+    /// An interrupted move (a process killed right after the copy, before publication) leaves the source at its normal
+    /// path with all bytes, no hidden sealed directory, and a retry recovers cleanly (r4961436700).
+    #[test]
+    fn a_killed_move_leaves_the_source_usable_and_a_retry_recovers() {
+        if std::env::var_os("PLINTH_MOVE_KILL_CHILD").is_some() {
+            let src = PathBuf::from(std::env::var_os("PLINTH_MOVE_KILL_SOURCE").unwrap());
+            let target = PathBuf::from(std::env::var_os("PLINTH_MOVE_KILL_TARGET").unwrap());
+            let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+            let sink = FnMoveSink(|p: &MoveProgress| {
+                if p.state == MoveState::Running && p.files_done == p.files_total && p.bytes_done >= p.bytes_total {
+                    std::process::exit(86);
+                }
+            });
+            let _ = move_library(&plan, &sink, &CancelToken::default());
+            std::process::exit(87);
+        }
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let target = d.path().join("Plinth2");
+        let exe = std::env::current_exe().unwrap();
+        let status = std::process::Command::new(exe)
+            .args(["--nocapture", "a_killed_move_leaves_the_source_usable_and_a_retry_recovers"])
+            .env("PLINTH_MOVE_KILL_CHILD", "1")
+            .env("PLINTH_MOVE_KILL_SOURCE", &src)
+            .env("PLINTH_MOVE_KILL_TARGET", &target)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(86), "the child was killed after copying");
+        assert_eq!(fs::read(src.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096], "the source is still visible");
+        assert!(src.join("models/local/M/imported/m.gguf").is_file());
+        assert!(sealed_entries(&src).is_empty(), "nothing hid the source");
+        assert!(crate::Library::open(&src).is_ok());
+        assert_eq!(fs::read(src.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+        let retry = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        let out = move_library(&retry, &CollectMoveSink::default(), &CancelToken::default()).unwrap();
+        assert!(out.copied);
+        assert_eq!(fs::read(target.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+        assert!(src.join("store/sha256/aa/blob").is_file(), "the source copy is kept and reported");
+        assert!(out.left_behind.contains(&src.join("store")), "{:?}", out.left_behind);
+        assert!(leftover_staging(&target).is_none());
+    }
+
+    /// A process killed after publication (before the desktop could switch its settings) leaves both the complete new
+    /// root and the still-usable old root; restarting still opens the old library with every file, and another move works.
+    #[test]
+    fn a_killed_move_after_publication_keeps_both_copies_and_reopens_the_old_root() {
+        if std::env::var_os("PLINTH_MOVE_KILL_DONE_CHILD").is_some() {
+            let src = PathBuf::from(std::env::var_os("PLINTH_MOVE_KILL_DONE_SOURCE").unwrap());
+            let target = PathBuf::from(std::env::var_os("PLINTH_MOVE_KILL_DONE_TARGET").unwrap());
+            let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+            let sink = FnMoveSink(|p: &MoveProgress| {
+                if p.state == MoveState::Done {
+                    std::process::exit(88);
+                }
+            });
+            let _ = move_library(&plan, &sink, &CancelToken::default());
+            std::process::exit(87);
+        }
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let target = d.path().join("Plinth2");
+        let exe = std::env::current_exe().unwrap();
+        let status = std::process::Command::new(exe)
+            .args(["--nocapture", "a_killed_move_after_publication_keeps_both_copies_and_reopens_the_old_root"])
+            .env("PLINTH_MOVE_KILL_DONE_CHILD", "1")
+            .env("PLINTH_MOVE_KILL_DONE_SOURCE", &src)
+            .env("PLINTH_MOVE_KILL_DONE_TARGET", &target)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(88), "the child was killed after publication");
+        assert_eq!(fs::read(src.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096], "the old root still has its library");
+        assert_eq!(fs::read(target.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096], "the published copy is complete");
+        assert!(src.join("models/local/M/imported/m.gguf").is_file());
+        assert!(sealed_entries(&src).is_empty());
+        assert!(leftover_staging(&target).is_none());
+        let reopened = crate::Library::open(&src).unwrap();
+        assert_eq!(fs::read(reopened.root().join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+        let another = d.path().join("Plinth3");
+        let plan = plan_move_with(&src, &another, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        let out = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap();
+        assert_eq!(fs::read(another.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+        assert!(out.left_behind.contains(&src.join("store")), "{:?}", out.left_behind);
+        assert_eq!(fs::read(src.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+    }
+
+    /// A layout folder that Library::open creates between the plan and the move (here `downloads`) is not mistaken for a
+    /// late writer and does not strand the source.
+    #[test]
+    fn a_layout_folder_created_by_library_open_after_the_plan_does_not_strand_the_source() {
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        assert!(!src.join("downloads").exists());
+        let target = d.path().join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        assert!(!plan.dirs.iter().any(|d| d == "downloads"));
+        let _lib = crate::Library::open(&src).unwrap();
+        assert!(src.join("downloads").is_dir());
+        let out = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap();
+        assert!(out.copied);
+        assert_eq!(fs::read(target.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+        assert!(src.join("store/sha256/aa/blob").is_file(), "the original library stays visible at its root");
+        assert!(src.join("downloads").is_dir());
+        assert!(sealed_entries(&src).is_empty());
+        assert!(leftover_staging(&target).is_none());
+    }
+
+    /// Cancelling during the final comparison stops before publication: the target is never placed, the source stays
+    /// whole, and the job reports Cancelled.
+    #[test]
+    fn cancelling_during_the_final_comparison_stops_before_publication() {
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        write(&src.join("store/a-large.bin"), &vec![b'C'; 24 << 20]);
+        let target = d.path().join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        let cancel = CancelToken::default();
+        let stop = cancel.clone();
+        let sink = FnMoveSink(move |p: &MoveProgress| {
+            if p.state == MoveState::Running && p.files_done == p.files_total && p.bytes_done >= p.bytes_total {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    stop.cancel();
+                });
+            }
+        });
+        let collect = CollectMoveSink::default();
+        let both = PairSinks { one: &sink, two: &collect };
+        let err = move_library(&plan, &both, &cancel).unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err:?}");
+        assert!(!target.exists(), "a cancelled move does not publish");
+        assert!(leftover_staging(&target).is_none());
+        assert_eq!(fs::read(src.join("store/a-large.bin")).unwrap().len(), 24 << 20);
+        assert!(sealed_entries(&src).is_empty());
+        assert_eq!(collect.events().last().unwrap().state, MoveState::Cancelled);
+    }
+
+    /// A cancel or a failure keeps new files written on both sides: the original source (including its new file) stays
+    /// at the old location and a new file in the target is never deleted.
+    #[test]
+    fn a_cancel_or_failure_preserves_new_files_on_both_sides() {
+        for cancel_it in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let src = library(d.path());
+            let target = d.path().join("Plinth2");
+            let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+            let total = plan.files;
+            let cancel = CancelToken::default();
+            let stop = cancel.clone();
+            let src2 = src.clone();
+            let target2 = target.clone();
+            let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ran2 = ran.clone();
+            let sink = FnMoveSink(move |p: &MoveProgress| {
+                if p.state == MoveState::Running
+                    && p.files_done >= total
+                    && p.bytes_done >= p.bytes_total
+                    && !ran2.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    write(&src2.join("store/late-source.txt"), b"late source content");
+                    write(&target2.join("keep-target.txt"), b"new target content");
+                    if cancel_it {
+                        stop.cancel();
+                    }
+                }
+            });
+            let collect = CollectMoveSink::default();
+            let both = PairSinks { one: &sink, two: &collect };
+            let outcome = move_library(&plan, &both, &cancel);
+            assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(outcome.is_err(), "the move did not finish: {outcome:?}");
+            assert_eq!(fs::read(src.join("store/late-source.txt")).unwrap(), b"late source content");
+            assert_eq!(fs::read(src.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+            assert_eq!(fs::read(target.join("keep-target.txt")).unwrap(), b"new target content");
+            assert!(leftover_staging(&target).is_none());
+            assert!(sealed_entries(&src).is_empty());
+            let last = collect.events().last().unwrap().clone();
+            assert_eq!(last.state, if cancel_it { MoveState::Cancelled } else { MoveState::Failed }, "{last:?}");
+            if cancel_it {
+                assert!(matches!(outcome.unwrap_err(), Error::Cancelled));
+            } else {
+                assert!(matches!(outcome.unwrap_err(), Error::Move(MoveError::TargetNotEmpty { .. })));
+            }
+        }
     }
 }

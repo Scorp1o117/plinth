@@ -464,7 +464,7 @@ fn start_move(app: Arc<App>, handle: AppHandle, plan: MovePlan, gate: MoveStart)
         // The gate lives until the settings say the new root is the library: no task can start writing into either folder
         // in between, and it is released however this task ends.
         let _gate = gate;
-        let (work, source) = (plan.clone(), plan.source.clone());
+        let (source, refresh_target) = (plan.source.clone(), target.clone());
         let res = tokio::task::spawn_blocking(move || {
             // The library's own locks, for the length of the copy: no download can register while they are held, and the
             // store cannot be written. The check below is made inside them, so it sees every download that started before
@@ -486,6 +486,22 @@ fn start_move(app: Arc<App>, handle: AppHandle, plan: MovePlan, gate: MoveStart)
                 (!active.is_empty()).then(|| Coded::new(Code::LibMoveWriting).with("tasks", json!(active)))
             };
             if let Some(c) = blocked {
+                sink.emit(&failed(&c));
+                return Err(c);
+            }
+            // Library::open creates any missing layout folder (downloads, derived, ...). Plan again after it and after
+            // the move lock, so a folder Plinth itself just made is part of the move rather than looking like a late
+            // write from another process.
+            let work = match migrate::plan_move(&source, &refresh_target) {
+                Ok(work) => work,
+                Err(e) => {
+                    let c = e.coded();
+                    sink.emit(&failed(&c));
+                    return Err(c);
+                }
+            };
+            if let Err(e) = work.check_space() {
+                let c = e.coded();
                 sink.emit(&failed(&c));
                 return Err(c);
             }

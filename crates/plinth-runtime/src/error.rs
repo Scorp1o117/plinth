@@ -241,7 +241,6 @@ mod code_tests {
             (Error::Move(crate::MoveError::TargetNotEmpty { path: p.clone() }), C::LibMoveTargetNotEmpty),
             (Error::Move(crate::MoveError::Inside { from: p.clone(), to: p.clone() }), C::LibMoveInside),
             (Error::Move(crate::MoveError::VerifyFailed { path: p.clone() }), C::LibMoveVerifyFailed),
-            (Error::Move(crate::MoveError::SourceKept { kept: p.clone(), old: p.clone() }), C::LibMoveSourceKept),
             (Error::Move(crate::MoveError::BadTarget { path: p.clone() }), C::LibMoveBadTarget),
             (Error::Move(crate::MoveError::Link { path: p.clone() }), C::LibMoveLink),
         ];
