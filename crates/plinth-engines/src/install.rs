@@ -1674,6 +1674,24 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_poly_engine_install_moves_to_a_new_long_path_destination() {
+        let t = tempfile::tempdir().unwrap();
+        let mut long = t.path().join("long-library");
+        for i in 0..8 {
+            long.push(format!("segment-{i}-{}", "x".repeat(24)));
+        }
+        std::fs::create_dir_all(&long).unwrap();
+        let lib = Library::new(long.join("lib"));
+        let done = install_poly_engine(&lib, &a_poly_engine_zip(), |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap();
+        let dest = poly_dest(&lib);
+        assert!(dest.as_os_str().len() > 260, "the destination must be a long Windows path: {}", dest.display());
+        assert_eq!(done.root, dest);
+        assert!(dest.join("strata-poly.exe").is_file());
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_component_install_also_waits_for_a_short_lived_handle_on_its_partial_folder() {
         use std::os::windows::fs::OpenOptionsExt;
         let t = tempfile::tempdir().unwrap();

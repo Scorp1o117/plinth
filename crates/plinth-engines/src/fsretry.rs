@@ -66,21 +66,54 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     retry_in_use(SETTLE, || std::thread::sleep(PAUSE), || std::fs::rename(from, to))
 }
 
-/// Moves `from` to `to` only when `to` does not exist, waiting the bounded [`SETTLE`] time only for the errors that
-/// mean a file in the folder is in use. Unlike [`rename`], a target that appears while the source is held — even an
-/// empty folder or a file — is refused with "already exists" and is never replaced or deleted. On Windows the move is
-/// one `MoveFileExW` call without `MOVEFILE_REPLACE_EXISTING`; the other systems (the Linux test build) check the
-/// target first and then use `std::fs::rename`.
+/// Moves `from` to `to`, waiting the bounded [`SETTLE`] time only for the errors that mean a file in the folder is in
+/// use. On Windows this is an atomic no-replace move: one `MoveFileExW` call without `MOVEFILE_REPLACE_EXISTING`
+/// refuses any target that exists or appears while the source is held — even an empty folder or a file — with
+/// "already exists" (183), and never replaces or deletes it. Both paths become absolute extended-length (`\\?\`)
+/// paths lexically, without canonicalizing the destination, which may not exist yet.
+///
+/// The no-replace guarantee is Windows-only. The other systems (the Linux test build) check `to` first and then use
+/// `std::fs::rename`; that check and rename are separate operations, so it does not promise atomic no-replace under
+/// a race.
 pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> Result<(), RetryError> {
     retry_in_use_detailed(SETTLE, || std::thread::sleep(PAUSE), || rename_no_replace_once(from, to))
 }
 
 #[cfg(windows)]
-fn rename_no_replace_once(from: &Path, to: &Path) -> io::Result<()> {
+fn wide_extended_path(path: &Path) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
+    // Resolve `.`, `..` and separators lexically; the destination may not exist yet, so it cannot be canonicalized.
+    let absolute = std::path::absolute(path)?;
+    let mut wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    let slash = '\\' as u16;
+    let forward = '/' as u16;
+    for unit in &mut wide {
+        if *unit == forward {
+            *unit = slash;
+        }
+    }
+    let question = '?' as u16;
+    let mut out = Vec::with_capacity(wide.len() + 8);
+    if wide.starts_with(&[slash, slash, question, slash]) {
+        out.extend_from_slice(&wide);
+    } else if wide.starts_with(&[slash, slash]) {
+        // A UNC path needs its own verbatim prefix; `\\?\` alone would not name the network share.
+        out.extend_from_slice(&[slash, slash, question, slash]);
+        out.extend_from_slice(&['U' as u16, 'N' as u16, 'C' as u16, slash]);
+        out.extend_from_slice(&wide[2..]);
+    } else {
+        out.extend_from_slice(&[slash, slash, question, slash]);
+        out.extend_from_slice(&wide);
+    }
+    out.push(0);
+    Ok(out)
+}
+
+#[cfg(windows)]
+fn rename_no_replace_once(from: &Path, to: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let (from, to) = (wide(from), wide(to));
+    let from = wide_extended_path(from)?;
+    let to = wide_extended_path(to)?;
     // SAFETY: both paths are null-terminated wide strings that outlive the call; flags 0 is a move without replacing
     // an existing target. The source and destination are siblings in the library, so no cross-volume copy is wanted.
     let moved = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) };
@@ -89,6 +122,8 @@ fn rename_no_replace_once(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(not(windows))]
 fn rename_no_replace_once(from: &Path, to: &Path) -> io::Result<()> {
+    // The Linux test build only: this pre-check keeps a sequential call from replacing an existing target, but it is
+    // not atomic (see `rename_no_replace`).
     if to.exists() {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists", to.display())));
     }
@@ -162,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn no_replace_moves_to_a_free_name_and_refuses_any_existing_target() {
+    fn a_move_to_a_free_name_works() {
         let t = tempfile::tempdir().unwrap();
         let src = t.path().join("src");
         std::fs::create_dir(&src).unwrap();
@@ -170,7 +205,12 @@ mod tests {
         let free = t.path().join("free");
         rename_no_replace(&src, &free).unwrap();
         assert!(free.join("new.txt").is_file() && !src.exists());
+    }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_no_replace_refuses_every_existing_target() {
+        let t = tempfile::tempdir().unwrap();
         for (name, prepare) in [
             ("file", (|p: &Path| std::fs::write(p, b"keep").unwrap()) as fn(&Path)),
             ("empty-dir", (|p: &Path| std::fs::create_dir(p).unwrap()) as fn(&Path)),
@@ -188,15 +228,47 @@ mod tests {
             let e = rename_no_replace(&src, &dest).unwrap_err();
             assert!(t0.elapsed() < Duration::from_secs(1), "{name} waited as if the target were a lock");
             assert_eq!(e.error.kind(), io::ErrorKind::AlreadyExists, "{name}: {e:?}");
+            assert_eq!(e.raw_os_error, Some(183), "{name}");
             assert!(src.join("new.txt").is_file(), "{name} moved the source");
             if dest.is_dir() {
                 assert!(!dest.join("new.txt").exists(), "{name} overwrote the target folder");
             } else {
                 assert_eq!(std::fs::read(&dest).unwrap(), b"keep", "{name} overwrote the target file");
             }
-            #[cfg(windows)]
-            assert_eq!(e.raw_os_error, Some(183), "{name}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_long_path_destination_that_does_not_exist_yet_is_moved_and_existing_target_is_kept() {
+        use std::os::windows::ffi::OsStrExt;
+        let t = tempfile::tempdir().unwrap();
+        let mut base = t.path().join("long");
+        for i in 0..8 {
+            base.push(format!("segment-{i}-{}", "x".repeat(24)));
+        }
+        std::fs::create_dir_all(&base).unwrap();
+
+        let src = base.join("src-new");
+        let dest = base.join("dest-does-not-exist-yet");
+        assert!(dest.as_os_str().encode_wide().count() > 260, "the test path itself must be a long path");
+        assert!(!dest.exists());
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("new.txt"), b"new").unwrap();
+        rename_no_replace(&src, &dest).unwrap();
+        assert!(dest.join("new.txt").is_file() && !src.exists());
+
+        let src = base.join("src-again");
+        let existing = base.join("existing-target");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("new.txt"), b"new").unwrap();
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::write(existing.join("keep.txt"), b"keep").unwrap();
+        let e = rename_no_replace(&src, &existing).unwrap_err();
+        assert_eq!(e.raw_os_error, Some(183));
+        assert!(src.join("new.txt").is_file());
+        assert_eq!(std::fs::read(existing.join("keep.txt")).unwrap(), b"keep");
+        assert!(!existing.join("new.txt").exists());
     }
 
     #[test]
