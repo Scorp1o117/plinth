@@ -31,7 +31,7 @@ fn fresh(_: &FileSpec) -> Part {
 fn one_allocation_per_shard_and_one_reserve_on_the_boundary() {
     let files = [file("a", 60), file("a", 60), ("b".into(), 40, None)];
     let mut s = fixture(vec![false; 3], Some(100 + RESERVE));
-    account(&mut s, &files, 0, 0, &[0; 3], true, false, fresh);
+    account(&mut s, &files, 0, 0, &[0; 3], true, |_| false, fresh);
     assert_eq!(s.fetch, 100);
     assert_eq!(s.volumes[0].peak, 100 + RESERVE);
     assert!(s.problem().is_none());
@@ -44,13 +44,13 @@ fn one_allocation_per_shard_and_one_reserve_on_the_boundary() {
 #[test]
 fn simultaneous_aliases_have_a_temporary_peak_but_one_required_blob() {
     let mut s = fixture(vec![false; 2], Some(100 + RESERVE));
-    account(&mut s, &[file("a", 100), file("b", 100)], 0, 0, &[0; 2], true, false, fresh);
+    account(&mut s, &[file("a", 100), file("b", 100)], 0, 0, &[0; 2], true, |_| false, fresh);
     assert_eq!(s.volumes[0].peak, 200 + RESERVE);
     assert_eq!(s.volumes[0].minimum, 100 + RESERVE);
     assert!(s.volumes[0].estimated && s.problem().is_none());
     // A matching already allocated alias can finish first, regardless of input order.
     let mut s = fixture(vec![false; 2], Some(0));
-    account(&mut s, &[file("a", 100), file("b", 100)], 0, 0, &[0; 2], true, false, |f| {
+    account(&mut s, &[file("a", 100), file("b", 100)], 0, 0, &[0; 2], true, |_| false, |f| {
         if f.0 == "a" {
             fresh(f)
         } else {
@@ -68,7 +68,7 @@ fn simultaneous_aliases_have_a_temporary_peak_but_one_required_blob() {
 #[test]
 fn three_volumes_charge_temp_once_cache_once_and_each_output_copy() {
     let mut s = fixture(vec![false; 2], Some(0));
-    account(&mut s, &[file("a", 80), file("b", 80)], 1, 2, &[0; 2], true, false, fresh);
+    account(&mut s, &[file("a", 80), file("b", 80)], 1, 2, &[0; 2], true, |_| false, fresh);
     assert_eq!(s.volumes[0].model_copy, 160);
     assert_eq!(s.volumes[1].peak, 160 + RESERVE);
     assert_eq!(s.volumes[2].cache_copy, 80);
@@ -81,7 +81,7 @@ fn three_volumes_charge_temp_once_cache_once_and_each_output_copy() {
         2,
         &[0, 2],
         true,
-        false,
+        |_| false,
         |_| panic!(),
     );
     assert_eq!(s.reuse, 80);
@@ -93,12 +93,12 @@ fn three_volumes_charge_temp_once_cache_once_and_each_output_copy() {
 #[test]
 fn unknowns_and_estimates_are_advisory() {
     let mut s = fixture(vec![false; 2], Some(1));
-    account(&mut s, &[file("a", 0), file("b", 100)], 0, 0, &[0; 2], true, false, |_| {
+    account(&mut s, &[file("a", 0), file("b", 100)], 0, 0, &[0; 2], true, |_| false, |_| {
         Part::default()
     });
     assert!(s.unknown_size && s.volumes[0].estimated && s.problem().is_none());
     let mut s = fixture(vec![false], Some(0));
-    account(&mut s, &[file("a", 100)], 0, 0, &[0], false, false, fresh);
+    account(&mut s, &[file("a", 100)], 0, 0, &[0], false, |_| false, fresh);
     assert!(s.problem().is_none());
     let t = tempdir().unwrap();
     let s = plan(t.path(), "o/r", "main", &[], None, u64::MAX);
@@ -127,7 +127,7 @@ fn totals_saturate_instead_of_wrapping() {
         0,
         &[0; 2],
         true,
-        false,
+        |_| false,
         fresh,
     );
     assert_eq!(s.volumes[0].peak, u64::MAX);
@@ -198,7 +198,7 @@ fn split_cas_staging_and_cached_pack_download_stage_are_visible() {
     assert_eq!(s.volumes[1].peak, 80);
     let mut s = fixture(vec![true], Some(1));
     stage_costs(&mut s, &files, 1, 0, 0, true);
-    account(&mut s, &files, 1, 0, &[0], true, false, |_| panic!());
+    account(&mut s, &files, 1, 0, &[0], true, |_| false, |_| panic!());
     assert!(s.cross_volume && s.problem().is_none());
     assert_eq!((s.reuse, s.fetch, s.volumes[1].peak), (80, 0, 80));
 }

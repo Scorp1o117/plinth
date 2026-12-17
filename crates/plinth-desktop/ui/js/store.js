@@ -308,7 +308,7 @@ let currentPending = 0;
 
 /** Whether two selections name the same model (the fields a Start request sends). */
 export const sameSelection = (a, b) => !!a && !!b && a.repo === b.repo && a.file === b.file && a.engine === b.engine
-  && sameVersion(a, b) && (a.source || null) === (b.source || null);
+  && sameVersion(a, b) && (a.library_id || null) === (b.library_id || null) && (a.source || null) === (b.source || null);
 
 /** True while a selection write this page started has not answered: the page paints the choice, but it is not saved. */
 export const currentSavePending = () => currentPending > 0;
@@ -330,7 +330,7 @@ export async function setCurrent(sel, { loadCard = true, report = true } = {}) {
     sel = { ...sel };
     delete sel.source;
   }
-  const same = S.current && sel && S.current.repo === sel.repo && S.current.file === sel.file && S.current.engine === sel.engine && sameVersion(S.current, sel) && (S.current.source || null) === (sel.source || null);
+  const same = S.current && sel && S.current.repo === sel.repo && S.current.file === sel.file && S.current.engine === sel.engine && sameVersion(S.current, sel) && (S.current.library_id || null) === (sel.library_id || null) && (S.current.source || null) === (sel.source || null);
   if (!same) await abandonRun();
   const ticket = ++currentWrite;
   S.current = sel;

@@ -3116,6 +3116,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "zip",
 ]
 
 [[package]]
@@ -3150,6 +3151,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rustls",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

@@ -396,6 +396,12 @@ codes! {
     QengModelMissing = "qeng_model_missing" [] WhatWhy;
     QengWriteChanged = "qeng_write_changed" ["confirmed", "now"] WhatWhy;
     QengNotInstalled = "qeng_not_installed" ["engine"] WhatWhy;
+    // A staging folder could not be moved to its final name while installing an engine. `path` is the destination,
+    // `operation` names the step, `os_error` is the OS error number of the last attempt (empty when there is none) and
+    // `detail` keeps the OS error and any explanation of what held the folder. It is not `permission_denied`: another
+    // program having a file in the folder open makes Windows refuse the move with access denied, and telling the
+    // person to choose another folder would be wrong.
+    EngineInstallMoveFailed = "engine_install_move_failed" ["path", "operation", "os_error", "detail"] WhatWhy;
     QengNeedsConvert = "qeng_needs_convert" ["engine", "size", "drive", "free"] WhatWhy;
     ProgressInstallCancelled = "progress_install_cancelled" [] Text;
 

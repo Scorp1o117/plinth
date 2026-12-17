@@ -44,6 +44,9 @@ const DATA_ONLY: &[(&str, &str)] = &[
     ("import_too_big", "path"),
     // The gateway's 404 lists the routed ids as data for the API client; the library sentence does not name them.
     ("model_not_found", "known"),
+    // The engine-move failure keeps the operation and the OS error number as data; the sentence shows the path and detail.
+    ("engine_install_move_failed", "operation"),
+    ("engine_install_move_failed", "os_error"),
 ];
 
 const ZH: &str = include_str!("../../plinth-desktop/ui/i18n/zh-CN.json");

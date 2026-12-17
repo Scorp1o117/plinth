@@ -193,6 +193,19 @@ test('two ensurePlan calls in flight share one request and both get the plan', a
   assert.equal(planCalls.length, 1);
 });
 
+test('Prepare asks for the exact library row and re-plans when only that row changes (#364)', async () => {
+  reset('llama_cpp');
+  const ids = ['test/model/v2/m.gguf', 'test/model/main/m.gguf'];
+  S.current = { repo, file: 'm.gguf', engine: 'llama_cpp', library_id: ids[0] };
+  await prepare.ensurePlan();
+  assert.equal(planCalls.length, 1);
+  assert.equal(planCalls[0].library_id, ids[0], 'the selected row id reaches the backend plan');
+  S.current = { ...S.current, library_id: ids[1] };
+  await prepare.ensurePlan();
+  assert.equal(planCalls.length, 2, 'another row with the same repo and file is another plan');
+  assert.equal(planCalls[1].library_id, ids[1]);
+});
+
 test('a superseded plan answer never overwrites the newer engine plan', async () => {
   reset('polystrata');
   planDelay = 60;

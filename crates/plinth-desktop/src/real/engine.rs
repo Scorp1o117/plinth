@@ -503,6 +503,25 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     start_resolved_locked(app, handle, repo, file, engine, preset, profile, approved, revision, library_id, false).await
 }
 
+/// The library row id the instance records for a resolved start file. resolve_choice has already validated the supplied
+/// id. A co-located first shard can be opened through a hardlink or a manifest-matched copy outside the row, and a
+/// mixed split's verified source alias may carry a downloader-renamed basename; keep the selected split row's id
+/// instead of guessing from the physical alias. Do not retain a companion id when the resolver redirected it to a
+/// different file.
+pub(super) fn launch_model_id(root: &Path, path: &Path, revision: Option<&str>, library_id: Option<&str>) -> Option<String> {
+    let split_id = library_id.map(str::trim).filter(|id| {
+        if revision.is_some() { return false; }
+        let Some(row_file) = id.rsplit('/').next() else { return false };
+        let Some(want) = plinth_core::shard::parse_shard_name(row_file) else { return false };
+        if want.index != 1 || want.total <= 1 { return false; }
+        let Some(actual) = path.file_name().and_then(|n| n.to_str()).and_then(plinth_core::shard::parse_shard_name) else { return false };
+        actual.index == 1 && actual.total == want.total && actual.base == want.base
+    });
+    split_id.map(str::to_owned)
+        .or_else(|| super::hub::split_model_path(root, path).map(|t| t.2))
+        .or_else(|| plinth_engines::manage::model_id_of_file(&EngLibrary::new(root), path))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, library_id: Option<&str>, switching: bool) -> Result<(), UiErr> {
     let adopted_pending = active_adopted_run(app).await.is_some();
@@ -538,17 +557,25 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     let root = app.library_root().await;
     // The exact row the selection names, when it carries one: a row that is gone refuses the start, and no other folder is
     // substituted for it (no `main`, no first folder, no download).
-    let (repo, path) = super::library::resolve_choice(&root, repo, revision, file, library_id);
+    let (root2, repo2, file2, rev2, id2) = (root.clone(), repo.to_string(), file.to_string(), revision.map(str::to_string), library_id.map(str::to_string));
+    let allow_missing_last = q4 == Some(EngineId::Strata);
+    let (repo, path) = tokio::task::spawn_blocking(move || {
+        if allow_missing_last {
+            super::library::resolve_choice_allowing_missing_last(&root2, &repo2, rev2.as_deref(), &file2, id2.as_deref())
+        } else {
+            super::library::resolve_choice(&root2, &repo2, rev2.as_deref(), &file2, id2.as_deref())
+        }
+    })
+    .await
+    .map_err(|e| fail(ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[errors::OPEN_LOGS])))?;
     let repo = repo.as_str();
     let name = repo.rsplit('/').next().unwrap_or(repo).trim_end_matches("-GGUF").to_string();
     let Some(path) = path else {
         return Err(fail(ui(Code::ModelFilesMissing, &[("path", json!(root.display().to_string())), ("repo", json!(repo))], &[GO_PREPARE])));
     };
-    let lib = EngLibrary::new(&root);
     // A referenced import stays on its source volume. Its library id comes from the import sidecar. The instance carries
     // the exact row it loaded, so the page never has to guess it from repo/file/revision (two folders can hold both).
-    let model_id = super::hub::split_model_path(&root, &path).map(|t| t.2)
-        .or_else(|| plinth_engines::manage::model_id_of_file(&lib, &path));
+    let model_id = launch_model_id(&root, &path, revision, library_id);
     let eng_label = q4.map(qeng::label).unwrap_or("llama.cpp");
     let eng_id = q4.map(|i| i.as_str()).unwrap_or("llama_cpp");
     let show_starting = || set_instance(app, handle, |i| {
@@ -578,8 +605,9 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     let adapter_dyn: Arc<dyn EngineAdapter> = if let Some(id) = q4 {
         let (a2, r2, p2) = (app.clone(), root.clone(), path.clone());
         let wanted_for_ready = wanted.clone();
+        let model_for_ready = model_id.clone();
         let facts = engine_facts(&*app.hardware().await);
-        let pre = tokio::task::spawn_blocking(move || qeng::ready_or_explain_for_profile(&a2, &r2, id, &p2, &facts, wanted_for_ready.as_deref()).and_then(|w| qeng::make(&a2, &r2, id).map(|a| (w, a))))
+        let pre = tokio::task::spawn_blocking(move || qeng::ready_or_explain_for_model(&a2, &r2, id, &p2, model_for_ready.as_deref(), &facts, wanted_for_ready.as_deref()).and_then(|w| qeng::make(&a2, &r2, id).map(|a| (w, a))))
             .await
             .map_err(|e| UiErr::new(Coded::new(Code::InternalError).with("detail", e.to_string()), &[]))
             .map_err(fail)?
@@ -601,7 +629,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     // the strict opener. This is the same resolution the options below use, so prepare/approval/start agree.
     let pre_open_ple = if q4 == Some(EngineId::Strata) {
         match model_id.as_deref() {
-            Some(_id) => qeng::ple_options_for_profile(&lib, &root, &path, adapter_dyn.side_inputs(), wanted.as_deref())
+            Some(id) => qeng::ple_options_for_profile_with_model(&lib, &root, &path, Some(id), adapter_dyn.side_inputs(), wanted.as_deref())
                 .map_err(fail)?
                 .ple_gguf,
             None => None,

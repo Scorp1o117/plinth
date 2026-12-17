@@ -399,3 +399,65 @@ fn a_zero_width_denominator_in_the_header_is_insufficient_proof_not_a_panic() {
     assert_eq!(e.coded().code, Code::ShardMissing, "{e}");
     assert_eq!(e.coded().params.get("ple_reason").and_then(|v| v.as_str()), Some("model_metadata"), "{:?}", e.coded().params);
 }
+
+
+fn split_model_piece(dir: &Path, name: &str, split: (u32, u32, u32), tensor: &str) -> PathBuf {
+    let (no, count, total_tensors) = split;
+    write(
+        dir,
+        name,
+        Builder::new()
+            .str("general.architecture", "qwen4exp")
+            .u32("qwen4exp.block_count", 41)
+            .u32("qwen4exp.embedding_length", 2048)
+            .u32("qwen4exp.embedding_length_per_layer_input", NE0 as u32)
+            .u32_array("qwen4exp.ple.head_offsets", &[0, 10, 20])
+            .u32_array("qwen4exp.ple.head_vocab_sizes", &[10, 10, 10])
+            .u32("split.no", no)
+            .u32("split.count", count)
+            .u32("split.tensors.count", total_tensors)
+            .tensor(tensor)
+            .build(),
+    )
+}
+
+#[test]
+fn explicit_ple_recovery_counts_a_present_uppercase_extension_shard() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("model");
+    let first = split_model_piece(&dir, "set-00001-of-00003.gguf", (0, 3, 3), "blk.0.attn_q.weight");
+    let second = split_model_piece(&dir, "set-00002-of-00003.GGUF", (1, 3, 3), "blk.1.attn_q.weight");
+    // The strict opener sees the uppercase middle shard and refuses only the missing last piece.
+    assert!(matches!(ModelFiles::from_gguf(&first), Err(Error::ShardMissing { .. })));
+    let chosen = ple_table(&t.path().join("shared"), "ple.gguf", NE0, ROWS, Some((2, 3, 3)), 1);
+    let model = qwen4::open_gguf_with_ple(&first, Some(&chosen))
+        .unwrap_or_else(|e| panic!("uppercase middle shard must count for the split proof: {e:?}"));
+    assert_eq!(model.shards.len(), 2);
+    assert_eq!(model.shards[0], first);
+    let second_name = model.shards[1].file_name().unwrap().to_string_lossy().into_owned();
+    assert!(second_name.eq_ignore_ascii_case("set-00002-of-00003.GGUF"), "{second_name}");
+    assert!(model.shards.iter().all(|p| p.is_file()));
+    assert_eq!(qwen4::gguf_ple_source_with(&model, Some(&chosen)).unwrap(), Some(chosen));
+    let _ = second;
+}
+
+#[test]
+fn explicit_ple_recovery_refuses_ambiguous_uppercase_last_shard_variants() {
+    if cfg!(windows) {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("model");
+    let first = split_model_piece(&dir, "set-00001-of-00002.gguf", (0, 2, 2), "blk.0.attn_q.weight");
+    // Two distinct extension spellings of the final part exist; they are real weight shards, not a
+    // missing piece that an explicit PLE table could replace.
+    split_model_piece(&dir, "set-00002-of-00002.GGUF", (1, 2, 2), "blk.1.attn_q.weight");
+    split_model_piece(&dir, "set-00002-of-00002.Gguf", (1, 2, 2), "blk.1.attn_q.weight");
+    let chosen = ple_table(&t.path().join("shared"), "ple.gguf", NE0, ROWS, Some((1, 2, 2)), 1);
+    assert!(matches!(ModelFiles::from_gguf(&first), Err(Error::ShardMissing { .. })));
+    let e = qwen4::open_gguf_with_ple(&first, Some(&chosen)).unwrap_err();
+    assert_eq!(e.coded().code, Code::ShardMissing, "{e}");
+    assert_eq!(e.coded().params.get("ple_reason").and_then(|v| v.as_str()), Some("split_proof"), "{:?}", e.coded().params);
+    // Keep both real files in place: the refusal must not delete, rename or move either one.
+    assert!(dir.join("set-00002-of-00002.GGUF").is_file() && dir.join("set-00002-of-00002.Gguf").is_file());
+}

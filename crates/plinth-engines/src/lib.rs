@@ -82,6 +82,7 @@ mod ple_step_a_tests;
 #[cfg(test)]
 mod ple_step_b_tests;
 pub mod recommend;
+pub(crate) mod reparse;
 pub mod routes;
 pub mod runner;
 pub mod strata;

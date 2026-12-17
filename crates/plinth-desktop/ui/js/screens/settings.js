@@ -548,6 +548,13 @@ function openMoveChoice(path) {
     .catch((e) => { MOVE.err = e.message || String(e); MOVE.errCode = e.code || null; MOVE.busy = false; if (document.getElementById('dlg-info')?.open) paint(); });
 }
 
+/** Paths whose bytes Plinth left untouched: kept source copies, or a displaced target directory whose late writes
+ *  survived cleanup. The record is shown beside every ending so nobody is told the folder was deleted. */
+function moveKeptText(p) {
+  const kept = Array.isArray(p?.left_behind) ? p.left_behind.filter(Boolean) : [];
+  return kept.length ? t('storage.move_kept', { paths: kept.join(', ') }) : '';
+}
+
 /** A move reports itself as events: the bar follows them, and the end redraws the card from the saved settings. */
 listen('library://move', (p) => {
   MOVE.run = p;
@@ -561,10 +568,12 @@ listen('library://move', (p) => {
     return;
   }
   const done = p.state === 'done', cancelled = p.state === 'cancelled';
+  const kept = moveKeptText(p);
+  const withKept = (text) => kept ? `${text} ${kept}` : text;
   MOVE.run = null; MOVE.target = null; MOVE.plan = null; MOVE.err = null; MOVE.errCode = null;
-  if (done) { toast(t('storage.move_done')); refresh(['settings', 'library', 'engines']).catch(() => {}); }
-  else if (cancelled) toast(t('storage.move_cancelled'), 'info');
-  else toast(p.message ? msgText(p.message) : t('storage.move_failed'), 'error');
+  if (done) { toast(withKept(t('storage.move_done'))); refresh(['settings', 'library', 'engines']).catch(() => {}); }
+  else if (cancelled) toast(withKept(t('storage.move_cancelled')), 'info');
+  else toast(withKept(p.message ? msgText(p.message) : t('storage.move_failed')), 'error');
   notify('move');
 });
 

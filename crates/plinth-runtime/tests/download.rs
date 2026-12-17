@@ -570,6 +570,30 @@ async fn an_asset_on_a_server_without_ranges_arrives_as_one_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn unpinned_moving_revision_still_refreshes_the_cached_model_entry() {
+    let srv = TestServer::start().await;
+    let old = data(48 * 1024 + 7, 41);
+    let new = data(64 * 1024 + 3, 42);
+    srv.put("o/r", "m.bin", old.clone());
+    let d = tempfile::tempdir().unwrap();
+    let dl = Downloader::new(library(&d), cfg(&[&srv.url]), Arc::new(NullSink)).unwrap();
+    let first = dl.download(DownloadRequest::new("o/r", "m.bin")).await.unwrap();
+    assert!(!first.verified);
+    assert_eq!(std::fs::read(&first.materialized).unwrap(), old);
+
+    srv.put("o/r", "m.bin", new.clone());
+    let second = dl.download(DownloadRequest::new("o/r", "m.bin")).await.unwrap();
+    assert!(!second.verified);
+    assert_eq!(std::fs::read(&second.materialized).unwrap(), new, "an unpinned download refreshes the existing cached model entry");
+    assert_eq!(std::fs::read(lib_models_path(&d)).unwrap(), new);
+    assert!(part_files(&library(&d)).is_empty());
+}
+
+fn lib_models_path(d: &tempfile::TempDir) -> std::path::PathBuf {
+    library(d).models_dir().join("o").join("r").join("main").join("m.bin")
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn size_and_hash_unknown_are_probed_and_computed() {
     let srv = TestServer::start().await;
     let bytes = data(3 * MIB + 7, 15);

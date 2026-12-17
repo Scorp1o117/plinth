@@ -1818,7 +1818,7 @@ mod tests {
         s.activate_library(&a);
         let plan = crate::library::plan_move_with(&a, &b, crate::library::MoveOptions { force_copy: true, available_bytes: None }).unwrap();
         crate::library::move_library(&plan, &crate::library::NullMoveSink, &crate::library::CancelToken::default()).unwrap();
-        assert!(!a.join("models").exists() && b.join("models/m.gguf").is_file());
+        assert!(a.join("models/m.gguf").is_file() && b.join("models/m.gguf").is_file(), "cross-volume move keeps the source copy and writes the target");
         s.activate_library(&b);
         s.validate().unwrap();
         assert_eq!(s.active_library, Some(b.clone()));

@@ -546,9 +546,15 @@ impl ModelStore {
     /// a model id below `<library>/models`. The file must exist now and really hold the PLE tensor;
     /// `None` restores the model's own shard.
     pub fn set_ple_gguf(&self, id: &str, file: Option<&str>) -> Result<ModelMeta, ManageError> {
+        self.set_ple_gguf_with_model_path(id, file, None)
+    }
+
+    /// [`set_ple_gguf`](Self::set_ple_gguf) with the exact model path the row resolves to when it is a verified
+    /// mixed-split source alias (the desktop library resolver supplies it; ordinary callers keep `None`).
+    pub fn set_ple_gguf_with_model_path(&self, id: &str, file: Option<&str>, model_path: Option<&Path>) -> Result<ModelMeta, ManageError> {
         if let Some(f) = file {
             let path = resolve_model_file(&self.lib, f).map_err(|m| ManageError::new(404, Code::MmprojNotFound, m))?;
-            validate_ple_choice(&self.lib, id, &path).map_err(|e| manage_ple_choice_error(e))?;
+            validate_ple_choice(&self.lib, id, &path, model_path).map_err(|e| manage_ple_choice_error(e))?;
         }
         self.update(id, |m| {
             m.ple_gguf = file.map(str::to_string);
@@ -754,8 +760,9 @@ pub fn resolve_draft_with(
     Ok(crate::draft::sibling(model_path))
 }
 
-fn validate_ple_choice(lib: &Library, model_id: &str, path: &Path) -> crate::Result<PathBuf> {
-    match resolve_model(lib, model_id).ok() {
+fn validate_ple_choice(lib: &Library, model_id: &str, path: &Path, model_path: Option<&Path>) -> crate::Result<PathBuf> {
+    let owner = model_path.map(Path::to_path_buf).or_else(|| resolve_model(lib, model_id).ok());
+    match owner {
         Some(owner) if owner.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) => {
             match crate::qwen4::open_gguf_with_ple(&owner, Some(path)) {
                 Ok(model) => crate::qwen4::validate_ple_choice_for_model(&model, path),
@@ -820,7 +827,7 @@ pub fn resolve_ple(lib: &Library, model_id: &str, meta: &ModelMeta, ple: Option<
         e.params.insert("renamed".into(), "".into());
         e
     })?;
-    validate_ple_choice(lib, model_id, &path).map(Some).map_err(manage_ple_choice_error)
+    validate_ple_choice(lib, model_id, &path, None).map(Some).map_err(manage_ple_choice_error)
 }
 
 #[cfg(test)]

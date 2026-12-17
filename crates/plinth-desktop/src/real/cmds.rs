@@ -247,14 +247,17 @@ pub struct PlanArgs {
     /// `huggingface` / `modelscope`, when the card came from a registry search or a link.
     #[serde(default)]
     source: Option<String>,
-    /// The exact library file id of the selection, when it has one.
+    /// The exact library file id the page picked; absent for the old repo/file lookup.
     #[serde(default)]
     library_id: Option<String>,
+    /// Explicit user choice to fetch the published vision projector (never implied by a normal plan/run).
+    #[serde(default)]
+    download_projector: bool,
 }
 
 impl From<PlanArgs> for PlanReq {
     fn from(a: PlanArgs) -> PlanReq {
-        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root, revision: a.revision, smart_source_commit: a.smart_source_commit, source: a.source, library_id: a.library_id }
+        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root, revision: a.revision, smart_source_commit: a.smart_source_commit, source: a.source, library_id: a.library_id, download_projector: a.download_projector }
     }
 }
 
@@ -350,6 +353,7 @@ pub async fn download_retry_plan(handle: AppHandle, app: A<'_>, req: TaskReq) ->
         // network pin is only needed for an automatic HF download stored under main.
         smart_source_commit: if record["revision"].is_null() { field("smart_source_commit") } else { None },
         library_id: None,
+        download_projector: false,
     };
     let result = prepare::plan(app.inner(), &handle, input).await?;
     let mut plans = app.plans.lock().unwrap();
@@ -989,7 +993,11 @@ fn ple_settings_error(e: plinth_engines::manage::ManageError) -> String {
 pub async fn model_settings_set(app: A<'_>, req: ModelSettingsReq) -> R<Value> {
     let Some(ple) = req.ple_gguf else { return Err(super::errors::err(Code::InvalidRequest, &[("detail", json!("ple_gguf is required"))])); };
     let root = app.library_root().await;
-    let id = req.model.clone();
+    save_model_ple_setting(root, req.model, ple).await
+}
+
+/// The settings-toolbar and Prepare-picker save path for the explicit PLE table (shared with the tests).
+pub(super) async fn save_model_ple_setting(root: std::path::PathBuf, id: String, ple: Option<String>) -> R<Value> {
     let lib = plinth_engines::Library::new(&root);
     // The picker returns an absolute path; the settings store keeps a library file id. Map it here (never copy or
     // rename the file) and let the store validate the choice in the owning model's context before saving anything.
@@ -999,7 +1007,10 @@ pub async fn model_settings_set(app: A<'_>, req: ModelSettingsReq) -> R<Value> {
     };
     tokio::task::spawn_blocking(move || {
         let lib = plinth_engines::Library::new(&root);
-        plinth_engines::modelmeta::ModelStore::new(&lib).set_ple_gguf(&id, ple2.as_deref())
+        // Validate against the row's resolved model path (the verified mixed-split source alias when there is one),
+        // not only the library folder's stored first shard which sees the referenced later shards as missing.
+        let model_path = library::resolved_ple_model_path(&root, &id);
+        plinth_engines::modelmeta::ModelStore::new(&lib).set_ple_gguf_with_model_path(&id, ple2.as_deref(), model_path.as_deref())
     })
     .await
     .map_err(|e| super::errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?

@@ -459,7 +459,20 @@ async function useModel(repo, file, then = 'prepare', engine = null) {
   // The selection names a real file, never an offline card's variant id (issue #76): a live card's names
   // are already real; a catalog card's id gains its `.gguf` and its first-shard suffix here.
   const fileName = realFileName(c, f);
-  const remembered = S.current?.repo === repo && (S.current.file === fileName || S.current.file === f.name) && S.current.revision === revision ? S.current.engine : null;
+  // A local card names a repo/file, not an imported folder. Save the exact file id only
+  // when that choice unambiguously names one unpinned entry in this library.
+  let libraryId = null;
+  if (c.local && !revision) {
+    const matches = S.library.filter((l) => l.repo === repo && !l.revision)
+      .flatMap((l) => (l.files || []).filter((x) => x.name === fileName).map((x) => ({ row: l, file: x })));
+    if (matches.some(({ row }) => row.source === 'import')) {
+      if (matches.length !== 1 || !matches[0].file.id) return false;
+      libraryId = matches[0].file.id;
+    }
+  }
+  const remembered = S.current?.repo === repo && (S.current.file === fileName || S.current.file === f.name)
+    && S.current.revision === revision && (!S.current.library_id || !libraryId || S.current.library_id === libraryId)
+    ? S.current.engine : null;
   // A file that is not in the library yet is fetched through llama.cpp's plan: a specialist engine's plan answers
   // `plan_needs_files` until the GGUF is here, because those engines read the model files from the library. So the
   // download is planned by llama.cpp, and the engine the card recommends (or the choice remembered for this file) is
@@ -468,7 +481,7 @@ async function useModel(repo, file, then = 'prepare', engine = null) {
   const firstDownload = revision && !f.native_engine && !librarySelection({ repo, file: fileName, revision });
   const recommended = f.native_engine || remembered || c.engine_default || f.verdict.engine || c.engines[0];
   const selectedEngine = f.native_engine || engine || (firstDownload ? 'llama_cpp' : recommended) || 'llama_cpp';
-  const saved = await setCurrent({ repo, file: fileName, engine: selectedEngine, ...(revision ? { revision } : {}), ...(c.source && !(S.settings?.smart_source && c.source_explicit === false && !revision) ? { source: c.source } : {}) });
+  const saved = await setCurrent({ repo, file: fileName, engine: selectedEngine, ...(revision ? { revision } : libraryId ? { library_id: libraryId } : {}), ...(c.source && !(S.settings?.smart_source && c.source_explicit === false && !revision) ? { source: c.source } : {}) });
   // A refused save is already worded by setCurrent; the page stays where it was, so `null` says "reported" and
   // the callers must not add their own "this model cannot be used" note (false is only a real refusal of the card).
   if (!saved.ok) return null;

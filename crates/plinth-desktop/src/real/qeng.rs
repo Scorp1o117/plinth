@@ -235,6 +235,38 @@ fn ple_ui_err(id: &str, e: plinth_engines::manage::ManageError) -> UiErr {
     UiErr::of(coded)
 }
 
+/// Resolve and validate the chosen PLE table in the context of the resolved model path, not only the
+/// library row's stored first path: a mixed split's verified source alias is where the adjacent present
+/// shards actually live, so the PLE-aware opener can prove the missing last piece against them.
+fn resolve_ple_for_model_path(
+    lib: &EngLibrary,
+    model_path: &Path,
+    model_id: &str,
+    meta: &plinth_engines::modelmeta::ModelMeta,
+    launch_ple: Option<&str>,
+    side: plinth_engines::adapter::SideInputs,
+) -> Result<Option<PathBuf>, UiErr> {
+    if !side.ple { return Ok(None); }
+    if is_native_strata_selection(model_path) || !model_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+        return plinth_engines::modelmeta::resolve_ple(lib, model_id, meta, launch_ple, side).map_err(|e| ple_ui_err(model_id, e));
+    }
+    let Some(file_id) = meta.ple_gguf.as_deref().or(launch_ple) else { return Ok(None); };
+    let path = match plinth_engines::modelmeta::resolve_model_file(lib, file_id) {
+        Ok(path) => path,
+        Err(message) => {
+            let mut e = plinth_engines::manage::ManageError::new(404, Code::StrataNoPleSource, message);
+            e.params.insert("model".into(), model_id.into());
+            e.params.insert("tensor".into(), plinth_engines::qwen4::PLE_TENSOR.into());
+            e.params.insert("file".into(), file_id.into());
+            e.params.insert("renamed".into(), "".into());
+            return Err(ple_ui_err(model_id, e));
+        }
+    };
+    let model = model_files_for_launch(model_path, EngineId::Strata, Some(&path))?;
+    plinth_engines::qwen4::gguf_ple_source_with(&model, Some(&path)).map_err(|e| errors::from_engines(&e))?;
+    Ok(Some(path))
+}
+
 /// A selection that opens the Strata native-pack route (including a selected `.strata` companion, which
 /// `ModelFiles::open` resolves to the package's main pack). That route reads only its package's PLE companion.
 fn is_native_strata_selection(model_path: &Path) -> bool {
@@ -262,7 +294,7 @@ pub(crate) fn ple_for_launch(
         return Ok(None);
     }
     let Ok(meta) = plinth_engines::modelmeta::ModelStore::new(lib).get(model_id) else { return Ok(None) };
-    plinth_engines::modelmeta::resolve_ple(lib, model_id, &meta, profile_ple, side).map_err(|e| ple_ui_err(model_id, e))
+    resolve_ple_for_model_path(lib, model_path, model_id, &meta, profile_ple, side)
 }
 
 /// The PLE table a launch of `model_path` uses for `engine`. An explicit named profile (`Some(name)`) supplies its
@@ -280,10 +312,27 @@ fn effective_ple_for_profile_with_params(
     profile: Option<&str>,
     params_root: Option<&Path>,
 ) -> Result<Option<PathBuf>, UiErr> {
+    effective_ple_for_profile_with_id(lib, root, model_path, None, engine, side, profile, params_root)
+}
+
+/// [`effective_ple_for_profile_with_params`] with the logical library row id already resolved by the caller.
+/// A verified source alias of a mixed split is outside every sidecar row, so path inference would lose the
+/// selected row's saved PLE table; the explicit id keeps prepare, approval and start on the same table.
+fn effective_ple_for_profile_with_id(
+    lib: &EngLibrary,
+    root: &Path,
+    model_path: &Path,
+    model_id: Option<&str>,
+    engine: EngineId,
+    side: plinth_engines::adapter::SideInputs,
+    profile: Option<&str>,
+    params_root: Option<&Path>,
+) -> Result<Option<PathBuf>, UiErr> {
     if engine != EngineId::Strata || !side.ple || is_native_strata_selection(model_path) {
         return Ok(None);
     }
-    let Some(id) = library_model_id(lib, root, model_path) else { return Ok(None) };
+    let Some(id) = model_id.map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned)
+        .or_else(|| library_model_id(lib, root, model_path)) else { return Ok(None) };
     let Ok(meta) = plinth_engines::modelmeta::ModelStore::new(lib).get(&id) else { return Ok(None) };
     let launch_ple = match profile {
         Some(name) => meta.profile(name).filter(|p| p.engine == engine).and_then(|p| p.ple_gguf.clone()),
@@ -299,7 +348,7 @@ fn effective_ple_for_profile_with_params(
             }
         }
     };
-    plinth_engines::modelmeta::resolve_ple(lib, &id, &meta, launch_ple.as_deref(), side).map_err(|e| ple_ui_err(&id, e))
+    resolve_ple_for_model_path(lib, model_path, &id, &meta, launch_ple.as_deref(), side)
 }
 
 fn effective_ple_with_params(
@@ -320,8 +369,12 @@ fn effective_ple(lib: &EngLibrary, root: &Path, model_path: &Path, engine: Engin
 
 /// Resolves the PLE choice a plain launch of a model below (or referenced by) the library uses, for Strata only,
 /// and returns its refusal when the chosen file is gone or invalid instead of silently planning with another source.
+fn saved_ple_with_model(lib: &EngLibrary, root: &Path, model_path: &Path, engine: EngineId, model_id: Option<&str>) -> Result<Option<PathBuf>, UiErr> {
+    effective_ple_for_profile_with_id(lib, root, model_path, model_id, engine, plinth_engines::adapter::SideInputs::for_engine(engine), None, None)
+}
+
 fn saved_ple(lib: &EngLibrary, root: &Path, model_path: &Path, engine: EngineId) -> Result<Option<PathBuf>, UiErr> {
-    effective_ple(lib, root, model_path, engine, plinth_engines::adapter::SideInputs::for_engine(engine))
+    saved_ple_with_model(lib, root, model_path, engine, None)
 }
 
 /// A plan can be approved only with an identity of content for its model files: `Err` is the coded refusal (`plan_inputs_unresolved`).
@@ -338,8 +391,14 @@ pub fn hold_to_approved(root: &Path, model_path: &Path, approved: Option<&plinth
 /// [`hold_to_approved`] for one engine: a Strata GGUF model's saved PLE choice is part of the identity that is rechecked,
 /// so a PLE table replaced after approval makes the reuse/start path refuse with `plan_input_changed`.
 pub fn hold_to_approved_for_engine(root: &Path, model_path: &Path, engine: EngineId, approved: Option<&plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
+    hold_to_approved_for_model(root, model_path, engine, None, approved)
+}
+
+/// [`hold_to_approved_for_engine`] for a start that already carries the logical library row id (a verified
+/// mixed-split source alias is not named by a sidecar row, so only the id can recover the selected PLE table).
+pub fn hold_to_approved_for_model(root: &Path, model_path: &Path, engine: EngineId, model_id: Option<&str>, approved: Option<&plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
     let lib = EngLibrary::new(root);
-    let ple = if engine == EngineId::Strata { saved_ple(&lib, root, model_path, engine)? } else { None };
+    let ple = if engine == EngineId::Strata { saved_ple_with_model(&lib, root, model_path, engine, model_id)? } else { None };
     let model = model_files_for_launch(model_path, engine, ple.as_deref())?;
     let now = if engine == EngineId::Strata {
         identity_now_with_ple(&lib, &model, ple.as_deref())?
@@ -452,11 +511,16 @@ pub struct QPlan {
 
 /// The prepare plan for a Qwen4 engine. Blocking: call from `spawn_blocking`.
 pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, facts: &HardwareFacts, free: Option<u64>, sink: &dyn Progress) -> Result<QPlan, UiErr> {
+    plan_blocking_for_model(app, root, id, model_path, None, facts, free, sink)
+}
+
+/// [`plan_blocking`] with the logical library row id, so the selected PLE table is resolved for a source alias too.
+pub fn plan_blocking_for_model(app: &App, root: &Path, id: EngineId, model_path: &Path, model_id: Option<&str>, facts: &HardwareFacts, free: Option<u64>, sink: &dyn Progress) -> Result<QPlan, UiErr> {
     let a = make(app, root, id)?;
     let lib = EngLibrary::new(root);
     // Resolve the explicit PLE choice before opening the model: for a Strata GGUF with a proven missing last PLE
     // piece the model opens through that choice, and the choice is part of the approval identity below.
-    let ple_opts = ple_options(&lib, root, model_path, a.side_inputs())?;
+    let ple_opts = ple_options_with_model(&lib, root, model_path, model_id, a.side_inputs())?;
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref())?;
     let strata_native = model_path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("strata"));
     let sup = a.probe_model(&model, facts);
@@ -725,11 +789,32 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     let write_cap = approved_write_cap(&plan.json);
     let _watch = spawn_watchdog(root.clone(), ctl.clone()).await;
     let revision = plinth_hub::probe::is_commit(&plan.revision).then_some(plan.revision.as_str());
+    // Retain both the exact source selection and its redirected launch identity.
+    let exact_row = revision.is_none() && plan.json["source_exact_row"].as_bool() == Some(true);
+    let resolved_row = if exact_row {
+        let (r2, repo2, rev2, file2) = (root.clone(), plan.repo.clone(), plan.revision.clone(), plan.file_label.clone());
+        tokio::task::spawn_blocking(move || {
+            super::library::resolve_model_file_with(&r2, &repo2, Some(&rev2), &file2, true, super::library::ShardCheck::Fresh)
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
     let path = match revision {
         Some(revision) => super::library::find_pinned_model_path(&root, &plan.repo, revision, &plan.file_label),
-        // A non-commit revision is the row's own folder (`main`, a ModelScope ref, an import's `imported`): look it up by
-        // that identity, not by the old main-first default. The pinned contract above is untouched.
-        None => super::library::find_model_path_at(&root, &plan.repo, Some(&plan.revision), &plan.file_label),
+        None if exact_row => resolved_row.as_ref().map(|choice| choice.path.clone()),
+        // Existing plans keep their non-commit folder lookup; a different revision is never substituted.
+        None => {
+            let (r2, repo2, rev2, file2) = (root.clone(), plan.repo.clone(), plan.revision.clone(), plan.file_label.clone());
+            tokio::task::spawn_blocking(move || {
+                super::library::find_model_path_at_with(&r2, &repo2, Some(&rev2), &file2, super::library::ShardCheck::Fresh)
+            })
+            .await
+            .ok()
+            .flatten()
+        }
     };
     let model_path = match path {
         Some(p) => p,
@@ -740,10 +825,12 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     };
     // The listing's exact file id for the row this plan names, when it is not a commit row: the start reads that row
     // and never another folder of the repository (the same identity the row click carries).
-    let library_id = revision.is_none().then(|| {
+    let legacy_library_id = (revision.is_none() && !exact_row).then(|| {
         super::hub::split_model_path(&root, &model_path).map(|(_, _, id)| id)
             .or_else(|| plinth_engines::manage::model_id_of_file(&EngLibrary::new(&root), &model_path))
     }).flatten();
+    let launch_target = resolved_row.as_ref().and_then(|choice| choice.launch_target(&plan.repo));
+    let model_id = launch_target.as_ref().map(|(_, id)| id.clone()).or_else(|| legacy_library_id.clone());
     // The files the user approved are the files this run works on, held to the identity in the plan at every step below. A run
     // without an approval of content (a plan made by something that did not resolve it) does not start.
     let model_stem = model_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -754,7 +841,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
             return;
         }
     };
-    if let Err(u) = held(&root, &model_path, id, &approved).await {
+    if let Err(u) = held(&root, &model_path, id, model_id.as_deref(), &approved).await {
         ev_err(&h, &task, "check", &u);
         return;
     }
@@ -798,7 +885,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     ev(&h, &task, "download", "done", json!({ "pct": 1.0, "message": mp(Code::QengReady, &[("name", json!(name))]) }));
     // the same files as were approved, now that the engine is installed (the first install takes a while, and it is no reason
     // to take other files)
-    if let Err(u) = held(&root, &model_path, id, &approved).await {
+    if let Err(u) = held(&root, &model_path, id, model_id.as_deref(), &approved).await {
         ev_err(&h, &task, "convert", &u);
         return;
     }
@@ -806,8 +893,8 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     // 3. convert (plan again now that a build exists: the sizes are exact)
     ev(&h, &task, "convert", "running", json!({ "message": m(Code::QengConvertPreparing), "pct": 0.0 }));
     let planned = {
-        let (a2, r2, m2, f2, free) = (app.clone(), root.clone(), model_path.clone(), facts.clone(), super::hw::free_bytes_for(&hw, &root));
-        tokio::task::spawn_blocking(move || plan_blocking(&a2, &r2, id, &m2, &f2, free, &plinth_engines::NoProgress)).await
+        let (a2, r2, m2, f2, free, mid) = (app.clone(), root.clone(), model_path.clone(), facts.clone(), super::hw::free_bytes_for(&hw, &root), model_id.clone());
+        tokio::task::spawn_blocking(move || plan_blocking_for_model(&a2, &r2, id, &m2, mid.as_deref(), &f2, free, &plinth_engines::NoProgress)).await
     };
     let qp = match planned {
         Ok(Ok(q)) => q,
@@ -844,7 +931,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
             },
         );
     }
-    let (a2, r2, m2, c2, h2, t2, approved2) = (app.clone(), root.clone(), model_path.clone(), ctl.clone(), h.clone(), task.clone(), approved.clone());
+    let (a2, r2, m2, c2, h2, t2, approved2, mid) = (app.clone(), root.clone(), model_path.clone(), ctl.clone(), h.clone(), task.clone(), approved.clone(), model_id.clone());
     let res = tokio::task::spawn_blocking(move || -> Result<bool, plinth_engines::Error> {
         let sink = Sink {
             ctl: c2,
@@ -852,14 +939,14 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
                 ev(&h2, &t2, "convert", "running", json!({ "message": e.message.clone().unwrap_or_else(|| e.task.clone()), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
             },
         };
-        prepare_step(&a2, &r2, id, &m2, &facts, &approved2, write_cap, &sink)
+        prepare_step_for_model(&a2, &r2, id, &m2, mid.as_deref(), &facts, &approved2, write_cap, &sink)
     })
     .await;
     match res {
         Ok(Ok(true)) => ev(&h, &task, "convert", "done", json!({ "pct": 1.0, "message": m(Code::QengConvertDone) })),
         Ok(Ok(false)) => {
             // nothing is converted and what is reused is only the one that belongs to these files: they are still the approved ones
-            if let Err(u) = held(&root, &model_path, id, &approved).await {
+            if let Err(u) = held(&root, &model_path, id, model_id.as_deref(), &approved).await {
                 ev_err(&h, &task, "convert", &u);
                 return;
             }
@@ -883,8 +970,16 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
         // the start is held to the approved files too: it looks the model up again by name, and a file put there since is refused
         // the parameter set the tuning screen saved for this file, exactly as the Studio's Start passes it: a set
         // saved before the download is the one this first start uses, and a launch file or profile still wins
-        let preset = super::settings::saved_preset(&app, &plan.repo, &plan.file_label);
-        match super::engine::start_instance_approved(&app, &h, &plan.repo, &plan.file_label, id.as_str(), preset, None, Some(approved.clone()), revision, library_id.as_deref()).await {
+        let (file, library_id) = match launch_target.as_ref() {
+            Some((file, id)) => (*file, Some(id.as_str())),
+            None if exact_row => {
+                ev_err(&h, &task, "launch", &ui(Code::QengModelMissing, &[], &[errors::GO_MODELS]));
+                return;
+            }
+            None => (plan.file_label.as_str(), legacy_library_id.as_deref()),
+        };
+        let preset = super::settings::saved_preset(&app, &plan.repo, file);
+        match super::engine::start_instance_approved(&app, &h, &plan.repo, file, id.as_str(), preset, None, Some(approved.clone()), revision, library_id).await {
             Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
             Err(u) => ev_err(&h, &task, "launch", &u),
         }
@@ -894,9 +989,9 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
 }
 
 /// [`hold_to_approved`] off the async thread.
-async fn held(root: &Path, model_path: &Path, engine: EngineId, approved: &plinth_engines::types::InputIdentity) -> Result<(), UiErr> {
-    let (r, p, a) = (root.to_path_buf(), model_path.to_path_buf(), approved.clone());
-    tokio::task::spawn_blocking(move || hold_to_approved_for_engine(&r, &p, engine, Some(&a))).await.map_err(|e| ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[]))?
+async fn held(root: &Path, model_path: &Path, engine: EngineId, model_id: Option<&str>, approved: &plinth_engines::types::InputIdentity) -> Result<(), UiErr> {
+    let (r, p, a, mid) = (root.to_path_buf(), model_path.to_path_buf(), approved.clone(), model_id.map(str::to_owned));
+    tokio::task::spawn_blocking(move || hold_to_approved_for_model(&r, &p, engine, mid.as_deref(), Some(&a))).await.map_err(|e| ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[]))?
 }
 
 /// The convert step of a run, blocking. Plans again now that a build exists, reads the model files Plinth has no digest for (the sink
@@ -909,14 +1004,22 @@ async fn held(root: &Path, model_path: &Path, engine: EngineId, approved: &plint
 /// library; a file outside it has no saved choice. An unreadable or invalid choice is left to the
 /// plan/start refusal, which names it — the plan is never made with a different file silently.
 pub(crate) fn ple_options(lib: &EngLibrary, root: &Path, model_path: &Path, side: plinth_engines::adapter::SideInputs) -> Result<LaunchOptions, UiErr> {
-    ple_options_for_profile(lib, root, model_path, side, None)
+    ple_options_with_model(lib, root, model_path, None, side)
+}
+
+pub(crate) fn ple_options_with_model(lib: &EngLibrary, root: &Path, model_path: &Path, model_id: Option<&str>, side: plinth_engines::adapter::SideInputs) -> Result<LaunchOptions, UiErr> {
+    ple_options_for_profile_with_model(lib, root, model_path, model_id, side, None)
 }
 
 /// [`ple_options`] for an explicit named profile (or the plain launch when `profile` is `None`): a named profile
 /// resolves its own PLE choice without reading a malformed ordinary launch file or a broken default profile.
 pub(crate) fn ple_options_for_profile(lib: &EngLibrary, root: &Path, model_path: &Path, side: plinth_engines::adapter::SideInputs, profile: Option<&str>) -> Result<LaunchOptions, UiErr> {
+    ple_options_for_profile_with_model(lib, root, model_path, None, side, profile)
+}
+
+pub(crate) fn ple_options_for_profile_with_model(lib: &EngLibrary, root: &Path, model_path: &Path, model_id: Option<&str>, side: plinth_engines::adapter::SideInputs, profile: Option<&str>) -> Result<LaunchOptions, UiErr> {
     let mut opts = LaunchOptions::default();
-    if let Some(p) = effective_ple_for_profile_with_params(lib, root, model_path, EngineId::Strata, side, profile, None)? {
+    if let Some(p) = effective_ple_for_profile_with_id(lib, root, model_path, model_id, EngineId::Strata, side, profile, None)? {
         opts.ple_gguf = Some(p);
     }
     Ok(opts)
@@ -932,8 +1035,22 @@ pub(crate) fn prepare_step(
     write_cap: u64,
     sink: &dyn Progress,
 ) -> Result<bool, plinth_engines::Error> {
+    prepare_step_for_model(app, root, id, model_path, None, facts, approved, write_cap, sink)
+}
+
+pub(crate) fn prepare_step_for_model(
+    app: &Arc<App>,
+    root: &Path,
+    id: EngineId,
+    model_path: &Path,
+    model_id: Option<&str>,
+    facts: &HardwareFacts,
+    approved: &plinth_engines::types::InputIdentity,
+    write_cap: u64,
+    sink: &dyn Progress,
+) -> Result<bool, plinth_engines::Error> {
     let a = make(app, root, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
-    let ple_opts = ple_options(&EngLibrary::new(root), root, model_path, a.side_inputs())
+    let ple_opts = ple_options_with_model(&EngLibrary::new(root), root, model_path, model_id, a.side_inputs())
         .map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref()).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     let plan = a.plan_for_hardware(&model, &ple_opts, facts)?;
@@ -1059,8 +1176,14 @@ pub fn ready_or_explain(app: &App, root: &Path, id: EngineId, model_path: &Path,
 /// [`ready_or_explain`] for a start with the actual selected profile (`None` for a plain launch), so readiness
 /// resolves the same PLE choice the start will use and an explicit named profile bypasses broken plain settings.
 pub fn ready_or_explain_for_profile(app: &App, root: &Path, id: EngineId, model_path: &Path, facts: &HardwareFacts, profile: Option<&str>) -> Result<Vec<String>, UiErr> {
+    ready_or_explain_for_model(app, root, id, model_path, None, facts, profile)
+}
+
+/// Readiness for a start whose logical library row id is already resolved, so the selected row's PLE table is
+/// resolved even when the physical first shard is a verified source alias that no sidecar row names directly.
+pub fn ready_or_explain_for_model(app: &App, root: &Path, id: EngineId, model_path: &Path, model_id: Option<&str>, facts: &HardwareFacts, profile: Option<&str>) -> Result<Vec<String>, UiErr> {
     let a = make(app, root, id)?;
-    let ple_opts = ple_options_for_profile(&EngLibrary::new(root), root, model_path, a.side_inputs(), profile)?;
+    let ple_opts = ple_options_for_profile_with_model(&EngLibrary::new(root), root, model_path, model_id, a.side_inputs(), profile)?;
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref())?;
     if a.installed().is_empty() {
         return Err(ui(Code::QengNotInstalled, &[("engine", json!(label(id)))], &[errors::GO_PREPARE]));
@@ -1080,7 +1203,7 @@ pub fn ready_or_explain_for_profile(app: &App, root: &Path, id: EngineId, model_
 }
 
 #[cfg(test)]
-mod budget_env {
+pub(crate) mod budget_env {
     use std::ffi::OsString;
     use std::sync::{Mutex, MutexGuard};
 
@@ -1091,14 +1214,14 @@ mod budget_env {
     /// The budget variable for one test. A test that plans or starts a download takes it, because a limit in the environment
     /// changes what a plan is refused for and what its `confirm` block says — and a parent that starts the tests may have one
     /// set (`fulltest.ps1` does). The lock is held for the whole test and the old value comes back on drop.
-    pub(super) struct BudgetEnv {
+    pub(crate) struct BudgetEnv {
         saved: Option<OsString>,
         _lock: MutexGuard<'static, ()>,
     }
 
     impl BudgetEnv {
         /// The variable unset: what a person without `PLINTH_MAX_NEW_BYTES` gets.
-        pub(super) fn unset() -> BudgetEnv {
+        pub(crate) fn unset() -> BudgetEnv {
             let lock = BUDGET_ENV.lock().unwrap_or_else(|e| e.into_inner());
             let saved = std::env::var_os("PLINTH_MAX_NEW_BYTES");
             // SAFETY: the lock is held, so no other test of this binary touches the variable, and the value is put back on drop.
@@ -2290,6 +2413,8 @@ mod ple_launch_regression_tests {
 #[cfg(test)]
 mod ple_step_b_desktop_tests {
     use super::*;
+    use crate::real::library::{resolve_choice, resolve_choice_allowing_missing_last, resolve_listed_model_file_allowing_missing_last, ShardCheck};
+    use plinth_engines::adapter::SideInputs;
     use plinth_core::fingerprint::{write_stamp, write_stamp_with};
     use plinth_core::msg::HasCode;
     use plinth_engines::adapter::EngineAdapter;
@@ -2321,6 +2446,24 @@ mod ple_step_b_desktop_tests {
                 .kv("qwen4exp.ple.head_vocab_sizes", V::ArrU32(vec![10, 10, 10]));
         }
         let bytes = b.tensor("blk.0.attn_q.weight", &[4, 4], 0).build(64);
+        write(path, &bytes)
+    }
+
+    fn split_part(path: &Path, no: u32, count: u32, tensors_count: u32, tensor: &str, ple_meta: bool) -> PathBuf {
+        let mut b = GgufBuilder::new()
+            .kv("general.architecture", V::Str("qwen4exp".into()))
+            .kv("qwen4exp.block_count", V::U32(41))
+            .kv("split.no", V::U32(no))
+            .kv("split.count", V::U32(count))
+            .kv("split.tensors.count", V::U32(tensors_count));
+        if ple_meta {
+            b = b
+                .kv("qwen4exp.embedding_length", V::U32(2048))
+                .kv("qwen4exp.embedding_length_per_layer_input", V::U32(128))
+                .kv("qwen4exp.ple.head_offsets", V::ArrU32(vec![0, 10, 20]))
+                .kv("qwen4exp.ple.head_vocab_sizes", V::ArrU32(vec![10, 10, 10]));
+        }
+        let bytes = b.tensor(tensor, &[4, 4], 0).build(64);
         write(path, &bytes)
     }
 
@@ -2717,5 +2860,302 @@ mod ple_step_b_desktop_tests {
         let e = plan_blocking(&app, &root, EngineId::Strata, &main, &hw(), None, &plinth_engines::NoProgress).err().unwrap_or_else(|| panic!("expected a refusal"));
         assert_eq!(e.coded.code, Code::ShardMissing, "{}", e.plain());
         assert_eq!(e.coded.params["ple_reason"], "table_split", "{}", e.plain());
+    }
+
+    struct CrossVolume;
+    impl plinth_core::cas::Linker for CrossVolume {
+        fn hard_link(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+            #[cfg(windows)]
+            let code = 17;
+            #[cfg(not(windows))]
+            let code = 18;
+            Err(std::io::Error::from_raw_os_error(code))
+        }
+    }
+
+    struct MixedPleFx {
+        _t: tempfile::TempDir,
+        root: PathBuf,
+        repo: String,
+        model_id: String,
+        source_first: PathBuf,
+        source_second: PathBuf,
+        ple: PathBuf,
+        ple_id: String,
+    }
+
+    fn mixed_ple_fixture(tag: &str) -> MixedPleFx {
+        const FIRST: &str = "set-00001-of-00003.gguf";
+        const SECOND: &str = "set-00002-of-00003.gguf";
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        strata_build(&root);
+        let src = t.path().join("elsewhere").join(format!("MixedSplit-{tag}"));
+        split_part(&src.join(FIRST), 0, 3, 3, "blk.0.attn_q.weight", true);
+        split_part(&src.join(SECOND), 1, 3, 3, "blk.1.attn_q.weight", true);
+        let lib = plinth_runtime::Library::open(&root).unwrap();
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let original = lib.import_folder_with(cas, &src, &plinth_runtime::progress::NullSink).unwrap();
+        std::fs::copy(src.join(FIRST), original.model_dir.join(FIRST)).unwrap();
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let mixed = lib.import_folder_with(cas, &src, &plinth_runtime::progress::NullSink).unwrap();
+        let ple_id = "o/shared/main/Alt-PLE.gguf".to_string();
+        let ple = ple_table(&root.join("models").join(&ple_id), 128, Some((2, 3, 3)), 7 + tag.as_bytes()[0]);
+        let model_id = format!("{}/imported/{FIRST}", mixed.manifest_id);
+        write(
+            &mixed.model_dir.join(plinth_engines::modelmeta::FILE_NAME),
+            serde_json::to_vec(&json!({"schema": 1, "models": {FIRST: {"ple_gguf": ple_id}}})).unwrap().as_slice(),
+        );
+        assert_eq!(std::fs::read(mixed.model_dir.join(FIRST)).unwrap(), std::fs::read(src.join(FIRST)).unwrap());
+        MixedPleFx {
+            source_first: src.join(FIRST),
+            source_second: src.join(SECOND),
+            repo: mixed.manifest_id,
+            model_id,
+            ple,
+            ple_id,
+            root,
+            _t: t,
+        }
+    }
+
+    fn plan_handle(app: Arc<App>) -> tauri::AppHandle {
+        let tauri_app = tauri::Builder::default().any_thread().manage(app)
+            .build(tauri::generate_context!()).expect("an isolated Tauri handle");
+        tauri_app.handle().clone()
+    }
+
+    #[tokio::test]
+    async fn public_plan_and_approval_recover_a_mixed_imports_valid_ple_last_shard() {
+        const FIRST: &str = "set-00001-of-00003.gguf";
+        let fx = mixed_ple_fixture("a");
+        let app = Arc::new(App::for_test(&fx._t.path().join("app")));
+        app.settings.lock().unwrap().active_library = Some(fx.root.clone());
+        let h = plan_handle(app.clone());
+        let req = crate::real::prepare::PlanReq {
+            repo: fx.repo.clone(), file: Some(FIRST.into()), engine: Some("strata".into()),
+            library_root: Some(fx.root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(fx.model_id.clone()),
+            download_projector: false,
+        };
+        let pj = crate::real::prepare::plan(&app, &h, req).await.expect("the public Prepare entrypoint accepts the proven PLE last piece");
+        assert_eq!(pj["library_id"], json!(fx.model_id), "{pj}");
+        assert_eq!(pj["source_exact_row"], json!(true), "{pj}");
+        assert_eq!(std::fs::canonicalize(pj["q4"]["ple_table"].as_str().unwrap_or_default()).ok(), fx.ple.canonicalize().ok(), "{pj}");
+        let steps = pj["q4"]["steps_detail"].as_array().unwrap().iter().map(|s| s.as_str().unwrap_or_default()).collect::<Vec<_>>().join("\n");
+        assert!(steps.contains("Alt-PLE.gguf") && steps.contains("--ple-gguf"), "the plan names the proven table: {steps}");
+        let plan = app.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored plan");
+        assert_eq!(plan.revision, "imported");
+        assert_eq!(plan.file_label, FIRST);
+
+        // Start resolves the same exact row and the coherent source alias, then holds it to the approved identity.
+        let started = resolve_choice_allowing_missing_last(&fx.root, &fx.repo, None, FIRST, Some(&fx.model_id)).1
+            .expect("Start accepts the proven missing last piece when Strata resolves the row");
+        assert_eq!(started, fx.source_first);
+        assert_eq!(resolve_choice(&fx.root, &fx.repo, None, FIRST, Some(&fx.model_id)).1, None, "the ordinary strict resolver still refuses an incomplete mixed split");
+        let opts = ple_options_with_model(&EngLibrary::new(&fx.root), &fx.root, &started, Some(&fx.model_id), SideInputs::for_engine(EngineId::Strata)).unwrap();
+        assert_eq!(opts.ple_gguf.as_deref(), Some(fx.ple.as_path()));
+        let opened = model_files_for_launch(&started, EngineId::Strata, opts.ple_gguf.as_deref()).unwrap();
+        assert_eq!(opened.shards, vec![fx.source_first.clone(), fx.source_second.clone()], "the present shards open with the table standing in for the last piece");
+        let approved = approved_inputs(&pj).expect("approved input identity");
+        assert!(approved.approvable());
+        hold_to_approved_for_model(&fx.root, &started, EngineId::Strata, Some(&fx.model_id), Some(&approved))
+            .unwrap_or_else(|u| panic!("Start keeps the approved mixed PLE identity: {}", u.plain()));
+
+        // The PLE table is bound into the approval: replacing it invalidates the old approval.
+        let ple_bytes = std::fs::read(&fx.ple).unwrap();
+        let mut changed = ple_bytes.clone();
+        *changed.last_mut().unwrap() ^= 0x55;
+        write(&fx.ple, &changed);
+        let e = hold_to_approved_for_model(&fx.root, &started, EngineId::Strata, Some(&fx.model_id), Some(&approved)).unwrap_err();
+        assert_eq!(e.coded.code, Code::PlanInputChanged, "{}", e.plain());
+        write(&fx.ple, &ple_bytes);
+        // A present source shard is bound too, and tampering it is refused before Start opens it.
+        let second_bytes = std::fs::read(&fx.source_second).unwrap();
+        let mut changed = second_bytes.clone();
+        *changed.last_mut().unwrap() ^= 0x55;
+        write(&fx.source_second, &changed);
+        let e = hold_to_approved_for_model(&fx.root, &started, EngineId::Strata, Some(&fx.model_id), Some(&approved)).unwrap_err();
+        assert_eq!(e.coded.code, Code::PlanInputChanged, "{}", e.plain());
+        assert_eq!(resolve_choice_allowing_missing_last(&fx.root, &fx.repo, None, FIRST, Some(&fx.model_id)).1, None, "a tampered present shard refuses the mixed source set");
+    }
+
+    #[tokio::test]
+    async fn public_plan_keeps_ordinary_missing_and_invalid_ple_refusals_for_a_mixed_split() {
+        const FIRST: &str = "set-00001-of-00003.gguf";
+        let fx = mixed_ple_fixture("b");
+        let app = Arc::new(App::for_test(&fx._t.path().join("app")));
+        app.settings.lock().unwrap().active_library = Some(fx.root.clone());
+        let h = plan_handle(app.clone());
+        let req = || crate::real::prepare::PlanReq {
+            repo: fx.repo.clone(), file: Some(FIRST.into()), engine: Some("strata".into()),
+            library_root: Some(fx.root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(fx.model_id.clone()),
+            download_projector: false,
+        };
+
+        // No explicit table keeps the original missing-shard refusal.
+        let meta = fx.root.join("models").join(&fx.repo).join("imported").join(plinth_engines::modelmeta::FILE_NAME);
+        write(&meta, serde_json::to_vec(&json!({"schema": 1, "models": {}})).unwrap().as_slice());
+        let err = crate::real::prepare::plan(&app, &h, req()).await.expect_err("ordinary missing last piece without PLE is refused");
+        assert!(err.contains("shard_missing"), "the refusal keeps the missing-shard code: {err}");
+
+        // A table with the wrong split counter is refused by the #356 proof, not silently used.
+        let wrong_id = "o/shared/main/Wrong-Split.gguf";
+        ple_table(&fx.root.join("models").join(wrong_id), 128, Some((1, 3, 3)), 3);
+        write(&meta, serde_json::to_vec(&json!({"schema": 1, "models": {FIRST: {"ple_gguf": wrong_id}}})).unwrap().as_slice());
+        let err = crate::real::prepare::plan(&app, &h, req()).await.expect_err("a PLE table with the wrong split counter is refused");
+        assert!(err.contains("shard_missing") && err.contains("table_split"), "the strict PLE proof refusal is kept: {err}");
+
+        // Restore the valid table, then tamper the referenced present source shard: the mixed set must not resolve.
+        write(&meta, serde_json::to_vec(&json!({"schema": 1, "models": {FIRST: {"ple_gguf": fx.ple_id}}})).unwrap().as_slice());
+        let mut changed = std::fs::read(&fx.source_second).unwrap();
+        *changed.last_mut().unwrap() ^= 0x55;
+        write(&fx.source_second, &changed);
+        let err = crate::real::prepare::plan(&app, &h, req()).await.expect_err("a tampered present mixed shard is refused");
+        assert!(err.contains("plan_needs_files"), "the tampered source set is not a coherent row: {err}");
+    }
+
+    #[test]
+    fn strata_preflight_resolves_the_selected_rows_ple_for_a_source_alias() {
+        let fx = fixture("alias");
+        let side = plinth_engines::adapter::SideInputs::for_engine(EngineId::Strata);
+        ModelStore::new(&fx.lib).set_ple_gguf(&fx.model_id, Some(&fx.ple_id)).unwrap();
+        let source = fx.root.parent().unwrap().join("elsewhere").join("Split");
+        std::fs::create_dir_all(&source).unwrap();
+        let alias = source.join(fx.main.file_name().unwrap());
+        std::fs::copy(&fx.main, &alias).unwrap();
+        assert_eq!(plinth_engines::manage::model_id_of_file(&fx.lib, &alias), None, "the source alias is not listed by any sidecar");
+        let opts = ple_options_for_profile_with_model(&fx.lib, &fx.root, &alias, Some(&fx.model_id), side, None)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert_eq!(opts.ple_gguf.as_deref(), Some(fx.ple.as_path()), "preflight uses the selected row's PLE table");
+        stamp_derived(&fx.root, &alias);
+        let app = Arc::new(App::for_test(&fx.root));
+        ready_or_explain_for_model(&app, &fx.root, EngineId::Strata, &alias, Some(&fx.model_id), &hw(), None)
+            .unwrap_or_else(|u| panic!("the preflight uses the selected PLE table: {}", u.plain()));
+        let model_for_approval = model_files_for_launch(&alias, EngineId::Strata, Some(&fx.ple)).unwrap_or_else(|u| panic!("{}", u.plain()));
+        resolve_model_for_approval_with_ple(&fx.root, &model_for_approval, Some(&fx.ple), &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("the selected PLE table is read for approval: {}", u.plain()));
+        let q = plan_blocking_for_model(&app, &fx.root, EngineId::Strata, &alias, Some(&fx.model_id), &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("the source alias plan uses the selected PLE table: {}", u.plain()));
+        let steps = q.json["steps_detail"].as_array().unwrap().iter().map(|s| s.as_str().unwrap_or_default()).collect::<Vec<_>>().join("\n");
+        assert!(steps.contains("Alt-PLE.gguf") && steps.contains("--ple-gguf"), "the plan names the selected table: {steps}");
+        let approved = check_approvable(&json!({ "q4": q.json.clone() }), "set").unwrap_or_else(|u| panic!("{}", u.plain()));
+        hold_to_approved_for_model(&fx.root, &alias, EngineId::Strata, Some(&fx.model_id), Some(&approved))
+            .unwrap_or_else(|u| panic!("approval keeps the same selected PLE table: {}", u.plain()));
+    }
+
+    /// #364 severe 1: AllowMissingLast must not skip an unlisted physical final shard sitting in the candidate source
+    /// directory. The PLE-aware opener tries ModelFiles::from_gguf first and would pair that unverified file.
+    #[test]
+    fn strata_allow_missing_last_rejects_an_unlisted_physical_last_shard() {
+        const FIRST: &str = "set-00001-of-00003.gguf";
+        const THIRD: &str = "set-00003-of-00003.gguf";
+        let fx = mixed_ple_fixture("u");
+        let src_dir = fx.source_first.parent().unwrap().to_path_buf();
+
+        // The proven case still resolves and opens its two present shards through the explicit table.
+        let ok = resolve_listed_model_file_allowing_missing_last(&fx.root, &fx.repo, None, FIRST, &fx.model_id, ShardCheck::Fresh)
+            .expect("the fixture's proven missing last piece resolves");
+        assert_eq!(ok.path, fx.source_first);
+        let opened = model_files_for_launch(&ok.path, EngineId::Strata, Some(&fx.ple)).unwrap();
+        assert_eq!(opened.shards, vec![fx.source_first.clone(), fx.source_second.clone()]);
+
+        // A real third shard appeared in the source directory but is not one of the row's verified listed parts.
+        split_part(&src_dir.join(THIRD), 2, 3, 3, "blk.2.attn_q.weight", true);
+        let resolved = resolve_listed_model_file_allowing_missing_last(&fx.root, &fx.repo, None, FIRST, &fx.model_id, ShardCheck::Fresh);
+        if let Some(choice) = resolved {
+            let bypass = model_files_for_launch(&choice.path, EngineId::Strata, Some(&fx.ple))
+                .map(|m| m.shards)
+                .unwrap_or_default();
+            panic!("an unlisted physical final shard was accepted as missing: path={:?}, opened={:?}", choice.path, bypass);
+        }
+
+        // The same holds for a downloader-renamed unlisted last shard.
+        std::fs::remove_file(src_dir.join(THIRD)).unwrap();
+        split_part(&src_dir.join("set-00003-of-00003-2.gguf"), 2, 3, 3, "blk.2.attn_q.weight", true);
+        assert!(
+            resolve_listed_model_file_allowing_missing_last(&fx.root, &fx.repo, None, FIRST, &fx.model_id, ShardCheck::Fresh).is_none(),
+            "a renamed unlisted physical final shard must also block AllowMissingLast"
+        );
+    }
+
+    /// #364 severe 4: a verified renamed source alias has a different basename from the library row's first shard.
+    /// Start must keep the row id so its PLE table/launch settings still resolve and the mixed model opens.
+    #[test]
+    fn renamed_source_alias_keeps_the_selected_row_id_and_ple_table() {
+        const FIRST: &str = "set-00001-of-00003.gguf";
+        const RENAMED_FIRST: &str = "set-00001-of-00003-2.gguf";
+        let fx = mixed_ple_fixture("r");
+        let src_dir = fx.source_first.parent().unwrap().to_path_buf();
+        let renamed = src_dir.join(RENAMED_FIRST);
+        std::fs::rename(&fx.source_first, &renamed).unwrap();
+
+        let started = resolve_choice_allowing_missing_last(&fx.root, &fx.repo, None, FIRST, Some(&fx.model_id)).1
+            .expect("the verified renamed source alias resolves for the exact row");
+        assert_eq!(started, renamed, "the source alias has a renamed basename");
+        let recorded = crate::real::engine::launch_model_id(&fx.root, &started, None, Some(&fx.model_id));
+        assert_eq!(recorded.as_deref(), Some(fx.model_id.as_str()), "Start must preserve the selected library row id for a renamed alias");
+        let opts = ple_options_with_model(&EngLibrary::new(&fx.root), &fx.root, &started, recorded.as_deref(), SideInputs::for_engine(EngineId::Strata)).unwrap();
+        assert_eq!(opts.ple_gguf.as_deref(), Some(fx.ple.as_path()), "the recorded row id resolves the saved PLE table");
+        let opened = model_files_for_launch(&started, EngineId::Strata, opts.ple_gguf.as_deref()).unwrap();
+        assert_eq!(opened.shards, vec![renamed.clone(), fx.source_second.clone()]);
+        assert!(model_files_for_launch(&started, EngineId::Strata, None).is_err(), "without the row id the incomplete mixed split cannot open");
+    }
+
+    /// #364 severe 5: the Prepare PLE picker's save path must validate against the row's verified source alias, not only
+    /// the library folder's first shard (which sees two missing pieces and rejects a legal replacement).
+    #[tokio::test]
+    async fn ple_picker_setting_accepts_a_proven_mixed_split_replacement_table() {
+        let fx = mixed_ple_fixture("p");
+        let meta = fx.root.join("models").join(&fx.repo).join("imported").join(plinth_engines::modelmeta::FILE_NAME);
+        write(&meta, br#"{"schema":1,"models":{}}"#);
+        let englib = EngLibrary::new(&fx.root);
+        assert!(ModelStore::new(&englib).get(&fx.model_id).unwrap().ple_gguf.is_none());
+        let picked = fx.ple.to_string_lossy().into_owned();
+        crate::real::cmds::save_model_ple_setting(fx.root.clone(), fx.model_id.clone(), Some(picked)).await
+            .unwrap_or_else(|e| panic!("the picker save path rejects a valid proven replacement table: {e}"));
+        assert_eq!(ModelStore::new(&englib).get(&fx.model_id).unwrap().ple_gguf.as_deref(), Some(fx.ple_id.as_str()));
+        let side = SideInputs::for_engine(EngineId::Strata);
+        let started = resolve_choice_allowing_missing_last(&fx.root, &fx.repo, None, "set-00001-of-00003.gguf", Some(&fx.model_id)).1.unwrap();
+        let opts = ple_options_with_model(&EngLibrary::new(&fx.root), &fx.root, &started, Some(&fx.model_id), side).unwrap();
+        assert_eq!(opts.ple_gguf.as_deref(), Some(fx.ple.as_path()));
+    }
+
+    /// #364 withheld internal clue: auto-load's existence check must accept Strata's proven missing-last PLE route,
+    /// while ordinary missing/invalid rows and deleted exact selections stay refused.
+    #[test]
+    fn auto_load_presence_accepts_proven_strata_ple_and_keeps_refusals() {
+        const FIRST: &str = "set-00001-of-00003.gguf";
+        let fx = mixed_ple_fixture("l");
+        assert!(
+            super::super::lifecycle::auto_load_choice_present(&fx.root, &fx.repo, None, FIRST, Some(&fx.model_id), "strata"),
+            "auto-load must not skip a ready Strata model whose saved PLE table replaces its missing last shard"
+        );
+        assert!(
+            !super::super::lifecycle::auto_load_choice_present(&fx.root, &fx.repo, None, FIRST, Some(&fx.model_id), "llama_cpp"),
+            "llama.cpp keeps the strict complete-split check"
+        );
+        assert!(
+            !super::super::lifecycle::auto_load_choice_present(&fx.root, &fx.repo, None, FIRST, Some("o/gone/imported/x.gguf"), "strata"),
+            "a deleted explicit selection is skipped, never replaced by another row"
+        );
+        let second_bytes = std::fs::read(&fx.source_second).unwrap();
+        let mut changed = second_bytes.clone();
+        *changed.last_mut().unwrap() ^= 0x55;
+        write(&fx.source_second, &changed);
+        assert!(
+            !super::super::lifecycle::auto_load_choice_present(&fx.root, &fx.repo, None, FIRST, Some(&fx.model_id), "strata"),
+            "a tampered present shard still blocks auto-load"
+        );
+        write(&fx.source_second, &second_bytes);
+
+        // Without an explicit table the ordinary missing-shard refusal still stops the model open.
+        let meta = fx.root.join("models").join(&fx.repo).join("imported").join(plinth_engines::modelmeta::FILE_NAME);
+        write(&meta, br#"{"schema":1,"models":{}}"#);
+        let started = resolve_choice_allowing_missing_last(&fx.root, &fx.repo, None, FIRST, Some(&fx.model_id)).1.expect("present shards resolve");
+        let opts = ple_options_with_model(&EngLibrary::new(&fx.root), &fx.root, &started, Some(&fx.model_id), SideInputs::for_engine(EngineId::Strata)).unwrap();
+        assert_eq!(opts.ple_gguf, None);
+        assert!(model_files_for_launch(&started, EngineId::Strata, None).is_err(), "ordinary missing last remains refused without PLE proof");
     }
 }
