@@ -481,7 +481,10 @@ async function useModel(repo, file, then = 'prepare', engine = null) {
   const firstDownload = revision && !f.native_engine && !librarySelection({ repo, file: fileName, revision });
   const recommended = f.native_engine || remembered || c.engine_default || f.verdict.engine || c.engines[0];
   const selectedEngine = f.native_engine || engine || (firstDownload ? 'llama_cpp' : recommended) || 'llama_cpp';
-  const saved = await setCurrent({ repo, file: fileName, engine: selectedEngine, ...(revision ? { revision } : libraryId ? { library_id: libraryId } : {}), ...(c.source && !(S.settings?.smart_source && c.source_explicit === false && !revision) ? { source: c.source } : {}) });
+  // The card's registry is metadata unless the address explicitly named it: only an explicit registry
+  // choice (or a card without the automatic marker) is saved as the selection's source, so an automatic
+  // bare ID keeps following the current source order whether Smart Source is on or off.
+  const saved = await setCurrent({ repo, file: fileName, engine: selectedEngine, ...(revision ? { revision } : libraryId ? { library_id: libraryId } : {}), ...(c.source && !(c.source_explicit === false && !revision) ? { source: c.source } : {}) });
   // A refused save is already worded by setCurrent; the page stays where it was, so `null` says "reported" and
   // the callers must not add their own "this model cannot be used" note (false is only a real refusal of the card).
   if (!saved.ok) return null;
@@ -587,7 +590,7 @@ export const actions = {
   async 'imp-use'() {
     let c = null;
     for (const repo of [M.imp.repo, M.imp.local_repo, M.imp.guess_repo]) { if (repo && (c = await live(repo).catch(() => null))) break; }
-    if (c) { const f = c.files[c.recommended]; const saved = await setCurrent({ repo: c.repo, file: f.name, engine: c.engine_default || f.verdict.engine || 'llama_cpp', ...(f.revision ? { revision: f.revision } : {}), ...(c.source && !(S.settings?.smart_source && c.source_explicit === false && !f.revision) ? { source: c.source } : {}) }); if (saved.ok) go('prepare'); }
+    if (c) { const f = c.files[c.recommended]; const saved = await setCurrent({ repo: c.repo, file: f.name, engine: c.engine_default || f.verdict.engine || 'llama_cpp', ...(f.revision ? { revision: f.revision } : {}), ...(c.source && !(c.source_explicit === false && !f.revision) ? { source: c.source } : {}) }); if (saved.ok) go('prepare'); }
     else { toast(t('models.this_model_wasnt_found_search'), 'info'); }
   },
 };
