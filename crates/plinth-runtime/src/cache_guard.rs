@@ -193,6 +193,7 @@ pub mod test_hooks {
     static PAUSE_BEFORE_PUBLISH: PauseSlot = OnceLock::new();
     static PAUSE_BEFORE_PARK: PauseSlot = OnceLock::new();
     static PAUSE_BEFORE_COMMIT: PauseSlot = OnceLock::new();
+    static PAUSE_AFTER_COMMIT: PauseSlot = OnceLock::new();
 
     fn install(slot: &PauseSlot, path: &Path, hook: impl Fn() + Send + Sync + 'static) {
         slot.get_or_init(|| Mutex::new(Vec::new()))
@@ -232,6 +233,12 @@ pub mod test_hooks {
         install(&PAUSE_BEFORE_COMMIT, path, hook);
     }
 
+    /// Runs `hook` in the next asset publication of `path`, after the downloaded partial file was committed
+    /// to the destination and before the publication finishes its cleanup.
+    pub fn pause_after_commit(path: &Path, hook: impl Fn() + Send + Sync + 'static) {
+        install(&PAUSE_AFTER_COMMIT, path, hook);
+    }
+
     pub(crate) fn run_pause_before_publish(path: &Path) {
         run(&PAUSE_BEFORE_PUBLISH, path);
     }
@@ -242,6 +249,10 @@ pub mod test_hooks {
 
     pub(crate) fn run_pause_before_commit(path: &Path) {
         run(&PAUSE_BEFORE_COMMIT, path);
+    }
+
+    pub(crate) fn run_pause_after_commit(path: &Path) {
+        run(&PAUSE_AFTER_COMMIT, path);
     }
 }
 
@@ -494,12 +505,24 @@ fn changed_cache_error(path: &Path) -> Error {
     ))
 }
 
-fn same_entry(a: CacheEntry, b: CacheEntry) -> bool {
-    a.kind == b.kind
-        && a.identity.is_some()
+fn same_identity_length_time(a: &CacheEntry, b: &CacheEntry) -> bool {
+    a.identity.is_some()
         && a.identity == b.identity
         && a.len == b.len
         && a.modified == b.modified
+}
+
+fn same_entry(a: CacheEntry, b: CacheEntry) -> bool {
+    a.kind == b.kind && same_identity_length_time(&a, &b)
+}
+
+/// During content verification a `CloudRemote` entry may hydrate into the same file now classified `Local`.
+/// That residency transition is the only kind change accepted, and only when identity, length and mtime match.
+fn same_verified_entry(a: CacheEntry, b: CacheEntry) -> bool {
+    if a.kind == CacheFileKind::CloudRemote && b.kind == CacheFileKind::Local {
+        return same_identity_length_time(&a, &b);
+    }
+    same_entry(a, b)
 }
 
 /// Verifies an existing asset cache entry before a download starts. A `Local` entry is opened/hashed only
@@ -531,7 +554,7 @@ pub(crate) fn check_asset_cache(dest: &Path, expected_sha: &str, expected_size: 
             if after.kind == CacheFileKind::Protected {
                 return Err(protected_cache_error(dest));
             }
-            if !same_entry(first, after) {
+            if !same_verified_entry(first, after) {
                 return Err(Error::Unsupported(format!(
                     "The cached archive {} changed while Plinth was verifying it; Plinth left it in place and did not download over it.",
                     dest.display()
@@ -540,7 +563,9 @@ pub(crate) fn check_asset_cache(dest: &Path, expected_sha: &str, expected_size: 
             if len == expected_size && sha.eq_ignore_ascii_case(expected_sha) {
                 Ok(AssetDedup::Verified { size: len })
             } else {
-                Ok(AssetDedup::NotVerified { replaceable: Some(first) })
+                // Snapshot what verification actually observed (including a hydrated `Local` entry) so a later
+                // replacement only proceeds for that same file, not for a different entry at the same path.
+                Ok(AssetDedup::NotVerified { replaceable: Some(after) })
             }
         }
     }
@@ -826,6 +851,7 @@ pub(crate) fn publish_asset(
     }
     match rename_no_replace_when(part, dest, cancelled) {
         Ok(()) => {
+            test_hooks::run_pause_after_commit(dest);
             let _ = std::fs::remove_file(state_path);
             if let Some(p) = &parked {
                 remove_verified_parked(p);

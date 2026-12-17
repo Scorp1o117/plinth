@@ -208,16 +208,34 @@ impl RuntimeDownloader {
             sink.event(ProgressEvent { task: task.clone(), done_bytes: p.bytes_done, total_bytes: Some(p.bytes_total.max(req.expected_size)), message });
         };
         let mut cancelled = false;
+        let mut publishing = false;
+        let mut cancel_seen: Option<std::time::Instant> = None;
+        let mut aborted = false;
         while !handle.is_finished() {
             while let Ok(p) = rx.try_recv() {
+                if p.state == TaskState::Importing {
+                    // The verified partial is being published (or its rollback is restoring an older cache):
+                    // aborting here would drop the publication result, including any retained recovery path.
+                    publishing = true;
+                }
                 forward(p);
             }
             if !cancelled && sink.cancelled() {
                 cancelled = true;
-                // stop transferring, let the state reach the disk, then drop the task: the partial file is kept for a resume
-                handle.pause();
-                std::thread::sleep(Duration::from_millis(300));
+                cancel_seen = Some(std::time::Instant::now());
+                // Ask the task to stop at a safe point and keep the partial/state for a resume; publication
+                // and rollback check the same control and finish (or restore) before returning.
+                handle.cancel_keep_partial();
+            }
+            // Before publication starts, a task stuck in a probe that does not watch the control can still
+            // be ended after a short grace; once publication/rollback starts it is never aborted.
+            if cancelled
+                && !publishing
+                && !aborted
+                && cancel_seen.is_some_and(|at| at.elapsed() >= Duration::from_millis(300))
+            {
                 handle.abort();
+                aborted = true;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -225,10 +243,11 @@ impl RuntimeDownloader {
         while let Ok(p) = rx.try_recv() {
             forward(p);
         }
-        if cancelled {
-            return Err(Error::Cancelled);
+        match result {
+            Ok(_) => Ok(()),
+            Err(e) if aborted && cancelled && matches!(&e, plinth_runtime::Error::Internal(_)) => Err(Error::Cancelled),
+            Err(e) => Err(fail(e)),
         }
-        result.map(|_| ()).map_err(fail)
     }
 }
 
@@ -1247,6 +1266,283 @@ mod tests {
         assert!(waited >= Duration::from_millis(200), "the final publication did not wait for the transient real handle: {waited:?}");
         assert_eq!(std::fs::read(&req.dest).unwrap(), body);
         assert!(replaced_backups(&req.dest).is_empty());
+        assert!(download_parts(dir.path()).is_empty());
+    }
+
+    /// HTTP/1.1 server supporting `HEAD`, `Range` and a slow stream for cancellation/resume tests.
+    fn serve_ranged(body: Vec<u8>, chunk: usize, pause: Duration) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                let (body, seen) = (body.clone(), seen2.clone());
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    let (mut first, mut head, mut range) = (String::new(), false, None::<String>);
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if first.is_empty() {
+                            head = line.starts_with("HEAD");
+                            first = line.trim().to_string();
+                        } else if let Some(rest) = line.to_ascii_lowercase().strip_prefix("range:") {
+                            range = Some(rest.trim().to_string());
+                        }
+                    }
+                    let total = body.len();
+                    if first.starts_with("GET") {
+                        seen.lock().unwrap().push(range.clone().unwrap_or_default());
+                    }
+                    if head {
+                        let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n");
+                        return;
+                    }
+                    let (start, end) = match range.as_deref().and_then(|v| v.strip_prefix("bytes=")).and_then(|v| v.split_once('-')) {
+                        Some((a, b)) => {
+                            let start = a.parse::<usize>().unwrap_or(0).min(total);
+                            let end = if b.is_empty() { total } else { b.parse::<usize>().map(|n| n + 1).unwrap_or(total).min(total) };
+                            (start, end.max(start))
+                        }
+                        None => (0, total),
+                    };
+                    if start >= total || end <= start {
+                        let _ = write!(s, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return;
+                    }
+                    if range.is_some() {
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            start,
+                            end - 1,
+                            end - start
+                        );
+                    } else {
+                        let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n", end - start);
+                    }
+                    let mut pos = start;
+                    while pos < end {
+                        let stop = (pos + chunk).min(end);
+                        if s.write_all(&body[pos..stop]).is_err() {
+                            return;
+                        }
+                        pos = stop;
+                        std::thread::sleep(pause);
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/ranged.bin"), seen)
+    }
+
+    #[test]
+    fn hydration_during_cache_verification_is_reused_and_corrupt_cache_is_replaced() {
+        use crate::reparse::testing::{with_rule, SyntheticReparse};
+        let good = vec![7u8; 4096];
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec!["http://127.0.0.1:9/never".into()], dir.path(), &good);
+        std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req.dest, &good).unwrap();
+        test_hooks::reset_content_reads(&req.dest);
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rule_lookups = lookups.clone();
+        let rule_dest = req.dest.clone();
+        let rule = move |p: &Path| {
+            if p != rule_dest {
+                return None;
+            }
+            let n = rule_lookups.fetch_add(1, Ordering::SeqCst);
+            Some(if n == 0 {
+                SyntheticReparse::TagWithAttributes { tag: TAG_CLOUD, attributes: REPARSE | RECALL_ON_DATA_ACCESS }
+            } else {
+                SyntheticReparse::Tag(TAG_CLOUD)
+            })
+        };
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        let res = with_rule(rule, || downloader.download(&req, &NoProgress));
+        assert!(res.is_ok(), "hydration from CloudRemote to Local during verification must allow reuse: {res:?}");
+        assert_eq!(std::fs::read(&req.dest).unwrap(), good);
+        assert_eq!(test_hooks::content_reads(&req.dest), 1, "the hydrated cache is verified by content once");
+
+        let tampered = vec![9u8; good.len()];
+        std::fs::write(&req.dest, &tampered).unwrap();
+        test_hooks::reset_content_reads(&req.dest);
+        let req2 = request(vec![serve(good.clone())], dir.path(), &good);
+        let lookups2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rule_lookups2 = lookups2.clone();
+        let rule_dest2 = req2.dest.clone();
+        let rule2 = move |p: &Path| {
+            if p != rule_dest2 {
+                return None;
+            }
+            let n = rule_lookups2.fetch_add(1, Ordering::SeqCst);
+            Some(if n == 0 {
+                SyntheticReparse::TagWithAttributes { tag: TAG_CLOUD, attributes: REPARSE | RECALL_ON_DATA_ACCESS }
+            } else {
+                SyntheticReparse::Tag(TAG_CLOUD)
+            })
+        };
+        let res2 = with_rule(rule2, || downloader.download(&req2, &NoProgress));
+        assert!(res2.is_ok(), "a corrupt CloudRemote that becomes Local during verification must be replaceable: {res2:?}");
+        assert_eq!(std::fs::read(&req2.dest).unwrap(), good);
+        assert_eq!(test_hooks::content_reads(&req2.dest), 1, "verification reads the old cache once, not again for publication");
+        assert!(replaced_backups(&req2.dest).is_empty());
+    }
+
+    #[test]
+    fn cancel_with_competing_destination_reports_retained_recovery_path() {
+        let body = vec![7u8; 4096];
+        let corrupt = vec![9u8; body.len()];
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![serve(body.clone())], dir.path(), &body);
+        std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req.dest, &corrupt).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicBool::new(false));
+        let gate = HookGate::new();
+        let gate_h = gate.clone();
+        test_hooks::pause_before_commit(&req.dest, move || gate_h.enter_and_wait());
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        let req_t = req.clone();
+        let sink = FlagSink { cancel: cancel.clone(), observed: observed.clone() };
+        let handle = std::thread::spawn(move || downloader.download(&req_t, &sink));
+        gate.wait_entered();
+        std::fs::write(&req.dest, OCCUPANT).unwrap();
+        cancel.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !observed.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "the downloader never observed cancellation");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        gate.release();
+        let err = handle.join().unwrap().unwrap_err().to_string();
+        let backups = replaced_backups(&req.dest);
+        assert_eq!(backups.len(), 1, "the old cache stays in one named recovery copy: {err}");
+        assert!(err.contains(&backups[0].to_string_lossy().to_string()), "cancellation must report the retained recovery copy: {err}");
+        assert_eq!(std::fs::read(&req.dest).unwrap(), OCCUPANT, "the competing item is untouched");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), corrupt, "the previous cache bytes remain recoverable");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_waits_for_delayed_rollback_instead_of_aborting_after_300ms() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let body = vec![7u8; 4096];
+        let corrupt = vec![9u8; body.len()];
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![serve(body.clone())], dir.path(), &body);
+        std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req.dest, &corrupt).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicBool::new(false));
+        let gate = HookGate::new();
+        let gate_h = gate.clone();
+        let held: Arc<std::sync::Mutex<Option<std::fs::File>>> = Arc::new(std::sync::Mutex::new(None));
+        let held_h = held.clone();
+        let hook_dest = req.dest.clone();
+        test_hooks::pause_before_commit(&req.dest, move || {
+            let backups = replaced_backups(&hook_dest);
+            assert_eq!(backups.len(), 1, "the old cache should be parked before the commit hook");
+            let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(&backups[0]).unwrap();
+            *held_h.lock().unwrap() = Some(file);
+            gate_h.enter_and_wait();
+        });
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        let req_t = req.clone();
+        let sink = FlagSink { cancel: cancel.clone(), observed: observed.clone() };
+        let handle = std::thread::spawn(move || downloader.download(&req_t, &sink));
+        gate.wait_entered();
+        cancel.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !observed.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "the downloader never observed cancellation");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        gate.release();
+        // Keep the real Windows handle on the parked file past the old 300ms forced abort, then occupy dest.
+        std::thread::sleep(Duration::from_millis(650));
+        let backups = replaced_backups(&req.dest);
+        assert_eq!(backups.len(), 1, "the old cache must still be parked while rollback waits");
+        std::fs::write(&req.dest, OCCUPANT).unwrap();
+        drop(held.lock().unwrap().take());
+        std::thread::sleep(Duration::from_millis(200));
+        let err = handle.join().unwrap().unwrap_err().to_string();
+        let backups = replaced_backups(&req.dest);
+        assert_eq!(backups.len(), 1, "the old cache stays in one named recovery copy: {err}");
+        assert!(err.contains(&backups[0].to_string_lossy().to_string()), "the delayed rollback must report the retained recovery copy: {err}");
+        assert_eq!(std::fs::read(&req.dest).unwrap(), OCCUPANT);
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn cancel_after_successful_commit_is_not_reported_as_cancelled() {
+        let body = vec![7u8; 4096];
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![serve(body.clone())], dir.path(), &body);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicBool::new(false));
+        let gate = HookGate::new();
+        let gate_h = gate.clone();
+        test_hooks::pause_after_commit(&req.dest, move || gate_h.enter_and_wait());
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        let req_t = req.clone();
+        let sink = FlagSink { cancel: cancel.clone(), observed: observed.clone() };
+        let handle = std::thread::spawn(move || downloader.download(&req_t, &sink));
+        gate.wait_entered();
+        cancel.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !observed.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "the downloader never observed cancellation");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(450));
+        gate.release();
+        let res = handle.join().unwrap();
+        assert!(res.is_ok(), "a committed publication must not be reported as cancelled: {res:?}");
+        assert_eq!(std::fs::read(&req.dest).unwrap(), body);
+        assert!(replaced_backups(&req.dest).is_empty());
+        assert!(download_parts(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn normal_cancel_keeps_partial_and_resumes_the_transfer() {
+        let body: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let (url, seen) = serve_ranged(body.clone(), 64 * 1024, Duration::from_millis(15));
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(vec![url], dir.path(), &body);
+        struct CancelAfterFirstBytes(Arc<AtomicBool>);
+        impl Progress for CancelAfterFirstBytes {
+            fn event(&self, ev: ProgressEvent) {
+                if ev.done_bytes > 0 {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            fn cancelled(&self) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let downloader = RuntimeDownloader::for_engine_assets(dir.path()).unwrap();
+        let res = downloader.download(&req, &CancelAfterFirstBytes(cancel));
+        assert!(matches!(res, Err(Error::Cancelled)), "a cancelled transfer must report cancellation: {res:?}");
+        assert!(!req.dest.exists(), "nothing is published when the transfer is cancelled");
+        let parts = download_parts(dir.path());
+        assert!(parts.iter().any(|p| p.to_string_lossy().ends_with(".part")), "the partial is kept for resume: {parts:?}");
+        assert!(parts.iter().any(|p| p.to_string_lossy().ends_with(".part.json")), "the resume state is kept: {parts:?}");
+        downloader.download(&req, &NoProgress).unwrap();
+        assert_eq!(std::fs::read(&req.dest).unwrap(), body);
+        let ranges = seen.lock().unwrap().clone();
+        assert!(
+            ranges.iter().any(|r| r.starts_with("bytes=") && !r.starts_with("bytes=0-")),
+            "the retry did not resume from the saved partial: {ranges:?}"
+        );
         assert!(download_parts(dir.path()).is_empty());
     }
 }
