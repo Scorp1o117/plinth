@@ -76,6 +76,8 @@ function recovery(code, p, raw) {
     case 'start_pack_too_old': return [what, prepare];
     case 'strata_ple_missing': case 'strata_tokenizer_missing': case 'strata_no_ple_source': return [what, prepare];
     case 'start_model_unreadable': case 'shard_missing': case 'not_gguf': case 'model_files_missing': return [what, ['choose-file', 'studio.see_downloaded']];
+    // The sentence names the profile and the file and says the saved profile is kept: both halves are the explanation.
+    case 'profile_not_in_library': return [msgText({ code, params: p }), ['choose-file', 'studio.see_downloaded']];
     case 'params_file_invalid': case 'params_file_conflict': case 'params_file_unwritable': case 'invalid_preset': case 'profile_unusable': case 'profile_engine_mismatch': return [what, params];
     case 'start_failed': case 'unsupported': case 'engine_crashed':
       if (/0xc0000135|-1073741515|status_dll_not_found|error while loading shared libraries|cannot open shared object file|(?:missing|not found|could not load).*\.dll|\.dll.*(?:missing|not found|was not found)|os error 126\b/i.test(raw)) {

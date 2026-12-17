@@ -96,8 +96,22 @@ pub async fn search_gguf(client: &HfClient, query: &str, limit: usize) -> Result
 /// plus in-flight probes never exceed `target`, so a page that fills on the
 /// first wave costs no extra probes, and one shared deadline bounds the whole
 /// search however many hits it takes. Results come back in hit order, with the
-/// last probe error alongside for the caller to report when nothing succeeded.
-pub async fn probe_until_full<T, E, F, Fut>(total: usize, target: usize, deadline: tokio::time::Instant, mut probe: F) -> (Vec<(usize, T)>, Option<E>)
+/// last failed hit's error alongside (use [`probe_until_full_errors`] for every error).
+pub async fn probe_until_full<T, E, F, Fut>(total: usize, target: usize, deadline: tokio::time::Instant, probe: F) -> (Vec<(usize, T)>, Option<E>)
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<T, E>> + Send + 'static,
+{
+    let (got, errors) = probe_until_full_errors(total, target, deadline, probe).await;
+    (got, errors.into_iter().last().map(|(_, e)| e))
+}
+
+/// Like [`probe_until_full`], but records every failed probe with the hit index that failed,
+/// in hit order. Keeping only one error lets a later permanent failure overwrite an earlier
+/// transient one; callers need the full list to tell an outage from a permanently invalid hit.
+pub async fn probe_until_full_errors<T, E, F, Fut>(total: usize, target: usize, deadline: tokio::time::Instant, mut probe: F) -> (Vec<(usize, T)>, Vec<(usize, E)>)
 where
     T: Send + 'static,
     E: Send + 'static,
@@ -105,7 +119,7 @@ where
     Fut: std::future::Future<Output = std::result::Result<T, E>> + Send + 'static,
 {
     let mut got: Vec<(usize, T)> = vec![];
-    let mut last_err: Option<E> = None;
+    let mut errors: Vec<(usize, E)> = vec![];
     let mut next = 0;
     let mut set = tokio::task::JoinSet::new();
     loop {
@@ -126,7 +140,7 @@ where
                     break;
                 }
             }
-            Ok(Some(Ok((_, Err(e))))) => last_err = Some(e),
+            Ok(Some(Ok((i, Err(e))))) => errors.push((i, e)),
             Ok(Some(Err(_))) => {}
             Ok(None) => break,
             Err(_) => {
@@ -136,7 +150,61 @@ where
         }
     }
     got.sort_by_key(|g| g.0);
-    (got, last_err)
+    errors.sort_by_key(|e| e.0);
+    (got, errors)
+}
+
+/// Probe one further page of hits starting at `start`, using [`probe_until_full`] on the
+/// hits that have not been tried yet. Returns the cards in hit order, the index of the
+/// first hit the next page should start from (all started probes are consumed, including
+/// ones still running when `deadline` passes), and the last failed hit's error (use
+/// [`probe_page_errors`] for every error).
+///
+/// The caller keeps the hit list between pages, so probing the next page never revisits
+/// hits a previous page already tried and results keep the order of the original search.
+pub async fn probe_page<T, E, F, Fut>(total: usize, start: usize, target: usize, deadline: tokio::time::Instant, probe: F) -> (Vec<(usize, T)>, usize, Option<E>)
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<T, E>> + Send + 'static,
+{
+    let (got, next, errors) = probe_page_errors(total, start, target, deadline, probe).await;
+    (got, next, errors.into_iter().last().map(|(_, e)| e))
+}
+
+/// Like [`probe_page`], but returns every failed probe with its absolute hit index in hit order.
+pub async fn probe_page_errors<T, E, F, Fut>(total: usize, start: usize, target: usize, deadline: tokio::time::Instant, mut probe: F) -> (Vec<(usize, T)>, usize, Vec<(usize, E)>)
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<T, E>> + Send + 'static,
+{
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let start = start.min(total);
+    if start >= total || target == 0 {
+        return (vec![], start, vec![]);
+    }
+    let remaining = total - start;
+    let started = Arc::new(AtomicUsize::new(0));
+    let mark = started.clone();
+    let wrapped = move |j: usize| {
+        // probe_until_full_errors asks for indexes in increasing order, so the furthest started index + 1 is the
+        // number of hits this page consumed. Any hit still in flight at the deadline is skipped, not retried.
+        mark.fetch_max(j + 1, Ordering::SeqCst);
+        probe(start + j)
+    };
+    let (got, errors) = probe_until_full_errors(remaining, target, deadline, wrapped).await;
+    let consumed = started.load(Ordering::SeqCst).min(remaining);
+    (
+        got.into_iter().map(|(j, v)| (start + j, v)).collect(),
+        start + consumed,
+        errors.into_iter().map(|(j, e)| (start + j, e)).collect(),
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -276,5 +344,117 @@ mod tests {
         .await;
         assert_eq!(got, vec![(0, 0), (2, 2)]);
         assert_eq!(last_err, Some("registry error"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_page_continues_after_the_previous_page_and_ends_at_the_list_end() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        let all = || {
+            let started = Arc::new(Mutex::new(vec![]));
+            let probe = {
+                let started = started.clone();
+                move |i: usize| {
+                    started.lock().unwrap().push(i);
+                    async move { Ok::<usize, &str>(i) }
+                }
+            };
+            (started, probe)
+        };
+        // Page one probes 0..6 of 14 hits.
+        let (started1, probe1) = all();
+        let (got1, next1, err1) = probe_page(14, 0, 6, tokio::time::Instant::now() + Duration::from_secs(40), probe1).await;
+        assert_eq!(got1.iter().map(|g| g.1).collect::<Vec<_>>(), (0..6).collect::<Vec<_>>());
+        assert_eq!(next1, 6);
+        assert_eq!(err1, None);
+        assert_eq!(*started1.lock().unwrap(), (0..6).collect::<Vec<_>>());
+        // Page two starts at hit 6, not at zero again, and never repeats an earlier hit.
+        let (started2, probe2) = all();
+        let (got2, next2, _) = probe_page(14, next1, 6, tokio::time::Instant::now() + Duration::from_secs(40), probe2).await;
+        assert_eq!(got2.iter().map(|g| g.1).collect::<Vec<_>>(), (6..12).collect::<Vec<_>>());
+        assert_eq!(next2, 12);
+        assert_eq!(*started2.lock().unwrap(), (6..12).collect::<Vec<_>>());
+        // Last page has fewer hits than asked for and ends the list.
+        let (_, probe3) = all();
+        let (got3, next3, _) = probe_page(14, next2, 6, tokio::time::Instant::now() + Duration::from_secs(40), probe3).await;
+        assert_eq!(got3.iter().map(|g| g.1).collect::<Vec<_>>(), vec![12, 13]);
+        assert_eq!(next3, 14);
+        // Past the end nothing is probed and the next index stays there.
+        let (started4, probe4) = all();
+        let (got4, next4, _) = probe_page(14, next3, 6, tokio::time::Instant::now() + Duration::from_secs(40), probe4).await;
+        assert!(got4.is_empty());
+        assert_eq!(next4, 14);
+        assert!(started4.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_page_refills_failures_from_the_next_page_and_stops_when_exhausted() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        // Hits 0..6 were shown on page one. On page two hits 6 and 7 fail at once, so hits 8..13
+        // fill the page in their original order; the next cursor starts at 14.
+        let started = Arc::new(Mutex::new(vec![]));
+        let probe = {
+            let started = started.clone();
+            move |i: usize| {
+                started.lock().unwrap().push(i);
+                async move {
+                    if i == 6 || i == 7 {
+                        Err("no runnable files")
+                    } else {
+                        Ok(i)
+                    }
+                }
+            }
+        };
+        let (got, next, last_err) = probe_page(16, 6, 6, tokio::time::Instant::now() + Duration::from_secs(40), probe).await;
+        assert_eq!(got.iter().map(|g| g.1).collect::<Vec<_>>(), (8..14).collect::<Vec<_>>());
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), (8..14).collect::<Vec<_>>());
+        assert_eq!(next, 14);
+        assert_eq!(last_err, Some("no runnable files"));
+        assert_eq!(*started.lock().unwrap(), (6..14).collect::<Vec<_>>());
+        // All remaining hits fail: the page is empty and the list is finished, so the caller stops.
+        let probe = |_i: usize| async move { Err::<usize, &str>("registry error") };
+        let (got, next, last_err) = probe_page(16, next, 6, tokio::time::Instant::now() + Duration::from_secs(40), probe).await;
+        assert!(got.is_empty());
+        assert_eq!(next, 16);
+        assert_eq!(last_err, Some("registry error"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_until_full_errors_keeps_every_failed_hit_and_its_error() {
+        use std::time::Duration;
+        // A transient failure at hit 0, a permanent one at hit 1 and another error at hit 3 all
+        // survive alongside the successful hit 2, in hit order.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        let (got, errors) = probe_until_full_errors(4, 6, deadline, |i: usize| async move {
+            match i {
+                0 | 3 => Err("503"),
+                1 => Err("card_no_gguf"),
+                _ => Ok(i),
+            }
+        })
+        .await;
+        assert_eq!(got, vec![(2, 2)]);
+        assert_eq!(errors, vec![(0, "503"), (1, "card_no_gguf"), (3, "503")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_page_errors_uses_absolute_hit_indexes_and_keeps_all_failures() {
+        use std::time::Duration;
+        // Page two starts at hit 4: 4 is permanently invalid, 5 succeeds, 6 is an outage and 7
+        // fills the second slot. Both errors keep their absolute hit indexes.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        let (got, next, errors) = probe_page_errors(10, 4, 2, deadline, |i: usize| async move {
+            match i {
+                4 => Err("card_no_gguf"),
+                6 => Err("503"),
+                _ => Ok(i),
+            }
+        })
+        .await;
+        assert_eq!(got, vec![(5, 5), (7, 7)]);
+        assert_eq!(next, 8);
+        assert_eq!(errors, vec![(4, "card_no_gguf"), (6, "503")]);
     }
 }

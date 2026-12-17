@@ -7,7 +7,7 @@ use crate::{
     run,
 };
 use plinth_core::msg::Code;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc};
 use tauri::{AppHandle, Emitter, State};
@@ -56,6 +56,40 @@ pub async fn hub_search(m: M<'_>, req: SearchReq) -> R<Vec<ModelCard>> {
         return Err(nf(req.query.trim()));
     }
     Ok(v)
+}
+
+#[derive(Deserialize)]
+pub struct SearchPageReq {
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    sort: String,
+    /// Numeric offset of the next page in the demo catalog (opaque to the UI).
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+/// One page of six demo cards, with a cursor for the rest so the load-more control can be
+/// driven against the mock backend without a network.
+#[tauri::command]
+pub async fn hub_search_page(m: M<'_>, req: SearchPageReq) -> R<Value> {
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let hw = m.hw();
+    if let Some(repo) = catalog::parse_repo(&req.query) {
+        return match catalog::card_for(&repo, hw) {
+            Some(c) => Ok(json!({ "cards": vec![c], "next": null, "has_more": false })),
+            None => Err(nf(&repo)),
+        };
+    }
+    let all = catalog::search(&req.query, &req.sort, hw);
+    let start: usize = req.cursor.as_deref().and_then(|c| c.strip_prefix("mock-")).and_then(|n| n.parse().ok()).unwrap_or(0);
+    if all.is_empty() && start == 0 {
+        return Err(nf(req.query.trim()));
+    }
+    let cards: Vec<ModelCard> = all.iter().skip(start).take(6).cloned().collect();
+    let next_index = start + cards.len();
+    let next = (next_index < all.len()).then(|| format!("mock-{next_index}"));
+    Ok(json!({ "cards": cards, "next": next, "has_more": next.is_some() }))
 }
 
 #[derive(Deserialize)]
@@ -899,6 +933,73 @@ pub fn library_root_add(m: M<'_>, req: LibPathReq) -> Value {
     settings_get(m)
 }
 
+/// Take a known folder out of the demo list (issue #292). The demo backend only edits the list: a folder picked by
+/// mistake goes out of it, and nothing on the disk is created, moved or removed. As in the real backend, the folder in
+/// use is refused with `lib_root_in_use`, so the UI walkthrough can exercise the refusal too.
+#[tauri::command]
+pub fn library_root_forget(m: M<'_>, req: LibPathReq) -> R<Value> {
+    let changed = {
+        let mut g = m.inner.lock().unwrap();
+        forget_mock_root(&mut g.settings, &req.path)?
+    };
+    if changed {
+        m.save_settings();
+    }
+    Ok(settings_get(m))
+}
+
+/// Return the demo settings to Plinth's automatic folder choice (issue #292 review): clear the explicit flag, leaving
+/// the folder and the known list alone. Returns whether anything changed.
+fn automatic_mock(settings: &mut Value) -> bool {
+    let was = settings["library_root_chosen"].as_bool().unwrap_or(false);
+    settings["library_root_chosen"] = json!(false);
+    was
+}
+
+/// Return to the automatic folder choice in the demo backend (issue #292 review). Like the real backend, only the
+/// choice flag changes: the folder and its files are never touched.
+#[tauri::command]
+pub fn library_root_automatic(m: M<'_>) -> Value {
+    let changed = {
+        let mut g = m.inner.lock().unwrap();
+        automatic_mock(&mut g.settings)
+    };
+    if changed {
+        m.save_settings();
+    }
+    settings_get(m)
+}
+
+/// One folder however it is spelled for the demo settings (Windows case, `/` or a trailing separator). Empty names
+/// nothing and matches nothing.
+fn mock_root_key(p: &str) -> String {
+    p.trim().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn same_mock_root(a: &str, b: &str) -> bool {
+    let (a, b) = (mock_root_key(a), mock_root_key(b));
+    !a.is_empty() && a == b
+}
+
+/// Apply "remove from the list" to the demo settings value: refuse the folder in use, drop every spelling of any other
+/// named folder, and report whether the list changed. Nothing on disk is read or written here.
+fn forget_mock_root(settings: &mut Value, path: &str) -> R<bool> {
+    let p = path.trim();
+    if p.is_empty() {
+        return Ok(false);
+    }
+    if same_mock_root(settings["library_root"].as_str().unwrap_or(""), p) {
+        return Err(err(Code::LibRootInUse, &[]));
+    }
+    let mut changed = false;
+    if let Some(roots) = settings["library_roots"].as_array_mut() {
+        let before = roots.len();
+        roots.retain(|v| v.as_str().is_none_or(|r| !same_mock_root(r, p)));
+        changed = roots.len() != before;
+    }
+    Ok(changed)
+}
+
 /// What the demo backend would move: its own list of models, and the free space of the folder the person picked.
 #[tauri::command]
 pub fn library_root_plan(m: M<'_>, req: LibPathReq) -> Value {
@@ -916,23 +1017,45 @@ pub fn library_root_plan(m: M<'_>, req: LibPathReq) -> Value {
 }
 
 /// Make a known root active, or (mode `move`) switch to it after a move the demo backend does not really do: it sends the
-/// same done event the real one sends, so the card's states can be walked.
+/// same done event the real one sends, so the card's states can be walked. Picking the folder already in use changes
+/// nothing (as in the real backend), so it cannot pin Plinth's automatic folder without "Keep this folder".
 #[tauri::command]
 pub fn library_root_activate(app: AppHandle, m: M<'_>, req: LibActivateReq) -> Value {
     let p = req.path.trim().to_string();
-    {
+    let same = {
+        let g = m.inner.lock().unwrap();
+        same_mock_root(g.settings["library_root"].as_str().unwrap_or(""), &p)
+    };
+    if !same {
         let _ = std::fs::create_dir_all(&p);
         add_root(&m, &p);
         let mut g = m.inner.lock().unwrap();
         g.settings["library_root"] = json!(p);
         g.settings["library_root_chosen"] = json!(true);
+        drop(g);
+        m.save_settings();
     }
-    m.save_settings();
     let moved = req.mode == "move";
     if moved {
         let _ = app.emit("library://move", json!({ "state": "done", "pct": 1.0, "files_done": 0, "files_total": 0, "bytes_done": 0, "bytes_total": 0, "label": "" }));
     }
     json!({ "settings": settings_get(m), "move": if moved { json!({ "state": "done", "pct": 1.0 }) } else { Value::Null } })
+}
+
+/// Keep the demo folder as the person's explicit choice (issue #292 review): the same-folder pick no longer pins it, so
+/// "Keep this folder" marks the current folder chosen without touching a file.
+#[tauri::command]
+pub fn library_root_keep(m: M<'_>) -> Value {
+    let p = {
+        let mut g = m.inner.lock().unwrap();
+        g.settings["library_root_chosen"] = json!(true);
+        g.settings["library_root"].as_str().unwrap_or("").to_string()
+    };
+    if !p.is_empty() {
+        let _ = std::fs::create_dir_all(&p);
+    }
+    m.save_settings();
+    settings_get(m)
 }
 
 fn add_root(m: &M<'_>, p: &str) {
@@ -985,10 +1108,17 @@ pub struct SettingsReq {
     patch: Value,
 }
 
+fn present_option<'de, D>(de: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(de)?))
+}
+
 #[derive(Deserialize)]
 pub struct ModelSettingsReq {
     model: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_option")]
     ple_gguf: Option<Option<String>>,
 }
 
@@ -1198,8 +1328,42 @@ pub fn mtp_not_now(_m: M<'_>, _req: Value) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{patched_settings, settings_view, SettingsReq};
+    use super::{automatic_mock, forget_mock_root, patched_settings, settings_view, SettingsReq};
     use serde_json::json;
+
+    /// Issue #292, demo backend: removing a listed folder drops it from the list, and the folder in use is refused with
+    /// the same code the real backend sends; the active entry itself is never removed.
+    /// Issue #292 review, demo backend: returning to the automatic folder only clears the explicit flag; the folder,
+    /// the known list and its files stay as they are.
+    #[test]
+    fn returning_the_demo_folder_to_automatic_clears_the_choice_but_keeps_the_folder() {
+        let mut s = json!({
+            "library_root": r"C:\Plinth",
+            "library_roots": [r"C:\Plinth"],
+            "library_root_chosen": true,
+        });
+        assert!(automatic_mock(&mut s));
+        assert_eq!(s["library_root_chosen"], json!(false));
+        assert_eq!(s["library_root"], json!(r"C:\Plinth"));
+        assert_eq!(s["library_roots"], json!([r"C:\Plinth"]));
+        assert!(!automatic_mock(&mut s), "already automatic: nothing changes");
+    }
+
+    #[test]
+    fn forgetting_a_demo_root_keeps_the_folder_in_use_and_refuses_to_remove_it() {
+        let mut s = json!({
+            "library_root": r"C:\Plinth",
+            "library_roots": [r"C:\Plinth", r"E:\Models\Plinth"],
+        });
+        let refused = forget_mock_root(&mut s, r"c:/plinth/").expect_err("the folder in use cannot be removed");
+        assert!(refused.contains("lib_root_in_use"), "the refusal carries its own code: {refused}");
+        assert_eq!(s["library_roots"], json!([r"C:\Plinth", r"E:\Models\Plinth"]));
+        assert!(forget_mock_root(&mut s, r"E:\Models\Plinth").unwrap());
+        assert_eq!(s["library_roots"], json!([r"C:\Plinth"]), "the listed folder leaves and the one in use stays");
+        assert_eq!(s["library_root"], json!(r"C:\Plinth"));
+        assert!(!forget_mock_root(&mut s, r"E:\Models\Plinth").unwrap(), "already forgotten: nothing changes");
+        assert!(!forget_mock_root(&mut s, "   ").unwrap(), "an empty path names nothing");
+    }
 
     /// The page takes a saved settings answer as its own copy (`S.settings = await api.setSettings(...)` in every
     /// screen's handler), so the demo must answer a save with what it answers a read, as the real backend answers a

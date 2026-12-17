@@ -30,16 +30,24 @@
 //!   builds too (with a note saying which build was measured), and a build Plinth has not checked is refused rather than converted
 //!   without the drafter that was asked for.
 //!
+//! Entries are keyed by the file's path relative to the folder that holds this file (for example `Q4/Model.strata`),
+//! so files with the same basename in different variant subfolders keep separate settings. An old basename entry
+//! (`Model.strata`) still applies while only one listed model file has that basename; when several do, reading the
+//! entry is refused with a message naming the candidates instead of assigning it silently to one variant.
+//!
 //! The file is checked whenever it is read and before it is written: a newer `schema` than this version knows,
 //! bad profile names, out-of-range numbers and ids that leave the library are refused with a plain message. An
 //! entry that does not pass is reported for that model only (`settings_error`); the other models of the folder,
-//! and fields this version does not know, are kept as they are when something is saved. Writes go through a
-//! temporary file and a rename, one writer at a time.
+//! and fields this version does not know, are kept as they are when something is saved. Writes hold an OS lock on a
+//! stable `plinth.model.json.lock` sidecar in that folder for the whole read, change, validation and atomic replace
+//! (temporary file and rename), so processes sharing the folder never overwrite each other's snapshot.
 
 use plinth_core::msg::{Code, HasCode};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -261,7 +269,7 @@ impl ModelMeta {
 /// The file as stored. Entries stay raw JSON so that one bad entry, or a field a newer version added, does not
 /// get lost when another entry is saved.
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct FolderFile {
+pub(crate) struct FolderFile {
     schema: u32,
     #[serde(default)]
     models: BTreeMap<String, Value>,
@@ -286,18 +294,76 @@ fn read_folder(dir: &Path) -> Result<FolderFile, String> {
     Ok(f)
 }
 
+fn meta_from_value(v: &Value, file: &str, dir: &Path) -> Result<ModelMeta, String> {
+    let m: ModelMeta = serde_json::from_value(v.clone()).map_err(|e| format!("the saved settings of {file} in {} are not valid: {e}", dir.join(FILE_NAME).display()))?;
+    m.validate().map_err(|e| format!("the saved settings of {file} are not valid: {e}"))?;
+    Ok(m)
+}
+
 fn entry_of(f: &FolderFile, file: &str, dir: &Path) -> Result<ModelMeta, String> {
     match f.models.get(file) {
         None => Ok(ModelMeta::default()),
-        Some(v) => {
-            let m: ModelMeta = serde_json::from_value(v.clone()).map_err(|e| format!("the saved settings of {file} in {} are not valid: {e}", dir.join(FILE_NAME).display()))?;
-            m.validate().map_err(|e| format!("the saved settings of {file} are not valid: {e}"))?;
-            Ok(m)
-        }
+        Some(v) => meta_from_value(v, file, dir),
     }
 }
 
-/// Settings of every model file in `dir`, read once. For the library listing.
+fn is_metadata_file(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("strata") || e.eq_ignore_ascii_case("basalt"))
+}
+
+/// Find the stored entry for `rel`, the file's path inside the settings folder. The canonical key is that full path.
+/// An old basename entry still applies when exactly one listed model file has that basename; a basename shared by
+/// several nested files is refused explicitly, naming the candidates, never assigned to one of them. A root-level
+/// file's canonical key equals its basename, so an exact root entry owns that key and a nested file never borrows it.
+fn lookup_entry(f: &FolderFile, dir: &Path, rel: &str) -> Result<Option<(String, Value)>, String> {
+    if let Some(v) = f.models.get(rel) {
+        return Ok(Some((rel.to_string(), v.clone())));
+    }
+    if !rel.contains('/') {
+        return Ok(None);
+    }
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    let Some(v) = f.models.get(base) else { return Ok(None) };
+    let mut owners: Vec<String> = plinth_runtime::library::folder_files(dir)
+        .into_iter()
+        .map(|f| f.path)
+        .filter(|p| p.rsplit('/').next() == Some(base) && is_metadata_file(p))
+        .collect();
+    owners.sort();
+    owners.dedup();
+    if owners.len() == 1 && owners[0] == rel {
+        return Ok(Some((base.to_string(), v.clone())));
+    }
+    if owners.iter().any(|p| !p.contains('/')) {
+        return Ok(None);
+    }
+    if !owners.iter().any(|p| p == rel) {
+        return Ok(None);
+    }
+    Err(format!(
+        "the saved settings entry {base:?} in {} is shared by {}; rename it to the full relative path inside the model folder (for example {rel:?}) so each variant keeps its own settings",
+        dir.join(FILE_NAME).display(),
+        owners.join(", ")
+    ))
+}
+
+/// Prepare an already-read folder file for another lookup in the same folder.
+pub(crate) fn read_folder_file(dir: &Path) -> Result<FolderFile, String> {
+    read_folder(dir)
+}
+
+/// Parse and validate the effective entry for `rel` inside `dir` (canonical path key, else an unambiguous legacy
+/// basename). An ambiguous legacy basename is an error, so the model uses defaults and reports it instead of silently
+/// borrowing another variant's profiles.
+pub(crate) fn entry_for_rel(folder: &FolderFile, dir: &Path, rel: &str) -> Result<ModelMeta, String> {
+    match lookup_entry(folder, dir, rel)? {
+        Some((key, v)) => meta_from_value(&v, &key, dir),
+        None => Ok(ModelMeta::default()),
+    }
+}
+
+/// Settings of every stored entry in `dir`, keyed exactly as stored. For callers that only have a raw entry name
+/// (Basalt conversion choices); model settings use [`entry_for_rel`].
 pub(crate) fn read_dir_entries(dir: &Path) -> BTreeMap<String, Result<ModelMeta, String>> {
     if !dir.join(FILE_NAME).is_file() {
         return BTreeMap::new();
@@ -308,7 +374,82 @@ pub(crate) fn read_dir_entries(dir: &Path) -> BTreeMap<String, Result<ModelMeta,
     }
 }
 
-static WRITE_LOCK: Mutex<()> = Mutex::new(());
+/// The longest a settings write waits for another Plinth process before refusing with a retryable answer.
+const WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_LOCK_RETRY: Duration = Duration::from_millis(10);
+
+// The settings folders this thread is inside a write for, so a re-entrant update is refused instead of deadlocking.
+thread_local! {
+    static HELD_SETTINGS_DIRS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The cross-process write lock of one folder's `plinth.model.json`: a stable sidecar file that is never renamed,
+/// so every writer locks the same identity while the settings file itself is atomically replaced. The OS releases
+/// the lock when the holder exits, including after a crash.
+struct SettingsWriteLock {
+    _file: File,
+    dir: PathBuf,
+}
+
+impl SettingsWriteLock {
+    fn acquire(dir: &Path) -> Result<Self, ManageError> {
+        let nested = HELD_SETTINGS_DIRS.with(|held| held.borrow().iter().any(|held_dir| held_dir == dir));
+        if nested {
+            return Err(ManageError::new(
+                409,
+                Code::SettingsNotSaved,
+                format!(
+                    "{} is already being changed by this Plinth process; finish that change and try again.",
+                    dir.join(FILE_NAME).display()
+                ),
+            ));
+        }
+        let path = dir.join(format!("{FILE_NAME}.lock"));
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| ManageError::new(500, Code::SettingsNotSaved, format!("cannot lock {}: {e}", path.display())))?;
+        let deadline = Instant::now() + WRITE_LOCK_TIMEOUT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(ManageError::new(
+                            409,
+                            Code::SettingsNotSaved,
+                            format!(
+                                "{} is being saved by another Plinth process (waited {} seconds); nothing was changed. Try again when it finishes.",
+                                dir.join(FILE_NAME).display(),
+                                WRITE_LOCK_TIMEOUT.as_secs()
+                            ),
+                        ));
+                    }
+                    std::thread::sleep(WRITE_LOCK_RETRY);
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(ManageError::new(500, Code::SettingsNotSaved, format!("cannot lock {}: {e}", path.display())));
+                }
+            }
+        }
+        HELD_SETTINGS_DIRS.with(|held| held.borrow_mut().push(dir.to_path_buf()));
+        Ok(Self { _file: file, dir: dir.to_path_buf() })
+    }
+}
+
+impl Drop for SettingsWriteLock {
+    fn drop(&mut self) {
+        HELD_SETTINGS_DIRS.with(|held| {
+            let mut held = held.borrow_mut();
+            if let Some(index) = held.iter().rposition(|held_dir| held_dir == &self.dir) {
+                held.remove(index);
+            }
+        });
+    }
+}
 
 fn write_atomic(dir: &Path, f: &FolderFile) -> Result<(), String> {
     let target = dir.join(FILE_NAME);
@@ -341,30 +482,39 @@ impl ModelStore {
         // folder: a model imported from another volume keeps its bytes on that volume, not here.
         resolve_model(&self.lib, id)?;
         let (dir, rel) = crate::manage::model_folder(&self.lib, id);
-        let file = rel.rsplit('/').next().unwrap_or(&rel).to_string();
-        Ok((dir, file))
+        Ok((dir, rel))
     }
 
     /// The settings of a model; the defaults (`deny`, automatic projector, no profiles) when nothing was saved.
     pub fn get(&self, id: &str) -> Result<ModelMeta, ManageError> {
-        let (dir, file) = self.locate(id)?;
-        read_folder(&dir).and_then(|f| entry_of(&f, &file, &dir)).map_err(invalid)
+        let (dir, rel) = self.locate(id)?;
+        let folder = read_folder(&dir).map_err(invalid)?;
+        entry_for_rel(&folder, &dir, &rel).map_err(invalid)
     }
 
     /// Changes one model's settings: `f` edits a copy, the result is validated, then saved. Nothing is written
-    /// when `f` or the validation fails.
+    /// when `f` or the validation fails. The canonical key is the file's full path inside the settings folder; an
+    /// unambiguous old basename entry is moved to that key on the first save.
     pub fn update<R>(&self, id: &str, f: impl FnOnce(&mut ModelMeta) -> Result<R, ManageError>) -> Result<R, ManageError> {
-        let (dir, file) = self.locate(id)?;
-        let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let (dir, rel) = self.locate(id)?;
+        let _lock = SettingsWriteLock::acquire(&dir)?;
         let mut folder = read_folder(&dir).map_err(invalid)?;
-        let mut meta = entry_of(&folder, &file, &dir).map_err(invalid)?;
+        let loaded = lookup_entry(&folder, &dir, &rel).map_err(invalid)?;
+        let mut meta = match loaded.as_ref() {
+            Some((key, v)) => meta_from_value(v, key, &dir).map_err(invalid)?,
+            None => ModelMeta::default(),
+        };
         let out = f(&mut meta)?;
         meta.validate().map_err(invalid)?;
         let v = serde_json::to_value(&meta).map_err(|e| invalid(e.to_string()))?;
+        let old_key = loaded.map(|(key, _)| key);
+        if let Some(key) = old_key.as_deref().filter(|key| *key != rel) {
+            folder.models.remove(key);
+        }
         if meta == ModelMeta::default() {
-            folder.models.remove(&file);
+            folder.models.remove(&rel);
         } else {
-            folder.models.insert(file, v);
+            folder.models.insert(rel, v);
         }
         folder.schema = SCHEMA;
         if folder.models.is_empty() && !dir.join(FILE_NAME).is_file() {
@@ -398,7 +548,7 @@ impl ModelStore {
     pub fn set_ple_gguf(&self, id: &str, file: Option<&str>) -> Result<ModelMeta, ManageError> {
         if let Some(f) = file {
             let path = resolve_model_file(&self.lib, f).map_err(|m| ManageError::new(404, Code::MmprojNotFound, m))?;
-            crate::qwen4::validate_ple_file(&path).map_err(|e| ManageError::new(400, Code::StrataNoPleSource, e.coded().english()))?;
+            validate_ple_choice(&self.lib, id, &path).map_err(|e| manage_ple_choice_error(e))?;
         }
         self.update(id, |m| {
             m.ple_gguf = file.map(str::to_string);
@@ -604,23 +754,80 @@ pub fn resolve_draft_with(
     Ok(crate::draft::sibling(model_path))
 }
 
-/// The PLE table file a launch uses (issue #62): the model's own chosen file (`meta.ple_gguf`), else
-/// the profile's, looked up only for an engine whose side inputs include a PLE table
-/// ([`crate::adapter::SideInputs::ple`]). For every other engine the reference is dropped without a
-/// lookup, exactly like the draft model. A chosen file that is gone, or that no longer holds the
-/// tensor, is refused with the PLE message instead of being passed to the engine unchecked.
-pub fn resolve_ple(lib: &Library, meta: &ModelMeta, ple: Option<&str>, side: crate::adapter::SideInputs) -> Result<Option<PathBuf>, ManageError> {
+fn validate_ple_choice(lib: &Library, model_id: &str, path: &Path) -> crate::Result<PathBuf> {
+    match resolve_model(lib, model_id).ok() {
+        Some(owner) if owner.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) => {
+            match crate::qwen4::open_gguf_with_ple(&owner, Some(path)) {
+                Ok(model) => crate::qwen4::validate_ple_choice_for_model(&model, path),
+                // Keep the old test fixtures whose owner is not even a GGUF header: only the chosen table's own
+                // structure can be checked there. A real GGUF that is missing a proven last piece or has a broken
+                // selected table is refused with its own code and reason above, never silently falls back.
+                Err(crate::Error::NotGguf { .. }) => crate::qwen4::validate_ple_file(path),
+                Err(e) => Err(e),
+            }
+        }
+        _ => crate::qwen4::validate_ple_file(path),
+    }
+}
+
+fn manage_ple_choice_error(e: crate::Error) -> ManageError {
+    let coded = e.coded();
+    let mut m = ManageError::new(400, coded.code, coded.english());
+    if !coded.params.is_empty() {
+        m.params = coded.params;
+    }
+    m
+}
+
+/// Resolves a value sent by the desktop's PLE picker to the library file id the settings store keeps: a library id
+/// is kept as it is, while an absolute path is looked up among the library's model files and referenced imports.
+/// A file outside the library is refused (never copied, renamed or moved) with the path and library root named.
+pub fn ple_setting_file_id(lib: &Library, value: &str) -> Result<String, ManageError> {
+    let path = Path::new(value);
+    if path.is_absolute() {
+        if let Some(id) = crate::manage::model_id_of_file(lib, path) {
+            return Ok(id);
+        }
+        let mut m = ManageError::new(
+            400,
+            Code::StrataPleOutsideLibrary,
+            format!("{} is not a file in the model library; Plinth did not copy or move it. Add it to the library (or use the CLI with --ple-gguf for a one-off run) and choose it again.", path.display()),
+        );
+        m.params.insert("file".into(), value.into());
+        m.params.insert("root".into(), lib.root().display().to_string().into());
+        return Err(m);
+    }
+    Ok(value.to_string())
+}
+
+/// The PLE table file a launch uses (issue #62) for `model_id`: the model's own chosen file
+/// (`meta.ple_gguf`), else the profile's, looked up only for an engine whose side inputs include a
+/// PLE table ([`crate::adapter::SideInputs::ple`]). For every other engine the reference is dropped
+/// without a lookup, exactly like the draft model. The file is validated in the context of the owning
+/// model (its own weight-carrying shards are allowed, external files stay table-only); a chosen file
+/// that is gone, conflicts with the model's own PLE part or no longer holds a usable table is refused
+/// with the PLE message instead of being passed to the engine unchecked.
+pub fn resolve_ple(lib: &Library, model_id: &str, meta: &ModelMeta, ple: Option<&str>, side: crate::adapter::SideInputs) -> Result<Option<PathBuf>, ManageError> {
     if !side.ple {
         return Ok(None);
     }
     let Some(id) = meta.ple_gguf.as_deref().or(ple) else { return Ok(None) };
-    let path = resolve_model_file(lib, id).map_err(|m| ManageError::new(404, Code::StrataNoPleSource, m))?;
-    crate::qwen4::validate_ple_file(&path).map(Some).map_err(|e| ManageError::new(400, Code::StrataNoPleSource, e.coded().english()))
+    let path = resolve_model_file(lib, id).map_err(|m| {
+        let mut e = ManageError::new(404, Code::StrataNoPleSource, m);
+        e.params.insert("model".into(), model_id.into());
+        e.params.insert("tensor".into(), crate::qwen4::PLE_TENSOR.into());
+        e.params.insert("file".into(), id.into());
+        e.params.insert("renamed".into(), "".into());
+        e
+    })?;
+    validate_ple_choice(lib, model_id, &path).map(Some).map_err(manage_ple_choice_error)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
 
     fn lib_with(files: &[&str]) -> (tempfile::TempDir, Library) {
         let d = tempfile::tempdir().unwrap();
@@ -689,8 +896,11 @@ mod tests {
 
     #[test]
     fn a_chosen_ple_table_is_validated_saved_and_resolved_for_strata_only() {
-        // a real GGUF header holding the PLE tensor, and one without it
-        let ple_bytes = crate::gguf::testutil::Builder::new().str("general.architecture", "qwen4exp").tensor("per_layer_token_embd.weight").build();
+        // a real table-only GGUF holding the PLE tensor (Q8_0 [128, 2]), and one without it
+        let ple_bytes = crate::gguf::testutil::Builder::new()
+            .tensor_typed("per_layer_token_embd.weight", &[128, 2], 8, 0)
+            .data(128 / 32 * 34 * 2)
+            .build();
         let plain_bytes = crate::gguf::testutil::Builder::new().str("general.architecture", "llama").tensor("t").build();
         let ple_id = "o/shared/main/PLE-Q4.gguf";
         let bad_id = "o/shared/main/not-ple.gguf";
@@ -710,10 +920,10 @@ mod tests {
         let meta = s.get(M).unwrap();
         assert_eq!(meta.ple_gguf.as_deref(), Some(ple_id));
         let strata = crate::adapter::SideInputs::for_engine(EngineId::Strata);
-        let got = resolve_ple(&lib, &meta, None, strata).unwrap().unwrap();
+        let got = resolve_ple(&lib, M, &meta, None, strata).unwrap().unwrap();
         assert!(got.ends_with("PLE-Q4.gguf") && got.is_absolute(), "{got:?}");
         // llama.cpp reads no PLE table: the choice is dropped without a lookup
-        assert_eq!(resolve_ple(&lib, &meta, None, crate::adapter::SideInputs::NONE).unwrap(), None);
+        assert_eq!(resolve_ple(&lib, M, &meta, None, crate::adapter::SideInputs::NONE).unwrap(), None);
         // clearing restores the model's own shard
         s.set_ple_gguf(M, None).unwrap();
         assert!(s.get(M).unwrap().ple_gguf.is_none());
@@ -724,11 +934,165 @@ mod tests {
         let l = resolve_launch(&lib, M, Some("Strata"), false).unwrap();
         assert_eq!(l.ple.as_deref(), Some(ple_id));
         let meta = s.get(M).unwrap();
-        assert!(resolve_ple(&lib, &meta, l.ple.as_deref(), strata).unwrap().is_some());
+        assert!(resolve_ple(&lib, M, &meta, l.ple.as_deref(), strata).unwrap().is_some());
         // a bad profile value is refused whole
         let mut bad = LaunchProfile::new("bad");
         bad.ple_gguf = Some("../escape.gguf".into());
         assert!(s.save_profile(M, bad).is_err());
+    }
+
+    const PLE_NE0: u64 = 128;
+    const PLE_ROWS: u64 = 32;
+
+    fn write_model_file(lib: &Library, id: &str, bytes: &[u8]) -> PathBuf {
+        let path = lib.root().join("models").join(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn model_with_ple_bytes(ordinary: &str, fill: u8) -> Vec<u8> {
+        let table = (PLE_NE0 / 32 * 34 * PLE_ROWS) as usize;
+        let ordinary_bytes = 4 * 4 * 4;
+        let mut bytes = crate::gguf::testutil::Builder::new()
+            .str("general.architecture", "qwen4exp")
+            .u32("qwen4exp.embedding_length", 2048)
+            .u32("qwen4exp.embedding_length_per_layer_input", PLE_NE0 as u32)
+            .u32_array("qwen4exp.ple.head_offsets", &[0, 10, 20])
+            .u32_array("qwen4exp.ple.head_vocab_sizes", &[10, 10, 10])
+            .tensor_typed(ordinary, &[4, 4], 0, 0)
+            .tensor_typed(crate::qwen4::PLE_TENSOR, &[PLE_NE0, PLE_ROWS], 8, ordinary_bytes as u64)
+            .data(ordinary_bytes + table)
+            .build();
+        if let Some(last) = bytes.last_mut() {
+            *last ^= fill;
+        }
+        bytes
+    }
+
+    fn model_without_ple_bytes() -> Vec<u8> {
+        crate::gguf::testutil::Builder::new()
+            .str("general.architecture", "qwen4exp")
+            .u32("qwen4exp.embedding_length", 2048)
+            .u32("qwen4exp.embedding_length_per_layer_input", PLE_NE0 as u32)
+            .u32_array("qwen4exp.ple.head_offsets", &[0])
+            .u32_array("qwen4exp.ple.head_vocab_sizes", &[2])
+            .tensor("blk.0.attn_q.weight")
+            .build()
+    }
+
+    fn standalone_ple_bytes(fill: u8) -> Vec<u8> {
+        let table = (PLE_NE0 / 32 * 34 * PLE_ROWS) as usize;
+        let mut bytes = crate::gguf::testutil::Builder::new()
+            .tensor_typed(crate::qwen4::PLE_TENSOR, &[PLE_NE0, PLE_ROWS], 8, 0)
+            .data(table)
+            .build();
+        if let Some(last) = bytes.last_mut() {
+            *last ^= fill;
+        }
+        bytes
+    }
+
+    fn write_saved_ple(lib: &Library, folder: &str, file: &str, ple: &str) {
+        let dir = lib.root().join("models").join(folder);
+        std::fs::write(dir.join(FILE_NAME), serde_json::json!({"schema": 1, "models": {file: {"ple_gguf": ple}}}).to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_models_own_weight_carrying_ple_shard_saves_and_resolves_but_external_copies_stay_table_only() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let strata = crate::adapter::SideInputs::for_engine(EngineId::Strata);
+        let owner_id = "o/r/main/model.gguf";
+        let owner_path = write_model_file(&lib, owner_id, &model_with_ple_bytes("blk.0.attn_q.weight", 1));
+        let alias_id = "o/alias/main/model-alias.gguf";
+        let alias_path = lib.root().join("models").join(alias_id);
+        std::fs::create_dir_all(alias_path.parent().unwrap()).unwrap();
+        std::fs::hard_link(&owner_path, &alias_path).unwrap();
+        let copy_id = "o/copy/main/model.gguf";
+        write_model_file(&lib, copy_id, &model_with_ple_bytes("blk.0.attn_q.weight", 1));
+        let other_id = "o/other/main/other.gguf";
+        write_model_file(&lib, other_id, &model_with_ple_bytes("blk.0.attn_q.weight", 2));
+        let plain_id = "o/plain/main/model.gguf";
+        write_model_file(&lib, plain_id, &model_without_ple_bytes());
+        let ple_id = "o/shared/main/PLE.gguf";
+        let ple_path = write_model_file(&lib, ple_id, &standalone_ple_bytes(1));
+        let s = ModelStore::new(&lib);
+
+        // the model's own shard holding the PLE table plus ordinary weights is a valid saved choice and readback
+        s.set_ple_gguf(owner_id, Some(owner_id)).unwrap();
+        let meta = s.get(owner_id).unwrap();
+        assert_eq!(meta.ple_gguf.as_deref(), Some(owner_id));
+        assert_eq!(resolve_ple(&lib, owner_id, &meta, None, strata).unwrap(), Some(owner_path.clone()));
+
+        // a path alias (hard link) to that same shard is accepted while it is the same file identity
+        s.set_ple_gguf(owner_id, Some(alias_id)).unwrap();
+        let meta = s.get(owner_id).unwrap();
+        assert_eq!(resolve_ple(&lib, owner_id, &meta, None, strata).unwrap(), Some(alias_path.clone()));
+        // replacing the alias with an independent copy of the weight-carrying shard makes it external again and refused
+        std::fs::remove_file(&alias_path).unwrap();
+        std::fs::write(&alias_path, model_with_ple_bytes("blk.0.attn_q.weight", 1)).unwrap();
+        let e = resolve_ple(&lib, owner_id, &meta, None, strata).unwrap_err();
+        assert_eq!(e.code, "strata_no_ple_source", "{e:?}");
+
+        // an existing saved config naming the model's own shard still reads and resolves
+        write_saved_ple(&lib, "o/r/main", "model.gguf", owner_id);
+        let meta = s.get(owner_id).unwrap();
+        assert_eq!(resolve_ple(&lib, owner_id, &meta, None, strata).unwrap(), Some(owner_path.clone()));
+
+        // other models' shards and independent copies with the same file name are external and must be table-only
+        for bad in [copy_id, other_id] {
+            assert_eq!(s.set_ple_gguf(owner_id, Some(bad)).unwrap_err().code, "strata_no_ple_source", "{bad}");
+            let mut p = LaunchProfile::new("outside");
+            p.ple_gguf = Some(bad.into());
+            s.save_profile(owner_id, p).unwrap();
+            let mut clean = s.get(owner_id).unwrap();
+            clean.ple_gguf = None;
+            assert_eq!(resolve_ple(&lib, owner_id, &clean, Some(bad), strata).unwrap_err().code, "strata_no_ple_source", "{bad}");
+        }
+        // a different valid standalone table still conflicts with the model's own PLE-holding shard
+        assert_eq!(s.set_ple_gguf(owner_id, Some(ple_id)).unwrap_err().code, "strata_no_ple_source");
+        let mut clean = s.get(owner_id).unwrap();
+        clean.ple_gguf = None;
+        assert_eq!(resolve_ple(&lib, owner_id, &clean, Some(ple_id), strata).unwrap_err().code, "strata_no_ple_source");
+
+        // a model without a PLE shard still accepts a table-only external file, and rejects it after replacement
+        s.set_ple_gguf(plain_id, Some(ple_id)).unwrap();
+        let meta = s.get(plain_id).unwrap();
+        assert_eq!(resolve_ple(&lib, plain_id, &meta, None, strata).unwrap(), Some(ple_path.clone()));
+        std::fs::write(&ple_path, model_with_ple_bytes("blk.0.attn_q.weight", 3)).unwrap();
+        let e = resolve_ple(&lib, plain_id, &meta, None, strata).unwrap_err();
+        assert_eq!(e.code, "strata_no_ple_source", "{e:?}");
+    }
+
+    #[test]
+    fn multiple_weight_carrying_ple_shards_honour_the_explicit_choice_on_save_and_readback() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let strata = crate::adapter::SideInputs::for_engine(EngineId::Strata);
+        let first_id = "o/split/main/set-00001-of-00002.gguf";
+        let second_id = "o/split/main/set-00002-of-00002.gguf";
+        let first_path = write_model_file(&lib, first_id, &model_with_ple_bytes("blk.0.attn_q.weight", 1));
+        let second_path = write_model_file(&lib, second_id, &model_with_ple_bytes("blk.1.attn_q.weight", 2));
+        let s = ModelStore::new(&lib);
+        for (id, path) in [(first_id, &first_path), (second_id, &second_path)] {
+            s.set_ple_gguf(first_id, Some(id)).unwrap();
+            let meta = s.get(first_id).unwrap();
+            assert_eq!(meta.ple_gguf.as_deref(), Some(id));
+            assert_eq!(resolve_ple(&lib, first_id, &meta, None, strata).unwrap().as_ref(), Some(path));
+        }
+        // a legacy saved choice of the second part resolves as the second part, not the first
+        write_saved_ple(&lib, "o/split/main", "set-00001-of-00002.gguf", second_id);
+        let meta = s.get(first_id).unwrap();
+        assert_eq!(meta.ple_gguf.as_deref(), Some(second_id));
+        assert_eq!(resolve_ple(&lib, first_id, &meta, None, strata).unwrap(), Some(second_path.clone()));
+        // an external table-only file is not one of the two holding parts: conflict on save and readback
+        let ple_id = "o/shared/main/PLE.gguf";
+        write_model_file(&lib, ple_id, &standalone_ple_bytes(3));
+        assert_eq!(s.set_ple_gguf(first_id, Some(ple_id)).unwrap_err().code, "strata_no_ple_source");
+        let mut clean = s.get(first_id).unwrap();
+        clean.ple_gguf = None;
+        assert_eq!(resolve_ple(&lib, first_id, &clean, Some(ple_id), strata).unwrap_err().code, "strata_no_ple_source");
     }
 
     #[test]
@@ -1060,5 +1424,433 @@ mod tests {
         let (_d2, lib2) = lib_with(&[M]);
         let plain = lib2.root().join("models").join(M);
         assert_eq!(resolve_draft_with(&lib2, None, side, &plain, Some(Drafting::Auto)).unwrap(), None);
+    }
+
+    fn imported_variants(files: &[&str]) -> (tempfile::TempDir, Library, PathBuf, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let lib_root = d.path().join("lib");
+        let rev = lib_root.join("models").join("local").join("Variants").join("imported");
+        let src = d.path().join("elsewhere").join("Variants");
+        let mut referenced = Vec::new();
+        for rel in files {
+            let abs = src.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            std::fs::write(&abs, b"fixture").unwrap();
+            referenced.push(serde_json::json!({ "path": rel, "absolute": abs, "size": 7, "sha256": "" }));
+        }
+        std::fs::create_dir_all(&rev).unwrap();
+        std::fs::write(
+            rev.join(plinth_runtime::library::IMPORT_SIDECAR),
+            serde_json::to_vec(&serde_json::json!({ "schema": 1, "source_folder": src, "imported_unix": 0, "referenced": referenced })).unwrap(),
+        )
+        .unwrap();
+        (d, Library::new(&lib_root), rev, src)
+    }
+
+    /// Review: one referenced import holds Q4/Model.strata and Q8/Model.strata. They share the row's settings folder,
+    /// so dropping the variant folder from the entry key made a profile saved through the Q8 companion (or main) also
+    /// appear on Q4. The full path relative to the settings folder keeps the two files separate.
+    #[test]
+    fn same_named_variant_mains_in_one_import_keep_separate_profiles() {
+        let (_d, lib, rev, _src) = imported_variants(&["Q4/Model.strata", "Q4/MTP/Model-MTP.strata", "Q8/Model.strata", "Q8/MTP/Model-MTP.strata"]);
+        let q4 = "local/Variants/imported/Q4/Model.strata";
+        let q8 = "local/Variants/imported/Q8/Model.strata";
+        let s = ModelStore::new(&lib);
+        s.save_profile(q8, LaunchProfile::new("q8-only")).unwrap();
+        assert_eq!(s.get(q8).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["q8-only"]);
+        assert!(s.get(q4).unwrap().profiles.is_empty(), "the Q4 main must not inherit the Q8 profile");
+        let raw: Value = serde_json::from_slice(&std::fs::read(rev.join(FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(raw["models"]["Q8/Model.strata"]["profiles"][0]["name"], "q8-only", "{raw}");
+        assert!(raw["models"].get("Q4/Model.strata").is_none(), "{raw}");
+        assert!(raw["models"].get("Model.strata").is_none(), "no shared basename entry is written");
+        // Saving the Q4 profile leaves the Q8 entry exactly as it is.
+        s.save_profile(q4, LaunchProfile::new("q4-only")).unwrap();
+        assert_eq!(s.get(q8).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["q8-only"]);
+        assert_eq!(s.get(q4).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["q4-only"]);
+    }
+
+    /// Review: an old basename entry stays usable when it belongs to only one file (and moves to the full relative key
+    /// when that file is saved), while a basename shared by two variants is refused explicitly instead of being
+    /// silently assigned to one of them or overwritten.
+    #[test]
+    fn legacy_basename_entries_stay_for_one_file_and_ambiguous_ones_are_refused() {
+        let legacy = serde_json::json!({
+            "schema": 1,
+            "models": { "Model.strata": { "profiles": [{ "name": "legacy", "engine": "llama_cpp" }], "default_profile": "legacy" } }
+        });
+        let (_d, lib, rev, _src) = imported_variants(&["Q8/Model.strata"]);
+        let q8 = "local/Variants/imported/Q8/Model.strata";
+        std::fs::write(rev.join(FILE_NAME), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let s = ModelStore::new(&lib);
+        assert_eq!(s.get(q8).unwrap().default_profile.as_deref(), Some("legacy"), "the only matching file keeps its legacy basename entry");
+        s.save_profile(q8, LaunchProfile::new("new")).unwrap();
+        let raw: Value = serde_json::from_slice(&std::fs::read(rev.join(FILE_NAME)).unwrap()).unwrap();
+        assert!(raw["models"].get("Model.strata").is_none(), "the unambiguous legacy entry moves to the full relative key: {raw}");
+        assert_eq!(raw["models"]["Q8/Model.strata"]["profiles"][0]["name"], "legacy", "{raw}");
+        assert_eq!(raw["models"]["Q8/Model.strata"]["profiles"][1]["name"], "new", "{raw}");
+
+        let (_d2, lib2, rev2, _src2) = imported_variants(&["Q4/Model.strata", "Q8/Model.strata"]);
+        std::fs::write(rev2.join(FILE_NAME), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let before = std::fs::read(rev2.join(FILE_NAME)).unwrap();
+        let s2 = ModelStore::new(&lib2);
+        for id in ["local/Variants/imported/Q4/Model.strata", "local/Variants/imported/Q8/Model.strata"] {
+            let e = s2.get(id).unwrap_err();
+            assert_eq!(e.code, "invalid_model_settings", "{e:?}");
+            assert!(e.message.contains("shared") && e.message.contains("Q4/Model.strata") && e.message.contains("Q8/Model.strata"), "{}", e.message);
+            assert!(s2.save_profile(id, LaunchProfile::new("x")).is_err(), "an ambiguous legacy entry is never assigned to one variant or overwritten");
+        }
+        assert_eq!(std::fs::read(rev2.join(FILE_NAME)).unwrap(), before, "the ambiguous entry is left untouched");
+    }
+
+    // ---- cross-process settings writes (real child processes, temporary libraries only) --------------------------------------
+
+    const CHILD_TEST: &str = "modelmeta::tests::modelmeta_lock_child_fixture";
+    const CHILD_ENV: &str = "PLINTH_MODELMETA_TEST_CHILD";
+    const ROOT_ENV: &str = "PLINTH_MODELMETA_TEST_ROOT";
+    const ROLE_ENV: &str = "PLINTH_MODELMETA_TEST_ROLE";
+    const KIND_ENV: &str = "PLINTH_MODELMETA_TEST_KIND";
+    const MODEL_ENV: &str = "PLINTH_MODELMETA_TEST_MODEL";
+    const NAME_ENV: &str = "PLINTH_MODELMETA_TEST_NAME";
+    const BARRIER_WAIT: Duration = Duration::from_millis(1500);
+
+    fn touch(path: &Path) {
+        std::fs::write(path, b"1").unwrap();
+    }
+
+    fn wait_for_file(path: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if path.exists() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn spawn_fixture(files: &[&str]) -> (tempfile::TempDir, Library) {
+        let d = tempfile::tempdir().unwrap();
+        let lib_root = d.path().join("lib");
+        for p in files {
+            let f = lib_root.join("models").join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        (d, Library::new(&lib_root))
+    }
+
+    /// The exact body `save_profile` runs inside `ModelStore::update`.
+    fn save_like_normal_profile_save(m: &mut ModelMeta, name: &str) {
+        let p = LaunchProfile::new(name);
+        match m.profiles.iter_mut().find(|slot| slot.name == p.name) {
+            Some(slot) => *slot = p,
+            None => m.profiles.push(p),
+        }
+    }
+
+    /// A child process for the concurrency tests below. As a normal test it does nothing; only the parent sets `CHILD_ENV`.
+    #[test]
+    fn modelmeta_lock_child_fixture() {
+        let Ok(mode) = std::env::var(CHILD_ENV) else { return };
+        let root = PathBuf::from(std::env::var(ROOT_ENV).expect("child root"));
+        let lib = Library::new(root.join("lib"));
+        let store = ModelStore::new(&lib);
+        let model = std::env::var(MODEL_ENV).unwrap_or_else(|_| M.to_string());
+        match mode.as_str() {
+            "barrier" => {
+                let role = std::env::var(ROLE_ENV).expect("role");
+                let kind = std::env::var(KIND_ENV).unwrap_or_else(|_| "profile".to_string());
+                let name = std::env::var(NAME_ENV).unwrap_or_else(|_| format!("Profile {role}"));
+                let other = if role == "alpha" { "beta" } else { "alpha" };
+                assert!(wait_for_file(&root.join("gate"), Duration::from_secs(20)), "gate did not open");
+                store
+                    .update(&model, |m| {
+                        touch(&root.join(format!("{role}_read")));
+                        // On the old process-local mutex both processes read the old file and meet here. With the
+                        // cross-process lock the second process cannot read until the first writes, so this wait times out.
+                        let _ = wait_for_file(&root.join(format!("{other}_read")), BARRIER_WAIT);
+                        match kind.as_str() {
+                            "profile" => save_like_normal_profile_save(m, &name),
+                            "auto_load" => m.auto_load = AutoLoadPolicy::Allow,
+                            other => panic!("unknown barrier kind {other}"),
+                        }
+                        Ok(())
+                    })
+                    .expect("barrier update succeeds");
+            }
+            "save_once" => {
+                let name = std::env::var(NAME_ENV).expect("name");
+                assert!(wait_for_file(&root.join("gate"), Duration::from_secs(20)), "gate did not open");
+                store.save_profile(&model, LaunchProfile::new(name)).expect("save_profile succeeds");
+            }
+            "read_loop" => {
+                touch(&root.join("reader_ready"));
+                let mut reads = 0u64;
+                while !root.join("stop_reads").exists() {
+                    let meta = store.get(&model).expect("an ordinary read during a write succeeds");
+                    meta.validate().expect("a read during a write sees complete valid settings");
+                    reads += 1;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::fs::write(root.join("read_count"), reads.to_string()).unwrap();
+            }
+            "hold" => {
+                store
+                    .update(&model, |_m| {
+                        touch(&root.join("held"));
+                        let release = root.join("release");
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        while !release.exists() && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Ok(())
+                    })
+                    .expect("hold update finishes");
+            }
+            other => panic!("unknown child mode {other}"),
+        }
+    }
+
+    fn spawn_child(root: &Path, mode: &str, envs: &[(&str, &str)], tag: &str) -> Child {
+        let log = std::fs::File::create(root.join(format!("{tag}.log"))).unwrap();
+        let err = log.try_clone().unwrap();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.arg("--exact")
+            .arg(CHILD_TEST)
+            .arg("--nocapture")
+            .env(CHILD_ENV, mode)
+            .env(ROOT_ENV, root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(err));
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.spawn().unwrap()
+    }
+
+    fn child_log(root: &Path, tag: &str) -> String {
+        std::fs::read_to_string(root.join(format!("{tag}.log"))).unwrap_or_default()
+    }
+
+    fn wait_child(mut child: Child, root: &Path, tag: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait().expect("check child") {
+                Some(status) => return status.success(),
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("child {tag} timed out after {timeout:?}; log:\n{}", child_log(root, tag));
+                }
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
+    fn expect_child_ok(child: Child, root: &Path, tag: &str) {
+        assert!(wait_child(child, root, tag, Duration::from_secs(30)), "child {tag} failed; log:\n{}", child_log(root, tag));
+    }
+
+    fn run_barrier_pair(
+        root: &Path,
+        alpha_model: &str,
+        alpha_kind: &str,
+        alpha_name: &str,
+        beta_model: &str,
+        beta_kind: &str,
+        beta_name: &str,
+    ) {
+        let alpha = spawn_child(
+            root,
+            "barrier",
+            &[(ROLE_ENV, "alpha"), (KIND_ENV, alpha_kind), (MODEL_ENV, alpha_model), (NAME_ENV, alpha_name)],
+            "alpha",
+        );
+        let beta = spawn_child(
+            root,
+            "barrier",
+            &[(ROLE_ENV, "beta"), (KIND_ENV, beta_kind), (MODEL_ENV, beta_model), (NAME_ENV, beta_name)],
+            "beta",
+        );
+        touch(&root.join("gate"));
+        expect_child_ok(alpha, root, "alpha");
+        expect_child_ok(beta, root, "beta");
+    }
+
+    #[test]
+    fn concurrent_ordinary_profile_saves_keep_alpha_and_beta() {
+        let (d, lib) = spawn_fixture(&[M]);
+        run_barrier_pair(d.path(), M, "profile", "Alpha", M, "profile", "Beta");
+        let meta = ModelStore::new(&lib).get(M).unwrap();
+        let mut names: Vec<&str> = meta.profiles.iter().map(|p| p.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Alpha", "Beta"], "both ordinary concurrent saves must survive");
+    }
+
+    #[test]
+    fn concurrent_save_profile_calls_keep_every_profile() {
+        let (d, lib) = spawn_fixture(&[M]);
+        let root = d.path();
+        let names: Vec<String> = (0..6).map(|i| format!("Worker {i}")).collect();
+        let children: Vec<Child> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| spawn_child(root, "save_once", &[(MODEL_ENV, M), (NAME_ENV, name.as_str())], &format!("saver-{i}")))
+            .collect();
+        touch(&root.join("gate"));
+        for (i, child) in children.into_iter().enumerate() {
+            expect_child_ok(child, root, &format!("saver-{i}"));
+        }
+        let meta = ModelStore::new(&lib).get(M).unwrap();
+        let mut got: Vec<&str> = meta.profiles.iter().map(|p| p.name.as_str()).collect();
+        got.sort();
+        let mut want: Vec<&str> = names.iter().map(String::as_str).collect();
+        want.sort();
+        assert_eq!(got, want, "every ordinary save_profile process exits 0 and no profile is lost");
+    }
+
+    #[test]
+    fn concurrent_different_settings_on_one_model_are_kept() {
+        let (d, lib) = spawn_fixture(&[M]);
+        run_barrier_pair(d.path(), M, "profile", "Alpha", M, "auto_load", "");
+        let meta = ModelStore::new(&lib).get(M).unwrap();
+        assert_eq!(meta.auto_load, AutoLoadPolicy::Allow);
+        assert_eq!(meta.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Alpha"]);
+    }
+
+    #[test]
+    fn concurrent_different_models_in_the_same_folder_are_kept() {
+        const SECOND: &str = "o/r/main/second.gguf";
+        let (d, lib) = spawn_fixture(&[M, SECOND]);
+        run_barrier_pair(d.path(), M, "profile", "Alpha", SECOND, "profile", "Beta");
+        let store = ModelStore::new(&lib);
+        assert_eq!(store.get(M).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Alpha"]);
+        assert_eq!(store.get(SECOND).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Beta"]);
+    }
+
+    #[test]
+    fn ordinary_reads_during_writes_see_complete_settings() {
+        let (d, lib) = spawn_fixture(&[M]);
+        let root = d.path();
+        let store = ModelStore::new(&lib);
+        store.save_profile(M, LaunchProfile::new("Seed")).unwrap();
+        let reader = spawn_child(root, "read_loop", &[(MODEL_ENV, M)], "reader");
+        assert!(wait_for_file(&root.join("reader_ready"), Duration::from_secs(10)), "reader did not start");
+        for i in 0..12 {
+            let mut p = LaunchProfile::new(format!("Write {i}"));
+            p.context = Some(1024 + i as u32);
+            store.save_profile(M, p).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        touch(&root.join("stop_reads"));
+        expect_child_ok(reader, root, "reader");
+        let count: u64 = std::fs::read_to_string(root.join("read_count")).unwrap().parse().unwrap();
+        assert!(count > 0, "the reader must have observed at least one settings snapshot");
+        let meta = store.get(M).unwrap();
+        assert_eq!(meta.profiles.len(), 13);
+        let raw: Value = serde_json::from_slice(&std::fs::read(lib.root().join("models/o/r/main").join(FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(raw["schema"], 1);
+    }
+
+    #[test]
+    fn lock_contention_fails_retryably_and_leaves_the_file_unchanged() {
+        let (d, lib) = spawn_fixture(&[M]);
+        let root = d.path();
+        let store = ModelStore::new(&lib);
+        store.save_profile(M, LaunchProfile::new("Original")).unwrap();
+        let settings_path = lib.root().join("models/o/r/main").join(FILE_NAME);
+        let before = std::fs::read(&settings_path).unwrap();
+        let holder = spawn_child(root, "hold", &[(MODEL_ENV, M)], "holder");
+        assert!(wait_for_file(&root.join("held"), Duration::from_secs(15)), "holder did not take the lock");
+        let started = Instant::now();
+        let e = store.save_profile(M, LaunchProfile::new("Blocked")).unwrap_err();
+        let waited = started.elapsed();
+        assert_eq!((e.status, e.code.as_str()), (409, "settings_not_saved"), "{e:?}");
+        assert!(e.message.to_lowercase().contains("try again"), "the refusal says it is retryable: {}", e.message);
+        assert!(waited < Duration::from_secs(15), "the wait is bounded: {waited:?}");
+        assert_eq!(std::fs::read(&settings_path).unwrap(), before, "a refused write leaves the file byte-for-byte unchanged");
+        assert_eq!(store.get(M).unwrap().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Original"]);
+        assert!(!settings_path.with_file_name(format!("{FILE_NAME}.tmp")).exists());
+        touch(&root.join("release"));
+        expect_child_ok(holder, root, "holder");
+        store.save_profile(M, LaunchProfile::new("After")).unwrap();
+        let meta = store.get(M).unwrap();
+        let mut names: Vec<&str> = meta.profiles.iter().map(|p| p.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["After", "Original"]);
+    }
+
+    #[test]
+    fn killed_writer_releases_the_lock_and_the_next_save_recovers() {
+        let (d, lib) = spawn_fixture(&[M]);
+        let root = d.path();
+        let store = ModelStore::new(&lib);
+        store.save_profile(M, LaunchProfile::new("Original")).unwrap();
+        let settings_path = lib.root().join("models/o/r/main").join(FILE_NAME);
+        let before = std::fs::read(&settings_path).unwrap();
+        let mut holder = spawn_child(root, "hold", &[(MODEL_ENV, M)], "holder");
+        assert!(wait_for_file(&root.join("held"), Duration::from_secs(15)), "holder did not take the lock");
+        let _ = holder.kill();
+        let _ = holder.wait();
+        let started = Instant::now();
+        store.save_profile(M, LaunchProfile::new("Recovered")).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3), "the dead process' lock is released by the OS: {:?}", started.elapsed());
+        let meta = store.get(M).unwrap();
+        let mut names: Vec<&str> = meta.profiles.iter().map(|p| p.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Original", "Recovered"]);
+        assert_ne!(std::fs::read(&settings_path).unwrap(), before);
+    }
+
+    #[test]
+    fn unrelated_model_folders_do_not_wait_on_each_others_lock() {
+        const OTHER: &str = "o/q/main/other.gguf";
+        let (d, lib) = spawn_fixture(&[M, OTHER]);
+        let root = d.path();
+        let store = ModelStore::new(&lib);
+        let holder = spawn_child(root, "hold", &[(MODEL_ENV, M)], "holder");
+        assert!(wait_for_file(&root.join("held"), Duration::from_secs(15)), "holder did not take the lock");
+        let started = Instant::now();
+        store.save_profile(OTHER, LaunchProfile::new("Independent")).unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "a different model folder has its own lock file and does not wait: {elapsed:?}");
+        touch(&root.join("release"));
+        expect_child_ok(holder, root, "holder");
+        assert_eq!(store.get(OTHER).unwrap().profiles[0].name, "Independent");
+    }
+
+    #[test]
+    fn nested_update_on_the_same_settings_file_is_refused_without_a_deadlock() {
+        let (_d, lib) = spawn_fixture(&[M]);
+        let store = ModelStore::new(&lib);
+        let started = Instant::now();
+        store
+            .update(M, |m| {
+                m.auto_load = AutoLoadPolicy::Allow;
+                let e = store.save_profile(M, LaunchProfile::new("Nested")).unwrap_err();
+                assert_eq!((e.status, e.code.as_str()), (409, "settings_not_saved"), "{e:?}");
+                assert!(e.message.to_lowercase().contains("try again"), "{}", e.message);
+                Ok(())
+            })
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "a nested update is refused at once: {:?}", started.elapsed());
+        let meta = store.get(M).unwrap();
+        assert_eq!(meta.auto_load, AutoLoadPolicy::Allow);
+        assert!(meta.profiles.is_empty());
+    }
+
+    #[test]
+    fn settings_lock_sidecar_is_stable_across_replacements_of_the_settings_file() {
+        let (_d, lib) = spawn_fixture(&[M]);
+        let store = ModelStore::new(&lib);
+        store.save_profile(M, LaunchProfile::new("One")).unwrap();
+        let lock = lib.root().join("models/o/r/main").join(format!("{FILE_NAME}.lock"));
+        let first = plinth_runtime::filelock::identity_of(&lock).unwrap();
+        store.save_profile(M, LaunchProfile::new("Two")).unwrap();
+        let second = plinth_runtime::filelock::identity_of(&lock).unwrap();
+        assert_eq!(first, second, "the lock lives on a stable sidecar, not on the settings file that is replaced");
     }
 }

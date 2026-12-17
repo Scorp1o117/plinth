@@ -12,11 +12,14 @@ import { cliPathState } from '../clipath.js';
 import { NET, diagnose, sourcesHtml, summaryLines, suggestionHtml, nextHtml, linkText, suggestion, sourceWord, patchOf, markApplied } from '../netdiag.js';
 
 import { projectInfo } from './feedback.js';
+import { canForget } from '../datadir.js';
 
 const el = () => $('[data-view=settings]');
 const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false };
 // Settings → Storage (issue #125): the two choices for a new root, the plan of a move, and the move running now.
 const MOVE = { target: null, plan: null, busy: false, err: null, errCode: null, run: null, adding: false };
+// The folder a "remove from the list" dialog is about (issue #292). Taking a folder out of the list never touches it.
+const FORGET = { path: null };
 
 /** The active root as the backend reports it, or the effective path when no known row matches it yet. */
 const activeRoot = () => (S.settings?.library_roots_info || []).find((r) => r.active) || null;
@@ -482,8 +485,9 @@ function storageCard() {
     <div class="api-pill">${ico('folder')}<div class="grow"><span class="t-meta">${t('storage.current')}</span><code id="storage-current">${esc(cur)}</code></div>
       <button class="btn btn-pebble sm" data-action="storage-open" ${cur ? '' : 'aria-disabled="true"'}>${ico('folder', true)}<span>${t('storage.open_folder')}</span></button></div>
     <p class="lbl">${t('storage.known_folders')}</p>
-    <ul class="items" id="storage-roots">${rows.length ? rows.map((r) => `<li><span class="grow"><span class="t-item mono">${esc(r.resolved || r.path)}</span><span class="t-meta">${r.exists ? (r.free_bytes ? th('storage.free_of', { free: bytesExact(r.free_bytes), total: bytesExact(r.total_bytes) }) : t('storage.folder_here')) : t('storage.missing')}</span>${r.resolved && !samePath(r.resolved, r.path) ? `<span class="t-meta">${th('storage.stored_as', { path: r.path })}</span>` : ''}</span>${r.active ? `<span class="badge sage">${t('storage.in_use')}</span>` : `<button class="btn btn-outline sm" data-action="storage-use" data-path="${esc(r.path)}">${t('storage.use_this')}</button>`}</li>`).join('') : `<li><span class="t-meta">${t('storage.no_known_folders')}</span></li>`}</ul>
+    <ul class="items" id="storage-roots">${rows.length ? rows.map((r) => `<li><span class="grow"><span class="t-item mono">${esc(r.resolved || r.path)}</span><span class="t-meta">${r.exists ? (r.free_bytes ? th('storage.free_of', { free: bytesExact(r.free_bytes), total: bytesExact(r.total_bytes) }) : t('storage.folder_here')) : t('storage.missing')}</span>${r.resolved && !samePath(r.resolved, r.path) ? `<span class="t-meta">${th('storage.stored_as', { path: r.path })}</span>` : ''}</span>${r.active ? `<span class="badge sage">${t('storage.in_use')}</span>` : `<span class="chips"><button class="btn btn-outline sm" data-action="storage-use" data-path="${esc(r.path)}">${t('storage.use_this')}</button>${canForget(r, cur) ? `<button class="btn btn-ghost sm" data-action="storage-forget" data-path="${esc(r.path)}">${t('storage.forget')}</button>` : ''}</span>`}</li>`).join('') : `<li><span class="t-meta">${t('storage.no_known_folders')}</span></li>`}</ul>
     <p class="t-meta">${t('storage.old_root_stays')}</p>
+    ${rows.some((r) => !r.active) ? `<p class="t-meta">${t('storage.forget_note')}</p>` : ''}
     <div class="chips"><button class="btn btn-ghost sm" data-action="storage-add" ${MOVE.adding ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('storage.add_folder')}</button></div>
     ${mv ? `<div class="imp-prog"><div class="bar" id="mv-bar" data-p="${Math.max(0, Math.min(1, mv.pct || 0)).toFixed(3)}" role="progressbar" aria-valuenow="${Math.round((mv.pct || 0) * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('storage.move_progress')}"><i></i></div><p class="t-meta" id="mv-note">${moveNote(mv)}</p></div>
     <div class="chips"><button class="btn btn-ghost sm" data-action="storage-move-cancel">${t('storage.cancel_move')}</button></div>` : ''}
@@ -1000,6 +1004,25 @@ export const actions = {
     MOVE.adding = false; render();
   },
   'storage-use'(b) { openMoveChoice(b.dataset.path); },
+  'storage-forget'(b) {
+    const path = b.dataset.path;
+    if (!path) return toast(t('storage.no_target'), 'error');
+    FORGET.path = path;
+    infoDialog({
+      title: th('storage.forget_title', { path }),
+      body: `<p>${t('storage.forget_body')}</p><p>${t('storage.forget_again')}</p>`,
+      buttons: [{ label: t('storage.forget'), action: 'storage-forget-ok', primary: true }],
+    });
+  },
+  async 'storage-forget-ok'() {
+    const path = FORGET.path;
+    FORGET.path = null;
+    closeDlg(document.getElementById('dlg-info'));
+    if (!path) return;
+    try { S.settings = await api.libraryRootForget(path); toast(t('storage.forgotten'), 'success'); }
+    catch (e) { toast(e.message || String(e), 'error'); }
+    render();
+  },
   async 'storage-path-only'(b) {
     const path = MOVE.target;
     if (!path) return bad(b, t('storage.no_target'));

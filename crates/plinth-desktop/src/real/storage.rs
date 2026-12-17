@@ -10,6 +10,9 @@
 //! * **Move the models** (`mode: "move"`) first copies or renames everything the library holds, checks it, and only then
 //!   makes the new folder active (`plinth_runtime::library::migrate`). The progress and the refusal both reach the screen
 //!   as events and codes, never as a sentence built here.
+//! * **Remove from the list** (`library_root_forget`, issue #292) takes a folder the person picked by mistake out of the
+//!   known roots. Nothing on the disk is created, moved or deleted, and the folder in use is refused: the person switches
+//!   first, so the library always has a folder it is at.
 //!
 //! `PLINTH_DATA_DIR` is a different thing and the card says so: it moves the settings folder (and with it every library
 //! root), while this page changes only where the models live.
@@ -111,13 +114,18 @@ fn prepare_folder(target: &Path, current: Option<&Path>) -> R<()> {
     if std::fs::canonicalize(target).is_err() {
         return Err(UiErr::of(Coded::new(Code::LibFolderUnusable).path("path", target)).plain());
     }
-    // Library::open makes the folders; writing a byte proves the folder takes files even when the system let the folders
-    // be made (a read-only parent with the folders already there, a quota, a locked volume).
-    let probe = target.join("store").join(".plinth-write-test");
-    if std::fs::write(&probe, b"").is_err() {
+    // Library::open makes the folders; writing a byte to a fresh, uniquely named temporary file proves the folder takes
+    // files even when the system let the folders be made (a read-only parent with the folders already there, a quota, a
+    // locked volume). Creating it with `create_new` never opens, truncates or deletes an existing user file, even one
+    // named like the old fixed `.plinth-write-test` probe; it is removed when `probe` drops.
+    let mut probe = match tempfile::Builder::new().prefix(".plinth-write-test-").tempfile_in(target.join("store")) {
+        Ok(f) => f,
+        Err(_) => return Err(UiErr::of(Coded::new(Code::PermissionDenied).path("path", target)).plain()),
+    };
+    if std::io::Write::write_all(probe.as_file_mut(), b"x").is_err() {
         return Err(UiErr::of(Coded::new(Code::PermissionDenied).path("path", target)).plain());
     }
-    let _ = std::fs::remove_file(&probe);
+    drop(probe);
     Ok(())
 }
 
@@ -217,6 +225,71 @@ pub async fn library_root_add(app: A<'_>, req: PathArg) -> R<Value> {
     Ok(settings::get(app.inner()).await)
 }
 
+/// Take a known folder out of the list (issue #292). Nothing on disk is touched: the folder and every file in it stay
+/// exactly as they are, and only the folders Plinth offers here stop naming it. The folder in use is refused, so the
+/// library is never left without the folder it is at — the person switches first with "Use this folder".
+#[tauri::command]
+pub async fn library_root_forget(handle: AppHandle, app: A<'_>, req: PathArg) -> R<Value> {
+    let p = folder(&req.path)?;
+    if same_folder(&app.library_root().await, &p) {
+        return Err(err(Code::LibRootInUse, &[]));
+    }
+    let target = p.clone();
+    app.change_settings(move |s| {
+        s.forget_library_root(&target);
+    })
+    .await
+    .map_err(|e| errors::from_runtime(&e).plain())?;
+    app.log(&handle, "info", "library", format!("{} left the known folders (the folder and every file in it are untouched)", p.display()));
+    Ok(settings::get(app.inner()).await)
+}
+
+/// Pin the folder Plinth picked automatically for this PC as the person's explicit choice (issue #292: "Keep this
+/// folder" on the first-run card). The folder passes the same writability check as any other switch, so an unwritable
+/// suggested folder is refused instead of saved; nothing is moved or deleted, and an already explicit folder is left
+/// unchanged.
+#[tauri::command]
+pub async fn library_root_keep(handle: AppHandle, app: A<'_>) -> R<Value> {
+    if app.instance.lock().unwrap().state != "stopped" {
+        return Err(blocked(Code::LibMoveBlockedRunning));
+    }
+    let target = app.library_root().await;
+    if app.settings().active_library.as_deref().is_some_and(|a| same_folder(a, &target)) {
+        return Ok(settings::get(app.inner()).await);
+    }
+    keep_automatic_folder(app.inner(), &target).await?;
+    app.log(&handle, "info", "library", format!("The model library folder {} was kept as this computer's chosen folder (nothing was moved or deleted)", target.display()));
+    Ok(settings::get(app.inner()).await)
+}
+
+/// Return to the automatic library folder (issue #292 review): undo of a first-run pick made from Plinth's own choice
+/// clears the explicit root so a later start follows this PC's default again. Nothing on disk is moved or deleted and the
+/// known roots stay as they are.
+#[tauri::command]
+pub async fn library_root_automatic(handle: AppHandle, app: A<'_>) -> R<Value> {
+    if app.instance.lock().unwrap().state != "stopped" {
+        return Err(blocked(Code::LibMoveBlockedRunning));
+    }
+    let previous = clear_library_choice(app.inner()).await?;
+    if previous.is_none() {
+        return Ok(settings::get(app.inner()).await);
+    }
+    let target = app.library_root().await;
+    if let Err(e) = engine::ensure_host(&app, &handle, &target).await {
+        let restore = previous.clone();
+        let _ = app.change_settings(move |s| {
+            s.active_library = restore;
+        })
+        .await;
+        if let Some(old) = previous {
+            let _ = engine::ensure_host(&app, &handle, &old).await;
+        }
+        return Err(e.plain());
+    }
+    app.log(&handle, "info", "library", format!("The model library is back to the folder Plinth picks for this computer: {} (nothing was moved or deleted)", target.display()));
+    Ok(settings::get(app.inner()).await)
+}
+
 /// What moving the library to this folder would take, before anything is written: the files, the bytes that must fit on
 /// the target and whether they do. One volume is a rename, which needs no space at all.
 #[tauri::command]
@@ -255,6 +328,38 @@ fn plan_json(p: &MovePlan) -> Value {
     })
 }
 
+/// Check the automatic folder like any other library switch (absolute, writable, library layout created), then record
+/// its path as the person's explicit choice (issue #292: "Keep this folder"). Nothing on disk is moved or deleted.
+async fn keep_automatic_folder(app: &Arc<App>, target: &Path) -> R<()> {
+    let open = target.to_path_buf();
+    tokio::task::spawn_blocking(move || prepare_folder(&open, None))
+        .await
+        .map_err(|e| errors::err(Code::InternalError, &[("detail", json!(e.to_string()))]))??;
+    let pin = target.to_path_buf();
+    app.change_settings(move |s| {
+        s.activate_library(&pin);
+    })
+    .await
+    .map_err(|e| errors::from_runtime(&e).plain())?;
+    Ok(())
+}
+
+/// Clear the explicit library choice so the folder Plinth picks for this PC is used again (issue #292: undo of a pick
+/// made from the automatic folder). Returns the folder that was explicitly active before, or None when already
+/// automatic. The known roots and every file on disk stay exactly as they are.
+async fn clear_library_choice(app: &Arc<App>) -> R<Option<PathBuf>> {
+    let previous = app.settings().active_library.clone();
+    if previous.is_none() {
+        return Ok(None);
+    }
+    app.change_settings(|s| {
+        s.use_automatic_library();
+    })
+    .await
+    .map_err(|e| errors::from_runtime(&e).plain())?;
+    Ok(previous)
+}
+
 /// Make a known root active. `path` leaves every file where it is; `move` first moves the library into it and only then
 /// makes it active. Both refuse while a model runs: the engine holds the old folder's files.
 #[tauri::command]
@@ -270,6 +375,8 @@ pub async fn library_root_activate(handle: AppHandle, app: A<'_>, req: ActivateA
     }
     let source = app.library_root().await;
     if same_folder(&source, &target) {
+        // Picking the folder already in use changes nothing: in particular a first-run pick of Plinth's automatic folder
+        // must not pin it without "Keep this folder", which records it explicitly through `library_root_keep`.
         return Ok(json!({ "settings": settings::get(app.inner()).await, "move": Value::Null }));
     }
     if move_it {
@@ -518,7 +625,7 @@ mod tests {
         for sub in ["store", "models", "engines", "derived", "runs", "downloads"] {
             assert!(nested.join(sub).is_dir(), "{sub} was created");
         }
-        assert!(!nested.join("store/.plinth-write-test").exists(), "the probe was removed");
+        assert!(!std::fs::read_dir(nested.join("store")).unwrap().any(|e| e.ok().is_some_and(|e| e.file_name().to_string_lossy().starts_with(".plinth-write-test"))), "the probe was removed");
         assert!(same_folder(&nested, &nested.join(".")), "the folder resolves, so a link loop was not accepted");
         assert_eq!(shown(&nested.join(".")), shown(&nested), "the card shows one absolute path however it is spelled");
         assert!(Path::new(&shown(&nested)).is_absolute());
@@ -539,5 +646,60 @@ mod tests {
         assert_eq!(canonical_key(&nested), canonical_key(&d.path().join("a").join(".").join("b")));
         std::fs::create_dir_all(&nested).unwrap();
         assert_eq!(canonical_key(&nested), canonical_key(&nested.join(".")));
+    }
+
+    /// Issue #292 review: the writability probe is a fresh unique file, so a person's existing file named like the old
+    /// fixed `.plinth-write-test` probe is never overwritten or deleted by a folder check.
+    #[test]
+    fn a_user_file_named_like_the_write_probe_is_never_overwritten_or_deleted() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("A");
+        let store = a.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join(".plinth-write-test"), b"precious user bytes").unwrap();
+        prepare_folder(&a, None).unwrap();
+        assert_eq!(std::fs::read(store.join(".plinth-write-test")).unwrap(), b"precious user bytes");
+        let leftovers: Vec<String> = std::fs::read_dir(&store).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".plinth-write-test-")).collect();
+        assert!(leftovers.is_empty(), "the temporary probe was removed: {leftovers:?}");
+    }
+
+    /// Issue #292 review: "Keep this folder" checks the automatic folder is writable (refusing an unusable one instead
+    /// of saving it) and pins it as the explicit choice; undo clears that choice while leaving the known list and files
+    /// on disk untouched.
+    #[tokio::test]
+    async fn keeping_the_automatic_folder_checks_writability_pins_it_and_returning_to_automatic_unpins_it() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("A");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(a.join("model.bin"), b"bytes").unwrap();
+        std::fs::create_dir_all(a.join("store")).unwrap();
+        std::fs::write(a.join("store").join(".plinth-write-test"), b"user bytes").unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = None;
+        app.settings.lock().unwrap().library_roots.clear();
+
+        // A folder that cannot hold the library is refused and never becomes the stored choice.
+        let blocker = d.path().join("blocker");
+        std::fs::write(&blocker, b"not a folder").unwrap();
+        assert!(keep_automatic_folder(&app, &blocker.join("Plinth")).await.is_err(), "an unwritable folder is refused");
+        assert_eq!(app.settings().active_library, None, "the refused folder was not pinned");
+        assert_eq!(app.store.load().unwrap().active_library, None);
+
+        keep_automatic_folder(&app, &a).await.unwrap();
+        let kept = app.store.load().unwrap();
+        assert_eq!(kept.active_library, Some(a.clone()), "the kept folder is now the explicit choice");
+        assert_eq!(kept.library_roots, vec![a.clone()]);
+        assert!(a.join("store").is_dir(), "the library layout is created by the same check as every switch");
+        assert_eq!(std::fs::read(a.join("model.bin")).unwrap(), b"bytes");
+        assert_eq!(std::fs::read(a.join("store").join(".plinth-write-test")).unwrap(), b"user bytes", "keeping never overwrites or deletes the user's file named like the old probe");
+
+        assert_eq!(clear_library_choice(&app).await.unwrap(), Some(a.clone()));
+        let after = app.store.load().unwrap();
+        assert_eq!(after.active_library, None, "undo returns to the automatic choice");
+        assert_eq!(after.library_roots, vec![a.clone()], "the known folder stays listed");
+        assert!(a.is_dir());
+        assert_eq!(std::fs::read(a.join("model.bin")).unwrap(), b"bytes");
+        assert_eq!(clear_library_choice(&app).await.unwrap(), None, "already automatic: nothing to clear");
     }
 }

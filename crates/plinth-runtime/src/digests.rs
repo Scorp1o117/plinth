@@ -1,18 +1,19 @@
 //! The record of the SHA-256 of model files that Plinth itself computed, bound to the exact file version it hashed.
 //!
 //! `<library>/derived/.model-digests.json` maps a path to the digest, the size and the modification time the file had when
-//! Plinth hashed it. A digest answers for a file only while the file's size and modification time are the recorded ones: a
-//! copy at another path, a restored backup with an older time or a file changed in place has no entry that fits, and is
+//! Plinth hashed it; newer entries also keep the file identity and a small byte sample (first, middle and last 64 KiB), so
+//! a replacement at the same path or an in-place edit given the old size and time does not answer with the old digest.
+//! A copy at another path, a restored backup with an older time or a file changed in place has no entry that fits, and is
 //! hashed again.
 //!
 //! What size and modification time can and cannot tell. The time is kept at the full precision the file system reports
 //! (nanoseconds since the epoch; NTFS keeps 100 ns), so a change made within the same millisecond as the hashed version is a
 //! different version too. They detect: a file replaced by one of another size, a file written in place (the system moves its
-//! time), a copy at another path, a backup restored with its own time. They do not detect: a file of the same size whose time
-//! was set back to the recorded value on purpose (`touch -r`, `rsync -t`, a copy tool that keeps times, `set_modified`); a
-//! change made inside the granularity of the file system's clock (a file system that keeps 1 or 2 seconds cannot tell two
-//! writes in that time apart); a clock that was moved. So the record is a cache key for "this is the file I read", not a
-//! defence against someone who is replacing the file and is also setting its time: only reading the bytes again settles that.
+//! time), a copy at another path, a backup restored with its own time. A replacement of the same size and time is caught by
+//! the recorded file identity, and an in-place same-size edit given the old time is caught when it touches the sampled first,
+//! middle or last 64 KiB (for a small file that is the whole file); a change confined to the unsampled middle of a very large
+//! file whose time was deliberately set back is still not detectable from the cache alone. Only reading every byte settles
+//! that, and that is what a full hash does when the record no longer fits.
 //!
 //! An entry written by an earlier version of Plinth has only a time in milliseconds. A millisecond cannot tell the version
 //! that was hashed from a later one, so such an entry is not trusted: the file counts as not hashed yet and its content is read
@@ -56,6 +57,16 @@ struct Entry {
     mtime_ms: Option<i64>,
     sha256: String,
     how: Origin,
+    /// The volume/file index the file had when it was hashed, when the platform can tell. Optional for records of an
+    /// earlier version; a record that carries it no longer answers after the path is replaced by another file, even
+    /// when the new file was given the old size and modification time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_id: Option<String>,
+    /// A sample of the file's bytes (first, middle and last 64 KiB) hashed when it was read, so an in-place edit of the
+    /// same size that is given back the old modification time does not answer with the old digest. Optional for records
+    /// of an earlier version; the full SHA-256 remains the identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    witness: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -98,10 +109,56 @@ pub fn is_sha256(s: &str) -> bool {
 
 /// The entry that is valid for the file as it is now: the same size and the same modification time to the nanosecond. An entry
 /// with a millisecond time only (an earlier version's) is never valid, see the module notes.
+fn current_file_id(path: &Path) -> Option<String> {
+    crate::filelock::identity_of(path).ok().map(|id| id.token())
+}
+
+const WITNESS_CHUNK: u64 = 64 << 10;
+
+/// A SHA-256 over the file's size and its first, middle and last 64 KiB (the whole file when it is small). Used by the
+/// digest record and by callers that must notice a file changed in place between two steps without re-reading it whole.
+pub fn witness(path: &Path) -> Option<String> {
+    file_witness(path)
+}
+
+fn file_witness(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut h = Sha256::new();
+    h.update(len.to_le_bytes());
+    let ranges = [
+        (0u64, len.min(WITNESS_CHUNK)),
+        (len / 2, len.saturating_sub(len / 2).min(WITNESS_CHUNK)),
+        (len.saturating_sub(WITNESS_CHUNK), len.min(WITNESS_CHUNK)),
+    ];
+    for (at, n) in ranges {
+        f.seek(SeekFrom::Start(at)).ok()?;
+        let mut buf = vec![0u8; n as usize];
+        f.read_exact(&mut buf).ok()?;
+        h.update(&buf);
+    }
+    Some(hex::encode(h.finalize()))
+}
+
 fn valid_entry(cache: &Cache, path: &Path) -> Option<Entry> {
     let (size, mtime) = stat(path)?;
     let e = cache.files.get(&key(path))?;
-    (e.size == size && e.mtime_ns == Some(mtime) && is_sha256(&e.sha256)).then(|| e.clone())
+    if e.size != size || e.mtime_ns != Some(mtime) || !is_sha256(&e.sha256) {
+        return None;
+    }
+    if let Some(expected) = &e.file_id {
+        if current_file_id(path).as_deref() != Some(expected.as_str()) {
+            return None;
+        }
+    }
+    if let Some(expected) = &e.witness {
+        if file_witness(path).as_deref() != Some(expected.as_str()) {
+            return None;
+        }
+    }
+    Some(e.clone())
 }
 
 /// The digest Plinth recorded for this file, when the file is still the version that was hashed (same size and modification
@@ -118,13 +175,17 @@ pub fn origin(root: &Path, path: &Path) -> Option<Origin> {
 /// Remembers the digest of the file as it was when it was hashed: `at` is its size and modification time read before the
 /// bytes were. Nothing is recorded when the file is not that version any more.
 pub fn record_at(root: &Path, path: &Path, sha256: &str, how: Origin, at: (u64, i64)) -> Result<()> {
+    let witness = file_witness(path);
     if !is_sha256(sha256) || stat(path) != Some(at) {
         return Err(Error::InvalidRequest(format!("{} changed while it was being hashed, so its digest is not recorded", path.display())));
     }
     let mut cache = load(root);
     // entries of an earlier version (a time in milliseconds only) are not trusted and are not carried over
     cache.files.retain(|_, e| e.mtime_ns.is_some());
-    cache.files.insert(key(path), Entry { size: at.0, mtime_ns: Some(at.1), mtime_ms: None, sha256: sha256.to_string(), how });
+    cache.files.insert(
+        key(path),
+        Entry { size: at.0, mtime_ns: Some(at.1), mtime_ms: None, sha256: sha256.to_string(), how, file_id: current_file_id(path), witness },
+    );
     let cp = cache_path(root);
     if let Some(p) = cp.parent() {
         std::fs::create_dir_all(p).at(p)?;
@@ -207,6 +268,28 @@ mod tests {
         assert_eq!(recorded(t.path(), &other), None);
         let text = std::fs::read_to_string(cache_path(t.path())).unwrap();
         assert!(text.contains("mtime_ns") && !text.contains("mtime_ms"), "{text}");
+    }
+
+    #[test]
+    fn a_replacement_with_the_same_size_and_time_at_the_same_path_does_not_reuse_the_record() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("m.gguf");
+        std::fs::write(&f, b"abc").unwrap();
+        let old_time = std::fs::metadata(&f).unwrap().modified().unwrap();
+        record_at(t.path(), &f, SHA_A, Origin::Local, stat(&f).unwrap()).unwrap();
+        assert_eq!(recorded(t.path(), &f).as_deref(), Some(SHA_A));
+        // another file of the same size takes the same path and is given the old time: a path/size/time cache alone would
+        // answer with the old digest; the recorded volume/file identity no longer fits.
+        let other = t.path().join("other.gguf");
+        std::fs::write(&other, b"xyz").unwrap();
+        std::fs::File::options().write(true).open(&other).unwrap().set_modified(old_time).unwrap();
+        std::fs::rename(&other, &f).unwrap();
+        assert_eq!(recorded(t.path(), &f), None, "the old digest does not answer for the replacement file");
+        // a legacy record without a file id is still read when its size and time fit (existing caches are not thrown away)
+        let legacy = serde_json::json!({ "files": { key(&f): { "size": 3, "mtime_ns": stat(&f).unwrap().1, "sha256": SHA_A, "how": "local" } } });
+        std::fs::create_dir_all(cache_path(t.path()).parent().unwrap()).unwrap();
+        std::fs::write(cache_path(t.path()), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(recorded(t.path(), &f).as_deref(), Some(SHA_A));
     }
 
     #[test]

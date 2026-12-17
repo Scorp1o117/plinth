@@ -9,7 +9,7 @@ import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
 import { isTypedNumber, parseDraft, sameValue, markDraft, isDraft, clearDraft, hasDraft, watchPointer, watchFocusOut, afterPress } from '../numinput.js';
 import { imeKeystroke } from '../compose.js';
 import { S, cardOf, card, loadLibrary } from '../store.js';
-import { H, ask, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, settingsOf, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
+import { H, ask, exactIdOf, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, settingsOf, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
 import { kvOptions as kvOptionsOf, basaltPreview, engineKvWord, notesHtml, kvAccepted, kvAcceptedOptions } from '../kv.js';
 import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
@@ -130,31 +130,11 @@ function selectedEngineFor(id) {
 /** The library id of the model the app is looking at, for the `#/prepare/config` entry (no id in the address). Only a
  *  row that really holds the selected file can name it: the first entry of a row is NOT this model's file (a mixed
  *  family folder lists the quantization nobody selected), and the revision narrows the row. No row, no id: the page
- *  then answers with the pick-a-model state instead of inventing a model. */
+ *  then answers with the pick-a-model state instead of inventing a model. A selection's own file id is kept as the
+ *  page's id even if the row has gone since it was saved: the page then fails to read that row instead of opening
+ *  another folder under the same name (hub.js `exactIdOf`, the one rule the Studio's start and the tuning page share). */
 export function currentId() {
-  const cur = S.current;
-  if (!cur?.repo || !cur.file) return '';
-  // The selection's own file id names its row exactly. It is kept as the page's id even if the row has gone since it was
-  // saved: the page then fails to read that row instead of opening another folder under the same name. An id that does
-  // not describe this selection is not used, and no other row is invented for it.
-  if (cur.library_id) {
-    const parts = String(cur.library_id).split('/');
-    const repo = parts.slice(0, 2).join('/');
-    const file = parts.slice(3).join('/');
-    return repo.toLowerCase() === cur.repo.toLowerCase() && file.toLowerCase() === cur.file.toLowerCase() ? cur.library_id : '';
-  }
-  const rows = (S.library || []).filter((x) => x.repo === cur.repo);
-  // A row with a revision that is *known and different* is another revision of this model: never that one. A row with
-  // no revision at all is a folder name (`main`, an import), so the file name is still the whole identity there. Among
-  // those, the backend reads `main` first when several folders hold the same file (find_model_path_at, issue #378): the
-  // page must name the row a start will really read, not merely the newest row in the listing.
-  const unpinned = rows.filter((r) => !r.revision);
-  const main = unpinned.find((r) => r.id === `${cur.repo}@main`);
-  for (const r of rows.filter((r) => cur.revision && r.revision === cur.revision).concat(main ? [main, ...unpinned.filter((r) => r !== main)] : unpinned)) {
-    const f = (r.files || []).find((y) => y.name === cur.file);
-    if (f) return f.id;
-  }
-  return '';
+  return exactIdOf(S.current) || '';
 }
 
 function deepId() {

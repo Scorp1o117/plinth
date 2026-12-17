@@ -40,7 +40,8 @@ pub fn cache_path(lib: &Library) -> PathBuf {
 }
 
 /// The digest of this file when Plinth already has one that is valid for the file as it is now (the version that was hashed).
-/// Reads no file contents.
+/// Reads no full file: it checks the recorded size, time, file identity and small byte sample; a mismatch means the file
+/// is hashed again by [`ensure`].
 pub fn known(lib: &Library, path: &Path) -> Option<String> {
     plinth_runtime::digests::recorded(lib.root(), path)
 }

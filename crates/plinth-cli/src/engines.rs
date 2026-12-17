@@ -278,6 +278,9 @@ pub enum EngineCommand {
         /// Strata only: the PLE table file to pass as `--ple-gguf` when no shard of the model holds
         /// `per_layer_token_embd.weight` (issue #62). The file must really contain that tensor, or the
         /// plan is refused. Usually the last shard of a multi-shard model, kept in another folder.
+        /// When only the last split piece is missing, an explicitly named pure PLE table fills it only
+        /// when the GGUF headers prove the missing piece holds only that table; otherwise the original
+        /// missing-shard refusal stays.
         #[arg(long = "ple-gguf", value_name = "FILE")]
         ple_gguf: Option<PathBuf>,
         /// The most the conversion may have written in its work folder, in bytes (finished steps of an earlier run count). The
@@ -383,6 +386,9 @@ pub struct RunArgs {
     /// Strata only: the PLE table file to pass as `--ple-gguf` when no shard of the model holds
     /// `per_layer_token_embd.weight` (issue #62). The file must really contain that tensor, or the
     /// start is refused. Usually the last shard of a multi-shard model, kept in another folder.
+    /// When only the last split piece is missing, an explicitly named pure PLE table fills it only
+    /// when the GGUF headers prove the missing piece holds only that table; otherwise the original
+    /// missing-shard refusal stays.
     #[arg(long = "ple-gguf", value_name = "FILE")]
     ple_gguf: Option<PathBuf>,
     /// Show what would run (command line, .bat, plain-language notes) without starting the engine or the gateway.
@@ -1101,6 +1107,10 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
             return Err(out::usage(format!("{} reads GGUF files; {} is a Basalt pack. Use --engine basalt for it.", id.label(), gguf.display())));
         }
         plinth_engines::basalt::native_pack::model_files(&gguf)?
+    } else if id == EngineId::Strata {
+        // Only Strata's GGUF route may pair a differently named pure PLE table with a missing last split piece; the
+        // opener itself verifies the split and PLE headers and otherwise keeps the original shard_missing refusal.
+        plinth_engines::qwen4::open_gguf_with_ple(&gguf, ple_gguf.as_deref())?
     } else {
         ModelFiles::from_gguf(&gguf)?
     };
@@ -1635,9 +1645,19 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     // Two openings: the model's identities are read first and the headers the choice uses after them, so a file replaced in between
     // is refused by the Host instead of being started on the facts of the file it replaced. The launch's other files (the projector,
     // the draft model) are part of the record resolved below, once the options exist.
-    let first = ModelFiles::open(&args.gguf)?;
+    let is_native_pack = args.gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("strata") || e.eq_ignore_ascii_case("basalt"));
+    let open_model = |ple: Option<&std::path::Path>| -> plinth_engines::Result<ModelFiles> {
+        // An incomplete Strata GGUF split may be paired only when the person explicitly named a PLE file and the
+        // engine is Strata; every other engine and path stays on the strict opener.
+        if explicit == Some(EngineId::Strata) && !is_native_pack {
+            plinth_engines::qwen4::open_gguf_with_ple(&args.gguf, ple)
+        } else {
+            ModelFiles::open(&args.gguf)
+        }
+    };
+    let first = open_model(args.ple_gguf.as_deref())?;
     let model_files = plinth_engines::host::ResolvedInputs::model_identities(&first)?;
-    let model = ModelFiles::open(&args.gguf)?;
+    let model = open_model(args.ple_gguf.as_deref())?;
     // Use the common hardware and model-family ranking unless the user picked an engine. Only Basalt reads a Basalt pack.
     let (order, support) = engine_order(&args.lib, &model, &hw)?;
     let engine = match explicit {

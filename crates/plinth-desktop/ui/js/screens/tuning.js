@@ -5,7 +5,7 @@ import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
 import { isTypedNumber, parseDraft, sameValue, markDraft, isDraft, clearDraft, hasDraft, watchPointer, watchFocusOut, afterPress } from '../numinput.js';
 import { imeKeystroke } from '../compose.js';
 import { S, cardOf, fileOf, setCurrent, instanceBusy, notify, currentSavePending, currentSavingMessage, sameSelection } from '../store.js';
-import { H, ask, fitText, rawDetails, PRESET_NAME, ENGINE_LABEL, idOf, fitNow, extraRows, ensureModels, ensureMeta, saveProfile, deleteProfile, setDefaultProfile, profileText, profileNameProblem } from '../hub.js';
+import { H, ask, fitText, rawDetails, PRESET_NAME, ENGINE_LABEL, exactIdOf, fitNow, extraRows, ensureModels, ensureMeta, saveProfile, deleteProfile, setDefaultProfile, profileText, profileNameProblem } from '../hub.js';
 import { kvOptions as kvOptionsOf, basaltPreview, engineKvWord, kvSpec, notesHtml, kvAccepted, kvAcceptedOptions, kvBytes, rawKv } from '../kv.js';
 import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
@@ -218,7 +218,10 @@ document.addEventListener('focusout', (e) => {
 // the workspace, a model loaded from another device and auto-load all use it.
 const P = { editing: '', err: '', errAt: '', name: '', preset: 'balanced', busy: false };
 
-const curId = () => (S.current ? (S.current.library_id || idOf(S.current.repo, S.current.file, S.current.revision)) : null);
+// The identity a start of this selection really reads (hub.js `exactIdOf`). A selection without one is not a model of
+// the model library, so this page keeps its note and offers no profiles: a profile saved there, or set as the default,
+// was a configuration no start could use (issue #291). Nothing already saved is touched.
+const curId = () => (S.current ? exactIdOf(S.current) : null);
 const profilesOf = () => H.meta.get(curId())?.profiles || [];
 const defaultOf = () => H.meta.get(curId())?.default_profile || '';
 const fail = (where, msg) => { P.err = msg; P.errAt = where; };
