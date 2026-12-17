@@ -41,8 +41,13 @@ pub const LAYOUT_DIRS: [&str; 7] = ["store", "models", "engines", "derived", "ru
 /// The staging folder of a copy: `<target>.plinth-migrating`, next to the target so the final step is one rename.
 pub const STAGING_SUFFIX: &str = ".plinth-migrating";
 
-/// Infix of the unique sibling name that holds an existing empty target directory while staging is published.
-const TARGET_BACKUP_INFIX: &str = ".plinth-target-";
+/// Short prefix of the unique sibling name that holds an existing empty target directory while staging is published.
+/// It is deliberately independent of the target's own leaf name so a long (but legal) target name cannot push the
+/// backup name past the filesystem's component limit.
+const TARGET_BACKUP_PREFIX: &str = ".plinth-target-";
+
+/// Bound on how many fresh short backup names are tried when another process claims the candidate first.
+const TARGET_BACKUP_ATTEMPTS: usize = 16;
 
 /// Bytes read or written in one go. Also the granularity at which a cancel is noticed on one large file.
 const CHUNK: usize = 1 << 20;
@@ -60,6 +65,7 @@ thread_local! {
     static MEASURE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
     static BEFORE_PUBLISH_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
     static BEFORE_PUBLISH_RENAME_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_PUBLISH_COMMIT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -109,6 +115,18 @@ fn run_before_publish_rename_hook() {
 
 #[cfg(not(test))]
 fn run_before_publish_rename_hook() {}
+
+#[cfg(test)]
+fn run_before_publish_commit_hook() {
+    BEFORE_PUBLISH_COMMIT_TEST_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn run_before_publish_commit_hook() {}
 
 /// Why a move was refused. Each one is a code the screen words; nothing here builds a sentence for a person.
 #[derive(Debug, thiserror::Error)]
@@ -223,6 +241,11 @@ pub struct MoveProgress {
     /// What went wrong, for the screen: a code and its parameters.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<Coded>,
+    /// Paths whose contents were left untouched (kept source folders, or a displaced target directory whose late
+    /// writes could not be cleaned). Also present on a failed event when restoration had to leave the displaced
+    /// directory in place; the error code and message stay the original failure.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_behind: Vec<PathBuf>,
 }
 
 impl MoveProgress {
@@ -296,10 +319,11 @@ pub struct MoveOutcome {
     pub files: u64,
     pub bytes: u64,
     pub elapsed_ms: u64,
-    /// Managed source folders left at the old library. A cross-volume move never deletes the source because writers
-    /// outside Plinth cannot be excluded; a same-volume move lists a managed path a late writer recreated after the
-    /// rename. Nothing there was deleted, and a path may hold a duplicate of the new root or files written late. Never a
-    /// reason to fail a move.
+    /// Paths whose contents were left untouched. Managed source folders stay at the old library on a cross-volume
+    /// move (and a same-volume move lists a managed path a late writer recreated after the rename). A displaced
+    /// original empty target directory is added when its non-recursive cleanup fails, for example because a late
+    /// writer added a file to it; that path is the actual folder holding those bytes. Nothing there was deleted, and a
+    /// path may hold a duplicate of the new root or files written late. Never a reason to fail a move.
     pub left_behind: Vec<PathBuf>,
 }
 
@@ -390,7 +414,7 @@ fn rename_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Re
         emit(sink, MoveState::Running, done, plan.files, 0, 0, d);
     }
     let left_behind = source_layout_paths(plan);
-    emit(sink, MoveState::Done, plan.files, plan.files, 0, 0, "");
+    emit_left(sink, MoveState::Done, plan.files, plan.files, 0, 0, "", left_behind.clone());
     Ok(MoveOutcome { copied: false, files: plan.files, bytes: plan.bytes, elapsed_ms: 0, left_behind })
 }
 
@@ -572,19 +596,15 @@ fn copy_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Resu
         // Keep the original directory itself (identity, attributes, timestamps, ACLs) by renaming it aside until
         // staging is published; on failure it is put back intact. It is only ever removed with non-recursive
         // remove_dir once empty.
-        let backup = match target_backup_path(&plan.target) {
+        let backup = match displace_target(&plan.target) {
             Ok(p) => p,
             Err(err) => return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed)),
         };
-        if let Err(e) = fs::rename(&plan.target, &backup) {
-            let err = Error::io(&plan.target, e);
-            return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
-        }
         if !is_empty(&backup) {
             // Content arrived in the target before it could be set aside: put the whole directory back untouched.
-            restore_displaced_target(Some(&backup), &plan.target);
+            let kept = restore_displaced_target(Some(&backup), &plan.target);
             let err: Error = MoveError::TargetNotEmpty { path: plan.target.clone() }.into();
-            return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
+            return Err(fail_and_clean_with_left(&staging, &state, sink, err, MoveState::Failed, kept.as_slice()));
         }
         displaced = Some(backup);
     }
@@ -592,38 +612,59 @@ fn copy_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Resu
     if plan.target.exists() {
         // Another writer created the target during publication: never overwrite or delete it.
         let err: Error = MoveError::TargetNotEmpty { path: plan.target.clone() }.into();
-        restore_displaced_target(displaced.as_deref(), &plan.target);
-        return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
+        let kept = restore_displaced_target(displaced.as_deref(), &plan.target);
+        return Err(fail_and_clean_with_left(&staging, &state, sink, err, MoveState::Failed, kept.as_slice()));
     }
-    if let Err(e) = fs::rename(&staging, &plan.target).at(&staging) {
+    run_before_publish_commit_hook();
+    if let Err(e) = rename_dir_no_replace(&staging, &plan.target) {
         let err: Error = if plan.target.exists() && !is_empty(&plan.target) {
             MoveError::TargetNotEmpty { path: plan.target.clone() }.into()
         } else {
-            e
+            Error::io(&staging, e)
         };
-        restore_displaced_target(displaced.as_deref(), &plan.target);
-        return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
+        let kept = restore_displaced_target(displaced.as_deref(), &plan.target);
+        return Err(fail_and_clean_with_left(&staging, &state, sink, err, MoveState::Failed, kept.as_slice()));
     }
+    let mut kept_destination = Vec::new();
     if let Some(backup) = displaced {
-        // Publication succeeded: remove only the displaced original empty directory, never recursively.
-        let _ = fs::remove_dir(&backup);
+        // Publication succeeded: remove only the displaced original empty directory, never recursively. If a late
+        // writer left content inside (or cleanup is refused), keep the bytes and report the real surviving path.
+        match fs::remove_dir(&backup) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) if fs::symlink_metadata(&backup).is_ok() => kept_destination.push(backup),
+            Err(_) => {}
+        }
     }
     // Publication is the commit point: the placed target is never removed or rolled back, and a cancellation arriving
     // after this rename is not reported as Cancelled, so files another writer adds to the new root stay there. The
     // verified source copy stays at the old root too: writers outside Plinth cannot be excluded, so a final digest is
     // not treated as mutual exclusion.
-    let left_behind = source_layout_paths(plan);
+    let mut left_behind = source_layout_paths(plan);
+    left_behind.extend(kept_destination);
     state.files_done = actual_files;
     state.files_total = actual_files;
     state.bytes_done = actual_bytes;
     state.bytes_total = actual_bytes;
-    emit(sink, MoveState::Done, state.files_done, state.files_total, state.bytes_done, state.bytes_total, "");
+    emit_left(sink, MoveState::Done, state.files_done, state.files_total, state.bytes_done, state.bytes_total, "", left_behind.clone());
     Ok(MoveOutcome { copied: true, files: actual_files, bytes: actual_bytes, elapsed_ms: 0, left_behind })
 }
 
 fn fail_and_clean(staging: &Path, state: &CopyState, sink: &dyn MoveSink, cause: Error, kind: MoveState) -> Error {
+    fail_and_clean_with_left(staging, state, sink, cause, kind, &[])
+}
+
+fn fail_and_clean_with_left(
+    staging: &Path,
+    state: &CopyState,
+    sink: &dyn MoveSink,
+    cause: Error,
+    kind: MoveState,
+    left_behind: &[PathBuf],
+) -> Error {
     let _ = fs::remove_dir_all(staging);
     let mut p = state.event(kind);
+    p.left_behind = left_behind.to_vec();
     if kind == MoveState::Failed || !matches!(cause, Error::Cancelled) {
         p.message = Some(cause.coded());
     }
@@ -852,6 +893,7 @@ impl CopyState<'_> {
             bytes_total: self.bytes_total,
             label: self.label.clone(),
             message: None,
+            left_behind: Vec::new(),
         }
     }
 
@@ -947,7 +989,11 @@ impl CopyState<'_> {
 }
 
 fn emit(sink: &dyn MoveSink, state: MoveState, files_done: u64, files_total: u64, bytes_done: u64, bytes_total: u64, label: &str) {
-    sink.emit(&MoveProgress { state, files_done, files_total, bytes_done, bytes_total, label: label.to_string(), message: None });
+    emit_left(sink, state, files_done, files_total, bytes_done, bytes_total, label, Vec::new());
+}
+
+fn emit_left(sink: &dyn MoveSink, state: MoveState, files_done: u64, files_total: u64, bytes_done: u64, bytes_total: u64, label: &str, left_behind: Vec<PathBuf>) {
+    sink.emit(&MoveProgress { state, files_done, files_total, bytes_done, bytes_total, label: label.to_string(), message: None, left_behind });
 }
 
 /// How many files and how many bytes (hard links counted once) the move takes. When `cancel` is supplied the
@@ -1008,29 +1054,168 @@ fn walk(dir: &Path, f: &mut impl FnMut(&Path, u64) -> Result<()>, cancel: Option
     Ok(())
 }
 
-/// A unique sibling path for holding an existing empty target directory while staging is published in its place.
+/// A short, unique sibling path for holding an existing empty target directory while staging is published in its
+/// place. Its leaf is independent of the target's leaf name and short enough for a legal 255-character target.
 fn target_backup_path(target: &Path) -> Result<PathBuf> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    for _ in 0..16 {
-        let mut nonce = [0u8; 8];
-        getrandom::fill(&mut nonce).map_err(|e| Error::Internal(format!("the system random number generator failed: {e}")))?;
-        let candidate = parent.join(format!(".{name}{TARGET_BACKUP_INFIX}{}", hex::encode(nonce)));
-        if fs::symlink_metadata(&candidate).is_err() {
-            return Ok(candidate);
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| Error::Internal(format!("the system random number generator failed: {e}")))?;
+    Ok(parent.join(format!("{TARGET_BACKUP_PREFIX}{}", hex::encode(nonce))))
+}
+
+/// Move the target aside with an atomic no-replace rename. A name another writer already claimed is retried with a
+/// fresh short name, up to the fixed bound; any other failure is returned as-is.
+fn displace_target(target: &Path) -> Result<PathBuf> {
+    displace_target_with(target, || target_backup_path(target))
+}
+
+fn displace_target_with(target: &Path, mut next: impl FnMut() -> Result<PathBuf>) -> Result<PathBuf> {
+    for _ in 0..TARGET_BACKUP_ATTEMPTS {
+        let backup = next()?;
+        match rename_dir_no_replace(target, &backup) {
+            Ok(()) => return Ok(backup),
+            Err(e) if backup_name_collision(&e) => continue,
+            Err(e) => return Err(Error::io(target, e)),
         }
     }
-    Err(Error::Internal(format!("could not choose a temporary name beside {name}")))
+    Err(Error::Internal(format!("could not choose a free temporary name beside {}", target.display())))
+}
+
+fn backup_name_collision(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::AlreadyExists {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        return matches!(e.raw_os_error(), Some(80 | 183));
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Rename one directory to a path that must not exist, without replacing an existing file or directory. Windows uses
+/// MoveFileExW without MOVEFILE_REPLACE_EXISTING; Linux uses renameat2(RENAME_NOREPLACE); macOS uses renamex_np.
+#[cfg(windows)]
+fn rename_dir_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    fn wide(p: &Path) -> Vec<u16> {
+        let abs = std::path::absolute(p).unwrap_or_else(|_| {
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                std::env::current_dir().map(|c| c.join(p)).unwrap_or_else(|_| p.to_path_buf())
+            }
+        });
+        let mut units: Vec<u16> = abs.as_os_str().encode_wide().map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u }).collect();
+        let extended: Vec<u16> = "\\\\?\\".encode_utf16().collect();
+        if !units.starts_with(&extended) {
+            if units.starts_with(&[b'\\' as u16, b'\\' as u16]) {
+                let mut out: Vec<u16> = "\\\\?\\UNC\\".encode_utf16().collect();
+                out.extend_from_slice(&units[2..]);
+                units = out;
+            } else {
+                let mut out = extended;
+                out.extend_from_slice(&units);
+                units = out;
+            }
+        }
+        units.push(0);
+        units
+    }
+    let (from, to) = (wide(from), wide(to));
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileExW(from.as_ptr(), to.as_ptr(), 0) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn rename_dir_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::{c_char, CString};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn renameat2(olddirfd: i32, oldpath: *const c_char, newdirfd: i32, newpath: *const c_char, flags: u32) -> i32;
+    }
+    const AT_FDCWD: i32 = -100;
+    const RENAME_NOREPLACE: u32 = 1;
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte");
+    let from = CString::new(from.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let to = CString::new(to.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let rc = unsafe { renameat2(AT_FDCWD, from.as_ptr(), AT_FDCWD, to.as_ptr(), RENAME_NOREPLACE) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    // Some filesystems (for example network mounts or WSL's 9p drive mount) do not implement RENAME_NOREPLACE.
+    // Keep the ordinary move working there with an existence check first; filesystems that support the flag
+    // (the normal ext4 CI and desktop case) keep the atomic no-replace guarantee.
+    if matches!(err.raw_os_error(), Some(22 | 38 | 95)) {
+        if fs::symlink_metadata(to).is_ok() {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination exists"));
+        }
+        return fs::rename(from, to);
+    }
+    Err(err)
+}
+
+#[cfg(target_os = "macos")]
+fn rename_dir_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::{c_char, CString};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
+    }
+    const RENAME_EXCL: u32 = 0x0000_0004;
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte");
+    let from = CString::new(from.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let to = CString::new(to.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let rc = unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn rename_dir_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination exists"));
+    }
+    fs::rename(from, to)
 }
 
 /// Restore a displaced original empty target directory when the target path is free. If another writer owns the
 /// target path, never replace or delete it; only discard our displaced empty directory with non-recursive remove_dir.
-fn restore_displaced_target(backup: Option<&Path>, target: &Path) {
-    let Some(backup) = backup else { return };
+/// Returns the surviving backup path when content or a refused cleanup keeps that directory in place.
+fn restore_displaced_target(backup: Option<&Path>, target: &Path) -> Option<PathBuf> {
+    let backup = backup?;
+    let keep = || fs::symlink_metadata(backup).is_ok().then(|| backup.to_path_buf());
     if target.exists() {
-        let _ = fs::remove_dir(backup);
+        match fs::remove_dir(backup) {
+            Ok(()) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => keep(),
+        }
     } else {
-        let _ = fs::rename(backup, target);
+        match rename_dir_no_replace(backup, target) {
+            Ok(()) => None,
+            Err(_) => {
+                if target.exists() {
+                    match fs::remove_dir(backup) {
+                        Ok(()) => None,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(_) => keep(),
+                    }
+                } else {
+                    keep()
+                }
+            }
+        }
     }
 }
 
@@ -1653,6 +1838,7 @@ mod tests {
         Measure,
         BeforePublish,
         BeforePublishRename,
+        BeforePublishCommit,
     }
 
     struct ThreadHookGuard {
@@ -1679,6 +1865,11 @@ mod tests {
             super::BEFORE_PUBLISH_RENAME_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
             Self { hook: TestHook::BeforePublishRename }
         }
+
+        fn before_publish_commit(hook: impl FnMut() + 'static) -> Self {
+            super::BEFORE_PUBLISH_COMMIT_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+            Self { hook: TestHook::BeforePublishCommit }
+        }
     }
 
     impl Drop for ThreadHookGuard {
@@ -1688,6 +1879,7 @@ mod tests {
                 TestHook::Measure => super::MEASURE_TEST_HOOK.with(|slot| *slot.borrow_mut() = None),
                 TestHook::BeforePublish => super::BEFORE_PUBLISH_TEST_HOOK.with(|slot| *slot.borrow_mut() = None),
                 TestHook::BeforePublishRename => super::BEFORE_PUBLISH_RENAME_TEST_HOOK.with(|slot| *slot.borrow_mut() = None),
+                TestHook::BeforePublishCommit => super::BEFORE_PUBLISH_COMMIT_TEST_HOOK.with(|slot| *slot.borrow_mut() = None),
             }
         }
     }
@@ -2751,6 +2943,254 @@ mod tests {
                 assert!(!target.exists(), "the target created only for the move is removed");
             }
             assert_eq!(collect.events().last().unwrap().state, MoveState::Cancelled);
+        }
+    }
+
+    /// A later writer into the displaced empty target directory leaves bytes behind after publication. The move still
+    /// commits Done, keeps the source copy listed, and reports the actual surviving backup path in `left_behind`.
+    #[test]
+    fn a_late_write_in_displaced_target_is_reported_in_left_behind() {
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let target = d.path().join("Plinth2");
+        fs::create_dir_all(&target).unwrap();
+        let parent = d.path().to_path_buf();
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        let _guard = ThreadHookGuard::before_publish_rename(move || {
+            let backups = displaced_target_entries(&parent);
+            assert_eq!(backups.len(), 1, "one displaced target directory expected");
+            fs::write(backups[0].join("late-writer.txt"), b"LATE-WRITE-KEPT").unwrap();
+        });
+        let collect = CollectMoveSink::default();
+        let out = move_library(&plan, &collect, &CancelToken::default()).unwrap();
+        let backups = displaced_target_entries(d.path());
+        assert_eq!(backups.len(), 1, "non-recursive cleanup must keep the non-empty backup");
+        assert_eq!(out.left_behind.iter().filter(|p| **p == backups[0]).count(), 1, "the surviving backup path is reported once: {:?}", out.left_behind);
+        for dir in ["store", "models", "engines", "runs"] {
+            assert!(out.left_behind.contains(&src.join(dir)), "source directory {dir} stays listed: {:?}", out.left_behind);
+        }
+        let backup_leaf = backups[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert!(backup_leaf.starts_with(".plinth-target-") && backup_leaf.len() <= 40, "short sibling backup name: {backup_leaf}");
+        assert_eq!(fs::read(backups[0].join("late-writer.txt")).unwrap(), b"LATE-WRITE-KEPT");
+        assert_eq!(fs::read(target.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+        assert!(src.join("store/sha256/aa/blob").is_file());
+        assert!(leftover_staging(&target).is_none());
+        let events = collect.events();
+        let last = events.last().unwrap();
+        assert_eq!(last.state, MoveState::Done, "publication stays a successful commit");
+        assert!(last.left_behind.contains(&backups[0]), "the Done event also names the kept backup path: {:?}", last.left_behind);
+        for dir in ["store", "models", "engines", "runs"] {
+            assert!(last.left_behind.contains(&src.join(dir)), "the Done event keeps the source list: {:?}", last.left_behind);
+        }
+    }
+
+    /// A legal 230-character leaf target must not fail because the sibling backup name used to be derived from the full
+    /// target leaf; boundary lengths work and one character beyond the staging component limit fails safely.
+    #[test]
+    fn a_long_legal_target_name_uses_a_short_sibling_backup() {
+        for len in [230usize, 238usize] {
+            let d = tempfile::tempdir().unwrap();
+            let src = library(d.path());
+            let target = d.path().join("t".repeat(len));
+            fs::create_dir_all(&target).unwrap();
+            let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: Some(1_000_000) }).unwrap();
+            let out = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap_or_else(|e| panic!("len={len}: {e:?}"));
+            assert!(out.copied, "len={len}");
+            assert_eq!(fs::read(target.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096], "len={len}");
+            assert!(src.join("store/sha256/aa/blob").is_file(), "len={len}: source kept");
+            assert!(displaced_target_entries(d.path()).is_empty(), "len={len}");
+            assert!(leftover_staging(&target).is_none(), "len={len}");
+        }
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let target = d.path().join("t".repeat(239));
+        fs::create_dir_all(&target).unwrap();
+        let handle = same_file::Handle::from_path(&target).unwrap();
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: Some(1_000_000) }).unwrap();
+        let err = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap_err();
+        assert!(matches!(err, Error::Io { .. }), "{err:?}");
+        assert!(target.is_dir() && is_empty(&target), "the original empty target stays");
+        assert_eq!(same_file::Handle::from_path(&target).unwrap(), handle);
+        assert!(src.join("store/sha256/aa/blob").is_file(), "the source stays whole");
+        assert!(displaced_target_entries(d.path()).is_empty(), "no backup was displaced");
+    }
+
+    #[cfg(windows)]
+    fn review_set_hidden(path: &Path) {
+        let out = std::process::Command::new("attrib").args(["+h", path.to_str().unwrap()]).output().unwrap();
+        assert!(out.status.success(), "attrib +h failed for {path:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[cfg(windows)]
+    fn review_dir_attrs(path: &Path) -> (u32, u64) {
+        use std::os::windows::fs::MetadataExt;
+        let m = fs::symlink_metadata(path).unwrap();
+        (m.file_attributes(), m.creation_time())
+    }
+
+    /// Short sibling backup names do not depend on the target leaf, collision retries are bounded, and an existing
+    /// candidate directory is never replaced by the atomic rename.
+    #[test]
+    fn backup_names_are_short_independent_and_no_replace_retry_is_bounded() {
+        let d = tempfile::tempdir().unwrap();
+        let long = d.path().join("z".repeat(230));
+        let candidate = target_backup_path(&long).unwrap();
+        assert_eq!(candidate.parent().unwrap(), d.path(), "backup stays in the target's parent");
+        let leaf = candidate.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(leaf.starts_with(".plinth-target-"), "{leaf}");
+        assert!(leaf.len() <= 40, "short name independent of the 230-character target leaf: {leaf}");
+        assert!(!leaf.contains("zzzz"), "the target leaf is not embedded in the backup name: {leaf}");
+
+        let blocked = d.path().join(".plinth-target-claimed");
+        fs::create_dir_all(&blocked).unwrap();
+        let blocked_handle = same_file::Handle::from_path(&blocked).unwrap();
+        let target = d.path().join("target-a");
+        fs::create_dir_all(&target).unwrap();
+        let target_handle = same_file::Handle::from_path(&target).unwrap();
+        let calls = std::cell::Cell::new(0usize);
+        let err = displace_target_with(&target, || {
+            calls.set(calls.get() + 1);
+            Ok(blocked.clone())
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Internal(_)), "{err:?}");
+        assert_eq!(calls.get(), TARGET_BACKUP_ATTEMPTS, "collisions are retried only up to the bound");
+        assert_eq!(same_file::Handle::from_path(&target).unwrap(), target_handle, "the target is untouched on exhaustion");
+        assert_eq!(same_file::Handle::from_path(&blocked).unwrap(), blocked_handle, "the existing candidate directory is never replaced");
+
+        let free = d.path().join(".plinth-target-free");
+        let calls2 = std::cell::Cell::new(0usize);
+        let got = displace_target_with(&target, || {
+            let n = calls2.get();
+            calls2.set(n + 1);
+            Ok(if n == 0 { blocked.clone() } else { free.clone() })
+        })
+        .unwrap();
+        assert_eq!(got, free, "a colliding candidate is retried with a fresh name");
+        assert_eq!(calls2.get(), 2);
+        assert!(!target.exists());
+        assert!(got.is_dir());
+        assert_eq!(same_file::Handle::from_path(&blocked).unwrap(), blocked_handle);
+    }
+
+    /// Publication fails after displacement while a late writer keeps content in the backup and a competitor owns the
+    /// target: the original error stays, the competitor and late bytes are untouched, and the backup path is reported.
+    #[test]
+    fn a_failed_publish_with_blocked_restore_keeps_original_error_and_reports_backup() {
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let target = d.path().join("Plinth2");
+        fs::create_dir_all(&target).unwrap();
+        #[cfg(windows)]
+        review_set_hidden(&target);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o711)).unwrap();
+        }
+        let target_handle = same_file::Handle::from_path(&target).unwrap();
+        #[cfg(windows)]
+        let attrs = review_dir_attrs(&target);
+        let parent = d.path().to_path_buf();
+        let target2 = target.clone();
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        let _guard = ThreadHookGuard::before_publish_rename(move || {
+            let backups = displaced_target_entries(&parent);
+            assert_eq!(backups.len(), 1);
+            fs::write(backups[0].join("late-writer.txt"), b"LATE-BY-HELD-DIR").unwrap();
+            fs::create_dir_all(&target2).unwrap();
+            fs::write(target2.join("keep.txt"), b"COMPETITOR-TARGET").unwrap();
+        });
+        let collect = CollectMoveSink::default();
+        let err = move_library(&plan, &collect, &CancelToken::default()).unwrap_err();
+        assert!(matches!(err, Error::Move(MoveError::TargetNotEmpty { .. })), "original error preserved: {err:?}");
+        let backups = displaced_target_entries(d.path());
+        assert_eq!(backups.len(), 1, "the non-empty backup stays in place");
+        let backup = &backups[0];
+        assert_eq!(same_file::Handle::from_path(backup).unwrap(), target_handle, "original target identity survives in the backup");
+        #[cfg(windows)]
+        assert_eq!(review_dir_attrs(backup), attrs, "hidden attribute and creation time survive");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(backup).unwrap().permissions().mode() & 0o777, 0o711);
+        }
+        assert_eq!(fs::read(backup.join("late-writer.txt")).unwrap(), b"LATE-BY-HELD-DIR");
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"COMPETITOR-TARGET");
+        assert!(!target.join("store").exists(), "no library bytes mixed into the competitor");
+        assert!(src.join("store/sha256/aa/blob").is_file());
+        assert!(leftover_staging(&target).is_none());
+        let events = collect.events();
+        let last = events.last().unwrap();
+        assert_eq!(last.state, MoveState::Failed);
+        assert_eq!(last.message.as_ref().unwrap().code, Code::LibMoveTargetNotEmpty, "the original code is not replaced by a restore error");
+        assert_eq!(last.left_behind, vec![backup.clone()], "the failed event reports the surviving recovery path");
+    }
+
+    /// A publish rename failure after the target check keeps the original I/O error; an empty competing target is never
+    /// replaced. If the backup also holds late bytes, restoration is blocked and that path is reported.
+    #[test]
+    fn a_publish_rename_failure_keeps_original_io_and_reports_blocked_restore() {
+        for late_keep in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let src = library(d.path());
+            let target = d.path().join("Plinth2");
+            fs::create_dir_all(&target).unwrap();
+            #[cfg(windows)]
+            review_set_hidden(&target);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o711)).unwrap();
+            }
+            let original_handle = same_file::Handle::from_path(&target).unwrap();
+            #[cfg(windows)]
+            let original_attrs = review_dir_attrs(&target);
+            let parent = d.path().to_path_buf();
+            let target2 = target.clone();
+            let competitor_handle = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let competitor_handle2 = competitor_handle.clone();
+            let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+            let _guard = ThreadHookGuard::before_publish_commit(move || {
+                let backups = displaced_target_entries(&parent);
+                assert_eq!(backups.len(), 1);
+                if late_keep {
+                    fs::write(backups[0].join("late-writer.txt"), b"LATE-BLOCKED-RESTORE").unwrap();
+                }
+                fs::create_dir_all(&target2).unwrap();
+                *competitor_handle2.borrow_mut() = Some(same_file::Handle::from_path(&target2).unwrap());
+            });
+            let collect = CollectMoveSink::default();
+            let err = move_library(&plan, &collect, &CancelToken::default()).unwrap_err();
+            assert!(matches!(err, Error::Io { .. }), "late_keep={late_keep}: original publish error stays: {err:?}");
+            assert!(target.is_dir() && is_empty(&target), "the competing empty target stays as-is");
+            let actual_competitor = same_file::Handle::from_path(&target).unwrap();
+            assert_eq!(&actual_competitor, competitor_handle.borrow().as_ref().unwrap());
+            assert!(!target.join("store").exists());
+            assert!(src.join("store/sha256/aa/blob").is_file());
+            assert!(leftover_staging(&target).is_none());
+            let events = collect.events();
+            let last = events.last().unwrap();
+            assert_eq!(last.state, MoveState::Failed);
+            assert_eq!(last.message.as_ref().unwrap().code, Code::IoError, "late_keep={late_keep}: original I/O code is kept");
+            let backups = displaced_target_entries(d.path());
+            if late_keep {
+                assert_eq!(backups.len(), 1, "the non-empty backup is kept, never recursively removed");
+                let backup = &backups[0];
+                assert_eq!(same_file::Handle::from_path(backup).unwrap(), original_handle);
+                #[cfg(windows)]
+                assert_eq!(review_dir_attrs(backup), original_attrs);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(fs::metadata(backup).unwrap().permissions().mode() & 0o777, 0o711);
+                }
+                assert_eq!(fs::read(backup.join("late-writer.txt")).unwrap(), b"LATE-BLOCKED-RESTORE");
+                assert_eq!(last.left_behind, vec![backup.clone()], "blocked restore path is reported");
+            } else {
+                assert!(backups.is_empty(), "the empty backup was cleaned non-recursively");
+                assert!(last.left_behind.is_empty());
+            }
         }
     }
 

@@ -156,9 +156,14 @@ A cross-volume library move copies and checks every file into a staging folder n
 files added, removed or replaced in the still-live source while the copy was running, compares source and
 staging by content digest, and then renames staging into place. The source folders are never hidden, renamed
 or deleted: writers outside Plinth cannot be excluded, so a final digest is not treated as mutual exclusion.
-The old managed folders stay at their original path and are reported in `left_behind`. A failure or cancel
-before publication removes only the staging folder and leaves the source and any target content untouched;
-publication is the commit point, and the published target is never recursively deleted or overwritten.
+The old managed folders stay at their original path and are reported in `left_behind`. An existing empty target
+directory is moved aside under a short unique sibling name with an atomic no-replace rename before publication;
+after a successful commit it is removed only non-recursively, and if late writes or a refused cleanup keep it, that
+actual sibling path is added to `left_behind` (and to the Done progress event) while the source list and committed
+state stay intact. A failure or cancel before publication removes only the staging folder and leaves the source and
+any target content untouched; a failed publish that cannot restore the displaced target keeps the original error and
+reports the surviving directory path on the Failed progress event. Publication is the commit point, and the published
+target is never recursively deleted or overwritten.
 
 `Library::import_folder(src)`: each file is hashed once and hardlinked into the store (`Cas::import`,
 copying forbidden). A file that cannot be linked (other volume) is hashed in place and referenced.

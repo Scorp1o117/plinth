@@ -191,6 +191,7 @@ fn failed(coded: &Coded) -> MoveProgress {
         bytes_total: 0,
         label: String::new(),
         message: Some(coded.clone()),
+        left_behind: Vec::new(),
     }
 }
 
@@ -509,6 +510,13 @@ fn start_move(app: Arc<App>, handle: AppHandle, plan: MovePlan, gate: MoveStart)
         })
         .await
         .unwrap_or_else(|e| Err(Coded::new(Code::InternalError).with("detail", format!("the move task ended: {e}"))));
+        let recovery_paths = job()
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|j| j.last.as_ref())
+            .map(|p| p.left_behind.clone())
+            .unwrap_or_default();
         match res {
             Ok(out) => {
                 if let Err(e) = app
@@ -533,7 +541,7 @@ fn start_move(app: Arc<App>, handle: AppHandle, plan: MovePlan, gate: MoveStart)
                     if out.copied { "copied and verified" } else { "renamed on the same volume" }
                 ));
                 for dir in &out.left_behind {
-                    app.log(&handle, "warn", "library", format!("The old library still has files left untouched after the move: {}. Nothing there was deleted; check the folder before deleting it.", dir.display()));
+                    app.log(&handle, "warn", "library", format!("Plinth left files untouched after the move at {}. Nothing there was deleted; check the folder before deleting anything in it.", dir.display()));
                 }
             }
             Err(coded) => {
@@ -542,6 +550,9 @@ fn start_move(app: Arc<App>, handle: AppHandle, plan: MovePlan, gate: MoveStart)
                     target.display(),
                     coded.english()
                 ));
+                for dir in &recovery_paths {
+                    app.log(&handle, "warn", "library", format!("The failed move left files untouched at {}. Nothing there was deleted; check the folder before deleting anything in it.", dir.display()));
+                }
             }
         }
         *job().lock().unwrap() = None;
@@ -620,7 +631,7 @@ mod tests {
 
     #[test]
     fn a_move_progress_carries_its_fraction_for_the_bar() {
-        let p = MoveProgress { state: MoveState::Running, files_done: 1, files_total: 4, bytes_done: 25, bytes_total: 100, label: "models/x".into(), message: None };
+        let p = MoveProgress { state: MoveState::Running, files_done: 1, files_total: 4, bytes_done: 25, bytes_total: 100, label: "models/x".into(), message: None, left_behind: Vec::new() };
         let v = move_payload(&p);
         assert_eq!(v["pct"], 0.25);
         assert_eq!(v["state"], "running");

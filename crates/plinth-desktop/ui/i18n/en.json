@@ -3060,6 +3060,7 @@
   "storage.move_cancelled": "The move was stopped. Nothing at the old or new folder was deleted; the library is still at its old folder.",
   "storage.move_done": "The move finished and was checked. The library is at its new folder; the old copy is kept at the old folder and is still listed.",
   "storage.move_failed": "The move did not finish. Nothing at the old or new folder was deleted; the library is still at its old folder.",
+  "storage.move_kept": "Plinth left files untouched at {paths}. Nothing there was deleted; check those folders before deleting anything in them.",
   "storage.move_files": "{done} of {total} files",
   "storage.move_models": "Move the models",
   "storage.move_models_note": "On the same disk the folders are renamed, which is instant. On another disk every file is copied, checked against its source, and the verified copy is kept at the old folder because other programs may still be writing there; nothing there is deleted. A failure or a stop removes only the half-written copy and leaves both folders as they are.",
