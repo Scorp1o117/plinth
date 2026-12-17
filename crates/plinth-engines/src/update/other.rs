@@ -1563,6 +1563,9 @@ impl Updater {
         if !b.components.get("python").is_some_and(|p| p.is_file()) {
             return Err("The Python interpreter needed to test the converter is missing.".into());
         }
+        if let crate::basalt::ServePythonEnv::Problem { detail } = crate::basalt::serve_python_env(b) {
+            return Err(format!("{detail}. Plinth did not switch to it or change your Python environment."));
+        }
         let own = b.root.join("converter");
         if b.components.get("converter_dir").map(|p| p.as_path()) != Some(own.as_path()) {
             return Err("its converter is not the one inside the build (it would be another build's converter).".into());
@@ -2553,6 +2556,92 @@ mod tests {
         assert_eq!(name_of("https://github.com/o/r/releases/download/v1/a-b.zip"), "a-b.zip");
         assert_eq!(name_of("plain.zip"), "plain.zip");
     }
+
+    /// A v0.8.0 Basalt release checks its chosen Python against the release's `uv.lock` before starting. An update must
+    /// not switch to it when the carried Python (the Strata control interpreter, or the build's `.venv`) does not match;
+    /// once that environment is repaired, the same check passes. The old release (no `uv.lock`) is not affected.
+    #[test]
+    fn a_basalt_update_checks_the_servers_locked_python_environment() {
+        use std::collections::BTreeMap;
+        use std::process::Command;
+        let candidates = std::env::var("PLINTH_TEST_PYTHON").ok().into_iter().chain(["python".to_string(), "python3".to_string(), "py".to_string()]);
+        plinth_runtime::dialogs::no_system_error_dialogs();
+        let Some(py) = candidates.into_iter().find(|c| Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success())) else {
+            eprintln!("no Python here: the Basalt lock-file update check is skipped");
+            return;
+        };
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("v0.8.0-cuda13");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin").join("basalt.exe"), b"exe").unwrap();
+        let conv = root.join("converter");
+        for f in crate::basalt::CONVERTER_FILES {
+            let p = conv.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, format!("# {f}\n")).unwrap();
+        }
+        let venv = t.path().join("venv");
+        let made = Command::new(&py).args(["-m", "venv", "--without-pip"]).arg(&venv).output().is_ok_and(|o| o.status.success());
+        if !made {
+            eprintln!("python -m venv is not available: the Basalt lock-file update check is skipped");
+            return;
+        }
+        let (python, site) = if cfg!(windows) {
+            (venv.join("Scripts").join("python.exe"), venv.join("Lib").join("site-packages"))
+        } else {
+            let site = std::fs::read_dir(venv.join("lib")).unwrap().flatten().map(|e| e.path().join("site-packages")).find(|p| p.is_dir()).unwrap();
+            (venv.join("bin").join("python"), site)
+        };
+        std::fs::create_dir_all(&site).unwrap();
+        let deps = [("jinja2", "3.1.6"), ("markupsafe", "3.0.3"), ("numpy", "2.5.3"), ("pillow", "12.3.0"), ("pypdf", "7.0.1"), ("psutil", "7.2.2"), ("pyyaml", "6.0.3"), ("regex", "2026.9.10"), ("tqdm", "4.70.1")];
+        let lock = deps.iter().map(|(n, _)| format!("{{ name = \"{n}\" }}")).collect::<Vec<_>>().join(", ");
+        let mut lock_text = format!("version = 1\n\n[[package]]\nname = \"basalt\"\nversion = \"0\"\nsource = {{ virtual = \".\" }}\ndependencies = [{lock}]\n");
+        for (n, v) in deps {
+            lock_text.push_str(&format!("\n[[package]]\nname = \"{n}\"\nversion = \"{v}\"\n"));
+        }
+        std::fs::write(root.join("uv.lock"), &lock_text).unwrap();
+        let b = InstalledBuild {
+            build: BuildRef { engine: EngineId::Basalt, version: "v0.8.0".into(), backend: Backend::Cuda13 },
+            root: root.clone(),
+            bin_dir: root.join("bin"),
+            server_exe: root.join("bin").join("basalt.exe"),
+            commit: None,
+            components: BTreeMap::from([("python".to_string(), python.clone()), ("converter_dir".to_string(), conv)]),
+            mode: InstallMode::Downloaded,
+        };
+        let target = EngineTarget {
+            engine: EngineId::Basalt,
+            version: "v0.8.0".into(),
+            release_tag: "v0.8.0".into(),
+            notes_url: String::new(),
+            published_at: None,
+            notes: None,
+            files: vec![
+                TargetFile { name: "basalt-v0.8.0-windows-x64.zip".into(), url: String::new(), size: 1, sha256: Some("aa".repeat(32)), trust: ChecksumTrust::GithubOfficial },
+                TargetFile { name: "basalt-v0.8.0-source.zip".into(), url: String::new(), size: 1, sha256: Some("bb".repeat(32)), trust: ChecksumTrust::Pinned },
+            ],
+            backend: Backend::Cuda13,
+            other_gpus: None,
+            metadata_via: String::new(),
+            origin: FetchOrigin::Network,
+            note: None,
+            repo: BASALT_REPO,
+        };
+        let (_tmp_u, u) = strata_updater();
+        let err = u.check_basalt_components(&b, &target).expect_err("an environment missing the nine locked packages must not pass");
+        assert!(err.contains("lacks jinja2") && err.contains("pypdf") && err.contains("pillow") && err.contains("tqdm"), "{err}");
+        assert!(err.contains("uv.lock") && err.contains("uv sync --locked") && err.contains("did not switch to it or change your Python environment"), "{err}");
+        // The same build passes once its environment has all pinned versions (the repair path, done by the user).
+        for (n, v) in deps {
+            let dir = site.join(format!("{n}-{v}.dist-info"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("METADATA"), format!("Metadata-Version: 2.1\nName: {n}\nVersion: {v}\n")).unwrap();
+        }
+        u.check_basalt_components(&b, &target).expect("a repaired environment satisfies uv.lock");
+        // An older build without uv.lock keeps its old compatibility: no lock file, no refusal.
+        std::fs::remove_file(root.join("uv.lock")).unwrap();
+        u.check_basalt_components(&b, &target).expect("a release without uv.lock is not subject to the v0.8 check");
+    }
 }
 
 /// The start-up test a build of Strata, PolyStrata or Basalt must pass before Plinth uses it: its own version or help
@@ -2636,6 +2725,21 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path, on_step:
                     if code == 0 && flags.iter().all(|flag| out.split(|c: char| c.is_whitespace() || c == '[' || c == ']').any(|s| s == *flag)) { Ok(()) }
                     else { Err(format!("Basalt converter did not expose the GGUF interface (exit {code}): {out}")) }
                 });
+            }
+            // The converter check only proves `convert.py --help`; v0.8.0's `basalt serve` also checks the interpreter
+            // it picks against the release's `uv.lock` before loading the model. Run the same lock-file check here so
+            // an update is never switched to a build whose server cannot start.
+            match crate::basalt::serve_python_env(b) {
+                crate::basalt::ServePythonEnv::NotApplicable => {}
+                crate::basalt::ServePythonEnv::Ready { python, packages } => {
+                    record_step(&mut steps, on_step, SmokeStep { name: "serve_python".into(), ok: true, detail: format!("{} satisfies uv.lock ({} packages)", python.display(), packages) });
+                }
+                crate::basalt::ServePythonEnv::Problem { detail } => {
+                    if failure.is_none() {
+                        failure = Some(format!("serve_python: {detail}"));
+                    }
+                    record_step(&mut steps, on_step, SmokeStep { name: "serve_python".into(), ok: false, detail });
+                }
             }
         }
     }

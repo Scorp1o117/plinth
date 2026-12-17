@@ -89,6 +89,47 @@ fn basalt_zip(tag: &str, format_version: u32) -> (String, Vec<u8>) {
     )
 }
 
+/// A v0.8-style release: the server verifies `uv.lock` at the build root, so the package carries it and pyproject.toml.
+fn basalt_lock_zip(tag: &str, format_version: u32, lock: &str) -> (String, Vec<u8>) {
+    let top = format!("basalt-{tag}-windows-x64");
+    let f = |n: &str| format!("{top}/{n}");
+    (
+        format!("{top}.zip"),
+        zip_of(&[
+            (&f("bin/basalt.exe"), engine_exe()),
+            (&f("bin/version.txt"), tag.as_bytes().to_vec()),
+            (&f("serve/__init__.py"), b"".to_vec()),
+            (&f("tools/model_file.py"), format!("MAGIC = b\"BASALTMF\"\nVERSION = {format_version}\n").into_bytes()),
+            (&f("pyproject.toml"), b"[project]\nname = \"basalt\"\n".to_vec()),
+            (&f("uv.lock"), lock.as_bytes().to_vec()),
+        ]),
+    )
+}
+
+/// The converter source of a stand-in release whose `convert.py --help` is valid for a real Python.
+fn converter_zip_for_python(tag: &str) -> (String, Vec<u8>) {
+    let top = format!("basalt-{tag}");
+    let mut files: Vec<(String, Vec<u8>)> = plinth_engines::basalt::CONVERTER_FILES
+        .iter()
+        .map(|f| {
+            let body = if *f == "convert.py" { "print('--gguf --out --no-vision --compat-bf16 --mmproj --verify')\n".to_string() } else { format!("# {tag} {f}\n") };
+            (format!("{top}/tools/convert/{f}"), body.into_bytes())
+        })
+        .collect();
+    files.push((format!("{top}/data/draft-vocab/qwen4-mtp.txt"), b"0\n1\n".to_vec()));
+    let refs: Vec<(&str, Vec<u8>)> = files.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+    (format!("basalt-{tag}-source.zip"), zip_of(&refs))
+}
+
+fn test_python() -> Option<PathBuf> {
+    let candidates = std::env::var("PLINTH_TEST_PYTHON").ok().into_iter().chain(["python".to_string(), "python3".to_string(), "py".to_string()]);
+    plinth_runtime::dialogs::no_system_error_dialogs();
+    candidates
+        .into_iter()
+        .find(|c| std::process::Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success()))
+        .map(PathBuf::from)
+}
+
 const CONV_REPO: &str = "stand-in/basalt-converter";
 
 /// The converter source of a stand-in Basalt release: `tools/convert` with every file the pack identity is made from, and the
@@ -736,6 +777,68 @@ fn a_basalt_release_without_a_pinned_converter_is_not_offered() {
     assert!(rep.message.contains("converter"), "{}", rep.message);
     assert_eq!(fake.dl_hits(), 0);
     assert_eq!(active(&lib, EngineId::Basalt), "v0.6.2");
+}
+
+/// v0.8.0's `basalt serve` checks its interpreter against the release's `uv.lock`. An update that carries the old
+/// Strata-control Python (missing pypdf, Pillow 13 instead of 12.3.0) must fail before switching, keep the old build
+/// active and leave no staging folder; after the user repairs that Python with the nine locked packages, the same update
+/// switches, and rollback still returns to the old build.
+#[test]
+fn a_v080_basalt_update_checks_the_servers_python_against_uv_lock() {
+    let Some(py) = test_python() else {
+        eprintln!("no Python here: the v0.8.0 lock-file update regression is skipped");
+        return;
+    };
+    let venv = tempfile::tempdir().unwrap();
+    let venv_dir = venv.path().join("venv");
+    let made = std::process::Command::new(&py).args(["-m", "venv", "--without-pip"]).arg(&venv_dir).output().is_ok_and(|o| o.status.success());
+    if !made {
+        eprintln!("python -m venv is not available: the v0.8.0 lock-file update regression is skipped");
+        return;
+    }
+    let (python, site) = if cfg!(windows) {
+        (venv_dir.join("Scripts").join("python.exe"), venv_dir.join("Lib").join("site-packages"))
+    } else {
+        let site = std::fs::read_dir(venv_dir.join("lib")).unwrap().flatten().map(|e| e.path().join("site-packages")).find(|p| p.is_dir()).unwrap();
+        (venv_dir.join("bin").join("python"), site)
+    };
+    std::fs::create_dir_all(&site).unwrap();
+    let deps = [("jinja2", "3.1.6"), ("markupsafe", "3.0.3"), ("numpy", "2.5.3"), ("pillow", "12.3.0"), ("pypdf", "7.0.1"), ("psutil", "7.2.2"), ("pyyaml", "6.0.3"), ("regex", "2026.9.10"), ("tqdm", "4.70.1")];
+    let dep_names = deps.iter().map(|(n, _)| format!("{{ name = \"{n}\" }}")).collect::<Vec<_>>().join(", ");
+    let mut lock = format!("version = 1\n\n[[package]]\nname = \"basalt\"\nversion = \"0\"\nsource = {{ virtual = \".\" }}\ndependencies = [{dep_names}]\n");
+    for (n, v) in deps {
+        lock.push_str(&format!("\n[[package]]\nname = \"{n}\"\nversion = \"{v}\"\n"));
+    }
+    let (_t, lib, fake) = setup();
+    let old = lib.build_dir(EngineId::Basalt, "v0.6.2-cuda13");
+    write_engine_json(&old, "basalt", "v0.6.2", "src/bin/basalt.exe", "src/bin", serde_json::json!({
+        "runtime_dir": "root:runtime", "converter_dir": "root:converter", "python": python.to_string_lossy()
+    }));
+    fake.publish(BASALT, "v0.8.0", vec![basalt_lock_zip("v0.8.0", 2, &lock)]);
+    let u = fake.updater_with_converter_zip(&lib, "v0.8.0", Some(converter_zip_for_python("v0.8.0")));
+    let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}: {:?}", rep.message, rep.failed_step);
+    assert_eq!(rep.failed_step.as_deref(), Some("switch"), "{:?}", rep.failed_step);
+    assert!(rep.message.contains("still active") && rep.message.contains("lacks jinja2") && rep.message.contains("pypdf") && rep.message.contains("uv.lock"), "{}", rep.message);
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.6.2");
+    assert_eq!(dirs(&lib, EngineId::Basalt), ["v0.6.2-cuda13"], "no half-made build is left behind");
+
+    // Repair the Python environment the way a person would (`uv sync --locked` installs the pinned packages); no Plinth
+    // data was moved or changed by the failed update, so the same update now succeeds and rollback still works.
+    for (name, version) in deps {
+        let d = site.join(format!("{name}-{version}.dist-info"));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("METADATA"), format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")).unwrap();
+    }
+    let u = fake.updater_with_converter_zip(&lib, "v0.8.0", Some(converter_zip_for_python("v0.8.0")));
+    let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}: {:?}", rep.message, rep.failed_step);
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.8.0");
+    assert_eq!(dirs(&lib, EngineId::Basalt), ["v0.6.2-cuda13", "v0.8.0-cuda13"]);
+    let smoke = rep.smoke.as_ref().expect("the start-up test ran");
+    assert!(smoke.steps.iter().any(|s| s.name == "converter" && s.ok), "{:?}", smoke.steps);
+    assert!(smoke.steps.iter().any(|s| s.name == "serve_python" && s.ok && s.detail.contains("9 packages")), "{:?}", smoke.steps);
+    assert_eq!(u.rollback(EngineId::Basalt, false).unwrap().to, "v0.6.2");
 }
 
 // ---- a build in the library is reused only when it is what the trusted install wrote ----------------

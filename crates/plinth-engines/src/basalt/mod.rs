@@ -820,6 +820,161 @@ fn basalt_version_of(exe: &Path) -> Option<String> {
     is_release_version(&v).then_some(v)
 }
 
+/// What checking a Basalt build's Python environment against the build's own `uv.lock` found.
+///
+/// Older releases (v0.7.x and earlier) ship `requirements.txt` and no `uv.lock`: nothing is checked for them, exactly as before.
+/// From v0.8.0 on, `basalt serve` checks the interpreter it chooses against the project dependencies in `uv.lock` before it
+/// starts; this runs the same lock-file package check for the interpreter Plinth's launch would give it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ServePythonEnv {
+    /// The build has no `uv.lock` (an older release), so there is no locked environment to check.
+    NotApplicable,
+    /// The selected interpreter has every dependency at the version `uv.lock` pins.
+    Ready { python: PathBuf, packages: usize },
+    /// The environment is missing packages, has another version, or could not be checked.
+    Problem { detail: String },
+}
+
+/// The lock-file check run by the build's interpreter: the same project-dependency selection and wording as the official
+/// v0.8.0 `serve/doctor.py`, using only `tomllib` and `importlib.metadata` so a bare interpreter gets a clear result.
+const SERVE_ENV_CHECK_PY: &str = r##"
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+try:
+    import tomllib
+    from importlib import metadata
+    lock = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
+    packages = lock.get("package", [])
+    versions = {p.get("name", ""): p.get("version", "") for p in packages}
+    project = next((p for p in packages if p.get("source", {}).get("virtual") == "."), None)
+    if project is None:
+        raise ValueError("uv.lock has no entry for the project itself")
+    wanted = {d["name"]: versions.get(d["name"], "") for d in project.get("dependencies", [])}
+    missing, mismatch = [], []
+    for name, version in sorted(wanted.items()):
+        try:
+            have = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            have = None
+        if have is None:
+            missing.append(name)
+        elif version and have != version:
+            mismatch.append(f"{name} {have} (uv.lock: {version})")
+    print(json.dumps({"python": sys.executable, "wanted": len(wanted), "missing": missing, "mismatch": mismatch}))
+    sys.exit(0 if not missing and not mismatch else 3)
+except Exception as error:
+    print(json.dumps({"python": sys.executable, "error": str(error)}))
+    sys.exit(4)
+"##;
+
+/// The interpreter `basalt serve` will choose for this build. The official launcher prefers `.venv` in the directory above
+/// `bin/`, else the `python`/`python3` Plinth puts first on the launch PATH (the build's recorded Python); this mirrors that
+/// order so a repaired `.venv` is accepted and an inherited Python is checked as it will really run.
+fn serve_python_and_root(build: &InstalledBuild) -> (PathBuf, PathBuf) {
+    let root = build
+        .server_exe
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| build.root.clone());
+    let venv = if cfg!(windows) { root.join(".venv").join("Scripts").join("python.exe") } else { root.join(".venv").join("bin").join("python") };
+    let python = if venv.is_file() {
+        venv
+    } else if let Some(p) = build.components.get("python").filter(|p| p.is_file()) {
+        p.clone()
+    } else {
+        PathBuf::from(if cfg!(windows) { "python" } else { "python3" })
+    };
+    (root, python)
+}
+
+/// Check a Basalt build's Python environment against its own `uv.lock` when it has one. Read-only: runs the selected
+/// interpreter with a fixed stdlib script (`-B`, no bytecode or other files written) and changes nothing.
+pub(crate) fn serve_python_env(build: &InstalledBuild) -> ServePythonEnv {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    let (root, python) = serve_python_and_root(build);
+    let lock = root.join("uv.lock");
+    if !lock.is_file() {
+        return ServePythonEnv::NotApplicable;
+    }
+    let mut cmd = Command::new(&python);
+    cmd.arg("-B")
+        .arg("-c")
+        .arg(SERVE_ENV_CHECK_PY)
+        .arg(&root)
+        .current_dir(&root)
+        .env(crate::platform::lib_path_var(), crate::platform::join_lib_path(&engine_build::dll_search_dirs(build)))
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    plinth_runtime::dialogs::no_system_error_dialogs();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return ServePythonEnv::Problem { detail: format!("Python ({}) could not be started to check uv.lock: {e}", python.display()) },
+    };
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if start.elapsed() < std::time::Duration::from_secs(20) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let Some(status) = status else {
+        return ServePythonEnv::Problem { detail: format!("Python ({}) did not finish checking uv.lock within 20 seconds", python.display()) };
+    };
+    let mut out = String::new();
+    let mut err = String::new();
+    if let Some(mut o) = child.stdout.take() {
+        let _ = o.read_to_string(&mut out);
+    }
+    if let Some(mut e) = child.stderr.take() {
+        let _ = e.read_to_string(&mut err);
+    }
+    let parsed: Option<Value> = serde_json::from_str(out.trim()).ok();
+    let Some(v) = parsed else {
+        let said = if err.trim().is_empty() { out.trim() } else { err.trim() };
+        let said = said.lines().last().unwrap_or("").trim();
+        return ServePythonEnv::Problem {
+            detail: format!("could not check the Python environment of {} against uv.lock (exit {}): {}", python.display(), status.code().map_or("unknown".into(), |c| c.to_string()), if said.is_empty() { "no answer".into() } else { said.to_string() }),
+        };
+    };
+    let exe = v.get("python").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| python.display().to_string());
+    if let Some(error) = v.get("error").and_then(Value::as_str) {
+        return ServePythonEnv::Problem { detail: format!("uv.lock at {} cannot be read ({error}); the release's files are incomplete, so download Basalt again", lock.display()) };
+    }
+    let list = |key: &str| -> Vec<String> { v.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect() };
+    let (missing, mismatch) = (list("missing"), list("mismatch"));
+    if status.success() && missing.is_empty() && mismatch.is_empty() {
+        return ServePythonEnv::Ready { python: PathBuf::from(exe), packages: v.get("wanted").and_then(Value::as_u64).unwrap_or(0) as usize };
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !missing.is_empty() {
+        parts.push(format!("lacks {}", missing.join(", ")));
+    }
+    if !mismatch.is_empty() {
+        parts.push(format!("has {}", mismatch.join(", ")));
+    }
+    let what = if parts.is_empty() {
+        format!("could not check the Python environment of {exe} against uv.lock (exit {})", status.code().map_or("unknown".into(), |c| c.to_string()))
+    } else {
+        format!("the Python environment of {} {} (pinned by uv.lock); the release needs a Python environment matching uv.lock (run `uv sync --locked` in the build folder to make its .venv)", exe, parts.join(" and "))
+    };
+    ServePythonEnv::Problem { detail: what }
+}
+
 fn converter_ok(dir: &Path) -> bool {
     CONVERTER_FILES.iter().all(|f| dir.join(f).is_file())
 }
@@ -1929,6 +2084,16 @@ impl BasaltAdapter {
             )));
         }
         let mut items = exe_and_serve_items(r, &exe_rel);
+        // v0.8.0's server checks its Python environment against `uv.lock` at the build root, and `uv sync --locked` needs
+        // `pyproject.toml` beside it. An import links only the folders above unless these files are brought with them.
+        if !is_pinned {
+            for name in ["uv.lock", "pyproject.toml"] {
+                let from = r.join(name);
+                if from.is_file() {
+                    items.push(LinkItem { from, to: PathBuf::from(name) });
+                }
+            }
+        }
         for (to, from) in parts {
             if from.exists() {
                 items.push(LinkItem { from, to: PathBuf::from(to) });
@@ -5328,6 +5493,209 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         std::fs::remove_file(&proj).unwrap();
         let e = ad.prepare(&plan, &crate::adapter::NoProgress).unwrap_err().to_string();
         assert!(e.contains("mmproj-BF16.gguf") && e.contains("plan again") && e.contains("Nothing was converted"), "{e}");
+    }
+}
+
+/// The Python environment check of a Basalt build with `uv.lock` (v0.8.0 and later): the fixture matrix distinguishes a
+/// bare environment missing all nine packages, an older/partial environment (pypdf missing, Pillow 13 instead of 12.3.0),
+/// a healthy environment, an older release with no lock file, and a broken environment repaired by adding its `.venv`.
+#[cfg(test)]
+mod serve_python_env_tests {
+    use super::*;
+    use std::process::Command;
+
+    const DEPS: [(&str, &str); 9] = [
+        ("jinja2", "3.1.6"),
+        ("markupsafe", "3.0.3"),
+        ("numpy", "2.5.3"),
+        ("pillow", "12.3.0"),
+        ("pypdf", "7.0.1"),
+        ("psutil", "7.2.2"),
+        ("pyyaml", "6.0.3"),
+        ("regex", "2026.9.10"),
+        ("tqdm", "4.70.1"),
+    ];
+
+    fn uv_lock_text() -> String {
+        let deps: Vec<String> = DEPS.iter().map(|(n, _)| format!("{{ name = \"{n}\" }}")).collect();
+        let mut s = format!("version = 1\n\n[[package]]\nname = \"basalt\"\nversion = \"0\"\nsource = {{ virtual = \".\" }}\ndependencies = [{}]\n", deps.join(", "));
+        for (name, version) in DEPS {
+            s.push_str(&format!("\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n"));
+        }
+        s
+    }
+
+    fn test_python() -> Option<PathBuf> {
+        let candidates = std::env::var("PLINTH_TEST_PYTHON").ok().into_iter().chain(["python".to_string(), "python3".to_string(), "py".to_string()]);
+        plinth_runtime::dialogs::no_system_error_dialogs();
+        candidates.into_iter().find(|c| {
+            Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).starts_with("Python 3"))
+        }).map(PathBuf::from)
+    }
+
+    fn venv(py: &Path, dir: &Path) -> Option<(PathBuf, PathBuf)> {
+        plinth_runtime::dialogs::no_system_error_dialogs();
+        let out = Command::new(py).args(["-m", "venv", "--without-pip"]).arg(dir).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        if cfg!(windows) {
+            let python = dir.join("Scripts").join("python.exe");
+            let site = dir.join("Lib").join("site-packages");
+            python.is_file().then(|| (python, site))
+        } else {
+            let python = dir.join("bin").join("python");
+            let lib = dir.join("lib");
+            let site = std::fs::read_dir(&lib).ok()?.flatten().map(|e| e.path().join("site-packages")).find(|p| p.is_dir())?;
+            python.is_file().then_some((python, site))
+        }
+    }
+
+    fn clear_packages(site: &Path) {
+        let _ = std::fs::create_dir_all(site);
+        for e in std::fs::read_dir(site).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().ends_with(".dist-info") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+
+    fn set_package(site: &Path, name: &str, version: &str) {
+        let dir = site.join(format!("{}-{version}.dist-info", name.replace('-', "_")));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("METADATA"), format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")).unwrap();
+    }
+
+    fn build_at(root: &Path, python: Option<&Path>, locked: bool) -> InstalledBuild {
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin").join("basalt.exe"), b"exe").unwrap();
+        if locked {
+            std::fs::write(root.join("uv.lock"), uv_lock_text()).unwrap();
+        }
+        let mut components = BTreeMap::new();
+        if let Some(p) = python {
+            components.insert("python".into(), p.to_path_buf());
+        }
+        InstalledBuild {
+            build: BuildRef { engine: EngineId::Basalt, version: "v0.8.0".into(), backend: Backend::Cuda13 },
+            root: root.to_path_buf(),
+            bin_dir: root.join("bin"),
+            server_exe: root.join("bin").join("basalt.exe"),
+            commit: None,
+            components,
+            mode: InstallMode::Downloaded,
+        }
+    }
+
+    #[test]
+    fn the_lock_file_check_follows_the_interpreter_basalt_will_use() {
+        let Some(py) = test_python() else {
+            eprintln!("no Python 3 here: the Basalt serve environment matrix is skipped");
+            return;
+        };
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("build");
+        let Some((venv_py, site)) = venv(&py, &root.join(".venv")) else {
+            eprintln!("python -m venv is not available: the Basalt serve environment matrix is skipped");
+            return;
+        };
+        // A stand-in component Python that would fail if it won over the build's own .venv.
+        let bad_component = root.join("components/python/python.exe");
+        std::fs::create_dir_all(bad_component.parent().unwrap()).unwrap();
+        std::fs::write(&bad_component, b"not python").unwrap();
+        let build = build_at(&root, Some(&bad_component), true);
+
+        // 1. bare environment: all nine locked packages are missing, and the official launcher's .venv wins over PATH.
+        clear_packages(&site);
+        match serve_python_env(&build) {
+            ServePythonEnv::Problem { detail } => {
+                assert!(detail.contains(&venv_py.display().to_string()), "{detail}");
+                for name in ["jinja2", "markupsafe", "numpy", "pillow", "pypdf", "psutil", "pyyaml", "regex", "tqdm"] {
+                    assert!(detail.contains(name), "{name}: {detail}");
+                }
+                assert!(detail.contains("lacks "), "{detail}");
+                assert!(!detail.contains("has "), "{detail}");
+            }
+            other => panic!("bare environment must report all locked packages missing: {other:?}"),
+        }
+
+        // 2. the earliest observed environment shape: pypdf missing, Pillow 13.0.0 where uv.lock pins 12.3.0, other seven pinned.
+        clear_packages(&site);
+        for (name, version) in DEPS {
+            if name == "pypdf" {
+                continue;
+            }
+            if name == "pillow" {
+                set_package(&site, name, "13.0.0");
+            } else {
+                set_package(&site, name, version);
+            }
+        }
+        match serve_python_env(&build) {
+            ServePythonEnv::Problem { detail } => {
+                assert!(detail.contains("lacks pypdf"), "{detail}");
+                assert!(detail.contains("pillow 13.0.0 (uv.lock: 12.3.0)"), "{detail}");
+                assert!(!detail.contains("jinja2"), "{detail}");
+            }
+            other => panic!("older partial environment must name pypdf and Pillow: {other:?}"),
+        }
+
+        // 3. healthy environment: every pinned version is present -> ready.
+        clear_packages(&site);
+        for (name, version) in DEPS {
+            set_package(&site, name, version);
+        }
+        match serve_python_env(&build) {
+            ServePythonEnv::Ready { python, packages } => {
+                assert_eq!(python, venv_py);
+                assert_eq!(packages, 9);
+            }
+            other => panic!("the healthy .venv must pass: {other:?}"),
+        }
+
+        // 3b. an incomplete .venv (no python executable) is ignored by the official launcher, which falls back to the
+        //     recorded/on-PATH interpreter; a .venv whose python executable exists but cannot run is reported, not skipped.
+        let incomplete_root = t.path().join("incomplete");
+        let incomplete = build_at(&incomplete_root, Some(&venv_py), true);
+        std::fs::create_dir_all(incomplete_root.join(".venv").join("Scripts")).unwrap();
+        match serve_python_env(&incomplete) {
+            ServePythonEnv::Ready { python, packages } => {
+                assert_eq!(python, venv_py);
+                assert_eq!(packages, 9);
+            }
+            other => panic!("an incomplete .venv without python must fall back to the recorded interpreter: {other:?}"),
+        }
+        let broken = incomplete_root.join(".venv").join("Scripts").join("python.exe");
+        std::fs::write(&broken, b"not a python executable").unwrap();
+        match serve_python_env(&incomplete) {
+            ServePythonEnv::Problem { detail } => assert!(detail.contains("could not be started to check uv.lock"), "{detail}"),
+            other => panic!("a .venv with a broken python executable must be reported: {other:?}"),
+        }
+
+        // 4. old release compatibility: no uv.lock means no check, even if the environment would fail a v0.8 lock.
+        let old_root = t.path().join("old");
+        let old = build_at(&old_root, Some(&bad_component), false);
+        clear_packages(&site);
+        assert_eq!(serve_python_env(&old), ServePythonEnv::NotApplicable);
+
+        // 5. no .venv: the build's recorded Python is checked; repairing that environment changes the same build from
+        //    Problem to Ready. Nothing in the build or environment is modified by the check itself.
+        let plain_root = t.path().join("plain");
+        let plain = build_at(&plain_root, Some(&venv_py), true);
+        match serve_python_env(&plain) {
+            ServePythonEnv::Problem { detail } => assert!(detail.contains("lacks jinja2"), "{detail}"),
+            other => panic!("a bare recorded interpreter must fail: {other:?}"),
+        }
+        for (name, version) in DEPS {
+            set_package(&site, name, version);
+        }
+        match serve_python_env(&plain) {
+            ServePythonEnv::Ready { python, packages } => {
+                assert_eq!(python, venv_py);
+                assert_eq!(packages, 9);
+            }
+            other => panic!("the repaired recorded interpreter must pass: {other:?}"),
+        }
     }
 }
 
