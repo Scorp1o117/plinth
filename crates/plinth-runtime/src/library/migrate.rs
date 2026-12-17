@@ -41,6 +41,9 @@ pub const LAYOUT_DIRS: [&str; 7] = ["store", "models", "engines", "derived", "ru
 /// The staging folder of a copy: `<target>.plinth-migrating`, next to the target so the final step is one rename.
 pub const STAGING_SUFFIX: &str = ".plinth-migrating";
 
+/// Infix of the unique sibling name that holds an existing empty target directory while staging is published.
+const TARGET_BACKUP_INFIX: &str = ".plinth-target-";
+
 /// Bytes read or written in one go. Also the granularity at which a cancel is noticed on one large file.
 const CHUNK: usize = 1 << 20;
 
@@ -55,6 +58,8 @@ const MAX_CONVERGENCE_PASSES: usize = 4;
 thread_local! {
     static AFTER_RECONCILE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
     static MEASURE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_PUBLISH_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_PUBLISH_RENAME_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -80,6 +85,30 @@ fn run_measure_hook() {
 
 #[cfg(not(test))]
 fn run_measure_hook() {}
+
+#[cfg(test)]
+fn run_before_publish_hook() {
+    BEFORE_PUBLISH_TEST_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn run_before_publish_hook() {}
+
+#[cfg(test)]
+fn run_before_publish_rename_hook() {
+    BEFORE_PUBLISH_RENAME_TEST_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn run_before_publish_rename_hook() {}
 
 /// Why a move was refused. Each one is a code the screen words; nothing here builds a sentence for a person.
 #[derive(Debug, thiserror::Error)]
@@ -523,21 +552,48 @@ fn copy_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Resu
     }
     // The plan checked the target was empty, but another writer may have put files there during the copy. Never remove
     // or overwrite content that appeared there.
+    if plan.target.exists() && !is_empty(&plan.target) {
+        let err: Error = MoveError::TargetNotEmpty { path: plan.target.clone() }.into();
+        return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
+    }
+    // The final cancellation check comes before the first irreversible target change. Setting an existing empty target
+    // aside and renaming staging into place are the publication commit section: a cancellation arriving after this
+    // check is not reported as Cancelled, and it never deletes the original target directory.
+    if cancel.is_cancelled() {
+        return Err(fail_and_clean(&staging, &state, sink, Error::Cancelled, MoveState::Cancelled));
+    }
+    run_before_publish_hook();
+    let mut displaced: Option<PathBuf> = None;
     if plan.target.exists() {
         if !is_empty(&plan.target) {
             let err: Error = MoveError::TargetNotEmpty { path: plan.target.clone() }.into();
             return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
         }
-        if cancel.is_cancelled() {
-            return Err(fail_and_clean(&staging, &state, sink, Error::Cancelled, MoveState::Cancelled));
-        }
-        if let Err(e) = fs::remove_dir(&plan.target) {
+        // Keep the original directory itself (identity, attributes, timestamps, ACLs) by renaming it aside until
+        // staging is published; on failure it is put back intact. It is only ever removed with non-recursive
+        // remove_dir once empty.
+        let backup = match target_backup_path(&plan.target) {
+            Ok(p) => p,
+            Err(err) => return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed)),
+        };
+        if let Err(e) = fs::rename(&plan.target, &backup) {
             let err = Error::io(&plan.target, e);
             return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
         }
+        if !is_empty(&backup) {
+            // Content arrived in the target before it could be set aside: put the whole directory back untouched.
+            restore_displaced_target(Some(&backup), &plan.target);
+            let err: Error = MoveError::TargetNotEmpty { path: plan.target.clone() }.into();
+            return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
+        }
+        displaced = Some(backup);
     }
-    if cancel.is_cancelled() {
-        return Err(fail_and_clean(&staging, &state, sink, Error::Cancelled, MoveState::Cancelled));
+    run_before_publish_rename_hook();
+    if plan.target.exists() {
+        // Another writer created the target during publication: never overwrite or delete it.
+        let err: Error = MoveError::TargetNotEmpty { path: plan.target.clone() }.into();
+        restore_displaced_target(displaced.as_deref(), &plan.target);
+        return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
     }
     if let Err(e) = fs::rename(&staging, &plan.target).at(&staging) {
         let err: Error = if plan.target.exists() && !is_empty(&plan.target) {
@@ -545,7 +601,12 @@ fn copy_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Resu
         } else {
             e
         };
+        restore_displaced_target(displaced.as_deref(), &plan.target);
         return Err(fail_and_clean(&staging, &state, sink, err, MoveState::Failed));
+    }
+    if let Some(backup) = displaced {
+        // Publication succeeded: remove only the displaced original empty directory, never recursively.
+        let _ = fs::remove_dir(&backup);
     }
     // Publication is the commit point: the placed target is never removed or rolled back, and a cancellation arriving
     // after this rename is not reported as Cancelled, so files another writer adds to the new root stay there. The
@@ -945,6 +1006,32 @@ fn walk(dir: &Path, f: &mut impl FnMut(&Path, u64) -> Result<()>, cancel: Option
         }
     }
     Ok(())
+}
+
+/// A unique sibling path for holding an existing empty target directory while staging is published in its place.
+fn target_backup_path(target: &Path) -> Result<PathBuf> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    for _ in 0..16 {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).map_err(|e| Error::Internal(format!("the system random number generator failed: {e}")))?;
+        let candidate = parent.join(format!(".{name}{TARGET_BACKUP_INFIX}{}", hex::encode(nonce)));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::Internal(format!("could not choose a temporary name beside {name}")))
+}
+
+/// Restore a displaced original empty target directory when the target path is free. If another writer owns the
+/// target path, never replace or delete it; only discard our displaced empty directory with non-recursive remove_dir.
+fn restore_displaced_target(backup: Option<&Path>, target: &Path) {
+    let Some(backup) = backup else { return };
+    if target.exists() {
+        let _ = fs::remove_dir(backup);
+    } else {
+        let _ = fs::rename(backup, target);
+    }
 }
 
 /// `<target>.plinth-migrating`, in the target's own folder so the last step is one rename on one volume.
@@ -1561,28 +1648,46 @@ mod tests {
         assert!(leftover_staging(&target).is_none());
     }
 
+    enum TestHook {
+        AfterReconcile,
+        Measure,
+        BeforePublish,
+        BeforePublishRename,
+    }
+
     struct ThreadHookGuard {
-        measure: bool,
+        hook: TestHook,
     }
 
     impl ThreadHookGuard {
         fn after_reconcile(hook: impl FnMut() + 'static) -> Self {
             super::AFTER_RECONCILE_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-            Self { measure: false }
+            Self { hook: TestHook::AfterReconcile }
         }
 
         fn measure(hook: impl FnMut() + 'static) -> Self {
             super::MEASURE_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-            Self { measure: true }
+            Self { hook: TestHook::Measure }
+        }
+
+        fn before_publish(hook: impl FnMut() + 'static) -> Self {
+            super::BEFORE_PUBLISH_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+            Self { hook: TestHook::BeforePublish }
+        }
+
+        fn before_publish_rename(hook: impl FnMut() + 'static) -> Self {
+            super::BEFORE_PUBLISH_RENAME_TEST_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+            Self { hook: TestHook::BeforePublishRename }
         }
     }
 
     impl Drop for ThreadHookGuard {
         fn drop(&mut self) {
-            if self.measure {
-                super::MEASURE_TEST_HOOK.with(|slot| *slot.borrow_mut() = None);
-            } else {
-                super::AFTER_RECONCILE_TEST_HOOK.with(|slot| *slot.borrow_mut() = None);
+            match self.hook {
+                TestHook::AfterReconcile => super::AFTER_RECONCILE_TEST_HOOK.with(|slot| *slot.borrow_mut() = None),
+                TestHook::Measure => super::MEASURE_TEST_HOOK.with(|slot| *slot.borrow_mut() = None),
+                TestHook::BeforePublish => super::BEFORE_PUBLISH_TEST_HOOK.with(|slot| *slot.borrow_mut() = None),
+                TestHook::BeforePublishRename => super::BEFORE_PUBLISH_RENAME_TEST_HOOK.with(|slot| *slot.borrow_mut() = None),
             }
         }
     }
@@ -2323,6 +2428,39 @@ mod tests {
         assert_eq!(collect.events().last().unwrap().state, MoveState::Cancelled);
     }
 
+    #[test]
+    fn a_cancel_at_the_publish_boundary_commits_and_keeps_the_library() {
+        for target_exists in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let src = library(d.path());
+            let target = d.path().join("Plinth2");
+            if target_exists {
+                fs::create_dir_all(&target).unwrap();
+            }
+            let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+            let cancel = CancelToken::default();
+            let cancel2 = cancel.clone();
+            let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fired2 = fired.clone();
+            let _guard = ThreadHookGuard::before_publish(move || {
+                fired2.store(true, std::sync::atomic::Ordering::SeqCst);
+                cancel2.cancel();
+            });
+            let collect = CollectMoveSink::default();
+            let out = move_library(&plan, &collect, &cancel)
+                .unwrap_or_else(|e| panic!("cancel after the final pre-publish check must not undo publication (target_exists={target_exists}): {e:?}"));
+            assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "the hook fired for target_exists={target_exists}");
+            assert!(out.copied);
+            assert_eq!(collect.events().last().unwrap().state, MoveState::Done, "publication is past the cancel boundary");
+            assert_eq!(fs::read(target.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+            for dir in ["store", "models", "engines", "runs"] {
+                assert!(target.join(dir).is_dir(), "{dir} published");
+                assert!(src.join(dir).is_dir(), "{dir} source kept");
+            }
+            assert!(leftover_staging(&target).is_none());
+        }
+    }
+
     /// A cancel or a failure keeps new files written on both sides: the original source (including its new file) stays
     /// at the old location and a new file in the target is never deleted.
     #[test]
@@ -2371,4 +2509,292 @@ mod tests {
             }
         }
     }
+
+    fn displaced_target_entries(dir: &Path) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".plinth-target-"))
+            .map(|e| e.path())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// A cancel that lands before the final publication check keeps an existing empty target directory, its identity
+    /// and its attributes unchanged, cleans only staging, and keeps the source.
+    #[test]
+    fn a_cancel_before_publish_keeps_existing_empty_target_and_attributes() {
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let target = d.path().join("Plinth2");
+        fs::create_dir_all(&target).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o711)).unwrap();
+        }
+        let target_handle = same_file::Handle::from_path(&target).unwrap();
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        let cancel = CancelToken::default();
+        let cancel2 = cancel.clone();
+        let _guard = ThreadHookGuard::measure(move || cancel2.cancel());
+        let collect = CollectMoveSink::default();
+        let err = move_library(&plan, &collect, &cancel).unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err:?}");
+        assert!(target.is_dir(), "the original empty target directory stays");
+        assert!(is_empty(&target), "the original target stays empty");
+        assert_eq!(same_file::Handle::from_path(&target).unwrap(), target_handle, "the original directory was not replaced");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o711, "target attributes stay");
+        }
+        assert!(leftover_staging(&target).is_none());
+        assert!(displaced_target_entries(d.path()).is_empty());
+        assert!(src.join("store/sha256/aa/blob").is_file());
+        assert_eq!(collect.events().last().unwrap().state, MoveState::Cancelled);
+    }
+
+    /// A publish failure after the final cancel check puts an existing empty target directory back with its identity
+    /// and attributes; with no original target the path stays absent. Only staging is cleaned.
+    #[test]
+    fn a_publish_failure_restores_existing_empty_target_and_attributes() {
+        for target_exists in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let src = library(d.path());
+            let target = d.path().join("Plinth2");
+            let target_handle = if target_exists {
+                fs::create_dir_all(&target).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o711)).unwrap();
+                }
+                Some(same_file::Handle::from_path(&target).unwrap())
+            } else {
+                None
+            };
+            let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+            let staging = super::staging_dir(&target);
+            let _guard = ThreadHookGuard::before_publish_rename(move || {
+                fs::remove_dir_all(&staging).unwrap();
+            });
+            let collect = CollectMoveSink::default();
+            let err = move_library(&plan, &collect, &CancelToken::default()).unwrap_err();
+            assert!(matches!(err, Error::Io { .. }), "target_exists={target_exists}: {err:?}");
+            assert_eq!(collect.events().last().unwrap().state, MoveState::Failed);
+            if let Some(handle) = target_handle {
+                assert!(target.is_dir(), "the original empty target directory was restored");
+                assert!(is_empty(&target), "the restored target stays empty");
+                assert_eq!(same_file::Handle::from_path(&target).unwrap(), handle, "the original directory identity was restored");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o711, "target attributes were restored");
+                }
+            } else {
+                assert!(!target.exists(), "no target is left when none existed before");
+            }
+            assert!(src.join("store/sha256/aa/blob").is_file());
+            assert!(leftover_staging(&target).is_none());
+            assert!(displaced_target_entries(d.path()).is_empty(), "no displaced directory is left behind");
+        }
+    }
+
+    /// A file a competing writer puts at the target during publication is never overwritten or deleted; the move fails
+    /// with TargetNotEmpty, only staging is cleaned, and the source stays whole.
+    #[test]
+    fn a_concurrent_new_file_in_target_is_never_overwritten_or_deleted() {
+        for target_exists in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let src = library(d.path());
+            let target = d.path().join("Plinth2");
+            if target_exists {
+                fs::create_dir_all(&target).unwrap();
+            }
+            let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+            let target2 = target.clone();
+            let injected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let injected2 = injected.clone();
+            let _guard = ThreadHookGuard::before_publish_rename(move || {
+                fs::create_dir_all(&target2).unwrap();
+                fs::write(target2.join("keep.txt"), b"competing target content").unwrap();
+                injected2.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let collect = CollectMoveSink::default();
+            let err = move_library(&plan, &collect, &CancelToken::default()).unwrap_err();
+            assert!(injected.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(matches!(err, Error::Move(MoveError::TargetNotEmpty { .. })), "target_exists={target_exists}: {err:?}");
+            assert_eq!(collect.events().last().unwrap().state, MoveState::Failed);
+            assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"competing target content");
+            assert!(!target.join("store").exists(), "library bytes are not placed over the competitor");
+            assert!(src.join("store/sha256/aa/blob").is_file());
+            assert!(leftover_staging(&target).is_none());
+            assert!(displaced_target_entries(d.path()).is_empty(), "no displaced directory is left behind");
+        }
+    }
+
+    /// The ordinary cross-volume success path publishes the full library with and without an existing empty target,
+    /// keeps the source copy, and leaves neither staging nor a displaced target directory.
+    #[test]
+    fn a_cross_volume_move_succeeds_with_and_without_existing_empty_target() {
+        for target_exists in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let src = library(d.path());
+            let target = d.path().join("Plinth2");
+            if target_exists {
+                fs::create_dir_all(&target).unwrap();
+            }
+            let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+            let collect = CollectMoveSink::default();
+            let out = move_library(&plan, &collect, &CancelToken::default()).unwrap();
+            assert!(out.copied, "target_exists={target_exists}");
+            assert_eq!(fs::read(target.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+            for dir in ["store", "models", "engines", "runs"] {
+                assert!(target.join(dir).is_dir(), "{dir} published");
+                assert!(src.join(dir).is_dir(), "{dir} source kept");
+                assert!(out.left_behind.contains(&src.join(dir)), "{dir} reported as kept");
+            }
+            assert!(leftover_staging(&target).is_none());
+            assert!(displaced_target_entries(d.path()).is_empty());
+            assert_eq!(collect.events().last().unwrap().state, MoveState::Done);
+        }
+    }
+
+    /// Same-volume rename path: with and without an existing empty target, success keeps an existing target directory
+    /// and its attributes, and moves the managed folders into it.
+    #[test]
+    fn a_same_volume_move_succeeds_with_and_without_existing_empty_target() {
+        for target_exists in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let src = library(d.path());
+            let target = d.path().join("Plinth2");
+            let target_handle = if target_exists {
+                fs::create_dir_all(&target).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o711)).unwrap();
+                }
+                Some(same_file::Handle::from_path(&target).unwrap())
+            } else {
+                None
+            };
+            let plan = plan_move(&src, &target).unwrap();
+            assert!(plan.same_volume);
+            let collect = CollectMoveSink::default();
+            let out = move_library(&plan, &collect, &CancelToken::default()).unwrap();
+            assert!(!out.copied, "target_exists={target_exists}");
+            assert_eq!(fs::read(target.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+            for dir in ["store", "models", "engines", "runs"] {
+                assert!(target.join(dir).is_dir(), "{dir} moved");
+                assert!(!src.join(dir).exists(), "{dir} not left behind");
+            }
+            assert_eq!(fs::read(src.join("notes.txt")).unwrap(), b"mine");
+            if let Some(handle) = target_handle {
+                assert_eq!(same_file::Handle::from_path(&target).unwrap(), handle, "the existing empty target directory is kept");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o711, "target attributes stay");
+                }
+            }
+            assert_eq!(collect.events().last().unwrap().state, MoveState::Done);
+        }
+    }
+
+    /// Same-volume rename path: a cancel after the first folder rolls back the moved folder and preserves an existing
+    /// empty target directory and its attributes; without one, the target created for the move is removed.
+    #[test]
+    fn a_same_volume_cancel_after_first_rename_rolls_back_and_keeps_the_empty_target() {
+        for target_exists in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let src = library(d.path());
+            let target = d.path().join("Plinth2");
+            let target_handle = if target_exists {
+                fs::create_dir_all(&target).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o711)).unwrap();
+                }
+                Some(same_file::Handle::from_path(&target).unwrap())
+            } else {
+                None
+            };
+            let plan = plan_move(&src, &target).unwrap();
+            let cancel = CancelToken::default();
+            let stop = cancel.clone();
+            let sink = FnMoveSink(move |p: &MoveProgress| {
+                if p.state == MoveState::Running && p.files_done >= 1 {
+                    stop.cancel();
+                }
+            });
+            let collect = CollectMoveSink::default();
+            let both = PairSinks { one: &sink, two: &collect };
+            let err = move_library(&plan, &both, &cancel).unwrap_err();
+            assert!(matches!(err, Error::Cancelled), "target_exists={target_exists}: {err:?}");
+            for dir in ["store", "models", "engines", "runs"] {
+                assert!(src.join(dir).is_dir(), "{dir} is back in the source");
+            }
+            if let Some(handle) = target_handle {
+                assert!(target.is_dir() && is_empty(&target), "the original empty target stays empty");
+                assert_eq!(same_file::Handle::from_path(&target).unwrap(), handle);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o711);
+                }
+            } else {
+                assert!(!target.exists(), "the target created only for the move is removed");
+            }
+            assert_eq!(collect.events().last().unwrap().state, MoveState::Cancelled);
+        }
+    }
+
+    /// Same-volume rename path: a rename failure midway rolls back earlier folders and preserves an existing empty
+    /// target directory and its attributes; without one, the created target is removed.
+    #[test]
+    fn a_same_volume_failure_mid_rename_rolls_back_and_keeps_the_empty_target() {
+        for target_exists in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let src = library(d.path());
+            let target = d.path().join("Plinth2");
+            let target_handle = if target_exists {
+                fs::create_dir_all(&target).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o711)).unwrap();
+                }
+                Some(same_file::Handle::from_path(&target).unwrap())
+            } else {
+                None
+            };
+            let plan = plan_move(&src, &target).unwrap();
+            // The plan listed `models`; removing it before the move makes the second rename fail after `store` moved.
+            fs::remove_dir_all(src.join("models")).unwrap();
+            let collect = CollectMoveSink::default();
+            let err = move_library(&plan, &collect, &CancelToken::default()).unwrap_err();
+            assert!(matches!(err, Error::Io { .. }), "target_exists={target_exists}: {err:?}");
+            assert!(!src.join("models").exists());
+            assert!(src.join("store/sha256/aa/blob").is_file(), "the first moved folder was rolled back");
+            assert!(src.join("engines").is_dir() && src.join("runs").is_dir());
+            if let Some(handle) = target_handle {
+                assert!(target.is_dir() && is_empty(&target), "the original empty target stays empty");
+                assert_eq!(same_file::Handle::from_path(&target).unwrap(), handle);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o711);
+                }
+            } else {
+                assert!(!target.exists(), "the target created only for the move is removed on rollback");
+            }
+            assert_eq!(collect.events().last().unwrap().state, MoveState::Failed);
+        }
+    }
+
 }
