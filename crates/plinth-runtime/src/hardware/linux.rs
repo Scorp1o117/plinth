@@ -107,6 +107,7 @@ pub fn marketing_name(vendor: GpuVendor, device_id: u16) -> (String, bool) {
             0x744c => ("AMD Radeon RX 7900 XTX".into(), false),
             0x747e => ("AMD Radeon RX 7800 XT".into(), false),
             0x7480 => ("AMD Radeon RX 7600".into(), false),
+            0x7460 | 0x7461 => ("AMD Radeon PRO V710".into(), false),
             0x73bf => ("AMD Radeon RX 6800 XT".into(), false),
             0x73df => ("AMD Radeon RX 6700 XT".into(), false),
             0x73ff => ("AMD Radeon RX 6600 XT".into(), false),
