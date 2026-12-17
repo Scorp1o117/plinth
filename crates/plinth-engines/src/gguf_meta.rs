@@ -25,6 +25,27 @@ pub struct GgufMeta {
     /// `<arch>.rope.scaling.original_context_length` (or `.original_n`).
     pub rope_scaling_original_context: Option<u64>,
     pub rope_freq_base: Option<f64>,
+    /// `<arch>.feed_forward_length` (the largest entry when the header stores a per-layer array).
+    pub feed_forward_length: Option<u64>,
+    /// `<arch>.expert_feed_forward_length` (the largest entry when it is an array).
+    pub expert_feed_forward_length: Option<u64>,
+    /// `<arch>.vocab_size`, else the length of `tokenizer.ggml.tokens`.
+    pub vocab_size: Option<u64>,
+}
+
+impl GgufMeta {
+    /// The feed-forward activation width the hub estimator's `ModelShape::from_gguf` derives:
+    /// `feed_forward_length`, or the widest expert activation `expert_feed_forward_length * expert_used_count` for
+    /// an MoE model when that is wider. `0` when the header states neither, which the compute formula takes as 3x.
+    pub fn feed_forward_width(&self, expert_count: Option<u64>, expert_used_count: Option<u64>) -> u64 {
+        let ff = self.feed_forward_length.unwrap_or(0);
+        if expert_count.unwrap_or(0) > 1 {
+            let exp_ff = self.expert_feed_forward_length.unwrap_or(ff);
+            ff.max(exp_ff.saturating_mul(expert_used_count.unwrap_or(0)))
+        } else {
+            ff
+        }
+    }
 }
 
 struct R {
@@ -106,17 +127,48 @@ fn value(r: &mut R, t: u32, want: bool) -> Option<Option<Value>> {
         9 => {
             let et = r.u32()?;
             let n = r.u64()?;
-            if let Some(sz) = scalar_size(et) {
+            // A wanted unsigned numeric array (per-layer widths) keeps its maximum, as `ModelShape::from_gguf` reads
+            // `arch_max`; a wanted string array (the vocabulary) is only sized, never materialised.
+            if want && matches!(et, 0 | 2 | 4 | 10) {
+                let mut max_uint: Option<u64> = None;
+                for _ in 0..n {
+                    let v = match et {
+                        0 => {
+                            let mut b = [0u8; 1];
+                            r.exact(&mut b)?;
+                            u64::from(b[0])
+                        }
+                        2 => {
+                            let mut b = [0u8; 2];
+                            r.exact(&mut b)?;
+                            u64::from(u16::from_le_bytes(b))
+                        }
+                        4 => u64::from(r.u32()?),
+                        _ => r.u64()?,
+                    };
+                    max_uint = Some(max_uint.map_or(v, |m| m.max(v)));
+                }
+                Some(Value::Array { len: n, max_uint })
+            } else if let Some(sz) = scalar_size(et) {
                 r.skip(n.checked_mul(sz)?)?;
+                if want {
+                    Some(Value::Array { len: n, max_uint: None })
+                } else {
+                    None
+                }
             } else if et == 8 {
                 for _ in 0..n {
                     let len = r.u64()?;
                     r.skip(len)?;
                 }
+                if want {
+                    Some(Value::Array { len: n, max_uint: None })
+                } else {
+                    None
+                }
             } else {
                 return None;
             }
-            None
         }
         t => {
             r.skip(scalar_size(t)?)?;
@@ -129,6 +181,7 @@ enum Value {
     Uint(u64),
     Float(f64),
     Str(String),
+    Array { len: u64, max_uint: Option<u64> },
 }
 
 /// The context and rope keys of `path`'s GGUF header, or `None` when the file is not a GGUF whose header can be read.
@@ -151,13 +204,18 @@ pub fn read_meta(path: &Path) -> Option<GgufMeta> {
     }
     let mut meta = GgufMeta::default();
     let mut arch: Option<String> = None;
+    let mut tok_len: Option<u64> = None;
     let mut pending: Vec<(String, Value)> = Vec::new();
     for _ in 0..kv_count {
         let key = r.string()?;
         let t = r.u32()?;
         let is_arch = key == "general.architecture";
         let wanted = is_arch
+            || key == "tokenizer.ggml.tokens"
             || key.ends_with(".context_length")
+            || key.ends_with(".feed_forward_length")
+            || key.ends_with(".expert_feed_forward_length")
+            || key.ends_with(".vocab_size")
             || key.ends_with(".rope.scaling.type")
             || key.ends_with(".rope.scaling.factor")
             || key.ends_with(".rope.scaling.original_context_length")
@@ -169,6 +227,10 @@ pub fn read_meta(path: &Path) -> Option<GgufMeta> {
                     if let Value::Str(s) = &v {
                         arch = Some(s.clone());
                         meta.architecture = Some(s.clone());
+                    }
+                } else if key == "tokenizer.ggml.tokens" {
+                    if let Value::Array { len, .. } = v {
+                        tok_len = Some(len);
                     }
                 } else {
                     pending.push((key, v));
@@ -183,6 +245,11 @@ pub fn read_meta(path: &Path) -> Option<GgufMeta> {
         let Some(suffix) = key.strip_prefix(&arch).and_then(|s| s.strip_prefix('.')) else { continue };
         match (suffix, v) {
             ("context_length", Value::Uint(n)) => meta.context_length = Some(n),
+            ("feed_forward_length", Value::Uint(n)) => meta.feed_forward_length = Some(n),
+            ("feed_forward_length", Value::Array { max_uint: Some(n), .. }) => meta.feed_forward_length = Some(n),
+            ("expert_feed_forward_length", Value::Uint(n)) => meta.expert_feed_forward_length = Some(n),
+            ("expert_feed_forward_length", Value::Array { max_uint: Some(n), .. }) => meta.expert_feed_forward_length = Some(n),
+            ("vocab_size", Value::Uint(n)) => meta.vocab_size = Some(n),
             ("rope.scaling.type", Value::Str(s)) => meta.rope_scaling_type = Some(s),
             ("rope.scaling.factor", Value::Float(f)) => meta.rope_scaling_factor = Some(f),
             ("rope.scaling.factor", Value::Uint(n)) => meta.rope_scaling_factor = Some(n as f64),
@@ -191,6 +258,9 @@ pub fn read_meta(path: &Path) -> Option<GgufMeta> {
             ("rope.freq_base", Value::Uint(n)) => meta.rope_freq_base = Some(n as f64),
             _ => {}
         }
+    }
+    if meta.vocab_size.is_none() {
+        meta.vocab_size = tok_len;
     }
     Some(meta)
 }
@@ -280,6 +350,83 @@ mod tests {
         assert_eq!(m.context_length, Some(1_048_576));
         assert_eq!(m.rope_freq_base, Some(1_000_000.0));
         assert_eq!(m.rope_scaling_type, None, "the file states no scaling of its own");
+    }
+
+    #[test]
+    fn compute_width_and_vocabulary_come_from_the_header_as_the_estimator_reads_them() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("width.gguf");
+        let mut kvs: Vec<Vec<u8>> = Vec::new();
+        let mut a = Vec::new();
+        kv_str(&mut a, "general.architecture", "qwen4exp");
+        kvs.push(a);
+        let mut b = Vec::new();
+        kv_arr_u32(&mut b, "qwen4exp.feed_forward_length", &[4096, 8192, 2048]);
+        kvs.push(b);
+        let mut c = Vec::new();
+        kv_u32(&mut c, "qwen4exp.expert_feed_forward_length", 1024);
+        kvs.push(c);
+        let mut e = Vec::new();
+        kv_u32(&mut e, "qwen4exp.expert_count", 128);
+        kvs.push(e);
+        let mut f = Vec::new();
+        kv_u32(&mut f, "qwen4exp.expert_used_count", 8);
+        kvs.push(f);
+        // A string array is only sized: 248,320 tokens, not kept in memory by the metadata reader.
+        let mut t = Vec::new();
+        t.extend_from_slice(&(21u64).to_le_bytes());
+        t.extend_from_slice(b"tokenizer.ggml.tokens");
+        t.extend_from_slice(&9u32.to_le_bytes());
+        t.extend_from_slice(&8u32.to_le_bytes());
+        let n = 248_320u64;
+        t.extend_from_slice(&n.to_le_bytes());
+        for _ in 0..n {
+            t.extend_from_slice(&1u64.to_le_bytes());
+            t.push(b't');
+        }
+        kvs.push(t);
+        let joined: Vec<u8> = kvs.iter().flatten().copied().collect();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        out.extend_from_slice(&joined);
+        std::fs::write(&p, out).unwrap();
+        let m = read_meta(&p).expect("a GGUF header");
+        assert_eq!(m.feed_forward_length, Some(8192), "the widest entry of the array, as arch_max reads");
+        assert_eq!(m.expert_feed_forward_length, Some(1024));
+        assert_eq!(m.vocab_size, Some(248_320));
+        assert_eq!(m.feed_forward_width(Some(128), Some(8)), 8192);
+        assert_eq!(m.feed_forward_width(Some(128), Some(16)), 16_384);
+        assert_eq!(m.feed_forward_width(None, None), 8192);
+
+        // `<arch>.vocab_size` wins over the tokenizer array length, as ModelShape::from_gguf chooses it.
+        let p2 = d.path().join("vocab.gguf");
+        let mut b = Vec::new();
+        kv_str(&mut b, "general.architecture", "llama");
+        let mut v = Vec::new();
+        kv_u32(&mut v, "llama.vocab_size", 128_256);
+        let mut t = Vec::new();
+        t.extend_from_slice(&(21u64).to_le_bytes());
+        t.extend_from_slice(b"tokenizer.ggml.tokens");
+        t.extend_from_slice(&9u32.to_le_bytes());
+        t.extend_from_slice(&8u32.to_le_bytes());
+        t.extend_from_slice(&3u64.to_le_bytes());
+        for _ in 0..3 {
+            t.extend_from_slice(&1u64.to_le_bytes());
+            t.push(b'x');
+        }
+        let joined: Vec<u8> = [b, v, t].concat();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&3u64.to_le_bytes());
+        out.extend_from_slice(&joined);
+        std::fs::write(&p2, out).unwrap();
+        let m = read_meta(&p2).unwrap();
+        assert_eq!(m.vocab_size, Some(128_256));
     }
 
     #[test]

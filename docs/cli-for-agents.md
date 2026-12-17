@@ -300,15 +300,21 @@ What each engine can honour:
 
 - **llama.cpp** — yes, per request: the gateway writes `"chat_template_kwargs": {"enable_thinking": false}` (merged with
   any the client sent), which llama.cpp hands to the model's Jinja chat template; the same field Plinth's own chat sends.
-  A template without such a switch ignores the key, so the answer simply still has reasoning.
+  A template without such a switch ignores the key, so the answer simply still has reasoning. llama.cpp's server also
+  reads `reasoning_effort` (`none`/`off` disables reasoning after the template switch), so the gateway removes a
+  disabling word (`none`/`off`/`disabled`/`false`) beside an explicit ask for thinking. It never rewrites any other
+  `reasoning_effort` value the client gave — a level, a word the gateway does not recognize, or a client's own level
+  beside a more specific off field — so an explicit effort is never silently replaced by a default.
+- **An attached backend of unknown engine** (`plinth gateway --backend-port`, `engine = None`) — the gateway writes
+  the template switch above, because it is the common denominator, but it does not remove or rewrite a client's own
+  `reasoning_effort`: that server may be Basalt, whose frontend lets an off field win over an on field, so removing an
+  off word would lose the client's off switch. Conflicts among the client's own fields stay the server's own call.
 - **Strata, PolyStrata** — yes, per request: their control server reads `chat_template_kwargs.enable_thinking` and
   `reasoning_effort` itself, and the gateway writes both, saying the same thing (an engine's own reading of `none` beside the
   template switch); a request that asks for thinking gets `enable_thinking: true`, and a loose `reasoning_effort` the server
   maps to "off" is removed rather than left contradicting it. The level in the start's run config (`reasoning_effort: "none"`,
   below) only applies to a request that names neither field.
-- **Basalt** — at start, not per request: the gateway writes nothing into a Basalt body. What a request that names no level gets
-  is the model entry's `reasoning-effort` in the config `plinth run` writes for the start (`none` while the switch below is on,
-  absent while it is off, so the pack's own template decides); a request that names its own effort or thinking switch keeps it.
+- **Basalt** — the start sets the level for a request that names none: the model entry's `reasoning-effort` in the config `plinth run` writes is `none` while the switch below is on and absent while it is off, so the pack's own template decides otherwise. In the pinned Basalt v0.7.1, `serve/frontend.py::openai_to_messages` reads a client's `reasoning_effort` (or `chat_template_kwargs.reasoning_effort`) and passes it to `serve/service.py::Service.thinking_kwargs` ahead of that launch level, so an explicit effort the client writes is kept and wins; the gateway never rewrites it. Basalt v0.7.1 reads `chat_template_kwargs.enable_thinking` only as an off switch: `false` disables reasoning, while `enable_thinking: true` is ignored and cannot lift the launch `none`. It has no neutral per-request "think on" switch (only an explicit effort level or a reasoning budget enables reasoning there), so the gateway carries an explicit **off** ask spelled outside that field (`thinking: {"type": "disabled"}`, top-level `enable_thinking: false`, or an Anthropic `thinking` object dropped by the `/v1/messages` translation) into `chat_template_kwargs.enable_thinking: false`, and leaves an ask for thinking in those spellings untouched rather than inventing a strength; with the Settings switch on, such an ask still gets the launch `none` (name an explicit `reasoning_effort` level to ask for reasoning). Conflicts among the client's own fields stay Basalt's own precedence (`openai_to_messages` lets an off field win over an on field). On Basalt's native `/v1/messages` route its own Anthropic parser reads `thinking` directly (`disabled`, or `budget_tokens` for a level); the translated route drops that object, so only its off ask is carried there.
 
 `GET /health` says what the gateway in front of the running engine does: `{"thinking": {"per_request": true|false,
 "off_by_default": true|false}}`.

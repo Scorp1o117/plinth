@@ -1496,6 +1496,8 @@ pub mod extra_args {
         ("flash", &["-fa", "--flash-attn"]),
         ("cache_k", &["-ctk", "--cache-type-k"]),
         ("cache_v", &["-ctv", "--cache-type-v"]),
+        ("draft_cache_k", &["--spec-draft-type-k", "-ctkd", "--cache-type-k-draft"]),
+        ("draft_cache_v", &["--spec-draft-type-v", "-ctvd", "--cache-type-v-draft"]),
         ("gpu_layers", &["-ngl", "--gpu-layers", "--n-gpu-layers"]),
         ("cpu_moe", &["-cmoe", "--cpu-moe"]),
         ("n_cpu_moe", &["-ncmoe", "--n-cpu-moe"]),
@@ -1521,8 +1523,20 @@ pub mod extra_args {
         args.iter().any(|a| a == "--reasoning-effort" || a.starts_with("--reasoning-effort="))
     }
 
+    /// llama.cpp's long option lookup turns underscores into hyphens (`common/arg.cpp` b12971); match the same option
+    /// whatever spelling the person typed. Values are never changed and the original arguments are still forwarded.
+    pub(crate) fn canonical_flag(flag: &str) -> std::borrow::Cow<'_, str> {
+        if flag.starts_with("--") && flag.contains('_') {
+            std::borrow::Cow::Owned(flag.replace('_', "-"))
+        } else {
+            std::borrow::Cow::Borrowed(flag)
+        }
+    }
+
     /// `flag` in `owned`'s sense: an `--flag=value` element counts as the flag.
     fn owns(owned: &[&str], flag: &str) -> bool {
+        let flag = canonical_flag(flag);
+        let flag = flag.as_ref();
         owned.iter().any(|o| flag == *o || flag.strip_prefix(o).is_some_and(|rest| rest.starts_with('=')))
     }
 

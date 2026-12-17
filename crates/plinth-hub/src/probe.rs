@@ -811,6 +811,7 @@ async fn probe_gguf(
             let w = if is_rep { profile.clone() } else { profile.scaled_to(g.total_bytes) };
             let mut est = Estimator::new(&shape, &w, hw);
             est.kv = opts.kv;
+            est.kv_v = opts.kv;
             let r = est.recommend();
             let v = compat::judge_llama_cpp(&arch, Some(&r.plan), sha.as_deref()).verdict;
             (Some(PlanSummary::from(&r.plan)), Some(r), Some(v))
@@ -878,6 +879,7 @@ async fn probe_gguf(
             let w = if g.id == rep.id { profile.clone() } else { profile.scaled_to(g.total_bytes) };
             let mut est = Estimator::new(&shape, &w, hw);
             est.kv = opts.kv;
+            est.kv_v = opts.kv;
             let n = shape.n_layer;
             let offload = match at.offload {
                 AtOffload::Auto => est.best_at(at.context).offload,
@@ -976,6 +978,7 @@ async fn probe_safetensors(
                     let w = WeightProfile::synthetic(bytes, shape.n_layer, expert_frac, embed_frac);
                     let mut est = Estimator::new(&shape, &w, hw);
                     est.kv = opts.kv;
+                    est.kv_v = opts.kv;
                     let r = est.recommend();
                     if q == "Q4_K_M" {
                         plan_q4 = Some(r.plan.clone());

@@ -372,6 +372,43 @@ fn a_second_part_of_another_content_or_a_missing_one_is_not_the_sc117_set() {
 }
 
 #[test]
+fn strata_reports_missing_gguf_tool_without_downloading_or_editing_control() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let build = strata_build(&lib, t.path());
+    let strata = StrataAdapter::new(lib);
+    let initial = strata.gguf_inputs(&build).unwrap().fingerprint().unwrap();
+    let helper = build.components["control_dir"].join("tools").join("make_profile.py");
+    let original = std::fs::read(&helper).unwrap();
+    std::fs::remove_file(&helper).unwrap();
+    let error = strata.gguf_inputs(&build).unwrap_err();
+    assert!(matches!(
+        &error,
+        crate::Error::Io { path, source } if path == &helper && source.kind() == std::io::ErrorKind::NotFound
+    ));
+    let coded = error.coded();
+    assert_eq!(coded.code, Code::IoError);
+    assert_eq!(coded.params["path"], helper.to_string_lossy().as_ref());
+    assert!(coded.params["detail"].as_str().unwrap().contains("managed Strata"));
+    let error = error.to_string();
+    assert!(error.contains("Strata GGUF preparation requires"), "{error}");
+    assert!(error.contains("make_profile.py"), "{error}");
+    assert!(error.contains("managed Strata"), "{error}");
+    assert!(!helper.exists());
+    std::fs::create_dir(&helper).unwrap();
+    let unreadable = strata.gguf_inputs(&build).unwrap_err();
+    assert!(matches!(
+        &unreadable,
+        crate::Error::Io { path, source } if path == &helper && source.kind() != std::io::ErrorKind::NotFound
+    ), "a directory is not an absent helper: {unreadable:?}");
+    let unreadable = unreadable.to_string();
+    assert!(!unreadable.contains("which is missing"), "{unreadable}");
+    std::fs::remove_dir(&helper).unwrap();
+    std::fs::write(helper, original).unwrap();
+    assert_eq!(initial, strata.gguf_inputs(&build).unwrap().fingerprint().unwrap());
+}
+
+#[test]
 fn strata_and_polystrata_never_share_a_prepared_folder_between_files_of_the_same_sizes() {
     let t = tempfile::tempdir().unwrap();
     let lib = Library::new(t.path().join("lib"));
