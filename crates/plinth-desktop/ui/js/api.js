@@ -38,6 +38,8 @@ export const listen = (event, fn) => T.event.listen(event, (e) => fn(e.payload))
 export const api = {
   hardware: () => call('hardware_profile'),
   search: (query, sort = 'trending') => call('hub_search', { query, sort }),
+  // One search page: { cards, next, has_more }. `cursor` is the opaque `next` of the page before.
+  searchPage: (query, sort = 'trending', cursor = null) => call('hub_search_page', { query, sort, ...(cursor ? { cursor } : {}) }),
   probe: (repo, revision, source = null, file = null, library_id = null) => call('hub_probe', { repo, revision, source, file, ...(library_id ? { library_id } : {}) }),
   compat: (repo, file) => call('hub_compat', { repo, file }),
   starters: (vram_gb) => call('catalog_starters', { vram_gb: vram_gb ?? null }),
@@ -49,7 +51,7 @@ export const api = {
   setModelSettings: (model, settings) => call('model_settings_set', { model, ...settings }),
   removePlan: (id, delete_source = false) => call('library_remove_plan', { id, delete_source }),
   removeModel: (id, delete_source = false, sources = []) => call('library_remove', { id, delete_source, sources }),
-  downloadStart: (repo, file, engine, library_root, confirm = false, source = null, revision = null, smart_source_commit) => call('download_start', { ...(smart_source_commit ? { smart_source_commit } : {}), repo, file, engine, library_root, confirm, ...(revision ? { revision } : {}), ...(source ? { source } : {}) }),
+  downloadStart: (repo, file, engine, library_root, confirm = false, source = null, revision = null, smart_source_commit, download_projector = false, library_id = null) => call('download_start', { ...(smart_source_commit ? { smart_source_commit } : {}), ...(download_projector ? { download_projector: true } : {}), ...(library_id ? { library_id } : {}), repo, file, engine, library_root, confirm, ...(revision ? { revision } : {}), ...(source ? { source } : {}) }),
   downloadPause: (task_id, paused) => call('download_pause', { task_id, paused }),
   downloadCancel: (task_id) => call('download_cancel', { task_id }),
   // The prepare / download runs still going (issue #130): a reloaded page binds to one again instead of losing it.
@@ -76,7 +78,7 @@ export const api = {
   engineUpdateRun: (engine, confirmed_generation = null, pick_sample = false) => call('engine_update_run', { engine, confirmed_generation, pick_sample }),
   engineUpdateCancel: () => call('engine_update_cancel'),
   engineRollback: (engine, confirmed_generation = null) => call('engine_rollback', { engine, confirmed_generation }),
-  plan: (repo, file, engine, library_root, revision, source = null, smart_source_commit) => call('prepare_plan', { ...(smart_source_commit ? { smart_source_commit } : {}), repo, file, engine, library_root, revision, ...(source ? { source } : {}) }),
+  plan: (repo, file, engine, library_root, revision, source = null, smart_source_commit, library_id = null) => call('prepare_plan', { ...(smart_source_commit ? { smart_source_commit } : {}), repo, file, engine, library_root, revision, ...(source ? { source } : {}), ...(library_id ? { library_id } : {}) }),
   run: (plan_id, mode = 'prepare_and_start', confirm = false) => call('prepare_run', { plan_id, mode, confirm }),
   basaltPack: (plan_id, confirm = false) => call('basalt_pack_run', { plan_id, confirm }),
   // MTP updates of a GGUF shard (item 112): cheap status, the one-time hash job, the plan, the upgrade and "Not now"
@@ -101,6 +103,9 @@ export const api = {
   networkDiagnose: (req = {}) => call('network_diagnose', req),
   // Settings → Storage (issue #125): the known library roots, what a move would take, and the move itself
   libraryRootAdd: (path) => call('library_root_add', { path }),
+  libraryRootForget: (path) => call('library_root_forget', { path }),
+  libraryRootKeep: () => call('library_root_keep'),
+  libraryRootAutomatic: () => call('library_root_automatic'),
   libraryRootPlan: (path) => call('library_root_plan', { path }),
   libraryRootActivate: (path, mode) => call('library_root_activate', { path, mode }),
   libraryMoveCancel: () => call('library_move_cancel'),

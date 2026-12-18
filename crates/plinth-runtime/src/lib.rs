@@ -4,6 +4,8 @@
 //! The crate is async (tokio) only where it talks to the network; the hardware probe, settings
 //! and library import are plain synchronous calls that a Tauri command can run on a blocking thread.
 
+#[doc(hidden)]
+pub mod cache_guard;
 pub mod budget;
 pub mod dialogs;
 pub mod digests;

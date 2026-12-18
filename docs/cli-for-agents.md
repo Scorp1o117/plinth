@@ -121,7 +121,7 @@ reads; `Failed` is 1 and carries the engine's text verbatim.
 | corrupt blob, hash/size mismatch, budget or disk guard refusing a write | 1 | 2 |
 | `metrics history` with no history yet, a file or folder that does not exist | 1 | 3 |
 
-Unchanged: `stamp check` 0 fresh / 2 stale / 3 missing, `models fit` 0 fits / 2 does not, `cas` problems, engine
+Unchanged: `stamp check` 0 fresh / 2 stale / 3 missing, `models fit` 0 positive or uncertain / 2 negative diagnostic, `cas` problems, engine
 update/rollback refused because something runs: 4.
 
 ## Breaking change in `--json` shapes
@@ -178,10 +178,11 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `models list` (before) | `{models:[...]}` | nothing | no | |
 | `models auto-load / vision / profile save,delete,default` | `{model,...}` | the model's settings file (KBs) | no | |
 | `models projectors`, `models profile list` | `{projectors:[...]}`, `{model,profiles,...}` | nothing | no | |
-| `models fit M` (before) | `{report,profile,fits,engine,engine_order}` | nothing | no | exit 0 fits, 2 does not |
-| `instance list` | `{instances:[{alias,model_alias,state,port,pid,engine,build,model,model_sha256,since,run_dir,queue,last_exit,error,notes}],gateway:{running,told_by,pid,port,url,port_answers}}` | nothing | no | the files under `<library>/instances` merged with what a gateway reports; without one every row is `state:"stopped"`, and a file that cannot be read is a row with `state:"unknown"` and `error`. `gateway.told_by` says which proof found the gateway: `lock` (the library's `.gateway.lock` is held, so this library has one, on whatever port it listens), `port` (only the configured port answered, for another library), `none` |
-| `instance show ALIAS` | one row of that shape, plus `ready_ms` | nothing | no | exit 3 when no record declares the alias |
-| `instance create ALIAS --model ID [--engine E] [--preset P] [--context N] [--devices D] [--extra-arg A]… [--autoload allow\|deny] [--model-alias NAME] [--keep-warm]`, or `--definition FILE` | the created row, plus `created`,`written_by` (`gateway`\|`cli`) | through a running gateway (it answers only after its routing map names the alias); with none, `<library>/instances/<alias>.json` | hashes nothing (a start fills the SHA-256 in) | never starts anything. Exit 2 for a taken alias or `model_alias` (`instance_alias_conflict`, the same words as the route), an invalid record, or an engine with no installed build; 3 for a model the library does not hold |
+| `models fit M` (before) | `{report,profile,fits,engine,engine_order}` | nothing | no | exit 0 positive or uncertain, 2 negative diagnostic (check the code) |
+| `instance list` | `{instances:[{alias,model_alias,state,port,pid,engine,build,build_actual,build_active,follow_active,model,model_sha256,since,run_dir,queue,last_exit,error,notes}],gateway:{running,told_by,pid,port,url,port_answers}}` | nothing | no | the files under `<library>/instances` merged with what a gateway reports; without one every row is `state:"stopped"`, and a file that cannot be read is a row with `state:"unknown"` and `error`. `build` is the build the file pins (`null` when it follows the active build), `build_actual` the installed build a start would use now, `build_active` the folder `active.json` names. `gateway.told_by` says which proof found the gateway: `lock` (the library's `.gateway.lock` is held, so this library has one, on whatever port it listens), `port` (only the configured port answered, for another library), `none` |
+| `instance show ALIAS` | one row of that shape, plus `ready_ms` | nothing | no | exit 3 when no record declares the alias. A pin that is no longer installed has `build_actual:null` and a `notes` sentence; nothing is silently substituted |
+| `instance create ALIAS --model ID [--engine E] [--build B\|--follow-active] [--preset P] [--context N] [--devices D] [--extra-arg A]… [--autoload allow\|deny] [--model-alias NAME] [--keep-warm]`, or `--definition FILE` | the created row, plus `created`,`written_by` (`gateway`\|`cli`) | through a running gateway (it answers only after its routing map names the alias); with none, `<library>/instances/<alias>.json` | hashes nothing (a start fills the SHA-256 in) | never starts anything. With no `--build`, the engine's **active** build is pinned (`installed_builds` puts it first); `--follow-active` records that it follows active instead. Exit 2 for a taken alias or `model_alias` (`instance_alias_conflict`, the same words as the route), an invalid record, an engine with no installed build, or a `--build` that is not installed; 3 for a model the library does not hold |
+| `instance engine ALIAS [--build B\|--follow-active]` | `{alias,engine,configured,follow_active,build,build_actual,build_active,installed:[{build,version,backend,commit,active}],problem,changed,written_by}` | the build choice, through a running gateway (`POST /plinth/v1/instances/<alias>/engine`); with none, the instance file | no | with no flag it only reports configured vs actual vs active and the installed builds. `--build` takes an installed folder (`b12971-cuda12`) or version; nothing is installed or imported, and a missing/ambiguous build is exit 2 `instance_invalid`. A running instance is exit 4 `instance_running`; an existing pin is never rewritten by an engine update |
 | `instance remove ALIAS [--yes]` | `{alias,removed,written_by}` | deletes the record (gateway, else the file) | no | exit 4 `instance_running`: Plinth never stops an instance to delete it; 3 no such alias. `--yes` is accepted for scripts; it never asks |
 | `instance start\|stop\|restart ALIAS [--wait-secs N]` | the row, plus `ready_ms` and `operation`; a restart also carries `stop` and `start` | nothing (the gateway owns the run folders) | waits for the publish gate (`start`, `restart`) or the cleanup (`stop`) | exit 3 nothing answers at the gateway (it says so plainly: the gateway process owns the instances), 1 the start failed, 2 a check refused, 5 cancelled |
 | `instance logs ALIAS [--lines N]` | `{alias,lines,run_dir,tail,source}` (`source` `gateway` or `disk`) | nothing | no | with a gateway: the current run's tail, read by the gateway; without one: the record's `last_run.run_dir` on disk and a note that nothing is running |
@@ -299,15 +300,21 @@ What each engine can honour:
 
 - **llama.cpp** — yes, per request: the gateway writes `"chat_template_kwargs": {"enable_thinking": false}` (merged with
   any the client sent), which llama.cpp hands to the model's Jinja chat template; the same field Plinth's own chat sends.
-  A template without such a switch ignores the key, so the answer simply still has reasoning.
+  A template without such a switch ignores the key, so the answer simply still has reasoning. llama.cpp's server also
+  reads `reasoning_effort` (`none`/`off` disables reasoning after the template switch), so the gateway removes a
+  disabling word (`none`/`off`/`disabled`/`false`) beside an explicit ask for thinking. It never rewrites any other
+  `reasoning_effort` value the client gave — a level, a word the gateway does not recognize, or a client's own level
+  beside a more specific off field — so an explicit effort is never silently replaced by a default.
+- **An attached backend of unknown engine** (`plinth gateway --backend-port`, `engine = None`) — the gateway writes
+  the template switch above, because it is the common denominator, but it does not remove or rewrite a client's own
+  `reasoning_effort`: that server may be Basalt, whose frontend lets an off field win over an on field, so removing an
+  off word would lose the client's off switch. Conflicts among the client's own fields stay the server's own call.
 - **Strata, PolyStrata** — yes, per request: their control server reads `chat_template_kwargs.enable_thinking` and
   `reasoning_effort` itself, and the gateway writes both, saying the same thing (an engine's own reading of `none` beside the
   template switch); a request that asks for thinking gets `enable_thinking: true`, and a loose `reasoning_effort` the server
   maps to "off" is removed rather than left contradicting it. The level in the start's run config (`reasoning_effort: "none"`,
   below) only applies to a request that names neither field.
-- **Basalt** — at start, not per request: the gateway writes nothing into a Basalt body. What a request that names no level gets
-  is the model entry's `reasoning-effort` in the config `plinth run` writes for the start (`none` while the switch below is on,
-  absent while it is off, so the pack's own template decides); a request that names its own effort or thinking switch keeps it.
+- **Basalt** — the start sets the level for a request that names none: the model entry's `reasoning-effort` in the config `plinth run` writes is `none` while the switch below is on and absent while it is off, so the pack's own template decides otherwise. In the pinned Basalt v0.7.1, `serve/frontend.py::openai_to_messages` reads a client's `reasoning_effort` (or `chat_template_kwargs.reasoning_effort`) and passes it to `serve/service.py::Service.thinking_kwargs` ahead of that launch level, so an explicit effort the client writes is kept and wins; the gateway never rewrites it. Basalt v0.7.1 reads `chat_template_kwargs.enable_thinking` only as an off switch: `false` disables reasoning, while `enable_thinking: true` is ignored and cannot lift the launch `none`. It has no neutral per-request "think on" switch (only an explicit effort level or a reasoning budget enables reasoning there), so the gateway carries an explicit **off** ask spelled outside that field (`thinking: {"type": "disabled"}`, top-level `enable_thinking: false`, or an Anthropic `thinking` object dropped by the `/v1/messages` translation) into `chat_template_kwargs.enable_thinking: false`, and leaves an ask for thinking in those spellings untouched rather than inventing a strength; with the Settings switch on, such an ask still gets the launch `none` (name an explicit `reasoning_effort` level to ask for reasoning). Conflicts among the client's own fields stay Basalt's own precedence (`openai_to_messages` lets an off field win over an on field). On Basalt's native `/v1/messages` route its own Anthropic parser reads `thinking` directly (`disabled`, or `budget_tokens` for a level); the translated route drops that object, so only its off ask is carried there.
 
 `GET /health` says what the gateway in front of the running engine does: `{"thinking": {"per_request": true|false,
 "off_by_default": true|false}}`.
@@ -340,6 +347,16 @@ Without the flag none of it exists and `serve` is the flow above.
 `plinth quickstart REPO --json` does probe, download, run, one chat, stop in one go (`--dry-run` first).
 
 `plinth run` starts the model on the engine Plinth recommends for it on this PC when `--engine` is not given. The order is the card's (on an RTX 50, an NVIDIA card reporting compute capability 12.x: PolyStrata, Strata, Basalt, then llama.cpp; on any other NVIDIA card PolyStrata, Strata, then llama.cpp; a card no specialist package was built for keeps llama.cpp first and the rest after it), and for a GGUF of a family no specialist that reads GGUF in place documents, llama.cpp leads because it reads the file without converting it — the specialists stay listed (`engine_choice_unlisted`). A native `.strata` pack is offered to Strata only, and a `.basalt` pack to Basalt only (on an RTX 50): `plinth run x.basalt` picks Basalt, and `--engine llama_cpp` on it is a usage error instead of a GGUF parse. `--engine` always wins over the order, including for a model the engine's own documentation does not list. The `starting` line carries `engine_order` (one entry per engine that can run this model here, best first: `engine`, `name`, `tier` `rtx_50`/`nvidia`/`fallback`, `reason` as a message code, `fallback`, `recommended`), `engine_explicit` and `engine_default`; `--dry-run` has the same three fields and prints the order in text too. A start that fails before the model is ready adds a `start_failed` line naming `next` (the following engine of the order) and a `plinth run … --engine <next>` hint on stderr: it never switches engine by itself, and the desktop's Studio shows the same offer as one button. `plinth models fit` answers for the engine a request would use.
+
+In `engine list --json`, `active_build` identifies the installed build selected by the active pointer.
+`install_candidate` describes what Plinth would install. `recommended_build` prefers the active build and falls back
+to the installation candidate. An instance with its own pin uses that pin.
+
+**Memory estimates.** Read `report.unconfirmed` and `report.estimated` before interpreting `fits`.
+PolyStrata manages expert residency at runtime. Its estimate shows a reference with identified routed experts
+mapped to RAM. Actual GPU usage can be higher. A missing reading or uncertain placement is no guarantee of success.
+Use `models fit` for diagnostics. Do not chain it to launch with `&&` unless you want a negative result to stop your script.
+Quickstart warns when the estimate is missing or high. The download budget, complete file checks and disk guards still apply.
 
 **Several graphics cards: requested, supported, effective.** Three sets, and one source of truth. What was **requested** is
 `--devices` (`auto` by default: every card that suits the engine; `0`, `0,1`: those cards by the number the plan and the hardware

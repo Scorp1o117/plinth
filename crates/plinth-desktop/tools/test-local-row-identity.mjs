@@ -52,6 +52,7 @@ const toasts = [];
 const toastHost = fakeEl({ id: 'toasts' });
 toastHost.append = (el) => { toasts.push(el); };
 const dialog = fakeEl({ id: 'dlg-confirm', returnValue: '' });
+const filePicker = fakeEl({ id: 'dlg-file' });
 dialog.addEventListener = (type, cb) => {
   if (type === 'close') queueMicrotask(() => { dialog.returnValue = 'ok'; dialog.open = false; cb(); });
 };
@@ -63,6 +64,7 @@ globalThis.document = {
     if (s === '[data-view=params]') return paramsView;
     if (s === '#toasts') return toastHost;
     if (s === '#dlg-confirm') return dialog;
+    if (s === '#dlg-file') return filePicker;
     return null;
   },
   querySelectorAll: () => [],
@@ -313,4 +315,65 @@ test('a downloaded GGUF uses its own recommended engine without replacing the cl
     await assets.useFile(V2, V2.files[0], false);
     assert.deepEqual(settings.current_model, { repo: REPO, file: Q8, library_id: V2.files[0].id, engine });
   }
+});
+
+test('Launch Parameters follows the confirmed file when only the picker preference failed to save (#307)', async (t) => {
+  const repo = 'local/Models';
+  const files = ['Hy-MT3-1.8B-Q8_0.gguf', 'Qwen4-35B-A3B-Ultra.strata', 'Qwen4-35B-Q4_K_M.gguf', 'Gemma-Q6_K.gguf']
+    .map((name) => ({ id: `${repo}/imported/${name}`, name, size_gb: 4, kind: 'model', hash_state: 'ok' }));
+  const l = { id: repo + '@imported', repo, name: 'Models', path: 'X:\\models\\local\\Models\\imported', source: 'import', files, size_gb: 16 };
+  const [first, chosen] = files;
+  reset({ library: [l], current: null });
+  S.cards.set(repo, { ...CARD, repo, name: l.name, local: true, files: [first] });
+  await assets.useFile(l, first, false);
+  const bridge = globalThis.__TAURI__.core, invoke = bridge.invoke, reads = [];
+  t.after(() => { bridge.invoke = invoke; });
+  bridge.invoke = async (cmd, args) => {
+    const req = args?.req;
+    if (cmd === 'settings_set' && req.patch.library_files) throw REFUSAL;
+    if (cmd === 'hub_call' && req.path === '/models/params' && req.method === 'GET') {
+      const model = new URLSearchParams(req.query).get('model');
+      reads.push(model);
+      const file = { schemaVersion: 1, model, preset: 'balanced', engine: model === chosen.id ? 'strata' : 'llama_cpp', context: model === chosen.id ? 24576 : 4096 };
+      return { status: 200, body: { exists: true, model, file, fingerprint: { sha256: 'f' } } };
+    }
+    return invoke(cmd, args);
+  };
+  await assets.actions['asset-use']({ dataset: { id: l.id } });
+  assets.actions['fp-file']({ dataset: { file: chosen.name } });
+  await assets.actions['fp-go']();
+  assert.equal(S.settings.library_files[l.id], first.name);
+  assert.equal(S.current.library_id, chosen.id);
+  assert.equal((await startNow()).library_id, chosen.id);
+  const writes = currentWrites().length;
+  location.hash = '#/models/downloaded';
+  reads.length = 0;
+  await assets.actions['asset-params']({ dataset: { id: l.id } });
+  assert.equal(pageId(), chosen.id);
+  assert.equal(currentWrites().length, writes, 'opening the current file does not secretly switch the model');
+  await params.render();
+  assert.equal(lastProbe()?.library_id, chosen.id);
+  assert.equal(reads.at(-1), chosen.id);
+  assert.match(paramsView.innerHTML, /id="ctx-num"[^>]*value="24576"/);
+  await params.actions['params-save'](btn());
+  assert.equal(lastWrite(), chosen.id);
+  assert.equal(startCalls.length, 1);
+});
+
+test('Launch Parameters keeps the running file ahead of another confirmed selection on the same row (#307)', async () => {
+  const current = { repo: REPO, file: Q8, library_id: V2.files[0].id, engine: 'llama_cpp' };
+  const instance = { ...current, state: 'running', file: Q4, library_id: V2.files[1].id };
+  reset({ library: [V2, MAIN], current, instance });
+  S.settings.library_files[V2.id] = Q8;
+  await assets.actions['asset-params']({ dataset: { id: V2.id } });
+  assert.equal(pageId(), instance.library_id);
+  assert.equal(startCalls.length, 0);
+  assert.deepEqual(S.instance, instance);
+});
+
+test('Launch Parameters cannot borrow a selection from a different folder of the same repo (#307)', async () => {
+  reset({ library: [V2, MAIN], current: { repo: REPO, file: Q4, library_id: V2.files[1].id, engine: 'llama_cpp' } });
+  await assets.actions['asset-params']({ dataset: { id: MAIN.id } });
+  assert.equal(pageId(), MAIN.files[0].id);
+  assert.equal(startCalls.length, 0);
 });

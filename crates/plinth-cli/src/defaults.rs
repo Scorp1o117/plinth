@@ -51,7 +51,7 @@ pub fn library(given: &Option<PathBuf>) -> Res<PathBuf> {
 }
 
 fn resolve(given: &Option<PathBuf>, from_settings: Option<PathBuf>, args: &[String]) -> Res<PathBuf> {
-    let (path, source) = match (given, from_settings) {
+    let (mut path, source) = match (given, from_settings) {
         (Some(p), _) => (p.clone(), given_source(args)),
         (None, Some(p)) => (p, Source::Settings),
         (None, None) => {
@@ -61,6 +61,11 @@ fn resolve(given: &Option<PathBuf>, from_settings: Option<PathBuf>, args: &[Stri
             )));
         }
     };
+    // A relative `--library` (or environment/settings library) names a folder from where the command was
+    // started; resolve it now so every later step and child process uses the same folder.
+    if path.is_relative() {
+        path = std::path::absolute(&path).unwrap_or_else(|_| std::env::current_dir().map(|cwd| cwd.join(&path)).unwrap_or(path));
+    }
     out::set_library_used(&path, source);
     if source == Source::Settings && !out::json() {
         eprintln!("Using the library of the Plinth app: {}", path.display());
@@ -113,5 +118,15 @@ mod tests {
         let e = resolve(&None, None, &argv(&["plinth"])).unwrap_err().to_string();
         assert!(e.contains("no library folder") && e.contains("PLINTH_LIBRARY") && e.contains("active_library"), "{e}");
         assert_eq!(given_source(&argv(&["plinth", "x", "--library=C:/a"])), Source::Flag);
+    }
+
+    #[test]
+    fn a_relative_library_is_resolved_from_the_calling_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let r = resolve(&Some(PathBuf::from("lib")), None, &argv(&["plinth", "engine", "update", "basalt", "--library", "lib"])).unwrap();
+        assert!(r.is_absolute(), "relative --library resolves to an absolute path: {}", r.display());
+        assert_eq!(r, cwd.join("lib"));
+        let r = resolve(&Some(PathBuf::from(".")), None, &argv(&["plinth", "engine", "list", "--library", "."])).unwrap();
+        assert_eq!(r, cwd);
     }
 }

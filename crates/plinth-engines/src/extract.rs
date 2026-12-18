@@ -175,8 +175,31 @@ pub fn extract_zip(archive: &Path, dest: &Path, map: &dyn Fn(&str) -> Option<Pat
 /// or a member of it is broken.
 fn gzip_isize(path: &Path) -> Option<u64> {
     let f = File::open(path).ok()?;
-    let mut d = flate2::read::MultiGzDecoder::new(f);
+    gzip_isize_file(f)
+}
+
+fn gzip_isize_file(file: File) -> Option<u64> {
+    let mut d = flate2::read::MultiGzDecoder::new(file);
     std::io::copy(&mut d, &mut std::io::sink()).ok()
+}
+
+/// The same size reading over an already opened cache handle (the install precheck opens it with
+/// no-recall flags after classifying it local). Resets the file to the start for any fallback zip
+/// scan when the bytes are not gzip.
+pub(crate) fn unpacked_size_from_file(file: &mut File) -> Option<u64> {
+    use std::io::{Seek, SeekFrom};
+    #[cfg(test)]
+    crate::reparse::testing::note_content_read();
+    let packed = file.metadata().ok()?.len();
+    let mut magic = [0u8; 2];
+    if file.read_exact(&mut magic).is_err() || magic != [0x1f, 0x8b] {
+        let _ = file.seek(SeekFrom::Start(0));
+        return None;
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut d = flate2::read::MultiGzDecoder::new(&mut *file);
+    let total = std::io::copy(&mut d, &mut std::io::sink()).ok()?;
+    Some(total.max(packed))
 }
 
 /// What an archive takes on the disk once it is unpacked, from its own bytes: every gzip member
@@ -184,13 +207,8 @@ fn gzip_isize(path: &Path) -> Option<u64> {
 /// over 4 GiB). `None` for anything else (a zip keeps no total of its files where it can be read
 /// for nothing): the caller then falls back to a guess of its own.
 pub(crate) fn unpacked_size(archive: &Path) -> Option<u64> {
-    let mut magic = [0u8; 2];
-    File::open(archive).ok()?.read_exact(&mut magic).ok()?;
-    if magic != [0x1f, 0x8b] {
-        return None;
-    }
-    let packed = std::fs::metadata(archive).ok()?.len();
-    Some(gzip_isize(archive)?.max(packed))
+    let mut file = File::open(archive).ok()?;
+    unpacked_size_from_file(&mut file)
 }
 
 /// `e` and every error below it in the `source()` chain. `tar` wraps the failure of a write in a

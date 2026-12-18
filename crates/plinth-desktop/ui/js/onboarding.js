@@ -1,13 +1,14 @@
 // The welcome dialog keeps the original network consent and migration notice.
 // After a choice, a non-modal guide shares the existing screens and their controls.
 import { $, esc, ico, toast, go } from './util.js';
-import { S, notify } from './store.js';
+import { S, notify, refresh } from './store.js';
 import { api } from './api.js';
 import { parse } from './routes.js';
 import { autoOpen, nextStep, pageStep, replied, resumeStep, steps, topicStep, transferStep } from './tutorial.js';
 import { t } from './i18n.js';
 import { NET, diagnose, shortLine, suggestion, firstRunPending, remember, patchOf, markApplied } from './netdiag.js';
 import { advance, capture, interrupt, iconOf, nextTask, railHtml, reset } from './guidemotion.js';
+import { choseOwn, folderOf, folderState, undoOf } from './datadir.js';
 
 const dlg = () => $('#onb');
 const dock = () => $('#guide');
@@ -19,6 +20,10 @@ let replay = false;
 // real first run into a replay.
 let readOnlySession = false;
 const history = [];
+// The folder this session's welcome card changed (issue #292): the settings it opened with, what it was before the
+// pick, what the backend answered after it, and the last refusal. Undo reads the pick, so a mis-click is taken back
+// without touching a single model file.
+const FOLDER = { origin: null, before: null, after: null, busy: false, error: null, kept: false };
 // Async list loads and live events can replace the target after the router has painted.
 const watch = new MutationObserver(() => {
   if (active && !highlighted?.isConnected && steps[active.id] && location.hash === '#/' + active.path) locate();
@@ -39,6 +44,30 @@ function migrationLine() {
   const more = failed ? ` ${t((m.models_pending?.length || 0) ? 'onb.mig_models_retry' : 'onb.mig_models_gave_up', { n: failed })}` : '';
   return `<p class="t-meta" id="onb-migration">${ico('info', true)} ${esc(text + more)}</p>`;
 }
+/* First start only (issue #292): the folder models and downloads go in. The card keeps the folder Plinth picked for this
+   PC, offers a folder of the person's own through the checks Settings → Storage runs (a folder Plinth cannot write is
+   refused with the reason, not with a made-up success), and takes a pick back. Every change is a path change: nothing
+   is moved, nothing is deleted, and the folder that was in use keeps every file it has. */
+function folderBlock() {
+  const root = folderOf(S.settings);
+  const undo = FOLDER.kept ? { changed: false, canUndo: false, to: '', forget: '', automatic: false } : undoOf(FOLDER.before, FOLDER.after);
+  const state = folderState(S.settings, FOLDER.origin, undo);
+  const busy = FOLDER.busy ? 'aria-disabled="true"' : '';
+  const line = root
+    ? `<p class="t-meta mono" id="onb-folder-path">${esc(root)}</p><p class="t-meta">${t(state === 'picked' ? 'onb.folder_picked' : state === 'own' ? 'onb.folder_own' : 'onb.folder_default')}</p>`
+    : `<p class="t-meta" id="onb-folder-path">${t('onb.folder_none')}</p>`;
+  return `<div class="notice" id="onb-folder" role="status">${ico('folder')}<div class="grow">
+    <p class="t-item">${t('onb.folder_title')}</p>
+    ${line}
+    <div class="chips">
+      <button class="btn btn-outline sm" data-action="onb-folder-pick" ${busy}>${ico('folder', true)}${t('onb.folder_pick')}</button>
+      ${undo.canUndo ? `<button class="btn btn-outline sm" data-action="onb-folder-undo" ${busy}>${t('onb.folder_undo')}</button>` : ''}
+      ${root && !FOLDER.kept ? `<button class="btn btn-ghost sm" data-action="onb-folder-keep" ${busy}>${t('onb.folder_keep')}</button>` : ''}
+    </div>
+    ${FOLDER.error ? `<p class="t-meta" role="alert" id="onb-folder-error">${ico('warning', true)}${esc(FOLDER.error)}</p>` : ''}
+  </div></div>`;
+}
+
 /* First start only (0.1.8 network UX): one short check of the sources this PC can reach, with the order the check
    would use. It runs beside the wizard, never in front of it: the buttons below work whether it has answered or not,
    and the result is kept so a later start does not ask again. */
@@ -74,6 +103,79 @@ export const actions = {
   async 'onb-net-keep'() { NET.kept = true; if (NET.report) await remember(NET.report); render(); },
   async 'onb-net-run'() { NET.busy = true; NET.error = null; render(); await runFirstCheck(); },
   'onb-skip': dismiss,
+  async 'onb-folder-pick'() {
+    if (FOLDER.busy) return;
+    FOLDER.busy = true; FOLDER.error = null; render();
+    try {
+      const dir = await api.pickFolder();
+      // The picker's own Cancel writes nothing: the folder in use stays exactly as it was.
+      if (dir) {
+        const before = { ...S.settings };
+        const r = await api.libraryRootActivate(dir, 'path');
+        const picked = undoOf(before, r.settings);
+        // A pick of the folder already in use changes nothing and keeps an earlier pick's undo offer intact; only a
+        // real switch replaces it. A cancellation never reaches here, so it leaves both the folder and the offer alone.
+        if (picked.changed) {
+          FOLDER.before = before; FOLDER.after = r.settings; FOLDER.kept = false;
+          toast(t('onb.folder_changed'), 'success');
+        }
+        S.settings = r.settings;
+        // The new folder may already hold models or engines: reload both instead of leaving the old folder's lists
+        // (and a stale library error) on screen, as Settings -> Storage's path-only switch does.
+        await refresh(['library', 'engines']).catch(() => {});
+        notify('refresh');
+      }
+    } catch (e) { FOLDER.error = e.message || String(e); }
+    FOLDER.busy = false; render();
+  },
+  async 'onb-folder-undo'() {
+    const undo = FOLDER.kept ? { changed: false, canUndo: false, to: '', forget: '', automatic: false } : undoOf(FOLDER.before, FOLDER.after);
+    if (FOLDER.busy || !undo.canUndo) return;
+    FOLDER.busy = true; FOLDER.error = null; render();
+    try {
+      if (undo.automatic) {
+        // The folder was Plinth's automatic choice before the pick: clear the explicit choice again instead of pinning
+        // it, so a later start still follows this PC's default instead of freezing today's folder (issue #292 review).
+        S.settings = await api.libraryRootAutomatic();
+      } else {
+        const r = await api.libraryRootActivate(undo.to, 'path');
+        S.settings = r.settings;
+      }
+      // The folder the pick added leaves the known list again; the folder itself is not touched (issue #292).
+      if (undo.forget) S.settings = await api.libraryRootForget(undo.forget);
+      FOLDER.before = null; FOLDER.after = null; FOLDER.kept = false;
+      await refresh(['library', 'engines']).catch(() => {});
+      notify('refresh');
+      toast(t('onb.folder_undone'), 'info');
+    } catch (e) { FOLDER.error = e.message || String(e); }
+    FOLDER.busy = false; render();
+  },
+  // "Keep this folder" commits what the card shows: the undo offer of a pick just made goes away, and the folder is
+  // left exactly where it is (no move, no delete). A folder Plinth picked automatically is only in the settings as a
+  // live default; keeping it asks the backend to check it is writable and records it as the person's explicit choice,
+  // so another disk with more free space cannot become the default after a restart. Choosing another folder later
+  // starts a new pick.
+  async 'onb-folder-keep'() {
+    if (FOLDER.busy) return;
+    const root = folderOf(S.settings);
+    if (!root) return;
+    FOLDER.error = null;
+    if (!choseOwn(S.settings)) {
+      FOLDER.busy = true; render();
+      try {
+        S.settings = await api.libraryRootKeep();
+        // The folder was confirmed as the person's own: the words now follow the confirmed choice.
+        FOLDER.origin = { ...S.settings };
+        notify('refresh');
+      } catch (e) {
+        FOLDER.error = e.message || String(e);
+        FOLDER.busy = false; render();
+        return;
+      }
+      FOLDER.busy = false;
+    }
+    FOLDER.kept = true; FOLDER.before = null; FOLDER.after = null; render();
+  },
   'onb-next'(button) { show(button.dataset.step); },
   'guide-topic'(button) { begin(true); show(topicStep(button.dataset.topic, S)); },
   'guide-page'() {
@@ -135,6 +237,9 @@ function welcome() {
   clearTarget();
   dock().hidden = true;
   active = { id: 'welcome' };
+  // What the card opened with: the folder words stay about that folder, even after a path switch records the same
+  // folder as the active library (issue #292).
+  if (!FOLDER.origin) FOLDER.origin = { ...S.settings };
   render();
   dlg().oncancel = (event) => { event.preventDefault(); dismiss(); };
   if (!dlg().open) dlg().showModal();
@@ -154,6 +259,7 @@ function render() {
       ${['find', 'library'].includes(next) ? button('import', 'start.import') : ''}
       <button class="btn btn-ghost sm" data-action="onb-skip">${label('later')}</button>
     </div>
+    ${replay ? '' : folderBlock()}
     ${migrationLine()}${replay ? '' : firstRunNet()}
   </div>`;
   if (dlg().open) (dlg().querySelector(`[data-action="${focus}"]`) || $('#onb-t')).focus({ preventScroll: true });

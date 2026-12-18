@@ -38,11 +38,12 @@ fn strip_downloader_suffixes(mut stem: &str) -> &str {
         let s = stem.trim_end();
         // ` (1)`, ` [2]`: a counter in brackets, with or without a space before it.
         if let Some(open) = s.rfind(['(', '[']) {
-            let close = match s.rfind(')') {
-                Some(c) if c > open => Some(c),
+            let close = match s.as_bytes()[open] {
+                b'(' => s.rfind(')'),
                 _ => s.rfind(']'),
             };
-            if let Some(close) = close {
+            // Unmatched or reversed delimiters are not a browser counter, only ordinary filename text.
+            if let Some(close) = close.filter(|&close| close > open) {
                 let inside = &s[open + 1..close];
                 if !inside.is_empty() && inside.bytes().all(|b| b.is_ascii_digit()) && close == s.len() - 1 {
                     stem = &s[..open];
@@ -177,6 +178,21 @@ mod tests {
         ] {
             assert!(parse_shard_name(name).is_none(), "{name}");
         }
+    }
+
+    #[test]
+    fn unmatched_or_misordered_brackets_do_not_panic() {
+        for name in [
+            "mmproj-[BF16]-[backup.gguf",
+            "Qwen [Q4] (backup.gguf",
+            "name ] [2.gguf",
+            "name (1] [2.gguf",
+            "name ) ( [.gguf",
+        ] {
+            assert!(parse_shard_name(name).is_none(), "{name}");
+        }
+        let s = shard("Qwen [Q4] (backup-00001-of-00002.gguf");
+        assert_eq!((s.base.as_str(), s.index, s.total, s.renamed), ("Qwen [Q4] (backup", 1, 2, false));
     }
 
     #[test]

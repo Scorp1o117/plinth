@@ -339,7 +339,10 @@ pub fn hash_files(dir: &Path, names: &[&str]) -> Result<Vec<(String, String)>> {
         .iter()
         .map(|n| {
             let p = dir.join(n);
-            let (sha, _) = sha256_file(&p).map_err(|_| Error::Io { path: p.clone(), source: std::io::Error::from(std::io::ErrorKind::NotFound) })?;
+            let (sha, _) = sha256_file(&p).map_err(|error| match error {
+                plinth_core::Error::Io { path, source } => Error::Io { path, source },
+                other => Error::Io { path: p.clone(), source: std::io::Error::other(other.to_string()) },
+            })?;
             Ok((n.to_string(), sha))
         })
         .collect()

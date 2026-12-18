@@ -519,7 +519,7 @@ pub struct QuickstartArgs {
     /// Library root (store, models, engines). Also read from PLINTH_LIBRARY; default: the library the Plinth app uses.
     #[arg(long, env = "PLINTH_LIBRARY")]
     pub library: Option<PathBuf>,
-    /// Context size in tokens (default: what the probe recommends, at most --max-context).
+    /// Context size in tokens (default: the recommendation capped by --max-context, or that cap without an estimate).
     #[arg(long)]
     pub context: Option<u32>,
     /// Cap for the recommended context, so a first run stays small.
@@ -547,6 +547,44 @@ pub struct QuickstartArgs {
 struct RunWrap {
     #[command(flatten)]
     run: crate::engines::RunArgs,
+}
+
+// Do not substitute an uninspected (possibly companion-only) group.
+fn quickstart_variant<'a>(variants: &'a [probe::Variant], recommended: Option<&str>, want: Option<&str>) -> Option<&'a probe::Variant> {
+    variants.iter()
+        .filter(|v| v.header_read && v.complete && !v.files.is_empty())
+        .filter(|v| want.is_none_or(|w| probe::matches_variant(&v.id, v.quant.as_deref(), &v.files, w)))
+        .min_by_key(|v| (Some(v.id.as_str()) != recommended, v.total_bytes))
+}
+
+#[test]
+fn a_complete_file_needs_no_estimate_or_recommendation_for_quickstart() {
+    let mut variants = [probe::Variant {
+        id: "m".into(), quant: None, files: vec![plinth_hub::repo::RepoFile { path: "m.gguf".into(), size: 100, sha256: None }],
+        total_bytes: 100, shards: 1, complete: true, bits_per_weight: None,
+        plan: None, llama_cpp: None, verified_engines: vec![], header_read: true,
+    }];
+    assert!(quickstart_variant(&variants, None, Some("m.gguf")).is_some());
+    assert!(quickstart_variant(&variants, Some("m"), Some("missing.gguf")).is_none());
+    variants[0].header_read = false;
+    assert!(quickstart_variant(&variants, Some("m"), Some("m.gguf")).is_none());
+}
+
+fn quickstart_context(plan: Option<&probe::PlanSummary>, requested: Option<u32>, cap: u32) -> u32 {
+    requested.unwrap_or_else(|| plan.map_or(cap, |p| p.context.min(u64::from(cap)) as u32))
+}
+
+#[test]
+fn quickstart_keeps_explicit_context_even_when_memory_is_uncertain() {
+    let plan = probe::PlanSummary {
+        fits: false, offload: plinth_hub::estimate::Offload::CpuOnly, context: 16_384,
+        vram_bytes: 0, ram_bytes: 1 << 30, disk_bytes: 0, kv_bytes: 0,
+    };
+    for estimate in [None, Some(&plan)] {
+        assert_eq!(quickstart_context(estimate, Some(262_144), 8192), 262_144);
+        assert_eq!(quickstart_context(estimate, None, 8192), 8192);
+    }
+    assert_eq!(quickstart_context(Some(&plan), None, 32_768), 16_384);
 }
 
 /// probe (early stop) -> pick the file -> download into the library (verified) -> `plinth run --smoke`:
@@ -583,29 +621,52 @@ pub fn quickstart(a: QuickstartArgs) -> Result<u8, Box<dyn std::error::Error>> {
     opts.ple_files = plinth_engines::qwen4::native_ple_files();
     opts.variant = a.variant.clone();
     opts.depth = ReadDepth::Quick;
-    let report = rt.block_on(probe::probe(&client, &repo, &rev, &opts))?;
+    let mut report = rt.block_on(probe::probe(&client, &repo, &rev, &opts))?;
+    // The default recommendation may have been estimated from a different file.
+    // Inspect its own header before downloading. Missing shape keys require a tensor table.
+    let unchecked = report.variants.iter()
+        .find(|v| Some(&v.id) == report.recommended_variant.as_ref() && !v.header_read)
+        .and_then(|v| v.files.first()).map(|f| f.path.clone());
+    if unchecked.is_some() || (report.header.is_some() && !report.variants.iter().any(|v| v.complete)) {
+        if let Some(path) = unchecked {
+            opts.variant = Some(path);
+        }
+        opts.depth = ReadDepth::Full;
+        report = rt.block_on(probe::probe(&client, &repo, &rev, &opts))?;
+    }
     if !out::json() {
         eprint!("{}", probe::human_summary(&report));
     }
-    let id = report.recommended_variant.clone().ok_or_else(|| out::check_failed("the repository has no GGUF variant this PC can run"))?;
-    let v = report.variants.iter().find(|v| v.id == id).ok_or("recommended variant missing from the report")?;
-    let plan = v.plan.as_ref().ok_or("no memory estimate for this variant")?;
+    let v = quickstart_variant(&report.variants, report.recommended_variant.as_deref(), a.variant.as_deref())
+        .ok_or_else(|| out::check_failed(match &a.variant {
+            Some(want) => format!("No complete variant matches {want:?}. Nothing was downloaded."),
+            None => "the repository has no complete standalone GGUF variant".to_string(),
+        }))?;
+    // A named file may be incomplete or a companion. A fallback chosen for the
+    // repository report must never replace that exact path for a download.
+    if let Some(want) = &a.variant {
+        if report.repo_files.iter().any(|f| f.path == *want) && !v.files.iter().any(|f| f.path == *want) {
+            return Err(out::check_failed(format!("No complete standalone model matches {want:?}. Nothing was downloaded.")));
+        }
+    }
+    let plan = v.plan.as_ref();
     let gb = v.total_bytes as f64 / 1e9;
     if stream {
         out::event("probe", json!({
             "repo": repo, "variant": v.id, "files": v.files.iter().map(|f| json!({ "path": f.path, "size": f.size })).collect::<Vec<_>>(),
-            "bytes": v.total_bytes, "vram_bytes": plan.vram_bytes, "ram_bytes": plan.ram_bytes, "context": plan.context, "fits": plan.fits,
+            "bytes": v.total_bytes, "vram_bytes": plan.map(|p| p.vram_bytes), "ram_bytes": plan.map(|p| p.ram_bytes),
+            "context": plan.map(|p| p.context), "fits": plan.map(|p| p.fits),
         }));
-    } else if !out::json() {
+    } else if let Some(plan) = plan.filter(|_| !out::json()) {
         println!("     variant {} ({} file(s), {:.2} GB), estimated {} VRAM / {} RAM at context {}", v.id, v.files.len(), gb, human_bytes(plan.vram_bytes), human_bytes(plan.ram_bytes), plan.context);
     }
-    if !plan.fits {
-        return Err(out::check_failed(format!("{} does not fit this PC at its recommended settings; pick a smaller variant with --variant", v.id)));
+    if !plan.is_some_and(|p| p.fits) {
+        out::note("Memory fit is uncertain. The engine may run slowly or fail to load. You can select a smaller --variant.");
     }
     if gb > a.max_gb {
         return Err(out::check_failed(format!("{:.2} GB is more than --max-gb {}; raise it if you really want this model", gb, a.max_gb)));
     }
-    let ctx = a.context.unwrap_or_else(|| plan.context.min(a.max_context as u64) as u32);
+    let ctx = quickstart_context(plan, a.context, a.max_context);
     let settings: Settings = SettingsStore::default_location().and_then(|s| s.load()).unwrap_or_default();
     let mut cfg = DownloaderConfig::from_settings(&settings);
     if !a.net.endpoints.is_empty() {
@@ -617,6 +678,7 @@ pub fn quickstart(a: QuickstartArgs) -> Result<u8, Box<dyn std::error::Error>> {
         if out::json() {
             out::print_json(json!({
                 "dry_run": true, "repo": repo, "variant": v.id, "context": ctx,
+                "estimated": plan.is_some(), "fits": plan.map(|p| p.fits),
                 "files": v.files.iter().map(|f| json!({ "path": f.path, "size": f.size })).collect::<Vec<_>>(),
                 "would_write_bytes": v.total_bytes, "guards": guards, "ok": ok,
             }))?;

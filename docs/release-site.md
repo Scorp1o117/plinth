@@ -2,6 +2,8 @@
 
 Publish the complete application release as GitHub Latest, with versioned Windows and Linux assets, the Windows updater signature and the signed update manifest. Use the same version for the tag, manifest and packages. Keep data releases and previews out of Latest. Prepare the source version and release notes with the product change or on the build ref. No follow-up site or README commit is needed.
 
+Release windows, risk-based review and the release coordinator's controls are in [maintenance-cadence.md](maintenance-cadence.md).
+
 Before rotating the manifest signer, [merge both public keys on main and verify both signatures](update-channel.md#key-rotation). A release-branch change alone leaves Pages unable to publish the new downloads.
 
 The tag workflow has no permissions and signals Pages via workflow_run. Pages runs on the default branch to respect the deployment environment. It reads the stable release directly, never downloads artifacts from the signal job, and checks package URLs, sizes and digests against the manifest. Before rendering, it verifies the original detached signature and its signed file name and version using the desktop manifest public keys. Pages publishes the exact verified bytes and signature without a private key. A missing package or mismatch stops deployment. The existing site remains live.

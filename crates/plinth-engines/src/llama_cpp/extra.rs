@@ -67,6 +67,10 @@ pub(crate) struct UserArgs {
     pub flash: Option<Option<bool>>,
     pub cache_k: Option<KvWord>,
     pub cache_v: Option<KvWord>,
+    /// The draft model / MTP cache planes (`-ctkd`/`-ctvd` and their aliases); llama.cpp defaults both to f16,
+    /// independent of the target model's `-ctk`/`-ctv`.
+    pub draft_cache_k: Option<KvWord>,
+    pub draft_cache_v: Option<KvWord>,
     pub gpu_layers: Option<Layers>,
     pub cpu_moe: Option<CpuMoeChoice>,
     pub draft_ngl: Option<Layers>,
@@ -99,6 +103,8 @@ impl UserArgs {
                 "flash" => "Flash Attention",
                 "cache_k" => "the K cache type",
                 "cache_v" => "the V cache type",
+                "draft_cache_k" => "the draft K cache type",
+                "draft_cache_v" => "the draft V cache type",
                 "gpu_layers" => "the layers on the graphics card",
                 "cpu_moe" | "n_cpu_moe" => "the experts kept in RAM",
                 "draft_ngl" => "the draft model's layers on the graphics card",
@@ -131,6 +137,12 @@ impl UserArgs {
         if let Some(KvWord::Unknown(w)) = &self.cache_v {
             why.push(w);
         }
+        if let Some(KvWord::Unknown(w)) = &self.draft_cache_k {
+            why.push(w);
+        }
+        if let Some(KvWord::Unknown(w)) = &self.draft_cache_v {
+            why.push(w);
+        }
         if self.names("gpu_layers") && matches!(self.gpu_layers, None | Some(Layers::Auto) | Some(Layers::All)) {
             why.push("the layers on the graphics card (`-ngl`)");
         }
@@ -153,6 +165,8 @@ enum Kind {
     Flash,
     CacheK,
     CacheV,
+    DraftCacheK,
+    DraftCacheV,
     GpuLayers,
     CpuMoe,
     NCpuMoe,
@@ -172,6 +186,8 @@ fn kind_of(label: &str) -> Kind {
         "flash" => Kind::Flash,
         "cache_k" => Kind::CacheK,
         "cache_v" => Kind::CacheV,
+        "draft_cache_k" => Kind::DraftCacheK,
+        "draft_cache_v" => Kind::DraftCacheV,
         "gpu_layers" => Kind::GpuLayers,
         "cpu_moe" => Kind::CpuMoe,
         "n_cpu_moe" => Kind::NCpuMoe,
@@ -184,6 +200,10 @@ fn kind_of(label: &str) -> Kind {
 }
 
 fn flag_kind(flag: &str) -> Option<(&'static str, Kind)> {
+    // llama.cpp's long-option lookup turns underscores into hyphens (b12971 common/arg.cpp); accept both spellings
+    // for matching only and keep the person's original argument verbatim for the engine.
+    let flag = crate::types::extra_args::canonical_flag(flag);
+    let flag = flag.as_ref();
     LLAMA_OVERRIDE_GROUPS.iter().find_map(|(label, flags)| flags.iter().find(|f| **f == flag).map(|_| (*label, kind_of(label))))
 }
 
@@ -265,6 +285,8 @@ pub(crate) fn parse(extra: &[String]) -> UserArgs {
             Kind::Flash => out.flash = Some(value.and_then(switch)),
             Kind::CacheK => out.cache_k = Some(kv(value)),
             Kind::CacheV => out.cache_v = Some(kv(value)),
+            Kind::DraftCacheK => out.draft_cache_k = Some(kv(value)),
+            Kind::DraftCacheV => out.draft_cache_v = Some(kv(value)),
             Kind::GpuLayers => out.gpu_layers = Some(value.map_or(Layers::Auto, layers)),
             Kind::CpuMoe => out.cpu_moe = Some(CpuMoeChoice::All),
             Kind::NCpuMoe => out.cpu_moe = Some(value.and_then(number).map_or(CpuMoeChoice::First(0), CpuMoeChoice::First)),
@@ -337,6 +359,10 @@ mod tests {
         assert_eq!(over(&["--no-mmproj-offload"]).mmproj_offload, Some(false));
         assert_eq!(over(&["-ctk", "q8_0"]).cache_k.as_ref().map(KvWord::word), Some("q8_0"));
         assert_eq!(over(&["--cache-type-k=bf16"]).cache_k.as_ref().map(KvWord::word), Some("bf16"));
+        // llama.cpp normalises underscores in long option names, so the same setting under that spelling is read too.
+        assert_eq!(over(&["--cache_type_k", "q4_0"]).cache_k.as_ref().map(KvWord::word), Some("q4_0"));
+        assert_eq!(over(&["--cache_type_k_draft", "q4_0"]).draft_cache_k.as_ref().map(KvWord::word), Some("q4_0"));
+        assert_eq!(over(&["--spec_draft_type_v", "q4_0"]).draft_cache_v.as_ref().map(KvWord::word), Some("q4_0"));
     }
 
     #[test]

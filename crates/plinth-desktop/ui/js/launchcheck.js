@@ -1,19 +1,37 @@
 // Studio previews the last engine list and gateway status. Neither a cached observation nor
-// a memory estimate can disable Start. Only the actual launch can refuse the selected files.
+// a memory estimate can disable Start, and a support list or an estimate is a caution beside Start, never a refusal:
+// only a fact that makes a start impossible before it is asked for (no engine build, its runtime files missing, a port
+// that is not ours) stops one. Everything else is the engine's own answer to the start it is given.
 import { escHtml as esc, hasKey, msgText, t } from './i18n.js';
+/** A finding that makes the start impossible before it is asked for. */
+const block = (e) => ({ ...e, severity: 'block' });
+/** A finding the person may still start past: a caution beside Start, with the next step that helps. */
+const warn = (e) => ({ ...e, severity: 'warn' });
 
 export function beforeLaunch(gateway, engine, verdict) {
-  if (gateway?.listening === false && gateway.error?.code) return gateway.error;
-  if (engine?.installed === false && !engine.linked) return { code: 'qeng_not_installed', params: { engine: engine.name } };
-  if (engine?.launch_missing_runtime?.length) return { code: 'launch_runtime', params: { detail: engine.launch_missing_runtime.join(', ') } };
+  if (gateway?.listening === false && gateway.error?.code) return block(gateway.error);
+  if (engine?.installed === false && !engine.linked) return block({ code: 'qeng_not_installed', params: { engine: engine.name } });
+  if (engine?.launch_missing_runtime?.length) return block({ code: 'launch_runtime', params: { detail: engine.launch_missing_runtime.join(', ') } });
+  // A support list and a memory estimate are labels, never a start gate: the person may try, and the engine decides.
   if (engine?.support?.level === 'unsupported' || verdict?.level === 'unsupported') {
-    return { code: 'launch_support', params: { detail: engine?.support?.level === 'unsupported'
-      ? engine.support.reasons?.join('\n') : msgText(verdict.reason) } };
+    return warn({ code: 'launch_support', params: { detail: engine?.support?.level === 'unsupported'
+      ? engine.support.reasons?.join('\n') : msgText(verdict.reason) } });
   }
   if (engine?.ram_note || verdict?.level === 'insufficient') {
-    return { code: 'launch_memory', params: { detail: msgText(engine?.ram_note || verdict.reason) } };
+    return warn({ code: 'launch_memory', params: { detail: msgText(engine?.ram_note || verdict.reason) } });
   }
   return null;
+}
+
+/** The caution beside Start for an advisory finding: the same reason and next step a failure would show, drawn as
+ *  advice. Nothing is disabled, nothing is retried and the start is still the person's own click. */
+export function launchAdvice(error) {
+  const issue = launchIssue(error);
+  return `<div class="notice caution launch-advice" role="status">
+    <div class="grow"><p class="t-item">${esc(t('launchCheck.before'))}</p><p class="t-meta">${esc(issue.reason)}</p></div>
+    <button class="btn btn-ghost sm" data-action="${issue.action}">${esc(issue.label)}</button>
+    <details><summary>${esc(t('launchCheck.details'))}</summary><pre dir="auto">${esc(issue.raw)}</pre></details>
+  </div>`;
 }
 
 // Old history rows and engine crashes can predate server-side redaction. Never dump the
@@ -33,7 +51,9 @@ const prepare = ['choose-location', 'act.go_prepare'];
 const logs = ['open-logs', 'act.open_logs'];
 
 function recovery(code, p, raw) {
-  const what = hasKey('msg.' + code + '.what') ? t('msg.' + code + '.what', p) : t('launchCheck.unknown');
+  const what = hasKey('msg.' + code + '.what') ? t('msg.' + code + '.what', p)
+    : hasKey('msg.' + code) ? t('msg.' + code, p)
+    : t('launchCheck.unknown');
   switch (code) {
     case 'gateway_port_taken': return [t('launchCheck.port', { port: Number(p.port) || '—' }), settings];
     case 'gateway_open_failed': case 'gateway_failed': return [t('launchCheck.gateway'), settings];
@@ -45,9 +65,19 @@ function recovery(code, p, raw) {
     case 'engine_download_needed': case 'qeng_not_installed': case 'no_build': return [t('launchCheck.engine'), prepare];
     case 'qeng_unsupported': return [t('launchCheck.hardware'), engines];
     case 'start_unknown_arch': case 'engine_unknown': return [t('launchCheck.arch'), engines];
-    case 'qeng_needs_convert': case 'start_pack_too_old': return [what, prepare];
+    case 'qeng_needs_convert': {
+      // Sizes are measured at the conversion target. The legacy drive hint is only a letter on Windows;
+      // a slash or backslash is not a volume label. Missing hints must not hide real measurements.
+      const sizeKnown = Number.isFinite(p.size) && p.size >= 0;
+      const drive = typeof p.drive === 'string' && p.drive.length === 1 && /[a-z]/i.test(p.drive) ? p.drive.toUpperCase() : null;
+      const free = Number.isFinite(p.free) && p.free >= 0 ? p.free : null;
+      return [sizeKnown ? msgText({ code, params: { ...p, drive, free } }) : what, prepare];
+    }
+    case 'start_pack_too_old': return [what, prepare];
     case 'strata_ple_missing': case 'strata_tokenizer_missing': case 'strata_no_ple_source': return [what, prepare];
     case 'start_model_unreadable': case 'shard_missing': case 'not_gguf': case 'model_files_missing': return [what, ['choose-file', 'studio.see_downloaded']];
+    // The sentence names the profile and the file and says the saved profile is kept: both halves are the explanation.
+    case 'profile_not_in_library': return [msgText({ code, params: p }), ['choose-file', 'studio.see_downloaded']];
     case 'params_file_invalid': case 'params_file_conflict': case 'params_file_unwritable': case 'invalid_preset': case 'profile_unusable': case 'profile_engine_mismatch': return [what, params];
     case 'start_failed': case 'unsupported': case 'engine_crashed':
       if (/0xc0000135|-1073741515|status_dll_not_found|error while loading shared libraries|cannot open shared object file|(?:missing|not found|could not load).*\.dll|\.dll.*(?:missing|not found|was not found)|os error 126\b/i.test(raw)) {

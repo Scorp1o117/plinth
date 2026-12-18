@@ -13,6 +13,39 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    /// A staging folder could not be moved to its final name while installing an engine. `operation` names the step,
+    /// `from` and `to` are the source and destination, `os_error` is the OS error number of the last attempt (kept even
+    /// when the bounded wait appended its explanation) and `source` keeps the OS error and that explanation.
+    #[error("could not {operation} ({from} -> {to}): {source}")]
+    InstallMove {
+        operation: &'static str,
+        from: PathBuf,
+        to: PathBuf,
+        os_error: Option<i32>,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The existing destination could not be moved aside before the replacement, so it is still untouched at `path`.
+    #[error("could not move the existing folder aside at {path}: {source}")]
+    InstallMoveAside {
+        path: PathBuf,
+        os_error: Option<i32>,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// A replacement parked the previous folder under `backup` but could neither publish the new folder nor move the
+    /// previous one back. The backup is kept (never removed automatically) and the message tells the person where it is.
+    #[error("could not put the new files in place at {destination}; the previous folder is kept at {backup} for recovery: {reason}")]
+    InstallNeedsRecovery {
+        operation: &'static str,
+        destination: PathBuf,
+        backup: PathBuf,
+        os_error: Option<i32>,
+        reason: String,
+    },
+
     #[error("json error in {path}: {source}")]
     Json {
         path: PathBuf,
@@ -137,6 +170,11 @@ pub fn is_old_pack_refusal(text: &str) -> bool {
     text.to_lowercase().contains("layer count is not whole groups of 4")
 }
 
+// This Strata refusal is an error even though the engine does not print an `error:` marker.
+pub(crate) fn is_strata_serve_refusal(line: &str) -> bool {
+    line.trim().starts_with("strata serve: needs --spec T and --prefill CHUNK")
+}
+
 /// The last line an engine itself called an error (`error: ...`, `basalt: error: ...`, `[error] ...`), trimmed.
 /// A start failure that only carries the generic line (an HTTP status, `the engine did not become ready`, ...)
 /// hides the line the engine actually wrote before it exited; the owner of the 16 GB Basalt run
@@ -148,6 +186,9 @@ pub fn last_engine_error_line(log_tail: &str) -> Option<String> {
         let t = l.trim();
         if t.is_empty() || (t.starts_with('[') && t.ends_with(']')) {
             return None;
+        }
+        if is_strata_serve_refusal(t) {
+            return Some(t.to_owned());
         }
         let low = t.to_lowercase();
         // `error:` at the start, or after a `word:`/`word ` prefix the engine puts in front of it
@@ -216,9 +257,24 @@ impl plinth_core::msg::HasCode for Error {
     fn coded(&self) -> Coded {
         match self {
             Error::Io { path, source } => plinth_core::msg::io_coded(path, source),
+            Error::InstallMove { operation, to, os_error, source, .. } => Coded::new(Code::EngineInstallMoveFailed)
+                .path("path", to)
+                .with("operation", *operation)
+                .with("os_error", os_error.map(|n| n.to_string()).unwrap_or_default())
+                .with("detail", source.to_string()),
+            Error::InstallMoveAside { path, os_error, source } => Coded::new(Code::EngineInstallMoveFailed)
+                .path("path", path)
+                .with("operation", "move the existing folder aside for replacement")
+                .with("os_error", os_error.map(|n| n.to_string()).unwrap_or_default())
+                .with("detail", source.to_string()),
+            Error::InstallNeedsRecovery { operation, destination, backup, os_error, reason } => Coded::new(Code::EngineInstallMoveFailed)
+                .path("path", destination)
+                .with("operation", *operation)
+                .with("os_error", os_error.map(|n| n.to_string()).unwrap_or_default())
+                .with("detail", format!("{reason} The previous folder is kept at {} for recovery.", backup.display())),
             Error::Json { path, source } => Coded::new(Code::JsonUnreadable).path("path", path).with("detail", source.to_string()),
             Error::NotGguf { path, reason } => Coded::new(Code::NotGguf).path("path", path).with("reason", reason.clone()),
-            Error::ShardMissing { expected, missing, renamed } => Coded::new(Code::ShardMissing).with("expected", *expected).with("missing", missing.clone()).with("renamed", renamed.clone()),
+            Error::ShardMissing { expected, missing, renamed } => Coded::new(Code::ShardMissing).with("expected", *expected).with("missing", missing.clone()).with("renamed", renamed.clone()).with("ple_reason", ""),
             Error::NoBuild { engine } => Coded::new(Code::NoBuild).with("engine", engine.clone()),
             Error::Unsupported(m) => Coded::new(Code::Unsupported).with("detail", m.clone()),
             Error::Download { url, reason } => Coded::new(Code::EngineDownloadFailed).with("url", url.clone()).with("reason", reason.clone()),
@@ -363,11 +419,62 @@ mod code_tests {
     }
 
     #[test]
+    fn a_failed_engine_move_keeps_its_code_path_operation_and_original_error() {
+        // issue #361: Windows refuses the final folder move with access denied (5) while another program holds a
+        // file in the staging folder; that must not be reported as "No permission to write here, try a folder of
+        // your own". The code, destination path, operation and original OS error stay in the message.
+        let from = PathBuf::from(r"D:\lib\engines\polystrata\.installing");
+        let to = PathBuf::from(r"D:\lib\engines\polystrata\0.1.66-cuda13");
+        let e = Error::InstallMove {
+            operation: "move the engine build into place",
+            from: from.clone(),
+            to: to.clone(),
+            os_error: Some(5),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Access is denied. (os error 5). Another program still has files in it open; try again in a moment",
+            ),
+        };
+        let c = e.coded();
+        assert_eq!(c.code, Code::EngineInstallMoveFailed);
+        assert_eq!(c.params["path"], to.to_string_lossy().to_string());
+        assert_eq!(c.params["operation"], "move the engine build into place");
+        assert_eq!(c.params["os_error"], "5");
+        let detail = c.params["detail"].as_str().unwrap();
+        assert!(detail.contains("os error 5") && detail.contains("Another program still has files in it open"), "{detail}");
+        let en = c.english();
+        assert!(en.contains("Could not put the engine files in place") && en.contains(&to.to_string_lossy().to_string()), "{en}");
+        assert!(en.contains("Another program still has files in it open"), "{en}");
+        assert!(!en.contains("No permission to write here") && !en.contains("folder of your own"), "{en}");
+        assert!(e.to_string().contains(&from.to_string_lossy().to_string()) && e.to_string().contains("os error 5"), "{e}");
+        assert!(c.missing().is_empty(), "{:?}", c.missing());
+    }
+
+    #[test]
     fn every_variant_gives_a_complete_message() {
         let p = PathBuf::from("D:\\lib");
         let s = || "x".to_string();
         let all = vec![
             Error::Io { path: p.clone(), source: std::io::Error::other("x") },
+            Error::InstallMove {
+                operation: "move the engine build into place",
+                from: p.clone(),
+                to: p.clone(),
+                os_error: Some(5),
+                source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Access is denied. (os error 5). Another program still has files in it open"),
+            },
+            Error::InstallMoveAside {
+                path: p.clone(),
+                os_error: Some(5),
+                source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Access is denied. (os error 5). Another program still has files in it open"),
+            },
+            Error::InstallNeedsRecovery {
+                operation: "move the engine build into place",
+                destination: p.clone(),
+                backup: p.join("0.1.66-cuda13.replaced-1-0"),
+                os_error: Some(183),
+                reason: s(),
+            },
             Error::Json { path: p.clone(), source: serde_json::from_str::<u8>("x").unwrap_err() },
             Error::NotGguf { path: p.clone(), reason: s() },
             Error::ShardMissing { expected: 2, missing: s(), renamed: String::new() },

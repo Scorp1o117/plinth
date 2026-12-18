@@ -342,7 +342,10 @@ fn resolve_tokenizer(dir: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn engine_args(shard1: &Path, ctx: u32, device_args: &[String], t: &control::EngineTuning, draft_vocab: Option<&Path>, extra: &[String]) -> Vec<String> {
-    let mut a = vec!["--model".to_string(), shard1.to_string_lossy().into_owned(), "--max-context".into(), ctx.to_string()];
+    let mut a = vec!["--model".to_string(), shard1.to_string_lossy().into_owned()];
+    if control::extra_context(extra).is_none() {
+        a.extend(["--max-context".into(), ctx.to_string()]);
+    }
     // the graphics cards, only when this build's own help documents the flag (see `crate::multigpu`): an engine without it picks
     // the cards itself, and Plinth does not name a card a build might refuse
     a.extend(device_args.iter().cloned());

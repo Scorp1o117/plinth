@@ -930,7 +930,15 @@ pub fn asset_matches_backend_for(engine: EngineId, backend: Backend, name: &str,
     };
     match engine {
         EngineId::Strata => {
-            if strata.is_empty() || !name.starts_with("strata-q4-lite-") || !name.ends_with(strata) {
+            // Upstream's Linux archive names use RX-family suffixes for these two builds.
+            // Keep the generic names valid but never treat an RDNA2 archive as RDNA3, or
+            // let the Linux aliases select a Windows package.
+            let linux_variant = platform == HostPlatform::Linux && match backend {
+                Backend::HipRdna2 => name.ends_with("-hip-rx6000.tar.gz"),
+                Backend::HipRdna3 => name.ends_with("-hip-rx7900.tar.gz"),
+                _ => false,
+            };
+            if strata.is_empty() || !name.starts_with("strata-q4-lite-") || !(name.ends_with(strata) || linux_variant) {
                 return false;
             }
             match platform {
@@ -1271,6 +1279,26 @@ mod tests {
         assert!(asset_matches_backend_for(EngineId::Polystrata, Backend::Cuda13, "strata-poly-linux-x64-cuda13-7c16e2d38bef8f3b.tar.gz", HostPlatform::Linux));
         assert!(!asset_matches_backend_for(EngineId::Polystrata, Backend::HipRdna3, "strata-poly-linux-x64-hip-rdna3-12b1aa6eb62bc3af.tar.gz", HostPlatform::Linux));
     }
+
+    #[test]
+    fn strata_linux_accepts_only_the_matching_amd_family_archive() {
+        use crate::platform::HostPlatform::{Linux, Windows};
+        for (backend, wrong, suffix, legacy) in [
+            (Backend::HipRdna2, Backend::HipRdna3, "rx6000", "rdna2"),
+            (Backend::HipRdna3, Backend::HipRdna2, "rx7900", "rdna3"),
+        ] {
+            let linux = format!("strata-q4-lite-0.1.79-linux-x86_64-hip-{suffix}.tar.gz");
+            let windows = format!("strata-q4-lite-0.1.79-windows-x86_64-hip-{suffix}.tar.gz");
+            let old = format!("strata-q4-lite-0.1.79-linux-x86_64-hip-{legacy}.tar.gz");
+            assert!(asset_matches_backend_for(EngineId::Strata, backend, &linux, Linux));
+            assert!(asset_matches_backend_for(EngineId::Strata, backend, &old, Linux));
+            assert!(!asset_matches_backend_for(EngineId::Strata, wrong, &linux, Linux));
+            assert!(!asset_matches_backend_for(EngineId::Strata, backend, &linux, Windows));
+            assert!(!asset_matches_backend_for(EngineId::Strata, backend, &windows, Windows));
+            assert!(!asset_matches_backend_for(EngineId::Polystrata, backend, &linux, Linux));
+        }
+    }
+
 
     #[test]
     fn nightly_tag_is_read_from_the_notes() {

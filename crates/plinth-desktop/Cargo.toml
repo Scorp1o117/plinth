@@ -29,6 +29,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
 fs4 = { workspace = true }
+same-file.workspace = true
 percent-encoding = "2"
 tempfile = { workspace = true }
 plinth-core = { workspace = true }

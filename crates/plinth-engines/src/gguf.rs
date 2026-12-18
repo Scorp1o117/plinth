@@ -452,6 +452,24 @@ pub(crate) mod testutil {
             self.kv_n += 1;
             self
         }
+        pub fn u32_array(mut self, k: &str, items: &[u32]) -> Self {
+            s(&mut self.kv, k);
+            self.kv.extend(9u32.to_le_bytes());
+            self.kv.extend(4u32.to_le_bytes());
+            self.kv.extend((items.len() as u64).to_le_bytes());
+            for v in items {
+                self.kv.extend(v.to_le_bytes());
+            }
+            self.kv_n += 1;
+            self
+        }
+        pub fn f32(mut self, k: &str, v: f32) -> Self {
+            s(&mut self.kv, k);
+            self.kv.extend(6u32.to_le_bytes());
+            self.kv.extend(v.to_le_bytes());
+            self.kv_n += 1;
+            self
+        }
         pub fn data(mut self, n: usize) -> Self {
             self.data_len = n;
             self

@@ -9,7 +9,7 @@ use super::{
     settings,
     state::{now_ms, App, LogLine},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use plinth_core::msg::{Code, Coded};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -47,6 +47,43 @@ pub async fn hub_search(app: A<'_>, req: SearchReq) -> R<Vec<Value>> {
             if let Some(repo) = hubmap::local_fallback_repo(&q) {
                 if let Ok(c) = local_card(&app, &repo).await {
                     return Ok(vec![c]);
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SearchPageReq {
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    sort: String,
+    /// Opaque cursor from the previous page; absent for the first page.
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+/// One page of model search: the first six cards and, when more matches remain, a cursor
+/// for the next page (`hub_search` stays the first-page-only command older callers use).
+#[tauri::command]
+pub async fn hub_search_page(app: A<'_>, req: SearchPageReq) -> R<Value> {
+    let app = app.inner().clone();
+    let q = req.query.trim().to_string();
+    // `local/<folder>` is a folder of this PC, and its name may hold a space: it never goes to the Hub.
+    if let Some(repo) = library::local_repo(&q) {
+        return Ok(json!({ "cards": vec![local_card(&app, &repo).await?], "next": null, "has_more": false }));
+    }
+    match hubmap::search_page(&app, &q, &req.sort, req.cursor.as_deref()).await {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            // Offline or Hub down: a repo that is already in the library can still be shown from its files.
+            if req.cursor.is_none() {
+                if let Some(repo) = hubmap::local_fallback_repo(&q) {
+                    if let Ok(c) = local_card(&app, &repo).await {
+                        return Ok(json!({ "cards": vec![c], "next": null, "has_more": false }));
+                    }
                 }
             }
             Err(e)
@@ -210,11 +247,17 @@ pub struct PlanArgs {
     /// `huggingface` / `modelscope`, when the card came from a registry search or a link.
     #[serde(default)]
     source: Option<String>,
+    /// The exact library file id the page picked; absent for the old repo/file lookup.
+    #[serde(default)]
+    library_id: Option<String>,
+    /// Explicit user choice to fetch the published vision projector (never implied by a normal plan/run).
+    #[serde(default)]
+    download_projector: bool,
 }
 
 impl From<PlanArgs> for PlanReq {
     fn from(a: PlanArgs) -> PlanReq {
-        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root, revision: a.revision, smart_source_commit: a.smart_source_commit, source: a.source }
+        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root, revision: a.revision, smart_source_commit: a.smart_source_commit, source: a.source, library_id: a.library_id, download_projector: a.download_projector }
     }
 }
 
@@ -309,6 +352,8 @@ pub async fn download_retry_plan(handle: AppHandle, app: A<'_>, req: TaskReq) ->
         // ModelScope already uses the pinned revision as its local key. The separate
         // network pin is only needed for an automatic HF download stored under main.
         smart_source_commit: if record["revision"].is_null() { field("smart_source_commit") } else { None },
+        library_id: None,
+        download_projector: false,
     };
     let result = prepare::plan(app.inner(), &handle, input).await?;
     let mut plans = app.plans.lock().unwrap();
@@ -392,7 +437,7 @@ pub async fn engine_install_plan(app: A<'_>, req: EngineReq) -> R<Value> {
     tokio::task::spawn_blocking(move || super::qeng::install_plan_blocking(&a, &root, id, &facts, free))
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|u| u.plain())
+        .map_err(|u| u.json().to_string())
 }
 
 #[tauri::command]
@@ -410,7 +455,7 @@ pub async fn engine_install(handle: AppHandle, app: A<'_>, req: EngineReq) -> R<
         let plan = tokio::task::spawn_blocking(move || super::qeng::install_plan_blocking(&a, &r2, id, &planning_facts, free))
             .await
             .map_err(|e| e.to_string())?
-            .map_err(|u| u.plain())?;
+            .map_err(|u| u.json().to_string())?;
         super::guard::check_run(&plan, req.confirm).map_err(|u| u.plain())?;
         let approved_bytes = plan["download_bytes"].as_u64().unwrap_or(0);
         let (task, ctl) = app.register_task("engine")?;
@@ -633,28 +678,58 @@ pub struct SettingsReq {
     patch: Value,
 }
 
+/// Distinguishes a missing field (outer `None`) from an explicit JSON `null` (inner `None`, meaning clear).
+fn present_option<'de, D>(de: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(de)?))
+}
+
 #[derive(Deserialize)]
 pub struct ModelSettingsReq {
     model: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_option")]
     ple_gguf: Option<Option<String>>,
 }
 
 /// Save (or clear, with null) the PLE table file the person chose for a model (issue #62): the file
 /// must be a model id below the library holding `per_layer_token_embd.weight`, checked here.
+fn ple_settings_error(e: plinth_engines::manage::ManageError) -> String {
+    let coded = e.coded();
+    if matches!(coded.code, Code::StrataNoPleSource | Code::ShardMissing | Code::StrataPleOutsideLibrary) {
+        super::errors::coded_string(&coded)
+    } else {
+        super::errors::coded_string(&super::errors::coded(Code::Unsupported, &[("detail", json!(e.message))]))
+    }
+}
+
 #[tauri::command]
 pub async fn model_settings_set(app: A<'_>, req: ModelSettingsReq) -> R<Value> {
     let Some(ple) = req.ple_gguf else { return Err(super::errors::err(Code::InvalidRequest, &[("detail", json!("ple_gguf is required"))])); };
     let root = app.library_root().await;
-    let id = req.model.clone();
-    let ple2 = ple.clone();
+    save_model_ple_setting(root, req.model, ple).await
+}
+
+/// The settings-toolbar and Prepare-picker save path for the explicit PLE table (shared with the tests).
+pub(super) async fn save_model_ple_setting(root: std::path::PathBuf, id: String, ple: Option<String>) -> R<Value> {
+    let lib = plinth_engines::Library::new(&root);
+    // The picker returns an absolute path; the settings store keeps a library file id. Map it here (never copy or
+    // rename the file) and let the store validate the choice in the owning model's context before saving anything.
+    let ple2 = match ple.as_deref() {
+        Some(value) => Some(plinth_engines::modelmeta::ple_setting_file_id(&lib, value).map_err(ple_settings_error)?),
+        None => None,
+    };
     tokio::task::spawn_blocking(move || {
         let lib = plinth_engines::Library::new(&root);
-        plinth_engines::modelmeta::ModelStore::new(&lib).set_ple_gguf(&id, ple2.as_deref())
+        // Validate against the row's resolved model path (the verified mixed-split source alias when there is one),
+        // not only the library folder's stored first shard which sees the referenced later shards as missing.
+        let model_path = library::resolved_ple_model_path(&root, &id);
+        plinth_engines::modelmeta::ModelStore::new(&lib).set_ple_gguf_with_model_path(&id, ple2.as_deref(), model_path.as_deref())
     })
     .await
     .map_err(|e| super::errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
-    .map_err(|e| super::errors::from_engines(&plinth_engines::Error::Unsupported(e.message)).plain())?;
+    .map_err(ple_settings_error)?;
     Ok(json!({ "ok": true }))
 }
 
@@ -694,13 +769,19 @@ pub struct TailReq {
 
 /// App log plus the tail of the running engine's own stderr (`source: "engine"`).
 #[tauri::command]
-pub fn logs_tail(app: A<'_>, req: TailReq) -> Vec<LogLine> {
+pub async fn logs_tail(app: A<'_>, req: TailReq) -> R<Vec<LogLine>> {
     let n = if req.n == 0 { 200 } else { req.n };
+    let app = app.inner().clone();
+    tokio::task::spawn_blocking(move || read_logs_tail(&app, n)).await.map_err(|e| e.to_string())
+}
+
+fn read_logs_tail(app: &App, n: usize) -> Vec<LogLine> {
     let mut out: Vec<LogLine> = {
         let g = app.logs.lock().unwrap();
         g.iter().cloned().collect()
     };
-    if let Some(dir) = app.run_dir.lock().unwrap().clone() {
+    let run_dir = app.run_dir.lock().unwrap().clone();
+    if let Some(dir) = run_dir {
         let f = dir.join("stderr.log");
         if let Ok(text) = std::fs::read_to_string(&f) {
             let ts = std::fs::metadata(&f).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or_else(now_ms);
@@ -1043,4 +1124,19 @@ pub fn about_info(handle: AppHandle) -> Value {
         "notices": found.as_ref().map(|(_, t)| t.as_str()).unwrap_or(""),
         "notices_path": found.as_ref().map(|(p, _)| p.display().to_string()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_settings_request_distinguishes_a_missing_ple_field_from_json_null_clear() {
+        let missing: ModelSettingsReq = serde_json::from_value(json!({ "model": "m" })).unwrap();
+        assert!(missing.ple_gguf.is_none(), "a missing field is still required");
+        let clear: ModelSettingsReq = serde_json::from_value(json!({ "model": "m", "ple_gguf": null })).unwrap();
+        assert!(matches!(clear.ple_gguf, Some(None)), "JSON null must mean clear, not an absent field");
+        let set: ModelSettingsReq = serde_json::from_value(json!({ "model": "m", "ple_gguf": "o/main/PLE.gguf" })).unwrap();
+        assert!(matches!(set.ple_gguf, Some(Some(ref s)) if s == "o/main/PLE.gguf"));
+    }
 }

@@ -319,6 +319,22 @@ impl ModelFiles {
                         v.push(plain);
                         continue;
                     }
+                    // The same unrenamed part with a differently cased .gguf extension. Exact
+                    // canonical names win above; one extension variant is accepted, several are ambiguous.
+                    match unrenamed_extension_shard_in(dir, &parsed.base, i, count) {
+                        Ok(Some(p)) => {
+                            v.push(p);
+                            continue;
+                        }
+                        Err(()) => {
+                            return Err(Error::ShardMissing {
+                                expected: count,
+                                missing: plain.file_name().unwrap().to_string_lossy().into_owned(),
+                                renamed: String::new(),
+                            });
+                        }
+                        Ok(None) => {}
+                    }
                     // A downloader renamed this part (`...-00002-of-00002-2.gguf`): the part is there
                     // under another name, and the model is still whole. It is paired by its core, and
                     // the rename is named in the failure when no copy of the part can be paired at all.
@@ -353,6 +369,16 @@ impl ModelFiles {
             }
             None => (file_name.trim_end_matches(".gguf").to_string(), vec![path.to_path_buf()]),
         };
+        Ok(Self::assemble(stem, shards)?)
+    }
+
+    /// Builds the model record from an already resolved list of present parts (used by the Strata-only
+    /// missing-PLE-last-piece pairing after its structural proof, and by [`from_gguf`](Self::from_gguf)).
+    pub(crate) fn from_present_parts(stem: String, shards: Vec<PathBuf>) -> Result<Self> {
+        Self::assemble(stem, shards)
+    }
+
+    fn assemble(stem: String, shards: Vec<PathBuf>) -> Result<Self> {
         let mut facts = gguf::read_facts(&shards[0])?;
         // A LoRA adapter is not a model: its header says so (`general.type=adapter`), and an engine
         // given it fails deep inside its own loader. Name it here, where every caller opens the file.
@@ -391,6 +417,72 @@ impl ModelFiles {
     pub fn first(&self) -> &Path {
         &self.shards[0]
     }
+}
+
+/// Whether `name` is `expected` with only the `.gguf` extension's ASCII case different. The full
+/// stem must match exactly: `parse_shard_name` reads numeric fields with `u32::from_str`, which
+/// accepts a leading `+`, so `m-+0002-of-00002.GGUF` must not stand in for `m-00002-of-00002.gguf`.
+pub fn extension_case_variant(name: &str, expected: &str) -> bool {
+    let Some(stem) = expected.strip_suffix(".gguf") else { return false };
+    let Some((name_stem, ext)) = name.rsplit_once('.') else { return false };
+    name_stem == stem && ext.eq_ignore_ascii_case("gguf")
+}
+
+/// The unique unrenamed file in `dir` for part `index` of `base`/`total` whose `.gguf` extension
+/// differs only in case from the plain lowercase name. `Err(())` means several distinct case variants exist.
+pub fn unrenamed_extension_shard_in(dir: &Path, base: &str, index: u32, total: u32) -> std::result::Result<Option<PathBuf>, ()> {
+    let expected = format!("{base}-{index:05}-of-{total:05}.gguf");
+    let mut found: Option<PathBuf> = None;
+    for e in std::fs::read_dir(dir).map_err(|_| ())?.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(parsed) = plinth_core::shard::parse_shard_name(name) else { continue };
+        if !parsed.renamed && extension_case_variant(name, &expected) {
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some(p);
+        }
+    }
+    Ok(found)
+}
+
+/// The present parts of a split GGUF named by `path`, resolved the same way [`ModelFiles::from_gguf`] resolves them
+/// (plain name first, one unrenamed `.gguf` extension case variant with the same full stem, then one downloader-renamed
+/// copy). A missing entry is `None`; several extension variants make `split_parts_of` return `None` altogether, never
+/// an absent part. This reads only directory entries.
+pub(crate) struct SplitParts {
+    pub base: String,
+    pub total: u32,
+    pub present: Vec<Option<PathBuf>>,
+}
+
+pub(crate) fn split_parts_of(path: &Path) -> Option<SplitParts> {
+    let file_name = path.file_name().and_then(|n| n.to_str())?;
+    let parsed = plinth_core::shard::parse_shard_name(file_name)?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let total = parsed.total;
+    let mut present = Vec::with_capacity(total as usize);
+    for i in 1..=total {
+        let plain = dir.join(format!("{}-{i:05}-of-{total:05}.gguf", parsed.base));
+        let found = if plain.is_file() {
+            Some(plain)
+        } else {
+            // Resolve exactly like ModelFiles::from_gguf: one unrenamed `.gguf` extension case
+            // variant with the same full stem, then a unique downloader-renamed copy. Several
+            // extension variants are ambiguous, not an absent part that a PLE table may replace.
+            match unrenamed_extension_shard_in(dir, &parsed.base, i, total) {
+                Ok(Some(p)) => Some(p),
+                Err(()) => return None,
+                Ok(None) => renamed_shard_in(dir, &parsed.base, i, total),
+            }
+        };
+        present.push(found);
+    }
+    Some(SplitParts { base: parsed.base, total, present })
 }
 
 /// The file in `dir` that is part `index` of the split `base`/`total` under a downloader-renamed
@@ -470,8 +562,7 @@ pub struct LaunchOptions {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mtp: bool,
     /// Keep every part of this launch off the graphics card even on a GPU build: `-ngl 0`, the draft model with `-ngld 0`,
-    /// the vision projector with `--no-mmproj-offload`. Set by auto-load when the approved estimate is the processor plan,
-    /// so the plan that was approved is the plan that runs. Never saved with a model's launch.
+    /// the vision projector with `--no-mmproj-offload`. Explicit only, never inferred from a fit report.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_cpu: bool,
     /// The per-layer token table (PLE) Strata reads with `--ple-gguf`, when the person chose the file
@@ -479,6 +570,8 @@ pub struct LaunchOptions {
     /// model's shards (a standalone PLE table next to a single-file model, or a shard kept in another
     /// folder). Unset: the shard that holds the tensor, as always. Validated where it is used (see
     /// [`crate::qwen4::validate_ple_file`]): a file without the tensor is refused, never passed on.
+    /// For Strata's GGUF route an explicit pure PLE file may also fill a missing last split piece only
+    /// when both headers prove the missing piece is only the PLE table (see `qwen4::open_gguf_with_ple`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ple_gguf: Option<PathBuf>,
     /// Extra engine arguments the person added (issue #74): one element per argument, appended after everything Plinth
@@ -1000,7 +1093,8 @@ impl Tuning {
     /// The fields that are set and that `engine` has no option for.
     pub fn ignored_by(&self, engine: EngineId, strata_native: bool) -> Vec<&'static str> {
         let ok = Self::supported(engine, strata_native);
-        self.set_fields().into_iter().filter(|f| !ok.contains(f)).collect()
+        let spec_off = engine == EngineId::Strata && !strata_native && self.drafting == Some(Drafting::Off);
+        self.set_fields().into_iter().filter(|f| !ok.contains(f) && !(spec_off && *f == "drafting")).collect()
     }
 
     /// A plan warning for the fields set that `engine` ignores, or `None`.
@@ -1303,7 +1397,7 @@ impl LaunchSpec {
 }
 
 /// Quotes one argument for `cmd.exe` / the MSVC argv parser. Plain words pass through unchanged.
-fn quote_cmd(a: &str) -> String {
+pub(crate) fn quote_cmd(a: &str) -> String {
     let plain = !a.is_empty()
         && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/\\=,+@".contains(c));
     if plain {
@@ -1496,6 +1590,8 @@ pub mod extra_args {
         ("flash", &["-fa", "--flash-attn"]),
         ("cache_k", &["-ctk", "--cache-type-k"]),
         ("cache_v", &["-ctv", "--cache-type-v"]),
+        ("draft_cache_k", &["--spec-draft-type-k", "-ctkd", "--cache-type-k-draft"]),
+        ("draft_cache_v", &["--spec-draft-type-v", "-ctvd", "--cache-type-v-draft"]),
         ("gpu_layers", &["-ngl", "--gpu-layers", "--n-gpu-layers"]),
         ("cpu_moe", &["-cmoe", "--cpu-moe"]),
         ("n_cpu_moe", &["-ncmoe", "--n-cpu-moe"]),
@@ -1504,17 +1600,11 @@ pub mod extra_args {
         ("device", &["-dev", "--device"]),
         ("mmproj_offload", &["--mmproj-offload", "--no-mmproj-offload"]),
     ];
-    /// The flags the Strata engine program itself takes (its native and GGUF routes in `strata::native_args`/`gguf_args`):
-    /// the model/pack paths, the context, the device, `--kv` and the reserves Plinth sizes and passes. `--vision` is
-    /// Plinth-owned too: the engine opens a picture file Plinth itself names.
+    // Keep ownership of paths and devices. Inference arguments override generated values.
     const STRATA_OWNED: &[&str] = &[
-        "--model", "--pack", "--native", "--native-dense-gguf", "--ple-gguf", "--expert-profile", "--max-ctx",
-        "--max-context", "--device", "--gpu", "--kv", "--vram-reserve", "--vram-reserve-mib", "--vision",
+        "--model", "--pack", "--native", "--native-dense-gguf", "--ple-gguf", "--expert-profile", "--device", "--gpu", "--vision",
     ];
-    /// The flags the PolyStrata engine program itself takes (`polystrata::engine_args`). `--kv` and `--conversation-cache-mib`
-    /// are **not** here: a person may name either in their extra arguments, and it then wins over Plinth's own value (Plinth
-    /// writes no second copy, and their word is what the estimate uses too).
-    const POLYSTRATA_OWNED: &[&str] = &["--model", "--max-context", "--max-ctx", "--device", "--gpu"];
+    const POLYSTRATA_OWNED: &[&str] = &["--model", "--device", "--gpu"];
 
     /// Whether the person's own extra arguments name the thinking level the engine takes at start: `--reasoning-effort
     /// <level>`, or the `--reasoning-effort=<level>` spelling.
@@ -1527,8 +1617,20 @@ pub mod extra_args {
         args.iter().any(|a| a == "--reasoning-effort" || a.starts_with("--reasoning-effort="))
     }
 
+    /// llama.cpp's long option lookup turns underscores into hyphens (`common/arg.cpp` b12971); match the same option
+    /// whatever spelling the person typed. Values are never changed and the original arguments are still forwarded.
+    pub(crate) fn canonical_flag(flag: &str) -> std::borrow::Cow<'_, str> {
+        if flag.starts_with("--") && flag.contains('_') {
+            std::borrow::Cow::Owned(flag.replace('_', "-"))
+        } else {
+            std::borrow::Cow::Borrowed(flag)
+        }
+    }
+
     /// `flag` in `owned`'s sense: an `--flag=value` element counts as the flag.
     fn owns(owned: &[&str], flag: &str) -> bool {
+        let flag = canonical_flag(flag);
+        let flag = flag.as_ref();
         owned.iter().any(|o| flag == *o || flag.strip_prefix(o).is_some_and(|rest| rest.starts_with('=')))
     }
 
@@ -1670,7 +1772,7 @@ mod tests {
             assert!(check_extra_args_for(EngineId::LlamaCpp, false, &args).is_ok(), "{ok:?} is not the owned option");
         }
         // other engines keep their own boundaries
-        assert!(check_extra_args_for(EngineId::Strata, false, &["--max-context".into(), "8192".into()]).is_err());
+        assert!(check_extra_args_for(EngineId::Strata, false, &["--max-context".into(), "8192".into()]).is_ok());
         assert!(check_extra_args_for(EngineId::Strata, true, &["--vision".into(), "p.strata".into()]).is_err());
         assert!(check_extra_args_for(EngineId::Polystrata, false, &["--model".into(), "x.gguf".into()]).is_err());
         // a flag of another engine's is not this engine's business
@@ -1825,6 +1927,55 @@ mod tests {
     }
 
     #[test]
+    fn uppercase_gguf_extension_is_found_as_an_unrenamed_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Builder::new().str("general.architecture", "llama").tensor("blk.0.w").build();
+        let b = Builder::new().str("general.architecture", "llama").tensor("per_layer_token_embd.weight").build();
+        std::fs::write(dir.path().join("m-00001-of-00002.gguf"), &a).unwrap();
+        std::fs::write(dir.path().join("m-00002-of-00002.GGUF"), &b).unwrap();
+        let m = ModelFiles::from_gguf(&dir.path().join("m-00001-of-00002.gguf")).unwrap();
+        assert_eq!(m.shards.len(), 2);
+        let second = m.shards[1].file_name().unwrap().to_string_lossy();
+        assert!(second.eq_ignore_ascii_case("m-00002-of-00002.GGUF"), "{:?}", m.shards);
+        assert!(m.facts.has_per_layer_token_embd);
+        let m = ModelFiles::from_gguf(&dir.path().join("m-00002-of-00002.GGUF")).unwrap();
+        assert!(m.first().ends_with("m-00001-of-00002.gguf"), "{:?}", m.shards);
+    }
+
+    #[test]
+    fn leading_plus_shard_number_is_not_an_extension_sibling() {
+        let a = Builder::new().str("general.architecture", "llama").tensor("blk.0.w").build();
+        let b = Builder::new().str("general.architecture", "llama").tensor("per_layer_token_embd.weight").build();
+
+        // `m-+0002-of-00002.GGUF` parses numerically as part 2 but its stem is not `m-00002-of-00002`.
+        let plus_only = tempfile::tempdir().unwrap();
+        std::fs::write(plus_only.path().join("m-00001-of-00002.gguf"), &a).unwrap();
+        std::fs::write(plus_only.path().join("m-+0002-of-00002.GGUF"), &b).unwrap();
+        let e = ModelFiles::from_gguf(&plus_only.path().join("m-00001-of-00002.gguf")).unwrap_err();
+        assert!(matches!(e, Error::ShardMissing { .. }), "{e:?}");
+
+        // Alongside a valid `.GGUF` sibling, the plus-named file is not a second match or a conflict.
+        let beside = tempfile::tempdir().unwrap();
+        std::fs::write(beside.path().join("m-00001-of-00002.gguf"), &a).unwrap();
+        std::fs::write(beside.path().join("m-00002-of-00002.GGUF"), &b).unwrap();
+        std::fs::write(beside.path().join("m-+0002-of-00002.GGUF"), &b).unwrap();
+        let m = ModelFiles::from_gguf(&beside.path().join("m-00001-of-00002.gguf")).unwrap();
+        assert_eq!(m.shards.len(), 2);
+        let second = m.shards[1].file_name().unwrap().to_string_lossy();
+        assert!(second.eq_ignore_ascii_case("m-00002-of-00002.GGUF"), "{:?}", m.shards);
+        assert!(m.facts.has_per_layer_token_embd);
+
+        // Two distinct extension spellings remain ambiguous.
+        if !cfg!(windows) {
+            let two = tempfile::tempdir().unwrap();
+            std::fs::write(two.path().join("m-00001-of-00002.gguf"), &a).unwrap();
+            std::fs::write(two.path().join("m-00002-of-00002.GGUF"), &b).unwrap();
+            std::fs::write(two.path().join("m-00002-of-00002.Gguf"), &b).unwrap();
+            assert!(matches!(ModelFiles::from_gguf(&two.path().join("m-00001-of-00002.gguf")), Err(Error::ShardMissing { .. })));
+        }
+    }
+
+    #[test]
     fn a_lora_adapter_is_named_as_an_adapter_not_a_model() {
         let dir = tempfile::tempdir().unwrap();
         // issue #81: the 66 MB P3-LoRA-r2-F16.gguf — general.type=adapter, no model layers
@@ -1861,5 +2012,51 @@ mod tests {
         assert_eq!(m.total_bytes, (a.len() + b.len()) as u64);
         assert!(m.facts.has_per_layer_token_embd);
         assert_eq!(m.facts.block_count, Some(4));
+    }
+
+    #[test]
+    fn split_parts_of_matches_from_gguf_for_uppercase_extensions_and_rejects_ambiguity_and_plus() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Builder::new().str("general.architecture", "llama").tensor("blk.0.w").build();
+        let b = Builder::new().str("general.architecture", "llama").tensor("blk.1.w").build();
+        let c = Builder::new().str("general.architecture", "llama").tensor("blk.2.w").build();
+        std::fs::write(dir.path().join("m-00001-of-00003.gguf"), &a).unwrap();
+        std::fs::write(dir.path().join("m-00002-of-00003.GGUF"), &b).unwrap();
+        std::fs::write(dir.path().join("m-00003-of-00003.gguf"), &c).unwrap();
+        let first = dir.path().join("m-00001-of-00003.gguf");
+        let model = ModelFiles::from_gguf(&first).unwrap();
+        assert_eq!(model.shards.len(), 3);
+        let parts = split_parts_of(&first).unwrap();
+        assert_eq!(parts.total, 3);
+        assert!(
+            parts.present.iter().all(|p| p.as_ref().is_some_and(|p| p.is_file())),
+            "split_parts_of disagrees with ModelFiles::from_gguf: {:?}",
+            parts.present
+        );
+
+        if !cfg!(windows) {
+            // On a case-sensitive filesystem the unique uppercase extension resolves to that real file.
+            assert!(parts.present[1].as_ref().unwrap().file_name().unwrap().to_string_lossy().ends_with(".GGUF"));
+
+            // Two distinct uppercase extension variants are ambiguous. ModelFiles refuses them, and
+            // split_parts_of must not treat the final part as absent (which would let explicit PLE
+            // recovery silently replace it).
+            let amb = tempfile::tempdir().unwrap();
+            std::fs::write(amb.path().join("m-00001-of-00002.gguf"), &a).unwrap();
+            std::fs::write(amb.path().join("m-00002-of-00002.GGUF"), &b).unwrap();
+            std::fs::write(amb.path().join("m-00002-of-00002.Gguf"), &c).unwrap();
+            let amb_first = amb.path().join("m-00001-of-00002.gguf");
+            assert!(matches!(ModelFiles::from_gguf(&amb_first), Err(Error::ShardMissing { .. })));
+            assert!(split_parts_of(&amb_first).is_none(), "ambiguous extension variants must stay ambiguous");
+        }
+
+        // `+0002` is neither the canonical shard nor an extension-case sibling.
+        let plus = tempfile::tempdir().unwrap();
+        std::fs::write(plus.path().join("m-00001-of-00003.gguf"), &a).unwrap();
+        std::fs::write(plus.path().join("m-+0002-of-00003.GGUF"), &b).unwrap();
+        let plus_first = plus.path().join("m-00001-of-00003.gguf");
+        assert!(matches!(ModelFiles::from_gguf(&plus_first), Err(Error::ShardMissing { .. })));
+        let parts = split_parts_of(&plus_first).unwrap();
+        assert!(parts.present[1].is_none() && parts.present[2].is_none(), "{:?}", parts.present);
     }
 }

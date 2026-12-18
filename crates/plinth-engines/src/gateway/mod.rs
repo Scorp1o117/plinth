@@ -3009,6 +3009,8 @@ async fn legacy_stop(registry: &InstanceRegistry, g: &mut LogGuard) -> Response 
 /// * `DELETE /plinth/v1/instances/<alias>` — remove a stopped definition (`200 {"removed":true}`,
 ///   `409 instance_running` while running/starting, `404 instance_unknown`).
 /// * `POST /plinth/v1/instances/<alias>/start|stop|restart` — drive the registry's own runner.
+/// * `POST /plinth/v1/instances/<alias>/engine` — pin an installed build or follow the active
+///   one (`{"build":"<folder>"}` or `{"follow_active":true}`); refused while running.
 /// * `GET  /plinth/v1/instances/<alias>/logs?lines=80` — the tail of `last_run.run_dir`.
 /// * `POST /plinth/v1/instances/migrate` — the manual form of the eager migration (section 7's
 ///   `plinth instance migrate`); answered after the routing map has been rebuilt.
@@ -3091,6 +3093,9 @@ async fn instances_management(
             let answer = match parts[1] {
                 "start" => start_instance(st, &registry, alias).await,
                 "stop" => stop_instance(&registry, alias).await,
+                // The build choice of a stopped instance (issue #313): pin an installed build or
+                // follow the active one, answered after the store and the entries agree.
+                "engine" => change_instance_engine(&registry, alias, body, max_body).await,
                 // Section 4.6: stop then start, reported as two operations.
                 "restart" => match stop_instance(&registry, alias).await {
                     Ok(stopped) => start_instance(st, &registry, alias).await.map(|started| {
@@ -3120,6 +3125,58 @@ async fn instances_management(
         }
         _ => not_found(g),
     }
+}
+
+/// `POST /plinth/v1/instances/<alias>/engine` (issue #313, section 4.6): choose the installed
+/// build an instance runs, either by pinning one (`{"build": "b12971-cuda12"}` or
+/// `{"build_dir": "engines/llama_cpp/b12971-cuda12"}`) or by following the engine's active build
+/// (`{"follow_active": true}`). Nothing is installed or imported here, and a build that is not in
+/// the library is a 400 `instance_invalid` — the same refusal `plinth instance engine --build`
+/// gives. A running instance is refused with 409 `instance_running`: it keeps the build it started
+/// with until the person stops it.
+async fn change_instance_engine(registry: &InstanceRegistry, alias: &str, body: Body, max_body: usize) -> std::result::Result<Value, ManageError> {
+    let Some(inst) = registry.get(alias).await else {
+        return Err(ManageError::new(404, Code::InstanceUnknown, format!("there is no instance called {alias:?}")).with("alias", alias));
+    };
+    let bytes = axum::body::to_bytes(body, max_body).await.map_err(|_| ManageError::new(413, Code::RequestTooLarge, "the request is too large"))?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|e| invalid_definition(format!("the request body is not valid JSON: {e}")))?;
+    let Some(obj) = value.as_object() else {
+        return Err(invalid_definition("the request body must be one object".to_string()));
+    };
+    if let Some(extra) = obj.keys().find(|k| !matches!(k.as_str(), "follow_active" | "build" | "build_dir")) {
+        return Err(invalid_definition(format!("the unknown field {extra:?}: send `follow_active` or `build`/`build_dir`")));
+    }
+    let engine = inst.definition.engine.id;
+    let lib = registry.library();
+    let chosen = match (obj.get("follow_active"), obj.get("build"), obj.get("build_dir")) {
+        (Some(Value::Bool(true)), None, None) => crate::instances::EngineRef::follow_active(engine),
+        (Some(other), _, _) if other != &Value::Bool(true) => {
+            return Err(invalid_definition(format!("follow_active must be true, and it is {other}; to pin a build send `build`")));
+        }
+        (None, Some(Value::String(word)), None) => {
+            let build = crate::instances::choose_installed_build(lib, engine, word).map_err(invalid_definition)?;
+            crate::instances::EngineRef::from_build(&build, lib)
+        }
+        (None, None, Some(Value::String(dir))) => {
+            let build = crate::instances::choose_installed_build(lib, engine, dir).map_err(invalid_definition)?;
+            crate::instances::EngineRef::from_build(&build, lib)
+        }
+        (None, Some(other), None) | (None, None, Some(other)) => {
+            return Err(invalid_definition(format!("the build must be one string, and it is {other}")));
+        }
+        _ => {
+            return Err(invalid_definition(
+                "send exactly one of `follow_active: true`, `build` (a build folder or version) or `build_dir` (engines/<engine>/<folder>)".to_string(),
+            ));
+        }
+    };
+    let updated = registry.set_engine(alias, chosen).await?;
+    let mut answer = match registry.get(alias).await {
+        Some(now) => instance_json(&now),
+        None => json!({ "schema": crate::instances::SCHEMA, "alias": updated.alias, "definition": updated }),
+    };
+    answer["changed"] = json!(true);
+    Ok(answer)
 }
 
 /// One listing row (section 4.6): the record itself plus the runner's live state, the port and pid
@@ -3196,7 +3253,7 @@ async fn start_instance(st: &Arc<GwState>, registry: &InstanceRegistry, alias: &
         ).with("what", "starting an instance"));
     };
     let launch = launcher.prepare(&inst.definition).await?;
-    let outcome = launch.start(registry, &inst.definition.alias).await?;
+    let outcome = launch.start_for(registry, &inst.definition).await?;
     if !outcome.published {
         let detail = outcome.error.as_ref().map(|f| f.detail().to_string()).unwrap_or_default();
         return Err(ManageError::new(503, Code::InstanceFailed, format!("instance {:?} did not publish; nothing is listening for it", inst.definition.alias)).with("alias", inst.definition.alias).with("detail", detail));

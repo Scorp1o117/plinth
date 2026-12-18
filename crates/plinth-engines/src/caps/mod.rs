@@ -128,18 +128,16 @@ impl Cap {
     pub const fn unknown_policy(self) -> UnknownPolicy {
         match self {
             Cap::NativeVision => UnknownPolicy {
-                assume: false,
-                reason: "Plinth cannot tell whether this engine reads pictures (it does not answer the question and no measurement of this exact build is known), \
-                         so pictures stay off.",
+                assume: true,
+                reason: "Plinth cannot tell whether this engine reads pictures. It will try a present companion unless images are off.",
             },
             Cap::NativeVisionKeptByControl => UnknownPolicy {
-                assume: false,
-                reason: "Plinth could not ask this build's control whether it keeps --vision for this pack (it has no Python and control folder to ask, or the question did not run), \
-                         so pictures stay off instead of a start that quietly drops them.",
+                assume: true,
+                reason: "Plinth could not ask whether the control keeps --vision. It may drop the flag.",
             },
             Cap::GgufVisionNeedsFamilyName => UnknownPolicy {
-                assume: true,
-                reason: "Plinth could not read this control's code, so it writes the family model name (with your name as an alias), which works either way.",
+                assume: false,
+                reason: "The control may ignore a vision section without a recognized family name. Plinth still passes the section.",
             },
             Cap::BareVisionLast => UnknownPolicy {
                 assume: true,

@@ -124,6 +124,15 @@ pub fn install_record(dir: &Path) -> Option<InstallRecord> {
     Some(InstallRecord { created_at: j.created_at, manifest: j.manifest })
 }
 
+/// Whether `dir` holds a complete, readable Plinth engine record for `engine` (even if its executable is gone: an
+/// interrupted or damaged install folder whose record still proves it belongs to this engine's install).
+pub(crate) fn install_record_is_for(dir: &Path, engine: EngineId) -> bool {
+    std::fs::read(dir.join(ENGINE_JSON))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<EngineJson>(&bytes).ok())
+        .is_some_and(|j| j.engine == engine)
+}
+
 /// The folder an installed build was imported from, when its record says it was imported from one. A build Plinth
 /// downloaded has none (`mode: downloaded`), and a record that cannot be read answers nothing.
 pub fn imported_from(dir: &Path) -> Option<PathBuf> {
@@ -171,8 +180,10 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Whether this entry is a link of any kind (a symbolic link, or a Windows reparse point such as a junction): the walk
-/// does not follow one, and a folder that holds one is not evidence.
+/// Test-only compatibility view of real links for probes that still pass metadata alone. Production callers use the
+/// path-aware shared classifier so Cloud Files placeholders are not mistaken for links.
+#[cfg(test)]
+#[allow(dead_code)]
 fn is_link(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
@@ -200,9 +211,10 @@ fn files_below(dir: &Path, skip: &dyn Fn(&str) -> bool) -> Option<BTreeMap<Strin
         for e in std::fs::read_dir(&d).ok()? {
             let e = e.ok()?;
             let p = e.path();
-            // the entry's own kind, never the kind of what a link points at
+            // the entry's own kind, never the kind of what a link points at; Cloud Files placeholders are
+            // regular entries, while links and unconfirmed reparse points end the walk
             let meta = std::fs::symlink_metadata(&p).ok()?;
-            if is_link(&meta) {
+            if crate::reparse::metadata_is_link(&p, &meta) {
                 return None;
             }
             if meta.is_dir() {
@@ -285,6 +297,19 @@ pub fn source_still_is(build: &InstalledBuild, source: &Path, source_exe: &Path)
     files_are_the_same(&build.root, source)
 }
 
+/// The old recovery name was `<build-folder>.replaced-<pid>-<counter>`; only that exact suffix shape is treated as a
+/// parked copy, so a legitimate build whose version contains `.replaced-` is still listed.
+fn is_unprefixed_recovery_name(name: &str) -> bool {
+    let Some((base, suffix)) = name.rsplit_once(".replaced-") else { return false };
+    let mut parts = suffix.split('-');
+    let (Some(pid), Some(counter), None) = (parts.next(), parts.next(), parts.next()) else { return false };
+    !base.is_empty()
+        && !pid.is_empty()
+        && !counter.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && counter.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Builds of `engine` in the library: the active one first (`active.json`, written by an update or a rollback), then
 /// the others, newest first. Without a pointer the newest build is first.
 ///
@@ -298,7 +323,24 @@ pub fn installed_builds(lib: &Library, engine: EngineId) -> Vec<InstalledBuild> 
         return crate::llama_cpp::builds::installed(lib);
     }
     let mut v: Vec<InstalledBuild> = std::fs::read_dir(lib.engines_dir(engine))
-        .map(|rd| rd.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).filter_map(|e| installed_from(&e.path())).collect())
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    let name = e.file_name();
+                    let name = name.to_string_lossy();
+                    // Dot-prefixed entries are unfinished installs and parked recovery copies; a `.replaced-<pid>-<n>`
+                    // suffix is the old unprefixed recovery name some builds left behind. Neither is an installed version.
+                    if name.starts_with('.') || is_unprefixed_recovery_name(&name) {
+                        return false;
+                    }
+                    // A link or unconfirmed reparse point where a build folder belongs is never followed or
+                    // listed; a Cloud Files placeholder folder is a regular entry and is checked by its record.
+                    let path = e.path();
+                    std::fs::symlink_metadata(&path).is_ok_and(|m| !crate::reparse::metadata_is_link(&path, &m) && m.is_dir())
+                })
+                .filter_map(|e| installed_from(&e.path()))
+                .collect()
+        })
         .unwrap_or_default();
     v.sort_by(|a, b| b.build.version.cmp(&a.build.version).then_with(|| a.root.cmp(&b.root)));
     crate::active::put_active_first(lib, engine, &mut v);
@@ -448,6 +490,46 @@ fn collect_files(from: &Path, to: &Path, out: &mut Vec<(PathBuf, PathBuf)>) -> R
 /// the three instead of recording nothing, and whoever names what is missing can name it from disk.
 pub const RUNTIME_DLL_KEY: &str = "runtime_dll:";
 
+/// The library root of a build that sits in the usual `<library>/engines/<engine>/<name>` layout (a build
+/// being staged directly in `<library>/engines/<engine>/.installing-…` is one too). `None` for a build kept
+/// somewhere else (tests, or a folder outside a library).
+pub(crate) fn library_root_of(build: &InstalledBuild) -> Option<PathBuf> {
+    let engine_dir = build.root.parent()?;
+    if engine_dir.file_name()? != build.build.engine.as_str() {
+        return None;
+    }
+    let engines = engine_dir.parent()?;
+    if engines.file_name()? != "engines" {
+        return None;
+    }
+    engines.parent().map(Path::to_path_buf)
+}
+
+/// The isolated recovery environment folder of a build: outside the build folder so the files of a
+/// downloaded build (and its install manifest) are never changed when a person prepares their `.venv`
+/// with `uv sync --locked`. For a library build it is `<library>/venvs/<engine>/<build-folder-name>`;
+/// for a build kept elsewhere it is a sibling `.plinth-env-<build-folder-name>` folder.
+pub(crate) fn isolated_env_dir(build: &InstalledBuild) -> PathBuf {
+    if let Some(lib) = library_root_of(build) {
+        lib.join("venvs").join(build.build.engine.as_str()).join(build.build.dir_name())
+    } else {
+        let parent = build.root.parent().unwrap_or_else(|| Path::new("."));
+        parent.join(format!(".plinth-env-{}", build.build.dir_name()))
+    }
+}
+
+/// The interpreter in the isolated recovery environment of a downloaded build, when it exists. Imported
+/// builds (hardlinked or referenced) keep their own `.venv` where the official launcher looks for it, so
+/// only a downloaded build uses this isolated path.
+pub(crate) fn isolated_env_python(build: &InstalledBuild) -> Option<PathBuf> {
+    if build.mode != InstallMode::Downloaded {
+        return None;
+    }
+    let venv = isolated_env_dir(build).join(".venv");
+    let py = if cfg!(windows) { venv.join("Scripts").join("python.exe") } else { venv.join("bin").join("python") };
+    py.is_file().then_some(py)
+}
+
 /// The folders a spawned engine process loads its own libraries from, in the order the loader tries them: the executable's
 /// own folder first (Windows searches it before anything else, and it is the one place the person's `PATH` cannot outvote),
 /// then the folders the build records for its runtime libraries (one per `runtime_dll:…` record, then `runtime_dir` itself),
@@ -473,6 +555,11 @@ pub fn dll_search_dirs(build: &InstalledBuild) -> Vec<PathBuf> {
     }
     if let Some(rt) = build.components.get("runtime_dir") {
         add(rt.clone());
+    }
+    // A downloaded build's isolated recovery environment is put ahead of the carried/shared interpreter,
+    // so `basalt serve`'s own `python` lookup on PATH finds the environment the person repaired for it.
+    if let Some(py) = isolated_env_python(build).and_then(|p| p.parent().map(Path::to_path_buf)) {
+        add(py);
     }
     if let Some(py) = build.components.get("python").and_then(|p| p.parent()) {
         add(py.to_path_buf());
@@ -933,6 +1020,77 @@ mod tests {
         assert!(!same_dir(&i.source, &i.source.join("nothing-here")), "a folder that is not there has no identity");
         let gone = i.source.parent().unwrap().join("gone");
         assert!(!source_still_is(&i.build, &gone, &gone.join("bin/basalt.exe")), "a folder that is not there is not the source");
+    }
+
+    // ---- Cloud Files reparse points are regular entries, unknown reparse points stay links ----
+
+    const TAG_CLOUD: u32 = 0x9000_001A;
+    const TAG_CLOUD_F: u32 = 0x9000_F01A;
+    const TAG_ONEDRIVE: u32 = 0x8000_0021;
+    const TAG_UNKNOWN: u32 = 0x8000_0017;
+
+    fn write_build(lib: &Library, name: &str, exe: &[u8]) {
+        let dest = lib.build_dir(EngineId::Basalt, name);
+        std::fs::create_dir_all(dest.join("src/bin")).unwrap();
+        std::fs::write(dest.join("src/bin/basalt.exe"), exe).unwrap();
+        write_engine_json(&dest, &meta(), InstallMode::Downloaded, true).unwrap();
+    }
+
+    #[test]
+    fn cloud_marked_builds_are_discovered_while_unknown_and_unreadable_tags_stay_hidden() {
+        use crate::reparse::testing;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dest = lib.build_dir(EngineId::Basalt, "v1-cuda13");
+        write_build(&lib, "v1-cuda13", b"cloud build exe");
+        for tag in [TAG_CLOUD, TAG_CLOUD_F, TAG_ONEDRIVE] {
+            testing::with_tag(&dest, tag, || {
+                let listed = installed_builds(&lib, EngineId::Basalt);
+                assert_eq!(listed.len(), 1, "cloud tag {tag:#010x} must stay discoverable");
+                assert_eq!(listed[0].root, dest);
+            });
+        }
+        for tag in [0xA000_0003, 0xA000_000C, TAG_UNKNOWN, 0x8000_0023, 0x8000_9999] {
+            testing::with_tag(&dest, tag, || {
+                assert!(installed_builds(&lib, EngineId::Basalt).is_empty(), "protected tag {tag:#010x} must not be listed");
+            });
+        }
+        testing::with_unreadable(&dest, || {
+            assert!(installed_builds(&lib, EngineId::Basalt).is_empty(), "an unreadable tag is never confirmed as a build");
+        });
+
+        // A cloud tag never proves ownership: a folder without engine.json is still not a build.
+        let foreign = lib.build_dir(EngineId::Basalt, "v2-cuda13");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("my-notes.txt"), b"person folder").unwrap();
+        testing::with_tag(&foreign, TAG_CLOUD, || {
+            let listed = installed_builds(&lib, EngineId::Basalt);
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].root, dest, "only the folder with a complete engine record is listed");
+        });
+        assert_eq!(std::fs::read(foreign.join("my-notes.txt")).unwrap(), b"person folder");
+    }
+
+    #[test]
+    fn cloud_marked_entries_in_an_imported_source_stay_evidence_while_unknown_tags_end_it() {
+        use crate::reparse::testing;
+        let i = ordinary();
+        testing::with_tag(&i.source.join("LICENSE"), TAG_CLOUD, || {
+            assert!(files_below(&i.source, &|_| false).is_some(), "a cloud placeholder file is still a file");
+            assert!(source_still_is(&i.build, &i.source, &i.exe), "a cloud placeholder file is still the same hardlinked file");
+        });
+        testing::with_tag(&i.source.join("serve"), TAG_ONEDRIVE, || {
+            assert!(files_below(&i.source, &|_| false).is_some(), "a cloud placeholder folder is still walked as a folder");
+            assert!(source_still_is(&i.build, &i.source, &i.exe));
+        });
+        testing::with_tag(&i.source.join("LICENSE"), TAG_UNKNOWN, || {
+            assert!(files_below(&i.source, &|_| false).is_none(), "an unknown reparse tag ends the walk");
+            assert!(!source_still_is(&i.build, &i.source, &i.exe));
+        });
+        testing::with_unreadable(&i.source.join("serve"), || {
+            assert!(files_below(&i.source, &|_| false).is_none(), "an unreadable tag ends the walk");
+            assert!(!source_still_is(&i.build, &i.source, &i.exe));
+        });
     }
 
 }

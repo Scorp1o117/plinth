@@ -46,6 +46,39 @@ const BASALT_REQUANT_BYTES: u64 = 47_300_000_000;
 const REQUANT_CONVERSION_MINUTES: u32 = 10;
 const TOKENIZER_BYTES: u64 = 14_000_000;
 
+fn strata_stable_tag(tag: &str) -> bool {
+    tag.strip_prefix('v').is_some_and(|version| {
+        let mut count = 0;
+        let valid = version.split('.').all(|part| {
+            count += 1;
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<u32>().is_ok()
+        });
+        valid && count == 3
+    })
+}
+
+/// The upstream feed may refer to a fixed older official GitHub asset, not a new download host.
+fn strata_producer_tag<'a>(url: &'a str, expected_name: &str) -> Option<&'a str> {
+    let path = url.strip_prefix("https://github.com/Niko1221/Strata/releases/download/")?;
+    let (tag, file) = path.split_once('/')?;
+    (strata_stable_tag(tag) && file == expected_name && file.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+        .then_some(tag)
+}
+
+fn verify_strata_producer(
+    release: &github::GhRelease, tag: &str, name: &str, url: &str, size: u64, sha: &str,
+) -> Result<()> {
+    let valid = release.tag_name == tag && !release.prerelease && release.assets.iter().any(|a| {
+        a.name == name && a.browser_download_url == url && a.size == size && a.sha256().as_deref() == Some(sha)
+    });
+    if !valid {
+        return Err(Error::Unsupported(format!(
+            "The Strata feed and GitHub release {tag} disagree about {name} (asset, URL, checksum or size), so nothing was offered."
+        )));
+    }
+    Ok(())
+}
+
 // ---- what a release offers -------------------------------------------------------------------
 
 /// One file of a release, with where its checksum came from.
@@ -116,7 +149,7 @@ pub enum CompatStatus {
     NothingPrepared,
     /// The prepared files are what the new build would make itself: they keep working.
     Compatible,
-    /// They have to be made again, but it is small and automatic at the next start (PolyStrata's tokenizer).
+    /// They have to be made again: PolyStrata can rebuild a tokenizer when the update restarts a running model.
     SmallRebuild,
     /// They do not work with the new build. Converting takes `conversion_bytes` and about `conversion_minutes`; nothing is
     /// converted by the update, and a model keeps using the old build until the person converts.
@@ -153,6 +186,17 @@ impl DerivedCompat {
         };
         Self { status, what: what.into(), detail: detail.into(), conversion_bytes: bytes, conversion_minutes: minutes }
     }
+}
+
+fn polystrata_tokenizer_rebuild() -> DerivedCompat {
+    DerivedCompat::new(
+        CompatStatus::SmallRebuild,
+        "tokenizer",
+        format!(
+            "The updated PolyStrata build needs a new tokenizer. If the update restarts a running model, Plinth can rebuild it then. Otherwise use Prepare (or `plinth engine prepare`) before starting. API requests do not rebuild it. About {} for the verified files; the size may differ for your model.",
+            plinth_core::tmpl::fmt_bytes(TOKENIZER_BYTES as f64, false)
+        ),
+    )
 }
 
 /// What an update leaves in the build folder it made.
@@ -290,9 +334,23 @@ impl Updater {
         self.strata_from(&rel, &f, &feed_text, backend)
     }
 
+    /// Verify a reused archive using the official metadata for the release that actually published it.
+    /// Historical archives and mirrored feeds are checked against official release metadata.
+    fn strata_previous_release(&self, tag: &str) -> Option<github::GhRelease> {
+        let response = self.gh.official_get(&format!("/repos/{STRATA_REPO}/releases/tags/{tag}"))?;
+        github::parse_release(&response, "Strata engine release").ok()
+    }
+
     /// The Strata engine package a release carries, read from its feed. The feed text has already been matched to the digest
     /// GitHub publishes for it. `backend` picks the platform entry the installed build uses (see [`Self::resolve_target`]).
     fn strata_from(&self, rel: &github::GhRelease, f: &github::Fetched, feed_text: &str, backend: Backend) -> Result<EngineTarget> {
+        self.strata_from_with(rel, f, feed_text, backend, |tag| self.strata_previous_release(tag))
+    }
+
+    fn strata_from_with(
+        &self, rel: &github::GhRelease, f: &github::Fetched, feed_text: &str, backend: Backend,
+        previous: impl Fn(&str) -> Option<github::GhRelease>,
+    ) -> Result<EngineTarget> {
         let official = f.via == self.gh.api;
         let feed: Value = serde_json::from_str(feed_text).map_err(|e| Error::Unsupported(format!("The Strata feed could not be read: {e}")))?;
         let platform = crate::platform::HostPlatform::host();
@@ -310,7 +368,7 @@ impl Updater {
         let control_pkg = find("control package", feed.pointer("/control/packages").and_then(Value::as_array), &|p| p["platform"] == plat_word)?;
         // The feed is covered by the digest the API gives it, so its checksums are as good as the API's.
         let mut files = Vec::new();
-        for pkg in [&engine_pkg, &control_pkg] {
+        for (is_engine, pkg) in [(true, &engine_pkg), (false, &control_pkg)] {
             let name = name_of(&s(pkg, "url"));
             let size = pkg.get("size").and_then(Value::as_u64).unwrap_or(0);
             let sha = s(pkg, "sha256").to_ascii_lowercase();
@@ -323,6 +381,34 @@ impl Updater {
                 if backend == Backend::Sycl && name == pin.name && size == pin.size && sha == pin.sha256 && s(pkg, "url") == pin.url {
                     files.push(TargetFile { name, url: pin.url.into(), size, sha256: Some(sha), trust: ChecksumTrust::Pinned });
                     continue;
+                }
+                if is_engine {
+                    let url = s(pkg, "url");
+                    if let Some(tag) = strata_producer_tag(&url, &name).filter(|tag| {
+                        issues::compare_versions(tag, &rel.tag_name) == Some(Ordering::Less)
+                    }) {
+                        if !official {
+                            // A mirror may supply the bytes, but only GitHub's own release digest
+                            // can establish that this exact feed selected the older archive.
+                            if !strata_stable_tag(&rel.tag_name) {
+                                return Err(Error::Unsupported("The Strata feed does not name a stable release.".into()));
+                            }
+                            let current = previous(&rel.tag_name).ok_or_else(|| Error::Unsupported(
+                                "GitHub could not verify the mirrored Strata feed for this release.".into()
+                            ))?;
+                            let feed_url = format!("https://github.com/{STRATA_REPO}/releases/download/{}/strata-feed.json", rel.tag_name);
+                            verify_strata_producer(
+                                &current, &rel.tag_name, "strata-feed.json", &feed_url,
+                                feed_text.len() as u64, &sha256_hex(feed_text.as_bytes()),
+                            )?;
+                        }
+                        let release = previous(tag).ok_or_else(|| Error::Unsupported(format!(
+                            "GitHub could not verify the reused Strata engine archive {name} from {tag}."
+                        )))?;
+                        verify_strata_producer(&release, tag, &name, &url, size, &sha)?;
+                        files.push(TargetFile { name, url, size, sha256: Some(sha), trust: ChecksumTrust::GithubOfficial });
+                        continue;
+                    }
                 }
                 return Err(Error::Unsupported(format!("The Strata feed names {name}, but release {} does not carry that file.", rel.tag_name)));
             };
@@ -657,7 +743,7 @@ impl Updater {
                 let ad = crate::polystrata::PolyStrataAdapter::new(self.lib.clone());
                 let prepared = ad.tokenizer_status(current).is_ok_and(|(_, s)| s.usable());
                 Some(if prepared {
-                    DerivedCompat::new(CompatStatus::SmallRebuild, "tokenizer", "PolyStrata's converted tokenizer (14 MB) is made again at the next start (a few seconds). Nothing else was prepared.")
+                    polystrata_tokenizer_rebuild()
                 } else {
                     DerivedCompat::new(CompatStatus::NothingPrepared, "tokenizer", "Nothing was converted for the installed PolyStrata build, so nothing can become unusable.")
                 })
@@ -1395,7 +1481,7 @@ impl Updater {
             EngineId::Polystrata => {
                 let ad = crate::polystrata::PolyStrataAdapter::new(self.lib.clone());
                 Some(if ad.tokenizer_status(current).is_ok_and(|(_, s)| s.usable()) {
-                    DerivedCompat::new(CompatStatus::SmallRebuild, "tokenizer", "PolyStrata's converted tokenizer (14 MB) is made again at the next start (a few seconds).")
+                    polystrata_tokenizer_rebuild()
                 } else {
                     DerivedCompat::new(CompatStatus::NothingPrepared, "tokenizer", "Nothing was converted for the old PolyStrata build.")
                 })
@@ -1476,6 +1562,16 @@ impl Updater {
             .ok_or_else(|| "Missing verified converter for this release".to_string())?;
         if !b.components.get("python").is_some_and(|p| p.is_file()) {
             return Err("The Python interpreter needed to test the converter is missing.".into());
+        }
+        if let crate::basalt::ServePythonEnv::Problem { detail } = crate::basalt::serve_python_env(b) {
+            let lib = crate::basalt::absolute_path(self.lib.root());
+            let lib_q = crate::types::quote_cmd(&lib.to_string_lossy());
+            let retry = format!("run `plinth engine update basalt --library {lib_q}` again");
+            let detail = basalt_env_fix_sentence(b, &detail, &retry);
+            return Err(format!(
+                "{detail} Plinth stopped the in-app update before switching and removed its staging folder, so there is no build folder here to repair; your current build stays active and your Python environment was not changed. To use Basalt {} now, import an unpacked official release with `plinth engine import --engine basalt --verify-official <folder> --release {} --library {lib_q}`; then run `uv sync --locked` in the build's real project folder named by the import result (the imported build folder when Plinth linked the files into the library, or the source folder for a cross-volume reference import) to make its .venv. The failed update left its verified package in the library downloads folder; if that package is gone, add `--yes` to the import command to fetch it again.",
+                t.release_tag, t.release_tag
+            ));
         }
         let own = b.root.join("converter");
         if b.components.get("converter_dir").map(|p| p.as_path()) != Some(own.as_path()) {
@@ -1618,11 +1714,15 @@ fn rollback_refused(prev: &InstalledBuild, current: &InstalledBuild, why: &str) 
     let mut params = serde_json::Map::new();
     params.insert("build".into(), prev.build.version.clone().into());
     params.insert("why".into(), why.into());
-    Error::refused(
-        Code::RollbackBuildUntrusted,
-        format!("Plinth stayed on {}: the earlier build {} is not what Plinth installed ({}).", current.build.version, prev.build.version, why),
-        params,
-    )
+    let mut text = format!("Plinth stayed on {}: the earlier build {} is not what Plinth installed ({}).", current.build.version, prev.build.version, why);
+    if prev.mode == InstallMode::Referenced {
+        let root = plinth_runtime::library::resolved_display(&crate::basalt::serve_root(prev));
+        let quoted = crate::types::quote_cmd(&root.to_string_lossy());
+        text.push_str(&format!(
+            " That earlier build is used where it is, in {quoted} (the real source folder where its `uv.lock` and `pyproject.toml` are; the library folder holds only its record). Its Python environment, when needed, is prepared in that folder with `uv sync --locked`; Plinth did not write to that folder. Preparing the environment does not change this refusal."
+        ));
+    }
+    Error::refused(Code::RollbackBuildUntrusted, text, params)
 }
 
 /// For the proof: makes the start-up test of an update fail, to show that the old build stays active.
@@ -1928,8 +2028,14 @@ mod tests {
 
     #[test]
     fn small_rebuilds_and_unknowns_carry_their_numbers() {
-        let s = DerivedCompat::new(CompatStatus::SmallRebuild, "tokenizer", "x");
+        let s = polystrata_tokenizer_rebuild();
+        assert_eq!((s.status, s.what.as_str()), (CompatStatus::SmallRebuild, "tokenizer"));
         assert_eq!((s.conversion_bytes, s.conversion_minutes), (Some(14_000_000), Some(1)));
+        assert!(s.detail.contains("If the update restarts a running model"));
+        assert!(s.detail.contains("Otherwise use Prepare"));
+        assert!(s.detail.contains("API requests do not rebuild"));
+        assert!(s.detail.contains("14 MB for the verified files"));
+        assert!(!s.detail.contains("at the next start"));
         let u = DerivedCompat::new(CompatStatus::Unknown, "gguf", "x");
         assert_eq!((u.conversion_bytes, u.conversion_minutes), (None, None));
     }
@@ -1995,6 +2101,61 @@ mod tests {
                 a(&format!("strata-control-0.1.75.2-{plat}.{ctl_ext}"), 63_516_583, CONTROL_SHA),
             ],
         }
+    }
+
+    #[test]
+    fn strata_reuses_an_engine_archive_from_the_verified_producer_release() {
+        let (_tmp, u) = strata_updater();
+        let mut app = strata_release_for("v0.2.31", ENGINE_SHA);
+        let previous = strata_release_for("v0.2.30", ENGINE_SHA);
+        let engine = &previous.assets[0];
+        let feed = strata_feed_text().replace(&format!("releases/download/x/{}", engine.name), &engine.browser_download_url);
+        app.assets.retain(|a| a.name != engine.name);
+
+        let official = fetched(&u.gh.api);
+        let current = u.strata_from_with(&app, &official, &feed, Backend::Cuda13, |tag| {
+            assert_eq!(tag, "v0.2.30");
+            Some(strata_release_for(tag, ENGINE_SHA))
+        }).unwrap();
+        assert_eq!(current.release_tag, "v0.2.31");
+        assert_eq!(current.files[0].url, engine.browser_download_url);
+        assert_eq!(current.files[0].trust, ChecksumTrust::GithubOfficial);
+        assert!(current.files[1].url.contains("/v0.2.31/"));
+        assert!(u.offered_is_newer(&installed(EngineId::Strata, "0.1.74"), &current));
+        assert!(!u.offered_is_newer(&installed(EngineId::Strata, "0.1.75.1"), &current));
+
+        let wrong = u.strata_from_with(&app, &official, &feed, Backend::Cuda13, |tag| {
+            Some(strata_release_for(tag, &"bb".repeat(32)))
+        }).unwrap_err();
+        assert!(wrong.to_string().contains("disagree"), "{wrong}");
+        assert!(u.strata_from_with(&app, &official, &feed, Backend::Cuda13, |_| None).is_err());
+        let mirror = fetched("https://mirror.example/https://api.github.com");
+        let feed_asset = github::GhAsset {
+            name: "strata-feed.json".into(),
+            size: feed.len() as u64,
+            digest: Some(format!("sha256:{}", sha256_hex(feed.as_bytes()))),
+            browser_download_url: format!("https://github.com/{STRATA_REPO}/releases/download/v0.2.31/strata-feed.json"),
+        };
+        let mut corroborated = app.clone();
+        corroborated.assets.push(feed_asset);
+        let matched = u.strata_from_with(&app, &mirror, &feed, Backend::Cuda13, |tag| match tag {
+            "v0.2.31" => Some(corroborated.clone()),
+            "v0.2.30" => Some(previous.clone()),
+            _ => panic!("unexpected release lookup"),
+        }).unwrap();
+        assert_eq!(matched.files[0].trust, ChecksumTrust::GithubOfficial);
+        assert_eq!(matched.files[1].trust, ChecksumTrust::MirrorOnly);
+
+        for answer in [None, Some(app.clone())] {
+            assert!(u.strata_from_with(&app, &mirror, &feed, Backend::Cuda13, |tag| {
+                assert_eq!(tag, "v0.2.31", "a feed without official corroboration cannot select a producer");
+                answer.clone()
+            }).is_err());
+        }
+        assert!(u.strata_from_with(&app, &mirror, &format!("{feed} "), Backend::Cuda13, |tag| {
+            assert_eq!(tag, "v0.2.31", "a different feed cannot select a producer");
+            Some(corroborated.clone())
+        }).is_err());
     }
 
     fn fetched(via: &str) -> github::Fetched {
@@ -2402,10 +2563,170 @@ mod tests {
     }
 
     #[test]
+    fn cloud_marked_build_is_seen_by_update_listing_while_unknown_tags_stay_hidden() {
+        use crate::reparse::testing;
+        fn write_build(lib: &Library, folder: &str, version: &str) {
+            let d = lib.build_dir(EngineId::Strata, folder);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("strata-q4-lite.exe"), b"exe").unwrap();
+            std::fs::write(
+                d.join("engine.json"),
+                serde_json::json!({"engine": "strata", "version": version, "backend": "cuda13", "commit": null, "mode": "downloaded", "server_exe": "strata-q4-lite.exe", "bin_dir": "", "components": {}, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"}).to_string(),
+            )
+            .unwrap();
+        }
+        let (_t, u) = strata_updater();
+        let older = u.lib.build_dir(EngineId::Strata, "0.1.74-cuda13");
+        write_build(&u.lib, "0.1.74-cuda13", "0.1.74");
+        write_build(&u.lib, "0.1.75-cuda13", "0.1.75");
+        active::write(&u.lib, EngineId::Strata, "0.1.74-cuda13", Some("0.1.75-cuda13"), "test").unwrap();
+        testing::with_tag(&older, 0x9000_001A, || {
+            let entries = u.builds(EngineId::Strata);
+            let folders: Vec<&str> = entries.iter().map(|e| e.folder.as_str()).collect();
+            assert_eq!(folders, ["0.1.74-cuda13", "0.1.75-cuda13"], "the active cloud build is listed first for update/rollback");
+            assert!(entries[0].active && entries[1].previous);
+        });
+        testing::with_tag(&older, 0x8000_0017, || {
+            let folders: Vec<String> = u.builds(EngineId::Strata).into_iter().map(|e| e.folder).collect();
+            assert_eq!(folders, ["0.1.75-cuda13"], "an unknown tag is not the current build");
+        });
+        testing::with_unreadable(&older, || {
+            let folders: Vec<String> = u.builds(EngineId::Strata).into_iter().map(|e| e.folder).collect();
+            assert_eq!(folders, ["0.1.75-cuda13"], "an unreadable tag is not the current build");
+        });
+    }
+
+    #[test]
     fn names_come_from_the_end_of_a_url() {
         assert_eq!(name_of("https://github.com/o/r/releases/download/v1/a-b.zip"), "a-b.zip");
         assert_eq!(name_of("plain.zip"), "plain.zip");
     }
+
+    /// A v0.8.0 Basalt release checks its chosen Python against the release's `uv.lock` before starting. An update must
+    /// not switch to it when the carried Python (the Strata control interpreter, or the build's `.venv`) does not match;
+    /// once that environment is repaired, the same check passes. The old release (no `uv.lock`) is not affected.
+    #[test]
+    fn a_basalt_update_checks_the_servers_locked_python_environment() {
+        use std::collections::BTreeMap;
+        use std::process::Command;
+        let candidates = std::env::var("PLINTH_TEST_PYTHON").ok().into_iter().chain(["python".to_string(), "python3".to_string(), "py".to_string()]);
+        plinth_runtime::dialogs::no_system_error_dialogs();
+        let Some(py) = candidates.into_iter().find(|c| Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success())) else {
+            eprintln!("no Python here: the Basalt lock-file update check is skipped");
+            return;
+        };
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("v0.8.0-cuda13");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin").join("basalt.exe"), b"exe").unwrap();
+        let conv = root.join("converter");
+        for f in crate::basalt::CONVERTER_FILES {
+            let p = conv.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, format!("# {f}\n")).unwrap();
+        }
+        let venv = t.path().join("venv");
+        let made = Command::new(&py).args(["-m", "venv", "--without-pip"]).arg(&venv).output().is_ok_and(|o| o.status.success());
+        if !made {
+            eprintln!("python -m venv is not available: the Basalt lock-file update check is skipped");
+            return;
+        }
+        let (python, site) = if cfg!(windows) {
+            (venv.join("Scripts").join("python.exe"), venv.join("Lib").join("site-packages"))
+        } else {
+            let site = std::fs::read_dir(venv.join("lib")).unwrap().flatten().map(|e| e.path().join("site-packages")).find(|p| p.is_dir()).unwrap();
+            (venv.join("bin").join("python"), site)
+        };
+        std::fs::create_dir_all(&site).unwrap();
+        let deps = [("jinja2", "3.1.6"), ("markupsafe", "3.0.3"), ("numpy", "2.5.3"), ("pillow", "12.3.0"), ("pypdf", "7.0.1"), ("psutil", "7.2.2"), ("pyyaml", "6.0.3"), ("regex", "2026.9.10"), ("tqdm", "4.70.1")];
+        let lock = deps.iter().map(|(n, _)| format!("{{ name = \"{n}\" }}")).collect::<Vec<_>>().join(", ");
+        let mut lock_text = format!("version = 1\n\n[[package]]\nname = \"basalt\"\nversion = \"0\"\nsource = {{ virtual = \".\" }}\ndependencies = [{lock}]\n");
+        for (n, v) in deps {
+            lock_text.push_str(&format!("\n[[package]]\nname = \"{n}\"\nversion = \"{v}\"\n"));
+        }
+        std::fs::write(root.join("uv.lock"), &lock_text).unwrap();
+        let b = InstalledBuild {
+            build: BuildRef { engine: EngineId::Basalt, version: "v0.8.0".into(), backend: Backend::Cuda13 },
+            root: root.clone(),
+            bin_dir: root.join("bin"),
+            server_exe: root.join("bin").join("basalt.exe"),
+            commit: None,
+            components: BTreeMap::from([("python".to_string(), python.clone()), ("converter_dir".to_string(), conv)]),
+            mode: InstallMode::Downloaded,
+        };
+        let target = EngineTarget {
+            engine: EngineId::Basalt,
+            version: "v0.8.0".into(),
+            release_tag: "v0.8.0".into(),
+            notes_url: String::new(),
+            published_at: None,
+            notes: None,
+            files: vec![
+                TargetFile { name: "basalt-v0.8.0-windows-x64.zip".into(), url: String::new(), size: 1, sha256: Some("aa".repeat(32)), trust: ChecksumTrust::GithubOfficial },
+                TargetFile { name: "basalt-v0.8.0-source.zip".into(), url: String::new(), size: 1, sha256: Some("bb".repeat(32)), trust: ChecksumTrust::Pinned },
+            ],
+            backend: Backend::Cuda13,
+            other_gpus: None,
+            metadata_via: String::new(),
+            origin: FetchOrigin::Network,
+            note: None,
+            repo: BASALT_REPO,
+        };
+        let (_tmp_u, u) = strata_updater();
+        let err = u.check_basalt_components(&b, &target).expect_err("an environment missing the nine locked packages must not pass");
+        assert!(err.contains("lacks jinja2") && err.contains("pypdf") && err.contains("pillow") && err.contains("tqdm"), "{err}");
+        assert!(
+            err.contains("uv.lock") && err.contains("in-app update") && err.contains("staging folder") && err.contains("verify-official") && err.contains("uv sync --locked") && err.contains("downloads folder") && err.contains("--yes") && err.contains("your Python environment was not changed"),
+            "{err}"
+        );
+        // The same build passes once its environment has all pinned versions (the repair path, done by the user).
+        for (n, v) in deps {
+            let dir = site.join(format!("{n}-{v}.dist-info"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("METADATA"), format!("Metadata-Version: 2.1\nName: {n}\nVersion: {v}\n")).unwrap();
+        }
+        u.check_basalt_components(&b, &target).expect("a repaired environment satisfies uv.lock");
+        // An older build without uv.lock keeps its old compatibility: no lock file, no refusal.
+        std::fs::remove_file(root.join("uv.lock")).unwrap();
+        u.check_basalt_components(&b, &target).expect("a release without uv.lock is not subject to the v0.8 check");
+    }
+}
+
+/// Where a Basalt build's Python environment may be repaired without touching the files a downloaded build's
+/// install manifest covers: a downloaded build uses an isolated folder outside the build (the build folder stays
+/// exactly as recorded, so manifest verification and rollback keep working); a referenced build's real files are
+/// in its source folder, which Plinth only names and never writes to; an imported hardlinked build has no
+/// manifest and can use its own build folder.
+fn basalt_env_fix_sentence(b: &InstalledBuild, detail: &str, retry: &str) -> String {
+    let fix = match b.mode {
+        InstallMode::Downloaded => match crate::basalt::prepare_isolated_env(b) {
+            Ok(dir) => {
+                let dir = crate::basalt::absolute_path(&dir);
+                let quoted = crate::types::quote_cmd(&dir.to_string_lossy());
+                format!(
+                    "For this downloaded build, Plinth keeps its build folder exactly as the install manifest records it (a `.venv` there would make rollback refuse it). Run `uv sync --locked` in the isolated environment folder {quoted} (it holds `uv.lock` and `pyproject.toml`; Plinth copied them there where missing and did not overwrite or delete any existing file or environment), then {retry}. Plinth did not change the Python environment."
+                )
+            }
+            Err(e) => format!(
+                "Plinth could not prepare the isolated environment folder for this downloaded build: {e}. Plinth did not change the build folder or the Python environment, and no `uv sync --locked` repair is offered in that unprepared path; fix or move the blocking entry yourself, then {retry}."
+            ),
+        },
+        InstallMode::Referenced => {
+            let root = plinth_runtime::library::resolved_display(&crate::basalt::serve_root(b));
+            let quoted = crate::types::quote_cmd(&root.to_string_lossy());
+            format!(
+                "This build is used where it is, in {quoted} (the real build folder where its `uv.lock` and `pyproject.toml` are; the library folder holds only its record). Run `uv sync --locked` in that folder to make its `.venv`, then {retry}. Plinth did not write to that folder or change the Python environment."
+            )
+        }
+        InstallMode::Hardlinked => {
+            let root = crate::basalt::absolute_path(&crate::basalt::serve_root(b));
+            let quoted = crate::types::quote_cmd(&root.to_string_lossy());
+            format!(
+                "Run `uv sync --locked` in its build folder {quoted} to make its `.venv`, then {retry}. Plinth did not change the Python environment."
+            )
+        }
+    };
+    format!("{detail}. {fix}")
 }
 
 /// The start-up test a build of Strata, PolyStrata or Basalt must pass before Plinth uses it: its own version or help
@@ -2489,6 +2810,26 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path, on_step:
                     if code == 0 && flags.iter().all(|flag| out.split(|c: char| c.is_whitespace() || c == '[' || c == ']').any(|s| s == *flag)) { Ok(()) }
                     else { Err(format!("Basalt converter did not expose the GGUF interface (exit {code}): {out}")) }
                 });
+            }
+            // The converter check only proves `convert.py --help`; v0.8.0's `basalt serve` also checks the interpreter
+            // it picks against the release's `uv.lock` before loading the model. Run the same lock-file check here so
+            // an update is never switched to a build whose server cannot start.
+            match crate::basalt::serve_python_env(b) {
+                crate::basalt::ServePythonEnv::NotApplicable => {}
+                crate::basalt::ServePythonEnv::Ready { python, packages } => {
+                    record_step(&mut steps, on_step, SmokeStep { name: "serve_python".into(), ok: true, detail: format!("{} satisfies uv.lock ({} packages)", python.display(), packages) });
+                }
+                crate::basalt::ServePythonEnv::Problem { detail } => {
+                    let retry = match crate::engine_build::library_root_of(b).map(|p| crate::basalt::absolute_path(&p)) {
+                        Some(lib) => format!("run the same command again with `--library {}`", crate::types::quote_cmd(&lib.to_string_lossy())),
+                        None => "run the same command again".to_string(),
+                    };
+                    let detail = basalt_env_fix_sentence(b, &detail, &retry);
+                    if failure.is_none() {
+                        failure = Some(format!("serve_python: {detail}"));
+                    }
+                    record_step(&mut steps, on_step, SmokeStep { name: "serve_python".into(), ok: false, detail });
+                }
             }
         }
     }

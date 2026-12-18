@@ -198,7 +198,29 @@ impl StrataAdapter {
             Some(m) => qwen4::conversion_sources(&self.library, m),
             None => qwen4::gguf_sources(),
         };
-        for (name, sha) in control::tool_shas(&env.control_dir, &GGUF_TOOLS)? {
+        let tools = control::tool_shas(&env.control_dir, &GGUF_TOOLS).map_err(|error| {
+            if let Error::Io { path, source } = &error {
+                // Only a genuinely absent helper gets the installation hint. Confirm absence as
+                // well as the error kind; a directory or a locked file keeps its real I/O error.
+                if source.kind() == std::io::ErrorKind::NotFound
+                    && matches!(std::fs::metadata(path), Err(cause) if cause.kind() == std::io::ErrorKind::NotFound)
+                {
+                    if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                        return Error::Io {
+                            path: path.clone(),
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                format!(
+                                    "Strata GGUF preparation requires tools/{name}, which is missing from this Control folder. Use a managed Strata installation in Plinth, or select a complete Control folder. Plinth did not change the imported installation."
+                                ),
+                            ),
+                        };
+                    }
+                }
+            }
+            error
+        })?;
+        for (name, sha) in tools {
             sources.push(SourceInput::new(format!("tool:{name}"), sha));
         }
         Ok(Inputs { engine_id: "strata".into(), engine_version: Self::control_version(build)?, format_version: 1, prep_flags: Self::gguf_flags(), sources })
@@ -501,12 +523,15 @@ impl StrataAdapter {
 /// Plinth's default. `vision` is the pack's own picture file, passed as `--vision <absolute path>`; the engine reads it itself, and
 /// never a bare `--vision` (on `strata-q4-lite` a flag with no file only prints "note: --vision (no file) is accepted and ignored").
 pub(crate) fn native_args(pack: &Path, ple: &Path, ctx: u32, device_args: &[String], t: &control::EngineTuning, vision: Option<&Path>, extra: &[String]) -> Vec<String> {
-    let mut a: Vec<String> = ["--model".to_string(), pack.to_string_lossy().into_owned(), "--ple-gguf".into(), ple.to_string_lossy().into_owned(), "--max-ctx".into(), ctx.to_string()].into();
+    let mut a: Vec<String> = ["--model".to_string(), pack.to_string_lossy().into_owned(), "--ple-gguf".into(), ple.to_string_lossy().into_owned()].into();
+    if control::extra_context(extra).is_none() {
+        a.extend(["--max-ctx".into(), ctx.to_string()]);
+    }
     a.extend(device_args.iter().cloned());
     if let Some(kv) = t.kv {
         a.extend(["--kv".to_string(), kv.to_string()]);
     }
-    if let Some(reserve) = t.vram_reserve_mib {
+    if let Some(reserve) = t.vram_reserve_mib.filter(|_| !t.vram_reserve_from_extra) {
         a.extend(["--vram-reserve", &reserve.to_string()].map(String::from));
     }
     if let Some(file) = vision {
@@ -525,6 +550,17 @@ fn absolute(p: &Path) -> PathBuf {
         p.to_path_buf()
     } else {
         std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf())
+    }
+}
+
+fn gguf_extra(opts: &LaunchOptions) -> std::borrow::Cow<'_, [String]> {
+    let extra = &opts.extra_args;
+    if opts.tuning.drafting == Some(Drafting::Off) && control::extra_flag_word(extra, "--spec").is_none() {
+        let mut args = extra.clone();
+        args.extend(["--spec".into(), "0".into()]);
+        std::borrow::Cow::Owned(args)
+    } else {
+        std::borrow::Cow::Borrowed(extra)
     }
 }
 
@@ -565,23 +601,25 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: Option<&Path>, profi
     if !own("--spec") {
         a.extend(["--spec".into(), "2".into()]);
     }
-    a.extend(["--max-context".into(), ctx.to_string()]);
+    if control::extra_context(extra).is_none() {
+        a.extend(["--max-context".into(), ctx.to_string()]);
+    }
     a.extend(device_args.iter().cloned());
     // `--kv` and `--conversation-cache-mib` only when Plinth's value is the one that runs: a person's own copy in their extra
     // arguments is passed once, theirs, and Plinth writes none
     if let Some(kv) = t.kv {
         a.extend(["--kv".to_string(), kv.to_string()]);
     }
-    if let Some(reserve) = t.vram_reserve_mib {
+    if let Some(reserve) = t.vram_reserve_mib.filter(|_| !t.vram_reserve_from_extra) {
         a.extend(["--vram-reserve-mib".into(), reserve.to_string()]);
     }
     if !own("--pool-workers") {
         a.extend(["--pool-workers".into(), t.pool_workers.to_string()]);
     }
     if !own("--prefill") {
-        if let Some(prefill) = t.prefill {
-            a.extend(["--prefill".into(), prefill.to_string()]);
-        }
+        // The converted GGUF engine's server requires a positive chunk. Use the previously measured
+        // 256-token launch value rather than leaving the engine's zero default or raising the memory budget.
+        a.extend(["--prefill".into(), t.prefill.unwrap_or(256).to_string()]);
     }
     if !own("--ple-io") {
         a.extend(["--ple-io".into(), "direct".into()]);
@@ -634,9 +672,9 @@ pub(crate) fn native_pairing(choice: Option<&MmprojChoice>) -> crate::vision::Vi
 
 /// What this start does with the model's pictures, from the one pairing Plinth made ([`crate::vision::resolve`]). The GGUF route
 /// hands the projector to `strata-vision.exe` through the run config's `"vision"` section, and the control server keeps the bare
-/// `--vision` only for a build it can place (the family name Plinth writes) or a usable section, and only while the engine says it
-/// reads pictures ([`caps_shim::gguf_vision_needs_family_name`]). The native route is [`native_vision_decision`]'s: its engine
-/// opens the pack's picture file itself.
+/// `--vision` for a build it can place (the family name Plinth writes) or a usable section, and only while the engine says it
+/// reads pictures ([`caps_shim::gguf_vision_needs_family_name`], which is the build's own control answering). The native route is
+/// [`native_vision_decision`]'s: its engine opens the pack's picture file itself.
 pub(crate) fn vision_decision(lib: &Library, build: &InstalledBuild, model: &ModelFiles, pairing: &crate::vision::Vision) -> crate::vision::VisionDecision {
     if qwen4::is_strata_native(model.first()) {
         // The person's own "off" is a choice about this start, and it reaches the execution layer here: a native pack
@@ -647,23 +685,21 @@ pub(crate) fn vision_decision(lib: &Library, build: &InstalledBuild, model: &Mod
         }
         return native_vision_decision(lib, build, model);
     }
-    crate::vision::reader_decision(
-        pairing,
-        crate::vision::reader_exe(&build.bin_dir),
-        qwen4::gguf_family_model_name(model),
-        caps_shim::gguf_vision_needs_family_name(&build.build),
-    )
+    let key = qwen4::gguf_family_model_name(model);
+    let reader = crate::vision::reader_exe(&build.bin_dir);
+    // The control is asked only where its answer can change this start: a file whose name Plinth knows keeps its pictures
+    // either way (the name is written with them), and a start with no projector or no reader is decided by those files alone.
+    // A file outside the three names Plinth knows is not turned text-only on the name alone: the build's own control says whether
+    // a usable "vision" section is enough (0.1.75 and newer) or whether only the family name keeps `--vision` (0.1.74.1).
+    let needs_name = key.is_none() && pairing.file.is_some() && reader.is_some() && caps_shim::gguf_vision_needs_family_name(lib, build);
+    crate::vision::reader_decision(pairing, reader, key, needs_name)
 }
 
 /// What this start does with the model's pictures on the **native pack route**. The engine reads the pack's own picture file
 /// (`Qwen4-35B-A3B-Vision.strata`, a companion of the pack) when it is named with `--vision <file>`, so there is no reader program
 /// and nothing in the run config. Whether this build does that is the build's own fact ([`caps_shim::native_vision`]): the engine says
-/// it (`--features`: `vision=1`), or Plinth measured that exact exe. A build that says no, or that nobody can ask and nobody measured, keeps
-/// pictures off, and the plan says which and why; an unknown never refuses the start.
-///
-/// NVIDIA only: upstream keeps the reader off on an AMD card because it was measured failing there, which the plan says in those
-/// words rather than "not supported". A missing picture file is not a reason to invent a download (it comes with the model, from
-/// the model's repository): the plan names the file, where it comes from, and leaves pictures off.
+/// it or a measurement confirms it. Only an explicit negative disables a present companion.
+/// Unknown capability and performance differences are disclosed in the plan.
 pub(crate) fn native_vision_decision(lib: &Library, build: &InstalledBuild, model: &ModelFiles) -> crate::vision::VisionDecision {
     native_vision_decision_of(&caps_shim::native_vision(lib, build), &|| caps_shim::native_pack(lib, build, model.first()).kept, build, model)
 }
@@ -673,42 +709,22 @@ pub(crate) fn native_vision_decision(lib: &Library, build: &InstalledBuild, mode
 pub(crate) fn native_vision_decision_of(fact: &crate::caps::Fact, kept: &dyn Fn() -> crate::caps::Fact, build: &InstalledBuild, model: &ModelFiles) -> crate::vision::VisionDecision {
     use crate::hardware::GpuVendor;
     let version = build.build.version.clone();
-    if fact.state != crate::caps::Tri::Yes {
+    if fact.state == crate::caps::Tri::No {
         let said = crate::caps::sentence_of(crate::caps::Cap::NativeVision, fact);
-        let (head, rest) = match fact.state {
-            crate::caps::Tri::No => ("this route's engine does not read pictures", said.strip_prefix("no: ").unwrap_or(&said)),
-            _ => ("it is not known that this route's engine reads pictures", said.strip_prefix("not known: ").unwrap_or(&said)),
-        };
-        return crate::vision::VisionDecision::Off(format!("{head}: {}; the GGUF route (strata.exe) reads them through strata-vision.exe", rest.trim_end_matches('.')));
+        return crate::vision::VisionDecision::Off(format!("this route's engine does not read pictures: {said}"));
     }
     let said = crate::caps::sentence_of(crate::caps::Cap::NativeVision, fact);
-    let why = said.strip_prefix("yes: ").unwrap_or(&said).to_string();
-    match build.build.backend.gpu_vendor() {
-        Some(GpuVendor::Nvidia) => {}
-        Some(GpuVendor::Amd) => {
-            return crate::vision::VisionDecision::Off(
-                "strata-q4-lite reads pictures itself, but not on this AMD card: upstream measured the picture reader pushing experts off an RX 7900 XT (Ultra decode 70 -> 23 tokens per second), so the engine is started without them"
-                    .to_string(),
-            )
-        }
-        _ => {
-            return crate::vision::VisionDecision::Off(format!(
-                "engine {version} reads pictures itself on an NVIDIA card only, so this {} build is started without them",
-                build.build.backend.as_str()
-            ))
-        }
+    let mut why = said.strip_prefix("yes: ").unwrap_or(&said).to_string();
+    if build.build.backend.gpu_vendor() == Some(GpuVendor::Amd) {
+        why.push_str(". Vision may reduce throughput on AMD hardware. Upstream measured 70 to 23 tokens per second on an RX 7900 XT");
     }
     match qwen4::native_vision(model) {
         Some(file) => {
             // the engine reads pictures; whether this build's control passes `--vision` on for this pack is the control's own answer
             let control = kept();
-            if control.state != crate::caps::Tri::Yes {
+            if control.state == crate::caps::Tri::No {
                 let said = crate::caps::sentence_of(crate::caps::Cap::NativeVisionKeptByControl, &control);
-                let (head, rest) = match control.state {
-                    crate::caps::Tri::No => ("the engine reads pictures, but this build's control server drops --vision for this pack", said.strip_prefix("no: ").unwrap_or(&said)),
-                    _ => ("the engine reads pictures, but it is not known that this build's control server keeps --vision for this pack", said.strip_prefix("not known: ").unwrap_or(&said)),
-                };
-                return crate::vision::VisionDecision::Off(format!("{head}: {}", rest.trim_end_matches('.')));
+                return crate::vision::VisionDecision::Off(format!("the engine reads pictures, but this build's control server drops --vision for this pack: {said}"));
             }
             let kept_why = crate::caps::sentence_of(crate::caps::Cap::NativeVisionKeptByControl, &control);
             let kept_why = kept_why.strip_prefix("yes: ").unwrap_or(&kept_why);
@@ -1290,22 +1306,28 @@ impl EngineAdapter for StrataAdapter {
         steps.push(format!("Start Strata engine {} through its control server.", build.build.version));
         // what this start does with the model's pictures: the GGUF route reads them through `strata-vision.exe` (the run config's
         // "vision" section, on the CPU unless the parameters chose the card), the native route's engine reads the pack's picture file
-        // itself (when the capability record says it can, NVIDIA)
+        // itself unless disabled or known not to work
         let vision = vision_decision(&self.library, &build, model, &pairing);
         steps.push(vision.sentence_with(opts.tuning.vision_gpu.unwrap_or(false)));
+        if route == Route::Gguf && vision.is_on() && qwen4::gguf_family_model_name(model).is_none() {
+            warnings.push("The model name is unfamiliar. Plinth will pass the projector, but an older control server may drop --vision.".into());
+        }
         // the plan's projector becomes an explicit choice: the prepare and the launch use the very file this plan showed, and a
-        // file that disappeared in between is a refusal, not a silent start without pictures
+        // file that disappeared in between is a refusal, not a silent start without pictures. What the decision turned down (the
+        // person's own off, or a control that will not keep the pictures for this file) is pinned as "no pictures": the plan's
+        // sentence said text only, so the prepare must not refuse the start it described, and a run config that names no file has
+        // nothing for the control server to fail on.
         let mut plan_options = opts.clone();
         if route == Route::Gguf {
-            plan_options.mmproj = Some(match pairing.file.clone() {
-                Some(file) => MmprojChoice::File(file),
+            plan_options.mmproj = Some(match vision.projector() {
+                Some(file) => MmprojChoice::File(file.to_path_buf()),
                 None => MmprojChoice::Off,
             });
         }
         // the files the plan was made for: the GGUF files by their digests, and for a native pack its pack, its PLE table and its
         // four tokenizer files by content, so that both routes are held to what the user approved
         let input_identity = Some(match route {
-            Route::Gguf => qwen4::input_identity(&self.library, model),
+            Route::Gguf => qwen4::input_identity_with_ple(&self.library, model, opts.ple_gguf.as_deref())?,
             Route::Native => qwen4::native_input_identity(&self.library, model)?,
         });
         Ok(PrepPlan { engine: EngineId::Strata, model: model.clone(), options: plan_options, build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity, native_pack: None })
@@ -1558,7 +1580,7 @@ impl StrataAdapter {
             ControlConfig {
                 backend: control::control_backend(prepared.build.build.backend),
                 exe: gguf_exe,
-                args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], ple_of(prepared).as_deref(), &prepared.artifacts["profile"], ctx, device_args, &t, vision_flag, &prepared.options.extra_args),
+                args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], ple_of(prepared).as_deref(), &prepared.artifacts["profile"], ctx, device_args, &t, vision_flag, &gguf_extra(&prepared.options)),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
                 model_name: alias.clone(),
                 family_model_name: section.as_ref().and(qwen4::gguf_family_model_name(&prepared.model)).map(String::from),
@@ -1586,7 +1608,7 @@ impl StrataAdapter {
         if let Some(pack) = prepared.artifacts.get(control::VISION_PACK) {
             return if pack.is_file() {
                 vec![format!(
-                    "Images are on: engine {} reads the pack's picture file {} itself (--vision <file>), so no separate reader program runs and Plinth keeps no video memory for one.",
+                    "Images requested: Plinth asks engine {} to read the pack's picture file {} directly (--vision <file>). No separate reader is needed.",
                     prepared.build.build.version,
                     pack.display()
                 )]
@@ -2432,17 +2454,22 @@ mod tests {
     #[test]
     fn an_unset_strata_memory_setting_keeps_the_engine_default_and_a_set_one_is_written() {
         // The engine's own policy is the authority when nobody set a value: the native route writes no `--vram-reserve` (the
-        // engine's 640 / the control's WDDM value stands), and the GGUF route writes no reserve, prefill, RAM-keep or
-        // conversation-cache flag (the engine's floor/the control's Windows rule/the engine's auto sizing stand). A saved
-        // number is kept and written exactly once.
+        // engine's 640 / the control's WDDM value stands), and the GGUF route leaves reserve, RAM-keep and conversation cache
+        // to the engine. The GGUF server needs a positive prefill; a native launch must not inherit that flag.
         let hw = HardwareFacts::default();
         let t = control::EngineTuning::for_engine(EngineId::Strata, &LaunchOptions::default(), &hw);
         let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(0), &t, None, &[]).join(" ");
         assert!(!n.contains("--vram-reserve"), "unset native reserve leaves the engine policy: {n}");
         let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Some(Path::new("s2.gguf")), Path::new("prof.bin"), 1024, &gpu(0), &t, false, &[]).join(" ");
-        for absent in ["--vram-reserve-mib", "--prefill", "--ram-keep-gib", "--conversation-cache-mib"] {
+        for absent in ["--vram-reserve-mib", "--ram-keep-gib", "--conversation-cache-mib"] {
             assert!(!g.contains(absent), "{absent} is not Plinth's when nobody set it: {g}");
         }
+        assert!(!n.contains("--prefill"), "native does not use the GGUF server default: {n}");
+        assert_eq!(g.matches("--prefill 256").count(), 1, "GGUF serve needs a positive prefill: {g}");
+        let extra = vec!["--prefill".into(), "1024".into()];
+        let g_override = gguf_args(Path::new("pk"), Path::new("t.gguf"), None, Path::new("prof.bin"), 1024, &gpu(0), &t, false, &extra);
+        assert_eq!(g_override.iter().filter(|a| *a == "--prefill").count(), 1);
+        assert!(g_override.ends_with(&extra), "explicit extra value prevails: {g_override:?}");
         // a saved `0` is a choice too (cache off, reserve 0), and a number is passed as it is, never replaced by Plinth's default
         let set = LaunchOptions { tuning: Tuning { vram_reserve_mib: Some(0), conversation_cache_mib: Some(ConversationCache::Mib(0)), ram_keep_gib: Some(3), prefill: Some(512), ..Default::default() }, ..Default::default() };
         let t = control::EngineTuning::for_engine(EngineId::Strata, &set, &hw);
@@ -2477,11 +2504,16 @@ mod tests {
     }
 
     #[test]
-    fn native_parallel_and_mtp_are_reachable_through_the_validated_layer_and_fp8_k8v4_are_refused() {
-        // Native `--parallel`/`--mtp` are engine features with no Plinth control: the plan's own extra-argument layer accepts
-        // them and the builder appends them last, verbatim. `--kv` is different: `STRATA_OWNED` refuses it in extra
-        // arguments, and Plinth's `CacheType` has no `fp8`/`k8v4`, so those two words are NOT reachable for Strata today.
-        // That is an evidence gap, not a hidden feature: the refusal is explicit and no start is silently changed.
+    fn gguf_spec_respects_drafting_off_and_raw_arguments() {
+        let mut opts = LaunchOptions::default();
+        opts.tuning.drafting = Some(Drafting::Off);
+        assert_eq!(gguf_extra(&opts).as_ref(), ["--spec", "0"]);
+        opts.extra_args = vec!["--spec=3".into()];
+        assert_eq!(gguf_extra(&opts).as_ref(), ["--spec=3"]);
+    }
+
+    #[test]
+    fn explicit_inference_arguments_reach_both_strata_routes_once() {
         let hw = HardwareFacts::default();
         for extra in [
             vec!["--parallel".to_string(), "4".to_string()],
@@ -2492,18 +2524,22 @@ mod tests {
             assert_eq!(&a[a.len() - extra.len()..], extra.as_slice(), "the person's arguments are last: {a:?}");
         }
         for (native, word) in [(true, "fp8"), (true, "k8v4"), (false, "fp8"), (false, "k8v4")] {
-            let extra = vec!["--kv".to_string(), word.to_string()];
-            let e = check_extra_args_for(EngineId::Strata, native, &extra).expect_err("--kv is owned for Strata, so an extra word is refused");
-            assert!(e.contains("--kv"), "the refusal names the flag: {e}");
-            let _ = word;
+            let (ctx, reserve) = if native { ("--max-ctx", "--vram-reserve") } else { ("--max-context", "--vram-reserve-mib") };
+            let extra = ["--kv", word, ctx, "262144", reserve, "1024"].map(String::from).to_vec();
+            check_extra_args_for(EngineId::Strata, native, &extra).unwrap();
+            let opts = LaunchOptions { extra_args: extra.clone(), ..Default::default() };
+            let t = control::EngineTuning::for_engine(EngineId::Strata, &opts, &hw);
+            assert_eq!(t.vram_reserve_mib, Some(1024));
+            let args = if native {
+                native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(0), &t, None, &extra)
+            } else {
+                gguf_args(Path::new("pk"), Path::new("t.gguf"), None, Path::new("prof.bin"), 1024, &gpu(0), &t, false, &extra)
+            };
+            assert!(args.ends_with(&extra));
+            for flag in ["--kv", ctx, reserve] {
+                assert_eq!(args.iter().filter(|a| *a == flag).count(), 1, "{args:?}");
+            }
         }
-        // Plinth has no cache type or control for these words/features; parallel is not a Tuning field either
-        assert!("fp8".parse::<CacheType>().is_err());
-        assert!("k8v4".parse::<CacheType>().is_err());
-        assert!(!Tuning::supported(EngineId::Strata, true).contains(&"parallel"));
-        // owned reserves cannot be re-decided in the extra arguments; the conversation cache can, and then Plinth writes none
-        assert!(check_extra_args_for(EngineId::Strata, true, &["--vram-reserve".into(), "1024".into()]).is_err());
-        assert!(check_extra_args_for(EngineId::Strata, false, &["--vram-reserve-mib".into(), "1024".into()]).is_err());
         let own = vec!["--conversation-cache-mib".to_string(), "2048".to_string()];
         assert!(check_extra_args_for(EngineId::Strata, false, &own).is_ok());
         let t = control::EngineTuning::for_engine(EngineId::Strata, &LaunchOptions { extra_args: own.clone(), ..Default::default() }, &hw);
@@ -3064,6 +3100,30 @@ mod tests {
         build
     }
 
+    /// A valid caps record for this build whose control self-test answered one fact, as a real start's record holds it. The key
+    /// comes from the build as it is now (`record::read_valid` requires exactly that), so the answer is read, not asked again.
+    fn record_control_fact(build: &InstalledBuild, state: crate::caps::Tri) {
+        use crate::caps::record;
+        let mut notes = Vec::new();
+        let now = record::Now::of(build, &mut notes).expect("the fake build's exe is readable");
+        let sha = now.sha256(build, &mut notes);
+        let mut rec = record::Record::new(
+            record::Key { exe_sha256: sha, exe_size: now.exe_size, exe_mtime_ns: now.exe_mtime_ns, control_digest: None },
+            record::ControlRecord { state: "ran".into(), python: None, error: None, files: Vec::new() },
+        );
+        rec.observations.push(record::Observation {
+            cap: crate::caps::Cap::GgufVisionNeedsFamilyName,
+            state,
+            evidence: crate::caps::Evidence::ControlSaid {
+                function: "serve.qwen4_kind.extra_args".into(),
+                input: "base args with a vision section; model_name = the family key vs an alias".into(),
+                output: "--vision kept for the family key: true; kept for the alias: true".into(),
+            },
+            at: "2026-01-01T00:00:00.000Z".into(),
+        });
+        record::write(&build.root, &rec).expect("the record is written beside engine.json");
+    }
+
     fn run_config(spec: &LaunchSpec) -> serde_json::Value {
         let f = spec.files.iter().find(|f| f.name == "strata-run.json").expect("the run config is in the launch");
         serde_json::from_str(&f.contents).unwrap()
@@ -3182,20 +3242,14 @@ mod tests {
         let s = dropped.sentence();
         assert!(s.contains("the engine reads pictures, but this build's control server drops --vision for this pack") && s.contains("--vision dropped"), "{s}");
 
-        // the control could not be asked: off, said as not known, and never a refusal
+        // An unknown control may drop the argument, but Plinth still passes it.
         let unknown = native_vision_decision_of(&said_yes(), &|| control_said(Tri::Unknown, "the script gave no answer (exit 1)"), &build, &m);
-        assert!(!unknown.is_on(), "{unknown:?}");
-        let s = unknown.sentence();
-        assert!(s.contains("the engine reads pictures, but it is not known that this build's control server keeps --vision for this pack") && s.contains("pictures stay off"), "{s}");
+        assert!(unknown.is_on() && unknown.sentence().contains("could not ask"), "{unknown:?}");
         let mut artifacts = std::collections::BTreeMap::new();
         control::check_vision_at_prepare(None, false, &unknown, &mut artifacts).expect("an unknown is not a refusal");
-        assert!(artifacts.is_empty());
-
-        // the engine saying no or not knowing is the engine's sentence, and the control is not even asked
-        for engine in [measured_no(), not_known()] {
-            let off = native_vision_decision_of(&engine, &|| panic!("the control is asked only when the engine says yes"), &build, &m);
-            assert!(!off.is_on() && off.sentence().contains("this route's engine"), "{}", off.sentence());
-        }
+        assert!(artifacts.values().any(|p| p == &companion));
+        let off = native_vision_decision_of(&measured_no(), &|| panic!("known negative"), &build, &m);
+        assert!(!off.is_on());
         // and with no picture file there is nothing to ask the control about
         std::fs::remove_file(&companion).unwrap();
         let none = native_vision_decision_of(&said_yes(), &|| panic!("no file, no question"), &build, &m);
@@ -3203,7 +3257,7 @@ mod tests {
     }
 
     #[test]
-    fn pictures_on_a_native_pack_need_the_engine_to_say_so_and_an_nvidia_card_and_the_version_decides_nothing() {
+    fn native_vision_depends_on_the_engine_and_companion_not_the_card_brand_or_version() {
         use crate::vision::VisionDecision;
         let t = tempfile::tempdir().unwrap();
         let m = native_pack_set(&t.path().join("model"));
@@ -3223,32 +3277,15 @@ mod tests {
             assert_eq!(on, VisionDecision::InEngine { file: companion.clone(), engine: version.into(), evidence: on_evidence(&on) }, "{version}");
             assert!(on.is_on() && on.reader().is_none(), "no separate reader program: {on:?}");
             let s = on.sentence();
-            assert!(s.contains(&format!("engine {version} reads the pack's picture file")) && s.contains("the engine said it") && s.contains("--features: features vision=1"), "{s}");
+            assert!(s.contains(&format!("engine {version} to read the pack's picture file")) && s.contains("the engine said it") && s.contains("--features: features vision=1"), "{s}");
         }
 
-        // nobody knows: off, and it says it is not known (not that the engine ignores the flag)
         let unknown = native_vision_decision_of(&not_known(), &|| kept_yes(), &native_build("0.1.77", Backend::Cuda13), &m);
-        assert!(!unknown.is_on() && unknown.projector().is_none(), "{unknown:?}");
-        let s = unknown.sentence();
-        assert!(s.contains("it is not known that this route's engine reads pictures") && s.contains("Plinth cannot tell whether this engine reads pictures"), "{s}");
-        assert!(!s.contains("accepts --vision and ignores it") && !s.contains("0.1.77"), "{s}");
-        // and an unknown never refuses a start: the prepare goes on without pictures
-        let mut artifacts = std::collections::BTreeMap::new();
-        control::check_vision_at_prepare(None, caps_shim::vision_section_fatal(&native_build("0.1.77", Backend::Cuda13).build), &unknown, &mut artifacts).expect("an unknown is not a refusal");
-        assert!(artifacts.is_empty());
-
-        // the same engine on an AMD card: off, and upstream's own reason in its own words
+        assert!(unknown.is_on() && unknown.sentence().contains("Plinth cannot tell"), "{unknown:?}");
         let amd = native_vision_decision_of(&said_yes(), &|| kept_yes(), &native_build("0.1.76", Backend::HipRdna3), &m);
         let s = amd.sentence();
-        assert!(!amd.is_on() && amd.projector().is_none(), "{amd:?}");
-        assert!(
-            s.contains("the picture reader pushing experts off an RX 7900 XT")
-                && s.contains("23 tokens per second")
-                && !s.contains("not supported"),
-            "upstream's reason, not \"not supported\": {s}"
-        );
-        // an Intel Arc build is not NVIDIA either
-        assert!(!native_vision_decision_of(&said_yes(), &|| kept_yes(), &native_build("0.1.77", Backend::Sycl), &m).is_on());
+        assert!(amd.is_on() && s.contains("23 tokens per second"), "{s}");
+        assert!(native_vision_decision_of(&said_yes(), &|| kept_yes(), &native_build("0.1.77", Backend::Sycl), &m).is_on());
     }
 
     fn on_evidence(d: &crate::vision::VisionDecision) -> String {
@@ -3314,21 +3351,73 @@ mod tests {
         let off_plan = a.plan(&m, &LaunchOptions { mmproj: Some(MmprojChoice::Off), ..Default::default() }).unwrap();
         assert!(off_plan.steps.iter().any(|s| s.contains("Images are off: you turned images off")), "{:?}", off_plan.steps);
 
-        // a projector whose file name does not say which build this is: the control server would strip the flag, so no pictures
         let unknown = qwen4_set(&t.path().join("unknown"), "abliterated");
         projector_next_to(unknown.first().parent().unwrap());
         let plan = a.plan(&unknown, &LaunchOptions::default()).unwrap();
-        assert!(
-            plan.steps.iter().any(|s| s.starts_with("Images are off:") && s.contains("does not say which build")),
-            "{:?}",
-            plan.steps
-        );
+        assert!(plan.steps.iter().any(|s| s.starts_with("Images are on:")), "{:?}", plan.steps);
+        assert!(plan.warnings.iter().any(|s| s.contains("may drop --vision")));
 
         // an engine folder with no reader: pictures are off with that reason, and the projector is still a locked input
         let _ = projector_next_to(&dir);
         std::fs::remove_file(engine_with_reader(&lib, t.path()).bin_dir.join(crate::vision::READER_EXE)).unwrap();
         let plan = a.plan(&m, &LaunchOptions::default()).unwrap();
         assert!(plan.steps.iter().any(|s| s.contains("no strata-vision.exe")), "{:?}", plan.steps);
+    }
+
+    /// A file whose name names none of the three builds the control knows is not turned text-only on the name alone: the
+    /// build's own control says whether a usable `"vision"` section keeps `--vision` (0.1.75 and newer) or whether only the
+    /// family name does (0.1.74.1). Issue #383: the constant "yes" turned pictures off on a control whose own code keeps them
+    /// from the section Plinth writes, for every file outside those three names.
+    #[test]
+    fn an_unnamed_gguf_file_reads_pictures_when_its_builds_control_keeps_them_from_the_section() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let a = StrataAdapter::new(lib.clone());
+        let dir = t.path().join("model");
+        // the name of no build the control places: no family name can be written for it
+        let m = qwen4_set(&dir, "abliterated-Q4_K_M");
+        assert_eq!(qwen4::gguf_family_model_name(&m), None);
+        let projector = projector_next_to(&dir);
+        // the build and its converted folder first: `stamp_strata_gguf` writes the build's exe again, and a caps record made before
+        // that would be stale (its key holds the exe's time), which would answer "not known" for a control this test says was read
+        let build = engine_with_reader(&lib, t.path());
+        crate::qwen4_tests::stamp_strata_gguf(&lib, t.path(), &m);
+
+        // the control was read and keeps --vision for an alias and a usable section: pictures are on, and the plan pins the file
+        record_control_fact(&build, crate::caps::Tri::No);
+        let plan = a.plan(&m, &LaunchOptions::default()).unwrap();
+        let on = plan.steps.iter().find(|s| s.starts_with("Images are on:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        assert!(on.contains("CPU") && on.contains("mmproj-F16.gguf"), "{on}");
+        assert_eq!(plan.options.mmproj, Some(MmprojChoice::File(projector.clone())));
+        assert!(!caps_shim::gguf_vision_needs_family_name(&lib, &build), "the recorded answer is read, not asked again");
+        // the launch writes the section, and no family name (there is none to write)
+        let plan = a.resolve_inputs(plan, &crate::adapter::NoProgress).unwrap();
+        let prepared = a.prepare(&plan, &crate::adapter::NoProgress).unwrap();
+        let spec = a.launch_spec(&prepared, &a.presets().remove(0), &HardwareFacts::default());
+        let cfg = run_config(&spec);
+        assert!(cfg["vision"]["mmproj"].as_str().is_some_and(|p| PathBuf::from(p) == projector), "{cfg}");
+        assert_eq!(cfg["model_name"], m.name, "no family name is invented for a file outside the three the control knows");
+        assert_eq!(args_of(&cfg).last().map(String::as_str), Some("--vision"), "the bare flag is still last");
+        assert!(a.launch_notes(&prepared, &HardwareFacts::default()).iter().any(|n| n.contains("Images are on")), "the launch notes say so");
+
+        // Only a control known to drop the flag needs a family name.
+        {
+            let state = crate::caps::Tri::Yes;
+            record_control_fact(&build, state);
+            let plan = a.plan(&m, &LaunchOptions::default()).unwrap();
+            assert!(
+                plan.steps.iter().any(|s| s.starts_with("Images are off:") && s.contains("does not say which build")),
+                "{state:?}: {:?}",
+                plan.steps
+            );
+            assert_eq!(plan.options.mmproj, Some(MmprojChoice::Off), "{state:?}: the plan pins the text-only start it described");
+            let plan = a.resolve_inputs(plan, &crate::adapter::NoProgress).unwrap();
+            let prepared = a.prepare(&plan, &crate::adapter::NoProgress).expect("a text-only start is not refused");
+            let spec = a.launch_spec(&prepared, &a.presets().remove(0), &HardwareFacts::default());
+            let cfg = run_config(&spec);
+            assert!(cfg.get("vision").is_none(), "{state:?}: {cfg}");
+            assert!(!args_of(&cfg).iter().any(|a| a == "--vision"), "{state:?}");
+        }
     }
 
     #[test]

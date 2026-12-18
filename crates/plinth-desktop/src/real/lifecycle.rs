@@ -5,7 +5,7 @@ use super::{engine, hfupd, library, linuxupd, qeng, state::App, updater};
 use plinth_engines::adapter::EngineAdapter;
 use plinth_core::msg::Code;
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 use tauri::AppHandle;
 
 /// The Windows startup list the autostart switch writes. Windows only: off Windows there is no Run key to write.
@@ -70,6 +70,18 @@ pub fn close_to_tray(app: &App) -> bool {
     flag(app, "close_to_tray", true)
 }
 
+/// Whether auto-load should try the saved selection: the same exact-row resolver the Start of that engine uses,
+/// so a ready Strata model whose saved PLE table replaces its missing last piece is not skipped as absent.
+pub(super) fn auto_load_choice_present(root: &Path, repo: &str, revision: Option<&str>, file: &str, library_id: Option<&str>, engine: &str) -> bool {
+    let allow_missing_last = qeng::engine_id(engine) == Some(plinth_engines::EngineId::Strata);
+    let resolved = if allow_missing_last {
+        library::resolve_choice_allowing_missing_last(root, repo, revision, file, library_id)
+    } else {
+        library::resolve_choice(root, repo, revision, file, library_id)
+    };
+    resolved.1.is_some()
+}
+
 /// Load the last model, only when everything is ready. A conversion or a big download is never started from here.
 async fn auto_load(app: &Arc<App>, h: &AppHandle) {
     if !flag(app, "auto_load_last", false) {
@@ -85,7 +97,12 @@ async fn auto_load(app: &Arc<App>, h: &AppHandle) {
     // The exact row the last selection named, when it has one. A row that is gone is skipped: no other folder (and no
     // download) is started in its place.
     let library_id = cur["library_id"].as_str();
-    let have = library::resolve_choice(&root, &repo, revision, &file, library_id).1.is_some();
+    let (root2, repo2, file2, rev2, id2, eng2) = (root.clone(), repo.clone(), file.clone(), revision.map(str::to_string), library_id.map(str::to_string), eng.clone());
+    let have = tokio::task::spawn_blocking(move || {
+        auto_load_choice_present(&root2, &repo2, rev2.as_deref(), &file2, id2.as_deref(), &eng2)
+    })
+    .await
+    .unwrap_or(false);
     if !have {
         app.log(h, "info", "startup", format!("Auto-load of the last model: the files of {repo} are not in the library now. Skipped"));
         return;

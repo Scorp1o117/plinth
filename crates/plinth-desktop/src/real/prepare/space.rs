@@ -228,6 +228,13 @@ pub(super) fn plan(root: &Path, repo: &str, rev: &str, files: &[FileSpec], nativ
     plan_with(root, repo, rev, files, native, engine, disk)
 }
 
+/// Like [`plan`], with per-file local-reuse flags. An exact library row is already local for its
+/// selected weights while a published projector beside it may still be missing; the missing entry is
+/// fetched and accounted for, and never silently marked as reused just because its sibling is local.
+pub(super) fn plan_with_reuse(root: &Path, repo: &str, rev: &str, files: &[FileSpec], native: Option<&str>, engine: u64, local_reuse: Option<&[bool]>) -> Space {
+    plan_with_inner(root, repo, rev, files, native, engine, local_reuse, disk)
+}
+
 fn plan_with(
     root: &Path,
     repo: &str,
@@ -235,6 +242,19 @@ fn plan_with(
     files: &[FileSpec],
     native: Option<&str>,
     engine: u64,
+    disk: impl FnMut(&Path) -> Option<Disk>,
+) -> Space {
+    plan_with_inner(root, repo, rev, files, native, engine, None, disk)
+}
+
+fn plan_with_inner(
+    root: &Path,
+    repo: &str,
+    rev: &str,
+    files: &[FileSpec],
+    native: Option<&str>,
+    engine: u64,
+    local_reuse: Option<&[bool]>,
     mut disk: impl FnMut(&Path) -> Option<Disk>,
 ) -> Space {
     let store = root.join("store");
@@ -244,10 +264,12 @@ fn plan_with(
         .flatten();
     let mut known = cas.is_some() || matches!(store.join("index.json").try_exists(), Ok(false));
     let local = repo.starts_with("local/");
+    let is_local = |i: usize| local_reuse.map(|flags| flags.get(i).copied().unwrap_or(false)).unwrap_or(local);
     let hits = files
         .iter()
-        .map(|(_, size, sha)| {
-            if local {
+        .enumerate()
+        .map(|(i, (_, size, sha))| {
+            if is_local(i) {
                 return true;
             }
             let (Some(hash), Some(cas)) = (sha, &cas) else { return false };
@@ -321,7 +343,7 @@ fn plan_with(
     // A native pack is hard-linked under downloads before the directory
     // is renamed into models, even when every file is already cached.
     stage_costs(&mut space, files, tmp, staging, cache, native.is_some());
-    account(&mut space, files, tmp, cache, &destinations, known, local, |f| {
+    account(&mut space, files, tmp, cache, &destinations, known, |i| is_local(i), |f| {
         partial(&downloads, repo, rev, f)
     });
     space
@@ -359,7 +381,7 @@ fn account(
     cache: usize,
     targets: &[usize],
     known: bool,
-    local: bool,
+    local: impl Fn(usize) -> bool,
     part: impl Fn(&FileSpec) -> Part,
 ) {
     let mut paths = HashSet::new();
@@ -377,7 +399,7 @@ fn account(
         let blob = (sha.is_some(), sha.as_ref().unwrap_or(name), size);
         let unique = blobs.insert(blob);
         let dest = targets[i];
-        if !local && cache != dest && !space.volumes[cache].unresolved && !space.volumes[dest].unresolved {
+        if !local(i) && cache != dest && !space.volumes[cache].unresolved && !space.volumes[dest].unresolved {
             // A cross-volume materialization needs one copy per name. Today's
             // hardlink-only transport can refuse it: show the cost as a warning.
             space.cross_volume = true;

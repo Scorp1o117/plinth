@@ -83,6 +83,11 @@ impl FileIdentity {
     pub(crate) fn lock_name(self) -> String {
         format!("{:x}-{:016x}.lock", self.volume, self.index)
     }
+
+    /// A stable text form of the volume and file index, for records that must notice a path replaced by another file.
+    pub fn token(self) -> String {
+        format!("{:x}-{:016x}", self.volume, self.index)
+    }
 }
 
 /// The Windows file information of an open handle (volume, file index, link count).
@@ -117,6 +122,13 @@ pub fn file_identity(file: &File) -> Option<FileIdentity> {
         let _ = file;
         None
     }
+}
+
+/// The identity recorded in `meta` on Unix platforms, for comparing an opened handle with the entry it was opened from.
+#[cfg(unix)]
+pub(crate) fn metadata_identity(meta: &std::fs::Metadata) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    Some(FileIdentity { volume: meta.dev(), index: meta.ino() })
 }
 
 /// The identity of the file `path` names now.
