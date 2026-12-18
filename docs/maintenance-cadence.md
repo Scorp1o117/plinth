@@ -24,6 +24,13 @@ Classify each change by its highest risk.
 - **Major dependency versions:** in addition to the level above, check official upstream changes and actual
   compatibility.
 
+Verify on real machines as much as possible. The real-machine verification exception approved by the project owner
+applies to PRs at every risk level: when real-machine verification cannot be performed or would be time-consuming or
+difficult, the corresponding verification may be skipped. Record the untested items and reasons in the PR; once the
+other merge conditions are met, the PR may be merged, and issues found later should be fixed promptly. CI, risk-tiered
+review, high-risk dual review, all repository protections, user data protection, signing and signature verification,
+three-package checks, scope confirmation, major-version decisions, and existing release checks remain in force.
+
 Repository protections remain in force at all times. Major architecture changes, changing the engine or the default
 model, major-version releases, any spending (not limited to paid features), or deviations from the project's core
 principles require a separate decision.
@@ -61,8 +68,11 @@ principles require a separate decision.
   version number proposed by the owner; routine merges (including compatibility enhancements, UI optimizations, and
   small CLI enhancements) are batched directly into routine patch releases and are not split into separate batches or
   paused because they add operations or options. Scope confirmation, workstation-isolated builds, signing and
-  signature verification, three-package checks, validation on real machines, major-version decisions, and other
-  existing constraints remain in force. The target is to publish within 15 minutes after packaging.
+  signature verification, three-package checks, major-version decisions, and other existing constraints remain in
+  force. Perform real-machine verification as much as possible; the exception for PRs at all levels described above
+  also applies to release PRs, including recording untested items and reasons in the PR, merging once the other
+  conditions are met, and promptly fixing issues found later. The target is to publish within 15 minutes after
+  packaging.
 - Automatic deletion, conversion, or eviction of user files is prohibited.
 - A one-click workflow for signing, signature verification, and artifact checks is an optimization goal and must not
   be described as already implemented.
@@ -89,6 +99,8 @@ Check every day:
 - **高风险：** 引擎启动或参数、网关、更新或签名、删除或移动用户文件、迁移、跨 crate 重构。需要 CI、Codex 与 Devin 双审及相关实机验证。
 - **依赖大版本：** 在上述定级之外，另核官方变更与实际兼容性。
 
+尽量在真实设备上验证。项目所有者允许的实测例外适用于各级 PR：无法实测，或实测耗时、困难时，可跳过对应实测；须在 PR 写明未测项和原因，其他合入条件满足即可合并，后续发现问题及时修复。CI、分级审查、高风险双审、所有仓库保护、用户数据保护、签名验签、三包核对、范围确认、重大版本决策和既有发布检查继续有效。
+
 仓库保护始终有效。架构大改、更换引擎或默认模型、大版本发布、任何花费（不限于付费功能）或偏离核心原则，须另行决策。
 
 ### 合入就绪、Issue 与 Pull Request
@@ -105,7 +117,7 @@ Check every day:
 
 - 每天香港时间 12:00、21:00 从当班主线冻结候选；错过顺延，广泛严重故障可加班次。
 - 单一发布线，已有锁定基线不滚动。
-- 按整批影响定级。维护方核对准确候选范围，发布协调方单线受控执行。符合既有版本与发布条件的 0.1.x 固定班次无需项目所有者逐批批准。仅由项目所有者主动指定开发的大型工程才按新功能版本处理，由所有者提出版本号；日常合并（包括兼容性增强、界面优化、小型 CLI 增强）直接随例行修订版合批更新，不因增加操作或选项而拆批或暂停。范围确认、工作站隔离构建、签名验签、三包核对、实机验证和大版本决策等现有约束继续有效。目标是打包后 15 分钟内上线。
+- 按整批影响定级。维护方核对准确候选范围，发布协调方单线受控执行。符合既有版本与发布条件的 0.1.x 固定班次无需项目所有者逐批批准。仅由项目所有者主动指定开发的大型工程才按新功能版本处理，由所有者提出版本号；日常合并（包括兼容性增强、界面优化、小型 CLI 增强）直接随例行修订版合批更新，不因增加操作或选项而拆批或暂停。范围确认、工作站隔离构建、签名验签、三包核对和大版本决策等现有约束继续有效。尽量在真实设备上验证；上述适用于各级 PR 的实测例外同样适用于发布 PR，包括在 PR 写明未测项和原因、其他条件满足即可合并，以及后续发现问题及时修复。目标是打包后 15 分钟内上线。
 - 禁止自动删除、转换或驱逐用户文件。
 - 签名、验签及制品核对的一键流程是优化目标，不得说已实现。
 
