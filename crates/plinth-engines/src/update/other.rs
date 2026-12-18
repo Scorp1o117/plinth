@@ -729,6 +729,84 @@ impl Updater {
         Ok(required)
     }
 
+    /// Validates the two separate provenance questions for a same-engine-version companion repair: the installed engine
+    /// archive must still be the same trusted asset recorded by the build's install manifest and offered by this release,
+    /// while the newly downloaded Control bundle and helper are verified against this release's own trusted checksums.
+    /// The global `check_source` rule is kept intact for the same release (and for reuse); only a strictly newer release
+    /// may change the companion, and the rewritten build manifest records that newly verified companion provenance.
+    fn verified_strata_repair_upstream(
+        &self,
+        current: &InstalledBuild,
+        manifest: &crate::build_manifest::BuildManifest,
+        t: &EngineTarget,
+    ) -> std::result::Result<crate::build_manifest::Upstream, String> {
+        if t.engine != EngineId::Strata {
+            return Err(format!("{} is not a Strata release.", t.engine.label()));
+        }
+        manifest.check_build(EngineId::Strata, &current.build.version)?;
+        if current.build.version != t.version || current.build.backend != t.backend {
+            return Err(format!(
+                "the installed build is Strata {} {}, not the release's {} {}.",
+                current.build.version,
+                current.build.backend.as_str(),
+                t.version,
+                t.backend.as_str()
+            ));
+        }
+        if manifest.upstream.repo != t.repo {
+            return Err(format!("its manifest records repository {}, not {}.", manifest.upstream.repo, t.repo));
+        }
+        if !manifest.upstream.trust.is_trusted() {
+            return Err("its recorded source is not a trusted source (its checksums did not come from GitHub itself or Plinth's pins).".into());
+        }
+        if !t.checksum_trust().is_trusted() {
+            return Err("this release's file checksums are not from a trusted source.".into());
+        }
+        for f in &t.files {
+            let valid_sha = f.sha256.as_deref().is_some_and(plinth_core::hash::is_valid_sha256);
+            if f.name.is_empty() || f.size == 0 || !f.trust.is_trusted() || !valid_sha {
+                return Err(format!(
+                    "the release does not give a complete trusted size and SHA-256 for {}.",
+                    if f.name.is_empty() { "a file" } else { f.name.as_str() }
+                ));
+            }
+        }
+        let engine = t.files.first().ok_or_else(|| "the release lists no engine archive to compare with the installed build.".to_string())?;
+        let engine_sha = engine.sha256.as_deref().unwrap_or_default();
+        let recorded = manifest
+            .upstream
+            .assets
+            .iter()
+            .find(|a| a.name == engine.name)
+            .ok_or_else(|| format!("its manifest does not record the engine archive {} from a trusted release.", engine.name))?;
+        if recorded.size != engine.size || !recorded.sha256.eq_ignore_ascii_case(engine_sha) {
+            return Err(format!(
+                "the engine archive {} has changed size or SHA-256 between the installed build's release {} and release {}; the same engine version cannot silently replace the installed engine package.",
+                engine.name, manifest.upstream.release_tag, t.release_tag
+            ));
+        }
+        if manifest.upstream.release_tag == t.release_tag {
+            manifest.check_source(EngineId::Strata, &t.release_tag, &t.upstream_assets())?;
+        } else {
+            match issues::compare_versions(&t.release_tag, &manifest.upstream.release_tag) {
+                Some(Ordering::Greater) => {}
+                Some(Ordering::Less) => {
+                    return Err(format!(
+                        "release {} is older than the installed build's release {}; Plinth does not downgrade while repairing a companion.",
+                        t.release_tag, manifest.upstream.release_tag
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "cannot establish that release {} is newer than the installed build's release {}.",
+                        t.release_tag, manifest.upstream.release_tag
+                    ));
+                }
+            }
+        }
+        Ok(t.upstream())
+    }
+
     /// Is the installed Control companion (files, make_profile.py digest and the engine manifest's min_runtime) complete?
     fn strata_companion_ok(&self, current: &InstalledBuild, t: &EngineTarget) -> std::result::Result<(), String> {
         let env = PyEnv::from_build(current).map_err(|e| e.to_string())?;
@@ -753,6 +831,32 @@ impl Updater {
         let got = sha256_file(&env.control_dir.join("tools/make_profile.py")).map_err(|e| format!("the installed make_profile.py cannot be read: {e}"))?;
         if !got.eq_ignore_ascii_case(want) {
             return Err("the installed make_profile.py differs from the release".into());
+        }
+        // A Plinth-installed Control component carries a receipt. Its recorded assets must be this release's Control
+        // bundle and helper, and a component that carries our file-digest record must still match it; otherwise the
+        // companion is repaired from the verified archive instead of accepting an older or damaged cached folder.
+        if let (Some(control), Some(helper)) = (
+            t.files.iter().find(|f| f.name.starts_with("strata-control-")),
+            t.files.iter().find(|f| f.name == "make_profile.py"),
+        ) {
+            let expected_inputs = serde_json::json!([
+                {"name": control.name, "size": control.size, "sha256": control.sha256},
+                {"name": helper.name, "size": helper.size, "sha256": helper.sha256},
+            ]);
+            if let Ok(raw) = std::fs::read(env.control_dir.join("component.json")) {
+                if let Ok(receipt) = serde_json::from_slice::<Value>(&raw) {
+                    if receipt.get("assets").is_some() && receipt.get("assets") != Some(&expected_inputs) {
+                        return Err("the installed Control component does not match this release's verified Control bundle".into());
+                    }
+                    if receipt.get("files").is_some() {
+                        let id = env.control_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        let linux = crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux;
+                        if let Some(why) = strata_control_component_problem(&env.control_dir, id, &expected_inputs, want, linux) {
+                            return Err(format!("the installed Control component is damaged ({why})"));
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1025,16 +1129,38 @@ impl Updater {
                 ))
             }
         };
-        if let Err(why) = manifest.check_source(EngineId::Strata, &t.release_tag, &t.upstream_assets()) {
+        if current.build.version != t.version || current.build.backend != t.backend {
             return Ok(fail(
                 OFail::new(
                     "verify",
                     Coded::new(Code::UpdateVerifyFailed).with("name", "control"),
-                    format!("The installed Strata {} build did not come from release {} as this update expects: {why} Nothing was changed.", current.build.version, t.release_tag),
+                    format!(
+                        "Strata {} cannot be repaired from release {} ({} {}); nothing was changed.",
+                        current.build.version,
+                        t.release_tag,
+                        t.version,
+                        t.backend.label()
+                    ),
                 ),
                 None,
             ));
         }
+        let repair_upstream = match self.verified_strata_repair_upstream(current, &manifest, t) {
+            Ok(upstream) => upstream,
+            Err(why) => {
+                return Ok(fail(
+                    OFail::new(
+                        "verify",
+                        Coded::new(Code::UpdateVerifyFailed).with("name", "control"),
+                        format!(
+                            "The installed Strata {} build cannot be repaired from release {}: {why} Nothing was changed.",
+                            current.build.version, t.release_tag
+                        ),
+                    ),
+                    None,
+                ));
+            }
+        };
         let Some(ci) = t.files.iter().position(|f| f.name.starts_with("strata-control-")) else {
             return Ok(fail(OFail::new("lookup", Coded::new(Code::UpdateLookupFailed).with("detail", "the release lists no control bundle"), "The Strata release lists no Control bundle to repair the installed build with. Nothing was changed."), None));
         };
@@ -1168,7 +1294,7 @@ impl Updater {
                 Some(log_dir),
             ));
         }
-        if let Err(e) = crate::build_manifest::write(&current.root, EngineId::Strata, &manifest.version, manifest.upstream.clone()) {
+        if let Err(e) = crate::build_manifest::write(&current.root, EngineId::Strata, &manifest.version, repair_upstream.clone()) {
             restore();
             return Ok(fail(
                 OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The build manifest could not be rewritten after the Control repair: {e}.")),
@@ -1489,8 +1615,77 @@ impl Updater {
         OFail::new("unpack", Coded::new(Code::UpdateUnpackFailed).with("name", name.to_string()).with("detail", e.to_string()), format!("The file {name} could not be unpacked: {e}."))
     }
 
-    /// Installs (or verifies) the release's Control component from its verified archive, keyed by both the Control ZIP and
-    /// the profile helper digest. Returns `(component_dir, component_id)`; failure removes only its own partial folder.
+    /// Unpacks a verified Control bundle plus its verified `make_profile.py` into a new, private partial folder, records
+    /// every unpacked file's digest in the component receipt, and verifies the whole component before it is published.
+    /// Never writes into an existing component folder.
+    fn extract_strata_control_into(
+        &self,
+        t: &EngineTarget,
+        ci: usize,
+        mi: usize,
+        ctl_archive: &Path,
+        mp_archive: &Path,
+        budget: Option<&plinth_runtime::budget::Budget>,
+        sink: &dyn Progress,
+        component_id: &str,
+        dest: &Path,
+        inputs: &Value,
+        mp_sha: &str,
+        linux: bool,
+    ) -> std::result::Result<(), OFail> {
+        let ctl_name = &t.files[ci].name;
+        let want_ctl = t.files[ci].sha256.as_deref().unwrap_or_default();
+        if !plinth_core::hash::is_valid_sha256(mp_sha)
+            || !plinth_core::hash::is_valid_sha256(want_ctl)
+            || sha256_file(ctl_archive).unwrap_or_default() != want_ctl
+            || sha256_file(mp_archive).unwrap_or_default() != mp_sha
+        {
+            return Err(Self::unpack_error(ctl_name, "the downloaded Control archive or profile helper no longer matches its trusted checksum"));
+        }
+        step(sink, "unpack", ctl_name.clone());
+        if linux {
+            extract::extract_tar_gz(ctl_archive, dest, "unpack strata-control", sink, budget).map_err(|e| Self::unpack_error(ctl_name, e))?;
+        } else {
+            extract::extract_zip(ctl_archive, dest, &|n| Some(PathBuf::from(n)), "unpack strata-control", sink, budget).map_err(|e| Self::unpack_error(ctl_name, e))?;
+        }
+        let root_canon = std::fs::canonicalize(dest).map_err(|e| Self::unpack_error(ctl_name, e))?;
+        let python_need = if linux { "python/bin/python" } else { "python/python.exe" };
+        for need in [python_need, "serve/server.py", "tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py", "BUNDLE.json"] {
+            if !control_component_path_usable(&root_canon, &dest.join(need)) {
+                return Err(Self::unpack_error(ctl_name, format!("the bundle has no usable {need}")));
+            }
+        }
+        let helper_dest = dest.join("tools").join("make_profile.py");
+        if let Some(parent) = helper_dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| Self::unpack_error(ctl_name, e))?;
+        }
+        if std::fs::symlink_metadata(&helper_dest).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(Self::unpack_error(&t.files[mi].name, "the bundle has a link where make_profile.py belongs"));
+        }
+        std::fs::copy(mp_archive, &helper_dest).map_err(|e| Self::unpack_error(&t.files[mi].name, e))?;
+        if !sha256_file(&helper_dest).unwrap_or_default().eq_ignore_ascii_case(mp_sha) {
+            return Err(Self::unpack_error(&t.files[mi].name, "the unpacked make_profile.py does not match the verified helper checksum"));
+        }
+        let files = describe_control_component(dest).map_err(|e| Self::unpack_error(ctl_name, e))?;
+        let receipt = serde_json::json!({
+            "component": component_id,
+            "assets": inputs,
+            "installed_at": crate::library::utc_iso(SystemTime::now()),
+            "files": files,
+        });
+        std::fs::write(dest.join("component.json"), serde_json::to_vec_pretty(&receipt).unwrap_or_default())
+            .map_err(|e| Self::unpack_error(ctl_name, e))?;
+        if let Some(why) = strata_control_component_problem(dest, component_id, inputs, mp_sha, linux) {
+            return Err(Self::unpack_error(ctl_name, format!("the unpacked control component failed verification: {why}")));
+        }
+        Ok(())
+    }
+
+    /// Installs (or verifies) the release's Control component from its verified archive, keyed by both the Control
+    /// archive and the profile helper digest. A healthy component carrying a matching file-digest record is reused;
+    /// an existing incomplete, damaged or legacy component is never modified: the verified bundle is unpacked into a
+    /// fresh isolated component directory instead. Returns `(component_dir, component_id)`; failure removes only this
+    /// call's own partial folder.
     fn ensure_strata_control(
         &self,
         t: &EngineTarget,
@@ -1503,48 +1698,79 @@ impl Updater {
     ) -> std::result::Result<(PathBuf, String), OFail> {
         let ctl_name = &t.files[ci].name;
         let linux = crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux;
-        // A control ZIP can be reissued under the same filename. The profile helper is a separate input, so both digests
-        // belong to the component identity.
-        let inputs = [ci, mi].map(|i| serde_json::json!({
+        // A control archive can be reissued under the same filename. The profile helper is a separate input, so both
+        // digests belong to the component identity.
+        let inputs = serde_json::json!([ci, mi].map(|i| serde_json::json!({
             "name": t.files[i].name, "size": t.files[i].size, "sha256": t.files[i].sha256,
-        }));
-        let key = sha256_hex(format!("{}:{}", t.files[ci].sha256.as_deref().unwrap_or_default(), t.files[mi].sha256.as_deref().unwrap_or_default()).as_bytes());
+        })));
+        let mp_sha = t.files[mi].sha256.as_deref().unwrap_or_default();
+        let key = sha256_hex(format!("{}:{}", t.files[ci].sha256.as_deref().unwrap_or_default(), mp_sha).as_bytes());
         let ctl_id = format!("strata-control-{}", &key[..32]);
-        let ctl_dir = self.lib.root().join("components").join(&ctl_id);
-        if ctl_dir.exists() {
-            let receipt: Value = std::fs::read(ctl_dir.join("component.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
-            let same = receipt["assets"] == serde_json::json!(inputs);
-            if !same || sha256_file(&ctl_dir.join("tools/make_profile.py")).ok() != t.files[mi].sha256 {
-                return Err(Self::unpack_error(ctl_name, "the stored control or profile helper differs from the release"));
-            }
-        } else {
-            let partial = PathBuf::from(format!("{}.partial", ctl_dir.display()));
-            let _ = std::fs::remove_dir_all(&partial);
-            std::fs::create_dir_all(&partial).map_err(|e| Self::unpack_error(ctl_name, e))?;
-            let r = (|| -> std::result::Result<(), OFail> {
-                step(sink, "unpack", ctl_name.clone());
-                if linux {
-                    extract::extract_tar_gz(ctl_archive, &partial, "unpack strata-control", sink, budget).map_err(|e| Self::unpack_error(ctl_name, e))?;
-                } else {
-                    extract::extract_zip(ctl_archive, &partial, &|n| Some(PathBuf::from(n)), "unpack strata-control", sink, budget).map_err(|e| Self::unpack_error(ctl_name, e))?;
-                }
-                let python_need = if linux { "python/bin/python" } else { "python/python.exe" };
-                for need in [python_need, "serve/server.py", "tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py", "BUNDLE.json"] {
-                    if !partial.join(need).is_file() {
-                        return Err(Self::unpack_error(ctl_name, format!("the bundle has no {need}")));
+        let components = self.lib.root().join("components");
+        std::fs::create_dir_all(&components).map_err(|e| Self::unpack_error(ctl_name, e))?;
+        let canonical = components.join(&ctl_id);
+        if strata_control_component_problem(&canonical, &ctl_id, &inputs, mp_sha, linux).is_none() {
+            return Ok((canonical, ctl_id));
+        }
+
+        // First install: fill the content-addressed name, but only when it is absent. If another process publishes it
+        // meanwhile, reuse that verified folder instead of overwriting anything.
+        if std::fs::symlink_metadata(&canonical).is_err() {
+            let token = strata_component_generation();
+            let partial = components.join(format!(".{ctl_id}.partial-{token}"));
+            match std::fs::create_dir(&partial) {
+                Ok(()) => {
+                    let extracted = self.extract_strata_control_into(t, ci, mi, ctl_archive, mp_archive, budget, sink, &ctl_id, &partial, &inputs, mp_sha, linux);
+                    if let Err(f) = extracted {
+                        let _ = std::fs::remove_dir_all(&partial);
+                        return Err(f);
+                    }
+                    if std::fs::symlink_metadata(&canonical).is_err() {
+                        if std::fs::rename(&partial, &canonical).is_ok() {
+                            return Ok((canonical, ctl_id));
+                        }
+                    }
+                    let _ = std::fs::remove_dir_all(&partial);
+                    if strata_control_component_problem(&canonical, &ctl_id, &inputs, mp_sha, linux).is_none() {
+                        return Ok((canonical, ctl_id));
                     }
                 }
-                std::fs::copy(mp_archive, partial.join("tools").join("make_profile.py")).map_err(|e| Self::unpack_error(&t.files[mi].name, e))?;
-                let receipt = serde_json::json!({ "component": ctl_id, "assets": inputs, "installed_at": crate::library::utc_iso(SystemTime::now()) });
-                std::fs::write(partial.join("component.json"), serde_json::to_vec_pretty(&receipt).unwrap_or_default()).map_err(|e| Self::unpack_error(ctl_name, e))?;
-                std::fs::rename(&partial, &ctl_dir).map_err(|e| Self::unpack_error(ctl_name, e))
-            })();
-            if let Err(f) = r {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(Self::unpack_error(ctl_name, e)),
+                Err(_) => {}
+            }
+        }
+
+        // The content-addressed folder exists but is damaged/incomplete/legacy (or could not be published above):
+        // publish a fresh isolated component beside it. Existing folders and shared references are never changed.
+        for _ in 0..8 {
+            let fresh_id = format!("{}-g{}", ctl_id, strata_component_generation());
+            let fresh_dir = components.join(&fresh_id);
+            if std::fs::symlink_metadata(&fresh_dir).is_ok() {
+                continue;
+            }
+            let partial = components.join(format!(".{fresh_id}.partial"));
+            match std::fs::create_dir(&partial) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Self::unpack_error(ctl_name, e)),
+            }
+            let extracted = self.extract_strata_control_into(t, ci, mi, ctl_archive, mp_archive, budget, sink, &fresh_id, &partial, &inputs, mp_sha, linux);
+            if let Err(f) = extracted {
                 let _ = std::fs::remove_dir_all(&partial);
                 return Err(f);
             }
+            if std::fs::symlink_metadata(&fresh_dir).is_err() {
+                match std::fs::rename(&partial, &fresh_dir) {
+                    Ok(()) => return Ok((fresh_dir, fresh_id)),
+                    Err(_) => {
+                        let _ = std::fs::remove_dir_all(&partial);
+                        continue;
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&partial);
         }
-        Ok((ctl_dir, ctl_id))
+        Err(Self::unpack_error(ctl_name, "could not publish a fresh verified control component"))
     }
 
     /// The actual paired Control bundle version must satisfy the engine package's `min_runtime` (upstream's contract:
@@ -2013,6 +2239,123 @@ impl Updater {
             result: Coded::new(Code::UpdateRolledBack).with("engine", engine.label()).with("from", current.build.version.clone()).with("to", prev.build.version.clone()),
         })
     }
+}
+
+/// Whether a required Control file is a real file, or an in-tree symlink resolving to a real file inside the component.
+/// Unix Control bundles commonly link their bundled Python interpreter within the tree; links that escape are refused.
+fn control_component_path_usable(root_canon: &Path, path: &Path) -> bool {
+    let Ok(md) = std::fs::symlink_metadata(path) else { return false };
+    if md.file_type().is_symlink() {
+        std::fs::canonicalize(path).ok().is_some_and(|resolved| resolved.starts_with(root_canon) && resolved.is_file())
+    } else {
+        md.is_file()
+    }
+}
+
+/// One generation token for a fresh control component or its private partial folder.
+fn strata_component_generation() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{:x}-{:x}-{:x}", std::process::id(), nanos, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Every file below a Control component except its receipt: regular files record size and SHA-256, in-tree symlinks
+/// record their target. Anything else (a link leaving the folder, a special file) is refused.
+fn describe_control_component(root: &Path) -> std::result::Result<Vec<Value>, String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<Value>) -> std::result::Result<(), String> {
+        let rd = std::fs::read_dir(dir).map_err(|e| format!("{} cannot be read: {e}", dir.display()))?;
+        for e in rd {
+            let e = e.map_err(|e| format!("{} cannot be read: {e}", dir.display()))?;
+            let path = e.path();
+            let rel = path.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+            if rel == "component.json" {
+                continue;
+            }
+            let md = std::fs::symlink_metadata(&path).map_err(|e| format!("{rel}: {e}"))?;
+            let ft = md.file_type();
+            if ft.is_dir() {
+                walk(root, &path, out)?;
+            } else if ft.is_symlink() {
+                let target = std::fs::read_link(&path).map_err(|e| format!("{rel}: {e}"))?;
+                if !crate::extract::symlink_stays_inside(root, Path::new(&rel), &target) {
+                    return Err(format!("{rel} is a link outside the component"));
+                }
+                out.push(serde_json::json!({"path": rel, "symlink": target.to_string_lossy().replace('\\', "/")}));
+            } else if ft.is_file() {
+                let sha = sha256_file(&path).map_err(|e| format!("{rel}: {e}"))?;
+                out.push(serde_json::json!({"path": rel, "size": md.len(), "sha256": sha}));
+            } else {
+                return Err(format!("{rel} is not a regular file, directory or in-tree link"));
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out)?;
+    out.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    Ok(out)
+}
+
+/// Why a cached Control component cannot be reused, or `None` when it is a real directory with the right receipt,
+/// every required interpreter/tool/bundle file, the verified helper digest and an exact match to its file-digest
+/// record. Legacy receipts without that record are re-extracted into a fresh folder rather than trusted by name alone.
+fn strata_control_component_problem(dir: &Path, expected_id: &str, inputs: &Value, mp_sha: &str, linux: bool) -> Option<String> {
+    let md = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(_) => return Some("it does not exist".into()),
+    };
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return Some("it is not a real directory".into());
+    }
+    let raw = match std::fs::read(dir.join("component.json")) {
+        Ok(b) => b,
+        Err(_) => return Some("it has no component.json receipt".into()),
+    };
+    let receipt: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(_) => return Some("its component.json receipt cannot be read".into()),
+    };
+    if receipt.get("component").and_then(Value::as_str) != Some(expected_id) {
+        return Some("its receipt names a different component".into());
+    }
+    if receipt.get("assets") != Some(inputs) {
+        return Some("its receipt records different release assets".into());
+    }
+    let python_need = if linux { "python/bin/python" } else { "python/python.exe" };
+    let required = [
+        python_need,
+        "serve/server.py",
+        "tools/qwen4_split_gguf.py",
+        "tools/iq_pack.py",
+        "tools/strata_tokenizer.py",
+        "tools/make_profile.py",
+        "BUNDLE.json",
+    ];
+    let root = match std::fs::canonicalize(dir) {
+        Ok(p) => p,
+        Err(_) => return Some("its folder cannot be resolved".into()),
+    };
+    for need in required {
+        if !control_component_path_usable(&root, &dir.join(need)) {
+            return Some(format!("it has no usable {need}"));
+        }
+    }
+    match sha256_file(&dir.join("tools").join("make_profile.py")) {
+        Ok(got) if got.eq_ignore_ascii_case(mp_sha) => {}
+        _ => return Some("its make_profile.py differs from the verified helper".into()),
+    }
+    let recorded = match receipt.get("files").and_then(Value::as_array) {
+        Some(files) if !files.is_empty() => files,
+        _ => return Some("it has no file-digest record to verify".into()),
+    };
+    let current = match describe_control_component(dir) {
+        Ok(files) => files,
+        Err(why) => return Some(format!("it cannot be verified ({why})")),
+    };
+    if current.as_slice() != recorded.as_slice() {
+        return Some("its files differ from the verified file-digest record".into());
+    }
+    None
 }
 
 // ---- helpers --------------------------------------------------------------------------------

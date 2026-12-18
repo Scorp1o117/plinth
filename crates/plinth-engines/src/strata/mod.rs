@@ -4338,32 +4338,39 @@ mod tests {
     #[test]
     fn a_unified_q4_lite_manifest_is_checked_for_platform_entrypoint_layout_and_files() {
         let t = tempfile::tempdir().unwrap();
-        let linux = unified_fixture(&t.path().join("linux"), "linux-x86_64", "0.1.84", Some("0.1.84"));
-        let info = detect_engine_for_platform(&linux, "linux-x86_64").expect("Linux unified layout is accepted by the platform parser");
-        assert_eq!((info.version.as_str(), info.exe.as_str(), info.gguf_exe.as_deref(), info.shape, info.min_runtime.as_deref()), ("0.1.84", "strata", Some("strata"), StrataPackageShape::Q4Lite, Some("0.1.84")));
-        let wrong = detect_engine_for_platform(&linux, "windows-x86_64").unwrap_err();
-        assert_eq!(wrong.kind, EngineProblemKind::Validation);
-        assert!(wrong.reason.contains("platform") && wrong.reason.contains("linux-x86_64"), "{}", wrong.reason);
+        // The platform parser accepts both official platform spellings and names that platform's entrypoint.
+        for (platform, other, exe) in [("linux-x86_64", "windows-x86_64", "strata"), ("windows-x86_64", "linux-x86_64", "strata.exe")] {
+            let dir = unified_fixture(&t.path().join(platform), platform, "0.1.84", Some("0.1.84"));
+            let info = detect_engine_for_platform(&dir, platform).expect("unified layout is accepted by its platform parser");
+            assert_eq!((info.version.as_str(), info.exe.as_str(), info.gguf_exe.as_deref(), info.shape, info.min_runtime.as_deref()), ("0.1.84", exe, Some(exe), StrataPackageShape::Q4Lite, Some("0.1.84")));
+            let wrong = detect_engine_for_platform(&dir, other).unwrap_err();
+            assert_eq!(wrong.kind, EngineProblemKind::Validation);
+            assert!(wrong.reason.contains("platform") && wrong.reason.contains(platform), "{}", wrong.reason);
+        }
 
-        let win = unified_fixture(&t.path().join("win"), "windows-x86_64", "0.1.84", Some("0.1.84"));
+        let host = host_manifest_platform().expect("host platform");
+        let exe = platform_exe(host, "strata");
+        let vision = platform_exe(host, "strata-vision");
+        let legacy = platform_exe(host, "strata-q4-lite");
+        let win = unified_fixture(&t.path().join("host"), host, "0.1.84", Some("0.1.84"));
         let info = detect_engine_checked(&win).expect("host unified layout is accepted");
-        assert_eq!((info.exe.as_str(), info.gguf_exe.as_deref(), info.shape), ("strata.exe", Some("strata.exe"), StrataPackageShape::Q4Lite));
+        assert_eq!((info.exe.as_str(), info.gguf_exe.as_deref(), info.shape), (exe.as_str(), Some(exe.as_str()), StrataPackageShape::Q4Lite));
         // a manifest that omits strata_on_main is a layout refusal, not a file check failure; it names the legacy program too
         let mut m: Value = serde_json::from_slice(&std::fs::read(win.join("engine-component.json")).unwrap()).unwrap();
         m["features"] = serde_json::json!([]);
         std::fs::write(win.join("engine-component.json"), serde_json::to_vec_pretty(&m).unwrap()).unwrap();
         let layout = detect_engine_checked(&win).unwrap_err();
         assert_eq!(layout.kind, EngineProblemKind::Layout);
-        assert!(layout.reason.contains("layout") && layout.reason.contains("strata_on_main") && layout.reason.contains("strata-q4-lite.exe"), "{}", layout.reason);
+        assert!(layout.reason.contains("layout") && layout.reason.contains("strata_on_main") && layout.reason.contains(&legacy), "{}", layout.reason);
         // restore features, then check entrypoint mismatch and missing file are validation refusals
         m["features"] = serde_json::json!(["strata_on_main"]);
-        m["entrypoint"] = serde_json::json!("strata-vision.exe");
+        m["entrypoint"] = serde_json::json!(vision);
         std::fs::write(win.join("engine-component.json"), serde_json::to_vec_pretty(&m).unwrap()).unwrap();
         let bad_entry = detect_engine_checked(&win).unwrap_err();
         assert_eq!(bad_entry.kind, EngineProblemKind::Validation);
-        assert!(bad_entry.reason.contains("entrypoint") && bad_entry.reason.contains("strata-vision.exe"), "{}", bad_entry.reason);
-        m["entrypoint"] = serde_json::json!("strata.exe");
-        m["files"][1]["path"] = serde_json::json!("../outside.exe");
+        assert!(bad_entry.reason.contains("entrypoint") && bad_entry.reason.contains(&vision), "{}", bad_entry.reason);
+        m["entrypoint"] = serde_json::json!(exe);
+        m["files"][1]["path"] = serde_json::json!("../outside");
         std::fs::write(win.join("engine-component.json"), serde_json::to_vec_pretty(&m).unwrap()).unwrap();
         let unsafe_path = detect_engine_checked(&win).unwrap_err();
         assert_eq!(unsafe_path.kind, EngineProblemKind::Validation);
@@ -4380,22 +4387,26 @@ mod tests {
         assert!(check_control_requirement("not-a-version", Some("0.1.84"), "engine").is_err());
         // the manifest field is parsed as declared per package, not replaced with a constant
         let t = tempfile::tempdir().unwrap();
-        let dir = unified_fixture(&t.path().join("pkg"), "windows-x86_64", "0.1.84", Some("0.1.81"));
+        let host = host_manifest_platform().expect("host platform");
+        let dir = unified_fixture(&t.path().join("pkg"), host, "0.1.84", Some("0.1.81"));
         assert_eq!(detect_engine_checked(&dir).unwrap().min_runtime.as_deref(), Some("0.1.81"));
     }
 
     #[test]
     fn logical_shape_comes_from_the_manifest_and_drives_conflict_and_verification() {
         let t = tempfile::tempdir().unwrap();
-        let unified = unified_fixture(&t.path().join("unified"), "windows-x86_64", "0.1.81", Some("0.1.81"));
+        let host = host_manifest_platform().expect("host platform");
+        let host_exe = platform_exe(host, "strata");
+        let host_q4 = platform_exe(host, "strata-q4-lite");
+        let unified = unified_fixture(&t.path().join("unified"), host, "0.1.81", Some("0.1.81"));
         let main = upstream_folder_version(&t.path().join("main"), "0.1.81");
         let legacy = q4_lite_folder_at(&t.path().join("legacy"), "0.1.81");
-        assert_eq!(package_shape_of(&unified, &unified.join("strata.exe")), StrataPackageShape::Q4Lite);
+        assert_eq!(package_shape_of(&unified, &unified.join(&host_exe)), StrataPackageShape::Q4Lite);
         assert_eq!(package_shape_of(&main, &main.join("strata.exe")), StrataPackageShape::StrataEngine);
         assert_eq!(package_shape_of(&legacy, &legacy.join("strata-q4-lite.exe")), StrataPackageShape::Q4Lite);
-        let err = package_shape_conflict("0.1.81", "cuda12", &unified, &unified.join("strata.exe"), &main, &main.join("strata.exe")).expect("unified q4_lite still conflicts with the main package");
+        let err = package_shape_conflict("0.1.81", "cuda12", &unified, &unified.join(&host_exe), &main, &main.join("strata.exe")).expect("unified q4_lite still conflicts with the main package");
         assert!(matches!(err, Error::ImportConflict(_)) && err.to_string().contains("q4-lite") && err.to_string().contains("strata-engine"), "{err}");
-        assert!(package_shape_conflict("0.1.81", "cuda12", &unified, &unified.join("strata.exe"), &legacy, &legacy.join("strata-q4-lite.exe")).is_none(), "old and unified q4_lite are the same logical shape");
+        assert!(package_shape_conflict("0.1.81", "cuda12", &unified, &unified.join(&host_exe), &legacy, &legacy.join("strata-q4-lite.exe")).is_none(), "old and unified q4_lite are the same logical shape");
 
         // a build record whose Control is older than the manifest's min_runtime is refused before a plan or start;
         // once the actual Control satisfies it, verification passes; a record naming another executable is refused.
@@ -4411,8 +4422,8 @@ mod tests {
         let meta = BuildMeta {
             build: BuildRef { engine: EngineId::Strata, version: "0.1.81".into(), backend: Backend::HipRdna4 },
             commit: Some("fixture".into()),
-            server_exe_rel: PathBuf::from("strata.exe"),
-            linked_components: vec![("gguf_exe".into(), PathBuf::from("strata.exe"))],
+            server_exe_rel: PathBuf::from(&host_exe),
+            linked_components: vec![("gguf_exe".into(), PathBuf::from(&host_exe))],
             external_components: vec![],
             library_components: vec![("release_json".into(), PathBuf::from("unused"))],
             imported_from: PathBuf::new(),
@@ -4424,10 +4435,10 @@ mod tests {
         assert!(old_ctl.contains("Control 0.1.81") && old_ctl.contains("0.1.80"), "{old_ctl}");
         std::fs::write(ctl.join("BUNDLE.json"), br#"{"schema_version":1,"component":"strata-control","version":"0.1.81"}"#).unwrap();
         verify_build_requirement(&build).expect("matching actual Control passes");
-        fixture_file(&root, "strata-q4-lite.exe", b"leftover not used");
-        build.server_exe = root.join("strata-q4-lite.exe");
+        fixture_file(&root, &host_q4, b"leftover not used");
+        build.server_exe = root.join(&host_q4);
         let wrong_entry = verify_build_requirement(&build).unwrap_err().to_string();
-        assert!(wrong_entry.contains("entrypoint") && wrong_entry.contains("strata.exe"), "{wrong_entry}");
+        assert!(wrong_entry.contains("entrypoint") && wrong_entry.contains(&host_exe), "{wrong_entry}");
     }
 
     #[test]

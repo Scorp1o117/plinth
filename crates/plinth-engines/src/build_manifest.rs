@@ -106,7 +106,7 @@ fn list_files(dir: &Path) -> std::result::Result<Vec<(String, std::path::PathBuf
                 walk(base, &path, out)?;
             } else if ty.is_file() {
                 let rel = path.strip_prefix(base).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
-                if rel != MANIFEST_FILE && !crate::caps::record::is_record_name(&rel) {
+                if rel != MANIFEST_FILE && rel != format!("{MANIFEST_FILE}.tmp") && !crate::caps::record::is_record_name(&rel) {
                     out.push((rel, path));
                 }
             } else {
@@ -136,7 +136,17 @@ pub fn write(dir: &Path, engine: EngineId, version: &str, upstream: Upstream) ->
     let files = describe(dir).map_err(Error::Unsupported)?;
     let m = BuildManifest { schema: SCHEMA, engine, version: version.to_string(), upstream, files, created_at: utc_iso(std::time::SystemTime::now()) };
     let path = dir.join(MANIFEST_FILE);
-    std::fs::write(&path, serde_json::to_vec_pretty(&m).map_err(|source| Error::Json { path: path.clone(), source })?).at(&path)
+    let tmp = dir.join(format!("{MANIFEST_FILE}.tmp"));
+    let payload = serde_json::to_vec_pretty(&m).map_err(|source| Error::Json { path: path.clone(), source })?;
+    if let Err(source) = std::fs::write(&tmp, payload).at(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(source);
+    }
+    if let Err(source) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::Io { path, source });
+    }
+    Ok(())
 }
 
 /// What a build folder's manifest file is. The three cases are told apart because they mean different things: no manifest is an

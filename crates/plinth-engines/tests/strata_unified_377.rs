@@ -4,8 +4,6 @@
 //! Everything here is synthetic: packages are built in memory, the "engine" is `examples/fake_engine.rs` (a real process that
 //! records its own executable path and argv for the capture assertions), and the release feed is served from a local loopback
 //! server. No real archive is unpacked or run, no real model or engine is downloaded, and nothing leaves the machine.
-#![cfg(windows)]
-
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -32,6 +30,11 @@ fn write_file(path: &Path, bytes: &[u8]) {
         std::fs::create_dir_all(p).unwrap();
     }
     std::fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+    }
 }
 
 fn example(name: &str) -> PathBuf {
@@ -46,7 +49,7 @@ fn example(name: &str) -> PathBuf {
 }
 
 fn fake_engine() -> Vec<u8> {
-    std::fs::read(example("fake_engine.exe")).unwrap()
+    std::fs::read(example(&exe_name("fake_engine"))).unwrap()
 }
 
 fn make_tar_gz(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
@@ -92,7 +95,23 @@ fn package(mut manifest: serde_json::Value, files: &[(&str, Vec<u8>)]) -> (Vec<u
 }
 
 fn host_platform() -> &'static str {
-    "windows-x86_64"
+    if cfg!(windows) { "windows-x86_64" } else { "linux-x86_64" }
+}
+
+fn exe_name(stem: &str) -> String {
+    if cfg!(windows) { format!("{stem}.exe") } else { stem.to_string() }
+}
+
+fn control_python_rel() -> String {
+    if cfg!(windows) { "python/python.exe".into() } else { "python/bin/python".into() }
+}
+
+fn control_archive_name(version: &str) -> String {
+    if cfg!(windows) {
+        format!("strata-control-{version}-windows-x86_64.zip")
+    } else {
+        format!("strata-control-{version}-linux-x86_64.tar.gz")
+    }
 }
 
 fn kind_for(backend: Backend) -> (&'static str, &'static str, Vec<&'static str>) {
@@ -126,9 +145,11 @@ fn engine_archive_name(version: &str, backend: Backend) -> String {
 fn unified_q4_package(version: &str, backend: Backend, min_runtime: Option<&str>, capture: &Path, engine_bytes: Vec<u8>, feature: Option<&str>) -> (Vec<u8>, Folder) {
     let (arch_backend, variant, archs) = kind_for(backend);
     let build = format!(r#"{{"version":"{version}","commit":"synthetic-{version}","backend":"{arch_backend}","variant":"{variant}"}}"#);
+    let strata = exe_name("strata");
+    let vision = exe_name("strata-vision");
     let files: Vec<(&str, Vec<u8>)> = vec![
-        ("strata.exe", engine_bytes),
-        ("strata-vision.exe", fake_engine()),
+        (strata.as_str(), engine_bytes),
+        (vision.as_str(), fake_engine()),
         ("version.txt", format!("{version}\n").into_bytes()),
         ("fake_capture.txt", capture.to_string_lossy().as_bytes().to_vec()),
         ("BUILD.json", build.into_bytes()),
@@ -137,7 +158,7 @@ fn unified_q4_package(version: &str, backend: Backend, min_runtime: Option<&str>
         "schema_version": 2, "id": "strata-q4-lite", "name": "strata-q4-lite", "version": version,
         "platform": host_platform(), "backend": arch_backend, "variant": variant, "archs": archs,
         "min_driver": {}, "build_id": format!("synthetic-{version}"), "min_runtime": min_runtime,
-        "entrypoint": "strata.exe", "shape": "q4_lite",
+        "entrypoint": strata, "shape": "q4_lite",
         "features": feature.map(|f| serde_json::json!([f])).unwrap_or_else(|| serde_json::json!([])),
         "signature": null
     });
@@ -150,16 +171,18 @@ fn unified_q4_package(version: &str, backend: Backend, min_runtime: Option<&str>
 fn old_dual_package(version: &str, backend: Backend) -> (Vec<u8>, Folder) {
     let (arch_backend, variant, archs) = kind_for(backend);
     let build = format!(r#"{{"version":"{version}","commit":"synthetic-{version}","backend":"{arch_backend}","variant":"{variant}"}}"#);
+    let q4 = exe_name("strata-q4-lite");
+    let strata = exe_name("strata");
     let files: Vec<(&str, Vec<u8>)> = vec![
-        ("strata-q4-lite.exe", fake_engine()),
-        ("strata.exe", fake_engine()),
+        (q4.as_str(), fake_engine()),
+        (strata.as_str(), fake_engine()),
         ("version.txt", format!("{version}\n").into_bytes()),
         ("BUILD.json", build.into_bytes()),
     ];
     let manifest = serde_json::json!({
         "schema_version": 2, "id": "strata-q4-lite", "name": "strata-q4-lite", "version": version,
         "platform": host_platform(), "backend": arch_backend, "variant": variant, "archs": archs,
-        "min_driver": {}, "build_id": format!("synthetic-{version}"), "entrypoint": "strata.exe",
+        "min_driver": {}, "build_id": format!("synthetic-{version}"), "entrypoint": strata,
         "shape": "q4_lite", "features": ["strata_on_main"], "signature": null
     });
     package(manifest, &files)
@@ -168,9 +191,11 @@ fn old_dual_package(version: &str, backend: Backend) -> (Vec<u8>, Folder) {
 fn upstream_main_package(version: &str, backend: Backend) -> (Vec<u8>, Folder) {
     let (arch_backend, variant, archs) = kind_for(backend);
     let build = format!(r#"{{"version":"{version}","commit":"synthetic-main-{version}","backend":"{arch_backend}","variant":"{variant}"}}"#);
+    let strata = exe_name("strata");
+    let vision = exe_name("strata-vision");
     let files: Vec<(&str, Vec<u8>)> = vec![
-        ("strata.exe", fake_engine()),
-        ("strata-vision.exe", fake_engine()),
+        (strata.as_str(), fake_engine()),
+        (vision.as_str(), fake_engine()),
         ("version.txt", format!("{version}\n").into_bytes()),
         ("BUILD.json", build.into_bytes()),
     ];
@@ -178,28 +203,39 @@ fn upstream_main_package(version: &str, backend: Backend) -> (Vec<u8>, Folder) {
         "schema_version": 2, "id": "strata-engine", "name": "strata-engine", "version": version,
         "platform": host_platform(), "backend": arch_backend, "variant": variant, "archs": archs,
         "min_driver": {}, "build_id": format!("synthetic-main-{version}"), "min_runtime": null,
-        "entrypoint": "strata.exe", "signature": null
+        "entrypoint": strata, "signature": null
     });
     package(manifest, &files)
 }
 
-fn control_zip(bundle_version: &str, label: &str) -> Vec<u8> {
-    make_zip(&[
-        ("python/python.exe", fake_engine()),
-        ("serve/server.py", format!("# synthetic control {label}\n").into_bytes()),
-        ("tools/qwen4_split_gguf.py", format!("# qwen4 split {label}\n").into_bytes()),
-        ("tools/iq_pack.py", format!("# iq pack {label}\n").into_bytes()),
-        ("tools/strata_tokenizer.py", format!("# tokenizer {label}\n").into_bytes()),
-        ("tools/make_profile.py", format!("# profile {label}\n").into_bytes()),
-        (
-            "BUNDLE.json",
-            serde_json::json!({"schema_version": 1, "component": "strata-control", "version": bundle_version}).to_string().into_bytes(),
-        ),
-    ])
+fn control_archive(bundle_version: &str, label: &str) -> Vec<u8> {
+    let py = control_python_rel();
+    let bundle = serde_json::json!({"schema_version": 1, "component": "strata-control", "version": bundle_version}).to_string().into_bytes();
+    if cfg!(windows) {
+        make_zip(&[
+            (&py, fake_engine()),
+            ("serve/server.py", format!("# synthetic control {label}\n").into_bytes()),
+            ("tools/qwen4_split_gguf.py", format!("# qwen4 split {label}\n").into_bytes()),
+            ("tools/iq_pack.py", format!("# iq pack {label}\n").into_bytes()),
+            ("tools/strata_tokenizer.py", format!("# tokenizer {label}\n").into_bytes()),
+            ("tools/make_profile.py", format!("# profile {label}\n").into_bytes()),
+            ("BUNDLE.json", bundle),
+        ])
+    } else {
+        make_tar_gz(&[
+            (py, fake_engine()),
+            ("serve/server.py".into(), format!("# synthetic control {label}\n").into_bytes()),
+            ("tools/qwen4_split_gguf.py".into(), format!("# qwen4 split {label}\n").into_bytes()),
+            ("tools/iq_pack.py".into(), format!("# iq pack {label}\n").into_bytes()),
+            ("tools/strata_tokenizer.py".into(), format!("# tokenizer {label}\n").into_bytes()),
+            ("tools/make_profile.py".into(), format!("# profile {label}\n").into_bytes()),
+            ("BUNDLE.json".into(), bundle),
+        ])
+    }
 }
 
 fn control_folder(dir: &Path, bundle_version: &str, label: &str) {
-    write_file(&dir.join("python/python.exe"), &fake_engine());
+    write_file(&dir.join(control_python_rel()), &fake_engine());
     write_file(&dir.join("serve/server.py"), format!("# synthetic control {label}\n").as_bytes());
     write_file(&dir.join("tools/qwen4_split_gguf.py"), format!("# qwen4 split {label}\n").as_bytes());
     write_file(&dir.join("tools/iq_pack.py"), format!("# iq pack {label}\n").as_bytes());
@@ -231,11 +267,11 @@ fn install_old_0183(lib: &Library, root: &Path, backend: Backend) -> (String, Pa
     let meta = BuildMeta {
         build: build_ref,
         commit: Some("synthetic-0.1.83".into()),
-        server_exe_rel: PathBuf::from("strata-q4-lite.exe"),
-        linked_components: vec![("gguf_exe".into(), PathBuf::from("strata.exe"))],
+        server_exe_rel: PathBuf::from(exe_name("strata-q4-lite")),
+        linked_components: vec![("gguf_exe".into(), PathBuf::from(exe_name("strata")))],
         external_components: vec![],
         library_components: vec![
-            ("python".into(), ctl_rel.join("python/python.exe")),
+            ("python".into(), ctl_rel.join(control_python_rel())),
             ("control_dir".into(), ctl_rel.clone()),
             ("release_json".into(), ctl_rel.join("BUNDLE.json")),
         ],
@@ -332,7 +368,7 @@ fn publish_release(
     let url_of = |name: &str| format!("{base}/Niko1221/Strata/releases/download/{tag}/{name}");
     let engine_name = engine_archive_name(version, backend);
     let main_name = format!("strata-engine-{version}-{}-{}.tar.gz", host_platform(), backend_suffix(backend));
-    let control_name = format!("strata-control-{version}-windows-x86_64.zip");
+    let control_name = control_archive_name(version);
     let make_profile = format!("# synthetic make_profile {control_label}\n").into_bytes();
     let (main_archive, _) = upstream_main_package(version, backend);
     let engine_sha = sha256(engine);
@@ -406,6 +442,27 @@ fn snapshot_tree(root: &Path) -> BTreeMap<String, String> {
     out
 }
 
+fn control_component_digests(root: &Path) -> Vec<serde_json::Value> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<serde_json::Value>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else if p.is_file() {
+                let rel = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+                if rel != "component.json" {
+                    let bytes = std::fs::read(&p).unwrap();
+                    out.push(serde_json::json!({"path": rel, "size": bytes.len() as u64, "sha256": sha256(&bytes)}));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    out
+}
+
 fn snapshot_excluding(root: &Path, skip_top: &[&str]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
@@ -452,6 +509,131 @@ fn prepared_for(build: InstalledBuild, model_path: &Path, artifacts: BTreeMap<St
     Prepared { engine: EngineId::Strata, model, options: LaunchOptions::default(), build, port: 41234, fingerprint: "fixture".into(), artifacts }
 }
 
+
+struct Existing0184 {
+    dir: PathBuf,
+    old_ctl: PathBuf,
+    old_ctl_before: BTreeMap<String, String>,
+    engine_files_before: BTreeMap<String, String>,
+    user_file: PathBuf,
+    user_before: Vec<u8>,
+    old_active: Vec<u8>,
+    old_manifest: Vec<u8>,
+    engine_name: String,
+}
+
+fn setup_existing_0184(
+    lib: &Library,
+    root: &Path,
+    capture: &Path,
+    engine_archive: &[u8],
+    old_release_tag: &str,
+    trust: ChecksumTrust,
+    old_control_label: &str,
+    old_mp: &[u8],
+) -> Existing0184 {
+    let version = "0.1.84";
+    let (_, folder) = unified_q4_package(version, Backend::HipRdna4, Some("0.1.84"), capture, fake_engine(), Some("strata_on_main"));
+    let dir_name = "0.1.84-hip_rdna4";
+    let dir = lib.build_dir(EngineId::Strata, dir_name);
+    for (rel, bytes) in &folder {
+        write_file(&dir.join(rel), bytes);
+    }
+    let old_ctl_rel = PathBuf::from("components").join("strata-control-v0234-shared");
+    let old_ctl = lib.root().join(&old_ctl_rel);
+    control_folder(&old_ctl, "0.1.84", old_control_label);
+    write_file(&old_ctl.join("tools/make_profile.py"), old_mp);
+    let meta = BuildMeta {
+        build: BuildRef { engine: EngineId::Strata, version: version.into(), backend: Backend::HipRdna4 },
+        commit: Some("synthetic-0.1.84".into()),
+        server_exe_rel: PathBuf::from(exe_name("strata")),
+        linked_components: vec![("gguf_exe".into(), PathBuf::from(exe_name("strata")))],
+        external_components: vec![],
+        library_components: vec![
+            ("python".into(), old_ctl_rel.join(control_python_rel())),
+            ("control_dir".into(), old_ctl_rel.clone()),
+            ("release_json".into(), old_ctl_rel.join("BUNDLE.json")),
+        ],
+        imported_from: PathBuf::new(),
+    };
+    engine_build::write_engine_json(&dir, &meta, InstallMode::Downloaded, true).unwrap();
+    let engine_name = engine_archive_name(version, Backend::HipRdna4);
+    let old_control = control_archive("0.1.84", old_control_label);
+    let assets = vec![
+        plinth_engines::build_manifest::UpstreamAsset { name: engine_name.clone(), size: engine_archive.len() as u64, sha256: sha256(engine_archive) },
+        plinth_engines::build_manifest::UpstreamAsset { name: control_archive_name(version), size: old_control.len() as u64, sha256: sha256(&old_control) },
+        plinth_engines::build_manifest::UpstreamAsset { name: "make_profile.py".into(), size: old_mp.len() as u64, sha256: sha256(old_mp) },
+    ];
+    plinth_engines::build_manifest::write(
+        &dir,
+        EngineId::Strata,
+        version,
+        plinth_engines::build_manifest::Upstream::new("Niko1221/Strata", old_release_tag, assets, trust),
+    )
+    .unwrap();
+    let user_file = root.join("models/user-secret.gguf");
+    write_file(&user_file, b"user data must survive companion repair and rejections\n");
+    active::write(lib, EngineId::Strata, dir_name, None, "synthetic 0.1.84 with an older companion").unwrap();
+    let old_ctl_before = snapshot_tree(&old_ctl);
+    let engine_files_before: BTreeMap<String, String> = snapshot_tree(&dir)
+        .into_iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json"))
+        .collect();
+    let user_before = std::fs::read(&user_file).unwrap();
+    let old_active = std::fs::read(lib.engines_dir(EngineId::Strata).join("active.json")).unwrap();
+    let old_manifest = std::fs::read(dir.join("plinth-build-manifest.json")).unwrap();
+    Existing0184 { dir, old_ctl, old_ctl_before, engine_files_before, user_file, user_before, old_active, old_manifest, engine_name }
+}
+
+fn write_existing_0184_pointing_at(
+    lib: &Library,
+    root: &Path,
+    capture: &Path,
+    engine_archive: &[u8],
+    release_tag: &str,
+    ctl: &Path,
+    control_bytes: &[u8],
+    helper_bytes: &[u8],
+) -> PathBuf {
+    let version = "0.1.84";
+    let (_, folder) = unified_q4_package(version, Backend::HipRdna4, Some("0.1.84"), capture, fake_engine(), Some("strata_on_main"));
+    let dir_name = "0.1.84-hip_rdna4";
+    let dir = lib.build_dir(EngineId::Strata, dir_name);
+    for (rel, bytes) in &folder {
+        write_file(&dir.join(rel), bytes);
+    }
+    let ctl_rel = ctl.strip_prefix(lib.root()).unwrap().to_path_buf();
+    let meta = BuildMeta {
+        build: BuildRef { engine: EngineId::Strata, version: version.into(), backend: Backend::HipRdna4 },
+        commit: Some("synthetic-0.1.84".into()),
+        server_exe_rel: PathBuf::from(exe_name("strata")),
+        linked_components: vec![("gguf_exe".into(), PathBuf::from(exe_name("strata")))],
+        external_components: vec![],
+        library_components: vec![
+            ("python".into(), ctl_rel.join(control_python_rel())),
+            ("control_dir".into(), ctl_rel.clone()),
+            ("release_json".into(), ctl_rel.join("BUNDLE.json")),
+        ],
+        imported_from: PathBuf::new(),
+    };
+    engine_build::write_engine_json(&dir, &meta, InstallMode::Downloaded, true).unwrap();
+    let assets = vec![
+        plinth_engines::build_manifest::UpstreamAsset { name: engine_archive_name(version, Backend::HipRdna4), size: engine_archive.len() as u64, sha256: sha256(engine_archive) },
+        plinth_engines::build_manifest::UpstreamAsset { name: control_archive_name(version), size: control_bytes.len() as u64, sha256: sha256(control_bytes) },
+        plinth_engines::build_manifest::UpstreamAsset { name: "make_profile.py".into(), size: helper_bytes.len() as u64, sha256: sha256(helper_bytes) },
+    ];
+    plinth_engines::build_manifest::write(
+        &dir,
+        EngineId::Strata,
+        version,
+        plinth_engines::build_manifest::Upstream::new("Niko1221/Strata", release_tag, assets, ChecksumTrust::GithubOfficial),
+    )
+    .unwrap();
+    write_file(&root.join("models/user-secret.gguf"), b"user data must survive companion repair\n");
+    active::write(lib, EngineId::Strata, dir_name, None, "synthetic 0.1.84 referencing a cached control").unwrap();
+    dir
+}
+
 #[test]
 fn unified_q4_lite_update_installs_the_main_entrypoint_and_keeps_old_build_and_rollback() {
     let t = tempfile::tempdir().unwrap();
@@ -467,7 +649,7 @@ fn unified_q4_lite_update_installs_the_main_entrypoint_and_keeps_old_build_and_r
     let user_before = std::fs::read(&user_file).unwrap();
 
     let (engine, _) = unified_q4_package("0.1.84", Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main"));
-    let control = control_zip("0.1.84", "0184");
+    let control = control_archive("0.1.84", "0184");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let (fx, files) = publish_release(listener, "v0.2.34", "0.1.84", Backend::HipRdna4, &engine, &control, "0.1.84", Some("0.1.84"), "0184");
     let (u, dl) = updater_for(&lib, &fx.base, files);
@@ -485,10 +667,11 @@ fn unified_q4_lite_update_installs_the_main_entrypoint_and_keeps_old_build_and_r
     let new_dir = lib.build_dir(EngineId::Strata, "0.1.84-hip_rdna4");
     let new_build = engine_build::installed_from(&new_dir).expect("the updated build");
     let engine_json: serde_json::Value = serde_json::from_slice(&std::fs::read(new_dir.join("engine.json")).unwrap()).unwrap();
-    assert_eq!(engine_json["server_exe"], "strata.exe", "{engine_json}");
-    assert_eq!(engine_json["components"]["gguf_exe"], "root:strata.exe", "{engine_json}");
-    assert_eq!(new_build.server_exe, new_dir.join("strata.exe"));
-    assert_eq!(new_build.components["gguf_exe"], new_dir.join("strata.exe"));
+    let strata = exe_name("strata");
+    assert_eq!(engine_json["server_exe"], strata.as_str(), "{engine_json}");
+    assert_eq!(engine_json["components"]["gguf_exe"], format!("root:{strata}").as_str(), "{engine_json}");
+    assert_eq!(new_build.server_exe, new_dir.join(&strata));
+    assert_eq!(new_build.components["gguf_exe"], new_dir.join(&strata));
     let new_ctl = new_build.components["control_dir"].clone();
     assert_eq!(new_ctl.parent(), Some(lib.root().join("components").as_path()));
     assert!(new_ctl.file_name().unwrap().to_string_lossy().starts_with("strata-control-"));
@@ -508,9 +691,10 @@ fn unified_q4_lite_update_installs_the_main_entrypoint_and_keeps_old_build_and_r
     let calls = captured_lines(&capture);
     assert!(
         calls.iter().any(|(exe, args)| Path::new(exe) == new_build.server_exe && args == &["--version"]),
-        "the installed strata.exe was the real process: {calls:?}"
+        "the installed strata entrypoint was the real process: {calls:?}"
     );
-    assert!(!calls.iter().any(|(exe, _)| exe.ends_with("strata-q4-lite.exe")), "no guessed q4-lite executable: {calls:?}");
+    let legacy_name = exe_name("strata-q4-lite");
+    assert!(!calls.iter().any(|(exe, _)| exe.ends_with(&legacy_name)), "no guessed q4-lite executable: {calls:?}");
 
     // Preview and the effective launch config name the same actual entrypoint, with the existing native arguments.
     let adapter = StrataAdapter::new(lib.clone());
@@ -561,7 +745,7 @@ fn unified_q4_lite_update_installs_the_main_entrypoint_and_keeps_old_build_and_r
     let old_after_rollback: BTreeMap<String, String> = snapshot_tree(&old_dir).into_iter().filter(|(k, _)| k != "plinth-caps.json").collect();
     let old_without_caps: BTreeMap<String, String> = old_before.iter().filter(|(k, _)| k.as_str() != "plinth-caps.json").map(|(k, v)| (k.clone(), v.clone())).collect();
     assert_eq!(old_after_rollback, old_without_caps, "rollback only refreshes the capability record; every engine/control/reference file is unchanged");
-    assert!(new_dir.join("strata.exe").is_file(), "0.1.84 stays in the library");
+    assert!(new_dir.join(exe_name("strata")).is_file(), "0.1.84 stays in the library");
     let downloads_before = dl.requested.lock().unwrap().len();
     let fwd = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
     assert_eq!(fwd.outcome, UpdateOutcome::SwitchedToExisting, "{}", fwd.message);
@@ -586,7 +770,7 @@ fn insufficient_control_fails_cleanly_and_keeps_0183_active_in_both_cases() {
         let active_before = std::fs::read(lib.engines_dir(EngineId::Strata).join("active.json")).unwrap();
 
         let (engine, _) = unified_q4_package("0.1.84", Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main"));
-        let control = control_zip("0.1.83", "actual-0183");
+        let control = control_archive("0.1.83", "actual-0183");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (fx, files) = publish_release(listener, "v0.2.34", "0.1.84", Backend::HipRdna4, &engine, &control, "0.1.84", Some("0.1.84"), "actual-0183");
         let (u, _) = updater_for(&lib, &fx.base, files);
@@ -616,7 +800,7 @@ fn insufficient_control_fails_cleanly_and_keeps_0183_active_in_both_cases() {
         let before = snapshot_excluding(&root, &["downloads", "updates", "cache"]);
         let old_ctl_before = snapshot_tree(&old_ctl);
         let (engine, _) = unified_q4_package("0.1.84", Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main"));
-        let control = control_zip("0.1.83", "feed-0183");
+        let control = control_archive("0.1.83", "feed-0183");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (fx, files) = publish_release(listener, "v0.2.34", "0.1.84", Backend::HipRdna4, &engine, &control, "0.1.83", Some("0.1.84"), "feed-0183");
         let (u, dl) = updater_for(&lib, &fx.base, files);
@@ -639,27 +823,30 @@ fn unified_detection_accepts_the_official_layout_and_rejects_bad_files_paths_ent
     std::fs::create_dir_all(&scan).unwrap();
     terminal_bundle(&scan);
     let (_, folder) = unified_q4_package("0.1.84", Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main"));
-    let ok_dir = scan.join("0.1.84-windows-x86_64-hip-rx9070");
+    let ok_dir = scan.join(format!("0.1.84-{}-hip-rx9070", host_platform()));
     for (rel, bytes) in &folder {
         write_file(&ok_dir.join(rel), bytes);
     }
     // An unlisted leftover is never taken as the layout or the entrypoint.
-    write_file(&ok_dir.join("strata-q4-lite.exe"), b"leftover not in the manifest");
+    let strata = exe_name("strata");
+    let q4 = exe_name("strata-q4-lite");
+    write_file(&ok_dir.join(&q4), b"leftover not in the manifest");
     let a = StrataAdapter::new(Library::new(t.path().join("lib"))).with_scan_dir(&scan, "test folder");
     let (found, rejected) = a.discover_with_rejected();
     assert!(rejected.is_empty(), "{rejected:?}");
     assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!(found[0].server_exe, ok_dir.join("strata.exe"));
-    assert_eq!(found[0].components["gguf_exe"], ok_dir.join("strata.exe"));
+    assert_eq!(found[0].server_exe, ok_dir.join(&strata));
+    assert_eq!(found[0].components["gguf_exe"], ok_dir.join(&strata));
     assert!(found[0].recognition.as_deref().is_some_and(|r| r.contains("strata-q4-lite")), "{:?}", found[0].recognition);
     let imported = a.import(&found[0], &NoProgress).unwrap();
-    assert_eq!(imported.server_exe.file_name().unwrap(), "strata.exe");
-    assert_eq!(imported.components["gguf_exe"].file_name().unwrap(), "strata.exe");
+    assert_eq!(imported.server_exe.file_name().unwrap().to_str().unwrap(), strata);
+    assert_eq!(imported.components["gguf_exe"].file_name().unwrap().to_str().unwrap(), strata);
     let recorded: serde_json::Value = serde_json::from_slice(&std::fs::read(imported.root.join("engine.json")).unwrap()).unwrap();
-    assert_eq!(recorded["server_exe"], "strata.exe", "{recorded}");
-    assert_eq!(recorded["components"]["gguf_exe"], "root:strata.exe", "{recorded}");
+    assert_eq!(recorded["server_exe"], strata.as_str(), "{recorded}");
+    assert_eq!(recorded["components"]["gguf_exe"], format!("root:{strata}").as_str(), "{recorded}");
 
     // Each broken variant is rejected with a distinguished layout vs validation explanation.
+    let vision_needle = exe_name("strata-vision");
     let cases: Vec<(&str, Box<dyn Fn(&Path)>, &str)> = vec![
         (
             "tampered file",
@@ -669,22 +856,22 @@ fn unified_detection_accepts_the_official_layout_and_rejects_bad_files_paths_ent
                 if let Some(last) = b.last_mut() {
                     *last ^= 0xff;
                 }
-                std::fs::write(dir.join("strata.exe"), b).unwrap();
+                std::fs::write(dir.join(exe_name("strata")), b).unwrap();
             }),
             "SHA-256",
         ),
         (
             "missing listed file",
             Box::new(|dir| {
-                std::fs::remove_file(dir.join("strata-vision.exe")).unwrap();
+                std::fs::remove_file(dir.join(exe_name("strata-vision"))).unwrap();
             }),
-            "strata-vision.exe",
+            &vision_needle,
         ),
         (
             "unsafe manifest path",
             Box::new(|dir| {
                 let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("engine-component.json")).unwrap()).unwrap();
-                m["files"][0]["path"] = serde_json::json!("../strata.exe");
+                m["files"][0]["path"] = serde_json::json!(format!("../{}", exe_name("strata")));
                 std::fs::write(dir.join("engine-component.json"), serde_json::to_vec_pretty(&m).unwrap()).unwrap();
             }),
             "unsafe path",
@@ -693,7 +880,7 @@ fn unified_detection_accepts_the_official_layout_and_rejects_bad_files_paths_ent
             "entrypoint not listed",
             Box::new(|dir| {
                 let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("engine-component.json")).unwrap()).unwrap();
-                m["entrypoint"] = serde_json::json!("missing-entry.exe");
+                m["entrypoint"] = serde_json::json!(exe_name("missing-entry"));
                 std::fs::write(dir.join("engine-component.json"), serde_json::to_vec_pretty(&m).unwrap()).unwrap();
             }),
             "entrypoint",
@@ -702,7 +889,7 @@ fn unified_detection_accepts_the_official_layout_and_rejects_bad_files_paths_ent
             "entrypoint is not the main strata program",
             Box::new(|dir| {
                 let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("engine-component.json")).unwrap()).unwrap();
-                m["entrypoint"] = serde_json::json!("strata-vision.exe");
+                m["entrypoint"] = serde_json::json!(exe_name("strata-vision"));
                 std::fs::write(dir.join("engine-component.json"), serde_json::to_vec_pretty(&m).unwrap()).unwrap();
             }),
             "entrypoint",
@@ -711,7 +898,7 @@ fn unified_detection_accepts_the_official_layout_and_rejects_bad_files_paths_ent
             "platform mismatch",
             Box::new(|dir| {
                 let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("engine-component.json")).unwrap()).unwrap();
-                m["platform"] = serde_json::json!("linux-x86_64");
+                m["platform"] = serde_json::json!(if cfg!(windows) { "linux-x86_64" } else { "windows-x86_64" });
                 std::fs::write(dir.join("engine-component.json"), serde_json::to_vec_pretty(&m).unwrap()).unwrap();
             }),
             "platform",
@@ -746,7 +933,7 @@ fn unified_detection_accepts_the_official_layout_and_rejects_bad_files_paths_ent
         assert!(reason.contains(needle), "{name}: expected {needle:?} in {reason}");
         if name == "single program without strata_on_main" {
             assert!(reason.contains("layout"), "{name}: {reason}");
-            assert!(reason.contains("strata-q4-lite.exe"), "{name}: legacy name still named: {reason}");
+            assert!(reason.contains(&exe_name("strata-q4-lite")), "{name}: legacy name still named: {reason}");
         } else {
             assert!(reason.contains("validation"), "{name}: expected validation reason: {reason}");
         }
@@ -760,11 +947,11 @@ fn same_engine_version_with_a_missing_control_is_repaired_once_and_then_idempote
     let lib = Library::new(root.clone());
     let capture = t.path().join("capture.log");
     let (engine, folder) = unified_q4_package("0.1.84", Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main"));
-    let control = control_zip("0.1.84", "0184");
+    let control = control_archive("0.1.84", "0184");
     let make_profile = b"# synthetic make_profile repaired-0184\n".to_vec();
     let version = "0.1.84";
     let engine_name = engine_archive_name(version, Backend::HipRdna4);
-    let control_name = "strata-control-0.1.84-windows-x86_64.zip".to_string();
+    let control_name = control_archive_name(version);
     let engine_sha = sha256(&engine);
     let control_sha = sha256(&control);
     let mp_sha = sha256(&make_profile);
@@ -781,11 +968,11 @@ fn same_engine_version_with_a_missing_control_is_repaired_once_and_then_idempote
     let meta = BuildMeta {
         build: BuildRef { engine: EngineId::Strata, version: version.into(), backend: Backend::HipRdna4 },
         commit: Some("synthetic-0.1.84".into()),
-        server_exe_rel: PathBuf::from("strata.exe"),
-        linked_components: vec![("gguf_exe".into(), PathBuf::from("strata.exe"))],
+        server_exe_rel: PathBuf::from(exe_name("strata")),
+        linked_components: vec![("gguf_exe".into(), PathBuf::from(exe_name("strata")))],
         external_components: vec![],
         library_components: vec![
-            ("python".into(), old_ctl_rel.join("python/python.exe")),
+            ("python".into(), old_ctl_rel.join(control_python_rel())),
             ("control_dir".into(), old_ctl_rel.clone()),
             ("release_json".into(), old_ctl_rel.join("BUNDLE.json")),
         ],
@@ -876,6 +1063,314 @@ fn same_engine_version_with_a_missing_control_is_repaired_once_and_then_idempote
 }
 
 #[test]
+fn same_engine_version_new_release_repairs_companion_and_records_new_provenance() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("lib");
+    let lib = Library::new(root.clone());
+    let capture = t.path().join("capture.log");
+    let version = "0.1.84";
+    let engine = unified_q4_package(version, Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main")).0;
+    let old_label = "old-0184";
+    let old_mp = format!("# synthetic make_profile {old_label}\n").into_bytes();
+    let existing = setup_existing_0184(&lib, &root, &capture, &engine, "v0.2.34", ChecksumTrust::GithubOfficial, old_label, &old_mp);
+
+    let new_label = "new-0184";
+    let new_mp = format!("# synthetic make_profile {new_label}\n").into_bytes();
+    let new_control = control_archive(version, "0184");
+    let new_control_sha = sha256(&new_control);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (fx, files) = publish_release(listener, "v0.2.35", version, Backend::HipRdna4, &engine, &new_control, "0.1.84", Some("0.1.84"), new_label);
+    assert_eq!(sha256(&new_mp), sha256(format!("# synthetic make_profile {new_label}\n").as_bytes()));
+    let (u, dl) = updater_for(&lib, &fx.base, files);
+
+    let r = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(r.outcome, UpdateOutcome::Updated, "{}", r.message);
+    assert_eq!((r.from.as_deref(), r.to.as_deref(), r.active_version.as_deref()), (Some("0.1.84"), Some("0.1.84"), Some("0.1.84")));
+    assert!(r.smoke.as_ref().is_some_and(|s| s.passed), "{:?}", r.smoke);
+    let requested = dl.requested.lock().unwrap().clone();
+    assert!(requested.contains(&fx.control_name), "new companion Control was downloaded: {requested:?}");
+    assert!(requested.contains(&"make_profile.py".to_string()), "new helper was downloaded: {requested:?}");
+    assert!(!requested.contains(&existing.engine_name), "the unchanged engine archive is not downloaded again: {requested:?}");
+    assert_eq!(r.downloaded_bytes, new_control.len() as u64 + new_mp.len() as u64);
+
+    let repaired = engine_build::installed_from(&existing.dir).unwrap();
+    let new_ctl = repaired.components["control_dir"].clone();
+    assert_ne!(new_ctl, existing.old_ctl, "the repaired build points at the new Control component");
+    assert_eq!(new_ctl.parent(), Some(lib.root().join("components").as_path()));
+    assert!(new_ctl.file_name().unwrap().to_string_lossy().starts_with("strata-control-"));
+    assert_eq!(std::fs::read(new_ctl.join("tools/make_profile.py")).unwrap(), new_mp);
+    let receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(new_ctl.join("component.json")).unwrap()).unwrap();
+    assert!(receipt["files"].as_array().is_some_and(|a| !a.is_empty()), "fresh component carries its file digest record: {receipt}");
+    let engine_files_after: BTreeMap<String, String> = snapshot_tree(&existing.dir)
+        .into_iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json"))
+        .collect();
+    assert_eq!(engine_files_after, existing.engine_files_before, "the engine package files are untouched by the companion repair");
+    assert_eq!(snapshot_tree(&existing.old_ctl), existing.old_ctl_before, "the older Control folder is kept untouched");
+    assert_eq!(std::fs::read(&existing.user_file).unwrap(), existing.user_before);
+    assert_eq!(std::fs::read(lib.engines_dir(EngineId::Strata).join("active.json")).unwrap(), existing.old_active);
+
+    let manifest = plinth_engines::build_manifest::verify(&existing.dir).expect("the repaired build verifies against its rewritten manifest");
+    assert_ne!(std::fs::read(existing.dir.join("plinth-build-manifest.json")).unwrap(), existing.old_manifest, "companion provenance was recorded");
+    assert_eq!(manifest.upstream.release_tag, "v0.2.35", "new companion release provenance is recorded");
+    assert!(manifest.upstream.trust.is_trusted());
+    assert!(
+        manifest.upstream.assets.iter().any(|a| a.name == existing.engine_name && a.sha256 == sha256(&engine)),
+        "unchanged engine provenance remains present: {:?}",
+        manifest.upstream.assets
+    );
+    assert!(
+        manifest.upstream.assets.iter().any(|a| a.name == fx.control_name && a.sha256 == new_control_sha),
+        "new Control provenance is recorded: {:?}",
+        manifest.upstream.assets
+    );
+    assert!(
+        manifest.upstream.assets.iter().any(|a| a.name == "make_profile.py" && a.sha256 == sha256(&new_mp)),
+        "new helper provenance is recorded: {:?}",
+        manifest.upstream.assets
+    );
+    plinth_engines::update::other::start_up_test(&repaired, &t.path().join("smoke-after-repair"))
+        .passed
+        .then_some(())
+        .expect("the repaired build starts");
+
+    let snapshot_before_second = snapshot_excluding(&root, &["updates", "cache"]);
+    let requests_before = dl.requested.lock().unwrap().len();
+    let again = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest, "{}", again.message);
+    assert_eq!(dl.requested.lock().unwrap().len(), requests_before, "a repaired build is idempotent: no second download");
+    assert_eq!(snapshot_excluding(&root, &["updates", "cache"]), snapshot_before_second, "second update changes nothing");
+    assert_eq!(std::fs::read(&existing.user_file).unwrap(), existing.user_before);
+}
+
+#[test]
+fn same_engine_version_new_release_with_only_a_new_control_bundle_repairs() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("lib");
+    let lib = Library::new(root.clone());
+    let capture = t.path().join("capture.log");
+    let version = "0.1.84";
+    let engine = unified_q4_package(version, Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main")).0;
+    let old_label = "old-control-only";
+    let same_helper_label = "same-0184";
+    let same_helper = format!("# synthetic make_profile {same_helper_label}\n").into_bytes();
+    let existing = setup_existing_0184(&lib, &root, &capture, &engine, "v0.2.34", ChecksumTrust::GithubOfficial, old_label, &same_helper);
+    let old_control = control_archive(version, old_label);
+    let old_inputs = serde_json::json!([
+        {"name": control_archive_name(version), "size": old_control.len(), "sha256": sha256(&old_control)},
+        {"name": "make_profile.py", "size": same_helper.len(), "sha256": sha256(&same_helper)}
+    ]);
+    let receipt = serde_json::json!({"component": "strata-control-v0234-shared", "assets": old_inputs, "installed_at": "2026-12-18T00:00:00.000Z"});
+    write_file(&existing.old_ctl.join("component.json"), &serde_json::to_vec_pretty(&receipt).unwrap());
+    let old_ctl_before = snapshot_tree(&existing.old_ctl);
+
+    let new_control = control_archive(version, "0184");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (fx, files) = publish_release(listener, "v0.2.35", version, Backend::HipRdna4, &engine, &new_control, "0.1.84", Some("0.1.84"), same_helper_label);
+    let (u, dl) = updater_for(&lib, &fx.base, files);
+    let r = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(r.outcome, UpdateOutcome::Updated, "{}", r.message);
+    let repaired = engine_build::installed_from(&existing.dir).unwrap();
+    let new_ctl = repaired.components["control_dir"].clone();
+    assert_ne!(new_ctl, existing.old_ctl, "the changed Control bundle is installed as its own component");
+    assert_eq!(std::fs::read(new_ctl.join("tools/make_profile.py")).unwrap(), same_helper);
+    assert_eq!(snapshot_tree(&existing.old_ctl), old_ctl_before, "the old Control component is reused by nothing but left untouched");
+    let manifest = plinth_engines::build_manifest::verify(&existing.dir).unwrap();
+    assert_eq!(manifest.upstream.release_tag, "v0.2.35");
+    assert!(manifest.upstream.assets.iter().any(|a| a.name == fx.control_name && a.sha256 == sha256(&new_control)));
+    assert_eq!(std::fs::read(&existing.user_file).unwrap(), existing.user_before);
+    assert_eq!(std::fs::read(lib.engines_dir(EngineId::Strata).join("active.json")).unwrap(), existing.old_active);
+    let requests = dl.requested.lock().unwrap().len();
+    let again = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest, "{}", again.message);
+    assert_eq!(dl.requested.lock().unwrap().len(), requests, "the repaired companion is idempotent");
+}
+
+#[test]
+fn companion_repair_rejects_changed_engine_forged_same_release_downgrade_and_untrusted_provenance() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        ChangedEngine,
+        SameReleaseForgedCompanion,
+        Downgrade,
+        UntrustedOldProvenance,
+    }
+    for case in [Case::ChangedEngine, Case::SameReleaseForgedCompanion, Case::Downgrade, Case::UntrustedOldProvenance] {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let lib = Library::new(root.clone());
+        let capture = t.path().join("capture.log");
+        let old_label = "old-neg";
+        let old_mp = format!("# synthetic make_profile {old_label}\n").into_bytes();
+        let old_engine = unified_q4_package("0.1.84", Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main")).0;
+        let old_tag = match case {
+            Case::SameReleaseForgedCompanion | Case::Downgrade => "v0.2.35",
+            _ => "v0.2.34",
+        };
+        let trust = match case {
+            Case::UntrustedOldProvenance => ChecksumTrust::MirrorOnly,
+            _ => ChecksumTrust::GithubOfficial,
+        };
+        let existing = setup_existing_0184(&lib, &root, &capture, &old_engine, old_tag, trust, old_label, &old_mp);
+        let target_tag = match case {
+            Case::Downgrade => "v0.2.34",
+            _ => "v0.2.35",
+        };
+        let target_engine = match case {
+            Case::ChangedEngine => {
+                let mut bytes = fake_engine();
+                bytes[0] ^= 0xff;
+                unified_q4_package("0.1.84", Backend::HipRdna4, Some("0.1.84"), &capture, bytes, Some("strata_on_main")).0
+            }
+            _ => old_engine.clone(),
+        };
+        let target_label = "new-neg";
+        let target_control = control_archive("0.1.84", "0184");
+        let before = snapshot_excluding(&root, &["downloads", "updates", "cache"]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (fx, files) = publish_release(listener, target_tag, "0.1.84", Backend::HipRdna4, &target_engine, &target_control, "0.1.84", Some("0.1.84"), target_label);
+        let (u, dl) = updater_for(&lib, &fx.base, files);
+        let r = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+        assert_eq!(r.outcome, UpdateOutcome::Failed, "{case:?}: {}", r.message);
+        assert_eq!(r.failed_step.as_deref(), Some("verify"), "{case:?}: {}", r.message);
+        match case {
+            Case::ChangedEngine => assert!(r.message.contains("engine") && r.message.contains("changed"), "{case:?}: {}", r.message),
+            Case::SameReleaseForgedCompanion => assert!(r.message.contains("release") && r.message.contains("v0.2.35"), "{case:?}: {}", r.message),
+            Case::Downgrade => assert!(r.message.contains("older"), "{case:?}: {}", r.message),
+            Case::UntrustedOldProvenance => assert!(r.message.contains("trusted"), "{case:?}: {}", r.message),
+        }
+        assert!(dl.requested.lock().unwrap().is_empty(), "{case:?}: rejected before any download: {:?}", dl.requested.lock().unwrap());
+        assert_eq!(snapshot_excluding(&root, &["downloads", "updates", "cache"]), before, "{case:?}: nothing changed on rejection");
+        assert_eq!(std::fs::read(&existing.dir.join("plinth-build-manifest.json")).unwrap(), existing.old_manifest);
+        assert_eq!(snapshot_tree(&existing.old_ctl), existing.old_ctl_before);
+        assert_eq!(std::fs::read(lib.engines_dir(EngineId::Strata).join("active.json")).unwrap(), existing.old_active);
+        assert_eq!(std::fs::read(&existing.user_file).unwrap(), existing.user_before);
+    }
+}
+
+#[test]
+fn damaged_content_addressed_control_is_reextracted_into_a_fresh_component_with_retry_and_idempotence() {
+    for (damage, fail_first) in [("missing_python", true), ("missing_make_profile", false), ("wrong_make_profile", false), ("tampered_python", false)] {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let lib = Library::new(root.clone());
+        let capture = t.path().join("capture.log");
+        let version = "0.1.84";
+        let engine = unified_q4_package(version, Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main")).0;
+        let control = control_archive(version, "0184");
+        let control_name = control_archive_name(version);
+        let target_label = "repaired-0184";
+        let make_profile = format!("# synthetic make_profile {target_label}\n").into_bytes();
+        let control_sha = sha256(&control);
+        let mp_sha = sha256(&make_profile);
+        let inputs = serde_json::json!([
+            {"name": control_name, "size": control.len(), "sha256": control_sha},
+            {"name": "make_profile.py", "size": make_profile.len(), "sha256": mp_sha}
+        ]);
+        let key = hex::encode(Sha256::digest(format!("{control_sha}:{mp_sha}").as_bytes()));
+        let ctl_id = format!("strata-control-{}", &key[..32]);
+        let canonical = root.join("components").join(&ctl_id);
+        control_folder(&canonical, "0.1.84", "0184");
+        write_file(&canonical.join("tools/make_profile.py"), &make_profile);
+        let files_record = control_component_digests(&canonical);
+        let receipt = serde_json::json!({"component": ctl_id, "assets": inputs, "files": files_record, "installed_at": "2026-12-18T00:00:00.000Z"});
+        write_file(&canonical.join("component.json"), &serde_json::to_vec_pretty(&receipt).unwrap());
+
+        // Another installed build still points at the content-addressed folder; repair must not touch it or delete it.
+        let prev_dir_name = "0.1.83-hip_rdna4";
+        let prev_dir = lib.build_dir(EngineId::Strata, prev_dir_name);
+        let (_, old_folder) = old_dual_package("0.1.83", Backend::HipRdna4);
+        for (rel, bytes) in &old_folder {
+            write_file(&prev_dir.join(rel), bytes);
+        }
+        let ctl_rel = canonical.strip_prefix(lib.root()).unwrap().to_path_buf();
+        let prev_meta = BuildMeta {
+            build: BuildRef { engine: EngineId::Strata, version: "0.1.83".into(), backend: Backend::HipRdna4 },
+            commit: Some("synthetic-0.1.83".into()),
+            server_exe_rel: PathBuf::from(exe_name("strata-q4-lite")),
+            linked_components: vec![("gguf_exe".into(), PathBuf::from(exe_name("strata")))],
+            external_components: vec![],
+            library_components: vec![
+                ("python".into(), ctl_rel.join(control_python_rel())),
+                ("control_dir".into(), ctl_rel.clone()),
+                ("release_json".into(), ctl_rel.join("BUNDLE.json")),
+            ],
+            imported_from: PathBuf::new(),
+        };
+        engine_build::write_engine_json(&prev_dir, &prev_meta, InstallMode::Downloaded, false).unwrap();
+
+        match damage {
+            "missing_python" => std::fs::remove_file(canonical.join(control_python_rel())).unwrap(),
+            "missing_make_profile" => std::fs::remove_file(canonical.join("tools/make_profile.py")).unwrap(),
+            "wrong_make_profile" => std::fs::write(canonical.join("tools/make_profile.py"), b"damaged helper\n").unwrap(),
+            "tampered_python" => write_file(&canonical.join(control_python_rel()), b"damaged interpreter bytes"),
+            _ => unreachable!(),
+        }
+        let dir = write_existing_0184_pointing_at(&lib, &root, &capture, &engine, "v0.2.34", &canonical, &control, &make_profile);
+        active::write(&lib, EngineId::Strata, "0.1.84-hip_rdna4", Some(prev_dir_name), "synthetic shared control").unwrap();
+        let canonical_before = snapshot_tree(&canonical);
+        let prev_before = snapshot_tree(&prev_dir);
+        let engine_files_before: BTreeMap<String, String> = snapshot_tree(&dir)
+            .into_iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json"))
+            .collect();
+        let user_file = root.join("models/user-secret.gguf");
+        let user_before = std::fs::read(&user_file).unwrap();
+        let active_before = std::fs::read(lib.engines_dir(EngineId::Strata).join("active.json")).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (fx, files) = publish_release(listener, "v0.2.34", version, Backend::HipRdna4, &engine, &control, "0.1.84", Some("0.1.84"), target_label);
+        let (u, dl) = updater_for(&lib, &fx.base, files);
+
+        if fail_first {
+            let failed = u.update(EngineId::Strata, &UpdateOptions { test_fail_smoke: true, ..Default::default() }, &NoProgress).unwrap();
+            assert_eq!(failed.outcome, UpdateOutcome::Failed, "{damage}: {}", failed.message);
+            assert_eq!(failed.failed_step.as_deref(), Some("smoke_test"), "{damage}: {}", failed.message);
+            let now = engine_build::installed_from(&dir).unwrap();
+            assert_eq!(now.components["control_dir"], canonical, "{damage}: the failed repair leaves the build record alone");
+            assert_eq!(snapshot_tree(&canonical), canonical_before, "{damage}: the failed repair leaves the cached folder alone");
+            assert_eq!(snapshot_tree(&prev_dir), prev_before, "{damage}: the failed repair leaves the other build alone");
+            assert_eq!(std::fs::read(lib.engines_dir(EngineId::Strata).join("active.json")).unwrap(), active_before);
+            assert_eq!(plinth_engines::build_manifest::verify(&dir).unwrap().upstream.release_tag, "v0.2.34");
+            assert_eq!(snapshot_tree(&dir).into_iter().filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json")).collect::<BTreeMap<_, _>>(), engine_files_before);
+        }
+
+        let r = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+        assert_eq!(r.outcome, UpdateOutcome::Updated, "{damage}: {}", r.message);
+        assert!(r.smoke.as_ref().is_some_and(|s| s.passed), "{damage}: smoke did not pass: {:?}", r.smoke);
+        let repaired = engine_build::installed_from(&dir).unwrap();
+        let fresh = repaired.components["control_dir"].clone();
+        assert_ne!(fresh, canonical, "{damage}: repair must publish a fresh isolated component, not reuse the damaged folder");
+        assert_eq!(fresh.parent(), Some(lib.root().join("components").as_path()));
+        assert!(fresh.file_name().unwrap().to_string_lossy().starts_with("strata-control-"));
+        assert!(fresh.join(control_python_rel()).is_file(), "{damage}: fresh component has its Python");
+        assert_eq!(std::fs::read(fresh.join("tools/make_profile.py")).unwrap(), make_profile, "{damage}: fresh component has the verified helper");
+        let fresh_receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(fresh.join("component.json")).unwrap()).unwrap();
+        assert_eq!(fresh_receipt["assets"], inputs, "{damage}: fresh receipt records the verified inputs");
+        assert!(fresh_receipt["files"].as_array().is_some_and(|a| !a.is_empty()), "{damage}: fresh receipt records file digests");
+        assert_eq!(snapshot_tree(&canonical), canonical_before, "{damage}: the damaged cached folder is left exactly as it was");
+        assert_eq!(snapshot_tree(&prev_dir), prev_before, "{damage}: the other build referencing the cached folder is untouched");
+        let prev_engine_json: serde_json::Value = serde_json::from_slice(&std::fs::read(prev_dir.join("engine.json")).unwrap()).unwrap();
+        assert_eq!(prev_engine_json["components"]["control_dir"], format!("lib:{}", ctl_rel.to_string_lossy().replace('\\', "/")), "{damage}: old build still references its own component");
+        assert_eq!(std::fs::read(lib.engines_dir(EngineId::Strata).join("active.json")).unwrap(), active_before, "{damage}: active build and previous stay as they were");
+        let engine_files_after: BTreeMap<String, String> = snapshot_tree(&dir)
+            .into_iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json"))
+            .collect();
+        assert_eq!(engine_files_after, engine_files_before, "{damage}: engine files untouched");
+        assert_eq!(std::fs::read(&user_file).unwrap(), user_before);
+        plinth_engines::build_manifest::verify(&dir).expect("the repaired build verifies against its install manifest");
+
+        let before_second = snapshot_excluding(&root, &["updates", "cache"]);
+        let requests_before = dl.requested.lock().unwrap().len();
+        let again = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+        assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest, "{damage}: {}", again.message);
+        assert_eq!(dl.requested.lock().unwrap().len(), requests_before, "{damage}: a repaired build is idempotent");
+        assert_eq!(snapshot_excluding(&root, &["updates", "cache"]), before_second, "{damage}: second update changes nothing");
+    }
+}
+
+#[test]
 fn other_declared_backends_use_their_own_min_runtime_and_upgrade() {
     // CUDA 13 and SYCL packages declare min_runtime 0.1.81; the release is paired with Control 0.1.81 (< 0.1.84).
     // This must succeed for them as long as the declaration is satisfied, proving no hard-coded 0.1.84 threshold.
@@ -885,7 +1380,7 @@ fn other_declared_backends_use_their_own_min_runtime_and_upgrade() {
         let lib = Library::new(root.clone());
         let capture = t.path().join("capture.log");
         let (engine, _) = unified_q4_package("0.1.84", backend, Some("0.1.81"), &capture, fake_engine(), Some("strata_on_main"));
-        let control = control_zip("0.1.81", "0181");
+        let control = control_archive("0.1.81", "0181");
         let (_, old_folder) = old_dual_package("0.1.83", backend);
         let old_ref = BuildRef { engine: EngineId::Strata, version: "0.1.83".into(), backend };
         let old_dir = lib.build_dir(EngineId::Strata, &old_ref.dir_name());
@@ -898,11 +1393,11 @@ fn other_declared_backends_use_their_own_min_runtime_and_upgrade() {
         let meta = BuildMeta {
             build: old_ref.clone(),
             commit: None,
-            server_exe_rel: PathBuf::from("strata-q4-lite.exe"),
-            linked_components: vec![("gguf_exe".into(), PathBuf::from("strata.exe"))],
+            server_exe_rel: PathBuf::from(exe_name("strata-q4-lite")),
+            linked_components: vec![("gguf_exe".into(), PathBuf::from(exe_name("strata")))],
             external_components: vec![],
             library_components: vec![
-                ("python".into(), old_ctl_rel.join("python/python.exe")),
+                ("python".into(), old_ctl_rel.join(control_python_rel())),
                 ("control_dir".into(), old_ctl_rel.clone()),
                 ("release_json".into(), old_ctl_rel.join("BUNDLE.json")),
             ],
@@ -921,7 +1416,7 @@ fn other_declared_backends_use_their_own_min_runtime_and_upgrade() {
         assert_eq!(report.active_version.as_deref(), Some("0.1.84"));
         let build = engine_build::installed_builds(&lib, EngineId::Strata).remove(0);
         assert_eq!(build.build.backend, backend);
-        assert_eq!(build.server_exe.file_name().unwrap(), "strata.exe");
+        assert_eq!(build.server_exe.file_name().unwrap().to_str().unwrap(), exe_name("strata"));
         let bundle: serde_json::Value = serde_json::from_slice(&std::fs::read(build.components["control_dir"].join("BUNDLE.json")).unwrap()).unwrap();
         assert_eq!(bundle["version"], "0.1.81");
     }
@@ -981,17 +1476,18 @@ fn a_corrupt_unified_archive_is_a_validation_failure_and_leaves_0183_active() {
 
     let (_, folder) = unified_q4_package("0.1.84", Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main"));
     let mut entries: Vec<(String, Vec<u8>)> = folder.into_iter().collect();
-    let exe = entries.iter_mut().find(|(k, _)| k == "strata.exe").unwrap();
+    let exe_name_str = exe_name("strata");
+    let exe = entries.iter_mut().find(|(k, _)| k == &exe_name_str).unwrap();
     *exe.1.last_mut().unwrap() ^= 0xff; // same size, wrong bytes: the embedded manifest still lists the original SHA-256
     let corrupt_archive = make_tar_gz(&entries);
-    let control = control_zip("0.1.84", "0184");
+    let control = control_archive("0.1.84", "0184");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let (fx, files) = publish_release(listener, "v0.2.34", "0.1.84", Backend::HipRdna4, &corrupt_archive, &control, "0.1.84", Some("0.1.84"), "0184");
     let (u, _) = updater_for(&lib, &fx.base, files);
     let report = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
     assert_eq!(report.outcome, UpdateOutcome::Failed, "{}", report.message);
     assert_eq!(report.failed_step.as_deref(), Some("unpack"), "{}", report.message);
-    assert!(report.message.contains("validation") && report.message.contains("strata.exe") && report.message.contains("SHA-256"), "{}", report.message);
+    assert!(report.message.contains("validation") && report.message.contains(&exe_name_str) && report.message.contains("SHA-256"), "{}", report.message);
     assert!(report.message.contains("Your current Strata 0.1.83 is still active and unchanged"), "{}", report.message);
     assert_eq!(snapshot_tree(&old_dir), old_dir_before);
     assert_eq!(snapshot_tree(&old_ctl), old_ctl_before);
