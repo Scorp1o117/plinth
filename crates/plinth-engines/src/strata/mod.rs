@@ -122,7 +122,7 @@ impl StrataAdapter {
     }
 
     fn pick_build(&self, opts: &LaunchOptions) -> Result<InstalledBuild> {
-        let installed = self.installed();
+        let installed = self.installed_for_launch()?;
         match &opts.build {
             Some(want) => installed.into_iter().find(|b| &b.build == want),
             None => installed.into_iter().next(),
@@ -138,7 +138,7 @@ impl StrataAdapter {
         if opts.build.is_some() {
             return Ok((self.pick_build(opts)?, None));
         }
-        let installed = self.installed();
+        let installed = self.installed_for_launch()?;
         let first = installed.first().cloned().ok_or_else(|| Error::NoBuild { engine: "Strata".into() })?;
         let usable = |b: &InstalledBuild| match route {
             Route::Gguf => self.gguf_status_for(b, model).is_ok_and(|(_, s)| s.usable()),
@@ -168,6 +168,12 @@ impl StrataAdapter {
     /// control bundle whose conversion tools are byte-identical to the previous build's carries `derived-identity.json`, which names
     /// the identity of that previous build: the files converted for it are exactly what the new tools would make.
     fn control_version(build: &InstalledBuild) -> Result<String> {
+        if let Err(why) = crate::build_manifest::recover_pending_record_changes(&build.root) {
+            return Err(Error::Unsupported(format!(
+                "The build records in {} could not be recovered: {why}. Nothing was started or converted; the record journal is kept there.",
+                build.root.display()
+            )));
+        }
         if let Some(v) = std::fs::read(build.root.join(crate::update::other::IDENTITY_FILE))
             .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
@@ -1045,6 +1051,12 @@ pub(crate) fn manifest_min_runtime_of(root: &Path, exe: &Path) -> std::result::R
 /// fixtures and old installs) keep their previous behaviour; every manifest-bearing build must name an executable that is
 /// the manifest's entrypoint for its recognised layout and must satisfy `min_runtime` with its actual Control version.
 pub(crate) fn verify_build_requirement(build: &InstalledBuild) -> Result<()> {
+    if let Err(why) = crate::build_manifest::recover_pending_record_changes(&build.root) {
+        return Err(Error::Unsupported(format!(
+            "The build records in {} could not be recovered: {why}. Nothing was started; the record journal is kept there.",
+            build.root.display()
+        )));
+    }
     let Some(manifest) = components::manifest_of(build) else { return Ok(()) };
     // Old synthetic records (and tests of the control's folder view) may carry a minimal legacy receipt with no identity,
     // schema, entrypoint or file list; it describes no package layout and is left to the legacy build-record checks.
@@ -2082,6 +2094,12 @@ impl EngineAdapter for StrataAdapter {
 }
 
 impl StrataAdapter {
+    /// The installed builds for a plan or launch: a build whose unfinished journaled record update cannot be recovered is
+    /// an error naming the reason, never a silently skipped build or a start on half-written records.
+    fn installed_for_launch(&self) -> Result<Vec<InstalledBuild>> {
+        engine_build::installed_builds_checked(&self.library, EngineId::Strata)
+    }
+
     /// [`EngineAdapter::launch_spec`] with the graphics cards decided (`ask_help`: whether this start may run the engine's own
     /// `--help`; a preview may not).
     fn spec_of(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, ask_help: bool) -> LaunchSpec {

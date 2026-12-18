@@ -75,8 +75,20 @@ fn rel_string(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-/// The build in `dir` (a folder with an `engine.json`), if it is complete.
+/// The build in `dir` (a folder with an `engine.json`), if it is complete. An unfinished journaled record update is
+/// recovered first; a build whose records cannot be recovered is not returned (launch planning uses the checked reader
+/// to report the reason).
 pub fn installed_from(dir: &Path) -> Option<InstalledBuild> {
+    installed_from_checked(dir).ok().flatten()
+}
+
+/// [`installed_from`] with the reason an interrupted build-record update could not be recovered.
+pub(crate) fn installed_from_checked(dir: &Path) -> std::result::Result<Option<InstalledBuild>, String> {
+    crate::build_manifest::recover_pending_record_changes(dir)?;
+    Ok(installed_from_recovered(dir))
+}
+
+fn installed_from_recovered(dir: &Path) -> Option<InstalledBuild> {
     let j: EngineJson = serde_json::from_slice(&std::fs::read(dir.join(ENGINE_JSON)).ok()?).ok()?;
     let server_exe = dir.join(&j.server_exe);
     if !server_exe.is_file() {
@@ -121,6 +133,7 @@ pub struct InstallRecord {
 
 /// The install record of the build in `dir` (`engine.json`), or `None` when it cannot be read as one.
 pub fn install_record(dir: &Path) -> Option<InstallRecord> {
+    crate::build_manifest::recover_pending_record_changes(dir).ok()?;
     let j: EngineJson = serde_json::from_slice(&std::fs::read(dir.join(ENGINE_JSON)).ok()?).ok()?;
     Some(InstallRecord { created_at: j.created_at, manifest: j.manifest })
 }
@@ -128,6 +141,9 @@ pub fn install_record(dir: &Path) -> Option<InstallRecord> {
 /// Whether `dir` holds a complete, readable Plinth engine record for `engine` (even if its executable is gone: an
 /// interrupted or damaged install folder whose record still proves it belongs to this engine's install).
 pub(crate) fn install_record_is_for(dir: &Path, engine: EngineId) -> bool {
+    if crate::build_manifest::recover_pending_record_changes(dir).is_err() {
+        return false;
+    }
     std::fs::read(dir.join(ENGINE_JSON))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<EngineJson>(&bytes).ok())
@@ -137,6 +153,7 @@ pub(crate) fn install_record_is_for(dir: &Path, engine: EngineId) -> bool {
 /// The folder an installed build was imported from, when its record says it was imported from one. A build Plinth
 /// downloaded has none (`mode: downloaded`), and a record that cannot be read answers nothing.
 pub fn imported_from(dir: &Path) -> Option<PathBuf> {
+    crate::build_manifest::recover_pending_record_changes(dir).ok()?;
     let j: EngineJson = serde_json::from_slice(&std::fs::read(dir.join(ENGINE_JSON)).ok()?).ok()?;
     if j.mode == InstallMode::Downloaded {
         return None;
@@ -274,6 +291,9 @@ fn written_by_the_import(created_at: &str, written_at: &str) -> bool {
 /// stands, no capabilities record, one written long after the import), answers `false`: without evidence nothing is
 /// claimed about the folder.
 pub fn source_still_is(build: &InstalledBuild, source: &Path, source_exe: &Path) -> bool {
+    if crate::build_manifest::recover_pending_record_changes(&build.root).is_err() {
+        return false;
+    }
     let Ok(bytes) = std::fs::read(build.root.join(ENGINE_JSON)) else { return false };
     let Ok(j) = serde_json::from_slice::<EngineJson>(&bytes) else { return false };
     if j.mode != InstallMode::Hardlinked {
@@ -311,19 +331,10 @@ fn is_unprefixed_recovery_name(name: &str) -> bool {
         && counter.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Builds of `engine` in the library: the active one first (`active.json`, written by an update or a rollback), then
-/// the others, newest first. Without a pointer the newest build is first.
-///
-/// llama.cpp is asked, not read here: its installer and importer write a release record of their own
-/// ([`crate::llama_cpp::builds`]) rather than the multi-part `engine.json` this module reads, so this module's
-/// reader finds nothing there. Delegating to [`crate::llama_cpp::builds::installed`] is what makes one library
-/// answer one list — `plinth engine list`, `plinth run`, `plinth instance create` and the 0.1.x migration name
-/// the same builds. A second reader of the same folders is the bug issue #179 fixed in `status`, not the design.
-pub fn installed_builds(lib: &Library, engine: EngineId) -> Vec<InstalledBuild> {
-    if engine == EngineId::LlamaCpp {
-        return crate::llama_cpp::builds::installed(lib);
-    }
-    let mut v: Vec<InstalledBuild> = std::fs::read_dir(lib.engines_dir(engine))
+/// The candidate build folders of `engine` in the library: directories that are not dot-prefixed unfinished installs,
+/// old parked recovery copies, or links and unconfirmed reparse points.
+fn candidate_build_dirs(lib: &Library, engine: EngineId) -> Vec<PathBuf> {
+    std::fs::read_dir(lib.engines_dir(engine))
         .map(|rd| {
             rd.flatten()
                 .filter(|e| {
@@ -339,13 +350,54 @@ pub fn installed_builds(lib: &Library, engine: EngineId) -> Vec<InstalledBuild> 
                     let path = e.path();
                     std::fs::symlink_metadata(&path).is_ok_and(|m| !crate::reparse::metadata_is_link(&path, &m) && m.is_dir())
                 })
-                .filter_map(|e| installed_from(&e.path()))
+                .map(|e| e.path())
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn order_installed_builds(lib: &Library, engine: EngineId, mut v: Vec<InstalledBuild>) -> Vec<InstalledBuild> {
     v.sort_by(|a, b| b.build.version.cmp(&a.build.version).then_with(|| a.root.cmp(&b.root)));
     crate::active::put_active_first(lib, engine, &mut v);
     v
+}
+
+/// Builds of `engine` in the library: the active one first (`active.json`, written by an update or a rollback), then
+/// the others, newest first. Without a pointer the newest build is first.
+///
+/// llama.cpp is asked, not read here: its installer and importer write a release record of their own
+/// ([`crate::llama_cpp::builds`]) rather than the multi-part `engine.json` this module reads, so this module's
+/// reader finds nothing there. Delegating to [`crate::llama_cpp::builds::installed`] is what makes one library
+/// answer one list — `plinth engine list`, `plinth run`, `plinth instance create` and the 0.1.x migration name
+/// the same builds. A second reader of the same folders is the bug issue #179 fixed in `status`, not the design.
+pub fn installed_builds(lib: &Library, engine: EngineId) -> Vec<InstalledBuild> {
+    if engine == EngineId::LlamaCpp {
+        return crate::llama_cpp::builds::installed(lib);
+    }
+    let v: Vec<InstalledBuild> = candidate_build_dirs(lib, engine).into_iter().filter_map(|path| installed_from(&path)).collect();
+    order_installed_builds(lib, engine, v)
+}
+
+/// [`installed_builds`] for a launch or build selection: a build whose interrupted record update cannot be recovered is
+/// refused with its reason instead of being skipped silently.
+pub(crate) fn installed_builds_checked(lib: &Library, engine: EngineId) -> Result<Vec<InstalledBuild>> {
+    if engine == EngineId::LlamaCpp {
+        return Ok(crate::llama_cpp::builds::installed(lib));
+    }
+    let mut v = Vec::new();
+    for path in candidate_build_dirs(lib, engine) {
+        match installed_from_checked(&path) {
+            Ok(Some(b)) => v.push(b),
+            Ok(None) => {}
+            Err(why) => {
+                return Err(Error::Unsupported(format!(
+                    "The build records in {} could not be recovered: {why}. Nothing was started or changed; the record journal is kept there.",
+                    path.display()
+                )))
+            }
+        }
+    }
+    Ok(order_installed_builds(lib, engine, v))
 }
 
 /// Cross-process lock for one destination build folder, held while its existing shape is compared and

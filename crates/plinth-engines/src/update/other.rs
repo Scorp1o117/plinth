@@ -1347,7 +1347,14 @@ impl Updater {
             ("engine.json".to_string(), Some(new_engine_json)),
             (crate::build_manifest::MANIFEST_FILE.to_string(), Some(manifest_bytes)),
         ];
-        if let Err(e) = crate::build_manifest::commit_record_changes_until(&current.root, &changes, opts.test_interrupt_repair_before_manifest) {
+        let interrupt_before = if opts.test_interrupt_repair_before_engine_json {
+            Some("engine.json")
+        } else if opts.test_interrupt_repair_before_manifest {
+            Some(crate::build_manifest::MANIFEST_FILE)
+        } else {
+            None
+        };
+        if let Err(e) = crate::build_manifest::commit_record_changes_until(&current.root, &changes, interrupt_before) {
             return Ok(fail(
                 OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The build records could not be rewritten after the Control repair: {e}.")),
                 Some(log_dir),

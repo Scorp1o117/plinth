@@ -257,6 +257,10 @@ pub struct UpdateOptions {
     /// install manifest, leaving its recovered journal in place exactly as a process exit between the two writes would.
     #[doc(hidden)]
     pub test_interrupt_repair_before_manifest: bool,
+    /// For the proof only: the Strata companion repair stops after rewriting derived-identity.json and before replacing
+    /// engine.json, leaving its recovered journal in place exactly as a process exit between the two writes would.
+    #[doc(hidden)]
+    pub test_interrupt_repair_before_engine_json: bool,
 }
 
 impl Default for UpdateOptions {
@@ -272,6 +276,7 @@ impl Default for UpdateOptions {
             prune_old: true,
             test_fail_smoke: false,
             test_interrupt_repair_before_manifest: false,
+            test_interrupt_repair_before_engine_json: false,
         }
     }
 }

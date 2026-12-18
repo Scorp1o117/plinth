@@ -257,8 +257,9 @@ pub struct UpdateAndRestart {
     pub restarted: Option<bool>,
     pub restart_error: Option<String>,
     /// The restart on the new build failed after the update had switched to it, so the switch was undone: the old
-    /// active pointer is back (`Some(true)`), or could not be put back (`Some(false)`, see `rollback_error`).
-    /// `None` when nothing needed undoing. The update report then says the update failed at step `restart`.
+    /// active pointer and any in-place build records are back (`Some(true)`), or could not be fully put back
+    /// (`Some(false)`, see `rollback_error`). `None` when nothing needed undoing. A completed undo reports the update
+    /// as failed at step `restart`; an incomplete one keeps the update in place and names the failure.
     pub rolled_back: Option<bool>,
     pub rollback_error: Option<String>,
     /// After a rollback, whether the original model runs again on the old build.
@@ -1037,22 +1038,40 @@ impl EngineHost {
                         let note = format!("restored after the model did not start on {to}");
                         match old_pointer.as_ref().ok_or_else(|| crate::error::Error::Unsupported("there was no active build to put back".into())).and_then(|p| crate::active::restore(&self.library, engine, p, &note)) {
                             Ok(()) => {
-                                rolled_back = Some(true);
                                 let in_place_repair = rep.outcome == crate::update::UpdateOutcome::Updated && rep.from.is_some() && rep.from == rep.to;
-                                mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), true);
                                 let restore_error = if in_place_repair {
-                                    repair_snapshot.as_ref().and_then(|(root, snapshot)| {
-                                        crate::update::other::restore_build_records(root, snapshot).err().map(|err| format!("the previous build records could not be restored: {err}"))
-                                    })
+                                    match repair_snapshot.as_ref() {
+                                        Some((root, snapshot)) => {
+                                            crate::update::other::restore_build_records(root, snapshot)
+                                                .err()
+                                                .map(|err| format!("the previous build records could not be restored: {err}"))
+                                        }
+                                        None => Some("the previous build records could not be saved before the in-place repair, so they cannot be restored".into()),
+                                    }
                                 } else {
                                     None
                                 };
+                                // A completed undo needs the old active pointer and, for an in-place repair, the old build
+                                // records restored. A record-restoration failure is reported as a rollback failure and does not
+                                // mark the update undone: the repaired records, the old Control folder, the engine files and
+                                // the user's data all remain where a later rollback or update can recover from them.
+                                if let Some(err) = restore_error.clone() {
+                                    rolled_back = Some(false);
+                                    rollback_error = Some(err.clone());
+                                    mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), false);
+                                    rep.message = format!(
+                                        "{} {to} passed the start-up test, but your model did not start on it ({why}); the update could not be fully undone: {err}. The repaired build records stay in place and your previous build and Control are kept; run `rollback` to return to {from}.",
+                                        rep.engine.label(),
+                                        why = e,
+                                        from = rep.from.clone().unwrap_or_default()
+                                    );
+                                } else {
+                                    rolled_back = Some(true);
+                                    mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), true);
+                                }
                                 match self.switch_locked(r.adapter.clone(), &r.model, &r.opts, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None, None).await {
                                     Ok(_) => {
                                         old_build_restarted = Some(true);
-                                        if let Some(err) = restore_error {
-                                            old_build_restart_error = Some(err);
-                                        }
                                     }
                                     Err(e2) => {
                                         old_build_restarted = Some(false);

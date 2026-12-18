@@ -1670,9 +1670,11 @@ fn interrupted_companion_repair_recovers_consistently_and_stays_idempotent() {
             .unwrap();
         assert_eq!(interrupted.outcome, UpdateOutcome::Failed, "{recover_via}: {}", interrupted.message);
         assert_eq!(interrupted.failed_step.as_deref(), Some("switch"), "{recover_via}: {}", interrupted.message);
-        // The engine record was already rewritten to the new Control, the manifest was not, and the recovery journal is present.
-        let partial = engine_build::installed_from(&existing.dir).unwrap();
-        assert_ne!(partial.components["control_dir"], existing.old_ctl, "{recover_via}: engine.json was rewritten first");
+        // Read the raw partial state before any reader recovers it: engine.json already points at the new Control, the
+        // manifest was not rewritten, and the recovery journal is present.
+        let raw_engine: serde_json::Value = serde_json::from_slice(&std::fs::read(existing.dir.join("engine.json")).unwrap()).unwrap();
+        let old_rel = existing.old_ctl.strip_prefix(lib.root()).unwrap().to_string_lossy().replace('\\', "/");
+        assert_ne!(raw_engine["components"]["control_dir"].as_str().unwrap_or_default(), format!("lib:{old_rel}"), "{recover_via}: engine.json was rewritten first");
         assert_eq!(std::fs::read(existing.dir.join("plinth-build-manifest.json")).unwrap(), existing.old_manifest, "{recover_via}: the manifest write was interrupted");
         let journal_left = std::fs::read_dir(lib.engines_dir(EngineId::Strata))
             .unwrap()
@@ -1764,4 +1766,274 @@ async fn failed_host_restart_after_control_repair_restores_the_old_activation_an
     assert!(!existing.dir.join("derived-identity.json").exists(), "the old build had no replaced identity");
     assert!(host.running().is_some(), "the old model runs again");
     host.shutdown().await;
+}
+
+/// A tiny GGUF file for `StrataAdapter::plan`: the route check reads the header, and a `qwen35` architecture has no
+/// per-layer token table to require, so planning needs no real weights or engine process.
+fn plan_model(t: &tempfile::TempDir) -> ModelFiles {
+    let path = t.path().join("Qwen4-35B-A3B-review.gguf");
+    std::fs::write(&path, b"GGUF").unwrap();
+    ModelFiles {
+        name: "Qwen4-35B-A3B-review".into(),
+        shards: vec![path],
+        total_bytes: 4,
+        facts: plinth_engines::gguf::GgufFacts { architecture: Some("qwen35".into()), ..Default::default() },
+        companions: vec![],
+    }
+}
+
+fn interrupted_repair_setup(
+    same_tools: bool,
+    before_engine_json: bool,
+) -> (tempfile::TempDir, Library, PathBuf, Existing0184, ModelFiles, String, String) {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("lib");
+    let lib = Library::new(root.clone());
+    let capture = t.path().join("capture.log");
+    let version = "0.1.84";
+    let engine = unified_q4_package(version, Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main")).0;
+    let old_label = "old-0184";
+    let old_mp = format!("# synthetic make_profile {old_label}\n").into_bytes();
+    let existing = setup_existing_0184(&lib, &root, &capture, &engine, "v0.2.34", ChecksumTrust::GithubOfficial, old_label, &old_mp);
+    // The installed companion's release file says Control 0.1.83, below the engine package's min_runtime 0.1.84.
+    let bundle = serde_json::json!({"schema_version": 1, "component": "strata-control", "version": "0.1.83"});
+    write_file(&existing.old_ctl.join("BUNDLE.json"), &serde_json::to_vec(&bundle).unwrap());
+    let old_identity = StrataAdapter::control_version_of(&engine_build::installed_from(&existing.dir).unwrap()).unwrap();
+    assert_eq!(old_identity, "strata-control 0.1.83");
+    let new_label = if same_tools { old_label } else { "new-0184-tools" };
+    let new_control = control_archive(version, new_label);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (fx, files) = publish_release(listener, "v0.2.35", version, Backend::HipRdna4, &engine, &new_control, "0.1.84", Some("0.1.84"), new_label);
+    let (u, _dl) = updater_for(&lib, &fx.base, files);
+    let opts = if before_engine_json {
+        UpdateOptions { test_interrupt_repair_before_engine_json: true, ..Default::default() }
+    } else {
+        UpdateOptions { test_interrupt_repair_before_manifest: true, ..Default::default() }
+    };
+    let interrupted = u.update(EngineId::Strata, &opts, &NoProgress).unwrap();
+    assert_eq!(interrupted.outcome, UpdateOutcome::Failed, "{}", interrupted.message);
+    assert_eq!(interrupted.failed_step.as_deref(), Some("switch"), "{}", interrupted.message);
+    let model = plan_model(&t);
+    (t, lib, root, existing, model, old_identity, new_label.to_string())
+}
+
+fn journal_entries(lib: &Library) -> Vec<PathBuf> {
+    std::fs::read_dir(lib.engines_dir(EngineId::Strata))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".plinth-build-record-journal-"))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// Interrupted after rewriting derived-identity.json and before replacing engine.json: direct launch planning (the first
+/// reader) must recover the prepared record transaction itself, keep the inherited conversion identity when the tools are
+/// byte-identical (and use the new Control identity when they differ), and stay idempotent.
+#[test]
+fn interrupted_repair_before_engine_json_recovers_on_direct_launch() {
+    for same_tools in [true, false] {
+        let (t, lib, _root, existing, model, old_identity, _label) = interrupted_repair_setup(same_tools, true);
+        let journals = journal_entries(&lib);
+        assert_eq!(journals.len(), 1, "the interrupted repair left its journal");
+        let journal = journals[0].clone();
+        // Raw partial state: identity written/removed, engine.json still the old Control, manifest old.
+        let raw_engine: serde_json::Value = serde_json::from_slice(&std::fs::read(existing.dir.join("engine.json")).unwrap()).unwrap();
+        let old_rel = existing.old_ctl.strip_prefix(lib.root()).unwrap().to_string_lossy().replace('\\', "/");
+        assert_eq!(raw_engine["components"]["control_dir"].as_str().unwrap_or_default(), format!("lib:{old_rel}"), "same_tools={same_tools}: engine.json was not replaced yet");
+        assert_eq!(std::fs::read(existing.dir.join("plinth-build-manifest.json")).unwrap(), existing.old_manifest);
+        let identity_path = existing.dir.join("derived-identity.json");
+        if same_tools {
+            let raw_identity: serde_json::Value = serde_json::from_slice(&std::fs::read(&identity_path).unwrap()).unwrap();
+            assert_eq!(raw_identity["control_version"], old_identity);
+        } else {
+            assert!(!identity_path.exists(), "the old identity was removed before engine.json was replaced");
+        }
+
+        // Direct launch planning is the first reader after the interruption: no update check runs first.
+        let adapter = StrataAdapter::new(lib.clone());
+        let plan = adapter.plan(&model, &LaunchOptions::default()).unwrap_or_else(|e| panic!("same_tools={same_tools}: direct plan recovers: {e}"));
+        let repaired = &plan.build;
+        let new_ctl = repaired.components["control_dir"].clone();
+        assert_ne!(new_ctl, existing.old_ctl, "same_tools={same_tools}: the plan uses the repaired Control");
+        assert_eq!(new_ctl.parent(), Some(lib.root().join("components").as_path()));
+        assert!(!journal.exists(), "same_tools={same_tools}: the journal is removed by the recovery");
+        let manifest = plinth_engines::build_manifest::verify(&existing.dir).expect("the recovered build verifies");
+        assert_eq!(manifest.upstream.release_tag, "v0.2.35");
+        let expected_identity = if same_tools { old_identity.clone() } else { "strata-control 0.1.84".to_string() };
+        assert_eq!(StrataAdapter::control_version_of(repaired).unwrap(), expected_identity, "same_tools={same_tools}");
+        assert_eq!(adapter.gguf_inputs(repaired).unwrap().engine_version, expected_identity, "same_tools={same_tools}: conversion identity seen by the launch");
+        if same_tools {
+            let identity: serde_json::Value = serde_json::from_slice(&std::fs::read(&identity_path).unwrap()).unwrap();
+            assert_eq!(identity["control_version"], old_identity, "the inherited identity survives the interruption and recovery");
+        } else {
+            assert!(!identity_path.exists(), "the old identity stays removed when the tools differ");
+        }
+        // A second plan sees the same healed state and downloads nothing.
+        let again = adapter.plan(&model, &LaunchOptions::default()).unwrap();
+        assert_eq!(again.build.components["control_dir"], new_ctl);
+        assert_eq!(StrataAdapter::control_version_of(&again.build).unwrap(), expected_identity);
+        let _ = t;
+    }
+}
+
+/// An explicit build selection reads the same records as the default plan: it must recover the pending journal before
+/// checking the build's Control requirement, not refuse the old Control on a half-written record.
+#[test]
+fn interrupted_repair_before_engine_json_recovers_on_explicit_build_selection() {
+    let (_t, lib, _root, existing, model, old_identity, _label) = interrupted_repair_setup(true, true);
+    assert_eq!(journal_entries(&lib).len(), 1);
+    let adapter = StrataAdapter::new(lib.clone());
+    let opts = LaunchOptions {
+        build: Some(BuildRef { engine: EngineId::Strata, version: "0.1.84".into(), backend: Backend::HipRdna4 }),
+        ..Default::default()
+    };
+    let plan = adapter.plan(&model, &opts).unwrap_or_else(|e| panic!("explicit selection recovers: {e}"));
+    assert_ne!(plan.build.components["control_dir"], existing.old_ctl);
+    assert_eq!(StrataAdapter::control_version_of(&plan.build).unwrap(), old_identity);
+    assert!(journal_entries(&lib).is_empty());
+}
+
+/// Concurrent launch planners reading the same interrupted repair must serialize the recovery: all see one consistent
+/// repaired build with the preserved identity, and the journal is applied once and removed.
+#[test]
+fn interrupted_repair_recovers_once_under_concurrent_launch_planning() {
+    let (_t, lib, _root, existing, model, old_identity, _label) = interrupted_repair_setup(true, true);
+    assert_eq!(journal_entries(&lib).len(), 1);
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let (lib, model, barrier) = (lib.clone(), model.clone(), barrier.clone());
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            let adapter = StrataAdapter::new(lib);
+            let plan = adapter.plan(&model, &LaunchOptions::default())?;
+            let identity = StrataAdapter::control_version_of(&plan.build)?;
+            Ok::<_, Error>((plan.build.components["control_dir"].clone(), identity))
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap().unwrap_or_else(|e| panic!("concurrent plan: {e}"))).collect();
+    for (ctl, identity) in &results {
+        assert_ne!(ctl, &existing.old_ctl);
+        assert_eq!(ctl.parent(), Some(lib.root().join("components").as_path()));
+        assert_eq!(identity, &old_identity);
+    }
+    assert!(journal_entries(&lib).is_empty(), "the journal is removed once");
+    plinth_engines::build_manifest::verify(&existing.dir).expect("the concurrently recovered build verifies");
+    let repaired = engine_build::installed_from(&existing.dir).unwrap();
+    assert_eq!(repaired.components["control_dir"], results[0].0);
+}
+
+/// When recovery itself fails (here an unreadable journal), direct launch and verification refuse the half-written build
+/// with that reason instead of starting on old records, and the journal and the partial records are kept untouched so the
+/// repair can still be recovered by hand or a later fix.
+#[test]
+fn an_unrecoverable_record_journal_refuses_launch_and_keeps_its_data() {
+    let (_t, lib, _root, existing, model, old_identity, _label) = interrupted_repair_setup(true, true);
+    let journals = journal_entries(&lib);
+    assert_eq!(journals.len(), 1);
+    let journal = journals[0].clone();
+    std::fs::write(&journal, b"this is not a build-record journal").unwrap();
+    let raw_engine_before = std::fs::read(existing.dir.join("engine.json")).unwrap();
+    let raw_manifest_before = std::fs::read(existing.dir.join("plinth-build-manifest.json")).unwrap();
+    let raw_identity_before = std::fs::read(existing.dir.join("derived-identity.json")).unwrap();
+
+    let adapter = StrataAdapter::new(lib.clone());
+    let err = adapter.plan(&model, &LaunchOptions::default()).expect_err("an unrecoverable journal refuses the plan").to_string();
+    assert!(err.contains("build records") && err.contains("could not be recovered") && err.contains("record journal"), "{err}");
+    assert_eq!(std::fs::read(&journal).unwrap(), b"this is not a build-record journal", "the journal is kept for recovery");
+    assert_eq!(std::fs::read(existing.dir.join("engine.json")).unwrap(), raw_engine_before, "records are not touched");
+    assert_eq!(std::fs::read(existing.dir.join("plinth-build-manifest.json")).unwrap(), raw_manifest_before);
+    assert_eq!(std::fs::read(existing.dir.join("derived-identity.json")).unwrap(), raw_identity_before);
+    assert!(engine_build::installed_from(&existing.dir).is_none(), "a lossy reader does not use the half-written build either");
+    let verify_err = plinth_engines::build_manifest::verify(&existing.dir).expect_err("verify names the unrecovered journal");
+    assert!(verify_err.contains("cannot be recovered") && verify_err.contains("record journal"), "{verify_err}");
+    assert_eq!(std::fs::read(&journal).unwrap(), b"this is not a build-record journal", "verification keeps the journal too");
+    let raw_identity: serde_json::Value = serde_json::from_slice(&raw_identity_before).unwrap();
+    assert_eq!(raw_identity["control_version"], old_identity);
+}
+
+/// A failed host restart after an in-place Control repair whose saved records CANNOT be restored (here the record save
+/// path cannot read the previous caps record because a directory sits where the file belongs): the rollback must not be
+/// reported as completed, the restoration failure must be exposed through rollback_error, the update report must not say
+/// the update was not kept, and the repaired records, both Control folders, the engine files and the user's data must stay
+/// in place and consistent for a later recovery.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_host_restart_reports_record_restore_failure_and_keeps_recoverable_data() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("lib");
+    let lib = Library::new(root.clone());
+    let capture = t.path().join("capture.log");
+    let version = "0.1.84";
+    let engine = unified_q4_package(version, Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main")).0;
+    let old_label = "old-0183-tools";
+    let old_mp = format!("# synthetic make_profile {old_label}\n").into_bytes();
+    let existing = setup_existing_0184(&lib, &root, &capture, &engine, "v0.2.34", ChecksumTrust::GithubOfficial, old_label, &old_mp);
+    let bundle = serde_json::json!({"schema_version": 1, "component": "strata-control", "version": "0.1.83"});
+    write_file(&existing.old_ctl.join("BUNDLE.json"), &serde_json::to_vec(&bundle).unwrap());
+    let old_ctl_before = snapshot_tree(&existing.old_ctl);
+    let new_label = "new-0184-tools";
+    let new_control = control_archive(version, new_label);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (fx, files) = publish_release(listener, "v0.2.35", version, Backend::HipRdna4, &engine, &new_control, "0.1.84", Some("0.1.84"), new_label);
+    let (u, _dl) = updater_for(&lib, &fx.base, files);
+    let engine_files_before: BTreeMap<String, String> = snapshot_tree(&existing.dir)
+        .into_iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json" | "derived-identity.json"))
+        .collect();
+
+    let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+    let host = EngineHost::new(lib.clone(), gw);
+    let lib_for_plan = lib.clone();
+    let mut adapter = common::FakeAdapter::new(&lib, "strata-host");
+    adapter.derived_state_fn = Some(Arc::new(move || {
+        let b = engine_build::installed_builds(&lib_for_plan, EngineId::Strata).into_iter().next()?;
+        let v = b.components.get("release_json").and_then(|p| plinth_engines::control::control_version_from_release(p)).unwrap_or_default();
+        (v != "0.1.83").then(|| "missing".to_string())
+    }));
+    let adapter: Arc<dyn EngineAdapter> = Arc::new(adapter);
+    let model = common::dummy_model();
+    let start = StartOptions { ready_timeout: Duration::from_secs(30), poll_interval: Duration::from_millis(50) };
+    host.switch_to(adapter.clone(), &model, &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &start, &NoProgress)
+        .await
+        .unwrap();
+    assert!(host.running().is_some(), "the model runs on the old Control");
+    // Real filesystem fault: the previous caps record cannot be read during restore, so restore_build_records fails with
+    // an I/O error and leaves the repaired records untouched. The old Control, engine files and user data are untouched.
+    let caps_path = existing.dir.join("plinth-caps.json");
+    if caps_path.exists() {
+        let _ = std::fs::remove_file(&caps_path);
+    }
+    std::fs::create_dir(&caps_path).unwrap();
+
+    let result = host.update_engine(&u, EngineId::Strata, &UpdateOptions::default(), IfRunning::StopUpdateRestart, &NoProgress).await.unwrap();
+    let report = result.update.expect("update report");
+    assert_eq!(result.restarted, Some(false), "the repaired build needs conversion and SmallRebuildOnly refuses");
+    assert_eq!(result.rolled_back, Some(false), "the undo is incomplete and must not be reported as done: {:?}", result.rollback_error);
+    let rollback_error = result.rollback_error.as_deref().expect("the record-restoration failure is exposed as rollback_error");
+    assert!(rollback_error.contains("previous build records could not be restored"), "{rollback_error}");
+    assert_eq!(report.outcome, UpdateOutcome::Updated, "the update is not falsely reported as undone: {}", report.message);
+    assert_eq!(report.failed_step.as_deref(), Some("restart"));
+    assert!(report.message.contains("could not be restored") && report.message.contains("could not be fully undone"), "{}", report.message);
+    assert!(report.message.contains("previous build and Control are kept"), "{}", report.message);
+    assert_eq!(result.old_build_restarted, Some(false), "the old model still needs the old Control records that could not be restored");
+    assert!(result.old_build_restart_error.as_deref().is_some_and(|e| e.contains("SmallRebuildOnly") || e.contains("converted files") || e.contains("could not")), "{:?}", result.old_build_restart_error);
+
+    // The repaired records stay consistent and usable, and no user or previous-build data was deleted.
+    let repaired = engine_build::installed_from(&existing.dir).unwrap();
+    let new_ctl = repaired.components["control_dir"].clone();
+    assert_ne!(new_ctl, existing.old_ctl, "the repaired Control references remain in place");
+    assert!(new_ctl.is_dir() && existing.old_ctl.is_dir(), "both the repaired and the previous Control folders are kept");
+    plinth_engines::build_manifest::verify(&existing.dir).expect("the repaired build still verifies after the failed restore");
+    assert_eq!(snapshot_tree(&existing.old_ctl), old_ctl_before, "the previous Control folder is untouched");
+    let engine_files_after: BTreeMap<String, String> = snapshot_tree(&existing.dir)
+        .into_iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json" | "derived-identity.json" | "plinth-caps.json/.."))
+        .filter(|(k, _)| !k.starts_with("plinth-caps.json/"))
+        .collect();
+    assert_eq!(engine_files_after, engine_files_before, "the engine files are untouched");
+    assert_eq!(std::fs::read(&existing.user_file).unwrap(), existing.user_before, "user data survives the failed restore");
+    assert!(existing.dir.is_dir(), "the build folder is kept");
+    assert!(lib.engines_dir(EngineId::Strata).join("active.json").is_file(), "the active pointer is still readable");
+    host.shutdown().await;
+    let _ = t;
 }

@@ -211,6 +211,37 @@ fn record_journal_path(dir: &Path) -> Option<PathBuf> {
     Some(dir.parent()?.join(file))
 }
 
+fn record_lock_path(dir: &Path) -> Option<PathBuf> {
+    if let Some(lock_dir) = plinth_runtime::filelock::lock_directory() {
+        let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let key = plinth_core::hash::sha256_bytes(canonical.to_string_lossy().as_bytes());
+        return Some(lock_dir.join(format!("build-records-{key}.lock")));
+    }
+    record_journal_path(dir).map(|p| p.with_extension("lock"))
+}
+
+/// Held while a build-record journal is read, recovered, written or removed, so concurrent readers and writers of the
+/// same build folder see one transaction at a time.
+struct RecordLock {
+    _file: std::fs::File,
+}
+
+fn lock_record_changes(dir: &Path) -> std::result::Result<RecordLock, String> {
+    let path = record_lock_path(dir).ok_or_else(|| format!("{} has no usable build-record lock path", dir.display()))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("the build-record lock folder {} cannot be created ({e})", parent.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("the build-record lock {} cannot be opened ({e})", path.display()))?;
+    file.lock().map_err(|e| format!("the build-record lock {} cannot be taken ({e})", path.display()))?;
+    Ok(RecordLock { _file: file })
+}
+
 fn record_temp_token() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -257,14 +288,16 @@ fn apply_record_changes(dir: &Path, entries: &[(String, Option<Vec<u8>>)]) -> st
 /// [`read`]/[`verify`] finishes the prepared new state (or restores the old one if applying the new state fails), so the
 /// build never remains half changed without a way back. A failure while applying restores the old records in-process.
 pub(crate) fn commit_record_changes(dir: &Path, changes: &[(String, Option<Vec<u8>>)]) -> Result<()> {
-    commit_record_changes_until(dir, changes, false)
+    commit_record_changes_until(dir, changes, None)
 }
 
-/// [`commit_record_changes`] with the test-only fault injection point: with `interrupt_before_manifest`, the prepared
-/// journal stays behind with the earlier records written and the manifest not yet written, exactly like a process exit
-/// between the two writes.
-pub(crate) fn commit_record_changes_until(dir: &Path, changes: &[(String, Option<Vec<u8>>)], interrupt_before_manifest: bool) -> Result<()> {
-    if let Err(why) = recover_pending_record_changes(dir) {
+/// [`commit_record_changes`] with the test-only fault injection point: with `interrupt_before = Some(rel)`, the prepared
+/// journal stays behind with the earlier records written and `rel` not yet written, exactly like a process exit before
+/// that record is replaced.
+pub(crate) fn commit_record_changes_until(dir: &Path, changes: &[(String, Option<Vec<u8>>)], interrupt_before: Option<&str>) -> Result<()> {
+    let journal_path = record_journal_path(dir).ok_or_else(|| Error::Unsupported(format!("{} has no parent folder for its record journal", dir.display())))?;
+    let _lock = lock_record_changes(dir).map_err(|why| Error::Unsupported(format!("the build-record lock for {} could not be taken: {why}", dir.display())))?;
+    if let Err(why) = recover_pending_record_changes_locked(dir, &journal_path) {
         return Err(Error::Unsupported(format!("an earlier build record change could not be recovered before writing new records: {why}")));
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -274,7 +307,6 @@ pub(crate) fn commit_record_changes_until(dir: &Path, changes: &[(String, Option
         }
     }
     let dir_name = dir.file_name().and_then(|n| n.to_str()).ok_or_else(|| Error::Unsupported(format!("{} has no usable folder name", dir.display())))?;
-    let journal_path = record_journal_path(dir).ok_or_else(|| Error::Unsupported(format!("{} has no parent folder for its record journal", dir.display())))?;
     let mut entries = Vec::with_capacity(changes.len());
     let mut old_changes: Vec<(String, Option<Vec<u8>>)> = Vec::with_capacity(changes.len());
     for (rel, new) in changes {
@@ -300,8 +332,8 @@ pub(crate) fn commit_record_changes_until(dir: &Path, changes: &[(String, Option
         return Err(Error::Io { path: journal_path, source });
     }
     for (rel, change) in changes {
-        if interrupt_before_manifest && rel == MANIFEST_FILE {
-            return Err(Error::Unsupported("simulated interruption before the install manifest was written".into()));
+        if interrupt_before == Some(rel.as_str()) {
+            return Err(Error::Unsupported(format!("simulated interruption before {rel} was written")));
         }
         if let Err(e) = apply_record_changes(dir, &std::slice::from_ref(&(rel.clone(), change.clone()))) {
             let restored = apply_record_changes(dir, &old_changes).is_ok();
@@ -320,7 +352,21 @@ pub(crate) fn commit_record_changes_until(dir: &Path, changes: &[(String, Option
 /// `AlreadyLatest` on a half-written record.
 pub(crate) fn recover_pending_record_changes(dir: &Path) -> std::result::Result<(), String> {
     let Some(journal_path) = record_journal_path(dir) else { return Ok(()) };
-    let meta = match std::fs::symlink_metadata(&journal_path) {
+    match std::fs::symlink_metadata(&journal_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(format!("the record journal {} is not a regular file", journal_path.display()));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("the record journal {} cannot be read ({e})", journal_path.display())),
+    }
+    let _lock = lock_record_changes(dir)?;
+    recover_pending_record_changes_locked(dir, &journal_path)
+}
+
+/// Finishes (or rolls back) a journaled change with the record lock already held, after checking the journal path.
+fn recover_pending_record_changes_locked(dir: &Path, journal_path: &Path) -> std::result::Result<(), String> {
+    let meta = match std::fs::symlink_metadata(journal_path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("the record journal {} cannot be read ({e})", journal_path.display())),
@@ -328,7 +374,7 @@ pub(crate) fn recover_pending_record_changes(dir: &Path) -> std::result::Result<
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(format!("the record journal {} is not a regular file", journal_path.display()));
     }
-    let raw = std::fs::read(&journal_path).map_err(|e| format!("the record journal {} cannot be read ({e})", journal_path.display()))?;
+    let raw = std::fs::read(journal_path).map_err(|e| format!("the record journal {} cannot be read ({e})", journal_path.display()))?;
     let journal: RecordJournal = serde_json::from_slice(&raw).map_err(|e| format!("the record journal {} is not valid JSON ({e})", journal_path.display()))?;
     if journal.schema != RECORD_JOURNAL_SCHEMA {
         return Err(format!("the record journal {} says schema {}, and this Plinth writes {RECORD_JOURNAL_SCHEMA}", journal_path.display(), journal.schema));
@@ -353,14 +399,14 @@ pub(crate) fn recover_pending_record_changes(dir: &Path) -> std::result::Result<
     let new_state: Vec<(String, Option<Vec<u8>>)> = entries.iter().map(|(p, _, n)| (p.clone(), n.clone())).collect();
     match apply_record_changes(dir, &new_state) {
         Ok(()) => {
-            let _ = std::fs::remove_file(&journal_path);
+            let _ = std::fs::remove_file(journal_path);
             Ok(())
         }
         Err(new_err) => {
             let old_state: Vec<(String, Option<Vec<u8>>)> = entries.iter().map(|(p, o, _)| (p.clone(), o.clone())).collect();
             match apply_record_changes(dir, &old_state) {
                 Ok(()) => {
-                    let _ = std::fs::remove_file(&journal_path);
+                    let _ = std::fs::remove_file(journal_path);
                     Ok(())
                 }
                 Err(old_err) => Err(format!("the pending record change could not be applied ({new_err}) or rolled back ({old_err}); the journal is kept at {}", journal_path.display())),
@@ -766,7 +812,7 @@ mod tests {
             ("engine.json".to_string(), Some(new_engine.clone())),
             (MANIFEST_FILE.to_string(), Some(new_manifest)),
         ];
-        assert!(commit_record_changes_until(t.path(), &ordered, true).is_err(), "the fault injection stops before the manifest");
+        assert!(commit_record_changes_until(t.path(), &ordered, Some(MANIFEST_FILE)).is_err(), "the fault injection stops before the manifest");
         assert_eq!(std::fs::read(t.path().join("engine.json")).unwrap(), new_engine, "the earlier record was written");
         assert_eq!(std::fs::read(t.path().join(MANIFEST_FILE)).unwrap(), old_manifest, "the manifest was not yet written");
         assert!(record_journal_path(t.path()).unwrap().is_file(), "the recovery journal is left behind");

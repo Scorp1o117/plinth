@@ -397,6 +397,7 @@ fn update_result(r: &UpdateAndRestart) -> Value {
             "restart_error": r.restart_error.is_some(),
             "rolled_back": r.rolled_back,
             "rollback_failed": r.rollback_error.is_some(),
+            "rollback_error": r.rollback_error,
             "old_build_restarted": r.old_build_restarted,
         })),
     })
@@ -615,5 +616,56 @@ mod tests {
         let shown = live_json(Some(&run_info("alpha", 5)));
         assert_eq!((shown["model"].as_str(), shown["generation"].as_u64(), shown["running"].as_bool()), (Some("alpha"), Some(5), Some(true)));
         assert_eq!(live_json(None)["running"], false);
+    }
+
+    #[test]
+    fn a_failed_record_restore_is_shown_as_a_rollback_failure_not_a_completed_undo() {
+        let report = plinth_engines::update::UpdateReport {
+            engine: EngineId::Strata,
+            outcome: UpdateOutcome::Updated,
+            from: Some("0.1.84".into()),
+            to: Some("0.1.84".into()),
+            backend: Some(plinth_engines::Backend::HipRdna4),
+            active_version: Some("0.1.84".into()),
+            previous_build: None,
+            message: "the update could not be fully undone: the previous build records could not be restored".into(),
+            result: Coded::new(Code::UpdateUpdated),
+            failed_step: Some("restart".into()),
+            smoke: None,
+            downloaded_bytes: 0,
+            metadata_via: None,
+            checksum_trust: None,
+            pruned: vec![],
+            reclaimed_bytes: 0,
+            derived: None,
+            log_dir: None,
+            elapsed_ms: 1,
+        };
+        let mut r = UpdateAndRestart {
+            update: Some(report),
+            update_error: None,
+            restarted: Some(false),
+            restart_error: Some("the new build did not start".into()),
+            rolled_back: Some(false),
+            rollback_error: Some("the previous build records could not be restored: i/o error".into()),
+            old_build_restarted: Some(false),
+            old_build_restart_error: Some("the old build could not start; the previous build records could not be restored: i/o error".into()),
+        };
+        let v = update_result(&r);
+        assert_eq!(v["outcome"], "updated", "the update is not falsely marked failed/undone: {v}");
+        assert_eq!(v["failed_step"], "restart");
+        assert_eq!(v["model"]["rolled_back"], false, "the desktop must not show a completed rollback: {v}");
+        assert_eq!(v["model"]["rollback_failed"], true, "the desktop shows the rollback failure: {v}");
+        assert!(v["model"]["rollback_error"].as_str().is_some_and(|e| e.contains("could not be restored")), "{v}");
+        assert_eq!(v["model"]["old_build_restarted"], false);
+        // A completed rollback still reads as rolled_back=true / rollback_failed=false.
+        r.rolled_back = Some(true);
+        r.rollback_error = None;
+        r.old_build_restarted = Some(true);
+        r.old_build_restart_error = None;
+        let ok = update_result(&r);
+        assert_eq!(ok["model"]["rolled_back"], true, "{ok}");
+        assert_eq!(ok["model"]["rollback_failed"], false, "{ok}");
+        assert!(ok["model"]["rollback_error"].is_null(), "{ok}");
     }
 }
