@@ -758,30 +758,48 @@ fn coherent_mixed_split(root: &Path, rev_dir: &Path, first: &FolderFile, files: 
     dirs.into_iter().find_map(|dir| split_coherent_in_dir(root, rev_dir, dir, &shard, &physical_base, &parts, check, allow_missing_last))
 }
 
-/// Collect the row's matching split entries by part number the way the engine pairs them: a plain expected
-/// name wins over any downloader-renamed duplicate beside it, while two renamed copies with no plain name
-/// remain ambiguous and are refused.
+/// Collect the row's matching split entries by part number the way the engine pairs them: the exact
+/// lowercase plain expected name wins over everything; otherwise a single unrenamed `.gguf` extension
+/// case variant with the exact same full stem wins over renamed copies; otherwise exactly one
+/// downloader-renamed copy is accepted. Several extension variants, or several renamed copies with no
+/// plain/extension name, remain ambiguous and are refused. This mirrors [`plinth_engines::split_shard_in`].
 fn split_parts<'a>(files: &'a [FolderFile], shard: &plinth_core::shard::ShardName) -> Option<std::collections::BTreeMap<u32, &'a FolderFile>> {
     use plinth_core::shard::parse_shard_name;
-    let mut parts: std::collections::BTreeMap<u32, (&'a FolderFile, bool)> = std::collections::BTreeMap::new();
+    struct Group<'a> {
+        plain: Option<&'a FolderFile>,
+        ext: Vec<&'a FolderFile>,
+        renamed: Vec<&'a FolderFile>,
+    }
+    let mut groups: std::collections::BTreeMap<u32, Group<'a>> = std::collections::BTreeMap::new();
     for f in files {
         let Some(other) = parse_shard_name(&f.path) else { continue };
         if other.base != shard.base || other.total != shard.total { continue; }
-        match parts.get_mut(&other.index) {
-            None => {
-                parts.insert(other.index, (f, other.renamed));
-            }
-            Some((slot, slot_renamed)) => {
-                if !other.renamed {
-                    *slot = f;
-                    *slot_renamed = false;
-                } else if *slot_renamed {
-                    return None;
-                }
-            }
+        let expected = format!("{}-{:05}-of-{:05}.gguf", shard.base, other.index, shard.total);
+        let group = groups.entry(other.index).or_insert_with(|| Group { plain: None, ext: Vec::new(), renamed: Vec::new() });
+        if other.renamed {
+            group.renamed.push(f);
+        } else if f.path == expected {
+            group.plain = Some(f);
+        } else if plinth_engines::extension_case_variant(&f.path, &expected) {
+            group.ext.push(f);
         }
     }
-    Some(parts.into_iter().map(|(index, (f, _))| (index, f)).collect())
+    let mut parts: std::collections::BTreeMap<u32, &'a FolderFile> = std::collections::BTreeMap::new();
+    for (index, group) in groups {
+        let chosen = if let Some(p) = group.plain {
+            p
+        } else if group.ext.len() == 1 {
+            group.ext[0]
+        } else if group.ext.len() > 1 {
+            return None;
+        } else if group.renamed.len() == 1 {
+            group.renamed[0]
+        } else {
+            return None;
+        };
+        parts.insert(index, chosen);
+    }
+    Some(parts)
 }
 
 /// The physical file-name shard base used for directory-local pairing (`Q4_K_M/m` -> `m`), while the
@@ -793,41 +811,18 @@ fn physical_shard_base(path: &Path) -> Option<String> {
 
 /// The file the engine's split opener will actually pair for one part in `dir`: the plain expected name
 /// wins; otherwise one unrenamed `.gguf` extension case variant with the exact same stem (#335), then
-/// exactly one downloader-renamed copy. None when absent, ambiguous or the plain copy is missing.
+/// exactly one downloader-renamed copy. None when absent or ambiguous. Uses the same unified resolver
+/// as `ModelFiles::from_gguf` so approval, verification and the engine never cross case variants.
 fn split_part_file(dir: &Path, base: &str, index: u32, total: u32) -> Option<PathBuf> {
-    let plain = dir.join(format!("{base}-{index:05}-of-{total:05}.gguf"));
-    if plain.is_file() { return Some(plain); }
-    match plinth_engines::unrenamed_extension_shard_in(dir, base, index, total) {
-        Ok(Some(p)) => return Some(p),
-        Err(()) => return None,
-        Ok(None) => {}
-    }
-    let mut found: Option<PathBuf> = None;
-    for e in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = e.path();
-        if !p.is_file() { continue; }
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
-        if plinth_core::shard::looks_like_renamed_shard(name, base, index, total) {
-            if found.is_some() { return None; }
-            found = Some(p);
-        }
-    }
-    found
+    plinth_engines::split_shard_in(dir, base, index, total).ok().flatten()
 }
 
 /// Whether a part exists physically in `dir` under its plain name, any unrenamed extension case
 /// variant (#335), or any downloader-renamed name. Used when the caller allows the last piece to be
-/// absent: an unlisted physical piece must never reach `ModelFiles::from_gguf`.
-fn split_part_exists(dir: &Path, base: &str, index: u32, total: u32) -> bool {
-    let plain = dir.join(format!("{base}-{index:05}-of-{total:05}.gguf"));
-    if plain.is_file() { return true; }
-    if !matches!(plinth_engines::unrenamed_extension_shard_in(dir, base, index, total), Ok(None)) { return true; }
-    std::fs::read_dir(dir).ok().into_iter().flatten().flatten().any(|e| {
-        let p = e.path();
-        if !p.is_file() { return false; }
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { return false };
-        plinth_core::shard::looks_like_renamed_shard(name, base, index, total)
-    })
+/// absent: an unlisted physical piece must never reach `ModelFiles::from_gguf`. An ambiguous set of
+/// physical candidates also counts as present so it blocks the missing-last path.
+pub(super) fn split_part_exists(dir: &Path, base: &str, index: u32, total: u32) -> bool {
+    !matches!(plinth_engines::split_shard_in(dir, base, index, total), Ok(None))
 }
 
 /// Verify one coherent directory for the present parts, using the exact files the engine will pair.

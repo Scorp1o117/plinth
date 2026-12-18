@@ -416,6 +416,35 @@ fn cached_exact_row_projector(app: &Arc<App>, repo: &str, folder: &str, requeste
     best.map(|(_, _, projector)| projector)
 }
 
+/// Snapshot the actual files `ModelFiles::from_gguf` pairs for a local/exact plan: their row-relative
+/// file name, absolute path, size and content digest. This is the content the plan approves and the
+/// start rechecks; a later substitution (renamed first shard beside a changed canonical copy, a changed
+/// later shard, or a changed extension-case selection) is refused before any healthy backend is stopped.
+fn resolved_shard_rows(root: &Path, repo: &str, revision: &str, first_path: &Path) -> Option<Vec<Value>> {
+    let shards = match plinth_engines::ModelFiles::from_gguf(first_path) {
+        Ok(m) if !m.shards.is_empty() => m.shards,
+        _ => vec![first_path.to_path_buf()],
+    };
+    let row_root = root.join("models").join(repo).join(revision);
+    let mut out = Vec::with_capacity(shards.len());
+    for path in shards {
+        let file = path
+            .strip_prefix(&row_root)
+            .ok()
+            .map(|p| p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
+            .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))?;
+        let size = std::fs::metadata(&path).ok()?.len();
+        let sha256 = super::instance_adopt::digest_for_path(root, &path)?;
+        out.push(json!({
+            "file": file,
+            "path": path.to_string_lossy(),
+            "size": size,
+            "sha256": sha256,
+        }));
+    }
+    Some(out)
+}
+
 /// Build a llama.cpp plan for an explicit existing library row without probing or substituting Hub `main`.
 /// The selected row's own revision, file path, launch identity, metadata, hardware judgment and saved
 /// configuration are carried by the plan.
@@ -454,6 +483,10 @@ async fn plan_exact_llama_cpp(
     };
     let size = std::fs::metadata(&choice.path).map_err(|e| e.to_string())?.len();
     let revision = choice.revision.clone();
+    let resolved_shards = {
+        let (r, repo, rev, path) = (root.to_path_buf(), req.repo.clone(), revision.clone(), choice.path.clone());
+        tokio::task::spawn_blocking(move || resolved_shard_rows(&r, &repo, &rev, &path)).await.ok().flatten()
+    };
     let verdict = {
         let (p, h) = (choice.path.clone(), hw.clone());
         tokio::task::spawn_blocking(move || exact_row_compat(&p, &h)).await.map_err(|e| e.to_string())??
@@ -532,6 +565,13 @@ async fn plan_exact_llama_cpp(
         "engine": "llama_cpp", "engine_name": "llama.cpp", "revision": revision,
         "library_root": root.to_string_lossy(), "source_exact_row": true, "library_id": selected_id,
     });
+    if let Some(shards) = &resolved_shards {
+        if let Some(first) = shards.first() {
+            pj["resolved_path"] = first["path"].clone();
+            pj["resolved_sha256"] = first["sha256"].clone();
+        }
+        pj["resolved_shards"] = json!(shards);
+    }
     pj["source_order"] = source["source_order"].clone();
     pj["source_plan"] = source["source_plan"].clone();
     pj["source_authority"] = json!(plan_source.as_str());
@@ -616,6 +656,8 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     if exact_row && !req.repo.starts_with("local/") && req.revision.is_none() && req.engine.as_deref() == Some("llama_cpp") {
         return plan_exact_llama_cpp(app, &req, &root, &facts, &hw).await;
     }
+    let mut local_selected_id: Option<String> = None;
+    let mut local_resolved_shards: Option<Vec<Value>> = None;
     let (name, quant, files, verdict, revision, card, source_info) = if req.repo.starts_with("local/") {
         let card = super::library::local_card(app, &req.repo).await?;
         let card_first = card["files"][0]["name"].as_str().unwrap_or("").to_string();
@@ -655,6 +697,18 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             .await
             .ok()
             .flatten();
+        // Keep the exact resolved library row id and the actual engine-paired shard paths/digests
+        // in the approval record, so Start/pre-stop can refuse any post-plan substitution (including
+        // a changed canonical copy beside the selected renamed first shard).
+        local_selected_id = choice.launch_target(&req.repo).map(|(_, id)| id).or_else(|| explicit_id.clone());
+        if let Some(id) = local_selected_id.clone() {
+            let (r4, repo4, rev4, p4) = (root.clone(), req.repo.clone(), choice.revision.clone(), choice.path.clone());
+            local_resolved_shards = tokio::task::spawn_blocking(move || resolved_shard_rows(&r4, &repo4, &rev4, &p4))
+                .await
+                .ok()
+                .flatten();
+            let _ = id;
+        }
         let size = std::fs::metadata(&choice.path).map(|m| m.len()).unwrap_or(0);
         let quant = if file_name == card_first {
             card["files"][0]["quant"].as_str().unwrap_or("").to_string()
@@ -833,7 +887,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     let problems: Vec<Value> = problems.iter().map(|c| c.to_json()).collect();
     let id = app.next_id("plan");
     let first = files.first().map(|f| f.0.clone()).unwrap_or_default();
-    let pj = json!({
+    let mut pj = json!({
         "id": id, "repo": req.repo, "name": name, "file": first, "quant": quant, "engine": "llama_cpp", "engine_name": "llama.cpp",
         "revision": req.revision,
         // The sources this download will try, in order (issue #80) — the prepare page shows the first
@@ -872,6 +926,17 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             { "key": "launch", "label_key": "prepare.step.launch", "detail": m(Code::PlanStepLaunch) },
         ],
     });
+    if let Some(id) = &local_selected_id {
+        pj["source_exact_row"] = json!(true);
+        pj["library_id"] = json!(id);
+    }
+    if let Some(shards) = &local_resolved_shards {
+        if let Some(first_shard) = shards.first() {
+            pj["resolved_path"] = first_shard["path"].clone();
+            pj["resolved_sha256"] = first_shard["sha256"].clone();
+        }
+        pj["resolved_shards"] = json!(shards);
+    }
     app.plans.lock().unwrap().insert(id.clone(), PlanRec { id, repo: req.repo, revision, file_label: first, engine: "llama_cpp".into(), library_root: root, files, json: pj.clone() });
     Ok(pj)
 }
@@ -1228,8 +1293,10 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
     app.log(&h, "info", "prepare", format!("Preparing {} · {} · task {task}", plan.repo, plan.engine));
     let local = plan.repo.starts_with("local/");
     let native_download = !plan.json["native_download"].is_null();
-    let exact_row_plan = !local && !plinth_hub::probe::is_commit(&plan.revision) && plan.json["source_exact_row"].as_bool() == Some(true);
-    let exact_library_id = plan.json["library_id"].as_str().map(str::to_owned);
+    let exact_library_id = plan.json["library_id"].as_str().map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned);
+    let exact_row_plan = !plinth_hub::probe::is_commit(&plan.revision)
+        && plan.json["source_exact_row"].as_bool() == Some(true)
+        && exact_library_id.is_some();
     let _watch = qeng::spawn_watchdog(plan.library_root.clone(), ctl.clone()).await;
 
     // 1. check: space again (it changes), and remember the library choice.
@@ -1544,8 +1611,22 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
             let library_id = revision.is_none().then(|| model_path.as_deref().and_then(|p| row_id_of(&lib, p))).flatten();
             (file, library_id)
         };
+        // Hold the start (and any healthy current backend) to the plan's recorded row id and
+        // actual shard paths/digests. A plan made before the files changed needs re-confirmation;
+        // this runs before start_instance_approved so nothing is stopped on refusal.
+        if let Err(u) = verify_resolved_plan_shards(&plan.library_root, &plan.repo, &plan).await {
+            ev_err(&h, &task, "launch", &u);
+            return;
+        }
+        let approved_shards = plan.json.get("resolved_shards").and_then(Value::as_array).filter(|a| !a.is_empty()).cloned();
+        if let Some(shards) = &approved_shards {
+            let loads = shards.iter().filter_map(|s| {
+                Some(format!("{} sha256={}", s["path"].as_str()?, s["sha256"].as_str()?))
+            }).collect::<Vec<_>>().join("; ");
+            app.log(&h, "info", "prepare", format!("Approved {} shards for {}: {loads}", shards.len(), plan.repo));
+        }
         let preset = super::settings::saved_preset(&app, &plan.repo, &file);
-        match engine::start_instance_approved(&app, &h, &plan.repo, &file, "llama_cpp", preset, None, None, revision, library_id.as_deref()).await {
+        match engine::start_instance_approved_checked(&app, &h, &plan.repo, &file, "llama_cpp", preset, None, None, revision, library_id.as_deref(), approved_shards.as_deref()).await {
             Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
             Err(u) => ev_err(&h, &task, "launch", &u),
         }
@@ -1813,6 +1894,13 @@ pub(super) async fn start_adopted_inner(
         return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the active library changed to {} while the approved instance for {} was being prepared; nothing was started", active_before_start.display(), root.display())))], &[]));
     }
     super::instances::verify_prepared_launch_before_stop(&layer, &definition, &launch).await?;
+    // The approved shard set must still match the live row right before any healthy backend is
+    // stopped: a later shard replaced/re-cased after preparation is refused here as well.
+    if let Some(shards) = approved_shards {
+        if shards.is_empty() || !verify_plan_shards(&root, &matched.library_id, shards).await {
+            return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {:?} no longer matches its approved shards; nothing was stopped", matched.alias)))], &[]));
+        }
+    }
     let outcome = super::engine::stop_current_adopted_for_start(app, h, &matched.alias, false).await?;
     if outcome == super::engine::StartStopOutcome::KeptCurrent {
         return Ok(());
@@ -1998,16 +2086,86 @@ async fn verify_plan_shards(root: &Path, expected_id: &str, expected: &[Value]) 
         if meta.len() != want_size {
             return false;
         }
-        let (r2, p2) = (root.to_path_buf(), path.clone());
-        let current = tokio::task::spawn_blocking(move || super::instance_adopt::digest_for_path(&r2, &p2))
-            .await
-            .ok()
-            .flatten();
+        let p2 = path.clone();
+        let current = tokio::task::spawn_blocking(move || {
+            let before = plinth_runtime::digests::stat(&p2);
+            let (sha, n) = plinth_core::hash::sha256_file(&p2).ok()?;
+            (before.is_some()
+                && before == plinth_runtime::digests::stat(&p2)
+                && before.is_some_and(|(size, _)| size == n)
+                && n == want_size)
+                .then_some(sha)
+        })
+        .await
+        .ok()
+        .flatten();
         if !current.is_some_and(|s| s.eq_ignore_ascii_case(want_sha)) {
             return false;
         }
     }
     true
+}
+
+fn approved_input_changed(repo: &str, _detail: &str) -> UiErr {
+    errors::ui(Code::PlanInputChanged, &[("model", json!(repo))], &[errors::REPREPARE_RETRY])
+}
+
+/// Recheck the exact approved row id and every actual engine-paired shard recorded by the plan:
+/// each path must still be the one `ModelFiles::from_gguf` selects (unified case/plain/rename
+/// resolver), with the same size and freshly hashed content. Any change refuses with
+/// `plan_input_changed` before a healthy backend is stopped, so the person re-confirms a new plan.
+async fn verify_resolved_plan_shards(root: &Path, repo: &str, plan: &PlanRec) -> Result<(), UiErr> {
+    let Some(approved) = plan.json.get("resolved_shards").and_then(Value::as_array).filter(|a| !a.is_empty()).cloned() else {
+        return Ok(());
+    };
+    let Some(id) = plan.json["library_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned) else {
+        return Err(approved_input_changed(repo, "the plan has no exact library row id for its resolved shards"));
+    };
+    let (r, repo2, file, id2) = (root.to_path_buf(), repo.to_string(), plan.file_label.clone(), id);
+    tokio::task::spawn_blocking(move || -> Result<(), UiErr> {
+        let choice = super::library::resolve_listed_model_file(&r, &repo2, None, &file, &id2, super::library::ShardCheck::Fresh)
+            .ok_or_else(|| approved_input_changed(&repo2, "the selected library row is missing or no longer resolves") )?;
+        let actual: Vec<PathBuf> = match plinth_engines::ModelFiles::from_gguf(&choice.path) {
+            Ok(m) if !m.shards.is_empty() => m.shards,
+            _ => vec![choice.path.clone()],
+        };
+        if actual.len() != approved.len() {
+            return Err(approved_input_changed(&repo2, "the engine resolves a different number of shards now"));
+        }
+        for (path, want) in actual.iter().zip(approved.iter()) {
+            let Some(want_path) = want["path"].as_str().filter(|s| !s.is_empty()) else {
+                return Err(approved_input_changed(&repo2, "the approved shard record has no path"));
+            };
+            let want_path = Path::new(want_path);
+            let same = path == want_path
+                || path.canonicalize().ok().zip(want_path.canonicalize().ok()).is_some_and(|(a, b)| a == b);
+            if !same {
+                return Err(approved_input_changed(&repo2, "the engine now selects a different shard path"));
+            }
+            let Some(want_size) = want["size"].as_u64() else {
+                return Err(approved_input_changed(&repo2, "the approved shard record has no size"));
+            };
+            let Some(want_sha) = want["sha256"].as_str().filter(|s| !s.is_empty()) else {
+                return Err(approved_input_changed(&repo2, "the approved shard record has no digest"));
+            };
+            let before = plinth_runtime::digests::stat(path);
+            let Ok((sha, n)) = plinth_core::hash::sha256_file(path) else {
+                return Err(approved_input_changed(&repo2, "a shard could not be read for verification"));
+            };
+            let ok = before.is_some()
+                && before == plinth_runtime::digests::stat(path)
+                && before.is_some_and(|(size, _)| size == n)
+                && n == want_size
+                && sha.eq_ignore_ascii_case(want_sha);
+            if !ok {
+                return Err(approved_input_changed(&repo2, "an approved shard's size or content changed after the plan"));
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| UiErr::of(Coded::new(Code::InternalError).with("detail", e.to_string())))??;
+    Ok(())
 }
 
 async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engines::EngineId, hw: &Arc<plinth_runtime::HardwareProfile>, root: &Path, name: String, quant: String, verdict: Value) -> Result<Value, String> {
@@ -2169,6 +2327,17 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
             { "key": "launch", "label_key": "prepare.step.launch", "detail": m(Code::PlanStepLaunch) },
         ],
     });
+    let resolved_shards = {
+        let (r3, repo3, rev3, p3) = (root.to_path_buf(), req.repo.clone(), local_revision.clone(), model_path.clone());
+        tokio::task::spawn_blocking(move || resolved_shard_rows(&r3, &repo3, &rev3, &p3)).await.ok().flatten()
+    };
+    if let Some(shards) = &resolved_shards {
+        if let Some(first_shard) = shards.first() {
+            pj["resolved_path"] = first_shard["path"].clone();
+            pj["resolved_sha256"] = first_shard["sha256"].clone();
+        }
+        pj["resolved_shards"] = json!(shards);
+    }
     app.plans.lock().unwrap().insert(
         id_s.clone(),
         PlanRec { id: id_s, repo: req.repo.clone(), revision: local_revision, file_label: file_name, engine: id.as_str().into(), library_root: root.to_path_buf(), files: vec![], json: pj.clone() },
@@ -5841,6 +6010,348 @@ mod tests {
         let fresh = snapshot_adopt_shards(&root, &fresh_sel).await.expect("a fresh plan binds current shard bytes");
         assert!(verify_plan_shards(&root, &id, &fresh).await, "the old approval stays refused while a fresh one matches new bytes");
         assert!(super::super::instance_adopt::resolve_selection_row_with_id(&root, repo, None, renamed_rel, Some(&id)).is_some(), "the exact selected row id is preserved");
+    }
+
+    /// Finding 1: a local llama.cpp Prepare plan must retain the exact selected row id and the
+    /// actual engine-paired shard paths/digests. Replacing the canonical copy beside a selected
+    /// renamed first shard after the plan must not let the old approval load different bytes:
+    /// the exact row id refuses, and reopening the selected row fresh refuses too.
+    #[tokio::test]
+    async fn local_prepare_plan_binds_exact_row_and_actual_shard_identity_against_post_plan_change() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        state.settings.lock().unwrap().active_library = Some(root.clone());
+        let handle = exact_llama_handle(&state);
+        let repo = "local/LocalBinding";
+        let dir = root.join("models").join(repo).join("imported");
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical = dir.join("m-00001-of-00002.gguf");
+        let renamed_rel = "m-00001-of-00002-2.gguf";
+        let renamed = dir.join(renamed_rel);
+        let second = dir.join("m-00002-of-00002.gguf");
+        let first_bytes = plan_split_part(0, 2, 1);
+        let second_bytes = plan_split_part(1, 2, 2);
+        std::fs::write(&canonical, &first_bytes).unwrap();
+        std::fs::write(&renamed, &first_bytes).unwrap();
+        std::fs::write(&second, &second_bytes).unwrap();
+        let id = format!("{repo}/imported/{renamed_rel}");
+        let req = PlanReq {
+            repo: repo.into(), file: Some(renamed_rel.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(id.clone()), download_projector: false,
+        };
+        let pj = plan(&state, &handle, req).await.expect("local Prepare plans the exact renamed row");
+        assert_eq!(pj["file"], json!(renamed_rel), "{pj}");
+        assert_eq!(pj["library_id"], json!(id), "the exact selected row id must survive in the plan: {pj}");
+        assert_eq!(pj["source_exact_row"], json!(true), "{pj}");
+        let first_sha = plinth_core::hash::sha256_file(&canonical).unwrap().0;
+        let second_sha = plinth_core::hash::sha256_file(&second).unwrap().0;
+        assert_eq!(pj["resolved_sha256"], json!(first_sha), "the plan records the actual loaded first-shard digest: {pj}");
+        assert_eq!(path_of(&pj["resolved_path"]).canonicalize().unwrap(), canonical.canonicalize().unwrap(), "the plan records the actual canonical path the engine pairs");
+        let resolved = pj["resolved_shards"].as_array().cloned().expect("actual paired shard identity is recorded");
+        assert_eq!(resolved.len(), 2, "{resolved:?}");
+        assert_eq!(resolved[0]["file"], json!("m-00001-of-00002.gguf"));
+        assert_eq!(resolved[0]["sha256"], json!(first_sha));
+        assert_eq!(resolved[1]["file"], json!("m-00002-of-00002.gguf"));
+        assert_eq!(resolved[1]["sha256"], json!(second_sha));
+        let stored = state.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored plan");
+        assert_eq!(stored.json["library_id"], json!(id));
+        verify_resolved_plan_shards(&root, repo, &stored).await.expect("the unchanged plan binding verifies");
+
+        // Replace the canonical copy with different valid same-size bytes after the plan.
+        let changed = plan_split_part(0, 2, 9);
+        assert_eq!(changed.len(), first_bytes.len());
+        std::fs::write(&canonical, &changed).unwrap();
+        let changed_sha = plinth_core::hash::sha256_file(&canonical).unwrap().0;
+        assert_ne!(changed_sha, first_sha);
+        assert!(resolve_exact_plan_row(&root, repo, renamed_rel, &id).is_none(), "Fresh exact-row resolution refuses changed canonical bytes");
+        verify_resolved_plan_shards(&root, repo, &stored).await.expect_err("the old approval refuses changed canonical bytes before start");
+        // The old no-id path would load the changed canonical file: that is the substitution fixed here.
+        let (_, old_path) = super::super::library::resolve_choice(&root, repo, None, renamed_rel, None);
+        let old_loaded = plinth_engines::ModelFiles::from_gguf(&old_path.expect("old no-id lookup resolves the renamed filename")).unwrap();
+        assert_eq!(old_loaded.shards[0].canonicalize().unwrap(), canonical.canonicalize().unwrap());
+        assert_eq!(plinth_core::hash::sha256_file(&old_loaded.shards[0]).unwrap().0, changed_sha, "the dropped-id path would load the changed canonical bytes");
+
+        // Restore bytes: the same approval verifies again. A changed later shard is also refused.
+        std::fs::write(&canonical, &first_bytes).unwrap();
+        verify_resolved_plan_shards(&root, repo, &stored).await.expect("restored approved bytes verify");
+        let mut replaced_second = second_bytes.clone();
+        *replaced_second.last_mut().unwrap() ^= 0x55;
+        std::fs::write(&second, &replaced_second).unwrap();
+        verify_resolved_plan_shards(&root, repo, &stored).await.expect_err("a changed later shard refuses the old approval");
+        std::fs::write(&second, &second_bytes).unwrap();
+        verify_resolved_plan_shards(&root, repo, &stored).await.expect("restored shards verify again");
+    }
+
+    fn path_of(v: &Value) -> PathBuf {
+        PathBuf::from(v.as_str().unwrap_or_else(|| panic!("expected a path string: {v}")))
+    }
+
+    /// Finding 1 end to end: with a healthy adopted beta serving over real loopback HTTP, a local
+    /// Prepare plan whose canonical copy changes after approval must refuse at launch with
+    /// `plan_input_changed` before calling start; beta keeps its process, port, lock, route and answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_prepare_post_plan_canonical_change_keeps_healthy_beta_serving() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, _id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("healthy beta starts adopted");
+        let runner_b = inst.registry.runner_handle("beta").await.unwrap();
+        let beta_pid = runner_b.view().pid.expect("beta pid");
+        let beta_port = runner_b.view().port.expect("beta port");
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+        assert!(plinth_engines::job::process_alive(beta_pid));
+        assert!(std::net::TcpListener::bind(("127.0.0.1", beta_port)).is_err());
+        assert!(plinth_engines::mtp::maintenance_lock(&beta_model).is_err());
+        let before = v1_chat(gw_port, "beta").await;
+        assert_eq!(before.0, 200, "healthy beta answers before the changed plan");
+        assert!(before.1.contains("answer from beta"));
+
+        let repo = "local/LocalPrepareChange";
+        let dir = lib.root().join("models").join(repo).join("imported");
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical = dir.join("m-00001-of-00002.gguf");
+        let renamed_rel = "m-00001-of-00002-2.gguf";
+        let renamed = dir.join(renamed_rel);
+        let second = dir.join("m-00002-of-00002.gguf");
+        let first_bytes = plan_split_part(0, 2, 1);
+        let second_bytes = plan_split_part(1, 2, 2);
+        std::fs::write(&canonical, &first_bytes).unwrap();
+        std::fs::write(&renamed, &first_bytes).unwrap();
+        std::fs::write(&second, &second_bytes).unwrap();
+        let id = format!("{repo}/imported/{renamed_rel}");
+        let handle = exact_llama_handle(&app);
+        let req = PlanReq {
+            repo: repo.into(), file: Some(renamed_rel.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(lib.root().to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(id.clone()), download_projector: false,
+        };
+        let pj = plan(&app, &handle, req).await.expect("local exact row plans against healthy beta");
+        assert_eq!(pj["library_id"], json!(id));
+        assert_eq!(pj["resolved_shards"].as_array().map(Vec::len), Some(2));
+        let stored = app.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored plan");
+        // Change the canonical copy after the plan was approved, then let Prepare run.
+        let mut changed = first_bytes.clone();
+        *changed.last_mut().unwrap() ^= 0x55;
+        std::fs::write(&canonical, &changed).unwrap();
+        verify_resolved_plan_shards(&lib.root(), repo, &stored).await.expect_err("the changed plan needs re-confirmation");
+        run(app.clone(), handle.clone(), "local-plan-change".into(), stored, "prepare_and_start".into(), Arc::new(TaskCtl::default())).await;
+
+        let after = v1_chat(gw_port, "beta").await;
+        let summary = format!("beta_pid={beta_pid} beta_port={beta_port} running={:?} backend={:?} http={} body={}", host.running().map(|r| r.alias.clone()), host.gateway.backend().map(|b| b.port), after.0, after.1);
+        assert!(plinth_engines::job::process_alive(beta_pid), "healthy beta child stayed alive: {summary}");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", beta_port)).is_err(), "healthy beta port stayed bound: {summary}");
+        assert!(plinth_engines::mtp::maintenance_lock(&beta_model).is_err(), "healthy beta kept its model lock: {summary}");
+        assert_eq!(host.running().map(|r| r.alias.clone()), Some("beta".to_string()), "host still publishes beta: {summary}");
+        assert_eq!(host.gateway.backend().map(|b| b.port), Some(beta_port), "gateway route still beta: {summary}");
+        assert_eq!(after.0, 200, "loopback HTTP still serves beta: {summary}");
+        assert!(after.1.contains("answer from beta"), "loopback answer came from beta: {summary}");
+
+        {
+            let _gate = app.switch_gate.lock().await;
+            engine::stop_instance_locked_inner(&app, None).await.expect("beta stops cleanly");
+        }
+        let _ = crate::real::cmds::instances_stop_inner(&app, None, "beta").await;
+        let _ = super::super::instances::stop(&inst, "beta").await;
+        let _ = host.stop().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while plinth_engines::job::process_alive(beta_pid)
+            || plinth_engines::mtp::maintenance_lock(&beta_model).is_err()
+            || !port_free(beta_port)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "beta cleanup did not finish: alive={} lock_held={} port_free={}",
+                plinth_engines::job::process_alive(beta_pid),
+                plinth_engines::mtp::maintenance_lock(&beta_model).is_err(),
+                port_free(beta_port),
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    struct CaseProbe {
+        path: PathBuf,
+        _temp: Option<tempfile::TempDir>,
+    }
+    impl Drop for CaseProbe {
+        fn drop(&mut self) {
+            if self._temp.is_none() {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+    fn case_sensitive_probe(tag: &str) -> Option<CaseProbe> {
+        if let Some(base) = std::env::var_os("PLINTH_TEST_CASE_DIR") {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let path = PathBuf::from(base).join(format!("plinth-368-fix6-{tag}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&path).ok()?;
+            return Some(CaseProbe { path, _temp: None });
+        }
+        if cfg!(windows) {
+            return None;
+        }
+        let temp = tempfile::tempdir().ok()?;
+        let path = temp.path().join("probe");
+        std::fs::create_dir_all(&path).ok()?;
+        Some(CaseProbe { path, _temp: Some(temp) })
+    }
+
+    /// Finding 2 (WSL Linux ext4 / PLINTH_TEST_CASE_DIR): when a later shard has `.gguf`/`.GGUF`/
+    /// renamed candidates in the same directory with different bytes on a case-sensitive volume,
+    /// Prepare's approved shard snapshot must select slice-by-slice exactly what ModelFiles::from_gguf
+    /// selects. Covers plain-lowercase precedence, extension-case before renamed, uppercase-only legal,
+    /// ambiguity refusal, tampering after approval, selected-row cross-case refusal and #356 AllowMissingLast.
+    #[tokio::test]
+    async fn case_sensitive_later_shard_approval_and_engine_select_the_same_files_per_slice() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let Some(probe) = case_sensitive_probe("slices") else { return };
+        let root = probe.path.join("lib");
+        let state = Arc::new(App::for_test(&probe.path.join("profile")));
+        state.settings.lock().unwrap().active_library = Some(root.clone());
+        let handle = exact_llama_handle(&state);
+        let repo = "local/CaseSlice";
+        let dir = root.join("models").join(repo).join("imported");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Win32 paths (for example WSL UNC shares) can fold case on write even when the ext4 volume
+        // beneath is case-sensitive. This test needs a real case-sensitive filesystem (native Linux
+        // ext4 in WSL), so skip only where the filesystem itself folds the two probe writes.
+        let probe_lower = dir.join("probe-case.gguf");
+        let probe_upper = dir.join("probe-case.GGUF");
+        std::fs::write(&probe_lower, b"lower").unwrap();
+        std::fs::write(&probe_upper, b"upper").unwrap();
+        let case_sensitive = std::fs::read(&probe_lower).ok().as_deref() == Some(b"lower".as_slice())
+            && std::fs::read(&probe_upper).ok().as_deref() == Some(b"upper".as_slice());
+        let _ = std::fs::remove_file(&probe_lower);
+        let _ = std::fs::remove_file(&probe_upper);
+        if !case_sensitive {
+            eprintln!("skipping case-sensitive slice test: this filesystem/path folds case on write");
+            return;
+        }
+        let first_rel = "m-00001-of-00002.gguf";
+        let first = dir.join(first_rel);
+        let lower_rel = "m-00002-of-00002.gguf";
+        let upper_rel = "m-00002-of-00002.GGUF";
+        let renamed_rel = "m-00002-of-00002-2.gguf";
+        let first_bytes = plan_split_part(0, 2, 1);
+        let lower_bytes = plan_split_part(1, 2, 2);
+        let upper_bytes = plan_split_part(1, 2, 3);
+        let renamed_bytes = plan_split_part(1, 2, 4);
+        assert_ne!(lower_bytes, upper_bytes);
+        assert_ne!(upper_bytes, renamed_bytes);
+        std::fs::write(&first, &first_bytes).unwrap();
+        std::fs::write(dir.join(lower_rel), &lower_bytes).unwrap();
+        std::fs::write(dir.join(upper_rel), &upper_bytes).unwrap();
+        let id = format!("{repo}/imported/{first_rel}");
+        let first_sha = plinth_core::hash::sha256_file(&first).unwrap().0;
+        let lower_sha = plinth_core::hash::sha256_file(&dir.join(lower_rel)).unwrap().0;
+        let upper_sha = plinth_core::hash::sha256_file(&dir.join(upper_rel)).unwrap().0;
+
+        // A: plain lowercase `.gguf` wins over `.GGUF` with different bytes for both engine and approval.
+        let opened = plinth_engines::ModelFiles::from_gguf(&first).unwrap();
+        assert_eq!(opened.shards, vec![first.clone(), dir.join(lower_rel)], "engine prefers the plain lowercase slice");
+        let sel = super::super::instance_adopt::resolve_selection_row_with_id(&root, repo, None, first_rel, Some(&id)).expect("row resolves");
+        let paths = super::super::instance_adopt::row_shard_paths(&sel).expect("approval resolves shards");
+        let engine_names: Vec<String> = opened.shards.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(paths.iter().map(|(f, _)| f.clone()).collect::<Vec<_>>(), engine_names, "approval matches engine slice-by-slice (plain lowercase)");
+        assert_eq!(paths[1].1, dir.join(lower_rel));
+        let snapshot = snapshot_adopt_shards(&root, &sel).await.expect("snapshot binds all shards");
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[1]["file"], json!(lower_rel));
+        assert_eq!(snapshot[1]["sha256"], json!(lower_sha), "approval hashes the engine-selected lowercase slice, not .GGUF");
+        assert_ne!(snapshot[1]["sha256"], json!(upper_sha));
+        assert_eq!(super::super::instance_adopt::row_total_bytes(&sel), Some((first_bytes.len() + lower_bytes.len()) as u64));
+
+        // B: with no lowercase plain, the unrenamed `.GGUF` variant wins before a renamed `-2.gguf`
+        // copy with different bytes. Prepare must approve `.GGUF`, exactly like the engine.
+        std::fs::remove_file(dir.join(lower_rel)).unwrap();
+        std::fs::write(dir.join(renamed_rel), &renamed_bytes).unwrap();
+        let opened = plinth_engines::ModelFiles::from_gguf(&first).unwrap();
+        assert_eq!(opened.shards, vec![first.clone(), dir.join(upper_rel)], "engine prefers unrenamed .GGUF over renamed .gguf");
+        let sel = super::super::instance_adopt::resolve_selection_row_with_id(&root, repo, None, first_rel, Some(&id)).expect("row resolves with a renamed later shard beside .GGUF");
+        let paths = super::super::instance_adopt::row_shard_paths(&sel).expect("approval resolves the same .GGUF slice");
+        assert_eq!(paths[1].0, upper_rel, "approval must not pick the renamed copy while the engine selects .GGUF");
+        assert_eq!(paths[1].1, dir.join(upper_rel));
+        let snapshot = snapshot_adopt_shards(&root, &sel).await.expect("snapshot binds all shards");
+        assert_eq!(snapshot[1]["sha256"], json!(upper_sha));
+        put_saved_instance_for_test(&root, "case-slice", &id, first_rel, (first_bytes.len() + upper_bytes.len()) as u64, Some(&first_sha));
+        let req = || PlanReq {
+            repo: repo.into(), file: Some(first_rel.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(id.clone()), download_projector: false,
+        };
+        let adopt = plan(&state, &handle, req()).await.expect("local Prepare plans adoption on the case-sensitive volume");
+        assert_eq!(adopt["adopt_instance"], json!(true), "{adopt}");
+        let approved = adopt["adopt_shards"].as_array().cloned().expect("all shards approved");
+        assert_eq!(approved.len(), 2);
+        assert_eq!(approved[1]["file"], json!(upper_rel));
+        assert_eq!(approved[1]["sha256"], json!(upper_sha));
+        assert_eq!(approved[1]["sha256"], json!(plinth_core::hash::sha256_file(&opened.shards[1]).unwrap().0));
+        assert!(verify_plan_shards(&root, &id, &approved).await, "the approved set matches the engine-selected files");
+
+        // Tamper the approved `.GGUF` slice with equal-length bytes: the old approval must refuse;
+        // the renamed `-2.gguf` decoy stays untouched and is never substituted.
+        let mut tampered = upper_bytes.clone();
+        *tampered.last_mut().unwrap() ^= 0x55;
+        std::fs::write(dir.join(upper_rel), &tampered).unwrap();
+        assert!(!verify_plan_shards(&root, &id, &approved).await, "tampered approved slice refuses before start");
+        std::fs::write(dir.join(upper_rel), &upper_bytes).unwrap();
+        assert!(verify_plan_shards(&root, &id, &approved).await, "restored slice verifies");
+
+        // C: uppercase-only later shard is legal; approval and engine both pick `.GGUF`.
+        std::fs::remove_file(dir.join(renamed_rel)).unwrap();
+        let opened = plinth_engines::ModelFiles::from_gguf(&first).unwrap();
+        assert_eq!(opened.shards, vec![first.clone(), dir.join(upper_rel)]);
+        let sel = super::super::instance_adopt::resolve_selection_row_with_id(&root, repo, None, first_rel, Some(&id)).expect("uppercase-only row resolves");
+        let paths = super::super::instance_adopt::row_shard_paths(&sel).expect("uppercase-only approval resolves");
+        assert_eq!(paths[1], (upper_rel.to_string(), dir.join(upper_rel)));
+        let adopt = plan(&state, &handle, req()).await.expect("uppercase-only adoption plans");
+        assert_eq!(adopt["adopt_shards"][1]["file"], json!(upper_rel), "{adopt}");
+        assert_eq!(adopt["adopt_shards"][1]["sha256"], json!(upper_sha));
+
+        // D: two extension-case variants with no plain lowercase are ambiguous: engine refuses,
+        // approval has no shard set, and the exact row does not plan an adoption.
+        std::fs::write(dir.join("m-00002-of-00002.Gguf"), &renamed_bytes).unwrap();
+        assert!(matches!(plinth_engines::ModelFiles::from_gguf(&first), Err(plinth_engines::Error::ShardMissing { .. })), "ambiguous variants refuse in the engine");
+        let sel = super::super::instance_adopt::resolve_selection_row_with_id(&root, repo, None, first_rel, Some(&id));
+        assert!(sel.is_none() || super::super::instance_adopt::row_shard_paths(&sel.unwrap()).is_none(), "ambiguous variants refuse in approval");
+        assert!(plan(&state, &handle, req()).await.is_err(), "Prepare refuses the ambiguous split instead of approving one variant");
+        std::fs::remove_file(dir.join("m-00002-of-00002.Gguf")).unwrap();
+
+        // E: selected row id naming the uppercase `first` while a lowercase first exists must be
+        // refused by the exact-row resolver, never silently cross-case to the lowercase bytes.
+        let other = "local/CaseFirst";
+        let odir = root.join("models").join(other).join("imported");
+        std::fs::create_dir_all(&odir).unwrap();
+        std::fs::write(odir.join("m-00001-of-00002.gguf"), &first_bytes).unwrap();
+        std::fs::write(odir.join("m-00001-of-00002.GGUF"), &plan_split_part(0, 2, 7)).unwrap();
+        std::fs::write(odir.join("m-00002-of-00002.gguf"), &lower_bytes).unwrap();
+        let upper_first_id = format!("{other}/imported/m-00001-of-00002.GGUF");
+        let upper_sel = super::super::instance_adopt::resolve_selection_row_with_id(&root, other, None, "m-00001-of-00002.GGUF", Some(&upper_first_id));
+        assert!(upper_sel.is_none() || super::super::instance_adopt::row_shard_paths(&upper_sel.unwrap()).is_none(), "selected uppercase first is not silently mapped to lowercase bytes");
+
+        // F: #356 explicit-PLE AllowMissingLast still resolves the present parts (including a unique
+        // uppercase `.GGUF` later slice), and a physical uppercase last slice blocks the missing-last route.
+        let ple_repo = "local/CasePle";
+        let pdir = root.join("models").join(ple_repo).join("imported");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("set-00001-of-00003.gguf"), &plan_split_part(0, 3, 1)).unwrap();
+        std::fs::write(pdir.join("set-00002-of-00003.GGUF"), &plan_split_part(1, 3, 2)).unwrap();
+        let ple_id = format!("{ple_repo}/imported/set-00001-of-00003.gguf");
+        assert!(super::super::library::resolve_listed_model_file(&root, ple_repo, None, "set-00001-of-00003.gguf", &ple_id, super::super::library::ShardCheck::CachedOrFresh).is_none(), "strict keeps refusing the missing last piece");
+        let allow = super::super::library::resolve_listed_model_file_allowing_missing_last(&root, ple_repo, None, "set-00001-of-00003.gguf", &ple_id, super::super::library::ShardCheck::CachedOrFresh)
+            .expect("uppercase second slice resolves on the explicit-PLE missing-last route");
+        assert_eq!(allow.file, "set-00001-of-00003.gguf");
+        std::fs::write(pdir.join("set-00003-of-00003.GGUF"), &plan_split_part(2, 3, 3)).unwrap();
+        assert!(super::super::library::split_part_exists(&pdir, "set", 3, 3), "a physical uppercase last slice is present and is not treated as absent");
+        let complete = super::super::library::resolve_listed_model_file_allowing_missing_last(&root, ple_repo, None, "set-00001-of-00003.gguf", &ple_id, super::super::library::ShardCheck::CachedOrFresh)
+            .expect("a physical uppercase last slice resolves as the complete split, never as a missing PLE piece");
+        assert_eq!(complete.path, pdir.join("set-00001-of-00003.gguf"));
+        assert!(super::super::library::resolve_listed_model_file(&root, ple_repo, None, "set-00001-of-00003.gguf", &ple_id, super::super::library::ShardCheck::CachedOrFresh).is_some(), "strict also resolves the completed uppercase split");
     }
 
 }

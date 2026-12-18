@@ -152,8 +152,9 @@ pub(super) fn resolve_selection_row_with_id(
 }
 
 /// The exact shard files of the selected row, in launch order, with their names relative to
-/// the shard folder: the same plain-name-first / unique-downloader-rename resolution the launch
-/// resolver (`ModelFiles::from_gguf`) uses. `None` when any part is missing or ambiguous.
+/// the shard folder: the same unified plain-name-first / unique-extension-case / unique-downloader-rename
+/// resolution the launch resolver (`ModelFiles::from_gguf`) uses on every filesystem. `None` when any
+/// part is missing or ambiguous, or when a case variant disagrees with the engine's selection.
 pub(super) fn row_shard_paths(sel: &RowSelection) -> Option<Vec<(String, PathBuf)>> {
     let name = Path::new(&sel.file).file_name()?.to_str()?;
     let Some(parsed) = plinth_core::shard::parse_shard_name(name) else {
@@ -163,28 +164,10 @@ pub(super) fn row_shard_paths(sel: &RowSelection) -> Option<Vec<(String, PathBuf
     let total = parsed.total;
     let mut out = Vec::with_capacity(total as usize);
     for index in 1..=total {
-        let plain_name = format!("{}-{index:05}-of-{total:05}.gguf", parsed.base);
-        let plain = dir.join(&plain_name);
-        let (file, path) = if plain.is_file() {
-            (plain_name, plain)
-        } else {
-            let mut found: Option<(String, PathBuf)> = None;
-            let rd = std::fs::read_dir(dir).ok()?;
-            for e in rd.flatten() {
-                let p = e.path();
-                if !p.is_file() {
-                    continue;
-                }
-                let Some(n) = p.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
-                if plinth_core::shard::looks_like_renamed_shard(&n, &parsed.base, index, total) {
-                    if found.is_some() {
-                        return None; // two renamed copies and no plain name: which file is the part is unknown
-                    }
-                    found = Some((n, p));
-                }
-            }
-            found?
-        };
+        // Exactly the resolver ModelFiles::from_gguf uses. On a case-sensitive volume a later
+        // `.GGUF` variant is preferred over a renamed `-2.gguf` copy just as the engine prefers it.
+        let path = plinth_engines::split_shard_in(dir, &parsed.base, index, total).ok().flatten()?;
+        let file = path.file_name()?.to_str()?.to_string();
         out.push((file, path));
     }
     Some(out)
@@ -192,24 +175,13 @@ pub(super) fn row_shard_paths(sel: &RowSelection) -> Option<Vec<(String, PathBuf
 
 /// Total bytes of the live model row the selection names. A saved split GGUF instance records
 /// the sum of all its shards; the selected row id names the first shard, whose own size alone
-/// would never equal the record and would make Studio skip the recorded instance.
+/// would never equal the record and would make Studio skip the recorded instance. Uses the same
+/// engine-matching shard selection as approval so differently-sized case variants are not mixed.
 pub(super) fn row_total_bytes(sel: &RowSelection) -> Option<u64> {
-    let name = Path::new(&sel.file).file_name()?.to_str()?;
-    let Some((_, total, base)) = plinth_runtime::library::shard_of(name) else {
-        return std::fs::metadata(&sel.path).ok().map(|m| m.len());
-    };
-    let parent = sel.path.parent()?;
+    let paths = row_shard_paths(sel)?;
     let mut sum = 0u64;
-    let mut seen = vec![false; total as usize];
-    for f in plinth_runtime::library::folder_files(parent) {
-        if f.path.contains('/') {
-            continue;
-        }
-        let Some((index, count, shard_base)) = plinth_runtime::library::shard_of(&f.path) else { continue };
-        if count == total && shard_base == base && index >= 1 && index <= total && !seen[(index - 1) as usize] {
-            seen[(index - 1) as usize] = true;
-            sum = sum.saturating_add(f.size);
-        }
+    for (_, path) in paths {
+        sum = sum.saturating_add(std::fs::metadata(path).ok()?.len());
     }
     Some(sum)
 }

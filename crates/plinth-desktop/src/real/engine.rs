@@ -500,7 +500,48 @@ fn stop_before_start(switching: bool, adopted_pending: bool) -> bool {
 pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, library_id: Option<&str>) -> Result<(), UiErr> {
     // Every model start/switch shares the single switch gate; the body below assumes it is held.
     let _gate = app.switch_gate.lock().await;
-    start_resolved_locked(app, handle, repo, file, engine, preset, profile, approved, revision, library_id, false).await
+    start_resolved_locked(app, handle, repo, file, engine, preset, profile, approved, revision, library_id, false, None).await
+}
+
+/// [`start_instance_approved`] held to the exact shard paths, sizes and SHA-256 digests an
+/// approved Prepare plan recorded for a plain llama.cpp row. A changed first/renamed-canonical
+/// copy or later shard refuses with `plan_input_changed` before any healthy backend is stopped.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_instance_approved_checked(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, library_id: Option<&str>, approved_shards: Option<&[Value]>) -> Result<(), UiErr> {
+    let _gate = app.switch_gate.lock().await;
+    start_resolved_locked(app, handle, repo, file, engine, preset, profile, approved, revision, library_id, false, approved_shards).await
+}
+
+fn approved_shards_match(files: &[std::path::PathBuf], approved: &[Value]) -> bool {
+    if files.is_empty() || files.len() != approved.len() {
+        return false;
+    }
+    for (path, want) in files.iter().zip(approved.iter()) {
+        let (Some(want_path), Some(want_size), Some(want_sha)) = (
+            want["path"].as_str().filter(|s| !s.is_empty()),
+            want["size"].as_u64(),
+            want["sha256"].as_str().filter(|s| !s.is_empty()),
+        ) else {
+            return false;
+        };
+        let want_path = std::path::Path::new(want_path);
+        let same = path == want_path
+            || path.canonicalize().ok().zip(want_path.canonicalize().ok()).is_some_and(|(a, b)| a == b);
+        if !same {
+            return false;
+        }
+        let before = plinth_runtime::digests::stat(path);
+        let Ok((sha, n)) = plinth_core::hash::sha256_file(path) else { return false };
+        let ok = before.is_some()
+            && before == plinth_runtime::digests::stat(path)
+            && before.is_some_and(|(size, _)| size == n)
+            && n == want_size
+            && sha.eq_ignore_ascii_case(want_sha);
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 /// The library row id the instance records for a resolved start file. resolve_choice has already validated the supplied
@@ -523,7 +564,7 @@ pub(super) fn launch_model_id(root: &Path, path: &Path, revision: Option<&str>, 
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, library_id: Option<&str>, switching: bool) -> Result<(), UiErr> {
+async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>, library_id: Option<&str>, switching: bool, approved_shards: Option<&[Value]>) -> Result<(), UiErr> {
     let adopted_pending = active_adopted_run(app).await.is_some();
     let stop_first = stop_before_start(switching, adopted_pending);
     let fail_with = |u: UiErr, offer: Option<FallbackOffer>| -> UiErr {
@@ -649,6 +690,13 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     .map_err(|e| internal_plain(e.to_string()))
     .map_err(fail)?
     .map_err(fail)?;
+    if let Some(shards) = approved_shards {
+        let (files, wanted) = (model.shards.clone(), shards.to_vec());
+        let ok = tokio::task::spawn_blocking(move || approved_shards_match(&files, &wanted)).await.unwrap_or(false);
+        if !ok {
+            return Err(fail(ui(Code::PlanInputChanged, &[("model", json!(repo))], &[errors::REPREPARE_RETRY])));
+        }
+    }
     // The model this start loads is the one that was approved, by its content: looked up again by name, it may be another file now.
     if q4.is_some() && approved.is_some() {
         let (r2, p2, ple, a2, engine_id) = (root.clone(), path.clone(), pre_open_ple.clone(), approved.clone(), q4.unwrap_or(EngineId::LlamaCpp));
@@ -778,6 +826,13 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     };
     app.log(handle, "info", "engines", format!("Starting {} ({}, {}), preset {}", model.name, eng_label, path.display(), preset_id.as_str()));
     set_instance(app, handle, |i| i.message = Some(Coded::new(Code::InstLoading)));
+    if let Some(shards) = approved_shards {
+        let (files, wanted) = (model.shards.clone(), shards.to_vec());
+        let ok = tokio::task::spawn_blocking(move || approved_shards_match(&files, &wanted)).await.unwrap_or(false);
+        if !ok {
+            return Err(fail(ui(Code::PlanInputChanged, &[("model", json!(repo))], &[errors::REPREPARE_RETRY])));
+        }
+    }
     let rep = host
         .switch_to_approved(adapter_dyn, &model, &opts, preset_id, &facts, &StartOptions::configured(), approved.as_ref(), &Fwd(|_| {}))
         .await
@@ -1364,11 +1419,11 @@ pub async fn switch_instance(
         Err(_) => return Err(busy(&name)),
         Ok(SwitchAction::StopThenStart) => {
             app.log(handle, "info", "engines", format!("Checking {repo} ({file}) before switching from {name}"));
-            return start_resolved_locked(app, handle, repo, file, engine, preset, profile, None, revision, library_id, true).await;
+            return start_resolved_locked(app, handle, repo, file, engine, preset, profile, None, revision, library_id, true, None).await;
         }
         Ok(SwitchAction::Start) => {}
     }
-    start_resolved_locked(app, handle, repo, file, engine, preset, profile, None, revision, library_id, false).await
+    start_resolved_locked(app, handle, repo, file, engine, preset, profile, None, revision, library_id, false, None).await
 }
 
 /// Quit: stop the engine and close the gateway before the process goes.
