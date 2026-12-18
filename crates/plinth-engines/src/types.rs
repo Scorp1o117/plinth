@@ -1220,6 +1220,17 @@ pub struct InputIdentity {
     pub hashed: bool,
 }
 
+/// One model shard as an approved Prepare plan recorded it: the actual file the engine opens,
+/// its size and its full SHA-256. The Host checks an approved start against this record under
+/// its operation lock and the shard locks, before any healthy resident is stopped, and binds
+/// the verified files to the launch that follows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedShard {
+    pub path: std::path::PathBuf,
+    pub size: u64,
+    pub sha256: String,
+}
+
 impl InputIdentity {
     /// Can the user approve a plan made for these files? Only an identity of content can be approved: a preview (path, size and
     /// time) says which file a path had, not which file it is, so a plan that has only a preview is read first (see

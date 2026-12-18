@@ -512,36 +512,18 @@ pub async fn start_instance_approved_checked(app: &Arc<App>, handle: &AppHandle,
     start_resolved_locked(app, handle, repo, file, engine, preset, profile, approved, revision, library_id, false, approved_shards).await
 }
 
-fn approved_shards_match(files: &[std::path::PathBuf], approved: &[Value]) -> bool {
-    if files.is_empty() || files.len() != approved.len() {
-        return false;
+fn parse_approved_shards(approved: &[Value]) -> Option<Vec<plinth_engines::types::ApprovedShard>> {
+    if approved.is_empty() {
+        return None;
     }
-    for (path, want) in files.iter().zip(approved.iter()) {
-        let (Some(want_path), Some(want_size), Some(want_sha)) = (
-            want["path"].as_str().filter(|s| !s.is_empty()),
-            want["size"].as_u64(),
-            want["sha256"].as_str().filter(|s| !s.is_empty()),
-        ) else {
-            return false;
-        };
-        let want_path = std::path::Path::new(want_path);
-        let same = path == want_path
-            || path.canonicalize().ok().zip(want_path.canonicalize().ok()).is_some_and(|(a, b)| a == b);
-        if !same {
-            return false;
-        }
-        let before = plinth_runtime::digests::stat(path);
-        let Ok((sha, n)) = plinth_core::hash::sha256_file(path) else { return false };
-        let ok = before.is_some()
-            && before == plinth_runtime::digests::stat(path)
-            && before.is_some_and(|(size, _)| size == n)
-            && n == want_size
-            && sha.eq_ignore_ascii_case(want_sha);
-        if !ok {
-            return false;
-        }
+    let mut out = Vec::with_capacity(approved.len());
+    for want in approved {
+        let want_path = want["path"].as_str().filter(|s| !s.is_empty())?;
+        let want_size = want["size"].as_u64()?;
+        let want_sha = want["sha256"].as_str().filter(|s| !s.is_empty())?;
+        out.push(plinth_engines::types::ApprovedShard { path: PathBuf::from(want_path), size: want_size, sha256: want_sha.to_string() });
     }
-    true
+    Some(out)
 }
 
 /// The library row id the instance records for a resolved start file. resolve_choice has already validated the supplied
@@ -571,8 +553,13 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         let u = super::launch_check::redacted(u);
         app.log(handle, "error", "engines", format!("Start failed: {}", u.english()));
         super::notify::send_coded(app, handle, "error", "model_failed", &u.coded);
-        // During switch validation the old resident still owns the status and port.
-        if switching && app.instance.lock().unwrap().state == "running" {
+        // During switch validation the old resident still owns the status and port. A refusal
+        // raised before the host operation lock stops that resident also keeps its page state.
+        let still_serving = app.slot.try_lock().ok().is_some_and(|g| match &*g {
+            Slot::Host(h) => h.running().is_some() || h.adopted_run().is_some(),
+            _ => false,
+        });
+        if (switching || still_serving) && app.instance.lock().unwrap().state == "running" {
             return u;
         }
         let c = u.coded.clone();
@@ -584,6 +571,10 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         u
     };
     let fail = |u: UiErr| fail_with(u, None);
+    let parsed_shards = match approved_shards {
+        Some(shards) => Some(parse_approved_shards(shards).ok_or_else(|| fail(ui(Code::PlanInputChanged, &[("model", json!(repo))], &[errors::REPREPARE_RETRY])))?),
+        None => None,
+    };
     let pack_engine = super::native_hub::engine(file);
     if let Some(id) = pack_engine.filter(|id| !engine.is_empty() && engine != id.as_str()) {
         return Err(fail(super::native_hub::wrong_engine(file, id)));
@@ -680,7 +671,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     };
     let p2 = path.clone();
     let ple_open = pre_open_ple.clone();
-    let model = tokio::task::spawn_blocking(move || -> Result<ModelFiles, UiErr> {
+    let mut model = tokio::task::spawn_blocking(move || -> Result<ModelFiles, UiErr> {
         match q4 {
             Some(engine) => qeng::model_files_for_launch(&p2, engine, ple_open.as_deref()),
             None => ModelFiles::from_gguf(&p2).map_err(|e| errors::from_engines(&e)),
@@ -690,13 +681,6 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     .map_err(|e| internal_plain(e.to_string()))
     .map_err(fail)?
     .map_err(fail)?;
-    if let Some(shards) = approved_shards {
-        let (files, wanted) = (model.shards.clone(), shards.to_vec());
-        let ok = tokio::task::spawn_blocking(move || approved_shards_match(&files, &wanted)).await.unwrap_or(false);
-        if !ok {
-            return Err(fail(ui(Code::PlanInputChanged, &[("model", json!(repo))], &[errors::REPREPARE_RETRY])));
-        }
-    }
     // The model this start loads is the one that was approved, by its content: looked up again by name, it may be another file now.
     if q4.is_some() && approved.is_some() {
         let (r2, p2, ple, a2, engine_id) = (root.clone(), path.clone(), pre_open_ple.clone(), approved.clone(), q4.unwrap_or(EngineId::LlamaCpp));
@@ -787,7 +771,10 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     }
     // A stale restore must fail before stopping the running model. Validate the
     // actual resolved options once, then use that same set for the new start.
-    if stop_first {
+    // A same-library start stops the current resident inside the host's operation lock after
+    // its approved shards are verified there; only a cross-library switch (which has no host
+    // for the new root yet) stops the old host's instance here.
+    if stop_first && host.is_none() {
         // Retried by the adopted publication's actual runner identity inside; a failure keeps
         // the publication/page ownership and returns before anything of the successor starts.
         // The active library is checked under the library switch guard so a switch cannot land
@@ -825,19 +812,46 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         .flatten()
     };
     app.log(handle, "info", "engines", format!("Starting {} ({}, {}), preset {}", model.name, eng_label, path.display(), preset_id.as_str()));
-    set_instance(app, handle, |i| i.message = Some(Coded::new(Code::InstLoading)));
-    if let Some(shards) = approved_shards {
-        let (files, wanted) = (model.shards.clone(), shards.to_vec());
-        let ok = tokio::task::spawn_blocking(move || approved_shards_match(&files, &wanted)).await.unwrap_or(false);
-        if !ok {
+    let old_serving = host.running().is_some() || host.adopted_run().is_some();
+    // Wait for the host operation lock at the documented pause point, take both locks in the
+    // established order (operation -> library switch), then revalidate the library row and the
+    // actual files the engine will open before the host verifies the approved SHA-256 digests
+    // and only then stops the healthy resident. A change while waiting refuses with the old
+    // backend, route, process and model lock untouched.
+    host.wait_switch_requested().await;
+    let op_guard = host.operation().await;
+    host.wait_switch_locked().await;
+    let library_guard = app.library_switch.lock().await;
+    let active_before_stop = app.library_root().await;
+    if !same_host_root(&active_before_stop, &root) {
+        return Err(fail(ui(Code::InstanceInvalid, &[("detail", json!(format!("the active library changed to {} while {repo} was being prepared for {}; nothing was stopped or started", active_before_stop.display(), root.display())))], &[])));
+    }
+    if let Some(shards) = parsed_shards.as_ref() {
+        if let Some(id) = library_id.map(str::trim).filter(|id| !id.is_empty()) {
+            let (r2, repo2, rev2, file2, id2) = (root.clone(), repo.to_string(), revision.map(str::to_string), file.to_string(), id.to_string());
+            let fresh = tokio::task::spawn_blocking(move || super::prepare::resolve_confirmed_engine_model(&r2, &repo2, rev2.as_deref(), &file2, &id2))
+                .await
+                .map_err(|e| internal_plain(e.to_string()))
+                .map_err(fail)?;
+            match fresh {
+                Some(m) => model = m,
+                None => return Err(fail(ui(Code::PlanInputChanged, &[("model", json!(repo))], &[errors::REPREPARE_RETRY]))),
+            }
+        }
+        if model.shards.is_empty() || model.shards.len() != shards.len() {
             return Err(fail(ui(Code::PlanInputChanged, &[("model", json!(repo))], &[errors::REPREPARE_RETRY])));
         }
     }
+    if !old_serving {
+        set_instance(app, handle, |i| i.message = Some(Coded::new(Code::InstLoading)));
+    }
     let rep = host
-        .switch_to_approved(adapter_dyn, &model, &opts, preset_id, &facts, &StartOptions::configured(), approved.as_ref(), &Fwd(|_| {}))
+        .switch_to_approved_under_operation(adapter_dyn, &model, &opts, preset_id, &facts, &StartOptions::configured(), approved.as_ref(), parsed_shards.as_deref(), &Fwd(|_| {}))
         .await
         .map_err(|e| errors::from_engines(&e))
         .map_err(|u| fail_with(u, offer.clone()))?;
+    drop(library_guard);
+    drop(op_guard);
     if let Some(id) = model_id.as_deref() {
         last_good::record(app, &lib, id, &rep, &opts);
     }

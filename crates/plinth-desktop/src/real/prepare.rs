@@ -2110,6 +2110,17 @@ fn approved_input_changed(repo: &str, _detail: &str) -> UiErr {
     errors::ui(Code::PlanInputChanged, &[("model", json!(repo))], &[errors::REPREPARE_RETRY])
 }
 
+/// Resolve the exact listed row again and reopen the actual engine-selected shard set, without
+/// streaming model bytes when the digest record already answers (falling back to a fresh check
+/// only when it does not). The host then verifies these shards against the approved SHA-256
+/// digests under its operation lock before anything is stopped.
+pub(super) fn resolve_confirmed_engine_model(root: &Path, repo: &str, revision: Option<&str>, file: &str, library_id: &str) -> Option<plinth_engines::ModelFiles> {
+    let choice = super::library::resolve_listed_model_file(root, repo, revision, file, library_id, super::library::ShardCheck::CachedOnly)
+        .or_else(|| super::library::resolve_listed_model_file(root, repo, revision, file, library_id, super::library::ShardCheck::Fresh))?;
+    let model = plinth_engines::ModelFiles::from_gguf(&choice.path).ok()?;
+    (!model.shards.is_empty()).then_some(model)
+}
+
 /// Recheck the exact approved row id and every actual engine-paired shard recorded by the plan:
 /// each path must still be the one `ModelFiles::from_gguf` selects (unified case/plain/rename
 /// resolver), with the same size and freshly hashed content. Any change refuses with
@@ -6352,6 +6363,216 @@ mod tests {
             .expect("a physical uppercase last slice resolves as the complete split, never as a missing PLE piece");
         assert_eq!(complete.path, pdir.join("set-00001-of-00003.gguf"));
         assert!(super::super::library::resolve_listed_model_file(&root, ple_repo, None, "set-00001-of-00003.gguf", &ple_id, super::super::library::ShardCheck::CachedOrFresh).is_some(), "strict also resolves the completed uppercase split");
+    }
+
+    /// Independent regression for Codex thread r4973770282 (P1): a healthy adopted beta serves over
+    /// real loopback HTTP; a local Prepare plan approved canonical first-shard bytes. Pause while
+    /// the desktop start waits for the host operation lock (switch.requested), replace the
+    /// canonical first shard with valid same-length bytes AND restore its old modification time,
+    /// then let it proceed. The exact shard approval must be checked under the host operation lock
+    /// before beta is stopped; the changed content (not only size/mtime) must refuse and beta must
+    /// keep its process, port, model lock, route and loopback answer.
+    struct LocalP1Rig {
+        app: Arc<App>,
+        lib: plinth_engines::Library,
+        inst: Arc<crate::real::instances::Instances>,
+        host: Arc<plinth_engines::host::EngineHost>,
+        handle: tauri::AppHandle,
+        id: String,
+        stored: PlanRec,
+        canonical: PathBuf,
+        renamed: PathBuf,
+        second: PathBuf,
+        beta_pid: u32,
+        beta_port: u16,
+        beta_model: PathBuf,
+        gw_port: u16,
+    }
+
+    async fn local_p1_rig(t: &tempfile::TempDir, repo: &str) -> LocalP1Rig {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let (app, lib, inst, host, _id_a, id_b) = desktop_start_rig(t).await;
+        let build_dir = lib.root().join("engines/llama_cpp/b12971-cpu");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        let helper = plinth_engines::contract::fake::helper_executable();
+        let server_name = format!("llama-server{}", std::env::consts::EXE_SUFFIX);
+        std::fs::copy(&helper, build_dir.join(server_name)).expect("copy fake llama server");
+        std::fs::write(build_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b12971", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("healthy beta starts adopted");
+        let runner_b = inst.registry.runner_handle("beta").await.unwrap();
+        let beta_pid = runner_b.view().pid.expect("beta pid");
+        let beta_port = runner_b.view().port.expect("beta port");
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+        let before = v1_chat(gw_port, "beta").await;
+        assert_eq!(before.0, 200, "healthy beta answers before the race");
+        assert!(before.1.contains("answer from beta"));
+
+        let dir = lib.root().join("models").join(repo).join("imported");
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical = dir.join("m-00001-of-00002.gguf");
+        let renamed_rel = "m-00001-of-00002-2.gguf";
+        let renamed = dir.join(renamed_rel);
+        let second = dir.join("m-00002-of-00002.gguf");
+        let first_bytes = plan_split_part(0, 2, 1);
+        let second_bytes = plan_split_part(1, 2, 2);
+        std::fs::write(&canonical, &first_bytes).unwrap();
+        std::fs::write(&renamed, &first_bytes).unwrap();
+        std::fs::write(&second, &second_bytes).unwrap();
+        let id = format!("{repo}/imported/{renamed_rel}");
+        let handle = exact_llama_handle(&app);
+        let req = PlanReq {
+            repo: repo.into(), file: Some(renamed_rel.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(lib.root().to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(id.clone()), download_projector: false,
+        };
+        let pj = plan(&app, &handle, req).await.expect("local exact row plans against healthy beta");
+        assert_eq!(pj["library_id"], json!(id));
+        assert_eq!(pj["resolved_shards"].as_array().map(Vec::len), Some(2));
+        let stored = app.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored plan");
+        LocalP1Rig { app, lib, inst, host, handle, id, stored, canonical, renamed, second, beta_pid, beta_port, beta_model, gw_port }
+    }
+
+    fn spawn_prepare(rig: &LocalP1Rig, name: &str) -> tokio::task::JoinHandle<()> {
+        let (app, handle, stored, name) = (rig.app.clone(), rig.handle.clone(), rig.stored.clone(), name.to_string());
+        tokio::spawn(async move {
+            run(app, handle, name, stored, "prepare_and_start".into(), Arc::new(TaskCtl::default())).await;
+        })
+    }
+
+    fn assert_local_p1_beta_still_serves(rig: &LocalP1Rig, summary: &str) {
+        let running = rig.host.running();
+        let backend = rig.host.gateway.backend().map(|b| b.port);
+        assert!(plinth_engines::job::process_alive(rig.beta_pid), "healthy beta process stayed alive: {summary}");
+        assert!(!port_free(rig.beta_port), "healthy beta port stayed bound: {summary}");
+        assert!(plinth_engines::mtp::maintenance_lock(&rig.beta_model).is_err(), "healthy beta kept its model lock: {summary}");
+        assert_eq!(running.as_ref().map(|r| r.alias.clone()), Some("beta".to_string()), "host still publishes beta: {summary}");
+        assert_eq!(backend, Some(rig.beta_port), "gateway still routes beta: {summary}");
+    }
+
+    async fn cleanup_local_p1(rig: &LocalP1Rig) {
+        let _ = crate::real::cmds::instances_stop_inner(&rig.app, None, "beta").await;
+        let _ = rig.host.stop().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while (plinth_engines::job::process_alive(rig.beta_pid)
+            || !port_free(rig.beta_port)
+            || plinth_engines::mtp::maintenance_lock(&rig.beta_model).is_err())
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn codex_p1_first_shard_same_size_same_mtime_change_while_waiting_for_host_lock_keeps_beta_serving() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/P1First").await;
+        let gate = rig.host.gate("switch.requested");
+        let task = spawn_prepare(&rig, "p1-first");
+        tokio::time::timeout(Duration::from_secs(25), gate.reached()).await.expect("Prepare waits at the host operation lock (switch.requested)");
+        assert!(plinth_engines::job::process_alive(rig.beta_pid), "beta is still alive while the start waits for the host lock");
+        let before_modified = std::fs::metadata(&rig.canonical).unwrap().modified().unwrap();
+        let before_sha = plinth_core::hash::sha256_file(&rig.canonical).unwrap().0;
+        let changed = plan_split_part(0, 2, 9);
+        assert_eq!(changed.len(), std::fs::metadata(&rig.canonical).unwrap().len() as usize);
+        std::fs::write(&rig.canonical, &changed).unwrap();
+        std::fs::File::options().write(true).open(&rig.canonical).unwrap().set_modified(before_modified).unwrap();
+        let after_sha = plinth_core::hash::sha256_file(&rig.canonical).unwrap().0;
+        assert_ne!(after_sha, before_sha, "same-size same-mtime replacement still has different content");
+        assert_eq!(plinth_runtime::digests::stat(&rig.canonical).map(|(n, _)| n), Some(changed.len() as u64));
+        gate.open();
+        let _ = tokio::time::timeout(Duration::from_secs(35), task).await.expect("Prepare run finishes after the gate opens");
+        let after = v1_chat(rig.gw_port, "beta").await;
+        let summary = format!("running={:?} backend={:?} http={} body={}", rig.host.running().map(|r| r.alias), rig.host.gateway.backend().map(|b| b.port), after.0, after.1);
+        assert_local_p1_beta_still_serves(&rig, &summary);
+        assert_eq!(after.0, 200, "loopback HTTP still serves beta: {summary}");
+        assert!(after.1.contains("answer from beta"), "loopback answer came from beta: {summary}");
+        let _ = &rig.renamed;
+        cleanup_local_p1(&rig).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn codex_p1_later_shard_change_after_host_lock_before_stop_keeps_beta_serving() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/P1Later").await;
+        let gate = rig.host.gate("switch.locked");
+        let task = spawn_prepare(&rig, "p1-later");
+        tokio::time::timeout(Duration::from_secs(25), gate.reached()).await.expect("Prepare holds the host operation lock at switch.locked");
+        assert!(plinth_engines::job::process_alive(rig.beta_pid), "beta is still alive after the host lock is taken");
+        let before_modified = std::fs::metadata(&rig.second).unwrap().modified().unwrap();
+        let before_sha = plinth_core::hash::sha256_file(&rig.second).unwrap().0;
+        let changed = plan_split_part(1, 2, 7);
+        assert_eq!(changed.len(), std::fs::metadata(&rig.second).unwrap().len() as usize);
+        std::fs::write(&rig.second, &changed).unwrap();
+        std::fs::File::options().write(true).open(&rig.second).unwrap().set_modified(before_modified).unwrap();
+        assert_ne!(plinth_core::hash::sha256_file(&rig.second).unwrap().0, before_sha);
+        gate.open();
+        let _ = tokio::time::timeout(Duration::from_secs(35), task).await.expect("Prepare run finishes after the gate opens");
+        let after = v1_chat(rig.gw_port, "beta").await;
+        let summary = format!("running={:?} backend={:?} http={} body={}", rig.host.running().map(|r| r.alias), rig.host.gateway.backend().map(|b| b.port), after.0, after.1);
+        assert_local_p1_beta_still_serves(&rig, &summary);
+        assert_eq!(after.0, 200, "loopback HTTP still serves beta: {summary}");
+        assert!(after.1.contains("answer from beta"), "loopback answer came from beta: {summary}");
+        cleanup_local_p1(&rig).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn codex_p1_library_switch_while_waiting_after_host_lock_keeps_beta_serving() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/P1Library").await;
+        let gate = rig.host.gate("switch.locked");
+        let task = spawn_prepare(&rig, "p1-library");
+        tokio::time::timeout(Duration::from_secs(25), gate.reached()).await.expect("Prepare holds the host operation lock at switch.locked");
+        let root_b = t.path().join("lib-b");
+        std::fs::create_dir_all(&root_b).unwrap();
+        let switched = tokio::time::timeout(Duration::from_secs(10), crate::real::settings::set(&rig.app, json!({"library_root": root_b.to_string_lossy()}))).await;
+        assert!(switched.as_ref().is_ok_and(|r| r.is_ok()), "a library switch while the start waits after the host lock must not deadlock: {switched:?}");
+        gate.open();
+        let _ = tokio::time::timeout(Duration::from_secs(35), task).await.expect("Prepare run finishes after the gate opens");
+        let after = v1_chat(rig.gw_port, "beta").await;
+        let summary = format!("running={:?} backend={:?} http={} body={}", rig.host.running().map(|r| r.alias), rig.host.gateway.backend().map(|b| b.port), after.0, after.1);
+        assert_local_p1_beta_still_serves(&rig, &summary);
+        assert_eq!(after.0, 200, "loopback HTTP still serves beta: {summary}");
+        assert!(after.1.contains("answer from beta"), "loopback answer came from beta: {summary}");
+        cleanup_local_p1(&rig).await;
+    }
+
+    /// Devin severe (full-model hashing during switch downtime): full SHA-256 of every approved
+    /// shard happens under the host operation lock BEFORE the healthy resident is stopped. After
+    /// the stop (switch.stopped gate) the launch only rechecks cheap identity/stat pairs; replacing
+    /// a later shard there refuses without another full hash read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn devin_severe_full_hash_completes_before_stop_and_no_full_hash_after_stop() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/DevinHash").await;
+        plinth_core::hash::test_hooks::reset_file_hashes(&rig.canonical);
+        plinth_core::hash::test_hooks::reset_file_hashes(&rig.second);
+        let stop_gate = rig.host.gate("switch.stopped");
+        let task = spawn_prepare(&rig, "devin-hash");
+        tokio::time::timeout(Duration::from_secs(25), stop_gate.reached()).await.expect("Prepare verifies shards and stops the old resident, then reaches switch.stopped");
+        let canonical_at_stop = plinth_core::hash::test_hooks::file_hashes(&rig.canonical);
+        let second_at_stop = plinth_core::hash::test_hooks::file_hashes(&rig.second);
+        assert!(canonical_at_stop >= 1, "the approved first shard was fully hashed before the old resident stopped");
+        assert!(second_at_stop >= 1, "the approved later shard was fully hashed before the old resident stopped");
+        assert!(rig.host.running().is_none() && rig.host.adopted_run().is_none(), "the host cleared the healthy beta publication at switch.stopped");
+        // Replace the later shard with equal-length bytes while the old resident is already stopped:
+        // the post-stop cheap watch must refuse it, and no full SHA-256 may run after the stop.
+        let changed = plan_split_part(1, 2, 11);
+        assert_eq!(changed.len(), std::fs::metadata(&rig.second).unwrap().len() as usize);
+        std::fs::write(&rig.second, &changed).unwrap();
+        stop_gate.open();
+        let _ = tokio::time::timeout(Duration::from_secs(35), task).await.expect("Prepare run finishes after the stop gate opens");
+        assert_eq!(plinth_core::hash::test_hooks::file_hashes(&rig.canonical), canonical_at_stop, "no full hash of the approved first shard after the stop");
+        assert_eq!(plinth_core::hash::test_hooks::file_hashes(&rig.second), second_at_stop, "no full hash of the approved later shard after the stop");
+        assert!(rig.host.running().is_none(), "the changed post-stop shard was not launched or published");
+        assert!(rig.host.gateway.backend().is_none(), "the gateway has no backend for the refused changed shard");
+        cleanup_local_p1(&rig).await;
+        let _ = &rig.id;
+        let _ = &rig.renamed;
     }
 
 }

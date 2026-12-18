@@ -32,6 +32,71 @@ fn inputs_refusal(model: &ModelFiles, why: &str) -> crate::error::Error {
     )
 }
 
+/// What an approved shard looked like when its full content was verified under the locks. After the
+/// healthy resident stops, the launch only compares these cheap identities and stat pairs before
+/// starting the engine: it never streams the whole model a second time in the switch downtime.
+struct ApprovedWatch {
+    path: std::path::PathBuf,
+    size: u64,
+    stat: Option<(u64, i64)>,
+    identity: Option<String>,
+    witness: Option<String>,
+}
+
+fn same_approved_path(actual: &std::path::Path, expected: &std::path::Path) -> bool {
+    actual == expected
+        || actual.canonicalize().ok().zip(expected.canonicalize().ok()).is_some_and(|(a, b)| a == b)
+}
+
+/// Full SHA-256 verification of every shard an approved Prepare plan recorded, against the actual
+/// `ModelFiles` shards the host holds locked. The caller runs this after taking the host operation
+/// lock and the shard locks, and before stopping any healthy resident.
+fn verify_approved_shards(model: &ModelFiles, approved: &[ApprovedShard]) -> std::result::Result<Vec<ApprovedWatch>, String> {
+    if model.shards.is_empty() || model.shards.len() != approved.len() {
+        return Err("the approved shard set does not name the shards the engine opens".into());
+    }
+    let mut watch = Vec::with_capacity(approved.len());
+    for (path, want) in model.shards.iter().zip(approved.iter()) {
+        if want.sha256.len() != 64 || !want.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("the approved shard record has no valid SHA-256 digest".into());
+        }
+        if !same_approved_path(path, &want.path) {
+            return Err(format!("the engine now opens a different shard path than the approved one ({} instead of {})", path.display(), want.path.display()));
+        }
+        let before = plinth_runtime::digests::stat(path);
+        let before_id = plinth_runtime::filelock::identity_of(path).ok().map(|id| id.token());
+        if before.is_none() || before_id.is_none() || before.is_none_or(|(size, _)| size != want.size) {
+            return Err(format!("the approved shard {} is missing or has a different size", path.display()));
+        }
+        let (sha, n) = plinth_core::hash::sha256_file(path).map_err(|e| format!("the approved shard {} could not be read: {e}", path.display()))?;
+        let after = plinth_runtime::digests::stat(path);
+        let after_id = plinth_runtime::filelock::identity_of(path).ok().map(|id| id.token());
+        if before != after || before_id != after_id || n != want.size || !sha.eq_ignore_ascii_case(&want.sha256) {
+            return Err(format!("the approved shard {} changed or no longer matches its approved SHA-256", path.display()));
+        }
+        let witness = plinth_runtime::digests::witness(path);
+        watch.push(ApprovedWatch { path: path.clone(), size: want.size, stat: after, identity: after_id, witness });
+    }
+    Ok(watch)
+}
+
+/// Cheap post-stop recheck of the already verified shards: same file identity and stat pair, no
+/// full read during downtime. A replacement, deletion or in-place rewrite is refused.
+fn approved_watch_matches(watch: &[ApprovedWatch]) -> std::result::Result<(), String> {
+    for w in watch {
+        let stat = plinth_runtime::digests::stat(&w.path);
+        let identity = plinth_runtime::filelock::identity_of(&w.path).ok().map(|id| id.token());
+        // The full SHA-256 already completed before the stop. After it, compare the file identity,
+        // stat pair and the small first/middle/last byte sample (not the whole model) so an
+        // in-place same-size replacement with a restored mtime is still refused.
+        let witness = plinth_runtime::digests::witness(&w.path);
+        if stat != w.stat || identity != w.identity || stat.is_none_or(|(size, _)| size != w.size) || witness != w.witness {
+            return Err(format!("the approved shard {} changed after its content was verified", w.path.display()));
+        }
+    }
+    Ok(())
+}
+
 /// A switch that cannot stop the adopted runner is a temporary structured conflict (409
 /// `stop_failed`), never an internal error: the adopted run, route and locks stay as they are.
 fn adopted_stop_refusal(detail: String) -> crate::error::Error {
@@ -117,7 +182,8 @@ pub struct EngineHost {
 /// ([`Gate::reached`]) and waits until the test calls [`Gate::open`]. Points: `switch.locked` (a start or switch
 /// holds the lock and has not touched anything), `start.locked` (the same for an auto-load start), `switch.probing`
 /// (the engine is ready and about to be asked for its native API, before anything is published), `switch.started`
-/// (the new instance is live and the lock is still held), `stop.locked`, `idle.observed` and `idle.done`
+/// (the new instance is live and the lock is still held), `switch.stopped` (the old resident has stopped and the new
+/// engine has not been launched), `stop.locked`, `idle.observed` and `idle.done`
 /// (the idle timer decided to stop what it saw / has finished its attempt), and `autoload.estimated` (the resource
 /// check is done and the Host has not taken its locks yet). `switch.requested`, `start.requested` and
 /// `stop.requested` are the moments just before the lock is asked for.
@@ -927,7 +993,7 @@ impl EngineHost {
         self.sync_point("switch.requested").await;
         let _op = self.op.lock().await;
         self.sync_point("switch.locked").await;
-        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::ReadyOnly, None, estimated).await
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::ReadyOnly, None, estimated, None).await
     }
 
     /// [`switch_to`](Self::switch_to) for a start whose plan a person approved: `approved` is the identity of the model files the
@@ -951,7 +1017,68 @@ impl EngineHost {
         self.sync_point("switch.requested").await;
         let _op = self.op.lock().await;
         self.sync_point("switch.locked").await;
-        self.switch_locked(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual, Conversions::Approved, approved, None).await
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual, Conversions::Approved, approved, None, None).await
+    }
+
+    /// Like [`switch_to_approved`](Self::switch_to_approved), also carrying the exact shard paths,
+    /// sizes and SHA-256 digests an approved Prepare plan recorded. The host takes its operation
+    /// lock, then the shard locks, and verifies every shard by full SHA-256 before it stops any
+    /// healthy resident; the verified files are the ones the plan and launch use. A changed
+    /// first/later shard, same-size replacement or changed row is refused with
+    /// [`Code::PlanInputChanged`](plinth_core::msg::Code) while the resident stays published.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn switch_to_approved_checked(
+        &self,
+        adapter: Arc<dyn EngineAdapter>,
+        model: &ModelFiles,
+        opts: &LaunchOptions,
+        preset: PresetId,
+        hw: &HardwareFacts,
+        start: &StartOptions,
+        approved: Option<&InputIdentity>,
+        approved_shards: Option<&[ApprovedShard]>,
+        sink: &dyn Progress,
+    ) -> Result<RunReport> {
+        self.sync_point("switch.requested").await;
+        let _op = self.op.lock().await;
+        self.sync_point("switch.locked").await;
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual, Conversions::Approved, approved, None, approved_shards).await
+    }
+
+    /// Pause point `switch.requested` before the host operation lock, for a desktop caller that
+    /// takes [`operation`](Self::operation) itself and then calls
+    /// [`switch_to_approved_under_operation`](Self::switch_to_approved_under_operation).
+    #[doc(hidden)]
+    pub async fn wait_switch_requested(&self) {
+        self.sync_point("switch.requested").await;
+    }
+
+    /// Pause point `switch.locked` after the caller took [`operation`](Self::operation).
+    #[doc(hidden)]
+    pub async fn wait_switch_locked(&self) {
+        self.sync_point("switch.locked").await;
+    }
+
+    /// The body of an approved switch for a caller that already holds [`operation`](Self::operation).
+    /// It resolves and locks the files, verifies the approved shards by full SHA-256 before any
+    /// resident is stopped, and launches the verified files. The caller must have reached
+    /// [`wait_switch_requested`](Self::wait_switch_requested) before taking the operation lock and
+    /// [`wait_switch_locked`](Self::wait_switch_locked) after taking it.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub async fn switch_to_approved_under_operation(
+        &self,
+        adapter: Arc<dyn EngineAdapter>,
+        model: &ModelFiles,
+        opts: &LaunchOptions,
+        preset: PresetId,
+        hw: &HardwareFacts,
+        start: &StartOptions,
+        approved: Option<&InputIdentity>,
+        approved_shards: Option<&[ApprovedShard]>,
+        sink: &dyn Progress,
+    ) -> Result<RunReport> {
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual, Conversions::Approved, approved, None, approved_shards).await
     }
 
     /// [`switch_to`](Self::switch_to) that also records who started the model. The gateway's auto-load uses
@@ -975,7 +1102,7 @@ impl EngineHost {
         self.sync_point("switch.requested").await;
         let _op = self.op.lock().await;
         self.sync_point("switch.locked").await;
-        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::Approved, None, estimated).await
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::Approved, None, estimated, None).await
     }
 
     /// The start for a request that named a model (auto-load): checks under the operation lock that nothing is
@@ -1008,7 +1135,7 @@ impl EngineHost {
                 return Err(crate::error::Error::another_model_running(&s.alias));
             }
         }
-        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::ReadyOnly, None, estimated).await
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::ReadyOnly, None, estimated, None).await
     }
 
     /// [`switch_to`](Self::switch_to) for the one start a *request* may make at the expense of the model that runs: a
@@ -1053,6 +1180,7 @@ impl EngineHost {
         conversions: Conversions,
         approved: Option<&InputIdentity>,
         estimated: Option<&ResolvedInputs>,
+        approved_shards: Option<&[ApprovedShard]>,
     ) -> Result<RunReport> {
         // The launch reads more than the shards: a vision projector and a draft model are part of the resolved set (see
         // `ResolvedInputs`), and every file of it is locked, its identity checked and its journals checked before anything is planned
@@ -1101,6 +1229,15 @@ impl EngineHost {
                 adapter.id().label()
             )));
         }
+        // An approved Prepare plan is carried through the host operation lock and the model's
+        // shared locks: every shard's full SHA-256 is verified here, before the plan reads
+        // anything or any healthy resident is stopped. The verified shard file list is the one
+        // the plan and launch below use, and the watch record lets the post-stop launch check
+        // cheap identity/stat pairs without reading the whole model again during downtime.
+        let approved_watch = match approved_shards {
+            Some(approved) => Some(blocking(|| verify_approved_shards(model, approved)).map_err(|why| inputs_refusal(model, &why))?),
+            None => None,
+        };
         // The options the estimate, the plan and the launch use: the projector the set decided (an explicit file, or off when there
         // is none) and the draft model it decided. A projector that appears later is not picked up by the plan or the launch.
         let effective = inputs.options(opts);
@@ -1130,6 +1267,14 @@ impl EngineHost {
             let (build, model_file) = (plan.build.clone(), model.shards.first().cloned());
             let _ = blocking(|| crate::caps::ensure_recorded(&self.library, &build, model_file.as_deref()));
         }
+        if let Err(why) = inputs.check(model) {
+            return Err(inputs_refusal(model, &why));
+        }
+        if let Some(watch) = &approved_watch {
+            if let Err(why) = approved_watch_matches(watch) {
+                return Err(inputs_refusal(model, &why));
+            }
+        }
         // The successor is planned and prepared (validated under its model locks). Only now stop
         // the adopted registry publication this host serves: on a failed cleanup the adoption,
         // gateway route, process, port and locks stay exactly as they are and nothing starts.
@@ -1147,6 +1292,7 @@ impl EngineHost {
             Ok(_) | Err(crate::error::Error::NotRunning) => {}
             Err(e) => return Err(e),
         }
+        self.sync_point("switch.stopped").await;
         let mut started = None;
         let mut last_error: Option<crate::error::Error> = None;
         let model_file = model.shards.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| model.name.clone());
@@ -1188,6 +1334,17 @@ impl EngineHost {
                     locks
                 }
             };
+            // No full read after the stop: the approved content was streamed once under the lock
+            // before downtime. The launch still checks the locked file identities and stat pairs
+            // (and the other resolved inputs) right before the engine starts.
+            if let Err(why) = inputs.check(model) {
+                return Err(inputs_refusal(model, &why));
+            }
+            if let Some(watch) = &approved_watch {
+                if let Err(why) = approved_watch_matches(watch) {
+                    return Err(inputs_refusal(model, &why));
+                }
+            }
             let tried = match self.supervisor.start(&spec, start, locks).await {
                 Ok(s) => match blocking(|| adapter.warm_up(&spec, start.ready_timeout)) {
                     Ok(()) => Ok(s),
@@ -1476,7 +1633,7 @@ impl EngineHost {
         if let Some(r) = restart {
             let launch = restart_options(&r.opts, update.as_ref());
             let start = StartOptions { ready_timeout: r.ready_timeout, ..StartOptions::default() };
-            match self.switch_locked(r.adapter.clone(), &r.model, &launch, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None, None).await {
+            match self.switch_locked(r.adapter.clone(), &r.model, &launch, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None, None, None).await {
                 Ok(_) => restarted = Some(true),
                 Err(e) => {
                     restarted = Some(false);
@@ -1491,7 +1648,7 @@ impl EngineHost {
                             Ok(()) => {
                                 rolled_back = Some(true);
                                 mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), true);
-                                match self.switch_locked(r.adapter.clone(), &r.model, &r.opts, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None, None).await {
+                                match self.switch_locked(r.adapter.clone(), &r.model, &r.opts, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None, None, None).await {
                                     Ok(_) => old_build_restarted = Some(true),
                                     Err(e2) => {
                                         old_build_restarted = Some(false);
