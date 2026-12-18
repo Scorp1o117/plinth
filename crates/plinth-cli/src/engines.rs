@@ -730,7 +730,7 @@ fn import_official(lib: &LibraryArgs, engine: &str, folder: &Path, release: Opti
     if out::json() {
         out::print_json(json!({
             "verified": verified.coded().english(),
-            "imported": { "engine": id.as_str(), "version": r.build.build.version, "backend": r.build.build.backend, "root": r.build.root, "mode": r.build.mode, "components": r.build.components },
+            "imported": { "engine": id.as_str(), "version": r.build.build.version, "backend": r.build.build.backend, "root": json_path(&r.build.root), "mode": r.build.mode, "components": json_components(&r.build.components) },
             "files": r.files, "missing": r.missing, "notes": r.notes,
         }))?;
     } else {
@@ -754,6 +754,17 @@ fn import_official(lib: &LibraryArgs, engine: &str, folder: &Path, release: Opti
 /// security and cancellation errors are not in this set and still stop the command.
 fn recoverable_import_error(e: &plinth_engines::Error) -> bool {
     matches!(e, plinth_engines::Error::ImportIncomplete(_) | plinth_engines::Error::ImportConflict(_))
+}
+
+/// A path for JSON output. JSON text is Unicode, while a Windows path can carry an unpaired UTF-16
+/// surrogate and a Unix path arbitrary bytes; `PathBuf`'s own serializer refuses those and panics
+/// inside `json!`. The same lossy spelling the human-readable lines use keeps the summary parseable.
+fn json_path(p: &Path) -> String {
+    p.display().to_string()
+}
+
+fn json_components(components: &BTreeMap<String, PathBuf>) -> BTreeMap<String, String> {
+    components.iter().map(|(k, v)| (k.clone(), json_path(v))).collect()
 }
 
 pub fn engine(cmd: EngineCommand) -> Res<u8> {
@@ -794,7 +805,7 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
                         if out::json() {
                             let (coded, _, message) = out::classify(&e);
                             let row = json!({
-                                "engine": id.as_str(), "version": f.version, "backend": f.backend, "root": f.root,
+                                "engine": id.as_str(), "version": f.version, "backend": f.backend, "root": json_path(&f.root),
                                 "error": { "code": coded.code.as_str(), "params": coded.params, "message": message },
                             });
                             if matches!(e, plinth_engines::Error::ImportConflict(_)) {
@@ -812,7 +823,7 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
                 plinth_engines::caps::record_build(&ad.library(), &b);
                 if out::json() {
                     rows.push(json!({
-                        "engine": id.as_str(), "version": f.version, "backend": f.backend, "root": b.root, "mode": b.mode, "components": b.components,
+                        "engine": id.as_str(), "version": f.version, "backend": f.backend, "root": json_path(&b.root), "mode": b.mode, "components": json_components(&b.components),
                     }));
                 } else {
                     println!("imported {} {} {} -> {} ({:?})", id.as_str(), f.version, f.backend.label(), b.root.display(), b.mode);

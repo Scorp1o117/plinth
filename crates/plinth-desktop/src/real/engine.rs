@@ -1145,11 +1145,17 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
     };
 
     let mut staging = None;
-    let build = if let Some(existing) = before.into_iter().find(|b| b.root == dest) {
-        if !same_found_executable(&existing, &found) {
+    let mut build = if let Some(existing) = before.into_iter().find(|b| b.root == dest) {
+        if id == EngineId::Strata {
+            if let Some(err) = plinth_engines::strata::package_shape_conflict(&found.version, found.backend.as_str(), &existing.server_exe, &found.root, &found.server_exe) {
+                return Err(errors::from_engines(&err));
+            }
+            existing
+        } else if !same_found_executable(&existing, &found) {
             return Err(ui(Code::InvalidRequest, &[("detail", json!("another build with that version and backend is already installed"))], &[]));
+        } else {
+            existing
         }
-        existing
     } else {
         let map_io = |e: std::io::Error| internal(e.to_string());
         std::fs::create_dir_all(library).map_err(map_io)?;
@@ -1181,10 +1187,22 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
         let on_step = |s: &SmokeStep| tell("test", Some(s));
         plinth_engines::update::other::start_up_test_with(&build, &log_dir, &on_step)
     };
-    if smoke.passed {
+    let staged_for_switch = if smoke.passed && staging.is_some() && id == EngineId::Strata {
         let _ = plinth_engines::caps::record_build(&lib, &build);
-    }
-    let out = switch_after_smoke(&lib, id, build, &smoke, previous, staging.is_some());
+        // The desktop stages a Strata import in a temporary library for the start-up test. Publishing it is still
+        // the same per-destination compare-and-publish decision as a CLI import: a different shape is refused with
+        // ImportConflict, a same-shape winner is reused unchanged, and the lock serializes it with every importer.
+        let (published, _fresh) = plinth_engines::strata::publish_staged_build(&lib, &build, &found).map_err(|e| errors::from_engines(&e))?;
+        build = published;
+        staging = None;
+        false
+    } else {
+        if smoke.passed {
+            let _ = plinth_engines::caps::record_build(&lib, &build);
+        }
+        staging.is_some()
+    };
+    let out = switch_after_smoke(&lib, id, build, &smoke, previous, staged_for_switch);
     app.log(
         handle,
         if out["ok"] == json!(true) { "info" } else { "warn" },

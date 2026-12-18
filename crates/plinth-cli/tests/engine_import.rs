@@ -59,12 +59,20 @@ fn make_control(scan: &Path) {
     write(&ctl.join("serve/server.py"), b"# synthetic control fixture, never executed\n");
     write(&ctl.join("tools/strata_tokenizer.py"), b"# synthetic tokenizer fixture, never executed\n");
     write(&ctl.join("python/python.exe"), b"SYNTHETIC-python-not-executed\n");
+    write(&ctl.join("python/bin/python"), b"SYNTHETIC-python-not-executed\n");
     write(&ctl.join("BUNDLE.json"), json!({"schema_version": 1, "component": "strata-control", "version": "0.1.77"}).to_string());
 }
 
 /// The upstream `strata-engine` package shape (0.1.56-style): strata.exe with its own signed-shape manifest.
 fn make_generic(scan: &Path, version: &str) -> PathBuf {
     let d = scan.join(format!("strata-{version}-cuda12-generic"));
+    make_generic_at(&d, version);
+    make_control(scan);
+    d
+}
+
+/// The upstream package files at `d`, without a control bundle.
+fn make_generic_at(d: &Path, version: &str) -> PathBuf {
     let exe = format!("SYNTHETIC strata.exe {version} cuda12 generic\n").into_bytes();
     write(&d.join("strata.exe"), &exe);
     write(&d.join("shape-marker.txt"), format!("shape=generic version={version} backend=cuda12\n"));
@@ -81,13 +89,19 @@ fn make_generic(scan: &Path, version: &str) -> PathBuf {
         "signature": {"alg": "ed25519", "key_id": "fixture", "value": "AAAA"},
     });
     write(&d.join("engine-component.json"), serde_json::to_vec_pretty(&manifest).unwrap());
-    make_control(scan);
-    d
+    d.to_path_buf()
 }
 
 /// The q4-lite package shape: both executables and the receipt hashes of both.
 fn make_q4(scan: &Path, version: &str) -> PathBuf {
     let d = scan.join(format!("strata-{version}-cuda12-q4lite"));
+    make_q4_at(&d, version);
+    make_control(scan);
+    d
+}
+
+/// The q4-lite package files at `d`, without a control bundle.
+fn make_q4_at(d: &Path, version: &str) -> PathBuf {
     let q4 = format!("SYNTHETIC strata-q4-lite.exe {version} cuda12 q4lite\n").into_bytes();
     let gguf = format!("SYNTHETIC strata.exe {version} cuda12 q4lite\n").into_bytes();
     write(&d.join("strata-q4-lite.exe"), &q4);
@@ -103,13 +117,18 @@ fn make_q4(scan: &Path, version: &str) -> PathBuf {
         ],
     });
     write(&d.join("engine-component.json"), serde_json::to_vec_pretty(&manifest).unwrap());
-    make_control(scan);
-    d
+    d.to_path_buf()
 }
 
 /// A recognised upstream package with no control server, Python or release file beside it.
 fn make_incomplete(scan: &Path, version: &str) -> PathBuf {
     let d = scan.join(format!("strata-{version}-cuda12-incomplete"));
+    make_incomplete_at(&d, version);
+    d
+}
+
+/// The incomplete upstream package files at `d`.
+fn make_incomplete_at(d: &Path, version: &str) -> PathBuf {
     let exe = format!("SYNTHETIC strata.exe {version} cuda12 incomplete\n").into_bytes();
     write(&d.join("strata.exe"), &exe);
     write(&d.join("shape-marker.txt"), format!("shape=incomplete version={version} backend=cuda12\n"));
@@ -126,7 +145,7 @@ fn make_incomplete(scan: &Path, version: &str) -> PathBuf {
         "signature": {"alg": "ed25519", "key_id": "fixture", "value": "AAAA"},
     });
     write(&d.join("engine-component.json"), serde_json::to_vec_pretty(&manifest).unwrap());
-    d
+    d.to_path_buf()
 }
 
 /// Every file and folder below `root` with its bytes and modification time.
@@ -165,8 +184,7 @@ fn command(scratch: &Path, args: &[String]) -> Command {
     c
 }
 
-fn finish(mut c: Command) -> Out {
-    let o = c.stdin(Stdio::null()).output().expect("start plinth");
+fn out_of(o: std::process::Output) -> Out {
     Out {
         code: o.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -174,7 +192,12 @@ fn finish(mut c: Command) -> Out {
     }
 }
 
-fn import(scratch: &Path, scans: &[&Path], lib: &Path, json_mode: bool) -> Out {
+fn finish(mut c: Command) -> Out {
+    let o = c.stdin(Stdio::null()).output().expect("start plinth");
+    out_of(o)
+}
+
+fn import_args(scans: &[&Path], lib: &Path, json_mode: bool) -> Vec<String> {
     let mut a: Vec<String> = vec!["engine".into(), "import".into(), "--engine".into(), "strata".into()];
     for s in scans {
         a.push("--scan".into());
@@ -185,7 +208,48 @@ fn import(scratch: &Path, scans: &[&Path], lib: &Path, json_mode: bool) -> Out {
     if json_mode {
         a.push("--json".into());
     }
-    finish(command(scratch, &a))
+    a
+}
+
+/// One isolated CLI process of its own for a concurrent import; a non-empty `role` gets its own profile folders.
+fn import_for(scratch: &Path, role: &str, scans: &[&Path], lib: &Path, json_mode: bool) -> Command {
+    let a = import_args(scans, lib, json_mode);
+    let mut c = command(scratch, &a);
+    if !role.is_empty() {
+        let data = scratch.join(format!("appdata-{role}"));
+        let locks = scratch.join(format!("locks-{role}"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&locks).unwrap();
+        c.env("PLINTH_DATA_DIR", &data).env("PLINTH_LOCK_DIR", &locks);
+    }
+    c
+}
+
+fn import(scratch: &Path, scans: &[&Path], lib: &Path, json_mode: bool) -> Out {
+    finish(import_for(scratch, "", scans, lib, json_mode))
+}
+
+fn spawn_import(scratch: &Path, role: &str, scans: &[&Path], lib: &Path) -> std::process::Child {
+    let mut c = import_for(scratch, role, scans, lib, true);
+    c.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("start plinth ({role}): {e}"))
+}
+
+fn wait_out(child: std::process::Child) -> Out {
+    out_of(child.wait_with_output().expect("wait plinth"))
+}
+
+/// Unlisted files beside a fixture package: they make the import take long enough to overlap another process.
+fn add_unlisted(dir: &Path, n: usize, tag: &str) {
+    for i in 0..n {
+        write(
+            &dir.join("extra").join(format!("u-{i:04}.dat")),
+            format!("SYNTHETIC unlisted {tag} {i:04}\n"),
+        );
+    }
 }
 
 fn versions(list: &Value) -> Vec<String> {
@@ -473,4 +537,199 @@ fn single_item_behavior_and_global_error_boundaries_are_preserved() {
     let r = finish(command(&d, &args));
     assert_eq!(r.code, 64, "{}", r.stderr);
     assert_eq!(r.last_error()["error"]["code"], "invalid_request");
+}
+
+#[cfg(windows)]
+fn invalid_path_component(prefix: &str) -> std::ffi::OsString {
+    use std::os::windows::ffi::OsStringExt;
+    let mut wide: Vec<u16> = prefix.encode_utf16().collect();
+    wide.push(0xD800); // an unpaired UTF-16 surrogate: a legal Windows path that is not valid Unicode
+    wide.extend("bad".encode_utf16());
+    std::ffi::OsString::from_wide(&wide)
+}
+
+#[cfg(unix)]
+fn invalid_path_component(prefix: &str) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    let mut bytes = prefix.as_bytes().to_vec();
+    bytes.push(0xFF); // a legal Unix path byte that is not valid UTF-8
+    bytes.extend_from_slice(b"bad");
+    std::ffi::OsString::from_vec(bytes)
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn non_unicode_paths_in_a_batch_json_summary_do_not_panic() {
+    let d = scratch("nonunicode-batch");
+    let bad_scan = d.join("badscan");
+    std::fs::create_dir_all(&bad_scan).unwrap();
+    let bad_dir = bad_scan.join(invalid_path_component("strata-0.1.81-cuda12-"));
+    make_incomplete_at(&bad_dir, "0.1.81");
+    let good_scan = d.join("goodscan");
+    make_generic(&good_scan, "0.1.83");
+    let lib = d.join("lib");
+    let r = import(&d, &[&bad_scan, &good_scan], &lib, true);
+    assert_eq!(r.code, 1, "stdout: {}\nstderr: {}", r.stdout, r.stderr);
+    assert!(!r.stderr.contains("panicked"), "stdout: {}\nstderr: {}", r.stdout, r.stderr);
+    assert!(!r.stderr.contains("\"error\""), "a partial batch reports its summary, not a top-level error: {}", r.stderr);
+    let v = r.json();
+    assert_eq!(versions(&v["imported"]), ["0.1.83"], "{v}");
+    assert_eq!(versions(&v["failed"]), ["0.1.81"], "{v}");
+    let root = v["failed"][0]["root"].as_str().expect("the failed root is a JSON string");
+    assert!(!root.is_empty(), "{v}");
+    assert_eq!(v["failed"][0]["error"]["code"], "unsupported", "{v}");
+    assert!(lib.join("engines/strata/0.1.83-cuda12/engine.json").is_file());
+}
+
+#[test]
+fn a_leftover_q4_binary_in_an_upstream_folder_does_not_false_conflict() {
+    let d = scratch("leftover-q4");
+    let pre_scan = d.join("pre");
+    make_generic(&pre_scan, "0.1.81");
+    let lib = d.join("lib");
+    let pre = import(&d, &[&pre_scan], &lib, true);
+    assert_eq!(pre.code, 0, "{}", pre.stderr);
+    let existing = lib.join("engines/strata/0.1.81-cuda12");
+    let existing_before = tree(&existing);
+
+    // an upstream manifest naming strata.exe, with an unlisted leftover q4-lite executable beside it
+    let scan = d.join("scan");
+    let dir = make_generic(&scan, "0.1.81");
+    write(&dir.join("strata-q4-lite.exe"), b"SYNTHETIC leftover q4 binary, not in the manifest\n");
+    let source_before = tree(&dir);
+    let again = import(&d, &[&scan], &lib, true);
+    assert_eq!(again.code, 0, "stdout: {}\nstderr: {}", again.stdout, again.stderr);
+    let v = again.json();
+    assert_eq!(versions(&v["imported"]), ["0.1.81"], "{v}");
+    assert_eq!(v["imported"][0]["root"], pre.json()["imported"][0]["root"], "{v}");
+    assert_eq!(tree(&existing), existing_before, "the existing upstream build stays untouched");
+    assert_eq!(tree(&dir), source_before, "the source folder stays untouched");
+    let installed: Value = serde_json::from_slice(&std::fs::read(existing.join("engine.json")).unwrap()).unwrap();
+    assert_eq!(installed["server_exe"], "strata.exe", "{installed}");
+    assert!(installed["components"].get("gguf_exe").is_none(), "{installed}");
+
+    // real shape conflict protection still holds: a q4-lite package of the same version/backend is refused
+    let qscan = d.join("qscan");
+    let qdir = make_q4(&qscan, "0.1.81");
+    let qbefore = tree(&qdir);
+    let conflict = import(&d, &[&qscan], &lib, true);
+    assert_eq!(conflict.code, 1, "{}", conflict.stderr);
+    assert!(conflict.stdout.trim().is_empty(), "{}", conflict.stdout);
+    let err = conflict.last_error();
+    assert_eq!(err["error"]["code"], "unsupported", "{err}");
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(message.contains("already in the library") && message.contains("q4-lite") && message.contains("strata-engine"), "{message}");
+    assert_eq!(tree(&existing), existing_before);
+    assert_eq!(tree(&qdir), qbefore);
+}
+
+#[test]
+fn concurrent_imports_of_the_same_version_and_backend_keep_one_winner() {
+    const ROUNDS: usize = 5;
+    for i in 0..ROUNDS {
+        let d = scratch(&format!("race-{i}"));
+        let sa = d.join("q4_scan");
+        let sb = d.join("generic_scan");
+        let q4_dir = make_q4(&sa, "0.1.81");
+        let generic_dir = make_generic(&sb, "0.1.81");
+        add_unlisted(&q4_dir, 1500, &format!("q4-{i}"));
+        add_unlisted(&generic_dir, 1500, &format!("generic-{i}"));
+        let q4_before = tree(&q4_dir);
+        let generic_before = tree(&generic_dir);
+        let lib = d.join("lib");
+
+        let (cmd_q4, cmd_generic) = if i % 2 == 0 {
+            let q = spawn_import(&d, "q4", &[&sa], &lib);
+            let g = spawn_import(&d, "generic", &[&sb], &lib);
+            (q, g)
+        } else {
+            let g = spawn_import(&d, "generic", &[&sb], &lib);
+            let q = spawn_import(&d, "q4", &[&sa], &lib);
+            (q, g)
+        };
+        let q4 = wait_out(cmd_q4);
+        let generic = wait_out(cmd_generic);
+        assert_eq!(
+            [q4.code, generic.code].iter().filter(|c| **c == 0).count(),
+            1,
+            "round {i}: exactly one import must win; q4={:?} generic={:?}",
+            (q4.code, &q4.stdout, &q4.stderr),
+            (generic.code, &generic.stdout, &generic.stderr)
+        );
+        let (winner, loser, winner_shape, winner_exe, loser_name) = if q4.code == 0 {
+            (&q4, &generic, "shape=q4lite", "strata-q4-lite.exe", "generic")
+        } else {
+            (&generic, &q4, "shape=generic", "strata.exe", "q4")
+        };
+        let winner_json = winner.json();
+        assert_eq!(versions(&winner_json["imported"]), ["0.1.81"], "round {i}: {winner_json}");
+        assert!(loser.stdout.trim().is_empty(), "round {i}: the loser reports a top-level error on stderr only: {:?}", loser.stdout);
+        let err = loser.last_error();
+        assert_eq!(err["error"]["code"], "unsupported", "round {i} ({loser_name}): {err}");
+        let message = err["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("already in the library") && message.contains("q4-lite") && message.contains("strata-engine"),
+            "round {i}: {message}"
+        );
+
+        let dest = lib.join("engines/strata/0.1.81-cuda12");
+        let installed: Value = serde_json::from_slice(&std::fs::read(dest.join("engine.json")).unwrap()).unwrap();
+        assert_eq!(installed["server_exe"], winner_exe, "round {i}: winner stays installed");
+        let marker = std::fs::read_to_string(dest.join("shape-marker.txt")).unwrap();
+        assert!(marker.contains(winner_shape), "round {i}: {marker}");
+        let names: Vec<String> = std::fs::read_dir(lib.join("engines/strata"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        assert_eq!(names, ["0.1.81-cuda12"], "round {i}: only one build folder");
+        assert_eq!(tree(&q4_dir), q4_before, "round {i}: q4 source unchanged");
+        assert_eq!(tree(&generic_dir), generic_before, "round {i}: generic source unchanged");
+
+        // the winning shape imported again is idempotent: same build, no byte or mtime changes in the library
+        let lib_before = tree(&lib);
+        let winner_scan = if q4.code == 0 { &sa } else { &sb };
+        let rerun = import(&d, &[winner_scan], &lib, true);
+        assert_eq!(rerun.code, 0, "round {i}: {}", rerun.stderr);
+        assert_eq!(tree(&lib), lib_before, "round {i}: a same-shape rerun changes nothing");
+    }
+}
+
+#[test]
+fn concurrent_same_shape_imports_are_idempotent() {
+    const ROUNDS: usize = 3;
+    for i in 0..ROUNDS {
+        let d = scratch(&format!("race-same-{i}"));
+        let sa = d.join("sa");
+        let sb = d.join("sb");
+        let a_dir = make_q4(&sa, "0.1.82");
+        let b_dir = make_q4(&sb, "0.1.82");
+        add_unlisted(&a_dir, 600, &format!("same-a-{i}"));
+        add_unlisted(&b_dir, 600, &format!("same-b-{i}"));
+        let a_before = tree(&a_dir);
+        let b_before = tree(&b_dir);
+        let lib = d.join("lib");
+
+        let cmd_a = spawn_import(&d, "a", &[&sa], &lib);
+        let cmd_b = spawn_import(&d, "b", &[&sb], &lib);
+        let a = wait_out(cmd_a);
+        let b = wait_out(cmd_b);
+        assert_eq!(a.code, 0, "round {i} a: {}\n{}", a.stdout, a.stderr);
+        assert_eq!(b.code, 0, "round {i} b: {}\n{}", b.stdout, b.stderr);
+        assert_eq!(versions(&a.json()["imported"]), ["0.1.82"]);
+        assert_eq!(versions(&b.json()["imported"]), ["0.1.82"]);
+        let dest = lib.join("engines/strata/0.1.82-cuda12");
+        let installed: Value = serde_json::from_slice(&std::fs::read(dest.join("engine.json")).unwrap()).unwrap();
+        assert_eq!(installed["server_exe"], "strata-q4-lite.exe", "{installed}");
+        let names: Vec<String> = std::fs::read_dir(lib.join("engines/strata"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        assert_eq!(names, ["0.1.82-cuda12"], "round {i}: one build folder only");
+        assert_eq!(tree(&a_dir), a_before, "round {i}: source a unchanged");
+        assert_eq!(tree(&b_dir), b_before, "round {i}: source b unchanged");
+    }
 }

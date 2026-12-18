@@ -8,6 +8,7 @@
 //! Nothing here writes into the folder the build came from.
 
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -347,10 +348,43 @@ pub fn installed_builds(lib: &Library, engine: EngineId) -> Vec<InstalledBuild> 
     v
 }
 
+/// Cross-process lock for one destination build folder, held while its existing shape is compared and
+/// the folder is imported or published. The lock file lives under `<library>/.locks/imports`, keyed by
+/// engine and destination name; it is reused and never deleted, and the OS releases it if the holder exits.
+/// It is deliberately outside `engines/<engine>/` so a failed or refused import leaves no engine entries.
+#[derive(Debug)]
+pub struct DestinationLock {
+    _file: File,
+}
+
+/// Serializes every compare-and-import decision for one destination build folder across processes.
+pub fn lock_destination(lib: &Library, engine: EngineId, name: &str) -> Result<DestinationLock> {
+    let dir = lib.root().join(".locks").join("imports");
+    std::fs::create_dir_all(&dir).at(&dir)?;
+    let key = plinth_core::hash::sha256_bytes(format!("{}\0{name}", engine.as_str()).as_bytes());
+    let path = dir.join(format!("{}-{key}.lock", engine.as_str()));
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .at(&path)?;
+    file.lock().map_err(|source| Error::Io { path, source })?;
+    Ok(DestinationLock { _file: file })
+}
+
 /// Hardlinks every item into the build folder and writes `engine.json`. Idempotent: a build that
 /// is already there is returned as it is. Fails (and removes the links it made) when a link cannot
 /// be made, for example across volumes; nothing is ever copied.
 pub fn import_build(lib: &Library, meta: &BuildMeta, items: &[LinkItem], sink: &dyn Progress) -> Result<InstalledBuild> {
+    let _destination = lock_destination(lib, meta.build.engine, &meta.build.dir_name())?;
+    import_build_in_locked_destination(lib, meta, items, sink)
+}
+
+/// [`import_build`] for a caller that already holds the destination lock, so its shape comparison
+/// and the import are one serialized decision.
+pub(crate) fn import_build_in_locked_destination(lib: &Library, meta: &BuildMeta, items: &[LinkItem], sink: &dyn Progress) -> Result<InstalledBuild> {
     let dest = lib.build_dir(meta.build.engine, &meta.build.dir_name());
     if let Some(done) = installed_from(&dest) {
         return Ok(done);
