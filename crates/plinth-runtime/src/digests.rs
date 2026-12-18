@@ -157,20 +157,48 @@ pub fn change_stamp(path: &Path) -> Option<ChangeStamp> {
 }
 
 #[cfg(target_os = "linux")]
+fn coarse_realtime_ns() -> Option<i128> {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts) } != 0 {
+        return None;
+    }
+    Some(i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec))
+}
+
+#[cfg(target_os = "linux")]
 pub fn change_stamp(path: &Path) -> Option<ChangeStamp> {
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd;
+    use std::time::{Duration, Instant};
 
-    let file = File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.file_type().is_file() {
-        return None;
+    // A kernel that stamps files from a coarse clock (for example HZ=250, about 4 ms ticks) can
+    // give several writes in one tick the same ctime, even with a nonzero nanosecond field. Only
+    // answer once the inode's ctime is strictly older than the current coarse realtime tick: any
+    // write after that answer then takes a tick whose ctime differs from this stamp. Wait out the
+    // current tick, bounded; if the stamp cannot be proven settled, return `None` so callers fall
+    // back to hashing the whole file.
+    let deadline = Instant::now() + Duration::from_millis(100);
+    loop {
+        let file = File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } != 0 {
+            return None;
+        }
+        let stamp = linux_change_stamp(st.f_type as u64, meta.ctime(), meta.ctime_nsec())?;
+        let Some(now) = coarse_realtime_ns() else { return None };
+        let stamp_ns = i128::from(stamp.stamp.0) * 1_000_000_000 + i128::from(stamp.stamp.1);
+        if stamp_ns < now {
+            return Some(stamp);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } != 0 {
-        return None;
-    }
-    linux_change_stamp(st.f_type as u64, meta.ctime(), meta.ctime_nsec())
 }
 
 /// Linux's reliable change stamp from the filesystem magic and the inode ctime. The magic alone
@@ -397,6 +425,33 @@ mod tests {
         std::fs::create_dir_all(cache_path(t.path()).parent().unwrap()).unwrap();
         std::fs::write(cache_path(t.path()), serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert_eq!(recorded(t.path(), &f).as_deref(), Some(SHA_A));
+    }
+
+    /// Linux kernels stamp files from a coarse clock (WSL2 HZ=250: about 4 ms ticks), so a
+    /// just-written ctime can equal the current tick. The production stamp must wait for the
+    /// tick to pass before answering, so any later write takes a different ctime.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_change_stamp_is_strictly_older_than_the_current_coarse_tick() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("settled-ctime.bin");
+        let mut checked = 0;
+        let coarse_now_ns = || {
+            let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts) }, 0);
+            i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec)
+        };
+        for i in 0..10u8 {
+            std::fs::write(&f, vec![i; 4096]).unwrap();
+            let Some(stamp) = change_stamp(&f) else { continue };
+            let stamp_ns = i128::from(stamp.stamp.0) * 1_000_000_000 + i128::from(stamp.stamp.1);
+            let now = coarse_now_ns();
+            assert!(stamp_ns < now, "attempt {i}: the change stamp must be older than the current coarse tick so a later write cannot share it");
+            checked += 1;
+        }
+        if checked == 0 {
+            eprintln!("filesystem exposes no change stamp; the full-hash fallback covers it");
+        }
     }
 
     #[test]

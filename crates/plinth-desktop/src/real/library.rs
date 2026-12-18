@@ -413,6 +413,9 @@ fn id_parts(id: &str) -> Option<(&str, &str, &str, &str)> {
 /// recorded (`library_id`/`revision`), never the unpinned `main` row of the same file name. This is
 /// the read-only listing lookup (`Probe`): it validates the row and file identity and answers the
 /// row's own first shard without streaming model bytes or re-running launch-time split equivalence.
+/// A saved companion selection keeps its name on the page while `launch_model_id` records the main
+/// file the start redirected it to; [`listed_vision_model_path`] resolves that redirect inside the
+/// same exact row only.
 pub(crate) fn vision_model_path(root: &Path, repo: &str, revision: Option<&str>, file: &str, library_id: Option<&str>) -> Option<PathBuf> {
     if let Some(revision) = revision.map(str::trim).filter(|r| !r.is_empty()) {
         let path = find_pinned_model_path(root, repo, revision, file).filter(|path| {
@@ -421,9 +424,60 @@ pub(crate) fn vision_model_path(root: &Path, repo: &str, revision: Option<&str>,
         return path;
     }
     if let Some(id) = library_id.map(str::trim).filter(|id| !id.is_empty()) {
-        return listed_model_path_for(root, repo, None, file, id, LibraryPathUse::Probe);
+        return listed_vision_model_path(root, repo, file.trim(), id);
     }
     find_model_path(root, repo, file)
+}
+
+/// The vision source for an exact listed row id. The normal case names the row's own file. A saved
+/// companion selection (`Model-MTP-Q8_0.gguf`, `mmproj-F16.gguf`, ...) keeps that selection name on
+/// the page and the main file it redirects to in `library_id`, so the strict lookup by the selected
+/// name refuses it. Accept that redirect only when the name is exactly one listed file of the same
+/// row and `prepared_file` redirects it to the main file whose exact id is recorded; repository,
+/// row, revision and file identity are still checked again by the strict `Probe` lookup below.
+fn listed_vision_model_path(root: &Path, repo: &str, file: &str, library_id: &str) -> Option<PathBuf> {
+    if let Some(path) = listed_model_path_for(root, repo, None, file, library_id, LibraryPathUse::Probe) {
+        return Some(path);
+    }
+    let (owner, name, folder, rel) = id_parts(library_id)?;
+    let asked_repo = repo.trim().trim_end_matches('/');
+    if !format!("{owner}/{name}").eq_ignore_ascii_case(asked_repo) {
+        return None;
+    }
+    if file.is_empty() || file.contains(['\\', ':']) {
+        return None;
+    }
+    let row_id = format!("{owner}/{name}@{folder}");
+    let listed = list(root);
+    let row = listed.iter().find(|r| r["id"].as_str() == Some(row_id.as_str()))?;
+    let row_repo = row["repo"].as_str()?;
+    // A pinned commit row is answered only through the pinned branch above; never unlock it here.
+    if !row_repo.eq_ignore_ascii_case(asked_repo) || row["revision"].as_str().is_some() {
+        return None;
+    }
+    let listed_file = row["files"].as_array()?.iter().find(|f| f["id"].as_str() == Some(library_id))?;
+    if listed_file["name"].as_str() != Some(rel) || library_id != format!("{row_repo}/{folder}/{rel}") {
+        return None;
+    }
+    let have = folder_files(Path::new(row["path"].as_str()?));
+    let main = have.iter().find(|f| f.path == rel)?;
+    let selected: Vec<&FolderFile> = have.iter().filter(|f| {
+        if file.contains('/') {
+            f.path.eq_ignore_ascii_case(file)
+        } else {
+            f.path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(file))
+        }
+    }).collect();
+    if selected.len() != 1 || selected[0].path == rel {
+        return None;
+    }
+    let prepared = prepared_file(selected[0].absolute.clone(), &have)?;
+    if prepared != main.absolute {
+        return None;
+    }
+    // The strict probe validates the whole row and file (folder boundary, sidecar, real file)
+    // and answers the main file the companion redirected to.
+    listed_model_path_for(root, repo, None, rel, library_id, LibraryPathUse::Probe)
 }
 
 /// The path one exact library file id names, checked against the library as it is listed now.
@@ -4444,5 +4498,57 @@ mod tests {
         assert_eq!(resolve_named_local_file(&root, repo, "other/model-q4.gguf").unwrap().path, rev.join("other/Model-Q4.GGUF"));
         // The old unspecified-file recommendation still picks a model from the folder.
         assert!(resolve_model_file(&root, repo, None, "", false).is_some(), "empty name keeps the folder's recommendation");
+    }
+
+    /// Saved companion selections keep the companion filename on the running page while
+    /// `launch_model_id` records the main file it redirected to. The chat's vision lookup must
+    /// follow that redirect only inside the exact listed row/revision/id it recorded and refuse
+    /// every other repository, folder, file, revision or traversal.
+    #[test]
+    fn vision_model_path_follows_a_saved_companion_only_inside_the_exact_listed_row() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+        let repo = "local/CompanionLookup";
+        let dir = root.join("models").join("local").join("CompanionLookup").join("imported");
+        let main = dir.join("Model.gguf");
+        let projector = dir.join("mmproj-F16.gguf");
+        let companion = dir.join("Model-MTP-Q8_0.gguf");
+        let other = dir.join("Other.gguf");
+        write(&main, &structured_gguf("llama", Some("model"), Some(2), None, &["blk.0.attn_q.weight"]));
+        write(&projector, &structured_gguf("clip", Some("mmproj"), None, None, &["mm.0.weight"]));
+        write(&companion, &structured_gguf("qwen35", None, Some(1), Some(1), &["blk.0.nextn.eh_proj.weight", "blk.0.nextn.enorm.weight"]));
+        write(&other, &structured_gguf("llama", Some("model"), Some(2), None, &["blk.0.attn_q.weight"]));
+        let main_id = format!("{repo}/imported/Model.gguf");
+        let companion_id = format!("{repo}/imported/Model-MTP-Q8_0.gguf");
+        let other_id = format!("{repo}/imported/Other.gguf");
+
+        // The normal main id is still answered exactly, and the companion -> main redirect works
+        // for the recorded main id as well as for the companion's own strict id.
+        assert_eq!(vision_model_path(&root, repo, None, "Model.gguf", Some(&main_id)), Some(main.clone()));
+        assert_eq!(vision_model_path(&root, repo, None, "Model-MTP-Q8_0.gguf", Some(&main_id)), Some(main.clone()));
+        assert_eq!(vision_model_path(&root, repo, None, "Model-MTP-Q8_0.gguf", Some(&companion_id)), Some(main.clone()));
+        assert_eq!(vision_model_path(&root, repo, None, "mmproj-F16.gguf", Some(&main_id)), Some(main.clone()));
+        // Wrong repository, another main file, another row id, traversal or a missing file is refused.
+        assert!(vision_model_path(&root, "local/Other", None, "Model-MTP-Q8_0.gguf", Some(&main_id)).is_none());
+        assert!(vision_model_path(&root, repo, None, "Other.gguf", Some(&main_id)).is_none(), "another model file is not a companion redirect");
+        assert!(vision_model_path(&root, repo, None, "Model-MTP-Q8_0.gguf", Some(&other_id)).is_none(), "another main id is not answered by this companion");
+        assert!(vision_model_path(&root, repo, None, "Model-MTP-Q8_0.gguf", Some(&format!("{repo}/other/Model.gguf"))).is_none());
+        assert!(vision_model_path(&root, repo, None, "../Model-MTP-Q8_0.gguf", Some(&main_id)).is_none());
+        assert!(vision_model_path(&root, repo, None, "Model-MTP-Q8_0.gguf", Some(&format!("{repo}/imported/../imported/Model.gguf"))).is_none());
+        assert!(vision_model_path(&root, repo, None, "Missing-MTP-Q8_0.gguf", Some(&main_id)).is_none());
+
+        // A pinned commit row is answered only when the page names its exact revision and id;
+        // the companion redirect never unlocks a pinned row without the revision.
+        let commit = "a".repeat(40);
+        let rev = root.join("models").join("local").join("CompanionLookup").join(&commit);
+        let rev_model = rev.join("Model.gguf");
+        write(&rev_model, &structured_gguf("llama", Some("model"), Some(2), None, &["blk.0.attn_q.weight"]));
+        let pinned_id = format!("{repo}/{commit}/Model.gguf");
+        assert_eq!(vision_model_path(&root, repo, Some(&commit), "Model.gguf", Some(&pinned_id)), Some(rev_model));
+        assert!(vision_model_path(&root, repo, None, "Model.gguf", Some(&pinned_id)).is_none());
+        assert!(vision_model_path(&root, repo, Some(&commit), "Model-MTP-Q8_0.gguf", Some(&pinned_id)).is_none());
+
+        std::fs::remove_file(&main).unwrap();
+        assert!(vision_model_path(&root, repo, None, "Model-MTP-Q8_0.gguf", Some(&main_id)).is_none(), "a deleted redirected main file is refused");
     }
 }

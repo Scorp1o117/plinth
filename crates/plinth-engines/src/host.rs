@@ -1932,5 +1932,42 @@ mod tests {
         }
         assert!(approved_watch_matches(&watch).is_err(), "the full-hash fallback refuses changed bytes outside the sample");
     }
-}
 
+    /// WSL2/Linux coarse clocks (HZ=250 => about 4 ms ticks) give every write in one tick the
+    /// same nonzero ctime. An unsampled in-place edit with restored mtime that lands in the same
+    /// tick as the verified stamp must still be refused: the production stamp is captured only
+    /// once its tick has passed, so a later write can never share it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_same_coarse_tick_ctime_edit_is_refused_by_the_approved_watch() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("shard.gguf");
+        let content = vec![0u8; 384 * 1024];
+        std::fs::write(&p, &content).unwrap();
+        let mtime = std::fs::metadata(&p).unwrap().modified().unwrap();
+        let mut watch = vec![unsampled_watch(&p, None)];
+        for attempt in 0..8 {
+            // Restore the hashed bytes and mtime so the watch's identity/stat/witness still fit;
+            // this rewrite sets a fresh ctime in the current coarse tick.
+            std::fs::write(&p, &content).unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(mtime).unwrap();
+            watch[0].change = plinth_runtime::digests::change_stamp(&p);
+            // One byte outside the first/middle/last 64 KiB witness windows, mtime restored.
+            {
+                let mut f = std::fs::File::options().read(true).write(true).open(&p).unwrap();
+                let mut one = [0u8; 1];
+                f.seek(SeekFrom::Start(96 * 1024)).unwrap();
+                f.read_exact(&mut one).unwrap();
+                f.seek(SeekFrom::Start(96 * 1024)).unwrap();
+                f.write_all(&[one[0] ^ 0x55]).unwrap();
+                f.flush().unwrap();
+                f.set_modified(mtime).unwrap();
+            }
+            assert_eq!(plinth_runtime::digests::stat(&p), watch[0].stat, "attempt {attempt}: the edit restores size and mtime");
+            assert_eq!(plinth_runtime::digests::witness(&p).as_deref(), watch[0].witness.as_deref(), "attempt {attempt}: the edit stays outside the sampled bytes");
+            assert!(approved_watch_matches(&watch).is_err(),
+                "attempt {attempt}: an unsampled edit in the same coarse ctime tick must be refused, not accepted as the verified version");
+        }
+    }
+}

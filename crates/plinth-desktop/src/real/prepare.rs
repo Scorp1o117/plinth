@@ -6955,4 +6955,109 @@ mod tests {
         cleanup_local_p1(&rig).await;
     }
 
+
+    struct CompanionVisionRig {
+        rig: LocalP1Rig,
+        repo: String,
+        main: PathBuf,
+        projector: PathBuf,
+        companion: PathBuf,
+        main_id: String,
+        companion_id: String,
+    }
+
+    async fn companion_vision_rig(t: &tempfile::TempDir, folder: &str) -> CompanionVisionRig {
+        let repo = format!("local/{folder}");
+        let rig = local_p1_rig(t, &repo).await;
+        *rig.app.ui.lock().unwrap() = json!({"notifications": false});
+        rig.host.set_hardware_refresh_override(Some(HardwareFacts::default()));
+        let dir = rig.lib.root().join("models").join("local").join(folder).join("imported");
+        let main = dir.join("Model.gguf");
+        let projector = dir.join("mmproj-F16.gguf");
+        let companion = dir.join("Model-MTP-Q8_0.gguf");
+        std::fs::write(&main, arch_gguf_bytes("llama", "Companion vision main")).unwrap();
+        std::fs::write(&projector, arch_gguf_bytes("clip", "mmproj")).unwrap();
+        std::fs::write(&companion, arch_gguf_bytes("llama", "draft companion layer")).unwrap();
+        assert!(companion.is_file());
+        let main_id = format!("{repo}/imported/Model.gguf");
+        let companion_id = format!("{repo}/imported/Model-MTP-Q8_0.gguf");
+        CompanionVisionRig { rig, repo, main, projector, companion, main_id, companion_id }
+    }
+
+    async fn start_companion_vision(case: &CompanionVisionRig) -> crate::real::state::Instance {
+        let res = crate::real::engine::start_instance_approved_checked(
+            &case.rig.app, &case.rig.handle, &case.repo, "Model-MTP-Q8_0.gguf", "llama_cpp",
+            json!({"preset": "balanced", "devices": "cpu"}), None, None, None, Some(&case.companion_id), None,
+        ).await;
+        res.unwrap_or_else(|e| panic!("saved companion selection starts: {}", e.english()));
+        let page = case.rig.app.instance.lock().unwrap().clone();
+        let running = case.rig.host.running().expect("the companion selection runs the redirected main weights");
+        assert_eq!(page.state, "running");
+        assert_eq!(page.repo, case.repo);
+        assert_eq!(page.file, "Model-MTP-Q8_0.gguf", "the page keeps the saved companion filename");
+        assert_eq!(page.library_id.as_deref(), Some(case.main_id.as_str()), "the page records the redirected main weights id");
+        assert_eq!(running.model_path, case.main, "the engine runs the redirected main weights");
+        let path = crate::real::library::vision_model_path(
+            &case.rig.lib.root(), &case.repo, page.revision.as_deref(), &page.file, page.library_id.as_deref(),
+        ).expect("vision lookup follows the companion redirect inside the recorded row");
+        assert_eq!(path, case.main);
+        page
+    }
+
+    /// Devin non-severe (head 2eb6fc9): a saved unpinned companion selection redirects to the
+    /// main weights and the page records that main row id; the chat must still read the main
+    /// model's automatic projector instead of disabling images because the companion name and
+    /// row id differ.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saved_companion_selection_keeps_automatic_projector_and_chat_images() {
+        let t = tempfile::tempdir().unwrap();
+        let case = companion_vision_rig(&t, "CompanionAuto").await;
+        let page = start_companion_vision(&case).await;
+        assert_eq!(page.mmproj, Some(plinth_engines::MmprojChoice::File(case.projector.clone())), "the page records the resolved automatic projector");
+        let vision = crate::real::chat::vision_state(case.rig.app.clone(), &page).await.expect("companion selection vision state");
+        assert_eq!(vision.projector.as_deref(), Some(case.projector.as_path()));
+        assert!(vision.projector_present && vision.understands_images);
+        assert!(plinth_engines::attachments::accepts_images(&vision), "chat images stay enabled: {vision:?}");
+        cleanup_local_p1(&case.rig).await;
+    }
+
+    /// An explicit projector saved for the redirected main model overrides the automatic one
+    /// even when the page was started from a saved companion selection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saved_companion_selection_explicit_projector_overrides_auto_and_keeps_chat_images() {
+        let t = tempfile::tempdir().unwrap();
+        let case = companion_vision_rig(&t, "CompanionExplicit").await;
+        let explicit = case.rig.lib.root().join("models").join("local").join("CompanionExplicit").join("imported").join("mmproj-explicit.gguf");
+        std::fs::write(&explicit, arch_gguf_bytes("clip", "explicit mmproj")).unwrap();
+        assert_ne!(explicit, case.projector);
+        let eng_lib = plinth_engines::Library::new(&case.rig.lib.root());
+        let store = plinth_engines::modelmeta::ModelStore::new(&eng_lib);
+        store.set_mmproj(&case.main_id, plinth_engines::modelmeta::MmprojSetting::File {
+            file: format!("{}/imported/mmproj-explicit.gguf", case.repo),
+        }).unwrap();
+        let page = start_companion_vision(&case).await;
+        assert_eq!(page.mmproj, Some(plinth_engines::MmprojChoice::File(explicit.clone())), "the page records the explicit projector");
+        let vision = crate::real::chat::vision_state(case.rig.app.clone(), &page).await.expect("explicit projector vision state");
+        assert_eq!(vision.projector.as_deref(), Some(explicit.as_path()));
+        assert!(vision.projector_present && vision.understands_images);
+        assert!(plinth_engines::attachments::accepts_images(&vision), "chat images stay enabled: {vision:?}");
+        cleanup_local_p1(&case.rig).await;
+    }
+
+    /// An explicit Off saved for the redirected main model is what the page records and what
+    /// keeps chat images disabled, while the vision facts still come from the resolved model.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saved_companion_selection_explicit_off_keeps_chat_images_off() {
+        let t = tempfile::tempdir().unwrap();
+        let case = companion_vision_rig(&t, "CompanionOff").await;
+        let eng_lib = plinth_engines::Library::new(&case.rig.lib.root());
+        let store = plinth_engines::modelmeta::ModelStore::new(&eng_lib);
+        store.set_mmproj(&case.main_id, plinth_engines::modelmeta::MmprojSetting::Off).unwrap();
+        let page = start_companion_vision(&case).await;
+        assert_eq!(page.mmproj, Some(plinth_engines::MmprojChoice::Off), "the page records the explicit Off");
+        let vision = crate::real::chat::vision_state(case.rig.app.clone(), &page).await.expect("vision state still resolves the model row with Off");
+        assert!(vision.turned_off && !vision.projector_present && !vision.understands_images, "vision is off: {vision:?}");
+        assert!(!plinth_engines::attachments::accepts_images(&vision), "chat images are disabled: {vision:?}");
+        cleanup_local_p1(&case.rig).await;
+    }
 }
