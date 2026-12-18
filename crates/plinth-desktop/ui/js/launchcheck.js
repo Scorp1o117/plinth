@@ -73,6 +73,7 @@ function recovery(code, p, raw) {
       const free = Number.isFinite(p.free) && p.free >= 0 ? p.free : null;
       return [sizeKnown ? msgText({ code, params: { ...p, drive, free } }) : what, prepare];
     }
+    case 'basalt_serve_python_unready': return [msgText({ code, params: { ...p, detail: excerpt(p.detail) } }), engines];
     case 'start_pack_too_old': return [what, prepare];
     case 'strata_ple_missing': case 'strata_tokenizer_missing': case 'strata_no_ple_source': return [what, prepare];
     case 'start_model_unreadable': case 'shard_missing': case 'not_gguf': case 'model_files_missing': return [what, ['choose-file', 'studio.see_downloaded']];

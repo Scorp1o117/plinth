@@ -87,3 +87,56 @@ async fn the_host_holds_its_own_plan_to_the_approved_files_and_compares_nothing_
         .unwrap_or_else(|err| panic!("an unapproved start is not held to an identity: {err}"));
     assert_eq!(h.running().map(|r| r.alias), Some("epsilon".into()));
 }
+
+// The desktop's pre-teardown check and the shared host's start both use a real BasaltAdapter.
+// No engine installation, GPU, model download or Python installation is required.
+#[tokio::test(flavor = "multi_thread")]
+async fn unready_basalt_cannot_replace_a_healthy_resident_375() {
+    use plinth_engines::basalt::{BasaltAdapter, checked_switch_options};
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let build = lib.build_dir(EngineId::Basalt, "v0.8.0-cuda13");
+    std::fs::create_dir_all(build.join("bin")).unwrap();
+    std::fs::write(build.join("bin/basalt"), b"test stand-in, not an engine").unwrap();
+    let python = t.path().join("strata-control").join("python.exe");
+    std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+    std::fs::write(&python, b"not a runnable interpreter").unwrap();
+    std::fs::write(build.join("uv.lock"), "[[package]]\nname='basalt'\n").unwrap();
+    let record = serde_json::json!({
+        "engine": "basalt", "version": "v0.8.0", "backend": "cuda13", "mode": "downloaded",
+        "server_exe": "bin/basalt", "bin_dir": "bin", "components": {"python": python},
+        "created_at": "2026-12-18T00:00:00Z"
+    });
+    std::fs::write(build.join("engine.json"), record.to_string()).unwrap();
+    let native = t.path().join("fixture.basalt");
+    std::fs::write(&native, b"tiny native-pack stand-in").unwrap();
+    let candidate = ModelFiles::open(&native).unwrap();
+    let basalt = Arc::new(BasaltAdapter::new(lib.clone()));
+    let opts = LaunchOptions::default();
+
+    let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+    let host = EngineHost::new(lib.clone(), gw);
+    let resident = host.switch_to_approved(Arc::new(FakeAdapter::new(&lib, "keep-me")), &dummy_model(), &opts, PresetId::Balanced,
+        &HardwareFacts::default(), &fast(), None, &NoProgress).await.unwrap();
+    for error in [
+        checked_switch_options(basalt.as_ref(), &candidate, opts.clone()).unwrap_err(),
+        host.switch_to_approved(basalt.clone(), &candidate, &opts, PresetId::Balanced, &HardwareFacts::default(),
+            &fast(), None, &NoProgress).await.unwrap_err(),
+    ] {
+        assert_eq!(error.coded().code, Code::BasaltServePythonUnready, "{error}");
+        assert!(error.to_string().contains(&python.display().to_string()), "{error}");
+        assert_eq!(error.coded().params["mode"], "downloaded");
+    }
+    let still = host.supervisor.status().await.unwrap();
+    assert_eq!((still.id, still.pid), (resident.status.id, resident.status.pid));
+    assert_eq!(host.running().unwrap().alias, "keep-me");
+    let response = reqwest::Client::new().get(format!("http://127.0.0.1:{}/health", still.port)).send().await.unwrap();
+    assert!(response.status().is_success());
+    assert!(!lib.root().join("venvs").exists(), "checking never prepares a repair environment");
+    assert_eq!(std::fs::read(&python).unwrap(), b"not a runnable interpreter");
+    std::fs::remove_file(build.join("uv.lock")).unwrap();
+    let checked = checked_switch_options(basalt.as_ref(), &candidate, opts.clone()).unwrap();
+    assert_eq!(checked.build.unwrap().version, "v0.8.0");
+    assert!(opts.build.is_none(), "the switch pin was not saved");
+    host.shutdown().await;
+}

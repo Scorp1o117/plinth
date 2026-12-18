@@ -1428,6 +1428,8 @@
   "msg.basalt_official_confirm_changed.what": "The check was not confirmed for what it would do now",
   "msg.basalt_official_confirm_changed.why": "{detail} No engine package was downloaded and nothing was imported; show the check again and confirm it.",
   "msg.basalt_pack_unverified": "Unverified third-party pack: {file}, {size, size}, SHA-256 {sha256}. Plinth did not publish these bytes, so it cannot confirm them. It is started as it is and Basalt decides at load.",
+  "msg.basalt_serve_python_unready.what": "Basalt {version} cannot start with its selected Python environment",
+  "msg.basalt_serve_python_unready.why": "{detail}. {mode, select, downloaded {Use this build's isolated Basalt environment; leave the downloaded build folder unchanged.} other {Use this imported release's own .venv.}} Leave the shared Python environment unchanged.",
   "msg.bench_running": "A speed test is already running ({step}).",
   "msg.blob_missing.what": "A file is missing from the library",
   "msg.blob_missing.why": "No content with fingerprint {hash} was found. Download or import the model again.",

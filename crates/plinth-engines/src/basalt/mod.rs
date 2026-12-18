@@ -1124,6 +1124,43 @@ pub(crate) fn serve_python_env(build: &InstalledBuild) -> ServePythonEnv {
     ServePythonEnv::Problem { detail: what }
 }
 
+/// The desktop can relinquish its old host before the new host starts. Use the same Basalt
+/// plan as that start (native packs and GGUF builds are selected differently); keep the
+/// result pinned only in these launch options, never in the saved profile.
+pub fn checked_switch_options(adapter: &dyn EngineAdapter, model: &ModelFiles, mut opts: LaunchOptions) -> Result<LaunchOptions> {
+    if adapter.id() != EngineId::Basalt {
+        return Ok(opts);
+    }
+    let plan = adapter.plan(model, &opts)?;
+    check_serve_start(&plan.build)?;
+    opts.build = Some(plan.build.build);
+    Ok(opts)
+}
+
+/// Start-time check only. Do not reuse the updater's recovery path here: it may prepare files.
+/// A release without a lock has no declared Python environment to validate.
+pub(crate) fn check_serve_start(build: &InstalledBuild) -> Result<Option<PathBuf>> {
+    use plinth_core::msg::Code;
+    match serve_python_env(build) {
+        ServePythonEnv::NotApplicable => Ok(None),
+        ServePythonEnv::Ready { python, .. } => Ok(Some(python)),
+        ServePythonEnv::Problem { detail } => {
+            let (mode, next) = match build.mode {
+                InstallMode::Downloaded => ("downloaded", "Use this build's isolated Basalt environment; do not modify the shared Python or the downloaded build folder."),
+                InstallMode::Referenced | InstallMode::Hardlinked => ("imported", "Use this imported Basalt release's own .venv; do not modify the shared Python."),
+            };
+            let version = &build.build.version;
+            let message = format!("Basalt {version} cannot start: {detail}. {next}");
+            let params = serde_json::Map::from_iter([
+                ("version".to_owned(), json!(version)),
+                ("detail".to_owned(), json!(detail)),
+                ("mode".to_owned(), json!(mode)),
+            ]);
+            Err(Error::refused(Code::BasaltServePythonUnready, message, params))
+        }
+    }
+}
+
 fn converter_ok(dir: &Path) -> bool {
     CONVERTER_FILES.iter().all(|f| dir.join(f).is_file())
 }
@@ -3150,10 +3187,18 @@ impl BasaltAdapter {
             decision = kvsupport::decide(EngineId::Basalt, prepared.options.tuning.cache_type, &facts);
             contents = write(decision.word.unwrap_or("fp16"));
         }
+        let mut args = vec!["serve".into(), "--config".into(), format!("{RUN_DIR}{sep}basalt_config.json")];
+        // v0.8's official serve launcher accepts --python. Bind the actual launch (and its retry)
+        // to the interpreter which passed uv.lock, rather than searching PATH a second time.
+        // No lock, and previews which must not execute Python, keep their previous command.
+        if let Some(python) = prepared.artifacts.get("serve_python") {
+            args.push("--python".into());
+            args.push(python.to_string_lossy().into_owned());
+        }
         LaunchSpec {
             engine: EngineId::Basalt,
             command: prepared.build.server_exe.clone(),
-            args: vec!["serve".into(), "--config".into(), format!("{RUN_DIR}{sep}basalt_config.json")],
+            args,
             env,
             cwd: PathBuf::from(RUN_DIR),
             endpoint: Endpoint { port: prepared.port, health_path: "/health".into(), alias: alias.clone() },
