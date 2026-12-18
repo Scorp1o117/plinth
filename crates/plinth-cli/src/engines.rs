@@ -749,6 +749,13 @@ fn import_official(lib: &LibraryArgs, engine: &str, folder: &Path, release: Opti
     Ok(exit::OK)
 }
 
+/// Single-item import refusals that leave a batch valid: an incomplete folder (missing Python, control
+/// server or release file) or a same version/backend package-shape conflict. I/O, permission, budget,
+/// security and cancellation errors are not in this set and still stop the command.
+fn recoverable_import_error(e: &plinth_engines::Error) -> bool {
+    matches!(e, plinth_engines::Error::ImportIncomplete(_) | plinth_engines::Error::ImportConflict(_))
+}
+
 pub fn engine(cmd: EngineCommand) -> Res<u8> {
     match cmd {
         EngineCommand::List { lib } => list(lib),
@@ -773,12 +780,34 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
                 println!("{msg}");
                 return Ok(exit::MISSING);
             }
+            let pending: Vec<_> = found.into_iter().filter(|f| !f.root.starts_with(ad.library().root())).collect();
+            let batch = pending.len() > 1;
             let mut rows = Vec::new();
-            for f in found {
-                if f.root.starts_with(ad.library().root()) {
-                    continue; // already in the library
-                }
-                let b = a.import(&f, &progress())?;
+            let mut failed = Vec::new();
+            let mut conflicts = Vec::new();
+            let mut had_failure = false;
+            for f in pending {
+                let b = match a.import(&f, &progress()) {
+                    Ok(b) => b,
+                    Err(e) if batch && recoverable_import_error(&e) => {
+                        had_failure = true;
+                        if out::json() {
+                            let (coded, _, message) = out::classify(&e);
+                            let row = json!({
+                                "engine": id.as_str(), "version": f.version, "backend": f.backend, "root": f.root,
+                                "error": { "code": coded.code.as_str(), "params": coded.params, "message": message },
+                            });
+                            if matches!(e, plinth_engines::Error::ImportConflict(_)) {
+                                conflicts.push(row.clone());
+                            }
+                            failed.push(row);
+                        } else {
+                            println!("not imported  {} {} {} -> {}: {e}", id.as_str(), f.version, f.backend.label(), f.root.display());
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 // Strata, PolyStrata and Basalt records are written inside the import; llama.cpp's is written here.
                 plinth_engines::caps::record_build(&ad.library(), &b);
                 if out::json() {
@@ -793,9 +822,17 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
                 }
             }
             if out::json() {
-                out::print_json(json!({ "imported": rows }))?;
+                if had_failure {
+                    let mut summary = json!({ "imported": rows, "failed": failed });
+                    if !conflicts.is_empty() {
+                        summary["conflicts"] = json!(conflicts);
+                    }
+                    out::print_json(summary)?;
+                } else {
+                    out::print_json(json!({ "imported": rows }))?;
+                }
             }
-            Ok(exit::OK)
+            Ok(if had_failure { exit::ERROR } else { exit::OK })
         }
         EngineCommand::Adopt { lib, kind, ready_json, skip_output_hash } => {
             let verify = !skip_output_hash;
@@ -2400,6 +2437,22 @@ mod tests {
             choice(EngineId::Basalt, Tier::Blackwell, Code::EngineChoiceBasaltConverted),
             choice(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
         ]
+    }
+
+    #[test]
+    fn only_typed_per_item_import_refusals_are_recoverable_in_a_batch() {
+        assert!(recoverable_import_error(&plinth_engines::Error::ImportIncomplete("incomplete".into())));
+        assert!(recoverable_import_error(&plinth_engines::Error::ImportConflict("conflict".into())));
+        let path = PathBuf::from("x");
+        let refused = [
+            plinth_engines::Error::Unsupported("other refusal".into()),
+            plinth_engines::Error::Io { path: path.clone(), source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied") },
+            plinth_engines::Error::Cancelled,
+            plinth_engines::Error::AppControlBlocked { path, detail: "blocked".into() },
+        ];
+        for e in &refused {
+            assert!(!recoverable_import_error(e), "a global boundary error must not be swallowed: {e:?}");
+        }
     }
 
     #[test]

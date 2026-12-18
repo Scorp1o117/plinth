@@ -1151,7 +1151,7 @@ impl EngineAdapter for StrataAdapter {
     fn import(&self, found: &FoundBuild, sink: &dyn Progress) -> Result<InstalledBuild> {
         for k in ["python", "control_dir", "release_json"] {
             if !found.components.contains_key(k) {
-                return Err(Error::Unsupported(format!(
+                return Err(Error::ImportIncomplete(format!(
                     "The Strata engine folder {} was found, but not its {}. Give it with --python / --control (the Strata terminal folder with serve/server.py).",
                     found.root.display(),
                     match k {
@@ -1163,11 +1163,13 @@ impl EngineAdapter for StrataAdapter {
             }
         }
         let exe_name = found.server_exe.file_name().and_then(|n| n.to_str()).unwrap_or("strata-q4-lite.exe").to_string();
+        let q4_lite = |name: &str| matches!(name.to_ascii_lowercase().as_str(), "strata-q4-lite.exe" | "strata-q4-lite");
+        let candidate_q4 = q4_lite(&exe_name);
         let meta = BuildMeta {
             build: BuildRef { engine: EngineId::Strata, version: found.version.clone(), backend: found.backend },
             commit: found.commit.clone(),
             server_exe_rel: PathBuf::from(&exe_name),
-            linked_components: if exe_name == "strata-q4-lite.exe" || exe_name == "strata-q4-lite" {
+            linked_components: if candidate_q4 {
                 vec![("gguf_exe".into(), PathBuf::from(crate::platform::exe_spelling(found.components.get("gguf_exe").and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("strata"))))]
             } else {
                 Vec::new()
@@ -1176,6 +1178,25 @@ impl EngineAdapter for StrataAdapter {
             library_components: vec![],
             imported_from: found.root.clone(),
         };
+        // The same version and backend can be either the q4-lite package (strata-q4-lite.exe) or the upstream
+        // strata-engine package (strata.exe). import_build returns the existing folder for the same destination, so a
+        // different shape has to be refused here, before anything is linked or written.
+        if let Some(existing) = engine_build::installed_from(&self.library.build_dir(EngineId::Strata, &meta.build.dir_name())) {
+            let existing_exe = existing.server_exe.file_name().and_then(|n| n.to_str()).unwrap_or("strata.exe").to_string();
+            if q4_lite(&existing_exe) != candidate_q4 {
+                let shape = |q4: bool| if q4 { "q4-lite" } else { "strata-engine" };
+                return Err(Error::ImportConflict(format!(
+                    "Strata {} ({}) is already in the library as the {} package ({}), but {} is the {} package ({}). Plinth keeps one build per version and backend and will not replace a different package type; remove the existing build first if you want to import this one. Nothing was changed.",
+                    found.version,
+                    found.backend.as_str(),
+                    shape(!candidate_q4),
+                    existing_exe,
+                    found.root.display(),
+                    shape(candidate_q4),
+                    exe_name
+                )));
+            }
+        }
         engine_build::import_build(&self.library, &meta, &[LinkItem { from: found.root.clone(), to: PathBuf::from(".") }], sink)
     }
 
@@ -2824,6 +2845,117 @@ mod tests {
         dir.to_path_buf()
     }
 
+    /// A q4-lite package at `dir` (both executables and their receipt hashes, version `version`, CUDA 12).
+    fn q4_lite_folder_at(dir: &Path, version: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let (q4_size, q4_sha) = fixture_file(dir, "strata-q4-lite.exe", b"q4-lite-fixture");
+        let (gguf_size, gguf_sha) = fixture_file(dir, "strata.exe", b"q4-lite-gguf-fixture");
+        let build = format!(r#"{{"version":"{version}","backend":"cuda12","commit":"fixture"}}"#);
+        let (build_size, build_sha) = fixture_file(dir, "BUILD.json", build.as_bytes());
+        let manifest = format!(
+            r#"{{"version":"{version}","backend":"cuda12","files":[{{"path":"strata-q4-lite.exe","bytes":{q4_size},"sha256":"{q4_sha}"}},{{"path":"strata.exe","bytes":{gguf_size},"sha256":"{gguf_sha}"}},{{"path":"BUILD.json","bytes":{build_size},"sha256":"{build_sha}"}}]}}"#
+        );
+        std::fs::write(dir.join("engine-component.json"), manifest).unwrap();
+        dir.to_path_buf()
+    }
+
+    /// An upstream `strata-engine` package at `dir` with an arbitrary version (CUDA 12).
+    fn upstream_folder_version(dir: &Path, version: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let (s1, h1) = fixture_file(dir, "strata.exe", b"strata-exe-fixture");
+        let (s2, h2) = fixture_file(dir, "strata-vision.exe", b"vision");
+        let (s3, h3) = fixture_file(dir, "strata_kq.dll", b"kq");
+        let build = format!(r#"{{"version":"{version}","commit":"fixture","archs":[60,75,89],"cuda":"12.9","vision":"gpu-cuda12"}}"#);
+        let (s4, h4) = fixture_file(dir, "BUILD.json", build.as_bytes());
+        let manifest = format!(
+            r#"{{"schema_version":2,"id":"strata-engine","name":"strata-engine","version":"{version}","platform":"windows-x86_64","backend":"cuda","archs":["sm_60","sm_75","sm_89"],"entrypoint":"strata.exe","variant":"cuda12","files":[{{"path":"strata.exe","sha256":"{h1}","bytes":{s1}}},{{"path":"BUILD.json","sha256":"{h4}","bytes":{s4}}},{{"path":"strata-vision.exe","sha256":"{h2}","bytes":{s2}}},{{"path":"strata_kq.dll","sha256":"{h3}","bytes":{s3}}}],"signature":{{"alg":"ed25519","key_id":"fixture","value":"AAAA"}}}}"#
+        );
+        std::fs::write(dir.join("engine-component.json"), manifest).unwrap();
+        dir.to_path_buf()
+    }
+
+    fn tree_digests(root: &Path) -> std::collections::BTreeMap<String, (u64, String)> {
+        fn walk(base: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, (u64, String)>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(base, &p, out);
+                } else if let Ok(bytes) = std::fs::read(&p) {
+                    out.insert(p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/"), (bytes.len() as u64, plinth_core::hash::sha256_bytes(&bytes)));
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_conflicting_strata_package_shape_is_refused_before_writing_in_both_directions() {
+        for existing_q4 in [true, false] {
+            let t = tempfile::tempdir().unwrap();
+            let lib = Library::new(t.path().join("lib"));
+            let scan_existing = t.path().join("existing");
+            std::fs::create_dir_all(&scan_existing).unwrap();
+            terminal_bundle(&scan_existing.join("terminal"));
+            let existing_dir = if existing_q4 {
+                q4_lite_folder_at(&scan_existing.join("pkg"), "0.1.81")
+            } else {
+                upstream_folder_version(&scan_existing.join("pkg"), "0.1.81")
+            };
+            let source_before = tree_digests(&existing_dir);
+            let a = StrataAdapter::new(lib.clone()).with_scan_dir(&scan_existing, "a folder you added");
+            let found = a.discover_existing();
+            assert_eq!(found.len(), 1, "{found:?}");
+            let first = a.import(&found[0], &crate::adapter::NoProgress).unwrap();
+            let dest = lib.build_dir(EngineId::Strata, "0.1.81-cuda12");
+            assert_eq!(first.root, dest);
+            let existing_before = tree_digests(&first.root);
+            let existing_json_before = std::fs::read(first.root.join("engine.json")).unwrap();
+            let existing_refs = first.components.clone();
+            let existing_exe = first.server_exe.clone();
+            // same-package idempotency: the same folder imports again to the same build with nothing changed
+            let again = a.import(&found[0], &crate::adapter::NoProgress).unwrap();
+            assert_eq!(again.root, first.root);
+            assert_eq!(tree_digests(&first.root), existing_before);
+            assert_eq!(tree_digests(&existing_dir), source_before);
+            // the other package shape for the same version and backend, in its own scan root
+            let scan_other = t.path().join("other");
+            std::fs::create_dir_all(&scan_other).unwrap();
+            terminal_bundle(&scan_other.join("terminal"));
+            let other_dir = if existing_q4 {
+                upstream_folder_version(&scan_other.join("pkg"), "0.1.81")
+            } else {
+                q4_lite_folder_at(&scan_other.join("pkg"), "0.1.81")
+            };
+            let other_before = tree_digests(&other_dir);
+            let b = StrataAdapter::new(lib.clone()).with_scan_dir(&scan_other, "another folder");
+            let other_found = b.discover_existing();
+            assert_eq!(other_found.len(), 1, "{other_found:?}");
+            let err = b.import(&other_found[0], &crate::adapter::NoProgress).unwrap_err();
+            let text = err.to_string();
+            assert!(matches!(err, Error::ImportConflict(_)), "{err:?}");
+            assert!(text.contains("already in the library") && text.contains("0.1.81") && text.contains("cuda12"), "{text}");
+            assert!(text.contains("q4-lite") && text.contains("strata-engine"), "{text}");
+            assert!(text.contains(&other_dir.display().to_string()), "{text}");
+            // nothing in the existing build, its record or its references changed
+            assert_eq!(tree_digests(&first.root), existing_before);
+            assert_eq!(std::fs::read(first.root.join("engine.json")).unwrap(), existing_json_before);
+            let after = engine_build::installed_from(&first.root).unwrap();
+            assert_eq!(after.components, existing_refs);
+            assert_eq!(after.server_exe, existing_exe);
+            assert_eq!(after.mode, first.mode);
+            // the candidate source stayed as it was, and no second folder was written
+            assert_eq!(tree_digests(&other_dir), other_before);
+            let names: Vec<String> = std::fs::read_dir(lib.engines_dir(EngineId::Strata))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, ["0.1.81-cuda12"]);
+        }
+    }
+
     #[test]
     fn an_upstream_strata_engine_folder_is_found_and_importable() {
         let t = tempfile::tempdir().unwrap();
@@ -3073,8 +3205,9 @@ mod tests {
         assert!(f.recognition.as_deref().is_some_and(|r| r.contains("no manifest")), "{:?}", f.recognition);
         // no control bundle in the fixture: the build is listed with the parts import still needs, not hidden
         assert!(!f.missing.is_empty() && f.missing.iter().any(|m| m.contains("control")));
-        let e = a.import(f, &crate::adapter::NoProgress).unwrap_err().to_string();
-        assert!(e.contains("was found, but not its"), "{e}");
+        let err = a.import(f, &crate::adapter::NoProgress).unwrap_err();
+        assert!(matches!(err, Error::ImportIncomplete(_)), "{err:?}");
+        assert!(err.to_string().contains("was found, but not its"), "{err}");
     }
 
     // ---- pictures: the reader in the run config, the bare --vision, and what the plan says -----------------------------

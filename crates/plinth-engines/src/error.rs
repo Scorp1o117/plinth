@@ -70,6 +70,16 @@ pub enum Error {
     #[error("{0}")]
     Unsupported(String),
 
+    /// One build in a scan is not complete enough to import (for example a Strata folder without its Python,
+    /// control server or release file). Other builds in the same scan can still be imported.
+    #[error("{0}")]
+    ImportIncomplete(String),
+
+    /// One build in a scan collides with a different package shape already installed for the same version and
+    /// backend (for example the q4-lite and upstream Strata packages). The existing build is left untouched.
+    #[error("{0}")]
+    ImportConflict(String),
+
     #[error("download of {url} failed: {reason}")]
     Download { url: String, reason: String },
 
@@ -277,6 +287,7 @@ impl plinth_core::msg::HasCode for Error {
             Error::ShardMissing { expected, missing, renamed } => Coded::new(Code::ShardMissing).with("expected", *expected).with("missing", missing.clone()).with("renamed", renamed.clone()).with("ple_reason", ""),
             Error::NoBuild { engine } => Coded::new(Code::NoBuild).with("engine", engine.clone()),
             Error::Unsupported(m) => Coded::new(Code::Unsupported).with("detail", m.clone()),
+            Error::ImportIncomplete(m) | Error::ImportConflict(m) => Coded::new(Code::Unsupported).with("detail", m.clone()),
             Error::Download { url, reason } => Coded::new(Code::EngineDownloadFailed).with("url", url.clone()).with("reason", reason.clone()),
             Error::HashMismatch { path, expected, actual } => {
                 Coded::new(Code::EngineHashMismatch).path("path", path).with("expected", expected.clone()).with("actual", actual.clone())
@@ -480,6 +491,8 @@ mod code_tests {
             Error::ShardMissing { expected: 2, missing: s(), renamed: String::new() },
             Error::NoBuild { engine: s() },
             Error::Unsupported(s()),
+            Error::ImportIncomplete(s()),
+            Error::ImportConflict(s()),
             Error::Download { url: s(), reason: s() },
             Error::HashMismatch { path: p.clone(), expected: s(), actual: s() },
             Error::Archive { archive: p.clone(), reason: s() },
