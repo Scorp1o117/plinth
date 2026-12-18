@@ -630,10 +630,12 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         let requested_engine = req.engine.as_deref().filter(|e| !e.is_empty()).map(str::to_string)
             .or_else(|| card["engine_default"].as_str().map(str::to_string));
         let allow_missing_last = requested_engine.as_deref().and_then(qeng::engine_id) == Some(plinth_engines::EngineId::Strata);
+        let explicit_file_named = explicit_file.is_some();
         let (r2, repo2, req_file, req_id) = (root.clone(), req.repo.clone(), requested.clone(), explicit_id.clone());
         let choice = tokio::task::spawn_blocking(move || match req_id {
             Some(id) if allow_missing_last => super::library::resolve_listed_model_file_allowing_missing_last(&r2, &repo2, None, req_file.as_deref().unwrap_or(""), &id, super::library::ShardCheck::CachedOrFresh),
             Some(id) => super::library::resolve_listed_model_file(&r2, &repo2, None, req_file.as_deref().unwrap_or(""), &id, super::library::ShardCheck::CachedOrFresh),
+            None if explicit_file_named => super::library::resolve_named_local_file(&r2, &repo2, req_file.as_deref().unwrap_or("")),
             None => super::library::resolve_model_file(&r2, &repo2, None, req_file.as_deref().unwrap_or(""), false),
         })
         .await
@@ -1805,14 +1807,17 @@ pub(super) async fn start_adopted_inner(
     app.cross_test_gate("adopted.before.operation").await;
     let host = super::engine::host_for_root(app, &root).await?;
     let _op = host.operation().await;
+    let library_guard = app.library_switch.lock().await;
     let active_before_start = app.library_root().await;
     if !same_library_root(&active_before_start, &root) {
         return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the active library changed to {} while the approved instance for {} was being prepared; nothing was started", active_before_start.display(), root.display())))], &[]));
     }
+    super::instances::verify_prepared_launch_before_stop(&layer, &definition, &launch).await?;
     let outcome = super::engine::stop_current_adopted_for_start(app, h, &matched.alias, false).await?;
     if outcome == super::engine::StartStopOutcome::KeptCurrent {
         return Ok(());
     }
+    drop(library_guard);
     let identity = super::instance_adopt::identity_of_library_id(&matched.library_id);
     let repo = identity.as_ref().map(|i| i.repo.clone()).unwrap_or_default();
     let revision = identity.as_ref().and_then(|i| i.revision.clone());
@@ -2011,9 +2016,11 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
     let selection = if req.revision.is_none() {
         let (r2, repo2, file2, id2) = (root.to_path_buf(), req.repo.clone(), file.clone(), listed_id.clone());
         let allow_missing_last = id == plinth_engines::EngineId::Strata;
+        let local_repo = req.repo.starts_with("local/");
         tokio::task::spawn_blocking(move || match id2 {
             Some(id) if allow_missing_last => super::library::resolve_listed_model_file_allowing_missing_last(&r2, &repo2, None, &file2, &id, super::library::ShardCheck::CachedOrFresh),
             Some(id) => super::library::resolve_listed_model_file(&r2, &repo2, None, &file2, &id, super::library::ShardCheck::CachedOrFresh),
+            None if local_repo && !file2.trim().is_empty() => super::library::resolve_named_local_file(&r2, &repo2, &file2),
             None => super::library::resolve_model_file(&r2, &repo2, None, &file2, false),
         })
         .await
@@ -3529,6 +3536,312 @@ mod tests {
             std::os::unix::fs::symlink(root, &link).expect("symlink alias to the same library");
             link
         }
+    }
+
+    struct RevalidatePrepareGate {
+        armed: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+    }
+    impl RevalidatePrepareGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { armed: std::sync::atomic::AtomicBool::new(false), entered: tokio::sync::Notify::new(), release: tokio::sync::Semaphore::new(0) })
+        }
+        fn arm(&self) { self.armed.store(true, Ordering::SeqCst); }
+        async fn wait_if_armed(&self) {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                let _ = self.release.acquire().await;
+            }
+        }
+    }
+
+    struct GatedRealChildLauncher {
+        inner: RealChildLauncher,
+        gate: Arc<RevalidatePrepareGate>,
+    }
+    impl plinth_engines::instances::InstanceLauncher for GatedRealChildLauncher {
+        fn prepare<'a>(&'a self, definition: &'a plinth_engines::instances::Instance) -> plinth_engines::instances::LaunchFut<'a, Result<plinth_engines::instances::InstanceLaunch, plinth_engines::manage::ManageError>> {
+            Box::pin(async move {
+                self.gate.wait_if_armed().await;
+                self.inner.prepare(definition).await
+            })
+        }
+    }
+
+    async fn gated_desktop_start_rig(t: &tempfile::TempDir, gate: Arc<RevalidatePrepareGate>) -> (Arc<App>, plinth_engines::Library, Arc<crate::real::instances::Instances>, Arc<plinth_engines::host::EngineHost>, String, String) {
+        let lib = plinth_engines::Library::new(t.path().join("lib"));
+        let id_a = "local/alpha/main/alpha.gguf";
+        let id_b = "local/beta/main/beta.gguf";
+        for (id, bytes) in [(id_a, &b"GGUF-ALPHA"[..]), (id_b, &b"GGUF-BETA!"[..])] {
+            let p = lib.root().join("models").join(id.replace('/', std::path::MAIN_SEPARATOR_STR));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+            let sha = plinth_core::hash::sha256_file(&p).unwrap().0;
+            let alias = if id == id_a { "alpha" } else { "beta" };
+            let def = plinth_engines::instances::Instance::new(
+                alias,
+                None,
+                plinth_engines::instances::EngineRef::new(plinth_engines::types::EngineId::LlamaCpp, "b100", plinth_engines::types::Backend::Cpu, None),
+                plinth_engines::instances::ModelRef { sha256: Some(sha), library_id: id.into(), name: id.rsplit('/').next().unwrap().into(), size_bytes: bytes.len() as u64, shards: 1 },
+                plinth_engines::instances::LaunchParams::default(),
+            );
+            plinth_engines::instances::InstanceStore::new(&lib).put(&def).unwrap();
+        }
+        let build_dir = lib.root().join("engines/llama_cpp/b100-cpu");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::write(build_dir.join("llama-server.exe"), b"fake").unwrap();
+        std::fs::write(build_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b100", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        let data = t.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let launcher: Arc<dyn plinth_engines::instances::InstanceLauncher> = Arc::new(GatedRealChildLauncher { inner: RealChildLauncher { lib: lib.clone() }, gate });
+        let inst = Arc::new(crate::real::instances::Instances::build(&lib, None, launcher, &data, true).unwrap());
+        let gw = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+        let host = Arc::new(plinth_engines::host::EngineHost::new(lib.clone(), gw));
+        host.set_adopted_registry(Some(inst.registry.clone()));
+        let app = Arc::new(App::for_test(t.path()));
+        app.settings.lock().unwrap().active_library = Some(lib.root().to_path_buf());
+        *app.slot.lock().await = crate::real::state::Slot::Host(host.clone());
+        *app.instances.lock().unwrap() = Some(inst.clone());
+        (app, lib, inst, host, id_a.into(), id_b.into())
+    }
+
+    async fn cleanup_stale_refusal_rig(
+        app: &Arc<App>,
+        inst: &Arc<crate::real::instances::Instances>,
+        host: &Arc<plinth_engines::host::EngineHost>,
+        lib: &plinth_engines::Library,
+        beta_pid: Option<u32>,
+        beta_port: Option<u16>,
+        old_pid: u32,
+        alpha_model: &Path,
+        beta_model: &Path,
+    ) {
+        let _ = settings::set(app, json!({"library_root": lib.root().to_string_lossy()})).await;
+        let _ = crate::real::cmds::instances_stop_inner(app, None, "alpha").await;
+        let _ = crate::real::cmds::instances_stop_inner(app, None, "beta").await;
+        let _ = host.stop().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        loop {
+            let ok = !plinth_engines::job::process_alive(old_pid)
+                && beta_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && beta_port.is_none_or(port_free)
+                && ( !alpha_model.exists() || plinth_engines::mtp::maintenance_lock(alpha_model).is_ok() )
+                && plinth_engines::mtp::maintenance_lock(beta_model).is_ok();
+            if ok { break; }
+            if std::time::Instant::now() >= deadline {
+                eprintln!("CLEANUP_TIMEOUT old_alive={} beta_alive={:?} beta_free={:?} alpha_lock_ok={} beta_lock_ok={}",
+                    plinth_engines::job::process_alive(old_pid),
+                    beta_pid.map(plinth_engines::job::process_alive),
+                    beta_port.map(port_free),
+                    plinth_engines::mtp::maintenance_lock(alpha_model).is_ok(),
+                    plinth_engines::mtp::maintenance_lock(beta_model).is_ok());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = inst;
+    }
+
+    fn assert_beta_preserved_after_refusal(
+        beta_alive: bool, beta_bound: bool, beta_lock_held: bool, host_running: &Option<(String, u16)>, backend: Option<u16>,
+        beta_port: Option<u16>, http: &(u16, String), summary: &str,
+    ) {
+        assert!(beta_alive, "healthy beta process stayed alive: {summary}");
+        assert!(beta_bound, "healthy beta port stayed bound: {summary}");
+        assert!(beta_lock_held, "healthy beta kept its model lock: {summary}");
+        assert_eq!(host_running.as_ref().map(|(a, _)| a.as_str()), Some("beta"), "host still publishes the healthy beta: {summary}");
+        assert_eq!(backend, beta_port, "gateway backend/route still points at healthy beta: {summary}");
+        assert_eq!(http.0, 200, "loopback HTTP still serves healthy beta: {summary} body={}", http.1);
+        assert!(http.1.contains("answer from beta"), "healthy beta answered over loopback HTTP: {summary} body={}", http.1);
+    }
+
+    /// Devin new 0001: a desktop `instances_start(alpha)` that cached `AlreadyRunning` while a
+    /// host switch paused later re-prepares alpha under `host.operation`. If the active library
+    /// switches while that revalidated preparation awaits, the stale start must refuse BEFORE
+    /// stopping the healthy beta backend that the switch published.
+    #[tokio::test(flavor = "current_thread")]
+    async fn devin_new_0001_library_switch_during_stale_revalidation_keeps_healthy_beta_serving() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let prepare_gate = RevalidatePrepareGate::new();
+        let (app, lib, inst, host, id_a, id_b) = gated_desktop_start_rig(&t, prepare_gate.clone()).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let old_gen = runner_a.view().generation;
+        let old_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+
+        let switch_gate = host.gate("switch.locked");
+        let (adapter, model, opts, hw, start) = beta_switch_parts(&lib, &id_b);
+        let switch = tokio::spawn({
+            let host = host.clone();
+            async move { host.switch_to_ready(adapter, &model, &opts, PresetId::Balanced, &hw, &start, &NoProgress, LoadOrigin::Manual, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), switch_gate.reached()).await.expect("switch paused at switch.locked");
+        prepare_gate.arm();
+        let start_task = tokio::spawn({
+            let app = app.clone();
+            async move { crate::real::cmds::instances_start_inner(&app, None, "alpha").await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let alpha_alive_at_entry = plinth_engines::job::process_alive(old_pid);
+        switch_gate.open();
+        let switch_res = tokio::time::timeout(Duration::from_secs(30), switch).await.expect("switch joins").expect("switch task");
+        let beta_port = switch_res.as_ref().ok().map(|r| r.spec.endpoint.port);
+        let beta_pid = switch_res.as_ref().ok().and_then(|r| r.status.pid);
+        tokio::time::timeout(Duration::from_secs(10), prepare_gate.entered.notified()).await.expect("start reaches revalidation preparation");
+        let beta_healthy_before = beta_pid.is_some_and(plinth_engines::job::process_alive)
+            && beta_port.is_some_and(|p| !port_free(p))
+            && host.gateway.backend().map(|b| b.port) == beta_port;
+        let beta_before_detail = format!(
+            "alive={} bound={} route={:?} beta_port={:?}",
+            beta_pid.is_some_and(plinth_engines::job::process_alive),
+            beta_port.is_some_and(|p| !port_free(p)),
+            host.gateway.backend().map(|b| b.port),
+            beta_port,
+        );
+        let root_b = t.path().join("lib-b");
+        std::fs::create_dir_all(&root_b).unwrap();
+        settings::set(&app, json!({"library_root": root_b.to_string_lossy()})).await.expect("active library switches during revalidation preparation");
+        prepare_gate.release.add_permits(1);
+        let start_res = tokio::time::timeout(Duration::from_secs(30), start_task).await.expect("start joins").expect("join task");
+        let alpha_gen_after = runner_a.view().generation;
+        let beta_alive = beta_pid.is_some_and(plinth_engines::job::process_alive);
+        let beta_bound = beta_port.is_some_and(|p| !port_free(p));
+        let beta_lock_held = plinth_engines::mtp::maintenance_lock(&beta_model).is_err();
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let http = v1_chat(gw_port, "beta").await;
+        let summary = format!(
+            "start_err={:?} beta_pid={:?} beta_port={:?} host_running={:?} backend={:?} alpha_gen={} alpha_pid={:?} before=[{}] http={} body={}",
+            start_res.as_ref().err().map(|e| e.coded.code), beta_pid, beta_port,
+            host_running, backend, alpha_gen_after, runner_a.view().pid, beta_before_detail, http.0, http.1,
+        );
+        cleanup_stale_refusal_rig(&app, &inst, &host, &lib, beta_pid, beta_port, old_pid, &alpha_model, &beta_model).await;
+        assert!(alpha_alive_at_entry, "alpha was healthy while the desktop start waited on host.operation: {summary}");
+        assert!(switch_res.as_ref().is_ok_and(|r| r.spec.endpoint.alias == "beta"), "concurrent switch published beta: {summary}");
+        assert!(beta_healthy_before, "healthy beta was serving before the library switch: {summary}");
+        assert_eq!(start_res.as_ref().err().map(|e| e.coded.code), Some(Code::InstanceInvalid), "changed library must refuse the stale start: {summary}");
+        assert_eq!(alpha_gen_after, old_gen, "no replacement alpha was started: {summary}");
+        assert_beta_preserved_after_refusal(beta_alive, beta_bound, beta_lock_held, &host_running, backend, beta_port, &http, &summary);
+    }
+
+    /// Devin new 0001 (definition identity): changing the instance definition while the stale
+    /// start re-prepares must refuse before the healthy beta backend is stopped; the new
+    /// definition is never started after beta has gone offline.
+    #[tokio::test(flavor = "current_thread")]
+    async fn devin_new_0001_definition_change_during_stale_revalidation_keeps_healthy_beta_serving() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let prepare_gate = RevalidatePrepareGate::new();
+        let (app, lib, inst, host, id_a, id_b) = gated_desktop_start_rig(&t, prepare_gate.clone()).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let old_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+
+        let switch_gate = host.gate("switch.locked");
+        let (adapter, model, opts, hw, start) = beta_switch_parts(&lib, &id_b);
+        let switch = tokio::spawn({
+            let host = host.clone();
+            async move { host.switch_to_ready(adapter, &model, &opts, PresetId::Balanced, &hw, &start, &NoProgress, LoadOrigin::Manual, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), switch_gate.reached()).await.expect("switch paused at switch.locked");
+        prepare_gate.arm();
+        let start_task = tokio::spawn({
+            let app = app.clone();
+            async move { crate::real::cmds::instances_start_inner(&app, None, "alpha").await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        switch_gate.open();
+        let switch_res = tokio::time::timeout(Duration::from_secs(30), switch).await.expect("switch joins").expect("switch task");
+        let beta_port = switch_res.as_ref().ok().map(|r| r.spec.endpoint.port);
+        let beta_pid = switch_res.as_ref().ok().and_then(|r| r.status.pid);
+        tokio::time::timeout(Duration::from_secs(10), prepare_gate.entered.notified()).await.expect("start reaches revalidation preparation");
+        let store = plinth_engines::instances::InstanceStore::new(&lib);
+        let mut changed = store.get("alpha").expect("alpha definition");
+        changed.launch.context = Some(4096);
+        store.put(&changed).expect("definition edited while revalidation awaits");
+        prepare_gate.release.add_permits(1);
+        let start_res = tokio::time::timeout(Duration::from_secs(30), start_task).await.expect("start joins").expect("join task");
+        let beta_alive = beta_pid.is_some_and(plinth_engines::job::process_alive);
+        let beta_bound = beta_port.is_some_and(|p| !port_free(p));
+        let beta_lock_held = plinth_engines::mtp::maintenance_lock(&beta_model).is_err();
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let http = v1_chat(gw_port, "beta").await;
+        let summary = format!(
+            "start_err={:?} beta_pid={:?} beta_port={:?} host_running={:?} backend={:?} http={} body={}",
+            start_res.as_ref().err().map(|e| e.coded.code), beta_pid, beta_port,
+            host_running, backend, http.0, http.1,
+        );
+        cleanup_stale_refusal_rig(&app, &inst, &host, &lib, beta_pid, beta_port, old_pid, &alpha_model, &beta_model).await;
+        assert_eq!(start_res.as_ref().err().map(|e| e.coded.code), Some(Code::InstanceInvalid), "definition edited during preparation must refuse: {summary}");
+        assert_beta_preserved_after_refusal(beta_alive, beta_bound, beta_lock_held, &host_running, backend, beta_port, &http, &summary);
+    }
+
+    /// Devin new 0001 / no check-then-switch window: pause the desktop start after `AlreadyRunning`
+    /// revalidation and before any healthy backend may be stopped, delete the actual prepared
+    /// target, then let it continue. The start must re-verify the real target under the library
+    /// switch guard and refuse before stopping healthy beta.
+    #[tokio::test(flavor = "current_thread")]
+    async fn devin_new_0001_changed_target_before_stop_keeps_healthy_beta_serving() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let old_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+
+        let switch_gate = host.gate("switch.locked");
+        let (adapter, model, opts, hw, start) = beta_switch_parts(&lib, &id_b);
+        let switch = tokio::spawn({
+            let host = host.clone();
+            async move { host.switch_to_ready(adapter, &model, &opts, PresetId::Balanced, &hw, &start, &NoProgress, LoadOrigin::Manual, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), switch_gate.reached()).await.expect("switch paused at switch.locked");
+        let stop_gate = app.test_gate("instances.before.stop");
+        let start_task = tokio::spawn({
+            let app = app.clone();
+            async move { crate::real::cmds::instances_start_inner(&app, None, "alpha").await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        switch_gate.open();
+        let switch_res = tokio::time::timeout(Duration::from_secs(30), switch).await.expect("switch joins").expect("switch task");
+        let beta_port = switch_res.as_ref().ok().map(|r| r.spec.endpoint.port);
+        let beta_pid = switch_res.as_ref().ok().and_then(|r| r.status.pid);
+        tokio::time::timeout(Duration::from_secs(15), stop_gate.reached()).await.expect("start reaches pre-stop validation");
+        std::fs::remove_file(&alpha_model).expect("actual alpha2 target is removed before stop");
+        stop_gate.open();
+        let start_res = tokio::time::timeout(Duration::from_secs(30), start_task).await.expect("start joins").expect("join task");
+        let beta_alive = beta_pid.is_some_and(plinth_engines::job::process_alive);
+        let beta_bound = beta_port.is_some_and(|p| !port_free(p));
+        let beta_lock_held = plinth_engines::mtp::maintenance_lock(&beta_model).is_err();
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let http = v1_chat(gw_port, "beta").await;
+        let summary = format!(
+            "start_err={:?} beta_pid={:?} beta_port={:?} host_running={:?} backend={:?} http={} body={}",
+            start_res.as_ref().err().map(|e| e.coded.code), beta_pid, beta_port,
+            host_running, backend, http.0, http.1,
+        );
+        cleanup_stale_refusal_rig(&app, &inst, &host, &lib, beta_pid, beta_port, old_pid, &alpha_model, &beta_model).await;
+        assert!(start_res.is_err(), "a vanished actual target must refuse the stale start: {summary}");
+        assert_beta_preserved_after_refusal(beta_alive, beta_bound, beta_lock_held, &host_running, backend, beta_port, &http, &summary);
     }
 
     /// r4969346007: a desktop `instances_start` that cached `AlreadyRunning` before waiting on
@@ -5365,6 +5678,90 @@ mod tests {
         assert_eq!(pj["downloads"][1]["name"], json!(shared), "{pj}");
         assert_eq!(pj["downloads"][1]["source_endpoint"], json!(v2_url), "{pj}");
         assert_eq!(stored.files[1].2.as_deref(), Some(expected_v2_sha.as_str()), "queued digest is the selected v2 branch projector: {pj}");
+    }
+
+    /// Devin new 0002: Prepare for a local repository with an explicit file name but no row id
+    /// must resolve that exact listed file only. A missing name is refused, never substring-matched
+    /// to a near quantisation, another path, or a backup model; case-insensitive exact hits and
+    /// path-qualified hits still work, duplicate basenames are ambiguous, an unspecified file keeps
+    /// the normal recommendation, and exact split shard hits stay supported (#364).
+    #[tokio::test]
+    async fn devin_new_0002_local_plan_requires_exact_filename_without_row_id() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        state.settings.lock().unwrap().active_library = Some(root.clone());
+        let handle = exact_llama_handle(&state);
+        let write = |repo: &str, rel: &str, fill: u8| {
+            let path = root.join("models").join(repo.replace('/', std::path::MAIN_SEPARATOR_STR)).join("imported").join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut bytes = plan_model_bytes();
+            if let Some(last) = bytes.last_mut() { *last ^= fill; }
+            std::fs::write(path, bytes).unwrap();
+        };
+        let req = |repo: &str, file: Option<&str>| PlanReq {
+            repo: repo.into(), file: file.map(str::to_string), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: None, download_projector: false,
+        };
+
+        // A valid exact hit plans that file; once it is missing, neither backup nor near quant is a substitute.
+        write("local/demo", "model-Q4.gguf", 1);
+        write("local/demo", "model-Q4-backup.gguf", 2);
+        let before = plan(&state, &handle, req("local/demo", Some("model-Q4.gguf"))).await.expect("exact local file plans");
+        assert_eq!(before["file"], json!("model-Q4.gguf"), "the named file is planned: {before}");
+        assert_eq!(before["repo"], json!("local/demo"), "{before}");
+        std::fs::remove_file(root.join("models/local/demo/imported/model-Q4.gguf")).unwrap();
+        let missing = plan(&state, &handle, req("local/demo", Some("model-Q4.gguf"))).await;
+        assert!(missing.as_ref().is_err_and(|e| e.contains("plan_needs_files")),
+            "a missing named local file must refuse, never plan the backup: {:?}", missing.as_ref().map(|v| v["file"].clone()));
+
+        // Similar quantisation: deleting the exact file never falls through to model-Q4_K_M.gguf via substring.
+        write("local/quant", "model-Q4.gguf", 3);
+        write("local/quant", "model-Q4_K_M.gguf", 4);
+        let quant_exact = plan(&state, &handle, req("local/quant", Some("model-Q4.gguf"))).await.expect("exact quant plans");
+        assert_eq!(quant_exact["file"], json!("model-Q4.gguf"), "{quant_exact}");
+        std::fs::remove_file(root.join("models/local/quant/imported/model-Q4.gguf")).unwrap();
+        let quant_missing = plan(&state, &handle, req("local/quant", Some("model-Q4.gguf"))).await;
+        assert!(quant_missing.is_err(), "a missing Q4 name must not become Q4_K_M: {:?}", quant_missing.as_ref().map(|v| v["file"].clone()));
+        write("local/prefix", "only-Q4_K_M.gguf", 5);
+        let prefix_missing = plan(&state, &handle, req("local/prefix", Some("only-Q4.gguf"))).await;
+        assert!(prefix_missing.is_err(), "a missing filename is not a prefix match: {:?}", prefix_missing.as_ref().map(|v| v["file"].clone()));
+
+        // Paths and case: exact path/basename in another case resolves; another path never borrows a sibling basename.
+        write("local/nested", "nested/Model-Q4.GGUF", 6);
+        let case_hit = plan(&state, &handle, req("local/nested", Some("nested/model-q4.gguf"))).await
+            .unwrap_or_else(|e| panic!("case-insensitive exact path hit plans: {e}"));
+        assert_eq!(case_hit["file"], json!("nested/Model-Q4.GGUF"), "{case_hit}");
+        let base_hit = plan(&state, &handle, req("local/nested", Some("model-q4.gguf"))).await
+            .unwrap_or_else(|e| panic!("unique basename exact hit plans: {e}"));
+        assert_eq!(base_hit["file"], json!("nested/Model-Q4.GGUF"), "{base_hit}");
+        let wrong_path = plan(&state, &handle, req("local/nested", Some("other/model-q4.gguf"))).await;
+        assert!(wrong_path.is_err(), "a missing path must not borrow the nested basename: {:?}", wrong_path.as_ref().map(|v| v["file"].clone()));
+        // Duplicate basename in another folder is ambiguous without a path; the path-qualified hit still resolves.
+        write("local/nested", "other/Model-Q4.GGUF", 7);
+        let ambiguous = plan(&state, &handle, req("local/nested", Some("model-q4.gguf"))).await;
+        assert!(ambiguous.is_err(), "two exact basenames without a path must be ambiguous: {:?}", ambiguous.as_ref().map(|v| v["file"].clone()));
+        let path_qualified = plan(&state, &handle, req("local/nested", Some("nested/model-q4.gguf"))).await
+            .unwrap_or_else(|e| panic!("path-qualified exact hit resolves despite duplicate basename: {e}"));
+        assert_eq!(path_qualified["file"], json!("nested/Model-Q4.GGUF"), "{path_qualified}");
+
+        // No file named keeps the ordinary recommendation (and explicit exact hit still chooses its own file).
+        write("local/recommend", "a-Q4_K_M.gguf", 8);
+        write("local/recommend", "b-Q8_0.gguf", 9);
+        let recommended = plan(&state, &handle, req("local/recommend", None)).await.expect("unspecified file keeps normal recommendation");
+        assert_eq!(recommended["file"], json!("a-Q4_K_M.gguf"), "{recommended}");
+        let explicit_b = plan(&state, &handle, req("local/recommend", Some("b-Q8_0.gguf"))).await.expect("explicit file still plans");
+        assert_eq!(explicit_b["file"], json!("b-Q8_0.gguf"), "{explicit_b}");
+
+        // #364 exact split shard hit without a row id keeps resolving the listed first shard.
+        let split_dir = root.join("models/local/split/imported");
+        std::fs::create_dir_all(&split_dir).unwrap();
+        std::fs::write(split_dir.join("set-00001-of-00002.gguf"), plan_split_part(0, 2, 1)).unwrap();
+        std::fs::write(split_dir.join("set-00002-of-00002.gguf"), plan_split_part(1, 2, 2)).unwrap();
+        let split = plan(&state, &handle, req("local/split", Some("set-00001-of-00002.gguf"))).await.expect("exact split shard plans");
+        assert_eq!(split["file"], json!("set-00001-of-00002.gguf"), "{split}");
     }
 
 }

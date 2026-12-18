@@ -742,7 +742,15 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     if stop_first {
         // Retried by the adopted publication's actual runner identity inside; a failure keeps
         // the publication/page ownership and returns before anything of the successor starts.
+        // The active library is checked under the library switch guard so a switch cannot land
+        // between approval validation and stopping the healthy current model.
+        let library_guard = app.library_switch.lock().await;
+        let active_before_stop = app.library_root().await;
+        if !same_host_root(&active_before_stop, &root) {
+            return Err(fail(ui(Code::InstanceInvalid, &[("detail", json!(format!("the active library changed to {} while {repo} was being prepared for {}; nothing was stopped or started", active_before_stop.display(), root.display())))], &[])));
+        }
         stop_instance_locked(app, handle).await?;
+        drop(library_guard);
         show_starting();
     }
     let host = match host {

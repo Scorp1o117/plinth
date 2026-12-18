@@ -405,7 +405,7 @@ pub(super) struct PreparedStart {
 /// What [`prepare_start`] found: the alias already has a published runner (idempotent start, no new launch), or a
 /// successor launch was prepared and is ready to be started once the previous publication is stopped.
 pub(super) enum PreparedStartOutcome {
-    AlreadyRunning { row: Value, token: plinth_engines::runner::RunnerToken },
+    AlreadyRunning { row: Value, token: plinth_engines::runner::RunnerToken, definition: Instance },
     Prepared(PreparedStart),
 }
 
@@ -430,7 +430,8 @@ pub(super) async fn prepare_start(inst: &Instances, alias: &str) -> Result<Prepa
     if let Some(live) = live.as_ref().filter(|l| l.view.is_published()) {
         let token = inst.registry.runner_handle(&definition.alias).await.map(|r| r.token());
         if let Some(token) = token.filter(|t| t.generation == live.view.generation) {
-            return Ok(PreparedStartOutcome::AlreadyRunning { row: row(&definition, Some(live)), token });
+            let row = row(&definition, Some(live));
+            return Ok(PreparedStartOutcome::AlreadyRunning { row, token, definition });
         }
     }
     let launch = inst.launcher.prepare(&definition).await.map_err(managed)?;
@@ -445,20 +446,83 @@ pub(super) async fn published_runner_token(inst: &Instances, alias: &str) -> Opt
 }
 
 /// Revalidate an `AlreadyRunning` snapshot after acquiring the host operation lock: the cached
-/// row is only reused while that exact runner identity and generation is still published. Once
-/// stale it is discarded and the start is prepared again from the live state under the lock,
-/// before any healthy current model is stopped.
+/// row is only reused while that exact runner identity and generation is still published and the
+/// definition snapshot it was read from is still current. Once stale it is discarded and the start
+/// is prepared again from the live state under the lock, before any healthy current model is stopped.
 pub(super) async fn revalidate_prepared_start(inst: &Instances, alias: &str, prepared: PreparedStartOutcome) -> Result<PreparedStartOutcome, UiErr> {
     match prepared {
-        PreparedStartOutcome::AlreadyRunning { row, token } => {
-            if published_runner_token(inst, alias).await == Some(token) {
-                Ok(PreparedStartOutcome::AlreadyRunning { row, token })
+        PreparedStartOutcome::AlreadyRunning { row, token, definition: snapshot } => {
+            let current = definition(inst, alias)?;
+            if plinth_engines::instances::registry::same_launch_definition(&snapshot, &current)
+                && published_runner_token(inst, alias).await == Some(token)
+            {
+                Ok(PreparedStartOutcome::AlreadyRunning { row, token, definition: current })
             } else {
                 prepare_start(inst, alias).await
             }
         }
-        prepared => Ok(prepared),
+        PreparedStartOutcome::Prepared(prepared) => {
+            let current = definition(inst, &prepared.definition.alias)?;
+            if !plinth_engines::instances::registry::same_launch_definition(&prepared.definition, &current) {
+                return Err(invalid("instance changed during preparation", format!("instance {:?} changed while it was being prepared; nothing was stopped or started", prepared.definition.alias)));
+            }
+            Ok(PreparedStartOutcome::Prepared(prepared))
+        }
     }
+}
+
+/// Re-verify the exact definition and actual model target a prepared successor will run before a
+/// healthy current model may be stopped. This closes the gap between preparation (which can await)
+/// and the stop: a changed definition, vanished/replaced target or hash mismatch is refused here.
+pub(super) async fn verify_prepared_start_before_stop(inst: &Instances, prepared: &PreparedStart) -> Result<(), UiErr> {
+    let current = definition(inst, &prepared.definition.alias)?;
+    if !plinth_engines::instances::registry::same_launch_definition(&prepared.definition, &current) {
+        return Err(invalid("instance changed during preparation", format!("instance {:?} changed before its start was approved; the healthy current model was not stopped", prepared.definition.alias)));
+    }
+    verify_prepared_launch_target(inst, &prepared.definition, &prepared.launch).await
+}
+
+/// The target check for a launch prepared without constructing a [`PreparedStart`] yet (the adopted
+/// direct start keeps its launch alongside the definition snapshot).
+pub(super) async fn verify_prepared_launch_before_stop(inst: &Instances, expected: &Instance, launch: &InstanceLaunch) -> Result<(), UiErr> {
+    let current = definition(inst, &expected.alias)?;
+    if !plinth_engines::instances::registry::same_launch_definition(expected, &current) {
+        return Err(invalid("instance changed during preparation", format!("instance {:?} changed before its start was approved; the healthy current model was not stopped", expected.alias)));
+    }
+    verify_prepared_launch_target(inst, expected, launch).await
+}
+
+async fn verify_prepared_launch_target(inst: &Instances, definition: &Instance, launch: &InstanceLaunch) -> Result<(), UiErr> {
+    let library = plinth_engines::Library::new(inst.library.root());
+    let model = definition.model.clone();
+    let identity = tokio::task::spawn_blocking(move || {
+        plinth_engines::instances::resolve_model_identity(&library, &model, &plinth_engines::adapter::NoProgress)
+    })
+    .await
+    .map_err(|e| UiErr::of(Coded::new(Code::InternalState).with("detail", e.to_string())))?
+    .map_err(managed)?;
+    let files = &launch.prepared.model.files;
+    let same_target = files.first().is_some_and(|first| {
+        *first == identity.path
+            || (first.is_file() && identity.path.is_file() && first.canonicalize().ok() == identity.path.canonicalize().ok())
+    });
+    if !same_target || files.is_empty() || files.iter().any(|p| !p.is_file()) {
+        return Err(managed(ManageError::new(404, Code::ModelNotFound, format!("the prepared target for instance {:?} changed or is missing; nothing was stopped", definition.alias)).with("id", definition.model.library_id.clone())));
+    }
+    Ok(())
+}
+
+/// Re-verify an `AlreadyRunning` row immediately before any healthy backend is stopped: the exact
+/// definition and runner identity/generation must still be current under the library switch guard.
+pub(super) async fn verify_already_running_before_stop(inst: &Instances, expected: &Instance, token: plinth_engines::runner::RunnerToken) -> Result<(), UiErr> {
+    let current = definition(inst, &expected.alias)?;
+    if !plinth_engines::instances::registry::same_launch_definition(expected, &current) {
+        return Err(invalid("instance changed during preparation", format!("instance {:?} changed before its start was approved; the healthy current model was not stopped", expected.alias)));
+    }
+    if published_runner_token(inst, &expected.alias).await != Some(token) {
+        return Err(invalid("runner changed during preparation", format!("the published runner for {:?} changed before its start was approved; the healthy current model was not stopped", expected.alias)));
+    }
+    Ok(())
 }
 
 /// Prepare a restart's successor launch before the old runner is stopped, so a model/config refusal

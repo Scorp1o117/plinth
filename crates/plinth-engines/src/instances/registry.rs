@@ -739,7 +739,7 @@ impl Drop for QueuePermit {
 /// Whether two snapshots name the same launch configuration: every semantic field that decides
 /// what a start runs, while diagnostics (`port`, `last_run`, `last_exit`) and timestamps written
 /// by this instance's own stop/exit are ignored.
-fn same_launch_definition(a: &Instance, b: &Instance) -> bool {
+pub fn same_launch_definition(a: &Instance, b: &Instance) -> bool {
     a.schema == b.schema
         && a.alias == b.alias
         && a.model_alias == b.model_alias

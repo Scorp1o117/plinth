@@ -793,8 +793,29 @@ pub(super) async fn instances_start_inner(app: &Arc<App>, handle: Option<&AppHan
         )));
     }
     let prepared = instances::revalidate_prepared_start(&layer, alias, prepared).await?;
+    #[cfg(test)]
+    app.cross_test_gate("instances.before.stop").await;
+    // Final approval check and the stop it authorises are one critical section with library commits:
+    // no active-library switch can land after the checks below and before a healthy backend is stopped.
+    let library_guard = app.library_switch.lock().await;
+    let active = app.library_root().await;
+    if !same_instance_root(&active, &root) {
+        return Err(UiErr::of(Coded::new(Code::InstanceInvalid).with(
+            "detail",
+            format!("the active library changed to {} while {} was being prepared for {}; nothing was stopped or started", active.display(), alias, root.display()),
+        )));
+    }
+    match &prepared {
+        instances::PreparedStartOutcome::AlreadyRunning { definition, token, .. } => {
+            instances::verify_already_running_before_stop(&layer, definition, *token).await?;
+        }
+        instances::PreparedStartOutcome::Prepared(prepared) => {
+            instances::verify_prepared_start_before_stop(&layer, prepared).await?;
+        }
+    }
     let watch = instances::subscribe_adoption(&layer, alias).await;
     let outcome = engine::stop_current_adopted_for_start(app, handle, alias, false).await?;
+    drop(library_guard);
     let out = match prepared {
         instances::PreparedStartOutcome::AlreadyRunning { row, .. } => row,
         instances::PreparedStartOutcome::Prepared(prepared) => instances::start_prepared(&layer, prepared).await?,
@@ -900,12 +921,24 @@ pub(super) async fn instances_restart_inner(app: &Arc<App>, handle: Option<&AppH
             format!("the active library changed to {} while {} was being prepared for {}; nothing was stopped or started", active.display(), alias, root.display()),
         )));
     }
+    #[cfg(test)]
+    app.cross_test_gate("instances.before.stop").await;
+    let library_guard = app.library_switch.lock().await;
+    let active = app.library_root().await;
+    if !same_instance_root(&active, &root) {
+        return Err(UiErr::of(Coded::new(Code::InstanceInvalid).with(
+            "detail",
+            format!("the active library changed to {} while {} was being prepared for {}; nothing was stopped or started", active.display(), alias, root.display()),
+        )));
+    }
+    instances::verify_prepared_start_before_stop(&layer, &prepared).await?;
     let watch = instances::subscribe_adoption(&layer, alias).await;
     // Stop the current adopted publication first by its exact identity (in multi-instance routing
     // mode an unrelated adopted alias is left running); a failed cleanup keeps ownership/route/locks
     // and returns before the restart starts anything.
     engine::stop_current_adopted_for_start(app, handle, alias, true).await?;
     let stopped = instances::stop(&layer, alias).await?;
+    drop(library_guard);
     let started = instances::start_prepared(&layer, prepared).await?;
     let active_after_start = app.library_root().await;
     if !same_instance_root(&active_after_start, &root) {

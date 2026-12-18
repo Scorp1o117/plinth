@@ -84,6 +84,7 @@ fn build_app() -> Arc<App> {
         ui_path,
         settings: Mutex::new(loaded),
         settings_gate: tokio::sync::Mutex::new(()),
+        library_switch: tokio::sync::Mutex::new(()),
         ui: Mutex::new(ui),
         hw: Mutex::new(None),
         slot: tokio::sync::Mutex::new(Slot::Empty),

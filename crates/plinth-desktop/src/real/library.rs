@@ -902,7 +902,24 @@ pub(super) fn resolve_model_file(root: &Path, repo: &str, revision: Option<&str>
     resolve_model_file_with(root, repo, revision, file, exact_file, ShardCheck::CachedOrFresh)
 }
 
+/// Resolve Prepare's local selection when an explicit file name was given without a row id.
+/// Only that exact listed file answers (its relative path, or its basename when unique inside the
+/// row, case-insensitively as the rest of the locale matching does); a missing or ambiguous name is
+/// refused here and never substring-matched to a near quantization, another path or a backup.
+pub(super) fn resolve_named_local_file(root: &Path, repo: &str, file: &str) -> Option<ResolvedModelFile> {
+    if file.trim().is_empty() {
+        return None;
+    }
+    // Library listing paths use `/`; accept a saved Windows separator spelling for the same listed file.
+    let file = file.replace('\\', "/");
+    resolve_model_file_inner(root, repo, None, &file, false, true, ShardCheck::CachedOrFresh)
+}
+
 pub(super) fn resolve_model_file_with(root: &Path, repo: &str, revision: Option<&str>, file: &str, exact_file: bool, check: ShardCheck) -> Option<ResolvedModelFile> {
+    resolve_model_file_inner(root, repo, revision, file, exact_file, false, check)
+}
+
+fn resolve_model_file_inner(root: &Path, repo: &str, revision: Option<&str>, file: &str, exact_file: bool, exact_named: bool, check: ShardCheck) -> Option<ResolvedModelFile> {
     let (owner, name) = repo.split_once('/')?;
     if !one_folder(owner) || !one_folder(name) {
         return None;
@@ -992,6 +1009,27 @@ pub(super) fn resolve_model_file_with(root: &Path, repo: &str, revision: Option<
             };
             Some(ResolvedModelFile { path, revision: identity.clone(), file: f.path.clone(), launch_file })
         };
+        if exact_named {
+            let exact: Vec<&FolderFile> = candidates
+                .iter()
+                .copied()
+                .filter(|f| {
+                    if file.contains('/') {
+                        f.path.eq_ignore_ascii_case(file)
+                    } else {
+                        f.path.eq_ignore_ascii_case(file)
+                            || f.path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(file))
+                    }
+                })
+                .collect();
+            if exact.len() > 1 {
+                return None;
+            }
+            if let Some(f) = exact.first() {
+                return selected(f);
+            }
+            continue;
+        }
         if exact_file {
             if let Some(f) = candidates.iter().find(|f| f.path == file) { return selected(f); }
             continue;
@@ -4232,5 +4270,42 @@ mod tests {
         assert!(split_part_exists(&namb.join("deep/Q4_K_M"), "Set-Namb", 2, 2), "nested ambiguous extension case blocks AllowMissingLast");
 
         let _ = std::fs::remove_dir_all(&probe);
+    }
+
+    /// Devin new 0002 resolver half: an explicit local filename without a row id must match the
+    /// exact listed file only — a near quantisation, a backup prefix, another path or ambiguous
+    /// duplicate basename is refused; case-insensitive exact/path-qualified hits still resolve,
+    /// and the unspecified-file recommendation is unchanged.
+    #[test]
+    fn named_local_prepare_file_requires_an_exact_unique_hit() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+        let repo = "local/Named";
+        let rev = root.join("models").join("local").join("Named").join("imported");
+        let bytes = gguf_bytes(4096);
+        write(&rev.join("model-Q4.gguf"), &bytes);
+        write(&rev.join("model-Q4-backup.gguf"), &bytes);
+        // Exact top-level hits (case-insensitive) answer with the listed file; missing names never fall
+        // through to a substring/subsequence or another path.
+        assert_eq!(resolve_named_local_file(&root, repo, "model-Q4.gguf").unwrap().path, rev.join("model-Q4.gguf"));
+        assert_eq!(resolve_named_local_file(&root, repo, "MODEL-q4.GGUF").unwrap().path, rev.join("model-Q4.gguf"));
+        assert!(resolve_named_local_file(&root, repo, "model-Q4_K_M.gguf").is_none());
+        assert!(resolve_named_local_file(&root, repo, "other/model-Q4.gguf").is_none());
+        assert!(resolve_named_local_file(&root, repo, "").is_none());
+        // A missing exact name is refused even when a backup model contains it as a prefix.
+        std::fs::remove_file(rev.join("model-Q4.gguf")).unwrap();
+        assert!(resolve_named_local_file(&root, repo, "model-Q4.gguf").is_none(), "never substitute model-Q4-backup.gguf");
+        // A unique basename in a subfolder resolves, and case-insensitive path qualification resolves too.
+        write(&rev.join("nested/Model-Q4.GGUF"), &bytes);
+        assert_eq!(resolve_named_local_file(&root, repo, "model-q4.gguf").unwrap().path, rev.join("nested/Model-Q4.GGUF"));
+        assert_eq!(resolve_named_local_file(&root, repo, "nested/model-q4.gguf").unwrap().path, rev.join("nested/Model-Q4.GGUF"));
+        assert_eq!(resolve_named_local_file(&root, repo, "nested\\model-q4.gguf").unwrap().path, rev.join("nested/Model-Q4.GGUF"), "a saved Windows relative separator names the same listed path");
+        // Duplicate basename in another subfolder is ambiguous without a path; path-qualified still resolves.
+        write(&rev.join("other/Model-Q4.GGUF"), &bytes);
+        assert!(resolve_named_local_file(&root, repo, "model-q4.gguf").is_none(), "two basenames are ambiguous");
+        assert_eq!(resolve_named_local_file(&root, repo, "nested/model-q4.gguf").unwrap().path, rev.join("nested/Model-Q4.GGUF"));
+        assert_eq!(resolve_named_local_file(&root, repo, "other/model-q4.gguf").unwrap().path, rev.join("other/Model-Q4.GGUF"));
+        // The old unspecified-file recommendation still picks a model from the folder.
+        assert!(resolve_model_file(&root, repo, None, "", false).is_some(), "empty name keeps the folder's recommendation");
     }
 }

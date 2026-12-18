@@ -296,6 +296,13 @@ pub struct App {
     /// Held from reading the settings to publishing them, so two changes (the remote switch, a key, a library choice) cannot
     /// interleave their listen change, save and publish. Held across awaits, hence the async mutex.
     pub settings_gate: tokio::sync::Mutex<()>,
+    /// Serializes committing a new active library with the short pre-stop validation and stop of a
+    /// healthy backend. Lock order: `settings_gate -> library_switch`; starts take their own
+    /// `switch_gate -> host.operation -> library_switch` before stopping, never the reverse, and
+    /// preparation/host waits never hold this gate. `settings::set`/`change_settings` take it only
+    /// around the settings commit, so a library switch cannot land between the final approval
+    /// check and the stop it authorises.
+    pub library_switch: tokio::sync::Mutex<()>,
     /// Desktop-only preferences: theme, tutorial progress, current model, saved parameter sets.
     pub ui: Mutex<Value>,
     pub hw: Mutex<Option<Arc<HardwareProfile>>>,
@@ -574,11 +581,13 @@ impl App {
     /// Change the settings under the gate: read, change, validate, save, publish. Nothing is published when the save fails.
     pub async fn change_settings(&self, f: impl FnOnce(&mut Settings)) -> Result<(), plinth_runtime::Error> {
         let _gate = self.settings_gate.lock().await;
+        let _library_gate = self.library_switch.lock().await;
         let mut s = self.settings();
         f(&mut s);
         super::diag::track_secrets(&s);
         self.store.save(&s)?;
         *self.settings.lock().unwrap() = s;
+        drop(_library_gate);
         Ok(())
     }
 
@@ -851,6 +860,7 @@ impl App {
             ui_path: dir.join("desktop-ui.json"),
             settings: Mutex::new(settings),
             settings_gate: tokio::sync::Mutex::new(()),
+            library_switch: tokio::sync::Mutex::new(()),
             ui: Mutex::new(super::settings::load_ui(&dir.join("desktop-ui.json"))),
             hw: Mutex::new(None),
             slot: tokio::sync::Mutex::new(Slot::Empty),
