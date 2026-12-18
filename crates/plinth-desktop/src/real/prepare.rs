@@ -1883,7 +1883,7 @@ pub(super) async fn start_adopted_inner(
     }
     // Validate and prepare the successor before stopping the model that works now. A missing
     // model/build/config refusal leaves the current adopted/supervisor publication untouched.
-    let launch = super::instances::prepare_definition_launch(&layer, &definition).await?;
+    let mut launch = super::instances::prepare_definition_launch(&layer, &definition).await?;
     #[cfg(test)]
     app.cross_test_gate("adopted.before.operation").await;
     let host = super::engine::host_for_root(app, &root).await?;
@@ -1904,6 +1904,9 @@ pub(super) async fn start_adopted_inner(
     let outcome = super::engine::stop_current_adopted_for_start(app, h, &matched.alias, false).await?;
     if outcome == super::engine::StartStopOutcome::KeptCurrent {
         return Ok(());
+    }
+    if outcome == super::engine::StartStopOutcome::Stopped {
+        super::instances::refresh_launch_hardware(&host, &mut launch).await;
     }
     drop(library_guard);
     let identity = super::instance_adopt::identity_of_library_id(&matched.library_id);
@@ -6437,6 +6440,61 @@ mod tests {
         LocalP1Rig { app, lib, inst, host, handle, id, stored, canonical, renamed, second, beta_pid, beta_port, beta_model, gw_port }
     }
 
+    fn padded_split_part(no: u32, count: u32, fill: u8, len: usize) -> Vec<u8> {
+        let mut b = plan_split_part(no, count, fill);
+        assert!(b.len() <= len, "GGUF header {} bytes fits in {}", b.len(), len);
+        b.resize(len, 0);
+        b
+    }
+
+    async fn large_local_p1_rig(t: &tempfile::TempDir, repo: &str, part_len: usize) -> LocalP1Rig {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let (app, lib, inst, host, _id_a, id_b) = desktop_start_rig(t).await;
+        let build_dir = lib.root().join("engines/llama_cpp/b12971-cpu");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        let helper = plinth_engines::contract::fake::helper_executable();
+        let server_name = format!("llama-server{}", std::env::consts::EXE_SUFFIX);
+        std::fs::copy(&helper, build_dir.join(server_name)).expect("copy fake llama server");
+        std::fs::write(build_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b12971", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("healthy beta starts adopted");
+        let runner_b = inst.registry.runner_handle("beta").await.unwrap();
+        let beta_pid = runner_b.view().pid.expect("beta pid");
+        let beta_port = runner_b.view().port.expect("beta port");
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+        let before = v1_chat(gw_port, "beta").await;
+        assert_eq!(before.0, 200, "healthy beta answers before the race");
+        assert!(before.1.contains("answer from beta"));
+
+        let dir = lib.root().join("models").join(repo).join("imported");
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical = dir.join("m-00001-of-00002.gguf");
+        let renamed_rel = "m-00001-of-00002-2.gguf";
+        let renamed = dir.join(renamed_rel);
+        let second = dir.join("m-00002-of-00002.gguf");
+        let first_bytes = padded_split_part(0, 2, 1, part_len);
+        let second_bytes = padded_split_part(1, 2, 2, part_len);
+        std::fs::write(&canonical, &first_bytes).unwrap();
+        std::fs::write(&renamed, &first_bytes).unwrap();
+        std::fs::write(&second, &second_bytes).unwrap();
+        let id = format!("{repo}/imported/{renamed_rel}");
+        let handle = exact_llama_handle(&app);
+        let req = PlanReq {
+            repo: repo.into(), file: Some(renamed_rel.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(lib.root().to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(id.clone()), download_projector: false,
+        };
+        let pj = plan(&app, &handle, req).await.expect("local exact row plans against healthy beta");
+        assert_eq!(pj["library_id"], json!(id));
+        assert_eq!(pj["resolved_shards"].as_array().map(Vec::len), Some(2));
+        let stored = app.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored plan");
+        LocalP1Rig { app, lib, inst, host, handle, id, stored, canonical, renamed, second, beta_pid, beta_port, beta_model, gw_port }
+    }
+
     fn spawn_prepare(rig: &LocalP1Rig, name: &str) -> tokio::task::JoinHandle<()> {
         let (app, handle, stored, name) = (rig.app.clone(), rig.handle.clone(), rig.stored.clone(), name.to_string());
         tokio::spawn(async move {
@@ -6573,6 +6631,187 @@ mod tests {
         cleanup_local_p1(&rig).await;
         let _ = &rig.id;
         let _ = &rig.renamed;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_library_switch_commits_complete_successor_page_row_and_vision_identity() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/SuccessorPage").await;
+        *rig.app.ui.lock().unwrap() = json!({"notifications": false});
+        rig.host.set_hardware_refresh_override(Some(HardwareFacts::default()));
+        let projector = rig.renamed.parent().unwrap().join("mmproj-F16.gguf");
+        std::fs::write(&projector, arch_gguf_bytes("clip", "mmproj")).unwrap();
+        let old_page = rig.app.instance.lock().unwrap().clone();
+        let old_token = old_page.instance_id.clone();
+        assert!(old_token.starts_with("adopted:"), "beta page carries its adopted publication token: {old_token}");
+        assert_eq!((old_page.repo.as_str(), old_page.file.as_str()), ("local/beta", "beta.gguf"));
+        let old_vision = crate::real::chat::vision_state(rig.app.clone(), &old_page).await.expect("old plain beta has a vision state");
+        assert!(!old_vision.projector_present, "old beta has no projector");
+
+        // Let the host's real publication pump/watcher race the UI completion.
+        crate::real::monitor::spawn_pump(rig.app.clone(), rig.handle.clone(), rig.host.metrics.subscribe(), rig.host.running_watch());
+        let started_gate = rig.host.gate("switch.started");
+        let task = spawn_prepare(&rig, "successor-page");
+        tokio::time::timeout(Duration::from_secs(25), started_gate.reached()).await.expect("host publishes the successor and waits at switch.started");
+        let running = rig.host.running().expect("successor is published on the host");
+
+        // Let the host's real monitor pump observe the stop/publish transition, and simulate the old
+        // adopted page exit callback landing in the same window before the UI completion records
+        // the successor row.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let page = rig.app.instance.lock().unwrap().clone();
+            if page.instance_id == running.instance || std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let monitor_page = rig.app.instance.lock().unwrap().clone();
+        assert_eq!(monitor_page.instance_id, running.instance, "the monitor pump observed the published successor");
+        eprintln!("successor mid-switch page before old exit: state={} inst={} owner={:?}", monitor_page.state, monitor_page.instance_id, monitor_page.owner);
+        crate::real::engine::adopted_page_exit(&rig.app, &rig.handle, &old_token, &plinth_engines::host::Ended::Stopped);
+        started_gate.open();
+        tokio::time::timeout(Duration::from_secs(35), task).await.expect("Prepare completes after switch.started").expect("join");
+
+        let page = rig.app.instance.lock().unwrap().clone();
+        let expected_repo = "local/SuccessorPage";
+        let expected_file = "m-00001-of-00002-2.gguf";
+        let summary = format!("page=(state={} repo={} file={} engine={} rev={:?} lib={:?} name={} alias={} pid={} port={} inst={} owner={:?}) running=(alias={} inst={} path={:?})",
+            page.state, page.repo, page.file, page.engine, page.revision, page.library_id, page.name, page.alias, page.pid, page.port, page.instance_id, page.owner,
+            running.alias, running.instance, running.model_path);
+        assert_eq!(page.state, "running", "{summary}");
+        assert_eq!(page.repo, expected_repo, "{summary}");
+        assert_eq!(page.file, expected_file, "{summary}");
+        assert_eq!(page.revision, None, "{summary}");
+        assert_eq!(page.engine, "llama_cpp", "{summary}");
+        assert_eq!(page.name, "SuccessorPage", "{summary}");
+        assert_eq!(page.library_id.as_deref(), Some(rig.id.as_str()), "{summary}");
+        assert_eq!(page.alias, running.alias, "{summary}");
+        assert_eq!(page.instance_id, running.instance, "{summary}");
+        assert_ne!(page.instance_id, old_token, "{summary}");
+        assert!(matches!(page.owner, crate::real::state::Owner::Ui), "the successful UI switch owns the page: {summary}");
+        assert!(page.pid != 0, "{summary}");
+        assert_eq!(page.port, rig.app.settings.lock().unwrap().gateway_port, "{summary}");
+        assert_eq!(page.mmproj, None, "automatic vision is recorded as automatic: {summary}");
+
+        let vision = crate::real::chat::vision_state(rig.app.clone(), &page).await.expect("successor vision state");
+        assert!(vision.projector_present && vision.understands_images, "the successor row sees its projector: {vision:?} {summary}");
+        assert_eq!(vision.projector.as_ref().and_then(|p| p.parent()), Some(projector.parent().unwrap()), "projector belongs to the successor row: {vision:?} {summary}");
+
+        // A late exit callback of the old adopted runner must not clear or rewrite the successor page.
+        crate::real::engine::adopted_page_exit(&rig.app, &rig.handle, &old_token, &plinth_engines::host::Ended::Stopped);
+        crate::real::engine::adopted_page_exit(&rig.app, &rig.handle, &old_token, &plinth_engines::host::Ended::Crashed { exit_code: Some(3), detail: None, run_dir: None });
+        let after_exit = rig.app.instance.lock().unwrap().clone();
+        assert_eq!(after_exit.state, "running", "late old exit leaves the successor running");
+        assert_eq!(after_exit.repo, expected_repo, "late old exit leaves the successor row");
+        assert_eq!(after_exit.file, expected_file, "late old exit leaves the successor file");
+        assert_eq!(after_exit.library_id.as_deref(), Some(rig.id.as_str()), "late old exit leaves the successor library id");
+        assert_eq!(after_exit.instance_id, running.instance, "late old exit leaves the successor instance id");
+        assert_eq!(rig.app.launch_spec.lock().unwrap().as_deref().is_some(), true, "launch spec stays recorded");
+        assert!(rig.app.run_dir.lock().unwrap().is_some(), "run dir stays recorded");
+        cleanup_local_p1(&rig).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_library_switch_refusal_keeps_the_old_page_identity_and_vision() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/RefusedPage").await;
+        *rig.app.ui.lock().unwrap() = json!({"notifications": false});
+        rig.host.set_hardware_refresh_override(Some(HardwareFacts::default()));
+        let old_page = rig.app.instance.lock().unwrap().clone();
+        let old_vision_path = find_model_path(&rig.lib.root(), &old_page.repo, &old_page.file);
+        let gate = rig.host.gate("switch.requested");
+        let task = spawn_prepare(&rig, "refused-page");
+        tokio::time::timeout(Duration::from_secs(25), gate.reached()).await.expect("Prepare waits at switch.requested");
+        let before_modified = std::fs::metadata(&rig.canonical).unwrap().modified().unwrap();
+        let changed = plan_split_part(0, 2, 9);
+        assert_eq!(changed.len(), std::fs::metadata(&rig.canonical).unwrap().len() as usize);
+        std::fs::write(&rig.canonical, &changed).unwrap();
+        std::fs::File::options().write(true).open(&rig.canonical).unwrap().set_modified(before_modified).unwrap();
+        gate.open();
+        tokio::time::timeout(Duration::from_secs(35), task).await.expect("Prepare finishes after the gate").expect("join");
+        let page = rig.app.instance.lock().unwrap().clone();
+        let after = v1_chat(rig.gw_port, "beta").await;
+        let summary = format!("old=(state={} repo={} file={} engine={} rev={:?} lib={:?} name={} alias={} pid={} port={} inst={} mmproj={:?}) page=(state={} repo={} file={} engine={} rev={:?} lib={:?} name={} alias={} pid={} port={} inst={} mmproj={:?})",
+            old_page.state, old_page.repo, old_page.file, old_page.engine, old_page.revision, old_page.library_id, old_page.name, old_page.alias, old_page.pid, old_page.port, old_page.instance_id, old_page.mmproj,
+            page.state, page.repo, page.file, page.engine, page.revision, page.library_id, page.name, page.alias, page.pid, page.port, page.instance_id, page.mmproj);
+        assert_eq!(page.state, old_page.state, "{summary}");
+        assert_eq!(page.repo, old_page.repo, "{summary}");
+        assert_eq!(page.file, old_page.file, "{summary}");
+        assert_eq!(page.engine, old_page.engine, "{summary}");
+        assert_eq!(page.revision, old_page.revision, "{summary}");
+        assert_eq!(page.library_id, old_page.library_id, "{summary}");
+        assert_eq!(page.name, old_page.name, "{summary}");
+        assert_eq!(page.alias, old_page.alias, "{summary}");
+        assert_eq!(page.pid, old_page.pid, "{summary}");
+        assert_eq!(page.port, old_page.port, "{summary}");
+        assert_eq!(page.instance_id, old_page.instance_id, "{summary}");
+        assert_eq!(page.mmproj, old_page.mmproj, "{summary}");
+        assert!(matches!(page.owner, crate::real::state::Owner::Ui), "{summary}");
+        assert_eq!(find_model_path(&rig.lib.root(), &page.repo, &page.file), old_vision_path, "old page vision path preserved: {summary}");
+        assert_local_p1_beta_still_serves(&rig, &summary);
+        assert_eq!(after.0, 200, "loopback HTTP still serves beta: {summary}");
+        assert!(after.1.contains("answer from beta"), "loopback answer came from beta: {summary}");
+        cleanup_local_p1(&rig).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_stop_unsampled_edit_with_restored_mtime_is_refused_without_post_stop_full_hash() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = large_local_p1_rig(&t, "local/UnsampledEdit", 1 << 20).await;
+        *rig.app.ui.lock().unwrap() = json!({"notifications": false});
+        rig.host.set_hardware_refresh_override(Some(HardwareFacts::default()));
+        plinth_core::hash::test_hooks::reset_file_hashes(&rig.canonical);
+        plinth_core::hash::test_hooks::reset_file_hashes(&rig.second);
+        let stop_gate = rig.host.gate("switch.stopped");
+        let task = spawn_prepare(&rig, "unsampled-post-stop");
+        tokio::time::timeout(Duration::from_secs(25), stop_gate.reached()).await.expect("Prepare reaches switch.stopped after full pre-stop hashing");
+        let canonical_at_stop = plinth_core::hash::test_hooks::file_hashes(&rig.canonical);
+        let second_at_stop = plinth_core::hash::test_hooks::file_hashes(&rig.second);
+        assert!(canonical_at_stop >= 1 && second_at_stop >= 1, "both approved shards were fully hashed under the lock before stop: {canonical_at_stop}/{second_at_stop}");
+        assert!(rig.host.running().is_none() && rig.host.adopted_run().is_none(), "old resident stopped at switch.stopped");
+
+        let before_modified = std::fs::metadata(&rig.second).unwrap().modified().unwrap();
+        let before_stat = plinth_runtime::digests::stat(&rig.second).unwrap();
+        let before_identity = plinth_runtime::filelock::identity_of(&rig.second).unwrap().token();
+        let before_witness = plinth_runtime::digests::witness(&rig.second).unwrap();
+        let before_sha = plinth_core::hash::sha256_file(&rig.second).unwrap().0;
+        let off: u64 = 128 * 1024;
+        let len = std::fs::metadata(&rig.second).unwrap().len();
+        assert!(off + 1 < len / 2 - 64 * 1024, "the chosen byte lies outside the sampled first/middle/last windows");
+        {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let mut f = std::fs::File::options().read(true).write(true).open(&rig.second).unwrap();
+            let mut one = [0u8; 1];
+            f.seek(SeekFrom::Start(off)).unwrap();
+            f.read_exact(&mut one).unwrap();
+            f.seek(SeekFrom::Start(off)).unwrap();
+            f.write_all(&[one[0] ^ 0x01]).unwrap();
+            f.flush().unwrap();
+            f.set_modified(before_modified).unwrap();
+        }
+        let after_stat = plinth_runtime::digests::stat(&rig.second).unwrap();
+        let after_identity = plinth_runtime::filelock::identity_of(&rig.second).unwrap().token();
+        let after_witness = plinth_runtime::digests::witness(&rig.second).unwrap();
+        let after_sha = plinth_core::hash::sha256_file(&rig.second).unwrap().0;
+        assert_eq!(before_identity, after_identity, "in-place one-byte edit keeps the file identity");
+        assert_eq!(before_stat, after_stat, "in-place edit with restored mtime keeps size and stat pair");
+        assert_eq!(before_witness, after_witness, "the unsampled byte leaves the sample witness unchanged");
+        assert_ne!(before_sha, after_sha, "the full digest changed");
+        let canonical_before_gate = plinth_core::hash::test_hooks::file_hashes(&rig.canonical);
+        let second_before_gate = plinth_core::hash::test_hooks::file_hashes(&rig.second);
+        stop_gate.open();
+        tokio::time::timeout(Duration::from_secs(45), task).await.expect("Prepare finishes after switch.stopped").expect("join");
+        let running = rig.host.running().map(|r| r.alias);
+        let backend = rig.host.gateway.backend().map(|b| b.port);
+        let canonical_after = plinth_core::hash::test_hooks::file_hashes(&rig.canonical);
+        let second_after = plinth_core::hash::test_hooks::file_hashes(&rig.second);
+        let summary = format!("running={running:?} backend={backend:?} hashes_at_stop={canonical_at_stop}/{second_at_stop} hashes_before_gate={canonical_before_gate}/{second_before_gate} hashes_after={canonical_after}/{second_after} offset={off} before_sha={before_sha} after_sha={after_sha}");
+        cleanup_local_p1(&rig).await;
+        assert_eq!(canonical_after, canonical_before_gate, "no full hash of the first shard after stop: {summary}");
+        assert_eq!(second_after, second_before_gate, "no full hash of the later shard after stop: {summary}");
+        assert!(running.is_none(), "the unsampled post-stop edit must be refused, not launched: {summary}");
+        assert!(backend.is_none(), "the refused successor is not routed: {summary}");
     }
 
 }

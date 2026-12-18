@@ -41,6 +41,10 @@ struct ApprovedWatch {
     stat: Option<(u64, i64)>,
     identity: Option<String>,
     witness: Option<String>,
+    sha256: String,
+    /// OS change indicator covering every write; `None` when this filesystem cannot guarantee
+    /// one, in which case the post-stop check falls back to a full SHA-256.
+    change: Option<plinth_runtime::digests::ChangeStamp>,
 }
 
 fn same_approved_path(actual: &std::path::Path, expected: &std::path::Path) -> bool {
@@ -65,17 +69,27 @@ fn verify_approved_shards(model: &ModelFiles, approved: &[ApprovedShard]) -> std
         }
         let before = plinth_runtime::digests::stat(path);
         let before_id = plinth_runtime::filelock::identity_of(path).ok().map(|id| id.token());
+        let before_change = plinth_runtime::digests::change_stamp(path);
         if before.is_none() || before_id.is_none() || before.is_none_or(|(size, _)| size != want.size) {
             return Err(format!("the approved shard {} is missing or has a different size", path.display()));
         }
         let (sha, n) = plinth_core::hash::sha256_file(path).map_err(|e| format!("the approved shard {} could not be read: {e}", path.display()))?;
         let after = plinth_runtime::digests::stat(path);
         let after_id = plinth_runtime::filelock::identity_of(path).ok().map(|id| id.token());
-        if before != after || before_id != after_id || n != want.size || !sha.eq_ignore_ascii_case(&want.sha256) {
+        let witness = plinth_runtime::digests::witness(path);
+        let after_change = plinth_runtime::digests::change_stamp(path);
+        if before != after || before_id != after_id || before_change != after_change || n != want.size || !sha.eq_ignore_ascii_case(&want.sha256) {
             return Err(format!("the approved shard {} changed or no longer matches its approved SHA-256", path.display()));
         }
-        let witness = plinth_runtime::digests::witness(path);
-        watch.push(ApprovedWatch { path: path.clone(), size: want.size, stat: after, identity: after_id, witness });
+        watch.push(ApprovedWatch {
+            path: path.clone(),
+            size: want.size,
+            stat: after,
+            identity: after_id,
+            witness,
+            sha256: sha.to_ascii_lowercase(),
+            change: after_change,
+        });
     }
     Ok(watch)
 }
@@ -86,12 +100,32 @@ fn approved_watch_matches(watch: &[ApprovedWatch]) -> std::result::Result<(), St
     for w in watch {
         let stat = plinth_runtime::digests::stat(&w.path);
         let identity = plinth_runtime::filelock::identity_of(&w.path).ok().map(|id| id.token());
-        // The full SHA-256 already completed before the stop. After it, compare the file identity,
-        // stat pair and the small first/middle/last byte sample (not the whole model) so an
-        // in-place same-size replacement with a restored mtime is still refused.
         let witness = plinth_runtime::digests::witness(&w.path);
         if stat != w.stat || identity != w.identity || stat.is_none_or(|(size, _)| size != w.size) || witness != w.witness {
             return Err(format!("the approved shard {} changed after its content was verified", w.path.display()));
+        }
+        // The full SHA-256 already completed before the stop. After it, compare the OS change
+        // indicator (change time / ctime), which advances on every write even when the size,
+        // file identity, sampled bytes and mtime are restored; no full read during downtime.
+        match &w.change {
+            Some(expected) => {
+                if plinth_runtime::digests::change_stamp(&w.path).as_ref() != Some(expected) {
+                    return Err(format!("the approved shard {} changed after its content was verified", w.path.display()));
+                }
+            }
+            None => {
+                // Safe fallback where the platform/filesystem gives no reliable change indicator:
+                // verify the full content again rather than launching bytes nobody checked.
+                let before = plinth_runtime::digests::stat(&w.path);
+                let before_id = plinth_runtime::filelock::identity_of(&w.path).ok().map(|id| id.token());
+                let (sha, n) = plinth_core::hash::sha256_file(&w.path)
+                    .map_err(|e| format!("the approved shard {} could not be read again: {e}", w.path.display()))?;
+                let after = plinth_runtime::digests::stat(&w.path);
+                let after_id = plinth_runtime::filelock::identity_of(&w.path).ok().map(|id| id.token());
+                if before != after || before_id != after_id || n != w.size || !sha.eq_ignore_ascii_case(&w.sha256) {
+                    return Err(format!("the approved shard {} changed after its content was verified", w.path.display()));
+                }
+            }
         }
     }
     Ok(())
@@ -175,6 +209,8 @@ pub struct EngineHost {
     gates: std::sync::Mutex<HashMap<&'static str, Arc<Gate>>>,
     /// Test override of the free-RAM read the start floor uses: `Some(None)` is "the system will not say".
     free_ram_override: std::sync::Mutex<Option<Option<u64>>>,
+    /// Test override of the hardware facts read after a resident was stopped for a replacement.
+    hardware_refresh_override: std::sync::Mutex<Option<HardwareFacts>>,
 }
 
 /// A pause point inside the host's start and stop sequences, for tests that must hit one interleaving exactly.
@@ -559,6 +595,43 @@ impl EngineHost {
             op: tokio::sync::Mutex::new(()),
             gates: Default::default(),
             free_ram_override: Default::default(),
+            hardware_refresh_override: Default::default(),
+        }
+    }
+
+    /// Test override of the fresh hardware facts a replacement start reads after it has
+    /// stopped the old resident. `None` reads the machine for real.
+    #[doc(hidden)]
+    pub fn set_hardware_refresh_override(&self, v: Option<HardwareFacts>) {
+        *self.hardware_refresh_override.lock().unwrap_or_else(|p| p.into_inner()) = v;
+    }
+
+    /// Hardware facts for the successor launch, read after the previous resident has stopped so
+    /// its VRAM is no longer counted as occupied. The GPU roster must match the pre-stop facts
+    /// (same cards and total memory); if it does not (a failed/partial probe), the pre-stop roster
+    /// is kept with free memory unknown so the engine decides instead of a wrong CPU fallback or
+    /// stale budget. A machine with no GPUs keeps its facts unchanged.
+    #[doc(hidden)]
+    pub fn hardware_after_stop(&self, before: &HardwareFacts) -> HardwareFacts {
+        if before.gpus.is_empty() {
+            return before.clone();
+        }
+        let after = match self.hardware_refresh_override.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            Some(h) => h,
+            None => HardwareFacts::probe_basic(),
+        };
+        let same_roster = before.gpus.len() == after.gpus.len()
+            && before.gpus.iter().zip(&after.gpus).all(|(a, b)| {
+                a.name == b.name && a.vendor == b.vendor && a.vram_total_mib == b.vram_total_mib
+            });
+        if same_roster {
+            after
+        } else {
+            let mut fallback = before.clone();
+            for g in &mut fallback.gpus {
+                g.vram_free_mib = None;
+            }
+            fallback
         }
     }
 
@@ -1248,17 +1321,11 @@ impl EngineHost {
             .into_iter()
             .find(|p| p.id == preset)
             .ok_or_else(|| crate::error::Error::Unsupported(format!("{} has no preset {}", adapter.id(), preset.as_str())))?;
-        // The engine's own memory figure, before anything else: it is a note for the report, not a gate (see
-        // `ram_floor_note`), and it must not stop the model that is running now.
-        let ram_note = self.ram_floor_note(adapter.id(), hw);
         // Plan and prepare first: a bad request must not stop the model that is running now. It is made under the locks taken above,
-        // and it is made again from scratch for a retry, under that attempt's locks (see the loop).
+        // and it is made again from scratch for a retry, under that attempt's locks (see the loop). The final,
+        // hardware-dependent launch spec and notes are built after a resident replacement has stopped, from
+        // fresh facts (see below), so automatic GPU placement does not use the VRAM the outgoing model held.
         let (mut plan, mut prepared) = self.plan_and_prepare(&*adapter, model, opts, hw, approved, conversions, sink)?;
-        let mut spec = adapter.launch_spec(&prepared, &preset, hw);
-        let mut notes = adapter.launch_notes(&prepared, hw);
-        if let Some(n) = ram_note {
-            notes.push(n);
-        }
 
         // What this build can do is written down once per build (and, for a native pack, once per model): a build with no valid record gets
         // one now, before anything is stopped. It only reads and writes `plinth-caps.json` in the build's folder and runs the build's own
@@ -1280,6 +1347,7 @@ impl EngineHost {
         // gateway route, process, port and locks stay exactly as they are and nothing starts.
         // An unadopted runner still owning its tree (for example an unapproved cleanup-stuck
         // launch) also blocks the switch instead of letting a successor start beside it.
+        let replaced_resident = self.running().is_some() || self.adopted_run().is_some();
         self.refuse_pending_registry_switch().await?;
         if let Some(ad) = self.adopted_run() {
             self.stop_adopted_for_switch(&ad).await?;
@@ -1293,6 +1361,15 @@ impl EngineHost {
             Err(e) => return Err(e),
         }
         self.sync_point("switch.stopped").await;
+        // The old resident is gone: rebuild the hardware-dependent spec, notes and retry spec from
+        // current facts (fresh VRAM, including any other running instance's occupancy). Explicit
+        // options and the effective card set stay in the adapter's own planner.
+        let launch_hw = if replaced_resident { self.hardware_after_stop(hw) } else { hw.clone() };
+        let mut spec = adapter.launch_spec(&prepared, &preset, &launch_hw);
+        let mut notes = adapter.launch_notes(&prepared, &launch_hw);
+        if let Some(n) = self.ram_floor_note(adapter.id(), &launch_hw) {
+            notes.push(n);
+        }
         let mut started = None;
         let mut last_error: Option<crate::error::Error> = None;
         let model_file = model.shards.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| model.name.clone());
@@ -1315,10 +1392,10 @@ impl EngineHost {
                         return Err(inputs_refusal(model, &why));
                     }
                     let failure = last_error.as_ref().map(|e| e.to_string()).unwrap_or_default();
-                    let (again_plan, again_prepared) = self.plan_and_prepare(&*adapter, model, opts, hw, approved, conversions, sink)?;
+                    let (again_plan, again_prepared) = self.plan_and_prepare(&*adapter, model, opts, &launch_hw, approved, conversions, sink)?;
                     plan = again_plan;
                     prepared = again_prepared;
-                    match adapter.retry_launch(&prepared, &preset, hw, &failure) {
+                    match adapter.retry_launch(&prepared, &preset, &launch_hw, &failure) {
                         Some((again, why)) => {
                             notes.push(why);
                             spec = again;
@@ -1425,7 +1502,7 @@ impl EngineHost {
                         native_messages: native,
                         engine: Some(adapter.id()),
                     }));
-                    *self.last_switch.lock().unwrap() = Some(Restart { adapter: adapter.clone(), model: model.clone(), opts: opts.clone(), preset: preset.id, hw: hw.clone(), ready_timeout: start.ready_timeout, origin });
+                    *self.last_switch.lock().unwrap() = Some(Restart { adapter: adapter.clone(), model: model.clone(), opts: opts.clone(), preset: preset.id, hw: launch_hw.clone(), ready_timeout: start.ready_timeout, origin });
                     self.publish_running_locked(RunInfo {
                         engine: plan.engine,
                         build: plan.build.build.clone(),
@@ -1434,7 +1511,7 @@ impl EngineHost {
                         model_path: model.shards.first().cloned().unwrap_or_default(),
                         options: opts.clone(),
                         preset: preset.id,
-                        hardware: hw.clone(),
+                        hardware: launch_hw.clone(),
                         origin,
                         port: spec.endpoint.port,
                         alias: spec.endpoint.alias.clone(),
@@ -1799,5 +1876,48 @@ fn mark_update_undone(rep: &mut crate::update::UpdateReport, old: Option<&crate:
 
 fn first_line(e: &crate::error::Error) -> String {
     e.to_string().lines().next().unwrap_or("").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unsampled_watch(path: &std::path::Path, change: Option<plinth_runtime::digests::ChangeStamp>) -> ApprovedWatch {
+        let stat = plinth_runtime::digests::stat(path);
+        let identity = plinth_runtime::filelock::identity_of(path).ok().map(|id| id.token());
+        let witness = plinth_runtime::digests::witness(path);
+        let sha256 = plinth_core::hash::sha256_file(path).unwrap().0;
+        ApprovedWatch {
+            path: path.to_path_buf(),
+            size: stat.unwrap().0,
+            stat,
+            identity,
+            witness,
+            sha256,
+            change,
+        }
+    }
+
+    #[test]
+    fn fallback_full_hash_refuses_an_unsampled_edit_when_no_change_stamp_is_guaranteed() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("shard.gguf");
+        std::fs::write(&p, vec![0u8; 1 << 20]).unwrap();
+        let watch = vec![unsampled_watch(&p, None)];
+        assert!(approved_watch_matches(&watch).is_ok(), "unchanged shard passes the fallback check");
+        let mtime = std::fs::metadata(&p).unwrap().modified().unwrap();
+        {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let mut f = std::fs::File::options().read(true).write(true).open(&p).unwrap();
+            let mut one = [0u8; 1];
+            f.seek(SeekFrom::Start(128 * 1024)).unwrap();
+            f.read_exact(&mut one).unwrap();
+            f.seek(SeekFrom::Start(128 * 1024)).unwrap();
+            f.write_all(&[one[0] ^ 0x55]).unwrap();
+            f.flush().unwrap();
+            f.set_modified(mtime).unwrap();
+        }
+        assert!(approved_watch_matches(&watch).is_err(), "the full-hash fallback refuses changed bytes outside the sample");
+    }
 }
 

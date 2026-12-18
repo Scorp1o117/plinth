@@ -863,8 +863,6 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     for n in &rep.notes {
         app.log(handle, "info", "engines", n.clone());
     }
-    *app.launch_spec.lock().unwrap() = Some(cmd);
-    *app.run_dir.lock().unwrap() = Some(rep.status.run_dir.clone());
     let after = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.unwrap_or_default();
     let vram_used = match (vram_before, free_vram_of_all(&after)) {
         (Some(b), Some(a)) if b > a => (b - a) as u32,
@@ -873,20 +871,42 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     let pid = rep.status.pid.unwrap_or(0);
     let ram = tokio::task::spawn_blocking(move || proc_mem_mb(pid)).await.unwrap_or(0);
     let ctx = ["-c", "--max-ctx", "--max-context", "--max_context"].iter().find_map(|f| arg_after(&rep.spec.args, f)).and_then(|c| c.parse().ok()).unwrap_or(0);
-    set_instance(app, handle, |i| {
-        i.state = "running";
-        i.port = app.settings.lock().unwrap().gateway_port;
-        i.pid = pid;
-        i.vram_mb = vram_used;
-        i.ram_mb = ram;
-        i.ctx = ctx;
-        i.started_ms = now_ms();
-        i.alias = rep.spec.endpoint.alias.clone();
-        i.profile = profile_used.clone().unwrap_or_default();
-        // The engine this page shows: a metrics event of an older instance must not act on it.
-        i.instance_id = rep.status.id.clone();
-        i.message = Some(Coded::new(Code::InstRunning));
+    // Commit the complete successor identity in one page write, after the host published it and
+    // before any old adopted callback can clear the page. A monitor takeover that landed during
+    // the start is replaced here; later monitor events see this exact instance id as UI-owned.
+    let port = app.settings.lock().unwrap().gateway_port;
+    let revision_page = super::library::loaded_revision(&root, &path);
+    let successor = Instance {
+        state: "running",
+        repo: repo.to_string(),
+        revision: revision_page,
+        library_id: model_id.clone(),
+        name: name.clone(),
+        file: file.to_string(),
+        engine: eng_id.to_string(),
+        port,
+        pid,
+        vram_mb: vram_used,
+        ram_mb: ram,
+        ctx,
+        started_ms: now_ms(),
+        tok_s_hint: 0.0,
+        message: Some(Coded::new(Code::InstRunning)),
+        alias: rep.spec.endpoint.alias.clone(),
+        origin: "manual",
+        profile: profile_used.clone().unwrap_or_default(),
+        fallback: None,
+        owner: Owner::Ui,
+        instance_id: rep.status.id.clone(),
+        mmproj: opts.mmproj.clone(),
+    };
+    set_instance(app, handle, move |i| {
+        *i = successor;
     });
+    // The page now carries the successor's instance id, so a late old adopted exit callback no
+    // longer matches and returns without clearing these fields.
+    *app.launch_spec.lock().unwrap() = Some(cmd);
+    *app.run_dir.lock().unwrap() = Some(rep.status.run_dir.clone());
     let addr = app.gateway_addr.lock().unwrap().clone();
     app.log(handle, "info", "engines", format!("{name} is ready · {eng_label} · unified API http://{addr}/v1 · about {vram_used} MB of video memory"));
     super::notify::send(app, handle, "ready", "model_ready", &[("name", json!(name)), ("engine", json!(eng_label)), ("addr", json!(addr))]);

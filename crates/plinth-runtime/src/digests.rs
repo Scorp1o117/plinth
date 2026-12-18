@@ -25,6 +25,7 @@
 //! what a folder was meant to contain, not which version of the file was hashed, so it never stands in for hashing.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -96,6 +97,101 @@ pub fn stat(p: &Path) -> Option<(u64, i64)> {
     let m = std::fs::metadata(p).ok()?;
     let t = i64::try_from(m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()).ok()?;
     Some((m.len(), t))
+}
+
+/// An OS change indicator that advances on every write, including a same-size in-place edit whose
+/// modification time is later restored. It is the NTFS/ReFS change time on Windows and the POSIX
+/// inode change time (`ctime`) on Linux filesystems that keep it reliably. `None` means this
+/// platform/filesystem cannot guarantee it; callers then fall back to a full content check
+/// instead of trusting the cheap sample.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeStamp {
+    stamp: (i64, i64),
+}
+
+#[cfg(windows)]
+pub fn change_stamp(path: &Path) -> Option<ChangeStamp> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW, FILE_BASIC_INFO};
+
+    let file = File::open(path).ok()?;
+    let handle = file.as_raw_handle() as HANDLE;
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            &mut info as *mut FILE_BASIC_INFO as *mut core::ffi::c_void,
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let mut name = [0u16; 32];
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            handle,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    let fs = String::from_utf16_lossy(&name[..len]).to_ascii_lowercase();
+    // ChangeTime is reliably maintained by NTFS and ReFS. FAT/exFAT and unknown filesystems do
+    // not promise it (it can alias the writable modification time), so they take the full-hash
+    // fallback instead of trusting a value that could be restored with the mtime.
+    if fs != "ntfs" && fs != "refs" {
+        return None;
+    }
+    Some(ChangeStamp { stamp: (info.ChangeTime, 0) })
+}
+
+#[cfg(target_os = "linux")]
+pub fn change_stamp(path: &Path) -> Option<ChangeStamp> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } != 0 {
+        return None;
+    }
+    // Local Linux filesystems with a real inode change time (never writable by utimensat or
+    // SetFileTime). Network/FUSE/FAT-like filesystems are left to the safe full-hash fallback.
+    const EXT4_SUPER_MAGIC: u64 = 0x0000_EF53;
+    const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
+    const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    const RAMFS_MAGIC: u64 = 0x8584_58F6;
+    const OVERLAYFS_SUPER_MAGIC: u64 = 0x794C_7630;
+    const F2FS_SUPER_MAGIC: u64 = 0xF2F5_2010;
+    let fs = st.f_type as u64;
+    if !matches!(
+        fs,
+        EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC | BTRFS_SUPER_MAGIC | TMPFS_MAGIC | RAMFS_MAGIC | OVERLAYFS_SUPER_MAGIC | F2FS_SUPER_MAGIC
+    ) {
+        return None;
+    }
+    Some(ChangeStamp { stamp: (meta.ctime(), meta.ctime_nsec()) })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn change_stamp(_path: &Path) -> Option<ChangeStamp> {
+    None
 }
 
 fn load(root: &Path) -> Cache {

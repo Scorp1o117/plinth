@@ -818,7 +818,12 @@ pub(super) async fn instances_start_inner(app: &Arc<App>, handle: Option<&AppHan
     drop(library_guard);
     let out = match prepared {
         instances::PreparedStartOutcome::AlreadyRunning { row, .. } => row,
-        instances::PreparedStartOutcome::Prepared(prepared) => instances::start_prepared(&layer, prepared).await?,
+        instances::PreparedStartOutcome::Prepared(mut prepared) => {
+            if outcome == engine::StartStopOutcome::Stopped {
+                instances::refresh_launch_hardware(&host, &mut prepared.launch).await;
+            }
+            instances::start_prepared(&layer, prepared).await?
+        }
     };
     if let Some(h) = handle {
         app.log(h, "info", "instances", format!("Instance {} is {}", alias, out["state"].as_str().unwrap_or("?")));
@@ -910,7 +915,7 @@ pub(super) async fn instances_restart_inner(app: &Arc<App>, handle: Option<&AppH
     instances::definition_exists(&layer, alias)?;
     // Validate/prepare the restarted successor before stopping the old one: a missing model,
     // invalid build or config refusal leaves the working instance and gateway backend untouched.
-    let prepared = instances::prepare_restart(&layer, alias).await?;
+    let mut prepared = instances::prepare_restart(&layer, alias).await?;
     let root = layer.library.root().to_path_buf();
     let host = engine::host_for_root(app, &root).await?;
     let _op = host.operation().await;
@@ -939,6 +944,7 @@ pub(super) async fn instances_restart_inner(app: &Arc<App>, handle: Option<&AppH
     engine::stop_current_adopted_for_start(app, handle, alias, true).await?;
     let stopped = instances::stop(&layer, alias).await?;
     drop(library_guard);
+    instances::refresh_launch_hardware(&host, &mut prepared.launch).await;
     let started = instances::start_prepared(&layer, prepared).await?;
     let active_after_start = app.library_root().await;
     if !same_instance_root(&active_after_start, &root) {

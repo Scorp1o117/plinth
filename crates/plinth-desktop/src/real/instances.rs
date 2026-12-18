@@ -482,6 +482,19 @@ pub(super) async fn verify_prepared_start_before_stop(inst: &Instances, prepared
     verify_prepared_launch_target(inst, &prepared.definition, &prepared.launch).await
 }
 
+/// Refresh a prepared successor's hardware facts after the model it replaces has stopped, so
+/// automatic placement does not use VRAM read while the old resident still held it. The host
+/// keeps the card roster consistent with the pre-stop facts and returns unchanged facts on a
+/// GPU-less machine.
+#[allow(dead_code)]
+pub(super) async fn refresh_launch_hardware(host: &Arc<EngineHost>, launch: &mut InstanceLaunch) {
+    let before = launch.hw.clone();
+    let host = host.clone();
+    if let Ok(hw) = tokio::task::spawn_blocking(move || host.hardware_after_stop(&before)).await {
+        launch.hw = hw;
+    }
+}
+
 /// The target check for a launch prepared without constructing a [`PreparedStart`] yet (the adopted
 /// direct start keeps its launch alongside the definition snapshot).
 pub(super) async fn verify_prepared_launch_before_stop(inst: &Instances, expected: &Instance, launch: &InstanceLaunch) -> Result<(), UiErr> {
