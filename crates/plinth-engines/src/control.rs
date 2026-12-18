@@ -119,6 +119,22 @@ pub fn release_versions(release_json: &Path) -> Option<(String, String)> {
     (v.get("component")?.as_str()? == "strata-control").then(|| (v.get("version").and_then(|x| x.as_str()).unwrap_or("").to_string(), String::new())).filter(|(p, _)| !p.is_empty())
 }
 
+/// The Control's own version from a release file: `control_version` in a checkout's `docs/data/release.json`, or
+/// `version` in the `BUNDLE.json` a release bundle carries. This is the version the upstream engine manifest's
+/// `min_runtime` is compared against (never the app/product version).
+pub fn control_version_from_release(release_json: &Path) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(release_json).ok()?).ok()?;
+    if let Some(c) = v.get("control_version").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+        return Some(c.to_string());
+    }
+    let is_bundle = release_json.file_name().is_some_and(|n| n == "BUNDLE.json")
+        || v.get("component").and_then(|x| x.as_str()) == Some("strata-control");
+    if is_bundle {
+        return v.get("version").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()).map(str::to_string);
+    }
+    None
+}
+
 /// The release file of a Strata checkout: `<terminal>/../docs/data/release.json`.
 pub fn find_release_json(control_dir: &Path) -> Option<PathBuf> {
     let parent = control_dir.parent()?;

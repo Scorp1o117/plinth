@@ -1370,21 +1370,33 @@ pub fn install_strata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBuild>
         pinned_upstream(crate::update::STRATA_REPO, &[pkg.asset, control_asset, assets::STRATA_MAKE_PROFILE]),
         &|archive, staging| extract::extract_tar_gz(archive, staging, "unpack strata engine", ctx.sink, ctx.budget.as_ref()).map(|_| ()),
         &|staging| {
-            let info = crate::strata::detect_engine(staging).ok_or_else(|| {
-                Error::Unsupported("The downloaded Strata engine folder does not match its own engine-component.json (size or SHA-256 of an executable); it was not installed.".into())
+            let info = crate::strata::detect_engine_checked(staging).map_err(|p| {
+                let kind = match p.kind {
+                    crate::strata::EngineProblemKind::Layout => "uses an unsupported package layout",
+                    crate::strata::EngineProblemKind::Validation => "failed validation",
+                };
+                Error::Unsupported(format!("The downloaded Strata engine folder {kind}: {}; it was not installed.", p.reason))
             })?;
             if info.backend != backend {
                 return Err(Error::Unsupported(format!("The Strata archive declares {}, but the install plan selected {}.", info.backend.label(), backend.label())));
             }
-            for exe in ["strata-q4-lite", "strata", "strata-vision"] {
-                platform::make_executable(&staging.join(exe));
+            if let Some(required) = &info.min_runtime {
+                let actual = crate::control::control_version_from_release(&ctl.join("BUNDLE.json"));
+                crate::strata::check_control_requirement(required, actual.as_deref(), &format!("Strata {} ({})", info.version, info.shape.label()))
+                    .map_err(|why| Error::Unsupported(format!("The installed Strata Control does not satisfy the engine package: {why}; it was not installed.")))?;
+            }
+            for exe in [info.exe.as_str(), "strata-q4-lite", "strata", "strata-vision"] {
+                let p = staging.join(exe);
+                if p.is_file() {
+                    platform::make_executable(&p);
+                }
             }
             let rel = |p: &Path| rel_to_lib(ctx.lib, p);
             let meta = BuildMeta {
                 build: BuildRef { engine: EngineId::Strata, version: info.version, backend },
                 commit: info.commit,
-                server_exe_rel: PathBuf::from(platform::exe_file("strata-q4-lite")),
-                linked_components: vec![("gguf_exe".into(), PathBuf::from(platform::exe_file("strata")))],
+                server_exe_rel: PathBuf::from(&info.exe),
+                linked_components: info.gguf_exe.map(|gguf| vec![("gguf_exe".into(), PathBuf::from(gguf))]).unwrap_or_default(),
                 external_components: vec![],
                 library_components: vec![
                     ("python".into(), rel(&control_python(&ctl))),

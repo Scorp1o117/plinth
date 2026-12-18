@@ -443,9 +443,8 @@ impl StrataAdapter {
                 // the executable the package's own manifest/layout names, not whichever candidate was listed first
                 let server_exe = dir.join(&info.exe);
                 let mut components = std::collections::BTreeMap::new();
-                if info.exe == "strata-q4-lite.exe" || info.exe == "strata-q4-lite" {
-                    let gguf = [dir.join("strata.exe"), dir.join("strata")].into_iter().find(|p| p.is_file()).unwrap_or_else(|| dir.join("strata"));
-                    components.insert("gguf_exe".to_string(), gguf);
+                if let Some(gguf) = &info.gguf_exe {
+                    components.insert("gguf_exe".to_string(), dir.join(gguf));
                 }
                 if let Some(py) = control::discover_python(root, self.python.as_deref()) {
                     components.insert("python".into(), py);
@@ -492,6 +491,22 @@ impl StrataAdapter {
                     if let Some(sc) = crate::install::strata_control(&self.library) {
                         components.insert("control_dir".into(), sc.dir.clone());
                         components.entry("release_json".to_string()).or_insert(sc.release_json);
+                    }
+                }
+                if let Some(required) = &info.min_runtime {
+                    let actual = components.get("release_json").and_then(|p| control::control_version_from_release(p))
+                        .or_else(|| components.get("control_dir").and_then(|d| control::control_version_from_release(&d.join("BUNDLE.json"))));
+                    if let Err(why) = check_control_requirement(required, actual.as_deref(), &format!("Strata {} ({})", info.version, info.shape.label())) {
+                        if !rejected.iter().any(|r| r.root == dir) {
+                            rejected.push(RejectedBuild {
+                                engine: EngineId::Strata,
+                                root: dir.clone(),
+                                exe: Some(exe.clone()),
+                                origin: origin.clone(),
+                                reason: format!("the package failed validation: {why}"),
+                            });
+                        }
+                        continue;
                     }
                 }
                 let mut missing: Vec<String> = Vec::new();
@@ -749,15 +764,84 @@ fn vision_files(prepared: &Prepared) -> Option<(PathBuf, PathBuf)> {
     (projector.is_file() && reader.is_file()).then_some((projector, reader))
 }
 
+/// The logical Strata package identity. It is separate from the executable a package actually names as its entrypoint: a
+/// unified `q4_lite` package (`features=["strata_on_main"]`) is still Qwen4's q4-lite shape even when its only program is
+/// the main `strata[.exe]` executable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrataPackageShape {
+    Q4Lite,
+    StrataEngine,
+}
+
+impl StrataPackageShape {
+    pub fn label(self) -> &'static str {
+        match self {
+            StrataPackageShape::Q4Lite => "q4-lite",
+            StrataPackageShape::StrataEngine => "strata-engine",
+        }
+    }
+
+    fn from_manifest(comp: &Value) -> Option<Self> {
+        let shape = comp.get("shape").and_then(Value::as_str).unwrap_or("");
+        let id = comp.get("id").and_then(Value::as_str).unwrap_or("");
+        if shape == Q4LITE_SHAPE || id == "strata-q4-lite" {
+            Some(StrataPackageShape::Q4Lite)
+        } else if id == "strata-engine" && shape.is_empty() {
+            Some(StrataPackageShape::StrataEngine)
+        } else {
+            None
+        }
+    }
+}
+
+/// The manifest shape name of Qwen4's q4_lite engine component.
+pub(crate) const Q4LITE_SHAPE: &str = "q4_lite";
+const COMPONENT_MANIFEST: &str = "engine-component.json";
+
 /// What `engine-component.json` and the files of an engine folder say.
+#[derive(Debug)]
 pub(crate) struct EngineFolder {
     pub(crate) version: String,
     pub(crate) commit: Option<String>,
     pub(crate) backend: Backend,
-    /// The executable the folder's own manifest (or layout) names as the engine entrypoint.
+    /// The executable the folder's own manifest (or legacy layout) names for Plinth's launch record.
     pub(crate) exe: String,
+    /// The GGUF-route program when the package carries two separate programs (`strata[.exe]`); for a unified
+    /// `strata_on_main` package the manifest entrypoint itself serves both routes.
+    pub(crate) gguf_exe: Option<String>,
+    /// Logical package identity, kept apart from `exe` (issue #371 shape conflicts).
+    pub(crate) shape: StrataPackageShape,
+    /// Upstream `min_runtime`: the oldest Control that may start this package.
+    pub(crate) min_runtime: Option<String>,
     /// How the folder was recognised, in one checkable line (issue #61).
     pub(crate) recognition: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EngineProblemKind {
+    Layout,
+    Validation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EngineProblem {
+    pub(crate) kind: EngineProblemKind,
+    pub(crate) reason: String,
+}
+
+impl EngineProblem {
+    fn layout(reason: impl Into<String>) -> Self {
+        Self { kind: EngineProblemKind::Layout, reason: reason.into() }
+    }
+    fn validation(reason: impl Into<String>) -> Self {
+        Self { kind: EngineProblemKind::Validation, reason: reason.into() }
+    }
+}
+
+impl std::fmt::Display for EngineProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
 }
 
 fn component_backend(comp: &Value, build: &Value) -> Option<Backend> {
@@ -777,86 +861,445 @@ fn component_backend(comp: &Value, build: &Value) -> Option<Backend> {
     }
 }
 
-/// Recognises the Strata engine folder: both executables present and equal to the hashes the
-/// folder's own `engine-component.json` lists. Both spellings are accepted (the archive's own
-/// `path` entries name the files as shipped: `.exe` on Windows, bare on Linux).
-pub(crate) fn detect_engine(dir: &Path) -> Option<EngineFolder> {
-    let comp: Value = serde_json::from_slice(&std::fs::read(dir.join("engine-component.json")).ok()?).ok()?;
-    let files = comp.get("files")?.as_array()?;
-    let mut q4_exe = "strata-q4-lite.exe".to_string();
-    for stem in ["strata-q4-lite", "strata"] {
-        let found = [format!("{stem}.exe"), stem.to_string()].into_iter().find_map(|exe| -> Option<(PathBuf, String)> {
-            let want = files.iter().find(|f| f.get("path").and_then(Value::as_str) == Some(exe.as_str()))?;
-            let size = want.get("bytes")?.as_u64()?;
-            let p = dir.join(&exe);
-            let want_sha = want.get("sha256")?.as_str()?.to_string();
-            (std::fs::metadata(&p).ok()?.len() == size).then(|| (p, want_sha))
-        })?;
-        let (p, want_sha) = found;
-        if stem == "strata-q4-lite" {
-            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                q4_exe = name.to_string();
-            }
+fn host_manifest_platform() -> Option<&'static str> {
+    match crate::platform::HostPlatform::host() {
+        crate::platform::HostPlatform::Windows => Some("windows-x86_64"),
+        crate::platform::HostPlatform::Linux => Some("linux-x86_64"),
+        crate::platform::HostPlatform::Other => None,
+    }
+}
+
+fn platform_exe(platform: &str, stem: &str) -> String {
+    if platform.starts_with("windows") {
+        format!("{stem}.exe")
+    } else {
+        stem.to_string()
+    }
+}
+
+/// A manifest file path must be plain, relative and stay inside the package folder (upstream contract).
+fn plain_manifest_path(path: &str) -> bool {
+    if path.is_empty() || path.contains('\0') || path.contains('\\') || path.contains(':') {
+        return false;
+    }
+    path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+struct ManifestFile {
+    path: String,
+    bytes: u64,
+    sha256: String,
+}
+
+fn manifest_files(files: &[Value]) -> std::result::Result<Vec<ManifestFile>, EngineProblem> {
+    if files.is_empty() {
+        return Err(EngineProblem::validation("its engine-component.json lists no files, so there is nothing to check this folder against"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(files.len());
+    for (i, entry) in files.iter().enumerate() {
+        let Some(obj) = entry.as_object() else {
+            return Err(EngineProblem::validation(format!("file entry {} in engine-component.json is not an object", i + 1)));
+        };
+        let Some(path) = obj.get("path").and_then(Value::as_str) else {
+            return Err(EngineProblem::validation(format!("file entry {} in engine-component.json has no path", i + 1)));
+        };
+        if !plain_manifest_path(path) {
+            return Err(EngineProblem::validation(format!("unsafe path {path:?} in engine-component.json: every file path must be plain and stay inside the package folder")));
         }
-        let (sha, _) = plinth_core::hash::sha256_file(&p).ok()?;
-        if sha != want_sha {
-            return None;
+        if !seen.insert(path.to_string()) {
+            return Err(EngineProblem::validation(format!("engine-component.json lists {path} twice")));
+        }
+        let Some(bytes) = obj.get("bytes").and_then(Value::as_u64) else {
+            return Err(EngineProblem::validation(format!("{path} has no valid size in engine-component.json")));
+        };
+        let Some(sha) = obj.get("sha256").and_then(Value::as_str) else {
+            return Err(EngineProblem::validation(format!("{path} has no valid SHA-256 in engine-component.json")));
+        };
+        let sha = sha.to_ascii_lowercase();
+        if !plinth_core::hash::is_valid_sha256(&sha) {
+            return Err(EngineProblem::validation(format!("{path} has no valid SHA-256 in engine-component.json")));
+        }
+        out.push(ManifestFile { path: path.to_string(), bytes, sha256: sha });
+    }
+    Ok(out)
+}
+
+fn verify_manifest_files(dir: &Path, entries: &[ManifestFile]) -> std::result::Result<(), EngineProblem> {
+    for entry in entries {
+        let p = dir.join(&entry.path);
+        let md = std::fs::symlink_metadata(&p).map_err(|_| {
+            EngineProblem::validation(format!("{} is missing, but the folder's own engine-component.json lists it: this is a partial copy or an interrupted download", entry.path))
+        })?;
+        if md.file_type().is_symlink() || !md.is_file() {
+            return Err(EngineProblem::validation(format!("{} is not a regular file inside the package folder", entry.path)));
+        }
+        if md.len() != entry.bytes {
+            return Err(EngineProblem::validation(format!(
+                "{} has size {} bytes, but the folder's own engine-component.json lists size {} bytes, so this is not the package that manifest belongs to",
+                entry.path,
+                md.len(),
+                entry.bytes
+            )));
+        }
+        let (got, _) = plinth_core::hash::sha256_file(&p).map_err(|e| EngineProblem::validation(format!("{} cannot be read: {e}", entry.path)))?;
+        if !got.eq_ignore_ascii_case(&entry.sha256) {
+            return Err(EngineProblem::validation(format!(
+                "{} does not match the SHA-256 the folder's own engine-component.json lists, so the file is not the one that manifest belongs to",
+                entry.path
+            )));
         }
     }
-    let build: Value = std::fs::read(dir.join("BUILD.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
-    Some(EngineFolder {
-        version: comp.get("version")?.as_str()?.to_string(),
-        commit: build.get("commit").and_then(Value::as_str).map(str::to_string),
-        backend: component_backend(&comp, &build)?,
-        exe: q4_exe,
-        recognition: "strata-q4-lite: engine-component.json receipt (size and SHA-256 of both executables match the folder's own manifest)".into(),
+    Ok(())
+}
+
+fn manifest_min_runtime(comp: &Value) -> std::result::Result<Option<String>, EngineProblem> {
+    match comp.get("min_runtime") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.trim().is_empty() && version_comparable(s) => Ok(Some(s.clone())),
+        Some(_) => Err(EngineProblem::validation("its engine-component.json has an invalid min_runtime")),
+    }
+}
+
+fn version_comparable(v: &str) -> bool {
+    crate::update::issues::compare_versions(v, v).is_some()
+}
+
+fn manifest_features(comp: &Value) -> std::result::Result<Vec<String>, EngineProblem> {
+    match comp.get("features") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| EngineProblem::validation("features in engine-component.json must be a list of strings")))
+            .collect(),
+        Some(_) => Err(EngineProblem::validation("features in engine-component.json must be a list of strings")),
+    }
+}
+
+fn manifest_entrypoint(comp: &Value) -> std::result::Result<Option<String>, EngineProblem> {
+    match comp.get("entrypoint") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if plain_manifest_path(s) => Ok(Some(s.clone())),
+        Some(Value::String(s)) => Err(EngineProblem::validation(format!("unsafe entrypoint {s:?} in engine-component.json"))),
+        Some(_) => Err(EngineProblem::validation("engine-component.json has an invalid entrypoint")),
+    }
+}
+
+fn validate_manifest_platform(value: &Value, expected: &str) -> std::result::Result<(), EngineProblem> {
+    let Some(actual) = value.as_str().filter(|s| !s.is_empty()) else {
+        return Err(EngineProblem::validation("engine-component.json has an invalid platform"));
+    };
+    if actual != expected {
+        return Err(EngineProblem::validation(format!(
+            "the package is for the {actual} platform, not this PC's {expected} platform"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks Control's own version against an upstream engine manifest's `min_runtime` ("the oldest Control that may start it").
+pub(crate) fn check_control_requirement(required: &str, actual: Option<&str>, what: &str) -> std::result::Result<(), String> {
+    if !version_comparable(required) {
+        return Err(format!("{what} declares an invalid Control min_runtime {required:?}"));
+    }
+    let Some(actual) = actual.filter(|s| !s.trim().is_empty()) else {
+        return Err(format!("{what} requires Control {required} or newer, but its Control version cannot be read"));
+    };
+    match crate::update::issues::compare_versions(actual, required) {
+        Some(std::cmp::Ordering::Equal | std::cmp::Ordering::Greater) => Ok(()),
+        Some(std::cmp::Ordering::Less) => Err(format!("{what} requires Control {required} or newer, but this Control is {actual}")),
+        None => Err(format!("{what} requires Control {required} or newer, but the Control version {actual:?} cannot be compared")),
+    }
+}
+
+/// The Control version recorded in a build's release file or Control folder.
+pub(crate) fn build_control_version(build: &InstalledBuild) -> Option<String> {
+    if let Some(v) = build.components.get("release_json").and_then(|p| crate::control::control_version_from_release(p)) {
+        return Some(v);
+    }
+    build.components.get("control_dir").and_then(|dir| {
+        crate::control::control_version_from_release(&dir.join("BUNDLE.json"))
+            .or_else(|| crate::control::control_version_from_release(&dir.join("docs").join("data").join("release.json")))
     })
 }
 
-/// Whether one file of an upstream manifest is present with exactly the size and SHA-256 the manifest lists.
-fn upstream_file_ok(dir: &Path, files: &[Value], name: &str) -> bool {
-    let Some(want) = files.iter().find(|f| f.get("path").and_then(Value::as_str) == Some(name)) else { return false };
-    let Some(size) = want.get("bytes").and_then(Value::as_u64) else { return false };
-    let p = dir.join(name);
-    if std::fs::metadata(&p).map(|m| m.len()).ok() != Some(size) {
-        return false;
+/// Reads the manifest's `min_runtime` for a build or folder, when an `engine-component.json` is present.
+pub(crate) fn manifest_min_runtime_of(root: &Path, exe: &Path) -> std::result::Result<Option<String>, String> {
+    let mut candidates = vec![root.join(COMPONENT_MANIFEST)];
+    if let Some(parent) = exe.parent() {
+        let p = parent.join(COMPONENT_MANIFEST);
+        if p != candidates[0] {
+            candidates.push(p);
+        }
     }
-    plinth_core::hash::sha256_file(&p).map(|(sha, _)| Some(sha.as_str()) == want.get("sha256").and_then(Value::as_str)).unwrap_or(false)
+    let Some(path) = candidates.into_iter().find(|p| p.is_file()) else { return Ok(None) };
+    let raw = std::fs::read(&path).map_err(|e| format!("{} cannot be read: {e}", path.display()))?;
+    let comp: Value = serde_json::from_slice(&raw).map_err(|e| format!("{} is not valid JSON: {e}", path.display()))?;
+    manifest_min_runtime(&comp).map_err(|p| p.reason)
+}
+
+/// Verifies a recorded build against its package manifest and its Control companion. Builds with no manifest (legacy
+/// fixtures and old installs) keep their previous behaviour; every manifest-bearing build must name an executable that is
+/// the manifest's entrypoint for its recognised layout and must satisfy `min_runtime` with its actual Control version.
+pub(crate) fn verify_build_requirement(build: &InstalledBuild) -> Result<()> {
+    let Some(manifest) = components::manifest_of(build) else { return Ok(()) };
+    // Old synthetic records (and tests of the control's folder view) may carry a minimal legacy receipt with no identity,
+    // schema, entrypoint or file list; it describes no package layout and is left to the legacy build-record checks.
+    let legacy_minimal = std::fs::read(&manifest)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .is_some_and(|comp| {
+            comp.get("schema_version").is_none()
+                && comp.get("id").is_none()
+                && comp.get("entrypoint").is_none()
+                && comp.get("files").and_then(Value::as_array).is_some_and(|files| files.is_empty())
+        });
+    if legacy_minimal {
+        return Ok(());
+    }
+    let dir = manifest.parent().unwrap_or(&build.root);
+    let info = match detect_engine_checked(dir) {
+        Ok(info) => info,
+        Err(q4) => match detect_engine_upstream_checked(dir) {
+            Ok(info) => info,
+            Err(up) => {
+                let id = std::fs::read(&manifest).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .and_then(|j| j.get("id").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+                let problem = if id == "strata-engine" { up } else { q4 };
+                let kind = match problem.kind {
+                    EngineProblemKind::Layout => "unsupported package layout",
+                    EngineProblemKind::Validation => "validation failed",
+                };
+                return Err(Error::Unsupported(format!("The Strata build in {} failed its manifest check ({kind}): {}", build.root.display(), problem.reason)));
+            }
+        },
+    };
+    let expected = dir.join(&info.exe);
+    if info.shape == StrataPackageShape::Q4Lite && (build.server_exe.file_name() != expected.file_name() || !build.server_exe.is_file()) {
+        return Err(Error::Unsupported(format!(
+            "The Strata build in {} records {} but its engine-component.json names the entrypoint {}; the build was not used.",
+            build.root.display(),
+            build.server_exe.display(),
+            expected.display()
+        )));
+    }
+    if let Some(required) = &info.min_runtime {
+        let actual = build_control_version(build);
+        check_control_requirement(required, actual.as_deref(), &format!("Strata {} ({})", info.version, info.shape.label()))
+            .map_err(|why| Error::Unsupported(format!("The Strata build in {} does not satisfy its Control requirement: {why}.", build.root.display())))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn build_has_manifest(build: &InstalledBuild) -> bool {
+    components::manifest_of(build).is_some()
+}
+
+/// Recognises one Strata engine package for `platform`: the legacy dual-program q4-lite layout (both programs listed and
+/// verified) or the official unified main-program q4_lite layout (`schema_version=2`, id/name `strata-q4-lite`,
+/// `shape=q4_lite`, `features=["strata_on_main"]`, platform and manifest entrypoint matching, every listed file verified).
+pub(crate) fn detect_engine_for_platform(dir: &Path, platform: &str) -> std::result::Result<EngineFolder, EngineProblem> {
+    let raw = std::fs::read(dir.join(COMPONENT_MANIFEST))
+        .map_err(|_| EngineProblem::validation("its engine-component.json is missing or cannot be read"))?;
+    let comp: Value = serde_json::from_slice(&raw)
+        .map_err(|e| EngineProblem::validation(format!("its engine-component.json cannot be read as a component manifest ({e})")))?;
+    let schema = comp.get("schema_version").and_then(Value::as_u64);
+    if let Some(s) = schema {
+        if s != 2 {
+            return Err(EngineProblem::validation(format!("its engine-component.json uses unsupported schema_version {s}")));
+        }
+    }
+    let files = comp
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| EngineProblem::validation("its engine-component.json lists no files, so there is nothing to check this folder against"))?;
+    let entries = manifest_files(files)?;
+    let version = comp
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| EngineProblem::validation("its engine-component.json names no version, so it does not identify a package"))?
+        .to_string();
+    let id = comp.get("id").and_then(Value::as_str).unwrap_or("");
+    let name = comp.get("name").and_then(Value::as_str);
+    let shape = comp.get("shape").and_then(Value::as_str).unwrap_or("");
+    let entrypoint = manifest_entrypoint(&comp)?;
+    let features = manifest_features(&comp)?;
+    let min_runtime = manifest_min_runtime(&comp)?;
+    let build: Value = std::fs::read(dir.join("BUILD.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    let backend = component_backend(&comp, &build)
+        .ok_or_else(|| EngineProblem::validation("its engine-component.json does not describe a backend or architecture Plinth recognises"))?;
+    let q4_program = platform_exe(platform, "strata-q4-lite");
+    let strata_program = platform_exe(platform, "strata");
+    let find_exe = |stem: &str| -> std::result::Result<Option<String>, EngineProblem> {
+        let names = [format!("{stem}.exe"), stem.to_string()];
+        let hits: Vec<String> = entries.iter().map(|e| e.path.clone()).filter(|p| names.iter().any(|n| n == p)).collect();
+        if hits.len() > 1 {
+            return Err(EngineProblem::validation(format!(
+                "engine-component.json lists both {} and {}; the executable entry is ambiguous",
+                hits[0], hits[1]
+            )));
+        }
+        Ok(hits.into_iter().next())
+    };
+    let q4_name = find_exe("strata-q4-lite")?;
+    let strata_name = find_exe("strata")?;
+    if id == "strata-engine" {
+        return Err(EngineProblem::layout("engine-component.json is the strata-engine package, not a q4_lite package"));
+    }
+    if !(id.is_empty() || id == "strata-q4-lite") || name.is_some_and(|n| n != "strata-q4-lite") {
+        return Err(EngineProblem::layout(format!(
+            "the package layout is not one Plinth recognises: engine-component.json names id {id:?} (name {name:?}), not the q4_lite component; the legacy layout needs {q4_program} and {strata_program}"
+        )));
+    }
+    if let Some(sh) = comp.get("shape") {
+        let sh = sh.as_str().ok_or_else(|| EngineProblem::validation("its engine-component.json has an invalid shape field"))?;
+        if !sh.is_empty() && sh != Q4LITE_SHAPE {
+            return Err(EngineProblem::layout(format!("engine-component.json names shape {sh:?}, not {Q4LITE_SHAPE:?}")));
+        }
+    }
+    verify_manifest_files(dir, &entries)?;
+    let commit = build.get("commit").and_then(Value::as_str).map(str::to_string);
+    if let Some(q4_name) = q4_name {
+        let Some(strata_name) = strata_name else {
+            return Err(EngineProblem::layout(format!(
+                "the package layout is not one Plinth recognises: engine-component.json lists {q4_name} without the {strata_program} program; the legacy dual-program layout needs both {q4_program} and {strata_program}"
+            )));
+        };
+        if let Some(plat) = comp.get("platform") {
+            validate_manifest_platform(plat, platform)?;
+        }
+        if let Some(ep) = &entrypoint {
+            if ep != &strata_name {
+                return Err(EngineProblem::validation(format!(
+                    "entrypoint {ep} does not match the main Strata program {strata_name} listed by the manifest"
+                )));
+            }
+        }
+        let _ = &features;
+        return Ok(EngineFolder {
+            version,
+            commit,
+            backend,
+            exe: q4_name,
+            gguf_exe: Some(strata_name),
+            shape: StrataPackageShape::Q4Lite,
+            min_runtime,
+            recognition: "strata-q4-lite: engine-component.json receipt (size and SHA-256 of every listed file match the folder's own manifest; both programs present)".into(),
+        });
+    }
+    let features_ok = features.iter().any(|f| f == "strata_on_main");
+    if schema != Some(2) || shape != Q4LITE_SHAPE || !features_ok {
+        return Err(EngineProblem::layout(format!(
+            "the package layout is not one Plinth recognises: engine-component.json lists {strata_program} without {q4_program}; a unified q4_lite package must declare schema_version 2, id/name strata-q4-lite, shape q4_lite, features [strata_on_main], platform {platform} and entrypoint {strata_program} (the legacy dual-program layout also needs {q4_program})"
+        )));
+    }
+    let Some(plat) = comp.get("platform") else {
+        return Err(EngineProblem::validation(format!("its engine-component.json has no platform; this PC is {platform}")));
+    };
+    validate_manifest_platform(plat, platform)?;
+    let Some(ep) = entrypoint else {
+        return Err(EngineProblem::validation("its engine-component.json has no entrypoint"));
+    };
+    if !entries.iter().any(|e| e.path == ep) {
+        return Err(EngineProblem::validation(format!("entrypoint {ep} is not a file the manifest lists")));
+    }
+    if ep != strata_program || strata_name.as_deref() != Some(ep.as_str()) {
+        return Err(EngineProblem::validation(format!(
+            "entrypoint {ep} is not the main Strata program {strata_program} this unified q4_lite layout requires"
+        )));
+    }
+    Ok(EngineFolder {
+        version,
+        commit,
+        backend,
+        exe: ep.clone(),
+        gguf_exe: Some(ep),
+        shape: StrataPackageShape::Q4Lite,
+        min_runtime,
+        recognition: format!(
+            "strata-q4-lite (unified main entry point): engine-component.json declares shape q4_lite, features [strata_on_main], platform {platform}, and every listed file's size and SHA-256 matches"
+        ),
+    })
+}
+
+pub(crate) fn detect_engine_checked(dir: &Path) -> std::result::Result<EngineFolder, EngineProblem> {
+    let Some(platform) = host_manifest_platform() else {
+        return Err(EngineProblem::validation("this host platform is not one Plinth has Strata packages for"));
+    };
+    detect_engine_for_platform(dir, platform)
+}
+
+/// Recognises the Strata engine folder: a verified manifest layout (legacy dual-program q4-lite or official unified
+/// `strata_on_main` q4_lite). Kept as the `Option` detector for callers that only need acceptance; use
+/// [`detect_engine_checked`] where the reason (layout vs validation) matters.
+pub(crate) fn detect_engine(dir: &Path) -> Option<EngineFolder> {
+    detect_engine_checked(dir).ok()
 }
 
 /// Recognises an upstream Strata folder (issue #61): the generic `strata-engine` package (for example 0.1.56), whose
 /// `engine-component.json` is the release's own signed manifest (`schema_version` 2, `id` `strata-engine`) and whose
-/// `entrypoint` is `strata.exe` — the GGUF-route engine Plinth starts. Its files carry their own sizes and SHA-256 in
-/// that manifest, and every one of them is checked here exactly as the q4-lite receipt is checked. The hub route above
-/// ([`detect_engine`]) is unchanged: a build Plinth downloads itself is still held to the pinned package. Plinth never
-/// verifies the manifest's ed25519 signature (it has no key for it), so the record says only what was checked: the
+/// `entrypoint` is `strata.exe` (`strata` on Linux) — the GGUF-route engine Plinth starts. Its files carry their own sizes
+/// and SHA-256 in that manifest, and every one of them is checked here exactly as the q4-lite receipt is checked. The hub
+/// route above ([`detect_engine`]) is unchanged: a build Plinth downloads itself is still held to the pinned package. Plinth
+/// never verifies the manifest's ed25519 signature (it has no key for it), so the record says only what was checked: the
 /// folder's own manifest matches its files.
 ///
 /// Upstream has, at times, shipped the same shape without a manifest at all; that route is [`detect_engine_bare`].
-pub(crate) fn detect_engine_upstream(dir: &Path) -> Option<EngineFolder> {
-    let comp: Value = serde_json::from_slice(&std::fs::read(dir.join("engine-component.json")).ok()?).ok()?;
-    if comp.get("schema_version").and_then(Value::as_u64) != Some(2) || comp.get("id").and_then(Value::as_str) != Some("strata-engine") {
-        return None;
+pub(crate) fn detect_engine_upstream_checked(dir: &Path) -> std::result::Result<EngineFolder, EngineProblem> {
+    let raw = std::fs::read(dir.join(COMPONENT_MANIFEST))
+        .map_err(|_| EngineProblem::validation("its engine-component.json is missing or cannot be read"))?;
+    let comp: Value = serde_json::from_slice(&raw)
+        .map_err(|e| EngineProblem::validation(format!("its engine-component.json cannot be read as a component manifest ({e})")))?;
+    if comp.get("schema_version").and_then(Value::as_u64) != Some(2) {
+        return Err(EngineProblem::layout("its engine-component.json is not the schema 2 strata-engine layout"));
     }
-    let exe = comp.get("entrypoint").and_then(Value::as_str)?.to_string();
-    if exe != "strata.exe" || !dir.join(&exe).is_file() {
-        return None;
+    let shape = comp.get("shape").and_then(Value::as_str).unwrap_or("");
+    if comp.get("id").and_then(Value::as_str) != Some("strata-engine")
+        || comp.get("name").and_then(Value::as_str).is_some_and(|n| n != "strata-engine")
+        || !shape.is_empty()
+    {
+        return Err(EngineProblem::layout("its engine-component.json is not the strata-engine package layout"));
     }
-    let files = comp.get("files")?.as_array()?;
-    if !files.iter().all(|f| f.get("path").and_then(Value::as_str).is_some_and(|p| dir.join(p).is_file())) {
-        return None;
+    let files = comp
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| EngineProblem::validation("its engine-component.json lists no files"))?;
+    let entries = manifest_files(files)?;
+    let Some(exe) = manifest_entrypoint(&comp)? else {
+        return Err(EngineProblem::validation("its engine-component.json has no entrypoint"));
+    };
+    if !matches!(exe.as_str(), "strata.exe" | "strata") {
+        return Err(EngineProblem::validation(format!("entrypoint {exe} is not the Strata engine program")));
     }
-    if !files.iter().filter_map(|f| f.get("path").and_then(Value::as_str)).all(|p| upstream_file_ok(dir, files, p)) {
-        return None;
+    if !entries.iter().any(|e| e.path == exe) {
+        return Err(EngineProblem::validation(format!("entrypoint {exe} is not a file the manifest lists")));
     }
+    verify_manifest_files(dir, &entries)?;
+    let version = comp
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| EngineProblem::validation("its engine-component.json names no version"))?
+        .to_string();
+    let min_runtime = manifest_min_runtime(&comp)?;
     let build: Value = std::fs::read(dir.join("BUILD.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
-    Some(EngineFolder {
-        version: comp.get("version")?.as_str()?.to_string(),
+    let backend = component_backend(&comp, &build)
+        .ok_or_else(|| EngineProblem::validation("its engine-component.json does not describe a backend or architecture Plinth recognises"))?;
+    Ok(EngineFolder {
+        version,
         commit: build.get("commit").and_then(Value::as_str).map(str::to_string),
-        backend: component_backend(&comp, &build)?,
+        backend,
         exe,
+        gguf_exe: None,
+        shape: StrataPackageShape::StrataEngine,
+        min_runtime,
         recognition: "strata-engine (upstream): the folder's own signed engine-component.json lists every file, and each file's size and SHA-256 match it".into(),
     })
+}
+
+pub(crate) fn detect_engine_upstream(dir: &Path) -> Option<EngineFolder> {
+    detect_engine_upstream_checked(dir).ok()
 }
 
 /// Recognises a bare upstream Strata folder with no `engine-component.json` (issue #61): `strata.exe` beside the reader
@@ -904,6 +1347,9 @@ pub(crate) fn detect_engine_bare(dir: &Path) -> Option<EngineFolder> {
         version,
         backend,
         exe: "strata.exe".into(),
+        gguf_exe: None,
+        shape: StrataPackageShape::StrataEngine,
+        min_runtime: None,
         recognition: "strata-engine (upstream, no manifest): strata.exe sits beside its reader and the CUDA runtime BUILD.json names (version 0.1.56-style layout); no manifest hashes were available to check".into(),
     })
 }
@@ -984,77 +1430,30 @@ fn desktop_install_reason(exe: &Path, ctl: Option<&Path>) -> String {
     format!("This is the Strata desktop app's own install folder ({}): {carries}. {}", exe.display(), where_engines_sentence())
 }
 
-/// The manifest entry of one executable stem (`strata.exe` or the bare `strata`), as its own `engine-component.json` lists it.
-fn manifest_entry<'a>(files: &'a [Value], stem: &str) -> Option<&'a Value> {
-    files.iter().find(|f| f.get("path").and_then(Value::as_str).is_some_and(|p| p == format!("{stem}.exe") || p == stem))
-}
-
-/// Whether a manifest entry names exactly the bytes of the file beside it.
-fn entry_matches(dir: &Path, entry: &Value) -> bool {
-    let Some(rel) = entry.get("path").and_then(Value::as_str) else { return false };
-    let Some(size) = entry.get("bytes").and_then(Value::as_u64) else { return false };
-    let p = dir.join(rel);
-    if std::fs::metadata(&p).map(|m| m.len()).ok() != Some(size) {
-        return false;
-    }
-    match (entry.get("sha256").and_then(Value::as_str), plinth_core::hash::sha256_file(&p)) {
-        (Some(want), Ok((got, _))) => want.eq_ignore_ascii_case(&got),
-        _ => false,
-    }
-}
-
 /// Why the scan does not accept `dir`, which holds `exe`, in one sentence a person can check. It reads the folder's own
 /// manifest (`engine-component.json`) or `BUILD.json` and compares it with the files beside it; nothing is run, nothing is
-/// written. Only the executables are hashed, and only for a folder the detectors already refused.
+/// written. Layout problems and validation problems are named separately.
 fn rejection_reason(dir: &Path, exe: &Path) -> String {
     let name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "the engine executable".into());
-    let manifest = dir.join("engine-component.json");
+    let manifest = dir.join(COMPONENT_MANIFEST);
     if manifest.is_file() {
         let Some(comp) = std::fs::read(&manifest).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
-            return "its engine-component.json cannot be read as a component manifest, so nothing in this folder can be checked against it.".into();
+            return "the package failed validation: its engine-component.json cannot be read as a component manifest, so nothing in this folder can be checked against it.".into();
         };
-        if comp.get("version").and_then(Value::as_str).is_none_or(str::is_empty) {
-            return "its engine-component.json names no version, so it does not identify a package.".into();
-        }
-        let Some(files) = comp.get("files").and_then(Value::as_array) else {
-            return "its engine-component.json lists no files, so there is nothing to check this folder against.".into();
-        };
-        // a listed file that is missing, or is not the size the manifest gives: a partial copy or an interrupted download
-        for f in files {
-            let Some(rel) = f.get("path").and_then(Value::as_str) else { continue };
-            match std::fs::metadata(dir.join(rel)) {
-                Err(_) => {
-                    return format!(
-                        "{rel} is not beside it, and the folder's own engine-component.json lists it: this is a partial copy or an interrupted download, not a whole package."
-                    )
-                }
-                Ok(md) => {
-                    if f.get("bytes").and_then(Value::as_u64).is_some_and(|want| want != md.len()) {
-                        return format!("{rel} is not the size the folder's own engine-component.json lists ({} bytes on disk), so this is not the package that manifest belongs to.", md.len());
-                    }
-                }
-            }
-        }
         let id = comp.get("id").and_then(Value::as_str).unwrap_or("");
-        let entry = comp.get("entrypoint").and_then(Value::as_str).unwrap_or("");
-        if id == "strata-engine" && entry == "strata.exe" {
-            // the upstream engine manifest: the detector accepts it only when every listed file matches, so one of them does not
-            if let Some(e) = manifest_entry(files, "strata") {
-                if !entry_matches(dir, e) {
-                    return format!("{name} does not have the SHA-256 the folder's own engine-component.json lists, so the file is not the one that manifest belongs to.");
-                }
-            }
-            return format!("a file the folder's own engine-component.json lists (other than {name}) does not have the SHA-256 it gives; the folder differs from the package it was unpacked from.");
-        }
-        // an engine package Plinth knows carries both executables, and the Qwen engine's receipt names each of them by size and hash
-        let unlisted: Vec<&str> = ["strata-q4-lite", "strata"].into_iter().filter(|s| manifest_entry(files, s).is_none()).collect();
-        if !unlisted.is_empty() {
-            return format!(
-                "its engine-component.json is the {id:?} manifest and does not list both executables an engine package carries (strata-q4-lite.exe and strata.exe), so this is not a package layout Plinth recognises."
-            );
-        }
-        if !manifest_entry(files, "strata").is_some_and(|e| entry_matches(dir, e)) || !manifest_entry(files, "strata-q4-lite").is_some_and(|e| entry_matches(dir, e)) {
-            return "strata-q4-lite.exe or strata.exe does not have the size and SHA-256 the folder's own engine-component.json lists, so the folder is not the package that manifest belongs to.".into();
+        let q4_problem = detect_engine_checked(dir).err();
+        let upstream_problem = detect_engine_upstream_checked(dir).err();
+        let problem = if id == "strata-engine" {
+            upstream_problem.or(q4_problem)
+        } else {
+            q4_problem.or(upstream_problem)
+        };
+        if let Some(p) = problem {
+            let prefix = match p.kind {
+                EngineProblemKind::Layout => "the package layout is not recognised: ",
+                EngineProblemKind::Validation => "the package failed validation: ",
+            };
+            return format!("{prefix}{}", p.reason);
         }
         return "its engine-component.json does not describe the files beside it (no backend or version Plinth recognises).".into();
     }
@@ -1088,8 +1487,8 @@ fn rejection_reason(dir: &Path, exe: &Path) -> String {
     "its BUILD.json names no CUDA or HIP backend Plinth recognises, so the build's card family cannot be told.".into()
 }
 
-/// Whether a Strata server executable belongs to the q4-lite package shape rather than the upstream
-/// `strata-engine` shape. Both spellings (`.exe` and the bare Linux name) are accepted.
+/// Whether a Strata server executable belongs to the legacy q4-lite package shape (only used when no manifest states the
+/// logical shape). Both spellings (`.exe` and the bare Linux name) are accepted.
 fn is_q4_lite_exe(server_exe: &Path) -> bool {
     server_exe
         .file_name()
@@ -1097,17 +1496,44 @@ fn is_q4_lite_exe(server_exe: &Path) -> bool {
         .is_some_and(|name| matches!(name.to_ascii_lowercase().as_str(), "strata-q4-lite.exe" | "strata-q4-lite"))
 }
 
+/// Logical shape of a package/build: the manifest's identity (`shape`/`id`) first, so a unified `q4_lite` package whose
+/// executable is `strata.exe` is still q4-lite; only a legacy package without that identity falls back to the executable
+/// name. Never guesses from a leftover executable when a manifest exists.
+pub(crate) fn package_shape_of(root: &Path, exe: &Path) -> StrataPackageShape {
+    let mut manifests = vec![root.join(COMPONENT_MANIFEST)];
+    if let Some(parent) = exe.parent() {
+        let p = parent.join(COMPONENT_MANIFEST);
+        if p != manifests[0] {
+            manifests.push(p);
+        }
+    }
+    for manifest in manifests {
+        let Some(comp) = std::fs::read(&manifest).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
+        if let Some(shape) = StrataPackageShape::from_manifest(&comp) {
+            return shape;
+        }
+    }
+    if is_q4_lite_exe(exe) {
+        StrataPackageShape::Q4Lite
+    } else {
+        StrataPackageShape::StrataEngine
+    }
+}
+
 /// The typed refusal when two packages for the same version and backend are different Strata shapes
-/// (q4-lite vs upstream strata-engine); `None` when they are the same shape. Never touches the existing build.
+/// (q4-lite vs upstream strata-engine); `None` when they are the same shape. Logical identities come from the manifests
+/// (not the entrypoint executable); `None` for a unified q4_lite build and an old dual-program q4_lite build is the same
+/// shape as it should be. Never touches the existing build.
 pub fn package_shape_conflict(
     version: &str,
     backend: &str,
+    existing_root: &Path,
     existing_exe: &Path,
     candidate_root: &Path,
     candidate_exe: &Path,
 ) -> Option<Error> {
-    let existing_q4 = is_q4_lite_exe(existing_exe);
-    let candidate_q4 = is_q4_lite_exe(candidate_exe);
+    let existing_q4 = package_shape_of(existing_root, existing_exe) == StrataPackageShape::Q4Lite;
+    let candidate_q4 = package_shape_of(candidate_root, candidate_exe) == StrataPackageShape::Q4Lite;
     if existing_q4 == candidate_q4 {
         return None;
     }
@@ -1133,7 +1559,7 @@ pub fn publish_staged_build(lib: &Library, staged: &InstalledBuild, found: &Foun
     let _destination = engine_build::lock_destination(lib, EngineId::Strata, &name)?;
     let dest = lib.build_dir(EngineId::Strata, &name);
     if let Some(existing) = engine_build::installed_from(&dest) {
-        if let Some(err) = package_shape_conflict(&staged.build.version, staged.build.backend.as_str(), &existing.server_exe, &found.root, &found.server_exe) {
+        if let Some(err) = package_shape_conflict(&staged.build.version, staged.build.backend.as_str(), &existing.root, &existing.server_exe, &found.root, &found.server_exe) {
             return Err(err);
         }
         return Ok((existing, false));
@@ -1227,7 +1653,31 @@ impl EngineAdapter for StrataAdapter {
             }
         }
         let exe_name = found.server_exe.file_name().and_then(|n| n.to_str()).unwrap_or("strata-q4-lite.exe").to_string();
-        let candidate_q4 = is_q4_lite_exe(&found.server_exe);
+        let required = manifest_min_runtime_of(&found.root, &found.server_exe).map_err(Error::Unsupported)?;
+        if let Some(required) = &required {
+            let actual = found.components.get("release_json").and_then(|p| control::control_version_from_release(p))
+                .or_else(|| found.components.get("control_dir").and_then(|d| control::control_version_from_release(&d.join("BUNDLE.json"))));
+            check_control_requirement(required, actual.as_deref(), &format!("Strata {} ({})", found.version, found.backend.as_str()))
+                .map_err(|why| Error::Unsupported(format!("The Strata engine folder {} failed validation: {why}. Nothing was changed.", found.root.display())))?;
+        }
+        let candidate_q4 = package_shape_of(&found.root, &found.server_exe) == StrataPackageShape::Q4Lite;
+        if candidate_q4 {
+            let info = detect_engine_checked(&found.root).map_err(|p| {
+                let kind = match p.kind {
+                    EngineProblemKind::Layout => "unsupported package layout",
+                    EngineProblemKind::Validation => "validation failed",
+                };
+                Error::Unsupported(format!("The Strata engine folder {} cannot be imported ({kind}): {}. Nothing was changed.", found.root.display(), p.reason))
+            })?;
+            if found.server_exe.file_name().and_then(|n| n.to_str()) != Some(info.exe.as_str()) || !found.server_exe.is_file() {
+                return Err(Error::Unsupported(format!(
+                    "The Strata engine folder {} was offered with the entrypoint {}, but its engine-component.json names {}; it was not imported.",
+                    found.root.display(),
+                    found.server_exe.display(),
+                    info.exe
+                )));
+            }
+        }
         let meta = BuildMeta {
             build: BuildRef { engine: EngineId::Strata, version: found.version.clone(), backend: found.backend },
             commit: found.commit.clone(),
@@ -1248,7 +1698,7 @@ impl EngineAdapter for StrataAdapter {
         let _destination = engine_build::lock_destination(&self.library, EngineId::Strata, &dest_name)?;
         let dest = self.library.build_dir(EngineId::Strata, &dest_name);
         if let Some(existing) = engine_build::installed_from(&dest) {
-            if let Some(err) = package_shape_conflict(&found.version, found.backend.as_str(), &existing.server_exe, &found.root, &found.server_exe) {
+            if let Some(err) = package_shape_conflict(&found.version, found.backend.as_str(), &existing.root, &existing.server_exe, &found.root, &found.server_exe) {
                 return Err(err);
             }
         }
@@ -1306,6 +1756,7 @@ impl EngineAdapter for StrataAdapter {
             Route::Native => Some(qwen4::native_ple(model)),
         };
         let (build, other_build) = self.pick_build_for(route, model, opts)?;
+        verify_build_requirement(&build)?;
         PyEnv::from_build(&build)?;
         let mut steps = Vec::new();
         let mut warnings: Vec<String> = model_warnings;
@@ -1448,6 +1899,7 @@ impl EngineAdapter for StrataAdapter {
     }
 
     fn prepared_readonly(&self, plan: &PrepPlan) -> Result<Prepared> {
+        verify_build_requirement(&plan.build)?;
         let route = if qwen4::is_strata_native(plan.model.first()) { Route::Native } else { Route::Gguf };
         let mut artifacts = std::collections::BTreeMap::new();
         // the PLE source first, so a chosen file that is no longer usable is refused before anything is read; a model with no table
@@ -3855,5 +4307,155 @@ mod tests {
             return native_off_decision(pairing).unwrap_or_else(|| native_vision_decision_of(&said_yes(), &|| kept_yes(), build, model));
         }
         crate::vision::reader_decision(pairing, None, None, false)
+    }
+
+    fn unified_fixture(dir: &Path, platform: &str, version: &str, min_runtime: Option<&str>) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let exe_name = if platform.starts_with("windows") { "strata.exe" } else { "strata" };
+        let (exe_size, exe_sha) = fixture_file(dir, exe_name, b"unified strata fixture");
+        let (vis_size, vis_sha) = fixture_file(dir, if platform.starts_with("windows") { "strata-vision.exe" } else { "strata-vision" }, b"vision fixture");
+        let build_text = format!(r#"{{"version":"{version}","commit":"fixture","backend":"hip","variant":"rx9070","archs":["gfx1200"]}}"#);
+        let (build_size, build_sha) = fixture_file(dir, "BUILD.json", build_text.as_bytes());
+        let mut manifest = serde_json::json!({
+            "schema_version": 2, "id": "strata-q4-lite", "name": "strata-q4-lite", "version": version,
+            "platform": platform, "backend": "hip", "variant": "rx9070", "archs": ["gfx1200"],
+            "build_id": "fixture-unified", "entrypoint": exe_name, "shape": "q4_lite",
+            "features": ["strata_on_main"], "min_runtime": min_runtime,
+            "files": [
+                {"path": exe_name, "bytes": exe_size, "sha256": exe_sha},
+                {"path": if platform.starts_with("windows") { "strata-vision.exe" } else { "strata-vision" }, "bytes": vis_size, "sha256": vis_sha},
+                {"path": "BUILD.json", "bytes": build_size, "sha256": build_sha},
+            ],
+            "signature": {"alg": "ed25519", "key_id": "fixture", "value": "AAAA"}
+        });
+        if min_runtime.is_none() {
+            manifest.as_object_mut().unwrap().remove("min_runtime");
+        }
+        std::fs::write(dir.join("engine-component.json"), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        dir.to_path_buf()
+    }
+
+    #[test]
+    fn a_unified_q4_lite_manifest_is_checked_for_platform_entrypoint_layout_and_files() {
+        let t = tempfile::tempdir().unwrap();
+        let linux = unified_fixture(&t.path().join("linux"), "linux-x86_64", "0.1.84", Some("0.1.84"));
+        let info = detect_engine_for_platform(&linux, "linux-x86_64").expect("Linux unified layout is accepted by the platform parser");
+        assert_eq!((info.version.as_str(), info.exe.as_str(), info.gguf_exe.as_deref(), info.shape, info.min_runtime.as_deref()), ("0.1.84", "strata", Some("strata"), StrataPackageShape::Q4Lite, Some("0.1.84")));
+        let wrong = detect_engine_for_platform(&linux, "windows-x86_64").unwrap_err();
+        assert_eq!(wrong.kind, EngineProblemKind::Validation);
+        assert!(wrong.reason.contains("platform") && wrong.reason.contains("linux-x86_64"), "{}", wrong.reason);
+
+        let win = unified_fixture(&t.path().join("win"), "windows-x86_64", "0.1.84", Some("0.1.84"));
+        let info = detect_engine_checked(&win).expect("host unified layout is accepted");
+        assert_eq!((info.exe.as_str(), info.gguf_exe.as_deref(), info.shape), ("strata.exe", Some("strata.exe"), StrataPackageShape::Q4Lite));
+        // a manifest that omits strata_on_main is a layout refusal, not a file check failure; it names the legacy program too
+        let mut m: Value = serde_json::from_slice(&std::fs::read(win.join("engine-component.json")).unwrap()).unwrap();
+        m["features"] = serde_json::json!([]);
+        std::fs::write(win.join("engine-component.json"), serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        let layout = detect_engine_checked(&win).unwrap_err();
+        assert_eq!(layout.kind, EngineProblemKind::Layout);
+        assert!(layout.reason.contains("layout") && layout.reason.contains("strata_on_main") && layout.reason.contains("strata-q4-lite.exe"), "{}", layout.reason);
+        // restore features, then check entrypoint mismatch and missing file are validation refusals
+        m["features"] = serde_json::json!(["strata_on_main"]);
+        m["entrypoint"] = serde_json::json!("strata-vision.exe");
+        std::fs::write(win.join("engine-component.json"), serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        let bad_entry = detect_engine_checked(&win).unwrap_err();
+        assert_eq!(bad_entry.kind, EngineProblemKind::Validation);
+        assert!(bad_entry.reason.contains("entrypoint") && bad_entry.reason.contains("strata-vision.exe"), "{}", bad_entry.reason);
+        m["entrypoint"] = serde_json::json!("strata.exe");
+        m["files"][1]["path"] = serde_json::json!("../outside.exe");
+        std::fs::write(win.join("engine-component.json"), serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        let unsafe_path = detect_engine_checked(&win).unwrap_err();
+        assert_eq!(unsafe_path.kind, EngineProblemKind::Validation);
+        assert!(unsafe_path.reason.contains("unsafe path"), "{}", unsafe_path.reason);
+    }
+
+    #[test]
+    fn min_runtime_uses_the_declared_control_floor_without_a_hard_coded_version() {
+        assert!(check_control_requirement("0.1.81", Some("0.1.81"), "engine").is_ok());
+        assert!(check_control_requirement("0.1.81", Some("0.1.84"), "engine").is_ok());
+        let low = check_control_requirement("0.1.84", Some("0.1.83"), "Strata engine 0.1.84").unwrap_err();
+        assert!(low.contains("Control 0.1.84") && low.contains("0.1.83"), "{low}");
+        assert!(check_control_requirement("0.1.84", None, "engine").unwrap_err().contains("cannot be read"));
+        assert!(check_control_requirement("not-a-version", Some("0.1.84"), "engine").is_err());
+        // the manifest field is parsed as declared per package, not replaced with a constant
+        let t = tempfile::tempdir().unwrap();
+        let dir = unified_fixture(&t.path().join("pkg"), "windows-x86_64", "0.1.84", Some("0.1.81"));
+        assert_eq!(detect_engine_checked(&dir).unwrap().min_runtime.as_deref(), Some("0.1.81"));
+    }
+
+    #[test]
+    fn logical_shape_comes_from_the_manifest_and_drives_conflict_and_verification() {
+        let t = tempfile::tempdir().unwrap();
+        let unified = unified_fixture(&t.path().join("unified"), "windows-x86_64", "0.1.81", Some("0.1.81"));
+        let main = upstream_folder_version(&t.path().join("main"), "0.1.81");
+        let legacy = q4_lite_folder_at(&t.path().join("legacy"), "0.1.81");
+        assert_eq!(package_shape_of(&unified, &unified.join("strata.exe")), StrataPackageShape::Q4Lite);
+        assert_eq!(package_shape_of(&main, &main.join("strata.exe")), StrataPackageShape::StrataEngine);
+        assert_eq!(package_shape_of(&legacy, &legacy.join("strata-q4-lite.exe")), StrataPackageShape::Q4Lite);
+        let err = package_shape_conflict("0.1.81", "cuda12", &unified, &unified.join("strata.exe"), &main, &main.join("strata.exe")).expect("unified q4_lite still conflicts with the main package");
+        assert!(matches!(err, Error::ImportConflict(_)) && err.to_string().contains("q4-lite") && err.to_string().contains("strata-engine"), "{err}");
+        assert!(package_shape_conflict("0.1.81", "cuda12", &unified, &unified.join("strata.exe"), &legacy, &legacy.join("strata-q4-lite.exe")).is_none(), "old and unified q4_lite are the same logical shape");
+
+        // a build record whose Control is older than the manifest's min_runtime is refused before a plan or start;
+        // once the actual Control satisfies it, verification passes; a record naming another executable is refused.
+        let lib = Library::new(t.path().join("lib"));
+        let root = lib.build_dir(EngineId::Strata, "0.1.81-hip_rdna4");
+        std::fs::create_dir_all(&root).unwrap();
+        for (rel, bytes) in std::fs::read_dir(&unified).unwrap().flatten().map(|e| (e.file_name(), std::fs::read(e.path()).unwrap())) {
+            fixture_file(&root, &rel.to_string_lossy(), &bytes);
+        }
+        let ctl = t.path().join("ctl");
+        std::fs::create_dir_all(&ctl).unwrap();
+        std::fs::write(ctl.join("BUNDLE.json"), br#"{"schema_version":1,"component":"strata-control","version":"0.1.80"}"#).unwrap();
+        let meta = BuildMeta {
+            build: BuildRef { engine: EngineId::Strata, version: "0.1.81".into(), backend: Backend::HipRdna4 },
+            commit: Some("fixture".into()),
+            server_exe_rel: PathBuf::from("strata.exe"),
+            linked_components: vec![("gguf_exe".into(), PathBuf::from("strata.exe"))],
+            external_components: vec![],
+            library_components: vec![("release_json".into(), PathBuf::from("unused"))],
+            imported_from: PathBuf::new(),
+        };
+        engine_build::write_engine_json(&root, &meta, InstallMode::Downloaded, false).unwrap();
+        let mut build = engine_build::installed_from(&root).unwrap();
+        build.components.insert("release_json".into(), ctl.join("BUNDLE.json"));
+        let old_ctl = verify_build_requirement(&build).unwrap_err().to_string();
+        assert!(old_ctl.contains("Control 0.1.81") && old_ctl.contains("0.1.80"), "{old_ctl}");
+        std::fs::write(ctl.join("BUNDLE.json"), br#"{"schema_version":1,"component":"strata-control","version":"0.1.81"}"#).unwrap();
+        verify_build_requirement(&build).expect("matching actual Control passes");
+        fixture_file(&root, "strata-q4-lite.exe", b"leftover not used");
+        build.server_exe = root.join("strata-q4-lite.exe");
+        let wrong_entry = verify_build_requirement(&build).unwrap_err().to_string();
+        assert!(wrong_entry.contains("entrypoint") && wrong_entry.contains("strata.exe"), "{wrong_entry}");
+    }
+
+    #[test]
+    fn explicit_build_selection_still_wins_over_the_newest_installed_build() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        for (version, exe) in [("0.1.83", "strata-q4-lite.exe"), ("0.1.84", "strata.exe")] {
+            let root = lib.build_dir(EngineId::Strata, &format!("{version}-hip_rdna4"));
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join(exe), b"exe").unwrap();
+            let meta = BuildMeta {
+                build: BuildRef { engine: EngineId::Strata, version: version.into(), backend: Backend::HipRdna4 },
+                commit: None,
+                server_exe_rel: PathBuf::from(exe),
+                linked_components: vec![],
+                external_components: vec![],
+                library_components: vec![],
+                imported_from: PathBuf::new(),
+            };
+            engine_build::write_engine_json(&root, &meta, InstallMode::Downloaded, false).unwrap();
+            if version == "0.1.84" {
+                crate::active::write(&lib, EngineId::Strata, "0.1.84-hip_rdna4", Some("0.1.83-hip_rdna4"), "fixture").unwrap();
+            }
+        }
+        let a = StrataAdapter::new(lib);
+        let default = a.pick_build(&LaunchOptions::default()).unwrap();
+        assert_eq!(default.build.version, "0.1.84");
+        let explicit = a.pick_build(&LaunchOptions { build: Some(BuildRef { engine: EngineId::Strata, version: "0.1.83".into(), backend: Backend::HipRdna4 }), ..Default::default() }).unwrap();
+        assert_eq!((explicit.build.version.as_str(), explicit.server_exe.file_name().unwrap().to_str().unwrap()), ("0.1.83", "strata-q4-lite.exe"));
     }
 }

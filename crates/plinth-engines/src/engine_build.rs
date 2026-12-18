@@ -506,6 +506,33 @@ pub fn write_engine_json(dir: &Path, meta: &BuildMeta, mode: InstallMode, manife
     std::fs::write(&path, serde_json::to_vec_pretty(&json).map_err(|source| Error::Json { path: path.clone(), source })?).at(&path)
 }
 
+/// Rewrites only the recorded `components` paths of an existing library build's `engine.json`, atomically.
+/// The component values are relative to `library_root` and recorded with the `lib:` prefix, exactly as an update writes
+/// them. Used when the same engine version keeps its engine folder and only its Control companion is repaired.
+pub fn rewrite_library_components(dir: &Path, library_root: &Path, updates: &[(&str, PathBuf)]) -> Result<()> {
+    let path = dir.join(ENGINE_JSON);
+    let bytes = std::fs::read(&path).at(&path)?;
+    let mut j: serde_json::Value = serde_json::from_slice(&bytes).map_err(|source| Error::Json { path: path.clone(), source })?;
+    let components = j
+        .get_mut("components")
+        .and_then(|v| v.as_object_mut())
+        .ok_or_else(|| Error::Unsupported(format!("{} has no component record to share with a repaired Control", path.display())))?;
+    for (name, target) in updates {
+        let rel = target
+            .strip_prefix(library_root)
+            .map_err(|_| Error::Unsupported(format!("{} is outside the library", target.display())))?;
+        components.insert((*name).to_string(), serde_json::Value::String(format!("{LIB_PREFIX}{}", rel_string(rel))));
+    }
+    let tmp = dir.join(".engine.json.tmp");
+    let text = serde_json::to_vec_pretty(&j).map_err(|source| Error::Json { path: path.clone(), source })?;
+    std::fs::write(&tmp, text).at(&tmp)?;
+    if let Err(source) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::Io { path, source });
+    }
+    Ok(())
+}
+
 /// All regular files below `from` (or `from` itself), paired with their place below `to`.
 fn collect_files(from: &Path, to: &Path, out: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
     let meta = std::fs::metadata(from).at(from)?;
