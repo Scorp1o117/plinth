@@ -28,6 +28,55 @@ impl<R: Read> Read for Counting<R> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RetryMark(Duration);
+
+impl RetryMark {
+    fn since(self, earlier: RetryMark) -> Duration {
+        self.0.saturating_sub(earlier.0)
+    }
+}
+
+struct RetryClock {
+    base: Instant,
+}
+
+impl RetryClock {
+    fn new() -> Self {
+        RetryClock { base: Instant::now() }
+    }
+
+    fn now(&self) -> RetryMark {
+        #[cfg(test)]
+        if let Some(now) = test_clock::current() {
+            return RetryMark(now);
+        }
+        RetryMark(self.base.elapsed())
+    }
+}
+
+#[cfg(test)]
+mod test_clock {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        static NOW: Cell<Option<Duration>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn current() -> Option<Duration> {
+        NOW.with(|now| now.get())
+    }
+
+    pub(super) fn set(now: Duration) {
+        NOW.with(|slot| slot.set(Some(now)));
+    }
+
+    pub(super) fn clear() {
+        NOW.with(|slot| slot.set(None));
+    }
+}
+
 struct Ticker<'a> {
     task: String,
     total: u64,
@@ -119,10 +168,11 @@ pub fn extract_zip(archive: &Path, dest: &Path, map: &dyn Fn(&str) -> Option<Pat
     };
     let result = (|| -> Result<u64> {
     let mut tick = Ticker::new(task, total, sink);
+    let retry_clock = RetryClock::new();
     let mut completed = 0u64;
     let mut buf = vec![0u8; 1 << 20];
     for i in 0..z.len() {
-        let started = Instant::now();
+        let mut retry_started: Option<RetryMark> = None;
         let mut counted_for_entry = 0u64;
         let entry_written;
         loop {
@@ -180,7 +230,9 @@ pub fn extract_zip(archive: &Path, dest: &Path, map: &dyn Fn(&str) -> Option<Pat
                     if sink.cancelled() {
                         return Err(Error::Cancelled);
                     }
-                    if started.elapsed() >= crate::fsretry::SETTLE {
+                    let now = retry_clock.now();
+                    let started = *retry_started.get_or_insert(now);
+                    if now.since(started) >= crate::fsretry::SETTLE {
                         let os_error = source.raw_os_error();
                         return Err(Error::InstallWrite {
                             operation: task.to_string(),
@@ -857,6 +909,154 @@ mod tests {
         assert!(!english.contains("No permission to write here") && !english.contains("folder of your own"), "misleading permission prompt: {english}");
         assert!(c.missing().is_empty(), "{:?}", c.missing());
         assert_eq!(std::fs::read(&target).unwrap(), b"old", "a refused create must not truncate the existing file");
+    }
+
+    #[cfg(windows)]
+    struct VirtualClock;
+
+    #[cfg(windows)]
+    impl VirtualClock {
+        fn start(now: Duration) -> Self {
+            super::test_clock::set(now);
+            Self
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for VirtualClock {
+        fn drop(&mut self) {
+            super::test_clock::clear();
+        }
+    }
+
+    #[cfg(windows)]
+    struct LateLockFirstChunk {
+        target: PathBuf,
+        release_after: Duration,
+        fired: std::sync::atomic::AtomicBool,
+        release: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    }
+
+    #[cfg(windows)]
+    impl Progress for LateLockFirstChunk {
+        fn event(&self, ev: ProgressEvent) {
+            let Some(name) = &ev.message else { return };
+            if !name.ends_with("vcruntime140.dll") || self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            // Pretend the entry has been writing successfully for longer than SETTLE before its first refusal.
+            super::test_clock::set(Duration::from_secs(6));
+            use std::os::windows::fs::OpenOptionsExt;
+            let f = std::fs::OpenOptions::new().read(true).write(true).share_mode(7).open(&self.target).unwrap();
+            assert!(lock_whole_file(&f), "the test could lock the first chunk's file");
+            let wait = self.release_after;
+            let h = std::thread::spawn(move || {
+                std::thread::sleep(wait);
+                let _ = unlock_whole_file(&f);
+                drop(f);
+            });
+            *self.release.lock().unwrap() = Some(h);
+        }
+    }
+
+    #[cfg(windows)]
+    struct PersistentLateLock {
+        target: PathBuf,
+        fired: std::sync::atomic::AtomicBool,
+        held: std::sync::Mutex<Option<std::fs::File>>,
+        cancel_at: Duration,
+    }
+
+    #[cfg(windows)]
+    impl Progress for PersistentLateLock {
+        fn event(&self, ev: ProgressEvent) {
+            let Some(name) = &ev.message else { return };
+            if !name.ends_with("vcruntime140.dll") || self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            super::test_clock::set(Duration::from_secs(6));
+            use std::os::windows::fs::OpenOptionsExt;
+            let f = std::fs::OpenOptions::new().read(true).write(true).share_mode(7).open(&self.target).unwrap();
+            assert!(lock_whole_file(&f), "the test could lock the first chunk's file");
+            *self.held.lock().unwrap() = Some(f);
+        }
+
+        fn cancelled(&self) -> bool {
+            let now = super::test_clock::current().unwrap_or_default() + Duration::from_millis(500);
+            super::test_clock::set(now);
+            now > self.cancel_at
+        }
+    }
+
+    /// A first refusal arriving after the entry has been writing for longer than SETTLE still gets its retry window;
+    /// the retried entry is byte-exact and charged once.
+    #[cfg(windows)]
+    #[test]
+    fn a_late_first_lock_after_a_long_write_still_gets_the_retry_window() {
+        let _clock = VirtualClock::start(Duration::ZERO);
+        let t = tempfile::tempdir().unwrap();
+        let z = t.path().join("strata-control.zip");
+        let big: Vec<u8> = (0..(2 << 20)).map(|i| (i % 251) as u8).collect();
+        make_zip(&z, &[("python/vcruntime140.dll", &big), ("BUNDLE.json", b"{}")]);
+        let out = t.path().join("lib").join("components").join("strata-control-0.1.77.partial");
+        let target = out.join("python").join("vcruntime140.dll");
+        let (budget, _) = budget_lib(&t, 10_000_000);
+        let sink = LateLockFirstChunk {
+            target: target.clone(),
+            release_after: Duration::from_millis(300),
+            fired: std::sync::atomic::AtomicBool::new(false),
+            release: std::sync::Mutex::new(None),
+        };
+        let t0 = Instant::now();
+        let written = extract_zip(&z, &out, &|n| Some(PathBuf::from(n)), "unpack strata-control", &sink, Some(&budget)).unwrap();
+        let waited = t0.elapsed();
+        if let Some(h) = sink.release.lock().unwrap().take() {
+            h.join().unwrap();
+        } else {
+            panic!("the late lock hook did not fire");
+        }
+        assert!(waited >= Duration::from_millis(200), "the late refusal was not waited for: {waited:?}");
+        assert!(waited < Duration::from_secs(4), "the late refusal wait did not end: {waited:?}");
+        assert_eq!(std::fs::read(&target).unwrap(), big);
+        let total = (big.len() + 2) as u64;
+        assert_eq!(written, total);
+        assert_eq!(budget.used().unwrap(), total, "a retried entry must be charged once, not once per attempt");
+    }
+
+    /// The retry budget starts at the first refusal, not when the entry started, and consecutive failures do not reset
+    /// it: a late persistent lock times out after one SETTLE window and keeps path, operation and OS error.
+    #[cfg(windows)]
+    #[test]
+    fn a_late_persistent_lock_times_out_after_one_retry_window() {
+        use plinth_core::msg::HasCode;
+        let _clock = VirtualClock::start(Duration::ZERO);
+        let t = tempfile::tempdir().unwrap();
+        let z = t.path().join("strata-control.zip");
+        let big: Vec<u8> = (0..(2 << 20)).map(|i| (i % 251) as u8).collect();
+        make_zip(&z, &[("python/vcruntime140.dll", &big)]);
+        let out = t.path().join("lib").join("components").join("strata-control-0.1.77.partial");
+        let target = out.join("python").join("vcruntime140.dll");
+        let sink = PersistentLateLock {
+            target: target.clone(),
+            fired: std::sync::atomic::AtomicBool::new(false),
+            held: std::sync::Mutex::new(None),
+            cancel_at: Duration::from_secs(30),
+        };
+        let t0 = Instant::now();
+        let err = extract_zip(&z, &out, &|n| Some(PathBuf::from(n)), "unpack strata-control", &sink, None).unwrap_err();
+        let waited = t0.elapsed();
+        let virtual_now = super::test_clock::current().unwrap_or_default();
+        drop(sink.held.lock().unwrap().take());
+        assert!(sink.fired.load(std::sync::atomic::Ordering::SeqCst), "the late lock hook did not fire");
+        assert!(waited < Duration::from_secs(4), "the virtual timeout must not sleep the real settle time: {waited:?}");
+        assert!(virtual_now >= Duration::from_secs(11), "the retry budget started before the first refusal: {virtual_now:?}");
+        assert!(virtual_now < Duration::from_secs(30), "the retry wait was reset on consecutive failures: {virtual_now:?}");
+        let c = err.coded();
+        assert_eq!(c.code.as_str(), "engine_install_write_failed", "{c:?}");
+        let reported = c.params["path"].as_str().unwrap().replace('\\', "/");
+        assert!(reported.ends_with("components/strata-control-0.1.77.partial/python/vcruntime140.dll"), "{reported}");
+        assert_eq!(c.params["operation"], "unpack strata-control");
+        assert!(matches!(c.params["os_error"].as_str(), Some("5" | "32" | "33")), "{:?}", c.params["os_error"]);
     }
 
     /// Cancellation stops a pending retry wait promptly instead of spending the rest of the bounded wait.
