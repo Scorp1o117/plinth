@@ -944,7 +944,17 @@ impl EngineHost {
         if let Some(approved) = approved {
             crate::qwen4::check_against_approved(approved, &plan)?;
         }
-        let prepared = blocking(|| adapter.prepare(&plan, sink))?;
+        // This is the actual, resolved build. A locked Basalt serving environment must be
+        // usable before conversion, before stopping the current engine, and before spawning.
+        let serve_python = if plan.build.build.engine == EngineId::Basalt {
+            blocking(|| crate::basalt::check_serve_start(&plan.build))?
+        } else {
+            None
+        };
+        let mut prepared = blocking(|| adapter.prepare(&plan, sink))?;
+        if let Some(python) = serve_python {
+            prepared.artifacts.insert("serve_python".into(), python);
+        }
         Ok((plan, prepared))
     }
 

@@ -108,6 +108,7 @@ codes! {
     BasaltGgufCompat = "basalt_gguf_compat" [] Text;
     BasaltNativePackSoon = "basalt_native_pack_soon" [] Text;
     BasaltNativePackLink = "basalt_native_pack_link" ["repo", "file", "size", "sha256"] Text;
+    BasaltServePythonUnready = "basalt_serve_python_unready" ["version", "detail", "mode"] WhatWhy;
     BasaltPackUnverified = "basalt_pack_unverified" ["file", "size", "sha256"] Text;
     // An official Basalt release folder Plinth has never installed on this machine, checked against the official package
     // through the update chain's own sources and checksums (no engine package is downloaded and nothing is imported

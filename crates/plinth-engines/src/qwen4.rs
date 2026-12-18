@@ -1619,7 +1619,7 @@ pub fn native_model(pack: &Path) -> crate::Result<ModelFiles> {
 /// made up.
 pub struct Gate {
     pub engine: &'static str,
-    /// Every Windows package this engine ships. The pair is the variant and, for a CUDA one, the minimum NVIDIA driver
+    /// Every package this engine ships, on any platform. The pair is the variant and, for a CUDA one, the minimum NVIDIA driver
     /// it starts on as (major, minor) — the package's own `min_driver` where the project publishes one, NVIDIA's
     /// CUDA minor-version-compatibility table otherwise.
     pub packages: &'static [(Backend, Option<(u32, u32)>)],
@@ -1631,12 +1631,13 @@ pub struct Gate {
 }
 
 impl Gate {
-    fn candidates(&self, hw: &HardwareFacts, preferred: Backend) -> Vec<Backend> {
+    fn candidates(&self, hw: &HardwareFacts, preferred: Backend, platform: crate::platform::HostPlatform) -> Vec<Backend> {
         match preferred {
             // Strata's CUDA 13 archive omits sm_80, while its CUDA 12 archive includes it.
             Backend::Cuda13 if self.engine == "Strata" && hw.primary_gpu().and_then(|g| g.compute_capability) == Some((8, 0)) => vec![Backend::Cuda12],
             Backend::Cuda13 => vec![Backend::Cuda13, Backend::Cuda12],
-            // Strix Halo (gfx1151) also appears in Strata's Windows RDNA 3 archive.
+            // Strix Halo (gfx1151) is in Strata's Windows RDNA 3 archive, not the Linux one.
+            Backend::HipIgpu if platform == crate::platform::HostPlatform::Linux => vec![Backend::HipIgpu],
             Backend::HipIgpu => vec![Backend::HipIgpu, Backend::HipRdna3],
             other => vec![other],
         }
@@ -1647,23 +1648,24 @@ impl Gate {
         self.package_for_platform(hw, crate::platform::HostPlatform::host())
     }
 
-    /// [`Self::package`] for one platform: on Linux only the packages Plinth pins there race
-    /// (Strata's CUDA pair, PolyStrata's CUDA 13, Basalt's CUDA 13); an AMD or Intel card there
-    /// gets no package and the probe says why instead of offering a HIP/SYCL guess.
+    /// [`Self::package`] for one platform: only the packages Plinth pins there race.
     pub fn package_for_platform(&self, hw: &HardwareFacts, platform: crate::platform::HostPlatform) -> Option<Backend> {
         if !self.cards.is_empty() && !self.cards.contains(&HwClass::of(hw)) {
             return None;
         }
         let preferred = hwclass::needed(hw).backend()?;
-        self.candidates(hw, preferred).into_iter().find(|&b| self.driver_matches(hw, b) && self.package_exists_for(b, platform))
+        self.candidates(hw, preferred, platform).into_iter().find(|&b| self.driver_matches(hw, b) && self.package_exists_for(b, platform))
     }
 
     /// Whether Plinth pins a package of this backend for this engine on this platform.
     fn package_exists_for(&self, backend: Backend, platform: crate::platform::HostPlatform) -> bool {
         use crate::platform::HostPlatform;
+        if self.engine == "Strata" {
+            return crate::assets::strata_package_for(backend, platform).is_some();
+        }
         match platform {
             HostPlatform::Linux => match backend {
-                Backend::Cuda12 | Backend::Cuda13 => matches!(self.engine, "Strata" | "PolyStrata" | "Basalt"),
+                Backend::Cuda12 | Backend::Cuda13 => matches!(self.engine, "PolyStrata" | "Basalt"),
                 _ => false,
             },
             _ => true,
@@ -1677,7 +1679,7 @@ impl Gate {
     /// [`Self::supports_package`] for one platform.
     pub(crate) fn supports_package_for(&self, hw: &HardwareFacts, backend: Backend, platform: crate::platform::HostPlatform) -> bool {
         hwclass::needed(hw).backend().is_some_and(|preferred| {
-            self.candidates(hw, preferred).contains(&backend) && self.driver_matches(hw, backend) && self.package_exists_for(backend, platform)
+            self.candidates(hw, preferred, platform).contains(&backend) && self.driver_matches(hw, backend) && self.package_exists_for(backend, platform)
         })
     }
 
@@ -1733,22 +1735,24 @@ impl Gate {
             Needed::One(preferred) => {
                 // The package this card needs first, then the CUDA 12 one as the fallback for an NVIDIA card whose driver is
                 // too old for CUDA 13 (Pascal and Volta already need CUDA 12, so only a CUDA 13 card is retried).
-                let candidates = self.candidates(hw, preferred);
+                let host = crate::platform::HostPlatform::host();
+                let candidates = self.candidates(hw, preferred, host);
                 let shipped: Vec<(Backend, Option<(u32, u32)>)> = candidates
                     .iter()
-                    .filter(|b| self.package_exists_for(**b, crate::platform::HostPlatform::host()))
+                    .filter(|b| self.package_exists_for(**b, host))
                     .filter_map(|b| self.packages.iter().find(|(p, _)| p == b).copied())
                     .collect();
                 if shipped.is_empty() {
-                    let have: Vec<&str> = self.packages.iter().map(|(p, _)| p.label()).collect();
+                    let have: Vec<&str> = self.packages.iter().filter(|(p, _)| self.package_exists_for(*p, host)).map(|(p, _)| p.label()).collect();
                     why.push(format!(
-                        "{} ships no {} package for {} ({}); its Linux packages are CUDA 12 and CUDA 13 only.",
+                        "{} ships no {} package for {} ({}); its {} packages are {}.",
                         self.engine,
-                        crate::platform::HostPlatform::host().word(),
+                        host.word(),
                         card,
-                        class_label(class)
+                        class_label(class),
+                        host.word(),
+                        if have.is_empty() { "none".to_string() } else { have.join(", ") }
                     ));
-                    let _ = have;
                     warnings.push(format!("llama.cpp's Vulkan build runs on this card; choose {} only if you have its package yourself.", self.engine));
                     return (SupportLevel::Limited, why, warnings);
                 }
@@ -2047,19 +2051,7 @@ mod tests {
         }
     }
 
-    const STRATA: Gate = Gate {
-        engine: "Strata",
-        packages: &[
-            (Backend::Cuda13, Some((580, 0))),
-            (Backend::Cuda12, Some((576, 2))),
-            (Backend::HipRdna2, None),
-            (Backend::HipRdna3, None),
-            (Backend::HipRdna4, None),
-            (Backend::Sycl, None),
-        ],
-        cards: &[],
-        cards_label: "",
-    };
+    const STRATA: Gate = crate::strata::GATE;
 
     const POLY: Gate = Gate {
         engine: "PolyStrata",
@@ -2151,22 +2143,28 @@ mod tests {
     }
 
     #[test]
-    fn strata_windows_recognizes_radeon_8065s_as_halo() {
+    fn strata_recognizes_radeon_8065s_as_halo() {
         use crate::platform::HostPlatform;
         let gate = &crate::strata::GATE;
         for name in ["AMD Radeon 8065S Graphics", "AMD Radeon(TM) 8065s", "gfx1151"] {
             let hw = amd(name);
             assert_eq!(gate.package_for_platform(&hw, HostPlatform::Windows), Some(Backend::HipRdna3), "{name}");
-            assert_eq!(gate.package_for_platform(&hw, HostPlatform::Linux), None, "{name}");
+            assert_eq!(gate.package_for_platform(&hw, HostPlatform::Linux), Some(Backend::HipIgpu), "{name}");
+            assert!(gate.supports_package_for(&hw, Backend::HipIgpu, HostPlatform::Linux), "{name}");
+            assert!(!gate.supports_package_for(&hw, Backend::HipIgpu, HostPlatform::Windows), "{name}");
         }
         for name in ["AMD Radeon(TM) Graphics", "AMD Radeon 890M", "gfx1150"] {
             assert_eq!(gate.package_for_platform(&amd(name), HostPlatform::Windows), None, "{name}");
+            assert_eq!(gate.package_for_platform(&amd(name), HostPlatform::Linux), None, "{name}");
         }
+        // no RDNA 3 fallback for Strix Halo on Linux
+        let no_halo = Gate { engine: "Strata", packages: &[(Backend::HipRdna3, None)], cards: &[], cards_label: "" };
+        assert_eq!(no_halo.package_for_platform(&amd("AMD Radeon 8060S Graphics"), HostPlatform::Linux), None);
+        assert_eq!(no_halo.package_for_platform(&amd("AMD Radeon 8060S Graphics"), HostPlatform::Windows), Some(Backend::HipRdna3));
     }
 
     #[test]
     fn an_amd_card_gets_the_hip_package_of_its_family() {
-        // The Windows catalog is pinned: on Linux no HIP package races at all.
         use crate::platform::HostPlatform;
         assert_eq!(STRATA.package_for_platform(&amd("AMD Radeon RX 9070 XT"), HostPlatform::Windows), Some(Backend::HipRdna4));
         assert_eq!(STRATA.package_for_platform(&amd("AMD Radeon RX 7900 XTX"), HostPlatform::Windows), Some(Backend::HipRdna3));
@@ -2176,11 +2174,18 @@ mod tests {
         assert_eq!(POLY.package_for_platform(&amd("AMD Radeon 8060S Graphics"), HostPlatform::Windows), Some(Backend::HipIgpu));
         assert_eq!(STRATA.package_for_platform(&amd("AMD Radeon 8060S Graphics"), HostPlatform::Windows), Some(Backend::HipRdna3));
         assert_eq!(STRATA.package_for_platform(&nv("A100", 40_000, (8, 0), "621.40"), HostPlatform::Windows), Some(Backend::Cuda12));
-        assert_eq!(STRATA.package_for_platform(&amd("AMD Radeon RX 9070 XT"), HostPlatform::Linux), None, "Linux offers no HIP package");
+        assert_eq!(STRATA.package_for_platform(&amd("AMD Radeon RX 9070 XT"), HostPlatform::Linux), Some(Backend::HipRdna4));
+        assert_eq!(STRATA.package_for_platform(&amd("AMD Radeon RX 7900 XTX"), HostPlatform::Linux), Some(Backend::HipRdna3));
+        assert_eq!(STRATA.package_for_platform(&amd("AMD Radeon RX 6800 XT"), HostPlatform::Linux), Some(Backend::HipRdna2));
+        assert_eq!(STRATA.package_for_platform(&amd("AMD Radeon RX 5700 XT"), HostPlatform::Linux), None);
+        assert!(STRATA.supports_package_for(&amd("AMD Radeon RX 7900 XTX"), Backend::HipRdna3, HostPlatform::Linux));
+        assert_eq!(POLY.package_for_platform(&amd("AMD Radeon RX 7900 XTX"), HostPlatform::Linux), None);
         assert_eq!(STRATA.package_for_platform(&nv("RTX 4070", 12_288, (8, 9), "621.40"), HostPlatform::Linux), Some(Backend::Cuda13));
         // Strata ships no RDNA 1 package: listed with the reason, not hidden and not refused as impossible
         assert_eq!(STRATA.package(&amd("AMD Radeon RX 5700 XT")), None);
-        assert_eq!(STRATA.check(&amd("AMD Radeon RX 5700 XT")).0, SupportLevel::Limited);
+        let (level, why) = STRATA.check(&amd("AMD Radeon RX 5700 XT"));
+        assert_eq!(level, SupportLevel::Limited);
+        assert!(why.join(" ").contains(&format!("its {} packages are", HostPlatform::host().word())), "{why:?}");
         // a Radeon whose family the name does not give: the reason says so
         let (level, why, _) = STRATA.check_advisory(&amd("AMD Radeon Pro V520"));
         assert_eq!(level, SupportLevel::Limited);

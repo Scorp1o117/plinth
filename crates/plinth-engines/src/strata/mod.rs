@@ -47,6 +47,7 @@ pub(crate) const GATE: Gate = Gate {
         (Backend::HipRdna2, None),
         (Backend::HipRdna3, None),
         (Backend::HipRdna4, None),
+        (Backend::HipIgpu, None), // Linux only
         (Backend::Sycl, None),
     ],
     cards: &[],
@@ -855,6 +856,8 @@ fn component_backend(comp: &Value, build: &Value) -> Option<Backend> {
                 || archs.is_some_and(|a| a.iter().any(|v| matches!(v.as_str(), Some("sm_60" | "sm_61" | "sm_70"))));
             Some(if cuda12 { Backend::Cuda12 } else { Backend::Cuda13 })
         }
+        // Linux Strix Halo; by gfx1151 alone it would read as RDNA 3.
+        Some("hip") if get("variant") == Some("halo") => Some(Backend::HipIgpu),
         Some("hip") => archs?.iter().filter_map(Value::as_str).find_map(Backend::hip_of_gfx),
         Some("sycl") => Some(Backend::Sycl),
         _ => None,
@@ -1269,7 +1272,7 @@ pub(crate) fn detect_engine_upstream_checked(dir: &Path) -> std::result::Result<
     let Some(exe) = manifest_entrypoint(&comp)? else {
         return Err(EngineProblem::validation("its engine-component.json has no entrypoint"));
     };
-    if !matches!(exe.as_str(), "strata.exe" | "strata") {
+    if !is_strata_entrypoint(&exe) {
         return Err(EngineProblem::validation(format!("entrypoint {exe} is not the Strata engine program")));
     }
     if !entries.iter().any(|e| e.path == exe) {
@@ -1310,9 +1313,8 @@ pub(crate) fn detect_engine_upstream(dir: &Path) -> Option<EngineFolder> {
 /// The backend comes from `BUILD.json` (`cuda` + `cuda` version, or `vision` / `archs`), never guessed from a DLL name:
 /// a folder whose BUILD.json names no recognised backend is not recognised.
 pub(crate) fn detect_engine_bare(dir: &Path) -> Option<EngineFolder> {
-    if !dir.join("strata.exe").is_file() || !dir.join(crate::vision::READER_EXE).is_file() {
-        return None;
-    }
+    let exe = ["strata.exe", "strata"].into_iter().find(|n| dir.join(n).is_file())?;
+    crate::vision::reader_exe(dir)?;
     let build: Value = serde_json::from_slice(&std::fs::read(dir.join("BUILD.json")).ok()?).ok()?;
     let version = build.get("version")?.as_str()?.to_string();
     if version.is_empty() {
@@ -1322,8 +1324,7 @@ pub(crate) fn detect_engine_bare(dir: &Path) -> Option<EngineFolder> {
     let cuda = build.get("cuda").and_then(Value::as_str).unwrap_or("");
     let major = cuda.split('.').next().and_then(|s| s.parse::<u32>().ok());
     match major {
-        Some(12) if dir.join("cudart64_12.dll").is_file() => {}
-        Some(13) if dir.join("cudart64_13.dll").is_file() => {}
+        Some(m @ (12 | 13)) if cuda_runtime_beside(dir, m) => {}
         _ => return None,
     }
     let archs: Vec<String> = build.get("archs").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
@@ -1346,11 +1347,38 @@ pub(crate) fn detect_engine_bare(dir: &Path) -> Option<EngineFolder> {
         commit: build.get("commit").and_then(Value::as_str).map(str::to_string),
         version,
         backend,
-        exe: "strata.exe".into(),
+        exe: exe.into(),
         gguf_exe: None,
         shape: StrataPackageShape::StrataEngine,
         min_runtime: None,
-        recognition: "strata-engine (upstream, no manifest): strata.exe sits beside its reader and the CUDA runtime BUILD.json names (version 0.1.56-style layout); no manifest hashes were available to check".into(),
+        recognition: format!("strata-engine (upstream, no manifest): {exe} sits beside its reader and the CUDA runtime BUILD.json names (version 0.1.56-style layout); no manifest hashes were available to check"),
+    })
+}
+
+/// `strata.exe`, or `strata` on Linux.
+fn is_strata_entrypoint(name: &str) -> bool {
+    name == "strata.exe" || name == "strata"
+}
+
+/// `cudart64_N.dll`, or `libcudart.so.N` on Linux.
+fn cuda_runtime_name(major: u32) -> String {
+    if crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux {
+        format!("libcudart.so.{major}")
+    } else {
+        format!("cudart64_{major}.dll")
+    }
+}
+
+/// Whether `dir` holds that CUDA runtime under either name.
+fn cuda_runtime_beside(dir: &Path, major: u32) -> bool {
+    if dir.join(format!("cudart64_{major}.dll")).is_file() {
+        return true;
+    }
+    let so = format!("libcudart.so.{major}");
+    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+        let n = e.file_name();
+        let n = n.to_string_lossy();
+        (n == so.as_str() || n.starts_with(&format!("{so}."))) && e.path().is_file()
     })
 }
 
@@ -1408,7 +1436,11 @@ fn where_engines_sentence() -> String {
 
 /// The one place the engine package folder is named, with the layout inside it.
 fn engines_live_in(dir: &str) -> String {
-    format!("The Strata app and the Terminal install engine packages in {dir}\\<version>-<platform>-<backend>\\ (a folder with engine-component.json, strata.exe and the CUDA libraries)")
+    let sep = std::path::MAIN_SEPARATOR;
+    format!(
+        "The Strata app and the Terminal install engine packages in {dir}{sep}<version>-<platform>-<backend>{sep} (a folder with engine-component.json, {} and the GPU runtime libraries)",
+        crate::platform::exe_file("strata")
+    )
 }
 
 /// The Strata desktop app's own install folder, when `root` is one: the 0.2.29 setup installs `strata-desktop.exe` beside
@@ -1424,7 +1456,7 @@ fn desktop_install_shell(root: &Path) -> Option<PathBuf> {
 /// engine package, and the sentence says where the engine package lives.
 fn desktop_install_reason(exe: &Path, ctl: Option<&Path>) -> String {
     let carries = match ctl {
-        Some(c) => format!("it holds the desktop app and its own control server ({}), plus the agent harness (`harness\\`) and the Node runtime (`node\\`), not an engine package", c.display()),
+        Some(c) => format!("it holds the desktop app and its own control server ({}), plus the agent harness (`harness`) and the Node runtime (`node`), not an engine package", c.display()),
         None => "it holds the desktop app (and its agent harness and Node runtime), not an engine package".to_string(),
     };
     format!("This is the Strata desktop app's own install folder ({}): {carries}. {}", exe.display(), where_engines_sentence())
@@ -1459,14 +1491,15 @@ fn rejection_reason(dir: &Path, exe: &Path) -> String {
     }
     // No manifest at all: upstream has shipped the engine as `strata.exe` + `strata-vision.exe` + the CUDA runtime that
     // BUILD.json names, and a Qwen package without its receipt is not something to invent.
+    let (gguf, reader) = (crate::platform::exe_file("strata"), crate::platform::exe_file("strata-vision"));
     let build = dir.join("BUILD.json");
     if !build.is_file() {
         return format!(
-            "no engine-component.json and no BUILD.json sit beside {name}, so nothing in this folder says it is a Strata engine package. A package is unpacked as a folder of its own: BUILD.json, strata.exe, strata-vision.exe, engine-component.json and the CUDA libraries beside them."
+            "no engine-component.json and no BUILD.json sit beside {name}, so nothing in this folder says it is a Strata engine package. A package is unpacked as a folder of its own: BUILD.json, {gguf}, {reader}, engine-component.json and the GPU runtime libraries beside them."
         );
     }
     if !name.eq_ignore_ascii_case("strata.exe") && !name.eq_ignore_ascii_case("strata") {
-        return format!("{name} is beside a BUILD.json, but the folder has no engine-component.json: that receipt is the only thing that names a Qwen engine package's files by size and SHA-256, and a start runs strata.exe, which is not here.");
+        return format!("{name} is beside a BUILD.json, but the folder has no engine-component.json: that receipt is the only thing that names a Qwen engine package's files by size and SHA-256, and a start runs {gguf}, which is not here.");
     }
     let Some(b) = std::fs::read(&build).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
         return "its BUILD.json cannot be read, so the build it describes is unknown.".into();
@@ -1477,12 +1510,13 @@ fn rejection_reason(dir: &Path, exe: &Path) -> String {
     let cuda = b.get("cuda").and_then(Value::as_str).unwrap_or_default();
     let major = cuda.split('.').next().and_then(|s| s.parse::<u32>().ok());
     match major {
-        Some(12) if !dir.join("cudart64_12.dll").is_file() => return "its BUILD.json names CUDA 12, but cudart64_12.dll is not beside strata.exe, so the engine cannot load.".into(),
-        Some(13) if !dir.join("cudart64_13.dll").is_file() => return "its BUILD.json names CUDA 13, but cudart64_13.dll is not beside strata.exe, so the engine cannot load.".into(),
+        Some(m @ (12 | 13)) if !cuda_runtime_beside(dir, m) => {
+            return format!("its BUILD.json names CUDA {m}, but {} is not beside {name}, so the engine cannot load.", cuda_runtime_name(m));
+        }
         _ => {}
     }
     if crate::vision::reader_exe(dir).is_none() {
-        return format!("{} (the picture reader this layout carries) is not beside strata.exe.", crate::vision::READER_EXE);
+        return format!("{reader} (the picture reader this layout carries) is not beside {name}.");
     }
     "its BUILD.json names no CUDA or HIP backend Plinth recognises, so the build's card family cannot be told.".into()
 }
@@ -3020,7 +3054,9 @@ mod tests {
         let hip3 = serde_json::json!({"backend":"hip","archs":["gfx1100"]});
         let hip4 = serde_json::json!({"backend":"hip","archs":["gfx1200"]});
         let sycl = serde_json::json!({"backend":"sycl"});
-        for (comp, want) in [(&cuda12, Backend::Cuda12), (&cuda13, Backend::Cuda13), (&hip2, Backend::HipRdna2), (&hip3, Backend::HipRdna3), (&hip4, Backend::HipRdna4), (&sycl, Backend::Sycl)] {
+        let rx7900 = serde_json::json!({"backend":"hip","variant":"rx7900","archs":["gfx1100","gfx1101","gfx1102"]});
+        let halo = serde_json::json!({"backend":"hip","variant":"halo","archs":["gfx1151"]});
+        for (comp, want) in [(&cuda12, Backend::Cuda12), (&cuda13, Backend::Cuda13), (&hip2, Backend::HipRdna2), (&hip3, Backend::HipRdna3), (&hip4, Backend::HipRdna4), (&sycl, Backend::Sycl), (&rx7900, Backend::HipRdna3), (&halo, Backend::HipIgpu)] {
             assert_eq!(component_backend(comp, &Value::Null), Some(want), "{comp}");
         }
         assert_eq!(component_backend(&serde_json::json!({"backend":"vulkan"}), &Value::Null), None, "an unknown backend is not guessed");
@@ -3638,6 +3674,193 @@ mod tests {
         assert!(b.server_exe.ends_with("strata.exe"));
         assert!(!b.components.contains_key("gguf_exe"));
         assert_eq!(b.build.version, "0.1.56");
+    }
+
+    fn manifest_for_platform(platform: &str, id: &str, variant: &str, archs: &[&str], files: &[(&str, u64, &str)]) -> String {
+        let entries: Vec<String> = files.iter().map(|(p, size, sha)| format!(r#"{{"path":"{p}","sha256":"{sha}","bytes":{size}}}"#)).collect();
+        let archs: Vec<String> = archs.iter().map(|a| format!("\"{a}\"")).collect();
+        let entry = if platform.starts_with("windows") { "strata.exe" } else { "strata" };
+        format!(
+            r#"{{"schema_version":2,"id":"{id}","name":"{id}","version":"0.1.81","platform":"{platform}","backend":"hip","archs":[{}],"min_driver":{{}},"entrypoint":"{entry}","variant":"{variant}","files":[{}],"signature":{{"alg":"ed25519","key_id":"5d1bc23abbeffd0d","value":"AAAA"}}}}"#,
+            archs.join(","),
+            entries.join(",")
+        )
+    }
+
+    fn linux_manifest(id: &str, variant: &str, archs: &[&str], files: &[(&str, u64, &str)]) -> String {
+        manifest_for_platform("linux-x86_64", id, variant, archs, files)
+    }
+
+    /// A `strata-engine` package as the Strata app unpacks it on `platform` (Windows `.exe` names or Linux bare names).
+    fn engine_folder_for_platform(dir: &Path, platform: &str) -> PathBuf {
+        let windows = platform.starts_with("windows");
+        let (strata, vision, hip) = if windows { ("strata.exe", "strata-vision.exe", "amdhip64.dll") } else { ("strata", "strata-vision", "libamdhip64.so.7") };
+        std::fs::create_dir_all(dir).unwrap();
+        let (s1, h1) = fixture_file(dir, strata, b"strata 0.1.81");
+        let (s2, h2) = fixture_file(dir, vision, b"vision");
+        let (s3, h3) = fixture_file(dir, hip, b"hip");
+        let (s4, h4) = fixture_file(dir, "BUILD.json", br#"{"version":"0.1.81","variant":"rx7900","archs":["gfx1100","gfx1101","gfx1102"]}"#);
+        let m = manifest_for_platform(platform, "strata-engine", "rx7900", &["gfx1100", "gfx1101", "gfx1102"], &[(strata, s1, &h1), (vision, s2, &h2), (hip, s3, &h3), ("BUILD.json", s4, &h4)]);
+        std::fs::write(dir.join("engine-component.json"), m).unwrap();
+        dir.to_path_buf()
+    }
+
+    /// A Linux `strata-engine` package as the Strata app unpacks it.
+    fn linux_engine_folder_at(dir: &Path) -> PathBuf {
+        engine_folder_for_platform(dir, "linux-x86_64")
+    }
+
+    /// A legacy dual-program q4_lite receipt folder for `platform`.
+    fn q4_lite_folder_for_platform(dir: &Path, platform: &str, variant: &str, archs: &[&str]) -> PathBuf {
+        let windows = platform.starts_with("windows");
+        let (q4, main) = if windows { ("strata-q4-lite.exe", "strata.exe") } else { ("strata-q4-lite", "strata") };
+        std::fs::create_dir_all(dir).unwrap();
+        let (s1, h1) = fixture_file(dir, q4, b"q4 lite 0.1.81");
+        let (s2, h2) = fixture_file(dir, main, b"strata 0.1.81 in q4");
+        let build = format!(r#"{{"version":"0.1.81","variant":"{variant}","archs":[{}]}}"#, archs.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(","));
+        let (s3, h3) = fixture_file(dir, "BUILD.json", build.as_bytes());
+        let m = manifest_for_platform(platform, "strata-q4-lite", variant, archs, &[(q4, s1, &h1), (main, s2, &h2), ("BUILD.json", s3, &h3)]);
+        std::fs::write(dir.join("engine-component.json"), m).unwrap();
+        dir.to_path_buf()
+    }
+
+    #[test]
+    fn a_linux_strata_app_engine_folder_is_found_and_importable() {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("strata");
+        let dir = linux_engine_folder_at(&data.join("components/engine/0.1.81-linux-x86_64-hip-rx7900"));
+        let ctl = data.join("terminal").join("0.2.32");
+        terminal_bundle(&ctl);
+        let a = StrataAdapter::new(Library::new(t.path().join("lib"))).with_scan_dir(&data, "a folder you added");
+        let (found, rejected) = a.discover_with_rejected();
+        assert!(rejected.is_empty(), "{rejected:?}");
+        assert_eq!(found.len(), 1, "{found:?}");
+        let f = &found[0];
+        assert_eq!(f.root, dir);
+        assert_eq!((f.version.as_str(), f.backend), ("0.1.81", Backend::HipRdna3));
+        assert_eq!(f.server_exe, dir.join("strata"));
+        assert!(f.recognition.as_deref().is_some_and(|r| r.contains("strata-engine (upstream)")), "{:?}", f.recognition);
+        assert!(f.missing.is_empty(), "{:?}", f.missing);
+        let b = a.import(f, &crate::adapter::NoProgress).unwrap();
+        assert!(b.server_exe.ends_with("strata"), "{}", b.server_exe.display());
+        assert_eq!(b.build.backend, Backend::HipRdna3);
+    }
+
+    #[test]
+    fn a_linux_q4_lite_package_is_recognised_by_its_receipt_and_halo_is_its_own_family() {
+        let host = host_manifest_platform().expect("host platform");
+        for (variant, archs, want) in [("rx7900", vec!["gfx1100", "gfx1101", "gfx1102"], Backend::HipRdna3), ("halo", vec!["gfx1151"], Backend::HipIgpu)] {
+            // The host-platform receipt layout is found by the host detector and importable into the library on either PC.
+            let t = tempfile::tempdir().unwrap();
+            let dir = t.path().join(format!("0.1.76-{host}-hip-{variant}"));
+            q4_lite_folder_for_platform(&dir, host, variant, &archs);
+            let info = detect_engine(&dir).unwrap_or_else(|| panic!("{variant} is recognised"));
+            assert_eq!(info.backend, want, "{variant}");
+            assert_eq!(info.exe, platform_exe(host, "strata-q4-lite"));
+            let a = StrataAdapter::new(Library::new(t.path().join("lib"))).with_scan_dir(&dir, "a folder you added");
+            let found = a.discover_existing();
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found[0].components["gguf_exe"], dir.join(platform_exe(host, "strata")));
+            // The Linux HIP receipt shape (0.1.83-style, no min_runtime) is parsed by its explicit platform on every host:
+            // Halo is its own family, not read as RDNA3; a host detector never accepts another platform's package.
+            let t = tempfile::tempdir().unwrap();
+            let linux_dir = t.path().join(format!("0.1.76-linux-x86_64-hip-{variant}"));
+            q4_lite_folder_for_platform(&linux_dir, "linux-x86_64", variant, &archs);
+            let linux = detect_engine_for_platform(&linux_dir, "linux-x86_64").unwrap_or_else(|p| panic!("{variant} linux package: {p}"));
+            assert_eq!(linux.backend, want, "{variant}");
+            assert_eq!(linux.exe, "strata-q4-lite");
+            if host != "linux-x86_64" {
+                let err = detect_engine_checked(&linux_dir).unwrap_err();
+                assert!(err.reason.contains("platform"), "{}", err.reason);
+            }
+        }
+    }
+
+    fn linux_q4_lite_folder_at(dir: &Path) -> PathBuf {
+        q4_lite_folder_for_platform(dir, "linux-x86_64", "rx7900", &["gfx1100", "gfx1101", "gfx1102"])
+    }
+
+    #[test]
+    fn importing_the_other_strata_shape_over_a_build_is_refused_in_either_order() {
+        let host = host_manifest_platform().expect("host platform");
+        for q4_first in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let data = t.path().join("strata");
+            let generic_dir = engine_folder_for_platform(&data.join(format!("components/engine/0.1.81-{host}-generic")), host);
+            let q4_dir = q4_lite_folder_for_platform(&data.join(format!("components/engine/0.1.81-{host}-q4-lite")), host, "rx7900", &["gfx1100", "gfx1101", "gfx1102"]);
+            terminal_bundle(&data.join("terminal").join("0.2.32"));
+            let a = StrataAdapter::new(Library::new(t.path().join("lib"))).with_scan_dir(&data, "a folder you added");
+            let found = a.discover_existing();
+            let generic = found.iter().find(|f| f.root == generic_dir).unwrap();
+            let q4 = found.iter().find(|f| f.root == q4_dir).unwrap();
+            assert_eq!((generic.version.as_str(), generic.backend), ("0.1.81", Backend::HipRdna3));
+            assert_eq!((q4.version.as_str(), q4.backend), ("0.1.81", Backend::HipRdna3));
+            let (first, second) = if q4_first { (q4, generic) } else { (generic, q4) };
+
+            let kept = a.import(first, &crate::adapter::NoProgress).unwrap();
+            let err = a.import(second, &crate::adapter::NoProgress).unwrap_err();
+            assert!(matches!(err, Error::ImportConflict(_)), "{err:?}");
+            let text = err.to_string();
+            assert!(text.contains("already in the library") && text.contains("remove the existing build first"), "{text}");
+            let installed = a.installed();
+            assert_eq!(installed.len(), 1);
+            assert_eq!(installed[0].server_exe, kept.server_exe);
+            assert_eq!(installed[0].components, kept.components);
+            assert_eq!(a.import(first, &crate::adapter::NoProgress).unwrap().server_exe, kept.server_exe);
+        }
+    }
+
+    #[test]
+    fn a_rejected_linux_folder_is_explained_without_windows_file_names() {
+        let t = tempfile::tempdir().unwrap();
+        let scan = t.path().join("scan");
+        let dir = linux_engine_folder_at(&scan.join("0.1.81-linux-x86_64-hip-rx7900"));
+        let len = std::fs::metadata(dir.join("strata")).unwrap().len() as usize;
+        std::fs::write(dir.join("strata"), vec![b'x'; len]).unwrap();
+        let a = StrataAdapter::new(Library::new(t.path().join("lib"))).with_scan_dir(&scan, "a folder you added");
+        assert!(a.discover_existing().is_empty());
+        let r = a.discover_rejected();
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(r[0].reason.contains("strata") && r[0].reason.contains("SHA-256"), "{}", r[0].reason);
+        assert!(!r[0].reason.contains(".exe"), "{}", r[0].reason);
+        let only = t.path().join("only");
+        std::fs::create_dir_all(&only).unwrap();
+        let (s1, h1) = fixture_file(&only, "strata", b"\x7fELF strata");
+        std::fs::write(only.join("engine-component.json"), linux_manifest("strata-q4-lite", "rx7900", &["gfx1100"], &[("strata", s1, &h1)])).unwrap();
+        let reason = rejection_reason(&only, &only.join("strata"));
+        assert!(reason.contains(&crate::platform::exe_file("strata-q4-lite")), "{reason}");
+        if !cfg!(windows) {
+            assert!(!reason.contains(".exe"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_bare_linux_folder_is_recognised_by_its_cuda_runtime_so() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("bare");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("strata"), b"\x7fELF").unwrap();
+        std::fs::write(dir.join("strata-vision"), b"\x7fELF").unwrap();
+        std::fs::write(dir.join("BUILD.json"), br#"{"version":"0.1.56","backend":"cuda","cuda":"12.9"}"#).unwrap();
+        assert!(detect_engine_bare(&dir).is_none());
+        assert!(rejection_reason(&dir, &dir.join("strata")).contains("CUDA 12"));
+        std::fs::create_dir(dir.join("libcudart.so.12")).unwrap();
+        assert!(detect_engine_bare(&dir).is_none());
+        std::fs::remove_dir(dir.join("libcudart.so.12")).unwrap();
+        #[cfg(unix)]
+        {
+            let target = t.path().join("cuda").join("libcudart.so.12.9.79");
+            std::os::unix::fs::symlink(&target, dir.join("libcudart.so.12")).unwrap();
+            assert!(detect_engine_bare(&dir).is_none());
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(&target, b"\x7fELF").unwrap();
+            assert_eq!(detect_engine_bare(&dir).unwrap().backend, Backend::Cuda12);
+            std::fs::remove_file(dir.join("libcudart.so.12")).unwrap();
+            assert!(detect_engine_bare(&dir).is_none());
+        }
+        std::fs::write(dir.join("libcudart.so.12.9.79"), b"\x7fELF").unwrap();
+        let info = detect_engine_bare(&dir).unwrap();
+        assert_eq!((info.backend, info.exe.as_str()), (Backend::Cuda12, "strata"));
     }
 
     /// A Terminal install as the official installer leaves it: the control bundle (the Terminal archive itself) under

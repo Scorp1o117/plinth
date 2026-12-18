@@ -191,3 +191,20 @@ test('flat coded launch failures keep the backend sentence and its next step', (
   assert.match(launchIssue({ code: 'params_file_unwritable', params: { detail: 'permission denied' } }).reason, /permission denied/);
   assert.match(launchIssue({ code: 'invalid_preset', params: { detail: 'bad preset' } }).reason, /bad preset/);
 });
+
+test('an unready Basalt Python is explained in the start notice without suggesting a model download (#375)', () => {
+  for (const lang of ['en', 'zh-CN']) {
+    setLanguage(lang);
+    for (const mode of ['downloaded', 'imported']) {
+      const e = { code: 'basalt_serve_python_unready', params: { version: 'v0.8.0', mode,
+        detail: 'the Python environment of /home/example/strata-control/python lacks pypdf and has pillow 13.0.0 (uv.lock: 12.3.0)' } };
+      const issue = launchIssue(e);
+      assert.equal(issue.action, 'choose-engine');
+      assert.match(issue.reason, /Basalt v0.8.0/);
+      assert.match(issue.reason, /pypdf.*pillow 13.0.0.*12.3.0/);
+      assert.doesNotMatch(launchNotice(e), /home\/example/);
+      assert.match(issue.reason, mode === 'downloaded' ? /isolated|独立/ : /\.venv/);
+    }
+  }
+  setLanguage('en');
+});

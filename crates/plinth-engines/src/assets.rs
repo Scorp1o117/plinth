@@ -95,7 +95,7 @@ pub const STRATA_ENGINE_SYCL: Asset = Asset {
     sha256: "b823e518d0bb9fc8d43ddf9e453036146b7aa3ef18205f92ab420661237b563a",
 };
 
-/// One Windows package of an engine: the variant, the engine version inside the archive, and the pinned file.
+/// One package of an engine: the variant, the engine version inside the archive, and the pinned file.
 #[derive(Debug, Clone, Copy)]
 pub struct Package {
     pub backend: Backend,
@@ -120,17 +120,15 @@ pub fn strata_package(backend: Backend) -> Option<Package> {
     strata_package_for(backend, HostPlatform::host())
 }
 
-/// [`strata_package`] for one platform. Linux offers the CUDA x86_64 packages only (the same
-/// pinned 0.1.77 of v0.2.29): the feed's Linux HIP packages are other releases' shapes and the
-/// SYCL `port` package is 0.1.78, so neither is guessed at here.
+/// [`strata_package`] for one platform.
 pub fn strata_package_for(backend: Backend, platform: HostPlatform) -> Option<Package> {
+    strata_packages_for(platform).iter().copied().find(|p| p.backend == backend)
+}
+
+pub fn strata_packages_for(platform: HostPlatform) -> &'static [Package] {
     match platform {
-        HostPlatform::Linux => match backend {
-            Backend::Cuda13 => Some(Package { backend, version: "0.1.77", asset: STRATA_ENGINE_LINUX_CUDA13 }),
-            Backend::Cuda12 => Some(Package { backend, version: "0.1.77", asset: STRATA_ENGINE_LINUX_CUDA12 }),
-            _ => None,
-        },
-        _ => STRATA_PACKAGES.iter().copied().find(|p| p.backend == backend),
+        HostPlatform::Linux => STRATA_LINUX_PACKAGES,
+        _ => STRATA_PACKAGES,
     }
 }
 
@@ -160,6 +158,45 @@ pub const STRATA_ENGINE_LINUX_CUDA12: Asset = Asset {
     size: 1_192_429_244,
     sha256: "e6e77574c29c99a69d4c3997058c7fbc15a4db94b6bdb4de3403d03264f9104c",
 };
+
+/// Linux HIP packages: v0.2.33's 0.1.83. Each bundles its ROCm runtime.
+pub const STRATA_ENGINE_LINUX_HIP_RDNA2: Asset = Asset {
+    name: "strata-q4-lite-0.1.83-linux-x86_64-hip-rx6000.tar.gz",
+    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-hip-rx6000.tar.gz",
+    size: 227_637_313,
+    sha256: "4107575af83679e7dce47bdbb289f8821a4ff37d5423f4813728e95d78986b9d",
+};
+
+pub const STRATA_ENGINE_LINUX_HIP_RDNA3: Asset = Asset {
+    name: "strata-q4-lite-0.1.83-linux-x86_64-hip-rx7900.tar.gz",
+    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-hip-rx7900.tar.gz",
+    size: 245_501_146,
+    sha256: "c0c493981d724d48d5f3ff12bbb7f0030cb76ce91354fdffadf3536e63008d01",
+};
+
+pub const STRATA_ENGINE_LINUX_HIP_RDNA4: Asset = Asset {
+    name: "strata-q4-lite-0.1.83-linux-x86_64-hip-rx9070.tar.gz",
+    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-hip-rx9070.tar.gz",
+    size: 409_102_277,
+    sha256: "73a21b0370a492dc0c0014efb7b0f2f45fd0a512030629056b5c1eee3bee113d",
+};
+
+/// Strix Halo (gfx1151); Windows folds it into RDNA 3.
+pub const STRATA_ENGINE_LINUX_HIP_HALO: Asset = Asset {
+    name: "strata-q4-lite-0.1.83-linux-x86_64-hip-halo.tar.gz",
+    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-hip-halo.tar.gz",
+    size: 211_122_380,
+    sha256: "8367ab0f85f520cb2cdf7a5fe25c6350623b392a77425903fd470ca055b8507b",
+};
+
+pub const STRATA_LINUX_PACKAGES: &[Package] = &[
+    Package { backend: Backend::Cuda13, version: "0.1.77", asset: STRATA_ENGINE_LINUX_CUDA13 },
+    Package { backend: Backend::Cuda12, version: "0.1.77", asset: STRATA_ENGINE_LINUX_CUDA12 },
+    Package { backend: Backend::HipRdna2, version: "0.1.83", asset: STRATA_ENGINE_LINUX_HIP_RDNA2 },
+    Package { backend: Backend::HipRdna3, version: "0.1.83", asset: STRATA_ENGINE_LINUX_HIP_RDNA3 },
+    Package { backend: Backend::HipRdna4, version: "0.1.83", asset: STRATA_ENGINE_LINUX_HIP_RDNA4 },
+    Package { backend: Backend::HipIgpu, version: "0.1.83", asset: STRATA_ENGINE_LINUX_HIP_HALO },
+];
 
 /// The Linux control bundle (embedded CPython 3.12 and the tools; `python/bin/python`).
 pub const STRATA_CONTROL_LINUX: Asset = Asset {
@@ -467,16 +504,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn linux_packages_are_the_cuda_variants_of_the_same_pins() {
+    fn linux_packages_are_the_linux_builds_of_the_same_pins() {
         // Strata: same 0.1.77 engine, linux-x86_64 names.
         let s13 = strata_package_for(Backend::Cuda13, HostPlatform::Linux).unwrap();
         assert_eq!(s13.version, "0.1.77");
         assert_eq!(s13.asset.name, "strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda13.tar.gz");
         assert_eq!(strata_package_for(Backend::Cuda12, HostPlatform::Linux).unwrap().asset, STRATA_ENGINE_LINUX_CUDA12);
-        // No Linux HIP/SYCL guesswork: neither Strata's other-release Linux HIP nor the 0.1.78 SYCL port is offered.
-        for b in [Backend::HipRdna1, Backend::HipRdna2, Backend::HipRdna3, Backend::HipRdna4, Backend::HipIgpu, Backend::Sycl, Backend::Cpu, Backend::Vulkan] {
+        for (b, suffix) in [(Backend::HipRdna2, "rx6000"), (Backend::HipRdna3, "rx7900"), (Backend::HipRdna4, "rx9070"), (Backend::HipIgpu, "halo")] {
+            let p = strata_package_for(b, HostPlatform::Linux).unwrap();
+            assert_eq!(p.asset.name, format!("strata-q4-lite-0.1.83-linux-x86_64-hip-{suffix}.tar.gz"));
+            assert!(p.asset.url.ends_with(p.asset.name));
+        }
+        for b in [Backend::HipRdna1, Backend::Sycl, Backend::Cpu, Backend::Vulkan] {
             assert!(strata_package_for(b, HostPlatform::Linux).is_none(), "{b:?}");
         }
+        assert!(strata_package_for(Backend::HipIgpu, HostPlatform::Windows).is_none());
         // PolyStrata: same 0.1.66, linux-x64 CUDA 13 only.
         let p = poly_package_for(Backend::Cuda13, HostPlatform::Linux).unwrap();
         assert_eq!(p.version, "0.1.66");
@@ -546,6 +588,10 @@ mod tests {
             STRATA_ENGINE_CUDA12,
             STRATA_ENGINE_LINUX_CUDA13,
             STRATA_ENGINE_LINUX_CUDA12,
+            STRATA_ENGINE_LINUX_HIP_RDNA2,
+            STRATA_ENGINE_LINUX_HIP_RDNA3,
+            STRATA_ENGINE_LINUX_HIP_RDNA4,
+            STRATA_ENGINE_LINUX_HIP_HALO,
             STRATA_CONTROL,
             STRATA_CONTROL_LINUX,
             STRATA_MAKE_PROFILE,

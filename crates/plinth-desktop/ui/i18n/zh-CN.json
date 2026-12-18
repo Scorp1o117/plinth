@@ -1428,6 +1428,8 @@
   "msg.basalt_official_confirm_changed.what": "这次核对没有得到与当前操作相符的确认",
   "msg.basalt_official_confirm_changed.why": "{detail} 没有下载引擎安装包，也没有导入任何内容；请重新查看这次核对并确认",
   "msg.basalt_pack_unverified": "未验证的第三方包：{file}，{size, size}，SHA-256 {sha256}。这份字节不是 Plinth 发布的，Plinth 无法确认。它会按原样启动，能否加载由 Basalt 决定",
+  "msg.basalt_serve_python_unready.what": "Basalt {version} 当前选用的 Python 环境无法启动服务",
+  "msg.basalt_serve_python_unready.why": "{detail}。{mode, select, downloaded {请使用此版本独立的 Basalt 环境，不要改动已经下载的引擎目录。} other {请使用导入版本自己的 .venv 环境。}}不要改动共享的 Python 环境。",
   "msg.bench_running": "已经有一个测速在进行（{step}）",
   "msg.blob_missing.what": "模型库里缺少一个文件",
   "msg.blob_missing.why": "找不到指纹为 {hash} 的内容。重新下载或导入这个模型",

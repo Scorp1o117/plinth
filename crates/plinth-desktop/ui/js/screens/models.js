@@ -477,8 +477,10 @@ async function useModel(repo, file, then = 'prepare', engine = null) {
   // `plan_needs_files` until the GGUF is here, because those engines read the model files from the library. So the
   // download is planned by llama.cpp, and the engine the card recommends (or the choice remembered for this file) is
   // offered again on Prepare once the files have arrived. When that is not what was saved, the page says so: a choice is
-  // never replaced without a word.
-  const firstDownload = revision && !f.native_engine && !librarySelection({ repo, file: fileName, revision });
+  // never replaced without a word. A live ordinary search card is unpinned (its files carry no revision); the library
+  // lookup still decides the first download, never the presence of a pinned revision (issue #374). The bundled offline
+  // catalog card keeps its saved recommendation (#76): it is a fallback snapshot, not a live search result.
+  const firstDownload = !c.offline && !f.native_engine && !librarySelection({ repo, file: fileName, revision });
   const recommended = f.native_engine || remembered || c.engine_default || f.verdict.engine || c.engines[0];
   const selectedEngine = f.native_engine || engine || (firstDownload ? 'llama_cpp' : recommended) || 'llama_cpp';
   // The card's registry is metadata unless the address explicitly named it: only an explicit registry

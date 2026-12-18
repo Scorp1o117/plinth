@@ -695,6 +695,17 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
             .map_err(fail)?
             .map_err(fail)?;
     }
+    // The desktop tears down its previous instance (possibly in another library) before the
+    // host gets control. Check the build selected by the final profile/launch options before
+    // that teardown. Keep the pin local to this start, not in the user's saved preferences.
+    let checked_opts = if switching && q4 == Some(EngineId::Basalt) {
+        let (ad, m, o) = (adapter_dyn.clone(), model.clone(), opts.clone());
+        Some(tokio::task::spawn_blocking(move || plinth_engines::basalt::checked_switch_options(ad.as_ref(), &m, o))
+            .await.map_err(|e| fail(internal_plain(e.to_string())))?
+            .map_err(|e| fail(errors::from_engines(&e)))?)
+    } else {
+        None
+    };
     // A stale restore must fail before stopping the running model. Validate the
     // actual resolved options once, then use that same set for the new start.
     if switching {
@@ -727,7 +738,7 @@ async fn start_resolved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &s
     app.log(handle, "info", "engines", format!("Starting {} ({}, {}), preset {}", model.name, eng_label, path.display(), preset_id.as_str()));
     set_instance(app, handle, |i| i.message = Some(Coded::new(Code::InstLoading)));
     let rep = host
-        .switch_to_approved(adapter_dyn, &model, &opts, preset_id, &facts, &StartOptions::configured(), approved.as_ref(), &Fwd(|_| {}))
+        .switch_to_approved(adapter_dyn, &model, checked_opts.as_ref().unwrap_or(&opts), preset_id, &facts, &StartOptions::configured(), approved.as_ref(), &Fwd(|_| {}))
         .await
         .map_err(|e| errors::from_engines(&e))
         .map_err(|u| fail_with(u, offer.clone()))?;

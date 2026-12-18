@@ -104,9 +104,14 @@ pub fn marketing_name(vendor: GpuVendor, device_id: u16) -> (String, bool) {
         GpuVendor::Amd => match device_id {
             // RDNA 4 (gfx1200/1201): RX 9070/9060 class.
             0x7550 | 0x7551 | 0x7552 | 0x7590 => ("AMD Radeon RX 9070 XT".into(), false),
-            0x7420 | 0x7421 | 0x7422 | 0x7423 | 0x7424 | 0x7430 | 0x7431 | 0x744c | 0x744d => ("AMD Radeon RX 7900 XTX".into(), false),
+            0x744c => ("AMD Radeon RX 7900 XTX".into(), false),
             0x747e => ("AMD Radeon RX 7800 XT".into(), false),
-            0x7463 | 0x7464 | 0x746b | 0x7468 | 0x7467 | 0x7460 => ("AMD Radeon RX 6800 XT".into(), false),
+            0x7480 => ("AMD Radeon RX 7600".into(), false),
+            0x7460 | 0x7461 => ("AMD Radeon PRO V710".into(), false),
+            0x73bf => ("AMD Radeon RX 6800 XT".into(), false),
+            0x73df => ("AMD Radeon RX 6700 XT".into(), false),
+            0x73ff => ("AMD Radeon RX 6600 XT".into(), false),
+            0x1586 => ("AMD Radeon Graphics (Strix Halo)".into(), true),
             _ => (format!("AMD Radeon (PCI 1002:{device_id:04x})"), false),
         },
         GpuVendor::Intel => match device_id {
