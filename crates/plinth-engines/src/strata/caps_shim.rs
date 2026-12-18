@@ -110,7 +110,7 @@ mod tests {
 
     #[test]
     fn the_python_side_facts_hold_for_every_build_plinth_pins() {
-        for version in ["0.1.74", "0.1.74.1", "0.1.75.1", "0.1.76", "0.1.77"] {
+        for version in ["0.1.74", "0.1.74.1", "0.1.75.1", "0.1.76", "0.1.77", "0.1.83"] {
             assert!(bare_vision_last(&build(version)), "{version}");
             assert!(vision_section_fatal(&build(version)), "{version}");
         }

@@ -3288,6 +3288,45 @@ mod tests {
         }
     }
 
+    fn linux_q4_lite_folder_at(dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let (s1, h1) = fixture_file(dir, "strata-q4-lite", b"\x7fELF q4 0.1.81");
+        let (s2, h2) = fixture_file(dir, "strata", b"\x7fELF strata 0.1.81 in q4");
+        let (s3, h3) = fixture_file(dir, "BUILD.json", br#"{"version":"0.1.81","variant":"rx7900","archs":["gfx1100","gfx1101","gfx1102"]}"#);
+        let m = linux_manifest("strata-q4-lite", "rx7900", &["gfx1100", "gfx1101", "gfx1102"], &[("strata-q4-lite", s1, &h1), ("strata", s2, &h2), ("BUILD.json", s3, &h3)]);
+        std::fs::write(dir.join("engine-component.json"), m).unwrap();
+        dir.to_path_buf()
+    }
+
+    #[test]
+    fn importing_the_other_strata_shape_over_a_build_is_refused_in_either_order() {
+        for q4_first in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let data = t.path().join("strata");
+            let generic_dir = linux_engine_folder_at(&data.join("components/engine/0.1.81-generic"));
+            let q4_dir = linux_q4_lite_folder_at(&data.join("components/engine/0.1.81-q4-lite"));
+            terminal_bundle(&data.join("terminal").join("0.2.32"));
+            let a = StrataAdapter::new(Library::new(t.path().join("lib"))).with_scan_dir(&data, "a folder you added");
+            let found = a.discover_existing();
+            let generic = found.iter().find(|f| f.root == generic_dir).unwrap();
+            let q4 = found.iter().find(|f| f.root == q4_dir).unwrap();
+            assert_eq!((generic.version.as_str(), generic.backend), ("0.1.81", Backend::HipRdna3));
+            assert_eq!((q4.version.as_str(), q4.backend), ("0.1.81", Backend::HipRdna3));
+            let (first, second) = if q4_first { (q4, generic) } else { (generic, q4) };
+
+            let kept = a.import(first, &crate::adapter::NoProgress).unwrap();
+            let err = a.import(second, &crate::adapter::NoProgress).unwrap_err();
+            assert!(matches!(err, Error::ImportConflict(_)), "{err:?}");
+            let text = err.to_string();
+            assert!(text.contains("already in the library") && text.contains("remove the existing build first"), "{text}");
+            let installed = a.installed();
+            assert_eq!(installed.len(), 1);
+            assert_eq!(installed[0].server_exe, kept.server_exe);
+            assert_eq!(installed[0].components, kept.components);
+            assert_eq!(a.import(first, &crate::adapter::NoProgress).unwrap().server_exe, kept.server_exe);
+        }
+    }
+
     #[test]
     fn a_rejected_linux_folder_is_explained_without_windows_file_names() {
         let t = tempfile::tempdir().unwrap();
