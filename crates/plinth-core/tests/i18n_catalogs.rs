@@ -47,6 +47,9 @@ const DATA_ONLY: &[(&str, &str)] = &[
     // The engine-move failure keeps the operation and the OS error number as data; the sentence shows the path and detail.
     ("engine_install_move_failed", "operation"),
     ("engine_install_move_failed", "os_error"),
+    // The unpack write failure keeps the operation and the OS error number as data too.
+    ("engine_install_write_failed", "operation"),
+    ("engine_install_write_failed", "os_error"),
 ];
 
 const ZH: &str = include_str!("../../plinth-desktop/ui/i18n/zh-CN.json");

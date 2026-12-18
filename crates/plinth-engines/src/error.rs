@@ -35,6 +35,18 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    /// A file in an install staging folder could not be created, written or flushed while unpacking a downloaded archive.
+    /// `operation` names the unpack step, `path` is the target file, `os_error` is the OS error number and `source` keeps
+    /// the OS error (with the bounded-wait in-use explanation when a Windows refusal outlived the retries).
+    #[error("could not write {path} while {operation}: {source}")]
+    InstallWrite {
+        operation: String,
+        path: PathBuf,
+        os_error: Option<i32>,
+        #[source]
+        source: std::io::Error,
+    },
+
     /// A replacement parked the previous folder under `backup` but could neither publish the new folder nor move the
     /// previous one back. The backup is kept (never removed automatically) and the message tells the person where it is.
     #[error("could not put the new files in place at {destination}; the previous folder is kept at {backup} for recovery: {reason}")]
@@ -265,6 +277,11 @@ impl plinth_core::msg::HasCode for Error {
             Error::InstallMoveAside { path, os_error, source } => Coded::new(Code::EngineInstallMoveFailed)
                 .path("path", path)
                 .with("operation", "move the existing folder aside for replacement")
+                .with("os_error", os_error.map(|n| n.to_string()).unwrap_or_default())
+                .with("detail", source.to_string()),
+            Error::InstallWrite { operation, path, os_error, source } => Coded::new(Code::EngineInstallWriteFailed)
+                .path("path", path)
+                .with("operation", operation.clone())
                 .with("os_error", os_error.map(|n| n.to_string()).unwrap_or_default())
                 .with("detail", source.to_string()),
             Error::InstallNeedsRecovery { operation, destination, backup, os_error, reason } => Coded::new(Code::EngineInstallMoveFailed)

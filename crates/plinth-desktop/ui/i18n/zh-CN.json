@@ -1535,6 +1535,8 @@
   "msg.engine_hash_mismatch.why": "{path} 的指纹和预期不一致，已丢弃。重试会重新下载",
   "msg.engine_install_move_failed.what": "没能把引擎文件放到目标位置",
   "msg.engine_install_move_failed.why": "{path}：{detail}",
+  "msg.engine_install_write_failed.what": "没能解压引擎文件",
+  "msg.engine_install_write_failed.why": "{path}：{detail}",
   "msg.engine_note_basalt": "已验证 Basalt v0.7.1 的 Qwen4-35B-A3B 与 MTP 草稿功能。更新需验证同版转换器，并通过启动测试。转换约需 37 GB 空间，确认后才会开始",
   "msg.engine_note_llama": "通用引擎：直接读取 GGUF 文件，适合大多数模型",
   "msg.engine_note_polystrata": "专用引擎：直接读取 GGUF，只需转换分词器。验证时的运行用了约 12 GB 空闲内存，这只是参考，Plinth 不会因此拒绝启动。目前只验证过 Qwen4-35B-A3B",

@@ -1535,6 +1535,8 @@
   "msg.engine_hash_mismatch.why": "The fingerprint of {path} does not match, so it was discarded. Retrying downloads it again.",
   "msg.engine_install_move_failed.what": "Could not put the engine files in place",
   "msg.engine_install_move_failed.why": "{path}: {detail}",
+  "msg.engine_install_write_failed.what": "Could not unpack the engine files",
+  "msg.engine_install_write_failed.why": "{path}: {detail}",
   "msg.engine_note_basalt": "Basalt v0.7.1 was tested with Qwen4-35B-A3B and MTP drafting. Updates require a verified converter from the same release and a startup test. Conversion needs about 37 GB and starts only after confirmation.",
   "msg.engine_note_llama": "General engine. It reads GGUF files directly and suits most models.",
   "msg.engine_note_polystrata": "Specialist engine. It reads the GGUF in place and only converts the tokenizer. Its verified run had about 12 GB of free RAM; Plinth shows that as a guide and never refuses a start for it. Verified with Qwen4-35B-A3B only.",

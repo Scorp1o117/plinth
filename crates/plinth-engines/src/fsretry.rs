@@ -37,6 +37,12 @@ pub(crate) enum MoveError {
     Io(RetryError),
 }
 
+/// The original OS error with the bounded-wait explanation added after a Windows in-use error outlived the retries.
+pub(crate) fn with_in_use_explanation(e: io::Error) -> io::Error {
+    let kind = e.kind();
+    io::Error::new(kind, format!("{e}. Another program still has files in it open (a model that was just stopped, or security software scanning them); try again in a moment"))
+}
+
 /// Runs `op` until it succeeds, fails, `limit` has passed, or `cancelled` is true. Cancellation is checked before every
 /// attempt, while waiting between attempts, and after a failed attempt; once `op` returns `Ok` the move is finished and
 /// is never turned into a cancellation afterwards.
@@ -62,13 +68,7 @@ fn retry_in_use_detailed_when<T>(
                 }
                 if t0.elapsed() >= limit {
                     let raw_os_error = e.raw_os_error();
-                    return Err(MoveError::Io(RetryError {
-                        error: io::Error::new(
-                            e.kind(),
-                            format!("{e}. Another program still has files in it open (a model that was just stopped, or security software scanning them); try again in a moment"),
-                        ),
-                        raw_os_error,
-                    }));
+                    return Err(MoveError::Io(RetryError { error: with_in_use_explanation(e), raw_os_error }));
                 }
                 pause();
             }

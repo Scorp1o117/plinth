@@ -402,6 +402,11 @@ codes! {
     // program having a file in the folder open makes Windows refuse the move with access denied, and telling the
     // person to choose another folder would be wrong.
     EngineInstallMoveFailed = "engine_install_move_failed" ["path", "operation", "os_error", "detail"] WhatWhy;
+    // A file in an install staging folder could not be created or written while unpacking an archive. `path` is the target
+    // file, `operation` names the unpack step, `os_error` is the OS error number (empty when there is none) and `detail`
+    // keeps the OS error and any explanation of the bounded wait. It is not `permission_denied`: an in-use file or
+    // security software can refuse the write with access denied on Windows, and choosing another folder would be wrong.
+    EngineInstallWriteFailed = "engine_install_write_failed" ["path", "operation", "os_error", "detail"] WhatWhy;
     QengNeedsConvert = "qeng_needs_convert" ["engine", "size", "drive", "free"] WhatWhy;
     ProgressInstallCancelled = "progress_install_cancelled" [] Text;
 
