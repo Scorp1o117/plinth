@@ -10,8 +10,14 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
+
+mod common;
 
 use plinth_engines::adapter::{EngineAdapter, NoProgress};
+use plinth_engines::gateway::{Gateway, GatewayConfig};
+use plinth_engines::host::{EngineHost, IfRunning};
+use plinth_engines::supervisor::StartOptions;
 use plinth_engines::download::{DownloadRequest, Downloader};
 use plinth_engines::engine_build::{self, BuildMeta};
 use plinth_engines::library::Library;
@@ -577,7 +583,7 @@ fn setup_existing_0184(
     let old_ctl_before = snapshot_tree(&old_ctl);
     let engine_files_before: BTreeMap<String, String> = snapshot_tree(&dir)
         .into_iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json"))
+        .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json" | "derived-identity.json"))
         .collect();
     let user_before = std::fs::read(&user_file).unwrap();
     let old_active = std::fs::read(lib.engines_dir(EngineId::Strata).join("active.json")).unwrap();
@@ -995,7 +1001,7 @@ fn same_engine_version_with_a_missing_control_is_repaired_once_and_then_idempote
     let old_ctl_before = snapshot_tree(&old_ctl);
     let engine_files_before: BTreeMap<String, String> = snapshot_tree(&dir)
         .into_iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json"))
+        .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json" | "derived-identity.json"))
         .collect();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1048,7 +1054,7 @@ fn same_engine_version_with_a_missing_control_is_repaired_once_and_then_idempote
     assert_eq!(std::fs::read(new_ctl.join("tools/make_profile.py")).unwrap(), make_profile);
     let engine_files_after: BTreeMap<String, String> = snapshot_tree(&dir)
         .into_iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json"))
+        .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json" | "derived-identity.json"))
         .collect();
     assert_eq!(engine_files_after, engine_files_before, "the engine package files are untouched by the companion repair");
     assert_eq!(snapshot_tree(&old_ctl), old_ctl_before, "the old Control folder is kept");
@@ -1103,7 +1109,7 @@ fn same_engine_version_new_release_repairs_companion_and_records_new_provenance(
     assert!(receipt["files"].as_array().is_some_and(|a| !a.is_empty()), "fresh component carries its file digest record: {receipt}");
     let engine_files_after: BTreeMap<String, String> = snapshot_tree(&existing.dir)
         .into_iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json"))
+        .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json" | "derived-identity.json"))
         .collect();
     assert_eq!(engine_files_after, existing.engine_files_before, "the engine package files are untouched by the companion repair");
     assert_eq!(snapshot_tree(&existing.old_ctl), existing.old_ctl_before, "the older Control folder is kept untouched");
@@ -1312,7 +1318,7 @@ fn damaged_content_addressed_control_is_reextracted_into_a_fresh_component_with_
         let prev_before = snapshot_tree(&prev_dir);
         let engine_files_before: BTreeMap<String, String> = snapshot_tree(&dir)
             .into_iter()
-            .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json"))
+            .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json" | "derived-identity.json"))
             .collect();
         let user_file = root.join("models/user-secret.gguf");
         let user_before = std::fs::read(&user_file).unwrap();
@@ -1332,7 +1338,7 @@ fn damaged_content_addressed_control_is_reextracted_into_a_fresh_component_with_
             assert_eq!(snapshot_tree(&prev_dir), prev_before, "{damage}: the failed repair leaves the other build alone");
             assert_eq!(std::fs::read(lib.engines_dir(EngineId::Strata).join("active.json")).unwrap(), active_before);
             assert_eq!(plinth_engines::build_manifest::verify(&dir).unwrap().upstream.release_tag, "v0.2.34");
-            assert_eq!(snapshot_tree(&dir).into_iter().filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json")).collect::<BTreeMap<_, _>>(), engine_files_before);
+            assert_eq!(snapshot_tree(&dir).into_iter().filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json" | "derived-identity.json")).collect::<BTreeMap<_, _>>(), engine_files_before);
         }
 
         let r = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
@@ -1355,7 +1361,7 @@ fn damaged_content_addressed_control_is_reextracted_into_a_fresh_component_with_
         assert_eq!(std::fs::read(lib.engines_dir(EngineId::Strata).join("active.json")).unwrap(), active_before, "{damage}: active build and previous stay as they were");
         let engine_files_after: BTreeMap<String, String> = snapshot_tree(&dir)
             .into_iter()
-            .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json"))
+            .filter(|(k, _)| !matches!(k.as_str(), "engine.json" | "plinth-build-manifest.json" | "plinth-caps.json" | "derived-identity.json"))
             .collect();
         assert_eq!(engine_files_after, engine_files_before, "{damage}: engine files untouched");
         assert_eq!(std::fs::read(&user_file).unwrap(), user_before);
@@ -1496,4 +1502,266 @@ fn a_corrupt_unified_archive_is_a_validation_failure_and_leaves_0183_active() {
     for (path, hash) in &before {
         assert_eq!(after.get(path), Some(hash), "installed state or reference changed on failure: {path}");
     }
+}
+
+#[test]
+#[ignore]
+fn fake_engine_process() {
+    common::run_fake_engine();
+}
+
+/// Same engine version, same conversion tools, only the Control bundle's release/version changed: the repair must keep
+/// the old conversion identity so the already converted GGUF files still apply without a reconversion.
+#[test]
+fn companion_repair_preserves_the_old_conversion_identity_when_tools_are_byte_identical() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("lib");
+    let lib = Library::new(root.clone());
+    let capture = t.path().join("capture.log");
+    let version = "0.1.84";
+    let engine = unified_q4_package(version, Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main")).0;
+    let label = "same-tools";
+    let helper = format!("# synthetic make_profile {label}\n").into_bytes();
+    let existing = setup_existing_0184(&lib, &root, &capture, &engine, "v0.2.34", ChecksumTrust::GithubOfficial, label, &helper);
+    // The installed companion's release file says Control 0.1.83, below the engine package's min_runtime 0.1.84.
+    let bundle = serde_json::json!({"schema_version": 1, "component": "strata-control", "version": "0.1.83"});
+    write_file(&existing.old_ctl.join("BUNDLE.json"), &serde_json::to_vec(&bundle).unwrap());
+    let old_identity = StrataAdapter::control_version_of(&engine_build::installed_from(&existing.dir).unwrap()).unwrap();
+    assert_eq!(old_identity, "strata-control 0.1.83");
+
+    let new_control = control_archive(version, label);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (fx, files) = publish_release(listener, "v0.2.35", version, Backend::HipRdna4, &engine, &new_control, "0.1.84", Some("0.1.84"), label);
+    let (u, dl) = updater_for(&lib, &fx.base, files);
+    let r = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(r.outcome, UpdateOutcome::Updated, "{}", r.message);
+    let repaired = engine_build::installed_from(&existing.dir).unwrap();
+    let new_ctl = repaired.components["control_dir"].clone();
+    assert_ne!(new_ctl, existing.old_ctl, "the repaired build points at the new Control component");
+    let new_bundle: serde_json::Value = serde_json::from_slice(&std::fs::read(new_ctl.join("BUNDLE.json")).unwrap()).unwrap();
+    assert_eq!(new_bundle["version"], "0.1.84");
+    let identity_path = existing.dir.join("derived-identity.json");
+    let identity: serde_json::Value = serde_json::from_slice(&std::fs::read(&identity_path).expect("repair preserves conversion identity")).unwrap();
+    assert_eq!(identity["control_version"], old_identity, "the old conversion identity is kept when the tools are identical");
+    assert_eq!(StrataAdapter::control_version_of(&repaired).unwrap(), old_identity);
+    let adapter = StrataAdapter::new(lib.clone());
+    let inputs = adapter.gguf_inputs_for(&repaired, None).unwrap();
+    assert_eq!(inputs.engine_version, old_identity, "the cache identity stays the same after the repair");
+    plinth_engines::build_manifest::verify(&existing.dir).expect("the rewritten manifest lists the preserved identity");
+    let before_second = snapshot_excluding(&root, &["updates", "cache"]);
+    let requests = dl.requested.lock().unwrap().len();
+    let again = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest, "{}", again.message);
+    assert_eq!(dl.requested.lock().unwrap().len(), requests);
+    assert_eq!(snapshot_excluding(&root, &["updates", "cache"]), before_second);
+}
+
+/// Same-version Control repair must not be offered for an imported build, because it is not a Plinth-managed downloaded
+/// build and repair refuses it before changing anything.
+#[test]
+fn imported_strata_builds_are_not_offered_an_unusable_companion_repair() {
+    for mode in ["referenced", "hardlinked"] {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let lib = Library::new(root.clone());
+        let capture = t.path().join("capture.log");
+        let version = "0.1.84";
+        let engine = unified_q4_package(version, Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main")).0;
+        let old_label = "old-import";
+        let old_mp = format!("# synthetic make_profile {old_label}\n").into_bytes();
+        let existing = setup_existing_0184(&lib, &root, &capture, &engine, "v0.2.34", ChecksumTrust::GithubOfficial, old_label, &old_mp);
+        // Make the folder an imported build (hardlinked/referenced, not downloaded) and drop the install manifest a hand import has none of.
+        let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(existing.dir.join("engine.json")).unwrap()).unwrap();
+        record["mode"] = serde_json::json!(mode);
+        record["imported_from"] = serde_json::json!(t.path().join("imported"));
+        write_file(&existing.dir.join("engine.json"), &serde_json::to_vec_pretty(&record).unwrap());
+        let _ = std::fs::remove_file(existing.dir.join("plinth-build-manifest.json"));
+
+        let new_label = "new-import";
+        let new_control = control_archive(version, new_label);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (fx, files) = publish_release(listener, "v0.2.34", version, Backend::HipRdna4, &engine, &new_control, "0.1.84", Some("0.1.84"), new_label);
+        let (u, dl) = updater_for(&lib, &fx.base, files);
+        let info = u.check(EngineId::Strata, false);
+        assert!(!info.update_available, "{mode}: an imported build is not offered a repair that always fails: {info:?}");
+        let report = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+        assert_eq!(report.outcome, UpdateOutcome::AlreadyLatest, "{mode}: {}", report.message);
+        assert!(dl.requested.lock().unwrap().is_empty(), "{mode}: nothing downloaded: {:?}", dl.requested.lock().unwrap());
+        assert!(engine_build::installed_from(&existing.dir).is_some(), "{mode}: the imported build folder is untouched");
+    }
+}
+
+/// A legacy receipt without the file-digest list cannot prove the cached files were not changed in place: the next
+/// same-version update must not answer AlreadyLatest; it must verify the trusted bundle and publish a fresh component.
+#[test]
+fn legacy_receipt_without_files_and_tampered_tool_is_repaired_into_a_fresh_verified_component() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("lib");
+    let lib = Library::new(root.clone());
+    let capture = t.path().join("capture.log");
+    let version = "0.1.84";
+    let engine = unified_q4_package(version, Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main")).0;
+    let target_label = "same-0184";
+    let control = control_archive(version, target_label);
+    let make_profile = format!("# synthetic make_profile {target_label}\n").into_bytes();
+    let control_name = control_archive_name(version);
+    let control_sha = sha256(&control);
+    let mp_sha = sha256(&make_profile);
+    let inputs = serde_json::json!([
+        {"name": control_name, "size": control.len(), "sha256": control_sha},
+        {"name": "make_profile.py", "size": make_profile.len(), "sha256": mp_sha}
+    ]);
+    let key = hex::encode(Sha256::digest(format!("{control_sha}:{mp_sha}").as_bytes()));
+    let ctl_id = format!("strata-control-{}", &key[..32]);
+    let canonical = root.join("components").join(&ctl_id);
+    control_folder(&canonical, version, target_label);
+    write_file(&canonical.join("tools/make_profile.py"), &make_profile);
+    let receipt = serde_json::json!({"component": ctl_id, "assets": inputs, "installed_at": "2026-12-18T00:00:00.000Z"});
+    write_file(&canonical.join("component.json"), &serde_json::to_vec_pretty(&receipt).unwrap());
+    write_file(&canonical.join("tools/iq_pack.py"), b"# tampered body, still exists\n");
+
+    let dir = write_existing_0184_pointing_at(&lib, &root, &capture, &engine, "v0.2.34", &canonical, &control, &make_profile);
+    active::write(&lib, EngineId::Strata, "0.1.84-hip_rdna4", None, "synthetic legacy receipt").unwrap();
+    let canonical_before = snapshot_tree(&canonical);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (fx, files) = publish_release(listener, "v0.2.34", version, Backend::HipRdna4, &engine, &control, "0.1.84", Some("0.1.84"), target_label);
+    let (u, dl) = updater_for(&lib, &fx.base, files);
+    let r = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(r.outcome, UpdateOutcome::Updated, "a legacy receipt without files cannot certify tampered content: {}", r.message);
+    let repaired = engine_build::installed_from(&dir).unwrap();
+    let fresh = repaired.components["control_dir"].clone();
+    assert_ne!(fresh, canonical, "the repaired build points at a fresh verified component, not the legacy folder");
+    assert_eq!(fresh.parent(), Some(lib.root().join("components").as_path()));
+    let fresh_receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(fresh.join("component.json")).unwrap()).unwrap();
+    assert!(fresh_receipt["files"].as_array().is_some_and(|a| !a.is_empty()), "the fresh component has a file-digest record");
+    assert_eq!(snapshot_tree(&canonical), canonical_before, "the legacy cached component is left untouched");
+    plinth_engines::build_manifest::verify(&dir).expect("the repaired build verifies against its rewritten manifest");
+    let before_second = snapshot_excluding(&root, &["updates", "cache"]);
+    let requests = dl.requested.lock().unwrap().len();
+    let again = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest, "{}", again.message);
+    assert_eq!(dl.requested.lock().unwrap().len(), requests);
+    assert_eq!(snapshot_excluding(&root, &["updates", "cache"]), before_second);
+}
+
+/// A process exit between the engine.json write and the manifest write of a same-version Control repair must not leave
+/// an inconsistent manifest that is reported as AlreadyLatest forever: the journaled repair is recovered to a consistent
+/// v0.2.35 manifest (whether the next reader is verify/rollback or the next update), and the following update is a
+/// zero-download no-op.
+#[test]
+fn interrupted_companion_repair_recovers_consistently_and_stays_idempotent() {
+    for recover_via in ["verify", "update"] {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let lib = Library::new(root.clone());
+        let capture = t.path().join("capture.log");
+        let version = "0.1.84";
+        let engine = unified_q4_package(version, Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main")).0;
+        let old_label = "old-0184";
+        let old_mp = format!("# synthetic make_profile {old_label}\n").into_bytes();
+        let existing = setup_existing_0184(&lib, &root, &capture, &engine, "v0.2.34", ChecksumTrust::GithubOfficial, old_label, &old_mp);
+        let new_control = control_archive(version, "0184");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (fx, files) = publish_release(listener, "v0.2.35", version, Backend::HipRdna4, &engine, &new_control, "0.1.84", Some("0.1.84"), "new-0184");
+        let (u, dl) = updater_for(&lib, &fx.base, files);
+
+        let interrupted = u
+            .update(EngineId::Strata, &UpdateOptions { test_interrupt_repair_before_manifest: true, ..Default::default() }, &NoProgress)
+            .unwrap();
+        assert_eq!(interrupted.outcome, UpdateOutcome::Failed, "{recover_via}: {}", interrupted.message);
+        assert_eq!(interrupted.failed_step.as_deref(), Some("switch"), "{recover_via}: {}", interrupted.message);
+        // The engine record was already rewritten to the new Control, the manifest was not, and the recovery journal is present.
+        let partial = engine_build::installed_from(&existing.dir).unwrap();
+        assert_ne!(partial.components["control_dir"], existing.old_ctl, "{recover_via}: engine.json was rewritten first");
+        assert_eq!(std::fs::read(existing.dir.join("plinth-build-manifest.json")).unwrap(), existing.old_manifest, "{recover_via}: the manifest write was interrupted");
+        let journal_left = std::fs::read_dir(lib.engines_dir(EngineId::Strata))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".plinth-build-record-journal-"));
+        assert!(journal_left, "{recover_via}: the interrupted repair left its journal");
+
+        if recover_via == "verify" {
+            let m = plinth_engines::build_manifest::verify(&existing.dir).expect("verify recovers the interrupted repair");
+            assert_eq!(m.upstream.release_tag, "v0.2.35", "{recover_via}: the prepared new manifest is completed");
+        }
+        let requests = dl.requested.lock().unwrap().len();
+        let again = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+        assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest, "{recover_via}: {}", again.message);
+        assert_eq!(dl.requested.lock().unwrap().len(), requests, "{recover_via}: recovery needs no second download");
+        let repaired = engine_build::installed_from(&existing.dir).unwrap();
+        let new_ctl = repaired.components["control_dir"].clone();
+        assert_ne!(new_ctl, existing.old_ctl, "{recover_via}: the recovered build uses the repaired Control");
+        assert_eq!(new_ctl.parent(), Some(lib.root().join("components").as_path()));
+        let manifest = plinth_engines::build_manifest::verify(&existing.dir).expect("the recovered build verifies");
+        assert_eq!(manifest.upstream.release_tag, "v0.2.35");
+        assert!(
+            manifest.upstream.assets.iter().any(|a| a.name == fx.control_name && a.sha256 == sha256(&new_control)),
+            "{recover_via}: repaired manifest records the new companion provenance: {:?}",
+            manifest.upstream.assets
+        );
+        let journal_left = std::fs::read_dir(lib.engines_dir(EngineId::Strata))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".plinth-build-record-journal-"));
+        assert!(!journal_left, "{recover_via}: the journal is removed after recovery");
+        let before_second = snapshot_excluding(&root, &["updates", "cache"]);
+        let third = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+        assert_eq!(third.outcome, UpdateOutcome::AlreadyLatest, "{recover_via}: {}", third.message);
+        assert_eq!(dl.requested.lock().unwrap().len(), requests, "{recover_via}: repeating the update is a no-op");
+        assert_eq!(snapshot_excluding(&root, &["updates", "cache"]), before_second, "{recover_via}: a healed build is idempotent");
+    }
+}
+
+/// A failed host restart after a same-version Control repair restored only the pointer, leaving the same build folder
+/// with the repaired Control while `SmallRebuildOnly` refused to reconvert; the old activation must be recoverable.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_host_restart_after_control_repair_restores_the_old_activation_and_restarts_model() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("lib");
+    let lib = Library::new(root.clone());
+    let capture = t.path().join("capture.log");
+    let version = "0.1.84";
+    let engine = unified_q4_package(version, Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main")).0;
+    let old_label = "old-0183-tools";
+    let old_mp = format!("# synthetic make_profile {old_label}\n").into_bytes();
+    let existing = setup_existing_0184(&lib, &root, &capture, &engine, "v0.2.34", ChecksumTrust::GithubOfficial, old_label, &old_mp);
+    // Control 0.1.83 below min_runtime 0.1.84 triggers the repair; the target tools differ, so conversion identity changes.
+    let bundle = serde_json::json!({"schema_version": 1, "component": "strata-control", "version": "0.1.83"});
+    write_file(&existing.old_ctl.join("BUNDLE.json"), &serde_json::to_vec(&bundle).unwrap());
+    let new_label = "new-0184-tools";
+    let new_control = control_archive(version, new_label);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (fx, files) = publish_release(listener, "v0.2.35", version, Backend::HipRdna4, &engine, &new_control, "0.1.84", Some("0.1.84"), new_label);
+    let (u, _dl) = updater_for(&lib, &fx.base, files);
+
+    let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+    let host = EngineHost::new(lib.clone(), gw);
+    let lib_for_plan = lib.clone();
+    let mut adapter = common::FakeAdapter::new(&lib, "strata-host");
+    adapter.derived_state_fn = Some(Arc::new(move || {
+        let b = engine_build::installed_builds(&lib_for_plan, EngineId::Strata).into_iter().next()?;
+        let v = b.components.get("release_json").and_then(|p| plinth_engines::control::control_version_from_release(p)).unwrap_or_default();
+        (v != "0.1.83").then(|| "missing".to_string())
+    }));
+    let adapter: Arc<dyn EngineAdapter> = Arc::new(adapter);
+    let model = common::dummy_model();
+    let start = StartOptions { ready_timeout: Duration::from_secs(30), poll_interval: Duration::from_millis(50) };
+    host.switch_to(adapter.clone(), &model, &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &start, &NoProgress)
+        .await
+        .unwrap();
+    assert!(host.running().is_some(), "the model runs on the old Control");
+
+    let result = host.update_engine(&u, EngineId::Strata, &UpdateOptions::default(), IfRunning::StopUpdateRestart, &NoProgress).await.unwrap();
+    let report = result.update.expect("update report");
+    assert_eq!(report.outcome, UpdateOutcome::Failed, "{}", report.message);
+    assert_eq!(result.restarted, Some(false), "the repaired build needs conversion and SmallRebuildOnly refuses");
+    assert_eq!(result.rolled_back, Some(true), "{:?}", result.rollback_error);
+    assert_eq!(result.old_build_restarted, Some(true), "the old activation must start again: {:?}", result.old_build_restart_error);
+    let restored = engine_build::installed_from(&existing.dir).unwrap();
+    assert_eq!(restored.components["control_dir"], existing.old_ctl, "the old Control reference is restored for the old activation");
+    plinth_engines::build_manifest::verify(&existing.dir).expect("the restored build verifies against its old manifest");
+    assert_eq!(std::fs::read(existing.dir.join("plinth-build-manifest.json")).unwrap(), existing.old_manifest);
+    assert!(!existing.dir.join("derived-identity.json").exists(), "the old build had no replaced identity");
+    assert!(host.running().is_some(), "the old model runs again");
+    host.shutdown().await;
 }

@@ -506,10 +506,10 @@ pub fn write_engine_json(dir: &Path, meta: &BuildMeta, mode: InstallMode, manife
     std::fs::write(&path, serde_json::to_vec_pretty(&json).map_err(|source| Error::Json { path: path.clone(), source })?).at(&path)
 }
 
-/// Rewrites only the recorded `components` paths of an existing library build's `engine.json`, atomically.
+/// The bytes of an existing library build's `engine.json` with only the recorded `components` paths rewritten.
 /// The component values are relative to `library_root` and recorded with the `lib:` prefix, exactly as an update writes
 /// them. Used when the same engine version keeps its engine folder and only its Control companion is repaired.
-pub fn rewrite_library_components(dir: &Path, library_root: &Path, updates: &[(&str, PathBuf)]) -> Result<()> {
+pub fn rewritten_library_components(dir: &Path, library_root: &Path, updates: &[(&str, PathBuf)]) -> Result<Vec<u8>> {
     let path = dir.join(ENGINE_JSON);
     let bytes = std::fs::read(&path).at(&path)?;
     let mut j: serde_json::Value = serde_json::from_slice(&bytes).map_err(|source| Error::Json { path: path.clone(), source })?;
@@ -523,8 +523,14 @@ pub fn rewrite_library_components(dir: &Path, library_root: &Path, updates: &[(&
             .map_err(|_| Error::Unsupported(format!("{} is outside the library", target.display())))?;
         components.insert((*name).to_string(), serde_json::Value::String(format!("{LIB_PREFIX}{}", rel_string(rel))));
     }
+    serde_json::to_vec_pretty(&j).map_err(|source| Error::Json { path, source })
+}
+
+/// Rewrites only the recorded `components` paths of an existing library build's `engine.json`, atomically.
+pub fn rewrite_library_components(dir: &Path, library_root: &Path, updates: &[(&str, PathBuf)]) -> Result<()> {
+    let path = dir.join(ENGINE_JSON);
+    let text = rewritten_library_components(dir, library_root, updates)?;
     let tmp = dir.join(".engine.json.tmp");
-    let text = serde_json::to_vec_pretty(&j).map_err(|source| Error::Json { path: path.clone(), source })?;
     std::fs::write(&tmp, text).at(&tmp)?;
     if let Err(source) = std::fs::rename(&tmp, &path) {
         let _ = std::fs::remove_file(&tmp);

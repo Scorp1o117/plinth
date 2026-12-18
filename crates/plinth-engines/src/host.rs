@@ -993,6 +993,16 @@ impl EngineHost {
             let first = if engine == EngineId::LlamaCpp { crate::llama_cpp::builds::installed(&self.library) } else { crate::engine_build::installed_builds(&self.library, engine) }.into_iter().next()?;
             Some(crate::active::ActivePointer { active: crate::active::dir_name(&first), previous: None, switched_at: String::new(), note: String::new() })
         });
+        // A same-version Control repair rewrites the active build's small record files in place; keep their previous bytes
+        // so a failed restart can restore the old activation's Control references before starting the model again.
+        let repair_snapshot = if engine == EngineId::Strata {
+            crate::engine_build::installed_builds(&self.library, engine)
+                .into_iter()
+                .next()
+                .and_then(|b| crate::update::other::snapshot_build_records(&b.root).map(|snapshot| (b.root, snapshot)))
+        } else {
+            None
+        };
         let update = blocking(|| updater.update(engine, &opts, sink));
         let (update, update_error) = match update {
             Ok(r) => (Some(r), None),
@@ -1018,12 +1028,28 @@ impl EngineHost {
                         match old_pointer.as_ref().ok_or_else(|| crate::error::Error::Unsupported("there was no active build to put back".into())).and_then(|p| crate::active::restore(&self.library, engine, p, &note)) {
                             Ok(()) => {
                                 rolled_back = Some(true);
+                                let in_place_repair = rep.outcome == crate::update::UpdateOutcome::Updated && rep.from.is_some() && rep.from == rep.to;
                                 mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), true);
+                                let restore_error = if in_place_repair {
+                                    repair_snapshot.as_ref().and_then(|(root, snapshot)| {
+                                        crate::update::other::restore_build_records(root, snapshot).err().map(|err| format!("the previous build records could not be restored: {err}"))
+                                    })
+                                } else {
+                                    None
+                                };
                                 match self.switch_locked(r.adapter.clone(), &r.model, &r.opts, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None, None).await {
-                                    Ok(_) => old_build_restarted = Some(true),
+                                    Ok(_) => {
+                                        old_build_restarted = Some(true);
+                                        if let Some(err) = restore_error {
+                                            old_build_restart_error = Some(err);
+                                        }
+                                    }
                                     Err(e2) => {
                                         old_build_restarted = Some(false);
-                                        old_build_restart_error = Some(e2.to_string());
+                                        old_build_restart_error = Some(match restore_error {
+                                            Some(err) => format!("{e2}; {err}"),
+                                            None => e2.to_string(),
+                                        });
                                     }
                                 }
                             }

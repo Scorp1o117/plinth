@@ -16,6 +16,7 @@
 //!   nothing is converted by the update.
 //! * **Rollback.** [`Updater::rollback`] points `active.json` back, as for llama.cpp.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -36,6 +37,33 @@ pub const UPDATE_RECORD: &str = "plinth-update.json";
 /// Written next to `engine.json` when the new Strata control bundle has the same conversion tools as the build before it, so
 /// that files converted for that build keep their identity (see `StrataAdapter::control_version`).
 pub const IDENTITY_FILE: &str = "derived-identity.json";
+
+/// The small build-record files an in-place Control repair may change, saved before an update so a failed host restart
+/// can put the previous activation's records back (the old Control folder itself is never changed).
+pub(crate) struct BuildRecordSnapshot {
+    engine_json: Vec<u8>,
+    manifest: Vec<u8>,
+    identity: Option<Vec<u8>>,
+    caps: Option<Vec<u8>>,
+}
+
+pub(crate) fn snapshot_build_records(root: &Path) -> Option<BuildRecordSnapshot> {
+    let engine_json = std::fs::read(root.join("engine.json")).ok()?;
+    let manifest = std::fs::read(root.join(crate::build_manifest::MANIFEST_FILE)).ok()?;
+    let identity = std::fs::read(root.join(IDENTITY_FILE)).ok();
+    let caps = std::fs::read(root.join(crate::caps::record::RECORD_FILE)).ok();
+    Some(BuildRecordSnapshot { engine_json, manifest, identity, caps })
+}
+
+pub(crate) fn restore_build_records(root: &Path, snapshot: &BuildRecordSnapshot) -> crate::error::Result<()> {
+    let changes = vec![
+        (IDENTITY_FILE.to_string(), snapshot.identity.clone()),
+        ("engine.json".to_string(), Some(snapshot.engine_json.clone())),
+        (crate::build_manifest::MANIFEST_FILE.to_string(), Some(snapshot.manifest.clone())),
+        (crate::caps::record::RECORD_FILE.to_string(), snapshot.caps.clone()),
+    ];
+    crate::build_manifest::commit_record_changes(root, &changes)
+}
 
 /// Roughly what converting costs, for the sentences that warn about it.
 const STRATA_GGUF_BYTES: u64 = 25_000_000_000;
@@ -809,6 +837,9 @@ impl Updater {
 
     /// Is the installed Control companion (files, make_profile.py digest and the engine manifest's min_runtime) complete?
     fn strata_companion_ok(&self, current: &InstalledBuild, t: &EngineTarget) -> std::result::Result<(), String> {
+        if let Err(why) = crate::build_manifest::recover_pending_record_changes(&current.root) {
+            return Err(format!("an unfinished Control repair could not be recovered: {why}"));
+        }
         let env = PyEnv::from_build(current).map_err(|e| e.to_string())?;
         if !env.python.is_file() {
             return Err(format!("the Python interpreter {} is missing", env.python.display()));
@@ -833,8 +864,10 @@ impl Updater {
             return Err("the installed make_profile.py differs from the release".into());
         }
         // A Plinth-installed Control component carries a receipt. Its recorded assets must be this release's Control
-        // bundle and helper, and a component that carries our file-digest record must still match it; otherwise the
-        // companion is repaired from the verified archive instead of accepting an older or damaged cached folder.
+        // bundle and helper, and its file-digest record must still match the folder: a legacy receipt without that
+        // record cannot prove the cached tools were not changed in place, so it is repaired from the verified archive
+        // instead of being accepted by name alone. Every refusal here only makes the next check repair the companion;
+        // it never weakens the artifact or source checks.
         if let (Some(control), Some(helper)) = (
             t.files.iter().find(|f| f.name.starts_with("strata-control-")),
             t.files.iter().find(|f| f.name == "make_profile.py"),
@@ -843,27 +876,34 @@ impl Updater {
                 {"name": control.name, "size": control.size, "sha256": control.sha256},
                 {"name": helper.name, "size": helper.size, "sha256": helper.sha256},
             ]);
-            if let Ok(raw) = std::fs::read(env.control_dir.join("component.json")) {
-                if let Ok(receipt) = serde_json::from_slice::<Value>(&raw) {
-                    if receipt.get("assets").is_some() && receipt.get("assets") != Some(&expected_inputs) {
-                        return Err("the installed Control component does not match this release's verified Control bundle".into());
-                    }
-                    if receipt.get("files").is_some() {
-                        let id = env.control_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                        let linux = crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux;
-                        if let Some(why) = strata_control_component_problem(&env.control_dir, id, &expected_inputs, want, linux) {
-                            return Err(format!("the installed Control component is damaged ({why})"));
-                        }
-                    }
+            let receipt_path = env.control_dir.join("component.json");
+            let raw = match std::fs::read(&receipt_path) {
+                Ok(raw) => raw,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err("the installed Control component has no component.json receipt to verify its files".into());
                 }
+                Err(e) => return Err(format!("the installed Control component receipt cannot be read: {e}")),
+            };
+            let receipt: Value = serde_json::from_slice(&raw).map_err(|e| format!("the installed Control component receipt cannot be read: {e}"))?;
+            if receipt.get("assets").is_some() && receipt.get("assets") != Some(&expected_inputs) {
+                return Err("the installed Control component does not match this release's verified Control bundle".into());
+            }
+            let id = env.control_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let linux = crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux;
+            if let Some(why) = strata_control_component_problem(&env.control_dir, id, &expected_inputs, want, linux) {
+                return Err(format!("the installed Control component is damaged ({why})"));
             }
         }
         Ok(())
     }
 
     /// Same engine version already installed, but its Control companion is missing or older than the declared minimum.
+    /// Only a Plinth-managed downloaded build in the library can be repaired in place; an imported build is never
+    /// offered a repair that would always be refused before changing anything.
     fn strata_needs_companion_repair(&self, current: &InstalledBuild, t: &EngineTarget) -> bool {
         t.engine == EngineId::Strata
+            && current.mode == InstallMode::Downloaded
+            && current.root.starts_with(self.lib.engines_dir(EngineId::Strata))
             && issues::compare_versions(&t.version, &current.build.version) == Some(Ordering::Equal)
             && self.strata_companion_ok(current, t).is_err()
     }
@@ -1270,34 +1310,46 @@ impl Updater {
                 ))
             }
         };
-        let engine_json_path = current.root.join("engine.json");
-        let manifest_path = current.root.join(crate::build_manifest::MANIFEST_FILE);
-        let engine_json_before = std::fs::read(&engine_json_path).ok();
-        let manifest_before = std::fs::read(&manifest_path).ok();
-        let restore = || {
-            if let Some(b) = &engine_json_before {
-                let _ = std::fs::write(&engine_json_path, b);
-            }
-            if let Some(b) = &manifest_before {
-                let _ = std::fs::write(&manifest_path, b);
-            }
-        };
         let updates = [
             ("python", crate::install::control_python(&ctl_dir)),
             ("control_dir", ctl_dir.clone()),
             ("release_json", ctl_dir.join("BUNDLE.json")),
         ];
-        if let Err(e) = engine_build::rewrite_library_components(&current.root, self.lib.root(), &updates) {
-            restore();
+        let new_engine_json = match engine_build::rewritten_library_components(&current.root, self.lib.root(), &updates) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return Ok(fail(
+                    OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The build record could not point at the repaired Control bundle: {e}.")),
+                    Some(log_dir),
+                ))
+            }
+        };
+        // Preserve the old conversion identity when the new Control's conversion tools are byte-identical to the old
+        // build's, as a normal upgrade does; if the tools differ, remove any previous identity so the new control's
+        // version is the cache key.
+        let identity_bytes = self
+            .strata_identity_version(current, &ctl_dir)
+            .map(|old_version| serde_json::to_vec_pretty(&serde_json::json!({ "control_version": old_version })).unwrap_or_default());
+        let mut record_changes = BTreeMap::new();
+        record_changes.insert("engine.json".to_string(), Some(new_engine_json.clone()));
+        record_changes.insert(IDENTITY_FILE.to_string(), identity_bytes.clone());
+        let manifest_bytes = match crate::build_manifest::render_with_changes(&current.root, EngineId::Strata, &manifest.version, repair_upstream.clone(), &record_changes) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return Ok(fail(
+                    OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The build manifest could not be rewritten after the Control repair: {e}.")),
+                    Some(log_dir),
+                ))
+            }
+        };
+        let changes = vec![
+            (IDENTITY_FILE.to_string(), identity_bytes),
+            ("engine.json".to_string(), Some(new_engine_json)),
+            (crate::build_manifest::MANIFEST_FILE.to_string(), Some(manifest_bytes)),
+        ];
+        if let Err(e) = crate::build_manifest::commit_record_changes_until(&current.root, &changes, opts.test_interrupt_repair_before_manifest) {
             return Ok(fail(
-                OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The build record could not point at the repaired Control bundle: {e}.")),
-                Some(log_dir),
-            ));
-        }
-        if let Err(e) = crate::build_manifest::write(&current.root, EngineId::Strata, &manifest.version, repair_upstream.clone()) {
-            restore();
-            return Ok(fail(
-                OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The build manifest could not be rewritten after the Control repair: {e}.")),
+                OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The build records could not be rewritten after the Control repair: {e}.")),
                 Some(log_dir),
             ));
         }
@@ -1833,17 +1885,23 @@ impl Updater {
         Ok((meta, derived))
     }
 
-    /// Compares the conversion tools of the new control bundle with the old build's; when they are the same files, the new
-    /// build takes over the old build's `strata-control <version>` identity (written beside `engine.json`).
-    fn strata_identity(&self, current: &InstalledBuild, new_ctl: &Path, staging: &Path) -> Option<DerivedCompat> {
+    /// The old build's conversion identity when the new Control has byte-identical conversion tools, else `None`.
+    fn strata_identity_version(&self, current: &InstalledBuild, new_ctl: &Path) -> Option<String> {
         let old = PyEnv::from_build(current).ok()?;
         let names = crate::strata::GGUF_TOOLS;
         let (a, b) = (control::tool_shas(&old.control_dir, &names).ok()?, control::tool_shas(new_ctl, &names).ok()?);
         if a != b {
             return None;
         }
-        let old_version = crate::strata::StrataAdapter::control_version_of(current).ok()?;
-        let _ = std::fs::write(staging.join(IDENTITY_FILE), serde_json::to_vec_pretty(&serde_json::json!({ "control_version": old_version })).unwrap_or_default());
+        crate::strata::StrataAdapter::control_version_of(current).ok()
+    }
+
+    /// Compares the conversion tools of the new control bundle with the old build's; when they are the same files, the new
+    /// build takes over the old build's `strata-control <version>` identity (written beside `engine.json`).
+    fn strata_identity(&self, current: &InstalledBuild, new_ctl: &Path, staging: &Path) -> Option<DerivedCompat> {
+        if let Some(old_version) = self.strata_identity_version(current, new_ctl) {
+            let _ = std::fs::write(staging.join(IDENTITY_FILE), serde_json::to_vec_pretty(&serde_json::json!({ "control_version": old_version })).unwrap_or_default());
+        }
         None
     }
 
