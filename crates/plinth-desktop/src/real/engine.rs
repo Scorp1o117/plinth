@@ -1111,7 +1111,9 @@ fn existing_found_build(id: EngineId, existing: InstalledBuild, found: &FoundBui
 
 /// Publish a staged Strata build after its own start-up test passed, returning the build and the smoke report
 /// that belongs to it. If a concurrent importer already won the destination with the same shape, the desktop
-/// uses that winner: its own start-up test must be run before it can be activated.
+/// reuses the same selected-build identity decision as the pre-existing branch: only the selected folder's own
+/// build is reused, while a different same-shape winner is refused unchanged. The reused winner must pass its
+/// own start-up test before it can be activated.
 fn publish_staged_strata_after_test(
     lib: &EngLibrary,
     library: &Path,
@@ -1126,7 +1128,9 @@ fn publish_staged_strata_after_test(
         return Ok((published, staged_smoke));
     }
     // Another importer won the destination with a same-shape build while this staged candidate was tested.
-    // The returned winner is the object that can become active, so run the start-up test against it itself.
+    // Apply the same identity judgment as the pre-existing branch before testing or activating the winner:
+    // a different folder/build is refused; the selected build's own winner continues to its own start-up test.
+    let published = existing_found_build(EngineId::Strata, published, found)?;
     tell("test", None);
     let log_dir = library.join("logs").join("found").join(plinth_engines::active::dir_name(&published));
     let on_step = |s: &SmokeStep| tell("test", Some(s));
@@ -1658,43 +1662,81 @@ mod tests {
         assert_eq!(active_after.previous, active_before.previous);
     }
 
-    /// A concurrent same-shape winner appears at the destination while the desktop is testing its staged candidate.
-    /// The returned winner must itself pass the start-up test before it can be activated; the staged candidate's
-    /// report cannot stand in for it. A failing winner leaves the active pointer and every origin file unchanged.
+    /// A selected-folder fixture whose own executable (and control Python probe) is a real script that either
+    /// passes `--version`/`-c` or fails the version probe with exit 2. The same source folder is imported both
+    /// as the desktop's staged candidate and as a concurrent winner, so both hardlink the same file identity.
+    fn make_script_fixture(scan: &Path, lib: &Path, version: &str, pass: bool) -> (FoundBuild, PathBuf) {
+        let package = make_upstream_fixture(scan, version, if pass { "script-pass" } else { "script-fail" });
+        #[cfg(windows)]
+        let script_name = "runner.cmd";
+        #[cfg(not(windows))]
+        let script_name = "runner";
+        let script = package.join(script_name);
+        #[cfg(windows)]
+        {
+            let body = if pass {
+                format!("@echo off\r\nif \"%1\"==\"--version\" (echo fake {version} %~dp0 & exit /b 0)\r\nif \"%1\"==\"-c\" (echo 3 & exit /b 0)\r\nexit /b 1\r\n")
+            } else {
+                format!("@echo off\r\nif \"%1\"==\"--version\" (echo fake wrong & exit /b 2)\r\nif \"%1\"==\"-c\" (echo 3 & exit /b 0)\r\nexit /b 1\r\n")
+            };
+            write_fixture(&script, body.as_bytes());
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let body = if pass {
+                format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"fake {version} $0\"; exit 0; fi\nif [ \"$1\" = \"-c\" ]; then echo 3; exit 0; fi\nexit 1\n")
+            } else {
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"fake wrong\"; exit 2; fi\nif [ \"$1\" = \"-c\" ]; then echo 3; exit 0; fi\nexit 1\n".to_string()
+            };
+            write_fixture(&script, body.as_bytes());
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut found = discover_fixture(scan, lib);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let mut f = found.remove(0);
+        f.server_exe = script.clone();
+        f.components.insert("python".into(), script);
+        (f, package)
+    }
+
+    fn import_given(scan: &Path, lib: &Path, found: &FoundBuild) -> InstalledBuild {
+        let a = StrataAdapter::new(plinth_engines::Library::new(lib)).with_scan_dir(scan.to_path_buf(), "test folder");
+        a.import(found, &plinth_engines::adapter::NoProgress).unwrap()
+    }
+
+    /// r4972460547 coverage kept on the selected build itself: the concurrent winner is the same selected
+    /// folder's build (same executable identity), but its own start-up probe fails. The staged candidate's
+    /// passed report cannot stand in for the winner; nothing is activated and every byte stays in place.
     #[test]
     fn a_reused_same_shape_winner_must_pass_its_own_startup_test_before_activation() {
         let t = tempfile::tempdir().unwrap();
         let real = plinth_engines::Library::new(t.path().join("lib"));
-        let scan_b = t.path().join("scan-b");
-        make_q4_fixture(&scan_b, "0.1.81", "winner-b");
-        let found_b = discover_fixture(&scan_b, real.root());
-        assert_eq!(found_b.len(), 1, "{found_b:?}");
-        let winner = import_fixture(&scan_b, real.root());
-        let winner_before = tree_snapshot(&winner.root);
-        let source_before = tree_snapshot(&found_b[0].root);
-        let active_before = plinth_engines::active::write(&real, EngineId::Strata, "0.1.80-cuda12", Some("0.1.79-cuda12"), "before").unwrap();
-
         let scan_a = t.path().join("scan-a");
-        make_q4_fixture(&scan_a, "0.1.81", "staged-a");
+        let (found, _package) = make_script_fixture(&scan_a, real.root(), "0.1.81", false);
+        let source_before = tree_snapshot(&scan_a);
+        let active_before = plinth_engines::active::write(&real, EngineId::Strata, "0.1.80-cuda12", Some("0.1.79-cuda12"), "before").unwrap();
+        let active_file = real.engines_dir(EngineId::Strata).join("active.json");
+        let active_bytes = std::fs::read(&active_file).unwrap();
+
         let stage_root = t.path().join("stage-lib");
-        let stage_lib = plinth_engines::Library::new(stage_root.clone());
-        let found_a = discover_fixture(&scan_a, stage_root.as_path());
-        assert_eq!(found_a.len(), 1, "{found_a:?}");
-        let staged = import_fixture(&scan_a, stage_root.as_path());
+        let staged = import_given(&scan_a, &stage_root, &found);
         let staged_root = staged.root.clone();
-        let _ = stage_lib;
+        let winner = import_given(&scan_a, real.root(), &found);
+        assert!(same_found_executable(&winner, &found), "the concurrent winner is the selected build's own file identity");
+        let winner_before = tree_snapshot(&winner.root);
 
         let (published, smoke) = publish_staged_strata_after_test(
             &real,
             real.root(),
             staged,
-            &found_a[0],
+            &found,
             passed_smoke(&stage_root.join("logs")),
             &|_, _| {},
         )
         .unwrap();
-        assert_eq!(published.root, winner.root, "a same-shape publication reuses the concurrent winner");
-        assert!(!smoke.passed, "the returned winner must be smoke tested, not given the staged candidate's pass: {smoke:?}");
+        assert_eq!(published.root, winner.root, "a same-identity publication reuses the selected build's winner");
+        assert!(!smoke.passed, "the returned winner must pass its own start-up test, not borrow the staged pass: {smoke:?}");
         assert!(smoke.failure.is_some(), "the failed start-up test carries its reason: {smoke:?}");
 
         let out = switch_after_smoke(
@@ -1709,33 +1751,46 @@ mod tests {
         let active_after = plinth_engines::active::read(&real, EngineId::Strata).unwrap();
         assert_eq!(active_after.active, active_before.active, "a winner failing its own test never becomes active");
         assert_eq!(active_after.previous, active_before.previous);
+        assert_eq!(std::fs::read(&active_file).unwrap(), active_bytes, "active.json bytes are untouched");
         assert_eq!(tree_snapshot(&winner.root), winner_before, "the existing winner and its references are unchanged");
-        assert_eq!(tree_snapshot(&found_b[0].root), source_before, "the winner's source folder is unchanged");
+        assert_eq!(tree_snapshot(&scan_a), source_before, "the selected source folder is unchanged");
         assert!(staged_root.is_dir(), "the publish guard did not move or delete the staged folder");
     }
 
-    /// The positive same-shape path: when the returned winner passes its own start-up test, the desktop activates
-    /// that winner and keeps the previous active pointer for rollback. The staged candidate is not activated.
+    /// A different same-shape winner that is healthy (would pass its own start-up test) must be refused on
+    /// the concurrent return path with exactly the same identity decision as when that winner already existed
+    /// before the desktop selection. Active pointer, winner/references and both source folders stay untouched.
     #[test]
-    fn a_reused_same_shape_winner_that_passes_its_own_startup_test_is_activated() {
+    fn a_different_healthy_same_shape_winner_is_refused_like_a_preexisting_one() {
         let t = tempfile::tempdir().unwrap();
         let real = plinth_engines::Library::new(t.path().join("lib"));
         let scan_b = t.path().join("scan-b");
         make_upstream_fixture(&scan_b, "0.1.81", "winner");
         let winner = make_winner_with_passing_startup(&scan_b, real.root(), "0.1.81", "winner");
         let winner_before = tree_snapshot(&winner.root);
+        let source_b_before = tree_snapshot(&scan_b);
         plinth_engines::active::write(&real, EngineId::Strata, "0.1.80-cuda12", Some("0.1.79-cuda12"), "before").unwrap();
+        let active_file = real.engines_dir(EngineId::Strata).join("active.json");
+        let active_bytes = std::fs::read(&active_file).unwrap();
 
         let scan_a = t.path().join("scan-a");
         make_upstream_fixture(&scan_a, "0.1.81", "staged");
-        let stage_root = t.path().join("stage-lib");
-        let stage_lib = plinth_engines::Library::new(stage_root.clone());
-        let found_a = discover_fixture(&scan_a, stage_root.as_path());
+        let found_a = discover_fixture(&scan_a, real.root());
         assert_eq!(found_a.len(), 1, "{found_a:?}");
-        let staged = import_fixture(&scan_a, stage_root.as_path());
-        let _ = stage_lib;
+        let source_a_before = tree_snapshot(&scan_a);
+        let stage_root = t.path().join("stage-lib");
+        let staged = import_given(&scan_a, &stage_root, &found_a[0]);
+        let staged_root = staged.root.clone();
+        let staged_before = tree_snapshot(&staged_root);
 
-        let (published, smoke) = publish_staged_strata_after_test(
+        // Pre-existing path: the different same-shape build is refused by the shared identity decision.
+        let pre = existing_found_build(EngineId::Strata, winner.clone(), &found_a[0]).unwrap_err();
+        assert_eq!(pre.coded.code, Code::InvalidRequest, "{pre:?}");
+        let pre_detail = pre.coded.params["detail"].as_str().unwrap_or_default().to_string();
+        assert!(pre_detail.contains("already installed"), "{pre:?}");
+
+        // Concurrent return path: exactly the same refusal, before any smoke test or activation of the winner.
+        let err = publish_staged_strata_after_test(
             &real,
             real.root(),
             staged,
@@ -1743,13 +1798,56 @@ mod tests {
             passed_smoke(&stage_root.join("logs")),
             &|_, _| {},
         )
+        .expect_err("a different healthy same-shape concurrent winner must be refused, not tested and activated");
+        assert_eq!(err.coded.code, pre.coded.code, "pre-existing and concurrent refusals use the same error: {err:?}");
+        assert_eq!(err.coded.params["detail"], json!(pre_detail), "the same identity refusal sentence: {err:?}");
+
+        let active_after = plinth_engines::active::read(&real, EngineId::Strata).unwrap();
+        assert_eq!(active_after.active, "0.1.80-cuda12", "a refused concurrent winner never changes the active build");
+        assert_eq!(active_after.previous.as_deref(), Some("0.1.79-cuda12"));
+        assert_eq!(std::fs::read(&active_file).unwrap(), active_bytes, "active.json bytes are untouched");
+        assert_eq!(tree_snapshot(&winner.root), winner_before, "the existing healthy winner and its references are untouched");
+        assert_eq!(tree_snapshot(&scan_b), source_b_before, "the winner's source folder is untouched");
+        assert_eq!(tree_snapshot(&scan_a), source_a_before, "the selected source folder is untouched");
+        assert!(staged_root.is_dir(), "the refused staged folder is not moved or deleted");
+        assert_eq!(tree_snapshot(&staged_root), staged_before, "the staged folder is byte-for-byte untouched");
+    }
+
+    /// Positive same-identity concurrent path: the selected folder's own winner passes its own start-up test;
+    /// the smoke report names the winner's executable folder (not the staged candidate) and activation keeps
+    /// the previous active pointer for rollback while leaving the winner/references and source unchanged.
+    #[test]
+    fn a_same_identity_same_shape_winner_is_tested_itself_and_activated() {
+        let t = tempfile::tempdir().unwrap();
+        let real = plinth_engines::Library::new(t.path().join("lib"));
+        let scan_a = t.path().join("scan-a");
+        let (found, _package) = make_script_fixture(&scan_a, real.root(), "0.1.81", true);
+        let source_before = tree_snapshot(&scan_a);
+        plinth_engines::active::write(&real, EngineId::Strata, "0.1.80-cuda12", Some("0.1.79-cuda12"), "before").unwrap();
+
+        let stage_root = t.path().join("stage-lib");
+        let staged = import_given(&scan_a, &stage_root, &found);
+        let staged_root = staged.root.clone();
+        let winner = import_given(&scan_a, real.root(), &found);
+        assert!(same_found_executable(&winner, &found), "the concurrent winner has the selected build's file identity");
+        let winner_before = tree_snapshot(&winner.root);
+
+        let (published, smoke) = publish_staged_strata_after_test(
+            &real,
+            real.root(),
+            staged,
+            &found,
+            passed_smoke(&stage_root.join("logs")),
+            &|_, _| {},
+        )
         .unwrap();
         assert_eq!(published.root, winner.root);
         assert!(smoke.passed, "the final winner passed its own start-up test: {smoke:?}");
-        assert!(
-            smoke.version_line.as_deref().is_some_and(|l| l.contains("0.1.81")),
-            "the smoke report belongs to the winner's own executable: {smoke:?}"
-        );
+        let line = smoke.version_line.as_deref().unwrap_or_default().replace('\\', "/").to_lowercase();
+        let winner_dir = winner.root.to_string_lossy().replace('\\', "/").to_lowercase();
+        let staged_dir = staged_root.to_string_lossy().replace('\\', "/").to_lowercase();
+        assert!(line.contains(&winner_dir), "the smoke report comes from the winner's own executable, not the staged folder: {smoke:?}");
+        assert!(!line.contains(&staged_dir), "the staged candidate's execution folder must not appear in the winner smoke report: {smoke:?}");
         assert_eq!(smoke.log_dir, real.root().join("logs").join("found").join("0.1.81-cuda12"));
 
         let out = switch_after_smoke(&real, EngineId::Strata, published, &smoke, Some("0.1.80-cuda12".into()), false);
@@ -1760,5 +1858,7 @@ mod tests {
         assert_eq!(active.active, "0.1.81-cuda12");
         assert_eq!(active.previous.as_deref(), Some("0.1.80-cuda12"), "the build replaced is remembered for rollback");
         assert_eq!(tree_snapshot(&winner.root), winner_before, "activation only writes the pointer; the winner folder is unchanged");
+        assert_eq!(tree_snapshot(&scan_a), source_before, "the selected source folder is unchanged");
+        assert!(staged_root.is_dir(), "the staged folder was not moved or deleted by reuse");
     }
 }
