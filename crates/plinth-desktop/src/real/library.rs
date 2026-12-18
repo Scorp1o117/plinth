@@ -424,7 +424,7 @@ pub(crate) fn vision_model_path(root: &Path, repo: &str, revision: Option<&str>,
         return path;
     }
     if let Some(id) = library_id.map(str::trim).filter(|id| !id.is_empty()) {
-        return listed_vision_model_path(root, repo, file.trim(), id);
+        return listed_vision_model_path(root, repo, file, id);
     }
     find_model_path(root, repo, file)
 }
@@ -4550,5 +4550,15 @@ mod tests {
 
         std::fs::remove_file(&main).unwrap();
         assert!(vision_model_path(&root, repo, None, "Model-MTP-Q8_0.gguf", Some(&main_id)).is_none(), "a deleted redirected main file is refused");
+
+        // A filename that starts with a space is part of the recorded identity: trimming it would
+        // turn a real listed model into a missing lookup and disable chat images for that model.
+        let lead_repo = "local/LeadingSpace";
+        let lead_dir = root.join("models").join("local").join("LeadingSpace").join("imported");
+        let lead_file = lead_dir.join(" Model.gguf");
+        write(&lead_file, &structured_gguf("llama", Some("model"), Some(2), None, &["blk.0.attn_q.weight"]));
+        let lead_id = format!("{lead_repo}/imported/ Model.gguf");
+        assert_eq!(vision_model_path(&root, lead_repo, None, " Model.gguf", Some(&lead_id)), Some(lead_file),
+            "a leading space in the filename is preserved by the vision lookup");
     }
 }
