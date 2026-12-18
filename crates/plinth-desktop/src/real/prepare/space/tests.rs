@@ -117,6 +117,72 @@ fn probe_failure_is_unknown_and_does_not_invent_three_drives() {
     assert!(!s.cross_volume && s.problem().is_none());
 }
 
+#[cfg(windows)]
+#[test]
+fn an_explicit_mapped_library_gets_a_fresh_space_check_without_a_volume_guid() {
+    let t = tempdir().unwrap();
+    let root = t.path();
+    // Synthetic mapping only. No real share or drive letter is opened.
+    for native in [None, Some("x.strata")] {
+        let check = |free| {
+            plan_with(root, "o/r", "main", &[file("x", 100)], native, 0, |path| {
+                assert!(path.starts_with(root));
+                remote_disk_with(Path::new(r"\\?\X:\Plinth"), |drive| {
+                    assert_eq!(String::from_utf16(drive).unwrap(), "X:\\\0");
+                    true
+                }, |dir| {
+                    assert_eq!(String::from_utf16(dir).unwrap(), "\\\\?\\X:\\Plinth\\\0");
+                    free
+                })
+            })
+        };
+        let initial = check(Some(RESERVE + 100));
+        assert_eq!(initial.volumes.len(), 1);
+        assert_eq!(initial.volumes[0].free, Some(RESERVE + 100));
+        assert!(initial.problem().is_none());
+        // The same planner runs again after confirmation. Losing one byte must stop the download.
+        let low = check(Some(RESERVE + 99)).problem().expect("a measured shortage");
+        assert_eq!(low.code, Code::PlanDiskLow);
+        assert_eq!(low.params["drive"], "X:");
+        assert_eq!(low.params["free"], RESERVE + 99);
+        assert_eq!(low.params["needed"], RESERVE + 100);
+        let unknown = check(None);
+        assert_eq!(unknown.volumes[0].free, None);
+        assert!(unknown.problem().is_none());
+    }
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_missing_volume_path_can_use_a_canonical_share_but_never_a_guessed_drive() {
+    let share = |path: &str| {
+        remote_disk_with(Path::new(path), |_| panic!("UNC names need no drive scan"), |dir| {
+            assert_eq!(dir.last(), Some(&0));
+            assert_eq!(String::from_utf16(&dir[..dir.len() - 1]).unwrap(), format!("{}\\", path.trim_end_matches('\\')));
+            Some(13)
+        }).unwrap()
+    };
+    let a = share(r"\\?\UNC\server\one\Plinth");
+    assert_eq!(a.label, r"\\server\one");
+    assert_eq!(a.free, Some(13));
+    assert_eq!(a.id, share(r"\\SERVER\one\").id);
+    assert_ne!(a.id, share(r"\\?\UNC\server\two\").id);
+    for path in [r"C:\Plinth", r"\\?\C:\Plinth", r"X:relative", r"\\server"] {
+        assert!(remote_disk_with(Path::new(path), |_| false, |_| panic!("no verified share")).is_none());
+    }
+}
+
+#[test]
+fn an_unreachable_library_is_a_missing_root_not_a_space_shortage() {
+    let t = tempdir().unwrap();
+    let gone = t.path().join("gone");
+    let unavailable = plan_with(&gone, "o/r", "main", &[file("x", 100)], None, 0, |_| None);
+    assert!(unavailable.problem().is_none(), "unreachable is not a low-space measurement");
+    let err = super::super::check_plan_root(&gone).unwrap_err();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&err).unwrap()["code"], "plan_root_gone");
+}
+
 #[test]
 fn totals_saturate_instead_of_wrapping() {
     let mut s = fixture(vec![false; 2], Some(u64::MAX - 1));

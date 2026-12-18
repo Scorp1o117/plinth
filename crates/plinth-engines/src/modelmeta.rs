@@ -257,7 +257,12 @@ impl ModelMeta {
     }
 
     pub fn profile(&self, name: &str) -> Option<&LaunchProfile> {
-        self.profiles.iter().find(|p| p.name == name).or_else(|| self.profiles.iter().find(|p| p.name.eq_ignore_ascii_case(name)))
+        self.profiles.iter().find(|p| p.name == name).or_else(|| {
+            // Use the same case folding as `validate`'s duplicate check: a name the rules accept as
+            // distinct must not be unreachable, and a case variant must resolve to the saved spelling.
+            let lower = name.to_lowercase();
+            self.profiles.iter().find(|p| p.name.to_lowercase() == lower)
+        })
     }
 
     /// The profile a load uses when none is named.
@@ -1243,6 +1248,39 @@ mod tests {
     }
 
     #[test]
+    fn profile_lookup_folds_non_ascii_case_like_validation() {
+        let (_d, lib) = lib_with(&[M]);
+        let params = tempfile::tempdir().unwrap();
+        let s = ModelStore::new(&lib);
+        let mut p = LaunchProfile::new("Équipe");
+        p.context = Some(2048);
+        s.save_profile(M, p).unwrap();
+        let m = s.get(M).unwrap();
+        assert_eq!(m.profile("équipe").map(|p| p.name.as_str()), Some("Équipe"));
+        assert_eq!(s.set_default_profile(M, Some("équipe")).unwrap().default_profile.as_deref(), Some("Équipe"));
+        let l = resolve_launch_with_params(&lib, M, Some("équipe"), false, Some(params.path())).unwrap();
+        assert_eq!((l.profile.as_deref(), l.options.context), (Some("Équipe"), Some(2048)));
+        // Plain save stays exact-name replace with the existing duplicate refusal; the saved profile keeps its spelling.
+        assert_eq!(s.save_profile(M, LaunchProfile::new("équipe")).unwrap_err().status, 422);
+        let m = s.get(M).unwrap();
+        assert_eq!(m.profiles.len(), 1);
+        assert_eq!(m.profiles[0].name, "Équipe");
+        // A differently cased lookup resolves the saved spelling, and a plain launch follows it when that
+        // spelling is the non-ASCII default.
+        let mut p = LaunchProfile::new("Ä");
+        p.context = Some(3072);
+        s.save_profile(M, p).unwrap();
+        let m = s.get(M).unwrap();
+        assert_eq!(m.profile("ä").map(|p| p.name.as_str()), Some("Ä"));
+        assert_eq!(s.set_default_profile(M, Some("ä")).unwrap().default_profile.as_deref(), Some("Ä"));
+        let l = resolve_launch_with_params(&lib, M, None, false, Some(params.path())).unwrap();
+        assert_eq!((l.profile.as_deref(), l.options.context), (Some("Ä"), Some(3072)));
+        // ASCII case folding still works.
+        s.save_profile(M, LaunchProfile::new("Work")).unwrap();
+        assert_eq!(s.get(M).unwrap().profile("work").map(|p| p.name.as_str()), Some("Work"));
+    }
+
+    #[test]
     fn bad_values_are_refused_and_nothing_is_written() {
         let (d, lib) = lib_with(&[M]);
         let s = ModelStore::new(&lib);
@@ -1557,6 +1595,16 @@ mod tests {
         }
     }
 
+    /// The same read-change-replace sequence the CLI's `--merge` runs inside `ModelStore::update`.
+    fn merge_like_cli_sparse_update(m: &mut ModelMeta, requested_name: &str, change: impl FnOnce(&mut LaunchProfile)) {
+        let mut p = m.profile(requested_name).cloned().unwrap_or_else(|| LaunchProfile::new(requested_name));
+        change(&mut p);
+        match m.profiles.iter_mut().find(|slot| slot.name == p.name) {
+            Some(slot) => *slot = p.clone(),
+            None => m.profiles.push(p.clone()),
+        }
+    }
+
     /// A child process for the concurrency tests below. As a normal test it does nothing; only the parent sets `CHILD_ENV`.
     #[test]
     fn modelmeta_lock_child_fixture() {
@@ -1581,6 +1629,8 @@ mod tests {
                         match kind.as_str() {
                             "profile" => save_like_normal_profile_save(m, &name),
                             "auto_load" => m.auto_load = AutoLoadPolicy::Allow,
+                            "merge_context" => merge_like_cli_sparse_update(m, &name, |p| p.context = Some(4096)),
+                            "merge_gpu_layers" => merge_like_cli_sparse_update(m, &name, |p| p.gpu_layers = Some(7)),
                             other => panic!("unknown barrier kind {other}"),
                         }
                         Ok(())
@@ -1726,6 +1776,26 @@ mod tests {
         let meta = ModelStore::new(&lib).get(M).unwrap();
         assert_eq!(meta.auto_load, AutoLoadPolicy::Allow);
         assert_eq!(meta.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Alpha"]);
+    }
+
+    #[test]
+    fn concurrent_sparse_merges_keep_both_fields_on_the_same_profile() {
+        let (d, lib) = spawn_fixture(&[M]);
+        let store = ModelStore::new(&lib);
+        let mut seed = LaunchProfile::new("Équipe");
+        seed.context = Some(2048);
+        seed.gpu_layers = Some(3);
+        store.save_profile(M, seed).unwrap();
+
+        run_barrier_pair(d.path(), M, "merge_context", "équipe", M, "merge_gpu_layers", "Équipe");
+
+        let meta = store.get(M).unwrap();
+        assert_eq!(meta.profiles.len(), 1, "the same profile must stay one profile: {:?}", meta.profiles);
+        let p = &meta.profiles[0];
+        assert_eq!(p.name, "Équipe", "the saved spelling changed: {p:?}");
+        assert_eq!(p.context, Some(4096), "the context merge was lost: {p:?}");
+        assert_eq!(p.gpu_layers, Some(7), "the gpu_layers merge was lost: {p:?}");
+        assert!(!lib.root().join("models/o/r/main").join(format!("{FILE_NAME}.tmp")).exists(), "a successful merge left a temporary file");
     }
 
     #[test]

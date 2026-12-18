@@ -317,11 +317,12 @@ pub enum ProfileCommand {
         lib: LibraryArgs,
         model: String,
         name: String,
-        #[arg(long, default_value = "llama_cpp")]
-        engine: String,
-        /// balanced, long_context or low_vram
-        #[arg(long, default_value = "balanced")]
-        preset: String,
+        /// Default: llama_cpp. With `--merge`, omitted keeps the saved engine.
+        #[arg(long)]
+        engine: Option<String>,
+        /// balanced, long_context or low_vram. Default: balanced. With `--merge`, omitted keeps the saved preset.
+        #[arg(long)]
+        preset: Option<String>,
         #[arg(long)]
         context: Option<u32>,
         #[arg(long)]
@@ -368,6 +369,9 @@ pub enum ProfileCommand {
         /// Make this the default profile of the model.
         #[arg(long)]
         default: bool,
+        /// Keep the omitted settings of an existing profile and change only the flags given here. Boolean flags such as `--embedding` and `--mtp` can be turned on this way, not cleared.
+        #[arg(long)]
+        merge: bool,
     },
     /// Delete a profile.
     Delete {
@@ -624,34 +628,86 @@ fn profile(cmd: ProfileCommand) -> Res<u8> {
             drafting,
             conversation_cache_mib,
             default,
+            merge,
         } => {
             let lib = lib.library()?;
-            let mut p = LaunchProfile::new(name.clone());
-            p.engine = parse_word::<EngineId>(&engine)?;
-            p.preset = parse_word::<PresetId>(&preset)?;
-            p.context = context;
-            p.gpu_layers = gpu_layers;
-            p.n_cpu_moe = n_cpu_moe;
-            p.alias = alias;
-            p.embedding = embedding;
-            p.draft_model = draft_model;
-            p.mtp = mtp;
-            p.tuning = plinth_engines::Tuning {
-                cache_type: cache_type.as_deref().map(parse_word).transpose()?,
-                flash_attn: match flash_attn.as_deref() {
-                    None => None,
-                    Some("on") => Some(true),
-                    Some("off") => Some(false),
-                    Some(other) => return Err(out::usage(format!("--flash-attn must be on or off; it is {other:?}")).into()),
-                },
-                batch: batch_size,
-                threads,
-                drafting: drafting.as_deref().map(parse_word).transpose()?,
-                conversation_cache_mib: conversation_cache_mib.as_deref().map(parse_word).transpose()?,
-                ..Default::default()
-            };
             let store = ModelStore::new(&lib);
-            store.save_profile(&model, p.clone()).map_err(err)?;
+            let engine_choice: Option<EngineId> = engine.as_deref().map(parse_word).transpose()?;
+            let preset_choice: Option<PresetId> = preset.as_deref().map(parse_word).transpose()?;
+            let flash_choice = match flash_attn.as_deref() {
+                None => None,
+                Some("on") => Some(true),
+                Some("off") => Some(false),
+                Some(other) => return Err(out::usage(format!("--flash-attn must be on or off; it is {other:?}")).into()),
+            };
+            let cache_choice: Option<plinth_engines::CacheType> = cache_type.as_deref().map(parse_word).transpose()?;
+            let drafting_choice: Option<plinth_engines::Drafting> = drafting.as_deref().map(parse_word).transpose()?;
+            let conversation_cache_choice: Option<plinth_engines::ConversationCache> = conversation_cache_mib.as_deref().map(parse_word).transpose()?;
+            let apply = |p: &mut LaunchProfile| {
+                if let Some(e) = engine_choice {
+                    p.engine = e;
+                }
+                if let Some(pr) = preset_choice {
+                    p.preset = pr;
+                }
+                if context.is_some() {
+                    p.context = context;
+                }
+                if gpu_layers.is_some() {
+                    p.gpu_layers = gpu_layers;
+                }
+                if n_cpu_moe.is_some() {
+                    p.n_cpu_moe = n_cpu_moe;
+                }
+                if let Some(a) = &alias {
+                    p.alias = Some(a.clone());
+                }
+                if embedding {
+                    p.embedding = true;
+                }
+                if let Some(d) = &draft_model {
+                    p.draft_model = Some(d.clone());
+                }
+                if mtp {
+                    p.mtp = true;
+                }
+                if let Some(c) = cache_choice {
+                    p.tuning.cache_type = Some(c);
+                }
+                if let Some(f) = flash_choice {
+                    p.tuning.flash_attn = Some(f);
+                }
+                if batch_size.is_some() {
+                    p.tuning.batch = batch_size;
+                }
+                if threads.is_some() {
+                    p.tuning.threads = threads;
+                }
+                if let Some(d) = drafting_choice {
+                    p.tuning.drafting = Some(d);
+                }
+                if let Some(c) = conversation_cache_choice {
+                    p.tuning.conversation_cache_mib = Some(c);
+                }
+            };
+            let p = if merge {
+                store
+                    .update(&model, |m| {
+                        let mut p = m.profile(&name).cloned().unwrap_or_else(|| LaunchProfile::new(name.clone()));
+                        apply(&mut p);
+                        match m.profiles.iter_mut().find(|slot| slot.name == p.name) {
+                            Some(slot) => *slot = p.clone(),
+                            None => m.profiles.push(p.clone()),
+                        }
+                        Ok(p)
+                    })
+                    .map_err(err)?
+            } else {
+                let mut p = LaunchProfile::new(name.clone());
+                apply(&mut p);
+                store.save_profile(&model, p.clone()).map_err(err)?;
+                p
+            };
             if default {
                 store.set_default_profile(&model, Some(&name)).map_err(err)?;
             }

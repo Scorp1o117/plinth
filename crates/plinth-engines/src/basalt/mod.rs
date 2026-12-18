@@ -1124,6 +1124,50 @@ pub(crate) fn serve_python_env(build: &InstalledBuild) -> ServePythonEnv {
     ServePythonEnv::Problem { detail: what }
 }
 
+/// The desktop can relinquish its old host before the new host starts. Use the same Basalt
+/// plan and input resolution as that start (native packs and GGUF builds are selected
+/// differently, and an explicit build in `opts` stays the user's choice); keep the result
+/// pinned only in these launch options, never in the saved profile.
+pub fn checked_switch_options(adapter: &dyn EngineAdapter, model: &ModelFiles, mut opts: LaunchOptions) -> Result<LaunchOptions> {
+    if adapter.id() != EngineId::Basalt {
+        return Ok(opts);
+    }
+    let plan = adapter.plan(model, &opts)?;
+    // Resolve the same inputs the host start resolves (hash the model files and the projector, then plan again)
+    // before choosing and checking the build. A projector copied to a new path has a preview identity until it is
+    // hashed, so a plan made before that finds no existing vision pack and would pick and pin the active build
+    // instead of the older build that already has the matching pack. A native pack's build does not depend on
+    // these conversion hashes, so its plan is kept as it is.
+    let plan = if plan.native_pack.is_none() { adapter.resolve_inputs(plan, &crate::adapter::NoProgress)? } else { plan };
+    check_serve_start(&plan.build)?;
+    opts.build = Some(plan.build.build);
+    Ok(opts)
+}
+
+/// Start-time check only. Do not reuse the updater's recovery path here: it may prepare files.
+/// A release without a lock has no declared Python environment to validate.
+pub(crate) fn check_serve_start(build: &InstalledBuild) -> Result<Option<PathBuf>> {
+    use plinth_core::msg::Code;
+    match serve_python_env(build) {
+        ServePythonEnv::NotApplicable => Ok(None),
+        ServePythonEnv::Ready { python, .. } => Ok(Some(python)),
+        ServePythonEnv::Problem { detail } => {
+            let (mode, next) = match build.mode {
+                InstallMode::Downloaded => ("downloaded", "Use this build's isolated Basalt environment; do not modify the shared Python or the downloaded build folder."),
+                InstallMode::Referenced | InstallMode::Hardlinked => ("imported", "Use this imported Basalt release's own .venv; do not modify the shared Python."),
+            };
+            let version = &build.build.version;
+            let message = format!("Basalt {version} cannot start: {detail}. {next}");
+            let params = serde_json::Map::from_iter([
+                ("version".to_owned(), json!(version)),
+                ("detail".to_owned(), json!(detail)),
+                ("mode".to_owned(), json!(mode)),
+            ]);
+            Err(Error::refused(Code::BasaltServePythonUnready, message, params))
+        }
+    }
+}
+
 fn converter_ok(dir: &Path) -> bool {
     CONVERTER_FILES.iter().all(|f| dir.join(f).is_file())
 }
@@ -3150,10 +3194,18 @@ impl BasaltAdapter {
             decision = kvsupport::decide(EngineId::Basalt, prepared.options.tuning.cache_type, &facts);
             contents = write(decision.word.unwrap_or("fp16"));
         }
+        let mut args = vec!["serve".into(), "--config".into(), format!("{RUN_DIR}{sep}basalt_config.json")];
+        // v0.8's official serve launcher accepts --python. Bind the actual launch (and its retry)
+        // to the interpreter which passed uv.lock, rather than searching PATH a second time.
+        // No lock, and previews which must not execute Python, keep their previous command.
+        if let Some(python) = prepared.artifacts.get("serve_python") {
+            args.push("--python".into());
+            args.push(python.to_string_lossy().into_owned());
+        }
         LaunchSpec {
             engine: EngineId::Basalt,
             command: prepared.build.server_exe.clone(),
-            args: vec!["serve".into(), "--config".into(), format!("{RUN_DIR}{sep}basalt_config.json")],
+            args,
             env,
             cwd: PathBuf::from(RUN_DIR),
             endpoint: Endpoint { port: prepared.port, health_path: "/health".into(), alias: alias.clone() },
@@ -5642,6 +5694,107 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         std::fs::remove_file(&proj).unwrap();
         let e = ad.prepare(&plan, &crate::adapter::NoProgress).unwrap_err().to_string();
         assert!(e.contains("mmproj-BF16.gguf") && e.contains("plan again") && e.contains("Nothing was converted"), "{e}");
+    }
+
+    /// Two installed builds (the active v0.8.0 with a locked, unready Python and an older v0.7.1 without a lock) and a
+    /// usable vision pack stamped for v0.7.1. The model is already hashed; the projector at the new path is a byte copy of
+    /// the projector the old pack was made with and has not been hashed at that path yet.
+    fn library_with_two_builds_and_an_old_vision_pack(t: &Path) -> (Library, BasaltAdapter, ModelFiles, PathBuf, InstalledBuild, InstalledBuild) {
+        let lib = Library::new(t.join("lib"));
+        for (version, locked) in [("v0.7.1", false), ("v0.8.0", true)] {
+            let d = lib.build_dir(EngineId::Basalt, &format!("{version}-cuda13"));
+            std::fs::create_dir_all(d.join("bin")).unwrap();
+            std::fs::write(d.join("bin/basalt.exe"), b"exe").unwrap();
+            std::fs::create_dir_all(d.join("tools")).unwrap();
+            std::fs::write(d.join("tools/model_file.py"), "VERSION = 2\n").unwrap();
+            for f in CONVERTER_FILES {
+                let p = d.join("converter").join(f);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, format!("# {f}")).unwrap();
+            }
+            let py = t.join(format!("python-{version}.exe"));
+            std::fs::write(&py, b"not a runnable interpreter").unwrap();
+            if locked {
+                std::fs::write(d.join("uv.lock"), "[[package]]\nname = \"basalt\"\nversion = \"0\"\nsource = { virtual = \".\" }\n").unwrap();
+            }
+            std::fs::write(
+                d.join("engine.json"),
+                json!({ "engine": "basalt", "version": version, "backend": "cuda13", "commit": null, "mode": "downloaded", "server_exe": "bin/basalt.exe", "bin_dir": "bin",
+                    "components": { "converter_dir": "root:converter", "python": py.to_string_lossy() }, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z" })
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        let ad = BasaltAdapter::new(lib.clone());
+        let old = build_of(&ad, "v0.7.1");
+        let new = build_of(&ad, "v0.8.0");
+        let models = t.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let model = fake_qwen4exp_gguf(&models, 40, Some(4), Some(0), "qwen4exp");
+        qwen4::resolve_content(&lib, &model, &crate::adapter::NoProgress).unwrap();
+        let old_proj = projector_file(&t.join("old-projector"), "mmproj-BF16.gguf", 0);
+        model_digest::ensure(&lib, "the vision projector", &old_proj, &crate::adapter::NoProgress).unwrap();
+        let new_proj = t.join("copied-projector").join("mmproj-BF16.gguf");
+        std::fs::create_dir_all(new_proj.parent().unwrap()).unwrap();
+        std::fs::write(&new_proj, std::fs::read(&old_proj).unwrap()).unwrap();
+        assert!(model_digest::known(&lib, &new_proj).is_none(), "the copied projector has not been hashed at its new path");
+        let inputs = ad.pack_inputs_for(&old, &model, Some(&old_proj)).unwrap();
+        let dir = derived::derived_dir(&lib, EngineId::Basalt, KIND, &inputs).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let pack = dir.join(PACK_NAME);
+        let mut head = b"BASALTMF".to_vec();
+        head.extend_from_slice(&2u32.to_le_bytes());
+        head.extend_from_slice(&[0u8; 52]);
+        std::fs::write(&pack, head).unwrap();
+        plinth_core::fingerprint::write_stamp_with(&dir, &inputs, &[pack], std::collections::BTreeMap::from([(convert::VERIFY_RULE_KEY.to_string(), verify_rule_id())])).unwrap();
+        assert!(ad.pack_status_for(&old, &model, Some(&old_proj)).unwrap().1.usable(), "v0.7.1 has the matching vision pack");
+        assert!(!ad.pack_status_for(&new, &model, Some(&old_proj)).unwrap().1.usable(), "v0.8.0 has no pack");
+        (lib, ad, model, new_proj, old, new)
+    }
+
+    #[test]
+    fn an_unhashed_projector_reuses_the_older_builds_vision_pack_before_pinning_the_switch() {
+        use plinth_core::msg::{Code, HasCode};
+        let t = tempfile::tempdir().unwrap();
+        let (_lib, ad, model, new_proj, old, new) = library_with_two_builds_and_an_old_vision_pack(t.path());
+        let opts = LaunchOptions { mmproj: Some(MmprojChoice::File(new_proj.clone())), ..LaunchOptions::default() };
+        let checked = checked_switch_options(&ad, &model, opts.clone()).expect("auto selection must find the older build with the matching vision pack");
+        assert_eq!(checked.build.as_ref().map(|b| b.version.as_str()), Some(old.build.version.as_str()));
+        assert!(opts.build.is_none(), "the check must not pin the saved options");
+        // What the host start does with those checked options: the same build, the existing pack, and the old no-lock launch.
+        let plan = ad.resolve_inputs(ad.plan(&model, &checked).unwrap(), &crate::adapter::NoProgress).unwrap();
+        assert_eq!(plan.build.build, old.build);
+        assert_ne!(plan.build.build, new.build);
+        assert!(plan.derived.is_none(), "the matching pack is reused, not converted again: {:?}", plan.derived);
+        assert_eq!(check_serve_start(&plan.build).unwrap(), None, "the old build has no lock and needs no interpreter check");
+        let prepared = ad.prepared_readonly(&plan).unwrap();
+        let spec = ad.launch_spec(&prepared, &ad.presets()[0], &HardwareFacts::default());
+        assert!(!spec.args.iter().any(|a| a == "--python"), "the old no-lock build keeps its launch without --python: {:?}", spec.args);
+        // Explicit selection still wins over the reusable pack: v0.8.0 is checked and its unready lock refuses the switch.
+        let explicit = LaunchOptions { build: Some(new.build.clone()), ..opts };
+        let checked_err = checked_switch_options(&ad, &model, explicit.clone()).unwrap_err();
+        assert_eq!(checked_err.coded().code, Code::BasaltServePythonUnready, "{checked_err}");
+        let host_plan = ad.resolve_inputs(ad.plan(&model, &explicit).unwrap(), &crate::adapter::NoProgress).unwrap();
+        assert_eq!(host_plan.build.build, new.build);
+        let host_err = check_serve_start(&host_plan.build).unwrap_err();
+        assert_eq!(checked_err.coded().code, host_err.coded().code);
+        assert_eq!(checked_err.coded().params["version"], host_err.coded().params["version"]);
+        assert_eq!(checked_err.coded().params["detail"], host_err.coded().params["detail"]);
+    }
+
+    #[test]
+    fn auto_selection_reuses_the_old_vision_pack_even_when_the_active_build_is_unlocked() {
+        let t = tempfile::tempdir().unwrap();
+        let (_lib, ad, model, new_proj, old, new) = library_with_two_builds_and_an_old_vision_pack(t.path());
+        std::fs::remove_file(new.root.join("uv.lock")).unwrap();
+        let opts = LaunchOptions { mmproj: Some(MmprojChoice::File(new_proj)), ..LaunchOptions::default() };
+        let auto = checked_switch_options(&ad, &model, opts.clone()).unwrap();
+        assert_eq!(auto.build.as_ref().map(|b| b.version.as_str()), Some(old.build.version.as_str()), "auto selection uses the build that already has the vision pack");
+        let explicit = LaunchOptions { build: Some(new.build.clone()), ..opts };
+        let checked = checked_switch_options(&ad, &model, explicit.clone()).unwrap();
+        assert_eq!(checked.build, Some(new.build.clone()), "an explicit build choice is kept");
+        let plan = ad.resolve_inputs(ad.plan(&model, &checked).unwrap(), &crate::adapter::NoProgress).unwrap();
+        assert_eq!(plan.build.build, new.build);
     }
 }
 

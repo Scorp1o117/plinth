@@ -553,7 +553,7 @@ fn os_source() -> &'static str {
 
 #[cfg(windows)]
 fn volumes_source() -> &'static str {
-    "GetLogicalDrives + GetDiskFreeSpaceEx"
+    "local fixed and removable drives (GetLogicalDrives + GetDiskFreeSpaceEx)"
 }
 #[cfg(unix)]
 fn volumes_source() -> &'static str {
@@ -935,18 +935,20 @@ fn native_memory() -> Option<MemoryInfo> {
     None
 }
 
-#[cfg(windows)]
-fn native_volumes() -> Vec<VolumeInfo> {
-    use std::path::Path;
-    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+// Drive types from GetDriveTypeW. Never ask mapped network drives for capacity
+// or metadata: a disconnected mapping can block while Windows reconnects it.
+#[cfg(any(windows, test))]
+const DRIVE_REMOVABLE: u32 = 2;
+#[cfg(any(windows, test))]
+const DRIVE_FIXED: u32 = 3;
 
-    const DRIVE_REMOVABLE: u32 = 2;
-    const DRIVE_FIXED: u32 = 3;
-    const DRIVE_REMOTE: u32 = 4;
-
+#[cfg(any(windows, test))]
+fn read_local_windows_volumes<T>(
+    mask: u32,
+    mut classify: impl FnMut(&[u16]) -> u32,
+    mut read: impl FnMut(&str, &[u16], u32) -> Option<T>,
+) -> Vec<T> {
     let mut out = Vec::new();
-    // SAFETY: plain Win32 calls with valid, NUL-terminated buffers.
-    let mask = unsafe { GetLogicalDrives() };
     for i in 0..26u32 {
         if mask & (1 << i) == 0 {
             continue;
@@ -954,15 +956,30 @@ fn native_volumes() -> Vec<VolumeInfo> {
         let letter = (b'A' + i as u8) as char;
         let mount = format!("{letter}:\\");
         let wide: Vec<u16> = mount.encode_utf16().chain(std::iter::once(0)).collect();
-        let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
-        if !matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_REMOTE) {
+        let kind = classify(&wide);
+        if !matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE) {
             continue;
         }
-        let (Ok(total), Ok(free)) = (fs4::total_space(Path::new(&mount)), fs4::available_space(Path::new(&mount))) else {
-            continue; // empty card reader, disconnected share
+        if let Some(volume) = read(&mount, &wide, kind) {
+            out.push(volume);
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn native_volumes() -> Vec<VolumeInfo> {
+    use std::path::Path;
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+
+    // SAFETY: plain Win32 calls with valid, NUL-terminated buffers.
+    let mask = unsafe { GetLogicalDrives() };
+    read_local_windows_volumes(mask, |wide| unsafe { GetDriveTypeW(wide.as_ptr()) }, |mount, wide, kind| {
+        let (Ok(total), Ok(free)) = (fs4::total_space(Path::new(mount)), fs4::available_space(Path::new(mount))) else {
+            return None; // empty card reader
         };
         if total == 0 {
-            continue;
+            return None;
         }
         let mut label = [0u16; 261];
         let mut fsname = [0u16; 261];
@@ -983,8 +1000,8 @@ fn native_volumes() -> Vec<VolumeInfo> {
             let s = String::from_utf16_lossy(&b[..n]);
             (!s.is_empty()).then_some(s)
         };
-        out.push(VolumeInfo {
-            mount,
+        Some(VolumeInfo {
+            mount: mount.to_owned(),
             label: if ok != 0 { from_wide(&label) } else { None },
             filesystem: if ok != 0 { from_wide(&fsname) } else { None },
             total_bytes: total,
@@ -992,9 +1009,8 @@ fn native_volumes() -> Vec<VolumeInfo> {
             media_type: MediaType::Unknown,
             disk_model: None,
             fixed: kind == DRIVE_FIXED,
-        });
-    }
-    out
+        })
+    })
 }
 
 #[cfg(unix)]
@@ -1050,6 +1066,33 @@ mod tests {
 
     fn name_of(gpus: &[GpuInfo]) -> Option<String> {
         select_primary_gpu(gpus).map(|g| g.name.clone())
+    }
+
+    #[test]
+    fn windows_volume_discovery_never_reads_remote_or_unavailable_volume_data() {
+        let mask = [b'C', b'U', b'X', b'Y', b'Z']
+            .into_iter()
+            .fold(0, |mask, letter| mask | (1u32 << (letter - b'A')));
+        let mut classified = Vec::new();
+        let mut read = Vec::new();
+        let volumes = read_local_windows_volumes(mask, |wide| {
+            assert_eq!(&wide[1..], &[b':' as u16, b'\\' as u16, 0]);
+            let letter = wide[0] as u8;
+            classified.push(letter);
+            match letter {
+                b'C' => DRIVE_FIXED,
+                b'U' => DRIVE_REMOVABLE,
+                b'X' | b'Y' => 4, // DRIVE_REMOTE, even if it would reconnect on access.
+                b'Z' => 1,        // DRIVE_NO_ROOT_DIR.
+                _ => unreachable!(),
+            }
+        }, |mount, _, kind| {
+            read.push(mount.to_owned());
+            (kind == DRIVE_FIXED).then(|| mount.to_owned())
+        });
+        assert_eq!(classified.as_slice(), b"CUXYZ");
+        assert_eq!(read, ["C:\\", "U:\\"]);
+        assert_eq!(volumes, ["C:\\"]);
     }
 
     #[test]

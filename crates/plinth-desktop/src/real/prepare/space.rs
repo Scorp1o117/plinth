@@ -91,7 +91,12 @@ fn disk(path: &Path) -> Option<Disk> {
     if !dir.is_dir() {
         return None;
     }
-    let (id, label) = identity(&dir)?;
+    let volume = identity(&dir);
+    #[cfg(windows)]
+    if volume.is_none() {
+        return remote_disk(&dir);
+    }
+    let (id, label) = volume?;
     Some(Disk {
         id,
         label,
@@ -119,6 +124,56 @@ fn identity(dir: &Path) -> Option<(String, String)> {
         String::from_utf16_lossy(&guid[..guid.iter().position(|c| *c == 0)?]),
         name.trim_start_matches(r"\\?\").trim_end_matches('\\').into(),
     ))
+}
+
+// SMB can reject either volume-management call above. fs4 also asks for a
+// volume path, so ask for the caller's available bytes directly, only in an
+// explicit plan and only at the already resolved, readable directory (#296).
+#[cfg(windows)]
+fn remote_disk(dir: &Path) -> Option<Disk> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW};
+    const DRIVE_REMOTE: u32 = 4;
+    // SAFETY: both inputs are NUL-terminated below. The first output is a
+    // writable u64; the other two optional outputs are not needed.
+    remote_disk_with(
+        dir,
+        |drive| unsafe { GetDriveTypeW(drive.as_ptr()) == DRIVE_REMOTE },
+        |path| {
+            let mut free = 0u64;
+            let ok = unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, null_mut(), null_mut()) };
+            (ok != 0).then_some(free)
+        },
+    )
+}
+
+#[cfg(windows)]
+fn remote_disk_with(
+    dir: &Path,
+    mapped: impl FnOnce(&[u16]) -> bool,
+    available: impl FnOnce(&[u16]) -> Option<u64>,
+) -> Option<Disk> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+    let Component::Prefix(prefix) = dir.components().next()? else { return None };
+    let label = match prefix.kind() {
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) if !server.is_empty() && !share.is_empty() => {
+            format!(r"\\{}\{}", server.to_str()?, share.to_str()?)
+        }
+        Prefix::Disk(c) | Prefix::VerbatimDisk(c) if dir.is_absolute() => {
+            if !mapped(&[c as u16, b':' as u16, b'\\' as u16, 0]) {
+                return None;
+            }
+            format!("{}:", c as char)
+        }
+        _ => return None,
+    };
+    let mut path: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    if !path.ends_with(&[b'\\' as u16]) {
+        path.push(b'\\' as u16); // GetDiskFreeSpaceExW requires a trailing separator for UNC paths.
+    }
+    path.push(0);
+    Some(Disk { id: format!("remote:{}", label.to_ascii_lowercase()), label, free: available(&path) })
 }
 
 #[cfg(unix)]
@@ -170,13 +225,38 @@ fn partial(dir: &Path, repo: &str, rev: &str, (name, size, sha): &FileSpec) -> P
 }
 
 pub(super) fn plan(root: &Path, repo: &str, rev: &str, files: &[FileSpec], native: Option<&str>, engine: u64) -> Space {
-    plan_with_reuse(root, repo, rev, files, native, engine, None)
+    plan_with(root, repo, rev, files, native, engine, disk)
 }
 
 /// Like [`plan`], with per-file local-reuse flags. An exact library row is already local for its
 /// selected weights while a published projector beside it may still be missing; the missing entry is
 /// fetched and accounted for, and never silently marked as reused just because its sibling is local.
 pub(super) fn plan_with_reuse(root: &Path, repo: &str, rev: &str, files: &[FileSpec], native: Option<&str>, engine: u64, local_reuse: Option<&[bool]>) -> Space {
+    plan_with_inner(root, repo, rev, files, native, engine, local_reuse, disk)
+}
+
+fn plan_with(
+    root: &Path,
+    repo: &str,
+    rev: &str,
+    files: &[FileSpec],
+    native: Option<&str>,
+    engine: u64,
+    disk: impl FnMut(&Path) -> Option<Disk>,
+) -> Space {
+    plan_with_inner(root, repo, rev, files, native, engine, None, disk)
+}
+
+fn plan_with_inner(
+    root: &Path,
+    repo: &str,
+    rev: &str,
+    files: &[FileSpec],
+    native: Option<&str>,
+    engine: u64,
+    local_reuse: Option<&[bool]>,
+    mut disk: impl FnMut(&Path) -> Option<Disk>,
+) -> Space {
     let store = root.join("store");
     // Cas::open creates these folders for new libraries. Only open an existing store.
     let cas = (store.join("sha256").is_dir() && store.join("tmp").is_dir())

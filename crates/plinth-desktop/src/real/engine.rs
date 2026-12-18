@@ -769,6 +769,17 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
             .map_err(fail)?
             .map_err(fail)?;
     }
+    // The desktop tears down its previous instance (possibly in another library) before the
+    // host gets control. Check the build selected by the final profile/launch options before
+    // that teardown. Keep the pin local to this start, not in the user's saved preferences.
+    let checked_opts = if switching && q4 == Some(EngineId::Basalt) {
+        let (ad, m, o) = (adapter_dyn.clone(), model.clone(), opts.clone());
+        Some(tokio::task::spawn_blocking(move || plinth_engines::basalt::checked_switch_options(ad.as_ref(), &m, o))
+            .await.map_err(|e| fail(internal_plain(e.to_string())))?
+            .map_err(|e| fail(errors::from_engines(&e)))?)
+    } else {
+        None
+    };
     // A stale restore must fail before stopping the running model. Validate the
     // actual resolved options once, then use that same set for the new start.
     // A same-library start stops the current resident inside the host's operation lock after
@@ -846,7 +857,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         set_instance(app, handle, |i| i.message = Some(Coded::new(Code::InstLoading)));
     }
     let rep = host
-        .switch_to_approved_under_operation(adapter_dyn, &model, &opts, preset_id, &facts, &StartOptions::configured(), approved.as_ref(), parsed_shards.as_deref(), &Fwd(|_| {}))
+        .switch_to_approved_under_operation(adapter_dyn, &model, checked_opts.as_ref().unwrap_or(&opts), preset_id, &facts, &StartOptions::configured(), approved.as_ref(), parsed_shards.as_deref(), &Fwd(|_| {}))
         .await
         .map_err(|e| errors::from_engines(&e))
         .map_err(|u| fail_with(u, offer.clone()))?;
@@ -1726,6 +1737,50 @@ fn switch_after_smoke(lib: &EngLibrary, id: EngineId, build: InstalledBuild, smo
     }
 }
 
+/// An installed build already at the found build's destination may be reused only when it is the same build.
+/// Strata keeps its typed package-shape refusal first (q4-lite vs strata-engine); after that, the executable
+/// must be the same file on disk, not merely another folder with the same version, backend and shape.
+fn existing_found_build(id: EngineId, existing: InstalledBuild, found: &FoundBuild) -> Result<InstalledBuild, UiErr> {
+    if id == EngineId::Strata {
+        if let Some(err) = plinth_engines::strata::package_shape_conflict(&found.version, found.backend.as_str(), &existing.server_exe, &found.root, &found.server_exe) {
+            return Err(errors::from_engines(&err));
+        }
+    }
+    if !same_found_executable(&existing, found) {
+        return Err(ui(Code::InvalidRequest, &[("detail", json!("another build with that version and backend is already installed"))], &[]));
+    }
+    Ok(existing)
+}
+
+/// Publish a staged Strata build after its own start-up test passed, returning the build and the smoke report
+/// that belongs to it. If a concurrent importer already won the destination with the same shape, the desktop
+/// reuses the same selected-build identity decision as the pre-existing branch: only the selected folder's own
+/// build is reused, while a different same-shape winner is refused unchanged. The reused winner must pass its
+/// own start-up test before it can be activated.
+fn publish_staged_strata_after_test(
+    lib: &EngLibrary,
+    library: &Path,
+    staged: InstalledBuild,
+    found: &FoundBuild,
+    staged_smoke: plinth_engines::update::smoke::SmokeReport,
+    tell: &dyn Fn(&str, Option<&SmokeStep>),
+) -> Result<(InstalledBuild, plinth_engines::update::smoke::SmokeReport), UiErr> {
+    let _ = plinth_engines::caps::record_build(lib, &staged);
+    let (published, fresh) = plinth_engines::strata::publish_staged_build(lib, &staged, found).map_err(|e| errors::from_engines(&e))?;
+    if fresh {
+        return Ok((published, staged_smoke));
+    }
+    // Another importer won the destination with a same-shape build while this staged candidate was tested.
+    // Apply the same identity judgment as the pre-existing branch before testing or activating the winner:
+    // a different folder/build is refused; the selected build's own winner continues to its own start-up test.
+    let published = existing_found_build(EngineId::Strata, published, found)?;
+    tell("test", None);
+    let log_dir = library.join("logs").join("found").join(plinth_engines::active::dir_name(&published));
+    let on_step = |s: &SmokeStep| tell("test", Some(s));
+    let smoke = plinth_engines::update::other::start_up_test_with(&published, &log_dir, &on_step);
+    Ok((published, smoke))
+}
+
 pub(super) fn pick_sample(handle: &AppHandle) -> Option<PathBuf> {
     use tauri_plugin_dialog::DialogExt;
     handle.dialog().file().set_title(crate::i18n::tr("dialog.pick_smoke_model", &[]))
@@ -1777,11 +1832,8 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
     };
 
     let mut staging = None;
-    let build = if let Some(existing) = before.into_iter().find(|b| b.root == dest) {
-        if !same_found_executable(&existing, &found) {
-            return Err(ui(Code::InvalidRequest, &[("detail", json!("another build with that version and backend is already installed"))], &[]));
-        }
-        existing
+    let mut build = if let Some(existing) = before.into_iter().find(|b| b.root == dest) {
+        existing_found_build(id, existing, &found)?
     } else {
         let map_io = |e: std::io::Error| internal(e.to_string());
         std::fs::create_dir_all(library).map_err(map_io)?;
@@ -1797,7 +1849,7 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
     };
     tell("test", None);
     let log_dir = library.join("logs").join("found").join(plinth_engines::active::dir_name(&build));
-    let smoke = if id == EngineId::LlamaCpp {
+    let mut smoke = if id == EngineId::LlamaCpp {
         let model = if health_only { None } else { sample.or_else(|| plinth_engines::update::smoke::find_tiny_model(&lib, 1_500_000_000)) };
         let on_step = |s: &SmokeStep| tell("test", Some(s));
         plinth_engines::update::smoke::run(&plinth_engines::update::smoke::SmokeOptions {
@@ -1813,10 +1865,22 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
         let on_step = |s: &SmokeStep| tell("test", Some(s));
         plinth_engines::update::other::start_up_test_with(&build, &log_dir, &on_step)
     };
-    if smoke.passed {
-        let _ = plinth_engines::caps::record_build(&lib, &build);
-    }
-    let out = switch_after_smoke(&lib, id, build, &smoke, previous, staging.is_some());
+    let staged_for_switch = if smoke.passed && staging.is_some() && id == EngineId::Strata {
+        // The desktop stages a Strata import in a temporary library for the start-up test. Publishing it is still
+        // the same per-destination compare-and-publish decision as a CLI import: a different shape is refused with
+        // ImportConflict, a same-shape winner is reused unchanged, and the lock serializes it with every importer.
+        let (published, tested) = publish_staged_strata_after_test(&lib, library, build, &found, smoke, &tell)?;
+        build = published;
+        smoke = tested;
+        staging = None;
+        false
+    } else {
+        if smoke.passed {
+            let _ = plinth_engines::caps::record_build(&lib, &build);
+        }
+        staging.is_some()
+    };
+    let out = switch_after_smoke(&lib, id, build, &smoke, previous, staged_for_switch);
     app.log(
         handle,
         if out["ok"] == json!(true) { "info" } else { "warn" },
@@ -1829,7 +1893,7 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plinth_engines::{CacheType, Drafting};
+    use plinth_engines::{strata::StrataAdapter, CacheType, Drafting};
 
     #[test]
     fn the_parameters_screen_options_become_the_launch_tuning_and_an_empty_one_adds_nothing() {
@@ -2052,5 +2116,397 @@ mod tests {
         assert_eq!(ModelStore::new(&lib).get(id).unwrap().default_profile.as_deref(), Some("128k-q8"));
         assert_eq!(std::fs::read(&saved_file).unwrap(), saved_before, "the saved settings file is byte-for-byte unchanged");
         assert_eq!(std::fs::read(&beside).unwrap(), [8u8; 512], "the unlisted source file is unchanged too");
+    }
+
+    fn write_fixture(path: &Path, bytes: impl AsRef<[u8]>) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn sha256_bytes(bytes: &[u8]) -> String {
+        plinth_core::hash::sha256_bytes(bytes)
+    }
+
+    fn fixture_control(scan: &Path) {
+        let ctl = scan.join("terminal");
+        write_fixture(&ctl.join("serve/server.py"), b"# synthetic control fixture, never a server\n");
+        write_fixture(&ctl.join("tools/strata_tokenizer.py"), b"# synthetic tokenizer fixture, never run\n");
+        write_fixture(&ctl.join("python/python.exe"), b"SYNTHETIC-python-not-an-executable\n");
+        write_fixture(&ctl.join("python/bin/python"), b"SYNTHETIC-python-not-an-executable\n");
+        write_fixture(
+            &ctl.join("BUNDLE.json"),
+            json!({"schema_version": 1, "component": "strata-control", "version": "0.1.77"}).to_string().as_bytes(),
+        );
+    }
+
+    fn make_q4_fixture(scan: &Path, version: &str, tag: &str) -> PathBuf {
+        let d = scan.join("pkg");
+        let q4 = format!("SYNTHETIC strata-q4-lite.exe {version} {tag}\n").into_bytes();
+        let gguf = format!("SYNTHETIC strata.exe {version} {tag}\n").into_bytes();
+        let build = json!({"version": version, "backend": "cuda12", "commit": format!("fixture-q4-{tag}")});
+        let build_bytes = serde_json::to_vec_pretty(&build).unwrap();
+        write_fixture(&d.join("strata-q4-lite.exe"), &q4);
+        write_fixture(&d.join("strata.exe"), &gguf);
+        write_fixture(&d.join("BUILD.json"), &build_bytes);
+        let manifest = json!({
+            "version": version, "backend": "cuda12",
+            "files": [
+                {"path": "strata-q4-lite.exe", "bytes": q4.len(), "sha256": sha256_bytes(&q4)},
+                {"path": "strata.exe", "bytes": gguf.len(), "sha256": sha256_bytes(&gguf)},
+            ],
+        });
+        write_fixture(&d.join("engine-component.json"), serde_json::to_vec_pretty(&manifest).unwrap());
+        fixture_control(scan);
+        d
+    }
+
+    fn make_upstream_fixture(scan: &Path, version: &str, tag: &str) -> PathBuf {
+        let d = scan.join("pkg");
+        let exe = format!("SYNTHETIC strata.exe {version} {tag}\n").into_bytes();
+        let build = json!({"version": version, "backend": "cuda12", "commit": format!("fixture-up-{tag}")});
+        let build_bytes = serde_json::to_vec_pretty(&build).unwrap();
+        write_fixture(&d.join("strata.exe"), &exe);
+        write_fixture(&d.join("BUILD.json"), &build_bytes);
+        let manifest = json!({
+            "schema_version": 2, "id": "strata-engine", "name": "strata-engine",
+            "version": version, "platform": "windows-x86_64", "backend": "cuda", "variant": "cuda12",
+            "entrypoint": "strata.exe",
+            "files": [
+                {"path": "strata.exe", "bytes": exe.len(), "sha256": sha256_bytes(&exe)},
+                {"path": "BUILD.json", "bytes": build_bytes.len(), "sha256": sha256_bytes(&build_bytes)},
+            ],
+            "signature": {"alg": "ed25519", "key_id": "fixture", "value": "AAAA"},
+        });
+        write_fixture(&d.join("engine-component.json"), serde_json::to_vec_pretty(&manifest).unwrap());
+        fixture_control(scan);
+        d
+    }
+
+    fn discover_fixture(scan: &Path, lib: &Path) -> Vec<FoundBuild> {
+        StrataAdapter::new(plinth_engines::Library::new(lib))
+            .with_scan_dir(scan.to_path_buf(), "test folder")
+            .discover_existing()
+    }
+
+    fn import_fixture(scan: &Path, lib: &Path) -> InstalledBuild {
+        let a = StrataAdapter::new(plinth_engines::Library::new(lib)).with_scan_dir(scan.to_path_buf(), "test folder");
+        let found = a.discover_existing();
+        assert_eq!(found.len(), 1, "fixture discovery: {found:?}");
+        a.import(&found[0], &plinth_engines::adapter::NoProgress).unwrap()
+    }
+
+    fn tree_snapshot(root: &Path) -> std::collections::BTreeMap<String, (u64, String)> {
+        fn walk(base: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, (u64, String)>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(base, &p, out);
+                } else if let Ok(bytes) = std::fs::read(&p) {
+                    out.insert(p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/"), (bytes.len() as u64, sha256_bytes(&bytes)));
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    fn passed_smoke(log_dir: &Path) -> plinth_engines::update::smoke::SmokeReport {
+        plinth_engines::update::smoke::SmokeReport {
+            passed: true,
+            kind: plinth_engines::update::smoke::SmokeKind::VersionAndHealth,
+            version_line: Some("staged candidate passed".into()),
+            model: None,
+            steps: Vec::new(),
+            failure: None,
+            failure_code: None,
+            elapsed_ms: 1,
+            log_dir: log_dir.to_path_buf(),
+        }
+    }
+
+    fn make_winner_with_passing_startup(scan: &Path, lib: &Path, version: &str, tag: &str) -> InstalledBuild {
+        let existing = import_fixture(scan, lib);
+        let control = existing.root.join("control");
+        write_fixture(&control.join("serve/server.py"), b"# synthetic control fixture, never a server\n");
+        #[cfg(windows)]
+        let script_name = "run.cmd";
+        #[cfg(not(windows))]
+        let script_name = "run-strata";
+        let script = existing.root.join(script_name);
+        #[cfg(windows)]
+        write_fixture(
+            &script,
+            format!("@echo off\r\nif \"%1\"==\"--version\" (echo {version} & exit /b 0)\r\nexit /b 1\r\n").as_bytes(),
+        );
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            write_fixture(
+                &script,
+                format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo {version}; exit 0; fi\nexit 1\n").as_bytes(),
+            );
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut rec: Value = serde_json::from_slice(&std::fs::read(existing.root.join("engine.json")).unwrap()).unwrap();
+        rec["server_exe"] = json!(script_name);
+        rec["bin_dir"] = json!("");
+        rec["components"] = json!({"control_dir": control.display().to_string()});
+        write_fixture(&existing.root.join("engine.json"), serde_json::to_vec_pretty(&rec).unwrap());
+        let _ = tag;
+        plinth_engines::engine_build::installed_from(&existing.root).unwrap()
+    }
+
+    /// The same-shape branch must not reuse an installed Strata build from another folder (different executable
+    /// identity) while reporting success for the selected folder. The typed package-shape refusal is kept, and the
+    /// same folder still reuses its hardlinked build idempotently without touching it.
+    #[test]
+    fn a_different_same_shape_strata_folder_is_refused_instead_of_reusing_another_installed_build() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = plinth_engines::Library::new(t.path().join("lib"));
+        let scan_a = t.path().join("scan-a");
+        make_q4_fixture(&scan_a, "0.1.81", "a");
+        let found_a = discover_fixture(&scan_a, lib.root());
+        assert_eq!(found_a.len(), 1, "{found_a:?}");
+        let installed = import_fixture(&scan_a, lib.root());
+        let installed_before = tree_snapshot(&installed.root);
+        let active_before = plinth_engines::active::write(&lib, EngineId::Strata, "0.1.81-cuda12", Some("0.1.80-cuda12"), "before").unwrap();
+
+        // The same folder (its imported hardlink has the same file identity) is an idempotent reuse.
+        let same = existing_found_build(EngineId::Strata, installed.clone(), &found_a[0]).unwrap();
+        assert_eq!(same.root, installed.root);
+
+        // Another same-shape folder with the same version/backend is a different build: refuse it, do not test/activate
+        // the existing one and report success for this folder.
+        let scan_b = t.path().join("scan-b");
+        make_q4_fixture(&scan_b, "0.1.81", "b");
+        let found_b = discover_fixture(&scan_b, lib.root());
+        assert_eq!(found_b.len(), 1, "{found_b:?}");
+        let b_before = tree_snapshot(&found_b[0].root);
+        let err = existing_found_build(EngineId::Strata, installed.clone(), &found_b[0]).unwrap_err();
+        assert_eq!(err.coded.code, Code::InvalidRequest, "{err:?}");
+        assert!(
+            err.coded.params["detail"].as_str().is_some_and(|d| d.contains("already installed")),
+            "{err:?}"
+        );
+
+        // A different package shape still gets the typed ImportConflict (Unsupported code), before the identity check.
+        let scan_up = t.path().join("scan-up");
+        make_upstream_fixture(&scan_up, "0.1.81", "up");
+        let found_up = discover_fixture(&scan_up, lib.root());
+        assert_eq!(found_up.len(), 1, "{found_up:?}");
+        let err = existing_found_build(EngineId::Strata, installed.clone(), &found_up[0]).unwrap_err();
+        assert_eq!(err.coded.code, Code::Unsupported, "{err:?}");
+        let detail = err.coded.params["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("already in the library") && detail.contains("q4-lite") && detail.contains("strata-engine"), "{detail}");
+
+        assert_eq!(tree_snapshot(&installed.root), installed_before, "the installed build and its references must be untouched");
+        assert_eq!(tree_snapshot(&found_b[0].root), b_before, "the selected source folder must be untouched");
+        let active_after = plinth_engines::active::read(&lib, EngineId::Strata).unwrap();
+        assert_eq!(active_after.active, active_before.active, "a refused folder never changes the active build");
+        assert_eq!(active_after.previous, active_before.previous);
+    }
+
+    /// A selected-folder fixture whose own executable (and control Python probe) is a real script that either
+    /// passes `--version`/`-c` or fails the version probe with exit 2. The same source folder is imported both
+    /// as the desktop's staged candidate and as a concurrent winner, so both hardlink the same file identity.
+    fn make_script_fixture(scan: &Path, lib: &Path, version: &str, pass: bool) -> (FoundBuild, PathBuf) {
+        let package = make_upstream_fixture(scan, version, if pass { "script-pass" } else { "script-fail" });
+        #[cfg(windows)]
+        let script_name = "runner.cmd";
+        #[cfg(not(windows))]
+        let script_name = "runner";
+        let script = package.join(script_name);
+        #[cfg(windows)]
+        {
+            let body = if pass {
+                format!("@echo off\r\nif \"%1\"==\"--version\" (echo fake {version} %~dp0 & exit /b 0)\r\nif \"%1\"==\"-c\" (echo 3 & exit /b 0)\r\nexit /b 1\r\n")
+            } else {
+                format!("@echo off\r\nif \"%1\"==\"--version\" (echo fake wrong & exit /b 2)\r\nif \"%1\"==\"-c\" (echo 3 & exit /b 0)\r\nexit /b 1\r\n")
+            };
+            write_fixture(&script, body.as_bytes());
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let body = if pass {
+                format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"fake {version} $0\"; exit 0; fi\nif [ \"$1\" = \"-c\" ]; then echo 3; exit 0; fi\nexit 1\n")
+            } else {
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"fake wrong\"; exit 2; fi\nif [ \"$1\" = \"-c\" ]; then echo 3; exit 0; fi\nexit 1\n".to_string()
+            };
+            write_fixture(&script, body.as_bytes());
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut found = discover_fixture(scan, lib);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let mut f = found.remove(0);
+        f.server_exe = script.clone();
+        f.components.insert("python".into(), script);
+        (f, package)
+    }
+
+    fn import_given(scan: &Path, lib: &Path, found: &FoundBuild) -> InstalledBuild {
+        let a = StrataAdapter::new(plinth_engines::Library::new(lib)).with_scan_dir(scan.to_path_buf(), "test folder");
+        a.import(found, &plinth_engines::adapter::NoProgress).unwrap()
+    }
+
+    /// r4972460547 coverage kept on the selected build itself: the concurrent winner is the same selected
+    /// folder's build (same executable identity), but its own start-up probe fails. The staged candidate's
+    /// passed report cannot stand in for the winner; nothing is activated and every byte stays in place.
+    #[test]
+    fn a_reused_same_shape_winner_must_pass_its_own_startup_test_before_activation() {
+        let t = tempfile::tempdir().unwrap();
+        let real = plinth_engines::Library::new(t.path().join("lib"));
+        let scan_a = t.path().join("scan-a");
+        let (found, _package) = make_script_fixture(&scan_a, real.root(), "0.1.81", false);
+        let source_before = tree_snapshot(&scan_a);
+        let active_before = plinth_engines::active::write(&real, EngineId::Strata, "0.1.80-cuda12", Some("0.1.79-cuda12"), "before").unwrap();
+        let active_file = real.engines_dir(EngineId::Strata).join("active.json");
+        let active_bytes = std::fs::read(&active_file).unwrap();
+
+        let stage_root = t.path().join("stage-lib");
+        let staged = import_given(&scan_a, &stage_root, &found);
+        let staged_root = staged.root.clone();
+        let winner = import_given(&scan_a, real.root(), &found);
+        assert!(same_found_executable(&winner, &found), "the concurrent winner is the selected build's own file identity");
+        let winner_before = tree_snapshot(&winner.root);
+
+        let (published, smoke) = publish_staged_strata_after_test(
+            &real,
+            real.root(),
+            staged,
+            &found,
+            passed_smoke(&stage_root.join("logs")),
+            &|_, _| {},
+        )
+        .unwrap();
+        assert_eq!(published.root, winner.root, "a same-identity publication reuses the selected build's winner");
+        assert!(!smoke.passed, "the returned winner must pass its own start-up test, not borrow the staged pass: {smoke:?}");
+        assert!(smoke.failure.is_some(), "the failed start-up test carries its reason: {smoke:?}");
+
+        let out = switch_after_smoke(
+            &real,
+            EngineId::Strata,
+            published,
+            &smoke,
+            Some(active_before.active.clone()),
+            false,
+        );
+        assert_eq!(out["ok"], json!(false), "{out}");
+        let active_after = plinth_engines::active::read(&real, EngineId::Strata).unwrap();
+        assert_eq!(active_after.active, active_before.active, "a winner failing its own test never becomes active");
+        assert_eq!(active_after.previous, active_before.previous);
+        assert_eq!(std::fs::read(&active_file).unwrap(), active_bytes, "active.json bytes are untouched");
+        assert_eq!(tree_snapshot(&winner.root), winner_before, "the existing winner and its references are unchanged");
+        assert_eq!(tree_snapshot(&scan_a), source_before, "the selected source folder is unchanged");
+        assert!(staged_root.is_dir(), "the publish guard did not move or delete the staged folder");
+    }
+
+    /// A different same-shape winner that is healthy (would pass its own start-up test) must be refused on
+    /// the concurrent return path with exactly the same identity decision as when that winner already existed
+    /// before the desktop selection. Active pointer, winner/references and both source folders stay untouched.
+    #[test]
+    fn a_different_healthy_same_shape_winner_is_refused_like_a_preexisting_one() {
+        let t = tempfile::tempdir().unwrap();
+        let real = plinth_engines::Library::new(t.path().join("lib"));
+        let scan_b = t.path().join("scan-b");
+        make_upstream_fixture(&scan_b, "0.1.81", "winner");
+        let winner = make_winner_with_passing_startup(&scan_b, real.root(), "0.1.81", "winner");
+        let winner_before = tree_snapshot(&winner.root);
+        let source_b_before = tree_snapshot(&scan_b);
+        plinth_engines::active::write(&real, EngineId::Strata, "0.1.80-cuda12", Some("0.1.79-cuda12"), "before").unwrap();
+        let active_file = real.engines_dir(EngineId::Strata).join("active.json");
+        let active_bytes = std::fs::read(&active_file).unwrap();
+
+        let scan_a = t.path().join("scan-a");
+        make_upstream_fixture(&scan_a, "0.1.81", "staged");
+        let found_a = discover_fixture(&scan_a, real.root());
+        assert_eq!(found_a.len(), 1, "{found_a:?}");
+        let source_a_before = tree_snapshot(&scan_a);
+        let stage_root = t.path().join("stage-lib");
+        let staged = import_given(&scan_a, &stage_root, &found_a[0]);
+        let staged_root = staged.root.clone();
+        let staged_before = tree_snapshot(&staged_root);
+
+        // Pre-existing path: the different same-shape build is refused by the shared identity decision.
+        let pre = existing_found_build(EngineId::Strata, winner.clone(), &found_a[0]).unwrap_err();
+        assert_eq!(pre.coded.code, Code::InvalidRequest, "{pre:?}");
+        let pre_detail = pre.coded.params["detail"].as_str().unwrap_or_default().to_string();
+        assert!(pre_detail.contains("already installed"), "{pre:?}");
+
+        // Concurrent return path: exactly the same refusal, before any smoke test or activation of the winner.
+        let err = publish_staged_strata_after_test(
+            &real,
+            real.root(),
+            staged,
+            &found_a[0],
+            passed_smoke(&stage_root.join("logs")),
+            &|_, _| {},
+        )
+        .expect_err("a different healthy same-shape concurrent winner must be refused, not tested and activated");
+        assert_eq!(err.coded.code, pre.coded.code, "pre-existing and concurrent refusals use the same error: {err:?}");
+        assert_eq!(err.coded.params["detail"], json!(pre_detail), "the same identity refusal sentence: {err:?}");
+
+        let active_after = plinth_engines::active::read(&real, EngineId::Strata).unwrap();
+        assert_eq!(active_after.active, "0.1.80-cuda12", "a refused concurrent winner never changes the active build");
+        assert_eq!(active_after.previous.as_deref(), Some("0.1.79-cuda12"));
+        assert_eq!(std::fs::read(&active_file).unwrap(), active_bytes, "active.json bytes are untouched");
+        assert_eq!(tree_snapshot(&winner.root), winner_before, "the existing healthy winner and its references are untouched");
+        assert_eq!(tree_snapshot(&scan_b), source_b_before, "the winner's source folder is untouched");
+        assert_eq!(tree_snapshot(&scan_a), source_a_before, "the selected source folder is untouched");
+        assert!(staged_root.is_dir(), "the refused staged folder is not moved or deleted");
+        assert_eq!(tree_snapshot(&staged_root), staged_before, "the staged folder is byte-for-byte untouched");
+    }
+
+    /// Positive same-identity concurrent path: the selected folder's own winner passes its own start-up test;
+    /// the smoke report names the winner's executable folder (not the staged candidate) and activation keeps
+    /// the previous active pointer for rollback while leaving the winner/references and source unchanged.
+    #[test]
+    fn a_same_identity_same_shape_winner_is_tested_itself_and_activated() {
+        let t = tempfile::tempdir().unwrap();
+        let real = plinth_engines::Library::new(t.path().join("lib"));
+        let scan_a = t.path().join("scan-a");
+        let (found, _package) = make_script_fixture(&scan_a, real.root(), "0.1.81", true);
+        let source_before = tree_snapshot(&scan_a);
+        plinth_engines::active::write(&real, EngineId::Strata, "0.1.80-cuda12", Some("0.1.79-cuda12"), "before").unwrap();
+
+        let stage_root = t.path().join("stage-lib");
+        let staged = import_given(&scan_a, &stage_root, &found);
+        let staged_root = staged.root.clone();
+        let winner = import_given(&scan_a, real.root(), &found);
+        assert!(same_found_executable(&winner, &found), "the concurrent winner has the selected build's file identity");
+        let winner_before = tree_snapshot(&winner.root);
+
+        let (published, smoke) = publish_staged_strata_after_test(
+            &real,
+            real.root(),
+            staged,
+            &found,
+            passed_smoke(&stage_root.join("logs")),
+            &|_, _| {},
+        )
+        .unwrap();
+        assert_eq!(published.root, winner.root);
+        assert!(smoke.passed, "the final winner passed its own start-up test: {smoke:?}");
+        let line = smoke.version_line.as_deref().unwrap_or_default().replace('\\', "/").to_lowercase();
+        let winner_dir = winner.root.to_string_lossy().replace('\\', "/").to_lowercase();
+        let staged_dir = staged_root.to_string_lossy().replace('\\', "/").to_lowercase();
+        assert!(line.contains(&winner_dir), "the smoke report comes from the winner's own executable, not the staged folder: {smoke:?}");
+        assert!(!line.contains(&staged_dir), "the staged candidate's execution folder must not appear in the winner smoke report: {smoke:?}");
+        assert_eq!(smoke.log_dir, real.root().join("logs").join("found").join("0.1.81-cuda12"));
+
+        let out = switch_after_smoke(&real, EngineId::Strata, published, &smoke, Some("0.1.80-cuda12".into()), false);
+        assert_eq!(out["ok"], json!(true), "{out}");
+        assert_eq!(out["active"], json!("0.1.81-cuda12"), "{out}");
+        assert_eq!(out["build"]["root"], json!(winner.root.display().to_string()), "{out}");
+        let active = plinth_engines::active::read(&real, EngineId::Strata).unwrap();
+        assert_eq!(active.active, "0.1.81-cuda12");
+        assert_eq!(active.previous.as_deref(), Some("0.1.80-cuda12"), "the build replaced is remembered for rollback");
+        assert_eq!(tree_snapshot(&winner.root), winner_before, "activation only writes the pointer; the winner folder is unchanged");
+        assert_eq!(tree_snapshot(&scan_a), source_before, "the selected source folder is unchanged");
+        assert!(staged_root.is_dir(), "the staged folder was not moved or deleted by reuse");
     }
 }

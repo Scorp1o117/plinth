@@ -712,6 +712,7 @@ fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, fa
         match a.import(&f, sink) {
             Ok(b) => return Ok(b),
             Err(plinth_engines::Error::Cancelled) => return Err(plinth_engines::Error::Cancelled),
+            Err(e @ plinth_engines::Error::ImportConflict(_)) => return Err(e),
             Err(e) => {
                 // The folder cannot be linked as it is (for example the engine part without its Python part). Fall back to the
                 // pinned download, but only when that is small enough not to need the user's confirmation.

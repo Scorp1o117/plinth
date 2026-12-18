@@ -35,6 +35,18 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    /// A file in an install staging folder could not be created, written or flushed while unpacking a downloaded archive.
+    /// `operation` names the unpack step, `path` is the target file, `os_error` is the OS error number and `source` keeps
+    /// the OS error (with the bounded-wait in-use explanation when a Windows refusal outlived the retries).
+    #[error("could not write {path} while {operation}: {source}")]
+    InstallWrite {
+        operation: String,
+        path: PathBuf,
+        os_error: Option<i32>,
+        #[source]
+        source: std::io::Error,
+    },
+
     /// A replacement parked the previous folder under `backup` but could neither publish the new folder nor move the
     /// previous one back. The backup is kept (never removed automatically) and the message tells the person where it is.
     #[error("could not put the new files in place at {destination}; the previous folder is kept at {backup} for recovery: {reason}")]
@@ -69,6 +81,16 @@ pub enum Error {
 
     #[error("{0}")]
     Unsupported(String),
+
+    /// One build in a scan is not complete enough to import (for example a Strata folder without its Python,
+    /// control server or release file). Other builds in the same scan can still be imported.
+    #[error("{0}")]
+    ImportIncomplete(String),
+
+    /// One build in a scan collides with a different package shape already installed for the same version and
+    /// backend (for example the q4-lite and upstream Strata packages). The existing build is left untouched.
+    #[error("{0}")]
+    ImportConflict(String),
 
     #[error("download of {url} failed: {reason}")]
     Download { url: String, reason: String },
@@ -267,6 +289,11 @@ impl plinth_core::msg::HasCode for Error {
                 .with("operation", "move the existing folder aside for replacement")
                 .with("os_error", os_error.map(|n| n.to_string()).unwrap_or_default())
                 .with("detail", source.to_string()),
+            Error::InstallWrite { operation, path, os_error, source } => Coded::new(Code::EngineInstallWriteFailed)
+                .path("path", path)
+                .with("operation", operation.clone())
+                .with("os_error", os_error.map(|n| n.to_string()).unwrap_or_default())
+                .with("detail", source.to_string()),
             Error::InstallNeedsRecovery { operation, destination, backup, os_error, reason } => Coded::new(Code::EngineInstallMoveFailed)
                 .path("path", destination)
                 .with("operation", *operation)
@@ -277,6 +304,7 @@ impl plinth_core::msg::HasCode for Error {
             Error::ShardMissing { expected, missing, renamed } => Coded::new(Code::ShardMissing).with("expected", *expected).with("missing", missing.clone()).with("renamed", renamed.clone()).with("ple_reason", ""),
             Error::NoBuild { engine } => Coded::new(Code::NoBuild).with("engine", engine.clone()),
             Error::Unsupported(m) => Coded::new(Code::Unsupported).with("detail", m.clone()),
+            Error::ImportIncomplete(m) | Error::ImportConflict(m) => Coded::new(Code::Unsupported).with("detail", m.clone()),
             Error::Download { url, reason } => Coded::new(Code::EngineDownloadFailed).with("url", url.clone()).with("reason", reason.clone()),
             Error::HashMismatch { path, expected, actual } => {
                 Coded::new(Code::EngineHashMismatch).path("path", path).with("expected", expected.clone()).with("actual", actual.clone())
@@ -480,6 +508,8 @@ mod code_tests {
             Error::ShardMissing { expected: 2, missing: s(), renamed: String::new() },
             Error::NoBuild { engine: s() },
             Error::Unsupported(s()),
+            Error::ImportIncomplete(s()),
+            Error::ImportConflict(s()),
             Error::Download { url: s(), reason: s() },
             Error::HashMismatch { path: p.clone(), expected: s(), actual: s() },
             Error::Archive { archive: p.clone(), reason: s() },
