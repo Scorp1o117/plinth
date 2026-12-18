@@ -5764,4 +5764,83 @@ mod tests {
         assert_eq!(split["file"], json!("set-00001-of-00002.gguf"), "{split}");
     }
 
+    /// A local Prepare selection whose exact row names a downloader-renamed first shard must plan
+    /// through the plain-name-first split mapping when the canonical copy is present and identical.
+    /// The selected row id survives; a missing later shard refuses; an adopted plan binds every live
+    /// shard by name, size and SHA-256 and refuses a later-shard replacement before start.
+    #[tokio::test]
+    async fn local_prepare_renamed_first_shard_with_identical_canonical_copy_plans_and_binds_all_shards() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        state.settings.lock().unwrap().active_library = Some(root.clone());
+        let handle = exact_llama_handle(&state);
+        let repo = "local/SplitRenamedFirst";
+        let dir = root.join("models").join(repo).join("imported");
+        let canonical = dir.join("m-00001-of-00002.gguf");
+        let renamed_rel = "m-00001-of-00002-2.gguf";
+        let renamed = dir.join(renamed_rel);
+        let second = dir.join("m-00002-of-00002.gguf");
+        let first_bytes = plan_split_part(0, 2, 1);
+        let second_bytes = plan_split_part(1, 2, 2);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&canonical, &first_bytes).unwrap();
+        std::fs::write(&renamed, &first_bytes).unwrap();
+        std::fs::write(&second, &second_bytes).unwrap();
+        let id = format!("{repo}/imported/{renamed_rel}");
+        let req = || PlanReq {
+            repo: repo.into(), file: Some(renamed_rel.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(id.clone()), download_projector: false,
+        };
+
+        // Exact local row + id resolves the canonical first shard the engine pairs, keeping the selected row.
+        let exact = resolve_exact_plan_row(&root, repo, renamed_rel, &id).expect("the exact local renamed first shard plans");
+        assert_eq!(exact, (renamed_rel.to_string(), id.clone()));
+        let pj = plan(&state, &handle, req()).await
+            .unwrap_or_else(|e| panic!("local Prepare accepts the renamed first shard with an identical canonical copy: {e}"));
+        assert_eq!(pj["file"], json!(renamed_rel), "{pj}");
+        assert_eq!(pj["repo"], json!(repo), "{pj}");
+        assert!(pj["ok"].as_bool().unwrap_or(false), "{pj}");
+        let stored = state.plans.lock().unwrap().get(pj["id"].as_str().expect("plan id")).cloned().expect("stored plan");
+        assert_eq!(stored.file_label, renamed_rel);
+        assert_eq!(stored.json["file"], json!(renamed_rel));
+
+        // Missing later shard and differing canonical bytes are refused, never mapped to a near/other file.
+        std::fs::remove_file(&second).unwrap();
+        assert!(plan(&state, &handle, req()).await.is_err(), "an incomplete split must refuse");
+        std::fs::write(&second, &second_bytes).unwrap();
+        let mut changed = first_bytes.clone();
+        *changed.last_mut().unwrap() ^= 0x55;
+        std::fs::write(&canonical, &changed).unwrap();
+        assert!(plan(&state, &handle, req()).await.is_err(), "differing canonical bytes must refuse, never substitute");
+        std::fs::write(&canonical, &first_bytes).unwrap();
+
+        // A saved split instance for the renamed row adopts only after the row and all shards are bound.
+        let total = (first_bytes.len() + second_bytes.len()) as u64;
+        let sha = plinth_core::hash::sha256_file(&renamed).unwrap().0;
+        put_saved_instance_for_test(&root, "renamed-split", &id, renamed_rel, total, Some(&sha));
+        assert!(super::super::instance_adopt::find_for_row(&root, &id, Some(total), Some(&sha)).is_some(), "the saved instance matches its exact renamed row");
+        let adopt = plan(&state, &handle, req()).await.expect("local Prepare adopts the saved renamed split instance");
+        assert_eq!(adopt["adopt_instance"], json!(true), "{adopt}");
+        assert_eq!(adopt["adopt_library_id"], json!(id), "{adopt}");
+        let approved = adopt["adopt_shards"].as_array().cloned().expect("all shards are approved");
+        assert_eq!(approved.len(), 2, "both split shards are bound: {approved:?}");
+        assert_eq!(approved[0]["file"], json!("m-00001-of-00002.gguf"));
+        assert_eq!(approved[1]["file"], json!("m-00002-of-00002.gguf"));
+        assert_eq!(approved[1]["sha256"], json!(plinth_core::hash::sha256_file(&second).unwrap().0));
+        assert!(verify_plan_shards(&root, &id, &approved).await, "the unchanged split verifies");
+
+        // Replacing the later shard with equal-length bytes invalidates the stored approval.
+        let mut replaced = second_bytes.clone();
+        *replaced.last_mut().unwrap() ^= 0x55;
+        std::fs::write(&second, &replaced).unwrap();
+        assert!(!verify_plan_shards(&root, &id, &approved).await, "replaced later shard must not reuse the approval");
+        let fresh_sel = super::super::instance_adopt::resolve_selection_row_with_id(&root, repo, None, renamed_rel, Some(&id)).expect("the exact renamed row still resolves for a fresh snapshot");
+        let fresh = snapshot_adopt_shards(&root, &fresh_sel).await.expect("a fresh plan binds current shard bytes");
+        assert!(verify_plan_shards(&root, &id, &fresh).await, "the old approval stays refused while a fresh one matches new bytes");
+        assert!(super::super::instance_adopt::resolve_selection_row_with_id(&root, repo, None, renamed_rel, Some(&id)).is_some(), "the exact selected row id is preserved");
+    }
+
 }

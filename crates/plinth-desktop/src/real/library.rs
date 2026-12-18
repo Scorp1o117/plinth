@@ -461,6 +461,37 @@ fn digest_is(root: &Path, path: &Path, expected: &str, check: ShardCheck) -> boo
     actual.is_some_and(|sha| sha.eq_ignore_ascii_case(expected))
 }
 
+/// Two different paths may stand for one part only when they are the same file or hold equivalent
+/// bytes. The comparison follows the caller's digest policy; launch (`Fresh`) hashes both files
+/// now, never trusting a cached digest.
+fn equivalent_file_content(root: &Path, a: &Path, b: &Path, check: ShardCheck) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() { return false; }
+    if same_file_identity(a, b) { return true; }
+    let lib = plinth_engines::Library::new(root);
+    match check {
+        ShardCheck::CachedOnly => {
+            let (Some(x), Some(y)) = (plinth_engines::model_digest::known(&lib, a), plinth_engines::model_digest::known(&lib, b)) else { return false };
+            x.eq_ignore_ascii_case(&y)
+        }
+        ShardCheck::CachedOrFresh => {
+            let (Ok(x), Ok(y)) = (
+                plinth_engines::model_digest::ensure(&lib, "weights", a, &plinth_engines::NoProgress),
+                plinth_engines::model_digest::ensure(&lib, "weights", b, &plinth_engines::NoProgress),
+            ) else { return false };
+            x.eq_ignore_ascii_case(&y)
+        }
+        ShardCheck::Fresh => {
+            let (ba, bb) = (plinth_runtime::digests::stat(a), plinth_runtime::digests::stat(b));
+            let (Ok((xa, na)), Ok((xb, nb))) = (plinth_core::hash::sha256_file(a), plinth_core::hash::sha256_file(b)) else { return false };
+            ba.is_some() && ba == plinth_runtime::digests::stat(a) && ba.is_some_and(|(size, _)| size == na)
+                && bb.is_some() && bb == plinth_runtime::digests::stat(b) && bb.is_some_and(|(size, _)| size == nb)
+                && na == nb
+                && xa.eq_ignore_ascii_case(&xb)
+        }
+    }
+}
+
 /// A referenced later shard can hand the engine an adjacent complete set in the source directory. The library's
 /// first shard may be replaced by that directory's first shard only when it is the same file (hard link) or when
 /// two independent copies both match the import manifest's SHA-256 for the first shard.
@@ -665,7 +696,26 @@ fn coherent_mixed_split(root: &Path, rev_dir: &Path, first: &FolderFile, files: 
     let parts = split_parts(files, &shard)?;
     let first_entry = parts.get(&1)?;
     if first_entry.path != first.path || first_entry.absolute != first.absolute {
-        return None;
+        // The selected row's first shard is a downloader-renamed duplicate beside the plain-named
+        // canonical part the engine will open (plain name wins). Accept that unique, explicit
+        // same-directory mapping only when the selected copy is renamed with the same split core
+        // and the two files hold equivalent bytes. No other path, near name, backup or sibling
+        // directory is ever considered.
+        let selected = parse_shard_name(&first.path)?;
+        let chosen = parse_shard_name(&first_entry.path)?;
+        let same_shard = selected.renamed
+            && !chosen.renamed
+            && selected.base == shard.base
+            && chosen.base == shard.base
+            && selected.index == 1
+            && chosen.index == 1
+            && selected.total == shard.total
+            && chosen.total == shard.total
+            && selected.expected == chosen.expected;
+        let same_dir = first.absolute.parent().zip(first_entry.absolute.parent()).is_some_and(|(a, b)| a == b);
+        if !same_shard || !same_dir || !equivalent_file_content(root, &first.absolute, &first_entry.absolute, check) {
+            return None;
+        }
     }
     let first_dir = first.absolute.parent()?;
     // `shard.base` is parsed from the row-relative path (for example `Q4_K_M/model`), which keeps
@@ -2210,6 +2260,81 @@ mod tests {
             assert_eq!(listed_model_path(&root, repo, None, FIRST, &row_id), Some(first.clone()), "{duplicate}: Prepare resolves the exact row");
             assert_eq!(resolve_choice(&root, repo, None, FIRST, Some(&row_id)).1, Some(first), "{duplicate}: Start resolves the exact row");
         }
+    }
+
+    /// A downloader-renamed first shard selected by its exact local row id is a legal member of the
+    /// same split when the plain-named canonical copy exists. The engine's plain-name-first rule maps
+    /// it uniquely to the canonical part; the mapping is accepted only for the same directory and
+    /// only when both copies hold equivalent content. Missing files, changed bytes, ambiguity and
+    /// later shards in another directory stay refused, and the selected row id is preserved.
+    #[test]
+    fn renamed_first_shard_beside_identical_canonical_copy_uses_unique_local_split_mapping() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+        let repo = "local/RenamedFirstCopy";
+        let dir = root.join("models").join(repo).join("imported");
+        let canonical = dir.join("m-00001-of-00002.gguf");
+        let renamed = dir.join("m-00001-of-00002-2.gguf");
+        let second = dir.join("m-00002-of-00002.gguf");
+        let first_bytes = gguf_bytes(4096);
+        let second_bytes = gguf_bytes(8192);
+        write(&canonical, &first_bytes);
+        write(&renamed, &first_bytes);
+        write(&second, &second_bytes);
+        let rel = "m-00001-of-00002-2.gguf";
+        let id = format!("{repo}/imported/{rel}");
+
+        let exact = resolve_listed_model_file(&root, repo, None, rel, &id, ShardCheck::CachedOrFresh)
+            .expect("a renamed first shard with an identical canonical sibling is a legal exact local row");
+        assert_eq!(exact.path, canonical, "the engine's plain-name-first resolver chooses the canonical part");
+        assert_eq!(exact.file, rel, "the selected listed file keeps its row identity");
+        assert_eq!(exact.launch_target(repo), Some((rel, id.clone())));
+        assert_eq!(resolve_choice(&root, repo, None, rel, Some(&id)).1, Some(canonical.clone()));
+        assert_eq!(crate::real::engine::launch_model_id(&root, &canonical, None, Some(&id)).as_deref(), Some(id.as_str()));
+        assert_eq!(plinth_engines::ModelFiles::from_gguf(&canonical).unwrap().shards, vec![canonical.clone(), second.clone()]);
+
+        // A differently named copy is not an alias when its bytes differ, even at the same size.
+        let mut changed = first_bytes.clone();
+        *changed.last_mut().unwrap() ^= 0x55;
+        write(&canonical, &changed);
+        assert!(resolve_listed_model_file(&root, repo, None, rel, &id, ShardCheck::Fresh).is_none(), "changed canonical bytes are not the selected renamed shard");
+        assert!(resolve_choice(&root, repo, None, rel, Some(&id)).1.is_none());
+        write(&canonical, &first_bytes);
+
+        // Missing selected renamed file never falls back to the canonical or a near name.
+        std::fs::remove_file(&renamed).unwrap();
+        assert!(resolve_listed_model_file(&root, repo, None, rel, &id, ShardCheck::CachedOrFresh).is_none(), "a missing selected file is refused, not substituted");
+        write(&renamed, &first_bytes);
+
+        // Without the canonical copy the renamed first shard is itself the engine's unique part.
+        std::fs::remove_file(&canonical).unwrap();
+        let alone = resolve_listed_model_file(&root, repo, None, rel, &id, ShardCheck::CachedOrFresh).expect("the unique renamed shard resolves when no plain copy exists");
+        assert_eq!(alone.path, renamed);
+        // Two renamed copies and no plain name are ambiguous.
+        write(&dir.join("m-00001-of-00002-3.gguf"), &first_bytes);
+        assert!(resolve_listed_model_file(&root, repo, None, rel, &id, ShardCheck::CachedOrFresh).is_none(), "two renamed first shards without a plain one are ambiguous");
+        write(&canonical, &first_bytes);
+        std::fs::remove_file(dir.join("m-00001-of-00002-3.gguf")).unwrap();
+
+        // A missing later part refuses the whole exact row.
+        std::fs::remove_file(&second).unwrap();
+        assert!(resolve_listed_model_file(&root, repo, None, rel, &id, ShardCheck::CachedOrFresh).is_none(), "the complete later shards are required");
+        write(&second, &second_bytes);
+
+        // Nested directories keep their own boundary: a sibling quant folder never lends its second shard.
+        let nested_repo = "local/RenamedNestedCopy";
+        let nested = root.join("models").join(nested_repo).join("imported").join("nested").join("Q4_K_M");
+        let nested_rel = "nested/Q4_K_M/m-00001-of-00002-2.gguf";
+        let nested_id = format!("{nested_repo}/imported/{nested_rel}");
+        write(&nested.join("m-00001-of-00002.gguf"), &first_bytes);
+        write(&nested.join("m-00001-of-00002-2.gguf"), &first_bytes);
+        write(&nested.join("m-00002-of-00002.gguf"), &second_bytes);
+        let nested_ok = resolve_listed_model_file(&root, nested_repo, None, nested_rel, &nested_id, ShardCheck::CachedOrFresh)
+            .expect("the identical canonical alias resolves inside its own nested directory");
+        assert_eq!(nested_ok.path, nested.join("m-00001-of-00002.gguf"));
+        std::fs::create_dir_all(nested.parent().unwrap().join("Q6_K")).unwrap();
+        std::fs::rename(nested.join("m-00002-of-00002.gguf"), nested.parent().unwrap().join("Q6_K").join("m-00002-of-00002.gguf")).unwrap();
+        assert!(resolve_listed_model_file(&root, nested_repo, None, nested_rel, &nested_id, ShardCheck::CachedOrFresh).is_none(), "a sibling directory cannot complete the split");
     }
 
     #[test]

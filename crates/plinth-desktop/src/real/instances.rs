@@ -502,11 +502,44 @@ async fn verify_prepared_launch_target(inst: &Instances, definition: &Instance, 
     .map_err(|e| UiErr::of(Coded::new(Code::InternalState).with("detail", e.to_string())))?
     .map_err(managed)?;
     let files = &launch.prepared.model.files;
-    let same_target = files.first().is_some_and(|first| {
+    if files.is_empty() || files.iter().any(|p| !p.is_file()) {
+        return Err(managed(ManageError::new(404, Code::ModelNotFound, format!("the prepared target for instance {:?} changed or is missing; nothing was stopped", definition.alias)).with("id", definition.model.library_id.clone())));
+    }
+    let same_first = files.first().is_some_and(|first| {
         *first == identity.path
             || (first.is_file() && identity.path.is_file() && first.canonicalize().ok() == identity.path.canonicalize().ok())
     });
-    if !same_target || files.is_empty() || files.iter().any(|p| !p.is_file()) {
+    let is_shard = identity.path.file_name().and_then(|n| n.to_str()).and_then(plinth_core::shard::parse_shard_name).is_some();
+    let accepted = if is_shard {
+        // Reopen the verified split identity with the same plain-name-first / unique-rename resolver
+        // preparation uses and require its ordered shard list to equal the prepared list. When the
+        // resolver substitutes a differently named copy (the canonical first shard beside a selected
+        // renamed duplicate), require that copy's current bytes to match the verified recorded hash.
+        let model_path = identity.path.clone();
+        let expected_sha = identity.sha256.clone();
+        let prepared = files.clone();
+        tokio::task::spawn_blocking(move || {
+            let Ok(reopened) = plinth_engines::types::ModelFiles::from_gguf(&model_path) else { return false };
+            if reopened.shards != prepared || reopened.shards.is_empty() || reopened.shards.iter().any(|p| !p.is_file()) {
+                return false;
+            }
+            let first = &reopened.shards[0];
+            let same = *first == model_path
+                || first.canonicalize().ok().zip(model_path.canonicalize().ok()).is_some_and(|(a, b)| a == b);
+            if same {
+                return true;
+            }
+            match (plinth_core::hash::sha256_file(first), std::fs::metadata(&model_path)) {
+                (Ok((sha, n)), Ok(meta)) => meta.is_file() && n == meta.len() && sha.eq_ignore_ascii_case(&expected_sha),
+                _ => false,
+            }
+        })
+        .await
+        .map_err(|e| UiErr::of(Coded::new(Code::InternalState).with("detail", e.to_string())))?
+    } else {
+        same_first
+    };
+    if !accepted {
         return Err(managed(ManageError::new(404, Code::ModelNotFound, format!("the prepared target for instance {:?} changed or is missing; nothing was stopped", definition.alias)).with("id", definition.model.library_id.clone())));
     }
     Ok(())
@@ -1121,5 +1154,107 @@ mod tests {
         gw.set_registry(None);
         gw.shutdown().await;
         gw2.shutdown().await;
+    }
+
+    /// The pre-stop target check must reopen the verified model identity with the same split-file
+    /// resolver preparation uses (plain name first, unique downloader rename, same directory) and
+    /// compare the ordered paths with the prepared launch. A selected renamed first shard beside an
+    /// identical canonical copy stays accepted; changed canonical bytes, missing/ambiguous later
+    /// shards and a different file set are still refused with no target substitution.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepared_split_target_accepts_renamed_first_alias_only_with_equivalent_ordered_set() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("lib"));
+        let model_dir = lib.root().join("models/local/RenamedSplit/imported");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let split_part = |no: u32, fill: u8| {
+            use plinth_hub::gguf::builder::{GgufBuilder, V};
+            let mut b = GgufBuilder::new()
+                .kv("general.architecture", V::Str("llama".into()))
+                .kv("llama.block_count", V::U32(2))
+                .tensor(&format!("blk.{no}.attn_q.weight"), &[4, 4], 0)
+                .build(64);
+            if let Some(last) = b.last_mut() { *last ^= fill; }
+            b
+        };
+        let first_bytes = split_part(0, 1);
+        let second_bytes = split_part(1, 2);
+        let canonical = model_dir.join("m-00001-of-00002.gguf");
+        let renamed_name = "m-00001-of-00002-2.gguf";
+        let renamed = model_dir.join(renamed_name);
+        let second = model_dir.join("m-00002-of-00002.gguf");
+        std::fs::write(&canonical, &first_bytes).unwrap();
+        std::fs::write(&renamed, &first_bytes).unwrap();
+        std::fs::write(&second, &second_bytes).unwrap();
+        let id = format!("local/RenamedSplit/imported/{renamed_name}");
+        let sha = plinth_core::hash::sha256_file(&renamed).unwrap().0;
+        let def = Instance::new(
+            "alpha",
+            None,
+            EngineRef::new(EngineId::LlamaCpp, "b100", plinth_engines::types::Backend::Cpu, None),
+            ModelRef { sha256: Some(sha), library_id: id.clone(), name: renamed_name.into(), size_bytes: first_bytes.len() as u64, shards: 2 },
+            LaunchParams::default(),
+        );
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let launcher: Arc<dyn InstanceLauncher> = Arc::new(FakeLauncher { dir: dir.path().to_path_buf(), strict: false });
+        let inst = Instances::build(&lib, None, launcher, &data, true).unwrap();
+        inst.store.put(&def).unwrap();
+        let fake = FakeEngine::with_config(dir.path().join("unused-fake-engine.exe"), FakeConfig::default());
+        let build = EngineBuild {
+            engine_id: plinth_engines::contract::EngineKey::new(plinth_engines::contract::EngineKey::FAKE).unwrap(),
+            version: "0.0.0-fake".into(),
+            backend: plinth_engines::types::Backend::Cpu,
+            commit: None,
+            build_dir: dir.path().to_path_buf(),
+            executable: dir.path().join("unused-fake-engine.exe"),
+            toolchain: String::new(),
+            arch: std::env::consts::ARCH.into(),
+        };
+        let launch_for = |files: Vec<PathBuf>| InstanceLaunch {
+            engine: Arc::new(fake.clone()) as Arc<dyn Engine>,
+            prepared: ContractPrepared {
+                build: build.clone(),
+                model: ContractModelRef { name: "renamed-split".into(), format: ModelFormat::Gguf, files, companions: Vec::new(), total_bytes: (first_bytes.len() + second_bytes.len()) as u64 },
+                options: LaunchOptions::default(),
+                artifacts: BTreeMap::new(),
+                fingerprint: "0".repeat(64),
+            },
+            preset: preset(),
+            hw: hardware(),
+            locks: Vec::new(),
+            ready_timeout: None,
+            poll_interval: None,
+        };
+        let launch = launch_for(vec![canonical.clone(), second.clone()]);
+        verify_prepared_launch_before_stop(&inst, &def, &launch).await
+            .expect("an identical canonical copy is the verified split identity, not a missing target");
+
+        // The canonical copy must hold the recorded first-shard content; a same-size change refuses.
+        let mut changed = first_bytes.clone();
+        *changed.last_mut().unwrap() ^= 0x55;
+        std::fs::write(&canonical, &changed).unwrap();
+        let err = verify_prepared_launch_before_stop(&inst, &def, &launch).await.expect_err("changed canonical bytes must refuse before stop");
+        assert_eq!(err.coded.code, Code::ModelNotFound, "{err:?}");
+        std::fs::write(&canonical, &first_bytes).unwrap();
+
+        // Missing later shard refuses, and a different ordered file set never reuses the approval.
+        std::fs::remove_file(&second).unwrap();
+        let err = verify_prepared_launch_before_stop(&inst, &def, &launch).await.expect_err("missing later shard must refuse");
+        assert_eq!(err.coded.code, Code::ModelNotFound, "{err:?}");
+        std::fs::write(&second, &second_bytes).unwrap();
+        let wrong_order = launch_for(vec![second.clone(), canonical.clone()]);
+        let err = verify_prepared_launch_before_stop(&inst, &def, &wrong_order).await.expect_err("a different ordered set must refuse");
+        assert_eq!(err.coded.code, Code::ModelNotFound, "{err:?}");
+
+        // Two renamed first shards with no plain copy are ambiguous and must not be guessed.
+        std::fs::remove_file(&canonical).unwrap();
+        std::fs::write(model_dir.join("m-00001-of-00002-3.gguf"), &first_bytes).unwrap();
+        let err = verify_prepared_launch_before_stop(&inst, &def, &launch).await.expect_err("ambiguous renamed first shards must refuse");
+        assert_eq!(err.coded.code, Code::ModelNotFound, "{err:?}");
+        std::fs::write(&canonical, &first_bytes).unwrap();
+        std::fs::remove_file(model_dir.join("m-00001-of-00002-3.gguf")).unwrap();
+        verify_prepared_launch_before_stop(&inst, &def, &launch).await.expect("restored ordered split verifies again");
     }
 }

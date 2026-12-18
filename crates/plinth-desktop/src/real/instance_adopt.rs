@@ -104,28 +104,42 @@ pub(super) fn resolve_selection_row_with_id(
         return None;
     }
     let requested_file = file.trim().to_string();
-    let path = if let Some(want_id) = library_id.map(str::trim).filter(|id| !id.is_empty()) {
-        let (_, path) = super::library::resolve_choice(root, repo, revision, file, Some(want_id));
-        let path = path?;
-        let live = super::hub::split_model_path(root, &path)
+    let (path, library_id) = if let Some(want_id) = library_id.map(str::trim).filter(|id| !id.is_empty()) {
+        let (_, resolved) = super::library::resolve_choice(root, repo, revision, file, Some(want_id));
+        let resolved = resolved?;
+        let live = super::hub::split_model_path(root, &resolved)
+            .map(|(_, _, id)| id)
+            .or_else(|| plinth_engines::manage::model_id_of_file(&plinth_engines::Library::new(root), &resolved));
+        if live.as_deref() == Some(want_id) {
+            (resolved, want_id.to_string())
+        } else {
+            // A verified split alias (a downloader-renamed first shard beside an identical plain
+            // copy) resolves to the engine's canonical part. Keep the exact selected row id only
+            // when the same strict listed-row resolver maps it back to the same path.
+            let verified = super::library::resolve_listed_model_file(root, repo, revision, &requested_file, want_id, super::library::ShardCheck::Fresh)?;
+            let target_id = verified.launch_target(repo)?.1;
+            let same_path = verified.path == resolved
+                || verified.path.canonicalize().ok().zip(resolved.canonicalize().ok()).is_some_and(|(a, b)| a == b);
+            if !same_path || !target_id.eq_ignore_ascii_case(want_id) {
+                return None;
+            }
+            (verified.path, want_id.to_string())
+        }
+    } else {
+        let path = if repo.starts_with("local/") {
+            super::library::find_model_path(root, repo, file)?
+        } else {
+            match revision.map(str::trim).filter(|r| !r.is_empty()) {
+                Some(rev) if plinth_hub::probe::is_commit(rev) => super::library::find_pinned_model_path(root, repo, rev, file)?,
+                Some(rev) => super::library::find_model_path_at(root, repo, Some(rev), file)?,
+                None => super::library::find_model_path(root, repo, file)?,
+            }
+        };
+        let id = super::hub::split_model_path(root, &path)
             .map(|(_, _, id)| id)
             .or_else(|| plinth_engines::manage::model_id_of_file(&plinth_engines::Library::new(root), &path))?;
-        if live != want_id {
-            return None;
-        }
-        path
-    } else if repo.starts_with("local/") {
-        super::library::find_model_path(root, repo, file)?
-    } else {
-        match revision.map(str::trim).filter(|r| !r.is_empty()) {
-            Some(rev) if plinth_hub::probe::is_commit(rev) => super::library::find_pinned_model_path(root, repo, rev, file)?,
-            Some(rev) => super::library::find_model_path_at(root, repo, Some(rev), file)?,
-            None => super::library::find_model_path(root, repo, file)?,
-        }
+        (path, id)
     };
-    let library_id = super::hub::split_model_path(root, &path)
-        .map(|(_, _, id)| id)
-        .or_else(|| plinth_engines::manage::model_id_of_file(&plinth_engines::Library::new(root), &path))?;
     let (parsed_repo, folder, file, _name) = parse_row_id(&library_id)?;
     // The resolution must answer the exact requested file spelling: a case-folded lookup on a
     // case-sensitive volume could otherwise land on a sibling row and adopt its instance.
