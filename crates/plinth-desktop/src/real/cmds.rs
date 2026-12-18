@@ -570,22 +570,25 @@ pub(super) async fn publish_instance_inner(
     let library_id = def.model.library_id.clone();
     let name = def.alias.clone();
     let page_token = token.clone();
-    engine::set_instance_opt(app, handle, move |i| {
-        i.state = "running";
-        i.port = port;
-        i.pid = pid;
-        i.alias = name.clone();
-        i.repo = repo;
-        i.revision = revision;
-        i.name = name;
-        i.file = file;
-        i.engine = engine;
-        i.ctx = ctx;
-        i.started_ms = super::state::now_ms();
-        i.library_id = Some(library_id);
-        i.instance_id = page_token;
-        i.owner = Owner::Ui;
-    });
+    {
+        let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
+        engine::set_instance_opt(app, handle, move |i| {
+            i.state = "running";
+            i.port = port;
+            i.pid = pid;
+            i.alias = name.clone();
+            i.repo = repo;
+            i.revision = revision;
+            i.name = name;
+            i.file = file;
+            i.engine = engine;
+            i.ctx = ctx;
+            i.started_ms = super::state::now_ms();
+            i.library_id = Some(library_id);
+            i.instance_id = page_token;
+            i.owner = Owner::Ui;
+        });
+    }
     if let Some(handle) = handle {
         engine::spawn_adopted_page_watch(app.clone(), handle.clone(), token.clone(), runner_generation, runner.clone(), page_events);
     }
@@ -889,14 +892,22 @@ pub(super) async fn instances_stop_inner(app: &Arc<App>, handle: Option<&AppHand
     if let (Some(h), Some(ad)) = (&host, adopted_before) {
         h.clear_adopted_generation(ad.generation, plinth_engines::host::Ended::Stopped);
         let token = engine::adopted_page_token(&ad);
-        if app.instance.lock().unwrap().instance_id == token {
-            *app.run_dir.lock().unwrap() = None;
-            *app.launch_spec.lock().unwrap() = None;
-            engine::set_instance_opt(app, handle, |i| {
-                if i.instance_id == token {
-                    *i = super::state::Instance::stopped();
-                }
-            });
+        let applied = {
+            let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
+            let mut i = app.instance.lock().unwrap();
+            if i.instance_id == token {
+                *app.run_dir.lock().unwrap() = None;
+                *app.launch_spec.lock().unwrap() = None;
+                *i = super::state::Instance::stopped();
+                true
+            } else {
+                false
+            }
+        };
+        if applied {
+            if let Some(handle) = handle {
+                app.emit_instance(handle);
+            }
         }
     }
     Ok(out)

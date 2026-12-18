@@ -218,6 +218,7 @@ impl PublishedWorld for AppWorld<'_> {
     }
 
     fn commit(&self, for_: CommitFor, build: Instance) -> bool {
+        let _page = self.app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
         commit_if(&self.app.instance, self.watch, for_, build)
     }
 

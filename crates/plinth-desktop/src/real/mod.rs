@@ -91,6 +91,7 @@ fn build_app() -> Arc<App> {
         gateway_error: Mutex::new(None),
         gateway_addr: Mutex::new(String::new()),
         instance: Mutex::new(state::Instance::stopped()),
+        page_publication: Mutex::new(()),
         switch_gate: tokio::sync::Mutex::new(()),
         launch_spec: Mutex::new(None),
         pending_restore: Mutex::new(HashMap::new()),
@@ -117,6 +118,8 @@ fn build_app() -> Arc<App> {
         instances: Mutex::new(None),
         #[cfg(test)]
         test_gates: Mutex::new(HashMap::new()),
+        #[cfg(test)]
+        sync_gates: Mutex::new(HashMap::new()),
     });
     if let Some(text) = remote_note {
         eprintln!("{text}");

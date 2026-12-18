@@ -59,6 +59,42 @@ impl TestGate {
     }
 }
 
+/// A synchronous deterministic pause point for callbacks that run outside an async task (test builds only).
+#[cfg(test)]
+pub(crate) struct SyncGate {
+    state: Mutex<(bool, bool)>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl SyncGate {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self { state: Mutex::new((false, false)), cv: std::sync::Condvar::new() })
+    }
+
+    pub(crate) fn pass(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        s.0 = true;
+        self.cv.notify_all();
+        while !s.1 {
+            s = self.cv.wait(s).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    pub(crate) fn wait_reached(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        while !s.0 {
+            s = self.cv.wait(s).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    pub(crate) fn open(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        s.1 = true;
+        self.cv.notify_all();
+    }
+}
+
 /// Memory, VRAM and free disk space are in GiB (what Windows shows as GB); file and download sizes are decimal GB (what the Hub shows).
 pub const GIB: f64 = 1073741824.0;
 pub fn gb(bytes: u64) -> f64 {
@@ -141,10 +177,11 @@ pub struct Instance {
     /// late metrics event of an older instance cannot act on this one. Empty while nothing is known. Not serialized.
     #[serde(skip)]
     pub instance_id: String,
-    /// The vision choice **this instance was started with** (`RunInfo::options::mmproj`): `None` is automatic, and it is
-    /// never the saved setting, which belongs to the next start. A chat on the running model reads this, so turning
-    /// pictures off (or on) in the settings cannot change what the engine that is running right now was given
-    /// (issue #282). Not serialized: the page does not need it.
+    /// The vision choice **this instance was started with** (`RunInfo::options::mmproj`): the host's effective
+    /// choice (the resolved projector file, `Off` when automatic resolved none, or `None` only where the engine keeps
+    /// automatic pairing itself), never the saved setting, which belongs to the next start. A chat on the running
+    /// model reads this, so turning pictures off (or on) in the settings cannot change what the engine that is running
+    /// right now was given (issue #282). Not serialized: the page does not need it.
     #[serde(skip)]
     pub mmproj: Option<plinth_engines::types::MmprojChoice>,
 }
@@ -310,6 +347,12 @@ pub struct App {
     pub gateway_error: Mutex<Option<Coded>>,
     pub gateway_addr: Mutex<String>,
     pub instance: Mutex<Instance>,
+    /// Serializes publication of the page together with its `launch_spec`/`run_dir` metadata and
+    /// the cleanup/diagnostics of old adopted-exit callbacks. Lock order: `page_publication` ->
+    /// `instance` -> `run_dir`/`launch_spec` (never the reverse), so a callback that passed its
+    /// token check can never clear or overwrite a successor's metadata, log an old crash after
+    /// the successor is published, or notify for a run that is no longer shown.
+    pub page_publication: Mutex<()>,
     /// One explicit model switch at a time (issue #163): the action stops the running engine and loads the chosen
     /// model under the same single-switch rule as `/v1`; a second request is refused while it runs.
     pub switch_gate: tokio::sync::Mutex<()>,
@@ -357,6 +400,9 @@ pub struct App {
     /// Named pause points used only by deterministic unit tests.
     #[cfg(test)]
     pub(crate) test_gates: Mutex<HashMap<&'static str, Arc<TestGate>>>,
+    /// Synchronous pause points for callback races in deterministic tests.
+    #[cfg(test)]
+    pub(crate) sync_gates: Mutex<HashMap<&'static str, Arc<SyncGate>>>,
 }
 
 /// The gate a library move holds until it ends, however it ends: while it lives no new task may start.
@@ -867,6 +913,7 @@ impl App {
             gateway_error: Mutex::new(None),
             gateway_addr: Mutex::new(String::new()),
             instance: Mutex::new(Instance::stopped()),
+            page_publication: Mutex::new(()),
             switch_gate: tokio::sync::Mutex::new(()),
             launch_spec: Mutex::new(None),
             pending_restore: Mutex::new(HashMap::new()),
@@ -891,6 +938,7 @@ impl App {
             eng_update: Mutex::new(super::engupd::Status::default()),
             instances: Mutex::new(None),
             test_gates: Mutex::new(HashMap::new()),
+            sync_gates: Mutex::new(HashMap::new()),
         }
     }
 
@@ -906,6 +954,21 @@ impl App {
         let g = self.test_gates.lock().unwrap().remove(point);
         if let Some(g) = g {
             g.pass().await;
+        }
+    }
+
+    /// Register a synchronous pause point for a callback test.
+    pub(crate) fn sync_test_gate(&self, point: &'static str) -> Arc<SyncGate> {
+        let g = SyncGate::new();
+        self.sync_gates.lock().unwrap().insert(point, g.clone());
+        g
+    }
+
+    /// Block at `point` while a test holds the gate; a no-op when none is registered.
+    pub(crate) fn cross_sync_test_gate(&self, point: &'static str) {
+        let g = self.sync_gates.lock().unwrap().remove(point);
+        if let Some(g) = g {
+            g.pass();
         }
     }
 }

@@ -407,23 +407,27 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
     if !model_was_up {
         return;
     }
-    match host.supervisor.status().await {
-        Some(st) if st.pid.is_some() && !matches!(st.state, plinth_engines::supervisor::InstanceState::Crashed { .. }) => {
-            *app.run_dir.lock().unwrap() = Some(st.run_dir.clone());
-            *app.launch_spec.lock().unwrap() = None;
-            {
-                let mut g = app.instance.lock().unwrap();
-                g.state = "running";
-                g.pid = st.pid.unwrap_or(0);
-                g.instance_id = st.id.clone();
-                g.started_ms = now_ms();
-                g.message = Some(Coded::new(Code::InstRunning));
+    let status = host.supervisor.status().await;
+    {
+        let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
+        match status {
+            Some(st) if st.pid.is_some() && !matches!(st.state, plinth_engines::supervisor::InstanceState::Crashed { .. }) => {
+                *app.run_dir.lock().unwrap() = Some(st.run_dir.clone());
+                *app.launch_spec.lock().unwrap() = None;
+                {
+                    let mut g = app.instance.lock().unwrap();
+                    g.state = "running";
+                    g.pid = st.pid.unwrap_or(0);
+                    g.instance_id = st.id.clone();
+                    g.started_ms = now_ms();
+                    g.message = Some(Coded::new(Code::InstRunning));
+                }
             }
-        }
-        _ => {
-            *app.run_dir.lock().unwrap() = None;
-            *app.launch_spec.lock().unwrap() = None;
-            *app.instance.lock().unwrap() = Instance::stopped();
+            _ => {
+                *app.run_dir.lock().unwrap() = None;
+                *app.launch_spec.lock().unwrap() = None;
+                *app.instance.lock().unwrap() = Instance::stopped();
+            }
         }
     }
     app.emit_instance(handle);

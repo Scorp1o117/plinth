@@ -409,6 +409,23 @@ fn id_parts(id: &str) -> Option<(&str, &str, &str, &str)> {
     (file_ok && [owner, name, folder].iter().all(|n| one_folder(n))).then_some((owner, name, folder, rel))
 }
 
+/// The model file a running page's chat should read for its vision facts: the exact row the page
+/// recorded (`library_id`/`revision`), never the unpinned `main` row of the same file name. This is
+/// the read-only listing lookup (`Probe`): it validates the row and file identity and answers the
+/// row's own first shard without streaming model bytes or re-running launch-time split equivalence.
+pub(crate) fn vision_model_path(root: &Path, repo: &str, revision: Option<&str>, file: &str, library_id: Option<&str>) -> Option<PathBuf> {
+    if let Some(revision) = revision.map(str::trim).filter(|r| !r.is_empty()) {
+        let path = find_pinned_model_path(root, repo, revision, file).filter(|path| {
+            library_id.map(str::trim).filter(|id| !id.is_empty()).is_none_or(|id| model_id_of(root, path).is_some_and(|actual| actual.eq_ignore_ascii_case(id)))
+        });
+        return path;
+    }
+    if let Some(id) = library_id.map(str::trim).filter(|id| !id.is_empty()) {
+        return listed_model_path_for(root, repo, None, file, id, LibraryPathUse::Probe);
+    }
+    find_model_path(root, repo, file)
+}
+
 /// The path one exact library file id names, checked against the library as it is listed now.
 ///
 /// The id must be exactly the one the listing writes for the row it belongs to — the repository, the folder and the

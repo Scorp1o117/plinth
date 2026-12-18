@@ -6692,7 +6692,7 @@ mod tests {
         assert!(matches!(page.owner, crate::real::state::Owner::Ui), "the successful UI switch owns the page: {summary}");
         assert!(page.pid != 0, "{summary}");
         assert_eq!(page.port, rig.app.settings.lock().unwrap().gateway_port, "{summary}");
-        assert_eq!(page.mmproj, None, "automatic vision is recorded as automatic: {summary}");
+        assert_eq!(page.mmproj, Some(plinth_engines::MmprojChoice::File(projector.clone())), "the page records the resolved automatic projector: {summary}");
 
         let vision = crate::real::chat::vision_state(rig.app.clone(), &page).await.expect("successor vision state");
         assert!(vision.projector_present && vision.understands_images, "the successor row sees its projector: {vision:?} {summary}");
@@ -6812,6 +6812,147 @@ mod tests {
         assert_eq!(second_after, second_before_gate, "no full hash of the later shard after stop: {summary}");
         assert!(running.is_none(), "the unsampled post-stop edit must be refused, not launched: {summary}");
         assert!(backend.is_none(), "the refused successor is not routed: {summary}");
+    }
+
+
+    /// Devin non-severe (head 3b2924c): a successful switch to a pinned revision with its own
+    /// automatic projector must publish the successor's exact row identity and the resolved
+    /// projector on the page, and the chat attachment capability must read that pinned row's
+    /// projector instead of resolving the unpinned `main` row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pinned_revision_auto_projector_after_switch_keeps_successor_identity_and_images() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/PinnedBase").await;
+        *rig.app.ui.lock().unwrap() = json!({"notifications": false});
+        rig.host.set_hardware_refresh_override(Some(HardwareFacts::default()));
+        let commit = "a".repeat(40);
+        let repo_dir = rig.lib.root().join("models").join("acme").join("Pinned");
+        let rev_dir = repo_dir.join(&commit);
+        let main_dir = repo_dir.join("main");
+        std::fs::create_dir_all(&rev_dir).unwrap();
+        std::fs::create_dir_all(&main_dir).unwrap();
+        let model = rev_dir.join("model.gguf");
+        let main_model = main_dir.join("model.gguf");
+        let projector = rev_dir.join("mmproj-F16.gguf");
+        std::fs::write(&model, arch_gguf_bytes("llama", "Pinned vision")).unwrap();
+        std::fs::write(&projector, arch_gguf_bytes("clip", "mmproj")).unwrap();
+        std::fs::write(&main_model, arch_gguf_bytes("llama", "Main text")).unwrap();
+        let id = format!("acme/Pinned/{commit}/model.gguf");
+        let res = crate::real::engine::start_instance_approved_checked(
+            &rig.app, &rig.handle, "acme/Pinned", "model.gguf", "llama_cpp",
+            json!({"preset": "balanced", "devices": "cpu"}), None, None,
+            Some(&commit), Some(&id), None,
+        ).await;
+        res.unwrap_or_else(|e| panic!("pinned revision switch: {}", e.english()));
+        let page = rig.app.instance.lock().unwrap().clone();
+        let running = rig.host.running().expect("successor published on the host");
+        let summary = format!("page=(state={} repo={} file={} engine={} rev={:?} lib={:?} alias={} inst={} mmproj={:?}) running=(alias={} inst={} path={:?})",
+            page.state, page.repo, page.file, page.engine, page.revision, page.library_id, page.alias, page.instance_id, page.mmproj,
+            running.alias, running.instance, running.model_path);
+        assert_eq!(page.state, "running", "{summary}");
+        assert_eq!(page.repo, "acme/Pinned", "{summary}");
+        assert_eq!(page.file, "model.gguf", "{summary}");
+        assert_eq!(page.revision.as_deref(), Some(commit.as_str()), "{summary}");
+        assert_eq!(page.library_id.as_deref(), Some(id.as_str()), "{summary}");
+        assert_eq!(page.engine, "llama_cpp", "{summary}");
+        assert_eq!(page.instance_id, running.instance, "{summary}");
+        assert_eq!(page.alias, running.alias, "{summary}");
+        assert_eq!(running.model_path, model, "the successor loaded the pinned revision file, not main: {summary}");
+        assert_eq!(page.mmproj, Some(plinth_engines::MmprojChoice::File(projector.clone())), "the page records the resolved automatic projector: {summary}");
+        let vision = crate::real::chat::vision_state(rig.app.clone(), &page).await.expect("pinned vision state");
+        assert_eq!(vision.projector.as_deref(), Some(projector.as_path()), "vision resolves the pinned row's projector: {vision:?} {summary}");
+        assert!(vision.projector_present && vision.understands_images, "the pinned row sees its projector: {vision:?} {summary}");
+        assert!(plinth_engines::attachments::accepts_images(&vision), "image attachments stay enabled: {vision:?} {summary}");
+        cleanup_local_p1(&rig).await;
+    }
+
+    /// Codex r4976538821: a stopped adopted-exit callback that already passed its token check must
+    /// not clear a successor's run_dir/launch_spec after the successor is published. The callback's
+    /// token check/cleanup and the successor page+metadata commit are serialized.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_adopted_stop_callback_cannot_clear_successor_metadata() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/ExitStopRace").await;
+        *rig.app.ui.lock().unwrap() = json!({"notifications": false});
+        rig.host.set_hardware_refresh_override(Some(HardwareFacts::default()));
+        let old_token = rig.app.instance.lock().unwrap().instance_id.clone();
+        assert!(old_token.starts_with("adopted:"), "beta page is adopted: {old_token}");
+        let gate = rig.app.sync_test_gate("adopted.page_exit.checked");
+        let wait_gate = gate.clone();
+        let waited = tokio::task::spawn_blocking(move || wait_gate.wait_reached());
+        let (app, handle, token) = (rig.app.clone(), rig.handle.clone(), old_token.clone());
+        let callback = std::thread::spawn(move || {
+            crate::real::engine::adopted_page_exit(&app, &handle, &token, &plinth_engines::host::Ended::Stopped);
+        });
+        tokio::time::timeout(Duration::from_secs(10), waited).await.expect("callback paused after token check").unwrap();
+        let started_gate = rig.host.gate("switch.started");
+        let task = spawn_prepare(&rig, "exit-stop-race");
+        tokio::time::timeout(Duration::from_secs(25), started_gate.reached()).await.expect("successor published on the host");
+        started_gate.open();
+        // With serialized publication the successor's UI commit waits for the old callback; let
+        // the old code, which has no such serialization, finish its page+metadata publication here.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        gate.open();
+        tokio::time::timeout(Duration::from_secs(35), task).await.expect("Prepare finishes after the gate").expect("join");
+        callback.join().unwrap();
+        let page = rig.app.instance.lock().unwrap().clone();
+        let running = rig.host.running().expect("successor still running");
+        let launch_spec = rig.app.launch_spec.lock().unwrap().clone();
+        let run_dir = rig.app.run_dir.lock().unwrap().clone();
+        let summary = format!("page=(state={} repo={} file={} inst={}) running={} launch_spec={} run_dir={:?}",
+            page.state, page.repo, page.file, page.instance_id, running.instance, launch_spec.is_some(), run_dir);
+        assert_eq!(page.state, "running", "{summary}");
+        assert_eq!(page.instance_id, running.instance, "{summary}");
+        assert_eq!(page.repo, "local/ExitStopRace", "{summary}");
+        assert!(launch_spec.is_some(), "successor launch spec stays recorded: {summary}");
+        assert!(run_dir.is_some(), "successor run dir stays recorded: {summary}");
+        cleanup_local_p1(&rig).await;
+    }
+
+    /// Codex r4976538821: a stale crashed adopted-exit callback must not write its old crash error
+    /// (or send its old model_stopped notification) after a successor is ready and published. The
+    /// callback's check, page update, log and notification are serialized with successor publication.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_adopted_crash_callback_cannot_log_error_after_successor_ready() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/ExitCrashRace").await;
+        *rig.app.ui.lock().unwrap() = json!({"notifications": false});
+        rig.host.set_hardware_refresh_override(Some(HardwareFacts::default()));
+        let old_token = rig.app.instance.lock().unwrap().instance_id.clone();
+        let gate = rig.app.sync_test_gate("adopted.page_exit.checked");
+        let wait_gate = gate.clone();
+        let waited = tokio::task::spawn_blocking(move || wait_gate.wait_reached());
+        let (app, handle, token) = (rig.app.clone(), rig.handle.clone(), old_token.clone());
+        let callback = std::thread::spawn(move || {
+            crate::real::engine::adopted_page_exit(&app, &handle, &token, &plinth_engines::host::Ended::Crashed {
+                exit_code: Some(37),
+                detail: Some("OLD_ADOPTED_CRASH_DIAGNOSTIC".into()),
+                run_dir: Some(std::path::PathBuf::from("old-run-dir")),
+            });
+        });
+        tokio::time::timeout(Duration::from_secs(10), waited).await.expect("crash callback paused after token check").unwrap();
+        let started_gate = rig.host.gate("switch.started");
+        let task = spawn_prepare(&rig, "exit-crash-race");
+        tokio::time::timeout(Duration::from_secs(25), started_gate.reached()).await.expect("successor published on the host");
+        started_gate.open();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        gate.open();
+        tokio::time::timeout(Duration::from_secs(35), task).await.expect("Prepare finishes after the gate").expect("join");
+        callback.join().unwrap();
+        let page = rig.app.instance.lock().unwrap().clone();
+        let running = rig.host.running().expect("successor still running");
+        let logs: Vec<String> = rig.app.logs.lock().unwrap().iter().map(|l| format!("{} {}: {}", l.level, l.source, l.text)).collect();
+        let crash_idx = logs.iter().position(|l| l.contains("OLD_ADOPTED_CRASH_DIAGNOSTIC") && l.starts_with("error"));
+        let ready_idx = logs.iter().position(|l| l.contains("is ready"));
+        let summary = format!("page=(state={} repo={} inst={}) running={} crash_idx={crash_idx:?} ready_idx={ready_idx:?} launch_spec={} run_dir={}",
+            page.state, page.repo, page.instance_id, running.instance, rig.app.launch_spec.lock().unwrap().is_some(), rig.app.run_dir.lock().unwrap().is_some());
+        assert_eq!(page.state, "running", "successor page stays running: {summary}");
+        assert_eq!(page.instance_id, running.instance, "{summary}");
+        assert_eq!(page.repo, "local/ExitCrashRace", "{summary}");
+        assert!(rig.app.launch_spec.lock().unwrap().is_some() && rig.app.run_dir.lock().unwrap().is_some(), "successor metadata stays recorded: {summary}");
+        assert!(crash_idx.is_none() || ready_idx.is_some_and(|r| crash_idx.unwrap() < r),
+            "the stale crash error must not be logged after the successor is ready: {summary} logs={logs:?}");
+        cleanup_local_p1(&rig).await;
     }
 
 }

@@ -475,6 +475,9 @@ pub struct RunReport {
     pub native_messages: bool,
     /// Remarks for the user in plain words: RAM too low, a start that was retried with other settings.
     pub notes: Vec<String>,
+    /// The effective launch options this run was published with (the resolved projector included),
+    /// the same value as [`RunInfo::options`]: the desktop page records what the engine really got.
+    pub options: LaunchOptions,
 }
 
 impl EngineHost {
@@ -1571,7 +1574,7 @@ impl EngineHost {
         // a model that just became ready has not been idle yet
         self.gateway.touch_activity();
         self.sync_point("switch.started").await;
-        Ok(RunReport { status, spec, explanation_steps: plan.steps, native_messages: native, notes })
+        Ok(RunReport { status, spec, explanation_steps: plan.steps, native_messages: native, notes, options: opts.clone() })
     }
 
     /// Plans and prepares one start attempt from the files as they are **now**, under the model's shared locks (the caller holds

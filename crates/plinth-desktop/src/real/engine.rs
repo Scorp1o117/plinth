@@ -898,15 +898,22 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         fallback: None,
         owner: Owner::Ui,
         instance_id: rep.status.id.clone(),
-        mmproj: opts.mmproj.clone(),
+        // What the engine was really given: the host resolved an automatic projector to the
+        // effective file (or Off), so the page and the chat's vision check do not re-pair a
+        // different row or lose a pinned revision's projector.
+        mmproj: rep.options.mmproj.clone(),
     };
-    set_instance(app, handle, move |i| {
-        *i = successor;
-    });
-    // The page now carries the successor's instance id, so a late old adopted exit callback no
-    // longer matches and returns without clearing these fields.
-    *app.launch_spec.lock().unwrap() = Some(cmd);
-    *app.run_dir.lock().unwrap() = Some(rep.status.run_dir.clone());
+    // Publish the page and its metadata under the one publication lock a late old adopted exit
+    // callback also holds: either the old callback finishes its token check/cleanup before this
+    // successor is committed, or it sees the successor token and touches nothing.
+    {
+        let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
+        set_instance(app, handle, move |i| {
+            *i = successor;
+        });
+        *app.launch_spec.lock().unwrap() = Some(cmd);
+        *app.run_dir.lock().unwrap() = Some(rep.status.run_dir.clone());
+    }
     let addr = app.gateway_addr.lock().unwrap().clone();
     app.log(handle, "info", "engines", format!("{name} is ready · {eng_label} · unified API http://{addr}/v1 · about {vram_used} MB of video memory"));
     super::notify::send(app, handle, "ready", "model_ready", &[("name", json!(name)), ("engine", json!(eng_label)), ("addr", json!(addr))]);
@@ -930,6 +937,9 @@ pub fn spawn_event_pump(app: Arc<App>, handle: AppHandle, mut rx: tokio::sync::b
                         let c = Coded::new(Code::EngineCrashed).with("exit_code", exit_code.map_or("?".to_string(), |c| c.to_string())).with("engine_error", engine_error).with("run_dir", run_dir);
                         c
                     } else { u.coded.clone() };
+                    // The same publication serialization as the adopted callback: a late crash
+                    // of an older run cannot write its error/notification after a successor page.
+                    let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
                     {
                         let mut i = app.instance.lock().unwrap();
                         if i.owner != Owner::Ui || i.state != "running" || i.instance_id != status.id {
@@ -939,9 +949,9 @@ pub fn spawn_event_pump(app: Arc<App>, handle: AppHandle, mut rx: tokio::sync::b
                         i.message = Some(msg.clone());
                         i.pid = 0;
                     }
+                    app.emit_instance(&handle);
                     app.log(&handle, "error", "engines", format!("The engine exited unexpectedly (exit code {exit_code:?}). Last log lines:\n{log_tail}"));
                     super::notify::send_coded(&app, &handle, "error", "model_stopped", &msg);
-                    app.emit_instance(&handle);
                 }
                 Ok(EngineEvent::Ready { status }) => app.log(&handle, "info", "engines", format!("Engine event: {} is ready (port {})", status.id, status.port)),
                 Ok(EngineEvent::Stopped { status }) => app.log(&handle, "info", "engines", format!("Engine event: {} stopped", status.id)),
@@ -961,6 +971,12 @@ pub(super) fn adopted_page_token(adopted: &AdoptedRun) -> String {
 /// Update the workspace page when the adopted publication carrying `token` ends on its own.
 /// A newer publish (another token) is never touched by a late event of the old run.
 pub(super) fn adopted_page_exit(app: &Arc<App>, handle: &AppHandle, token: &str, why: &plinth_engines::host::Ended) {
+    // The token check, the page/metadata cleanup and the crash diagnostics all happen while
+    // holding the page publication lock, so a successor's page+metadata commit cannot interleave
+    // between the check and the action. A callback that wins the lock finishes for the old page
+    // before the successor is published; one that arrives after the successor commit sees the
+    // new token and touches nothing (no metadata clear, no old error log, no stale notification).
+    let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
     match why {
         plinth_engines::host::Ended::Crashed { exit_code, detail, run_dir } => {
             let still_ours = {
@@ -970,17 +986,28 @@ pub(super) fn adopted_page_exit(app: &Arc<App>, handle: &AppHandle, token: &str,
             if !still_ours {
                 return;
             }
+            #[cfg(test)]
+            app.cross_sync_test_gate("adopted.page_exit.checked");
             let msg = Coded::new(Code::EngineCrashed)
                 .with("exit_code", exit_code.map_or("?".to_string(), |c| c.to_string()))
                 .with("engine_error", detail.clone().unwrap_or_default())
                 .with("run_dir", run_dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default());
-            set_instance(app, handle, |i| {
-                if i.instance_id == token {
+            let applied = {
+                let mut i = app.instance.lock().unwrap();
+                if i.instance_id == token && i.state != "stopped" && i.state != "error" {
                     i.state = "error";
                     i.message = Some(msg.clone());
                     i.pid = 0;
+                    i.owner = Owner::Ui;
+                    true
+                } else {
+                    false
                 }
-            });
+            };
+            if !applied {
+                return;
+            }
+            app.emit_instance(handle);
             app.log(handle, "error", "engines", format!("The engine exited unexpectedly (exit code {exit_code:?}). Last log lines:\n{}", detail.clone().unwrap_or_default()));
             super::notify::send_coded(app, handle, "error", "model_stopped", &msg);
         }
@@ -989,13 +1016,22 @@ pub(super) fn adopted_page_exit(app: &Arc<App>, handle: &AppHandle, token: &str,
             if !still_ours {
                 return;
             }
-            *app.run_dir.lock().unwrap() = None;
-            *app.launch_spec.lock().unwrap() = None;
-            set_instance(app, handle, |i| {
+            #[cfg(test)]
+            app.cross_sync_test_gate("adopted.page_exit.checked");
+            let applied = {
+                let mut i = app.instance.lock().unwrap();
                 if i.instance_id == token {
+                    *app.run_dir.lock().unwrap() = None;
+                    *app.launch_spec.lock().unwrap() = None;
                     *i = Instance::stopped();
+                    true
+                } else {
+                    false
                 }
-            });
+            };
+            if applied {
+                app.emit_instance(handle);
+            }
         }
     }
 }
@@ -1139,26 +1175,46 @@ async fn stop_adopted_under_operation(
     let current_token = super::instances::runner_token(&layer, &ad.alias).await;
     if current_token != Some(ad.runner_token()) {
         host.clear_adopted_generation(ad.generation, plinth_engines::host::Ended::Replaced);
-        *app.run_dir.lock().unwrap() = None;
-        *app.launch_spec.lock().unwrap() = None;
-        set_instance_opt(app, handle, |i| {
+        let applied = {
+            let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
+            let mut i = app.instance.lock().unwrap();
             if i.instance_id == token_before {
+                *app.run_dir.lock().unwrap() = None;
+                *app.launch_spec.lock().unwrap() = None;
                 *i = Instance::stopped();
+                true
+            } else {
+                false
             }
-        });
+        };
+        if applied {
+            if let Some(handle) = handle {
+                app.emit_instance(handle);
+            }
+        }
         return Ok(());
     }
     let stopped = super::instances::stop_generation(&layer, &ad.alias, ad.runner_token()).await;
     match stopped {
         Ok(_) => {
             host.clear_adopted_generation(ad.generation, plinth_engines::host::Ended::Stopped);
-            *app.run_dir.lock().unwrap() = None;
-            *app.launch_spec.lock().unwrap() = None;
-            set_instance_opt(app, handle, |i| {
+            let applied = {
+                let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
+                let mut i = app.instance.lock().unwrap();
                 if i.instance_id == token_before || i.state == "stopping" {
+                    *app.run_dir.lock().unwrap() = None;
+                    *app.launch_spec.lock().unwrap() = None;
                     *i = Instance::stopped();
+                    true
+                } else {
+                    false
                 }
-            });
+            };
+            if applied {
+                if let Some(handle) = handle {
+                    app.emit_instance(handle);
+                }
+            }
             Ok(())
         }
         Err(u) => {
@@ -1226,13 +1282,23 @@ async fn stop_supervisor_body(app: &Arc<App>, handle: Option<&AppHandle>, host: 
         });
         return Err(stop_failed_error(detail));
     }
-    *app.run_dir.lock().unwrap() = None;
-    *app.launch_spec.lock().unwrap() = None;
-    set_instance_opt(app, handle, |i| {
+    let applied = {
+        let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
+        let mut i = app.instance.lock().unwrap();
         if i.instance_id == token_before || i.state == "stopping" {
+            *app.run_dir.lock().unwrap() = None;
+            *app.launch_spec.lock().unwrap() = None;
             *i = Instance::stopped();
+            true
+        } else {
+            false
         }
-    });
+    };
+    if applied {
+        if let Some(handle) = handle {
+            app.emit_instance(handle);
+        }
+    }
     Ok(())
 }
 
@@ -1268,13 +1334,23 @@ async fn stop_supervisor_under_operation(app: &Arc<App>, handle: Option<&AppHand
         });
         return Err(stop_failed_error(detail));
     }
-    *app.run_dir.lock().unwrap() = None;
-    *app.launch_spec.lock().unwrap() = None;
-    set_instance_opt(app, handle, |i| {
+    let applied = {
+        let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
+        let mut i = app.instance.lock().unwrap();
         if i.instance_id == token_before || i.state == "stopping" || i.state == "stopped" {
+            *app.run_dir.lock().unwrap() = None;
+            *app.launch_spec.lock().unwrap() = None;
             *i = Instance::stopped();
+            true
+        } else {
+            false
         }
-    });
+    };
+    if applied {
+        if let Some(handle) = handle {
+            app.emit_instance(handle);
+        }
+    }
     Ok(())
 }
 

@@ -170,8 +170,17 @@ pub fn change_stamp(path: &Path) -> Option<ChangeStamp> {
     if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } != 0 {
         return None;
     }
-    // Local Linux filesystems with a real inode change time (never writable by utimensat or
-    // SetFileTime). Network/FUSE/FAT-like filesystems are left to the safe full-hash fallback.
+    linux_change_stamp(st.f_type as u64, meta.ctime(), meta.ctime_nsec())
+}
+
+/// Linux's reliable change stamp from the filesystem magic and the inode ctime. The magic alone
+/// is not enough: `0xEF53` also names ext2/ext3, and ext4 with 128-byte inodes has no extra
+/// timestamp fields either; those filesystems keep whole-second ctime values, so several writes
+/// within one second can share the same `(ctime, 0)`. A nonzero subsecond field is proof that the
+/// filesystem stores subsecond timestamps; without it (or with an invalid value) this returns
+/// `None`, and callers fall back to reading and hashing the whole file. Network/FUSE/FAT-like
+/// filesystems are not in the local allowlist and also take the full-hash fallback.
+fn linux_change_stamp(fs: u64, ctime: i64, ctime_nsec: i64) -> Option<ChangeStamp> {
     const EXT4_SUPER_MAGIC: u64 = 0x0000_EF53;
     const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
     const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
@@ -179,14 +188,16 @@ pub fn change_stamp(path: &Path) -> Option<ChangeStamp> {
     const RAMFS_MAGIC: u64 = 0x8584_58F6;
     const OVERLAYFS_SUPER_MAGIC: u64 = 0x794C_7630;
     const F2FS_SUPER_MAGIC: u64 = 0xF2F5_2010;
-    let fs = st.f_type as u64;
     if !matches!(
         fs,
         EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC | BTRFS_SUPER_MAGIC | TMPFS_MAGIC | RAMFS_MAGIC | OVERLAYFS_SUPER_MAGIC | F2FS_SUPER_MAGIC
     ) {
         return None;
     }
-    Some(ChangeStamp { stamp: (meta.ctime(), meta.ctime_nsec()) })
+    if !(1..1_000_000_000).contains(&ctime_nsec) {
+        return None;
+    }
+    Some(ChangeStamp { stamp: (ctime, ctime_nsec) })
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -386,6 +397,30 @@ mod tests {
         std::fs::create_dir_all(cache_path(t.path()).parent().unwrap()).unwrap();
         std::fs::write(cache_path(t.path()), serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert_eq!(recorded(t.path(), &f).as_deref(), Some(SHA_A));
+    }
+
+    #[test]
+    fn a_coarse_timestamp_is_not_a_reliable_change_stamp() {
+        const EXT: u64 = 0xEF53;
+        assert!(linux_change_stamp(EXT, 1_700_000_000, 0).is_none(), "ext2/ext3 and 128-byte-inode ext4 ctime has only whole seconds");
+        assert!(linux_change_stamp(EXT, 1_700_000_000, 123_456_789).is_some(), "a subsecond ctime is stored and usable");
+        assert!(linux_change_stamp(0x5846_5342, 1_700_000_000, 0).is_none(), "any whole-second timestamp takes the full-hash fallback");
+        assert!(linux_change_stamp(0xDEAD_BEEF, 1_700_000_000, 123).is_none(), "an unlisted filesystem still takes the full-hash fallback");
+        assert!(linux_change_stamp(EXT, 1_700_000_000, 1_000_000_000).is_none(), "an invalid nanosecond field is never trusted");
+    }
+
+    /// Run inside a real whole-second filesystem (WSL ext2/ext3/128-byte-inode ext4 loop image)
+    /// by pointing `PLINTH_TEST_COARSE_FS_DIR` at its private mount root: the production function
+    /// must refuse to trust its ctime and take the full-hash fallback.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_coarse_filesystem_takes_the_full_hash_fallback() {
+        let Some(dir) = std::env::var_os("PLINTH_TEST_COARSE_FS_DIR") else { return };
+        let p = PathBuf::from(dir).join(format!("coarse-stamp-probe-{}.bin", std::process::id()));
+        std::fs::write(&p, b"probe").unwrap();
+        let stamp = change_stamp(&p);
+        let _ = std::fs::remove_file(&p);
+        assert!(stamp.is_none(), "a filesystem with only whole-second ctime must not be trusted as a change indicator");
     }
 
     #[test]
