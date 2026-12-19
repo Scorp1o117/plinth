@@ -239,17 +239,14 @@ fn shared_record_lock_path(dir: &Path) -> std::result::Result<Option<PathBuf>, S
     let canonical = std::fs::canonicalize(dir).map_err(|e| format!("the build folder {} cannot be resolved for its shared record lock ({e})", dir.display()))?;
     let key = plinth_core::hash::sha256_bytes(canonical.to_string_lossy().as_bytes());
     let actual_parent = canonical.parent().ok_or_else(|| format!("{} has no parent folder for its shared record lock", canonical.display()))?;
-    let lock_root = match actual_parent.parent().filter(|engines| engines.file_name().is_some_and(|name| name == "engines")) {
-        Some(engines) => engines.parent().unwrap_or(engines),
-        // A single build alias need not point at a folder with the library's usual three-level layout. The actual
-        // parent still gives every alias of that build one lock location without writing inside the build itself.
-        None => actual_parent,
-    };
-    Ok(Some(lock_root.join(".locks").join("build-records").join(format!("{key}.lock"))))
+    // Every spelling, including the direct one, uses the real build's sibling lock folder. It is the journal's
+    // writable parent and survives replacing the build, while requiring no write to a protected engines parent.
+    // The #378 lock remains separate for same-path compatibility; this is never a permission-based fallback.
+    Ok(Some(actual_parent.join(".locks").join("build-records").join(format!("{key}.lock"))))
 }
 
-/// All locks needed for one transaction, canonicalized and sorted. The legacy and shared paths are the same file for
-/// an ordinary build; taking that file twice would self-deadlock. Sorting gives transactions crossing several aliases
+/// All locks needed for one transaction, canonicalized, deduplicated and sorted. Layouts where the legacy and shared
+/// paths coincide must not take one file twice and self-deadlock. Sorting gives transactions crossing several aliases
 /// one acquisition order. Creating their reusable parent folders does not touch a used-where-imported build.
 fn record_lock_paths(dir: &Path) -> std::result::Result<Vec<PathBuf>, String> {
     let legacy = record_lock_path(dir).ok_or_else(|| format!("{} has no usable build-record lock path", dir.display()))?;
@@ -727,6 +724,99 @@ mod tests {
         (a, b)
     }
 
+    struct SharedWriteProtection {
+        shared: PathBuf,
+        #[cfg(windows)]
+        account: String,
+        #[cfg(unix)]
+        original_mode: u32,
+    }
+
+    impl Drop for SharedWriteProtection {
+        fn drop(&mut self) {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let status = std::process::Command::new("icacls")
+                    .arg(&self.shared)
+                    .arg("/remove:d")
+                    .arg(&self.account)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(0x0800_0000)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "could not restore writes to {}", self.shared.display());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&self.shared, std::fs::Permissions::from_mode(self.original_mode)).unwrap();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn protect_shared_folder(shared: &Path) -> SharedWriteProtection {
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new("whoami").creation_flags(0x0800_0000).output().unwrap();
+        assert!(output.status.success());
+        let account = String::from_utf8(output.stdout).unwrap().trim().to_string();
+        let status = std::process::Command::new("icacls")
+            .arg(shared)
+            .arg("/deny")
+            .arg(format!("{account}:(WD,AD,WA,WEA)"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not protect {}", shared.display());
+        SharedWriteProtection { shared: shared.to_path_buf(), account }
+    }
+
+    #[cfg(unix)]
+    fn protect_shared_folder(shared: &Path) -> SharedWriteProtection {
+        use std::os::unix::fs::PermissionsExt;
+        let original_mode = std::fs::metadata(shared).unwrap().permissions().mode();
+        std::fs::set_permissions(shared, std::fs::Permissions::from_mode(0o555)).unwrap();
+        SharedWriteProtection { shared: shared.to_path_buf(), original_mode }
+    }
+
+    #[cfg(unix)]
+    fn rerun_protected_parent_test_as_nobody(test_name: &str) -> bool {
+        if std::env::var_os("PLINTH_TEST_PROTECTED_PARENT_CHILD").is_some() {
+            return false;
+        }
+        let output = std::process::Command::new("id").arg("-u").output().unwrap();
+        assert!(output.status.success());
+        if String::from_utf8(output.stdout).unwrap().trim() != "0" {
+            return false;
+        }
+        let status = std::process::Command::new("setpriv")
+            .args(["--reuid=65534", "--regid=65534", "--clear-groups"])
+            .arg(std::env::current_exe().unwrap())
+            .arg(test_name)
+            .args(["--exact", "--test-threads=1"])
+            .env("PLINTH_TEST_PROTECTED_PARENT_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "the unprivileged protected-parent regression failed: {status}");
+        true
+    }
+
+    fn protected_parent_aliases(t: &tempfile::TempDir) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let library_a = t.path().join("LibraryA");
+        let shared = library_a.join("shared");
+        let build = shared.join("engines").join("strata").join("0.1.84-hip_rdna4");
+        std::fs::create_dir_all(&build).unwrap();
+        directory_link(&library_a.join("engines"), &shared.join("engines"));
+        directory_link(&t.path().join("LibraryB").join("engines"), &shared.join("engines"));
+        let alias_a = library_a.join("engines").join("strata").join("0.1.84-hip_rdna4");
+        let alias_b = t.path().join("LibraryB").join("engines").join("strata").join("0.1.84-hip_rdna4");
+        (shared, alias_a, alias_b, build)
+    }
+
     #[test]
     fn record_locks_live_outside_the_model_lock_sweep() {
         let t = tempfile::tempdir().unwrap();
@@ -932,11 +1022,112 @@ mod tests {
         assert!(done.is_file());
     }
 
+    /// The shared folder itself can be read-only while the build and journal parent remain writable. Record locking
+    /// must not add a write requirement above either location, and must not leave files inside the package build.
+    #[test]
+    fn record_commit_does_not_write_to_a_protected_shared_parent() {
+        #[cfg(unix)]
+        if rerun_protected_parent_test_as_nobody("build_manifest::tests::record_commit_does_not_write_to_a_protected_shared_parent") {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let (shared, alias, _, build) = protected_parent_aliases(&t);
+        std::fs::write(build.join("engine.json"), b"old engine record").unwrap();
+        let _protection = protect_shared_folder(&shared);
+        assert!(std::fs::OpenOptions::new().write(true).create_new(true).open(shared.join(".write-probe")).is_err());
+        commit_record_changes(&alias, &[("engine.json".to_string(), Some(b"new engine record".to_vec()))]).unwrap();
+        assert_eq!(std::fs::read(build.join("engine.json")).unwrap(), b"new engine record");
+        assert!(!record_journal_path(&alias).unwrap().exists());
+        assert!(!shared.join(".locks").exists());
+        assert_eq!(std::fs::read_dir(&build).unwrap().count(), 1, "the package build gained a lock or temporary file");
+    }
+
+    #[test]
+    fn protected_parent_recovers_idempotently_and_serializes_aliases() {
+        #[cfg(unix)]
+        if rerun_protected_parent_test_as_nobody("build_manifest::tests::protected_parent_recovers_idempotently_and_serializes_aliases") {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let (shared, alias_a, alias_b, build) = protected_parent_aliases(&t);
+        std::fs::write(build.join("engine.json"), b"old engine record").unwrap();
+        std::fs::write(build.join(MANIFEST_FILE), b"old manifest").unwrap();
+        let journal = RecordJournal {
+            schema: RECORD_JOURNAL_SCHEMA,
+            dir_name: build.file_name().unwrap().to_string_lossy().into_owned(),
+            entries: vec![
+                RecordJournalEntry {
+                    path: "engine.json".to_string(),
+                    old: Some(hex::encode(b"old engine record")),
+                    new: Some(hex::encode(b"new engine record")),
+                },
+                RecordJournalEntry {
+                    path: MANIFEST_FILE.to_string(),
+                    old: Some(hex::encode(b"old manifest")),
+                    new: Some(hex::encode(b"new manifest")),
+                },
+            ],
+        };
+        std::fs::write(record_journal_path(&alias_a).unwrap(), serde_json::to_vec_pretty(&journal).unwrap()).unwrap();
+        let _protection = protect_shared_folder(&shared);
+        recover_pending_record_changes(&alias_a).unwrap();
+        assert_eq!(std::fs::read(build.join("engine.json")).unwrap(), b"new engine record");
+        assert_eq!(std::fs::read(build.join(MANIFEST_FILE)).unwrap(), b"new manifest");
+        assert!(!record_journal_path(&alias_a).unwrap().exists());
+        recover_pending_record_changes(&alias_b).unwrap();
+        assert_eq!(std::fs::read(build.join("engine.json")).unwrap(), b"new engine record");
+        assert_eq!(std::fs::read(build.join(MANIFEST_FILE)).unwrap(), b"new manifest");
+        assert!(!shared.join(".locks").exists());
+
+        let ready = t.path().join("child-ready");
+        let done = t.path().join("child-done");
+        let held = lock_record_changes(&alias_a).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["build_manifest::tests::record_lock_child", "--exact", "--test-threads=1"])
+            .env("PLINTH_TEST_RECORD_LOCK_DIR", &alias_b)
+            .env("PLINTH_TEST_RECORD_LOCK_READY", &ready)
+            .env("PLINTH_TEST_RECORD_LOCK_DONE", &done)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !ready.is_file() {
+            assert!(child.try_wait().unwrap().is_none(), "the protected-alias lock child exited before becoming ready");
+            assert!(std::time::Instant::now() < deadline, "the protected-alias lock child did not become ready");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let observe_until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < observe_until && !done.is_file() {
+            assert!(child.try_wait().unwrap().is_none(), "the protected-alias lock child exited without taking its lock");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if done.is_file() || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("protected parent aliases took independent record locks");
+        }
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "the protected-alias lock child failed: {status}");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the protected-alias lock child stayed blocked after release");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(done.is_file());
+        assert_eq!(std::fs::read_dir(&build).unwrap().count(), 2, "the package build gained a lock or temporary file");
+    }
+
     #[test]
     fn shared_record_lock_paths_follow_the_actual_build_and_keep_legacy_fallbacks() {
         let t = tempfile::tempdir().unwrap();
         let (parent_a, parent_b) = parent_aliased_builds(&t);
         assert_eq!(shared_record_lock_path(&parent_a).unwrap(), shared_record_lock_path(&parent_b).unwrap());
+        let direct = t.path().join("real").join("engines").join("strata").join("0.1.84-hip_rdna4");
+        assert_eq!(shared_record_lock_path(&parent_a).unwrap(), shared_record_lock_path(&direct).unwrap(), "direct and aliased spellings must not split the shared lock");
         assert_ne!(record_lock_path(&parent_a), record_lock_path(&parent_b), "the compatibility paths stay distinct");
         let individual_t = tempfile::tempdir().unwrap();
         let (build_a, build_b) = individually_aliased_builds(&individual_t);
@@ -958,17 +1149,33 @@ mod tests {
     }
 
     #[test]
-    fn an_ordinary_build_takes_one_physical_lock_that_old_callers_also_use() {
+    fn an_ordinary_build_takes_the_legacy_and_shared_locks_that_old_callers_also_use() {
         let t = tempfile::tempdir().unwrap();
         let dir = library_build(&t);
         let paths = record_lock_paths(&dir).unwrap();
-        assert_eq!(paths.len(), 1, "the legacy and canonical spellings are deduplicated before flock: {paths:?}");
+        assert_eq!(paths.len(), 2, "the legacy lock and alias-safe shared lock are both held: {paths:?}");
         let held = lock_record_changes(&dir).unwrap();
         for legacy in [record_lock_path(&dir).unwrap(), shared_record_lock_path(&dir).unwrap().unwrap()] {
             let old_caller = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&legacy).unwrap();
             assert!(old_caller.try_lock().is_err(), "the held transaction excludes a caller using {}", legacy.display());
         }
         drop(held);
+    }
+
+    #[test]
+    fn a_shared_record_lock_survives_deleting_and_recreating_the_build() {
+        let t = tempfile::tempdir().unwrap();
+        let (dir, _) = parent_aliased_builds(&t);
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+        let shared = shared_record_lock_path(&dir).unwrap().unwrap();
+        assert!(!shared.starts_with(&canonical));
+        let held = lock_record_changes(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let contender = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&shared).unwrap();
+        assert!(contender.try_lock().is_err(), "replacing the build must not replace its locked record file");
+        drop(held);
+        contender.lock().unwrap();
     }
 
     #[test]
@@ -983,6 +1190,10 @@ mod tests {
         assert!(commit_record_changes(&dir, &changes).is_err());
         assert_eq!(std::fs::read(dir.join("engine.json")).unwrap(), b"old engine record");
         assert!(!journal.exists(), "a lock acquisition failure cannot create a new transaction journal");
+        std::fs::remove_dir_all(&shared).unwrap();
+        commit_record_changes(&dir, &changes).unwrap();
+        assert_eq!(std::fs::read(dir.join("engine.json")).unwrap(), b"new engine record");
+        assert!(!journal.exists(), "a successful retry leaves no transaction journal");
     }
 
     #[test]
