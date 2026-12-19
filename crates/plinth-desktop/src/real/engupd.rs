@@ -442,6 +442,10 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
         let adopted = host.adopted_run().filter(|ad| ad.generation == generation);
         let previous_page = app.instance.lock().unwrap().clone();
         let layer = app.instances.lock().unwrap().clone();
+        let workbench = match &layer {
+            Some(layer) => layer.registry.is_workbench(&info.alias).await,
+            None => false,
+        };
         let (pid, run_dir) = match (adopted, layer) {
             (Some(adopted), Some(layer)) => match layer.registry.runner_handle(&info.alias).await {
                 Some(runner) => {
@@ -466,13 +470,17 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
             return;
         }
         *app.run_dir.lock().unwrap() = run_dir;
-        *app.launch_spec.lock().unwrap() = None;
+        if !workbench {
+            *app.launch_spec.lock().unwrap() = None;
+        }
         {
             let mut g = app.instance.lock().unwrap();
             g.state = "running";
-            g.alias = info.alias;
+            if !workbench {
+                g.alias = info.alias;
+                g.port = info.port;
+            }
             g.engine = info.engine.to_string();
-            g.port = info.port;
             if g.instance_id != info.instance {
                 g.started_ms = now_ms();
             }
@@ -575,9 +583,13 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         return Err(UiErr::new(Coded::new(Code::UpdateUnverified).with("build", info.latest_version.clone().unwrap_or_default()).with("via", via).with("has_token", false), &[]));
     }
     let host = engine::ensure_host(app, handle, &root).await?;
-    let adopted_restart = if model_up { adopted_restart_match(app, &host) } else { None };
-    let previous_build = if adopted_restart.is_some() { host.running().map(|run| run.build) } else { None };
-    let mut old_pointer = if adopted_restart.is_some() { plinth_engines::active::read(&EngLibrary::new(&root), engine) } else { None };
+    let workbench = if model_up && engine == EngineId::LlamaCpp {
+        engine::workbench::Restart::capture(app, &host).await?
+    } else { None };
+    let adopted_restart = if model_up && workbench.is_none() { adopted_restart_match(app, &host) } else { None };
+    let has_restart = adopted_restart.is_some() || workbench.is_some();
+    let previous_build = if has_restart { host.running().map(|run| run.build) } else { None };
+    let mut old_pointer = if has_restart { plinth_engines::active::read(&EngLibrary::new(&root), engine) } else { None };
     if model_up {
         let mut g = app.instance.lock().unwrap();
         g.state = "starting";
@@ -600,10 +612,21 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
             plinth_engines::active::ActivePointer { active, previous: None, switched_at: String::new(), note: String::new() }
         });
     }
-    let should_restart = adopted_restart.is_some() && host.adopted_run().is_none() && res.is_ok() && host.running().is_none();
+    let restart = |follow: bool| {
+        let (workbench, adopted_restart, host, previous_build) = (&workbench, &adopted_restart, &host, &previous_build);
+        async move {
+            if let Some((plan, page)) = workbench.as_ref() {
+                let build = if follow { None } else { previous_build.clone() };
+                plan.resume(app, handle, host, page.clone(), build).await
+            } else {
+                let matched = adopted_restart.as_ref().expect("checked restart");
+                super::prepare::start_adopted_inner_for_update(app, Some(handle), matched, None, follow, true, previous_build.clone()).await
+            }
+        }
+    };
+    let should_restart = has_restart && host.adopted_run().is_none() && res.is_ok() && host.running().is_none();
     let restart_error = if should_restart {
-        let matched = adopted_restart.clone().expect("checked above");
-        super::prepare::start_adopted_inner_for_update(app, Some(handle), &matched, None, follow_active, true, previous_build.clone()).await.err()
+        restart(follow_active).await.err()
     } else {
         None
     };
@@ -633,10 +656,9 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
             }
             drop(operation);
             if pointer_restored {
-                let matched = adopted_restart.expect("checked above");
                 #[cfg(test)]
                 app.cross_test_gate("engupd.recovery.before_start").await;
-                match super::prepare::start_adopted_inner_for_update(app, Some(handle), &matched, None, false, true, previous_build.clone()).await {
+                match restart(false).await {
                     Ok(()) => recovered = true,
                     Err(recovery) => recovery_error = Some(format!("{err:?}; {recovery:?}")),
                 }

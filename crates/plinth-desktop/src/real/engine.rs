@@ -26,7 +26,7 @@ use std::{
 use tauri::{AppHandle, Emitter};
 
 pub(super) mod last_good;
-mod workbench;
+pub(super) mod workbench;
 
 /// Folders where an existing llama.cpp build may already live (read-only scan; a build found there is hardlinked, never moved).
 pub fn scan_dirs(app: &App, include_saved: bool) -> Vec<PathBuf> {
@@ -874,7 +874,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
                     opts: opts.clone(), preset: preset_id, profile: profile_used.clone(),
                     hw: facts.clone(), shards: parsed_shards.clone(),
                 };
-                workbench::start(app, req, &host, layer, || Ok(resolve_options()? == initial))
+                workbench::start(app, req, &host, layer, None, || Ok(resolve_options()? == initial))
                     .await.map_err(|u| fail_with(u, offer.clone()))?
             }
             _ => None,

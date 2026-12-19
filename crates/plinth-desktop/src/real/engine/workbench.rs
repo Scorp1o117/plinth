@@ -264,6 +264,81 @@ impl Request {
     }
 }
 
+/// Never serialized. Keep the user's original Auto/Off/File choice, approved
+/// shards and effective overrides, without retaining any runner or file locks.
+#[derive(Clone)]
+pub(in crate::real) struct Restart {
+    ad: AdoptedRun,
+    req: Request,
+    inputs: InputIdentity,
+}
+
+impl Restart {
+    pub(in crate::real) async fn capture(
+        app: &Arc<App>, host: &EngineHost,
+    ) -> Result<Option<(Self, Instance)>, UiErr> {
+        let Some(ad) = host.adopted_run() else { return Ok(None) };
+        let Ok(layer) = instances::layer(app) else { return Ok(None) };
+        if !layer.registry.is_workbench(&ad.alias).await {
+            return Ok(None);
+        }
+        let restart = layer.workbench.lock().unwrap().clone().filter(|r| r.ad == ad)
+            .ok_or_else(|| changed("workbench restart ownership changed"))?;
+        let page = app.instance.lock().unwrap().clone();
+        if page.instance_id != adopted_page_token(&ad) || host.adopted_run().as_ref() != Some(&ad) {
+            return Err(UiErr::of(Coded::new(Code::SwitchBusy)));
+        }
+        Ok(Some((restart, page)))
+    }
+
+    pub(in crate::real) async fn resume(
+        &self, app: &Arc<App>, handle: &AppHandle, host: &Arc<EngineHost>, mut page: Instance,
+        build: Option<BuildRef>,
+    ) -> Result<(), UiErr> {
+        let _op = host.operation().await;
+        let _library = app.library_switch.lock().await;
+        let layer = instances::layer(app)?;
+        if host.running().is_some() || host.supervisor.status().await.is_some()
+            || !same_host_root(&app.library_root().await, self.req.library.root())
+            || !matches!(&*app.slot.lock().await, Slot::Host(h) if Arc::ptr_eq(h, host))
+            || !layer.workbench.lock().unwrap().as_ref().is_some_and(|s| s.ad == self.ad)
+        {
+            return Err(UiErr::of(Coded::new(Code::SwitchBusy)));
+        }
+        let mut req = self.req.clone();
+        req.opts.build = build;
+        req.hw = host.hardware_after_stop(&req.hw);
+        let Some(Outcome::Started(report, watch, ad)) =
+            start(app, req, host, layer, Some(&self.inputs), || Ok(true)).await?
+        else {
+            return Err(changed("could not restore the approved workbench launch"));
+        };
+        let token = adopted_page_token(&ad);
+        page.instance_id = token.clone();
+        page.pid = report.status.pid.unwrap_or_default();
+        page.alias = report.spec.endpoint.alias.clone();
+        page.mmproj = report.options.mmproj.clone();
+        page.started_ms = now_ms();
+        page.vram_mb = 0;
+        page.ram_mb = proc_mem_mb(page.pid);
+        {
+            let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
+            *app.instance.lock().unwrap() = page;
+            *app.launch_spec.lock().unwrap() = Some(report.spec.command_line());
+            *app.run_dir.lock().unwrap() = Some(report.status.run_dir);
+        }
+        spawn_adopted_page_watch(app.clone(), handle.clone(), token.clone(), ad.runner_generation,
+            watch.runner.clone(), watch.page_events);
+        let (view, current) = watch.runner.view_with_token();
+        if !view.is_published() || current != ad.runner_token() || host.adopted_run().as_ref() != Some(&ad) {
+            host.clear_adopted_generation(ad.generation, plinth_engines::host::Ended::Replaced);
+            adopted_page_exit(app, handle, &token, &plinth_engines::host::Ended::Replaced);
+            return Err(changed("workbench runner changed during restart"));
+        }
+        Ok(())
+    }
+}
+
 pub(super) enum Outcome {
     Current,
     Started(RunReport, AdoptionWatch, AdoptedRun),
@@ -274,6 +349,7 @@ pub(super) async fn start(
     req: Request,
     host: &Arc<EngineHost>,
     layer: Arc<Instances>,
+    previous_inputs: Option<&InputIdentity>,
     current_options: impl Fn() -> Result<bool, UiErr>,
 ) -> Result<Option<Outcome>, UiErr> {
     if !Arc::ptr_eq(&instances::layer(app)?, &layer) {
@@ -283,6 +359,9 @@ pub(super) async fn start(
     let Some(mut plan) = req.resolve().await? else {
         return Ok(None);
     };
+    if previous_inputs.is_some_and(|prior| !prior.same_inputs(&plan.inputs)) {
+        return Err(changed("the inputs of the updated model changed"));
+    }
     if !current_options()? {
         return Err(changed("launch settings changed during preparation"));
     }
@@ -302,6 +381,9 @@ pub(super) async fn start(
         }
     }
     let existing = registry.get(&alias).await;
+    if previous_inputs.is_some() && existing.is_some() {
+        return Err(UiErr::of(Coded::new(Code::SwitchBusy)));
+    }
     if existing.is_some() && !registry.is_workbench(&alias).await {
         return Ok(None);
     }
@@ -419,6 +501,7 @@ pub(super) async fn start(
         let observe = layer.clone();
         let target = alias.clone();
         let host = host.clone();
+        let inputs = approved.clone();
         let (ad, fresh) = tokio::task::spawn_blocking(move || {
             let proof = HostWatch::begin(&observe.registry, observe.lock.as_ref()?, &target)?;
             let ad = proof.observe()?.adopt_workbench(
@@ -465,6 +548,7 @@ pub(super) async fn start(
             native_messages: false,
             options: fresh.effective,
         };
+        *layer.workbench.lock().unwrap() = Some(Restart { ad: ad.clone(), req, inputs });
         Ok(Outcome::Started(report, watch, ad))
     }
     .await;

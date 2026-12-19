@@ -70,6 +70,8 @@ pub struct Instances {
     pub library: Library,
     pub store: InstanceStore,
     pub registry: InstanceRegistry,
+    /// Only the last desktop workbench publication can participate in update recovery.
+    pub(super) workbench: std::sync::Mutex<Option<super::engine::workbench::Restart>>,
     /// The eager migration's outcome (section 6.3). Reported, never swallowed: nothing to migrate is normal.
     pub migration: Migration,
     /// Whether this host handed the registry to the gateway (the switch above). Off in this release.
@@ -185,6 +187,7 @@ impl Instances {
             library: library.clone(),
             store: attached.store,
             registry: attached.registry,
+            workbench: Default::default(),
             migration: Migration::of(attached.migration),
             routing: true,
             routing_source: routing_source(),
@@ -207,6 +210,7 @@ impl Instances {
             library: library.clone(),
             store,
             registry,
+            workbench: Default::default(),
             migration: Migration::of(migration),
             routing: false,
             routing_source: routing_source(),
