@@ -1,11 +1,12 @@
-//! Minimal sherpa-onnx ASR host and its `plinth.engine/v1` description (Nexus phase 2b).
+//! Minimal sherpa-onnx audio host and its `plinth.engine/v1` description.
 //!
 //! This is a proof that the frozen contract fits a non-LLM service. It is not the ASR/TTS product
-//! feature: no model manager, no UI, no gateway route. The binary serves only:
+//! feature: no model manager, no UI, no gateway route. One model per process:
 //!
 //! * `GET /health`
-//! * `POST /v1/audio/transcriptions` (multipart `file` and optional `model`). An explicit
+//! * by default, `POST /v1/audio/transcriptions` (multipart `file` and optional `model`). An explicit
 //!   model must match the loaded model's configured name or alias exactly.
+//! * in explicit VITS speech mode, `POST /v1/audio/speech` (JSON to WAV) instead.
 //!
 //! `AudioEngine` implements [`contract::Engine`] for the build: it describes, checks capabilities
 //! and returns a [`contract::LaunchSpec`] on the caller's port. It never starts or stops the host;
@@ -36,20 +37,34 @@ use sherpa_onnx::{
     OfflineWhisperModelConfig,
 };
 
-/// The one operation this sidecar offers, named for a future route table. The frozen contract's
-/// minimal `Capabilities` has no free-form feature list; the engine key plus the `SherpaOnnx` model
-/// format and this constant are the audio capability.
+mod speech;
+pub use speech::{run_speech_server, run_speech_server_with_options, SpeechOptions, SpeechVoice};
+
+/// Operation names for a future route table. Contract v1 has no free-form feature list.
 pub const CAPABILITY_TRANSCRIBE: &str = "audio.transcribe";
+pub const CAPABILITY_SPEECH: &str = "audio.speech";
 
 /// The contract value for the audio sidecar. It looks at the `Prepared` value and the build, never
 /// at a global instance.
 pub struct AudioEngine {
     manifest: EngineManifest,
+    speech: Option<SpeechOptions>,
 }
 
 impl AudioEngine {
     pub fn new(manifest: EngineManifest) -> Self {
-        Self { manifest }
+        Self {
+            manifest,
+            speech: None,
+        }
+    }
+
+    /// Opt into VITS. Use a named SpeechVoice or SpeechOptions::default() for engine defaults.
+    pub fn speech(manifest: EngineManifest, voice: impl Into<SpeechOptions>) -> Self {
+        Self {
+            manifest,
+            speech: Some(voice.into()),
+        }
     }
 }
 
@@ -130,6 +145,14 @@ impl Engine for AudioEngine {
         _hw: &HardwareFacts,
         port: u16,
     ) -> ContractResult<LaunchSpec> {
+        if let Some(voice) = &self.speech {
+            voice
+                .validate(
+                    Some(&prepared.model.name),
+                    prepared.options.alias.as_deref(),
+                )
+                .map_err(|e| ContractError::blocked(BlockCode::InvalidLaunchSpec, e))?;
+        }
         if prepared.model.format != ModelFormat::SherpaOnnx {
             return Err(ContractError::blocked(
                 BlockCode::IncompatibleFormat,
@@ -145,6 +168,10 @@ impl Engine for AudioEngine {
                 "the prepared audio model names no folder; nothing was started.",
             )
         })?;
+        if self.speech.is_some() {
+            speech::check_directory(model_dir)
+                .map_err(|e| ContractError::blocked(BlockCode::InvalidLaunchSpec, e))?;
+        }
         if !model_dir.is_dir() {
             return Err(ContractError::blocked(
                 BlockCode::RequiredFileMissing,
@@ -188,6 +215,17 @@ impl Engine for AudioEngine {
         ];
         if let Some(alias) = &prepared.options.alias {
             args.push(format!("--alias={alias}"));
+        }
+        if let Some(voice) = &self.speech {
+            if voice.name.is_none() || voice.sid.is_none() {
+                args.push("--speech".into());
+            }
+            if let Some(name) = &voice.name {
+                args.push(format!("--tts-voice={name}"));
+            }
+            if let Some(sid) = voice.sid {
+                args.push(format!("--tts-sid={sid}"));
+            }
         }
         Ok(LaunchSpec {
             engine_id: EngineKey::new(EngineKey::AUDIO).expect("the audio engine key is valid"),
@@ -287,6 +325,10 @@ pub async fn run_server_with_names(
         .route("/health", get(health))
         .route("/v1/audio/transcriptions", post(transcribe))
         .with_state(state);
+    serve(host, port, app).await
+}
+
+async fn serve(host: &str, port: u16, app: Router) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}"))
         .await
         .map_err(|e| format!("cannot listen on {host}:{port}: {e}"))?;

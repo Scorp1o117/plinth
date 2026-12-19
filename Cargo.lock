@@ -3096,6 +3096,7 @@ dependencies = [
  "hound",
  "plinth-engines",
  "reqwest",
+ "serde",
  "serde_json",
  "sherpa-onnx",
  "tokio",
