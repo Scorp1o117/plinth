@@ -253,28 +253,60 @@ pub fn prove_port_ownership(port: u16, claimed_pids: &[u32]) -> PortOwnership {
     }
 }
 
-/// Windows: `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` — the row itself carries the owning pid,
-/// so the row *is* the association; the comparison against the launch's claimed pids (the child or
-/// any pid in its Job Object) is the proof.
-#[cfg(windows)]
-fn prove_windows(port: u16, claimed_pids: &[u32]) -> PortOwnership {
-    match windows_owner_pid(port, None) {
-        Some(Some(pid)) if claimed_pids.contains(&pid) => PortOwnership::Owned { pid },
-        Some(Some(pid)) => PortOwnership::Foreign { pid: Some(pid) },
-        Some(None) => PortOwnership::Unproven {
-            reason: format!("no process is listening on 127.0.0.1:{port} yet"),
-        },
-        None => PortOwnership::Unproven {
-            reason: "the TCP owner table could not be read (GetExtendedTcpTable failed)".into(),
-        },
+fn ownership_for(pid: u32, claimed_pids: &[u32]) -> PortOwnership {
+    if claimed_pids.contains(&pid) {
+        PortOwnership::Owned { pid }
+    } else {
+        PortOwnership::Foreign { pid: Some(pid) }
     }
 }
 
-/// The pid listening on `port` (loopback or wildcard, state LISTEN): `Some(Some(pid))` when a row
-/// names an owner, `Some(None)` when nothing listens on the port, `None` when the table itself
-/// could not be read.
+/// Windows: `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` — the row itself carries the owning pid,
+/// so the row *is* the association; the comparison against the launch's claimed pids (the child or
+/// any pid in its Job Object) is the proof. When several IPv4 listeners share the port, an empty
+/// loopback handshake is checked against the accepted connection, and the port stays unproven
+/// because future connections cannot be attributed to one listener.
 #[cfg(windows)]
-fn windows_owner_pid(port: u16, peer: Option<u16>) -> Option<Option<u32>> {
+fn prove_windows(port: u16, claimed_pids: &[u32]) -> PortOwnership {
+    match windows_listener_pids(port) {
+        None => PortOwnership::Unproven {
+            reason: "the TCP owner table could not be read (GetExtendedTcpTable failed)".into(),
+        },
+        Some(pids) if pids.is_empty() => PortOwnership::Unproven {
+            reason: format!("no process is listening on 127.0.0.1:{port} yet"),
+        },
+        Some(pids) if pids.len() == 1 => ownership_for(pids[0], claimed_pids),
+        Some(pids) => {
+            let reason = match probe_windows_owner(port) {
+                Some(pid) if pids.contains(&pid) => format!(
+                    "multiple IPv4 listeners share port {port} (pids {}); the IPv4 loopback handshake reached pid {pid}, but future connections cannot be attributed to one listener",
+                    format_pids(&pids)
+                ),
+                Some(pid) => format!(
+                    "multiple IPv4 listeners share port {port} (pids {}); the IPv4 loopback handshake reached pid {pid}, which is not one of those listeners",
+                    format_pids(&pids)
+                ),
+                None => format!(
+                    "multiple IPv4 listeners share port {port} (pids {}); the IPv4 loopback handshake could not be attributed to one listener",
+                    format_pids(&pids)
+                ),
+            };
+            PortOwnership::Unproven { reason }
+        }
+    }
+}
+
+fn format_pids(pids: &[u32]) -> String {
+    pids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// All pids with a LISTEN row for `port` in the IPv4 table (loopback or wildcard). `Some(empty)`
+/// means the table was read and nothing listens; `None` means the table itself could not be read.
+#[cfg(windows)]
+fn windows_listener_pids(port: u16) -> Option<Vec<u32>> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
     };
@@ -323,17 +355,8 @@ fn windows_owner_pid(port: u16, peer: Option<u16>) -> Option<Option<u32>> {
                 buf.as_ptr().add(4) as *const MIB_TCPROW_OWNER_PID,
                 count.min((buf.len() - 4) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>()),
             );
+            let mut pids = Vec::new();
             for row in rows {
-                if let Some(peer) = peer {
-                    // ESTABLISHED, server side of this exact IPv4 loopback connection.
-                    if row.dwState == 5 && row.dwLocalAddr == LOOPBACK && row.dwRemoteAddr == LOOPBACK
-                        && u16::from_be(row.dwLocalPort as u16) == port
-                        && u16::from_be(row.dwRemotePort as u16) == peer
-                    {
-                        return Some(Some(row.dwOwningPid));
-                    }
-                    continue;
-                }
                 if row.dwState != MIB_TCP_STATE_LISTEN {
                     continue;
                 }
@@ -341,6 +364,68 @@ fn windows_owner_pid(port: u16, peer: Option<u16>) -> Option<Option<u32>> {
                 let local_port = u16::from_be((row.dwLocalPort & 0xffff) as u16);
                 if local_port == port
                     && (row.dwLocalAddr == LOOPBACK || row.dwLocalAddr == WILDCARD)
+                    && !pids.contains(&row.dwOwningPid)
+                {
+                    pids.push(row.dwOwningPid);
+                }
+            }
+            return Some(pids);
+        }
+        None
+    }
+}
+
+/// The owner pid of the accepted IPv4 loopback connection to `peer`, if the table names it.
+#[cfg(windows)]
+fn windows_owner_pid(port: u16, peer: Option<u16>) -> Option<Option<u32>> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    let Some(peer) = peer else {
+        return windows_listener_pids(port).map(|pids| pids.first().copied());
+    };
+    const LOOPBACK: u32 = 0x0100_007f;
+    unsafe {
+        let mut needed: u32 = 0;
+        for _ in 0..4 {
+            let _rc = GetExtendedTcpTable(
+                std::ptr::null_mut(),
+                &mut needed,
+                0,
+                AF_INET as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+            if needed == 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; needed as usize];
+            let rc_slots = GetExtendedTcpTable(
+                buf.as_mut_ptr() as *mut _,
+                &mut needed,
+                0,
+                AF_INET as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+            if rc_slots != 0 {
+                if needed == 0 {
+                    return None;
+                }
+                continue;
+            }
+            let count = u32::from_ne_bytes(buf[0..4].try_into().ok()?) as usize;
+            let rows = std::slice::from_raw_parts(
+                buf.as_ptr().add(4) as *const MIB_TCPROW_OWNER_PID,
+                count.min((buf.len() - 4) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>()),
+            );
+            for row in rows {
+                if row.dwState == 5
+                    && row.dwLocalAddr == LOOPBACK
+                    && row.dwRemoteAddr == LOOPBACK
+                    && u16::from_be(row.dwLocalPort as u16) == port
+                    && u16::from_be(row.dwRemotePort as u16) == peer
                 {
                     return Some(Some(row.dwOwningPid));
                 }
@@ -349,6 +434,26 @@ fn windows_owner_pid(port: u16, peer: Option<u16>) -> Option<Option<u32>> {
         }
         None
     }
+}
+
+#[cfg(windows)]
+fn probe_windows_owner(port: u16) -> Option<u32> {
+    let stream = std::net::TcpStream::connect_timeout(
+        &(std::net::Ipv4Addr::LOCALHOST, port).into(),
+        Duration::from_millis(100),
+    )
+    .ok()?;
+    let peer = stream.local_addr().ok()?.port();
+    let mut owner = None;
+    for _ in 0..20 {
+        if let Some(Some(pid)) = windows_owner_pid(port, Some(peer)) {
+            owner = Some(pid);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(stream);
+    owner
 }
 
 // /proc prints each 32-bit word in native byte order, including mapped IPv4.
@@ -371,27 +476,10 @@ pub(crate) fn owns_connection(port: u16, peer: u16, pids: &[u32]) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        [("/proc/net/tcp", false), ("/proc/net/tcp6", true)]
-            .into_iter()
-            .any(|(file, mapped)| {
-                let Ok(table) = std::fs::read_to_string(file) else {
-                    return false;
-                };
-                let ip = proc_loopback(mapped);
-                let local = format!("{ip}:{port:04X}");
-                let remote = format!("{ip}:{peer:04X}");
-                table.lines().skip(1).any(|line| {
-                    let mut fields = line.split_whitespace().skip(1);
-                    fields.next() == Some(local.as_str())
-                        && fields.next() == Some(remote.as_str())
-                        && fields.next() == Some("01")
-                        && fields.nth(5).is_some_and(|inode| {
-                            inode != "0" && pids.iter().any(|&pid| {
-                                fd_links_to(pid, &format!("socket:[{inode}]"))
-                            })
-                        })
-                })
-            })
+        find_connection_inodes(port, peer).into_iter().any(|inode| {
+            let target = format!("socket:[{inode}]");
+            pids.iter().any(|&pid| fd_links_to(pid, &target))
+        })
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -400,84 +488,432 @@ pub(crate) fn owns_connection(port: u16, peer: u16, pids: &[u32]) -> bool {
     }
 }
 
-/// Linux: the `LISTEN` entry for the port in `/proc/net/tcp{,6}` names the socket's inode; the pid
-/// holding that inode is found by reading `/proc/<pid>/fd` links for `socket:[<inode>]` — this
-/// launch's pids first, then every pid this process may see. A match outside the launch's claimed
-/// set (or no association at all) proves nothing: the inode is the socket's identity, not its owner.
+/// Inodes of established loopback connections from `port` back to `peer`, matching both the
+/// native IPv4 table and the IPv4-mapped IPv6 table. Exact addresses, ports and state 01 only.
+#[cfg(target_os = "linux")]
+fn find_connection_inodes(port: u16, peer: u16) -> Vec<String> {
+    let mut out = Vec::new();
+    for (file, mapped) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
+        let Ok(table) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        let ip = proc_loopback(mapped);
+        let local = format!("{ip}:{port:04X}");
+        let remote = format!("{ip}:{peer:04X}");
+        for line in table.lines().skip(1) {
+            let mut fields = line.split_whitespace().skip(1);
+            if fields.next() == Some(local.as_str())
+                && fields.next() == Some(remote.as_str())
+                && fields.next() == Some("01")
+            {
+                if let Some(inode) = fields.nth(5) {
+                    if inode != "0" && !out.iter().any(|x| x == inode) {
+                        out.push(inode.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The unique pid holding the accepted loopback connection, if it can be attributed exactly.
+#[cfg(target_os = "linux")]
+fn connection_owner(port: u16, peer: u16) -> Option<u32> {
+    let inodes = find_connection_inodes(port, peer);
+    if inodes.len() != 1 {
+        return None;
+    }
+    pid_holding_inode(&inodes[0], &[])
+}
+
+/// Bounded empty loopback handshake: the connection carries no bytes; its server-side inode is
+/// mapped to the accepting process before the stream is dropped.
+#[cfg(target_os = "linux")]
+fn probe_loopback_owner(port: u16) -> Option<u32> {
+    let stream = std::net::TcpStream::connect_timeout(
+        &(std::net::Ipv4Addr::LOCALHOST, port).into(),
+        Duration::from_millis(100),
+    )
+    .ok()?;
+    let peer = stream.local_addr().ok()?.port();
+    let mut owner = None;
+    for _ in 0..20 {
+        if let Some(pid) = connection_owner(port, peer) {
+            owner = Some(pid);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(stream);
+    owner
+}
+
+/// Linux: read every LISTEN row for the port. When several listeners share the port, identify
+/// the owner from the actual IPv4 loopback connection after ruling out IPv6-only wildcards with
+/// per-socket `INET_DIAG_SKV6ONLY`; ambiguous or unreadable shared listeners stay unproven.
 #[cfg(target_os = "linux")]
 fn prove_linux(port: u16, claimed_pids: &[u32]) -> PortOwnership {
+    let mut rows = Vec::new();
     let mut saw_table = false;
-    for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let Ok(text) = std::fs::read_to_string(file) else {
-            continue;
-        };
-        saw_table = true;
-        let Some((inode, v6_wildcard)) = listening_inode(&text, port) else {
-            continue;
-        };
-        // tcp6 does not expose the per-socket IPV6_V6ONLY flag. For [::] only,
-        // require a bounded IPv4 handshake (no payload). The listener inode and
-        // the accepted connection still need their own independent PID proofs.
-        if v6_wildcard && std::net::TcpStream::connect_timeout(
-            &(std::net::Ipv4Addr::LOCALHOST, port).into(),
-            Duration::from_millis(100),
-        ).is_err() {
-            continue;
+    for (file, v6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
+        if let Ok(text) = std::fs::read_to_string(file) {
+            saw_table = true;
+            rows.extend(listening_rows(&text, port, v6));
         }
-        return match pid_holding_inode(&inode, claimed_pids) {
-            Some(pid) if claimed_pids.contains(&pid) => PortOwnership::Owned { pid },
-            Some(pid) => PortOwnership::Foreign { pid: Some(pid) },
-            None => PortOwnership::Unproven {
-                reason: format!(
-                    "the listening socket on port {port} has inode {inode}, but no process this Plinth can see holds it (unreadable /proc, hidepid, or a socket inherited outside the launch); a socket's identity is not its owner"
-                ),
-            },
+    }
+    if !saw_table {
+        return PortOwnership::Unproven {
+            reason: "neither /proc/net/tcp nor /proc/net/tcp6 could be read, so the listening socket cannot be identified".into(),
         };
     }
-    if saw_table {
-        PortOwnership::Unproven {
+    if rows.is_empty() {
+        return PortOwnership::Unproven {
             reason: format!("no process is listening on port {port} yet"),
+        };
+    }
+    let any_v6 = rows.iter().any(|row| row.v6);
+    let diag = if any_v6 { ipv6_only_by_inode() } else { None };
+    let v6only_of = |row: &ListenSocket| -> Option<bool> {
+        if !row.v6 {
+            return Some(false);
         }
-    } else {
-        PortOwnership::Unproven {
-            reason: "neither /proc/net/tcp nor /proc/net/tcp6 could be read, so the listening socket cannot be identified".into(),
+        if is_tcp6_wildcard(&row.ip) {
+            diag.as_ref().and_then(|map| map.get(&row.inode).copied())
+        } else {
+            Some(false)
         }
+    };
+    let mut capable: Vec<&ListenSocket> = Vec::new();
+    let mut unknown_wild: Vec<&ListenSocket> = Vec::new();
+    for row in &rows {
+        if row.v6 {
+            if is_tcp6_wildcard(&row.ip) {
+                match v6only_of(row) {
+                    Some(false) => capable.push(row),
+                    Some(true) => {}
+                    None => unknown_wild.push(row),
+                }
+            } else if row.ip == proc_loopback(true) || row.ip == mapped_wildcard() {
+                capable.push(row);
+            }
+            // ::1 and other IPv6-only addresses cannot receive 127.0.0.1.
+        } else if row.ip == "00000000" || row.ip == proc_loopback(false) {
+            capable.push(row);
+        }
+    }
+    let single_listener = rows.len() == 1;
+    if !unknown_wild.is_empty() {
+        if single_listener {
+            // Without diagnostics the actual handshake still proves whether this wildcard is
+            // dual-stack (and which process accepts the IPv4 connection).
+            capable.push(unknown_wild[0]);
+        } else {
+            let mut possible_pids: Vec<u32> = Vec::new();
+            for row in &rows {
+                if row.v6
+                    && !is_tcp6_wildcard(&row.ip)
+                    && row.ip != proc_loopback(true)
+                    && row.ip != mapped_wildcard()
+                {
+                    continue;
+                }
+                match pid_holding_inode(&row.inode, claimed_pids) {
+                    Some(pid) => {
+                        if !possible_pids.contains(&pid) {
+                            possible_pids.push(pid);
+                        }
+                    }
+                    None => {
+                        return PortOwnership::Unproven {
+                            reason: format!(
+                                "listeners share port {port} and the owner of socket inode {} cannot be read, so IPv4 loopback ownership cannot be confirmed",
+                                row.inode
+                            ),
+                        }
+                    }
+                }
+            }
+            if possible_pids.len() != 1 {
+                return PortOwnership::Unproven {
+                    reason: format!(
+                        "multiple listeners share port {port} (visible pids {}), and IPV6_V6ONLY diagnostics are unavailable, so IPv4 loopback ownership cannot be confirmed",
+                        format_pids(&possible_pids)
+                    ),
+                };
+            }
+            return finish_linux_probe(port, possible_pids[0], claimed_pids);
+        }
+    }
+    if capable.is_empty() {
+        return PortOwnership::Unproven {
+            reason: format!(
+                "no IPv4 loopback listener is listening on port {port} (IPv6-only listeners cannot receive 127.0.0.1)"
+            ),
+        };
+    }
+    let mut owners: Vec<u32> = Vec::new();
+    for row in &capable {
+        match pid_holding_inode(&row.inode, claimed_pids) {
+            Some(pid) => {
+                if !owners.contains(&pid) {
+                    owners.push(pid);
+                }
+            }
+            None => {
+                return PortOwnership::Unproven {
+                    reason: format!(
+                        "the IPv4 listener on port {port} has inode {}, but no process this Plinth can see holds it (unreadable /proc, hidepid, or a socket inherited outside the launch); a socket's identity is not its owner",
+                        row.inode
+                    ),
+                }
+            }
+        }
+    }
+    if owners.len() > 1 {
+        return PortOwnership::Unproven {
+            reason: format!(
+                "multiple IPv4 listeners share port {port} (pids {}); cannot prove one owner for loopback connections",
+                format_pids(&owners)
+            ),
+        };
+    }
+    let expected = owners[0];
+    let needs_probe = !single_listener
+        || rows
+            .iter()
+            .any(|row| row.v6 && is_tcp6_wildcard(&row.ip));
+    if !needs_probe {
+        return ownership_for(expected, claimed_pids);
+    }
+    finish_linux_probe(port, expected, claimed_pids)
+}
+
+#[cfg(target_os = "linux")]
+fn finish_linux_probe(port: u16, expected: u32, claimed_pids: &[u32]) -> PortOwnership {
+    match probe_loopback_owner(port) {
+        Some(pid) if pid == expected => ownership_for(expected, claimed_pids),
+        Some(pid) => PortOwnership::Unproven {
+            reason: format!(
+                "the selected listener on port {port} is owned by pid {expected}, but the IPv4 loopback connection was accepted by pid {pid}; refusing to pin an unconfirmed owner"
+            ),
+        },
+        None => PortOwnership::Unproven {
+            reason: format!(
+                "the IPv4 loopback handshake to port {port} failed or could not be attributed to the selected listener (pid {expected}); refusing to publish an unconfirmed owner"
+            ),
+        },
     }
 }
 
-/// The inode of the `LISTEN` socket for `port` in one `/proc/net/tcp*` dump. The format is fixed:
+#[cfg(target_os = "linux")]
+fn mapped_wildcard() -> String {
+    format!("0000000000000000{:08X}00000000", 0xffff_u32.to_be())
+}
+
+#[cfg(target_os = "linux")]
+fn is_tcp6_wildcard(ip: &str) -> bool {
+    ip == "00000000000000000000000000000000"
+}
+
+/// Per-socket `IPV6_V6ONLY` map for listening IPv6 sockets, read from the kernel's
+/// `NETLINK_SOCK_DIAG` table (`INET_DIAG_SKV6ONLY`, attribute 11). None means the diagnostic
+/// socket could not be read; callers then refuse ambiguous shared ports rather than guessing.
+#[cfg(target_os = "linux")]
+fn ipv6_only_by_inode() -> Option<HashMap<String, bool>> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    #[repr(C)]
+    struct SockAddrNl {
+        nl_family: u16,
+        nl_pad: u16,
+        nl_pid: u32,
+        nl_groups: u32,
+    }
+    unsafe extern "C" {
+        fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+        fn bind(fd: i32, addr: *const SockAddrNl, len: u32) -> i32;
+        fn sendto(
+            fd: i32,
+            buf: *const u8,
+            len: usize,
+            flags: i32,
+            dest: *const SockAddrNl,
+            addrlen: u32,
+        ) -> isize;
+        fn recvfrom(
+            fd: i32,
+            buf: *mut u8,
+            len: usize,
+            flags: i32,
+            src: *mut SockAddrNl,
+            addrlen: *mut u32,
+        ) -> isize;
+    }
+    const AF_NETLINK: i32 = 16;
+    const SOCK_RAW: i32 = 3;
+    const NETLINK_SOCK_DIAG: i32 = 4;
+    const SOCK_DIAG_BY_FAMILY: u16 = 20;
+    const NLMSG_DONE: u16 = 3;
+    const NLMSG_ERROR: u16 = 2;
+    const NLM_F_REQUEST: u16 = 0x1;
+    const NLM_F_DUMP: u16 = 0x300;
+    const TCP_LISTEN_STATE: u32 = 1 << 10;
+    const INET_DIAG_SKV6ONLY_TYPE: u16 = 11;
+    unsafe {
+        let raw = socket(AF_NETLINK, SOCK_RAW, NETLINK_SOCK_DIAG);
+        if raw < 0 {
+            return None;
+        }
+        let fd = OwnedFd::from_raw_fd(raw);
+        let addr = SockAddrNl {
+            nl_family: AF_NETLINK as u16,
+            nl_pad: 0,
+            nl_pid: 0,
+            nl_groups: 0,
+        };
+        let addr_len = std::mem::size_of::<SockAddrNl>() as u32;
+        if bind(fd.as_raw_fd(), &addr, addr_len) != 0 {
+            return None;
+        }
+        let mut req = [0u8; 72];
+        let req_len = req.len() as u32;
+        req[0..4].copy_from_slice(&req_len.to_ne_bytes());
+        req[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+        req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
+        req[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        req[16] = 10; // AF_INET6
+        req[17] = 6; // IPPROTO_TCP
+        req[20..24].copy_from_slice(&TCP_LISTEN_STATE.to_ne_bytes());
+        let sent = sendto(
+            fd.as_raw_fd(),
+            req.as_ptr(),
+            req.len(),
+            0,
+            &addr,
+            addr_len,
+        );
+        if sent != req.len() as isize {
+            return None;
+        }
+        let mut map = HashMap::new();
+        let mut buf = vec![0u8; 65536];
+        let mut done = false;
+        while !done {
+            let mut from = SockAddrNl {
+                nl_family: 0,
+                nl_pad: 0,
+                nl_pid: 0,
+                nl_groups: 0,
+            };
+            let mut from_len = std::mem::size_of::<SockAddrNl>() as u32;
+            let n = recvfrom(
+                fd.as_raw_fd(),
+                buf.as_mut_ptr(),
+                buf.len(),
+                0,
+                &mut from,
+                &mut from_len,
+            );
+            if n <= 0 {
+                return None;
+            }
+            let n = n as usize;
+            let mut off = 0usize;
+            while off + 16 <= n {
+                let len = u32::from_ne_bytes(buf[off..off + 4].try_into().ok()?) as usize;
+                let typ = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().ok()?);
+                if len < 16 || off + len > n {
+                    return None;
+                }
+                match typ {
+                    NLMSG_DONE => done = true,
+                    NLMSG_ERROR => {
+                        let err = i32::from_ne_bytes(buf[off + 16..off + 20].try_into().ok()?);
+                        if err != 0 {
+                            return None;
+                        }
+                        done = true;
+                    }
+                    SOCK_DIAG_BY_FAMILY => {
+                        let payload = &buf[off + 16..off + len];
+                        if payload.len() >= 72 {
+                            let inode =
+                                u32::from_ne_bytes(payload[68..72].try_into().ok()?);
+                            if inode != 0 {
+                                let mut attr = 72usize;
+                                let mut v6only = None;
+                                while attr + 4 <= payload.len() {
+                                    let alen = u16::from_ne_bytes(
+                                        payload[attr..attr + 2].try_into().ok()?,
+                                    ) as usize;
+                                    let atype = u16::from_ne_bytes(
+                                        payload[attr + 2..attr + 4].try_into().ok()?,
+                                    ) & 0x3fff;
+                                    if alen < 4 || attr + alen > payload.len() {
+                                        break;
+                                    }
+                                    if atype == INET_DIAG_SKV6ONLY_TYPE && alen >= 5 {
+                                        v6only = Some(payload[attr + 4] != 0);
+                                    }
+                                    attr += (alen + 3) & !3;
+                                }
+                                if let Some(v) = v6only {
+                                    map.insert(inode.to_string(), v);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                off += (len + 3) & !3;
+            }
+        }
+        Some(map)
+    }
+}
+
+/// One LISTEN socket row for the port in a `/proc/net/tcp*` dump.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListenSocket {
+    inode: String,
+    v6: bool,
+    ip: String,
+}
+
+/// All LISTEN sockets for `port` in one `/proc/net/tcp*` dump. The format is fixed:
 /// `sl local_address rem_address st ... inode` — local address `IP:PORT` in hex, state `0A` is
 /// LISTEN, inode is field 10 (index 9). Pure, so the parser is unit-testable without `/proc`.
 #[cfg(any(target_os = "linux", test))]
-fn listening_inode(dump: &str, port: u16) -> Option<(String, bool)> {
-    let mut wildcard = None;
+fn listening_rows(dump: &str, port: u16, v6: bool) -> Vec<ListenSocket> {
+    let mut rows = Vec::new();
     for line in dump.lines().skip(1) {
         let mut fields = line.split_whitespace();
-        let _sl = fields.next()?;
-        let local = fields.next()?;
-        let _remote = fields.next()?;
-        let state = fields.next()?;
+        let Some(_sl) = fields.next() else { continue };
+        let Some(local) = fields.next() else { continue };
+        let Some(_remote) = fields.next() else { continue };
+        let Some(state) = fields.next() else { continue };
         if state != "0A" {
             continue;
         }
-        let (ip, hex_port) = local.rsplit_once(':')?;
+        let Some((ip, hex_port)) = local.rsplit_once(':') else {
+            continue;
+        };
         if u16::from_str_radix(hex_port, 16).ok() != Some(port) {
             continue;
         }
         // fields: tx_queue rx_queue tr tm->when retrnsmt uid timeout inode ...
-        let inode = fields.nth(5)?;
+        let Some(inode) = fields.nth(5) else { continue };
         if inode == "0" {
             continue;
         }
-        if ip == "00000000000000000000000000000000" {
-            wildcard = Some((inode.to_string(), true));
-        } else if ip == "00000000" || ip == proc_loopback(false) || ip == proc_loopback(true)
-            || ip == format!("0000000000000000{:08X}00000000", 0xffff_u32.to_be())
-        {
-            return Some((inode.to_string(), false));
-        }
+        rows.push(ListenSocket {
+            inode: inode.to_string(),
+            v6,
+            ip: ip.to_string(),
+        });
     }
-    wildcard
+    rows
 }
 
 /// The pid holding `socket:[inode]`, looking at `candidates` first (this launch's pids) and then at
@@ -579,7 +1015,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", test))]
     #[test]
-    fn the_proc_net_tcp_parser_finds_only_the_listen_entry_for_the_port() {
+    fn the_proc_net_tcp_parser_finds_all_listen_entries_for_the_port() {
         // Two dumps concatenated in shape (tcp then tcp6 header): inode is field 10, state 0A is LISTEN.
         let dump = "\
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
@@ -588,14 +1024,24 @@ mod tests {
    2: 00000000:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 5150 1 0000000000000000 100 0 0 10 0\n";
         // 0x1F90 = 8080 (LISTEN, inode 424242); 0x9C40 = 40000 is an ESTABLISHED row to skip;
         // 0x0BB8 = 3000 LISTEN on the wildcard address.
-        assert_eq!(listening_inode(dump, 8080), Some(("424242".into(), false)));
-        assert_eq!(listening_inode(dump, 3000), Some(("5150".into(), false)));
-        assert_eq!(
-            listening_inode(dump, 40000),
-            None,
-            "a connected row is not a listener"
-        );
-        assert_eq!(listening_inode(dump, 12345), None);
+        let rows = listening_rows(dump, 8080, false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].inode, "424242");
+        assert!(!rows[0].v6);
+        let wildcard = listening_rows(dump, 3000, false);
+        assert_eq!(wildcard.len(), 1);
+        assert_eq!(wildcard[0].inode, "5150");
+        assert_eq!(listening_rows(dump, 40000, false).len(), 0);
+        assert_eq!(listening_rows(dump, 12345, false).len(), 0);
+        let two = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 00000000000000000000000000000000:A7D8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 100 1 0000000000000000 100 0 0 10 0\n\
+   1: 00000000000000000000000000000000:A7D8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 200 1 0000000000000000 100 0 0 10 0\n";
+        let rows: Vec<String> = listening_rows(two, 0xA7D8, true)
+            .into_iter()
+            .map(|r| r.inode)
+            .collect();
+        assert_eq!(rows, vec!["100".to_string(), "200".to_string()]);
     }
 
     #[test]

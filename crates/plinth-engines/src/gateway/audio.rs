@@ -300,11 +300,13 @@ impl Gateway {
         let mut routes = AudioHosts::default();
         for (slot, port) in routes.0.iter_mut().zip(ports) {
             if let Some(port) = port {
-                let pid = crate::port::prove_port_ownership(port, &[std::process::id()])
-                    .owner_pid()
-                    .ok_or_else(|| {
-                        Error::Gateway(format!("cannot identify the audio listener on port {port}"))
-                    })?;
+                let proof = crate::port::prove_port_ownership(port, &[std::process::id()]);
+                let pid = proof.owner_pid().ok_or_else(|| {
+                    Error::Gateway(format!(
+                        "cannot identify the audio listener on port {port}: {}",
+                        proof.describe(port, &[std::process::id()])
+                    ))
+                })?;
                 *slot = Some(Arc::new(Route {
                     port,
                     target: Target::External(pid),
