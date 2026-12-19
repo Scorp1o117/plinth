@@ -450,7 +450,8 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
             (Some(adopted), Some(layer)) => match layer.registry.runner_handle(&info.alias).await {
                 Some(runner) => {
                     let (view, token) = runner.view_with_token();
-                    if token == adopted.runner_token() && view.is_published() && view.port == Some(info.port) {
+                    if token == adopted.runner_token() && view.port == Some(info.port)
+                        && (view.is_published() || (workbench && view.cleanup_stuck)) {
                         (view.pid.unwrap_or(0), view.run_dir)
                     } else {
                         (0, None)

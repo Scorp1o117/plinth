@@ -978,6 +978,7 @@ impl InstanceRegistry {
         let current = entry.definition();
         if !entry.session.as_ref().is_some_and(|s| s.ptr_eq(&Arc::downgrade(&owner.epoch)))
             || old.runner_token() != entry.runner.token() || !entry.runner.is_published()
+            || current.model.library_id != next.model.library_id
             || current.model_alias.as_deref().map(id_key) != Some(id_key(id))
             || self.store().exists(&next.alias) || next.validate().is_err()
         {
@@ -1443,6 +1444,14 @@ impl InstanceRegistry {
                 // leaves its last line: `instance show`/`list` can say why even when the run
                 // folder is gone, instead of an empty `last_exit`.
                 self.write_back_failure(&entry, &definition, &outcome);
+                if session.is_some() {
+                    // A failed launch can already have advanced beyond the registration
+                    // token. Capture its own generation before releasing lifecycle. An
+                    // unconfirmed cleanup remains busy and keeps the alias reserved.
+                    let failed = entry.runner.token();
+                    drop(_lifecycle);
+                    self.retire_workbench(alias, failed).await;
+                }
                 match outcome.error.clone() {
                     Some(f) => Err(f.manage_error()),
                     None => Ok((outcome, None)),

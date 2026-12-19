@@ -8320,12 +8320,15 @@ mod tests {
         assert_eq!(info.options.mmproj, Some(plinth_engines::MmprojChoice::Off));
         assert_eq!(app.instance.lock().unwrap().profile, "chosen");
         assert_eq!(v1_chat(host.gateway.addr().port(), "chosen-work").await.0, 200);
-        engine::stop_instance_locked_inner(&app, None).await.unwrap();
+        let selected_pid = app.instance.lock().unwrap().pid;
         profile.context = Some(3072);
         store.save_profile(id, profile.clone()).unwrap();
         named().await.unwrap();
         let edited = host.adopted_run().unwrap();
         assert_ne!(edited.alias, selected.alias);
+        assert!(!rv_accept_pid_alive(selected_pid));
+        assert!(layer.registry.get(&selected.alias).await.is_none());
+        assert_eq!(v1_chat(host.gateway.addr().port(), "chosen-work").await.0, 200);
         assert_eq!(host.running().unwrap().options.context, Some(3072));
         assert_eq!(store.get(id).unwrap().profile("chosen"), Some(&profile));
         engine::stop_instance_locked_inner(&app, None).await.unwrap();
@@ -8371,6 +8374,11 @@ mod tests {
         assert_eq!(failure.coded.code, Code::StopFailed);
         assert_eq!(host.adopted_run(), Some(replacement.clone()));
         assert_eq!(new_runner.token(), replacement.runner_token());
+        let blocked = named().await.unwrap_err();
+        assert_eq!(blocked.coded.code, Code::StopFailed);
+        assert_eq!(host.adopted_run(), Some(replacement.clone()));
+        assert_eq!(app.instance.lock().unwrap().pid, new_pid);
+        assert!(layer.registry.get(&edited.alias).await.is_none());
         assert!(rv_accept_pid_alive(new_pid));
         assert!(plinth_engines::mtp::maintenance_lock(&path).is_err());
         tokio::time::sleep(Duration::from_secs(7)).await;
