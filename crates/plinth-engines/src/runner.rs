@@ -387,10 +387,7 @@ impl<'a> LaunchRequest<'a> {
         }
     }
 
-    /// Moves the request's locks out (once). A relaunch-by-retry inside `start` reuses the same
-    /// request value for its second attempt, and the watcher must hold the locks from the first
-    /// spawn on: the retry's launch therefore takes no second set (the first set is still held by
-    /// the first watcher until its tree is empty, which the gate confirms before the retry).
+    /// Move the locks once. The start operation shares them across proof attempts.
     pub fn take_locks(&mut self) -> Vec<FileLock> {
         if self.locks_taken {
             Vec::new()
@@ -915,6 +912,9 @@ impl InstanceRunner {
             return self.failed_outcome(failure);
         }
         self.reset_streak_if_aged(req.reset_after.unwrap_or(RESET_AFTER_DEFAULT));
+        // Each watcher holds its own share until cleanup. Keep one across the gap
+        // between the first watcher's Done and a fresh proof attempt.
+        let locks = Arc::new(req.take_locks());
         let mut attempts_left = PORT_PROOF_RETRY + 1;
         #[allow(unused_assignments)]
         let mut last_unowned: Option<RunnerFailure> = None;
@@ -976,7 +976,7 @@ impl InstanceRunner {
             spec.executable = canonical;
             // The runner writes the spec's small files into the run folder before the spawn, with
             // `{run_dir}` resolved, exactly as the supervisor does today.
-            let spawned = match self.spawn(&spec, &reservation, &mut req).await {
+            let spawned = match self.spawn(&spec, &reservation, &req, locks.clone()).await {
                 Ok(s) => s,
                 Err(f) => {
                     self.ports.release(&reservation);
@@ -1008,8 +1008,8 @@ impl InstanceRunner {
                     // Unpublished, tree down (the gate already stopped it), port released by the
                     // gate's teardown or here: retry the allocation once with a fresh candidate.
                     last_unowned = Some(failure.clone());
-                    self.teardown_failed_launch(&spawned, &failure).await;
-                    if attempts_left == 0 {
+                    let down = self.teardown_failed_launch(&spawned, &failure).await;
+                    if !down || attempts_left == 0 {
                         break;
                     }
                     // The teardown confirmed the tree is down; loop for the one re-allocation.
@@ -1036,7 +1036,7 @@ impl InstanceRunner {
     /// engine's own last line and the exit code when the engine's exit produced one. A line a crash
     /// already recorded for this generation is never overwritten by the gate's (the watcher owns
     /// the log tail); the gate writes only where nothing did.
-    async fn teardown_failed_launch(&self, spawned: &Spawned, failure: &RunnerFailure) {
+    async fn teardown_failed_launch(&self, spawned: &Spawned, failure: &RunnerFailure) -> bool {
         // A failed gate takes the tree down now (section 3): ask the watcher to stop, then kill
         // the job — a refused engine does not get a graceful deadline it never asked for here.
         let _ = spawned.stop_tx.send(true);
@@ -1047,12 +1047,11 @@ impl InstanceRunner {
             );
         }
         let mut rx = spawned.cleanup_rx.clone();
-        let _ = await_cleanup(&mut rx, CLEANUP_WAIT_MARGIN + Duration::from_secs(30)).await;
+        if !await_cleanup(&mut rx, CLEANUP_WAIT_MARGIN + Duration::from_secs(30)).await {
+            // The watcher still owns the reservation and locks. Never supersede it.
+            return false;
+        }
         self.ports.release(&spawned.reservation);
-        // The watcher recorded the final state; if it could not confirm, `view()` already says
-        // cleanup_stuck and keeps the reservation released only after its own confirmation — but
-        // the reservation list must not keep a dead launch's port: the watcher re-releases below
-        // is a no-op by id, so this release is safe and final.
         // A gate failure is a failed instance (section 2.2), never a leftover `starting`: the
         // watcher stops the tree on request and does not write a crash state for it.
         {
@@ -1075,6 +1074,7 @@ impl InstanceRunner {
             }
         }
         self.clear_launch_fields(spawned.generation);
+        true
     }
 
     fn clear_launch_fields(&self, generation: u64) {
@@ -1363,7 +1363,8 @@ impl InstanceRunner {
         &self,
         spec: &ContractLaunchSpec,
         reservation: &Reservation,
-        req: &mut LaunchRequest<'_>,
+        req: &LaunchRequest<'_>,
+        locks: Arc<Vec<FileLock>>,
     ) -> std::result::Result<Spawned, RunnerFailure> {
         let run_dir = self
             .library
@@ -1489,7 +1490,7 @@ impl InstanceRunner {
             child,
             job: job.clone(),
             stop_rx,
-            locks: Arc::new(req.take_locks()),
+            locks,
             cleanup_tx,
             assign_tx: Some(assign_tx),
             spec: resolved.clone(),

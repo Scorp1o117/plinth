@@ -351,6 +351,17 @@ fn windows_owner_pid(port: u16, peer: Option<u16>) -> Option<Option<u32>> {
     }
 }
 
+// /proc prints each 32-bit word in native byte order, including mapped IPv4.
+#[cfg(any(target_os = "linux", test))]
+fn proc_loopback(mapped: bool) -> String {
+    let ip = u32::from_ne_bytes(std::net::Ipv4Addr::LOCALHOST.octets());
+    if mapped {
+        format!("0000000000000000{:08X}{ip:08X}", 0xffff_u32.to_be())
+    } else {
+        format!("{ip:08X}")
+    }
+}
+
 /// Check the server end of an already-connected loopback socket before sending
 /// any user data. A fresh listener on the same port cannot inherit this stream.
 pub(crate) fn owns_connection(port: u16, peer: u16, pids: &[u32]) -> bool {
@@ -360,20 +371,27 @@ pub(crate) fn owns_connection(port: u16, peer: u16, pids: &[u32]) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
-            return false;
-        };
-        let local = format!("0100007F:{port:04X}");
-        let remote = format!("0100007F:{peer:04X}");
-        table.lines().skip(1).any(|line| {
-            let mut fields = line.split_whitespace().skip(1);
-            fields.next() == Some(local.as_str())
-                && fields.next() == Some(remote.as_str())
-                && fields.next() == Some("01")
-                && fields.nth(5).is_some_and(|inode| {
-                    inode != "0" && pids.iter().any(|&pid| fd_links_to(pid, &format!("socket:[{inode}]")))
+        [("/proc/net/tcp", false), ("/proc/net/tcp6", true)]
+            .into_iter()
+            .any(|(file, mapped)| {
+                let Ok(table) = std::fs::read_to_string(file) else {
+                    return false;
+                };
+                let ip = proc_loopback(mapped);
+                let local = format!("{ip}:{port:04X}");
+                let remote = format!("{ip}:{peer:04X}");
+                table.lines().skip(1).any(|line| {
+                    let mut fields = line.split_whitespace().skip(1);
+                    fields.next() == Some(local.as_str())
+                        && fields.next() == Some(remote.as_str())
+                        && fields.next() == Some("01")
+                        && fields.nth(5).is_some_and(|inode| {
+                            inode != "0" && pids.iter().any(|&pid| {
+                                fd_links_to(pid, &format!("socket:[{inode}]"))
+                            })
+                        })
                 })
-        })
+            })
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -394,9 +412,18 @@ fn prove_linux(port: u16, claimed_pids: &[u32]) -> PortOwnership {
             continue;
         };
         saw_table = true;
-        let Some(inode) = listening_inode(&text, port) else {
+        let Some((inode, v6_wildcard)) = listening_inode(&text, port) else {
             continue;
         };
+        // tcp6 does not expose the per-socket IPV6_V6ONLY flag. For [::] only,
+        // require a bounded IPv4 handshake (no payload). The listener inode and
+        // the accepted connection still need their own independent PID proofs.
+        if v6_wildcard && std::net::TcpStream::connect_timeout(
+            &(std::net::Ipv4Addr::LOCALHOST, port).into(),
+            Duration::from_millis(100),
+        ).is_err() {
+            continue;
+        }
         return match pid_holding_inode(&inode, claimed_pids) {
             Some(pid) if claimed_pids.contains(&pid) => PortOwnership::Owned { pid },
             Some(pid) => PortOwnership::Foreign { pid: Some(pid) },
@@ -422,7 +449,8 @@ fn prove_linux(port: u16, claimed_pids: &[u32]) -> PortOwnership {
 /// `sl local_address rem_address st ... inode` — local address `IP:PORT` in hex, state `0A` is
 /// LISTEN, inode is field 10 (index 9). Pure, so the parser is unit-testable without `/proc`.
 #[cfg(any(target_os = "linux", test))]
-fn listening_inode(dump: &str, port: u16) -> Option<String> {
+fn listening_inode(dump: &str, port: u16) -> Option<(String, bool)> {
+    let mut wildcard = None;
     for line in dump.lines().skip(1) {
         let mut fields = line.split_whitespace();
         let _sl = fields.next()?;
@@ -432,17 +460,24 @@ fn listening_inode(dump: &str, port: u16) -> Option<String> {
         if state != "0A" {
             continue;
         }
-        let (_, hex_port) = local.rsplit_once(':')?;
+        let (ip, hex_port) = local.rsplit_once(':')?;
         if u16::from_str_radix(hex_port, 16).ok() != Some(port) {
             continue;
         }
         // fields: tx_queue rx_queue tr tm->when retrnsmt uid timeout inode ...
         let inode = fields.nth(5)?;
-        if inode != "0" {
-            return Some(inode.to_string());
+        if inode == "0" {
+            continue;
+        }
+        if ip == "00000000000000000000000000000000" {
+            wildcard = Some((inode.to_string(), true));
+        } else if ip == "00000000" || ip == proc_loopback(false) || ip == proc_loopback(true)
+            || ip == format!("0000000000000000{:08X}00000000", 0xffff_u32.to_be())
+        {
+            return Some((inode.to_string(), false));
         }
     }
-    None
+    wildcard
 }
 
 /// The pid holding `socket:[inode]`, looking at `candidates` first (this launch's pids) and then at
@@ -553,8 +588,8 @@ mod tests {
    2: 00000000:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 5150 1 0000000000000000 100 0 0 10 0\n";
         // 0x1F90 = 8080 (LISTEN, inode 424242); 0x9C40 = 40000 is an ESTABLISHED row to skip;
         // 0x0BB8 = 3000 LISTEN on the wildcard address.
-        assert_eq!(listening_inode(dump, 8080).as_deref(), Some("424242"));
-        assert_eq!(listening_inode(dump, 3000).as_deref(), Some("5150"));
+        assert_eq!(listening_inode(dump, 8080), Some(("424242".into(), false)));
+        assert_eq!(listening_inode(dump, 3000), Some(("5150".into(), false)));
         assert_eq!(
             listening_inode(dump, 40000),
             None,

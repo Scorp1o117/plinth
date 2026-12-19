@@ -53,6 +53,9 @@ async fn sidecar() {
     let port: u16 = std::env::var("FIXTURE_PORT").unwrap().parse().unwrap();
     let dir = PathBuf::from(std::env::var_os("FIXTURE_DIR").unwrap());
     let path = std::env::var("FIXTURE_ROUTE").unwrap();
+    if std::env::var_os("FIXTURE_UNBOUND").is_some() {
+        std::future::pending::<()>().await;
+    }
     let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
     std::fs::write(dir.join("started"), port.to_string()).unwrap();
     let root = dir.clone();
@@ -131,9 +134,20 @@ impl Engine for Fixture {
             "FIXTURE_ROUTE".into(),
             if self.2 == Speech { TTS } else { ASR }.into(),
         );
+        if self.1.join("retry").exists() {
+            if !self.1.join("first").exists() {
+                std::fs::write(self.1.join("first"), b"").unwrap();
+                spec.env.insert("FIXTURE_UNBOUND".into(), "1".into());
+            } else {
+                std::fs::write(self.1.join("retried"), b"").unwrap();
+            }
+        }
         Ok(spec)
     }
     fn health<'a>(&'a self, spec: &'a LaunchSpec) -> Fut<'a, Health> {
+        if spec.env.contains_key("FIXTURE_UNBOUND") {
+            return Box::pin(async { Health::ready("/health") });
+        }
         self.0.health(spec)
     }
     fn stop(&self, _: &LaunchSpec) -> Option<StopPlan> {
@@ -179,7 +193,13 @@ async fn start(
         ram_total_bytes: 1 << 30,
         ram_free_bytes: None,
     };
-    let mut request = LaunchRequest::new(Arc::new(engine), &prepared, &preset, &hw, vec![], "fake");
+    let model = dir.join("model");
+    let locks = if model.exists() {
+        vec![plinth_engines::mtp::start_lock(&model).unwrap()]
+    } else {
+        vec![]
+    };
+    let mut request = LaunchRequest::new(Arc::new(engine), &prepared, &preset, &hw, locks, "fake");
     request.poll_interval = Some(Duration::from_millis(20));
     request.ready_timeout = Some(WAIT);
     let started = gw
@@ -258,6 +278,16 @@ async fn independent_hosts_and_engine_refusal() {
 
 #[tokio::test]
 async fn live_port_replacement_receives_no_bytes_and_survives_stop() {
+    replacement_receives_no_bytes("127.0.0.1").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn mapped_port_replacement_receives_no_bytes_and_survives_stop() {
+    replacement_receives_no_bytes("::ffff:127.0.0.1").await;
+}
+
+async fn replacement_receives_no_bytes(address: &str) {
     let (gw, ports, tmp) = setup().await;
     let d = tmp.path();
     let view = start(&gw, &ports, d, Speech).await.unwrap();
@@ -266,7 +296,7 @@ async fn live_port_replacement_receives_no_bytes_and_survives_stop() {
     attached.set_audio_hosts(None, Some(port)).unwrap();
     std::fs::write(d.join("release"), b"").unwrap();
     until(|| d.join("released").exists()).await;
-    let foreign = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let foreign = TcpListener::bind((address, port)).await.unwrap();
     for gateway in [&gw, &attached] {
         let request = tokio::spawn(send(gateway, TTS).send());
         let (mut socket, _) = timeout(WAIT, foreign.accept()).await.unwrap().unwrap();
@@ -390,4 +420,87 @@ async fn cancel_and_drain() {
     assert_eq!(second.await.unwrap().unwrap().status(), 200);
     shutdown.await.unwrap();
     assert!(ports.is_empty());
+}
+
+#[tokio::test]
+async fn proof_retry_keeps_the_original_model_lock() {
+    let (gw, ports, tmp) = setup().await;
+    let d = tmp.path();
+    std::fs::write(d.join("retry"), b"").unwrap();
+    std::fs::write(d.join("model"), b"fixture").unwrap();
+    start(&gw, &ports, d, Speech).await.unwrap();
+    assert!(d.join("retried").exists());
+    assert_eq!(send(&gw, TTS).send().await.unwrap().status(), 200);
+    let locked = plinth_engines::mtp::maintenance_lock(&d.join("model")).is_err();
+    gw.stop_audio_host(Speech).await.unwrap();
+    assert!(ports.is_empty());
+    assert!(plinth_engines::mtp::maintenance_lock(&d.join("model")).is_ok());
+    assert!(
+        locked,
+        "maintenance obtained the running retry's model lock"
+    );
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn dropping_stop_does_not_discard_pending_cleanup() {
+    let (gw, ports, tmp) = setup().await;
+    let d = tmp.path();
+    std::fs::write(d.join("model"), b"fixture").unwrap();
+    start(&gw, &ports, d, Speech).await.unwrap();
+    // This current-thread runtime cannot run the watcher between these polls.
+    let mut first = Box::pin(gw.stop_audio_host(Speech));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    drop(first);
+    assert!(plinth_engines::mtp::maintenance_lock(&d.join("model")).is_err());
+    let mut retry = Box::pin(gw.stop_audio_host(Speech));
+    assert!(
+        futures_util::poll!(&mut retry).is_pending(),
+        "stop forgot the owner"
+    );
+    retry.await.unwrap();
+    assert!(ports.is_empty());
+    assert!(plinth_engines::mtp::maintenance_lock(&d.join("model")).is_ok());
+    start(&gw, &ports, d, Speech).await.unwrap();
+    assert_eq!(send(&gw, TTS).send().await.unwrap().status(), 200);
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn ipv6_loopback_cannot_replace_an_ipv4_route() {
+    let (gw, _, _tmp) = setup().await;
+    let v6 = TcpListener::bind("[::1]:0").await.unwrap();
+    let bad = v6.local_addr().unwrap().port();
+    let mut v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    if v4.local_addr().unwrap().port() == bad {
+        v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    }
+    let old = v4.local_addr().unwrap().port();
+    let app = Router::new().route(TTS, post(|| async { "kept" }));
+    let server = tokio::spawn(axum::serve(v4, app).into_future());
+    gw.set_audio_hosts(None, Some(old)).unwrap();
+    assert!(gw.set_audio_hosts(Some(old), Some(bad)).is_err());
+    assert_eq!(send(&gw, ASR).send().await.unwrap().status(), 503);
+    assert_eq!(
+        send(&gw, TTS).send().await.unwrap().text().await.unwrap(),
+        "kept"
+    );
+    server.abort();
+    gw.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn mapped_loopback_requires_the_exact_accepted_connection() {
+    let (gw, _, _tmp) = setup().await;
+    let listener = TcpListener::bind("[::ffff:127.0.0.1]:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    gw.set_audio_hosts(None, Some(port)).unwrap();
+    let app = Router::new().route(TTS, post(|| async { "mapped" }));
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let response = send(&gw, TTS).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), "mapped");
+    server.abort();
+    gw.shutdown().await;
 }
