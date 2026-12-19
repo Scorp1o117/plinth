@@ -212,9 +212,8 @@ fn record_journal_path(dir: &Path) -> Option<PathBuf> {
 }
 
 fn record_lock_path(dir: &Path) -> Option<PathBuf> {
-    // Record transactions and model-file locks have different lifetimes. Keep this reusable lock below the library's
-    // own lock folder, never in the model-lock directory whose stale-file sweep may unlink an opened-but-not-yet-flocked
-    // path. The canonical build identity still makes aliases of one build share a lock across processes.
+    // Keep the #378 path as a compatibility lock: a process running that version knows only this spelling. Record
+    // transaction locks have a different lifetime from model-file locks, so this folder is never part of their sweep.
     let engines = dir.parent()?.parent()?;
     if engines.file_name().is_some_and(|name| name == "engines") {
         if let Some(library_root) = engines.parent() {
@@ -226,26 +225,69 @@ fn record_lock_path(dir: &Path) -> Option<PathBuf> {
     record_journal_path(dir).map(|p| p.with_extension("lock"))
 }
 
+/// The lock shared by every spelling of an in-library build. Its folder, not only its file name, comes from the
+/// canonical build: two library roots can otherwise contain different lock files for the same physical journal.
+/// Non-library (used-where-imported) builds keep their legacy sibling lock and gain no new write location.
+fn shared_record_lock_path(dir: &Path) -> std::result::Result<Option<PathBuf>, String> {
+    let is_library_build = dir
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|engines| engines.file_name().is_some_and(|name| name == "engines"));
+    if !is_library_build {
+        return Ok(None);
+    }
+    let canonical = std::fs::canonicalize(dir).map_err(|e| format!("the build folder {} cannot be resolved for its shared record lock ({e})", dir.display()))?;
+    let key = plinth_core::hash::sha256_bytes(canonical.to_string_lossy().as_bytes());
+    let actual_parent = canonical.parent().ok_or_else(|| format!("{} has no parent folder for its shared record lock", canonical.display()))?;
+    let lock_root = match actual_parent.parent().filter(|engines| engines.file_name().is_some_and(|name| name == "engines")) {
+        Some(engines) => engines.parent().unwrap_or(engines),
+        // A single build alias need not point at a folder with the library's usual three-level layout. The actual
+        // parent still gives every alias of that build one lock location without writing inside the build itself.
+        None => actual_parent,
+    };
+    Ok(Some(lock_root.join(".locks").join("build-records").join(format!("{key}.lock"))))
+}
+
+/// All locks needed for one transaction, canonicalized and sorted. The legacy and shared paths are the same file for
+/// an ordinary build; taking that file twice would self-deadlock. Sorting gives transactions crossing several aliases
+/// one acquisition order. Creating their reusable parent folders does not touch a used-where-imported build.
+fn record_lock_paths(dir: &Path) -> std::result::Result<Vec<PathBuf>, String> {
+    let legacy = record_lock_path(dir).ok_or_else(|| format!("{} has no usable build-record lock path", dir.display()))?;
+    let mut candidates = vec![legacy];
+    if let Some(shared) = shared_record_lock_path(dir)? {
+        candidates.push(shared);
+    }
+    let mut paths = std::collections::BTreeSet::new();
+    for path in candidates {
+        let parent = path.parent().ok_or_else(|| format!("{} has no build-record lock folder", path.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("the build-record lock folder {} cannot be created ({e})", parent.display()))?;
+        let actual_parent = std::fs::canonicalize(parent).map_err(|e| format!("the build-record lock folder {} cannot be resolved ({e})", parent.display()))?;
+        let name = path.file_name().ok_or_else(|| format!("{} has no build-record lock file name", path.display()))?;
+        paths.insert(actual_parent.join(name));
+    }
+    Ok(paths.into_iter().collect())
+}
+
 /// Held while a build-record journal is read, recovered, written or removed, so concurrent readers and writers of the
 /// same build folder see one transaction at a time.
 struct RecordLock {
-    _file: std::fs::File,
+    _files: Vec<std::fs::File>,
 }
 
 fn lock_record_changes(dir: &Path) -> std::result::Result<RecordLock, String> {
-    let path = record_lock_path(dir).ok_or_else(|| format!("{} has no usable build-record lock path", dir.display()))?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("the build-record lock folder {} cannot be created ({e})", parent.display()))?;
+    let mut files = Vec::new();
+    for path in record_lock_paths(dir)? {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("the build-record lock {} cannot be opened ({e})", path.display()))?;
+        file.lock().map_err(|e| format!("the build-record lock {} cannot be taken ({e})", path.display()))?;
+        files.push(file);
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(|e| format!("the build-record lock {} cannot be opened ({e})", path.display()))?;
-    file.lock().map_err(|e| format!("the build-record lock {} cannot be taken ({e})", path.display()))?;
-    Ok(RecordLock { _file: file })
+    Ok(RecordLock { _files: files })
 }
 
 fn record_temp_token() -> String {
@@ -639,6 +681,52 @@ mod tests {
         dir
     }
 
+    #[cfg(windows)]
+    fn directory_link(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt;
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not create junction {} -> {}", link.display(), target.display());
+    }
+
+    #[cfg(unix)]
+    fn directory_link(link: &Path, target: &Path) {
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    fn parent_aliased_builds(t: &tempfile::TempDir) -> (PathBuf, PathBuf) {
+        let real = t.path().join("real").join("engines");
+        let build = real.join("strata").join("0.1.84-hip_rdna4");
+        std::fs::create_dir_all(&build).unwrap();
+        directory_link(&t.path().join("library-a").join("engines"), &real);
+        directory_link(&t.path().join("library-b").join("engines"), &real);
+        (
+            t.path().join("library-a").join("engines").join("strata").join("0.1.84-hip_rdna4"),
+            t.path().join("library-b").join("engines").join("strata").join("0.1.84-hip_rdna4"),
+        )
+    }
+
+    fn individually_aliased_builds(t: &tempfile::TempDir) -> (PathBuf, PathBuf) {
+        let real = t.path().join("real").join("engines").join("strata").join("0.1.84-hip_rdna4");
+        std::fs::create_dir_all(&real).unwrap();
+        let a = t.path().join("library-a").join("engines").join("strata").join("0.1.84-hip_rdna4");
+        let b = t.path().join("library-b").join("engines").join("strata").join("0.1.84-hip_rdna4");
+        directory_link(&a, &real);
+        directory_link(&b, &real);
+        (a, b)
+    }
+
     #[test]
     fn record_locks_live_outside_the_model_lock_sweep() {
         let t = tempfile::tempdir().unwrap();
@@ -672,6 +760,15 @@ mod tests {
         std::fs::write(std::env::var_os("PLINTH_TEST_RECORD_RECOVERY_READY").unwrap(), b"ready").unwrap();
         recover_pending_record_changes(Path::new(&dir)).unwrap();
         std::fs::write(std::env::var_os("PLINTH_TEST_RECORD_RECOVERY_DONE").unwrap(), b"done").unwrap();
+    }
+
+    /// Child mode of the alias lock tests; ordinary test runs skip it.
+    #[test]
+    fn record_lock_child() {
+        let Ok(dir) = std::env::var("PLINTH_TEST_RECORD_LOCK_DIR") else { return };
+        std::fs::write(std::env::var_os("PLINTH_TEST_RECORD_LOCK_READY").unwrap(), b"ready").unwrap();
+        let _held = lock_record_changes(Path::new(&dir)).unwrap();
+        std::fs::write(std::env::var_os("PLINTH_TEST_RECORD_LOCK_DONE").unwrap(), b"done").unwrap();
     }
 
     /// A real second process cannot recover a journal while this process holds its record lock, even with a model-lock
@@ -726,6 +823,166 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("engine.json")).unwrap(), new_engine);
         assert_eq!(std::fs::read(dir.join(MANIFEST_FILE)).unwrap(), b"new manifest");
         assert!(!journal.exists(), "the cross-process recovery removed the completed journal");
+    }
+
+    /// Two library roots can reach one engines folder through a junction or symlink. Their journal paths name the
+    /// same file, so recovery through the second root must wait for the transaction lock held through the first.
+    #[test]
+    fn record_recovery_serializes_parent_aliases_across_processes() {
+        let t = tempfile::tempdir().unwrap();
+        let (dir_a, dir_b) = parent_aliased_builds(&t);
+        std::fs::write(dir_a.join("engine.json"), b"old engine record").unwrap();
+        std::fs::write(dir_a.join(MANIFEST_FILE), b"old manifest").unwrap();
+        let changes = vec![
+            ("engine.json".to_string(), Some(b"new engine record".to_vec())),
+            (MANIFEST_FILE.to_string(), Some(b"new manifest".to_vec())),
+        ];
+        assert!(commit_record_changes_until(&dir_a, &changes, Some(MANIFEST_FILE)).is_err());
+        assert_eq!(std::fs::canonicalize(record_journal_path(&dir_a).unwrap()).unwrap(), std::fs::canonicalize(record_journal_path(&dir_b).unwrap()).unwrap());
+        let ready = t.path().join("child-ready");
+        let done = t.path().join("child-done");
+        let held = lock_record_changes(&dir_a).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["build_manifest::tests::record_recovery_child", "--exact", "--test-threads=1"])
+            .env("PLINTH_TEST_RECORD_RECOVERY_DIR", &dir_b)
+            .env("PLINTH_TEST_RECORD_RECOVERY_READY", &ready)
+            .env("PLINTH_TEST_RECORD_RECOVERY_DONE", &done)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !ready.is_file() {
+            assert!(child.try_wait().unwrap().is_none(), "the recovery child exited before becoming ready");
+            assert!(std::time::Instant::now() < deadline, "the recovery child did not become ready");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        plinth_runtime::filelock::sweep_stale_locks();
+        // The ready file is the child's deterministic entry barrier. Keep the lock held for a bounded observation
+        // window: a broken, independent lock lets the child finish here; a shared lock leaves it waiting for release.
+        let observe_until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < observe_until && !done.is_file() {
+            assert!(child.try_wait().unwrap().is_none(), "the recovery child exited without completing recovery");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if done.is_file() || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the second library root recovered the shared journal while the first root held its transaction lock");
+        }
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "the recovery child failed: {status}");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the recovery child stayed blocked after lock release");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(done.is_file());
+        assert_eq!(std::fs::read(dir_b.join("engine.json")).unwrap(), b"new engine record");
+        assert_eq!(std::fs::read(dir_b.join(MANIFEST_FILE)).unwrap(), b"new manifest");
+        assert!(!record_journal_path(&dir_a).unwrap().exists());
+    }
+
+    /// Aliasing only the build folder, rather than its parent engines folder, must still produce one cross-process lock.
+    #[test]
+    fn record_lock_serializes_individual_build_aliases_across_processes() {
+        let t = tempfile::tempdir().unwrap();
+        let (dir_a, dir_b) = individually_aliased_builds(&t);
+        let ready = t.path().join("child-ready");
+        let done = t.path().join("child-done");
+        let held = lock_record_changes(&dir_a).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["build_manifest::tests::record_lock_child", "--exact", "--test-threads=1"])
+            .env("PLINTH_TEST_RECORD_LOCK_DIR", &dir_b)
+            .env("PLINTH_TEST_RECORD_LOCK_READY", &ready)
+            .env("PLINTH_TEST_RECORD_LOCK_DONE", &done)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !ready.is_file() {
+            assert!(child.try_wait().unwrap().is_none(), "the lock child exited before becoming ready");
+            assert!(std::time::Instant::now() < deadline, "the lock child did not become ready");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let observe_until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < observe_until && !done.is_file() {
+            assert!(child.try_wait().unwrap().is_none(), "the lock child exited without taking its lock");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if done.is_file() || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("aliases of one build took independent transaction locks");
+        }
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "the lock child failed: {status}");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the lock child stayed blocked after lock release");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(done.is_file());
+    }
+
+    #[test]
+    fn shared_record_lock_paths_follow_the_actual_build_and_keep_legacy_fallbacks() {
+        let t = tempfile::tempdir().unwrap();
+        let (parent_a, parent_b) = parent_aliased_builds(&t);
+        assert_eq!(shared_record_lock_path(&parent_a).unwrap(), shared_record_lock_path(&parent_b).unwrap());
+        assert_ne!(record_lock_path(&parent_a), record_lock_path(&parent_b), "the compatibility paths stay distinct");
+        let individual_t = tempfile::tempdir().unwrap();
+        let (build_a, build_b) = individually_aliased_builds(&individual_t);
+        assert_eq!(shared_record_lock_path(&build_a).unwrap(), shared_record_lock_path(&build_b).unwrap());
+
+        let other = t.path().join("real").join("engines").join("strata").join("0.1.83-hip_rdna4");
+        std::fs::create_dir_all(&other).unwrap();
+        assert_ne!(shared_record_lock_path(&parent_a).unwrap(), shared_record_lock_path(&other).unwrap(), "independent builds keep independent locks");
+        let separate = library_build(&t);
+        assert_ne!(shared_record_lock_path(&parent_a).unwrap(), shared_record_lock_path(&separate).unwrap(), "an unrelated library is not folded into the shared lock");
+
+        let external = t.path().join("external-source").join("build");
+        std::fs::create_dir_all(&external).unwrap();
+        assert_eq!(shared_record_lock_path(&external).unwrap(), None);
+        let legacy = record_lock_path(&external).unwrap();
+        recover_pending_record_changes(&external).unwrap();
+        assert!(!legacy.exists(), "a read without a journal creates no lock in an external import folder");
+        assert!(!external.parent().unwrap().join(".locks").exists(), "external imports gain no new lock directory");
+    }
+
+    #[test]
+    fn an_ordinary_build_takes_one_physical_lock_that_old_callers_also_use() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = library_build(&t);
+        let paths = record_lock_paths(&dir).unwrap();
+        assert_eq!(paths.len(), 1, "the legacy and canonical spellings are deduplicated before flock: {paths:?}");
+        let held = lock_record_changes(&dir).unwrap();
+        for legacy in [record_lock_path(&dir).unwrap(), shared_record_lock_path(&dir).unwrap().unwrap()] {
+            let old_caller = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&legacy).unwrap();
+            assert!(old_caller.try_lock().is_err(), "the held transaction excludes a caller using {}", legacy.display());
+        }
+        drop(held);
+    }
+
+    #[test]
+    fn a_shared_lock_open_failure_preserves_records_and_the_old_journal_state() {
+        let t = tempfile::tempdir().unwrap();
+        let (dir, _) = parent_aliased_builds(&t);
+        std::fs::write(dir.join("engine.json"), b"old engine record").unwrap();
+        let shared = shared_record_lock_path(&dir).unwrap().unwrap();
+        std::fs::create_dir_all(&shared).unwrap(); // a directory at the lock path makes open fail deterministically
+        let journal = record_journal_path(&dir).unwrap();
+        let changes = vec![("engine.json".to_string(), Some(b"new engine record".to_vec()))];
+        assert!(commit_record_changes(&dir, &changes).is_err());
+        assert_eq!(std::fs::read(dir.join("engine.json")).unwrap(), b"old engine record");
+        assert!(!journal.exists(), "a lock acquisition failure cannot create a new transaction journal");
     }
 
     #[test]
