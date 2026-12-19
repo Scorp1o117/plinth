@@ -957,15 +957,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         *app.run_dir.lock().unwrap() = Some(rep.status.run_dir.clone());
     }
     if let Some((watch, ad)) = adoption {
-        let token = adopted_page_token(&ad);
-        spawn_adopted_page_watch(app.clone(), handle.clone(), token.clone(), ad.runner_generation,
-            watch.runner.clone(), watch.page_events);
-        let (view, actual) = watch.runner.view_with_token();
-        if !view.is_published() || actual != ad.runner_token() || host.adopted_run().as_ref() != Some(&ad) {
-            host.clear_adopted_generation(ad.generation, plinth_engines::host::Ended::Replaced);
-            adopted_page_exit(app, handle, &token, &plinth_engines::host::Ended::Replaced);
-            return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", ad.alias).with("detail", "runner changed during publication")));
-        }
+        workbench::watch_page(app, handle, &host, watch, ad)?;
     }
     let addr = app.gateway_addr.lock().unwrap().clone();
     app.log(handle, "info", "engines", format!("{name} is ready · {eng_label} · unified API http://{addr}/v1 · about {vram_used} MB of video memory"));

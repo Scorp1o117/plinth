@@ -295,12 +295,13 @@ impl Restart {
         &self, app: &Arc<App>, handle: &AppHandle, host: &Arc<EngineHost>, mut page: Instance,
         build: Option<BuildRef>,
     ) -> Result<(), UiErr> {
+        let _gate = app.switch_gate.lock().await;
         let _op = host.operation().await;
         let _library = app.library_switch.lock().await;
         let layer = instances::layer(app)?;
         if host.running().is_some() || host.supervisor.status().await.is_some()
             || !same_host_root(&app.library_root().await, self.req.library.root())
-            || !matches!(&*app.slot.lock().await, Slot::Host(h) if Arc::ptr_eq(h, host))
+            || !app.slot.try_lock().is_ok_and(|slot| matches!(&*slot, Slot::Host(h) if Arc::ptr_eq(h, host)))
             || !layer.workbench.lock().unwrap().as_ref().is_some_and(|s| s.ad == self.ad)
         {
             return Err(UiErr::of(Coded::new(Code::SwitchBusy)));
@@ -313,8 +314,7 @@ impl Restart {
         else {
             return Err(changed("could not restore the approved workbench launch"));
         };
-        let token = adopted_page_token(&ad);
-        page.instance_id = token.clone();
+        page.instance_id = adopted_page_token(&ad);
         page.pid = report.status.pid.unwrap_or_default();
         page.alias = report.spec.endpoint.alias.clone();
         page.mmproj = report.options.mmproj.clone();
@@ -327,16 +327,23 @@ impl Restart {
             *app.launch_spec.lock().unwrap() = Some(report.spec.command_line());
             *app.run_dir.lock().unwrap() = Some(report.status.run_dir);
         }
-        spawn_adopted_page_watch(app.clone(), handle.clone(), token.clone(), ad.runner_generation,
-            watch.runner.clone(), watch.page_events);
-        let (view, current) = watch.runner.view_with_token();
-        if !view.is_published() || current != ad.runner_token() || host.adopted_run().as_ref() != Some(&ad) {
-            host.clear_adopted_generation(ad.generation, plinth_engines::host::Ended::Replaced);
-            adopted_page_exit(app, handle, &token, &plinth_engines::host::Ended::Replaced);
-            return Err(changed("workbench runner changed during restart"));
-        }
-        Ok(())
+        watch_page(app, handle, host, watch, ad)
     }
+}
+
+pub(super) fn watch_page(
+    app: &Arc<App>, handle: &AppHandle, host: &EngineHost, watch: AdoptionWatch, ad: AdoptedRun,
+) -> Result<(), UiErr> {
+    let token = adopted_page_token(&ad);
+    spawn_adopted_page_watch(app.clone(), handle.clone(), token.clone(), ad.runner_generation,
+        watch.runner.clone(), watch.page_events);
+    let (view, actual) = watch.runner.view_with_token();
+    if !view.is_published() || actual != ad.runner_token() || host.adopted_run().as_ref() != Some(&ad) {
+        host.clear_adopted_generation(ad.generation, plinth_engines::host::Ended::Replaced);
+        adopted_page_exit(app, handle, &token, &plinth_engines::host::Ended::Replaced);
+        return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", ad.alias).with("detail", "runner changed during publication")));
+    }
+    Ok(())
 }
 
 pub(super) enum Outcome {
@@ -387,8 +394,8 @@ pub(super) async fn start(
     if existing.is_some() && !registry.is_workbench(&alias).await {
         return Ok(None);
     }
-    if existing.is_none() && (host.supervisor.status().await.is_some() ||
-        (plan.def.model_alias.is_some() && host.adopted_run().is_some()))
+    if host.supervisor.status().await.is_some()
+        || (existing.is_none() && plan.def.model_alias.is_some() && host.adopted_run().is_some())
     {
         let store = layer.store.clone();
         plan = tokio::task::spawn_blocking(move || {
@@ -484,6 +491,9 @@ pub(super) async fn start(
                 fresh
             }
         };
+        // A management stop can enter cleanup while a different route warms up.
+        // Never replace the host publication over that still-owned process.
+        host.check_workbench_switch().await.map_err(|e| errors::from_engines(&e))?;
         let spec = registry
             .published_spec(&alias, token)
             .await
