@@ -375,6 +375,14 @@ fn update_result(r: &UpdateAndRestart) -> Value {
             "failure": s.failure_code.as_ref().map(|c| c.to_json()),
         })
     });
+    let model = (r.restarted.is_some() || r.rolled_back.is_some() || r.rollback_error.is_some() || r.old_build_restarted.is_some()).then(|| json!({
+        "restarted": r.restarted.unwrap_or(false),
+        "restart_error": r.restart_error.is_some(),
+        "rolled_back": r.rolled_back,
+        "rollback_failed": r.rollback_error.is_some(),
+        "rollback_error": r.rollback_error,
+        "old_build_restarted": r.old_build_restarted,
+    }));
     json!({
         "engine": u.engine.as_str(),
         "derived": u.derived.as_ref().map(|d| json!({ "status": d.status, "what": d.what, "conversion_bytes": d.conversion_bytes, "conversion_minutes": d.conversion_minutes })),
@@ -392,14 +400,7 @@ fn update_result(r: &UpdateAndRestart) -> Value {
         "pruned": u.pruned.len(),
         "reclaimed_bytes": u.reclaimed_bytes,
         // what became of the user's model (null = none was running)
-        "model": r.restarted.map(|_| json!({
-            "restarted": r.restarted,
-            "restart_error": r.restart_error.is_some(),
-            "rolled_back": r.rolled_back,
-            "rollback_failed": r.rollback_error.is_some(),
-            "rollback_error": r.rollback_error,
-            "old_build_restarted": r.old_build_restarted,
-        })),
+        "model": model,
     })
 }
 
@@ -409,8 +410,9 @@ fn adopted_restart_match(app: &Arc<App>, host: &plinth_engines::host::EngineHost
     let adopted = host.adopted_run()?;
     let layer = app.instances.lock().unwrap().clone()?;
     let def = layer.store.get(&adopted.alias).ok()?;
-    super::instance_adopt::find_for_row(
+    super::instance_adopt::verify_alias_checked(
         host.library.root(),
+        &adopted.alias,
         &def.model.library_id,
         Some(def.model.size_bytes),
         def.model.sha256.as_deref(),
@@ -545,6 +547,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     }
     let host = engine::ensure_host(app, handle, &root).await?;
     let adopted_restart = if model_up { adopted_restart_match(app, &host) } else { None };
+    let mut old_pointer = if adopted_restart.is_some() { plinth_engines::active::read(&EngLibrary::new(&root), engine) } else { None };
     if model_up {
         let mut g = app.instance.lock().unwrap();
         g.state = "starting";
@@ -559,19 +562,94 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     let follow_active = res.as_ref().ok().and_then(|r| r.update.as_ref()).is_some_and(|u| {
         matches!(u.outcome, UpdateOutcome::Updated | UpdateOutcome::SwitchedToExisting)
     });
-    let should_restart = adopted_restart.is_some() && host.adopted_run().is_none();
+    // A library with no active.json still has a real previous installed build. The update
+    // report names its folder; retain it so a failed first start on the new build can restore
+    // that exact selection instead of leaving the new pointer in place.
+    if old_pointer.is_none() && follow_active {
+        old_pointer = res.as_ref().ok().and_then(|r| r.update.as_ref()).and_then(|u| u.previous_build.clone()).map(|active| {
+            plinth_engines::active::ActivePointer { active, previous: None, switched_at: String::new(), note: String::new() }
+        });
+    }
+    let should_restart = adopted_restart.is_some() && host.adopted_run().is_none() && res.is_ok() && host.running().is_none();
     let restart_error = if should_restart {
-        let matched = adopted_restart.expect("checked above");
-        super::prepare::start_adopted_inner_with_follow_active(app, Some(handle), &matched, None, follow_active).await.err()
+        let matched = adopted_restart.clone().expect("checked above");
+        super::prepare::start_adopted_inner_with_follow_active(app, Some(handle), &matched, None, follow_active, true).await.err()
     } else {
         None
     };
+    // A successor may have won the host after the update returned. Never restore or stop that
+    // successor; only an actual restart failure of our own may roll the active pointer back.
+    let mut recovery_error = None;
+    let mut recovered = false;
+    let mut pointer_restored = false;
+    if follow_active {
+        if let Some(err) = restart_error.as_ref().filter(|err| err.coded.code != Code::SwitchBusy) {
+            // Serialize the successor check and pointer restoration with host starts. If a
+            // successor won first, its model and the update it observed are left alone. If the
+            // restore wins first, a later successor legitimately starts after the old pointer.
+            let operation = host.operation().await;
+            if host.running().is_some() {
+                recovery_error = Some("a newer model started before the old build could be restored; the successor was left running".into());
+            } else {
+                match old_pointer.as_ref() {
+                    Some(pointer) => {
+                        match plinth_engines::active::restore(&EngLibrary::new(&root), engine, pointer, "restored after adopted update restart failed") {
+                            Ok(()) => pointer_restored = true,
+                            Err(e) => recovery_error = Some(e.to_string()),
+                        }
+                    }
+                    None => recovery_error = Some("there was no active build to put back".into()),
+                }
+            }
+            drop(operation);
+            if pointer_restored {
+                let matched = adopted_restart.expect("checked above");
+                #[cfg(test)]
+                app.cross_test_gate("engupd.recovery.before_start").await;
+                match super::prepare::start_adopted_inner_with_follow_active(app, Some(handle), &matched, None, false, true).await {
+                    Ok(()) => recovered = true,
+                    Err(recovery) => recovery_error = Some(format!("{err:?}; {recovery:?}")),
+                }
+            }
+        }
+    }
     sync_instance(app, handle, &host, model_up).await;
-    let r = res.map_err(|e| match &e {
+    let mut r = res.map_err(|e| match &e {
         // a model the person did not agree to stop is running now: nothing was stopped
         plinth_engines::Error::AlreadyRunning { id } => UiErr::new(Coded::new(Code::EngineUpdateNeedsStop).with("model", id.clone()), &[]),
         _ => errors::from_engines(&e),
     })?;
+    if recovered {
+        if let Some(u) = &mut r.update {
+            u.outcome = UpdateOutcome::Failed;
+            u.failed_step = Some("restart".into());
+            u.active_version = host.running().map(|run| run.build.version);
+            u.message = format!("{} The adopted model could not start on the new build, so the previous build was restored and started again; the update was not kept.", u.message);
+            u.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed);
+        }
+        r.rolled_back = Some(true);
+        r.old_build_restarted = Some(true);
+    } else if let Some(why) = recovery_error {
+        r.rolled_back = Some(false);
+        r.rollback_error = Some(why.clone());
+        r.old_build_restarted = Some(false);
+        if let Some(u) = &mut r.update {
+            if pointer_restored {
+                // The new pointer was undone, but the old process could not be restored. Do not
+                // report the new build as successfully kept or as the active selection.
+                u.outcome = UpdateOutcome::Failed;
+                u.failed_step = Some("restart".into());
+                u.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed);
+                u.active_version = old_pointer.as_ref().and_then(|pointer| {
+                    let record = EngLibrary::new(&root).build_dir(engine, &pointer.active).join("engine.json");
+                    serde_json::from_slice::<Value>(&std::fs::read(record).ok()?).ok()?.get("version")?.as_str().map(str::to_string)
+                });
+                u.message = format!("{} The previous build was restored, but the adopted model could not start on it either: {why}", u.message);
+            } else {
+                u.message = format!("{} The adopted model could not be restored either: {why}", u.message);
+            }
+        }
+    }
     if let Some(u) = &r.update {
         app.log(handle, if u.outcome == UpdateOutcome::Failed { "warn" } else { "info" }, "engines", u.message.clone());
     }
@@ -583,7 +661,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     } else if should_restart {
         value["model"]["restarted"] = json!(true);
         value["model"]["restart_error"] = json!(false);
-        value["model"]["old_build_restarted"] = json!(true);
+        value["model"]["old_build_restarted"] = json!(false);
     }
     Ok(value)
 }
@@ -640,6 +718,20 @@ async fn rollback_run(app: &Arc<App>, handle: &AppHandle, engine: EngineId, mode
     Ok(json!({ "outcome": "rolled_back", "engine": engine.as_str(), "from": rep.from, "to": rep.to, "result": rep.result.to_json(), "model_stopped": model_up }))
 }
 #[cfg(test)]
+pub(crate) async fn rv_accept_run_update(
+    app: &Arc<App>,
+    handle: &AppHandle,
+    task: &str,
+    engine: EngineId,
+    cancel: Arc<AtomicBool>,
+    model_up: bool,
+    if_running: IfRunning,
+    sample: Option<std::path::PathBuf>,
+) -> Result<Value, UiErr> {
+    run_update(app, handle, task, engine, cancel, model_up, if_running, sample).await
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -689,6 +781,43 @@ mod tests {
         let shown = live_json(Some(&run_info("alpha", 5)));
         assert_eq!((shown["model"].as_str(), shown["generation"].as_u64(), shown["running"].as_bool()), (Some("alpha"), Some(5), Some(true)));
         assert_eq!(live_json(None)["running"], false);
+    }
+
+    struct NoopLauncher;
+
+    impl plinth_engines::instances::InstanceLauncher for NoopLauncher {
+        fn prepare<'a>(&'a self, _definition: &'a plinth_engines::instances::Instance) -> plinth_engines::instances::LaunchFut<'a, Result<plinth_engines::instances::InstanceLaunch, plinth_engines::manage::ManageError>> {
+            Box::pin(async { unreachable!("no launch is needed for the exact-alias match") })
+        }
+    }
+
+    #[tokio::test]
+    async fn adopted_restart_match_uses_the_exact_alias_not_row_ambiguity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = EngLibrary::new(tmp.path().join("lib"));
+        let model = lib.root().join("models/owner/repo/rev/model.gguf");
+        std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+        std::fs::write(&model, b"GGUF").unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let instances = crate::real::instances::Instances::build(&lib, None, Arc::new(NoopLauncher), &data, true).unwrap();
+        for alias in ["default", "named"] {
+            instances.store.put(&plinth_engines::instances::Instance::new(
+                alias,
+                None,
+                plinth_engines::instances::EngineRef::no_build_selected(EngineId::LlamaCpp),
+                plinth_engines::instances::ModelRef { sha256: None, library_id: "owner/repo/rev/model.gguf".into(), name: "model.gguf".into(), size_bytes: 4, shards: 1 },
+                plinth_engines::instances::LaunchParams::default(),
+            )).unwrap();
+        }
+        let app = Arc::new(App::for_test(tmp.path()));
+        *app.instances.lock().unwrap() = Some(Arc::new(instances));
+        let gateway = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+        let host = Arc::new(plinth_engines::host::EngineHost::new(lib, gateway));
+        host.adopt_run_for(run_info("named", 7), 11);
+        let matched = adopted_restart_match(&app, &host).expect("the adopted named alias has an exact restart match");
+        assert_eq!(matched.alias, "named");
+        assert_eq!(matched.library_id, "owner/repo/rev/model.gguf");
     }
 
     #[tokio::test]

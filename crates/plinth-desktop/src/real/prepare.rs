@@ -1846,7 +1846,7 @@ pub(super) async fn start_adopted_inner(
     matched: &super::instance_adopt::AdoptMatch,
     approved_shards: Option<&[Value]>,
 ) -> Result<(), UiErr> {
-    start_adopted_inner_with_follow_active(app, h, matched, approved_shards, false).await
+    start_adopted_inner_with_follow_active(app, h, matched, approved_shards, false, false).await
 }
 
 /// An update restart follows the active build only when the update really switched builds;
@@ -1857,6 +1857,7 @@ pub(super) async fn start_adopted_inner_with_follow_active(
     matched: &super::instance_adopt::AdoptMatch,
     approved_shards: Option<&[Value]>,
     follow_active: bool,
+    require_empty: bool,
 ) -> Result<(), UiErr> {
     let _gate = app.switch_gate.lock().await;
     let root = matched.library_root.clone();
@@ -1909,6 +1910,9 @@ pub(super) async fn start_adopted_inner_with_follow_active(
     app.cross_test_gate("adopted.before.operation").await;
     let host = super::engine::host_for_root(app, &root).await?;
     let _op = host.operation().await;
+    if require_empty && host.running().is_some() {
+        return Err(UiErr::of(Coded::new(Code::SwitchBusy)));
+    }
     let library_guard = app.library_switch.lock().await;
     let active_before_start = app.library_root().await;
     if !same_library_root(&active_before_start, &root) {
@@ -3202,7 +3206,7 @@ mod tests {
         let stopped = inst.registry.stop_generation("alpha", token).await.unwrap();
         assert!(stopped.error.is_none());
 
-        start_adopted_inner_with_follow_active(&app, None, &matched_a, None, true).await.expect("update restart follows active");
+        start_adopted_inner_with_follow_active(&app, None, &matched_a, None, true, false).await.expect("update restart follows active");
         assert_eq!(host.running().unwrap().build.version, "b101", "the update restart uses the new active build");
         assert!(!inst.store.get("alpha").unwrap().engine.follow_active, "the persisted pin is not rewritten");
         let token = inst.registry.runner_handle("alpha").await.unwrap().token();
@@ -3212,6 +3216,24 @@ mod tests {
         start_adopted_inner(&app, None, &matched_a, None).await.expect("ordinary start uses the original pin");
         assert_eq!(host.running().unwrap().build.version, "b100");
         let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let _ = inst.registry.stop_generation("alpha", token).await;
+    }
+
+    /// An update restart must not stop a successor that won the host after the update returned.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_restart_refuses_to_replace_a_new_successor() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts as the successor");
+        let runner = inst.registry.runner_handle("alpha").await.unwrap();
+        let token = runner.token();
+        let err = start_adopted_inner_with_follow_active(&app, None, &matched_a, None, true, true).await.expect_err("a new successor blocks the stale update restart");
+        assert_eq!(err.coded.code, Code::SwitchBusy);
+        assert_eq!(host.running().unwrap().alias, "alpha", "the successor stays published");
+        assert!(plinth_engines::job::process_alive(runner.view().pid.unwrap()), "the successor was not stopped");
+        assert_eq!(runner.token(), token);
         let _ = inst.registry.stop_generation("alpha", token).await;
     }
 
@@ -7312,5 +7334,317 @@ mod tests {
         assert!(vision.turned_off && !vision.projector_present && !vision.understands_images, "vision is off: {vision:?}");
         assert!(!plinth_engines::attachments::accepts_images(&vision), "chat images are disabled: {vision:?}");
         cleanup_local_p1(&case.rig).await;
+    }
+
+    struct RvUpdateFeed {
+        base: String,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for RvUpdateFeed {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    fn rv_fake_llama_server() -> std::path::PathBuf {
+        let me = std::env::current_exe().unwrap();
+        for ancestor in me.ancestors().skip(1) {
+            let candidate = ancestor.join("examples").join(format!("fake_llama_server{}", std::env::consts::EXE_SUFFIX));
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        panic!("fake_llama_server was not found above {}; build the plinth-engines example first", me.display());
+    }
+
+    fn rv_update_zip() -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        let mut out = Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut out);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("llama-server.exe", options).unwrap();
+        zip.write_all(&std::fs::read(rv_fake_llama_server()).unwrap()).unwrap();
+        zip.start_file("fake.txt", options).unwrap();
+        zip.write_all(b"build=200\nmode=ok\n").unwrap();
+        zip.finish().unwrap();
+        out.into_inner()
+    }
+
+    fn rv_update_feed() -> RvUpdateFeed {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let base2 = base.clone();
+        let zip = rv_update_zip();
+        let join = std::thread::spawn(move || {
+            while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                let mut rest = String::new();
+                let _ = reader.read_to_string(&mut rest);
+                let path = first.split_whitespace().nth(1).unwrap_or("/");
+                if path.starts_with("/dl/") {
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", zip.len());
+                    let _ = stream.write_all(&zip);
+                    continue;
+                }
+                let digest = plinth_core::hash::sha256_bytes(&zip);
+                let body = if path.ends_with("/releases/latest") {
+                    json!({
+                        "tag_name": "v9.9.9", "name": "v9.9.9", "html_url": "https://github.com/x/y/releases/tag/v9.9.9",
+                        "published_at": "2026-12-04T08:21:49Z", "prerelease": false,
+                        "body": "Big release.\n\n**Nightly build:** [b200](https://github.com/x/y/releases/tag/b200)\n",
+                        "assets": []
+                    })
+                } else {
+                    json!({
+                        "tag_name": "b200", "name": "b200", "html_url": "https://github.com/x/y/releases/tag/b200",
+                        "published_at": "2026-12-05T00:00:00Z", "prerelease": true, "body": "",
+                        "assets": [{"name": "llama-b200-bin-win-cpu-x64.zip", "size": zip.len(), "digest": format!("sha256:{digest}"), "browser_download_url": format!("{base2}/dl/llama-b200-bin-win-cpu-x64.zip")}]
+                    })
+                };
+                let body = serde_json::to_vec(&body).unwrap();
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(&body);
+            }
+        });
+        RvUpdateFeed { base, stop, join: Some(join) }
+    }
+
+    struct RvGithubEnv(Option<std::ffi::OsString>);
+    impl Drop for RvGithubEnv {
+        fn drop(&mut self) {
+            if let Some(old) = self.0.take() {
+                std::env::set_var("PLINTH_TEST_GITHUB", old);
+            } else {
+                std::env::remove_var("PLINTH_TEST_GITHUB");
+            }
+            std::env::remove_var("PLINTH_NO_MIRROR");
+        }
+    }
+
+    fn rv_github(feed: &RvUpdateFeed) -> RvGithubEnv {
+        let old = std::env::var_os("PLINTH_TEST_GITHUB");
+        std::env::set_var("PLINTH_TEST_GITHUB", &feed.base);
+        std::env::set_var("PLINTH_NO_MIRROR", "1");
+        RvGithubEnv(old)
+    }
+
+    fn rv_active_version(lib: &plinth_engines::Library) -> String {
+        plinth_engines::active::read(lib, plinth_engines::EngineId::LlamaCpp).map(|p| p.active).unwrap_or_default()
+    }
+
+    /// r4986974424: the update smoke test passes, but the model start fails. The old pointer,
+    /// instance and route must be restored; a failed restore must be reported, not hidden.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4986974424_smoke_success_load_failure_restores_old_build_and_route() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let feed = rv_update_feed();
+        let _env = rv_github(&feed);
+        let matched = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched, None).await.expect("alpha starts adopted");
+        let model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let bytes = std::fs::read(&model).unwrap();
+        std::fs::remove_file(&model).unwrap();
+        // The first new-build start sees the missing row and fails. Restore the bytes only after
+        // the recovery code has put the old pointer back, so its real old-build start can succeed.
+        let gate = app.test_gate("engupd.recovery.before_start");
+        let update = tokio::spawn({
+            let app = app.clone();
+            async move {
+                crate::real::engupd::rv_accept_run_update(
+                    &app, &exact_llama_handle(&app), "r498697-load-fail", plinth_engines::EngineId::LlamaCpp,
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+                    plinth_engines::host::IfRunning::StopUpdateRestart, None,
+                ).await
+            }
+        });
+        gate.reached().await;
+        assert_eq!(rv_active_version(&lib), "b100-cpu", "the old installed folder is restored before its process starts");
+        std::fs::write(&model, &bytes).unwrap();
+        gate.open();
+        let value = update.await.unwrap().expect("the update report is returned");
+        let page = app.instance.lock().unwrap().clone();
+        let running = host.running();
+        let backend = host.gateway.backend().map(|b| b.port);
+        eprintln!("R498697_LOAD_FAIL value={} active={} page_state={} running={running:?} backend={backend:?}", value, rv_active_version(&lib), page.state);
+        assert_eq!(value["outcome"], "failed", "a recovered update is not reported as kept");
+        assert_eq!(value["active_version"], "b100");
+        assert_eq!(value["model"]["restart_error"], true, "the first new-build start failed");
+        assert_eq!(value["model"]["rolled_back"], true);
+        assert_eq!(value["model"]["old_build_restarted"], true);
+        assert_eq!(running.as_ref().map(|r| r.build.version.as_str()), Some("b100"));
+        assert_eq!(page.state, "running", "the old instance/page is really restored");
+        assert!(running.is_some() && backend.is_some(), "the old instance route is restored");
+        assert_eq!(inst.store.get("alpha").unwrap().engine.version.as_deref(), Some("b100"), "the persisted pin never changed");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let _ = inst.registry.stop_generation("alpha", token).await;
+    }
+
+    /// If the old build cannot be started either, the report keeps the failure visible and never
+    /// invents a running route. The restored old pointer still allows a later ordinary start.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn adopted_update_reports_old_build_recovery_failure() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let feed = rv_update_feed();
+        let _env = rv_github(&feed);
+        let matched = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched, None).await.expect("alpha starts adopted");
+        let model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let bytes = std::fs::read(&model).unwrap();
+        std::fs::remove_file(&model).unwrap();
+        let value = crate::real::engupd::rv_accept_run_update(
+            &app, &exact_llama_handle(&app), "r498697-recovery-fail", plinth_engines::EngineId::LlamaCpp,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+            plinth_engines::host::IfRunning::StopUpdateRestart, None,
+        ).await.expect("both start failures are returned as a report");
+        assert_eq!(value["outcome"], "failed");
+        assert_eq!(value["active_version"], "b100");
+        assert_eq!(value["model"]["restart_error"], true);
+        assert_eq!(value["model"]["rolled_back"], false);
+        assert_eq!(value["model"]["rollback_failed"], true);
+        assert_eq!(value["model"]["old_build_restarted"], false);
+        assert_eq!(rv_active_version(&lib), "b100-cpu");
+        assert!(host.running().is_none() && host.gateway.backend().is_none());
+        assert_eq!(app.instance.lock().unwrap().state, "stopped");
+        std::fs::write(&model, &bytes).unwrap();
+        start_adopted_inner(&app, None, &matched, None).await.expect("the original pin can be started later");
+        assert_eq!(host.running().unwrap().build.version, "b100");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let _ = inst.registry.stop_generation("alpha", token).await;
+    }
+
+    /// r4986974423: two named instances of one row still have an exact adopted alias to restart.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4986974423_two_named_aliases_restart_the_actual_adopted_alias() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let feed = rv_update_feed();
+        let _env = rv_github(&feed);
+        let matched = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched, None).await.expect("alpha starts adopted");
+        let _both_named = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta is another named definition of the same library");
+        let value = crate::real::engupd::rv_accept_run_update(
+            &app, &exact_llama_handle(&app), "r498697-two-named", plinth_engines::EngineId::LlamaCpp,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+            plinth_engines::host::IfRunning::StopUpdateRestart, None,
+        ).await.expect("the update report is returned");
+        let running = host.running();
+        let page = app.instance.lock().unwrap().clone();
+        eprintln!("R498697_TWO_NAMED value={} running={running:?} page_state={} page_alias={} backend={:?}", value, page.state, page.alias, host.gateway.backend().map(|b| b.port));
+        if host.adopted_run().is_some() {
+            let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+            let _ = inst.registry.stop_generation("alpha", token).await;
+        }
+        assert_eq!(value["outcome"], "updated");
+        assert_eq!(running.as_ref().map(|r| r.alias.as_str()), Some("alpha"), "the actual adopted alias, not an ambiguous/named guess, restarts");
+        assert_eq!(page.state, "running");
+        assert_eq!(page.alias, "alpha");
+    }
+
+    /// r4986974423: default plus one named match restarts the named alias and leaves default stopped.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4986974423_default_and_named_restart_the_named_alias_only() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let mut default_def = inst.store.get("alpha").unwrap();
+        default_def.alias = "default".into();
+        inst.store.put(&default_def).unwrap();
+        inst.registry.refresh().await;
+        let feed = rv_update_feed();
+        let _env = rv_github(&feed);
+        let matched = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched, None).await.expect("alpha starts adopted");
+        let value = crate::real::engupd::rv_accept_run_update(
+            &app, &exact_llama_handle(&app), "r498697-default-named", plinth_engines::EngineId::LlamaCpp,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+            plinth_engines::host::IfRunning::StopUpdateRestart, None,
+        ).await.expect("the update report is returned");
+        let running = host.running();
+        let page = app.instance.lock().unwrap().clone();
+        let default_state = inst.registry.get("default").await.unwrap().view.state;
+        eprintln!("R498697_DEFAULT_NAMED value={} running={running:?} page_state={} page_alias={} default_state={default_state:?}", value, page.state, page.alias);
+        if host.adopted_run().is_some() {
+            let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+            let _ = inst.registry.stop_generation("alpha", token).await;
+        }
+        assert_eq!(running.as_ref().map(|r| r.alias.as_str()), Some("alpha"));
+        assert_eq!(page.alias, "alpha");
+        assert_eq!(default_state, plinth_engines::runner::RunnerState::Stopped);
+    }
+
+    /// r4986974419: a supervisor successor published after the host operation must not be stopped
+    /// by the desktop's adopted restart or by a later refusal.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4986974419_supervisor_successor_is_not_stopped_by_adopted_restart() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        host.set_hardware_refresh_override(Some(HardwareFacts::default()));
+        let feed = rv_update_feed();
+        let _env = rv_github(&feed);
+        let matched = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched, None).await.expect("alpha starts adopted");
+        let switch_gate = app.switch_gate.lock().await;
+        let update = tokio::spawn({
+            let (app, lib) = (app.clone(), lib.clone());
+            async move {
+                crate::real::engupd::rv_accept_run_update(
+                    &app, &exact_llama_handle(&app), "r498697-supervisor-race", plinth_engines::EngineId::LlamaCpp,
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+                    plinth_engines::host::IfRunning::StopUpdateRestart, None,
+                ).await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let supervisor_model_path = lib.root().join("models/local/supervisor/main/supervisor.gguf");
+        std::fs::create_dir_all(supervisor_model_path.parent().unwrap()).unwrap();
+        std::fs::write(&supervisor_model_path, arch_gguf_bytes("llama", "supervisor successor")).unwrap();
+        let model = plinth_engines::ModelFiles::from_gguf(&supervisor_model_path).unwrap();
+        let adapter = crate::real::engine::adapter(&app, lib.root());
+        host.switch_to(
+            Arc::new(adapter), &model, &plinth_engines::LaunchOptions::default(), plinth_engines::types::PresetId::Balanced,
+            &HardwareFacts::default(), &plinth_engines::supervisor::StartOptions { ready_timeout: Duration::from_secs(20), poll_interval: Duration::from_millis(25) },
+            &plinth_engines::adapter::NoProgress,
+        ).await.expect("supervisor successor publishes after the update operation");
+        let successor = host.running().unwrap();
+        let successor_pid = successor.instance.clone();
+        let successor_port = successor.port;
+        drop(switch_gate);
+        let value = tokio::time::timeout(Duration::from_secs(30), update).await.expect("update joins").expect("join").expect("update report");
+        let supervisor_alive = host.running().is_some_and(|r| r.instance == successor_pid);
+        let backend = host.gateway.backend().map(|b| b.port);
+        eprintln!("R498697_SUPERVISOR value={} successor={successor_pid} successor_port={successor_port} supervisor_alive={supervisor_alive} backend={backend:?} running={:?}", value, host.running());
+        let _ = host.stop().await;
+        if host.adopted_run().is_some() {
+            let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+            let _ = inst.registry.stop_generation("alpha", token).await;
+        }
+        assert!(supervisor_alive, "the newer supervisor successor must not be stopped by the old adopted restart");
+        assert_eq!(backend, Some(successor_port));
     }
 }
