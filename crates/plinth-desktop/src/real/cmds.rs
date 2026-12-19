@@ -509,7 +509,7 @@ pub(super) async fn publish_instance(
     port: Option<u64>,
     watch: Option<instances::AdoptionWatch>,
 ) -> Result<(), UiErr> {
-    publish_instance_inner(app, Some(handle), layer, alias, port, watch, None).await
+    publish_instance_inner(app, Some(handle), layer, alias, port, watch, None, None).await
 }
 
 /// The publication with an optional Tauri handle: a backend test without a window still publishes
@@ -524,6 +524,7 @@ pub(super) async fn publish_instance_inner(
     // Outer None: no newly prepared snapshot, so the runner's own recorded launch choice is used.
     // Inner None is a real prepared automatic choice, never a later saved Off/file setting.
     effective_mmproj: Option<Option<plinth_engines::types::MmprojChoice>>,
+    effective_build: Option<plinth_engines::types::BuildRef>,
 ) -> Result<(), UiErr> {
     let port = match port {
         Some(p) if p != 0 => p as u16,
@@ -552,6 +553,9 @@ pub(super) async fn publish_instance_inner(
     let pid = view.pid.unwrap_or(0);
     let lib = plinth_engines::library::Library::new(&root);
     let mut info = plinth_engines::manage::run_info_for_instance(&lib, &def, port).map_err(|e| UiErr::of(e.coded()))?;
+    if let Some(build) = effective_build {
+        info.build = build;
+    }
     let mmproj = match effective_mmproj {
         Some(prepared) => prepared,
         None => view.mmproj.clone(),
@@ -853,7 +857,7 @@ pub(super) async fn instances_start_inner(app: &Arc<App>, handle: Option<&AppHan
             }
             return Err(UiErr::of(Coded::new(Code::InstanceInvalid).with("detail", format!("the active library changed to {} while instance {:?} was starting; it was stopped and not published", active_after_start.display(), alias))));
         }
-        publish_instance_inner(app, handle, &layer, alias, out["port"].as_u64(), watch, effective_mmproj).await?;
+        publish_instance_inner(app, handle, &layer, alias, out["port"].as_u64(), watch, effective_mmproj, None).await?;
     }
     Ok(out)
 }
@@ -991,7 +995,7 @@ pub(super) async fn instances_restart_inner(app: &Arc<App>, handle: Option<&AppH
     }
     // The restarted process has a fresh port and runner generation: republish the unified backend
     // and the desktop page for that exact new row, never leave `/v1` on the old port.
-    publish_instance_inner(app, handle, &layer, alias, out["start"]["port"].as_u64(), watch, effective_mmproj).await?;
+    publish_instance_inner(app, handle, &layer, alias, out["start"]["port"].as_u64(), watch, effective_mmproj, None).await?;
     Ok(out)
 }
 

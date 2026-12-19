@@ -1689,6 +1689,7 @@ impl EngineHost {
         let _op = self.op.lock().await;
         let running = self.supervisor.status().await.filter(|s| s.engine == engine && !matches!(s.state, crate::supervisor::InstanceState::Crashed { .. }));
         let adopted = self.adopted_run().filter(|_| self.running().is_some_and(|info| info.engine == engine));
+        let had_adopted = adopted.is_some();
         let mut opts = opts.clone();
         let mut restart = None;
         // Old builds are deleted only once the model that was running has started again on the new build (and not at all when
@@ -1723,6 +1724,11 @@ impl EngineHost {
             // generation before touching its build; the desktop preserves the page if this stop
             // fails, and clears it only after the runner actually releases its process and locks.
             self.stop_adopted_for_switch(&ad).await?;
+        }
+        if had_adopted {
+            // An adopted restart is republished by the desktop, not by `last_switch`. Never let
+            // the updater prune a pinned build that restart (or a later rollback) still needs.
+            opts.prune_old = false;
         }
         opts.engine_running = false;
         // what an undo has to put back: the pointer as it is now (the update rewrites it)

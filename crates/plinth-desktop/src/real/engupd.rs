@@ -403,6 +403,20 @@ fn update_result(r: &UpdateAndRestart) -> Value {
     })
 }
 
+/// The exact adopted definition to restart after an update, before the host stops it. The
+/// original pin is used unless the update really switched the active build.
+fn adopted_restart_match(app: &Arc<App>, host: &plinth_engines::host::EngineHost) -> Option<super::instance_adopt::AdoptMatch> {
+    let adopted = host.adopted_run()?;
+    let layer = app.instances.lock().unwrap().clone()?;
+    let def = layer.store.get(&adopted.alias).ok()?;
+    super::instance_adopt::find_for_row(
+        host.library.root(),
+        &def.model.library_id,
+        Some(def.model.size_bytes),
+        def.model.sha256.as_deref(),
+    )
+}
+
 /// After an update that stopped the model: the instance the window sees follows what the host really runs now.
 async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines::host::EngineHost, model_was_up: bool) {
     if !model_was_up {
@@ -530,6 +544,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         return Err(UiErr::new(Coded::new(Code::UpdateUnverified).with("build", info.latest_version.clone().unwrap_or_default()).with("via", via).with("has_token", false), &[]));
     }
     let host = engine::ensure_host(app, handle, &root).await?;
+    let adopted_restart = if model_up { adopted_restart_match(app, &host) } else { None };
     if model_up {
         let mut g = app.instance.lock().unwrap();
         g.state = "starting";
@@ -541,6 +556,16 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     let sink = Sink { app: app.clone(), handle: handle.clone(), task: task.to_string(), engine, cancel, stage: Mutex::new("lookup".into()), last_emit: Mutex::new(Instant::now() - Duration::from_secs(1)) };
     emit(app, handle, json!({ "task_id": task, "kind": "update", "engine": engine.as_str(), "state": "running", "stage": "lookup", "pct": Value::Null, "ts_ms": now_ms() }), false);
     let res = host.update_engine(&updater, engine, &UpdateOptions { smoke_model: sample, ..Default::default() }, if_running, &sink).await;
+    let follow_active = res.as_ref().ok().and_then(|r| r.update.as_ref()).is_some_and(|u| {
+        matches!(u.outcome, UpdateOutcome::Updated | UpdateOutcome::SwitchedToExisting)
+    });
+    let should_restart = adopted_restart.is_some() && host.adopted_run().is_none();
+    let restart_error = if should_restart {
+        let matched = adopted_restart.expect("checked above");
+        super::prepare::start_adopted_inner_with_follow_active(app, Some(handle), &matched, None, follow_active).await.err()
+    } else {
+        None
+    };
     sync_instance(app, handle, &host, model_up).await;
     let r = res.map_err(|e| match &e {
         // a model the person did not agree to stop is running now: nothing was stopped
@@ -550,7 +575,17 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     if let Some(u) = &r.update {
         app.log(handle, if u.outcome == UpdateOutcome::Failed { "warn" } else { "info" }, "engines", u.message.clone());
     }
-    Ok(update_result(&r))
+    let mut value = update_result(&r);
+    if let Some(err) = restart_error {
+        value["model"]["restarted"] = json!(false);
+        value["model"]["restart_error"] = json!(true);
+        value["model"]["restart_detail"] = json!(err.english());
+    } else if should_restart {
+        value["model"]["restarted"] = json!(true);
+        value["model"]["restart_error"] = json!(false);
+        value["model"]["old_build_restarted"] = json!(true);
+    }
+    Ok(value)
 }
 
 #[derive(Deserialize)]

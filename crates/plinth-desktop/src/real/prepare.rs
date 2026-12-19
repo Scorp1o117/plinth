@@ -1846,6 +1846,18 @@ pub(super) async fn start_adopted_inner(
     matched: &super::instance_adopt::AdoptMatch,
     approved_shards: Option<&[Value]>,
 ) -> Result<(), UiErr> {
+    start_adopted_inner_with_follow_active(app, h, matched, approved_shards, false).await
+}
+
+/// An update restart follows the active build only when the update really switched builds;
+/// otherwise the exact original pin is kept. The approved definition itself is never rewritten.
+pub(super) async fn start_adopted_inner_with_follow_active(
+    app: &Arc<App>,
+    h: Option<&AppHandle>,
+    matched: &super::instance_adopt::AdoptMatch,
+    approved_shards: Option<&[Value]>,
+    follow_active: bool,
+) -> Result<(), UiErr> {
     let _gate = app.switch_gate.lock().await;
     let root = matched.library_root.clone();
     let active = app.library_root().await;
@@ -1883,7 +1895,16 @@ pub(super) async fn start_adopted_inner(
     }
     // Validate and prepare the successor before stopping the model that works now. A missing
     // model/build/config refusal leaves the current adopted/supervisor publication untouched.
-    let mut launch = super::instances::prepare_definition_launch(&layer, &definition).await?;
+    // Only this in-memory launch follows a successful update's new active build. The instance
+    // definition and its original approval remain unchanged on disk and for all safety checks.
+    let launch_definition = if follow_active {
+        let mut d = definition.clone();
+        d.engine.follow_active = true;
+        d
+    } else {
+        definition.clone()
+    };
+    let mut launch = super::instances::prepare_definition_launch(&layer, &launch_definition).await?;
     #[cfg(test)]
     app.cross_test_gate("adopted.before.operation").await;
     let host = super::engine::host_for_root(app, &root).await?;
@@ -1932,6 +1953,11 @@ pub(super) async fn start_adopted_inner(
     let result: Result<(), UiErr> = async {
         let watch = super::instances::subscribe_adoption(&layer, &matched.alias).await;
         let effective_mmproj = Some(launch.prepared.options.mmproj.clone());
+        let effective_build = if follow_active {
+            Some(launch_definition.resolve_engine(&layer.library).map_err(|e| UiErr::of(e.coded()))?.build)
+        } else {
+            None
+        };
         let prepared = super::instances::PreparedStart { definition, launch };
         let row = super::instances::start_prepared(&layer, prepared).await?;
         #[cfg(test)]
@@ -1948,7 +1974,7 @@ pub(super) async fn start_adopted_inner(
             }
             return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the active library changed to {} while instance {:?} was starting; it was stopped and not published", active_after_start.display(), matched.alias)))], &[]));
         }
-        super::cmds::publish_instance_inner(app, h, &layer, &matched.alias, row["port"].as_u64(), watch, effective_mmproj).await?;
+        super::cmds::publish_instance_inner(app, h, &layer, &matched.alias, row["port"].as_u64(), watch, effective_mmproj, effective_build).await?;
         Ok(())
     }
     .await;
@@ -3154,6 +3180,39 @@ mod tests {
         let _ = inst.registry.stop_generation("alpha", token).await;
         let beta = inst.registry.runner_handle("beta").await.unwrap().token();
         let _ = inst.registry.stop_generation("beta", beta).await;
+    }
+
+    /// A successful update restart follows the new active build in memory only; the original
+    /// pinned definition is untouched, and a later ordinary start uses that pin again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_restart_follows_active_without_rewriting_the_pinned_definition() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let build_dir = lib.root().join("engines/llama_cpp/b101-cpu");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::write(build_dir.join("llama-server.exe"), b"fake-new").unwrap();
+        std::fs::write(build_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b101", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts pinned");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let stopped = inst.registry.stop_generation("alpha", token).await.unwrap();
+        assert!(stopped.error.is_none());
+
+        start_adopted_inner_with_follow_active(&app, None, &matched_a, None, true).await.expect("update restart follows active");
+        assert_eq!(host.running().unwrap().build.version, "b101", "the update restart uses the new active build");
+        assert!(!inst.store.get("alpha").unwrap().engine.follow_active, "the persisted pin is not rewritten");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let stopped = inst.registry.stop_generation("alpha", token).await.unwrap();
+        assert!(stopped.error.is_none());
+
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("ordinary start uses the original pin");
+        assert_eq!(host.running().unwrap().build.version, "b100");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let _ = inst.registry.stop_generation("alpha", token).await;
     }
 
     /// r4966929547: the Studio direct adopted start (`start_adopted`, shared by Prepare's adopt plan)
