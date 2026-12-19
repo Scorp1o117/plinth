@@ -662,7 +662,7 @@ function setCtx(n) {
 }
 
 function devicesControl(v, d) {
-  const all = cardsOf(), mode = deviceMode(v), picked = chosenOf(v), llama = T.engine === 'llama_cpp';
+  const all = cardsOf(), mode = deviceMode(v.devices), picked = chosenOf(v.devices), llama = T.engine === 'llama_cpp';
   const label = (g) => th('tuning.device_card', { n: g.n, name: g.name, vram: raw(Number(g.vram_gb || 0).toFixed(1)) });
   const boxes = all.length
     ? `<div class="param-grid" id="p-devices-list">${all.map((g) => `<label class="switch"><input type="checkbox" data-p="devices" value="${g.n}" ${picked.includes(g.n) ? 'checked' : ''} ${mode === 'chosen' && !d ? '' : 'disabled'}><span class="track"></span><span>${label(g)}</span></label>`).join('')}</div>`
