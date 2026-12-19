@@ -1505,6 +1505,7 @@ mod native_pack_approval {
             file: pack.file_name().unwrap().to_string_lossy().into_owned(),
             size,
             mtime_ns,
+            backend: build.build.backend.as_str().to_string(),
             asked: false,
             why: Some("the stub exe does not run".into()),
             observations: vec![Observation {

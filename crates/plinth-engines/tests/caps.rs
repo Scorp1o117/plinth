@@ -1270,6 +1270,115 @@ fn the_native_control_question_uses_the_builds_own_backend() {
     );
 }
 
+/// A same-size/same-mtime rename changes the name the control reads for a native pack: the in-memory cache and the persisted model
+/// record must both ask again, in both directions (a No becomes Yes, and back to No), while an unchanged file still hits the record.
+#[test]
+fn a_renamed_native_pack_is_probed_again_in_both_directions_and_an_unchanged_file_hits() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    let (f, _, old) = native_fixture(&py, "0.1.77", "MyModel.strata");
+    let new = old.with_file_name("Qwen4-35B-A3B-Balanced-v3-abliterated.strata");
+    let build = f.build();
+
+    // Preview first: only the in-process native cache can answer after the rename (no record is written).
+    let before = caps::pack_caps_with(&f.lib, &build, &old, Mode::Preview, &quick());
+    assert_eq!((before.kept.state, before.family_model_name.as_deref()), (Tri::No, None), "{:?}", before.kept);
+    let old_meta = std::fs::metadata(&old).unwrap();
+    let old_mtime = record::mtime_ns(&old_meta);
+    std::fs::rename(&old, &new).unwrap();
+    let new_meta = std::fs::metadata(&new).unwrap();
+    assert_eq!((new_meta.len(), record::mtime_ns(&new_meta)), (old_meta.len(), old_mtime), "the rename keeps size and modification time");
+    let memory = caps::pack_caps_with(&f.lib, &build, &new, Mode::Preview, &quick());
+    assert_eq!((memory.kept.state, memory.family_model_name.as_deref()), (Tri::Yes, Some("qwen4-35b-a3b-balanced")), "{:?}", memory.kept);
+
+    // Record the renamed file: the persisted record holds the new name and backend.
+    let recorded = caps::pack_caps_with(&f.lib, &build, &new, Mode::Record, &quick());
+    assert_eq!((recorded.kept.state, recorded.family_model_name.as_deref()), (Tri::Yes, Some("qwen4-35b-a3b-balanced")), "{:?}", recorded.kept);
+    let r = f.record();
+    let model = r["models"].as_object().unwrap().values().next().unwrap();
+    assert_eq!(model["file"], "Qwen4-35B-A3B-Balanced-v3-abliterated.strata", "{r}");
+    assert_eq!(model["backend"], "cuda13", "{r}");
+    assert_eq!(r["rules"], record::RULES);
+    assert!(record::RULES > 5, "a record made before the name/backend guard is invalidated");
+
+    // The unchanged file hits the record: neither a record rewrite nor a new answer time.
+    let kept = std::fs::read(f.record_path()).unwrap();
+    let again = caps::pack_caps_with(&f.lib, &build, &new, Mode::Record, &quick());
+    assert_eq!((again.kept.state, again.family_model_name.as_deref()), (Tri::Yes, Some("qwen4-35b-a3b-balanced")));
+    assert_eq!(again.kept.at, recorded.kept.at, "the unchanged answer comes from the record");
+    assert_eq!(std::fs::read(f.record_path()).unwrap(), kept, "an unchanged hit does not rewrite the record");
+
+    // Back to the old name with the same bytes, size and time: the persisted Yes must not be reused for it.
+    std::fs::rename(&new, &old).unwrap();
+    let back_meta = std::fs::metadata(&old).unwrap();
+    assert_eq!((back_meta.len(), record::mtime_ns(&back_meta)), (old_meta.len(), old_mtime));
+    let back = caps::pack_caps_with(&f.lib, &build, &old, Mode::Preview, &quick());
+    assert_eq!((back.kept.state, back.family_model_name.as_deref()), (Tri::No, None), "{:?}", back.kept);
+    let back_record = caps::pack_caps_with(&f.lib, &build, &old, Mode::Record, &quick());
+    assert_eq!((back_record.kept.state, back_record.family_model_name.as_deref()), (Tri::No, None), "{:?}", back_record.kept);
+    let r = f.record();
+    let model = r["models"].as_object().unwrap().values().next().unwrap();
+    assert_eq!(model["file"], "MyModel.strata", "{r}");
+}
+
+/// A persisted answer made on one backend must not answer for another backend of the same build, folder, pack and control.
+#[test]
+fn a_persisted_native_answer_is_isolated_by_backend() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    let (f, ctl, pack) = native_fixture(&py, "0.1.77", "Qwen4-35B-A3B-Balanced-v3-abliterated.strata");
+    std::fs::write(ctl.join("serve").join("qwen4_kind.py"), NATIVE_BACKEND_KIND_PY).unwrap();
+    let mut build = f.build();
+
+    let cuda = caps::pack_caps_with(&f.lib, &build, &pack, Mode::Record, &quick());
+    assert_eq!(cuda.kept.state, Tri::Yes, "the control keeps --vision on CUDA: {:?}", cuda.kept);
+    let r = f.record();
+    assert_eq!(r["models"].as_object().unwrap().values().next().unwrap()["backend"], "cuda13", "{r}");
+
+    // CUDA record stays valid for CUDA, but Preview on SYCL must not reuse it: the control says No for SYCL.
+    build.build.backend = plinth_engines::types::Backend::Sycl;
+    let sycl = caps::pack_caps_with(&f.lib, &build, &pack, Mode::Preview, &quick());
+    assert_eq!(sycl.kept.state, Tri::No, "the control said No for this backend: {:?}", sycl.kept);
+    assert!(matches!(&sycl.kept.evidence, Evidence::ControlSaid { output, .. } if output.contains("backend sycl")), "{:?}", sycl.kept);
+
+    // Recording on SYCL replaces the persisted answer with the SYCL one; going back to CUDA asks again (and says Yes).
+    let sycl_recorded = caps::pack_caps_with(&f.lib, &build, &pack, Mode::Record, &quick());
+    assert_eq!(sycl_recorded.kept.state, Tri::No);
+    let r = f.record();
+    assert_eq!(r["models"].as_object().unwrap().values().next().unwrap()["backend"], "sycl", "{r}");
+    build.build.backend = plinth_engines::types::Backend::Cuda13;
+    let cuda_again = caps::pack_caps_with(&f.lib, &build, &pack, Mode::Preview, &quick());
+    assert_eq!(cuda_again.kept.state, Tri::Yes, "the SYCL record must not answer for CUDA: {:?}", cuda_again.kept);
+}
+
+/// A stale record made under rules before the name/backend guard is ignored and the pack is asked again.
+#[test]
+fn an_old_rules_native_record_is_not_reused() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    let (f, _, pack) = native_fixture(&py, "0.1.77", KNOWN_PACK);
+    let build = f.build();
+    let first = caps::pack_caps_with(&f.lib, &build, &pack, Mode::Record, &quick());
+    assert_eq!(first.kept.state, Tri::Yes, "{:?}", first.kept);
+    let mut r = f.record();
+    // Rules 5 is what 8eda3b0 wrote: a stale No under those rules must not be read by the fixed reader.
+    r["rules"] = serde_json::json!(5);
+    let model = r["models"].as_object_mut().unwrap().values_mut().next().unwrap();
+    model["observations"] = serde_json::json!([{
+        "cap": "native_vision_kept_by_control", "state": "no",
+        "evidence": {"kind": "control_said", "function": "serve.qwen4_kind.extra_args", "input": "old", "output": "old stale No"},
+        "at": "2026-12-19T00:00:00Z"
+    }]);
+    model["raw"] = serde_json::json!({});
+    std::fs::write(f.record_path(), serde_json::to_vec(&r).unwrap()).unwrap();
+
+    let c = caps::of_with_model(&f.lib, &build, &pack, Mode::Preview);
+    assert!(!c.from_record, "the older rules must invalidate the whole record: {:?}", c.notes);
+    assert!(c.notes.iter().any(|n| n.contains("rules")), "{:?}", c.notes);
+    assert_eq!(c.get(Cap::NativeVisionKeptByControl).state, Tri::Yes, "the pack is asked again: {:?}", c.get(Cap::NativeVisionKeptByControl));
+    let recorded = caps::pack_caps_with(&f.lib, &build, &pack, Mode::Record, &quick());
+    assert_eq!((recorded.kept.state, recorded.family_model_name.as_deref()), (Tri::Yes, Some("qwen4-35b-a3b-compact")));
+    assert_eq!(f.record()["rules"], record::RULES);
+    assert!(record::RULES > 5);
+}
+
 #[test]
 fn a_control_that_cannot_be_asked_is_unknown_for_the_native_route_and_never_a_no() {
     let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
