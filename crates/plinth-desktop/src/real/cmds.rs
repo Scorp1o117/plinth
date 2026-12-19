@@ -509,7 +509,7 @@ pub(super) async fn publish_instance(
     port: Option<u64>,
     watch: Option<instances::AdoptionWatch>,
 ) -> Result<(), UiErr> {
-    publish_instance_inner(app, Some(handle), layer, alias, port, watch).await
+    publish_instance_inner(app, Some(handle), layer, alias, port, watch, None).await
 }
 
 /// The publication with an optional Tauri handle: a backend test without a window still publishes
@@ -521,6 +521,7 @@ pub(super) async fn publish_instance_inner(
     alias: &str,
     port: Option<u64>,
     watch: Option<instances::AdoptionWatch>,
+    effective_mmproj: Option<plinth_engines::types::MmprojChoice>,
 ) -> Result<(), UiErr> {
     let port = match port {
         Some(p) if p != 0 => p as u16,
@@ -548,7 +549,9 @@ pub(super) async fn publish_instance_inner(
     let runner_generation = runner_token.generation;
     let pid = view.pid.unwrap_or(0);
     let lib = plinth_engines::library::Library::new(&root);
-    let info = plinth_engines::manage::run_info_for_instance(&lib, &def, port).map_err(|e| UiErr::of(e.coded()))?;
+    let mut info = plinth_engines::manage::run_info_for_instance(&lib, &def, port).map_err(|e| UiErr::of(e.coded()))?;
+    let mmproj = effective_mmproj.or_else(|| info.options.mmproj.clone());
+    info.options.mmproj = mmproj.clone();
     let Some(publication_generation) = host.adopt_runner_run(info, runner_generation, runner.clone(), host_events) else {
         return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", alias.to_string()).with("detail", "the instance exited before it could be published")));
     };
@@ -572,6 +575,7 @@ pub(super) async fn publish_instance_inner(
     let page_token = token.clone();
     {
         let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
+        let mmproj = mmproj.clone();
         engine::set_instance_opt(app, handle, move |i| {
             i.state = "running";
             i.port = port;
@@ -585,6 +589,7 @@ pub(super) async fn publish_instance_inner(
             i.ctx = ctx;
             i.started_ms = super::state::now_ms();
             i.library_id = Some(library_id);
+            i.mmproj = mmproj;
             i.instance_id = page_token;
             i.owner = Owner::Ui;
         });
@@ -817,6 +822,10 @@ pub(super) async fn instances_start_inner(app: &Arc<App>, handle: Option<&AppHan
         }
     }
     let watch = instances::subscribe_adoption(&layer, alias).await;
+    let effective_mmproj = match &prepared {
+        instances::PreparedStartOutcome::Prepared(prepared) => prepared.launch.prepared.options.mmproj.clone(),
+        instances::PreparedStartOutcome::AlreadyRunning { .. } => None,
+    };
     let outcome = engine::stop_current_adopted_for_start(app, handle, alias, false).await?;
     drop(library_guard);
     let out = match prepared {
@@ -839,7 +848,7 @@ pub(super) async fn instances_start_inner(app: &Arc<App>, handle: Option<&AppHan
             }
             return Err(UiErr::of(Coded::new(Code::InstanceInvalid).with("detail", format!("the active library changed to {} while instance {:?} was starting; it was stopped and not published", active_after_start.display(), alias))));
         }
-        publish_instance_inner(app, handle, &layer, alias, out["port"].as_u64(), watch).await?;
+        publish_instance_inner(app, handle, &layer, alias, out["port"].as_u64(), watch, effective_mmproj).await?;
     }
     Ok(out)
 }
@@ -956,6 +965,7 @@ pub(super) async fn instances_restart_inner(app: &Arc<App>, handle: Option<&AppH
     let stopped = instances::stop(&layer, alias).await?;
     drop(library_guard);
     instances::refresh_launch_hardware(&host, &mut prepared.launch).await;
+    let effective_mmproj = prepared.launch.prepared.options.mmproj.clone();
     let started = instances::start_prepared(&layer, prepared).await?;
     let active_after_start = app.library_root().await;
     if !same_instance_root(&active_after_start, &root) {
@@ -976,7 +986,7 @@ pub(super) async fn instances_restart_inner(app: &Arc<App>, handle: Option<&AppH
     }
     // The restarted process has a fresh port and runner generation: republish the unified backend
     // and the desktop page for that exact new row, never leave `/v1` on the old port.
-    publish_instance_inner(app, handle, &layer, alias, out["start"]["port"].as_u64(), watch).await?;
+    publish_instance_inner(app, handle, &layer, alias, out["start"]["port"].as_u64(), watch, effective_mmproj).await?;
     Ok(out)
 }
 

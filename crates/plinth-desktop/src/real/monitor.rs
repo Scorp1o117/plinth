@@ -830,6 +830,20 @@ mod tests {
         assert_eq!(i.message.as_ref().map(|m| m.code), Some(Code::InstRemoteRunning));
     }
 
+    /// A monitor takeover reads the effective projector choice published by the adopted launch;
+    /// it never replaces an explicit file or Off with automatic pairing.
+    #[test]
+    fn a_takeover_preserves_the_published_projector_choice() {
+        let mut info = auto_run();
+        let projector = std::path::PathBuf::from("D:/vision/explicit.gguf");
+        info.options.mmproj = Some(plinth_engines::MmprojChoice::File(projector.clone()));
+        let page = instance_from_parts(&info, "repo".into(), "f.gguf".into(), "repo".into(), 17870, 1, None, 0);
+        assert_eq!(page.mmproj, Some(plinth_engines::MmprojChoice::File(projector)));
+        info.options.mmproj = Some(plinth_engines::MmprojChoice::Off);
+        let off = instance_from_parts(&info, "repo".into(), "f.gguf".into(), "repo".into(), 17870, 1, None, 0);
+        assert_eq!(off.mmproj, Some(plinth_engines::MmprojChoice::Off));
+    }
+
     /// The watch takes over the published model: running, the origin the metrics events cannot carry (the badge source),
     /// the generation and the engine instance the monitor now owns.
     #[tokio::test]

@@ -799,6 +799,10 @@ pub fn run_info_for_instance(
     let selected = def.resolve_engine(library)?.build;
     let mut options = instance_options(def)?;
     options.build = Some(selected.clone());
+    // Publication is a description of the same saved launch the registry prepared, not a fresh
+    // automatic-vision guess. The adopted-start path overlays the prepared effective choice below;
+    // this fallback also preserves an explicit choice for an already-running publication.
+    options.mmproj = crate::modelmeta::vision_choice(library, &def.model.library_id)?;
     let ident = crate::instances::model::resolve(library, &def.model, &NoProgress)?;
     Ok(crate::host::RunInfo {
         engine: def.engine.id,
@@ -914,7 +918,12 @@ impl Management for HostManager {
     fn stop(&self) -> BoxFut<'_, Result<(), ManageError>> {
         Box::pin(async move {
             let host = self.inner.host.upgrade().ok_or_else(|| ManageError::new(503, Code::Unavailable, "Plinth is shutting down"))?;
+            let had_adopted = host.adopted_run().is_some();
             match host.stop().await {
+                Ok(_) | Err(Error::NotRunning) if had_adopted => {
+                    *self.inner.state.lock().unwrap() = LoadState::Idle;
+                    Ok(())
+                }
                 Ok(_) => {
                     *self.inner.state.lock().unwrap() = LoadState::Idle;
                     Ok(())

@@ -1931,6 +1931,7 @@ pub(super) async fn start_adopted_inner(
     });
     let result: Result<(), UiErr> = async {
         let watch = super::instances::subscribe_adoption(&layer, &matched.alias).await;
+        let effective_mmproj = launch.prepared.options.mmproj.clone();
         let prepared = super::instances::PreparedStart { definition, launch };
         let row = super::instances::start_prepared(&layer, prepared).await?;
         #[cfg(test)]
@@ -1947,7 +1948,7 @@ pub(super) async fn start_adopted_inner(
             }
             return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the active library changed to {} while instance {:?} was starting; it was stopped and not published", active_after_start.display(), matched.alias)))], &[]));
         }
-        super::cmds::publish_instance_inner(app, h, &layer, &matched.alias, row["port"].as_u64(), watch).await?;
+        super::cmds::publish_instance_inner(app, h, &layer, &matched.alias, row["port"].as_u64(), watch, effective_mmproj).await?;
         Ok(())
     }
     .await;
@@ -2876,7 +2877,8 @@ mod tests {
     impl plinth_engines::instances::InstanceLauncher for RealChildLauncher {
         fn prepare<'a>(&'a self, definition: &'a plinth_engines::instances::Instance) -> plinth_engines::instances::LaunchFut<'a, Result<plinth_engines::instances::InstanceLaunch, plinth_engines::manage::ManageError>> {
             let alias = definition.alias.clone();
-            let lib_root = self.lib.root().to_path_buf();
+            let lib = self.lib.clone();
+            let lib_root = lib.root().to_path_buf();
             let model_path = lib_root.join("models").join(definition.model.library_id.replace('/', std::path::MAIN_SEPARATOR_STR));
             let size = definition.model.size_bytes;
             Box::pin(async move {
@@ -2901,6 +2903,7 @@ mod tests {
                     },
                     options: plinth_engines::types::LaunchOptions {
                         alias: Some(alias.clone()),
+                        mmproj: plinth_engines::modelmeta::vision_choice(&lib, &definition.model.library_id)?,
                         context: Some(512),
                         tuning: plinth_engines::types::Tuning { devices: Some(plinth_engines::hardware::Devices::Cpu), ..Default::default() },
                         ..Default::default()
@@ -2924,6 +2927,8 @@ mod tests {
 
     async fn desktop_start_rig(t: &tempfile::TempDir) -> (Arc<App>, plinth_engines::Library, Arc<crate::real::instances::Instances>, Arc<plinth_engines::host::EngineHost>, String, String) {
         let lib = plinth_engines::Library::new(t.path().join("lib"));
+        // The gateway carries the test process's local proof so the real chat attachment path
+        // can exercise signed loopback requests without touching the user's credential store.
         let id_a = "local/alpha/main/alpha.gguf";
         let id_b = "local/beta/main/beta.gguf";
         for (id, bytes) in [(id_a, &b"GGUF-ALPHA"[..]), (id_b, &b"GGUF-BETA!"[..])] {
@@ -2952,7 +2957,11 @@ mod tests {
         let data = t.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
         let inst = Arc::new(crate::real::instances::Instances::build(&lib, None, Arc::new(RealChildLauncher { lib: lib.clone() }), &data, true).unwrap());
-        let gw = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+        let gw = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            local_token: crate::real::hub::local_token(),
+            ..Default::default()
+        }).await.unwrap();
         let host = Arc::new(plinth_engines::host::EngineHost::new(lib.clone(), gw));
         host.set_adopted_registry(Some(inst.registry.clone()));
         let app = Arc::new(App::for_test(t.path()));
@@ -2960,6 +2969,73 @@ mod tests {
         *app.slot.lock().await = crate::real::state::Slot::Host(host.clone());
         *app.instances.lock().unwrap() = Some(inst.clone());
         (app, lib, inst, host, id_a.into(), id_b.into())
+    }
+
+    /// The direct adopted page and host publication carry the exact explicit projector the
+    /// prepared launch used, even when automatic pairing could not find that file beside the model.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn adopted_start_publishes_the_effective_explicit_projector() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, _inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let projector = lib.root().join("models/local/vision/main/explicit.gguf");
+        std::fs::create_dir_all(projector.parent().unwrap()).unwrap();
+        std::fs::write(&projector, arch_gguf_bytes("clip", "explicit adopted projector")).unwrap();
+        let store = plinth_engines::modelmeta::ModelStore::new(&lib);
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::File { file: "local/vision/main/explicit.gguf".into() }).unwrap();
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts with its prepared projector");
+
+        let page = app.instance.lock().unwrap().clone();
+        assert_eq!(page.mmproj, Some(plinth_engines::MmprojChoice::File(projector.clone())), "the adopted page records the prepared explicit choice");
+        assert_eq!(host.running().unwrap().options.mmproj, Some(plinth_engines::MmprojChoice::File(projector.clone())), "the host publication carries the same choice");
+        let vision = crate::real::chat::vision_state(app.clone(), &page).await.expect("adopted explicit projector vision state");
+        assert_eq!(vision.projector.as_deref(), Some(projector.as_path()));
+        assert!(plinth_engines::attachments::accepts_images(&vision), "chat images remain enabled for the actual adopted launch: {vision:?}");
+        *app.gateway_addr.lock().unwrap() = host.gateway.addr().to_string();
+        let facts = crate::real::chat::run_facts(&app, &page).await;
+        assert!(facts.images, "the live adopted gateway accepts image attachments: {:?} {:?}", facts.state, facts.run);
+
+        // Send a real data-URL attachment through the adopted loopback chat. A monitor takeover
+        // reads the same host RunInfo checked above, so it cannot repair the page to automatic/Off.
+        use tauri::Listener;
+        let handle = tauri::Builder::default().any_thread().manage(app.clone())
+            .build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone();
+        let events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let events2 = events.clone();
+        handle.listen("chat://delta", move |event| {
+            events2.lock().unwrap().push(serde_json::from_str(event.payload()).unwrap());
+        });
+        let messages = || vec![json!({
+            "role": "user", "content": "inspect this pixel",
+            "attachments": [{"kind": "image", "name": "pixel.png", "size": 1, "mime": "image/png", "url": "data:image/png;base64,iVBORw0KGgo="}]
+        })];
+        crate::real::chat::run_chat(app.clone(), handle.clone(), "adopted-image".into(), messages(), None).await;
+        let sent = events.lock().unwrap().clone();
+        let done = sent.iter().rev().find(|e| e["id"] == "adopted-image" && e["done"] == true).expect("image chat completes");
+        let chat_logs = app.logs.lock().unwrap().iter().map(|l| format!("{} {}: {}", l.level, l.source, l.text)).collect::<Vec<_>>();
+        assert!(done.get("error").is_none(), "the actual image attachment was accepted, not refused: {sent:?}; logs={chat_logs:?}");
+
+        {
+            let _gate = app.switch_gate.lock().await;
+            crate::real::engine::stop_instance_locked_inner(&app, None).await.expect("alpha stops after the image check");
+        }
+
+        // Explicit Off is equally part of the launch truth: the next adopted start publishes Off
+        // and the same real attachment is refused before any engine request is made.
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::Off).unwrap();
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha restarts with explicit Off");
+        let off_page = app.instance.lock().unwrap().clone();
+        assert_eq!(off_page.mmproj, Some(plinth_engines::MmprojChoice::Off));
+        assert_eq!(host.running().unwrap().options.mmproj, Some(plinth_engines::MmprojChoice::Off));
+        assert!(!crate::real::chat::run_facts(&app, &off_page).await.images, "Off disables image attachments for this exact run");
+        crate::real::chat::run_chat(app.clone(), handle, "adopted-image-off".into(), messages(), None).await;
+        let refused = events.lock().unwrap().clone();
+        let off_done = refused.iter().rev().find(|e| e["id"] == "adopted-image-off" && e["done"] == true).expect("Off refusal completes");
+        assert!(off_done.get("error").is_some(), "explicit Off really refuses the image attachment: {refused:?}");
+
+        let _gate = app.switch_gate.lock().await;
+        crate::real::engine::stop_instance_locked_inner(&app, None).await.expect("Off alpha stops after the check");
     }
 
     /// r4966929547: the Studio direct adopted start (`start_adopted`, shared by Prepare's adopt plan)

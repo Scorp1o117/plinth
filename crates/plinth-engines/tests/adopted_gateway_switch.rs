@@ -11,19 +11,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{local_token, run_fake_engine, signed, FakeAdapter};
+use plinth_engines::adapter::NoProgress;
 use plinth_engines::contract::fake::{FakeConfig, FakeEngine};
 use plinth_engines::contract::{Engine, EngineBuild, ModelFormat, ModelRef as ContractModelRef, Prepared as ContractPrepared};
 use plinth_engines::gateway::{Gateway, GatewayConfig};
 use plinth_engines::hardware::{Devices, HardwareFacts};
-use plinth_engines::host::{EngineHost, LoadOrigin, RunInfo};
+use plinth_engines::host::{EngineHost, IfRunning, LoadOrigin, RunInfo};
 use plinth_engines::instances::registry::InstanceStart;
 use plinth_engines::instances::{EngineRef, Instance, InstanceRegistry, InstanceStore, LaunchParams, ModelRef as InstanceModelRef};
 use plinth_engines::library::Library;
-use plinth_engines::manage::{AdapterFactory, HostManager};
+use plinth_engines::manage::{AdapterFactory, HostManager, Management};
 use plinth_engines::port::PortRegistry;
 use plinth_engines::runner::{RunnerState, RunnerToken};
 use plinth_engines::supervisor::StartOptions;
 use plinth_engines::types::{Backend, BuildRef, EngineId, LaunchOptions, Preset, PresetId, Tuning};
+use plinth_engines::update::{UpdateOptions, Updater};
 use plinth_hub::gguf::builder::{GgufBuilder, V};
 use serde_json::{json, Value};
 
@@ -123,6 +125,17 @@ fn run_info(alias: &str, port: u16) -> RunInfo {
 
 fn port_free(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+fn process_stopped(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        !plinth_engines::job::process_alive(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        !std::path::PathBuf::from(format!("/proc/{pid}")).exists()
+    }
 }
 
 async fn wait_until(mut check: impl FnMut() -> bool, within: Duration, what: &str) {
@@ -439,4 +452,88 @@ async fn gateway_switch_probing_serializes_concurrent_registry_adoption_without_
     assert!(!orphan_port, "ORPHAN: alpha2 port stayed bound after beta published");
     assert!(!orphan_lock, "ORPHAN: alpha2 model lock stayed held after beta published");
     assert!(!orphan_runner, "ORPHAN: alpha2 runner stayed Running after beta published");
+}
+
+/// The management API must stop the registry child, not merely clear the host's adopted page.
+#[tokio::test(flavor = "multi_thread")]
+async fn management_stop_after_adoption_releases_the_exact_runner() {
+    let rig = rig(None).await;
+    let c = client();
+    let (status, _retry, body) = post(&c, &rig.base, "/plinth/v1/stop", &json!({})).await;
+    assert_eq!(status, 200, "the real POST /plinth/v1/stop succeeds: {body}");
+    assert!(process_stopped(rig.alpha_pid), "the adopted child was actually stopped");
+    assert!(port_free(rig.alpha_port), "the adopted port was released");
+    assert!(plinth_engines::mtp::maintenance_lock(&rig.alpha_lock_path).is_ok(), "the adopted model lock was released");
+    assert!(rig.host.adopted_run().is_none() && rig.host.running().is_none());
+    assert!(rig.host.gateway.backend().is_none(), "the adopted route was cleared only after cleanup");
+}
+
+/// A failed management cleanup retains the exact adopted route and can be retried; it never
+/// reports success while the old process still owns the model.
+#[tokio::test(flavor = "multi_thread")]
+async fn management_stop_failure_keeps_adopted_ownership_until_retry() {
+    let rig = rig(Some(Duration::from_secs(4))).await;
+    let c = client();
+    let (status, _retry, body) = post(&c, &rig.base, "/plinth/v1/stop", &json!({})).await;
+    assert_eq!(status, 500, "injected cleanup failure reaches the management caller: {body}");
+    assert_eq!(body["error"]["type"].as_str(), Some("stop_failed"), "{body}");
+    assert!(plinth_engines::job::process_alive(rig.alpha_pid), "failed cleanup leaves the child alone");
+    assert!(!port_free(rig.alpha_port), "failed cleanup leaves the port owned");
+    assert!(plinth_engines::mtp::maintenance_lock(&rig.alpha_lock_path).is_err(), "failed cleanup leaves the model locked");
+    assert_eq!(rig.host.adopted_run().map(|a| a.generation), Some(rig.alpha_pub), "adopted ownership is retained for retry");
+    assert_eq!(rig.host.gateway.backend().map(|b| b.port), Some(rig.alpha_port), "the live route is retained");
+
+    tokio::time::sleep(Duration::from_millis(4300)).await;
+    let (retry_status, _retry_after, retry_body) = post(&c, &rig.base, "/plinth/v1/stop", &json!({})).await;
+    assert_eq!(retry_status, 200, "the exact adopted stop succeeds after the fault window: {retry_body}");
+    assert!(process_stopped(rig.alpha_pid));
+    assert!(port_free(rig.alpha_port));
+    assert!(plinth_engines::mtp::maintenance_lock(&rig.alpha_lock_path).is_ok());
+    assert!(rig.host.adopted_run().is_none() && rig.host.gateway.backend().is_none());
+
+    // A late terminal event from the old alpha cannot stop or clear the successor.
+    let (status, _retry, body) = post(&c, &rig.base, "/v1/chat/completions", &json!({"model": "beta", "messages": [{"role": "user", "content": "hi"}]})).await;
+    assert_eq!(status, 200, "the successor starts only after the old cleanup released everything: {body}");
+    assert_eq!(body["seen_model"], "beta", "{body}");
+    assert_eq!(rig.host.running().map(|r| r.model_name), Some("beta".to_string()));
+    rig.host.stop().await.expect("the successor itself stops normally");
+}
+
+/// Update and rollback confirmation applies to adopted ownership too. A refusal happens before
+/// any build work and leaves the exact runner, route and model lock untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn update_and_rollback_refusal_preserve_the_adopted_run() {
+    let rig = rig(None).await;
+    let updater = Updater::new(rig.lib.clone(), &[], None).unwrap();
+    let update = rig.host.update_engine(&updater, EngineId::LlamaCpp, &UpdateOptions::default(), IfRunning::Refuse, &NoProgress).await;
+    assert!(matches!(update, Err(plinth_engines::Error::AlreadyRunning { .. })), "update must name the live adopted model: {update:?}");
+    let rollback = rig.host.rollback_engine(&updater, EngineId::LlamaCpp, IfRunning::Refuse).await;
+    assert!(matches!(rollback, Err(plinth_engines::Error::AlreadyRunning { .. })), "rollback must name the live adopted model: {rollback:?}");
+    assert_eq!(rig.host.adopted_run().map(|a| a.generation), Some(rig.alpha_pub));
+    assert_eq!(rig.host.gateway.backend().map(|b| b.port), Some(rig.alpha_port));
+    assert!(plinth_engines::job::process_alive(rig.alpha_pid));
+    assert!(plinth_engines::mtp::maintenance_lock(&rig.alpha_lock_path).is_err());
+    rig.manager.stop().await.expect("cleanup after the refusal checks");
+}
+
+/// Once the person authorizes build work, an adopted runner is really stopped before the
+/// updater can touch its build. The isolated updater has no release source, so the later error
+/// is expected; ownership and page synchronization must follow the stopped process, not that error.
+#[tokio::test(flavor = "multi_thread")]
+async fn permitted_update_and_rollback_stop_the_adopted_run_before_build_work() {
+    let rig1 = rig(None).await;
+    let updater = Updater::new(rig1.lib.clone(), &[], None).unwrap();
+    let outcome = rig1.host.update_engine(&updater, EngineId::LlamaCpp, &UpdateOptions::default(), IfRunning::StopUpdateRestart, &NoProgress).await;
+    assert!(outcome.as_ref().is_ok_and(|r| r.update_error.is_some()), "the isolated updater has no release source: {outcome:?}");
+    assert!(process_stopped(rig1.alpha_pid), "update stopped the exact adopted child before failing");
+    assert!(port_free(rig1.alpha_port) && plinth_engines::mtp::maintenance_lock(&rig1.alpha_lock_path).is_ok());
+    assert!(rig1.host.adopted_run().is_none() && rig1.host.gateway.backend().is_none(), "the page/backend can now follow the genuinely stopped process");
+
+    let rig2 = rig(None).await;
+    let updater = Updater::new(rig2.lib.clone(), &[], None).unwrap();
+    let outcome = rig2.host.rollback_engine(&updater, EngineId::LlamaCpp, IfRunning::StopUpdateRestart).await;
+    assert!(outcome.is_err(), "the isolated library has no rollback source: {outcome:?}");
+    assert!(process_stopped(rig2.alpha_pid), "rollback stopped the exact adopted child before failing");
+    assert!(port_free(rig2.alpha_port) && plinth_engines::mtp::maintenance_lock(&rig2.alpha_lock_path).is_ok());
+    assert!(rig2.host.adopted_run().is_none() && rig2.host.gateway.backend().is_none(), "rollback leaves no live adopted page to preserve");
 }

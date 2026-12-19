@@ -654,7 +654,7 @@ impl EngineHost {
 
     /// Stops the exact adopted runner this publication names, or refuses with a structured
     /// conflict while keeping the publication, gateway route, process, port and model locks.
-    async fn stop_adopted_for_switch(&self, adopted: &AdoptedRun) -> Result<()> {
+    async fn stop_adopted(&self, adopted: &AdoptedRun, why: Ended) -> Result<()> {
         let registry = self.adopted_registry.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let Some(registry) = registry else {
             return Err(adopted_stop_refusal(format!(
@@ -666,7 +666,7 @@ impl EngineHost {
             Ok(outcome) if outcome.error.is_none() => {
                 // The registry confirmed the tree empty and released the process, port and locks.
                 // Clear only this exact publication generation; a late stop event is a no-op.
-                self.clear_adopted_generation(adopted.generation, Ended::Replaced);
+                self.clear_adopted_generation(adopted.generation, why);
                 Ok(())
             }
             Ok(outcome) => match outcome.error.expect("checked above") {
@@ -688,6 +688,10 @@ impl EngineHost {
                 adopted.alias, e.message
             ))),
         }
+    }
+
+    async fn stop_adopted_for_switch(&self, adopted: &AdoptedRun) -> Result<()> {
+        self.stop_adopted(adopted, Ended::Replaced).await
     }
 
     /// Refuse a switch while a registry runner that is not already a published route still owns a
@@ -1684,6 +1688,7 @@ impl EngineHost {
         // The whole stop, update, restart is one operation: nothing else may start a model in between.
         let _op = self.op.lock().await;
         let running = self.supervisor.status().await.filter(|s| s.engine == engine && !matches!(s.state, crate::supervisor::InstanceState::Crashed { .. }));
+        let adopted = self.adopted_run().filter(|_| self.running().is_some_and(|info| info.engine == engine));
         let mut opts = opts.clone();
         let mut restart = None;
         // Old builds are deleted only once the model that was running has started again on the new build (and not at all when
@@ -1704,6 +1709,20 @@ impl EngineHost {
             if prune_after_restart {
                 opts.prune_old = false;
             }
+        }
+        if let Some(ad) = adopted {
+            let refused = match if_running {
+                IfRunning::Refuse => true,
+                IfRunning::StopUpdateRestart => false,
+                IfRunning::StopIfGeneration(g) => self.running().map(|info| info.generation) != Some(g),
+            };
+            if refused {
+                return Err(crate::error::Error::AlreadyRunning { id: format!("{} {}", engine.label(), ad.alias) });
+            }
+            // Registry runners do not have a supervisor Restart record. Stop the exact adopted
+            // generation before touching its build; the desktop preserves the page if this stop
+            // fails, and clears it only after the runner actually releases its process and locks.
+            self.stop_adopted_for_switch(&ad).await?;
         }
         opts.engine_running = false;
         // what an undo has to put back: the pointer as it is now (the update rewrites it)
@@ -1826,6 +1845,18 @@ impl EngineHost {
     pub async fn rollback_engine(&self, updater: &crate::update::Updater, engine: EngineId, if_running: IfRunning) -> Result<crate::update::RollbackReport> {
         let _op = self.op.lock().await;
         let running = self.supervisor.status().await.filter(|s| s.engine == engine && !matches!(s.state, crate::supervisor::InstanceState::Crashed { .. }));
+        let adopted = self.adopted_run().filter(|_| self.running().is_some_and(|info| info.engine == engine));
+        if let Some(ad) = adopted {
+            let refused = match if_running {
+                IfRunning::Refuse => true,
+                IfRunning::StopUpdateRestart => false,
+                IfRunning::StopIfGeneration(g) => self.running().map(|info| info.generation) != Some(g),
+            };
+            if refused {
+                return Err(crate::error::Error::AlreadyRunning { id: format!("{} {}", engine.label(), ad.alias) });
+            }
+            self.stop_adopted_for_switch(&ad).await?;
+        }
         if let Some(r) = running {
             let refused = match if_running {
                 IfRunning::Refuse => true,
@@ -1884,6 +1915,12 @@ impl EngineHost {
     }
 
     async fn stop_locked(&self) -> Result<InstanceStatus> {
+        // A management stop owns the same exact adopted lifecycle as a switch: never clear the
+        // host's only ownership record while the registry child is still alive. A failed cleanup
+        // returns before touching the gateway or publication, leaving the route and retry intact.
+        if let Some(ad) = self.adopted_run() {
+            self.stop_adopted(&ad, Ended::Stopped).await?;
+        }
         self.gateway.set_backend(None);
         self.end_running(Ended::Stopped);
         self.supervisor.stop().await

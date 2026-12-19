@@ -408,6 +408,26 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
     if !model_was_up {
         return;
     }
+    // An adopted registry runner has no supervisor status. Update/rollback may have been
+    // refused, or its exact stop may have failed: while that adoption is still published, restore
+    // the truthful running state without discarding the page's model, projector or run metadata.
+    // Once the exact runner really stops, its adopted-exit watch clears the publication and the
+    // ordinary status path below is allowed to stop the page too.
+    if let Some(info) = host.running().filter(|_| host.adopted_run().is_some()) {
+        {
+            let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = app.instance.lock().unwrap();
+            g.state = "running";
+            g.alias = info.alias;
+            g.engine = info.engine.to_string();
+            g.port = info.port;
+            g.instance_id = info.instance;
+            g.mmproj = info.options.mmproj;
+            g.message = Some(Coded::new(Code::InstRunning));
+        }
+        app.emit_instance(handle);
+        return;
+    }
     let status = host.supervisor.status().await;
     {
         let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
@@ -620,6 +640,58 @@ mod tests {
         let shown = live_json(Some(&run_info("alpha", 5)));
         assert_eq!((shown["model"].as_str(), shown["generation"].as_u64(), shown["running"].as_bool()), (Some("alpha"), Some(5), Some(true)));
         assert_eq!(live_json(None)["running"], false);
+    }
+
+    #[tokio::test]
+    async fn adopted_page_is_preserved_until_its_exact_publication_stops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(tmp.path()));
+        let handle = tauri::Builder::default().any_thread().manage(app.clone())
+            .build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone();
+        let gateway = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        }).await.unwrap();
+        let host = Arc::new(plinth_engines::host::EngineHost::new(EngLibrary::new(tmp.path().join("lib")), gateway));
+        let projector = tmp.path().join("explicit.gguf");
+        let mut published = run_info("alpha", 7);
+        published.options.mmproj = Some(plinth_engines::MmprojChoice::File(projector.clone()));
+        let publication = host.adopt_run_for(published, 11);
+        let instance_id = host.running().unwrap().instance;
+        *app.instance.lock().unwrap() = Instance {
+            state: "starting",
+            repo: "owner/repo".into(),
+            file: "model.gguf".into(),
+            library_id: Some("owner/repo/main/model.gguf".into()),
+            mmproj: Some(plinth_engines::MmprojChoice::File(projector.clone())),
+            port: 1,
+            pid: 42,
+            instance_id,
+            ..Instance::stopped()
+        };
+
+        // A refused update/rollback leaves the adopted publication alive. Synchronization must
+        // restore running without inventing a supervisor stop or losing the effective projector.
+        sync_instance(&app, &handle, &host, true).await;
+        let page = app.instance.lock().unwrap().clone();
+        assert_eq!(page.state, "running");
+        assert_eq!(page.pid, 42);
+        assert_eq!(page.repo, "owner/repo");
+        assert_eq!(page.library_id.as_deref(), Some("owner/repo/main/model.gguf"));
+        assert_eq!(page.mmproj, Some(plinth_engines::MmprojChoice::File(projector)));
+
+        // Once that exact adopted publication really ends, the same synchronizer may stop it.
+        assert!(host.clear_adopted_generation(publication, plinth_engines::host::Ended::Stopped));
+        sync_instance(&app, &handle, &host, true).await;
+        assert_eq!(app.instance.lock().unwrap().state, "stopped");
+
+        // A successor published between the operation and page synchronization is not the old
+        // stopped model: preserve its route/page too, rather than applying the old outcome to it.
+        host.adopt_run_for(run_info("beta", 8), 12);
+        sync_instance(&app, &handle, &host, true).await;
+        let successor = app.instance.lock().unwrap().clone();
+        assert_eq!(successor.state, "running");
+        assert_eq!(successor.instance_id, host.running().unwrap().instance);
     }
 
     #[test]
