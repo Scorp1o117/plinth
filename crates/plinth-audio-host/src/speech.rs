@@ -63,7 +63,9 @@ impl SpeechOptions {
         if let Some(sid) = self.sid {
             config.sid = sid;
         }
-        if !(0..count).contains(&config.sid) {
+        // Single-speaker VITS exports can report zero speakers but still accept SID 0.
+        let sid_limit = if count == 0 { 1 } else { count };
+        if !(0..sid_limit).contains(&config.sid) {
             return Err(format!(
                 "speaker ID {} is unavailable on this model ({count} speakers)",
                 config.sid
@@ -338,13 +340,35 @@ mod tests {
     }
 
     #[test]
+    fn zero_speaker_count_accepts_the_engine_default() {
+        let options = SpeechOptions::default();
+        assert_eq!(
+            options.generation_config(0).unwrap().sid,
+            GenerationConfig::default().sid
+        );
+    }
+
+    #[test]
+    fn single_speaker_exports_accept_only_explicit_zero() {
+        let mut options = SpeechOptions::default();
+        for count in [0, 1] {
+            for sid in [-1, 1, i32::MAX] {
+                options.sid = Some(sid);
+                assert!(options.generation_config(count).is_err());
+            }
+            options.sid = Some(0);
+            assert_eq!(options.generation_config(count).unwrap().sid, 0);
+        }
+    }
+
+    #[test]
     fn speaker_selection_keeps_engine_defaults_and_checks_overrides() {
         let mut options = SpeechOptions::default();
+        assert!(options.generation_config(-1).is_err());
         assert_eq!(
             options.generation_config(1).unwrap().sid,
             GenerationConfig::default().sid
         );
-        assert!(options.generation_config(0).is_err());
         options.name = Some("label".into());
         assert_eq!(
             options.generation_config(4).unwrap().sid,
