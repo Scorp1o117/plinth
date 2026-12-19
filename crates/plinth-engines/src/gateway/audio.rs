@@ -67,7 +67,12 @@ impl AudioKind {
 
 pub(super) struct Route {
     port: u16,
-    runner: Option<Arc<InstanceRunner>>,
+    target: Target,
+}
+
+enum Target {
+    Managed(Arc<InstanceRunner>),
+    External(u32),
 }
 
 #[derive(Default)]
@@ -87,7 +92,7 @@ impl AudioHosts {
         let slot = &mut self.0[kind as usize];
         if slot
             .as_ref()
-            .and_then(|r| r.runner.as_ref())
+            .and_then(|r| r.runner())
             .is_some_and(|r| Arc::ptr_eq(r, runner))
         {
             *slot = None;
@@ -220,7 +225,7 @@ impl Gateway {
             .ok_or_else(|| Error::Gateway("audio host exited before publication".into()))?;
         self.state.audio.write().unwrap().0[index] = Some(Arc::new(Route {
             port,
-            runner: Some(runner.clone()),
+            target: Target::Managed(runner.clone()),
         }));
         *current = Some(owner);
         let state = Arc::downgrade(&self.state);
@@ -244,7 +249,8 @@ impl Gateway {
     }
 
     /// Attach trusted, externally supervised hosts. The caller must detach before
-    /// releasing their ports. This legacy API cannot replace a managed launch.
+    /// releasing their ports. Pin each existing listener's PID at attachment. This
+    /// legacy API cannot replace a managed launch or attest the caller's choice.
     pub fn set_audio_hosts(&self, transcriptions: Option<u16>, speech: Option<u16>) -> Result<()> {
         let listen = self.addr().port();
         let ports = [transcriptions, speech];
@@ -256,53 +262,74 @@ impl Gateway {
         let busy = |_| Error::Gateway("stop managed audio hosts first".into());
         let _a = self.audio_slots[0].owner.try_lock().map_err(busy)?;
         let _b = self.audio_slots[1].owner.try_lock().map_err(busy)?;
+        let mut routes = AudioHosts::default();
+        for (slot, port) in routes.0.iter_mut().zip(ports) {
+            if let Some(port) = port {
+                let pid = crate::port::prove_port_ownership(port, &[std::process::id()])
+                    .owner_pid()
+                    .ok_or_else(|| {
+                        Error::Gateway(format!("cannot identify the audio listener on port {port}"))
+                    })?;
+                *slot = Some(Arc::new(Route {
+                    port,
+                    target: Target::External(pid),
+                }));
+            }
+        }
         let mut hosts = self.state.audio.write().unwrap();
-        if hosts.0.iter().flatten().any(|r| r.runner.is_some()) {
+        if hosts.0.iter().flatten().any(|r| r.runner().is_some()) {
             return Err(Error::Gateway("stop managed audio hosts first".into()));
         }
-        hosts.0 = ports.map(|p| p.map(|port| Arc::new(Route { port, runner: None })));
+        *hosts = routes;
         Ok(())
     }
 }
 
 impl Route {
+    fn runner(&self) -> Option<&Arc<InstanceRunner>> {
+        match &self.target {
+            Target::Managed(runner) => Some(runner),
+            Target::External(_) => None,
+        }
+    }
+
     fn current(&self, state: &GwState, path: &str) -> bool {
         let slot = AudioKind::for_path(path) as usize;
         state.audio.read().unwrap().0[slot]
             .as_deref()
             .is_some_and(|r| std::ptr::eq(r, self))
             && self.port != state.listen.read().unwrap().port()
-            && self
-                .runner
-                .as_ref()
-                .is_none_or(|runner| runner.is_published())
+            && self.runner().is_none_or(|runner| runner.is_published())
     }
 
     async fn connect(&self) -> Option<tokio::net::TcpStream> {
         let stream = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, self.port))
             .await
             .ok()?;
-        if let Some(runner) = &self.runner {
-            let port = self.port;
-            let peer = stream.local_addr().ok()?.port();
-            // The kernel may complete the handshake before the server accepts.
-            // Wait briefly for the accepted socket, without writing even headers.
-            for _ in 0..20 {
-                let view = runner.view();
-                if !view.is_published() || view.port != Some(port) {
-                    return None;
+        let port = self.port;
+        let peer = stream.local_addr().ok()?.port();
+        // The kernel may complete the handshake before the server accepts.
+        // Wait briefly for the accepted socket, without writing even headers.
+        for _ in 0..20 {
+            let pids = match &self.target {
+                Target::Managed(runner) => {
+                    let view = runner.view();
+                    if !view.is_published() || view.port != Some(port) {
+                        return None;
+                    }
+                    view.pids
                 }
-                if tokio::task::spawn_blocking(move || owns_connection(port, peer, &view.pids))
-                    .await
-                    .ok()?
-                {
-                    return Some(stream);
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                Target::External(pid) => vec![*pid],
+            };
+            if tokio::task::spawn_blocking(move || owns_connection(port, peer, &pids))
+                .await
+                .ok()?
+            {
+                return Some(stream);
             }
-            return None;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        Some(stream)
+        None
     }
 }
 
@@ -436,7 +463,7 @@ mod tests {
         let route = |runner| {
             Some(Arc::new(Route {
                 port: 12345,
-                runner: Some(runner),
+                target: Target::Managed(runner),
             }))
         };
         hosts.0[1] = route(old.clone());

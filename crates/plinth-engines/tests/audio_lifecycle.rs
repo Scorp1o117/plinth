@@ -262,18 +262,24 @@ async fn live_port_replacement_receives_no_bytes_and_survives_stop() {
     let d = tmp.path();
     let view = start(&gw, &ports, d, Speech).await.unwrap();
     let port = view.port.unwrap();
+    let (attached, _, _dir) = setup().await;
+    attached.set_audio_hosts(None, Some(port)).unwrap();
     std::fs::write(d.join("release"), b"").unwrap();
     until(|| d.join("released").exists()).await;
     let foreign = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-    let request = tokio::spawn(send(&gw, TTS).send());
-    let (mut socket, _) = timeout(WAIT, foreign.accept()).await.unwrap().unwrap();
-    let mut received = Vec::new();
-    timeout(WAIT, socket.read_to_end(&mut received))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(received.is_empty(), "unexpected bytes: {}", received.len());
-    assert_eq!(request.await.unwrap().unwrap().status(), 502);
+    for gateway in [&gw, &attached] {
+        let request = tokio::spawn(send(gateway, TTS).send());
+        let (mut socket, _) = timeout(WAIT, foreign.accept()).await.unwrap().unwrap();
+        let mut received = Vec::new();
+        timeout(WAIT, socket.read_to_end(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(received.is_empty(), "unexpected bytes: {}", received.len());
+        assert_eq!(request.await.unwrap().unwrap().status(), 502);
+    }
+    attached.set_audio_hosts(None, None).unwrap();
+    attached.shutdown().await;
     assert!(ports.is_reserved(port));
     gw.stop_audio_host(Speech).await.unwrap();
     assert!(ports.is_empty());
