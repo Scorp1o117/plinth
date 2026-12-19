@@ -483,7 +483,11 @@ pub struct RunReport {
 }
 
 impl EngineHost {
-    pub(crate) async fn bench_settings(&self, instance: &str) -> serde_json::Value {
+    /// The typed standard-benchmark settings of the run named by `instance`, or `null` when
+    /// that instance is unknown/stale/missing metadata. Also called by the loopback and
+    /// supervisor switch integration tests.
+    #[doc(hidden)]
+    pub async fn bench_settings(&self, instance: &str) -> serde_json::Value {
         let from_last_switch = self
             .last_switch
             .lock()
