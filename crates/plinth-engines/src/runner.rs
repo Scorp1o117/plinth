@@ -152,6 +152,9 @@ pub struct InstanceView {
     /// The `endpoint.alias` the engine was launched with (the model name clients send), from the
     /// launch spec.
     pub engine_alias: Option<String>,
+    /// The projector choice this exact launch generation prepared. `None` means automatic, never
+    /// a license to re-read a later saved Off/file setting during an already-running takeover.
+    pub mmproj: Option<crate::types::MmprojChoice>,
     /// The child pid of the current launch, while it runs.
     pub pid: Option<u32>,
     /// Every pid in this launch's job/process group right now.
@@ -462,6 +465,7 @@ struct Shared {
     run_dir: Option<PathBuf>,
     started_at: Option<String>,
     running_since: Option<Instant>,
+    mmproj: Option<crate::types::MmprojChoice>,
     restart_attempts: u32,
     /// The restart policy the current launch was started with; a crash relaunch inherits exactly
     /// this policy (same cap, same backoff) rather than the defaults.
@@ -1552,6 +1556,7 @@ impl InstanceRunner {
             s.reservation = Some(reservation.clone());
             s.port = Some(reservation.port());
             s.engine_alias = Some(spec.endpoint.alias.clone());
+            s.mmproj = req.prepared.options.mmproj.clone();
             s.pid = pid;
             s.run_dir = Some(run_dir.clone());
             s.started_at = Some(started_at.clone());
@@ -2796,6 +2801,7 @@ fn view_from_shared(alias: &str, s: &Shared) -> InstanceView {
         state: s.state,
         port: s.port,
         engine_alias: s.engine_alias.clone(),
+        mmproj: s.mmproj.clone(),
         pid: s.pid,
         pids: s.job.as_ref().map(|j| j.pids()).unwrap_or_default(),
         run_dir: s.run_dir.clone(),

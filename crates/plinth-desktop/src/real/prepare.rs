@@ -3070,6 +3070,92 @@ mod tests {
         crate::real::engine::stop_instance_locked_inner(&app, None).await.expect("automatic alpha stops");
     }
 
+    /// An already-running takeover recovers the projector from the exact runner generation, not
+    /// from settings edited after that launch. A later restart records a fresh choice instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn already_running_takeover_uses_the_runners_projector_snapshot() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_routing_rig(&t).await;
+        let projector = lib.root().join("models/local/vision/main/explicit.gguf");
+        std::fs::create_dir_all(projector.parent().unwrap()).unwrap();
+        std::fs::write(&projector, arch_gguf_bytes("clip", "already-running explicit projector")).unwrap();
+        let store = plinth_engines::modelmeta::ModelStore::new(&lib);
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::File { file: "local/vision/main/explicit.gguf".into() }).unwrap();
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts with explicit projector");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let original_token = runner_a.token();
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("beta takes the unified publication while alpha stays routed");
+        assert!(runner_a.view().is_published(), "alpha remains live beside beta");
+
+        // This saved edit belongs to the next launch. AlreadyRunning republishes alpha without a
+        // prepared-start snapshot, so it must read the original launch from the runner token.
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::Off).unwrap();
+        let out = crate::real::cmds::instances_start_inner(&app, None, "alpha").await.expect("AlreadyRunning takes alpha back without restarting it");
+        assert_eq!(out["state"], "running");
+        assert_eq!(runner_a.token(), original_token, "AlreadyRunning did not restart alpha");
+        assert_eq!(host.running().unwrap().options.mmproj, Some(plinth_engines::MmprojChoice::File(projector.clone())), "host retains alpha's actual projector");
+        assert_eq!(app.instance.lock().unwrap().mmproj, Some(plinth_engines::MmprojChoice::File(projector.clone())), "page retains alpha's actual projector");
+        assert_eq!(runner_a.view().mmproj, Some(plinth_engines::MmprojChoice::File(projector.clone())), "runner view is the snapshot authority");
+        *app.gateway_addr.lock().unwrap() = host.gateway.addr().to_string();
+        let running_page = app.instance.lock().unwrap().clone();
+        assert!(crate::real::chat::run_facts(&app, &running_page).await.images, "the original explicit launch keeps PNG enabled even after saving Off");
+
+        // A real new launch gets a new token and the new Off choice; no stale snapshot is reused.
+        let stopped = inst.registry.stop_generation("alpha", original_token).await.unwrap();
+        assert!(stopped.error.is_none(), "alpha stops before its new launch");
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::Off).unwrap();
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha restarts with the new Off setting");
+        assert_ne!(runner_a.token(), original_token, "the restart is a new launch generation");
+        assert_eq!(runner_a.view().mmproj, Some(plinth_engines::MmprojChoice::Off));
+        assert_eq!(host.running().unwrap().options.mmproj, Some(plinth_engines::MmprojChoice::Off));
+        assert_eq!(app.instance.lock().unwrap().mmproj, Some(plinth_engines::MmprojChoice::Off));
+
+        // Off is itself a recorded choice: a later manual file cannot reopen images when the
+        // already-running Off generation is taken over again.
+        let off_token = runner_a.token();
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("beta takes over after Off restart");
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::File { file: "local/vision/main/explicit.gguf".into() }).unwrap();
+        crate::real::cmds::instances_start_inner(&app, None, "alpha").await.expect("Off AlreadyRunning takes alpha back");
+        assert_eq!(runner_a.token(), off_token);
+        assert_eq!(host.running().unwrap().options.mmproj, Some(plinth_engines::MmprojChoice::Off));
+        assert_eq!(app.instance.lock().unwrap().mmproj, Some(plinth_engines::MmprojChoice::Off));
+        let off_page = app.instance.lock().unwrap().clone();
+        assert!(!crate::real::chat::run_facts(&app, &off_page).await.images, "the original Off launch keeps PNG disabled even after saving a manual projector");
+
+        let current = runner_a.token();
+        let _ = inst.registry.stop_generation("alpha", current).await;
+        let beta = inst.registry.runner_handle("beta").await.unwrap().token();
+        let _ = inst.registry.stop_generation("beta", beta).await;
+    }
+
+    /// Prepared automatic is also stable across an AlreadyRunning takeover: the runner's None
+    /// is not replaced by the next-start Off setting.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn already_running_takeover_preserves_automatic_projector() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_routing_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts automatically");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("beta takes over");
+        let store = plinth_engines::modelmeta::ModelStore::new(&lib);
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::Off).unwrap();
+        crate::real::cmds::instances_start_inner(&app, None, "alpha").await.expect("automatic AlreadyRunning takes alpha back");
+        let runner = inst.registry.runner_handle("alpha").await.unwrap();
+        assert_eq!(runner.token(), token);
+        assert_eq!(runner.view().mmproj, None);
+        assert_eq!(host.running().unwrap().options.mmproj, None);
+        assert_eq!(app.instance.lock().unwrap().mmproj, None);
+        let _ = inst.registry.stop_generation("alpha", token).await;
+        let beta = inst.registry.runner_handle("beta").await.unwrap().token();
+        let _ = inst.registry.stop_generation("beta", beta).await;
+    }
+
     /// r4966929547: the Studio direct adopted start (`start_adopted`, shared by Prepare's adopt plan)
     /// handles a CleanupStuck stop: ownership/route/process/port/lock/page stay on alpha, beta does not
     /// start, and after the exact old runner releases, the retry switches to beta normally.

@@ -799,10 +799,8 @@ pub fn run_info_for_instance(
     let selected = def.resolve_engine(library)?.build;
     let mut options = instance_options(def)?;
     options.build = Some(selected.clone());
-    // Publication is a description of the same saved launch the registry prepared, not a fresh
-    // automatic-vision guess. The adopted-start path overlays the prepared effective choice below;
-    // this fallback also preserves an explicit choice for an already-running publication.
-    options.mmproj = crate::modelmeta::vision_choice(library, &def.model.library_id)?;
+    // The adopted publication overlays the prepared launch's own recorded choice below; never
+    // reconstruct the running engine's vision state from a possibly newer saved setting.
     let ident = crate::instances::model::resolve(library, &def.model, &NoProgress)?;
     Ok(crate::host::RunInfo {
         engine: def.engine.id,

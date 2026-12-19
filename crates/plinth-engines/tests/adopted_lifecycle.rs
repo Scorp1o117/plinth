@@ -180,6 +180,7 @@ fn synthetic_crash(generation: u64) -> RunnerEvent {
     RunnerEvent::Crashed {
         view: InstanceView {
             alias: "alpha".into(),
+            mmproj: None,
             state: RunnerState::Failed,
             port: None,
             engine_alias: None,

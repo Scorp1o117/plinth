@@ -521,8 +521,8 @@ pub(super) async fn publish_instance_inner(
     alias: &str,
     port: Option<u64>,
     watch: Option<instances::AdoptionWatch>,
-    // Outer None: no prepared snapshot (an already-running publication). Inner None is a real
-    // prepared automatic choice and must not be replaced by a later saved Off/file setting.
+    // Outer None: no newly prepared snapshot, so the runner's own recorded launch choice is used.
+    // Inner None is a real prepared automatic choice, never a later saved Off/file setting.
     effective_mmproj: Option<Option<plinth_engines::types::MmprojChoice>>,
 ) -> Result<(), UiErr> {
     let port = match port {
@@ -554,7 +554,7 @@ pub(super) async fn publish_instance_inner(
     let mut info = plinth_engines::manage::run_info_for_instance(&lib, &def, port).map_err(|e| UiErr::of(e.coded()))?;
     let mmproj = match effective_mmproj {
         Some(prepared) => prepared,
-        None => info.options.mmproj.clone(),
+        None => view.mmproj.clone(),
     };
     info.options.mmproj = mmproj.clone();
     let Some(publication_generation) = host.adopt_runner_run(info, runner_generation, runner.clone(), host_events) else {
