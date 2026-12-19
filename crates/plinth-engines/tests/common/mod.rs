@@ -22,6 +22,29 @@ pub fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+/// Real process liveness for lifecycle assertions. `job::process_alive` intentionally answers
+/// true on non-Windows hosts, so it must not be used as a test's cleanup completion condition.
+#[cfg(windows)]
+pub fn process_gone(pid: u32) -> bool {
+    !plinth_engines::job::process_alive(pid)
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_gone(pid: u32) -> bool {
+    !std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn process_gone(pid: u32) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // Only ESRCH proves that the child is gone. EPERM and every spawn/access error mean
+    // "not observed gone", never permission to declare the process exited.
+    let result = unsafe { kill(pid as i32, 0) };
+    result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(3)
+}
+
 /// Tests that listen on all adapters are opt-in (`PLINTH_TEST_WIDE_BIND=1`): Windows Firewall asks once per test
 /// executable path, and the test binaries carry Plinth's icon and publisher. Everything else stays on loopback.
 pub fn wide_bind() -> Option<()> {

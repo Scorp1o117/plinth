@@ -4,6 +4,9 @@
 //! crash/stop, resource release, stale-generation stop, and replacement isolation. No real engine,
 //! no GPU, no model loading, no network beyond loopback.
 
+mod common;
+
+use common::process_gone;
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -287,7 +290,7 @@ async fn adopted_run_serves_loopback_and_crash_clears_matching_publication_and_r
         Duration::from_secs(10),
         "crash cleanup of host publication and gateway backend",
     ).await;
-    wait_until(|| !plinth_engines::job::process_alive(pid), Duration::from_secs(10), "child exit").await;
+    wait_until(|| process_gone(pid), Duration::from_secs(10), "child exit").await;
     wait_until(|| port_free(port), Duration::from_secs(10), "port release").await;
     wait_until(|| plinth_engines::mtp::maintenance_lock(&lock_path).is_ok(), Duration::from_secs(10), "model lock release").await;
     assert!(models_probe(gw_port).await.is_empty(), "the cleared backend is no longer advertised");
@@ -331,7 +334,7 @@ async fn stop_generation_isolates_replacements_and_late_old_events_never_clear_t
     let stopped = rig.reg.stop_generation("alpha", token1).await.unwrap();
     assert!(stopped.error.is_none(), "{:?}", stopped.error);
     wait_until(|| host.running().is_none() && host.gateway.backend().is_none(), Duration::from_secs(10), "stop clears publication").await;
-    wait_until(|| !plinth_engines::job::process_alive(pid1), Duration::from_secs(10), "stopped child exits").await;
+    wait_until(|| process_gone(pid1), Duration::from_secs(10), "stopped child exits").await;
     wait_until(|| port_free(port1), Duration::from_secs(10), "stopped port free").await;
     assert!(plinth_engines::mtp::maintenance_lock(&rig.dir.join("model-alpha.gguf")).is_ok());
     assert!(models_probe(gw_port).await.is_empty());
@@ -369,7 +372,7 @@ async fn stop_generation_isolates_replacements_and_late_old_events_never_clear_t
     let stopped2 = rig.reg.stop_generation("alpha", token2).await.unwrap();
     assert!(stopped2.error.is_none(), "{:?}", stopped2.error);
     wait_until(|| host.running().is_none() && host.gateway.backend().is_none(), Duration::from_secs(10), "second stop clears publication").await;
-    wait_until(|| !plinth_engines::job::process_alive(pid2), Duration::from_secs(10), "second child exits").await;
+    wait_until(|| process_gone(pid2), Duration::from_secs(10), "second child exits").await;
     wait_until(|| port_free(port2), Duration::from_secs(10), "second port free").await;
     assert!(plinth_engines::mtp::maintenance_lock(&rig.dir.join("model-alpha.gguf")).is_ok());
 }
@@ -476,7 +479,7 @@ async fn old_runner_identity_cannot_affect_recreated_runner_gateway_queue_or_mon
     let real_old = rig.reg.stop_generation("alpha", old_token).await.unwrap();
     assert!(real_old.error.is_none(), "{:?}", real_old.error);
     wait_until(|| host.running().is_none() && host.gateway.backend().is_none(), Duration::from_secs(10), "old publication clears").await;
-    wait_until(|| !plinth_engines::job::process_alive(old_pid), Duration::from_secs(10), "old child exits").await;
+    wait_until(|| process_gone(old_pid), Duration::from_secs(10), "old child exits").await;
 
     rig.reg.remove("alpha").await.unwrap();
     rig.reg.create(definition("alpha")).await.unwrap();
@@ -515,6 +518,6 @@ async fn old_runner_identity_cannot_affect_recreated_runner_gateway_queue_or_mon
     let stopped = rig.reg.stop_generation("alpha", new_token).await.unwrap();
     assert!(stopped.error.is_none(), "{:?}", stopped.error);
     wait_until(|| host.running().is_none() && host.gateway.backend().is_none(), Duration::from_secs(10), "new publication clears").await;
-    wait_until(|| !plinth_engines::job::process_alive(new_pid), Duration::from_secs(10), "new child exits").await;
+    wait_until(|| process_gone(new_pid), Duration::from_secs(10), "new child exits").await;
     wait_until(|| host.metrics.model_status().state != ModelState::Ready, Duration::from_secs(5), "monitor leaves ready").await;
 }

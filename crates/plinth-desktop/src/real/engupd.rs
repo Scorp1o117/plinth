@@ -468,6 +468,9 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
                 {
                     let mut g = app.instance.lock().unwrap();
                     g.state = "running";
+                    g.alias = st.alias.clone();
+                    g.engine = st.engine.to_string();
+                    g.port = st.port;
                     g.pid = st.pid.unwrap_or(0);
                     g.instance_id = st.id.clone();
                     g.started_ms = now_ms();
@@ -547,6 +550,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     }
     let host = engine::ensure_host(app, handle, &root).await?;
     let adopted_restart = if model_up { adopted_restart_match(app, &host) } else { None };
+    let previous_build = if adopted_restart.is_some() { host.running().map(|run| run.build) } else { None };
     let mut old_pointer = if adopted_restart.is_some() { plinth_engines::active::read(&EngLibrary::new(&root), engine) } else { None };
     if model_up {
         let mut g = app.instance.lock().unwrap();
@@ -573,7 +577,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     let should_restart = adopted_restart.is_some() && host.adopted_run().is_none() && res.is_ok() && host.running().is_none();
     let restart_error = if should_restart {
         let matched = adopted_restart.clone().expect("checked above");
-        super::prepare::start_adopted_inner_with_follow_active(app, Some(handle), &matched, None, follow_active, true).await.err()
+        super::prepare::start_adopted_inner_for_update(app, Some(handle), &matched, None, follow_active, true, previous_build.clone()).await.err()
     } else {
         None
     };
@@ -606,7 +610,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
                 let matched = adopted_restart.expect("checked above");
                 #[cfg(test)]
                 app.cross_test_gate("engupd.recovery.before_start").await;
-                match super::prepare::start_adopted_inner_with_follow_active(app, Some(handle), &matched, None, false, true).await {
+                match super::prepare::start_adopted_inner_for_update(app, Some(handle), &matched, None, false, true, previous_build.clone()).await {
                     Ok(()) => recovered = true,
                     Err(recovery) => recovery_error = Some(format!("{err:?}; {recovery:?}")),
                 }

@@ -554,7 +554,8 @@ pub(super) async fn publish_instance_inner(
     let lib = plinth_engines::library::Library::new(&root);
     let mut info = plinth_engines::manage::run_info_for_instance(&lib, &def, port).map_err(|e| UiErr::of(e.coded()))?;
     if let Some(build) = effective_build {
-        info.build = build;
+        info.build = build.clone();
+        info.options.build = Some(build);
     }
     let mmproj = match effective_mmproj {
         Some(prepared) => prepared,

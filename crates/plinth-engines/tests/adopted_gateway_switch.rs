@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{local_token, run_fake_engine, signed, FakeAdapter};
+use common::{local_token, process_gone, run_fake_engine, signed, FakeAdapter};
 use plinth_engines::adapter::NoProgress;
 use plinth_engines::contract::fake::{FakeConfig, FakeEngine};
 use plinth_engines::contract::{Engine, EngineBuild, ModelFormat, ModelRef as ContractModelRef, Prepared as ContractPrepared};
@@ -128,14 +128,7 @@ fn port_free(port: u16) -> bool {
 }
 
 fn process_stopped(pid: u32) -> bool {
-    #[cfg(windows)]
-    {
-        !plinth_engines::job::process_alive(pid)
-    }
-    #[cfg(not(windows))]
-    {
-        !std::path::PathBuf::from(format!("/proc/{pid}")).exists()
-    }
+    process_gone(pid)
 }
 
 async fn wait_until(mut check: impl FnMut() -> bool, within: Duration, what: &str) {
@@ -262,7 +255,7 @@ async fn gateway_request_switch_after_adoption_stops_old_and_serves_successor() 
     assert_eq!(s, 200, "the request switch after adoption must serve beta, not map the adopted refusal to 500: {v}");
     assert!(retry.is_none(), "{v}");
     assert_eq!(v["seen_model"], "beta", "{v}");
-    assert!(!plinth_engines::job::process_alive(rig.alpha_pid), "the adopted alpha process must be stopped before beta starts");
+    assert!(process_stopped(rig.alpha_pid), "the adopted alpha process must be stopped before beta starts");
     assert!(port_free(rig.alpha_port), "alpha's port must be released");
     assert!(plinth_engines::mtp::maintenance_lock(&rig.alpha_lock_path).is_ok(), "alpha's model lock must be released");
     let run = rig.host.running().expect("beta is published");
@@ -319,7 +312,7 @@ async fn gateway_switch_after_adoption_stays_exact_under_concurrent_restart_and_
     let stopped = rig.reg.stop_generation("alpha", rig.alpha_token).await.expect("old alpha stop is an outcome");
     assert!(stopped.error.is_none(), "{:?}", stopped.error);
     wait_until(
-        || !plinth_engines::job::process_alive(old_pid) && port_free(old_port) && plinth_engines::mtp::maintenance_lock(&rig.alpha_lock_path).is_ok(),
+        || process_stopped(old_pid) && port_free(old_port) && plinth_engines::mtp::maintenance_lock(&rig.alpha_lock_path).is_ok(),
         Duration::from_secs(15),
         "old alpha released before restart",
     ).await;
@@ -331,7 +324,7 @@ async fn gateway_switch_after_adoption_stays_exact_under_concurrent_restart_and_
     assert_eq!(s, 200, "the switch must stop the exact replacement alpha generation and serve beta: {v}");
     assert!(retry.is_none(), "{v}");
     assert_eq!(v["seen_model"], "beta", "{v}");
-    assert!(!plinth_engines::job::process_alive(pid2), "the replacement alpha generation is stopped before beta starts");
+    assert!(process_stopped(pid2), "the replacement alpha generation is stopped before beta starts");
     assert!(port_free(port2), "replacement alpha port released");
     assert!(plinth_engines::mtp::maintenance_lock(&rig.alpha_lock_path).is_ok(), "replacement alpha lock released");
     let run = rig.host.running().expect("beta published");
@@ -357,7 +350,7 @@ async fn gateway_switch_cleanup_stuck_maps_conflict_and_preserves_adopted_alpha(
     assert_eq!(s, 409, "a failed adopted cleanup must map to a structured conflict, not 500 load_failed: {v}");
     assert_eq!(v["error"]["type"], "stop_failed", "{v}");
     assert!(retry.as_deref() == Some("5"), "a temporary cleanup refusal names a retry time: {retry:?} {v}");
-    assert!(plinth_engines::job::process_alive(rig.alpha_pid), "alpha must stay alive on failed cleanup");
+    assert!(!process_stopped(rig.alpha_pid), "alpha must stay alive on failed cleanup");
     assert!(!port_free(rig.alpha_port), "alpha keeps its port");
     assert!(plinth_engines::mtp::maintenance_lock(&rig.alpha_lock_path).is_err(), "alpha keeps its model lock");
     assert_eq!(rig.host.adopted_run().map(|a| a.generation), Some(rig.alpha_pub), "adoption ownership stays");
@@ -370,7 +363,7 @@ async fn gateway_switch_cleanup_stuck_maps_conflict_and_preserves_adopted_alpha(
     // Let the old child exit and the watcher finish its cleanup once the fault window is over.
     let _ = c.post(format!("http://127.0.0.1:{}/shutdown", rig.alpha_port)).send().await;
     wait_until(
-        || !plinth_engines::job::process_alive(rig.alpha_pid) && rig.alpha_runner.view().state == RunnerState::Stopped && port_free(rig.alpha_port) && plinth_engines::mtp::maintenance_lock(&rig.alpha_lock_path).is_ok(),
+        || process_stopped(rig.alpha_pid) && rig.alpha_runner.view().state == RunnerState::Stopped && port_free(rig.alpha_port) && plinth_engines::mtp::maintenance_lock(&rig.alpha_lock_path).is_ok(),
         Duration::from_secs(20),
         "old cleanup completes",
     ).await;
@@ -393,13 +386,13 @@ async fn adopted_run_is_not_evicted_when_switching_is_off_or_the_named_model_den
     let (s, retry, v) = post(&c, &rig.base, "/v1/chat/completions", &json!({"model": "beta", "messages": [{"role": "user", "content": "hi"}]})).await;
     assert_eq!((s, v["error"]["type"].as_str()), (409, Some("another_model_running")), "{v}");
     assert!(retry.is_none(), "{v}");
-    assert!(plinth_engines::job::process_alive(rig.alpha_pid), "switching off must not stop the adopted run");
+    assert!(!process_stopped(rig.alpha_pid), "switching off must not stop the adopted run");
     assert_eq!(rig.host.adopted_run().map(|a| a.generation), Some(rig.alpha_pub));
     assert_eq!(rig.host.gateway.backend().map(|b| b.port), Some(rig.alpha_port));
     // A name that is not an allowed auto-load model is forwarded to the adopted model, not a reason to stop it.
     let (s, _retry, v) = post(&c, &rig.base, "/v1/chat/completions", &json!({"model": "something-else", "messages": [{"role": "user", "content": "hi"}]})).await;
     assert_eq!(s, 200, "{v}");
-    assert!(plinth_engines::job::process_alive(rig.alpha_pid));
+    assert!(!process_stopped(rig.alpha_pid));
     assert_eq!(rig.host.adopted_run().map(|a| a.generation), Some(rig.alpha_pub));
     assert_eq!(models_on(rig.gw_port).await, vec!["alpha".to_string()]);
     let _ = rig.reg.stop_generation("alpha", rig.alpha_token).await;
@@ -436,14 +429,14 @@ async fn gateway_switch_probing_serializes_concurrent_registry_adoption_without_
     assert_eq!(run.model_name, "beta");
     let backend_port = rig.host.gateway.backend().map(|b| b.port);
     let models = models_on(rig.gw_port).await;
-    let orphan_alive = plinth_engines::job::process_alive(a2_pid);
+    let orphan_alive = !process_stopped(a2_pid);
     let orphan_port = !port_free(a2_port);
     let orphan_lock = plinth_engines::mtp::maintenance_lock(&rig.alpha_lock_path).is_err();
     let orphan_runner = a2_runner.view().state == RunnerState::Running;
     // Always clean up this test's own alpha2/beta before failing, so a red run leaves no child.
     if orphan_alive {
         let _ = rig.reg.stop_generation("alpha", a2_token).await;
-        wait_until(|| !plinth_engines::job::process_alive(a2_pid), Duration::from_secs(15), "alpha2 cleanup").await;
+        wait_until(|| process_stopped(a2_pid), Duration::from_secs(15), "alpha2 cleanup").await;
     }
     rig.host.stop().await.unwrap();
     assert_eq!(backend_port, Some(run.port), "gateway route must be beta");
@@ -477,7 +470,7 @@ async fn management_stop_failure_keeps_adopted_ownership_until_retry() {
     let (status, _retry, body) = post(&c, &rig.base, "/plinth/v1/stop", &json!({})).await;
     assert_eq!(status, 500, "injected cleanup failure reaches the management caller: {body}");
     assert_eq!(body["error"]["type"].as_str(), Some("stop_failed"), "{body}");
-    assert!(plinth_engines::job::process_alive(rig.alpha_pid), "failed cleanup leaves the child alone");
+    assert!(!process_stopped(rig.alpha_pid), "failed cleanup leaves the child alone");
     assert!(!port_free(rig.alpha_port), "failed cleanup leaves the port owned");
     assert!(plinth_engines::mtp::maintenance_lock(&rig.alpha_lock_path).is_err(), "failed cleanup leaves the model locked");
     assert_eq!(rig.host.adopted_run().map(|a| a.generation), Some(rig.alpha_pub), "adopted ownership is retained for retry");
@@ -511,7 +504,7 @@ async fn update_and_rollback_refusal_preserve_the_adopted_run() {
     assert!(matches!(rollback, Err(plinth_engines::Error::AlreadyRunning { .. })), "rollback must name the live adopted model: {rollback:?}");
     assert_eq!(rig.host.adopted_run().map(|a| a.generation), Some(rig.alpha_pub));
     assert_eq!(rig.host.gateway.backend().map(|b| b.port), Some(rig.alpha_port));
-    assert!(plinth_engines::job::process_alive(rig.alpha_pid));
+    assert!(!process_stopped(rig.alpha_pid));
     assert!(plinth_engines::mtp::maintenance_lock(&rig.alpha_lock_path).is_err());
     rig.manager.stop().await.expect("cleanup after the refusal checks");
 }

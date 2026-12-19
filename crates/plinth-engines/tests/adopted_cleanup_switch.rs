@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{FakeAdapter, run_fake_engine};
+use common::{process_gone, FakeAdapter, run_fake_engine};
 use plinth_engines::contract::fake::{FakeConfig, FakeEngine};
 use plinth_engines::contract::{Engine, EngineBuild, ModelFormat, ModelRef as ContractModelRef, Prepared as ContractPrepared};
 use plinth_engines::gateway::{Gateway, GatewayConfig};
@@ -216,7 +216,7 @@ async fn cleanup_stuck_switch_keeps_ownership_and_waits_for_exact_stop_release()
     let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
     let _ = client.post(format!("http://127.0.0.1:{port1}/shutdown")).send().await;
     wait_until(
-        || !plinth_engines::job::process_alive(pid1) && runner.view().state == RunnerState::Stopped && port_free(port1) && plinth_engines::mtp::maintenance_lock(&lock_path).is_ok(),
+        || process_gone(pid1) && runner.view().state == RunnerState::Stopped && port_free(port1) && plinth_engines::mtp::maintenance_lock(&lock_path).is_ok(),
         Duration::from_secs(20),
         "old cleanup completes and releases process, port and lock",
     ).await;
@@ -241,7 +241,7 @@ async fn cleanup_stuck_switch_keeps_ownership_and_waits_for_exact_stop_release()
     assert_eq!(host.metrics.model_status().state, ModelState::Ready);
     assert_eq!(host.metrics.model_status().instance.as_deref(), Some(new_run.instance.as_str()));
     assert_eq!(models_on(gw_port).await, vec!["alpha".to_string()]);
-    assert!(plinth_engines::job::process_alive(pid1) == false);
+    assert!(process_gone(pid1));
     let _ = rep;
     host.stop().await.expect("successor stops");
 }

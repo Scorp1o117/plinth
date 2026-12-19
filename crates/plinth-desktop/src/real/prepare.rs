@@ -1846,7 +1846,7 @@ pub(super) async fn start_adopted_inner(
     matched: &super::instance_adopt::AdoptMatch,
     approved_shards: Option<&[Value]>,
 ) -> Result<(), UiErr> {
-    start_adopted_inner_with_follow_active(app, h, matched, approved_shards, false, false).await
+    start_adopted_inner_with_follow_active(app, h, matched, approved_shards, false).await
 }
 
 /// An update restart follows the active build only when the update really switched builds;
@@ -1857,7 +1857,60 @@ pub(super) async fn start_adopted_inner_with_follow_active(
     matched: &super::instance_adopt::AdoptMatch,
     approved_shards: Option<&[Value]>,
     follow_active: bool,
+) -> Result<(), UiErr> {
+    start_adopted_inner_for_update(app, h, matched, approved_shards, follow_active, false, None).await
+}
+
+/// Restart an adopted definition after an update. `previous_build` is the build that was
+/// actually running before this update, which can differ from the saved pin after an earlier
+/// successful update. It affects only this launch; the persisted definition is never rewritten.
+pub(super) async fn start_adopted_inner_for_update(
+    app: &Arc<App>,
+    h: Option<&AppHandle>,
+    matched: &super::instance_adopt::AdoptMatch,
+    approved_shards: Option<&[Value]>,
+    follow_active: bool,
     require_empty: bool,
+    previous_build: Option<plinth_engines::BuildRef>,
+) -> Result<(), UiErr> {
+    let result = start_adopted_inner_for_update_impl(app, h, matched, approved_shards, follow_active, require_empty, previous_build.clone()).await;
+    if (follow_active || previous_build.is_some() || require_empty) && result.is_err() {
+        // Preparation can fail before the ordinary start body marks the page `starting`. The
+        // update has already stopped the old adopted publication, so its old PID/token must not
+        // survive as a fictional running page. A real successor is never cleared here.
+        let successor = {
+            let slot = app.slot.lock().await;
+            match &*slot {
+                crate::real::state::Slot::Host(host) => host.running().is_some(),
+                _ => false,
+            }
+        };
+        if !successor {
+            let coded = result.as_ref().err().map(|err| err.coded.clone());
+            *app.run_dir.lock().unwrap() = None;
+            *app.launch_spec.lock().unwrap() = None;
+            super::engine::set_instance_opt(app, h, move |page| {
+                page.state = "error";
+                page.pid = 0;
+                page.port = 0;
+                page.started_ms = 0;
+                page.instance_id.clear();
+                page.message = coded.clone();
+                page.owner = super::state::Owner::Ui;
+            });
+        }
+    }
+    result
+}
+
+async fn start_adopted_inner_for_update_impl(
+    app: &Arc<App>,
+    h: Option<&AppHandle>,
+    matched: &super::instance_adopt::AdoptMatch,
+    approved_shards: Option<&[Value]>,
+    follow_active: bool,
+    require_empty: bool,
+    previous_build: Option<plinth_engines::BuildRef>,
 ) -> Result<(), UiErr> {
     let _gate = app.switch_gate.lock().await;
     let root = matched.library_root.clone();
@@ -1901,6 +1954,10 @@ pub(super) async fn start_adopted_inner_with_follow_active(
     let launch_definition = if follow_active {
         let mut d = definition.clone();
         d.engine.follow_active = true;
+        d
+    } else if let Some(build) = previous_build.as_ref() {
+        let mut d = definition.clone();
+        d.engine = plinth_engines::instances::EngineRef::new(build.engine, build.version.clone(), build.backend, None);
         d
     } else {
         definition.clone()
@@ -1957,8 +2014,12 @@ pub(super) async fn start_adopted_inner_with_follow_active(
     let result: Result<(), UiErr> = async {
         let watch = super::instances::subscribe_adoption(&layer, &matched.alias).await;
         let effective_mmproj = Some(launch.prepared.options.mmproj.clone());
-        let effective_build = if follow_active {
-            Some(launch_definition.resolve_engine(&layer.library).map_err(|e| UiErr::of(e.coded()))?.build)
+        let effective_build = if follow_active || previous_build.is_some() {
+            let build = launch_definition.resolve_engine(&layer.library).map_err(|e| UiErr::of(e.coded()))?.build;
+            // The prepared launch and the reconstructed host publication must describe the same
+            // actual build; the saved pin remains only in `definition` on disk.
+            launch.prepared.options.build = Some(build.clone());
+            Some(build)
         } else {
             None
         };
@@ -3206,7 +3267,7 @@ mod tests {
         let stopped = inst.registry.stop_generation("alpha", token).await.unwrap();
         assert!(stopped.error.is_none());
 
-        start_adopted_inner_with_follow_active(&app, None, &matched_a, None, true, false).await.expect("update restart follows active");
+        start_adopted_inner_with_follow_active(&app, None, &matched_a, None, true).await.expect("update restart follows active");
         assert_eq!(host.running().unwrap().build.version, "b101", "the update restart uses the new active build");
         assert!(!inst.store.get("alpha").unwrap().engine.follow_active, "the persisted pin is not rewritten");
         let token = inst.registry.runner_handle("alpha").await.unwrap().token();
@@ -3229,7 +3290,7 @@ mod tests {
         start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts as the successor");
         let runner = inst.registry.runner_handle("alpha").await.unwrap();
         let token = runner.token();
-        let err = start_adopted_inner_with_follow_active(&app, None, &matched_a, None, true, true).await.expect_err("a new successor blocks the stale update restart");
+        let err = start_adopted_inner_for_update(&app, None, &matched_a, None, true, true, None).await.expect_err("a new successor blocks the stale update restart");
         assert_eq!(err.coded.code, Code::SwitchBusy);
         assert_eq!(host.running().unwrap().alias, "alpha", "the successor stays published");
         assert!(plinth_engines::job::process_alive(runner.view().pid.unwrap()), "the successor was not stopped");
@@ -7338,8 +7399,15 @@ mod tests {
 
     struct RvUpdateFeed {
         base: String,
+        state: Arc<std::sync::Mutex<(u32, String)>>,
         stop: Arc<std::sync::atomic::AtomicBool>,
         join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RvUpdateFeed {
+        fn set(&self, build: u32, mode: &str) {
+            *self.state.lock().unwrap() = (build, mode.to_string());
+        }
     }
 
     impl Drop for RvUpdateFeed {
@@ -7362,7 +7430,7 @@ mod tests {
         panic!("fake_llama_server was not found above {}; build the plinth-engines example first", me.display());
     }
 
-    fn rv_update_zip() -> Vec<u8> {
+    fn rv_update_zip(build: u32, mode: &str) -> Vec<u8> {
         use std::io::{Cursor, Write};
         let mut out = Cursor::new(Vec::new());
         let mut zip = zip::ZipWriter::new(&mut out);
@@ -7370,7 +7438,7 @@ mod tests {
         zip.start_file("llama-server.exe", options).unwrap();
         zip.write_all(&std::fs::read(rv_fake_llama_server()).unwrap()).unwrap();
         zip.start_file("fake.txt", options).unwrap();
-        zip.write_all(b"build=200\nmode=ok\n").unwrap();
+        zip.write_all(format!("build={build}\nmode={mode}\n").as_bytes()).unwrap();
         zip.finish().unwrap();
         out.into_inner()
     }
@@ -7383,7 +7451,8 @@ mod tests {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop2 = stop.clone();
         let base2 = base.clone();
-        let zip = rv_update_zip();
+        let state = Arc::new(std::sync::Mutex::new((200, "ok".to_string())));
+        let state2 = state.clone();
         let join = std::thread::spawn(move || {
             while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
                 let Ok((mut stream, _)) = listener.accept() else {
@@ -7396,6 +7465,9 @@ mod tests {
                 let mut rest = String::new();
                 let _ = reader.read_to_string(&mut rest);
                 let path = first.split_whitespace().nth(1).unwrap_or("/");
+                let (build, mode) = state2.lock().unwrap().clone();
+                let zip = rv_update_zip(build, &mode);
+                let tag = format!("b{build}");
                 if path.starts_with("/dl/") {
                     let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", zip.len());
                     let _ = stream.write_all(&zip);
@@ -7406,14 +7478,14 @@ mod tests {
                     json!({
                         "tag_name": "v9.9.9", "name": "v9.9.9", "html_url": "https://github.com/x/y/releases/tag/v9.9.9",
                         "published_at": "2026-12-04T08:21:49Z", "prerelease": false,
-                        "body": "Big release.\n\n**Nightly build:** [b200](https://github.com/x/y/releases/tag/b200)\n",
+                        "body": format!("Big release.\n\n**Nightly build:** [{tag}](https://github.com/x/y/releases/tag/{tag})\n"),
                         "assets": []
                     })
                 } else {
                     json!({
-                        "tag_name": "b200", "name": "b200", "html_url": "https://github.com/x/y/releases/tag/b200",
+                        "tag_name": tag.clone(), "name": tag.clone(), "html_url": format!("https://github.com/x/y/releases/tag/{tag}"),
                         "published_at": "2026-12-05T00:00:00Z", "prerelease": true, "body": "",
-                        "assets": [{"name": "llama-b200-bin-win-cpu-x64.zip", "size": zip.len(), "digest": format!("sha256:{digest}"), "browser_download_url": format!("{base2}/dl/llama-b200-bin-win-cpu-x64.zip")}]
+                        "assets": [{"name": format!("llama-{tag}-bin-win-cpu-x64.zip"), "size": zip.len(), "digest": format!("sha256:{digest}"), "browser_download_url": format!("{base2}/dl/llama-{tag}-bin-win-cpu-x64.zip")}]
                     })
                 };
                 let body = serde_json::to_vec(&body).unwrap();
@@ -7421,7 +7493,7 @@ mod tests {
                 let _ = stream.write_all(&body);
             }
         });
-        RvUpdateFeed { base, stop, join: Some(join) }
+        RvUpdateFeed { base, state, stop, join: Some(join) }
     }
 
     struct RvGithubEnv(Option<std::ffi::OsString>);
@@ -7483,6 +7555,7 @@ mod tests {
         let page = app.instance.lock().unwrap().clone();
         let running = host.running();
         let backend = host.gateway.backend().map(|b| b.port);
+        let runner = inst.registry.runner_handle("alpha").await.unwrap();
         eprintln!("R498697_LOAD_FAIL value={} active={} page_state={} running={running:?} backend={backend:?}", value, rv_active_version(&lib), page.state);
         assert_eq!(value["outcome"], "failed", "a recovered update is not reported as kept");
         assert_eq!(value["active_version"], "b100");
@@ -7491,9 +7564,12 @@ mod tests {
         assert_eq!(value["model"]["old_build_restarted"], true);
         assert_eq!(running.as_ref().map(|r| r.build.version.as_str()), Some("b100"));
         assert_eq!(page.state, "running", "the old instance/page is really restored");
+        assert_eq!(page.pid, runner.view().pid.unwrap());
+        assert_eq!(page.instance_id, running.as_ref().unwrap().instance);
+        assert_eq!(page.port, running.as_ref().unwrap().port);
         assert!(running.is_some() && backend.is_some(), "the old instance route is restored");
         assert_eq!(inst.store.get("alpha").unwrap().engine.version.as_deref(), Some("b100"), "the persisted pin never changed");
-        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let token = runner.token();
         let _ = inst.registry.stop_generation("alpha", token).await;
     }
 
@@ -7525,7 +7601,11 @@ mod tests {
         assert_eq!(value["model"]["old_build_restarted"], false);
         assert_eq!(rv_active_version(&lib), "b100-cpu");
         assert!(host.running().is_none() && host.gateway.backend().is_none());
-        assert_eq!(app.instance.lock().unwrap().state, "stopped");
+        let page = app.instance.lock().unwrap().clone();
+        assert_eq!(page.state, "stopped");
+        assert_eq!(page.pid, 0);
+        assert_eq!(page.port, 0);
+        assert!(page.instance_id.is_empty());
         std::fs::write(&model, &bytes).unwrap();
         start_adopted_inner(&app, None, &matched, None).await.expect("the original pin can be started later");
         assert_eq!(host.running().unwrap().build.version, "b100");
@@ -7638,7 +7718,13 @@ mod tests {
         let value = tokio::time::timeout(Duration::from_secs(30), update).await.expect("update joins").expect("join").expect("update report");
         let supervisor_alive = host.running().is_some_and(|r| r.instance == successor_pid);
         let backend = host.gateway.backend().map(|b| b.port);
-        eprintln!("R498697_SUPERVISOR value={} successor={successor_pid} successor_port={successor_port} supervisor_alive={supervisor_alive} backend={backend:?} running={:?}", value, host.running());
+        let page = app.instance.lock().unwrap().clone();
+        let supervisor_status = host.supervisor.status().await.expect("the supervisor successor is live");
+        eprintln!("R498697_SUPERVISOR value={} successor={successor_pid} successor_port={successor_port} supervisor_alive={supervisor_alive} backend={backend:?} page=({}/{}/{}/{}) running={:?}", value, page.state, page.pid, page.port, page.instance_id, host.running());
+        assert_eq!(page.state, "running");
+        assert_eq!(page.instance_id, successor_pid);
+        assert_eq!(page.pid, supervisor_status.pid.unwrap());
+        assert_eq!(page.port, successor_port);
         let _ = host.stop().await;
         if host.adopted_run().is_some() {
             let token = inst.registry.runner_handle("alpha").await.unwrap().token();
@@ -7646,5 +7732,152 @@ mod tests {
         }
         assert!(supervisor_alive, "the newer supervisor successor must not be stopped by the old adopted restart");
         assert_eq!(backend, Some(successor_port));
+    }
+
+    /// A later failed update restarts the build that was actually running, not the older pin
+    /// that an earlier successful update deliberately left untouched on disk.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4986974424_later_failed_update_does_not_downgrade_running_build() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let feed = rv_update_feed();
+        let _env = rv_github(&feed);
+        let matched = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched, None).await.expect("alpha starts pinned b100");
+        let first = crate::real::engupd::rv_accept_run_update(
+            &app, &exact_llama_handle(&app), "r498697-first-b200", plinth_engines::EngineId::LlamaCpp,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+            plinth_engines::host::IfRunning::StopUpdateRestart, None,
+        ).await.expect("the first update reports");
+        assert_eq!(first["outcome"], "updated");
+        assert_eq!(host.running().unwrap().build.version, "b200");
+        assert_eq!(host.running().unwrap().options.build.unwrap().version, "b200");
+
+        // Force the second independent update check to see the newer broken feed rather than
+        // the first check's 24-hour saved answer.
+        let _ = std::fs::remove_dir_all(lib.root().join("cache/updates"));
+        feed.set(201, "noversion");
+        let second = crate::real::engupd::rv_accept_run_update(
+            &app, &exact_llama_handle(&app), "r498697-second-b201-fails", plinth_engines::EngineId::LlamaCpp,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+            plinth_engines::host::IfRunning::StopUpdateRestart, None,
+        ).await.expect("the failed later update reports");
+        let running = host.running().expect("the pre-update b200 process is restarted");
+        let page = app.instance.lock().unwrap().clone();
+        let runner = inst.registry.runner_handle("alpha").await.unwrap();
+        eprintln!("R498697_DOWNGRADE second={second} running_build={:?} options_build={:?} active={} page=({}/{}/{}) backend={:?}", running.build.version, running.options.build.as_ref().map(|b| b.version.as_str()), rv_active_version(&lib), page.state, page.pid, page.instance_id, host.gateway.backend().map(|b| b.port));
+        assert_eq!(second["outcome"], "failed");
+        assert_eq!(running.build.version, "b200", "the failed later update must not downgrade to the old saved pin");
+        assert_eq!(running.options.build.as_ref().map(|b| b.version.as_str()), Some("b200"));
+        assert_eq!(rv_active_version(&lib), "b200-cpu");
+        assert_eq!(page.state, "running");
+        assert_eq!(page.pid, runner.view().pid.unwrap());
+        assert_eq!(page.instance_id, running.instance);
+        assert_eq!(host.gateway.backend().map(|b| b.port), Some(running.port));
+        assert_eq!(inst.store.get("alpha").unwrap().engine.version.as_deref(), Some("b100"), "the saved pin is still unchanged");
+        let token = runner.token();
+        let _ = inst.registry.stop_generation("alpha", token).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r498_a553_update_restart_success_build_route_page_and_original_pin() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let store = plinth_engines::modelmeta::ModelStore::new(&lib);
+        let manual = lib.root().join("models/local/alpha/main/mmproj-manual.gguf");
+        std::fs::write(&manual, arch_gguf_bytes("clip", "update restart projector")).unwrap();
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::File { file: "local/alpha/main/mmproj-manual.gguf".into() }).unwrap();
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts pinned b100");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let stopped = inst.registry.stop_generation("alpha", token).await.unwrap();
+        assert!(stopped.error.is_none());
+        let new_dir = lib.root().join("engines/llama_cpp/b200-cpu");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::copy(plinth_engines::contract::fake::helper_executable(), new_dir.join("llama-server.exe")).unwrap();
+        std::fs::write(new_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b200", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        start_adopted_inner_with_follow_active(&app, None, &matched_a, None, true).await.expect("update restart follows b200");
+        let running = host.running().unwrap();
+        let runner = inst.registry.runner_handle("alpha").await.unwrap();
+        let page = app.instance.lock().unwrap().clone();
+        let backend = host.gateway.backend().map(|b| b.port);
+        let facts = crate::real::chat::run_facts(&app, &page).await;
+        eprintln!("R498_A553_UPDATE_SUCCESS build={} page_state={} page_pid={} page_token={} backend={backend:?} mmproj={:?} images={} persisted_follow_active={}",
+            running.build.version, page.state, page.pid, page.instance_id, page.mmproj, facts.images, inst.store.get("alpha").unwrap().engine.follow_active);
+        assert_eq!(running.build.version, "b200");
+        assert_eq!(page.state, "running");
+        assert_eq!(page.pid, runner.view().pid.unwrap());
+        assert_eq!(page.instance_id, running.instance);
+        assert_eq!(backend, Some(running.port));
+        assert_eq!(page.mmproj, Some(plinth_engines::MmprojChoice::File(manual)));
+        assert!(facts.images, "the real prepared projector still accepts PNG input");
+        assert_eq!(running.options.build.as_ref().map(|b| b.version.as_str()), Some("b200"), "benchmark metadata must not mix the old pin with the new running build");
+        assert!(!inst.store.get("alpha").unwrap().engine.follow_active, "the persisted original pin is not rewritten");
+        let token = runner.token();
+        let stopped = inst.registry.stop_generation("alpha", token).await.unwrap();
+        assert!(stopped.error.is_none());
+
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("ordinary start uses the original pin again");
+        assert_eq!(host.running().unwrap().build.version, "b100");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let stopped = inst.registry.stop_generation("alpha", token).await.unwrap();
+        assert!(stopped.error.is_none());
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("successor beta starts after the update restart");
+        assert_eq!(host.running().unwrap().alias, "beta");
+        assert_eq!(app.instance.lock().unwrap().state, "running");
+        let token = inst.registry.runner_handle("beta").await.unwrap().token();
+        let _ = inst.registry.stop_generation("beta", token).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r498_a553_update_restart_failure_keeps_pin_and_allows_successor() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts pinned b100");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let stopped = inst.registry.stop_generation("alpha", token).await.unwrap();
+        assert!(stopped.error.is_none());
+        // The updated active record is unusable: its executable is absent. Restart must fail
+        // truthfully instead of claiming running or deleting the original pin.
+        let bad_dir = lib.root().join("engines/llama_cpp/b200-cpu");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b200", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        let model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let bytes = std::fs::read(&model).unwrap();
+        std::fs::remove_file(&model).unwrap();
+        let err = start_adopted_inner_with_follow_active(&app, None, &matched_a, None, true).await.expect_err("the new active build cannot restart");
+        let page_err = app.instance.lock().unwrap().clone();
+        eprintln!("R498_A553_UPDATE_FAILURE error={} page_state={} page_pid={} persisted_follow_active={} b100_exe_exists={}", err.english(), page_err.state, page_err.pid, inst.store.get("alpha").unwrap().engine.follow_active, bad_dir.join("llama-server.exe").exists());
+        assert_eq!(page_err.state, "error", "restart failure is not misreported as stopped or running");
+        assert_eq!(page_err.pid, 0);
+        assert_eq!(page_err.port, 0);
+        assert!(page_err.instance_id.is_empty());
+        assert!(host.running().is_none() && host.gateway.backend().is_none());
+        assert!(!inst.store.get("alpha").unwrap().engine.follow_active, "failed restart does not rewrite the original pin");
+
+        std::fs::write(&model, &bytes).unwrap();
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("original pin recovers after restart failure");
+        assert_eq!(host.running().unwrap().build.version, "b100");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let stopped = inst.registry.stop_generation("alpha", token).await.unwrap();
+        assert!(stopped.error.is_none());
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("successor beta is not blocked by the old restart failure");
+        assert_eq!(host.running().unwrap().alias, "beta");
+        assert_eq!(app.instance.lock().unwrap().state, "running");
+        let token = inst.registry.runner_handle("beta").await.unwrap().token();
+        let _ = inst.registry.stop_generation("beta", token).await;
     }
 }
