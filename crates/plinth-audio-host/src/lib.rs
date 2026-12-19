@@ -4,7 +4,8 @@
 //! feature: no model manager, no UI, no gateway route. The binary serves only:
 //!
 //! * `GET /health`
-//! * `POST /v1/audio/transcriptions` (OpenAI-compatible multipart, field `file` and `model`)
+//! * `POST /v1/audio/transcriptions` (multipart `file` and optional `model`). An explicit
+//!   model must match the loaded model's configured name or alias exactly.
 //!
 //! `AudioEngine` implements [`contract::Engine`] for the build: it describes, checks capabilities
 //! and returns a [`contract::LaunchSpec`] on the caller's port. It never starts or stops the host;
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::{Multipart, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -175,14 +177,18 @@ impl Engine for AudioEngine {
             .alias
             .clone()
             .unwrap_or_else(|| prepared.model.name.clone());
-        let args = vec![
+        let mut args = vec![
             "--host".into(),
             "127.0.0.1".into(),
             "--port".into(),
             port.to_string(),
             "--model".into(),
             model_dir.to_string_lossy().into_owned(),
+            format!("--model-name={}", prepared.model.name),
         ];
+        if let Some(alias) = &prepared.options.alias {
+            args.push(format!("--alias={alias}"));
+        }
         Ok(LaunchSpec {
             engine_id: EngineKey::new(EngineKey::AUDIO).expect("the audio engine key is valid"),
             executable: prepared.build.executable.clone(),
@@ -250,14 +256,32 @@ impl Engine for AudioEngine {
 #[derive(Clone)]
 struct AppState {
     recognizer: Arc<Mutex<OfflineRecognizer>>,
+    model_names: Arc<[String]>,
 }
 
 /// Start the sidecar. The model is loaded before the listener is bound, so a successful `/health`
 /// means the host is ready to transcribe; a model that cannot load exits non-zero without a server.
 pub async fn run_server(host: &str, port: u16, model_dir: &Path) -> Result<(), String> {
+    run_server_with_names(host, port, model_dir, None, None).await
+}
+
+/// Bind request identifiers to this single recognizer. A folder alone supplies no public name:
+/// callers without a configured name or alias can still omit the multipart `model` field.
+pub async fn run_server_with_names(
+    host: &str,
+    port: u16,
+    model_dir: &Path,
+    model_name: Option<String>,
+    alias: Option<String>,
+) -> Result<(), String> {
     let recognizer = load_recognizer(model_dir)?;
     let state = AppState {
         recognizer: Arc::new(Mutex::new(recognizer)),
+        model_names: [model_name, alias]
+            .into_iter()
+            .flatten()
+            .filter(|name| !name.trim().is_empty())
+            .collect(),
     };
     let app = Router::new()
         .route("/health", get(health))
@@ -275,30 +299,66 @@ async fn health() -> Json<Value> {
     Json(json!({"status": "ok"}))
 }
 
-async fn transcribe(State(state): State<AppState>, mut multipart: Multipart) -> Response {
-    let mut audio: Option<Vec<u8>> = None;
-    let mut requested_model: Option<String> = None;
-    loop {
-        let field = match multipart.next_field().await {
-            Ok(Some(field)) => field,
-            Ok(None) => break,
-            Err(e) => return bad_request(format!("the multipart body is invalid: {e}")),
-        };
+async fn transcription_file(
+    mut multipart: Multipart,
+    model_names: &[String],
+) -> Result<Bytes, String> {
+    let mut audio = None;
+    let mut model = None;
+    let mut duplicate_model = false;
+    // Consume the form even when a bad model precedes a large file. Closing the connection
+    // mid-upload can hide the JSON error from the client.
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| format!("the multipart body is invalid: {e}"))?
+    {
         match field.name().unwrap_or_default() {
-            "file" => match field.bytes().await {
-                Ok(bytes) => audio = Some(bytes.to_vec()),
-                Err(e) => return bad_request(format!("the file field could not be read: {e}")),
-            },
-            "model" => match field.text().await {
-                Ok(text) => requested_model = Some(text),
-                Err(e) => return bad_request(format!("the model field could not be read: {e}")),
-            },
+            "file" => {
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| format!("the file field could not be read: {e}"))?;
+                audio = Some(bytes);
+            }
+            "model" => {
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| format!("the model field could not be read: {e}"))?;
+                duplicate_model |= model.replace(bytes).is_some();
+            }
             _ => {}
         }
     }
-    let audio = match audio {
-        Some(audio) if !audio.is_empty() => audio,
-        _ => return bad_request("the request has no non-empty file field".into()),
+    if duplicate_model {
+        return Err("the model field must appear at most once".into());
+    }
+    if let Some(bytes) = model {
+        let requested = std::str::from_utf8(&bytes).map_err(|_| "the model field must be UTF-8")?;
+        if requested.trim().is_empty() {
+            return Err("the model field must not be blank".into());
+        }
+        if model_names.is_empty() {
+            return Err(
+                "no model name or alias is configured on this host. Omit the model field".into(),
+            );
+        }
+        if !model_names.iter().any(|name| name == requested) {
+            return Err(
+                "the requested model does not match the loaded model's name or alias".into(),
+            );
+        }
+    }
+    audio
+        .filter(|data| !data.is_empty())
+        .ok_or_else(|| "the request has no non-empty file field".into())
+}
+
+async fn transcribe(State(state): State<AppState>, multipart: Multipart) -> Response {
+    let audio = match transcription_file(multipart, &state.model_names).await {
+        Ok(audio) => audio,
+        Err(e) => return bad_request(e),
     };
     let (sample_rate, samples) = match decode_wav(&audio) {
         Ok(v) => v,
@@ -317,7 +377,6 @@ async fn transcribe(State(state): State<AppState>, mut multipart: Multipart) -> 
             None => return server_error("sherpa-onnx returned no result"),
         }
     };
-    let _ = requested_model;
     (StatusCode::OK, Json(json!({"text": text}))).into_response()
 }
 
@@ -438,4 +497,64 @@ fn find_file(dir: &Path, suffix: &str) -> Option<PathBuf> {
         .collect();
     found.sort();
     found.into_iter().next()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::extract::{FromRequest, Request};
+
+    // Exercise the multipart parser without a native model or a network listener.
+    async fn request(models: &[&[u8]], names: &[String]) -> Result<Bytes, String> {
+        let mut body =
+            b"--test\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nwav\r\n".to_vec();
+        for model in models {
+            body.extend_from_slice(
+                b"--test\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n",
+            );
+            body.extend_from_slice(model);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"--test--\r\n");
+        let req = Request::builder()
+            .header("content-type", "multipart/form-data; boundary=test")
+            .body(Body::from(body))
+            .unwrap();
+        let form = Multipart::from_request(req, &()).await.unwrap();
+        transcription_file(form, names).await
+    }
+
+    #[tokio::test]
+    async fn unnamed_host_accepts_only_omitted_model() {
+        assert_eq!(request(&[], &[]).await.unwrap(), "wav");
+        let error = request(&[b"folder"], &[]).await.unwrap_err();
+        assert!(error.contains("no model name or alias"));
+    }
+
+    #[tokio::test]
+    async fn model_is_an_exact_identifier_for_one_recognizer() {
+        let names = ["test-asr".into(), "听写".into()];
+        assert_eq!(request(&[], &names).await.unwrap(), "wav");
+        for name in &names {
+            assert_eq!(request(&[name.as_bytes()], &names).await.unwrap(), "wav");
+        }
+        for invalid in [
+            b"" as &[u8],
+            b"  ",
+            b"TEST-ASR",
+            b"test-asr ",
+            b"../test-asr",
+            b"\xff",
+        ] {
+            assert!(request(&[invalid], &names)
+                .await
+                .unwrap_err()
+                .contains("model"));
+        }
+        let duplicate = request(&[b"test-asr", b"test-asr"], &names)
+            .await
+            .unwrap_err();
+        assert!(duplicate.contains("at most once"));
+    }
 }
