@@ -315,11 +315,26 @@ impl StrataAdapter {
     /// model's own digest in its identity, and both accepted shard-1 variants are this same
     /// model: a conversion adopted under the pre-upgrade digest (an old record), or made before
     /// an in-place MTP upgrade, is reused for the upgraded file instead of asking to convert it.
+    /// The model's current identity wins when fresh; otherwise another accepted variant may be
+    /// reused while fresh. When neither is fresh, the current identity's own lookup (its result
+    /// and folder) is kept so a missing or stale current conversion is never masked by the other.
     pub fn gguf_status_for(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<(PathBuf, Status)> {
-        if qwen4::set_state(&self.library, model) == qwen4::SetState::Verified {
-            return self.gguf_status_variants(build);
+        let current_inputs = self.gguf_inputs_for(build, Some(model))?;
+        let (current_dir, current_status) = derived::lookup(&self.library, EngineId::Strata, GGUF_KIND, &current_inputs)?;
+        if current_status.usable() || qwen4::set_state(&self.library, model) != qwen4::SetState::Verified {
+            return Ok((current_dir, current_status));
         }
-        derived::lookup(&self.library, EngineId::Strata, GGUF_KIND, &self.gguf_inputs_for(build, Some(model))?)
+        for shards in qwen4::gguf_source_variants() {
+            let inputs = self.gguf_inputs_with(build, shards)?;
+            if inputs == current_inputs {
+                continue;
+            }
+            let (dir, st) = derived::lookup(&self.library, EngineId::Strata, GGUF_KIND, &inputs)?;
+            if st.usable() {
+                return Ok((dir, st));
+            }
+        }
+        Ok((current_dir, current_status))
     }
 
     /// The tokenizer inputs of one native pack for the derived folder's fingerprint: the four tokenizer files by their own hashes
