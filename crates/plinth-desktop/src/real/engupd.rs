@@ -437,6 +437,26 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
     if let Some(info) = host.running().filter(|_| host.adopted_run().is_some()) {
         let generation = info.generation;
         let instance = info.instance.clone();
+        // Recover the exact adopted runner's process metadata too. Clearing a failed old
+        // restart must not leave a healthy successor with PID 0 or a stale run directory.
+        let adopted = host.adopted_run().filter(|ad| ad.generation == generation);
+        let previous_page = app.instance.lock().unwrap().clone();
+        let layer = app.instances.lock().unwrap().clone();
+        let (pid, run_dir) = match (adopted, layer) {
+            (Some(adopted), Some(layer)) => match layer.registry.runner_handle(&info.alias).await {
+                Some(runner) => {
+                    let (view, token) = runner.view_with_token();
+                    if token == adopted.runner_token() && view.is_published() && view.port == Some(info.port) {
+                        (view.pid.unwrap_or(0), view.run_dir)
+                    } else {
+                        (0, None)
+                    }
+                }
+                None => (0, None),
+            },
+            _ if previous_page.instance_id == instance => (previous_page.pid, app.run_dir.lock().unwrap().clone()),
+            _ => (0, None),
+        };
         #[cfg(test)]
         app.cross_test_gate("engupd.sync.snapshot").await;
         let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
@@ -445,12 +465,18 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
         if !current {
             return;
         }
+        *app.run_dir.lock().unwrap() = run_dir;
+        *app.launch_spec.lock().unwrap() = None;
         {
             let mut g = app.instance.lock().unwrap();
             g.state = "running";
             g.alias = info.alias;
             g.engine = info.engine.to_string();
             g.port = info.port;
+            if g.instance_id != info.instance {
+                g.started_ms = now_ms();
+            }
+            g.pid = pid;
             g.instance_id = info.instance;
             g.mmproj = info.options.mmproj;
             g.message = Some(Coded::new(Code::InstRunning));
@@ -721,6 +747,11 @@ async fn rollback_run(app: &Arc<App>, handle: &AppHandle, engine: EngineId, mode
     app.log(handle, "info", "engines", rep.message.clone());
     Ok(json!({ "outcome": "rolled_back", "engine": engine.as_str(), "from": rep.from, "to": rep.to, "result": rep.result.to_json(), "model_stopped": model_up }))
 }
+#[cfg(test)]
+pub(crate) async fn rv_accept_sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines::host::EngineHost, model_was_up: bool) {
+    sync_instance(app, handle, host, model_was_up).await;
+}
+
 #[cfg(test)]
 pub(crate) async fn rv_accept_run_update(
     app: &Arc<App>,

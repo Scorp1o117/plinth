@@ -1873,31 +1873,51 @@ pub(super) async fn start_adopted_inner_for_update(
     require_empty: bool,
     previous_build: Option<plinth_engines::BuildRef>,
 ) -> Result<(), UiErr> {
+    let failed_token = app.instance.lock().unwrap().instance_id.clone();
     let result = start_adopted_inner_for_update_impl(app, h, matched, approved_shards, follow_active, require_empty, previous_build.clone()).await;
     if (follow_active || previous_build.is_some() || require_empty) && result.is_err() {
         // Preparation can fail before the ordinary start body marks the page `starting`. The
         // update has already stopped the old adopted publication, so its old PID/token must not
         // survive as a fictional running page. A real successor is never cleared here.
-        let successor = {
+        let host = {
             let slot = app.slot.lock().await;
             match &*slot {
-                crate::real::state::Slot::Host(host) => host.running().is_some(),
-                _ => false,
+                crate::real::state::Slot::Host(host) if same_library_root(host.library.root(), &matched.library_root) => Some(host.clone()),
+                _ => None,
             }
         };
+        // Check again under the host operation and page locks. A successor that won during the
+        // gap is preserved; after these locks are held, no later replacement can interleave.
+        let preliminary_successor = host.as_ref().is_some_and(|host| host.running().is_some());
+        #[cfg(test)]
+        app.cross_test_gate("adopted.update_cleanup").await;
+        #[cfg(test)]
+        app.cross_test_gate("engupd.failed_cleanup.after_successor_check").await;
+        let _operation = match &host {
+            Some(host) => Some(host.operation().await),
+            None => None,
+        };
+        let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
+        let successor = preliminary_successor || host.as_ref().is_some_and(|host| host.running().is_some());
         if !successor {
-            let coded = result.as_ref().err().map(|err| err.coded.clone());
-            *app.run_dir.lock().unwrap() = None;
-            *app.launch_spec.lock().unwrap() = None;
-            super::engine::set_instance_opt(app, h, move |page| {
-                page.state = "error";
-                page.pid = 0;
-                page.port = 0;
-                page.started_ms = 0;
-                page.instance_id.clear();
-                page.message = coded.clone();
-                page.owner = super::state::Owner::Ui;
-            });
+            let belongs_to_failed_restart = {
+                let page = app.instance.lock().unwrap();
+                page.instance_id == failed_token || (page.instance_id.is_empty() && page.state != "running")
+            };
+            if belongs_to_failed_restart {
+                let coded = result.as_ref().err().map(|err| err.coded.clone());
+                *app.run_dir.lock().unwrap() = None;
+                *app.launch_spec.lock().unwrap() = None;
+                super::engine::set_instance_opt(app, h, move |page| {
+                    page.state = "error";
+                    page.pid = 0;
+                    page.port = 0;
+                    page.started_ms = 0;
+                    page.instance_id.clear();
+                    page.message = coded.clone();
+                    page.owner = super::state::Owner::Ui;
+                });
+            }
         }
     }
     result
@@ -7879,5 +7899,313 @@ mod tests {
         assert_eq!(app.instance.lock().unwrap().state, "running");
         let token = inst.registry.runner_handle("beta").await.unwrap().token();
         let _ = inst.registry.stop_generation("beta", token).await;
+    }
+
+    fn rv_accept_pid_alive(pid: u32) -> bool {
+        #[cfg(windows)]
+        {
+            plinth_engines::job::process_alive(pid)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            std::path::Path::new(&format!("/proc/{pid}")).exists()
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            unsafe extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+            let r = unsafe { kill(pid as i32, 0) };
+            r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)
+        }
+    }
+
+    /// r4987800865 (Codex P2 on a3063a66): a failed adopted update restart must not let its
+    /// cleanup erase a healthy successor published after the ownership check. A synchronization
+    /// barrier pauses the failed cleanup between the successor check and the clears; a real
+    /// desktop start publishes beta during that window. Afterwards the successor's PID, token,
+    /// route, page and real process must all survive, including after the adopted sync pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4987800865_failed_restart_cleanup_keeps_successor_pid_token_route_page_and_process() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let handle = exact_llama_handle(&app);
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted on b100");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let stop_a = inst.registry.stop_generation("alpha", runner_a.token()).await.unwrap();
+        assert!(stop_a.error.is_none(), "old adopted alpha stops before the restart attempt");
+        wait_until(|| host.adopted_run().is_none() && host.running().is_none(), Duration::from_secs(15), "alpha publication clears").await;
+
+        // The restart check fails: the model file vanished before the adopted restart prepares.
+        let model_a = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let bytes_a = std::fs::read(&model_a).unwrap();
+        std::fs::remove_file(&model_a).unwrap();
+
+        let gate = app.test_gate("engupd.failed_cleanup.after_successor_check");
+        let previous = plinth_engines::types::BuildRef {
+            engine: plinth_engines::EngineId::LlamaCpp,
+            version: "b100".into(),
+            backend: plinth_engines::types::Backend::Cpu,
+        };
+        let task = tokio::spawn({
+            let app = app.clone();
+            let matched_a = matched_a.clone();
+            async move {
+                start_adopted_inner_for_update(&app, None, &matched_a, None, true, true, Some(previous)).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(20), gate.reached()).await.expect("failed restart paused after successor check");
+        assert!(host.running().is_none(), "no successor is published when the ownership check runs");
+
+        // Healthy successor wins the freed switch/host locks during the failed-restart gap.
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("healthy beta successor starts and publishes");
+        let running_b = host.running().expect("beta is published");
+        let runner_b = inst.registry.runner_handle("beta").await.unwrap();
+        let token_b = runner_b.token();
+        let pid_b = runner_b.view().pid.expect("beta pid");
+        let port_b = running_b.port;
+        let page_before = app.instance.lock().unwrap().clone();
+        assert_eq!(page_before.state, "running");
+        assert_eq!(page_before.alias, "beta");
+        assert_eq!(page_before.pid, pid_b);
+        assert_eq!(page_before.port, port_b);
+        assert_eq!(page_before.instance_id, running_b.instance);
+
+        gate.open();
+        let err = tokio::time::timeout(Duration::from_secs(20), task).await.expect("failed restart task joins").expect("join").expect_err("missing model fails the restart");
+        assert_eq!(err.coded.code, Code::ModelFilesMissing);
+
+        // The real update path runs the adopted sync pass after the restart returns; include it.
+        crate::real::engupd::rv_accept_sync_instance(&app, &handle, &host, true).await;
+        let page_after = app.instance.lock().unwrap().clone();
+        let running_after = host.running();
+        let backend_after = host.gateway.backend().map(|b| b.port);
+        let token_after = runner_b.token();
+        let successor_alive = rv_accept_pid_alive(pid_b);
+        let summary = format!(
+            "err={:?} successor_pid={} successor_token={:?} token_after={:?} alive={} page_before=(state={} alias={} pid={} port={} token={} started_ms={}) page_after=(state={} alias={} pid={} port={} token={} started_ms={}) running_after=(alias={:?} inst={:?} port={:?}) backend_after={backend_after:?}",
+            err.coded.code, pid_b, token_b, token_after, successor_alive,
+            page_before.state, page_before.alias, page_before.pid, page_before.port, page_before.instance_id, page_before.started_ms,
+            page_after.state, page_after.alias, page_after.pid, page_after.port, page_after.instance_id, page_after.started_ms,
+            running_after.as_ref().map(|r| r.alias.clone()), running_after.as_ref().map(|r| r.instance.clone()), running_after.as_ref().map(|r| r.port),
+        );
+        eprintln!("R4987800865 {summary}");
+
+        // Clean up the fixture's real children before asserting.
+        let _ = inst.registry.stop_generation("beta", token_b).await;
+        let _ = host.stop().await;
+        let _ = std::fs::write(&model_a, &bytes_a);
+
+        assert!(successor_alive, "successor real process must stay alive: {summary}");
+        assert_eq!(token_after, token_b, "successor runner token must not change: {summary}");
+        let running_after = running_after.expect("successor stays published on the host");
+        assert_eq!(running_after.alias, "beta", "{summary}");
+        assert_eq!(running_after.instance, running_b.instance, "host publication token must stay the successor's: {summary}");
+        assert_eq!(running_after.port, port_b, "{summary}");
+        assert_eq!(backend_after, Some(port_b), "gateway route must stay on the successor: {summary}");
+        assert_eq!(page_after.state, "running", "failed restart cleanup must not overwrite the successor page: {summary}");
+        assert_eq!(page_after.alias, "beta", "{summary}");
+        assert_eq!(page_after.pid, pid_b, "page PID must still be the successor's real PID: {summary}");
+        assert_eq!(page_after.port, port_b, "{summary}");
+        assert_eq!(page_after.instance_id, running_b.instance, "page instance token must stay the successor's: {summary}");
+        assert_eq!(page_after.started_ms, page_before.started_ms, "page start metadata must survive: {summary}");
+    }
+
+    /// r4987800867 (Codex P2 on a3063a66): with routing enabled, update pinned alpha from
+    /// b100 to b200, start beta without stopping alpha, then take alpha back through the
+    /// AlreadyRunning path. The published run/benchmark metadata must keep the actual b200
+    /// build while the saved pin stays b100; a later failed update must restore b200, not
+    /// downgrade to b100. Windows uses the real update feed (zip package).
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4987800867_routing_already_running_keeps_b200_metadata_and_failed_update_does_not_downgrade() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_routing_rig(&t).await;
+        let feed = rv_update_feed();
+        let _env = rv_github(&feed);
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts pinned b100");
+        let first = crate::real::engupd::rv_accept_run_update(
+            &app, &exact_llama_handle(&app), "r4987800867-first-b200", plinth_engines::EngineId::LlamaCpp,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+            plinth_engines::host::IfRunning::StopUpdateRestart, None,
+        ).await.expect("first update reports");
+        let running_b200 = host.running().expect("alpha restarts on b200");
+        let runner_b200 = inst.registry.runner_handle("alpha").await.unwrap();
+        let token_b200 = runner_b200.token();
+        let pid_b200 = runner_b200.view().pid.expect("alpha b200 pid");
+        let port_b200 = running_b200.port;
+        let first_outcome = first["outcome"].as_str().unwrap_or("?").to_string();
+
+        // Routing: start beta while alpha keeps running in the registry.
+        let beta_out = crate::real::cmds::instances_start_inner(&app, None, "beta").await;
+        let beta_started = beta_out.is_ok();
+        let alpha_alive_after_beta = rv_accept_pid_alive(pid_b200);
+        let alpha_token_after_beta = runner_b200.token();
+
+        // AlreadyRunning takeover of alpha (same process/token): metadata must use b200.
+        let takeover = crate::real::cmds::instances_start_inner(&app, None, "alpha").await;
+        let takeover_ok = takeover.is_ok();
+        let running_takeover = host.running();
+        let takeover_build = running_takeover.as_ref().map(|r| r.build.version.clone());
+        let takeover_options_build = running_takeover.as_ref().and_then(|r| r.options.build.as_ref().map(|b| b.version.clone()));
+        let takeover_port = running_takeover.as_ref().map(|r| r.port);
+        let takeover_backend = host.gateway.backend().map(|b| b.port);
+        let page_takeover = app.instance.lock().unwrap().clone();
+        let runner_takeover = inst.registry.runner_handle("alpha").await.unwrap();
+        let takeover_token = runner_takeover.token();
+        let takeover_pid = runner_takeover.view().pid;
+        let pin_after_takeover = inst.store.get("alpha").unwrap().engine.version.clone();
+
+        // Later failed update (b201 has no version): the build actually running before this
+        // update is b200, so recovery must restart b200, not the old pin b100.
+        let _ = std::fs::remove_dir_all(lib.root().join("cache/updates"));
+        feed.set(201, "noversion");
+        let second = crate::real::engupd::rv_accept_run_update(
+            &app, &exact_llama_handle(&app), "r4987800867-second-b201-fails", plinth_engines::EngineId::LlamaCpp,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+            plinth_engines::host::IfRunning::StopUpdateRestart, None,
+        ).await;
+        let second_outcome = second.as_ref().map(|v| v["outcome"].as_str().unwrap_or("?").to_string()).unwrap_or_else(|e| format!("error:{:?}", e.coded.code));
+        let running_after_fail = host.running();
+        let after_build = running_after_fail.as_ref().map(|r| r.build.version.clone());
+        let after_options_build = running_after_fail.as_ref().and_then(|r| r.options.build.as_ref().map(|b| b.version.clone()));
+        let after_alias = running_after_fail.as_ref().map(|r| r.alias.clone());
+        let after_instance = running_after_fail.as_ref().map(|r| r.instance.clone());
+        let after_port = running_after_fail.as_ref().map(|r| r.port);
+        let after_runner = inst.registry.runner_handle("alpha").await;
+        let after_runner_pid = after_runner.as_ref().and_then(|r| r.view().pid);
+        let after_token = after_runner.as_ref().map(|r| r.token());
+        let page_after = app.instance.lock().unwrap().clone();
+        let backend_after = host.gateway.backend().map(|b| b.port);
+        let active_after = rv_active_version(&lib);
+        let pin_after_fail = inst.store.get("alpha").unwrap().engine.version.clone();
+        let alive_after_fail = after_runner_pid.is_some_and(rv_accept_pid_alive);
+        let summary = format!(
+            "first_outcome={first_outcome} initial_build={} initial_options_build={:?} beta_started={beta_started} alpha_alive_after_beta={alpha_alive_after_beta} alpha_token_same_after_beta={} takeover_ok={takeover_ok} takeover_build={takeover_build:?} takeover_options_build={takeover_options_build:?} takeover_port={takeover_port:?} takeover_backend={takeover_backend:?} takeover_token={takeover_token:?} takeover_pid={takeover_pid:?} page_takeover=(state={} alias={} pid={} port={} token={}) pin_after_takeover={pin_after_takeover:?} second_outcome={second_outcome} after_build={after_build:?} after_options_build={after_options_build:?} after_alias={after_alias:?} after_runner_pid={after_runner_pid:?} after_token={after_token:?} page_after=(state={} alias={} pid={} port={} token={}) backend_after={backend_after:?} active_after={active_after} pin_after_fail={pin_after_fail:?} alive_after_fail={alive_after_fail}",
+            running_b200.build.version, running_b200.options.build.as_ref().map(|b| b.version.as_str()),
+            alpha_token_after_beta == token_b200,
+            page_takeover.state, page_takeover.alias, page_takeover.pid, page_takeover.port, page_takeover.instance_id,
+            page_after.state, page_after.alias, page_after.pid, page_after.port, page_after.instance_id,
+        );
+        eprintln!("R4987800867 {summary}");
+
+        // Ordinary start after stopping the updated run must use the unchanged pin b100.
+        if let Some(r) = inst.registry.runner_handle("alpha").await {
+            let _ = inst.registry.stop_generation("alpha", r.token()).await;
+        }
+        wait_until(|| host.adopted_run().is_none() && host.running().is_none(), Duration::from_secs(15), "alpha clear before pin start").await;
+        let ordinary = start_adopted_inner(&app, None, &matched_a, None).await;
+        let ordinary_build = host.running().map(|r| r.build.version);
+        let ordinary_pin = inst.store.get("alpha").unwrap().engine.version.clone();
+        if let Some(r) = inst.registry.runner_handle("alpha").await { let _ = inst.registry.stop_generation("alpha", r.token()).await; }
+        let _ = crate::real::cmds::instances_stop_inner(&app, None, "beta").await;
+        let _ = host.stop().await;
+
+        assert_eq!(first_outcome, "updated", "{summary}");
+        assert_eq!(running_b200.build.version, "b200", "first update runs b200: {summary}");
+        assert_eq!(running_b200.options.build.as_ref().map(|b| b.version.as_str()), Some("b200"), "first update benchmark metadata is b200: {summary}");
+        assert_eq!(inst.store.get("alpha").unwrap().engine.version.as_deref(), Some("b100"), "saved pin stays b100: {summary}");
+        assert!(beta_started, "beta starts in routing mode: {summary}");
+        assert!(alpha_alive_after_beta, "alpha process stays alive when beta starts: {summary}");
+        assert_eq!(alpha_token_after_beta, token_b200, "beta start does not replace alpha token: {summary}");
+        assert!(takeover_ok, "AlreadyRunning alpha takeover succeeds: {summary}");
+        assert_eq!(takeover_token, token_b200, "AlreadyRunning takeover does not restart alpha: {summary}");
+        assert_eq!(takeover_pid, Some(pid_b200), "AlreadyRunning takeover keeps alpha PID: {summary}");
+        assert_eq!(takeover_build.as_deref(), Some("b200"), "takeover RunInfo.build keeps actual b200: {summary}");
+        assert_eq!(takeover_options_build.as_deref(), Some("b200"), "takeover RunInfo.options.build keeps actual b200: {summary}");
+        assert_eq!(takeover_port, Some(port_b200), "{summary}");
+        assert_eq!(takeover_backend, Some(port_b200), "{summary}");
+        assert_eq!(page_takeover.state, "running", "{summary}");
+        assert_eq!(page_takeover.alias, "alpha", "{summary}");
+        assert_eq!(page_takeover.pid, pid_b200, "{summary}");
+        assert_eq!(page_takeover.port, port_b200, "{summary}");
+        assert_eq!(page_takeover.instance_id, running_takeover.as_ref().unwrap().instance, "the page uses the new host publication token, not the old host generation: {summary}");
+        assert_eq!(pin_after_takeover.as_deref(), Some("b100"), "saved pin separation stays b100: {summary}");
+        assert_eq!(second_outcome, "failed", "later b201 update fails as configured: {summary}");
+        assert_eq!(after_build.as_deref(), Some("b200"), "later failed update recovers actual b200, not b100: {summary}");
+        assert_eq!(after_options_build.as_deref(), Some("b200"), "recovered benchmark metadata is b200: {summary}");
+        assert_eq!(after_alias.as_deref(), Some("alpha"), "{summary}");
+        assert!(after_runner_pid.is_some(), "recovered alpha process exists: {summary}");
+        assert_eq!(page_after.state, "running", "{summary}");
+        assert_eq!(page_after.alias, "alpha", "{summary}");
+        assert_eq!(page_after.pid, after_runner_pid.unwrap_or(0), "{summary}");
+        assert_eq!(page_after.instance_id, after_instance.unwrap_or_default(), "{summary}");
+        assert_eq!(backend_after, after_port, "{summary}");
+        assert_eq!(active_after, "b200-cpu", "{summary}");
+        assert_eq!(pin_after_fail.as_deref(), Some("b100"), "saved pin stays b100 after failed update: {summary}");
+        assert!(alive_after_fail, "recovered process is alive: {summary}");
+        assert!(ordinary.is_ok(), "ordinary start with saved pin succeeds: {summary}");
+        assert_eq!(ordinary_build.as_deref(), Some("b100"), "ordinary start uses the unchanged b100 pin: {summary}");
+        assert_eq!(ordinary_pin.as_deref(), Some("b100"), "{summary}");
+    }
+
+    /// Linux/WSL companion for r4987800867: reproduce the routed update state via the same
+    /// follow-active adopted start (the update feed package in the product test is Windows-only),
+    /// then verify beta routing and the AlreadyRunning alpha takeover snapshot.
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4987800867_routing_already_running_keeps_actual_build_snapshot_linux() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_routing_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts pinned b100");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let stop = inst.registry.stop_generation("alpha", runner_a.token()).await.unwrap();
+        assert!(stop.error.is_none());
+        wait_until(|| host.adopted_run().is_none() && host.running().is_none(), Duration::from_secs(15), "alpha clears before follow-active start").await;
+        let new_dir = lib.root().join("engines/llama_cpp/b200-cpu");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::copy(plinth_engines::contract::fake::helper_executable(), new_dir.join("llama-server.exe")).unwrap();
+        std::fs::write(new_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b200", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        plinth_engines::active::write(&lib, plinth_engines::EngineId::LlamaCpp, "b200-cpu", Some("b100-cpu"), "probe").unwrap();
+        start_adopted_inner_with_follow_active(&app, None, &matched_a, None, true).await.expect("alpha follows active b200");
+        let running_b200 = host.running().expect("alpha runs b200");
+        let runner_b200 = inst.registry.runner_handle("alpha").await.unwrap();
+        let token_b200 = runner_b200.token();
+        let pid_b200 = runner_b200.view().pid.expect("alpha pid");
+        let port_b200 = running_b200.port;
+        crate::real::cmds::instances_start_inner(&app, None, "beta").await.expect("beta starts routed");
+        let alpha_alive = rv_accept_pid_alive(pid_b200);
+        crate::real::cmds::instances_start_inner(&app, None, "alpha").await.expect("alpha AlreadyRunning takeover");
+        let running_takeover = host.running();
+        let takeover_build = running_takeover.as_ref().map(|r| r.build.version.clone());
+        let takeover_options_build = running_takeover.as_ref().and_then(|r| r.options.build.as_ref().map(|b| b.version.clone()));
+        let takeover_port = running_takeover.as_ref().map(|r| r.port);
+        let takeover_backend = host.gateway.backend().map(|b| b.port);
+        let page = app.instance.lock().unwrap().clone();
+        let runner_takeover = inst.registry.runner_handle("alpha").await.unwrap();
+        let token_after = runner_takeover.token();
+        let pin = inst.store.get("alpha").unwrap().engine.version.clone();
+        let summary = format!(
+            "initial_build={} initial_options_build={:?} alive_after_beta={alpha_alive} takeover_build={takeover_build:?} takeover_options_build={takeover_options_build:?} takeover_port={takeover_port:?} takeover_backend={takeover_backend:?} token_same={} page=(state={} alias={} pid={} port={} token={}) pin={pin:?}",
+            running_b200.build.version, running_b200.options.build.as_ref().map(|b| b.version.as_str()),
+            token_after == token_b200, page.state, page.alias, page.pid, page.port, page.instance_id,
+        );
+        eprintln!("R4987800867_LINUX {summary}");
+        let _ = inst.registry.stop_generation("alpha", token_b200).await;
+        let _ = crate::real::cmds::instances_stop_inner(&app, None, "beta").await;
+        let _ = host.stop().await;
+        assert_eq!(running_b200.build.version, "b200", "{summary}");
+        assert!(alpha_alive, "{summary}");
+        assert_eq!(token_after, token_b200, "AlreadyRunning keeps token: {summary}");
+        assert_eq!(takeover_build.as_deref(), Some("b200"), "takeover keeps actual b200 build: {summary}");
+        assert_eq!(takeover_options_build.as_deref(), Some("b200"), "takeover keeps actual b200 options.build: {summary}");
+        assert_eq!(takeover_port, Some(port_b200), "{summary}");
+        assert_eq!(takeover_backend, Some(port_b200), "{summary}");
+        assert_eq!(page.state, "running", "{summary}");
+        assert_eq!(page.alias, "alpha", "{summary}");
+        assert_eq!(page.pid, pid_b200, "{summary}");
+        assert_eq!(page.port, port_b200, "{summary}");
+        assert_eq!(page.instance_id, running_takeover.as_ref().unwrap().instance, "the page uses the new host publication token: {summary}");
+        assert_eq!(pin.as_deref(), Some("b100"), "saved pin remains b100: {summary}");
     }
 }

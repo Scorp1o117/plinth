@@ -553,7 +553,10 @@ pub(super) async fn publish_instance_inner(
     let pid = view.pid.unwrap_or(0);
     let lib = plinth_engines::library::Library::new(&root);
     let mut info = plinth_engines::manage::run_info_for_instance(&lib, &def, port).map_err(|e| UiErr::of(e.coded()))?;
-    if let Some(build) = effective_build {
+    // A fresh prepared start supplies the build explicitly. AlreadyRunning has no new
+    // preparation, so recover the same snapshot retained by this runner generation instead of
+    // reconstructing an older pin from the definition.
+    if let Some(build) = effective_build.or_else(|| view.build.clone()) {
         info.build = build.clone();
         info.options.build = Some(build);
     }

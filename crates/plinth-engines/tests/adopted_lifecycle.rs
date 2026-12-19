@@ -184,6 +184,7 @@ fn synthetic_crash(generation: u64) -> RunnerEvent {
         view: InstanceView {
             alias: "alpha".into(),
             mmproj: None,
+            build: None,
             state: RunnerState::Failed,
             port: None,
             engine_alias: None,
