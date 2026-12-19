@@ -181,6 +181,13 @@ impl StrataAdapter {
         {
             return Ok(v);
         }
+        Self::release_control_version(build)
+    }
+
+    /// `strata-control <product version>` as the installed release names itself, before any
+    /// `derived-identity.json` inheritance is applied. The external `ready.json` records this
+    /// actual release version even when the build's derived cache uses the inherited identity.
+    fn release_control_version(build: &InstalledBuild) -> Result<String> {
         let rel = build.components.get("release_json").ok_or_else(|| {
             Error::Unsupported("The Strata build records no release.json of the control folder; its version, and so the identity of derived files, cannot be known.".into())
         })?;
@@ -330,6 +337,18 @@ impl StrataAdapter {
         // identity as recorded by the earlier build
         let str_of = |p: &str| ready.str_at(p).map(str::to_string);
         let product = str_of("/identity/release/product_version").unwrap_or_else(|| "(not recorded)".to_string());
+        let recorded_version = format!("strata-control {product}");
+        // An update whose Control conversion tools are byte-identical inherits the previous
+        // build's cache identity (derived-identity.json), while the external record names the
+        // actual installed release. Both name the same conversion; compare it under the inherited
+        // cache identity, but only when the record names this build's real release version.
+        let identity_version = if recorded_version != base.engine_version
+            && Self::release_control_version(&build).ok().as_deref() == Some(recorded_version.as_str())
+        {
+            base.engine_version.clone()
+        } else {
+            recorded_version
+        };
         let opt = |k: &str| ready.get(&format!("/identity/options/{k}"));
         let profile = opt("profile").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|n| n.to_string()).collect::<Vec<_>>().join("x")).unwrap_or_default();
         let mut flags = vec!["route=gguf".to_string(), format!("trunk={}", opt("trunk").and_then(Value::as_u64).unwrap_or(0))];
@@ -354,8 +373,14 @@ impl StrataAdapter {
         let pinned_set = recorded_sources.len() == GGUF_SHARDS.len()
             && recorded_sources.iter().enumerate().all(|(i, rec)| {
                 let sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("");
-                let size = rec.get("size").and_then(Value::as_u64);
-                qwen4::accepted_hash(i, sha).is_some() && size == Some(GGUF_SHARDS[i].size)
+                // An omitted size is an older/minimal record, not proof that this is another file:
+                // the published digests identify the fixed set. Only an explicit different size
+                // moves the record to the content branch; the pinned branch still checks the file.
+                let size_ok = match rec.get("size") {
+                    None => true,
+                    Some(size) => size.as_u64() == Some(GGUF_SHARDS[i].size),
+                };
+                qwen4::accepted_hash(i, sha).is_some() && size_ok
             });
         let mut pending_digests: Vec<(PathBuf, (u64, i64), String)> = Vec::new();
         let (recorded, expected) = if pinned_set {
@@ -365,7 +390,7 @@ impl StrataAdapter {
                 sources.push(SourceInput::new(format!("weights:shard-{}", i + 1), sha));
             }
             sources.extend(recorded_tools.iter().cloned());
-            let recorded = Inputs { engine_id: "strata".into(), engine_version: format!("strata-control {product}"), format_version: 1, prep_flags: flags, sources };
+            let recorded = Inputs { engine_id: "strata".into(), engine_version: identity_version.clone(), format_version: 1, prep_flags: flags, sources };
             (recorded, base)
         } else {
             if recorded_sources.is_empty() {
@@ -406,7 +431,7 @@ impl StrataAdapter {
             let current_tools: Vec<SourceInput> = base.sources.iter().filter(|s| s.role.starts_with("tool:")).cloned().collect();
             let recorded = Inputs {
                 engine_id: "strata".into(),
-                engine_version: format!("strata-control {product}"),
+                engine_version: identity_version.clone(),
                 format_version: 1,
                 prep_flags: flags,
                 sources: recorded_content.into_iter().chain(recorded_tools.iter().cloned()).collect(),

@@ -11,6 +11,7 @@
 //! today's files, and writes the stamp only when both agree. Any difference is returned as an
 //! error that names it, and nothing is stamped.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use plinth_core::fingerprint::{self, Inputs, Status};
@@ -227,13 +228,29 @@ pub fn require_same_identity(engine: EngineId, kind: &str, ready: &Ready, record
     )))
 }
 
+/// Names Plinth writes itself at the root of every derived folder. An output with one of these as
+/// its first path component would be hardlinked and then overwritten through the link, or would
+/// collide with an existing note/stamp/record.
+fn is_plinth_metadata_name(part: &str) -> bool {
+    ["adopted.json", "prototype-ready.json", plinth_core::fingerprint::STAMP_FILE, "build_stamp.json.tmp"]
+        .iter()
+        .any(|name| part.eq_ignore_ascii_case(name))
+}
+
 /// Every output must be a plain relative path below the derived folder: no `..`, no root and no
-/// drive prefix, so a record cannot link or stamp outside the folder Plinth owns.
+/// drive prefix, so a record cannot link or stamp outside the folder Plinth owns. The root-level
+/// names Plinth writes itself are reserved and refused before anything is created.
 fn validate_artifact_rel(rel: &Path) -> Result<()> {
     let mut parts = 0usize;
+    let mut first: Option<&std::ffi::OsStr> = None;
     for c in rel.components() {
         match c {
-            std::path::Component::Normal(_) => parts += 1,
+            std::path::Component::Normal(name) => {
+                if parts == 0 {
+                    first = Some(name);
+                }
+                parts += 1;
+            }
             _ => {
                 return Err(Error::Unsupported(format!(
                     "Output path {} is not a plain relative path inside the derived folder; nothing stamped.",
@@ -244,6 +261,12 @@ fn validate_artifact_rel(rel: &Path) -> Result<()> {
     }
     if parts == 0 {
         return Err(Error::Unsupported("An output path is empty; nothing stamped.".into()));
+    }
+    if first.and_then(|n| n.to_str()).is_some_and(is_plinth_metadata_name) {
+        return Err(Error::Unsupported(format!(
+            "Output path {} collides with Plinth's metadata file name; nothing stamped.",
+            rel.display()
+        )));
     }
     Ok(())
 }
@@ -274,6 +297,25 @@ pub fn adopt(
     }
     for o in outs {
         validate_artifact_rel(&o.rel)?;
+    }
+    // Existing metadata is never overwritten: merging into or repairing a partial folder is the person's call.
+    for name in ["prototype-ready.json", plinth_core::fingerprint::STAMP_FILE, "adopted.json"] {
+        let existing = dir.join(name);
+        if existing.exists() {
+            return Err(Error::Unsupported(format!(
+                "{} already exists; Plinth does not overwrite an existing file in the derived folder {}; remove that folder and retry, nothing stamped.",
+                existing.display(),
+                dir.display()
+            )));
+        }
+    }
+    let tmp_stamp = dir.join(format!("{}.tmp", plinth_core::fingerprint::STAMP_FILE));
+    if tmp_stamp.exists() {
+        return Err(Error::Unsupported(format!(
+            "{} already exists; Plinth does not overwrite an existing file in the derived folder {}; remove that folder and retry, nothing stamped.",
+            tmp_stamp.display(),
+            dir.display()
+        )));
     }
 
     // 1. the prototype's files must be what its record says
@@ -330,10 +372,31 @@ pub fn adopt(
                 std::fs::create_dir_all(p).at(p)?;
             }
             if target.exists() {
-                if std::fs::metadata(&target).is_ok_and(|m| m.len() == o.size) {
-                    continue;
+                let meta = std::fs::metadata(&target).at(&target)?;
+                if !meta.is_file() {
+                    return Err(Error::Unsupported(format!("{} already exists and is not a file; remove the folder {} and retry.", target.display(), dir.display())));
                 }
-                return Err(Error::Unsupported(format!("{} already exists with a different size; remove the folder {} and retry.", target.display(), dir.display())));
+                if meta.len() != o.size {
+                    return Err(Error::Unsupported(format!("{} already exists with a different size; remove the folder {} and retry.", target.display(), dir.display())));
+                }
+                // A same-size file is not proof it is the recorded output. Only reuse it after its
+                // content matches the record's digest; otherwise leave it untouched and stamp nothing.
+                let Some(want) = o.sha256.as_deref() else {
+                    return Err(Error::Unsupported(format!(
+                        "{} already exists with the recorded size but the record has no hash to confirm it; remove the folder {} and retry.",
+                        target.display(),
+                        dir.display()
+                    )));
+                };
+                let (got, _) = sha256_file(&target).map_err(|e| Error::Unsupported(format!("could not hash existing {}: {e}", target.display())))?;
+                if !got.eq_ignore_ascii_case(want) {
+                    return Err(Error::Unsupported(format!(
+                        "{} already exists with the recorded size but different content (hashes to {got}, the record says {want}); remove the folder {} and retry.",
+                        target.display(),
+                        dir.display()
+                    )));
+                }
+                continue;
             }
             if let Err(e) = std::fs::hard_link(&o.from, &target) {
                 return Err(Error::Unsupported(format!(
@@ -344,22 +407,43 @@ pub fn adopt(
             created_files.push(target);
         }
         let copy = dir.join("prototype-ready.json");
-        if !copy.exists() {
-            created_files.push(copy.clone());
-        }
-        std::fs::copy(&ready.path, &copy).at(&copy)?;
+        let ready_bytes = std::fs::read(&ready.path).at(&ready.path)?;
+        let mut ready_out = std::fs::OpenOptions::new().write(true).create_new(true).open(&copy).at(&copy)?;
+        created_files.push(copy.clone());
+        ready_out.write_all(&ready_bytes).at(&copy)?;
+        ready_out.sync_all().at(&copy)?;
 
-        let artifacts: Vec<PathBuf> = outs.iter().map(|o| o.rel.clone()).collect();
+        let normalized = expected.normalized().map_err(|e| Error::Unsupported(format!("invalid stamp inputs: {e}")))?;
+        let fingerprint = normalized.fingerprint().map_err(|e| Error::Unsupported(format!("invalid stamp inputs: {e}")))?;
+        let mut artifacts = Vec::new();
+        for o in outs {
+            let full = dir.join(&o.rel);
+            let meta = std::fs::metadata(&full).at(&full)?;
+            if !meta.is_file() {
+                return Err(Error::Unsupported(format!("could not write the stamp: {} is not a regular file", full.display())));
+            }
+            artifacts.push(plinth_core::fingerprint::ArtifactRef { path: o.rel.to_string_lossy().replace('\\', "/"), size: meta.len() });
+        }
+        artifacts.sort_by(|a, b| a.path.cmp(&b.path));
+        let stamp = plinth_core::fingerprint::Stamp {
+            stamp_version: plinth_core::fingerprint::STAMP_VERSION,
+            fingerprint,
+            inputs: normalized,
+            artifacts,
+            created_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+            rules: std::collections::BTreeMap::new(),
+        };
+        let stamp_data = serde_json::to_vec_pretty(&stamp).expect("plain data serializes");
         let stamp_path = dir.join(plinth_core::fingerprint::STAMP_FILE);
-        if !stamp_path.exists() {
-            created_files.push(stamp_path);
-        }
-        fingerprint::write_stamp(&dir, expected, &artifacts).map_err(|e| Error::Unsupported(format!("could not write the stamp: {e}")))?;
+        let mut stamp_out = std::fs::OpenOptions::new().write(true).create_new(true).open(&stamp_path).at(&stamp_path)?;
+        created_files.push(stamp_path.clone());
+        stamp_out.write_all(&stamp_data).at(&stamp_path)?;
+        stamp_out.sync_all().at(&stamp_path)?;
         let note = dir.join("adopted.json");
-        if !note.exists() {
-            created_files.push(note.clone());
-        }
-        std::fs::write(&note, &body).at(&note)?;
+        let mut note_out = std::fs::OpenOptions::new().write(true).create_new(true).open(&note).at(&note)?;
+        created_files.push(note.clone());
+        note_out.write_all(&body).at(&note)?;
+        note_out.sync_all().at(&note)?;
         match fingerprint::check(&dir, expected) {
             Ok(Status::Fresh { .. }) => Ok(()),
             other => Err(Error::Unsupported(format!("the stamp written to {} does not check as fresh: {other:?}", dir.display()))),
