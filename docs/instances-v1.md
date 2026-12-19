@@ -678,12 +678,22 @@ The management status view (`status_view`, `gateway/mod.rs:1579`) keeps `"model"
 | `GET /plinth/v1/instances` | Every instance: definition + state + port + pid + last exit. |
 | `POST /plinth/v1/instances/<alias>/start` | Start it (idempotent: already running → 200 with the state). |
 | `POST /plinth/v1/instances/<alias>/stop` | Stop it (waits for `CleanupPhase::Done`, like `Supervisor::stop`). |
-| `POST /plinth/v1/instances/<alias>/restart` | Stop then start, reported as two operations. |
+| `POST /plinth/v1/instances/<alias>/restart` | Saved instance: `200` with `stop` and `start` results on success. Temporary workbench route: `409 instance_invalid` before stop. |
 | `GET /plinth/v1/instances/<alias>/logs?lines=80` | The tail from `last_run.run_dir`, `log_tail`'s own reader. |
 | `POST /plinth/v1/instances` | Create a definition: `201` with the created record, sent only after the routing map has been rebuilt (§4.1). `409 instance_alias_conflict`, `400 instance_invalid`. |
 | `DELETE /plinth/v1/instances/<alias>` | Remove a stopped definition: `200` `{"removed": true}`. `409 instance_running`, `404 instance_unknown`. |
 | `POST /plinth/v1/instances/migrate` | The manual form of the eager migration (§6.3, §7's `plinth instance migrate`): body `{"no_hash": bool}`, `200` with `{created, alias, backup_dir, notes, reason}` — `created` only when `default.json` was written, and only after the routing map has been rebuilt. |
 | `POST /plinth/v1/instances/<alias>/engine` | Choose the installed build a **stopped** instance runs (issue #313): body `{"build": "<folder or version>"}` / `{"build_dir": "engines/<engine>/<folder>"}` to pin, or `{"follow_active": true}` to follow the active build. `404 instance_unknown`, `400 instance_invalid` for a build that is not installed, `409 instance_running` while it runs. Nothing is installed or imported, and the answer carries the updated definition. |
+
+**Temporary workbench routes.** With instance routing enabled (off by default), a desktop workbench launch can
+publish a session-only route. It has no saved launch definition, so the management API cannot restart it.
+`POST /plinth/v1/instances/<alias>/restart` returns `409` with `error.code` set to `instance_invalid` **before**
+stopping the runner or clearing its queue. The same process keeps serving the published route on the same port.
+`error.params.detail` reads `this temporary route has no saved launch; reload it from the workbench`.
+
+Reload the model from the workbench to apply launch changes. To take the route offline, use
+`POST /plinth/v1/instances/<alias>/stop`. For a saved instance, `restart` still stops the runner and starts it
+from its saved definition. A successful response includes the separate `stop` and `start` results.
 
 **Create and remove: two routes, one acknowledgement.** The single-writer rule of §4.1 makes the gateway the only
 writer while it runs, so the management API needs exactly these two definition routes, with these answers:
@@ -728,6 +738,7 @@ New message codes (the table is `crates/plinth-core/src/msg.rs`, macro at `msg.r
 | `instance_unreadable` | 409 | The definition file cannot be used (§1.5); carries `detail`. |
 | `instance_alias_conflict` | 409 | Alias or `model_alias` already taken — at create time, and again by the routing map when two records claim one ID (§4.1). |
 | `instance_invalid` | 400 | The definition cannot be accepted on `POST /plinth/v1/instances` (bad alias syntax, unresolvable model id, unknown field); carries `detail`. |
+| `instance_invalid` | 409 | Management `restart` cannot recreate a temporary workbench route. The running instance stays online. |
 | `instance_running` | 409 | `DELETE /plinth/v1/instances/<alias>` on a `running` or `starting` instance: it is never stopped to be deleted; carries `alias` and `state`. |
 | `instance_model_mismatch` | 422 | The file's content is not the recorded `sha256` (§1.3). |
 | `instance_restart_exhausted` | 503 | The crash policy gave up (§2.4). |
