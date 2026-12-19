@@ -196,7 +196,12 @@ function records() {
   return [...(S.history || []), ...legacy].sort((a,b) => b.ended_ms - a.ended_ms).slice(0, RECENT_MAX);
 }
 
+// task_active replaces its history and partials arrays and emits the same event as progress.
+const paintedSnapshots = new WeakMap();
+const downloadSnapshot = () => [S.history, S.historyError, S.partials, S.historyRoot, S.historyRootResolved];
+
 export function render() {
+  const root = el();
   const active = liveDownloads();
   const all = records();
   const recent = all.slice(0, D.limit);
@@ -248,11 +253,12 @@ export function render() {
   const focused = document.activeElement;
   const rowId = focused?.closest?.('.download-row')?.id;
   const action = focused?.dataset?.action;
-  const paint = () => { el().innerHTML = html; applyVars(el()); };
+  const paint = () => { root.innerHTML = html; applyVars(root); };
   const unchanged = rows.length === ids.length && rows.every((r, i) =>
     r.id === 'download-' + ids[i] && r.hasAttribute('data-download-row') === (i < active.length));
   if (unchanged) paint();
-  else flip(el(), '.download-row', 'id', paint);
+  else flip(root, '.download-row', 'id', paint);
+  paintedSnapshots.set(root, downloadSnapshot());
   // Keep a pause/resume or completion entrance alive across byte samples.
   const oldActive = new Map(rows.filter(r => r.hasAttribute('data-download-row')).map(r => [r.id, r]));
   for (const run of active) {
@@ -279,6 +285,8 @@ export function render() {
 
 function patchActiveProgress(root, active) {
   if (!root || !active.length) return false;
+  const painted = paintedSnapshots.get(root);
+  if (!painted || downloadSnapshot().some((item, i) => item !== painted[i])) return false;
   const rows = [...root.querySelectorAll('[data-download-row]')];
   if (rows.length !== active.length) return false;
   const patches = active.map((run, i) => {

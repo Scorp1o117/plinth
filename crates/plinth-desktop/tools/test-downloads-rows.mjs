@@ -269,7 +269,26 @@ test('byte ticks preserve download controls for two tasks while phase or row cha
     downloads.update('run');
     assert.equal(rows.has('download-a'), false, 'a completed or cancelled task leaves the active list');
     assert.equal(rows.has('download-b'), true);
+
+    // The backend snapshot can arrive after removal, with no further change to task B.
+    S.history = [row({ id: 'ended-a', outcome: 'cancelled', name: 'Ended download A' })];
+    downloads.update('run');
+    assert.match(markup, /Ended download A/);
+    S.partials = [{ file: 'recoverable.gguf', bytes_done: 2000, bytes_total: 10000 }];
+    downloads.update('run');
+    assert.match(markup, /recoverable\.gguf/);
+    S.historyError = true;
+    downloads.update('run');
+    assert.match(markup, /role="alert"/);
+
+    const settled = rows.get('download-b');
+    b.steps.download.bytes_done = 7000;
+    downloads.update('run');
+    assert.equal(rows.get('download-b'), settled, 'the new snapshot does not disable subsequent in-place ticks');
+    assert.equal(settled.text['.download-percent strong'].textContent, '70%');
   } finally {
+    S.partials = [];
+    S.historyError = false;
     delete view.innerHTML;
     view.innerHTML = '';
     view.querySelectorAll = originalQuery;
