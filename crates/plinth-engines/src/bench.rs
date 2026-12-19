@@ -24,7 +24,7 @@
 //! `GET /plinth/v1/bench/results`.
 
 mod standard;
-pub(crate) use standard::launch_settings;
+pub(crate) use standard::{launch_settings, launch_settings_contract};
 
 use plinth_core::msg::Code;
 use std::io::Write;

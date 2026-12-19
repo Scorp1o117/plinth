@@ -390,6 +390,19 @@ pub(crate) fn launch_settings(
     }
     project_flags(&spec.args)
 }
+
+/// The same projection for a launch spec recorded by an instance runner (the contract's
+/// `Entry.started.spec`). It is computed once, next to the started runner generation, so a later
+/// saved preset or definition edit can never be mistaken for the running launch's settings.
+pub(crate) fn launch_settings_contract(
+    spec: &crate::contract::LaunchSpec,
+    opts: &crate::types::LaunchOptions,
+) -> Value {
+    if spec.engine_id.as_engine_id() != Some(EngineId::LlamaCpp) || !opts.extra_args.is_empty() {
+        return Value::Null;
+    }
+    project_flags(&spec.args)
+}
 fn project_flags(args: &[String]) -> Value {
     let flag = |key: &str| {
         args.windows(2)
@@ -531,7 +544,7 @@ pub(super) async fn run(
     };
     let mut props =
         tokio::select! {p=props=>p.unwrap_or_default(),_=cancel.wait_for(|v|*v)=>Value::Null};
-    let flags = host.bench_settings(&run.instance);
+    let flags = host.bench_settings(&run.instance).await;
     if !props.is_object() {
         props = json!({});
     }

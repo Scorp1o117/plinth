@@ -184,6 +184,48 @@ fn launch_projection_rejects_untyped_values() {
 }
 
 #[test]
+fn missing_runtime_settings_are_not_comparable() {
+    let root = Path::new("fixture");
+    let run = RunInfo {
+        engine: EngineId::LlamaCpp,
+        build: BuildRef {
+            engine: EngineId::LlamaCpp,
+            version: "b1234".into(),
+            backend: Backend::Cuda12,
+        },
+        commit: None,
+        model_name: "hidden-name".into(),
+        model_path: root.join("models/Qwen/Qwen3-8B-GGUF/main/demo-Q4_K_M.gguf"),
+        options: Default::default(),
+        preset: PresetId::Balanced,
+        hardware: HardwareFacts {
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: None,
+            gpus: vec![],
+        },
+        origin: crate::host::LoadOrigin::Manual,
+        port: 0,
+        alias: "hidden-alias".into(),
+        instance: "hidden-instance".into(),
+        ready_ms: 0,
+        generation: 1,
+    };
+    // A /props answer with the context but none of the typed launch settings, and no projected
+    // started spec: the report must keep unknown_settings and never mark the cases comparable.
+    let props = json!({"default_generation_settings": {"n_ctx": 16384}});
+    let (report, issues) = metadata(root, &run, &props, Some("AMD Example 123".into()), false);
+    assert!(issues.contains(&"unknown_settings"), "{issues:?}");
+    assert!(report["settings"]["parallel_slots"].is_null());
+    assert_eq!(report["settings"]["flash_attention"], "unknown");
+    let result = case(512, rounds(512), issues, false);
+    assert_eq!(result["comparable"], false);
+    assert!(result["issues"].as_array().unwrap().contains(&json!("unknown_settings")));
+    // A complete synthetic report is descriptive only as well.
+    let synthetic = case(512, rounds(512), vec![], true);
+    assert_eq!(synthetic["comparable"], false);
+}
+
+#[test]
 fn synthetic_export() {
     let root = Path::new("fixture");
     let run = RunInfo {

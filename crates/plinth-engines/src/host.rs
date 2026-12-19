@@ -483,10 +483,41 @@ pub struct RunReport {
 }
 
 impl EngineHost {
-    pub(crate) fn bench_settings(&self, instance: &str) -> serde_json::Value {
-        self.last_switch.lock().unwrap().as_ref()
+    pub(crate) async fn bench_settings(&self, instance: &str) -> serde_json::Value {
+        let from_last_switch = self
+            .last_switch
+            .lock()
+            .unwrap()
+            .as_ref()
             .filter(|r| r.bench_settings.0 == instance)
-            .map(|r| r.bench_settings.1.clone()).unwrap_or_default()
+            .map(|r| r.bench_settings.1.clone());
+        if let Some(value) = from_last_switch {
+            return value;
+        }
+        // An adopted registry run on #368 has no supervisor Restart record. Its effective
+        // settings come from the registry entry's recorded start, bound to the exact runner
+        // generation and port that is published now; a stale or missing record stays missing.
+        let Some(adopted) = self.adopted_run() else {
+            return serde_json::Value::Null;
+        };
+        let Some(run) = self.running() else {
+            return serde_json::Value::Null;
+        };
+        if run.instance != instance || run.generation != adopted.generation {
+            return serde_json::Value::Null;
+        }
+        let registry = self
+            .adopted_registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(registry) = registry else {
+            return serde_json::Value::Null;
+        };
+        registry
+            .started_bench_settings(&adopted.alias, adopted.runner_token(), run.port)
+            .await
+            .unwrap_or(serde_json::Value::Null)
     }
 
     /// Publishes a run for the loopback standard-benchmark test without starting a real engine.

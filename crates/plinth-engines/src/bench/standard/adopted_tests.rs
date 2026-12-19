@@ -24,6 +24,7 @@ use crate::instances::{
 use crate::library::Library;
 use crate::metrics::{GpuMode, MetricsConfig, MetricsService};
 use crate::port::PortRegistry;
+use crate::runner::RunnerToken;
 use crate::types::{
     Backend, BuildRef, EngineId, LaunchOptions, Preset, PresetId, Tuning,
 };
@@ -250,7 +251,7 @@ async fn adopted_standard_settings_come_from_the_started_spec_not_a_later_preset
     assert_ne!(publication, 0);
     let instance = host.running().expect("adopted run").instance;
 
-    let from_start = host.bench_settings(&instance);
+    let from_start = host.bench_settings(&instance).await;
 
     // The later saved preset/definition is different: the benchmark must never read it as the
     // configuration of the runner that is already running.
@@ -260,14 +261,127 @@ async fn adopted_standard_settings_come_from_the_started_spec_not_a_later_preset
     edited.launch.batch_size = Some(4096);
     store.put(&edited).unwrap();
     let _ = reg.refresh().await;
-    let after_edit = host.bench_settings(&instance);
+    let after_edit = host.bench_settings(&instance).await;
 
     // Missing metadata must stay missing: an unknown instance and another runner generation do
     // not borrow the live runner's settings.
-    let unknown = host.bench_settings("adopted:alpha:999:999");
+    let unknown = host.bench_settings("adopted:alpha:999:999").await;
     let _ = host.stop().await;
 
     assert_eq!(from_start, expected_settings());
     assert_eq!(after_edit, expected_settings());
     assert_eq!(unknown, serde_json::Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_or_missing_started_metadata_is_not_borrowed() {
+    plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let lib = Library::new(dir.join("lib"));
+    let model = lib.root().join("models/owner/repo/rev/model.gguf");
+    std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+    std::fs::write(&model, b"GGUF").unwrap();
+    let store = InstanceStore::new(&lib);
+    let restart = RestartPolicy {
+        mode: crate::instances::RestartMode::OnFailure,
+        max_attempts: 1,
+        backoff_secs: vec![0],
+    };
+    store.put(&definition("alpha", restart)).unwrap();
+    let reg = InstanceRegistry::new(store.clone(), Arc::new(PortRegistry::new()));
+    let engine: Arc<LlamaFlagsEngine> = Arc::new(LlamaFlagsEngine::new(helper()));
+    let engine_dyn: Arc<dyn Engine> = engine.clone();
+    let prepared = prepared_for(&engine, &dir, "alpha");
+    let runner = reg.runner_handle("alpha").await.unwrap();
+    let events = runner.subscribe();
+
+    // Nothing started yet and unknown aliases/runners have no settings.
+    assert_eq!(
+        reg.started_bench_settings("alpha", RunnerToken { runner_id: 1, generation: 1 }, 1).await,
+        None
+    );
+    assert_eq!(
+        reg.started_bench_settings("missing", RunnerToken { runner_id: 1, generation: 1 }, 1).await,
+        None
+    );
+
+    let out = start_alias(&reg, &engine_dyn, &prepared, &dir, "alpha").await;
+    let port = out.port.expect("published port");
+    let (view, token) = runner.view_with_token();
+    assert!(view.is_published());
+    assert_eq!(
+        reg.started_bench_settings("alpha", token, port).await,
+        Some(expected_settings())
+    );
+    assert_eq!(
+        reg.started_bench_settings("alpha", RunnerToken { runner_id: token.runner_id, generation: token.generation + 1 }, port).await,
+        None,
+        "a different generation must not borrow the started spec"
+    );
+    assert_eq!(
+        reg.started_bench_settings("alpha", token, port.wrapping_add(1)).await,
+        None,
+        "a different port must not borrow the started spec"
+    );
+
+    let gw = Gateway::start(GatewayConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let metrics = MetricsService::start(MetricsConfig {
+        gpu: GpuMode::Off,
+        probe_engine: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let host = Arc::new(EngineHost::with_metrics(lib.clone(), gw, metrics));
+    host.set_adopted_registry(Some(reg.clone()));
+    host.adopt_runner_run(run_info("alpha", port), token.generation, runner.clone(), events)
+        .expect("adopted publication");
+    let instance = host.running().expect("adopted run").instance;
+    assert_eq!(host.bench_settings(&instance).await, expected_settings());
+
+    // An unrequested engine exit triggers the runner's crash relaunch: the runner generation
+    // advances but Entry.started (generation + spec) still belongs to the old launch. Both the
+    // old token and the relaunched generation must read as missing, never as comparable
+    // metadata borrowed from either the old spec or a later saved preset.
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let _ = client.post(format!("http://127.0.0.1:{port}/shutdown")).send().await;
+    let old_generation = token.generation;
+    let mut relaunched = None;
+    for _ in 0..800 {
+        let (view, current) = runner.view_with_token();
+        if current.generation > old_generation && view.is_published() {
+            relaunched = Some((view, current));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (new_view, new_token) = relaunched.expect("the runner relaunches the same launch on a new generation");
+    assert!(new_token.generation > token.generation);
+    let new_port = new_view.port.expect("relaunched port");
+    assert_ne!(new_token, token);
+    assert_eq!(
+        reg.started_bench_settings("alpha", token, port).await,
+        None,
+        "the old generation is stale"
+    );
+    assert_eq!(
+        reg.started_bench_settings("alpha", new_token, new_port).await,
+        None,
+        "Entry.started was not refreshed for the relaunched generation; it is missing, not valid settings"
+    );
+    assert_eq!(
+        host.bench_settings(&instance).await,
+        serde_json::Value::Null,
+        "a stale adopted instance never returns old settings"
+    );
+    let _ = reg.stop("alpha").await;
 }
