@@ -467,6 +467,8 @@ struct Shared {
     engine_alias: Option<String>,
     pid: Option<u32>,
     run_dir: Option<PathBuf>,
+    /// Set by a manual spawn and inherited unchanged by its automatic restarts.
+    initial_run_dir: Option<PathBuf>,
     started_at: Option<String>,
     running_since: Option<Instant>,
     mmproj: Option<crate::types::MmprojChoice>,
@@ -935,6 +937,21 @@ impl InstanceRunner {
     /// ([`RunnerFailure::LaunchRefused`]).
     pub async fn start(&self, req: LaunchRequest<'_>) -> RunnerOutcome {
         self.start_captured(req, &mut None).await
+    }
+
+    /// A different run folder belongs to the recorded launch only if the watcher
+    /// inherited it from that launch. A new manual start resets this association.
+    pub(crate) fn stopped_restart_time(&self, initial: &Path, stopped: &Path) -> Option<String> {
+        let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if s.state != RunnerState::Stopped
+            || s.pid.is_some()
+            || s.cleanup_stuck
+            || s.initial_run_dir.as_deref() != Some(initial)
+            || s.run_dir.as_deref() != Some(stopped)
+        {
+            return None;
+        }
+        s.started_at.clone()
     }
 
     /// Hold the state across the final receipt commit, never across staging or fsync.
@@ -1604,6 +1621,7 @@ impl InstanceRunner {
             s.build = req.prepared.options.build.clone();
             s.pid = pid;
             s.run_dir = Some(run_dir.clone());
+            s.initial_run_dir = Some(run_dir.clone());
             s.started_at = Some(started_at.clone());
             s.running_since = None;
             s.published = false;

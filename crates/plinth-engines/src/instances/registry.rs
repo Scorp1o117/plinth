@@ -1685,18 +1685,32 @@ impl InstanceRegistry {
         let Some(run) = &expected.last_run else {
             return;
         };
-        // A stop without our own successful running write-back cannot
-        // promote a different, older run to cleanly stopped history.
-        if run.state != "running"
-            || outcome.run_dir.as_ref() != Some(&self.inner.library.root().join(&run.run_dir))
-        {
+        if run.state != "running" {
             return;
         }
+        let Some(stopped) = outcome.run_dir.as_deref() else {
+            return;
+        };
+        let root = self.inner.library.root();
+        let initial = root.join(&run.run_dir);
+        let mut last = run.clone();
+        if stopped != initial {
+            // The watcher can relaunch in a fresh folder without publishing new
+            // diagnostics. Never certify the crashed process's receipt as stopped.
+            let Some(started_at) = entry.runner.stopped_restart_time(&initial, stopped) else {
+                return;
+            };
+            let Ok(relative) = stopped.strip_prefix(root) else {
+                return;
+            };
+            last.run_dir = relative.to_string_lossy().replace('\\', "/");
+            last.pid = None;
+            last.started_at = Some(started_at);
+        }
+        last.state = "stopped".to_string();
         if let Ok(stored) = self.inner.store.update_current(&expected, |disk| {
             disk.port = None;
-            if let Some(lr) = &mut disk.last_run {
-                lr.state = "stopped".to_string();
-            }
+            disk.last_run = Some(last);
         }) {
             entry.set_definition(stored);
             self.inner.store.publications.retire(&entry.runner);
