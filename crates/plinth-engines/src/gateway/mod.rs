@@ -4,6 +4,7 @@
 //!   streaming bodies (SSE passes through chunk by chunk, nothing is buffered).
 //! * `/v1/messages` (Anthropic) is passed through when the engine has it and translated to chat
 //!   completions otherwise ([`anthropic`]).
+//! * [`Gateway::set_audio_hosts`] opts into local transcription and speech without switching the text engine.
 //! * Switching the engine changes [`Gateway::set_backend`]; the client address never changes.
 //! * By default only loopback addresses can be bound, requests with a foreign `Host` or a non-local
 //!   `Origin` are refused (DNS rebinding and drive-by browser pages).
@@ -26,6 +27,7 @@
 
 pub mod admin;
 pub mod admin_settings;
+mod audio;
 mod chat;
 pub mod anthropic;
 pub mod security;
@@ -262,6 +264,7 @@ struct GwState {
     log: Mutex<Option<File>>,
     mode: AtomicU8,
     http: reqwest::Client,
+    audio: RwLock<Option<Arc<audio::AudioHosts>>>,
     seq: AtomicU64,
     started: Instant,
     /// Where the gateway listens now (changes with [Gateway::rebind]).
@@ -404,7 +407,7 @@ impl GwState {
 /// How busy the gateway is, see [Gateway::activity].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Activity {
-    /// Inference requests (the four POST routes) that have not finished.
+    /// Inference requests, including configured audio routes, that have not finished.
     pub in_flight: u64,
     /// Time since the last such request started or finished.
     pub idle_for: Duration,
@@ -482,6 +485,7 @@ impl Gateway {
             chat_generation: AtomicU64::new(0),
             log: Mutex::new(None),
             mode: AtomicU8::new(cfg.messages_mode as u8),
+            audio: RwLock::new(None),
             http: crate::download::http_client_builder()
                 .connect_timeout(Duration::from_secs(5))
                 .no_proxy()
@@ -1705,6 +1709,13 @@ async fn route(
     }
     if security::classify(path) == RouteClass::Management {
         return management(st, g, &method, path, query, body, max_body, admitted, from_this_pc).await;
+    }
+    // Explicit audio hosts share the inference guards above, independently of text routing.
+    if method == Method::POST && matches!(path, "/v1/audio/transcriptions" | "/v1/audio/speech") {
+        let audio = st.audio.read().unwrap().clone();
+        if let Some(hosts) = audio {
+            return hosts.forward(g, path, headers, body, max_body).await;
+        }
     }
     // Multi-backend mode (docs/instances-v1.md section 4): everything below `/i/<alias>/...`
     // or `/v1/...` is routed through the registry. Without a registry the 0.1.7 single-backend
