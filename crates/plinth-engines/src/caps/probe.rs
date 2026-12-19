@@ -505,6 +505,7 @@ pub fn control_native_selftest(build: &InstalledBuild, lib: &Library, pack: &Pat
         "exe": build.server_exe,
         "lib_dirs": lib_dirs(build),
         "alias": "plinth-caps-alias",
+        "backend": crate::control::control_backend(build.build.backend),
         "candidate": crate::qwen4::native_family_model_name(pack),
         "components": crate::strata::components::view_dir(lib, build),
         "manifest": crate::strata::components::manifest_of(build),

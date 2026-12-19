@@ -1062,11 +1062,11 @@ const NATIVE_FAMILY_PY: &str = r#"
 import os
 from strata_control import shape_engine
 TAG = "qwen4-35b-a3b-"
-BUILDS = ("Compact",)
+BUILDS = ("Compact", "Balanced", "Ultra")
 SHAPE = "q4_lite"
-FILES = {"qwen4-35b-a3b-compact.strata": "Compact"}
+MODEL_FILES = {"qwen4-35b-a3b-compact.strata": "Compact", "qwen4-35b-a3b-balanced.strata": "Balanced", "qwen4-35b-a3b-ultra.strata": "Ultra"}
 def build_of_file(path):
-    return FILES.get(os.path.basename(str(path)).lower())
+    return MODEL_FILES.get(os.path.basename(str(path)).lower())
 def build_of_model_name(name):
     n = str(name or "").lower()
     for b in BUILDS:
@@ -1111,6 +1111,22 @@ from strata_control import qwen4_family
 def extra_args(cfg, base_args, exe=None, *, announce=True):
     args = list(base_args)
     if "--vision" in args and not qwen4_family.vision_ready(qwen4_family.build_of_model_name(cfg.get("model_name"))):
+        i = args.index("--vision")
+        del args[i:i + 2]
+    return args
+"#;
+
+/// A newer control (0.1.83's main route, or a usable vision section) that keeps `--vision` for any alias: no family name rewrite is needed.
+const NATIVE_KEEP_ALIAS_KIND_PY: &str = r#"
+def extra_args(cfg, base_args, exe=None, *, announce=True):
+    return list(base_args)
+"#;
+
+/// A control whose picture rule is backend-aware: it drops `--vision` on SYCL (an explicit unsupported backend).
+const NATIVE_BACKEND_KIND_PY: &str = r#"
+def extra_args(cfg, base_args, exe=None, *, announce=True):
+    args = list(base_args)
+    if cfg.get("backend") == "sycl" and "--vision" in args:
         i = args.index("--vision")
         del args[i:i + 2]
     return args
@@ -1179,6 +1195,64 @@ fn the_control_drops_vision_when_it_sees_an_older_engine_or_does_not_know_the_pa
     std::fs::remove_file(h.dir.join("engine-component.json")).unwrap();
     let got = caps::pack_caps_with(&h.lib, &h.build(), &pack, Mode::Preview, &quick());
     assert_eq!(got.kept.state, Tri::No, "{:?}", got.kept);
+}
+
+/// Issue #386: SC117's renamed Balanced-v3 and Ultra packs are not in the control's exact `MODEL_FILES`, but their names start with
+/// the control's own family tag and a build word. The family name lets control 0.1.77 keep `--vision`; an unrelated or similar
+/// name must not be guessed, and an older engine still gets a No.
+#[test]
+fn renamed_build_packs_get_their_family_name_without_broad_name_matching() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    for (name, family) in [
+        ("Qwen4-35B-A3B-Compact.strata", "qwen4-35b-a3b-compact"),
+        ("Qwen4-35B-A3B-Compact-abliterated.strata", "qwen4-35b-a3b-compact"),
+        ("Qwen4-35B-A3B-Balanced-v3-abliterated.strata", "qwen4-35b-a3b-balanced"),
+        ("Qwen4-35B-A3B-Ultra-v3-abliterated.strata", "qwen4-35b-a3b-ultra"),
+    ] {
+        let (f, _, pack) = native_fixture(&py, "0.1.77", name);
+        let got = caps::pack_caps_with(&f.lib, &f.build(), &pack, Mode::Preview, &quick());
+        assert_eq!(got.kept.state, Tri::Yes, "{name}: {:?}", got.kept);
+        assert_eq!(got.family_model_name.as_deref(), Some(family), "{name}");
+        // the control read the build from the file name; the display/API alias only goes into `aliases`
+        assert!(
+            matches!(&got.kept.evidence, Evidence::ControlSaid { output, .. } if output.contains("--vision kept") && output.contains(family)),
+            "{name}: {:?}",
+            got.kept
+        );
+    }
+    for name in ["Some-Other-Pack.strata", "Qwen4-35B-A3B-Balancedness.strata", "Balanced-v3-abliterated.strata", "Qwen4-35B-A3B-XL-Balanced.strata"] {
+        let (f, _, pack) = native_fixture(&py, "0.1.77", name);
+        let got = caps::pack_caps_with(&f.lib, &f.build(), &pack, Mode::Preview, &quick());
+        assert_eq!((got.kept.state, got.family_model_name), (Tri::No, None), "{name}: {:?}", got.kept);
+    }
+    // the family name must not turn pictures on when the control's own engine check says the engine is too old
+    let (old, _, pack) = native_fixture(&py, "0.1.74", "Qwen4-35B-A3B-Balanced-v3-abliterated.strata");
+    let got = caps::pack_caps_with(&old.lib, &old.build(), &pack, Mode::Preview, &quick());
+    assert_eq!(got.kept.state, Tri::No, "{:?}", got.kept);
+}
+
+/// A control that already keeps `--vision` for any alias (the newer main route or a usable section) needs no family name rewrite:
+/// Plinth keeps the user's name as `model_name` and does not invent `aliases`.
+#[test]
+fn a_control_that_keeps_vision_for_an_alias_needs_no_family_name_rewrite() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    let (f, ctl, pack) = native_fixture(&py, "0.1.83", "Qwen4-35B-A3B-Balanced-v3-abliterated.strata");
+    std::fs::write(ctl.join("serve").join("qwen4_kind.py"), NATIVE_KEEP_ALIAS_KIND_PY).unwrap();
+    let got = caps::pack_caps_with(&f.lib, &f.build(), &pack, Mode::Preview, &quick());
+    assert_eq!((got.kept.state, got.family_model_name), (Tri::Yes, None), "{:?}", got.kept);
+}
+
+/// The control is asked with the build's own backend, so a backend-aware control's explicit No is not hidden behind a CUDA question.
+#[test]
+fn the_native_control_question_uses_the_builds_own_backend() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    let (f, ctl, pack) = native_fixture(&py, "0.1.77", "Qwen4-35B-A3B-Balanced-v3-abliterated.strata");
+    std::fs::write(ctl.join("serve").join("qwen4_kind.py"), NATIVE_BACKEND_KIND_PY).unwrap();
+    let mut build = f.build();
+    build.build.backend = plinth_engines::types::Backend::Sycl;
+    let got = caps::pack_caps_with(&f.lib, &build, &pack, Mode::Preview, &quick());
+    assert_eq!(got.kept.state, Tri::No, "the control said No for this backend: {:?}", got.kept);
+    assert!(matches!(&got.kept.evidence, Evidence::ControlSaid { output, .. } if output.contains("engine 0.1.77")), "{:?}", got.kept);
 }
 
 #[test]
