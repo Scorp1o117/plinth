@@ -1952,6 +1952,77 @@ fn an_unrecoverable_record_journal_refuses_launch_and_keeps_its_data() {
     assert_eq!(raw_identity["control_version"], old_identity);
 }
 
+/// Importing over a destination whose previous record transaction cannot be recovered must fail before replacing any
+/// installed record. In particular, an unreadable journal is not evidence that the destination is empty.
+#[test]
+fn damaged_journal_import_preserves_installed_records() {
+    let (t, lib, _root, existing, _model, _old_identity, _label) = interrupted_repair_setup(true, true);
+    let journal = journal_entries(&lib).remove(0);
+    let bad_journal = b"not a valid build record journal";
+    std::fs::write(&journal, bad_journal).unwrap();
+    let record_before = std::fs::read(existing.dir.join("engine.json")).unwrap();
+    let manifest_before = std::fs::read(existing.dir.join("plinth-build-manifest.json")).unwrap();
+
+    let capture = t.path().join("external-capture.log");
+    let (_archive, folder) = unified_q4_package("0.1.84", Backend::HipRdna4, Some("0.1.84"), &capture, fake_engine(), Some("strata_on_main"));
+    let external = t.path().join("external-engine");
+    for (rel, bytes) in folder {
+        write_file(&external.join(rel), &bytes);
+    }
+    let control = t.path().join("external-control");
+    control_folder(&control, "0.1.84", "external-control");
+    let found = FoundBuild {
+        engine: EngineId::Strata,
+        version: "0.1.84".into(),
+        backend: Backend::HipRdna4,
+        root: external.clone(),
+        server_exe: external.join(exe_name("strata")),
+        commit: Some("synthetic-external".into()),
+        origin: "isolated damaged-journal regression".into(),
+        size_bytes: 0,
+        components: BTreeMap::from([
+            ("python".into(), control.join(control_python_rel())),
+            ("control_dir".into(), control.clone()),
+            ("release_json".into(), control.join("BUNDLE.json")),
+            ("gguf_exe".into(), external.join(exe_name("strata"))),
+        ]),
+        recognition: Some("synthetic validated package".into()),
+        missing: vec![],
+    };
+    let adapter = StrataAdapter::new(lib.clone());
+    let err = adapter.import(&found, &NoProgress).expect_err("the unreadable target journal must refuse import").to_string();
+    assert_eq!(std::fs::read(existing.dir.join("engine.json")).unwrap(), record_before, "a failed import must not replace engine.json");
+    assert_eq!(std::fs::read(existing.dir.join("plinth-build-manifest.json")).unwrap(), manifest_before, "a failed import must not replace the manifest");
+    assert_eq!(std::fs::read(journal).unwrap(), bad_journal, "the damaged journal is kept for diagnosis and recovery");
+    assert!(err.contains("could not be recovered") && err.contains("record journal"), "{err}");
+}
+
+/// A damaged build is scoped to its own selection: an unrelated bad journal cannot block an explicitly selected healthy
+/// build or the healthy active default, while explicitly choosing the damaged target still reports its recovery error.
+#[test]
+fn damaged_unselected_journal_does_not_block_healthy_launch() {
+    let (_t, lib, root, existing, model, _old_identity, _label) = interrupted_repair_setup(true, true);
+    let journal = journal_entries(&lib).remove(0);
+    std::fs::write(&journal, b"not a valid build record journal").unwrap();
+    let (healthy_name, _healthy_control) = install_old_0183(&lib, &root, Backend::HipRdna4);
+    assert_eq!(healthy_name, "0.1.83-hip_rdna4");
+    assert_ne!(existing.dir, lib.build_dir(EngineId::Strata, &healthy_name));
+    let adapter = StrataAdapter::new(lib.clone());
+    let healthy = BuildRef { engine: EngineId::Strata, version: "0.1.83".into(), backend: Backend::HipRdna4 };
+    let explicit = adapter.plan(&model, &LaunchOptions { build: Some(healthy), ..Default::default() })
+        .expect("an unrelated damaged journal must not block the explicitly selected healthy build");
+    assert_eq!(explicit.build.build.version, "0.1.83");
+    let default = adapter.plan(&model, &LaunchOptions::default()).expect("the healthy active default must still start");
+    assert_eq!(default.build.build.version, "0.1.83");
+
+    let damaged = BuildRef { engine: EngineId::Strata, version: "0.1.84".into(), backend: Backend::HipRdna4 };
+    let record_before = std::fs::read(existing.dir.join("engine.json")).unwrap();
+    let err = adapter.plan(&model, &LaunchOptions { build: Some(damaged), ..Default::default() })
+        .expect_err("explicitly selecting the damaged target must name its error").to_string();
+    assert!(err.contains("could not be recovered") && err.contains("record journal"), "{err}");
+    assert_eq!(std::fs::read(existing.dir.join("engine.json")).unwrap(), record_before, "the failed selection changes no records");
+}
+
 /// A failed host restart after an in-place Control repair whose saved records CANNOT be restored (here the record save
 /// path cannot read the previous caps record because a directory sits where the file belongs): the rollback must not be
 /// reported as completed, the restoration failure must be exposed through rollback_error, the update report must not say

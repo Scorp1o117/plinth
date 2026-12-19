@@ -212,10 +212,16 @@ fn record_journal_path(dir: &Path) -> Option<PathBuf> {
 }
 
 fn record_lock_path(dir: &Path) -> Option<PathBuf> {
-    if let Some(lock_dir) = plinth_runtime::filelock::lock_directory() {
-        let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let key = plinth_core::hash::sha256_bytes(canonical.to_string_lossy().as_bytes());
-        return Some(lock_dir.join(format!("build-records-{key}.lock")));
+    // Record transactions and model-file locks have different lifetimes. Keep this reusable lock below the library's
+    // own lock folder, never in the model-lock directory whose stale-file sweep may unlink an opened-but-not-yet-flocked
+    // path. The canonical build identity still makes aliases of one build share a lock across processes.
+    let engines = dir.parent()?.parent()?;
+    if engines.file_name().is_some_and(|name| name == "engines") {
+        if let Some(library_root) = engines.parent() {
+            let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            let key = plinth_core::hash::sha256_bytes(canonical.to_string_lossy().as_bytes());
+            return Some(library_root.join(".locks").join("build-records").join(format!("{key}.lock")));
+        }
     }
     record_journal_path(dir).map(|p| p.with_extension("lock"))
 }
@@ -625,6 +631,101 @@ mod tests {
 
     fn up() -> Upstream {
         Upstream::new("o/r", "v1", vec![UpstreamAsset { name: "a.zip".into(), size: 3, sha256: "ab".repeat(32) }], ChecksumTrust::GithubOfficial)
+    }
+
+    fn library_build(t: &tempfile::TempDir) -> PathBuf {
+        let dir = t.path().join("lib").join("engines").join("strata").join("0.1.84-hip_rdna4");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn record_locks_live_outside_the_model_lock_sweep() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = library_build(&t);
+        let path = record_lock_path(&dir).unwrap();
+        let model_locks = plinth_runtime::filelock::lock_directory().expect("the isolated test lock directory");
+        assert!(!path.starts_with(model_locks), "a model-lock sweep must never manage build-record locks: {}", path.display());
+    }
+
+    /// A planner can open its record lock and be descheduled before taking flock. Sweeping model locks in that window
+    /// must not unlink the record-lock path and let an updater lock a replacement inode for the same transaction.
+    #[cfg(unix)]
+    #[test]
+    fn record_lock_survives_model_lock_sweep_before_flock() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = library_build(&t);
+        let path = record_lock_path(&dir).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let planner = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path).unwrap();
+        let report = plinth_runtime::filelock::sweep_stale_locks();
+        assert!(path.is_file(), "the model-lock sweep removed the record lock before it was taken: {report:?}");
+        planner.lock().unwrap();
+        let updater = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path).unwrap();
+        assert!(updater.try_lock().is_err(), "two handles must not hold exclusive locks for one record transaction");
+    }
+
+    /// Child mode of `record_recovery_is_cross_process_and_survives_concurrent_sweeping`; ordinary test runs skip it.
+    #[test]
+    fn record_recovery_child() {
+        let Ok(dir) = std::env::var("PLINTH_TEST_RECORD_RECOVERY_DIR") else { return };
+        std::fs::write(std::env::var_os("PLINTH_TEST_RECORD_RECOVERY_READY").unwrap(), b"ready").unwrap();
+        recover_pending_record_changes(Path::new(&dir)).unwrap();
+        std::fs::write(std::env::var_os("PLINTH_TEST_RECORD_RECOVERY_DONE").unwrap(), b"done").unwrap();
+    }
+
+    /// A real second process cannot recover a journal while this process holds its record lock, even with a model-lock
+    /// sweep in the wait window. Once released, that same process completes the one recovery and removes the journal.
+    #[test]
+    fn record_recovery_is_cross_process_and_survives_concurrent_sweeping() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = library_build(&t);
+        let old_engine = b"old engine record".to_vec();
+        let new_engine = b"new engine record".to_vec();
+        std::fs::write(dir.join("engine.json"), &old_engine).unwrap();
+        std::fs::write(dir.join(MANIFEST_FILE), b"old manifest").unwrap();
+        let changes = vec![
+            ("engine.json".to_string(), Some(new_engine.clone())),
+            (MANIFEST_FILE.to_string(), Some(b"new manifest".to_vec())),
+        ];
+        assert!(commit_record_changes_until(&dir, &changes, Some(MANIFEST_FILE)).is_err());
+        let journal = record_journal_path(&dir).unwrap();
+        assert!(journal.is_file());
+        let ready = t.path().join("child-ready");
+        let done = t.path().join("child-done");
+        let held = lock_record_changes(&dir).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["build_manifest::tests::record_recovery_child", "--exact", "--test-threads=1"])
+            .env("PLINTH_TEST_RECORD_RECOVERY_DIR", &dir)
+            .env("PLINTH_TEST_RECORD_RECOVERY_READY", &ready)
+            .env("PLINTH_TEST_RECORD_RECOVERY_DONE", &done)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !ready.is_file() {
+            assert!(child.try_wait().unwrap().is_none(), "the recovery child exited before becoming ready");
+            assert!(std::time::Instant::now() < deadline, "the recovery child did not become ready");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        plinth_runtime::filelock::sweep_stale_locks();
+        assert!(!done.is_file(), "the second process recovered while the first held the transaction lock");
+        assert!(child.try_wait().unwrap().is_none(), "the second process is waiting for the record lock");
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "the recovery child failed: {status}");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the recovery child stayed blocked after lock release");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(done.is_file());
+        assert_eq!(std::fs::read(dir.join("engine.json")).unwrap(), new_engine);
+        assert_eq!(std::fs::read(dir.join(MANIFEST_FILE)).unwrap(), b"new manifest");
+        assert!(!journal.exists(), "the cross-process recovery removed the completed journal");
     }
 
     #[test]

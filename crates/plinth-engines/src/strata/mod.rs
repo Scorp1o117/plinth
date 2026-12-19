@@ -122,7 +122,7 @@ impl StrataAdapter {
     }
 
     fn pick_build(&self, opts: &LaunchOptions) -> Result<InstalledBuild> {
-        let installed = self.installed_for_launch()?;
+        let installed = self.installed_for_launch(opts.build.as_ref())?;
         match &opts.build {
             Some(want) => installed.into_iter().find(|b| &b.build == want),
             None => installed.into_iter().next(),
@@ -138,7 +138,7 @@ impl StrataAdapter {
         if opts.build.is_some() {
             return Ok((self.pick_build(opts)?, None));
         }
-        let installed = self.installed_for_launch()?;
+        let installed = self.installed_for_launch(None)?;
         let first = installed.first().cloned().ok_or_else(|| Error::NoBuild { engine: "Strata".into() })?;
         let usable = |b: &InstalledBuild| match route {
             Route::Gguf => self.gguf_status_for(b, model).is_ok_and(|(_, s)| s.usable()),
@@ -2094,10 +2094,10 @@ impl EngineAdapter for StrataAdapter {
 }
 
 impl StrataAdapter {
-    /// The installed builds for a plan or launch: a build whose unfinished journaled record update cannot be recovered is
-    /// an error naming the reason, never a silently skipped build or a start on half-written records.
-    fn installed_for_launch(&self) -> Result<Vec<InstalledBuild>> {
-        engine_build::installed_builds_checked(&self.library, EngineId::Strata)
+    /// The installed builds for a plan or launch. An unrecoverable journal is an error when its build is selected, never
+    /// a start on half-written records; damage elsewhere does not block a healthy explicit choice or active default.
+    fn installed_for_launch(&self, selected: Option<&BuildRef>) -> Result<Vec<InstalledBuild>> {
+        engine_build::installed_builds_checked(&self.library, EngineId::Strata, selected)
     }
 
     /// [`EngineAdapter::launch_spec`] with the graphics cards decided (`ask_help`: whether this start may run the engine's own

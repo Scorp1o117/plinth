@@ -378,23 +378,37 @@ pub fn installed_builds(lib: &Library, engine: EngineId) -> Vec<InstalledBuild> 
     order_installed_builds(lib, engine, v)
 }
 
-/// [`installed_builds`] for a launch or build selection: a build whose interrupted record update cannot be recovered is
-/// refused with its reason instead of being skipped silently.
-pub(crate) fn installed_builds_checked(lib: &Library, engine: EngineId) -> Result<Vec<InstalledBuild>> {
+/// [`installed_builds`] for a launch or build selection. Damage to an unselected build does not block a healthy explicit
+/// choice or the healthy active default. Selecting the damaged build itself (explicitly or as the active default) reports
+/// its recovery error; if every candidate is damaged, the first such error is reported instead of a misleading `NoBuild`.
+pub(crate) fn installed_builds_checked(lib: &Library, engine: EngineId, selected: Option<&BuildRef>) -> Result<Vec<InstalledBuild>> {
     if engine == EngineId::LlamaCpp {
         return Ok(crate::llama_cpp::builds::installed(lib));
     }
+    let selected_name = selected.map(BuildRef::dir_name);
+    let active_name = selected.is_none().then(|| crate::active::read(lib, engine)).flatten().map(|p| p.active);
     let mut v = Vec::new();
+    let mut first_damage = None;
     for path in candidate_build_dirs(lib, engine) {
         match installed_from_checked(&path) {
             Ok(Some(b)) => v.push(b),
             Ok(None) => {}
             Err(why) => {
-                return Err(Error::Unsupported(format!(
+                let err = Error::Unsupported(format!(
                     "The build records in {} could not be recovered: {why}. Nothing was started or changed; the record journal is kept there.",
                     path.display()
-                )))
+                ));
+                let name = path.file_name().map(|n| n.to_string_lossy());
+                if name.as_deref() == selected_name.as_deref() || name.as_deref() == active_name.as_deref() {
+                    return Err(err);
+                }
+                first_damage.get_or_insert(err);
             }
+        }
+    }
+    if selected.is_none() && v.is_empty() {
+        if let Some(err) = first_damage {
+            return Err(err);
         }
     }
     Ok(order_installed_builds(lib, engine, v))
@@ -438,8 +452,15 @@ pub fn import_build(lib: &Library, meta: &BuildMeta, items: &[LinkItem], sink: &
 /// and the import are one serialized decision.
 pub(crate) fn import_build_in_locked_destination(lib: &Library, meta: &BuildMeta, items: &[LinkItem], sink: &dyn Progress) -> Result<InstalledBuild> {
     let dest = lib.build_dir(meta.build.engine, &meta.build.dir_name());
-    if let Some(done) = installed_from(&dest) {
-        return Ok(done);
+    match installed_from_checked(&dest) {
+        Ok(Some(done)) => return Ok(done),
+        Ok(None) => {}
+        Err(why) => {
+            return Err(Error::Unsupported(format!(
+                "The existing build records in {} could not be recovered: {why}. Nothing was imported or changed; the record journal is kept there.",
+                dest.display()
+            )))
+        }
     }
     let task = format!("import {} {}", meta.build.engine, meta.build.dir_name());
     let mut files = Vec::new();
