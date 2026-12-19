@@ -87,6 +87,7 @@ use crate::manage::ManageError;
 use crate::types::{Backend, EngineId, PresetId};
 
 pub mod gateway_lock;
+pub mod identity;
 pub mod launch;
 pub mod migrate;
 pub mod model;

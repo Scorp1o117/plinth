@@ -751,7 +751,7 @@ fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<cra
 /// The launch options an instance record describes: the same values a saved profile carries
 /// (`modelmeta::LaunchProfile`), so an instance starts what its file says and nothing else. The
 /// fixed fields win over the raw `tuning` object, because they are the same settings written out.
-fn instance_options(def: &crate::instances::Instance) -> Result<LaunchOptions, ManageError> {
+pub(crate) fn instance_options(def: &crate::instances::Instance) -> Result<LaunchOptions, ManageError> {
     let invalid = |detail: String| ManageError::new(400, Code::InstanceInvalid, detail).with("alias", def.alias.clone());
     let mut o = LaunchOptions::default();
     // Section 6.2: `model_alias` is what 0.1.7 put in the endpoint's alias, so an instance without
