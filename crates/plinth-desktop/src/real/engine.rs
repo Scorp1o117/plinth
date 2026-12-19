@@ -868,7 +868,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     let routed = if q4.is_none() && approved.is_none() {
         match (super::instances::layer(app).ok(), model_id.as_ref()) {
             (Some(layer), Some(id)) if layer.routing && layer.lock.is_some()
-                && same_host_root(layer.library.root(), &root) && host.supervisor.status().await.is_none() => {
+                && same_host_root(layer.library.root(), &root) => {
                 let req = workbench::Request {
                     adapter: adapter_dyn.clone(), library: lib.clone(), id: id.clone(), model: model.clone(),
                     opts: opts.clone(), preset: preset_id, profile: profile_used.clone(),

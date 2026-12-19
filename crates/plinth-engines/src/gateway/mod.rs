@@ -3139,7 +3139,7 @@ async fn instances_management(
                 // follow the active one, answered after the store and the entries agree.
                 "engine" => change_instance_engine(&registry, alias, body, max_body).await,
                 // Section 4.6: stop then start, reported as two operations.
-                "restart" => match stop_instance(&registry, alias).await {
+                "restart" => match stop_for_action(&registry, alias, true).await {
                     Ok(stopped) => start_instance(st, &registry, alias).await.map(|started| {
                         json!({
                             "schema": crate::instances::SCHEMA,
@@ -3310,7 +3310,11 @@ async fn start_instance(st: &Arc<GwState>, registry: &InstanceRegistry, alias: &
 /// `Supervisor::stop`, and answers the state afterwards. Stopping one that is already stopped is
 /// not an error; an alias nothing declares is `404 instance_unknown`.
 async fn stop_instance(registry: &InstanceRegistry, alias: &str) -> std::result::Result<Value, ManageError> {
-    let outcome = registry.stop(alias).await?;
+    stop_for_action(registry, alias, false).await
+}
+
+async fn stop_for_action(registry: &InstanceRegistry, alias: &str, restart: bool) -> std::result::Result<Value, ManageError> {
+    let outcome = if restart { registry.stop_for_restart(alias).await? } else { registry.stop(alias).await? };
     if let Some(f) = &outcome.error {
         return Err(f.manage_error());
     }

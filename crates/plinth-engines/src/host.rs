@@ -695,7 +695,8 @@ impl EngineHost {
         }
     }
 
-    async fn stop_adopted_for_switch(&self, adopted: &AdoptedRun) -> Result<()> {
+    /// Stop only this publication under the operation guard, after successor validation.
+    pub async fn stop_adopted_for_switch(&self, adopted: &AdoptedRun) -> Result<()> {
         self.stop_adopted(adopted, Ended::Replaced).await
     }
 
@@ -705,9 +706,36 @@ impl EngineHost {
     /// model beside the live tree. Published instances (the current adopted publication is stopped
     /// exactly below; unrelated routed instances are allowed) do not block.
     async fn refuse_pending_registry_switch(&self) -> Result<()> {
+        self.check_pending_registry(self.adopted_run().map(|a| a.alias)).await
+    }
+
+    /// A routed start leaves unrelated live routes alone. Unlike switch_locked,
+    /// it will not retry an adopted stop, so no pending cleanup may be skipped.
+    pub async fn check_workbench_switch(&self) -> Result<()> {
+        self.check_pending_registry(None).await
+    }
+
+    /// Caller holds the host operation guard and has prepared a routed successor.
+    pub async fn stop_supervised_for_workbench(&self, expected: Option<u64>) -> Result<()> {
+        if self.adopted_run().is_some() || self.running().map(|r| r.generation) != expected {
+            return Err(adopted_stop_refusal("the resident changed during preparation".into()));
+        }
+        match self.supervisor.stop().await {
+            Ok(_) | Err(crate::error::Error::NotRunning) => {}
+            Err(e) => return Err(e),
+        }
+        let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+        if self.running().is_some_and(|r| Some(r.generation) != expected) {
+            return Err(adopted_stop_refusal("the resident changed during stop".into()));
+        }
+        self.gateway.set_backend(None);
+        self.end_running_locked(Ended::Replaced);
+        Ok(())
+    }
+
+    async fn check_pending_registry(&self, adopted_alias: Option<String>) -> Result<()> {
         let registry = self.adopted_registry.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let Some(registry) = registry else { return Ok(()); };
-        let adopted_alias = self.adopted_run().map(|a| a.alias);
         for inst in registry.list().await {
             let v = &inst.view;
             if v.is_published() {

@@ -967,6 +967,27 @@ impl InstanceRegistry {
         self.inner.entries.lock().await.get(&key).cloned()
     }
 
+    /// Only the current workbench generation may release its own explicit model id.
+    /// Check every other claim before the caller stops it. Registration checks again.
+    pub async fn replaces_workbench(
+        &self, owner: &super::GatewayLock, old: &crate::host::AdoptedRun, next: &Instance,
+    ) -> bool {
+        let Some(id) = next.model_alias.as_deref() else { return false };
+        let entries = self.inner.entries.lock().await;
+        let Some(entry) = entries.get(&old.alias) else { return false };
+        let current = entry.definition();
+        if !entry.session.as_ref().is_some_and(|s| s.ptr_eq(&Arc::downgrade(&owner.epoch)))
+            || old.runner_token() != entry.runner.token() || !entry.runner.is_published()
+            || current.model_alias.as_deref().map(id_key) != Some(id_key(id))
+            || self.store().exists(&next.alias) || next.validate().is_err()
+        {
+            return false;
+        }
+        let claimed = super::claimed_ids(next);
+        !self.snapshot().await.entries().iter().filter(|e| e.alias != old.alias)
+            .flat_map(MapEntry::ids).any(|id| claimed.iter().any(|want| id_key(id) == id_key(want)))
+    }
+
     /// Register a temporary route without creating, modifying or removing a preset.
     /// The caller supplies a fully resolved local llama.cpp plan, never a disk receipt.
     pub async fn register_workbench(
@@ -1407,7 +1428,7 @@ impl InstanceRegistry {
                 entry.queue.reset_for(entry.runner.view().generation);
                 let recorded = self.write_back_diagnostics(&entry, &definition, &outcome);
                 let receipt = plan.map(|p| {
-                    PublishedLaunch::bind(store, &entry.runner, &outcome, generation, p, recorded, entry.session.clone())
+                    PublishedLaunch::bind(store, &entry.runner, &outcome, generation, p, recorded, entry.session.clone(), args.hw)
                 });
                 Ok((outcome, receipt))
             }
@@ -1435,7 +1456,7 @@ impl InstanceRegistry {
     /// goes through the runner (the engine's graceful plan, then the tree down, then the port
     /// released); another alias is untouched in every way.
     pub async fn stop(&self, alias: &str) -> Result<RunnerOutcome, ManageError> {
-        self.stop_inner(alias, None).await
+        self.stop_inner(alias, None, false).await
     }
 
     /// Stops `alias` only when its runner identity and launch generation are exactly `expected`.
@@ -1443,7 +1464,7 @@ impl InstanceRegistry {
     /// generation, is left running and reported as a refusal. The queue is changed only after
     /// that atomic check accepted the stop.
     pub async fn stop_generation(&self, alias: &str, expected: RunnerToken) -> Result<RunnerOutcome, ManageError> {
-        self.stop_inner(alias, Some(expected)).await
+        self.stop_inner(alias, Some(expected), false).await
     }
 
     fn refused_stop(entry: &Entry, detail: String) -> RunnerOutcome {
@@ -1458,7 +1479,13 @@ impl InstanceRegistry {
         }
     }
 
-    async fn stop_inner(&self, alias: &str, expected: Option<RunnerToken>) -> Result<RunnerOutcome, ManageError> {
+    /// Restart needs a persistent definition. Check the very entry we would stop,
+    /// under its lifecycle lock, so a recreated alias cannot lose a live session.
+    pub(crate) async fn stop_for_restart(&self, alias: &str) -> Result<RunnerOutcome, ManageError> {
+        self.stop_inner(alias, None, true).await
+    }
+
+    async fn stop_inner(&self, alias: &str, expected: Option<RunnerToken>, restarting: bool) -> Result<RunnerOutcome, ManageError> {
         let Some(entry) = self.entry(alias).await else {
             return Err(mem_err(
                 404,
@@ -1473,6 +1500,10 @@ impl InstanceRegistry {
         // simply outlived. The runner serializes the stop behind the start as well; taking the
         // same lifecycle here makes that ordering explicit instead of pretending nothing ran.
         let _lifecycle = entry.lifecycle.lock().await;
+        if restarting && entry.session.is_some() {
+            let detail = "this temporary route has no saved launch; reload it from the workbench";
+            return Err(mem_err(409, Code::InstanceInvalid, detail).with("detail", detail));
+        }
         if let Some(expected) = expected {
             if entry.runner.id() != expected.runner_id {
                 return Ok(Self::refused_stop(

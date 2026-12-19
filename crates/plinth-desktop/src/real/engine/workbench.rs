@@ -232,9 +232,7 @@ impl Request {
                 }),
             hw: self.hw.clone(),
             locks,
-            ready_timeout: Some(Duration::from_secs(
-                plinth_engines::instances::launch::DEFAULT_READY_TIMEOUT_SECS,
-            )),
+            ready_timeout: Some(StartOptions::configured().ready_timeout),
             poll_interval: None,
         };
         let mut notes = plan.warnings;
@@ -281,13 +279,14 @@ pub(super) async fn start(
     if !Arc::ptr_eq(&instances::layer(app)?, &layer) {
         return Err(changed("the instance host changed"));
     }
-    let expected = host.running().map(|r| r.generation);
-    let Some(plan) = req.resolve().await? else {
+    let mut expected = host.running().map(|r| r.generation);
+    let Some(mut plan) = req.resolve().await? else {
         return Ok(None);
     };
     if !current_options()? {
         return Err(changed("launch settings changed during preparation"));
     }
+    host.check_workbench_switch().await.map_err(|e| errors::from_engines(&e))?;
     let alias = plan.def.alias.clone();
     let registry = &layer.registry;
     let Some(owner) = layer.lock.as_ref() else {
@@ -306,6 +305,28 @@ pub(super) async fn start(
     if existing.is_some() && !registry.is_workbench(&alias).await {
         return Ok(None);
     }
+    if existing.is_none() && (host.supervisor.status().await.is_some() ||
+        (plan.def.model_alias.is_some() && host.adopted_run().is_some()))
+    {
+        let store = layer.store.clone();
+        plan = tokio::task::spawn_blocking(move || {
+            PublishedLaunch::check_workbench(&store, &plan.def, &plan.launch, &plan.identity)?;
+            Ok::<_, String>(plan)
+        }).await.map_err(changed)?.map_err(changed)?;
+        if !current_options()? || host.running().map(|r| r.generation) != expected {
+            return Err(changed("resident or launch settings changed before switch"));
+        }
+        if let Some(ad) = host.adopted_run() {
+            if registry.replaces_workbench(owner, &ad, &plan.def).await {
+                if expected != Some(ad.generation) || !current_options()? {
+                    return Err(changed("workbench owner or settings changed"));
+                }
+                host.stop_adopted_for_switch(&ad).await.map_err(|e| errors::from_engines(&e))?;
+                expected = None;
+                plan.launch.hw = host.hardware_after_stop(&req.hw);
+            }
+        }
+    }
     let registration = if existing.is_none() {
         Some(
             registry
@@ -316,6 +337,18 @@ pub(super) async fn start(
     } else {
         None
     };
+    // Resolve and reserve the successor before relinquishing a supervised resident.
+    // A refusal must leave its publication intact, including a failed tree cleanup.
+    if host.supervisor.status().await.is_some() {
+        if let Err(e) = host.stop_supervised_for_workbench(expected).await {
+            if let Some(token) = registration {
+                registry.retire_workbench(&alias, token).await;
+            }
+            return Err(errors::from_engines(&e));
+        }
+        expected = None;
+        plan.launch.hw = host.hardware_after_stop(&req.hw);
+    }
     let watch = instances::subscribe_adoption(&layer, &alias)
         .await
         .ok_or_else(|| changed("workbench route disappeared"))?;

@@ -321,6 +321,9 @@ pub(in crate::instances) struct Publications(Arc<Mutex<BTreeMap<String, Arc<Publ
 
 #[derive(Debug)]
 struct Publication {
+    // Auto offload is sized against pre-launch free memory. Rechecking a live
+    // session must reconstruct its argv with those facts, including on re-adoption.
+    session_hardware: Option<crate::HardwareFacts>,
     session: Option<Weak<()>>,
     runner: Weak<InstanceRunner>,
     generation: u64,
@@ -452,12 +455,13 @@ impl LiveGeneration<'_> {
         let mut options = launch.prepared.options.clone();
         options.mmproj = Some(launch.prepared.artifacts.get("mmproj")
             .cloned().map(MmprojChoice::File).unwrap_or(MmprojChoice::Off));
+        let hardware = proof.session_hardware.clone()?;
         let mut adopted = None;
         self.consume(launch, fresh, approved, now, |pid, port| {
             let info = crate::host::RunInfo {
                 engine: fresh.build.id, build, commit: fresh.build.commit.clone(),
                 model_name: launch.prepared.model.name.clone(), model_path, options,
-                preset: launch.preset.id, hardware: launch.hw.clone(), origin: crate::host::LoadOrigin::Manual,
+                preset: launch.preset.id, hardware, origin: crate::host::LoadOrigin::Manual,
                 port, alias: alias.clone(), instance: String::new(), generation: 0,
                 ready_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default().as_millis() as i64,
@@ -496,7 +500,7 @@ impl LiveGeneration<'_> {
         // the runner's canonicalization before comparing argv, env and files.
         let mut spec = launch
             .engine
-            .launch(&launch.prepared, &launch.preset, &launch.hw, port)
+            .launch(&launch.prepared, &launch.preset, proof.session_hardware.as_ref().unwrap_or(&launch.hw), port)
             .ok()?;
         spec.executable = spec.validate(&launch.prepared.build.build_dir, port).ok()?;
         let dir = store.library().root().join(&run.run_dir);
@@ -543,6 +547,7 @@ impl PublishedLaunch {
         mut planned: Definition,
         diagnostics: Option<Instance>,
         session: Option<Weak<()>>,
+        hardware: &crate::HardwareFacts,
     ) -> Self {
         // Only the registry's locked compare-and-update may supply the
         // first-shard hash and launch diagnostics for this exact plan.
@@ -551,6 +556,7 @@ impl PublishedLaunch {
             record.instance = stored;
         }
         let publication = Arc::new(Publication {
+            session_hardware: session.as_ref().map(|_| hardware.clone()),
             session,
             runner: Arc::downgrade(runner),
             generation,
@@ -630,6 +636,15 @@ impl PublishedLaunch {
         now: &InputIdentity,
     ) -> Result<Self, ManageError> {
         Self::start_checked(registry, expected, launch, identity, approved, now, Some(registered)).await
+    }
+
+    /// Preflight a replacement while the resident and the new input locks are
+    /// still held. The actual start repeats these checks under its own token.
+    pub fn check_workbench(
+        store: &InstanceStore, instance: &Instance, launch: &InstanceLaunch, identity: &LaunchIdentity,
+    ) -> Result<(), String> {
+        check_legacy_paths(store, &instance.alias)?;
+        check_prepared(store, instance, launch, identity)
     }
 
     async fn start_checked(
