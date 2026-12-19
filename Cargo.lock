@@ -3179,6 +3179,8 @@ dependencies = [
  "fs4",
  "futures-util",
  "hex",
+ "hyper",
+ "hyper-util",
  "nvml-wrapper",
  "plinth-core",
  "plinth-hub",

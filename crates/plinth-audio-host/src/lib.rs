@@ -249,6 +249,7 @@ impl Engine for AudioEngine {
             let client = match reqwest::Client::builder()
                 .timeout(Duration::from_secs(2))
                 .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
             {
                 Ok(client) => client,

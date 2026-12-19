@@ -1,130 +1,406 @@
 //! Audio sidecars are independent of the active text engine and the instance registry.
 use super::*;
+use crate::contract::{ExtraArgs, RunOn, Support};
+use crate::library::Library;
+use crate::port::{owns_connection, PortRegistry};
+use crate::runner::{InstanceRunner, LaunchRequest};
+use tokio::sync::watch;
 
-pub(super) struct AudioHosts {
-    transcriptions: Option<u16>,
-    speech: Option<u16>,
-    http: reqwest::Client,
+/// The engine's publication and any questions it could not answer in advance.
+#[derive(Debug)]
+pub struct AudioStart {
+    pub view: InstanceView,
+    pub warnings: Vec<String>,
 }
 
-impl Gateway {
-    /// Atomically publish the ports of trusted audio hosts on 127.0.0.1. The caller owns
-    /// their lifetime and must detach them before releasing the ports. Pass two `None`s
-    /// to restore the default routes. This never starts a host or changes the text backend.
-    pub fn set_audio_hosts(&self, transcriptions: Option<u16>, speech: Option<u16>) -> Result<()> {
-        let listen = self.addr().port();
-        if [transcriptions, speech]
-            .into_iter()
-            .flatten()
-            .any(|p| p == 0 || p == listen)
-        {
-            return Err(Error::Gateway(
-                "audio requires a nonzero port distinct from the gateway".into(),
-            ));
+fn check_launch(library: &Library, request: &LaunchRequest<'_>) -> Result<Vec<String>> {
+    let plan = request.prepared;
+    let build = request
+        .engine
+        .manifest()
+        .resolve(library.root())
+        .map_err(|e| Error::Gateway(e.message))?;
+    if build.engine_id != plan.build.engine_id
+        || plan.build.executable.canonicalize().ok().as_ref() != Some(&build.executable)
+        || plan.build.build_dir.canonicalize().ok().as_ref() != Some(&build.build_dir)
+        || !crate::runner::is_plain_generated_name(&request.engine_label)
+    {
+        return Err(Error::Gateway(
+            "audio launch does not match its verified build or run folder".into(),
+        ));
+    }
+    let caps = request.engine.capabilities(&plan.build, request.hw);
+    let mut warnings = vec![];
+    match caps.reads(plan.model.format) {
+        Support::No { reason } => return Err(Error::Gateway(reason)),
+        Support::Unknown { why } => warnings.push(why),
+        Support::Yes => {}
+    }
+    match caps.can_run_on {
+        RunOn::No { reason } => return Err(Error::Gateway(reason)),
+        RunOn::Unknown { why } => warnings.push(why),
+        RunOn::Yes => {}
+    }
+    if let ExtraArgs::Refused { why } = caps.extra_args {
+        if !plan.options.extra_args.is_empty() {
+            return Err(Error::Gateway(why));
         }
-        let hosts = if transcriptions.is_none() && speech.is_none() {
-            None
-        } else {
-            // The general inference client permits redirects. Audio must stay on this host
-            // even if the process listening on the configured port responds with a redirect.
-            let http = crate::download::http_client_builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(5))
-                .build()
-                .map_err(|e| Error::Gateway(e.to_string()))?;
-            Some(Arc::new(AudioHosts {
-                transcriptions,
-                speech,
-                http,
-            }))
-        };
-        *self.state.audio.write().unwrap() = hosts;
+    }
+    Ok(warnings)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioKind {
+    Transcriptions,
+    Speech,
+}
+
+impl AudioKind {
+    fn for_path(path: &str) -> Self {
+        match path {
+            "/v1/audio/transcriptions" => Self::Transcriptions,
+            "/v1/audio/speech" => Self::Speech,
+            _ => unreachable!("only audio routes enter this handler"),
+        }
+    }
+}
+
+pub(super) struct Route {
+    port: u16,
+    runner: Option<Arc<InstanceRunner>>,
+}
+
+#[derive(Default)]
+pub(super) struct AudioHosts([Option<Arc<Route>>; 2]);
+
+impl AudioHosts {
+    // None keeps the original unconfigured gateway behavior. When either host
+    // is attached, a missing sibling must not fall through to the text engine.
+    pub(super) fn route(&self, path: &str) -> Option<Option<Arc<Route>>> {
+        self.0
+            .iter()
+            .any(Option::is_some)
+            .then(|| self.0[AudioKind::for_path(path) as usize].clone())
+    }
+
+    fn detach(&mut self, kind: AudioKind, runner: &Arc<InstanceRunner>) {
+        let slot = &mut self.0[kind as usize];
+        if slot
+            .as_ref()
+            .and_then(|r| r.runner.as_ref())
+            .is_some_and(|r| Arc::ptr_eq(r, runner))
+        {
+            *slot = None;
+        }
+    }
+}
+
+// Each explicit launch has a fresh runner. A delayed exit cannot own a successor,
+// even when the kernel reuses the same port. Request snapshots never own teardown.
+struct Owner {
+    state: Arc<GwState>,
+    kind: AudioKind,
+    runner: Arc<InstanceRunner>,
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.state
+            .audio
+            .write()
+            .unwrap()
+            .detach(self.kind, &self.runner);
+        // The audio contract has no graceful stop request. Never send a shutdown
+        // command to a port that might now belong to a different process.
+        self.runner.kill_tree();
+    }
+}
+
+pub(super) struct Slot {
+    owner: tokio::sync::Mutex<Option<Owner>>,
+    cancel: watch::Sender<()>,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self {
+            owner: Default::default(),
+            cancel: watch::channel(()).0,
+        }
+    }
+}
+
+impl Slot {
+    pub(super) async fn stop(&self) -> Result<()> {
+        self.cancel.send_replace(());
+        let mut slot = self.owner.lock().await;
+        if let Some(owner) = slot.take() {
+            let runner = owner.runner.clone();
+            drop(owner);
+            wait_stopped(&runner).await?;
+        }
         Ok(())
     }
 }
 
-impl AudioHosts {
-    pub(super) async fn forward(
-        self: Arc<Self>,
-        mut g: LogGuard,
-        path: &str,
-        headers: &HeaderMap,
-        body: Body,
-        max_body: usize,
-    ) -> Response {
-        let port = match path {
-            "/v1/audio/transcriptions" => self.transcriptions,
-            "/v1/audio/speech" => self.speech,
-            _ => unreachable!("only audio routes enter this handler"),
-        };
-        let Some(port) = port else {
-            return unavailable(
-                503,
-                "no local audio host is configured for this route",
-                &mut g,
-            );
-        };
-        g.entry.backend_port = Some(port);
-        g.start_recording(Inference::Audio, 0, None);
-        let bytes = match axum::body::to_bytes(body, max_body).await {
-            Ok(b) => b,
-            Err(_) => {
-                return openai_error(
-                    413,
-                    Coded::new(Code::RequestTooLarge),
-                    "the request is too large",
-                    "request_too_large",
-                    &mut g,
-                )
-            }
-        };
-        // A slow upload may outlive its host. Never silently retarget it to a replacement,
-        // even one on the same port, or proxy back into the gateway after a rebind.
-        let current =
-            g.st.audio
-                .read()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|h| Arc::ptr_eq(h, &self));
-        let listen = g.st.listen.read().unwrap().port();
-        if !current || port == listen {
-            return unavailable(503, "the local audio host changed during upload", &mut g);
-        }
-        // Do not parse or rewrite model, voice, JSON or multipart data. Only Content-Type
-        // (including the multipart boundary) crosses the gateway with the request body.
-        let mut request = self.http.post(format!("http://127.0.0.1:{port}{path}"));
-        if let Some(ct) = headers.get(header::CONTENT_TYPE) {
-            request = request.header(header::CONTENT_TYPE, ct);
-        }
-        let up = match request.body(bytes).send().await {
-            Ok(up) if !up.status().is_redirection() => up,
-            _ => {
-                return unavailable(
-                    502,
-                    "the local audio host did not answer or returned a redirect",
-                    &mut g,
-                )
-            }
-        };
-        let status = up.status();
-        let ct = up
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .cloned()
-            .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
-        let retry = up.headers().get(header::RETRY_AFTER).cloned();
-        // Keep the usual stream lifetime and cancellation accounting, without a text usage tap.
-        let stream = Box::pin(up.bytes_stream().map(|r| r.map_err(std::io::Error::other)));
-        let mut response = stream_response(status, ct, stream, g);
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        if let Some(value) = retry {
-            response.headers_mut().insert(header::RETRY_AFTER, value);
-        }
-        response
+async fn wait_stopped(runner: &InstanceRunner) -> Result<()> {
+    if !runner.wait_tree_down(Duration::from_secs(30)).await {
+        return Err(Error::Gateway(format!(
+            "{} cleanup has not completed",
+            runner.alias()
+        )));
     }
+    Ok(())
+}
+
+impl Gateway {
+    /// Launch the caller's prepared audio engine, including its explicit settings,
+    /// model locks and readiness limits. No discovery, default model or automatic restart.
+    /// The gateway owns the process until stop, exit or gateway shutdown.
+    pub async fn start_audio_host(
+        &self,
+        kind: AudioKind,
+        library: Library,
+        ports: Arc<PortRegistry>,
+        request: LaunchRequest<'_>,
+    ) -> Result<AudioStart> {
+        if request.restart.mode != crate::instances::RestartMode::No {
+            return Err(Error::Gateway(
+                "audio hosts require explicit restarts".into(),
+            ));
+        }
+        let index = kind as usize;
+        let slot = &self.audio_slots[index];
+        let mut cancel = slot.cancel.subscribe();
+        let mut current = slot
+            .owner
+            .try_lock()
+            .map_err(|_| Error::Gateway("audio host operation in progress".into()))?;
+        if current.as_ref().is_some_and(|owner| {
+            let view = owner.runner.view();
+            view.pid.is_some() || view.cleanup_stuck
+        }) {
+            return Err(Error::Gateway("stop the current audio host first".into()));
+        }
+        *current = None;
+        if self.state.audio.read().unwrap().0[index].is_some() {
+            return Err(Error::Gateway(
+                "detach the external audio host first".into(),
+            ));
+        }
+        let alias = match kind {
+            AudioKind::Transcriptions => "audio-transcriptions",
+            AudioKind::Speech => "audio-speech",
+        };
+        let warnings = check_launch(&library, &request)?;
+        let runner = Arc::new(
+            InstanceRunner::new(alias, library, ports)
+                .map_err(|e| Error::Gateway(e.detail().to_owned()))?,
+        );
+        let owner = Owner {
+            kind,
+            runner: runner.clone(),
+            state: self.state.clone(),
+        };
+        let outcome = tokio::select! {
+            result = runner.start(request) => result,
+            _ = cancel.changed() => {
+                drop(owner);
+                wait_stopped(&runner).await?;
+                return Err(Error::Gateway("audio host start cancelled".into()));
+            }
+        };
+        if let Some(error) = outcome.error {
+            return Err(Error::Gateway(error.detail().to_owned()));
+        }
+        let view = runner.view();
+        let port = view
+            .port
+            .filter(|&p| outcome.published && view.is_published() && p != self.addr().port())
+            .ok_or_else(|| Error::Gateway("audio host exited before publication".into()))?;
+        self.state.audio.write().unwrap().0[index] = Some(Arc::new(Route {
+            port,
+            runner: Some(runner.clone()),
+        }));
+        *current = Some(owner);
+        let state = Arc::downgrade(&self.state);
+        tokio::spawn(async move {
+            // The cleanup watch retains completion even if exit beat this task.
+            if let Some(mut cleanup) = runner.cleanup() {
+                let _ = cleanup
+                    .wait_for(|p| *p == crate::runner::CleanupPhase::Done)
+                    .await;
+            }
+            if let Some(state) = state.upgrade() {
+                state.audio.write().unwrap().detach(kind, &runner);
+            }
+        });
+        Ok(AudioStart { view, warnings })
+    }
+
+    /// Revoke one managed route before terminating its own process tree.
+    pub async fn stop_audio_host(&self, kind: AudioKind) -> Result<()> {
+        self.audio_slots[kind as usize].stop().await
+    }
+
+    /// Attach trusted, externally supervised hosts. The caller must detach before
+    /// releasing their ports. This legacy API cannot replace a managed launch.
+    pub fn set_audio_hosts(&self, transcriptions: Option<u16>, speech: Option<u16>) -> Result<()> {
+        let listen = self.addr().port();
+        let ports = [transcriptions, speech];
+        if ports.into_iter().flatten().any(|p| p == 0 || p == listen) {
+            return Err(Error::Gateway(
+                "audio requires a nonzero port distinct from the gateway".into(),
+            ));
+        }
+        let busy = |_| Error::Gateway("stop managed audio hosts first".into());
+        let _a = self.audio_slots[0].owner.try_lock().map_err(busy)?;
+        let _b = self.audio_slots[1].owner.try_lock().map_err(busy)?;
+        let mut hosts = self.state.audio.write().unwrap();
+        if hosts.0.iter().flatten().any(|r| r.runner.is_some()) {
+            return Err(Error::Gateway("stop managed audio hosts first".into()));
+        }
+        hosts.0 = ports.map(|p| p.map(|port| Arc::new(Route { port, runner: None })));
+        Ok(())
+    }
+}
+
+impl Route {
+    fn current(&self, state: &GwState, path: &str) -> bool {
+        let slot = AudioKind::for_path(path) as usize;
+        state.audio.read().unwrap().0[slot]
+            .as_deref()
+            .is_some_and(|r| std::ptr::eq(r, self))
+            && self.port != state.listen.read().unwrap().port()
+            && self
+                .runner
+                .as_ref()
+                .is_none_or(|runner| runner.is_published())
+    }
+
+    async fn connect(&self) -> Option<tokio::net::TcpStream> {
+        let stream = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, self.port))
+            .await
+            .ok()?;
+        if let Some(runner) = &self.runner {
+            let port = self.port;
+            let peer = stream.local_addr().ok()?.port();
+            // The kernel may complete the handshake before the server accepts.
+            // Wait briefly for the accepted socket, without writing even headers.
+            for _ in 0..20 {
+                let view = runner.view();
+                if !view.is_published() || view.port != Some(port) {
+                    return None;
+                }
+                if tokio::task::spawn_blocking(move || owns_connection(port, peer, &view.pids))
+                    .await
+                    .ok()?
+                {
+                    return Some(stream);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            return None;
+        }
+        Some(stream)
+    }
+}
+
+struct Connection(tokio::task::JoinHandle<()>);
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(super) async fn forward(
+    route: Option<Arc<Route>>,
+    mut g: LogGuard,
+    path: &str,
+    headers: &HeaderMap,
+    body: Body,
+    max_body: usize,
+) -> Response {
+    let Some(route) = route else {
+        return unavailable(
+            503,
+            "no local audio host is configured for this route",
+            &mut g,
+        );
+    };
+    g.entry.backend_port = Some(route.port);
+    g.start_recording(Inference::Audio, 0, None);
+    let bytes = match axum::body::to_bytes(body, max_body).await {
+        Ok(b) => b,
+        Err(_) => {
+            return openai_error(
+                413,
+                Coded::new(Code::RequestTooLarge),
+                "the request is too large",
+                "request_too_large",
+                &mut g,
+            )
+        }
+    };
+    if !route.current(&g.st, path) {
+        return unavailable(503, "the local audio host changed during upload", &mut g);
+    }
+    let Ok(Some(socket)) = tokio::time::timeout(Duration::from_secs(5), route.connect()).await
+    else {
+        return unavailable(502, "could not connect to the local audio host", &mut g);
+    };
+    // One HTTP/1 exchange on the verified socket. No proxy, reconnect, redirect,
+    // query string or client credentials. The engine interprets the body verbatim.
+    let Ok((mut sender, connection)) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket)).await
+    else {
+        return unavailable(502, "audio host handshake failed", &mut g);
+    };
+    let driver = Connection(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+    let mut request = Request::post(path)
+        .header(header::HOST, format!("127.0.0.1:{}", route.port))
+        .header(header::CONNECTION, "close");
+    if let Some(ct) = headers.get(header::CONTENT_TYPE) {
+        request = request.header(header::CONTENT_TYPE, ct);
+    }
+    if !route.current(&g.st, path) {
+        return unavailable(503, "the local audio host changed during upload", &mut g);
+    }
+    let up = match sender
+        .send_request(request.body(Body::from(bytes)).unwrap())
+        .await
+    {
+        Ok(up) if !up.status().is_redirection() && !up.status().is_informational() => up,
+        _ => {
+            return unavailable(
+                502,
+                "the local audio host did not answer or returned a redirect",
+                &mut g,
+            )
+        }
+    };
+    let status = up.status();
+    let ct = up
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
+    let retry = up.headers().get(header::RETRY_AFTER).cloned();
+    let stream = Body::new(up.into_body()).into_data_stream().map(move |r| {
+        let _keep_alive = &driver;
+        r.map_err(std::io::Error::other)
+    });
+    let mut response = stream_response(status, ct, Box::pin(stream), g);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(value) = retry {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
 }
 
 fn unavailable(status: u16, detail: &str, g: &mut LogGuard) -> Response {
@@ -143,6 +419,33 @@ mod tests {
     use crate::autoload::{AutoLoadAnswer, AutoLoadAsk};
     use crate::manage::{BoxFut, LibraryModel, LoadOutcome, LoadRequest};
     use std::result::Result;
+
+    #[test]
+    fn late_exit_cannot_detach_a_successor_on_the_same_port() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ports = Arc::new(PortRegistry::new());
+        let launch = || {
+            Arc::new(
+                InstanceRunner::new("audio-speech", Library::new(tmp.path()), ports.clone())
+                    .unwrap(),
+            )
+        };
+        let old = launch();
+        let new = launch();
+        let mut hosts = AudioHosts::default();
+        let route = |runner| {
+            Some(Arc::new(Route {
+                port: 12345,
+                runner: Some(runner),
+            }))
+        };
+        hosts.0[1] = route(old.clone());
+        hosts.0[1] = route(new.clone());
+        hosts.detach(AudioKind::Speech, &old);
+        assert!(hosts.0[1].is_some());
+        hosts.detach(AudioKind::Speech, &new);
+        assert!(hosts.0[1].is_none());
+    }
 
     #[derive(Default)]
     struct SwitchChecks(Mutex<Vec<u64>>);

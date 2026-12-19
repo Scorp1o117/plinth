@@ -25,6 +25,8 @@ hex.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 axum.workspace = true
 futures-util.workspace = true
 bytes.workspace = true

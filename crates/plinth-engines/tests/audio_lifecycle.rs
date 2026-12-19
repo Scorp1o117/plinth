@@ -1,0 +1,387 @@
+//! The current test binary is also the sidecar. Real jobs, sockets and runner gates,
+//! with a synthetic health response and an echo in place of model inference.
+use axum::{
+    body::Bytes,
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+    Router,
+};
+use plinth_engines::{
+    contract::{
+        fake::FakeEngine, Capabilities, ContractResult, DeviceSet, Engine, EngineBuild,
+        EngineManifest, Fut, Health, LaunchSpec, ModelFormat, ModelRef, Prepared, StopPlan,
+    },
+    gateway::{
+        AudioKind::{self, Speech, Transcriptions},
+        Gateway, GatewayConfig,
+    },
+    hardware::HardwareFacts,
+    library::Library,
+    port::PortRegistry,
+    runner::{InstanceView, LaunchRequest},
+    types::{LaunchOptions, Preset, PresetId},
+};
+use std::{
+    future::IntoFuture,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::{sleep, timeout},
+};
+
+const ASR: &str = "/v1/audio/transcriptions";
+const TTS: &str = "/v1/audio/speech";
+const WAIT: Duration = Duration::from_secs(10);
+
+async fn until(f: impl Fn() -> bool) {
+    timeout(WAIT, async {
+        while !f() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out");
+}
+
+#[tokio::test]
+#[ignore = "spawned by InstanceRunner"]
+async fn sidecar() {
+    let port: u16 = std::env::var("FIXTURE_PORT").unwrap().parse().unwrap();
+    let dir = PathBuf::from(std::env::var_os("FIXTURE_DIR").unwrap());
+    let path = std::env::var("FIXTURE_ROUTE").unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    std::fs::write(dir.join("started"), port.to_string()).unwrap();
+    let root = dir.clone();
+    let body_dir = dir.clone();
+    let app = Router::new()
+        .route(
+            "/health",
+            get(move || async move {
+                if root.join("loading").exists() {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "loading");
+                }
+                if root.join("fail").exists() {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        r#"{"reason":"unknown voice from engine"}"#,
+                    );
+                }
+                (StatusCode::OK, "ready")
+            }),
+        )
+        .route(
+            &path,
+            post(move |headers: HeaderMap, body: Bytes| async move {
+                assert!(!headers.contains_key("authorization") && !headers.contains_key("cookie"));
+                std::fs::write(body_dir.join("received"), &body).unwrap();
+                if body_dir.join("hold").exists() {
+                    until(|| !body_dir.join("hold").exists()).await;
+                }
+                body
+            }),
+        );
+    tokio::select! {
+        _ = axum::serve(listener, app).into_future() => panic!("server exited"),
+        _ = async { while !dir.join("release").exists() { sleep(Duration::from_millis(10)).await; } } => {}
+    }
+    // Keep the original child alive while another process takes over its port.
+    std::fs::write(dir.join("released"), b"").unwrap();
+    until(|| dir.join("crash").exists()).await;
+    std::process::exit(17);
+}
+
+struct Fixture(FakeEngine, PathBuf, AudioKind);
+
+impl Engine for Fixture {
+    fn manifest(&self) -> &EngineManifest {
+        self.0.manifest()
+    }
+    fn capabilities(&self, b: &EngineBuild, h: &HardwareFacts) -> Capabilities {
+        if self.2 == Speech {
+            Capabilities::unknown()
+        } else {
+            self.0.capabilities(b, h)
+        }
+    }
+    fn device_set(&self, p: &Prepared, h: &HardwareFacts) -> DeviceSet {
+        self.0.device_set(p, h)
+    }
+    fn launch(
+        &self,
+        p: &Prepared,
+        preset: &Preset,
+        h: &HardwareFacts,
+        port: u16,
+    ) -> ContractResult<LaunchSpec> {
+        let mut spec = self.0.launch(p, preset, h, port)?;
+        spec.args = vec![
+            "--exact".into(),
+            "sidecar".into(),
+            "--ignored".into(),
+            "--nocapture".into(),
+        ];
+        spec.env.insert("FIXTURE_PORT".into(), port.to_string());
+        spec.env
+            .insert("FIXTURE_DIR".into(), self.1.to_string_lossy().into_owned());
+        spec.env.insert(
+            "FIXTURE_ROUTE".into(),
+            if self.2 == Speech { TTS } else { ASR }.into(),
+        );
+        Ok(spec)
+    }
+    fn health<'a>(&'a self, spec: &'a LaunchSpec) -> Fut<'a, Health> {
+        self.0.health(spec)
+    }
+    fn stop(&self, _: &LaunchSpec) -> Option<StopPlan> {
+        None
+    }
+}
+
+async fn start(
+    gw: &Gateway,
+    ports: &Arc<PortRegistry>,
+    dir: &Path,
+    kind: AudioKind,
+) -> plinth_engines::Result<InstanceView> {
+    std::fs::create_dir_all(dir).unwrap();
+    let engine = Fixture(
+        FakeEngine::new(std::env::current_exe().unwrap()),
+        dir.to_owned(),
+        kind,
+    );
+    let prepared = Prepared {
+        build: engine.manifest().resolve(dir).unwrap(),
+        model: ModelRef {
+            name: "unlisted".into(),
+            format: ModelFormat::SherpaOnnx,
+            files: vec![dir.to_owned()],
+            companions: vec![],
+            total_bytes: 0,
+        },
+        options: LaunchOptions {
+            alias: Some("explicit".into()),
+            ..Default::default()
+        },
+        artifacts: Default::default(),
+        fingerprint: "0".repeat(64),
+    };
+    let preset = Preset {
+        id: PresetId::Balanced,
+        label: "".into(),
+        summary: "".into(),
+    };
+    let hw = HardwareFacts {
+        gpus: vec![],
+        ram_total_bytes: 1 << 30,
+        ram_free_bytes: None,
+    };
+    let mut request = LaunchRequest::new(Arc::new(engine), &prepared, &preset, &hw, vec![], "fake");
+    request.poll_interval = Some(Duration::from_millis(20));
+    request.ready_timeout = Some(WAIT);
+    let started = gw
+        .start_audio_host(kind, Library::new(dir.join("lib")), ports.clone(), request)
+        .await?;
+    assert_eq!(started.warnings.len(), if kind == Speech { 2 } else { 0 });
+    Ok(started.view)
+}
+
+async fn setup() -> (Gateway, Arc<PortRegistry>, tempfile::TempDir) {
+    let gw = Gateway::start(GatewayConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    (
+        gw,
+        Arc::new(PortRegistry::new()),
+        tempfile::tempdir().unwrap(),
+    )
+}
+
+fn send(gw: &Gateway, path: &str) -> reqwest::RequestBuilder {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap()
+        .post(format!("http://{}{path}", gw.addr()))
+        .bearer_auth("discard")
+        .header("cookie", "discard")
+        .header("content-type", "application/json")
+        .body(r#"{"model":"unlisted","voice":"explicit","input":"private"}"#)
+}
+
+#[tokio::test]
+async fn independent_hosts_and_engine_refusal() {
+    let (gw, ports, tmp) = setup().await;
+    let a = tmp.path().join("asr");
+    let b = tmp.path().join("tts");
+    std::fs::create_dir(&b).unwrap();
+    assert_eq!(send(&gw, TTS).send().await.unwrap().status(), 404);
+    let asr = start(&gw, &ports, &a, Transcriptions).await.unwrap();
+    assert_eq!(asr.engine_alias.as_deref(), Some("explicit"));
+    std::fs::write(b.join("fail"), b"").unwrap();
+    let err = start(&gw, &ports, &b, Speech).await.unwrap_err();
+    assert!(
+        err.to_string().contains("unknown voice from engine"),
+        "{err}"
+    );
+    assert_eq!(ports.len(), 1);
+    assert_eq!(send(&gw, TTS).send().await.unwrap().status(), 503);
+    std::fs::remove_file(b.join("fail")).unwrap();
+    let tts = start(&gw, &ports, &b, Speech).await.unwrap();
+    assert_ne!(asr.pid, tts.pid);
+    assert_ne!(asr.port, tts.port);
+    assert!(start(&gw, &ports, &b, Speech).await.is_err());
+    assert!(gw.set_audio_hosts(None, None).is_err());
+    for path in [ASR, TTS] {
+        let response = send(&gw, path).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.text().await.unwrap(),
+            r#"{"model":"unlisted","voice":"explicit","input":"private"}"#
+        );
+    }
+    gw.stop_audio_host(Transcriptions).await.unwrap();
+    assert_eq!(send(&gw, ASR).send().await.unwrap().status(), 503);
+    assert_eq!(send(&gw, TTS).send().await.unwrap().status(), 200);
+    gw.stop_audio_host(Speech).await.unwrap();
+    assert!(ports.is_empty());
+    assert_eq!(send(&gw, TTS).send().await.unwrap().status(), 404);
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_port_replacement_receives_no_bytes_and_survives_stop() {
+    let (gw, ports, tmp) = setup().await;
+    let d = tmp.path();
+    let view = start(&gw, &ports, d, Speech).await.unwrap();
+    let port = view.port.unwrap();
+    std::fs::write(d.join("release"), b"").unwrap();
+    until(|| d.join("released").exists()).await;
+    let foreign = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let request = tokio::spawn(send(&gw, TTS).send());
+    let (mut socket, _) = timeout(WAIT, foreign.accept()).await.unwrap().unwrap();
+    let mut received = Vec::new();
+    timeout(WAIT, socket.read_to_end(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(received.is_empty(), "unexpected bytes: {}", received.len());
+    assert_eq!(request.await.unwrap().unwrap().status(), 502);
+    assert!(ports.is_reserved(port));
+    gw.stop_audio_host(Speech).await.unwrap();
+    assert!(ports.is_empty());
+    let _client = TcpStream::connect(foreign.local_addr().unwrap())
+        .await
+        .unwrap();
+    timeout(WAIT, foreign.accept()).await.unwrap().unwrap();
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn crash_revoke_and_slow_upload_cannot_retarget() {
+    let (gw, ports, tmp) = setup().await;
+    let d = tmp.path();
+    let first = start(&gw, &ports, d, Speech).await.unwrap();
+    let mut upload = TcpStream::connect(gw.addr()).await.unwrap();
+    upload
+        .write_all(
+            format!(
+                "POST {TTS} HTTP/1.1\r\nHost: {}\r\nContent-Length: 3\r\nConnection: close\r\n\r\n",
+                gw.addr()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    until(|| gw.activity().in_flight == 1).await;
+    for flag in ["release", "crash"] {
+        std::fs::write(d.join(flag), b"").unwrap();
+    }
+    until(|| ports.is_empty()).await;
+    timeout(WAIT, async {
+        while send(&gw, TTS).send().await.unwrap().status() != 404 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let next = d.join("next");
+    let successor = start(&gw, &ports, &next, Speech).await.unwrap();
+    assert_ne!(first.run_dir, successor.run_dir);
+    upload.write_all(b"old").await.unwrap();
+    let mut out = Vec::new();
+    timeout(WAIT, upload.read_to_end(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out.starts_with(b"HTTP/1.1 503"));
+    assert!(!next.join("received").exists());
+    assert_eq!(send(&gw, TTS).send().await.unwrap().status(), 200);
+    gw.shutdown().await;
+    assert!(ports.is_empty());
+}
+
+#[tokio::test]
+async fn cancelled_start_never_publishes_or_leaves_a_child() {
+    let (gw, ports, tmp) = setup().await;
+    for stop in [true, false] {
+        let dir = tmp.path().join(stop.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("loading"), b"").unwrap();
+        let mut future = Box::pin(start(&gw, &ports, &dir, Speech));
+        tokio::select! {
+            r = &mut future => panic!("published while loading: {r:?}"),
+            _ = until(|| dir.join("started").exists()) => {}
+        }
+        assert_eq!(send(&gw, TTS).send().await.unwrap().status(), 404);
+        if stop {
+            let (r, s) = tokio::join!(future, gw.stop_audio_host(Speech));
+            assert!(r.unwrap_err().to_string().contains("cancelled"));
+            s.unwrap();
+        } else {
+            drop(future);
+        }
+        until(|| ports.is_empty()).await;
+        let port: u16 = std::fs::read_to_string(dir.join("started"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    }
+    start(&gw, &ports, tmp.path(), Transcriptions)
+        .await
+        .unwrap();
+    drop(gw);
+    until(|| ports.is_empty()).await;
+}
+
+#[tokio::test]
+async fn cancel_and_drain() {
+    let (gw, ports, tmp) = setup().await;
+    let d = tmp.path();
+    start(&gw, &ports, d, Speech).await.unwrap();
+    std::fs::write(d.join("hold"), b"").unwrap();
+    let first = tokio::spawn(send(&gw, TTS).send());
+    until(|| d.join("received").exists()).await;
+    first.abort();
+    let _ = first.await;
+    until(|| gw.activity().in_flight == 0).await;
+    std::fs::remove_file(d.join("received")).unwrap();
+    let second = tokio::spawn(send(&gw, TTS).send());
+    until(|| d.join("received").exists()).await;
+    assert_eq!(gw.activity().in_flight, 1);
+    let shutdown = tokio::spawn(gw.shutdown());
+    sleep(Duration::from_millis(75)).await;
+    assert!(!shutdown.is_finished());
+    std::fs::remove_file(d.join("hold")).unwrap();
+    assert_eq!(second.await.unwrap().unwrap().status(), 200);
+    shutdown.await.unwrap();
+    assert!(ports.is_empty());
+}

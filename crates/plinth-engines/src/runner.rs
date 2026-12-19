@@ -1241,7 +1241,7 @@ impl InstanceRunner {
 
     /// Asks the exit watcher to take the whole tree down (job terminate / group kill). The watcher
     /// owns the child and the job; the kill is confirmed by `wait_tree_down`, never assumed.
-    fn kill_tree(&self) {
+    pub(crate) fn kill_tree(&self) {
         let (stop_tx, job) = {
             let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             (s.stop_tx.clone(), s.job.clone())
@@ -1259,13 +1259,14 @@ impl InstanceRunner {
         }
     }
 
+    /// An observer of this launch only, including exits with no restart policy.
+    pub(crate) fn cleanup(&self) -> Option<watch::Receiver<CleanupPhase>> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).cleanup_rx.clone()
+    }
+
     /// Waits at most `within` for the current launch's cleanup to confirm the tree is empty.
-    async fn wait_tree_down(&self, within: Duration) -> bool {
-        let rx = {
-            let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            s.cleanup_rx.clone()
-        };
-        let Some(mut rx) = rx else {
+    pub(crate) async fn wait_tree_down(&self, within: Duration) -> bool {
+        let Some(mut rx) = self.cleanup() else {
             return self.view().pid.is_none() && !self.view().cleanup_stuck;
         };
         await_cleanup(&mut rx, within).await
@@ -2335,6 +2336,12 @@ async fn run_watcher(mut args: WatcherArgs) {
         }
         Ok(())
     })();
+    // A cancelled owner can request termination before this watcher gets its first
+    // poll. The earlier kill then targeted an empty job. Close that window after
+    // assignment, before acknowledging it to the caller.
+    if started.is_ok() && *args.stop_rx.borrow() {
+        let _ = args.job.terminate();
+    }
     replace_assign(
         &mut args.assign_tx,
         match &started {

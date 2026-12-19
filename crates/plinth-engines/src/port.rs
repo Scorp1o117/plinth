@@ -258,7 +258,7 @@ pub fn prove_port_ownership(port: u16, claimed_pids: &[u32]) -> PortOwnership {
 /// any pid in its Job Object) is the proof.
 #[cfg(windows)]
 fn prove_windows(port: u16, claimed_pids: &[u32]) -> PortOwnership {
-    match windows_listening_owner_pid(port) {
+    match windows_owner_pid(port, None) {
         Some(Some(pid)) if claimed_pids.contains(&pid) => PortOwnership::Owned { pid },
         Some(Some(pid)) => PortOwnership::Foreign { pid: Some(pid) },
         Some(None) => PortOwnership::Unproven {
@@ -274,7 +274,7 @@ fn prove_windows(port: u16, claimed_pids: &[u32]) -> PortOwnership {
 /// names an owner, `Some(None)` when nothing listens on the port, `None` when the table itself
 /// could not be read.
 #[cfg(windows)]
-fn windows_listening_owner_pid(port: u16) -> Option<Option<u32>> {
+fn windows_owner_pid(port: u16, peer: Option<u16>) -> Option<Option<u32>> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
     };
@@ -324,6 +324,16 @@ fn windows_listening_owner_pid(port: u16) -> Option<Option<u32>> {
                 count.min((buf.len() - 4) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>()),
             );
             for row in rows {
+                if let Some(peer) = peer {
+                    // ESTABLISHED, server side of this exact IPv4 loopback connection.
+                    if row.dwState == 5 && row.dwLocalAddr == LOOPBACK && row.dwRemoteAddr == LOOPBACK
+                        && u16::from_be(row.dwLocalPort as u16) == port
+                        && u16::from_be(row.dwRemotePort as u16) == peer
+                    {
+                        return Some(Some(row.dwOwningPid));
+                    }
+                    continue;
+                }
                 if row.dwState != MIB_TCP_STATE_LISTEN {
                     continue;
                 }
@@ -338,6 +348,37 @@ fn windows_listening_owner_pid(port: u16) -> Option<Option<u32>> {
             return Some(None);
         }
         None
+    }
+}
+
+/// Check the server end of an already-connected loopback socket before sending
+/// any user data. A fresh listener on the same port cannot inherit this stream.
+pub(crate) fn owns_connection(port: u16, peer: u16, pids: &[u32]) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(windows_owner_pid(port, Some(peer)), Some(Some(pid)) if pids.contains(&pid))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
+            return false;
+        };
+        let local = format!("0100007F:{port:04X}");
+        let remote = format!("0100007F:{peer:04X}");
+        table.lines().skip(1).any(|line| {
+            let mut fields = line.split_whitespace().skip(1);
+            fields.next() == Some(local.as_str())
+                && fields.next() == Some(remote.as_str())
+                && fields.next() == Some("01")
+                && fields.nth(5).is_some_and(|inode| {
+                    inode != "0" && pids.iter().any(|&pid| fd_links_to(pid, &format!("socket:[{inode}]")))
+                })
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (port, peer, pids);
+        false
     }
 }
 
