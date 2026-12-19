@@ -1,0 +1,430 @@
+//! Opt-in workbench receipts. No default startup path calls this module.
+//!
+//! The host supplies a freshly approved adapter plan and keeps its file locks
+//! through publication. Only the regular registry starts an engine. Saving is
+//! separate so a failed cache write never turns a live process into a failed
+//! start. A cache hit is only a comparison, never permission to launch,
+//! convert, open a cached path, or bypass adapter checks.
+
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use plinth_core::{hash::sha256_bytes, msg::Code};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Artifacts, Definition, EffectiveLaunch, FileStamp, LaunchIdentity, Ple, Record, Vision, Wire,
+};
+use crate::{
+    instances::{
+        resolve_model_identity, Instance, InstanceLaunch, InstanceRegistry, InstanceStore,
+    },
+    manage::ManageError,
+    runner::{InstanceRunner, RunnerOutcome},
+    types::{InputIdentity, MmprojChoice},
+};
+
+const DIR: &str = "launch-identities";
+
+fn detail(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+// Only the library supplied by the host and a validated alias select a path.
+// In particular, reject a junction redirecting this directory into instances/.
+fn plain(path: &Path, directory: bool) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(detail(e)),
+        Ok(m) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if m.file_attributes() & 0x400 != 0 {
+                    return Err("unexpected reparse point in launch storage".into());
+                }
+            }
+            if (directory && m.is_dir()) || (!directory && m.is_file()) {
+                Ok(())
+            } else {
+                Err("unexpected file type in launch storage".into())
+            }
+        }
+    }
+}
+
+fn check_legacy_paths(store: &InstanceStore, alias: &str) -> Result<(), String> {
+    let legacy = store.path(alias).map_err(|e| e.message)?;
+    plain(&store.dir(), true)?;
+    plain(&legacy, false)?;
+    plain(&store.dir().join(crate::instances::LOCK_FILE), false)
+}
+
+fn location(store: &InstanceStore, alias: &str) -> Result<PathBuf, String> {
+    check_legacy_paths(store, alias)?;
+    let dir = store.library().root().join(DIR);
+    plain(&dir, true)?;
+    let path = dir.join(format!("{alias}.json"));
+    plain(&path, false)?;
+    Ok(path)
+}
+
+// A copied record must miss even if the other library has a byte-for-byte
+// copy of the alias. No absolute paths are persisted. This checksum detects
+// corruption and relocation, and is not an authentication mechanism.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Saved {
+    checksum: String,
+    definition: Record,
+}
+
+fn checksum(store: &InstanceStore, record: &Record) -> Result<String, String> {
+    let root = store.library().root().canonicalize().map_err(detail)?;
+    let mut data = root.as_os_str().as_encoded_bytes().to_vec();
+    data.push(0);
+    serde_json::to_writer(&mut data, record).map_err(detail)?;
+    Ok(sha256_bytes(&data))
+}
+
+/// Compare against *both* the caller's current selection and the disk
+/// definition under the legacy writer lock. Every error requires re-planning.
+/// The caller must independently supply approval and current content hashes.
+/// This synchronous operation belongs on a blocking thread in the desktop.
+pub fn recheck(
+    store: &InstanceStore,
+    current: &Instance,
+    fresh: &LaunchIdentity,
+    approved: &InputIdentity,
+    now: &InputIdentity,
+) -> Result<(), String> {
+    if !approved.same_inputs(now) {
+        return Err("fresh input approval required".into());
+    }
+    let path = location(store, &current.alias)?;
+    if !path.try_exists().map_err(detail)? || !store.exists(&current.alias) {
+        return Err("missing launch identity or instance".into());
+    }
+    let _lock = store.lock_write().map_err(|e| e.message)?;
+    let bytes = fs::read(&path).map_err(detail)?;
+    let Saved {
+        checksum: expected,
+        definition,
+    } = serde_json::from_slice(&bytes).map_err(detail)?;
+    if definition.schema != super::RECORD_SCHEMA || expected != checksum(store, &definition)? {
+        return Err("launch identity is damaged or belongs to a different library".into());
+    }
+    let saved = definition.checked()?;
+    saved.recheck(current, fresh, now)?;
+    let disk = store.get(&current.alias).map_err(|e| e.message)?;
+    saved.recheck(&disk, fresh, now)?;
+    let old = saved.instance();
+    let run = old.last_run.as_ref().ok_or("no launch recorded")?;
+    // A clean stop clears the port and changes state. A failed or different
+    // run, or recreation of the alias, invalidates the evidence.
+    if old.created_at != disk.created_at
+        || old.created_at != current.created_at
+        || !disk.last_run.as_ref().is_some_and(|r| {
+            matches!(r.state.as_str(), "running" | "stopped")
+                && r.run_dir == run.run_dir
+                && r.pid == run.pid
+                && r.started_at == run.started_at
+        })
+    {
+        return Err("the recorded instance or launch was replaced".into());
+    }
+    Ok(())
+}
+
+// Resolve names and roles in the adapter, never by joining an untrusted stamp
+// to a library path. Only open files from the actual, locked preparation.
+fn check_file(path: &Path, stamp: &FileStamp) -> Result<(), String> {
+    if FileStamp::capture(&stamp.path, path)? != *stamp {
+        return Err("prepared file differs from the approved content".into());
+    }
+    Ok(())
+}
+fn check_files(paths: &[PathBuf], stamps: &[FileStamp]) -> Result<(), String> {
+    if paths.len() != stamps.len() {
+        return Err("prepared input set changed".into());
+    }
+    for (path, stamp) in paths.iter().zip(stamps) {
+        check_file(path, stamp)?;
+    }
+    Ok(())
+}
+
+fn check_prepared(
+    store: &InstanceStore,
+    inst: &Instance,
+    launch: &InstanceLaunch,
+    id: &LaunchIdentity,
+) -> Result<(), String> {
+    let p = &launch.prepared;
+    let b = &p.build;
+    let o = &p.options;
+    let build = &id.build;
+    let build_dir = store.library().root().join(
+        build
+            .build_dir
+            .as_deref()
+            .ok_or("missing build directory")?,
+    );
+    if b.engine_id.as_engine_id() != Some(build.id)
+        || b.engine_id != launch.engine.manifest().engine_id
+        || Some(&b.version) != build.version.as_ref()
+        || Some(b.backend) != build.backend
+        || b.commit != build.commit
+        || b.build_dir.canonicalize().map_err(detail)?
+            != build_dir.canonicalize().map_err(detail)?
+        || o.build
+            .as_ref()
+            .is_some_and(|r| Some(r) != build.configured_build().as_ref())
+        || EffectiveLaunch::from_options(id.effective.profile.clone(), launch.preset.id, o)
+            != id.effective
+    {
+        return Err("prepared build or launch parameters changed".into());
+    }
+    // Resolve through the registry's model policy, including content-store
+    // blobs and in-place imports. Equal bytes in another library are not a
+    // substitute for the selected row and its actual locked input.
+    let model = resolve_model_identity(store.library(), &inst.model, &crate::adapter::NoProgress)
+        .map_err(|e| e.message)?;
+    let first = p.model.files.first().ok_or("missing prepared model")?;
+    if model.path.canonicalize().map_err(detail)? != first.canonicalize().map_err(detail)?
+        || model.sha256 != id.shards[0].sha256
+    {
+        return Err("prepared model differs from the selected library entry".into());
+    }
+    let inputs = p
+        .model
+        .files
+        .iter()
+        .chain(&p.model.companions)
+        .chain(o.draft_model.iter())
+        .chain(o.ple_gguf.iter())
+        .chain(p.artifacts.get("mmproj"));
+    for path in inputs {
+        let file_id = plinth_runtime::filelock::identity_of(path).map_err(detail)?;
+        if !launch.locks.iter().any(|lock| {
+            lock.identity() == file_id && lock.kind() == plinth_runtime::filelock::LockKind::Start
+        }) {
+            return Err("a prepared input has no start lock".into());
+        }
+    }
+    match (&id.vision, &o.mmproj) {
+        (Vision::Auto(_), None) | (Vision::Off, Some(MmprojChoice::Off)) => {}
+        (Vision::File(f), Some(MmprojChoice::File(path))) => {
+            if p.artifacts.get("mmproj").is_some_and(|used| used != path) {
+                return Err("the prepared projector replaced the explicit file".into());
+            }
+            check_file(path, f)?;
+        }
+        _ => return Err("prepared vision choice changed".into()),
+    }
+    if build.id == crate::types::EngineId::LlamaCpp {
+        match (&id.vision, p.artifacts.get("mmproj")) {
+            (Vision::Auto(None) | Vision::Off, None) => {}
+            (Vision::Auto(Some(f)), Some(path)) => check_file(path, f)?,
+            (Vision::File(_), Some(_)) => {}
+            _ => return Err("prepared projector changed".into()),
+        }
+        if p.artifacts.get("draft") != o.draft_model.as_ref() {
+            return Err("prepared draft differs from the launch choice".into());
+        }
+    }
+    match (&id.ple, &o.ple_gguf) {
+        (Ple::Auto(_), None) => {}
+        (Ple::File(f), Some(path)) => check_file(path, f)?,
+        _ => return Err("prepared PLE choice changed".into()),
+    }
+    if let Some(path) = p.artifacts.get("ple") {
+        match &id.ple {
+            Ple::Auto(Some(f)) => check_file(path, f)?,
+            Ple::File(_) if o.ple_gguf.as_ref() == Some(path) => {}
+            _ => return Err("prepared PLE table changed".into()),
+        }
+    }
+    check_files(&p.model.files, &id.shards)?;
+    check_files(&p.model.companions, &id.companions)?;
+    check_files(o.draft_model.as_slice(), &id.draft)?;
+    if let Artifacts::Derived { fingerprint, files } = &id.artifacts {
+        if fingerprint != &p.fingerprint {
+            return Err("conversion fingerprint changed".into());
+        }
+        for (role, stamp) in files {
+            check_file(
+                p.artifacts.get(role).ok_or("missing prepared artifact")?,
+                stamp,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Single-use proof tied to the actual launch. Callers cannot construct one
+/// from a saved definition, a PID, or a separately supplied runner outcome.
+pub struct PublishedLaunch {
+    store: InstanceStore,
+    runner: Arc<InstanceRunner>,
+    outcome: RunnerOutcome,
+    planned: Definition,
+}
+
+impl PublishedLaunch {
+    /// Use only for a user-approved preparation. Validation and hashing run
+    /// before the existing checked start, outside the instance writer lock.
+    pub async fn start_for(
+        registry: &InstanceRegistry,
+        expected: &Instance,
+        launch: InstanceLaunch,
+        identity: LaunchIdentity,
+        approved: &InputIdentity,
+        now: &InputIdentity,
+    ) -> Result<Self, ManageError> {
+        let invalid = |reason: String| ManageError::new(409, Code::InstanceInvalid, reason);
+        let planned =
+            Definition::record(expected.clone(), identity, approved, now).map_err(invalid)?;
+        let store = registry.store().clone();
+        let runner = registry
+            .runner_handle(&expected.alias)
+            .await
+            .ok_or_else(|| invalid("instance disappeared".into()))?;
+        let (launch, planned, store) = tokio::task::spawn_blocking(move || {
+            let inst = planned.instance();
+            let id = planned.identity().expect("fresh record");
+            check_legacy_paths(&store, &inst.alias)?;
+            check_prepared(&store, inst, &launch, id)?;
+            let disk = store.get(&inst.alias).map_err(|e| e.message)?;
+            if disk.created_at != inst.created_at
+                || disk.model != inst.model
+                || disk.engine != inst.engine
+                || disk.launch != inst.launch
+                || disk.model_alias != inst.model_alias
+            {
+                return Err("instance changed before launch".to_string());
+            }
+            Ok((launch, planned, store))
+        })
+        .await
+        .map_err(|e| invalid(detail(e)))?
+        .map_err(invalid)?;
+        let outcome = launch.start_for(registry, expected).await?;
+        if !outcome.published || outcome.error.is_some() {
+            return Err(invalid("the runner did not publish this launch".into()));
+        }
+        Ok(Self {
+            store,
+            runner,
+            outcome,
+            planned,
+        })
+    }
+
+    pub fn outcome(&self) -> &RunnerOutcome {
+        &self.outcome
+    }
+
+    /// After resolving the live choices and inputs again, call on a blocking
+    /// thread. A failure leaves the running engine alone. Never retry against
+    /// another launch, even if its PID or port was reused.
+    pub fn save(self, fresh: &LaunchIdentity, now: &InputIdentity) -> Result<(), String> {
+        let Self {
+            store,
+            runner,
+            outcome,
+            planned,
+        } = self;
+        let before = planned.instance();
+        planned.recheck(before, fresh, now)?;
+        let path = location(&store, &before.alias)?;
+        let _lock = store.lock_write().map_err(|e| e.message)?;
+        let mut disk = store.get(&before.alias).map_err(|e| e.message)?;
+        // The registry fills an absent first-shard hash on first start.
+        // No other change to the planned selection is accepted.
+        let mut selected = disk.clone();
+        if before.model.sha256.is_none()
+            && disk.model.sha256.as_ref() == Some(&fresh.shards[0].sha256)
+        {
+            selected.model.sha256 = None;
+        }
+        planned.recheck(&selected, fresh, now)?;
+        let run = disk.last_run.as_ref().ok_or("missing launch diagnostics")?;
+        if before.created_at != disk.created_at
+            || outcome.alias != disk.alias
+            || run.state != "running"
+            || outcome.pid.is_none()
+            || run.pid != outcome.pid
+            || outcome.port.is_none()
+            || disk.port != outcome.port
+            || outcome.run_dir.as_ref() != Some(&store.library().root().join(&run.run_dir))
+        {
+            return Err("the published instance changed before saving".into());
+        }
+        disk.last_exit = None;
+        let Wire::Recorded(mut record) = planned.0 else {
+            unreachable!()
+        };
+        record.instance = disk;
+        let saved = Saved {
+            checksum: checksum(&store, &record)?,
+            definition: *record,
+        };
+        let bytes = serde_json::to_vec(&saved).map_err(detail)?;
+        let dir = path.parent().expect("sidecar directory");
+        fs::create_dir_all(dir).map_err(detail)?;
+        plain(dir, true)?;
+        replace(&path, &bytes, || {
+            let view = runner.view();
+            if !view.is_published()
+                || view.alias != outcome.alias
+                || view.pid != outcome.pid
+                || view.port != outcome.port
+                || view.run_dir != outcome.run_dir
+            {
+                return Err("the runner stopped or switched before saving".into());
+            }
+            Ok(())
+        })
+    }
+}
+
+fn replace(
+    path: &Path,
+    bytes: &[u8],
+    still_current: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let dir = path.parent().expect("sidecar directory");
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(detail)?;
+    tmp.write_all(bytes).map_err(detail)?;
+    tmp.as_file().sync_all().map_err(detail)?;
+    still_current()?;
+    plinth_runtime::filelock::replace_file(tmp.path(), path).map_err(detail)?;
+    #[cfg(unix)]
+    fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(detail)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_commit_keeps_the_complete_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.json");
+        replace(&path, b"first", || Ok(())).unwrap();
+        let result = replace(&path, b"second", || Err("publication changed".into()));
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        replace(&path, b"third", || Ok(())).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"third");
+    }
+}

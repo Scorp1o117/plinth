@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use super::{EngineRef, Instance};
 use crate::types::{InputIdentity, LaunchOptions, PresetId, Tuning};
 
+pub mod store;
+
 const RECORD_SCHEMA: u32 = 2;
 
 /// Logical path with extension, relative to the model or artifact namespace.
