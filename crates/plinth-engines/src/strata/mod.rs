@@ -290,8 +290,12 @@ impl StrataAdapter {
 
     /// The stamped folder of GGUF-derived files for this build, and what its stamp says.
     pub fn gguf_status(&self, build: &InstalledBuild) -> Result<(PathBuf, Status)> {
-        // shard 1 has two accepted digests (before and after the 2026-12-07 MTP re-upload), and a
-        // converted folder made from either one is this build's folder: look for both, usable first.
+        self.gguf_status_variants(build)
+    }
+
+    /// A converted folder made from either accepted shard-1 digest (before and after the 2026-12-07
+    /// MTP re-upload) is this build's folder: look for both, usable first.
+    fn gguf_status_variants(&self, build: &InstalledBuild) -> Result<(PathBuf, Status)> {
         let mut best: Option<(PathBuf, Status)> = None;
         for shards in qwen4::gguf_source_variants() {
             let inputs = self.gguf_inputs_with(build, shards)?;
@@ -307,8 +311,14 @@ impl StrataAdapter {
         Ok(best.expect("the verified file set has at least one accepted shard 1 digest"))
     }
 
-    /// The same for one model (see [`Self::gguf_inputs_for`]).
+    /// The same for one model (see [`Self::gguf_inputs_for`]). The verified file set keeps the
+    /// model's own digest in its identity, and both accepted shard-1 variants are this same
+    /// model: a conversion adopted under the pre-upgrade digest (an old record), or made before
+    /// an in-place MTP upgrade, is reused for the upgraded file instead of asking to convert it.
     pub fn gguf_status_for(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<(PathBuf, Status)> {
+        if qwen4::set_state(&self.library, model) == qwen4::SetState::Verified {
+            return self.gguf_status_variants(build);
+        }
         derived::lookup(&self.library, EngineId::Strata, GGUF_KIND, &self.gguf_inputs_for(build, Some(model))?)
     }
 
@@ -401,7 +411,7 @@ impl StrataAdapter {
                 qwen4::accepted_hash(i, sha).is_some() && size_ok
             });
         let mut pending_digests: Vec<(PathBuf, (u64, i64), String)> = Vec::new();
-        let (recorded, expected) = if pinned_set {
+        let (mut recorded, mut expected) = if pinned_set {
             let mut sources = Vec::new();
             for (i, rec) in recorded_sources.iter().enumerate() {
                 let sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("");
@@ -410,9 +420,9 @@ impl StrataAdapter {
             }
             sources.extend(recorded_tools.iter().cloned());
             let recorded = Inputs { engine_id: "strata".into(), engine_version: identity_version.clone(), format_version: 1, prep_flags: flags, sources };
-            // An old record may name the previous accepted shard-1 digest; its identity is the
-            // verified set under the digest it names (the same contract adopt_pack uses). The
-            // per-shard confirmation below still checks the file's size and bytes.
+            // An old record may name the previous accepted shard-1 digest; the initial identity
+            // uses the digest it names so the tools/flags/version check runs before hashing. The
+            // per-shard confirmation below replaces it with the digest of the file in place.
             let mut expected = base;
             for (i, rec) in recorded_sources.iter().enumerate() {
                 let sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("");
@@ -480,14 +490,57 @@ impl StrataAdapter {
         if pinned_set {
             // the shards the record names must be the pinned files
             for (i, pin) in GGUF_SHARDS.iter().enumerate() {
+                let role = format!("weights:shard-{}", i + 1);
                 let rec = recorded_sources.get(i).ok_or_else(|| Error::Unsupported(format!("The record names no source for shard {}; identity not confirmed.", i + 1)))?;
                 let path = PathBuf::from(rec.get("path").and_then(Value::as_str).unwrap_or(""));
-                let c = derived::confirm_source(&format!("weights:shard-{}", i + 1), &path, pin.size, qwen4::accepted_hashes(i), rec.get("sha256").and_then(Value::as_str), &ready, sink)?;
-                // a digest Plinth computed here is remembered for this version of the file; one only read from a record is not
-                if let Some(at) = c.hashed_at {
-                    model_digest::record_at(&self.library, &path, &c.sha256, model_digest::Origin::Import, at)?;
+                let rec_sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("");
+                // A digest Plinth already computed for this exact version of the file is what the
+                // file is now; a record newer than the file cannot turn unpublished bytes into the
+                // published file. Accept the other published variant (an MTP upgrade), refuse the rest.
+                let confirmed = if let Some(cached) = model_digest::known(&self.library, &path) {
+                    let Some(accepted) = qwen4::accepted_hash(i, &cached) else {
+                        return Err(Error::Unsupported(format!(
+                            "{role}: {} hashes to {cached}, the published file has {}; identity not confirmed, nothing stamped.",
+                            path.display(),
+                            qwen4::accepted_hashes(i).join(" or ")
+                        )));
+                    };
+                    let have = std::fs::metadata(&path)
+                        .map(|m| m.len())
+                        .map_err(|e| Error::Unsupported(format!("{role}: {} cannot be read ({e}); identity not confirmed, nothing stamped.", path.display())))?;
+                    if have != pin.size {
+                        return Err(Error::Unsupported(format!(
+                            "{role}: {} is {have} bytes, the published file is {} bytes; identity not confirmed, nothing stamped.",
+                            path.display(),
+                            pin.size
+                        )));
+                    }
+                    notes.push(format!("{role}: size matches the published file; the digest recorded for this version of the file equals the published hash"));
+                    accepted.to_string()
+                } else {
+                    let c = derived::confirm_source(&role, &path, pin.size, qwen4::accepted_hashes(i), Some(rec_sha), &ready, sink)?;
+                    let accepted = qwen4::accepted_hash(i, &c.sha256).expect("confirm_source accepted a published digest");
+                    // a digest Plinth computed here is remembered for this version of the file only
+                    // after the adoption succeeded; one only read from a record is not remembered.
+                    if let Some(at) = c.hashed_at {
+                        pending_digests.push((path.clone(), at, accepted.to_string()));
+                    }
+                    notes.push(format!("{}: {}", c.role, c.how));
+                    accepted.to_string()
+                };
+                // The conversion is stamped for the file that is in place now, not for a stale
+                // record digest: an in-place MTP upgrade keeps the verified model but its current
+                // file digest is the one plan/status lookup and the next restart use. Both are
+                // accepted published variants of the same shard (unchanged 40-layer trunk).
+                if !rec_sha.eq_ignore_ascii_case(&confirmed) {
+                    notes.push(format!("{role}: the record names {rec_sha}; the file in place has the published MTP-upgraded digest {confirmed}; the stamp uses the file's current digest"));
                 }
-                notes.push(format!("{}: {}", c.role, c.how));
+                if let Some(s) = recorded.sources.iter_mut().find(|s| s.role == role) {
+                    s.sha256 = confirmed.clone();
+                }
+                if let Some(s) = expected.sources.iter_mut().find(|s| s.role == role) {
+                    s.sha256 = confirmed.clone();
+                }
             }
         }
 
