@@ -769,6 +769,9 @@ pub struct InstanceStart<'a> {
 /// One alias's live state: its definition, its one runner, its queue, and the engine value +
 /// spec of the launch it is running (kept so `stop` performs the engine's graceful plan).
 struct Entry {
+    // A workbench launch has no schema-one file. It can only be launched with its
+    // approved plan, by the host that registered it. Never write through this alias.
+    session: Option<std::sync::Weak<()>>,
     definition: std::sync::RwLock<Instance>,
     runner: Arc<InstanceRunner>,
     queue: InstanceQueue,
@@ -835,6 +838,7 @@ impl Entry {
             }
         });
         Ok(Self {
+            session: None,
             definition: std::sync::RwLock::new(definition),
             runner,
             queue,
@@ -935,6 +939,10 @@ impl InstanceRegistry {
         Self { inner }
     }
 
+    pub(crate) fn same_registry(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     pub fn library(&self) -> &Library {
         &self.inner.library
     }
@@ -957,6 +965,64 @@ impl InstanceRegistry {
     async fn entry(&self, alias: &str) -> Option<Arc<Entry>> {
         let key = alias.trim().to_ascii_lowercase();
         self.inner.entries.lock().await.get(&key).cloned()
+    }
+
+    /// Register a temporary route without creating, modifying or removing a preset.
+    /// The caller supplies a fully resolved local llama.cpp plan, never a disk receipt.
+    pub async fn register_workbench(
+        &self, owner: &super::GatewayLock, def: Instance,
+    ) -> Result<RunnerToken, ManageError> {
+        def.validate().map_err(|s| mem_err(400, Code::InstanceInvalid, s))?;
+        if owner.path() != super::gateway_lock::path(self.library())
+            || def.engine.id != crate::EngineId::LlamaCpp || !def.engine.has_build_selected()
+            || def.model.sha256.is_none()
+            || !def.alias.starts_with("workbench-")
+            || def.auto_load != super::AutoLoad::Deny || def.restart != Default::default()
+        {
+            return Err(mem_err(409, Code::InstanceInvalid, "invalid workbench launch"));
+        }
+        let mut entries = self.inner.entries.lock().await;
+        let key = def.alias.clone();
+        let claimed = super::claimed_ids(&def);
+        if entries.contains_key(&key) || self.store().exists(&key)
+            || self.snapshot().await.entries().iter().flat_map(MapEntry::ids)
+                .any(|id| claimed.iter().any(|wanted| id_key(id) == id_key(wanted)))
+        {
+            return Err(mem_err(409, Code::InstanceAliasConflict, "workbench alias is taken"));
+        }
+        let mut entry = Entry::new(def, self.inner.library.clone(), self.inner.ports.clone())?;
+        entry.session = Some(std::sync::Arc::downgrade(&owner.epoch));
+        let token = entry.runner.token();
+        entries.insert(key, Arc::new(entry));
+        self.rebuild_map_locked(&entries).await;
+        Ok(token)
+    }
+
+    pub async fn is_workbench(&self, alias: &str) -> bool {
+        self.entry(alias).await.is_some_and(|e| e.session.is_some())
+    }
+
+    /// Retire only our idle slot. A successor or failed stop keeps its route.
+    pub async fn retire_workbench(&self, alias: &str, token: RunnerToken) {
+        let mut entries = self.inner.entries.lock().await;
+        let key = alias.trim().to_ascii_lowercase();
+        let Some(entry) = entries.get(&key).cloned() else { return };
+        let Ok(_guard) = entry.lifecycle.try_lock() else { return };
+        if entry.session.is_none() || entry.runner.token() != token || entry.busy() {
+            return;
+        }
+        entry.queue.fail_all(QueueRefusal::Stopping);
+        self.store().publications.retire(&entry.runner);
+        entries.remove(&key);
+        self.rebuild_map_locked(&entries).await;
+    }
+
+    /// The actual command captured when this runner published, for desktop diagnostics.
+    pub async fn published_spec(&self, alias: &str, token: RunnerToken) -> Option<LaunchSpec> {
+        let entry = self.entry(alias).await?;
+        let _guard = entry.lifecycle.lock().await;
+        let (view, current) = entry.runner.view_with_token();
+        (current == token && view.is_published()).then(|| entry.started().map(|s| s.spec))?
     }
 
     /// A busy or detached entry cannot confirm a plan. Avoid holding the map over disk I/O.
@@ -1046,6 +1112,11 @@ impl InstanceRegistry {
             .with("alias", definition.alias.clone())
             .with("other", other));
         }
+        if entries.values().any(|e| e.session.is_some() &&
+            super::claimed_ids(&e.definition()).iter().any(|id|
+                super::claimed_ids(&definition).iter().any(|wanted| id_key(id) == id_key(wanted)))) {
+            return Err(mem_err(409, Code::InstanceAliasConflict, "a workbench launch already uses this id"));
+        }
         // The store's write lock makes the conflict check and the write one act across
         // processes; the registry lock above makes it one act inside this process.
         self.inner.store.put(&definition)?;
@@ -1108,6 +1179,9 @@ impl InstanceRegistry {
             )
             .with("alias", entry.definition().alias)
             .with("state", view.state.as_str().to_string()));
+        }
+        if entry.session.is_some() {
+            return Err(mem_err(409, Code::InstanceInvalid, "workbench launches have no saved pin"));
         }
         let mut def = self.inner.store.get(&entry.definition().alias)?;
         if def.engine.id != engine.id {
@@ -1192,7 +1266,9 @@ impl InstanceRegistry {
                 .with("state", state.as_str().to_string()));
         }
         entry.queue.fail_all(QueueRefusal::Stopping);
-        self.inner.store.remove(&entry.definition().alias)?;
+        if entry.session.is_none() {
+            self.inner.store.remove(&entry.definition().alias)?;
+        }
         entries.remove(&key);
         self.rebuild_map_locked(&entries).await;
         self.refresh_fingerprints().await;
@@ -1226,7 +1302,7 @@ impl InstanceRegistry {
         args: InstanceStart<'_>,
         expected: Option<&Instance>,
     ) -> Result<RunnerOutcome, ManageError> {
-        self.start_with_plan(alias, args, expected, None)
+        self.start_with_plan(alias, args, expected, None, None)
             .await
             .map(|(outcome, _)| outcome)
     }
@@ -1237,6 +1313,7 @@ impl InstanceRegistry {
         args: InstanceStart<'_>,
         expected: Option<&Instance>,
         plan: Option<Definition>,
+        session: Option<RunnerToken>,
     ) -> Result<(RunnerOutcome, Option<PublishedLaunch>), ManageError> {
         let Some(entry) = self.entry(alias).await else {
             return Err(mem_err(
@@ -1261,6 +1338,12 @@ impl InstanceRegistry {
                 format!("there is no instance called {alias:?}"),
             )
             .with("alias", alias.to_string()));
+        }
+        if entry.session.is_some() != session.is_some()
+            || session.is_some_and(|t| t != entry.runner.token())
+            || entry.session.as_ref().is_some_and(|s| s.upgrade().is_none() || plan.is_none())
+        {
+            return Err(mem_err(409, Code::InstanceInvalid, "workbench launch changed"));
         }
         let mut definition = entry.definition();
         // Preparation happens outside the lifecycle lock. Never launch stale prepared
@@ -1324,7 +1407,7 @@ impl InstanceRegistry {
                 entry.queue.reset_for(entry.runner.view().generation);
                 let recorded = self.write_back_diagnostics(&entry, &definition, &outcome);
                 let receipt = plan.map(|p| {
-                    PublishedLaunch::bind(store, &entry.runner, &outcome, generation, p, recorded)
+                    PublishedLaunch::bind(store, &entry.runner, &outcome, generation, p, recorded, entry.session.clone())
                 });
                 Ok((outcome, receipt))
             }
@@ -1448,6 +1531,11 @@ impl InstanceRegistry {
         if outcome.error.is_none() {
             *entry.started.lock().unwrap_or_else(|p| p.into_inner()) = None;
             self.write_back_exit(&entry, &outcome);
+            if entry.session.is_some() {
+                let token = entry.runner.token();
+                drop(_lifecycle);
+                self.retire_workbench(alias, token).await;
+            }
         }
         Ok(outcome)
     }
@@ -1511,7 +1599,7 @@ impl InstanceRegistry {
                 }
                 Some(existing) => {
                     let cur = existing.definition();
-                    if cur != *def
+                    if existing.session.is_none() && cur != *def
                         && !existing.busy()
                         && existing.queue.snapshot().queued == 0
                         && existing.queue.snapshot().in_flight == 0
@@ -1533,7 +1621,7 @@ impl InstanceRegistry {
             .keys()
             .filter(|k| {
                 !live_aliases.iter().any(|a| a.to_ascii_lowercase() == **k)
-                    && !unusable.contains(*k)
+                    && entries[*k].session.is_none() && !unusable.contains(*k)
                     && !entries[*k].busy()
             })
             .cloned()
@@ -1663,6 +1751,10 @@ impl InstanceRegistry {
         expected: &Instance,
         def: Instance,
     ) -> Option<Instance> {
+        if entry.session.is_some() {
+            entry.set_definition(def.clone());
+            return Some(def);
+        }
         let store = &self.inner.store;
         match store.update_current(expected, |disk| {
             disk.port = def.port;
@@ -1708,6 +1800,14 @@ impl InstanceRegistry {
             last.started_at = Some(started_at);
         }
         last.state = "stopped".to_string();
+        if entry.session.is_some() {
+            let mut stopped = expected;
+            stopped.port = None;
+            stopped.last_run = Some(last);
+            entry.set_definition(stopped);
+            self.inner.store.publications.retire(&entry.runner);
+            return;
+        }
         if let Ok(stored) = self.inner.store.update_current(&expected, |disk| {
             disk.port = None;
             disk.last_run = Some(last);

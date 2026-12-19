@@ -26,6 +26,7 @@ use std::{
 use tauri::{AppHandle, Emitter};
 
 pub(super) mod last_good;
+mod workbench;
 
 /// Folders where an existing llama.cpp build may already live (read-only scan; a build found there is hardlinked, never moved).
 pub fn scan_dirs(app: &App, include_saved: bool) -> Vec<PathBuf> {
@@ -691,71 +692,76 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
             .map_err(fail)?;
     }
     let wanted = wanted.as_deref();
-    // Match last_good::preview even for callers that did not supply the UI default.
-    let implicit = if let (Some(id), None) = (model_id.as_deref(), wanted) {
-        let has_file = launch_file_of(id).map_err(fail)?;
-        let l = resolve_launch(&lib, id, None, false)
-            .map_err(|e| fail(ui(Code::ParamsFileInvalid, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
-        (has_file || (l.profile.is_some() && l.engine.as_str() == eng_id)).then_some(l)
-    } else { None };
-    let (preset_id, mut opts, profile_used) = match (model_id.as_deref(), wanted) {
-        // A saved launch profile (the model's own folder keeps it): engine, preset and options come from it.
-        (Some(id), Some(name)) => {
-            let l = resolve_launch(&lib, id, Some(name), false).map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
-            if l.engine.as_str() != eng_id {
-                return Err(fail(ui(Code::ProfileEngineMismatch, &[("profile", json!(name)), ("profile_engine", json!(l.engine.label())), ("current_engine", json!(eng_label))], &[GO_WORKSPACE])));
+    let resolve_options = || -> Result<_, UiErr> {
+        // Match last_good::preview even for callers that did not supply the UI default.
+        let implicit = if let (Some(id), None) = (model_id.as_deref(), wanted) {
+            let has_file = launch_file_of(id).map_err(fail)?;
+            let l = resolve_launch(&lib, id, None, false)
+                .map_err(|e| fail(ui(Code::ParamsFileInvalid, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
+            (has_file || (l.profile.is_some() && l.engine.as_str() == eng_id)).then_some(l)
+        } else { None };
+        let (preset_id, mut opts, profile_used) = match (model_id.as_deref(), wanted) {
+            // A saved launch profile (the model's own folder keeps it): engine, preset and options come from it.
+            (Some(id), Some(name)) => {
+                let l = resolve_launch(&lib, id, Some(name), false).map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
+                if l.engine.as_str() != eng_id {
+                    return Err(fail(ui(Code::ProfileEngineMismatch, &[("profile", json!(name)), ("profile_engine", json!(l.engine.label())), ("current_engine", json!(eng_label))], &[GO_WORKSPACE])));
+                }
+                // A saved draft model is looked up only when this engine reads one: a draft saved for llama.cpp that is gone must not
+                // refuse a native engine's start of the same profile.
+                let mut o = l.options;
+                // the profile's draft, or the MTP draft layer beside the model when drafting is Auto (issue #163)
+                o.draft_model = resolve_draft_with(&lib, l.draft.as_deref(), adapter_dyn.side_inputs(), &path, o.tuning.drafting)
+                    .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
+                // the chosen PLE table (issue #62), looked up only when this engine reads one
+                o.ple_gguf = qeng::ple_for_launch(&lib, &path, id, l.ple.as_deref(), adapter_dyn.side_inputs()).map_err(fail)?;
+                // the profile's extra arguments are judged for the engine that starts: a list saved for another engine is
+                // refused whole (saying so), never silently stripped to the part this engine takes
+                plinth_engines::check_extra_args_for(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), qeng::is_strata_native_engine(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), &path), &o.extra_args)
+                    .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e))], &[GO_PARAMS])))?;
+                (l.preset, o, l.profile)
             }
-            // A saved draft model is looked up only when this engine reads one: a draft saved for llama.cpp that is gone must not
-            // refuse a native engine's start of the same profile.
-            let mut o = l.options;
-            // the profile's draft, or the MTP draft layer beside the model when drafting is Auto (issue #163)
-            o.draft_model = resolve_draft_with(&lib, l.draft.as_deref(), adapter_dyn.side_inputs(), &path, o.tuning.drafting)
-                .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
-            // the chosen PLE table (issue #62), looked up only when this engine reads one
-            o.ple_gguf = qeng::ple_for_launch(&lib, &path, id, l.ple.as_deref(), adapter_dyn.side_inputs()).map_err(fail)?;
-            // the profile's extra arguments are judged for the engine that starts: a list saved for another engine is
-            // refused whole (saying so), never silently stripped to the part this engine takes
-            plinth_engines::check_extra_args_for(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), qeng::is_strata_native_engine(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), &path), &o.extra_args)
-                .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e))], &[GO_PARAMS])))?;
-            (l.preset, o, l.profile)
-        }
-        (None, Some(name)) => return Err(fail(profile_not_in_library(name, &path))),
-        // The model's own launch file (issue #219) drives a start with no profile chosen. It is read as it is on disk,
-        // and a file that cannot be used refuses the start instead of starting with different options.
-        (Some(id), None) if implicit.is_some() => {
-            let l = implicit.unwrap();
-            if l.engine.as_str() != eng_id {
-                let detail = format!("this model's launch file starts {}; this start uses {eng_label}. Change the engine in Prepare or edit the file.", l.engine.label());
-                return Err(fail(ui(Code::ParamsFileInvalid, &[("detail", json!(detail))], &[GO_PARAMS])));
+            (None, Some(name)) => return Err(fail(profile_not_in_library(name, &path))),
+            // The model's own launch file (issue #219) drives a start with no profile chosen. It is read as it is on disk,
+            // and a file that cannot be used refuses the start instead of starting with different options.
+            (Some(id), None) if implicit.is_some() => {
+                let l = implicit.unwrap();
+                if l.engine.as_str() != eng_id {
+                    let detail = format!("this model's launch file starts {}; this start uses {eng_label}. Change the engine in Prepare or edit the file.", l.engine.label());
+                    return Err(fail(ui(Code::ParamsFileInvalid, &[("detail", json!(detail))], &[GO_PARAMS])));
+                }
+                let mut o = l.options;
+                o.draft_model = resolve_draft_with(&lib, l.draft.as_deref(), adapter_dyn.side_inputs(), &path, o.tuning.drafting)
+                    .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
+                o.ple_gguf = qeng::ple_for_launch(&lib, &path, id, l.ple.as_deref(), adapter_dyn.side_inputs()).map_err(fail)?;
+                plinth_engines::check_extra_args_for(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), qeng::is_strata_native_engine(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), &path), &o.extra_args)
+                    .map_err(|e| fail(ui(Code::InvalidPreset, &[("detail", json!(e))], &[GO_PARAMS])))?;
+                (l.preset, o, l.profile)
             }
-            let mut o = l.options;
-            o.draft_model = resolve_draft_with(&lib, l.draft.as_deref(), adapter_dyn.side_inputs(), &path, o.tuning.drafting)
-                .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
-            o.ple_gguf = qeng::ple_for_launch(&lib, &path, id, l.ple.as_deref(), adapter_dyn.side_inputs()).map_err(fail)?;
-            plinth_engines::check_extra_args_for(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), qeng::is_strata_native_engine(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), &path), &o.extra_args)
-                .map_err(|e| fail(ui(Code::InvalidPreset, &[("detail", json!(e))], &[GO_PARAMS])))?;
-            (l.preset, o, l.profile)
-        }
-        // No profile and no launch file: the options saved for this file in the parameters tab, plus the model's vision setting.
-        (id, None) => {
-            let (p, mut o) = preset_options(&preset).map_err(|e| fail(ui(Code::InvalidPreset, &[("detail", json!(e))], &[GO_PARAMS])))?;
-            if let Some(id) = id {
-                o.mmproj = mmproj_choice(&lib, id);
-                o.ple_gguf = qeng::ple_for_launch(&lib, &path, id, None, adapter_dyn.side_inputs()).map_err(fail)?;
+            // No profile and no launch file: the options saved for this file in the parameters tab, plus the model's vision setting.
+            (id, None) => {
+                let (p, mut o) = preset_options(&preset).map_err(|e| fail(ui(Code::InvalidPreset, &[("detail", json!(e))], &[GO_PARAMS])))?;
+                if let Some(id) = id {
+                    o.mmproj = mmproj_choice(&lib, id);
+                    o.ple_gguf = qeng::ple_for_launch(&lib, &path, id, None, adapter_dyn.side_inputs()).map_err(fail)?;
+                }
+                // Auto (the default) pairs the MTP draft layer next to the model; Off leaves it out (issue #163)
+                o.draft_model = resolve_draft_with(&lib, None, adapter_dyn.side_inputs(), &path, o.tuning.drafting)
+                    .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
+                // what the engine does not take is refused whole, before anything is stopped or started
+                plinth_engines::check_extra_args_for(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), qeng::is_strata_native_engine(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), &path), &o.extra_args)
+                    .map_err(|e| fail(ui(Code::InvalidPreset, &[("detail", json!(e))], &[GO_PARAMS])))?;
+                (p, o, None)
             }
-            // Auto (the default) pairs the MTP draft layer next to the model; Off leaves it out (issue #163)
-            o.draft_model = resolve_draft_with(&lib, None, adapter_dyn.side_inputs(), &path, o.tuning.drafting)
-                .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
-            // what the engine does not take is refused whole, before anything is stopped or started
-            plinth_engines::check_extra_args_for(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), qeng::is_strata_native_engine(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), &path), &o.extra_args)
-                .map_err(|e| fail(ui(Code::InvalidPreset, &[("detail", json!(e))], &[GO_PARAMS])))?;
-            (p, o, None)
+        };
+        // An explicit Off is the one choice that stops every drafter: the model's own MTP blocks and the paired draft file.
+        if opts.tuning.drafting == Some(plinth_engines::Drafting::Off) {
+            opts.mtp = false;
         }
+        Ok((preset_id, opts, profile_used))
     };
-    // An explicit Off is the one choice that stops every drafter: the model's own MTP blocks and the paired draft file.
-    if opts.tuning.drafting == Some(plinth_engines::Drafting::Off) {
-        opts.mtp = false;
-    }
+    let initial = resolve_options()?;
+    let (preset_id, mut opts, profile_used) = initial.clone();
     if let Some(id) = model_id.as_deref() {
         last_good::apply_once(app, &lib, id, adapter_dyn.id(), preset_id, profile_used.as_deref(), &mut opts).map_err(fail)?;
     }
@@ -856,13 +862,38 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     if !old_serving {
         set_instance(app, handle, |i| i.message = Some(Coded::new(Code::InstLoading)));
     }
-    let rep = host
+    // Only a successfully attached, explicitly routed host owns session routes. Q4
+    // conversions, opaque approvals and rows without a verified id keep the host path.
+    let mut adoption = None;
+    let routed = if q4.is_none() && approved.is_none() {
+        match (super::instances::layer(app).ok(), model_id.as_ref()) {
+            (Some(layer), Some(id)) if layer.routing && layer.lock.is_some()
+                && same_host_root(layer.library.root(), &root) && host.supervisor.status().await.is_none() => {
+                let req = workbench::Request {
+                    adapter: adapter_dyn.clone(), library: lib.clone(), id: id.clone(), model: model.clone(),
+                    opts: opts.clone(), preset: preset_id, profile: profile_used.clone(),
+                    hw: facts.clone(), shards: parsed_shards.clone(),
+                };
+                workbench::start(app, req, &host, layer, || Ok(resolve_options()? == initial))
+                    .await.map_err(|u| fail_with(u, offer.clone()))?
+            }
+            _ => None,
+        }
+    } else { None };
+    let rep = match routed {
+        Some(workbench::Outcome::Current) => return Ok(()),
+        Some(workbench::Outcome::Started(report, watch, ad)) => {
+            adoption = Some((watch, ad));
+            report
+        }
+        None => host
         .switch_to_approved_under_operation(adapter_dyn, &model, checked_opts.as_ref().unwrap_or(&opts), preset_id, &facts, &StartOptions::configured(), approved.as_ref(), parsed_shards.as_deref(), &Fwd(|_| {}))
         .await
         .map_err(|e| errors::from_engines(&e))
-        .map_err(|u| fail_with(u, offer.clone()))?;
-    drop(library_guard);
-    drop(op_guard);
+        .map_err(|u| fail_with(u, offer.clone()))?,
+    };
+    let guards = (library_guard, op_guard);
+    let _publication = if adoption.is_some() { Some(guards) } else { drop(guards); None };
     if let Some(id) = model_id.as_deref() {
         last_good::record(app, &lib, id, &rep, &opts);
     }
@@ -924,6 +955,17 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         });
         *app.launch_spec.lock().unwrap() = Some(cmd);
         *app.run_dir.lock().unwrap() = Some(rep.status.run_dir.clone());
+    }
+    if let Some((watch, ad)) = adoption {
+        let token = adopted_page_token(&ad);
+        spawn_adopted_page_watch(app.clone(), handle.clone(), token.clone(), ad.runner_generation,
+            watch.runner.clone(), watch.page_events);
+        let (view, actual) = watch.runner.view_with_token();
+        if !view.is_published() || actual != ad.runner_token() || host.adopted_run().as_ref() != Some(&ad) {
+            host.clear_adopted_generation(ad.generation, plinth_engines::host::Ended::Replaced);
+            adopted_page_exit(app, handle, &token, &plinth_engines::host::Ended::Replaced);
+            return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", ad.alias).with("detail", "runner changed during publication")));
+        }
     }
     let addr = app.gateway_addr.lock().unwrap().clone();
     app.log(handle, "info", "engines", format!("{name} is ready · {eng_label} · unified API http://{addr}/v1 · about {vram_used} MB of video memory"));

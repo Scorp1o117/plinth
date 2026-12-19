@@ -3351,7 +3351,8 @@ mod tests {
         assert_eq!(host.adopted_run().map(|a| a.generation), Some(ad1.generation), "adoption generation unchanged");
         assert_eq!(host.running().unwrap().instance, engine::adopted_page_token(&ad1), "host instance identity unchanged");
         assert_eq!(host.gateway.backend().map(|b| b.port), Some(alpha_port), "gateway route still alpha");
-        assert!(plinth_engines::job::process_alive(alpha_pid), "alpha child preserved");
+        // job::process_alive conservatively reports true on every non-Windows host.
+        assert!(rv_accept_pid_alive(alpha_pid), "alpha child preserved");
         assert!(std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_err(), "alpha port preserved");
         assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_err(), "alpha model lock preserved");
         assert_eq!(runner_a.view().state, plinth_engines::runner::RunnerState::Stopping);
@@ -3368,7 +3369,7 @@ mod tests {
         let _ = c.post(format!("http://127.0.0.1:{alpha_port}/shutdown")).send().await;
         let deadline = std::time::Instant::now() + Duration::from_secs(25);
         loop {
-            if !plinth_engines::job::process_alive(alpha_pid)
+            if !rv_accept_pid_alive(alpha_pid)
                 && runner_a.view().state == plinth_engines::runner::RunnerState::Stopped
                 && std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_ok()
                 && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok()
@@ -3386,7 +3387,7 @@ mod tests {
         let beta_view = inst.registry.get("beta").await.unwrap();
         let beta_pid = beta_view.view.pid.expect("beta pid");
         assert_eq!(host.running().unwrap().alias, "beta");
-        assert!(plinth_engines::job::process_alive(beta_pid));
+        assert!(rv_accept_pid_alive(beta_pid));
         assert_eq!(host.gateway.backend().map(|b| b.port), beta_view.view.port);
         assert_eq!(app.instance.lock().unwrap().instance_id, engine::adopted_page_token(&ad_b));
         {
@@ -8207,5 +8208,234 @@ mod tests {
         assert_eq!(page.port, port_b200, "{summary}");
         assert_eq!(page.instance_id, running_takeover.as_ref().unwrap().instance, "the page uses the new host publication token: {summary}");
         assert_eq!(pin.as_deref(), Some("b100"), "saved pin remains b100: {summary}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workbench_llama_routes_the_approved_launch_and_stops_its_exact_runner() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, layer, host, _, _) = desktop_routing_rig(&t).await;
+        *app.ui.lock().unwrap() = json!({"notifications": false});
+        *app.hw.lock().unwrap() = Some(Arc::new(plinth_runtime::HardwareProfile {
+            cpu: None, memory: Some(plinth_runtime::hardware::MemoryInfo { total_bytes: 32 << 30, free_bytes: 16 << 30 }),
+            gpus: vec![], cuda_driver_version: None, volumes: vec![], os: None,
+            summary: Default::default(), notes: vec![], probe_ms: 0,
+        }));
+        let handle = exact_llama_handle(&app);
+        projector_fake_llama_build(lib.root());
+        let exe = lib.root().join("engines/llama_cpp/b12971-cpu").join(plinth_engines::llama_cpp::builds::server_exe_name());
+        std::fs::copy(plinth_engines::contract::fake::helper_executable(), &exe).unwrap();
+        let id = "local/work/imported/Model.gguf";
+        let path = lib.root().join("models").join(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, arch_gguf_bytes("llama", "Work")).unwrap();
+        let req = PlanReq {
+            repo: "local/work".into(), file: Some("Model.gguf".into()), engine: Some("llama_cpp".into()),
+            library_root: Some(lib.root().to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(id.into()), download_projector: false,
+        };
+        let plan = plan_exact_llama_cpp(&app, &req, lib.root(), &plinth_engines::HardwareFacts::default(),
+            &app.hardware().await).await.unwrap();
+        let approved = plan["resolved_shards"].as_array().unwrap().clone();
+        assert_eq!(approved.len(), 1);
+        assert_eq!(Path::new(approved[0]["path"].as_str().unwrap()), path);
+        assert!(same_file::is_same_file(approved[0]["path"].as_str().unwrap(), &path).unwrap());
+        let mut default = layer.store.get("alpha").unwrap();
+        default.alias = "default".into();
+        default.launch.context = Some(2048);
+        layer.registry.create(default).await.unwrap();
+        let presets = || ["default", "alpha", "beta"].map(|a| std::fs::read(layer.store.path(a).unwrap()).unwrap());
+        let before = presets();
+        let start = || engine::start_instance_approved_checked(
+            &app, &handle, "local/work", "Model.gguf", "llama_cpp",
+            json!({"preset":"balanced","devices":"cpu","ctx":1024}), None, None, None, Some(id), Some(&approved));
+        start().await.unwrap_or_else(|u| panic!("{}",u.english()));
+        let page = app.instance.lock().unwrap().clone();
+        let adopted = host.adopted_run();
+        eprintln!("workbench running pid={} alias={} registry={} supervisor={}", page.pid, page.alias, adopted.is_some(), host.supervisor.status().await.is_some());
+        if adopted.is_none() {
+            engine::stop_instance_locked_inner(&app, None).await.unwrap();
+            panic!("the workbench launch bypassed the registry");
+        }
+        let ad = adopted.unwrap();
+        let runner = layer.registry.runner_handle(&ad.alias).await.unwrap();
+        assert_eq!(ad.runner_token(), runner.token());
+        assert_eq!(runner.view().pid, Some(page.pid));
+        assert_eq!(page.library_id.as_deref(), Some(id));
+        assert_eq!(page.ctx, 1024);
+        assert_eq!(page.alias, ad.alias);
+        assert_eq!(v1_chat(host.gateway.addr().port(), &ad.alias).await.0, 200);
+        start().await.unwrap();
+        assert_eq!(host.adopted_run(), Some(ad.clone()));
+        assert_eq!(runner.view().pid, Some(page.pid));
+        assert!(host.supervisor.status().await.is_none());
+        assert_eq!(host.running().unwrap().options.mmproj, Some(plinth_engines::MmprojChoice::Off));
+
+        let mut wrong = approved.clone();
+        wrong[0]["sha256"] = json!("0".repeat(64));
+        let err = engine::start_instance_approved_checked(
+            &app, &handle, "local/work", "Model.gguf", "llama_cpp", json!({"ctx":2048}),
+            None, None, None, Some(id), Some(&wrong)).await.unwrap_err();
+        assert_eq!(err.coded.code, Code::PlanInputChanged);
+        assert_eq!(host.adopted_run(), Some(ad.clone()));
+        assert_eq!(runner.view().pid, Some(page.pid));
+
+        // Auto(None) cannot authorize Auto(Some), even with unchanged main weights.
+        let projector = path.with_file_name("mmproj-F16.gguf");
+        std::fs::write(&projector, arch_gguf_bytes("clip", "mmproj")).unwrap();
+        start().await.unwrap();
+        let vision = host.adopted_run().unwrap();
+        assert_ne!(vision.alias, ad.alias);
+        let projected = Some(plinth_engines::MmprojChoice::File(projector.clone()));
+        assert_eq!(app.instance.lock().unwrap().mmproj, projected);
+        assert_eq!(host.running().unwrap().options.mmproj, projected);
+        assert_eq!(runner.view().pid, Some(page.pid));
+        assert!(plinth_engines::mtp::maintenance_lock(&projector).is_err());
+        let vision_runner = layer.registry.runner_handle(&vision.alias).await.unwrap();
+        let vision_pid = vision_runner.view().pid.unwrap();
+
+        let store = plinth_engines::modelmeta::ModelStore::new(&lib);
+        store.set_mmproj(id, plinth_engines::modelmeta::MmprojSetting::File {
+            file: "local/work/imported/mmproj-F16.gguf".into(),
+        }).unwrap();
+        start().await.unwrap();
+        let explicit = host.adopted_run().unwrap();
+        assert_ne!(explicit.alias, vision.alias, "explicit File and Auto must remain distinct");
+        assert_eq!(host.running().unwrap().options.mmproj, projected);
+        engine::stop_instance_locked_inner(&app, None).await.unwrap();
+
+        store.set_mmproj(id, plinth_engines::modelmeta::MmprojSetting::Off).unwrap();
+        let mut profile = plinth_engines::modelmeta::LaunchProfile::new("chosen");
+        profile.context = Some(1536);
+        profile.tuning.devices = Some(Devices::Cpu);
+        profile.alias = Some("chosen-work".into());
+        store.save_profile(id, profile.clone()).unwrap();
+        let named = || engine::start_instance_approved_checked(&app, &handle, "local/work", "Model.gguf",
+            "llama_cpp", json!({"ctx":512}), Some("chosen".into()), None, None, Some(id), Some(&approved));
+        named().await.unwrap();
+        let selected = host.adopted_run().unwrap();
+        assert_ne!(selected.alias, vision.alias);
+        let info = host.running().unwrap();
+        assert_eq!(info.options.context, Some(1536));
+        assert_eq!(info.options.mmproj, Some(plinth_engines::MmprojChoice::Off));
+        assert_eq!(app.instance.lock().unwrap().profile, "chosen");
+        assert_eq!(v1_chat(host.gateway.addr().port(), "chosen-work").await.0, 200);
+        engine::stop_instance_locked_inner(&app, None).await.unwrap();
+        profile.context = Some(3072);
+        store.save_profile(id, profile.clone()).unwrap();
+        named().await.unwrap();
+        let edited = host.adopted_run().unwrap();
+        assert_ne!(edited.alias, selected.alias);
+        assert_eq!(host.running().unwrap().options.context, Some(3072));
+        assert_eq!(store.get(id).unwrap().profile("chosen"), Some(&profile));
+        engine::stop_instance_locked_inner(&app, None).await.unwrap();
+
+        // Take over the already-running projection, with the same child and a new host generation.
+        store.set_mmproj(id, plinth_engines::modelmeta::MmprojSetting::Auto).unwrap();
+        start().await.unwrap();
+        let takeover = host.adopted_run().unwrap();
+        assert_eq!(takeover.runner_token(), vision.runner_token());
+        assert_ne!(takeover.generation, vision.generation);
+        assert_eq!(app.instance.lock().unwrap().pid, vision_pid);
+        assert!(!host.clear_adopted_generation(vision.generation, plinth_engines::host::Ended::Stopped));
+        assert_eq!(host.adopted_run(), Some(takeover));
+        crate::real::cmds::instances_stop_inner(&app, None, &ad.alias).await.unwrap();
+        assert!(!runner.view().is_published());
+        assert!(!rv_accept_pid_alive(page.pid));
+        assert_eq!(app.instance.lock().unwrap().pid, vision_pid);
+        engine::stop_instance_locked_inner(&app, None).await.unwrap();
+        assert!(host.adopted_run().is_none());
+        assert!(!rv_accept_pid_alive(vision_pid));
+        // Repeat the same numeric generation on another runner. A delayed stop for
+        // the retired route cannot wall the replacement; a real cleanup failure can.
+        let gate = app.test_gate("workbench.registered");
+        let inject = async {
+            tokio::time::timeout(Duration::from_secs(20), gate.reached()).await.unwrap();
+            let replacement = layer.registry.runner_handle(&vision.alias).await.unwrap();
+            replacement.fail_next_job_query_for_tests(Duration::from_secs(6));
+            replacement.set_stop_confirm_margin_for_tests(Duration::from_millis(200));
+            gate.open();
+        };
+        let (result, _) = tokio::join!(start(), inject);
+        result.unwrap();
+        let replacement = host.adopted_run().unwrap();
+        assert_eq!(replacement.alias, vision.alias);
+        assert_ne!(replacement.runner_id, vision.runner_id);
+        assert_eq!(replacement.runner_generation, vision.runner_generation);
+        let new_runner = layer.registry.runner_handle(&vision.alias).await.unwrap();
+        let new_pid = new_runner.view().pid.unwrap();
+        let stale_stop = layer.registry.stop_generation(&vision.alias, vision.runner_token()).await.unwrap();
+        assert!(stale_stop.error.is_some() && new_runner.view().is_published());
+        assert!(layer.registry.queue_handle(&vision.alias).await.unwrap().wall().is_none());
+        let failure = engine::stop_instance_locked_inner(&app, None).await.unwrap_err();
+        assert_eq!(failure.coded.code, Code::StopFailed);
+        assert_eq!(host.adopted_run(), Some(replacement.clone()));
+        assert_eq!(new_runner.token(), replacement.runner_token());
+        assert!(rv_accept_pid_alive(new_pid));
+        assert!(plinth_engines::mtp::maintenance_lock(&path).is_err());
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        crate::real::cmds::instances_stop_inner(&app, None, &vision.alias).await.unwrap();
+        assert!(!rv_accept_pid_alive(new_pid));
+        assert!(plinth_engines::mtp::maintenance_lock(&path).is_ok());
+
+        // Recreate the identical entry between registration and start. Even the
+        // created_at and numeric generation match. The old request must neither
+        // publish nor clean up the newly registered entry.
+        let gate = app.test_gate("workbench.registered");
+        let swap = async {
+            tokio::time::timeout(Duration::from_secs(20), gate.reached()).await.unwrap();
+            let registry = &layer.registry;
+            let entry = registry.get(&vision.alias).await.unwrap();
+            let first = registry.runner_handle(&vision.alias).await.unwrap().token();
+            registry.retire_workbench(&vision.alias, first).await;
+            let next = registry.register_workbench(layer.lock.as_ref().unwrap(), entry.definition).await.unwrap();
+            assert_ne!(next.runner_id, first.runner_id);
+            assert_eq!(next.generation, first.generation);
+            gate.open();
+            next
+        };
+        let (refused, next) = tokio::join!(start(), swap);
+        assert_eq!(refused.unwrap_err().coded.code, Code::InstanceInvalid);
+        let untouched = layer.registry.runner_handle(&vision.alias).await.unwrap();
+        assert_eq!(untouched.token(), next);
+        assert!(untouched.view().pid.is_none());
+        assert!(host.adopted_run().is_none());
+        layer.registry.retire_workbench(&vision.alias, next).await;
+        assert_eq!(presets(), before);
+        assert_eq!(layer.store.aliases(), vec!["alpha", "beta", "default"]);
+        assert_eq!(layer.registry.list().await.len(), 3);
+        assert!(!lib.root().join("launch-identities").exists());
+        eprintln!("stale approval refused, Auto/Off/File, profile edit, takeover, failed stop/retry, registration race, exact background stop and preset bytes verified");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workbench_route_off_keeps_the_supervisor() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, layer, host, _, _) = desktop_start_rig(&t).await;
+        assert!(!layer.routing);
+        *app.ui.lock().unwrap() = json!({"notifications": false});
+        *app.hw.lock().unwrap() = Some(Arc::new(plinth_runtime::HardwareProfile {
+            cpu: None, memory: Some(plinth_runtime::hardware::MemoryInfo { total_bytes: 32 << 30, free_bytes: 16 << 30 }),
+            gpus: vec![], cuda_driver_version: None, volumes: vec![], os: None,
+            summary: Default::default(), notes: vec![], probe_ms: 0,
+        }));
+        let handle = exact_llama_handle(&app);
+        projector_fake_llama_build(lib.root());
+        let exe = lib.root().join("engines/llama_cpp/b12971-cpu").join(plinth_engines::llama_cpp::builds::server_exe_name());
+        std::fs::copy(plinth_engines::contract::fake::helper_executable(), &exe).unwrap();
+        let id = "local/work/imported/Model.gguf";
+        let path = lib.root().join("models").join(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, arch_gguf_bytes("llama", "Work")).unwrap();
+        engine::start_instance_approved_checked(&app, &handle, "local/work", "Model.gguf",
+            "llama_cpp", json!({"devices":"cpu","ctx":1024}), None, None, None, Some(id), None).await.unwrap();
+        let pid = host.supervisor.status().await.unwrap().pid.unwrap();
+        assert!(rv_accept_pid_alive(pid));
+        assert!(host.adopted_run().is_none());
+        assert_eq!(layer.registry.list().await.len(), 2);
+        engine::stop_instance_locked_inner(&app, None).await.unwrap();
+        assert!(!rv_accept_pid_alive(pid));
+        assert!(!lib.root().join("launch-identities").exists());
     }
 }

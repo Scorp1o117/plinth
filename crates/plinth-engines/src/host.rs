@@ -55,6 +55,11 @@ fn same_approved_path(actual: &std::path::Path, expected: &std::path::Path) -> b
 /// Full SHA-256 verification of every shard an approved Prepare plan recorded, against the actual
 /// `ModelFiles` shards the host holds locked. The caller runs this after taking the host operation
 /// lock and the shard locks, and before stopping any healthy resident.
+pub fn check_approved_shards(model: &ModelFiles, approved: &[ApprovedShard]) -> std::result::Result<(), String> {
+    let watch = verify_approved_shards(model, approved)?;
+    approved_watch_matches(&watch)
+}
+
 fn verify_approved_shards(model: &ModelFiles, approved: &[ApprovedShard]) -> std::result::Result<Vec<ApprovedWatch>, String> {
     if model.shards.is_empty() || model.shards.len() != approved.len() {
         return Err("the approved shard set does not name the shards the engine opens".into());
@@ -795,13 +800,45 @@ impl EngineHost {
         info: RunInfo,
         runner_generation: u64,
         runner: Arc<InstanceRunner>,
-        mut events: tokio::sync::broadcast::Receiver<RunnerEvent>,
+        events: tokio::sync::broadcast::Receiver<RunnerEvent>,
     ) -> Option<u64> {
         let (view, token) = runner.view_with_token();
         if !view.is_published() || token.generation != runner_generation {
             return None;
         }
         let publication_generation = self.publish_adopted(info, runner_generation, token.runner_id, view.pid);
+        self.watch_adopted(runner_generation, publication_generation, runner, events);
+        Some(publication_generation)
+    }
+
+    /// Called only inside LiveGeneration::consume, with the runner state already held.
+    /// Never re-enter the runner here. The operation guard serializes desktop commands;
+    /// this separate publication guard also excludes asynchronous exit callbacks.
+    pub(crate) fn adopt_confirmed(
+        self: &Arc<Self>, registry: &InstanceRegistry, info: RunInfo, expected: Option<u64>,
+        runner: Arc<InstanceRunner>, token: RunnerToken, pid: u32,
+    ) -> Option<u64> {
+        let attached = self.adopted_registry.lock().ok()?;
+        if !attached.as_ref()?.same_registry(registry) {
+            return None;
+        }
+        let _serial = self.publication.lock().ok()?;
+        if self.running().map(|r| r.generation) != expected {
+            return None;
+        }
+        if let Some(ad) = self.adopted_run().filter(|ad| ad.runner_token() == token && ad.alias == info.alias) {
+            return Some(ad.generation);
+        }
+        let events = runner.subscribe();
+        let generation = self.publish_adopted_locked(info, token.generation, token.runner_id, Some(pid));
+        self.watch_adopted(token.generation, generation, runner, events);
+        Some(generation)
+    }
+
+    fn watch_adopted(
+        self: &Arc<Self>, runner_generation: u64, publication_generation: u64,
+        runner: Arc<InstanceRunner>, mut events: tokio::sync::broadcast::Receiver<RunnerEvent>,
+    ) {
         let host = Arc::clone(self);
         tokio::spawn(async move {
             loop {
@@ -838,7 +875,6 @@ impl EngineHost {
                 }
             }
         });
-        Some(publication_generation)
     }
 
     /// The adopted registry publication this host currently serves, if any.
@@ -926,14 +962,18 @@ impl EngineHost {
 
     /// Publishes an adopted run with a fresh host-wide generation and tags its gateway backend
     /// with that generation. Any previous publication ends as `Replaced` first.
-    fn publish_adopted(&self, mut info: RunInfo, runner_generation: u64, runner_id: u64, pid: Option<u32>) -> u64 {
+    fn publish_adopted(&self, info: RunInfo, runner_generation: u64, runner_id: u64, pid: Option<u32>) -> u64 {
+        let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+        self.publish_adopted_locked(info, runner_generation, runner_id, pid)
+    }
+
+    fn publish_adopted_locked(&self, mut info: RunInfo, runner_generation: u64, runner_id: u64, pid: Option<u32>) -> u64 {
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         info.generation = generation;
         // Every adopted publication names a unique instance id: the page token, metrics state
         // and monitor checks all compare this exact identity, so an earlier same-alias run's late
         // events never match the replacement.
         info.instance = adopted_instance_id(&info.alias, runner_generation, generation);
-        let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
         self.end_running_locked(Ended::Replaced);
         {
             let mut r = self.running.lock().unwrap();
