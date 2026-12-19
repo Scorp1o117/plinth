@@ -86,6 +86,7 @@ use crate::library::{utc_iso, Library};
 use crate::manage::ManageError;
 use crate::types::{Backend, EngineId, PresetId};
 
+pub mod adopt;
 pub mod gateway_lock;
 pub mod launch;
 pub mod migrate;

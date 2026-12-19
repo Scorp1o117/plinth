@@ -25,6 +25,7 @@
 //! what a folder was meant to contain, not which version of the file was hashed, so it never stands in for hashing.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -96,6 +97,140 @@ pub fn stat(p: &Path) -> Option<(u64, i64)> {
     let m = std::fs::metadata(p).ok()?;
     let t = i64::try_from(m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()).ok()?;
     Some((m.len(), t))
+}
+
+/// An OS change indicator that advances on every write, including a same-size in-place edit whose
+/// modification time is later restored. It is the NTFS/ReFS change time on Windows and the POSIX
+/// inode change time (`ctime`) on Linux filesystems that keep it reliably. `None` means this
+/// platform/filesystem cannot guarantee it; callers then fall back to a full content check
+/// instead of trusting the cheap sample.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeStamp {
+    stamp: (i64, i64),
+}
+
+#[cfg(windows)]
+pub fn change_stamp(path: &Path) -> Option<ChangeStamp> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW, FILE_BASIC_INFO};
+
+    let file = File::open(path).ok()?;
+    let handle = file.as_raw_handle() as HANDLE;
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            &mut info as *mut FILE_BASIC_INFO as *mut core::ffi::c_void,
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let mut name = [0u16; 32];
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            handle,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    let fs = String::from_utf16_lossy(&name[..len]).to_ascii_lowercase();
+    // ChangeTime is reliably maintained by NTFS and ReFS. FAT/exFAT and unknown filesystems do
+    // not promise it (it can alias the writable modification time), so they take the full-hash
+    // fallback instead of trusting a value that could be restored with the mtime.
+    if fs != "ntfs" && fs != "refs" {
+        return None;
+    }
+    Some(ChangeStamp { stamp: (info.ChangeTime, 0) })
+}
+
+#[cfg(target_os = "linux")]
+fn coarse_realtime_ns() -> Option<i128> {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts) } != 0 {
+        return None;
+    }
+    Some(i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec))
+}
+
+#[cfg(target_os = "linux")]
+pub fn change_stamp(path: &Path) -> Option<ChangeStamp> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    // A kernel that stamps files from a coarse clock (for example HZ=250, about 4 ms ticks) can
+    // give several writes in one tick the same ctime, even with a nonzero nanosecond field. Only
+    // answer once the inode's ctime is strictly older than the current coarse realtime tick: any
+    // write after that answer then takes a tick whose ctime differs from this stamp. Wait out the
+    // current tick, bounded; if the stamp cannot be proven settled, return `None` so callers fall
+    // back to hashing the whole file.
+    let deadline = Instant::now() + Duration::from_millis(100);
+    loop {
+        let file = File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } != 0 {
+            return None;
+        }
+        let stamp = linux_change_stamp(st.f_type as u64, meta.ctime(), meta.ctime_nsec())?;
+        let Some(now) = coarse_realtime_ns() else { return None };
+        let stamp_ns = i128::from(stamp.stamp.0) * 1_000_000_000 + i128::from(stamp.stamp.1);
+        if stamp_ns < now {
+            return Some(stamp);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Linux's reliable change stamp from the filesystem magic and the inode ctime. The magic alone
+/// is not enough: `0xEF53` also names ext2/ext3, and ext4 with 128-byte inodes has no extra
+/// timestamp fields either; those filesystems keep whole-second ctime values, so several writes
+/// within one second can share the same `(ctime, 0)`. A nonzero subsecond field is proof that the
+/// filesystem stores subsecond timestamps; without it (or with an invalid value) this returns
+/// `None`, and callers fall back to reading and hashing the whole file. Network/FUSE/FAT-like
+/// filesystems are not in the local allowlist and also take the full-hash fallback.
+fn linux_change_stamp(fs: u64, ctime: i64, ctime_nsec: i64) -> Option<ChangeStamp> {
+    const EXT4_SUPER_MAGIC: u64 = 0x0000_EF53;
+    const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
+    const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    const RAMFS_MAGIC: u64 = 0x8584_58F6;
+    const OVERLAYFS_SUPER_MAGIC: u64 = 0x794C_7630;
+    const F2FS_SUPER_MAGIC: u64 = 0xF2F5_2010;
+    if !matches!(
+        fs,
+        EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC | BTRFS_SUPER_MAGIC | TMPFS_MAGIC | RAMFS_MAGIC | OVERLAYFS_SUPER_MAGIC | F2FS_SUPER_MAGIC
+    ) {
+        return None;
+    }
+    if !(1..1_000_000_000).contains(&ctime_nsec) {
+        return None;
+    }
+    Some(ChangeStamp { stamp: (ctime, ctime_nsec) })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn change_stamp(_path: &Path) -> Option<ChangeStamp> {
+    None
 }
 
 fn load(root: &Path) -> Cache {
@@ -290,6 +425,57 @@ mod tests {
         std::fs::create_dir_all(cache_path(t.path()).parent().unwrap()).unwrap();
         std::fs::write(cache_path(t.path()), serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert_eq!(recorded(t.path(), &f).as_deref(), Some(SHA_A));
+    }
+
+    /// Linux kernels stamp files from a coarse clock (WSL2 HZ=250: about 4 ms ticks), so a
+    /// just-written ctime can equal the current tick. The production stamp must wait for the
+    /// tick to pass before answering, so any later write takes a different ctime.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_change_stamp_is_strictly_older_than_the_current_coarse_tick() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("settled-ctime.bin");
+        let mut checked = 0;
+        let coarse_now_ns = || {
+            let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts) }, 0);
+            i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec)
+        };
+        for i in 0..10u8 {
+            std::fs::write(&f, vec![i; 4096]).unwrap();
+            let Some(stamp) = change_stamp(&f) else { continue };
+            let stamp_ns = i128::from(stamp.stamp.0) * 1_000_000_000 + i128::from(stamp.stamp.1);
+            let now = coarse_now_ns();
+            assert!(stamp_ns < now, "attempt {i}: the change stamp must be older than the current coarse tick so a later write cannot share it");
+            checked += 1;
+        }
+        if checked == 0 {
+            eprintln!("filesystem exposes no change stamp; the full-hash fallback covers it");
+        }
+    }
+
+    #[test]
+    fn a_coarse_timestamp_is_not_a_reliable_change_stamp() {
+        const EXT: u64 = 0xEF53;
+        assert!(linux_change_stamp(EXT, 1_700_000_000, 0).is_none(), "ext2/ext3 and 128-byte-inode ext4 ctime has only whole seconds");
+        assert!(linux_change_stamp(EXT, 1_700_000_000, 123_456_789).is_some(), "a subsecond ctime is stored and usable");
+        assert!(linux_change_stamp(0x5846_5342, 1_700_000_000, 0).is_none(), "any whole-second timestamp takes the full-hash fallback");
+        assert!(linux_change_stamp(0xDEAD_BEEF, 1_700_000_000, 123).is_none(), "an unlisted filesystem still takes the full-hash fallback");
+        assert!(linux_change_stamp(EXT, 1_700_000_000, 1_000_000_000).is_none(), "an invalid nanosecond field is never trusted");
+    }
+
+    /// Run inside a real whole-second filesystem (WSL ext2/ext3/128-byte-inode ext4 loop image)
+    /// by pointing `PLINTH_TEST_COARSE_FS_DIR` at its private mount root: the production function
+    /// must refuse to trust its ctime and take the full-hash fallback.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_coarse_filesystem_takes_the_full_hash_fallback() {
+        let Some(dir) = std::env::var_os("PLINTH_TEST_COARSE_FS_DIR") else { return };
+        let p = PathBuf::from(dir).join(format!("coarse-stamp-probe-{}.bin", std::process::id()));
+        std::fs::write(&p, b"probe").unwrap();
+        let stamp = change_stamp(&p);
+        let _ = std::fs::remove_file(&p);
+        assert!(stamp.is_none(), "a filesystem with only whole-second ctime must not be trusted as a change indicator");
     }
 
     #[test]

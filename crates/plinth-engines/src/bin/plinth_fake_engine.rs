@@ -125,8 +125,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 i += 2;
             }
             other => {
-                eprintln!("plinth_fake_engine: unknown argument {other:?}");
-                std::process::exit(2);
+                // Stand in for a real engine executable in a test: tolerate every engine flag
+                // and its value while recognizing the fake's own options above.
+                let _ = other;
+                i += 1;
             }
         }
     }

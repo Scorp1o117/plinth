@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use crate::adapter::{EngineAdapter, Progress};
 use crate::error::Result;
@@ -10,6 +10,8 @@ use crate::gateway::{self, ActiveBackend, Gateway};
 use crate::hardware::HardwareFacts;
 use crate::library::Library;
 use crate::metrics::{MetricsConfig, MetricsService};
+use crate::instances::InstanceRegistry;
+use crate::runner::{InstanceRunner, RunnerEvent, RunnerFailure, RunnerState, RunnerToken};
 use crate::supervisor::{EngineEvent, InstanceState, InstanceStatus, StartOptions, Supervisor};
 use crate::types::*;
 use plinth_core::msg::Code;
@@ -28,6 +30,113 @@ fn inputs_refusal(model: &ModelFiles, why: &str) -> crate::error::Error {
         format!("The files of {} are not the ones Plinth estimated for this start: {why}. Nothing was started; load it again.", model.name),
         params,
     )
+}
+
+/// What an approved shard looked like when its full content was verified under the locks. After the
+/// healthy resident stops, the launch only compares these cheap identities and stat pairs before
+/// starting the engine: it never streams the whole model a second time in the switch downtime.
+struct ApprovedWatch {
+    path: std::path::PathBuf,
+    size: u64,
+    stat: Option<(u64, i64)>,
+    identity: Option<String>,
+    witness: Option<String>,
+    sha256: String,
+    /// OS change indicator covering every write; `None` when this filesystem cannot guarantee
+    /// one, in which case the post-stop check falls back to a full SHA-256.
+    change: Option<plinth_runtime::digests::ChangeStamp>,
+}
+
+fn same_approved_path(actual: &std::path::Path, expected: &std::path::Path) -> bool {
+    actual == expected
+        || actual.canonicalize().ok().zip(expected.canonicalize().ok()).is_some_and(|(a, b)| a == b)
+}
+
+/// Full SHA-256 verification of every shard an approved Prepare plan recorded, against the actual
+/// `ModelFiles` shards the host holds locked. The caller runs this after taking the host operation
+/// lock and the shard locks, and before stopping any healthy resident.
+fn verify_approved_shards(model: &ModelFiles, approved: &[ApprovedShard]) -> std::result::Result<Vec<ApprovedWatch>, String> {
+    if model.shards.is_empty() || model.shards.len() != approved.len() {
+        return Err("the approved shard set does not name the shards the engine opens".into());
+    }
+    let mut watch = Vec::with_capacity(approved.len());
+    for (path, want) in model.shards.iter().zip(approved.iter()) {
+        if want.sha256.len() != 64 || !want.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("the approved shard record has no valid SHA-256 digest".into());
+        }
+        if !same_approved_path(path, &want.path) {
+            return Err(format!("the engine now opens a different shard path than the approved one ({} instead of {})", path.display(), want.path.display()));
+        }
+        let before = plinth_runtime::digests::stat(path);
+        let before_id = plinth_runtime::filelock::identity_of(path).ok().map(|id| id.token());
+        let before_change = plinth_runtime::digests::change_stamp(path);
+        if before.is_none() || before_id.is_none() || before.is_none_or(|(size, _)| size != want.size) {
+            return Err(format!("the approved shard {} is missing or has a different size", path.display()));
+        }
+        let (sha, n) = plinth_core::hash::sha256_file(path).map_err(|e| format!("the approved shard {} could not be read: {e}", path.display()))?;
+        let after = plinth_runtime::digests::stat(path);
+        let after_id = plinth_runtime::filelock::identity_of(path).ok().map(|id| id.token());
+        let witness = plinth_runtime::digests::witness(path);
+        let after_change = plinth_runtime::digests::change_stamp(path);
+        if before != after || before_id != after_id || before_change != after_change || n != want.size || !sha.eq_ignore_ascii_case(&want.sha256) {
+            return Err(format!("the approved shard {} changed or no longer matches its approved SHA-256", path.display()));
+        }
+        watch.push(ApprovedWatch {
+            path: path.clone(),
+            size: want.size,
+            stat: after,
+            identity: after_id,
+            witness,
+            sha256: sha.to_ascii_lowercase(),
+            change: after_change,
+        });
+    }
+    Ok(watch)
+}
+
+/// Cheap post-stop recheck of the already verified shards: same file identity and stat pair, no
+/// full read during downtime. A replacement, deletion or in-place rewrite is refused.
+fn approved_watch_matches(watch: &[ApprovedWatch]) -> std::result::Result<(), String> {
+    for w in watch {
+        let stat = plinth_runtime::digests::stat(&w.path);
+        let identity = plinth_runtime::filelock::identity_of(&w.path).ok().map(|id| id.token());
+        let witness = plinth_runtime::digests::witness(&w.path);
+        if stat != w.stat || identity != w.identity || stat.is_none_or(|(size, _)| size != w.size) || witness != w.witness {
+            return Err(format!("the approved shard {} changed after its content was verified", w.path.display()));
+        }
+        // The full SHA-256 already completed before the stop. After it, compare the OS change
+        // indicator (change time / ctime), which advances on every write even when the size,
+        // file identity, sampled bytes and mtime are restored; no full read during downtime.
+        match &w.change {
+            Some(expected) => {
+                if plinth_runtime::digests::change_stamp(&w.path).as_ref() != Some(expected) {
+                    return Err(format!("the approved shard {} changed after its content was verified", w.path.display()));
+                }
+            }
+            None => {
+                // Safe fallback where the platform/filesystem gives no reliable change indicator:
+                // verify the full content again rather than launching bytes nobody checked.
+                let before = plinth_runtime::digests::stat(&w.path);
+                let before_id = plinth_runtime::filelock::identity_of(&w.path).ok().map(|id| id.token());
+                let (sha, n) = plinth_core::hash::sha256_file(&w.path)
+                    .map_err(|e| format!("the approved shard {} could not be read again: {e}", w.path.display()))?;
+                let after = plinth_runtime::digests::stat(&w.path);
+                let after_id = plinth_runtime::filelock::identity_of(&w.path).ok().map(|id| id.token());
+                if before != after || before_id != after_id || n != w.size || !sha.eq_ignore_ascii_case(&w.sha256) {
+                    return Err(format!("the approved shard {} changed after its content was verified", w.path.display()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A switch that cannot stop the adopted runner is a temporary structured conflict (409
+/// `stop_failed`), never an internal error: the adopted run, route and locks stay as they are.
+fn adopted_stop_refusal(detail: String) -> crate::error::Error {
+    let mut params = serde_json::Map::new();
+    params.insert("detail".into(), detail.clone().into());
+    crate::error::Error::refused(Code::StopFailed, detail, params)
 }
 
 /// Stops the engine a Host start made when the start ends without publishing it: an error or a dropped future during warm-up, the
@@ -83,6 +192,15 @@ pub struct EngineHost {
     _running_keep: tokio::sync::watch::Receiver<Published>,
     /// The sequence number and last end for the values sent on the watch (shared with the supervisor event pump).
     publish: Arc<std::sync::Mutex<PublishState>>,
+    /// The adopted registry publication the host currently serves, when it is not a supervisor run.
+    adopted: Arc<StdMutex<Option<AdoptedRun>>>,
+    /// The registry that owns an adopted runner's process, port and model locks. A switch that
+    /// replaces an adopted publication stops exactly that runner generation through it; a failed
+    /// cleanup keeps the adopted publication and route intact. `None` keeps the structured refusal.
+    adopted_registry: StdMutex<Option<InstanceRegistry>>,
+    /// Serializes publication changes (publish, replace, clear) so a late event cannot interleave
+    /// with a takeover of the same alias.
+    publication: Arc<StdMutex<()>>,
     /// Serializes everything that starts, switches or stops the instance (and an engine update that stops it).
     /// One operation at a time: a stop cannot land in the middle of a start, and two starts cannot stop each other's
     /// half-started instance. Held across the whole operation, including the wait for the model to become ready.
@@ -91,6 +209,8 @@ pub struct EngineHost {
     gates: std::sync::Mutex<HashMap<&'static str, Arc<Gate>>>,
     /// Test override of the free-RAM read the start floor uses: `Some(None)` is "the system will not say".
     free_ram_override: std::sync::Mutex<Option<Option<u64>>>,
+    /// Test override of the hardware facts read after a resident was stopped for a replacement.
+    hardware_refresh_override: std::sync::Mutex<Option<HardwareFacts>>,
 }
 
 /// A pause point inside the host's start and stop sequences, for tests that must hit one interleaving exactly.
@@ -98,7 +218,8 @@ pub struct EngineHost {
 /// ([`Gate::reached`]) and waits until the test calls [`Gate::open`]. Points: `switch.locked` (a start or switch
 /// holds the lock and has not touched anything), `start.locked` (the same for an auto-load start), `switch.probing`
 /// (the engine is ready and about to be asked for its native API, before anything is published), `switch.started`
-/// (the new instance is live and the lock is still held), `stop.locked`, `idle.observed` and `idle.done`
+/// (the new instance is live and the lock is still held), `switch.stopped` (the old resident has stopped and the new
+/// engine has not been launched), `stop.locked`, `idle.observed` and `idle.done`
 /// (the idle timer decided to stop what it saw / has finished its attempt), and `autoload.estimated` (the resource
 /// check is done and the Host has not taken its locks yet). `switch.requested`, `start.requested` and
 /// `stop.requested` are the moments just before the lock is asked for.
@@ -127,6 +248,14 @@ impl Gate {
         self.reached.add_permits(1);
         self.go.acquire().await.expect("gate closed").forget();
     }
+}
+
+/// The result of one attempt to publish a supervisor start while another thread may have adopted a registry runner in
+/// the meantime. Everything happens under the host's publication lock, so an adoption either happened before the
+/// attempt (the switch must stop that exact publication first) or after it (serialized after the switch).
+enum PublishAttempt {
+    Published,
+    Adopted(AdoptedRun),
 }
 
 /// Which conversions a start may run. A person's own start has approved what the plan said; the restart that follows an engine
@@ -188,6 +317,32 @@ pub struct RunInfo {
     pub generation: u64,
 }
 
+/// One model the desktop's instance registry started and this host published on `/v1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptedRun {
+    /// The host-wide publication generation (`RunInfo::generation`) assigned to this takeover.
+    pub generation: u64,
+    /// The registry alias whose runner owns the process (the model alias can differ).
+    pub alias: String,
+    /// The runner launch generation (`InstanceView::generation`) that was published.
+    pub runner_generation: u64,
+    /// The exact runner value's stable id; an alias removed and recreated has a different id,
+    /// even when its numeric generation restarts at the same value.
+    pub runner_id: u64,
+}
+
+impl AdoptedRun {
+    pub fn runner_token(&self) -> RunnerToken {
+        RunnerToken { runner_id: self.runner_id, generation: self.runner_generation }
+    }
+}
+
+/// The unique instance id of an adopted publication, shared by `RunInfo::instance`, the metrics
+/// state and the desktop page token so late events of an older publication cannot match a newer one.
+pub fn adopted_instance_id(alias: &str, runner_generation: u64, generation: u64) -> String {
+    format!("adopted:{alias}:{runner_generation}:{generation}")
+}
+
 /// Why a published model stopped being served, sent with the generation it belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ended {
@@ -200,6 +355,52 @@ pub enum Ended {
     Stopped,
     /// Another model was started in its place.
     Replaced,
+}
+
+/// The terminal reason a runner event gives for the publication of `adopted_generation`, or
+/// `None` while that launch is still the runner's live/published one. Events of an older runner
+/// generation are ignored (late old events); a newer generation or a terminal event means the
+/// adopted launch ended.
+pub fn adopted_ended_reason(event: &RunnerEvent, adopted_generation: u64) -> Option<Ended> {
+    let view = match event {
+        RunnerEvent::Starting { view }
+        | RunnerEvent::Running { view }
+        | RunnerEvent::Crashed { view }
+        | RunnerEvent::Stopped { view }
+        | RunnerEvent::Restarting { view, .. }
+        | RunnerEvent::CleanupStuck { view } => view,
+    };
+    if view.generation < adopted_generation {
+        return None;
+    }
+    match event {
+        RunnerEvent::Crashed { view } => Some(Ended::Crashed {
+            exit_code: view.last_exit_code,
+            detail: view.last_exit_line.clone(),
+            run_dir: view.run_dir.clone(),
+        }),
+        RunnerEvent::Stopped { .. } => Some(Ended::Stopped),
+        // CleanupStuck means the tree has not emptied yet (a failed stop / deferred relaunch);
+        // it is not the confirmed exit that ends the publication. A real crash/stop/relaunch
+        // follows as its own terminal event.
+        RunnerEvent::CleanupStuck { .. } => None,
+        RunnerEvent::Restarting { view, .. }
+        | RunnerEvent::Starting { view }
+        | RunnerEvent::Running { view }
+            if view.generation > adopted_generation =>
+        {
+            if view.last_exit_code.is_some() || view.last_exit_line.is_some() {
+                Some(Ended::Crashed {
+                    exit_code: view.last_exit_code,
+                    detail: view.last_exit_line.clone(),
+                    run_dir: view.run_dir.clone(),
+                })
+            } else {
+                Some(Ended::Replaced)
+            }
+        }
+        _ => None,
+    }
 }
 
 /// What [`EngineHost::running_watch`] carries: the model the host serves now (its generation, origin and options), and the
@@ -275,6 +476,9 @@ pub struct RunReport {
     pub native_messages: bool,
     /// Remarks for the user in plain words: RAM too low, a start that was retried with other settings.
     pub notes: Vec<String>,
+    /// The effective launch options this run was published with (the resolved projector included),
+    /// the same value as [`RunInfo::options`]: the desktop page records what the engine really got.
+    pub options: LaunchOptions,
 }
 
 impl EngineHost {
@@ -303,37 +507,78 @@ impl EngineHost {
         let running_tx_ev = running_tx.clone();
         let publish = Arc::new(std::sync::Mutex::new(PublishState::default()));
         let publish_ev = publish.clone();
-        // Clears the published model and says why its generation ended, in the same value the watch sends.
-        let clear_running = move |port: u16, why: Ended| {
-            let mut r = running_ev.lock().unwrap();
-            if r.as_ref().is_some_and(|i| i.port == port) {
-                let info = r.take().expect("just checked");
-                let mut st = publish_ev.lock().unwrap();
-                st.seq += 1;
-                st.last_end = Some((info.generation, why));
-                let _ = running_tx_ev.send(Published { seq: st.seq, generation: info.generation, run: None, last_end: st.last_end.clone() });
-            }
-        };
+        let adopted: Arc<StdMutex<Option<AdoptedRun>>> = Arc::new(StdMutex::new(None));
+        let adopted_ev = adopted.clone();
+        let publication: Arc<StdMutex<()>> = Arc::new(StdMutex::new(()));
+        let publication_ev = publication.clone();
+        // Supervisor events and publication changes are serialized by the same host publication
+        // lock, and metrics events are scoped to the exact supervisor instance id. A late
+        // supervisor Started/Ready/Crashed/Stopped after an adopted takeover can therefore
+        // never clear the adopted publication or rewrite the adopted run's metrics state.
         tokio::spawn(async move {
             while let Ok(ev) = events.recv().await {
+                let _serial = publication_ev.lock().unwrap_or_else(|p| p.into_inner());
+                let adopted_present = adopted_ev.lock().unwrap_or_else(|p| p.into_inner()).is_some();
                 match ev {
-                    EngineEvent::Started { status } => m.engine_started(&status),
-                    EngineEvent::Ready { .. } => m.engine_ready(),
+                    EngineEvent::Started { status } => {
+                        let running_allows = running_ev.lock().unwrap().as_ref().is_none_or(|i| i.instance == status.id);
+                        if !adopted_present && running_allows {
+                            m.engine_started(&status);
+                        }
+                    }
+                    EngineEvent::Ready { status } => {
+                        if !adopted_present {
+                            m.engine_supervisor_ready(&status.id);
+                        }
+                    }
                     EngineEvent::Crashed { status } => {
-                        backend.clear_if_port(status.port);
                         let (code, tail) = match &status.state {
                             crate::supervisor::InstanceState::Crashed { exit_code, log_tail } => (*exit_code, log_tail.clone()),
                             _ => (None, String::new()),
                         };
                         let detail = crate::error::last_engine_error_line(&tail);
-                        // The reason travels with the cleared publish, before the metrics service gets the error: the app
-                        // must not take a crash for an ordinary stop when it reads the publish first.
-                        clear_running(status.port, Ended::Crashed { exit_code: code, detail, run_dir: Some(status.run_dir.clone()) });
-                        m.engine_error(format!("the engine exited (exit code {})", code.map_or("unknown".to_string(), |c| c.to_string())));
+                        let cleared = if adopted_present {
+                            false
+                        } else {
+                            let mut r = running_ev.lock().unwrap();
+                            let is_adopted = r.as_ref().is_some_and(|i| {
+                                adopted_ev.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|a| a.generation == i.generation)
+                            });
+                            if !is_adopted && r.as_ref().is_some_and(|i| i.port == status.port && i.instance == status.id) {
+                                let info = r.take().expect("just checked");
+                                let why = Ended::Crashed { exit_code: code, detail, run_dir: Some(status.run_dir.clone()) };
+                                let mut st = publish_ev.lock().unwrap();
+                                st.seq += 1;
+                                st.last_end = Some((info.generation, why));
+                                let _ = running_tx_ev.send(Published { seq: st.seq, generation: info.generation, run: None, last_end: st.last_end.clone() });
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if cleared {
+                            backend.clear_if_port(status.port);
+                        }
+                        if !adopted_present {
+                            m.engine_supervisor_error(&status.id, format!("the engine exited (exit code {})", code.map_or("unknown".to_string(), |c| c.to_string())));
+                        }
                     }
                     EngineEvent::Stopped { status } => {
-                        clear_running(status.port, Ended::Stopped);
-                        m.engine_stopped()
+                        if !adopted_present {
+                            let mut r = running_ev.lock().unwrap();
+                            let is_adopted = r.as_ref().is_some_and(|i| {
+                                adopted_ev.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|a| a.generation == i.generation)
+                            });
+                            if !is_adopted && r.as_ref().is_some_and(|i| i.port == status.port && i.instance == status.id) {
+                                let info = r.take().expect("just checked");
+                                let mut st = publish_ev.lock().unwrap();
+                                st.seq += 1;
+                                st.last_end = Some((info.generation, Ended::Stopped));
+                                let _ = running_tx_ev.send(Published { seq: st.seq, generation: info.generation, run: None, last_end: st.last_end.clone() });
+                            }
+                            drop(r);
+                            m.engine_supervisor_stopped(&status.id);
+                        }
                     }
                 }
             }
@@ -348,9 +593,49 @@ impl EngineHost {
             running_tx,
             _running_keep: running_keep,
             publish,
+            adopted,
+            adopted_registry: StdMutex::new(None),
+            publication,
             op: tokio::sync::Mutex::new(()),
             gates: Default::default(),
             free_ram_override: Default::default(),
+            hardware_refresh_override: Default::default(),
+        }
+    }
+
+    /// Test override of the fresh hardware facts a replacement start reads after it has
+    /// stopped the old resident. `None` reads the machine for real.
+    #[doc(hidden)]
+    pub fn set_hardware_refresh_override(&self, v: Option<HardwareFacts>) {
+        *self.hardware_refresh_override.lock().unwrap_or_else(|p| p.into_inner()) = v;
+    }
+
+    /// Hardware facts for the successor launch, read after the previous resident has stopped so
+    /// its VRAM is no longer counted as occupied. The GPU roster must match the pre-stop facts
+    /// (same cards and total memory); if it does not (a failed/partial probe), the pre-stop roster
+    /// is kept with free memory unknown so the engine decides instead of a wrong CPU fallback or
+    /// stale budget. A machine with no GPUs keeps its facts unchanged.
+    #[doc(hidden)]
+    pub fn hardware_after_stop(&self, before: &HardwareFacts) -> HardwareFacts {
+        if before.gpus.is_empty() {
+            return before.clone();
+        }
+        let after = match self.hardware_refresh_override.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            Some(h) => h,
+            None => HardwareFacts::probe_basic(),
+        };
+        let same_roster = before.gpus.len() == after.gpus.len()
+            && before.gpus.iter().zip(&after.gpus).all(|(a, b)| {
+                a.name == b.name && a.vendor == b.vendor && a.vram_total_mib == b.vram_total_mib
+            });
+        if same_roster {
+            after
+        } else {
+            let mut fallback = before.clone();
+            for g in &mut fallback.gpus {
+                g.vram_free_mib = None;
+            }
+            fallback
         }
     }
 
@@ -359,6 +644,86 @@ impl EngineHost {
     #[doc(hidden)]
     pub fn set_free_ram_override(&self, v: Option<Option<u64>>) {
         *self.free_ram_override.lock().unwrap() = v;
+    }
+
+    /// Registers the registry that can stop an adopted registry runner by its exact alias,
+    /// runner id and launch generation before a switch may start a successor.
+    pub fn set_adopted_registry(&self, registry: Option<InstanceRegistry>) {
+        *self.adopted_registry.lock().unwrap_or_else(|p| p.into_inner()) = registry;
+    }
+
+    /// Stops the exact adopted runner this publication names, or refuses with a structured
+    /// conflict while keeping the publication, gateway route, process, port and model locks.
+    async fn stop_adopted(&self, adopted: &AdoptedRun, why: Ended) -> Result<()> {
+        let registry = self.adopted_registry.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let Some(registry) = registry else {
+            return Err(adopted_stop_refusal(format!(
+                "the adopted instance {:?} is still published on this host and no exact stop path is available; stop it before starting another model",
+                adopted.alias
+            )));
+        };
+        match registry.stop_generation(&adopted.alias, adopted.runner_token()).await {
+            Ok(outcome) if outcome.error.is_none() => {
+                // The registry confirmed the tree empty and released the process, port and locks.
+                // Clear only this exact publication generation; a late stop event is a no-op.
+                self.clear_adopted_generation(adopted.generation, why);
+                Ok(())
+            }
+            Ok(outcome) => match outcome.error.expect("checked above") {
+                RunnerFailure::Refused { detail } => {
+                    // A concurrent restart/recreation replaced the runner: leave the newer process
+                    // untouched, clear only this stale publication generation, and refuse the switch
+                    // so the newer launch is not overwritten under its owner.
+                    self.clear_adopted_generation(adopted.generation, Ended::Replaced);
+                    Err(adopted_stop_refusal(format!("instance {:?} was replaced while switching: {detail}", adopted.alias)))
+                }
+                other => Err(adopted_stop_refusal(format!(
+                    "instance {:?} could not be stopped: {}",
+                    adopted.alias,
+                    other.detail()
+                ))),
+            },
+            Err(e) => Err(adopted_stop_refusal(format!(
+                "instance {:?} could not be stopped: {}",
+                adopted.alias, e.message
+            ))),
+        }
+    }
+
+    async fn stop_adopted_for_switch(&self, adopted: &AdoptedRun) -> Result<()> {
+        self.stop_adopted(adopted, Ended::Replaced).await
+    }
+
+    /// Refuse a switch while a registry runner that is not already a published route still owns a
+    /// process/port/model lock (for example a start whose library changed during launch and whose
+    /// cleanup returned `CleanupStuck`, so it was never adopted). Ignoring it would start a second
+    /// model beside the live tree. Published instances (the current adopted publication is stopped
+    /// exactly below; unrelated routed instances are allowed) do not block.
+    async fn refuse_pending_registry_switch(&self) -> Result<()> {
+        let registry = self.adopted_registry.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let Some(registry) = registry else { return Ok(()); };
+        let adopted_alias = self.adopted_run().map(|a| a.alias);
+        for inst in registry.list().await {
+            let v = &inst.view;
+            if v.is_published() {
+                continue;
+            }
+            let holds_tree = v.cleanup_stuck
+                || v.pid.is_some()
+                || matches!(v.state, RunnerState::Starting | RunnerState::Running | RunnerState::Stopping);
+            if !holds_tree {
+                continue;
+            }
+            if adopted_alias.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(&inst.definition.alias)) {
+                continue;
+            }
+            return Err(adopted_stop_refusal(format!(
+                "instance {:?} is {} and still owns its process and model locks; stop it and wait for its cleanup before starting another model",
+                inst.definition.alias,
+                v.state.as_str()
+            )));
+        }
+        Ok(())
     }
 
     /// The engine's own free-RAM figure, as a note for the report. It is a note and never a refusal: PolyStrata maps a table of
@@ -408,6 +773,148 @@ impl EngineHost {
         self.running.lock().unwrap().clone()
     }
 
+    /// Publishes a model that the desktop's instance registry started, so the monitor, the speed test
+    /// and `/v1` see exactly what a start made through this host publishes. Returns the fresh
+    /// host-wide publication generation used to match later clear events.
+    pub fn adopt_run(&self, info: RunInfo) -> u64 {
+        self.adopt_run_for(info, 0)
+    }
+
+    /// Like [`adopt_run`](Self::adopt_run), recording the registry runner generation that owns
+    /// the process so a stop can target exactly that launch and a same-alias replacement is left
+    /// alone.
+    pub fn adopt_run_for(&self, info: RunInfo, runner_generation: u64) -> u64 {
+        self.publish_adopted(info, runner_generation, 0, None)
+    }
+
+    /// Publishes an adopted run and subscribes to its registry runner lifecycle, clearing the host
+    /// publication and `/v1` backend when that exact runner generation ends (crash, stop, relaunch
+    /// or a newer generation). Returns `None` when the runner is already no longer published.
+    pub fn adopt_runner_run(
+        self: &Arc<Self>,
+        info: RunInfo,
+        runner_generation: u64,
+        runner: Arc<InstanceRunner>,
+        mut events: tokio::sync::broadcast::Receiver<RunnerEvent>,
+    ) -> Option<u64> {
+        let (view, token) = runner.view_with_token();
+        if !view.is_published() || token.generation != runner_generation {
+            return None;
+        }
+        let publication_generation = self.publish_adopted(info, runner_generation, token.runner_id, view.pid);
+        let host = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(ev) => {
+                        if let Some(why) = adopted_ended_reason(&ev, runner_generation) {
+                            host.clear_adopted_generation(publication_generation, why);
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let v = runner.view();
+                        let live = v.generation == runner_generation && v.is_published();
+                        if !live {
+                            let why = if v.generation > runner_generation {
+                                Ended::Replaced
+                            } else if v.state == RunnerState::Failed {
+                                Ended::Crashed {
+                                    exit_code: v.last_exit_code,
+                                    detail: v.last_exit_line.clone(),
+                                    run_dir: v.run_dir.clone(),
+                                }
+                            } else {
+                                Ended::Stopped
+                            };
+                            host.clear_adopted_generation(publication_generation, why);
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        host.clear_adopted_generation(publication_generation, Ended::Stopped);
+                        break;
+                    }
+                }
+            }
+        });
+        Some(publication_generation)
+    }
+
+    /// The adopted registry publication this host currently serves, if any.
+    pub fn adopted_run(&self) -> Option<AdoptedRun> {
+        let r = self.running.lock().unwrap();
+        let adopted = self.adopted.lock().unwrap().clone();
+        adopted.filter(|a| r.as_ref().is_some_and(|i| i.generation == a.generation))
+    }
+
+    /// Clears the adopted publication with this host publication generation, and its matching
+    /// `/v1` backend, only when that generation is still the current adopted publication.
+    pub fn clear_adopted_generation(&self, generation: u64, why: Ended) -> bool {
+        let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+        let ended_instance = {
+            let r = self.running.lock().unwrap();
+            let a = self.adopted.lock().unwrap();
+            match (r.as_ref(), a.as_ref()) {
+                (Some(info), Some(ad)) if info.generation == generation && ad.generation == generation => Some(info.instance.clone()),
+                _ => None,
+            }
+        };
+        let Some(instance) = ended_instance else {
+            return false;
+        };
+        self.end_running_locked(why.clone());
+        self.gateway.clear_backend_if_generation(generation);
+        match &why {
+            Ended::Crashed { detail, .. } => {
+                self.metrics.engine_adopted_error(&instance, detail.clone().unwrap_or_else(|| "the engine exited".to_string()));
+            }
+            Ended::Stopped | Ended::Replaced => self.metrics.engine_adopted_stopped(&instance),
+        }
+        true
+    }
+
+    /// Clears an adopted publication only when it belongs to `alias` and the exact runner
+    /// identity/generation pair. A newer same-alias launch or a recreated runner is untouched.
+    pub fn clear_adopted_alias_generation(&self, alias: &str, token: RunnerToken, why: Ended) -> bool {
+        let generation = {
+            let a = self.adopted.lock().unwrap();
+            a.as_ref()
+                .filter(|ad| {
+                    ad.alias.eq_ignore_ascii_case(alias)
+                        && ad.runner_generation == token.generation
+                        && ad.runner_id == token.runner_id
+                })
+                .map(|ad| ad.generation)
+        };
+        generation.is_some_and(|g| self.clear_adopted_generation(g, why))
+    }
+
+    /// Clears the model published for an instance that was stopped outside this host, so `/v1`, the monitor and
+    /// the speed test stop reporting a model that no longer runs. Also detaches the tagged adopted
+    /// backend when the cleared publication was the adopted one.
+    pub fn clear_run(&self) {
+        let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+        let (generation, adopted_instance) = {
+            let r = self.running.lock().unwrap();
+            let a = self.adopted.lock().unwrap();
+            match r.as_ref() {
+                Some(info) if a.as_ref().is_some_and(|ad| ad.generation == info.generation) => {
+                    (Some(info.generation), Some(info.instance.clone()))
+                }
+                Some(info) => (Some(info.generation), None),
+                None => (None, None),
+            }
+        };
+        self.end_running_locked(Ended::Stopped);
+        if let Some(g) = generation {
+            self.gateway.clear_backend_if_generation(g);
+        }
+        if let Some(instance) = adopted_instance {
+            self.metrics.engine_adopted_stopped(&instance);
+        }
+    }
+
     /// Receives [`Published`] when the host publishes a model, and when the model of a generation ends — with the reason
     /// and the generation it belongs to, in the value that clears it and in the later values (`last_end`). The metrics
     /// service can report `Ready` before the publish (the native-API probe comes first), so a caller that follows the
@@ -417,9 +924,64 @@ impl EngineHost {
         self.running_tx.subscribe()
     }
 
+    /// Publishes an adopted run with a fresh host-wide generation and tags its gateway backend
+    /// with that generation. Any previous publication ends as `Replaced` first.
+    fn publish_adopted(&self, mut info: RunInfo, runner_generation: u64, runner_id: u64, pid: Option<u32>) -> u64 {
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        info.generation = generation;
+        // Every adopted publication names a unique instance id: the page token, metrics state
+        // and monitor checks all compare this exact identity, so an earlier same-alias run's late
+        // events never match the replacement.
+        info.instance = adopted_instance_id(&info.alias, runner_generation, generation);
+        let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+        self.end_running_locked(Ended::Replaced);
+        {
+            let mut r = self.running.lock().unwrap();
+            let mut a = self.adopted.lock().unwrap();
+            *a = Some(AdoptedRun {
+                generation,
+                alias: info.alias.clone(),
+                runner_generation,
+                runner_id,
+            });
+            *r = Some(info.clone());
+        }
+        {
+            let mut st = self.publish.lock().unwrap();
+            st.seq += 1;
+            let _ = self.running_tx.send(Published {
+                seq: st.seq,
+                generation,
+                run: Some(info.clone()),
+                last_end: st.last_end.clone(),
+            });
+        }
+        self.gateway.set_backend_tagged(
+            Some(ActiveBackend {
+                port: info.port,
+                alias: info.alias.clone(),
+                native_messages: false,
+                engine: Some(info.engine),
+            }),
+            Some(generation),
+        );
+        self.metrics.engine_adopted_ready(info.engine, &info.alias, &info.instance, pid, info.port);
+        generation
+    }
+
     /// Records the model the host serves now and tells the watchers of [`running_watch`](Self::running_watch).
     fn publish_running(&self, info: RunInfo) {
-        *self.running.lock().unwrap() = Some(info.clone());
+        let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+        self.publish_running_locked(info);
+    }
+
+    /// The body of [`publish_running`](Self::publish_running) for a caller already holding `publication`.
+    fn publish_running_locked(&self, info: RunInfo) {
+        {
+            let mut r = self.running.lock().unwrap();
+            *self.adopted.lock().unwrap() = None;
+            *r = Some(info.clone());
+        }
         let mut st = self.publish.lock().unwrap();
         st.seq += 1;
         let _ = self.running_tx.send(Published { seq: st.seq, generation: info.generation, run: Some(info), last_end: st.last_end.clone() });
@@ -428,8 +990,19 @@ impl EngineHost {
     /// Clears the published model and tells the watchers why its generation ended. A stop or a replacement ends the
     /// generation; a crash is ended by the supervisor's crash event (see [`EngineHost::with_metrics`]).
     fn end_running(&self, why: Ended) {
+        let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+        self.end_running_locked(why);
+    }
+
+    fn end_running_locked(&self, why: Ended) {
         let mut r = self.running.lock().unwrap();
         if let Some(info) = r.take() {
+            {
+                let mut a = self.adopted.lock().unwrap();
+                if a.as_ref().is_some_and(|ad| ad.generation == info.generation) {
+                    *a = None;
+                }
+            }
             let mut st = self.publish.lock().unwrap();
             st.seq += 1;
             st.last_end = Some((info.generation, why));
@@ -501,7 +1074,7 @@ impl EngineHost {
         self.sync_point("switch.requested").await;
         let _op = self.op.lock().await;
         self.sync_point("switch.locked").await;
-        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::ReadyOnly, None, estimated).await
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::ReadyOnly, None, estimated, None).await
     }
 
     /// [`switch_to`](Self::switch_to) for a start whose plan a person approved: `approved` is the identity of the model files the
@@ -525,7 +1098,68 @@ impl EngineHost {
         self.sync_point("switch.requested").await;
         let _op = self.op.lock().await;
         self.sync_point("switch.locked").await;
-        self.switch_locked(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual, Conversions::Approved, approved, None).await
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual, Conversions::Approved, approved, None, None).await
+    }
+
+    /// Like [`switch_to_approved`](Self::switch_to_approved), also carrying the exact shard paths,
+    /// sizes and SHA-256 digests an approved Prepare plan recorded. The host takes its operation
+    /// lock, then the shard locks, and verifies every shard by full SHA-256 before it stops any
+    /// healthy resident; the verified files are the ones the plan and launch use. A changed
+    /// first/later shard, same-size replacement or changed row is refused with
+    /// [`Code::PlanInputChanged`](plinth_core::msg::Code) while the resident stays published.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn switch_to_approved_checked(
+        &self,
+        adapter: Arc<dyn EngineAdapter>,
+        model: &ModelFiles,
+        opts: &LaunchOptions,
+        preset: PresetId,
+        hw: &HardwareFacts,
+        start: &StartOptions,
+        approved: Option<&InputIdentity>,
+        approved_shards: Option<&[ApprovedShard]>,
+        sink: &dyn Progress,
+    ) -> Result<RunReport> {
+        self.sync_point("switch.requested").await;
+        let _op = self.op.lock().await;
+        self.sync_point("switch.locked").await;
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual, Conversions::Approved, approved, None, approved_shards).await
+    }
+
+    /// Pause point `switch.requested` before the host operation lock, for a desktop caller that
+    /// takes [`operation`](Self::operation) itself and then calls
+    /// [`switch_to_approved_under_operation`](Self::switch_to_approved_under_operation).
+    #[doc(hidden)]
+    pub async fn wait_switch_requested(&self) {
+        self.sync_point("switch.requested").await;
+    }
+
+    /// Pause point `switch.locked` after the caller took [`operation`](Self::operation).
+    #[doc(hidden)]
+    pub async fn wait_switch_locked(&self) {
+        self.sync_point("switch.locked").await;
+    }
+
+    /// The body of an approved switch for a caller that already holds [`operation`](Self::operation).
+    /// It resolves and locks the files, verifies the approved shards by full SHA-256 before any
+    /// resident is stopped, and launches the verified files. The caller must have reached
+    /// [`wait_switch_requested`](Self::wait_switch_requested) before taking the operation lock and
+    /// [`wait_switch_locked`](Self::wait_switch_locked) after taking it.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub async fn switch_to_approved_under_operation(
+        &self,
+        adapter: Arc<dyn EngineAdapter>,
+        model: &ModelFiles,
+        opts: &LaunchOptions,
+        preset: PresetId,
+        hw: &HardwareFacts,
+        start: &StartOptions,
+        approved: Option<&InputIdentity>,
+        approved_shards: Option<&[ApprovedShard]>,
+        sink: &dyn Progress,
+    ) -> Result<RunReport> {
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual, Conversions::Approved, approved, None, approved_shards).await
     }
 
     /// [`switch_to`](Self::switch_to) that also records who started the model. The gateway's auto-load uses
@@ -549,7 +1183,7 @@ impl EngineHost {
         self.sync_point("switch.requested").await;
         let _op = self.op.lock().await;
         self.sync_point("switch.locked").await;
-        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::Approved, None, estimated).await
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::Approved, None, estimated, None).await
     }
 
     /// The start for a request that named a model (auto-load): checks under the operation lock that nothing is
@@ -572,12 +1206,17 @@ impl EngineHost {
         self.sync_point("start.requested").await;
         let _op = self.op.lock().await;
         self.sync_point("start.locked").await;
+        // Without replace, a model that appeared meanwhile (here an adopted registry publication)
+        // keeps running: refuse like any other running model, never stop it.
+        if let Some(ad) = self.adopted_run() {
+            return Err(crate::error::Error::another_model_running(&ad.alias));
+        }
         if let Some(s) = self.supervisor.status().await {
             if !matches!(s.state, crate::supervisor::InstanceState::Crashed { .. }) {
                 return Err(crate::error::Error::another_model_running(&s.alias));
             }
         }
-        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::ReadyOnly, None, estimated).await
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::ReadyOnly, None, estimated, None).await
     }
 
     /// [`switch_to`](Self::switch_to) for the one start a *request* may make at the expense of the model that runs: a
@@ -622,6 +1261,7 @@ impl EngineHost {
         conversions: Conversions,
         approved: Option<&InputIdentity>,
         estimated: Option<&ResolvedInputs>,
+        approved_shards: Option<&[ApprovedShard]>,
     ) -> Result<RunReport> {
         // The launch reads more than the shards: a vision projector and a draft model are part of the resolved set (see
         // `ResolvedInputs`), and every file of it is locked, its identity checked and its journals checked before anything is planned
@@ -670,6 +1310,15 @@ impl EngineHost {
                 adapter.id().label()
             )));
         }
+        // An approved Prepare plan is carried through the host operation lock and the model's
+        // shared locks: every shard's full SHA-256 is verified here, before the plan reads
+        // anything or any healthy resident is stopped. The verified shard file list is the one
+        // the plan and launch below use, and the watch record lets the post-stop launch check
+        // cheap identity/stat pairs without reading the whole model again during downtime.
+        let approved_watch = match approved_shards {
+            Some(approved) => Some(blocking(|| verify_approved_shards(model, approved)).map_err(|why| inputs_refusal(model, &why))?),
+            None => None,
+        };
         // The options the estimate, the plan and the launch use: the projector the set decided (an explicit file, or off when there
         // is none) and the draft model it decided. A projector that appears later is not picked up by the plan or the launch.
         let effective = inputs.options(opts);
@@ -680,17 +1329,11 @@ impl EngineHost {
             .into_iter()
             .find(|p| p.id == preset)
             .ok_or_else(|| crate::error::Error::Unsupported(format!("{} has no preset {}", adapter.id(), preset.as_str())))?;
-        // The engine's own memory figure, before anything else: it is a note for the report, not a gate (see
-        // `ram_floor_note`), and it must not stop the model that is running now.
-        let ram_note = self.ram_floor_note(adapter.id(), hw);
         // Plan and prepare first: a bad request must not stop the model that is running now. It is made under the locks taken above,
-        // and it is made again from scratch for a retry, under that attempt's locks (see the loop).
+        // and it is made again from scratch for a retry, under that attempt's locks (see the loop). The final,
+        // hardware-dependent launch spec and notes are built after a resident replacement has stopped, from
+        // fresh facts (see below), so automatic GPU placement does not use the VRAM the outgoing model held.
         let (mut plan, mut prepared) = self.plan_and_prepare(&*adapter, model, opts, hw, approved, conversions, sink)?;
-        let mut spec = adapter.launch_spec(&prepared, &preset, hw);
-        let mut notes = adapter.launch_notes(&prepared, hw);
-        if let Some(n) = ram_note {
-            notes.push(n);
-        }
 
         // What this build can do is written down once per build (and, for a native pack, once per model): a build with no valid record gets
         // one now, before anything is stopped. It only reads and writes `plinth-caps.json` in the build's folder and runs the build's own
@@ -699,6 +1342,24 @@ impl EngineHost {
             let (build, model_file) = (plan.build.clone(), model.shards.first().cloned());
             let _ = blocking(|| crate::caps::ensure_recorded(&self.library, &build, model_file.as_deref()));
         }
+        if let Err(why) = inputs.check(model) {
+            return Err(inputs_refusal(model, &why));
+        }
+        if let Some(watch) = &approved_watch {
+            if let Err(why) = approved_watch_matches(watch) {
+                return Err(inputs_refusal(model, &why));
+            }
+        }
+        // The successor is planned and prepared (validated under its model locks). Only now stop
+        // the adopted registry publication this host serves: on a failed cleanup the adoption,
+        // gateway route, process, port and locks stay exactly as they are and nothing starts.
+        // An unadopted runner still owning its tree (for example an unapproved cleanup-stuck
+        // launch) also blocks the switch instead of letting a successor start beside it.
+        let replaced_resident = self.running().is_some() || self.adopted_run().is_some();
+        self.refuse_pending_registry_switch().await?;
+        if let Some(ad) = self.adopted_run() {
+            self.stop_adopted_for_switch(&ad).await?;
+        }
         self.gateway.set_backend(None);
         self.end_running(Ended::Replaced);
         // A stop that did not confirm the old engine's job empty must not be followed by a start: its processes may still hold the
@@ -706,6 +1367,16 @@ impl EngineHost {
         match self.supervisor.stop().await {
             Ok(_) | Err(crate::error::Error::NotRunning) => {}
             Err(e) => return Err(e),
+        }
+        self.sync_point("switch.stopped").await;
+        // The old resident is gone: rebuild the hardware-dependent spec, notes and retry spec from
+        // current facts (fresh VRAM, including any other running instance's occupancy). Explicit
+        // options and the effective card set stay in the adapter's own planner.
+        let launch_hw = if replaced_resident { self.hardware_after_stop(hw) } else { hw.clone() };
+        let mut spec = adapter.launch_spec(&prepared, &preset, &launch_hw);
+        let mut notes = adapter.launch_notes(&prepared, &launch_hw);
+        if let Some(n) = self.ram_floor_note(adapter.id(), &launch_hw) {
+            notes.push(n);
         }
         let mut started = None;
         let mut last_error: Option<crate::error::Error> = None;
@@ -729,10 +1400,10 @@ impl EngineHost {
                         return Err(inputs_refusal(model, &why));
                     }
                     let failure = last_error.as_ref().map(|e| e.to_string()).unwrap_or_default();
-                    let (again_plan, again_prepared) = self.plan_and_prepare(&*adapter, model, opts, hw, approved, conversions, sink)?;
+                    let (again_plan, again_prepared) = self.plan_and_prepare(&*adapter, model, opts, &launch_hw, approved, conversions, sink)?;
                     plan = again_plan;
                     prepared = again_prepared;
-                    match adapter.retry_launch(&prepared, &preset, hw, &failure) {
+                    match adapter.retry_launch(&prepared, &preset, &launch_hw, &failure) {
                         Some((again, why)) => {
                             notes.push(why);
                             spec = again;
@@ -748,6 +1419,17 @@ impl EngineHost {
                     locks
                 }
             };
+            // No full read after the stop: the approved content was streamed once under the lock
+            // before downtime. The launch still checks the locked file identities and stat pairs
+            // (and the other resolved inputs) right before the engine starts.
+            if let Err(why) = inputs.check(model) {
+                return Err(inputs_refusal(model, &why));
+            }
+            if let Some(watch) = &approved_watch {
+                if let Err(why) = approved_watch_matches(watch) {
+                    return Err(inputs_refusal(model, &why));
+                }
+            }
             let tried = match self.supervisor.start(&spec, start, locks).await {
                 Ok(s) => match blocking(|| adapter.warm_up(&spec, start.ready_timeout)) {
                     Ok(()) => Ok(s),
@@ -809,35 +1491,66 @@ impl EngineHost {
         // Publishing the backend and the running model is conditional on that instance still being the current, alive one: its exit
         // watcher records a crash under the supervisor's lock, and this check takes the same lock, so an engine that died during the
         // probe cannot be published as ready (there would be no second crash event to clean the records up again).
-        let published = self
-            .supervisor
-            .publish_if_alive(&status.id, || {
-                self.gateway.set_backend(Some(ActiveBackend {
-                    port: spec.endpoint.port,
-                    alias: spec.endpoint.alias.clone(),
-                    native_messages: native,
-                    engine: Some(adapter.id()),
-                }));
-                *self.last_switch.lock().unwrap() = Some(Restart { adapter, model: model.clone(), opts: opts.clone(), preset: preset.id, hw: hw.clone(), ready_timeout: start.ready_timeout, origin });
-                self.publish_running(RunInfo {
-                    engine: plan.engine,
-                    build: plan.build.build.clone(),
-                    commit: plan.build.commit.clone(),
-                    model_name: model.name.clone(),
-                    model_path: model.shards.first().cloned().unwrap_or_default(),
-                    options: opts.clone(),
-                    preset: preset.id,
-                    hardware: hw.clone(),
-                    origin,
-                    port: spec.endpoint.port,
-                    alias: spec.endpoint.alias.clone(),
-                    instance: status.id.clone(),
-                    ready_ms: crate::metrics::now_ms(),
-                    generation: NEXT_GENERATION.fetch_add(1, Ordering::SeqCst) + 1,
-                });
-            })
-            .await;
-        if published.is_none() {
+        // A registry adoption published while this switch was starting the successor (for example a desktop restart that ran
+        // without taking the host operation lock) is an exact publication that must be stopped before the successor can replace it;
+        // overwriting it silently would leave its process, port and model locks running with no owner. Check and publish under the
+        // one publication lock so an adoption either comes before this check (we stop it and retry) or after the publish.
+        let mut published = false;
+        loop {
+            let attempt = self
+                .supervisor
+                .publish_if_alive(&status.id, || {
+                    let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(ad) = self.adopted_run() {
+                        return PublishAttempt::Adopted(ad);
+                    }
+                    self.gateway.set_backend(Some(ActiveBackend {
+                        port: spec.endpoint.port,
+                        alias: spec.endpoint.alias.clone(),
+                        native_messages: native,
+                        engine: Some(adapter.id()),
+                    }));
+                    *self.last_switch.lock().unwrap() = Some(Restart { adapter: adapter.clone(), model: model.clone(), opts: opts.clone(), preset: preset.id, hw: launch_hw.clone(), ready_timeout: start.ready_timeout, origin });
+                    self.publish_running_locked(RunInfo {
+                        engine: plan.engine,
+                        build: plan.build.build.clone(),
+                        commit: plan.build.commit.clone(),
+                        model_name: model.name.clone(),
+                        model_path: model.shards.first().cloned().unwrap_or_default(),
+                        options: opts.clone(),
+                        preset: preset.id,
+                        hardware: launch_hw.clone(),
+                        origin,
+                        port: spec.endpoint.port,
+                        alias: spec.endpoint.alias.clone(),
+                        instance: status.id.clone(),
+                        ready_ms: crate::metrics::now_ms(),
+                        generation: NEXT_GENERATION.fetch_add(1, Ordering::SeqCst) + 1,
+                    });
+                    PublishAttempt::Published
+                })
+                .await;
+            match attempt {
+                Some(PublishAttempt::Published) => {
+                    published = true;
+                    break;
+                }
+                Some(PublishAttempt::Adopted(ad)) => {
+                    match self.stop_adopted_for_switch(&ad).await {
+                        Ok(()) => continue,
+                        Err(e) => {
+                            // The successor was started but cannot be published while the adopted run still owns the
+                            // gateway and locks. Stop it before returning the structured refusal; the adopted run keeps
+                            // its publication, route, process, port and model locks.
+                            let _ = self.supervisor.stop().await;
+                            return Err(e);
+                        }
+                    }
+                }
+                None => break,
+            }
+        }
+        if !published {
             // The process may have exited a moment ago without the exit watcher having recorded it yet: give it a moment, so the error
             // carries the crash and its last log lines like every other start-up failure.
             let mut crash = None;
@@ -866,7 +1579,7 @@ impl EngineHost {
         // a model that just became ready has not been idle yet
         self.gateway.touch_activity();
         self.sync_point("switch.started").await;
-        Ok(RunReport { status, spec, explanation_steps: plan.steps, native_messages: native, notes })
+        Ok(RunReport { status, spec, explanation_steps: plan.steps, native_messages: native, notes, options: opts.clone() })
     }
 
     /// Plans and prepares one start attempt from the files as they are **now**, under the model's shared locks (the caller holds
@@ -975,6 +1688,8 @@ impl EngineHost {
         // The whole stop, update, restart is one operation: nothing else may start a model in between.
         let _op = self.op.lock().await;
         let running = self.supervisor.status().await.filter(|s| s.engine == engine && !matches!(s.state, crate::supervisor::InstanceState::Crashed { .. }));
+        let adopted = self.adopted_run().filter(|_| self.running().is_some_and(|info| info.engine == engine));
+        let had_adopted = adopted.is_some();
         let mut opts = opts.clone();
         let mut restart = None;
         // Old builds are deleted only once the model that was running has started again on the new build (and not at all when
@@ -995,6 +1710,25 @@ impl EngineHost {
             if prune_after_restart {
                 opts.prune_old = false;
             }
+        }
+        if let Some(ad) = adopted {
+            let refused = match if_running {
+                IfRunning::Refuse => true,
+                IfRunning::StopUpdateRestart => false,
+                IfRunning::StopIfGeneration(g) => self.running().map(|info| info.generation) != Some(g),
+            };
+            if refused {
+                return Err(crate::error::Error::AlreadyRunning { id: format!("{} {}", engine.label(), ad.alias) });
+            }
+            // Registry runners do not have a supervisor Restart record. Stop the exact adopted
+            // generation before touching its build; the desktop preserves the page if this stop
+            // fails, and clears it only after the runner actually releases its process and locks.
+            self.stop_adopted_for_switch(&ad).await?;
+        }
+        if had_adopted {
+            // An adopted restart is republished by the desktop, not by `last_switch`. Never let
+            // the updater prune a pinned build that restart (or a later rollback) still needs.
+            opts.prune_old = false;
         }
         opts.engine_running = false;
         // what an undo has to put back: the pointer as it is now (the update rewrites it)
@@ -1025,7 +1759,7 @@ impl EngineHost {
         if let Some(r) = restart {
             let launch = restart_options(&r.opts, update.as_ref());
             let start = StartOptions { ready_timeout: r.ready_timeout, ..StartOptions::default() };
-            match self.switch_locked(r.adapter.clone(), &r.model, &launch, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None, None).await {
+            match self.switch_locked(r.adapter.clone(), &r.model, &launch, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None, None, None).await {
                 Ok(_) => restarted = Some(true),
                 Err(e) => {
                     restarted = Some(false);
@@ -1069,7 +1803,7 @@ impl EngineHost {
                                     rolled_back = Some(true);
                                     mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), true);
                                 }
-                                match self.switch_locked(r.adapter.clone(), &r.model, &r.opts, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None, None).await {
+                                match self.switch_locked(r.adapter.clone(), &r.model, &r.opts, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None, None, None).await {
                                     Ok(_) => {
                                         old_build_restarted = Some(true);
                                     }
@@ -1117,6 +1851,18 @@ impl EngineHost {
     pub async fn rollback_engine(&self, updater: &crate::update::Updater, engine: EngineId, if_running: IfRunning) -> Result<crate::update::RollbackReport> {
         let _op = self.op.lock().await;
         let running = self.supervisor.status().await.filter(|s| s.engine == engine && !matches!(s.state, crate::supervisor::InstanceState::Crashed { .. }));
+        let adopted = self.adopted_run().filter(|_| self.running().is_some_and(|info| info.engine == engine));
+        if let Some(ad) = adopted {
+            let refused = match if_running {
+                IfRunning::Refuse => true,
+                IfRunning::StopUpdateRestart => false,
+                IfRunning::StopIfGeneration(g) => self.running().map(|info| info.generation) != Some(g),
+            };
+            if refused {
+                return Err(crate::error::Error::AlreadyRunning { id: format!("{} {}", engine.label(), ad.alias) });
+            }
+            self.stop_adopted_for_switch(&ad).await?;
+        }
         if let Some(r) = running {
             let refused = match if_running {
                 IfRunning::Refuse => true,
@@ -1140,6 +1886,21 @@ impl EngineHost {
         }
     }
 
+    /// The host's one operation lock, exposed for the desktop's registry start/restart/publish
+    /// paths so they are serialized with every host switch, gateway load and stop. Holding this
+    /// guard across stopping the old adopted publication, starting the registry runner and
+    /// publishing it makes the whole replacement one operation.
+    #[doc(hidden)]
+    pub async fn operation(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.op.lock().await
+    }
+
+    /// Stops the supervisor instance for a caller that already holds [`operation`](Self::operation).
+    #[doc(hidden)]
+    pub async fn stop_under_operation(&self) -> Result<InstanceStatus> {
+        self.stop_locked().await
+    }
+
     /// Stops the instance. Takes the operation lock: a stop requested while a start is in progress waits for
     /// that start to finish and then stops the instance it made.
     pub async fn stop(&self) -> Result<InstanceStatus> {
@@ -1160,6 +1921,12 @@ impl EngineHost {
     }
 
     async fn stop_locked(&self) -> Result<InstanceStatus> {
+        // A management stop owns the same exact adopted lifecycle as a switch: never clear the
+        // host's only ownership record while the registry child is still alive. A failed cleanup
+        // returns before touching the gateway or publication, leaving the route and retry intact.
+        if let Some(ad) = self.adopted_run() {
+            self.stop_adopted(&ad, Ended::Stopped).await?;
+        }
         self.gateway.set_backend(None);
         self.end_running(Ended::Stopped);
         self.supervisor.stop().await
@@ -1212,3 +1979,83 @@ fn first_line(e: &crate::error::Error) -> String {
     e.to_string().lines().next().unwrap_or("").to_string()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unsampled_watch(path: &std::path::Path, change: Option<plinth_runtime::digests::ChangeStamp>) -> ApprovedWatch {
+        let stat = plinth_runtime::digests::stat(path);
+        let identity = plinth_runtime::filelock::identity_of(path).ok().map(|id| id.token());
+        let witness = plinth_runtime::digests::witness(path);
+        let sha256 = plinth_core::hash::sha256_file(path).unwrap().0;
+        ApprovedWatch {
+            path: path.to_path_buf(),
+            size: stat.unwrap().0,
+            stat,
+            identity,
+            witness,
+            sha256,
+            change,
+        }
+    }
+
+    #[test]
+    fn fallback_full_hash_refuses_an_unsampled_edit_when_no_change_stamp_is_guaranteed() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("shard.gguf");
+        std::fs::write(&p, vec![0u8; 1 << 20]).unwrap();
+        let watch = vec![unsampled_watch(&p, None)];
+        assert!(approved_watch_matches(&watch).is_ok(), "unchanged shard passes the fallback check");
+        let mtime = std::fs::metadata(&p).unwrap().modified().unwrap();
+        {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let mut f = std::fs::File::options().read(true).write(true).open(&p).unwrap();
+            let mut one = [0u8; 1];
+            f.seek(SeekFrom::Start(128 * 1024)).unwrap();
+            f.read_exact(&mut one).unwrap();
+            f.seek(SeekFrom::Start(128 * 1024)).unwrap();
+            f.write_all(&[one[0] ^ 0x55]).unwrap();
+            f.flush().unwrap();
+            f.set_modified(mtime).unwrap();
+        }
+        assert!(approved_watch_matches(&watch).is_err(), "the full-hash fallback refuses changed bytes outside the sample");
+    }
+
+    /// WSL2/Linux coarse clocks (HZ=250 => about 4 ms ticks) give every write in one tick the
+    /// same nonzero ctime. An unsampled in-place edit with restored mtime that lands in the same
+    /// tick as the verified stamp must still be refused: the production stamp is captured only
+    /// once its tick has passed, so a later write can never share it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_same_coarse_tick_ctime_edit_is_refused_by_the_approved_watch() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("shard.gguf");
+        let content = vec![0u8; 384 * 1024];
+        std::fs::write(&p, &content).unwrap();
+        let mtime = std::fs::metadata(&p).unwrap().modified().unwrap();
+        let mut watch = vec![unsampled_watch(&p, None)];
+        for attempt in 0..8 {
+            // Restore the hashed bytes and mtime so the watch's identity/stat/witness still fit;
+            // this rewrite sets a fresh ctime in the current coarse tick.
+            std::fs::write(&p, &content).unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(mtime).unwrap();
+            watch[0].change = plinth_runtime::digests::change_stamp(&p);
+            // One byte outside the first/middle/last 64 KiB witness windows, mtime restored.
+            {
+                let mut f = std::fs::File::options().read(true).write(true).open(&p).unwrap();
+                let mut one = [0u8; 1];
+                f.seek(SeekFrom::Start(96 * 1024)).unwrap();
+                f.read_exact(&mut one).unwrap();
+                f.seek(SeekFrom::Start(96 * 1024)).unwrap();
+                f.write_all(&[one[0] ^ 0x55]).unwrap();
+                f.flush().unwrap();
+                f.set_modified(mtime).unwrap();
+            }
+            assert_eq!(plinth_runtime::digests::stat(&p), watch[0].stat, "attempt {attempt}: the edit restores size and mtime");
+            assert_eq!(plinth_runtime::digests::witness(&p).as_deref(), watch[0].witness.as_deref(), "attempt {attempt}: the edit stays outside the sampled bytes");
+            assert!(approved_watch_matches(&watch).is_err(),
+                "attempt {attempt}: an unsampled edit in the same coarse ctime tick must be refused, not accepted as the verified version");
+        }
+    }
+}

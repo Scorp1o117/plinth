@@ -65,7 +65,7 @@ impl ManageError {
     /// loaded, or a request is in flight so the model that runs may not be stopped yet. Sent as `Retry-After`.
     pub fn retry_after(&self) -> Option<u64> {
         match self.coded().code {
-            Code::AnotherModelLoading | Code::SwitchBusy => Some(crate::autoload::RETRY_AFTER_SECS),
+            Code::AnotherModelLoading | Code::SwitchBusy | Code::StopFailed => Some(crate::autoload::RETRY_AFTER_SECS),
             _ => None,
         }
     }
@@ -581,7 +581,7 @@ pub(crate) fn plain(e: &Error) -> String {
 /// The HTTP status a refusal code is answered with.
 pub(crate) fn refusal_status(code: Code) -> u16 {
     match code {
-        Code::AnotherModelRunning | Code::AnotherModelLoading | Code::NeedsPreparation | Code::SwitchBusy => 409,
+        Code::AnotherModelRunning | Code::AnotherModelLoading | Code::NeedsPreparation | Code::SwitchBusy | Code::StopFailed => 409,
         Code::EstimateUnavailable => 422,
         _ => 503,
     }
@@ -719,8 +719,12 @@ fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<cra
             &build,
             Some(Arc::new(crate::contract::runner::ProcessProbeRunner::new())),
         )),
+        EngineId::Polystrata => Arc::new(crate::polystrata::bridge::PolystrataEngine::for_build_shared(
+            adapter.clone(),
+            &build,
+        )),
         other => {
-            return Err(ManageError::new(400, Code::EngineUnavailable, format!("{} has no launch bridge yet: in this release an instance can start llama.cpp only", other.label())).with("engine", other.as_str()));
+            return Err(ManageError::new(400, Code::EngineUnavailable, format!("{} has no launch bridge yet: in this release an instance can start llama.cpp or PolyStrata only", other.label())).with("engine", other.as_str()));
         }
     };
     let preset = adapter
@@ -782,6 +786,38 @@ fn instance_options(def: &crate::instances::Instance) -> Result<LaunchOptions, M
     tuning.devices = Some(devices);
     o.tuning = tuning;
     Ok(o)
+}
+
+/// The monitor, `/v1` and the speed test read the loaded model through `EngineHost::running`; an instance
+/// the desktop started lives in the registry instead, so describe it in the same shape. The model path is
+/// resolved with the same strict content identity a start enforces (`instances::model::resolve`).
+pub fn run_info_for_instance(
+    library: &crate::library::Library,
+    def: &crate::instances::Instance,
+    port: u16,
+) -> Result<crate::host::RunInfo, ManageError> {
+    let selected = def.resolve_engine(library)?.build;
+    let mut options = instance_options(def)?;
+    options.build = Some(selected.clone());
+    // The adopted publication overlays the prepared launch's own recorded choice below; never
+    // reconstruct the running engine's vision state from a possibly newer saved setting.
+    let ident = crate::instances::model::resolve(library, &def.model, &NoProgress)?;
+    Ok(crate::host::RunInfo {
+        engine: def.engine.id,
+        build: selected,
+        commit: def.engine.commit.clone(),
+        model_name: def.alias.clone(),
+        model_path: ident.path,
+        options,
+        preset: def.launch.preset,
+        hardware: HardwareFacts::probe_basic(),
+        origin: crate::host::LoadOrigin::Manual,
+        port,
+        alias: def.alias.clone(),
+        instance: def.alias.clone(),
+        ready_ms: crate::metrics::now_ms(),
+        generation: 0,
+    })
 }
 
 impl Management for HostManager {
@@ -880,7 +916,12 @@ impl Management for HostManager {
     fn stop(&self) -> BoxFut<'_, Result<(), ManageError>> {
         Box::pin(async move {
             let host = self.inner.host.upgrade().ok_or_else(|| ManageError::new(503, Code::Unavailable, "Plinth is shutting down"))?;
+            let had_adopted = host.adopted_run().is_some();
             match host.stop().await {
+                Ok(_) | Err(Error::NotRunning) if had_adopted => {
+                    *self.inner.state.lock().unwrap() = LoadState::Idle;
+                    Ok(())
+                }
                 Ok(_) => {
                     *self.inner.state.lock().unwrap() = LoadState::Idle;
                     Ok(())

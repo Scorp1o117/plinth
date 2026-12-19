@@ -314,56 +314,37 @@ impl ModelFiles {
                 let count = parsed.total;
                 let mut v = Vec::new();
                 for i in 1..=count {
-                    let plain = dir.join(format!("{}-{i:05}-of-{count:05}.gguf", parsed.base));
-                    if plain.is_file() {
-                        v.push(plain);
-                        continue;
-                    }
-                    // The same unrenamed part with a differently cased .gguf extension. Exact
-                    // canonical names win above; one extension variant is accepted, several are ambiguous.
-                    match unrenamed_extension_shard_in(dir, &parsed.base, i, count) {
+                    match split_shard_in(dir, &parsed.base, i, count) {
                         Ok(Some(p)) => {
                             v.push(p);
                             continue;
                         }
-                        Err(()) => {
-                            return Err(Error::ShardMissing {
-                                expected: count,
-                                missing: plain.file_name().unwrap().to_string_lossy().into_owned(),
-                                renamed: String::new(),
-                            });
-                        }
-                        Ok(None) => {}
+                        // An absent part and an ambiguous set of candidates both stop here; the
+                        // failure names the plain expected file and any downloader-renamed copies.
+                        Ok(None) | Err(()) => {}
                     }
-                    // A downloader renamed this part (`...-00002-of-00002-2.gguf`): the part is there
-                    // under another name, and the model is still whole. It is paired by its core, and
-                    // the rename is named in the failure when no copy of the part can be paired at all.
-                    match renamed_shard_in(dir, &parsed.base, i, count) {
-                        Some(p) => v.push(p),
-                        None => {
-                            // A renamed copy of this very part standing next to the model says which
-                            // file it is and what to call it (issue #81): plainly a downloader rename,
-                            // never a missing PLE or a missing part.
-                            let renamed = dir
-                                .read_dir()
-                                .ok()
-                                .into_iter()
-                                .flatten()
-                                .flatten()
-                                .filter_map(|e| {
-                                    let p = e.path();
-                                    let name = p.file_name()?.to_str()?.to_string();
-                                    plinth_core::shard::looks_like_renamed_shard(&name, &parsed.base, i, count).then_some(name)
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            return Err(Error::ShardMissing {
-                                expected: count,
-                                missing: plain.file_name().unwrap().to_string_lossy().into_owned(),
-                                renamed,
-                            });
-                        }
-                    }
+                    let plain = dir.join(format!("{}-{i:05}-of-{count:05}.gguf", parsed.base));
+                    // A renamed copy of this very part standing next to the model says which
+                    // file it is and what to call it (issue #81): plainly a downloader rename,
+                    // never a missing PLE or a missing part.
+                    let renamed = dir
+                        .read_dir()
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter_map(|e| {
+                            let p = e.path();
+                            let name = p.file_name()?.to_str()?.to_string();
+                            plinth_core::shard::looks_like_renamed_shard(&name, &parsed.base, i, count).then_some(name)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(Error::ShardMissing {
+                        expected: count,
+                        missing: plain.file_name().unwrap().to_string_lossy().into_owned(),
+                        renamed,
+                    });
                 }
                 (parsed.base, v)
             }
@@ -450,10 +431,33 @@ pub fn unrenamed_extension_shard_in(dir: &Path, base: &str, index: u32, total: u
     Ok(found)
 }
 
+/// The one file the engine's split opener pairs for part `index` of `base`/`total` inside `dir`:
+/// the exact lowercase plain name first, else one unrenamed `.gguf` extension case variant with
+/// the same full stem, else one downloader-renamed copy. `Err(())` means ambiguous candidates
+/// (several extension variants or several renamed copies with no plain name); `Ok(None)` means
+/// the part is absent. Every desktop resolver that names split files for approval, snapshots or
+/// pre-stop checks must use this same order so approval and the engine select each slice alike,
+/// including on case-sensitive filesystems where `.gguf` and `.GGUF` can coexist with different bytes.
+pub fn split_shard_in(dir: &Path, base: &str, index: u32, total: u32) -> std::result::Result<Option<PathBuf>, ()> {
+    let plain = dir.join(format!("{base}-{index:05}-of-{total:05}.gguf"));
+    if plain.is_file() {
+        return Ok(Some(plain));
+    }
+    // The same unrenamed part with a differently cased .gguf extension. Exact canonical names win
+    // above; one extension variant is accepted, several are ambiguous.
+    match unrenamed_extension_shard_in(dir, base, index, total)? {
+        Some(p) => return Ok(Some(p)),
+        None => {}
+    }
+    // A downloader renamed this part (`...-00002-of-00002-2.gguf`): the part is there under another
+    // name, and the model is still whole. It is paired by its core.
+    renamed_shard_in(dir, base, index, total)
+}
+
 /// The present parts of a split GGUF named by `path`, resolved the same way [`ModelFiles::from_gguf`] resolves them
 /// (plain name first, one unrenamed `.gguf` extension case variant with the same full stem, then one downloader-renamed
-/// copy). A missing entry is `None`; several extension variants make `split_parts_of` return `None` altogether, never
-/// an absent part. This reads only directory entries.
+/// copy). Missing entries are `None`; several extension variants (or several renamed copies where no plain name exists)
+/// make `split_parts_of` return `None` altogether, never an absent part. This reads only directory entries.
 pub(crate) struct SplitParts {
     pub base: String,
     pub total: u32,
@@ -467,30 +471,21 @@ pub(crate) fn split_parts_of(path: &Path) -> Option<SplitParts> {
     let total = parsed.total;
     let mut present = Vec::with_capacity(total as usize);
     for i in 1..=total {
-        let plain = dir.join(format!("{}-{i:05}-of-{total:05}.gguf", parsed.base));
-        let found = if plain.is_file() {
-            Some(plain)
-        } else {
-            // Resolve exactly like ModelFiles::from_gguf: one unrenamed `.gguf` extension case
-            // variant with the same full stem, then a unique downloader-renamed copy. Several
-            // extension variants are ambiguous, not an absent part that a PLE table may replace.
-            match unrenamed_extension_shard_in(dir, &parsed.base, i, total) {
-                Ok(Some(p)) => Some(p),
-                Err(()) => return None,
-                Ok(None) => renamed_shard_in(dir, &parsed.base, i, total),
-            }
-        };
+        // Resolve exactly like ModelFiles::from_gguf. Ambiguity is never treated as an absent part
+        // that a PLE table may replace.
+        let found = split_shard_in(dir, &parsed.base, i, total).ok()?;
         present.push(found);
     }
     Some(SplitParts { base: parsed.base, total, present })
 }
 
 /// The file in `dir` that is part `index` of the split `base`/`total` under a downloader-renamed
-/// name (`...-00002-of-00002-2.gguf`), when exactly the plain name is missing. The plain name wins
-/// whenever it exists; a second copy under a renamed name next to it is ignored.
-fn renamed_shard_in(dir: &Path, base: &str, index: u32, total: u32) -> Option<PathBuf> {
+/// name (`...-00002-of-00002-2.gguf`), when exactly the plain name (and any unrenamed extension
+/// variant) is missing. The plain name wins whenever it exists; renamed duplicates next to it are
+/// ignored. Two renamed copies and no plain one are ambiguous and return `Err(())`.
+fn renamed_shard_in(dir: &Path, base: &str, index: u32, total: u32) -> std::result::Result<Option<PathBuf>, ()> {
     let mut found: Option<PathBuf> = None;
-    for e in std::fs::read_dir(dir).ok()?.flatten() {
+    for e in std::fs::read_dir(dir).map_err(|_| ())?.flatten() {
         let p = e.path();
         if !p.is_file() {
             continue;
@@ -498,12 +493,12 @@ fn renamed_shard_in(dir: &Path, base: &str, index: u32, total: u32) -> Option<Pa
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
         if plinth_core::shard::looks_like_renamed_shard(name, base, index, total) {
             if found.is_some() {
-                return None; // two renamed copies and no plain one: which is the part is not known
+                return Err(()); // two renamed copies and no plain one: which is the part is not known
             }
             found = Some(p);
         }
     }
-    found
+    Ok(found)
 }
 
 /// Every file in `dir` that looks like a downloader-renamed part of the split `base`/`total` still
@@ -1223,6 +1218,17 @@ pub struct InputIdentity {
     pub id: String,
     /// True when `id` is made of content digests.
     pub hashed: bool,
+}
+
+/// One model shard as an approved Prepare plan recorded it: the actual file the engine opens,
+/// its size and its full SHA-256. The Host checks an approved start against this record under
+/// its operation lock and the shard locks, before any healthy resident is stopped, and binds
+/// the verified files to the launch that follows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedShard {
+    pub path: std::path::PathBuf,
+    pub size: u64,
+    pub sha256: String,
 }
 
 impl InputIdentity {
@@ -2058,5 +2064,49 @@ mod tests {
         assert!(matches!(ModelFiles::from_gguf(&plus_first), Err(Error::ShardMissing { .. })));
         let parts = split_parts_of(&plus_first).unwrap();
         assert!(parts.present[1].is_none() && parts.present[2].is_none(), "{:?}", parts.present);
+    }
+
+    /// WSL Linux ext4: same-directory later shard names with different content. The unified resolver
+    /// and ModelFiles::from_gguf must select the same exact file slice-by-slice: plain lowercase wins,
+    /// a unique uppercase extension beats a renamed copy, uppercase-only is legal, and ambiguity refuses.
+    #[test]
+    fn case_sensitive_later_shard_selection_is_consistent_for_plain_extension_and_renamed() {
+        if cfg!(windows) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let part = |no: u32, fill: u8| {
+            let mut b = Builder::new()
+                .str("general.architecture", "llama")
+                .tensor(&format!("blk.{no}.w"))
+                .data(64 + fill as usize)
+                .build();
+            if let Some(last) = b.last_mut() { *last ^= fill; }
+            b
+        };
+        let a = part(0, 1);
+        let lower = part(1, 2);
+        let upper = part(1, 3);
+        let renamed = part(1, 4);
+        std::fs::write(dir.path().join("m-00001-of-00002.gguf"), &a).unwrap();
+        std::fs::write(dir.path().join("m-00002-of-00002.gguf"), &lower).unwrap();
+        std::fs::write(dir.path().join("m-00002-of-00002.GGUF"), &upper).unwrap();
+        let first = dir.path().join("m-00001-of-00002.gguf");
+        assert_eq!(split_shard_in(dir.path(), "m", 2, 2).unwrap().unwrap(), dir.path().join("m-00002-of-00002.gguf"));
+        assert_eq!(ModelFiles::from_gguf(&first).unwrap().shards[1], dir.path().join("m-00002-of-00002.gguf"));
+
+        std::fs::remove_file(dir.path().join("m-00002-of-00002.gguf")).unwrap();
+        std::fs::write(dir.path().join("m-00002-of-00002-2.gguf"), &renamed).unwrap();
+        assert_eq!(split_shard_in(dir.path(), "m", 2, 2).unwrap().unwrap(), dir.path().join("m-00002-of-00002.GGUF"));
+        assert_eq!(ModelFiles::from_gguf(&first).unwrap().shards[1], dir.path().join("m-00002-of-00002.GGUF"));
+
+        std::fs::remove_file(dir.path().join("m-00002-of-00002-2.gguf")).unwrap();
+        assert_eq!(split_shard_in(dir.path(), "m", 2, 2).unwrap().unwrap(), dir.path().join("m-00002-of-00002.GGUF"));
+        assert_eq!(ModelFiles::from_gguf(&first).unwrap().shards[1], dir.path().join("m-00002-of-00002.GGUF"));
+
+        std::fs::write(dir.path().join("m-00002-of-00002.Gguf"), &renamed).unwrap();
+        assert!(split_shard_in(dir.path(), "m", 2, 2).is_err());
+        assert!(split_parts_of(&first).is_none());
+        assert!(matches!(ModelFiles::from_gguf(&first), Err(Error::ShardMissing { .. })));
     }
 }

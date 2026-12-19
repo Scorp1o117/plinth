@@ -50,6 +50,7 @@ fn report(ctx: u32) -> RunReport {
         explanation_steps: vec!["sensitive".into()],
         notes: vec!["sensitive".into()],
         native_messages: false,
+        options: LaunchOptions::default(),
     }
 }
 
