@@ -207,11 +207,15 @@ impl StrataAdapter {
     /// The same identity for one model: the verified file set keeps its published hashes, any other file
     /// is named by its own size and modification time so two models never share converted files.
     pub fn gguf_inputs_for(&self, build: &InstalledBuild, model: Option<&ModelFiles>) -> Result<Inputs> {
-        let env = PyEnv::from_build(build)?;
-        let mut sources = match model {
+        let sources = match model {
             Some(m) => qwen4::conversion_sources(&self.library, m),
             None => qwen4::gguf_sources(),
         };
+        self.gguf_inputs_with(build, sources)
+    }
+
+    fn gguf_inputs_with(&self, build: &InstalledBuild, mut sources: Vec<SourceInput>) -> Result<Inputs> {
+        let env = PyEnv::from_build(build)?;
         let tools = control::tool_shas(&env.control_dir, &GGUF_TOOLS).map_err(|error| {
             if let Error::Io { path, source } = &error {
                 // Only a genuinely absent helper gets the installation hint. Confirm absence as
@@ -286,7 +290,21 @@ impl StrataAdapter {
 
     /// The stamped folder of GGUF-derived files for this build, and what its stamp says.
     pub fn gguf_status(&self, build: &InstalledBuild) -> Result<(PathBuf, Status)> {
-        derived::lookup(&self.library, EngineId::Strata, GGUF_KIND, &self.gguf_inputs(build)?)
+        // shard 1 has two accepted digests (before and after the 2026-12-07 MTP re-upload), and a
+        // converted folder made from either one is this build's folder: look for both, usable first.
+        let mut best: Option<(PathBuf, Status)> = None;
+        for shards in qwen4::gguf_source_variants() {
+            let inputs = self.gguf_inputs_with(build, shards)?;
+            let (dir, st) = derived::lookup(&self.library, EngineId::Strata, GGUF_KIND, &inputs)?;
+            if st.usable() {
+                return Ok((dir, st));
+            }
+            let better = best.as_ref().is_none_or(|(_, b)| matches!(b, Status::Missing) && !matches!(st, Status::Missing));
+            if better {
+                best = Some((dir, st));
+            }
+        }
+        Ok(best.expect("the verified file set has at least one accepted shard 1 digest"))
     }
 
     /// The same for one model (see [`Self::gguf_inputs_for`]).
@@ -386,12 +404,24 @@ impl StrataAdapter {
         let (recorded, expected) = if pinned_set {
             let mut sources = Vec::new();
             for (i, rec) in recorded_sources.iter().enumerate() {
-                let sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("").to_string();
-                sources.push(SourceInput::new(format!("weights:shard-{}", i + 1), sha));
+                let sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("");
+                let accepted = qwen4::accepted_hash(i, sha).expect("pinned_set accepted each digest");
+                sources.push(SourceInput::new(format!("weights:shard-{}", i + 1), accepted));
             }
             sources.extend(recorded_tools.iter().cloned());
             let recorded = Inputs { engine_id: "strata".into(), engine_version: identity_version.clone(), format_version: 1, prep_flags: flags, sources };
-            (recorded, base)
+            // An old record may name the previous accepted shard-1 digest; its identity is the
+            // verified set under the digest it names (the same contract adopt_pack uses). The
+            // per-shard confirmation below still checks the file's size and bytes.
+            let mut expected = base;
+            for (i, rec) in recorded_sources.iter().enumerate() {
+                let sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("");
+                let Some(accepted) = qwen4::accepted_hash(i, sha) else { continue };
+                if let Some(s) = expected.sources.iter_mut().find(|s| s.role == format!("weights:shard-{}", i + 1)) {
+                    s.sha256 = accepted.to_string();
+                }
+            }
+            (recorded, expected)
         } else {
             if recorded_sources.is_empty() {
                 return Err(Error::Unsupported("The record names no source shards; identity not confirmed, nothing stamped.".into()));

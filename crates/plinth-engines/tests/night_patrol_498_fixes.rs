@@ -414,3 +414,108 @@ fn pinned_record_without_size_adopts_sparse_shards_as_weights() {
     let again = adapter.adopt_gguf(&ready_path, true, &NoProgress).unwrap();
     assert!(again.already_present, "second adoption is idempotent");
 }
+
+#[test]
+fn pinned_record_old_accepted_digest_imports_and_lookup_finds_it() {
+    let old_sha = plinth_engines::qwen4::accepted_hashes(0)[1];
+    for label in ["missing-size", "published-size"] {
+        let f = nonpinned_fixture(label, "0.1.76", "0.1.76", None);
+        let python = python_exe();
+        let _ = std::fs::remove_file(&f.shard1);
+        let _ = std::fs::remove_file(&f.shard2);
+        sparse_file(&python, &f.shard1, GGUF_SHARDS[0].size);
+        sparse_file(&python, &f.shard2, GGUF_SHARDS[1].size);
+        let mut s1 = serde_json::json!({ "path": f.shard1.to_string_lossy(), "sha256": old_sha });
+        let mut s2 = serde_json::json!({ "path": f.shard2.to_string_lossy(), "sha256": GGUF_SHARDS[1].sha256 });
+        if label == "published-size" {
+            s1["size"] = serde_json::json!(GGUF_SHARDS[0].size);
+            s2["size"] = serde_json::json!(GGUF_SHARDS[1].size);
+        }
+        let mut ready = f.ready.clone();
+        ready["identity"]["source"] = serde_json::json!([s1, s2]);
+        let ready_path = f.ready_path.parent().unwrap().join(format!("ready-{label}-old.json"));
+        std::fs::write(&ready_path, serde_json::to_vec_pretty(&ready).unwrap()).unwrap();
+        let report = f.adapter.adopt_gguf(&ready_path, true, &NoProgress).unwrap_or_else(|e| panic!("{label}: old accepted digest record must import: {e}"));
+        let stamp: serde_json::Value = serde_json::from_slice(&std::fs::read(report.dir.join("build_stamp.json")).unwrap()).unwrap();
+        let roles: Vec<&str> = stamp["inputs"]["sources"].as_array().unwrap().iter().filter_map(|s| s["role"].as_str()).collect();
+        assert!(roles.contains(&"weights:shard-1") && roles.contains(&"weights:shard-2"), "{label}: pinned roles recorded: {roles:?}");
+        assert!(!roles.iter().any(|r| r.starts_with("content:shard-")), "{label}: no content role for the fixed set: {roles:?}");
+        let shard1 = stamp["inputs"]["sources"].as_array().unwrap().iter().find(|s| s["role"] == "weights:shard-1").unwrap();
+        assert_eq!(shard1["sha256"], old_sha, "{label}: stamped under the accepted digest the record names");
+        let (dir, status) = f.adapter.gguf_status(&f.build).unwrap();
+        assert_eq!(dir, report.dir, "{label}: the model-less lookup finds the old-digest folder");
+        assert!(status.usable(), "{label}: old-digest stamp is fresh: {status:?}");
+        let again = f.adapter.adopt_gguf(&ready_path, true, &NoProgress).unwrap();
+        assert!(again.already_present, "{label}: second adoption is idempotent");
+    }
+}
+
+#[test]
+fn pinned_record_without_size_old_digest_mismatch_stays_pinned_even_when_hash_is_skipped() {
+    let old_sha = plinth_engines::qwen4::accepted_hashes(0)[1];
+    for verify_output in [true, false] {
+        let f = nonpinned_fixture("pinned-old-mismatch", "0.1.76", "0.1.76", None);
+        let mut ready = f.ready.clone();
+        ready["identity"]["source"] = serde_json::json!([
+            { "path": f.shard1.to_string_lossy(), "sha256": old_sha },
+            { "path": f.shard2.to_string_lossy(), "sha256": GGUF_SHARDS[1].sha256 }
+        ]);
+        let ready_path = f.ready_path.parent().unwrap().join(format!("ready-old-mismatch-{verify_output}.json"));
+        std::fs::write(&ready_path, serde_json::to_vec_pretty(&ready).unwrap()).unwrap();
+        let err = f.adapter.adopt_gguf(&ready_path, verify_output, &NoProgress).expect_err("mismatched files must be refused").to_string();
+        assert!(err.contains("weights:shard-1") && err.contains("published file"), "verify={verify_output}: {err}");
+        assert!(!err.contains("content:shard-1") && !err.contains("hashes to"), "verify={verify_output}: stays pinned: {err}");
+        assert!(!f.lib.root().join("derived").exists(), "verify={verify_output}: nothing stamped or residual");
+    }
+}
+
+#[test]
+fn skip_output_hash_reuses_existing_same_size_target_without_claiming_hash_verified() {
+    let t = tempfile::tempdir().unwrap();
+    // Existing same-size different-content target: explicit skip accepts on size, preserves the target.
+    let root = t.path().join("same-size");
+    let body = b"expected trunk bytes";
+    let (lib, ready, outs, input) = direct_fixture(&root, body);
+    let dir = derived::derived_dir(&lib, EngineId::Strata, "gguf", &input).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let corrupt = vec![b'X'; body.len()];
+    std::fs::write(dir.join("trunk.gguf"), &corrupt).unwrap();
+    let report = derived::adopt(&lib, EngineId::Strata, "gguf", &input, &input, &ready, &outs, false, vec![], &NoProgress).unwrap();
+    assert!(!report.already_present && report.hashed_bytes == 0);
+    assert_eq!(std::fs::read(dir.join("trunk.gguf")).unwrap(), corrupt, "existing same-size target is left untouched");
+    let note: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("adopted.json")).unwrap()).unwrap();
+    assert_eq!(note["outputs_hash_verified"], false, "skipped hashes are not recorded as verified");
+    assert!(derived::lookup(&lib, EngineId::Strata, "gguf", &input).unwrap().1.usable());
+    assert_eq!(std::fs::read(ready.dir().join("trunk.gguf")).unwrap(), body, "source unchanged");
+
+    // Existing same-size hardlink with a hashless record: skip is honoured, no digest required.
+    let root2 = t.path().join("hashless");
+    let (lib2, ready2, mut outs2, input2) = direct_fixture(&root2, body);
+    outs2[0].sha256 = None;
+    let dir2 = derived::derived_dir(&lib2, EngineId::Strata, "gguf", &input2).unwrap();
+    std::fs::create_dir_all(&dir2).unwrap();
+    std::fs::hard_link(ready2.dir().join("trunk.gguf"), dir2.join("trunk.gguf")).unwrap();
+    let report2 = derived::adopt(&lib2, EngineId::Strata, "gguf", &input2, &input2, &ready2, &outs2, false, vec![], &NoProgress).unwrap();
+    assert!(!report2.already_present && report2.hashed_bytes == 0);
+    let note2: serde_json::Value = serde_json::from_slice(&std::fs::read(dir2.join("adopted.json")).unwrap()).unwrap();
+    assert_eq!(note2["outputs_hash_verified"], false);
+    assert_eq!(std::fs::read(dir2.join("trunk.gguf")).unwrap(), body);
+
+    // Default full hash still refuses the hashless existing target; skip still refuses a different size.
+    let root3 = t.path().join("default-hashless");
+    let (lib3, ready3, outs3, input3) = direct_fixture(&root3, body);
+    let mut outs3_hashless = outs3.clone();
+    outs3_hashless[0].sha256 = None;
+    let dir3 = derived::derived_dir(&lib3, EngineId::Strata, "gguf", &input3).unwrap();
+    std::fs::create_dir_all(&dir3).unwrap();
+    std::fs::write(dir3.join("trunk.gguf"), body).unwrap();
+    let err = derived::adopt(&lib3, EngineId::Strata, "gguf", &input3, &input3, &ready3, &outs3_hashless, true, vec![], &NoProgress).unwrap_err().to_string();
+    assert!(err.contains("no hash") && err.contains("not stamped"), "{err}");
+    assert!(!dir3.join("build_stamp.json").exists() && !dir3.join("adopted.json").exists());
+    std::fs::write(dir3.join("trunk.gguf"), b"short").unwrap();
+    let err = derived::adopt(&lib3, EngineId::Strata, "gguf", &input3, &input3, &ready3, &outs3,
+        false, vec![], &NoProgress).unwrap_err().to_string();
+    assert!(err.contains("different size") && err.contains("already exists"), "{err}");
+    assert_eq!(std::fs::read(dir3.join("trunk.gguf")).unwrap(), b"short");
+    assert!(!dir3.join("build_stamp.json").exists() && !dir3.join("adopted.json").exists());
+}

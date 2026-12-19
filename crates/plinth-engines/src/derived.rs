@@ -379,22 +379,25 @@ pub fn adopt(
                 if meta.len() != o.size {
                     return Err(Error::Unsupported(format!("{} already exists with a different size; remove the folder {} and retry.", target.display(), dir.display())));
                 }
-                // A same-size file is not proof it is the recorded output. Only reuse it after its
-                // content matches the record's digest; otherwise leave it untouched and stamp nothing.
-                let Some(want) = o.sha256.as_deref() else {
-                    return Err(Error::Unsupported(format!(
-                        "{} already exists with the recorded size but the record has no hash to confirm it; remove the folder {} and retry.",
-                        target.display(),
-                        dir.display()
-                    )));
-                };
-                let (got, _) = sha256_file(&target).map_err(|e| Error::Unsupported(format!("could not hash existing {}: {e}", target.display())))?;
-                if !got.eq_ignore_ascii_case(want) {
-                    return Err(Error::Unsupported(format!(
-                        "{} already exists with the recorded size but different content (hashes to {got}, the record says {want}); remove the folder {} and retry.",
-                        target.display(),
-                        dir.display()
-                    )));
+                // A same-size file is not proof it is the recorded output. With the default full
+                // check, only reuse it after its content matches the record's digest; with output
+                // hashing explicitly skipped, the size comparison is the check the caller chose.
+                if verify_hash {
+                    let Some(want) = o.sha256.as_deref() else {
+                        return Err(Error::Unsupported(format!(
+                            "{} already exists with the recorded size but the record has no hash to confirm it; remove the folder {} and retry.",
+                            target.display(),
+                            dir.display()
+                        )));
+                    };
+                    let (got, _) = sha256_file(&target).map_err(|e| Error::Unsupported(format!("could not hash existing {}: {e}", target.display())))?;
+                    if !got.eq_ignore_ascii_case(want) {
+                        return Err(Error::Unsupported(format!(
+                            "{} already exists with the recorded size but different content (hashes to {got}, the record says {want}); remove the folder {} and retry.",
+                            target.display(),
+                            dir.display()
+                        )));
+                    }
                 }
                 continue;
             }
