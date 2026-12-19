@@ -557,7 +557,7 @@ pub fn native_kept_cached(lib: &Library, build: &InstalledBuild, pack: &Path, si
     let (python, control_dir) = control_of(build)?;
     let exe = std::fs::metadata(&build.server_exe).ok();
     let key = format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
         python.display(),
         control_dir.display(),
         pack.display(),
@@ -565,6 +565,7 @@ pub fn native_kept_cached(lib: &Library, build: &InstalledBuild, pack: &Path, si
         mtime_ns,
         exe.as_ref().map_or(0, |m| m.len()),
         exe.as_ref().map_or(0, super::record::mtime_ns),
+        build.build.backend.as_str(),
         crate::strata::components::view_dir(lib, build).display()
     );
     if let Some(r) = native_seen().lock().ok().and_then(|m| m.get(&key).cloned()) {

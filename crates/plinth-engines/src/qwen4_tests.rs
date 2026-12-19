@@ -1655,6 +1655,15 @@ mod native_pack_approval {
             "{:?}",
             plan.steps
         );
+        let mut resolved = fx.strata.resolve_inputs(plan, &NoProgress).unwrap();
+        resolved.write_cap = Some(1 << 30);
+        let prepared = fx.strata.prepare(&resolved, &NoProgress).unwrap();
+        let spec = fx.strata.launch_spec(&prepared, &fx.strata.presets().remove(0), &HardwareFacts::default());
+        let file = spec.files.iter().find(|f| f.name == "strata-run.json").unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
+        let args = args_of(&cfg);
+        assert!(args.windows(2).any(|a| a[0] == "--vision" && a[1] == companion.to_string_lossy()), "{args:?}");
+        assert!(!args.iter().any(|a| a.contains("some-mmproj")), "the hand-picked foreign projector is not passed: {args:?}");
 
         // Off wins even with the companion present: no --vision, the alias stays model_name, no family alias, no components folder.
         let off = LaunchOptions { alias: Some(alias.into()), mmproj: Some(MmprojChoice::Off), ..Default::default() };

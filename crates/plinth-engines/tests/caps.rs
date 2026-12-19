@@ -1220,7 +1220,14 @@ fn renamed_build_packs_get_their_family_name_without_broad_name_matching() {
             got.kept
         );
     }
-    for name in ["Some-Other-Pack.strata", "Qwen4-35B-A3B-Balancedness.strata", "Balanced-v3-abliterated.strata", "Qwen4-35B-A3B-XL-Balanced.strata"] {
+    for name in [
+        "Some-Other-Pack.strata",
+        "Qwen4-35B-A3B-Balancedness.strata",
+        "Qwen4-35B-A3B-Compact2.strata",
+        "Qwen4-35B-A3B-Balanced2.strata",
+        "Balanced-v3-abliterated.strata",
+        "Qwen4-35B-A3B-XL-Balanced.strata",
+    ] {
         let (f, _, pack) = native_fixture(&py, "0.1.77", name);
         let got = caps::pack_caps_with(&f.lib, &f.build(), &pack, Mode::Preview, &quick());
         assert_eq!((got.kept.state, got.family_model_name), (Tri::No, None), "{name}: {:?}", got.kept);
@@ -1249,10 +1256,18 @@ fn the_native_control_question_uses_the_builds_own_backend() {
     let (f, ctl, pack) = native_fixture(&py, "0.1.77", "Qwen4-35B-A3B-Balanced-v3-abliterated.strata");
     std::fs::write(ctl.join("serve").join("qwen4_kind.py"), NATIVE_BACKEND_KIND_PY).unwrap();
     let mut build = f.build();
+    // first ask on CUDA: the control keeps --vision, and the in-process cache holds that answer
+    let cuda = caps::pack_caps_with(&f.lib, &build, &pack, Mode::Preview, &quick());
+    assert_eq!(cuda.kept.state, Tri::Yes, "the control keeps --vision on CUDA: {:?}", cuda.kept);
+    // then the same build, pack and control on SYCL: the answer changes, so the cache must not hand back the CUDA Yes
     build.build.backend = plinth_engines::types::Backend::Sycl;
     let got = caps::pack_caps_with(&f.lib, &build, &pack, Mode::Preview, &quick());
     assert_eq!(got.kept.state, Tri::No, "the control said No for this backend: {:?}", got.kept);
-    assert!(matches!(&got.kept.evidence, Evidence::ControlSaid { output, .. } if output.contains("engine 0.1.77")), "{:?}", got.kept);
+    assert!(
+        matches!(&got.kept.evidence, Evidence::ControlSaid { output, .. } if output.contains("engine 0.1.77") && output.contains("backend sycl")),
+        "{:?}",
+        got.kept
+    );
 }
 
 #[test]

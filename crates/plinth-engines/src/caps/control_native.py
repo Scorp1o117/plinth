@@ -8,7 +8,7 @@
 # (a plan that has not started anything); the scratch folder is removed before the script ends. Changing what this script asks means bumping
 # `caps::record::RULES`.
 #
-# The request: {"pack", "vision", "exe", "lib_dirs", "alias", "candidate", "components", "manifest"}.
+# The request: {"pack", "vision", "exe", "lib_dirs", "alias", "candidate", "backend", "components", "manifest"}.
 import contextlib
 import importlib
 import io
@@ -124,7 +124,7 @@ def run():
     ec, _ = load("strata_control.engine_component")
     pack, vision, alias = REQ["pack"], REQ["vision"], REQ.get("alias") or "plinth-caps-alias"
     args = ["--model", pack, "--vision", vision]
-    given = "model_name = the alias first, then the pack's family name, args --model <pack> --vision <file>, the control's view of the engine = the build's own manifest"
+    given = "model_name = the alias first, then the pack's family name, args --model <pack> --vision <file>, the build's own backend, the control's view of the engine = the build's own manifest"
     if kind is None or family is None:
         return answer("unknown", given, "%s could not be imported (%s)" % (("serve.qwen4_kind", kind_err) if kind is None else ("strata_control.qwen4_family", family_err)))
     for need in ("extra_args",):
@@ -163,17 +163,17 @@ def run():
         # Ask with the person's own alias first: a control that already keeps `--vision` for it (0.1.83's main route, a usable
         # vision section, or a newer rule) needs no family name rewrite, and its `model_name` stays the user's name.
         out, err = ask(alias)
-        alias_shown = "model_name %s (the alias; this control keeps it without a family name), the control sees engine %s via %s" % (alias, seen or "none", view)
+        alias_shown = "model_name %s (the alias; this control keeps it without a family name), backend %s, the control sees engine %s via %s" % (alias, backend, seen or "none", view)
         if err:
             return answer("unknown", given, "extra_args raised: %s (%s)" % (err, alias_shown))
         if "--vision" in out:
             return answer("yes", given, "--vision kept (%s)" % alias_shown, None)
         name, source = family_of(family, pack, REQ.get("candidate"))
         if not name:
-            shown = "model_name %s (no family name: the control does not know this pack and Plinth has none), the control sees engine %s via %s" % (alias, seen or "none", view)
+            shown = "model_name %s (no family name: the control does not know this pack and Plinth has none), backend %s, the control sees engine %s via %s" % (alias, backend, seen or "none", view)
             return answer("no", given, "--vision dropped (%s)" % shown, None)
         out, err = ask(name, named=True)
-        shown = "model_name %s (%s), the alias %s, the control sees engine %s via %s" % (name, source, alias, seen or "none", view)
+        shown = "model_name %s (%s), the alias %s, backend %s, the control sees engine %s via %s" % (name, source, alias, backend, seen or "none", view)
         if err:
             return answer("unknown", given, "extra_args raised: %s (%s)" % (err, shown), {"name": name, "source": source})
         fam = {"name": name, "source": source}

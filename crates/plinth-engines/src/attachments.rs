@@ -525,8 +525,8 @@ mod tests {
 
     #[test]
     fn a_real_png_crosses_the_attachment_boundary_and_the_size_boundary_still_refuses() {
-        // A real 1x1 PNG (the bytes proof-chat-attachments.mjs drops on the composer), not just a name: the data URL keeps its bytes.
-        const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
+        // A real 1x1 RGBA PNG: 70 bytes, valid IHDR/IDAT/IEND CRCs and decompressible IDAT (not just a name).
+        const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
         let pad = PNG_B64.chars().rev().take_while(|c| *c == '=').count();
         let bytes = (PNG_B64.len() / 4 * 3 - pad) as u64;
         let url = format!("data:image/png;base64,{PNG_B64}");
@@ -541,7 +541,7 @@ mod tests {
         let over = json!({ "role": "user", "content": "look", "attachments": [image(MAX_IMAGE_BYTES + 1)] });
         assert!(matches!(parse_attachments(&over, true, "m"), Err(Refusal::TooLarge { name, size, limit }) if name == "shot.png" && size == MAX_IMAGE_BYTES + 1 && limit == MAX_IMAGE_BYTES));
         // the bytes are the real PNG, whose decoded length is what the page reports for this file
-        assert_eq!(bytes, 70);
+        assert_eq!((PNG_B64.len(), pad, bytes), (96, 2, 70));
         let msg = json!({ "role": "user", "content": "look", "attachments": [image(bytes)] });
         let atts = parse_attachments(&msg, true, "m").unwrap();
         assert!(atts[0].size >= bytes && atts[0].body == url, "the real PNG bytes travel unchanged: {atts:?}");
