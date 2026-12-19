@@ -23,6 +23,9 @@
 //! Routes (see [`crate::routes`]): `POST /plinth/v1/bench`, `POST /plinth/v1/bench/cancel`, `GET /plinth/v1/bench`,
 //! `GET /plinth/v1/bench/results`.
 
+mod standard;
+pub(crate) use standard::launch_settings;
+
 use plinth_core::msg::Code;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -116,6 +119,7 @@ struct Active {
 
 #[derive(Default)]
 struct Slots {
+    standard: Option<Value>,
     active: Option<Active>,
     last: Option<BenchResult>,
 }
@@ -135,7 +139,7 @@ impl BenchState {
     /// `{running, progress, last}`
     pub fn status(&self) -> Value {
         let s = self.slots.lock().unwrap();
-        json!({"running": s.active.is_some(), "progress": s.active.as_ref().map(|a| &a.progress), "last": s.last})
+        json!({"running": s.active.is_some(), "progress": s.active.as_ref().map(|a| &a.progress), "last": s.last, "standard": s.standard})
     }
 
     /// Asks the running test to stop. False when none runs.
@@ -158,7 +162,7 @@ impl BenchState {
 }
 
 /// Starts the test on the running model and returns at once; progress is in [`BenchState::status`].
-pub(crate) async fn start(me: &Arc<Inner>) -> Result<Value, ManageError> {
+pub(crate) async fn start(me: &Arc<Inner>, standard: bool) -> Result<Value, ManageError> {
     let host = me.host.upgrade().ok_or_else(|| ManageError::new(503, Code::Unavailable, "Plinth is shutting down"))?;
     let run = host.running().ok_or_else(|| ManageError::new(409, Code::NoModelRunning, "No model is running. Load one first, then run the speed test."))?;
     let (tx, rx) = watch::channel(false);
@@ -169,13 +173,30 @@ pub(crate) async fn start(me: &Arc<Inner>) -> Result<Value, ManageError> {
             return Err(ManageError::new(409, Code::BenchRunning, format!("a speed test is already running ({})", a.progress.step)).with("step", a.progress.step.to_string()));
         }
         s.active = Some(Active {
-            progress: BenchProgress { id, started_ms: metrics::now_ms(), model: run.model_name.clone(), step: "starting".into(), steps_done: 0, steps_total: 1 + PROMPT_TOKENS.len() as u32 },
+            progress: BenchProgress { id, started_ms: metrics::now_ms(), model: run.model_name.clone(), step: "starting".into(), steps_done: 0, steps_total: if standard { 10 } else { 1 + PROMPT_TOKENS.len() as u32 } },
             cancel: tx,
         });
     }
     let me2 = me.clone();
     let lib = me.library.clone();
     tokio::spawn(async move {
+        if standard {
+            // Even if standard::run panics, its active reservation must not stay stuck.
+            struct ClearActive<'a>(&'a BenchState);
+            impl Drop for ClearActive<'_> {
+                fn drop(&mut self) {
+                    if let Ok(mut s) = self.0.slots.lock() {
+                        s.active = None;
+                    }
+                }
+            }
+            let _clear = ClearActive(&me2.bench);
+            let report = standard::run(&me2, &host, &run, rx).await;
+            let mut s = me2.bench.slots.lock().unwrap();
+            s.standard = Some(report);
+            s.active = None;
+            return;
+        }
         let result = run_all(&me2, &host, &run, id, rx).await;
         if result.status == "completed" {
             if let Err(e) = append_result(&lib, &result) {

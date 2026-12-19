@@ -272,6 +272,7 @@ enum Conversions {
 }
 
 struct Restart {
+    bench_settings: (String, serde_json::Value),
     adapter: Arc<dyn EngineAdapter>,
     model: ModelFiles,
     opts: LaunchOptions,
@@ -482,6 +483,18 @@ pub struct RunReport {
 }
 
 impl EngineHost {
+    pub(crate) fn bench_settings(&self, instance: &str) -> serde_json::Value {
+        self.last_switch.lock().unwrap().as_ref()
+            .filter(|r| r.bench_settings.0 == instance)
+            .map(|r| r.bench_settings.1.clone()).unwrap_or_default()
+    }
+
+    /// Publishes a run for the loopback standard-benchmark test without starting a real engine.
+    #[cfg(test)]
+    pub(crate) fn publish_running_for_test(&self, info: RunInfo) {
+        self.publish_running(info);
+    }
+
     /// Must be called inside a Tokio runtime: it starts a small task that detaches the gateway
     /// from an engine that crashed, so clients get "no model is running" instead of a refused
     /// connection.
@@ -1510,7 +1523,9 @@ impl EngineHost {
                         native_messages: native,
                         engine: Some(adapter.id()),
                     }));
-                    *self.last_switch.lock().unwrap() = Some(Restart { adapter: adapter.clone(), model: model.clone(), opts: opts.clone(), preset: preset.id, hw: launch_hw.clone(), ready_timeout: start.ready_timeout, origin });
+                    *self.last_switch.lock().unwrap() = Some(Restart {
+                        bench_settings: (status.id.clone(), crate::bench::launch_settings(&spec, opts)),
+                        adapter: adapter.clone(), model: model.clone(), opts: opts.clone(), preset: preset.id, hw: launch_hw.clone(), ready_timeout: start.ready_timeout, origin });
                     self.publish_running_locked(RunInfo {
                         engine: plan.engine,
                         build: plan.build.build.clone(),
