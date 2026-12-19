@@ -5,8 +5,10 @@
 //! building, device decision and support text, and only changes the shape of the answers:
 //!
 //! * a [`contract::Prepared`](crate::contract::Prepared) carries no port, so `launch(.., port)` fills a
-//!   private `types::Prepared` with the caller's port before asking the existing preview path;
-//! * `launch` starts nothing. It uses `launch_spec_preview`, which reads only what a previous
+//!   private `types::Prepared` with the caller's port;
+//! * workbench starts run `device_set` before launch and replay the supervisor's planning
+//!   rules from those answers, including missing answers. The general bridge uses
+//!   `launch_spec_preview`, which reads only what a previous
 //!   `device_set` wrote down; `device_set` is the one place a build program (its `--help` and
 //!   `--list-devices`) may run, through the [`ProbeRunner`](crate::contract::ProbeRunner) Plinth
 //!   supplies. A launch whose definition names its own cards (`launch.devices: "0"`) asks that
@@ -51,6 +53,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 enum Delegate {
     Owned(Box<LlamaCppAdapter>),
     Shared(Arc<dyn EngineAdapter>),
+    Workbench(Arc<LlamaCppAdapter>),
 }
 
 impl Delegate {
@@ -58,6 +61,7 @@ impl Delegate {
         match self {
             Delegate::Owned(a) => &**a,
             Delegate::Shared(a) => a.as_ref(),
+            Delegate::Workbench(a) => a.as_ref(),
         }
     }
 }
@@ -114,6 +118,16 @@ impl LlamaCppEngine {
         probe: Option<Arc<dyn ProbeRunner>>,
     ) -> Self {
         Self::from_shared(adapter, manifest_for(build), probe)
+    }
+
+    /// Session starts ask through device_set before launch. Observation must
+    /// reconstruct the same active plan without running another probe.
+    pub fn for_workbench(
+        adapter: Arc<LlamaCppAdapter>,
+        build: &InstalledBuild,
+        probe: Arc<dyn ProbeRunner>,
+    ) -> Self {
+        Self { adapter: Delegate::Workbench(adapter), manifest: manifest_for(build), probe: Some(probe) }
     }
 
     /// Turn the port-free prepared value into the existing adapter's prepared value, with `port` as
@@ -225,7 +239,10 @@ impl LlamaCppEngine {
         match &self.adapter {
             Delegate::Owned(a) => {
                 let build = self.types_build(prepared);
-                Some(a.plan_with(&build, hw, &prepared.options, false))
+                Some(a.plan_with(&build, hw, &prepared.options, super::ProbeMode::Preview))
+            }
+            Delegate::Workbench(a) => {
+                Some(a.plan_with(&self.types_build(prepared), hw, &prepared.options, super::ProbeMode::Preview))
             }
             Delegate::Shared(_) => None,
         }
@@ -401,7 +418,18 @@ impl Engine for LlamaCppEngine {
 
     fn device_set(&self, prepared: &Prepared, hw: &HardwareFacts) -> DeviceSet {
         if let Some(runner) = &self.probe {
-            self.probe_build(prepared, runner.as_ref());
+            if !matches!(self.adapter, Delegate::Workbench(_))
+                || !super::launch_cards(prepared.build.backend, hw, &prepared.options).is_empty()
+            {
+                self.probe_build(prepared, runner.as_ref());
+            }
+        }
+        if let Delegate::Workbench(a) = &self.adapter {
+            let plan = a.plan_with(&self.types_build(prepared), hw, &prepared.options, super::ProbeMode::Probed);
+            for warning in plan.warnings(hw) {
+                eprintln!("plinth: {warning}");
+            }
+            return Self::device_set_of(&plan);
         }
         self.device_set_of_prepared(prepared, hw)
     }
@@ -425,19 +453,17 @@ impl Engine for LlamaCppEngine {
         // for here, before the spec is built, through the same per-build cache every other probe uses:
         // a second start of the same build reads what the first one wrote and runs nothing.
         let named = Self::names_cards(prepared);
-        if named {
+        if named && !matches!(self.adapter, Delegate::Workbench(_)) {
             if let Some(runner) = &self.probe {
                 self.probe_build(prepared, runner.as_ref());
             }
         }
-        // The preview path is the passive one: it reads the answers a `device_set` wrote down and
-        // runs nothing. A start built from it is the same child the 0.1.x adapter would start once
-        // its probes are known; with no answers yet it passes no `--device` and the engine chooses.
-        let preview = self
-            .adapter
-            .as_adapter()
-            .launch_spec_preview(&types_prepared, preset, hw);
-        let spec = preview.spec;
+        // Workbench replay must distinguish a probe that did not answer from a
+        // preview that never asked. Neither path here runs another process.
+        let spec = match &self.adapter {
+            Delegate::Workbench(a) => a.start_spec(&types_prepared, preset, hw, super::ProbeMode::Probed),
+            other => other.as_adapter().launch_spec_preview(&types_prepared, preset, hw).spec,
+        };
         // An explicit set that could not be named is never replaced by `auto`, and it is never a reason
         // to refuse: the start proceeds with no `--device`, and the log says so and prints the argv.
         if named && !spec.args.iter().any(|a| a == "--device") {
@@ -704,6 +730,31 @@ mod tests {
             let spec = f.engine.launch(&f.prepared, &f.preset, &f.hw, 18_080).unwrap();
             assert_eq!(device_arg(&spec.args), Some(want), "card {card}: {:?}", spec.args);
             assert_eq!(spec.env.get(crate::devices::CUDA_ORDER.0).map(String::as_str), Some(crate::devices::CUDA_ORDER.1), "the build numbers the cards the way the probe does");
+        }
+    }
+
+    #[test]
+    fn workbench_auto_replays_the_probed_start_without_asking_again() {
+        for probe in [StubProbe::answering(), StubProbe::silent()] {
+            let f = fixture(Devices::Auto, None);
+            let build = f.engine.types_build(&f.prepared);
+            let Delegate::Owned(adapter) = f.engine.adapter else { unreachable!() };
+            let engine = LlamaCppEngine::for_workbench(Arc::from(adapter), &build, probe.clone());
+            engine.device_set_readonly(&f.prepared, &f.hw);
+            assert!(probe.asked().is_empty());
+            let cards = engine.device_set(&f.prepared, &f.hw);
+            let start = engine.launch(&f.prepared, &f.preset, &f.hw, 18080).unwrap();
+            let replay = engine.launch(&f.prepared, &f.preset, &f.hw, 18080).unwrap();
+            assert_eq!(start, replay);
+            assert_eq!(probe.asked(), ["--help", "--list-devices"]);
+            if probe.answered {
+                assert_eq!(device_arg(&start.args), Some("CUDA0,CUDA1"));
+                assert_eq!(cards.effective_cards(), Some(&[0, 1][..]));
+            } else {
+                assert!(cards.why.is_some());
+                assert!(device_arg(&start.args).is_none());
+                assert!(!start.args.iter().any(|a| a == "-ngl"));
+            }
         }
     }
 

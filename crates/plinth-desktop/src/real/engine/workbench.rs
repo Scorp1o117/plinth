@@ -24,7 +24,7 @@ fn changed(detail: impl ToString) -> UiErr {
 
 #[derive(Clone)]
 pub(super) struct Request {
-    pub adapter: Arc<dyn EngineAdapter>,
+    pub adapter: Arc<LlamaCppAdapter>,
     pub library: EngLibrary,
     pub id: String,
     pub model: ModelFiles,
@@ -203,11 +203,12 @@ impl Request {
         if Definition::record(def.clone(), identity.clone(), &inputs, &inputs).is_err() {
             return Ok(None);
         }
-        let engine = LlamaCppEngine::for_build_shared(
-            adapter.clone(),
-            &prepared.build,
-            Some(Arc::new(ProcessProbeRunner::new())),
+        let engine = LlamaCppEngine::for_workbench(
+            adapter.clone(), &prepared.build, Arc::new(ProcessProbeRunner::new()),
         );
+        // Resolve before either replacement can stop a resident. A referenced
+        // import may have a local build record but an external executable.
+        contract::Engine::manifest(&engine).resolve(lib.root()).map_err(|e| changed(e.message))?;
         let mut launch_opts = opts.clone();
         // The adapter launches the frozen artifact; preserve Auto(None/Some) vs explicit
         // Off/File in the contract as well as the effective File/Off in the page.
@@ -309,13 +310,17 @@ impl Restart {
         let mut req = self.req.clone();
         req.opts.build = build;
         req.hw = host.hardware_after_stop(&req.hw);
-        let Some(Outcome::Started(report, watch, ad)) =
+        let Some(Outcome::Started(report, watch, restart)) =
             start(app, req, host, layer, Some(&self.inputs), || Ok(true)).await?
         else {
             return Err(changed("could not restore the approved workbench launch"));
         };
-        page.instance_id = adopted_page_token(&ad);
+        page.instance_id = adopted_page_token(&restart.ad);
         page.pid = report.status.pid.unwrap_or_default();
+        // Auto can choose a different context on the replacement build.
+        if let Some(ctx) = arg_after(&report.spec.args, "-c").and_then(|v| v.parse().ok()) {
+            page.ctx = ctx;
+        }
         page.alias = report.spec.endpoint.alias.clone();
         page.mmproj = report.options.mmproj.clone();
         page.started_ms = now_ms();
@@ -327,28 +332,38 @@ impl Restart {
             *app.launch_spec.lock().unwrap() = Some(report.spec.command_line());
             *app.run_dir.lock().unwrap() = Some(report.status.run_dir);
         }
-        watch_page(app, handle, host, watch, ad)
+        watch_page(app, handle, host, watch, restart).await
     }
 }
 
-pub(super) fn watch_page(
-    app: &Arc<App>, handle: &AppHandle, host: &EngineHost, watch: AdoptionWatch, ad: AdoptedRun,
+pub(super) async fn watch_page(
+    app: &Arc<App>, handle: &AppHandle, host: &EngineHost, watch: AdoptionWatch, restart: Restart,
 ) -> Result<(), UiErr> {
-    let token = adopted_page_token(&ad);
+    let layer = instances::layer(app)?;
+    let ad = &restart.ad;
+    let token = adopted_page_token(ad);
     spawn_adopted_page_watch(app.clone(), handle.clone(), token.clone(), ad.runner_generation,
         watch.runner.clone(), watch.page_events);
     let (view, actual) = watch.runner.view_with_token();
-    if !view.is_published() || actual != ad.runner_token() || host.adopted_run().as_ref() != Some(&ad) {
+    if !view.is_published() || actual != ad.runner_token() || host.adopted_run().as_ref() != Some(ad) {
         host.clear_adopted_generation(ad.generation, plinth_engines::host::Ended::Replaced);
         adopted_page_exit(app, handle, &token, &plinth_engines::host::Ended::Replaced);
-        return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", ad.alias).with("detail", "runner changed during publication")));
+        // An exited candidate can still own the model alias needed for rollback.
+        // Finish cleanup only for this token, preserving any replacement or stuck tree.
+        if actual == ad.runner_token() && !view.is_published() {
+            instances::stop_generation_reported(&layer, &ad.alias, actual).await?;
+        }
+        return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", ad.alias.clone()).with("detail", "runner changed during publication")));
     }
+    // Both callers still hold the host operation and library guards. Until this
+    // publication succeeds, update recovery must be able to resume the old launch.
+    *layer.workbench.lock().unwrap() = Some(restart);
     Ok(())
 }
 
 pub(super) enum Outcome {
     Current,
-    Started(RunReport, AdoptionWatch, AdoptedRun),
+    Started(RunReport, AdoptionWatch, Restart),
 }
 
 pub(super) async fn start(
@@ -558,8 +573,7 @@ pub(super) async fn start(
             native_messages: false,
             options: fresh.effective,
         };
-        *layer.workbench.lock().unwrap() = Some(Restart { ad: ad.clone(), req, inputs });
-        Ok(Outcome::Started(report, watch, ad))
+        Ok(Outcome::Started(report, watch, Restart { ad, req, inputs }))
     }
     .await;
     if result.is_err() && existing.is_none() {

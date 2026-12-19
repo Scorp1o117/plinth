@@ -666,6 +666,9 @@ impl PublishedLaunch {
             check_legacy_paths(&store, &inst.alias)?;
             check_prepared(&store, inst, &launch, id)?;
             if session.is_some() {
+                // Only a real workbench start asks the build. Rechecking a
+                // publication reads these answers with its original hardware.
+                launch.engine.device_set(&launch.prepared, &launch.hw);
                 // The lifecycle guard compares the exact entry and runner below.
                 return Ok((launch, planned));
             }

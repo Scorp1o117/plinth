@@ -635,7 +635,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         Some(host)
     };
     let wanted = profile.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
-    let adapter_dyn: Arc<dyn EngineAdapter> = if let Some(id) = q4 {
+    let (adapter_dyn, llama): (Arc<dyn EngineAdapter>, _) = if let Some(id) = q4 {
         let (a2, r2, p2) = (app.clone(), root.clone(), path.clone());
         let wanted_for_ready = wanted.clone();
         let model_for_ready = model_id.clone();
@@ -648,13 +648,14 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         for w in &pre.0 {
             app.log(handle, "warn", "engines", w.clone());
         }
-        pre.1
+        (pre.1, None)
     } else {
         // Direct starts only reuse local builds. Prepare owns downloads and their confirmations.
         acquire_build(app, handle, &root, false, |_| {}).await.map_err(fail)?;
         let (a2, r2) = (app.clone(), root.clone());
         let ad = tokio::task::spawn_blocking(move || adapter(&a2, &r2)).await.map_err(|e| internal_plain(e.to_string())).map_err(fail)?;
-        Arc::new(ad)
+        let ad = Arc::new(ad);
+        (ad.clone(), Some(ad))
     };
     let lib = EngLibrary::new(&root);
     // Resolve the PLE table the chosen profile / launch file / saved setting will use before the strict model open:
@@ -865,12 +866,12 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     // Only a successfully attached, explicitly routed host owns session routes. Q4
     // conversions, opaque approvals and rows without a verified id keep the host path.
     let mut adoption = None;
-    let routed = if q4.is_none() && approved.is_none() {
+    let routed = if let (Some(adapter), None) = (llama, approved.as_ref()) {
         match (super::instances::layer(app).ok(), model_id.as_ref()) {
             (Some(layer), Some(id)) if layer.routing && layer.lock.is_some()
                 && same_host_root(layer.library.root(), &root) => {
                 let req = workbench::Request {
-                    adapter: adapter_dyn.clone(), library: lib.clone(), id: id.clone(), model: model.clone(),
+                    adapter, library: lib.clone(), id: id.clone(), model: model.clone(),
                     opts: opts.clone(), preset: preset_id, profile: profile_used.clone(),
                     hw: facts.clone(), shards: parsed_shards.clone(),
                 };
@@ -882,8 +883,8 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     } else { None };
     let rep = match routed {
         Some(workbench::Outcome::Current) => return Ok(()),
-        Some(workbench::Outcome::Started(report, watch, ad)) => {
-            adoption = Some((watch, ad));
+        Some(workbench::Outcome::Started(report, watch, restart)) => {
+            adoption = Some((watch, restart));
             report
         }
         None => host
@@ -956,8 +957,8 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         *app.launch_spec.lock().unwrap() = Some(cmd);
         *app.run_dir.lock().unwrap() = Some(rep.status.run_dir.clone());
     }
-    if let Some((watch, ad)) = adoption {
-        workbench::watch_page(app, handle, &host, watch, ad)?;
+    if let Some((watch, restart)) = adoption {
+        workbench::watch_page(app, handle, &host, watch, restart).await?;
     }
     let addr = app.gateway_addr.lock().unwrap().clone();
     app.log(handle, "info", "engines", format!("{name} is ready · {eng_label} · unified API http://{addr}/v1 · about {vram_used} MB of video memory"));
