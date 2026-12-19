@@ -45,7 +45,10 @@ pub async fn vision_state(app: Arc<App>, inst: &Instance) -> Option<MultimodalSt
     let (repo, file) = (inst.repo.clone(), inst.file.clone());
     let inst = inst.clone();
     tokio::task::spawn_blocking(move || {
-        let path = library::find_model_path(&root, &repo, &file)?;
+        // The page names the exact row it loaded (`library_id`/`revision`): read the model's own
+        // facts and projector from that row, never from the unpinned `main` row of the same file
+        // name (issue #378; a pinned revision can carry a projector main does not have).
+        let path = library::vision_model_path(&root, &repo, inst.revision.as_deref(), &file, inst.library_id.as_deref())?;
         Some(instance_state(&path, &inst))
     })
     .await

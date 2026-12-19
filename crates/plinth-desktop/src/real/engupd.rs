@@ -375,6 +375,14 @@ fn update_result(r: &UpdateAndRestart) -> Value {
             "failure": s.failure_code.as_ref().map(|c| c.to_json()),
         })
     });
+    let model = (r.restarted.is_some() || r.rolled_back.is_some() || r.rollback_error.is_some() || r.old_build_restarted.is_some()).then(|| json!({
+        "restarted": r.restarted.unwrap_or(false),
+        "restart_error": r.restart_error.is_some(),
+        "rolled_back": r.rolled_back,
+        "rollback_failed": r.rollback_error.is_some(),
+        "rollback_error": r.rollback_error,
+        "old_build_restarted": r.old_build_restarted,
+    }));
     json!({
         "engine": u.engine.as_str(),
         "derived": u.derived.as_ref().map(|d| json!({ "status": d.status, "what": d.what, "conversion_bytes": d.conversion_bytes, "conversion_minutes": d.conversion_minutes })),
@@ -392,15 +400,23 @@ fn update_result(r: &UpdateAndRestart) -> Value {
         "pruned": u.pruned.len(),
         "reclaimed_bytes": u.reclaimed_bytes,
         // what became of the user's model (null = none was running)
-        "model": r.restarted.map(|_| json!({
-            "restarted": r.restarted,
-            "restart_error": r.restart_error.is_some(),
-            "rolled_back": r.rolled_back,
-            "rollback_failed": r.rollback_error.is_some(),
-            "rollback_error": r.rollback_error,
-            "old_build_restarted": r.old_build_restarted,
-        })),
+        "model": model,
     })
+}
+
+/// The exact adopted definition to restart after an update, before the host stops it. The
+/// original pin is used unless the update really switched the active build.
+fn adopted_restart_match(app: &Arc<App>, host: &plinth_engines::host::EngineHost) -> Option<super::instance_adopt::AdoptMatch> {
+    let adopted = host.adopted_run()?;
+    let layer = app.instances.lock().unwrap().clone()?;
+    let def = layer.store.get(&adopted.alias).ok()?;
+    super::instance_adopt::verify_alias_checked(
+        host.library.root(),
+        &adopted.alias,
+        &def.model.library_id,
+        Some(def.model.size_bytes),
+        def.model.sha256.as_deref(),
+    )
 }
 
 /// After an update that stopped the model: the instance the window sees follows what the host really runs now.
@@ -408,23 +424,90 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
     if !model_was_up {
         return;
     }
-    match host.supervisor.status().await {
-        Some(st) if st.pid.is_some() && !matches!(st.state, plinth_engines::supervisor::InstanceState::Crashed { .. }) => {
-            *app.run_dir.lock().unwrap() = Some(st.run_dir.clone());
-            *app.launch_spec.lock().unwrap() = None;
-            {
-                let mut g = app.instance.lock().unwrap();
-                g.state = "running";
-                g.pid = st.pid.unwrap_or(0);
-                g.instance_id = st.id.clone();
-                g.started_ms = now_ms();
-                g.message = Some(Coded::new(Code::InstRunning));
-            }
+    // Update/rollback returned with the operation lock released. Take it again while reading and
+    // committing the page so a desktop start cannot replace the host between the adopted snapshot
+    // and the commit. Runner-exit events do not take this lock, so the generation is checked again
+    // under the page lock as well.
+    let _operation = host.operation().await;
+    // An adopted registry runner has no supervisor status. Update/rollback may have been
+    // refused, or its exact stop may have failed: while that adoption is still published, restore
+    // the truthful running state without discarding the page's model, projector or run metadata.
+    // Once the exact runner really stops, its adopted-exit watch clears the publication and the
+    // ordinary status path below is allowed to stop the page too.
+    if let Some(info) = host.running().filter(|_| host.adopted_run().is_some()) {
+        let generation = info.generation;
+        let instance = info.instance.clone();
+        // Recover the exact adopted runner's process metadata too. Clearing a failed old
+        // restart must not leave a healthy successor with PID 0 or a stale run directory.
+        let adopted = host.adopted_run().filter(|ad| ad.generation == generation);
+        let previous_page = app.instance.lock().unwrap().clone();
+        let layer = app.instances.lock().unwrap().clone();
+        let (pid, run_dir) = match (adopted, layer) {
+            (Some(adopted), Some(layer)) => match layer.registry.runner_handle(&info.alias).await {
+                Some(runner) => {
+                    let (view, token) = runner.view_with_token();
+                    if token == adopted.runner_token() && view.is_published() && view.port == Some(info.port) {
+                        (view.pid.unwrap_or(0), view.run_dir)
+                    } else {
+                        (0, None)
+                    }
+                }
+                None => (0, None),
+            },
+            _ if previous_page.instance_id == instance => (previous_page.pid, app.run_dir.lock().unwrap().clone()),
+            _ => (0, None),
+        };
+        #[cfg(test)]
+        app.cross_test_gate("engupd.sync.snapshot").await;
+        let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
+        let current = host.adopted_run().is_some_and(|ad| ad.generation == generation)
+            && host.running().is_some_and(|run| run.generation == generation && run.instance == instance);
+        if !current {
+            return;
         }
-        _ => {
-            *app.run_dir.lock().unwrap() = None;
-            *app.launch_spec.lock().unwrap() = None;
-            *app.instance.lock().unwrap() = Instance::stopped();
+        *app.run_dir.lock().unwrap() = run_dir;
+        *app.launch_spec.lock().unwrap() = None;
+        {
+            let mut g = app.instance.lock().unwrap();
+            g.state = "running";
+            g.alias = info.alias;
+            g.engine = info.engine.to_string();
+            g.port = info.port;
+            if g.instance_id != info.instance {
+                g.started_ms = now_ms();
+            }
+            g.pid = pid;
+            g.instance_id = info.instance;
+            g.mmproj = info.options.mmproj;
+            g.message = Some(Coded::new(Code::InstRunning));
+        }
+        app.emit_instance(handle);
+        return;
+    }
+    let status = host.supervisor.status().await;
+    {
+        let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
+        match status {
+            Some(st) if st.pid.is_some() && !matches!(st.state, plinth_engines::supervisor::InstanceState::Crashed { .. }) => {
+                *app.run_dir.lock().unwrap() = Some(st.run_dir.clone());
+                *app.launch_spec.lock().unwrap() = None;
+                {
+                    let mut g = app.instance.lock().unwrap();
+                    g.state = "running";
+                    g.alias = st.alias.clone();
+                    g.engine = st.engine.to_string();
+                    g.port = st.port;
+                    g.pid = st.pid.unwrap_or(0);
+                    g.instance_id = st.id.clone();
+                    g.started_ms = now_ms();
+                    g.message = Some(Coded::new(Code::InstRunning));
+                }
+            }
+            _ => {
+                *app.run_dir.lock().unwrap() = None;
+                *app.launch_spec.lock().unwrap() = None;
+                *app.instance.lock().unwrap() = Instance::stopped();
+            }
         }
     }
     app.emit_instance(handle);
@@ -492,6 +575,9 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         return Err(UiErr::new(Coded::new(Code::UpdateUnverified).with("build", info.latest_version.clone().unwrap_or_default()).with("via", via).with("has_token", false), &[]));
     }
     let host = engine::ensure_host(app, handle, &root).await?;
+    let adopted_restart = if model_up { adopted_restart_match(app, &host) } else { None };
+    let previous_build = if adopted_restart.is_some() { host.running().map(|run| run.build) } else { None };
+    let mut old_pointer = if adopted_restart.is_some() { plinth_engines::active::read(&EngLibrary::new(&root), engine) } else { None };
     if model_up {
         let mut g = app.instance.lock().unwrap();
         g.state = "starting";
@@ -503,16 +589,111 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     let sink = Sink { app: app.clone(), handle: handle.clone(), task: task.to_string(), engine, cancel, stage: Mutex::new("lookup".into()), last_emit: Mutex::new(Instant::now() - Duration::from_secs(1)) };
     emit(app, handle, json!({ "task_id": task, "kind": "update", "engine": engine.as_str(), "state": "running", "stage": "lookup", "pct": Value::Null, "ts_ms": now_ms() }), false);
     let res = host.update_engine(&updater, engine, &UpdateOptions { smoke_model: sample, ..Default::default() }, if_running, &sink).await;
+    let follow_active = res.as_ref().ok().and_then(|r| r.update.as_ref()).is_some_and(|u| {
+        matches!(u.outcome, UpdateOutcome::Updated | UpdateOutcome::SwitchedToExisting)
+    });
+    // A library with no active.json still has a real previous installed build. The update
+    // report names its folder; retain it so a failed first start on the new build can restore
+    // that exact selection instead of leaving the new pointer in place.
+    if old_pointer.is_none() && follow_active {
+        old_pointer = res.as_ref().ok().and_then(|r| r.update.as_ref()).and_then(|u| u.previous_build.clone()).map(|active| {
+            plinth_engines::active::ActivePointer { active, previous: None, switched_at: String::new(), note: String::new() }
+        });
+    }
+    let should_restart = adopted_restart.is_some() && host.adopted_run().is_none() && res.is_ok() && host.running().is_none();
+    let restart_error = if should_restart {
+        let matched = adopted_restart.clone().expect("checked above");
+        super::prepare::start_adopted_inner_for_update(app, Some(handle), &matched, None, follow_active, true, previous_build.clone()).await.err()
+    } else {
+        None
+    };
+    // A successor may have won the host after the update returned. Never restore or stop that
+    // successor; only an actual restart failure of our own may roll the active pointer back.
+    let mut recovery_error = None;
+    let mut recovered = false;
+    let mut pointer_restored = false;
+    if follow_active {
+        if let Some(err) = restart_error.as_ref().filter(|err| err.coded.code != Code::SwitchBusy) {
+            // Serialize the successor check and pointer restoration with host starts. If a
+            // successor won first, its model and the update it observed are left alone. If the
+            // restore wins first, a later successor legitimately starts after the old pointer.
+            let operation = host.operation().await;
+            if host.running().is_some() {
+                recovery_error = Some("a newer model started before the old build could be restored; the successor was left running".into());
+            } else {
+                match old_pointer.as_ref() {
+                    Some(pointer) => {
+                        match plinth_engines::active::restore(&EngLibrary::new(&root), engine, pointer, "restored after adopted update restart failed") {
+                            Ok(()) => pointer_restored = true,
+                            Err(e) => recovery_error = Some(e.to_string()),
+                        }
+                    }
+                    None => recovery_error = Some("there was no active build to put back".into()),
+                }
+            }
+            drop(operation);
+            if pointer_restored {
+                let matched = adopted_restart.expect("checked above");
+                #[cfg(test)]
+                app.cross_test_gate("engupd.recovery.before_start").await;
+                match super::prepare::start_adopted_inner_for_update(app, Some(handle), &matched, None, false, true, previous_build.clone()).await {
+                    Ok(()) => recovered = true,
+                    Err(recovery) => recovery_error = Some(format!("{err:?}; {recovery:?}")),
+                }
+            }
+        }
+    }
     sync_instance(app, handle, &host, model_up).await;
-    let r = res.map_err(|e| match &e {
+    let mut r = res.map_err(|e| match &e {
         // a model the person did not agree to stop is running now: nothing was stopped
         plinth_engines::Error::AlreadyRunning { id } => UiErr::new(Coded::new(Code::EngineUpdateNeedsStop).with("model", id.clone()), &[]),
         _ => errors::from_engines(&e),
     })?;
+    if recovered {
+        if let Some(u) = &mut r.update {
+            u.outcome = UpdateOutcome::Failed;
+            u.failed_step = Some("restart".into());
+            u.active_version = host.running().map(|run| run.build.version);
+            u.message = format!("{} The adopted model could not start on the new build, so the previous build was restored and started again; the update was not kept.", u.message);
+            u.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed);
+        }
+        r.rolled_back = Some(true);
+        r.old_build_restarted = Some(true);
+    } else if let Some(why) = recovery_error {
+        r.rolled_back = Some(false);
+        r.rollback_error = Some(why.clone());
+        r.old_build_restarted = Some(false);
+        if let Some(u) = &mut r.update {
+            if pointer_restored {
+                // The new pointer was undone, but the old process could not be restored. Do not
+                // report the new build as successfully kept or as the active selection.
+                u.outcome = UpdateOutcome::Failed;
+                u.failed_step = Some("restart".into());
+                u.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed);
+                u.active_version = old_pointer.as_ref().and_then(|pointer| {
+                    let record = EngLibrary::new(&root).build_dir(engine, &pointer.active).join("engine.json");
+                    serde_json::from_slice::<Value>(&std::fs::read(record).ok()?).ok()?.get("version")?.as_str().map(str::to_string)
+                });
+                u.message = format!("{} The previous build was restored, but the adopted model could not start on it either: {why}", u.message);
+            } else {
+                u.message = format!("{} The adopted model could not be restored either: {why}", u.message);
+            }
+        }
+    }
     if let Some(u) = &r.update {
         app.log(handle, if u.outcome == UpdateOutcome::Failed { "warn" } else { "info" }, "engines", u.message.clone());
     }
-    Ok(update_result(&r))
+    let mut value = update_result(&r);
+    if let Some(err) = restart_error {
+        value["model"]["restarted"] = json!(false);
+        value["model"]["restart_error"] = json!(true);
+        value["model"]["restart_detail"] = json!(err.english());
+    } else if should_restart {
+        value["model"]["restarted"] = json!(true);
+        value["model"]["restart_error"] = json!(false);
+        value["model"]["old_build_restarted"] = json!(false);
+    }
+    Ok(value)
 }
 
 #[derive(Deserialize)]
@@ -567,6 +748,25 @@ async fn rollback_run(app: &Arc<App>, handle: &AppHandle, engine: EngineId, mode
     Ok(json!({ "outcome": "rolled_back", "engine": engine.as_str(), "from": rep.from, "to": rep.to, "result": rep.result.to_json(), "model_stopped": model_up }))
 }
 #[cfg(test)]
+pub(crate) async fn rv_accept_sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines::host::EngineHost, model_was_up: bool) {
+    sync_instance(app, handle, host, model_was_up).await;
+}
+
+#[cfg(test)]
+pub(crate) async fn rv_accept_run_update(
+    app: &Arc<App>,
+    handle: &AppHandle,
+    task: &str,
+    engine: EngineId,
+    cancel: Arc<AtomicBool>,
+    model_up: bool,
+    if_running: IfRunning,
+    sample: Option<std::path::PathBuf>,
+) -> Result<Value, UiErr> {
+    run_update(app, handle, task, engine, cancel, model_up, if_running, sample).await
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -616,6 +816,127 @@ mod tests {
         let shown = live_json(Some(&run_info("alpha", 5)));
         assert_eq!((shown["model"].as_str(), shown["generation"].as_u64(), shown["running"].as_bool()), (Some("alpha"), Some(5), Some(true)));
         assert_eq!(live_json(None)["running"], false);
+    }
+
+    struct NoopLauncher;
+
+    impl plinth_engines::instances::InstanceLauncher for NoopLauncher {
+        fn prepare<'a>(&'a self, _definition: &'a plinth_engines::instances::Instance) -> plinth_engines::instances::LaunchFut<'a, Result<plinth_engines::instances::InstanceLaunch, plinth_engines::manage::ManageError>> {
+            Box::pin(async { unreachable!("no launch is needed for the exact-alias match") })
+        }
+    }
+
+    #[tokio::test]
+    async fn adopted_restart_match_uses_the_exact_alias_not_row_ambiguity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = EngLibrary::new(tmp.path().join("lib"));
+        let model = lib.root().join("models/owner/repo/rev/model.gguf");
+        std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+        std::fs::write(&model, b"GGUF").unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let instances = crate::real::instances::Instances::build(&lib, None, Arc::new(NoopLauncher), &data, true).unwrap();
+        for alias in ["default", "named"] {
+            instances.store.put(&plinth_engines::instances::Instance::new(
+                alias,
+                None,
+                plinth_engines::instances::EngineRef::no_build_selected(EngineId::LlamaCpp),
+                plinth_engines::instances::ModelRef { sha256: None, library_id: "owner/repo/rev/model.gguf".into(), name: "model.gguf".into(), size_bytes: 4, shards: 1 },
+                plinth_engines::instances::LaunchParams::default(),
+            )).unwrap();
+        }
+        let app = Arc::new(App::for_test(tmp.path()));
+        *app.instances.lock().unwrap() = Some(Arc::new(instances));
+        let gateway = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+        let host = Arc::new(plinth_engines::host::EngineHost::new(lib, gateway));
+        host.adopt_run_for(run_info("named", 7), 11);
+        let matched = adopted_restart_match(&app, &host).expect("the adopted named alias has an exact restart match");
+        assert_eq!(matched.alias, "named");
+        assert_eq!(matched.library_id, "owner/repo/rev/model.gguf");
+    }
+
+    #[tokio::test]
+    async fn adopted_page_is_preserved_until_its_exact_publication_stops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(tmp.path()));
+        let handle = tauri::Builder::default().any_thread().manage(app.clone())
+            .build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone();
+        let gateway = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        }).await.unwrap();
+        let host = Arc::new(plinth_engines::host::EngineHost::new(EngLibrary::new(tmp.path().join("lib")), gateway));
+        let projector = tmp.path().join("explicit.gguf");
+        let mut published = run_info("alpha", 7);
+        published.options.mmproj = Some(plinth_engines::MmprojChoice::File(projector.clone()));
+        let publication = host.adopt_run_for(published, 11);
+        let instance_id = host.running().unwrap().instance;
+        *app.instance.lock().unwrap() = Instance {
+            state: "starting",
+            repo: "owner/repo".into(),
+            file: "model.gguf".into(),
+            library_id: Some("owner/repo/main/model.gguf".into()),
+            mmproj: Some(plinth_engines::MmprojChoice::File(projector.clone())),
+            port: 1,
+            pid: 42,
+            instance_id,
+            ..Instance::stopped()
+        };
+
+        // A refused update/rollback leaves the adopted publication alive. Synchronization must
+        // restore running without inventing a supervisor stop or losing the effective projector.
+        sync_instance(&app, &handle, &host, true).await;
+        let page = app.instance.lock().unwrap().clone();
+        assert_eq!(page.state, "running");
+        assert_eq!(page.pid, 42);
+        assert_eq!(page.repo, "owner/repo");
+        assert_eq!(page.library_id.as_deref(), Some("owner/repo/main/model.gguf"));
+        assert_eq!(page.mmproj, Some(plinth_engines::MmprojChoice::File(projector)));
+
+        // Once that exact adopted publication really ends, the same synchronizer may stop it.
+        assert!(host.clear_adopted_generation(publication, plinth_engines::host::Ended::Stopped));
+        sync_instance(&app, &handle, &host, true).await;
+        assert_eq!(app.instance.lock().unwrap().state, "stopped");
+
+        // A successor published between the operation and page synchronization is not the old
+        // stopped model: preserve its route/page too, rather than applying the old outcome to it.
+        host.adopt_run_for(run_info("beta", 8), 12);
+        sync_instance(&app, &handle, &host, true).await;
+        let successor = app.instance.lock().unwrap().clone();
+        assert_eq!(successor.state, "running");
+        assert_eq!(successor.instance_id, host.running().unwrap().instance);
+
+        // Pause after reading an adopted snapshot, then replace it before the page lock. The
+        // stale alpha must not overwrite beta's identity, route or projector.
+        let gate = app.test_gate("engupd.sync.snapshot");
+        let mut alpha = run_info("stale-alpha", 9);
+        alpha.port = 111;
+        alpha.options.mmproj = Some(plinth_engines::MmprojChoice::Off);
+        host.adopt_run_for(alpha, 13);
+        let (app2, handle2, host2) = (app.clone(), handle.clone(), host.clone());
+        let task = tokio::spawn(async move { sync_instance(&app2, &handle2, &host2, true).await });
+        gate.reached().await;
+        let mut beta = run_info("live-beta", 10);
+        beta.port = 222;
+        host.adopt_run_for(beta, 14);
+        let live = host.running().unwrap();
+        *app.instance.lock().unwrap() = Instance {
+            state: "running",
+            repo: "live/beta".into(),
+            file: "beta.gguf".into(),
+            port: 222,
+            instance_id: live.instance,
+            mmproj: None,
+            ..Instance::stopped()
+        };
+        gate.open();
+        task.await.unwrap();
+        let page = app.instance.lock().unwrap().clone();
+        assert_eq!(page.repo, "live/beta");
+        assert_eq!(page.file, "beta.gguf");
+        assert_eq!(page.port, 222);
+        assert_eq!(page.instance_id, host.running().unwrap().instance);
+        assert_eq!(page.mmproj, None);
     }
 
     #[test]

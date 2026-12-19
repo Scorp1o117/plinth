@@ -191,6 +191,9 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
     let Value::Object(map) = patch else { return Err(err(Code::SettingsBadFormat, &[])) };
     // From reading to publishing, so a change here cannot overwrite a remote-access change made at the same time.
     let _gate = app.settings_gate.lock().await;
+    // A library change commits under the short switch guard so it cannot land between a start's
+    // final approval check and the stop of the healthy current backend. Order: settings_gate -> library_switch.
+    let _library_gate = if map.contains_key("library_root") { Some(app.library_switch.lock().await) } else { None };
     let mut s = app.settings();
     let mut ui_patch = Map::new();
     let mut net_changed = false;
@@ -436,6 +439,7 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
         Ok(())
     };
     committed?;
+    drop(_library_gate);
     Ok(get(app).await)
 }
 
