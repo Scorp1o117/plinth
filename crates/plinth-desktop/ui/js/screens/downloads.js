@@ -1,7 +1,7 @@
 // task_active owns live attempts and per-library history. Older windows kept a small local list.
 import { partialsBlock } from './prepare.js';
 import { spaceRows } from '../prepare-space.js';
-import { confirmBig, $, esc, ico, toast, go, later, fmtEta, fmtTime, openDlg, confirmDialog, applyVars, hint, errorBlock, ENGINE_NAME } from '../util.js';
+import { confirmBig, $, esc, ico, toast, go, later, fmtEta, fmtTime, openDlg, confirmDialog, applyVars, patchBar, patchText, hint, errorBlock, ENGINE_NAME } from '../util.js';
 import { flip, revealActions } from '../motion.js';
 import { S, setCurrent, liveDownloads, syncDownloads } from '../store.js';
 import { api } from '../api.js';
@@ -77,7 +77,7 @@ function barHtml(pct, label) {
 }
 
 /** One live run's row: phase, file, bytes, speed, ETA and the actions that act on this task only. */
-function activeRow(run) {
+function activeView(run) {
   const dl = run.steps?.download || {};
   const v = transferView(dl);
   const phase = phaseOf(run) === 'done' && !run.finished ? 'preparing' : phaseOf(run);
@@ -87,12 +87,23 @@ function activeRow(run) {
   const eta = v.eta.state === 'ok' ? fmtEta(v.eta.seconds) : v.eta.state === 'calculating' ? t('downloads.speed_calculating') : '—';
   const paused = phase === 'paused' || dl.state === 'paused';
   const verifying = phase === 'verifying' || phase === 'importing';
+  const file = [run.plan?.quant, dl.file || run.plan?.file].filter(Boolean).join(' · ');
+  const note = dl.smart_source ? msgText(dl.smart_source) : null;
+  // Changes to context or actions need a redraw; ordinary telemetry does not.
+  const shape = JSON.stringify([phase, name, run.mode, file, source, dl.source, paused, verifying, note, !!dl.smart_cross, v.pct != null]);
+  return { dl, v, phase, name, source, speed, eta, paused, verifying, file, note, shape };
+}
+
+const activeShapes = new WeakMap();
+
+function activeRow(run) {
+  const { dl, v, phase, name, source, speed, eta, paused, verifying, file, note } = activeView(run);
   return `<article class="download-row ${PHASE_CLASS[phase] || 'is-downloading'}" id="download-${esc(run.task_id)}" data-download-row="${esc(run.task_id)}">
     <div class="download-row-main">
       <span class="thumb th-${PHASE_BADGE[phase] || 'mist'}">${ico(PHASE_BADGE[phase] === 'lavender' ? 'verify' : paused ? 'pause' : verifying ? 'cache' : 'download')}</span>
       <div class="download-copy">
         <div class="download-titleline"><strong>${esc(name)}</strong><span class="badge ${PHASE_BADGE[phase] || 'mist'} plain">${phaseText(phase)}</span>${run.mode ? `<span class="badge mist plain">${esc(modeText(run.mode))}</span>` : ''}</div>
-        <span class="download-file mono">${esc([run.plan?.quant, dl.file || run.plan?.file].filter(Boolean).join(' · '))}</span>
+        <span class="download-file mono">${esc(file)}</span>
         <span class="t-meta">${th('downloads.active_meta', { source: raw(source) })}${dl.source ? ` · ${esc(t(dl.source === 'modelscope' ? 'prepare.source_modelscope' : 'prepare.source_huggingface'))}` : ''}</span>
       </div>
       <div class="download-percent"><strong>${v.percent == null ? '—' : `${v.percent}%`}</strong><span>${esc(amountText(v.done, v.total, v.percent))}</span></div>
@@ -105,7 +116,7 @@ function activeRow(run) {
         <span><b>${esc(phaseText(phase))}</b><small>${t('downloads.metric_stage')}</small></span>
       </div>
     </div>
-    ${dl.smart_source ? `<div class="download-note-line">${ico('info')}<span>${dl.smart_cross ? `${t('smart_source.cross')} · ` : ''}${esc(msgText(dl.smart_source))}</span></div>` : ''}
+    ${dl.smart_source ? `<div class="download-note-line">${ico('info')}<span>${dl.smart_cross ? `${t('smart_source.cross')} · ` : ''}${esc(note)}</span></div>` : ''}
     ${verifying ? `<div class="download-note-line">${ico('info')}<span>${t('downloads.verifying_note')}</span></div>` : ''}
     <footer class="download-actions">
       <div class="row-action-buttons" role="group" aria-label="${ta('downloads.row_actions', { name })}">
@@ -185,7 +196,12 @@ function records() {
   return [...(S.history || []), ...legacy].sort((a,b) => b.ended_ms - a.ended_ms).slice(0, RECENT_MAX);
 }
 
+// task_active replaces its history and partials arrays and emits the same event as progress.
+const paintedSnapshots = new WeakMap();
+const downloadSnapshot = () => [S.history, S.historyError, S.partials, S.historyRoot, S.historyRootResolved];
+
 export function render() {
+  const root = el();
   const active = liveDownloads();
   const all = records();
   const recent = all.slice(0, D.limit);
@@ -232,19 +248,26 @@ export function render() {
   </section>`;
   // Byte samples must never restart a row entrance. Only a change to the
   // ordered task IDs earns a FLIP, including an active task becoming history.
-  const ids = [...(active ? [active.task_id] : []), ...recent.map(r => r.id)];
+  const ids = [...active.map(run => run.task_id), ...recent.map(r => r.id)];
   const rows = [...el().querySelectorAll('.download-row')];
   const focused = document.activeElement;
   const rowId = focused?.closest?.('.download-row')?.id;
   const action = focused?.dataset?.action;
-  const paint = () => { el().innerHTML = html; applyVars(el()); };
+  const paint = () => { root.innerHTML = html; applyVars(root); };
   const unchanged = rows.length === ids.length && rows.every((r, i) =>
-    r.id === 'download-' + ids[i] && r.hasAttribute('data-download-row') === (!!active && i === 0));
+    r.id === 'download-' + ids[i] && r.hasAttribute('data-download-row') === (i < active.length));
   if (unchanged) paint();
-  else flip(el(), '.download-row', 'id', paint);
+  else flip(root, '.download-row', 'id', paint);
+  paintedSnapshots.set(root, downloadSnapshot());
   // Keep a pause/resume or completion entrance alive across byte samples.
-  const liveRow = rows.find(r => r.hasAttribute('data-download-row'));
-  if (liveRow) revealActions(liveRow, document.getElementById(liveRow.id));
+  const oldActive = new Map(rows.filter(r => r.hasAttribute('data-download-row')).map(r => [r.id, r]));
+  for (const run of active) {
+    const row = document.getElementById(`download-${run.task_id}`);
+    if (!row) continue;
+    activeShapes.set(row, activeView(run).shape);
+    const old = oldActive.get(row.id);
+    if (old) revealActions(old, row);
+  }
   if (rowId && action && document.activeElement === document.body) {
     const buttons = [...(document.getElementById(rowId)?.querySelectorAll('button') || [])];
     const counterpart = { 'dl-pause': 'dl-resume', 'dl-resume': 'dl-pause' }[action];
@@ -260,7 +283,32 @@ export function render() {
   }
 }
 
+function patchActiveProgress(root, active) {
+  if (!root || !active.length) return false;
+  const painted = paintedSnapshots.get(root);
+  if (!painted || downloadSnapshot().some((item, i) => item !== painted[i])) return false;
+  const rows = [...root.querySelectorAll('[data-download-row]')];
+  if (rows.length !== active.length) return false;
+  const patches = active.map((run, i) => {
+    const row = rows[i], view = activeView(run);
+    if (row.dataset.downloadRow !== String(run.task_id) || activeShapes.get(row) !== view.shape) return null;
+    const bar = row.querySelector('.download-progress');
+    if ((view.v.pct != null) !== !!bar) return null;
+    return { row, bar, view };
+  });
+  if (patches.some(p => !p)) return false;
+  for (const { row, bar, view: { speed, eta, v } } of patches) {
+    if (bar) patchBar(bar, v.pct);
+    patchText(row.querySelector('.download-percent strong'), v.percent == null ? '—' : `${v.percent}%`);
+    patchText(row.querySelector('.download-percent span'), amountText(v.done, v.total, v.percent));
+    patchText(row.querySelector('.download-metrics > span:first-child b'), speed);
+    patchText(row.querySelector('.download-metrics > span:nth-child(2) b'), eta);
+  }
+  return true;
+}
+
 export function update(what) {
+  if (what === 'run' && patchActiveProgress(el(), liveDownloads())) return;
   if (what === 'run' || what === 'refresh' || what === 'library' || what === 'partials') render();
 }
 

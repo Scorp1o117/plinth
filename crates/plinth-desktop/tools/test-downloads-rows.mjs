@@ -205,3 +205,93 @@ test('every reason a row can be refused is worded in both languages', () => {
   }
   assert.equal(reasons.size, 7, 'each refusal has its own reason');
 });
+
+test('byte ticks preserve download controls for two tasks while phase or row changes redraw', () => {
+  page({});
+  const rows = new Map();
+  const originalQuery = view.querySelectorAll;
+  const originalById = document.getElementById;
+  const makeRow = (id) => {
+    const attrs = {};
+    const bar = { dataset: {}, style: { setProperty() {} }, setAttribute(k, v) { attrs[k] = v; } };
+    const text = Object.fromEntries([
+      '.download-percent strong', '.download-percent span',
+      '.download-metrics > span:first-child b', '.download-metrics > span:nth-child(2) b',
+    ].map(k => [k, { textContent: '' }]));
+    return {
+      id, dataset: { downloadRow: id.slice('download-'.length) },
+      controls: [{ action: 'dl-cancel' }, { action: 'dl-details' }], attrs, text,
+      getAttribute: (k) => k === 'id' ? id : null,
+      hasAttribute: (k) => k === 'data-download-row',
+      getBoundingClientRect: () => ({ top: 0, left: 0 }),
+      querySelector: (k) => k === '.download-progress' ? bar : text[k],
+    };
+  };
+  let markup = '';
+  Object.defineProperty(view, 'innerHTML', {
+    configurable: true,
+    get: () => markup,
+    set(value) {
+      markup = value;
+      rows.clear();
+      for (const m of value.matchAll(/id="(download-[^"]+)" data-download-row=/g)) rows.set(m[1], makeRow(m[1]));
+    },
+  });
+  view.querySelectorAll = (sel) => ['.download-row', '[data-download-row]'].includes(sel) ? [...rows.values()] : [];
+  document.getElementById = (id) => rows.get(id) || null;
+  const run = (task_id) => ({
+    task_id, mode: 'download_only', plan: { repo, file },
+    steps: { download: { state: 'running', phase: 'downloading', bytes_done: 1000, bytes_total: 10000 } },
+  });
+  try {
+    const a = run('a'), b = run('b');
+    S.downloads.set('a', a);
+    S.downloads.set('b', b);
+    downloads.render();
+    const first = rows.get('download-a'), second = rows.get('download-b');
+    const [cancel, details] = first.controls;
+    a.steps.download.bytes_done = 3000;
+    b.steps.download.bytes_done = 5000;
+    downloads.update('run');
+    assert.equal(rows.get('download-a')?.controls[0], cancel, 'Cancel stays mounted');
+    assert.equal(rows.get('download-a')?.controls[1], details, 'Details stays mounted');
+    assert.equal(rows.get('download-b'), second, 'other active task also stays mounted');
+    assert.equal(first.text['.download-percent strong'].textContent, '30%');
+    assert.equal(String(second.attrs['aria-valuenow']), '50');
+
+    a.steps.download.state = 'paused';
+    downloads.update('run');
+    assert.notEqual(rows.get('download-a'), first, 'a phase change redraws the actions');
+    assert.match(markup, /data-action="dl-resume" data-task="a"/);
+    assert.match(markup, /data-action="dl-pause" data-task="b"/);
+
+    S.downloads.delete('a');
+    downloads.update('run');
+    assert.equal(rows.has('download-a'), false, 'a completed or cancelled task leaves the active list');
+    assert.equal(rows.has('download-b'), true);
+
+    // The backend snapshot can arrive after removal, with no further change to task B.
+    S.history = [row({ id: 'ended-a', outcome: 'cancelled', name: 'Ended download A' })];
+    downloads.update('run');
+    assert.match(markup, /Ended download A/);
+    S.partials = [{ file: 'recoverable.gguf', bytes_done: 2000, bytes_total: 10000 }];
+    downloads.update('run');
+    assert.match(markup, /recoverable\.gguf/);
+    S.historyError = true;
+    downloads.update('run');
+    assert.match(markup, /role="alert"/);
+
+    const settled = rows.get('download-b');
+    b.steps.download.bytes_done = 7000;
+    downloads.update('run');
+    assert.equal(rows.get('download-b'), settled, 'the new snapshot does not disable subsequent in-place ticks');
+    assert.equal(settled.text['.download-percent strong'].textContent, '70%');
+  } finally {
+    S.partials = [];
+    S.historyError = false;
+    delete view.innerHTML;
+    view.innerHTML = '';
+    view.querySelectorAll = originalQuery;
+    document.getElementById = originalById;
+  }
+});
